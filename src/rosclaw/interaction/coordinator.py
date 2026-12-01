@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 from collections.abc import Mapping
 from typing import Any
 
@@ -131,11 +130,6 @@ class InteractionCoordinator:
                 wait_timeout_sec=wait_timeout_sec,
             )
             await self._progress(ctx, 1.0, "ROSClaw accepted the action request")
-        except asyncio.CancelledError:
-            action_id = str(approval_request.get("action_id") or "")
-            if action_id:
-                await self._client.cancel_action(action_id)
-            raise
         except Exception as exc:  # noqa: BLE001 - public interaction boundary
             return {
                 "ok": False,

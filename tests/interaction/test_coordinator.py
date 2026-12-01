@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from datetime import UTC, datetime
 from types import SimpleNamespace
 from typing import Any
@@ -141,6 +142,31 @@ async def test_decline_and_missing_channel_never_dispatch() -> None:
     assert declined["decision"] == "CANCELLED"
     assert unavailable["decision"] == "APPROVAL_CHANNEL_UNAVAILABLE"
     assert backend.confirmed == 0
+
+
+@pytest.mark.asyncio
+async def test_cancelled_confirmation_wait_leaves_admitted_action_with_live_host() -> None:
+    admitted = asyncio.Event()
+
+    class WaitingBackend(FakeBackend):
+        async def confirm_operator_action(self, prepared: Any, **kwargs: Any) -> dict[str, Any]:
+            await super().confirm_operator_action(prepared, **kwargs)
+            admitted.set()
+            await asyncio.Future()
+            raise AssertionError("The request waiter should have been cancelled")
+
+    backend = WaitingBackend()
+    coordinator = InteractionCoordinator(InteractionClient(backend))
+    waiter = asyncio.create_task(coordinator.complete_prepared(
+        FakeContext(), prepared_action=object(), approval_request=_approval()
+    ))
+    await asyncio.wait_for(admitted.wait(), timeout=1.0)
+    waiter.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await waiter
+
+    assert backend.confirmed == 1
+    assert backend.cancelled == []
 
 
 @pytest.mark.asyncio
