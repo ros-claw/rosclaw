@@ -282,6 +282,7 @@ class DaemonControlPlane:
         capability_scope: list[str],
         ttl_ms: int,
         peer: PeerCredentials,
+        creation_id: str | None = None,
     ) -> dict[str, Any]:
         self._require_running()
         try:
@@ -293,6 +294,7 @@ class DaemonControlPlane:
                 capability_scope=capability_scope,
                 ttl_ms=ttl_ms,
                 peer=peer,
+                creation_id=creation_id,
             )
         except SessionError as exc:
             raise ControlPlaneError(exc.code, exc.message) from exc
@@ -904,10 +906,13 @@ class DaemonControlPlane:
         peer: PeerCredentials,
         *,
         reason: str = "client_closed",
+        creation_id: str | None = None,
     ) -> dict[str, Any]:
         self._require_running()
         try:
-            session = self.sessions.close_session(session_id, peer, reason=reason)
+            session = self.sessions.close_session(
+                session_id, peer, reason=reason, creation_id=creation_id
+            )
         except SessionError as exc:
             raise ControlPlaneError(exc.code, exc.message) from exc
         self._handle_lost_session(session)
@@ -1552,6 +1557,8 @@ class DaemonControlPlane:
         self,
         action_id: str,
         peer: PeerCredentials | None = None,
+        *,
+        expected: ActionEnvelope | None = None,
     ) -> dict[str, Any]:
         with self._lock:
             job = self._jobs.get(action_id) or self._load_persisted_job(action_id)
@@ -1561,6 +1568,11 @@ class DaemonControlPlane:
                     f"No rosclawd action exists with id {action_id!r}",
                 )
             self._require_job_owner(job, peer)
+            if expected is not None and job.action.to_dict() != expected.to_dict():
+                raise ControlPlaneError(
+                    "ACTION_ID_CONFLICT",
+                    f"Action {action_id!r} is already bound to a different immutable request.",
+                )
             return job.to_dict()
 
     def get_execution_receipt(

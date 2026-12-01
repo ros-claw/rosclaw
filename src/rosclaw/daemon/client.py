@@ -38,6 +38,10 @@ class DaemonUnavailableError(DaemonClientError):
     """The daemon socket is absent or not accepting connections."""
 
 
+class DaemonResponseLostError(DaemonUnavailableError):
+    """The request may have reached rosclawd without a usable response."""
+
+
 class DaemonSecurityError(DaemonClientError):
     """The daemon socket path violates a local security invariant."""
 
@@ -97,6 +101,7 @@ class DaemonClient:
         request_id = str(request["request_id"])
         connection = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         connection.settimeout(timeout_sec or self.timeout_sec)
+        request_may_have_been_sent = False
         try:
             connection.connect(str(self.socket_path))
             daemon_peer = get_peer_credentials(connection)
@@ -126,12 +131,16 @@ class DaemonClient:
                         "expected_uid": self.expected_daemon_uid,
                     },
                 )
+            request_may_have_been_sent = True
             send_frame(connection, request)
             payload = receive_frame(connection)
         except DaemonProtocolError as exc:
             raise DaemonRequestError(exc.code, exc.message) from exc
         except (TimeoutError, ConnectionError, OSError) as exc:
-            raise DaemonUnavailableError(
+            error_type = (
+                DaemonResponseLostError if request_may_have_been_sent else DaemonUnavailableError
+            )
+            raise error_type(
                 "DAEMON_UNAVAILABLE",
                 f"rosclawd is unavailable at {self.socket_path}: {exc}",
                 details={"socket_path": str(self.socket_path)},
@@ -155,7 +164,32 @@ class DaemonClient:
 
     def request_action(self, action: ActionEnvelope | dict[str, Any]) -> dict[str, Any]:
         payload = action.to_dict() if isinstance(action, ActionEnvelope) else action
-        result = self.call("action.request", {"action": payload})
+        try:
+            result = self.call("action.request", {"action": payload})
+        except DaemonClientError as exc:
+            if not isinstance(exc, DaemonResponseLostError) and exc.code not in {
+                "TRUNCATED_FRAME",
+                "INVALID_RESPONSE",
+                "INVALID_RESPONSE_PROTOCOL",
+                "RESPONSE_ID_MISMATCH",
+            }:
+                raise
+            action_id = payload.get("action_id")
+            try:
+                result = self.call("action.reconcile", {"action": payload})
+            except DaemonClientError as query_error:
+                if query_error.code == "ACTION_ID_CONFLICT":
+                    raise
+                raise DaemonRequestError(
+                    "OUTCOME_UNKNOWN",
+                    f"Admission for action {action_id!r} could not be verified. Query its status.",
+                    details={
+                        "action_id": action_id,
+                        "dispatch_state": "UNKNOWN",
+                        "submission_error": exc.code,
+                        "reconciliation_error": query_error.code,
+                    },
+                ) from exc
         self._remember_action_lease(result)
         return result
 
@@ -223,6 +257,7 @@ class DaemonClient:
         body_scope: list[str],
         capability_scope: list[str],
         ttl_ms: int = 10_000,
+        creation_id: str | None = None,
     ) -> dict[str, Any]:
         return self.call(
             "session.create",
@@ -233,6 +268,7 @@ class DaemonClient:
                 "body_scope": body_scope,
                 "capability_scope": capability_scope,
                 "ttl_ms": ttl_ms,
+                **({"creation_id": creation_id} if creation_id is not None else {}),
             },
         )
 
@@ -244,6 +280,15 @@ class DaemonClient:
 
     def close_session(self, session_id: str, *, reason: str = "client_closed") -> dict[str, Any]:
         return self.call("session.close", {"session_id": session_id, "reason": reason})
+
+    def close_owned_session(
+        self, session_id: str, *, creation_id: str, reason: str
+    ) -> dict[str, Any]:
+        # Use a separate RPC so an older daemon cannot silently ignore ownership.
+        return self.call(
+            "session.close_owned",
+            {"session_id": session_id, "creation_id": creation_id, "reason": reason},
+        )
 
     def renew_action_lease(self, action_id: str, session_id: str) -> dict[str, Any]:
         return self.call(

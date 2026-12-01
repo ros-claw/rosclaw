@@ -8,7 +8,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from rosclaw.daemon.client import DaemonClient, DaemonUnavailableError
+from rosclaw.daemon.client import DaemonClient, DaemonResponseLostError, DaemonUnavailableError
 from rosclaw.daemon.server import RosclawDaemon
 from rosclaw.daemon.service import DaemonControlPlane
 from rosclaw.mcp.adapters.runtime_client import RuntimeClient
@@ -106,3 +106,64 @@ async def test_lost_create_ack_closes_new_session_without_dispatch(shadow_bounda
         await _submit(facade)
     assert daemon.get_session(session_ids[0])["session"]["state"] == "CLOSED"
     assert dispatched == []
+
+
+@pytest.mark.parametrize("preexisting", [False, True])
+async def test_lost_create_ack_with_supplied_id_closes_only_the_created_session(
+    shadow_boundary, monkeypatch, preexisting
+):
+    facade, daemon, _released, dispatched = shadow_boundary
+    create = daemon.create_session
+    action_id = "caller-action-id"
+    if preexisting:
+        action, _ = facade._build_action(
+            action_id=action_id,
+            execution_mode="SHADOW",
+            capability_id="fixture.shadow",
+            arguments={},
+            body_snapshot_hash="sha256:fixture",
+        )
+        create(
+            session_id=action_id,
+            actor_id=action.actor_id,
+            agent_framework=action.agent_framework,
+            body_scope=[action.body_id],
+            capability_scope=[action.capability_id],
+            ttl_ms=60_000,
+        )
+
+    def lose_ack(**kwargs):
+        create(**kwargs)
+        raise DaemonUnavailableError("DAEMON_UNAVAILABLE", "injected lost session response")
+
+    monkeypatch.setattr(daemon, "create_session", lose_ack)
+    with pytest.raises(MCPError):
+        await _submit(facade, action_id=action_id)
+
+    expected = "ACTIVE" if preexisting else "CLOSED"
+    assert daemon.get_session(action_id)["session"]["state"] == expected
+    assert dispatched == []
+
+
+async def test_submit_ack_loss_recovers_the_same_admitted_action(shadow_boundary, monkeypatch):
+    facade, daemon, released, dispatched = shadow_boundary
+    original_call = daemon.call
+    requests = []
+
+    def lose_ack(method, params=None, **kwargs):
+        result = original_call(method, params, **kwargs)
+        if method == "action.request":
+            requests.append(params["action"]["action_id"])
+            raise DaemonResponseLostError("DAEMON_UNAVAILABLE", "injected lost action response")
+        return result
+
+    monkeypatch.setattr(daemon, "call", lose_ack)
+    ticket = await _submit(facade)
+    assert ticket["action_id"] == requests[0]
+    assert ticket["state"] in {"QUEUED", "RUNNING"}
+
+    released.set()
+    final = await asyncio.to_thread(daemon.wait_for_action, ticket["action_id"], timeout_sec=2)
+    assert final["receipt"]["final_state"] == "COMPLETED"
+    assert dispatched == requests == [ticket["action_id"]]
+    await facade.aclose()

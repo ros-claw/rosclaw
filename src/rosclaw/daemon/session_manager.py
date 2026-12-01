@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from typing import Any
@@ -50,6 +50,7 @@ class AgentSession:
     expires_monotonic: float
     state: SessionState = SessionState.ACTIVE
     loss_reason: str | None = None
+    creation_id: str | None = field(default=None, repr=False)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -77,7 +78,7 @@ class SessionManager:
         # An interrupted create may reach this manager after its cleanup.
         # Keep the close intent for this daemon generation and authenticated
         # UID. It grants no Session, scope, stop evidence or cross-UID veto.
-        self._revoked_admissions: set[tuple[int, str]] = set()
+        self._revoked_admissions: set[tuple[int, str, str | None]] = set()
         self._lock = threading.RLock()
 
     def create_session(
@@ -90,7 +91,10 @@ class SessionManager:
         capability_scope: list[str] | tuple[str, ...],
         ttl_ms: int,
         peer: PeerCredentials,
+        creation_id: str | None = None,
     ) -> AgentSession:
+        if creation_id is not None:
+            creation_id = _identifier(creation_id, "creation_id")
         session_id = _identifier(session_id, "session_id")
         actor_id = _identifier(actor_id, "actor_id")
         agent_framework = _identifier(agent_framework, "agent_framework")
@@ -98,7 +102,11 @@ class SessionManager:
         normalized_capabilities = _scope(capability_scope, "capability_scope")
         ttl_ms = _ttl(ttl_ms)
         with self._lock:
-            if (peer.uid, session_id) in self._revoked_admissions:
+            if (peer.uid, session_id, None) in self._revoked_admissions or (
+                peer.uid,
+                session_id,
+                creation_id,
+            ) in self._revoked_admissions:
                 raise SessionError(
                     "SESSION_CREATION_REVOKED",
                     "An earlier close request revoked this UID's pending Session creation",
@@ -140,6 +148,7 @@ class SessionManager:
                 last_heartbeat=now,
                 expires_at=now + timedelta(milliseconds=ttl_ms),
                 expires_monotonic=time.monotonic() + ttl_ms / 1000.0,
+                creation_id=creation_id,
             )
             self._sessions[session_id] = session
             return session
@@ -202,12 +211,15 @@ class SessionManager:
         peer: PeerCredentials,
         *,
         reason: str = "client_closed",
+        creation_id: str | None = None,
     ) -> AgentSession:
+        if creation_id is not None:
+            creation_id = _identifier(creation_id, "creation_id")
         session_id = _identifier(session_id, "session_id")
         with self._lock:
             session = self._sessions.get(session_id)
             if session is None:
-                self._revoked_admissions.add((peer.uid, session_id))
+                self._revoked_admissions.add((peer.uid, session_id, creation_id))
                 # Preserve absence/unknown, rather than inventing a CLOSED
                 # Session or asserting that any physical effect was stopped.
                 raise SessionError(
@@ -215,6 +227,11 @@ class SessionManager:
                     "Agent Session does not exist; pending creation by this UID is revoked",
                 )
             self._require_owner(session, peer)
+            if creation_id is not None and creation_id != session.creation_id:
+                raise SessionError(
+                    "SESSION_CREATION_MISMATCH",
+                    "This creation attempt does not own the existing Agent Session",
+                )
             if session.state is SessionState.ACTIVE:
                 session.state = SessionState.CLOSED
                 session.loss_reason = reason[:256]

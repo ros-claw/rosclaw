@@ -45,6 +45,7 @@ _ALLOWED_METHODS = frozenset(
         "operator.challenge.get",
         "daemon.identity",
         "action.request",
+        "action.reconcile",
         "action.status",
         "action.receipt",
         "action.cancel",
@@ -53,6 +54,7 @@ _ALLOWED_METHODS = frozenset(
         "session.heartbeat",
         "session.status",
         "session.close",
+        "session.close_owned",
         "worker.status",
         "worker.start",
         "worker.stop",
@@ -454,6 +456,9 @@ class RosclawDaemon:
             return self.service.daemon_identity_dict(), False
         if method == "action.request":
             return self.service.request_action(_required_action(params), peer), False
+        if method == "action.reconcile":
+            action = _required_action(params)
+            return self.service.get_action_status(action.action_id, peer, expected=action), False
         if method == "action.status":
             return (
                 self.service.get_action_status(
@@ -497,6 +502,9 @@ class RosclawDaemon:
                     capability_scope=_required_string_list(params, "capability_scope"),
                     ttl_ms=_required_int(params, "ttl_ms"),
                     peer=peer,
+                    creation_id=(
+                        _required_id(params, "creation_id") if "creation_id" in params else None
+                    ),
                 ),
                 False,
             )
@@ -516,7 +524,7 @@ class RosclawDaemon:
                 ),
                 False,
             )
-        if method == "session.close":
+        if method in {"session.close", "session.close_owned"}:
             reason = params.get("reason", "client_closed")
             if not isinstance(reason, str) or not reason.strip() or len(reason) > 256:
                 raise ControlPlaneError(
@@ -528,6 +536,11 @@ class RosclawDaemon:
                     _required_id(params, "session_id"),
                     peer,
                     reason=reason,
+                    creation_id=(
+                        _required_id(params, "creation_id")
+                        if method == "session.close_owned"
+                        else None
+                    ),
                 ),
                 False,
             )

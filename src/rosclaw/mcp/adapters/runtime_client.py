@@ -14,7 +14,7 @@ from typing import Any, NoReturn
 
 from rosclaw.body.registry import BodyRegistryManager
 from rosclaw.body.resolver import BodyResolver
-from rosclaw.daemon.client import DaemonRequestError
+from rosclaw.daemon.client import DaemonClient, DaemonRequestError
 from rosclaw.firstboot.workspace import get_rosclaw_home
 from rosclaw.mcp.adapters.memory_client import MemoryClient
 from rosclaw.mcp.adapters.practice_client import PracticeClient
@@ -61,13 +61,11 @@ class RuntimeClient:
         self.runtime_profile = runtime_profile or {}
         self.fixture_mode = fixture_mode
         if daemon_client is None:
-            from rosclaw.daemon.client import DaemonClient
-
             daemon_client = DaemonClient()
         self._daemon_client = daemon_client
         self._operator_confirm = operator_confirm
         self._supervise_shadow = supervise_shadow
-        self._shadow_supervisors: dict[str, asyncio.Task[None]] = {}
+        self._shadow_supervisors: dict[str, tuple[asyncio.Task[None], str | None]] = {}
         self._runtime: Any | None = None
         self._runtime_error: str | None = None
         self._adapter_cache: dict[str, Any] | None = None
@@ -774,12 +772,16 @@ class RuntimeClient:
             required_evidence=required_evidence,
             timeout_sec=timeout_sec,
         )
-        managed_session = action.session_id == action.action_id
-        # Only a freshly generated ID can be owned before the daemon acknowledges
-        # creation. A caller-provided ID may already name a live Session.
-        session_created = (
-            managed_session and not action_id and not os.environ.get("ROSCLAW_AGENT_SESSION")
+        managed_session = action.session_id == action.action_id and not os.environ.get(
+            "ROSCLAW_AGENT_SESSION"
         )
+        creation_id = (
+            uuid.uuid4().hex
+            if managed_session and isinstance(self._daemon_client, DaemonClient)
+            else None
+        )
+        # An owned create can be cleaned up even when its acknowledgement is lost.
+        session_cleanup_due = creation_id is not None
         try:
             session_ttl_ms = min(
                 3_600_000,
@@ -793,8 +795,9 @@ class RuntimeClient:
                 body_scope=[action.body_id],
                 capability_scope=[action.capability_id],
                 ttl_ms=session_ttl_ms,
+                **({"creation_id": creation_id} if creation_id is not None else {}),
             )
-            session_created = True
+            session_cleanup_due = True
             ticket = await asyncio.to_thread(self._daemon_client.request_action, action)
             result = ticket
             if wait_timeout_sec > 0:
@@ -812,60 +815,26 @@ class RuntimeClient:
                     ):
                         raise
         except asyncio.CancelledError:
-            # Cancelling to_thread does not stop its synchronous lease-renewal
-            # wait. Close only the ephemeral Session owned by this call; the
-            # daemon applies its existing orphan policy to the exact action.
-            # MCP runs inside AnyIO scopes, so shield this bounded RPC cleanup
-            # from that scope's repeated cancellation. Never invent a receipt.
-            if session_created and managed_session:
-                from anyio import CancelScope
-
-                with CancelScope(shield=True):
-                    try:
-                        await asyncio.shield(
-                            asyncio.to_thread(
-                                self._daemon_client.close_session,
-                                action.session_id,
-                                reason="request_action_cancelled",
-                            )
-                        )
-                    except Exception as cleanup_exc:  # noqa: BLE001
-                        logger.warning(
-                            "Could not close cancelled action session %s: %s",
-                            action.session_id,
-                            cleanup_exc,
-                        )
+            # Cancelling the await leaves the to_thread call running. Revoke
+            # only this request's Session creation and let rosclawd apply its
+            # orphan policy if the action was admitted.
+            if session_cleanup_due and managed_session:
+                await asyncio.shield(
+                    self._close_managed_session(
+                        action.session_id, "request_action_cancelled", creation_id
+                    )
+                )
             raise
         except MCPError:
             raise
         except Exception as exc:  # noqa: BLE001
-            if session_created and managed_session:
-                try:
-                    await asyncio.to_thread(
-                        self._daemon_client.close_session,
-                        action.session_id,
-                        reason="request_action_failed",
-                    )
-                except Exception as cleanup_exc:  # noqa: BLE001
-                    logger.warning(
-                        "Could not close failed action session %s: %s",
-                        action.session_id,
-                        cleanup_exc,
-                    )
+            if session_cleanup_due and managed_session:
+                await self._close_managed_session(
+                    action.session_id, "request_action_failed", creation_id
+                )
             self._raise_daemon_error("request_action", exc)
         if managed_session and result.get("state") in {"FINISHED", "CANCELLED"}:
-            try:
-                await asyncio.to_thread(
-                    self._daemon_client.close_session,
-                    action.session_id,
-                    reason="action_finished",
-                )
-            except Exception as exc:  # noqa: BLE001
-                logger.warning(
-                    "Could not close terminal action session %s: %s",
-                    action.session_id,
-                    exc,
-                )
+            await self._close_managed_session(action.session_id, "action_finished", creation_id)
         if (
             managed_session
             and mode.value == "SHADOW"
@@ -874,12 +843,13 @@ class RuntimeClient:
             and isinstance(result.get("action_lease"), dict)
             and action.action_id not in self._shadow_supervisors
         ):
-            self._shadow_supervisors[action.action_id] = asyncio.create_task(
-                self._supervise_shadow_action(action)
+            self._shadow_supervisors[action.action_id] = (
+                asyncio.create_task(self._supervise_shadow_action(action, creation_id)),
+                creation_id,
             )
         return self._action_result_metadata(result, mode.value)
 
-    async def _supervise_shadow_action(self, action: Any) -> None:
+    async def _supervise_shadow_action(self, action: Any, creation_id: str | None) -> None:
         """Keep an admitted SHADOW action bounded to the lifetime of this host."""
         interval = action.renew_interval_ms / 1000.0
         deadline = asyncio.get_running_loop().time() + max(
@@ -908,31 +878,44 @@ class RuntimeClient:
             # Closing a Session at its deadline can race the daemon's deadline
             # watchdog and hide the real terminal reason.
             if asyncio.get_running_loop().time() < deadline:
-                await self._close_shadow_session(action.session_id, close_reason)
+                await self._close_managed_session(action.session_id, close_reason, creation_id)
 
-    async def _close_shadow_session(self, session_id: str, reason: str) -> None:
+    async def _close_managed_session(
+        self, session_id: str, reason: str, creation_id: str | None
+    ) -> None:
         from anyio import CancelScope
 
         with CancelScope(shield=True):
             try:
-                await asyncio.to_thread(
-                    self._daemon_client.close_session, session_id, reason=reason
-                )
+                if creation_id is None:
+                    await asyncio.to_thread(
+                        self._daemon_client.close_session, session_id, reason=reason
+                    )
+                else:
+                    await asyncio.to_thread(
+                        self._daemon_client.close_owned_session,
+                        session_id,
+                        creation_id=creation_id,
+                        reason=reason,
+                    )
+            except DaemonRequestError as exc:
+                if exc.code not in {"SESSION_NOT_FOUND", "SESSION_CREATION_MISMATCH"}:
+                    logger.warning("Could not close managed session %s: %s", session_id, exc)
             except Exception as exc:
-                logger.warning("Could not close SHADOW session %s: %s", session_id, exc)
+                logger.warning("Could not close managed session %s: %s", session_id, exc)
 
     async def aclose(self) -> None:
         """End SHADOW supervision when the owning MCP server exits."""
         pending = tuple(self._shadow_supervisors.items())
-        for _, task in pending:
+        for _, (task, _) in pending:
             task.cancel()
         if pending:
-            await asyncio.gather(*(task for _, task in pending), return_exceptions=True)
+            await asyncio.gather(*(task for _, (task, _) in pending), return_exceptions=True)
             # A task can be cancelled before its coroutine starts.
-            for session_id, task in pending:
-                if self._shadow_supervisors.get(session_id) is task:
+            for session_id, (task, creation_id) in pending:
+                if self._shadow_supervisors.get(session_id) == (task, creation_id):
                     self._shadow_supervisors.pop(session_id)
-                    await self._close_shadow_session(session_id, "shadow_host_closed")
+                    await self._close_managed_session(session_id, "shadow_host_closed", creation_id)
 
     def prepare_operator_action(
         self,
