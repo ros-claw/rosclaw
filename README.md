@@ -46,19 +46,19 @@ Any Agent → ROSClaw → Any Body
 </div>
 
 ```bash
-curl -sSL https://rosclaw.io/get | bash
-rosclaw firstboot --yes --profile offline --no-telemetry
-rosclaw doctor --level verified
+python -m pip install rosclaw
+rosclaw doctor --level package
+rosclaw mcp serve --tool-profile harness
 ```
 
-> **Install forms (Alpha).** The offline tar bundle is fully self-contained
-> (Node runtime, npm production deps, Python wheels). The PyPI wheel
-> (`pip install rosclaw`) ships the prebuilt agent JS and Python runtime but
-> **requires Node.js ≥ 22.19 on the host** — it does not bundle a Node
-> runtime, and nothing is downloaded at chat time. Rendering additionally
-> needs a GL backend (OSMesa/EGL/Xvfb); `rosclaw doctor` reports the exact
-> OS packages for your platform. We do not claim "zero system dependencies
-> after pip install" for this release form.
+Run the stdio command from a Codex or Claude Code MCP configuration, or use the
+host plugin packages. The robot harness uses the local daemon for authorization,
+dispatch, stop requests, and receipts. See the [Quick Start](QUICKSTART.md) and
+[host plugin instructions](plugins/rosclaw-harness/README.md).
+
+Install `rosclaw[sim]` for MuJoCo or `rosclaw[native]` for the full Native Agent
+workflow. Native on a wheel installation requires Node.js 22.19 or later. The
+full offline bundle includes Native and its Node runtime.
 
 ---
 
@@ -114,7 +114,6 @@ ROS Expert Harness adds runtime system modeling, diagnostics, typed Body readine
 The core package supports Python 3.11 through 3.13. The isolated LeRobot 0.6 runtime and
 the bundled RH56 reference-policy plugin require Python 3.12+.
 
-The default install keeps the first verified simulation path lightweight.
 Install `rosclaw[knowledge]` when this process should also host the optional
 Know/How semantic services and their model runtime.
 

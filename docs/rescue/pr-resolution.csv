@@ -1,5 +1,5 @@
 pr,head_sha,base_sha,audit_class,local_disposition,commit,scope,url
-790,5d27db4a6d63d08377fd301ff36cc85b18d882e2,c1c7a2de1683a32a8081bede7c0be31f4fcaae00,integrate-small,QUEUED,,新增2文件匹配器；当前未自动接入消费者。只接受相同行为与条件的已执行证据；身份/receipt仍须调用方认证。,https://github.com/ros-claw/rosclaw/pull/790
+790,5d27db4a6d63d08377fd301ff36cc85b18d882e2,c1c7a2de1683a32a8081bede7c0be31f4fcaae00,integrate-small,INTEGRATED_LOCAL,14d8fff,反事实结果按执行的动作绑定，匹配器单测通过，保持调用方显式使用。,https://github.com/ros-claw/rosclaw/pull/790
 781,228f1b67db32575bf16a21119d5f9ebda6e5dbaa,934f7a58a20ba36049a0a354e648e55a22f619bc,close-contained,CONTAINED_VERIFIED,781e0816,Exact head verified as ancestor of baseline main,https://github.com/ros-claw/rosclaw/pull/781
 780,934f7a58a20ba36049a0a354e648e55a22f619bc,e344a5ddfb5986b613f511b34abbfa978664eee9,close-contained,CONTAINED_VERIFIED,781e0816,Exact head verified as ancestor of baseline main,https://github.com/ros-claw/rosclaw/pull/780
 779,69aab993faf16677bc5eef1b9db42f0280e43236,dae0d1224cf04251f92f17f12f90ae70131b3b6e,close-contained,CONTAINED_VERIFIED,781e0816,Exact head verified as ancestor of baseline main,https://github.com/ros-claw/rosclaw/pull/779
@@ -9,14 +9,14 @@ pr,head_sha,base_sha,audit_class,local_disposition,commit,scope,url
 767,d07b18083f201d2d064010e0bebba1f871924be7,90a5dc309f98dd7f1e3d74933e1111c5d6492c65,defer-research,QUEUED,,依赖#765；冻结训练目标缩放需证明raw critic单位和恢复兼容；只有Data Flywheel检查。,https://github.com/ros-claw/rosclaw/pull/767
 766,d1bb8d678431771378db6f6f2fd357ec93716f82,90a5dc309f98dd7f1e3d74933e1111c5d6492c65,defer-research,QUEUED,,依赖#765的独立支线；seed/RNG及行为记录须单独测隔离，不能把探索数据视为安全证据。,https://github.com/ros-claw/rosclaw/pull/766
 765,90a5dc309f98dd7f1e3d74933e1111c5d6492c65,5744f44a64a8da32c9454ccc4d4cae3a659e4d5e,defer-research,QUEUED,,研究链基础：raw proposal/guarded/applied三种动作语义；先验收#764，再评估是否接入。,https://github.com/ros-claw/rosclaw/pull/765
-764,3fd6e258be6238dfe9b915c6a2d3e5335bcf5751,5744f44a64a8da32c9454ccc4d4cae3a659e4d5e,integrate-small,QUEUED,,先合边界交集修复并跑投影不变量、空交集、parent fallback；与#765结构兼容但仍须联合回归。,https://github.com/ros-claw/rosclaw/pull/764
+764,3fd6e258be6238dfe9b915c6a2d3e5335bcf5751,5744f44a64a8da32c9454ccc4d4cae3a659e4d5e,integrate-small,INTEGRATED_LOCAL,1c16401,力矩边界按交集计算，向量边界与 G1 仿真回归通过。,https://github.com/ros-claw/rosclaw/pull/764
 754,099a6516cafdfa51b835c71ab91b308262ef15f4,e2886ab8dfb7092e2eeb7b30e7959b0972610bb7,integrate-small,INTEGRATED_LOCAL,3bced9e,缺少必需同步统计拒绝。通过 LeRobot 合同与同步检查回归。,https://github.com/ros-claw/rosclaw/pull/754
 752,70375a0e7fc88acc1cec42782240201462c7737d,5ab009d1fd6afc54b0a510d83f18c541d8399411,integrate-small,INTEGRATED_LOCAL,d5da9e9,拒绝 NaN/Inf 与溢出的 pose 单位向量。通过姿态合同回归。,https://github.com/ros-claw/rosclaw/pull/752
 750,ec2c6b677f8eb850943e905a8548370e6a7b7ee5,b4d1af045645cead977a13d429a92b4f4cf0b4bc,integrate-small,PORT_TESTED,173e886,Mapped output diagnostics and CLI validation,https://github.com/ros-claw/rosclaw/pull/750
-748,177ff8917e39efa64853fcbac01eaef801201e18,894374b46f91b1dcecacf2abe847625920d81d06,integrate-small,QUEUED,,保留源时间戳并拒绝future observation；与freshness消费者一起确认时钟域与单位。,https://github.com/ros-claw/rosclaw/pull/748
+748,177ff8917e39efa64853fcbac01eaef801201e18,894374b46f91b1dcecacf2abe847625920d81d06,integrate-small,INTEGRATED_LOCAL,b50e3d7,保留 LeRobot 源时间戳并拒绝未来观测，合同与 rollout 回归通过。,https://github.com/ros-claw/rosclaw/pull/748
 745,b7e4389c5211e1bcfe6c593984b01bac11a538ca,06a1ae541d456e9173b11f4209673acd42d3a051,integrate-small,INTEGRATED_LOCAL,5dc829e,按 agentd mission 的在途和排队操作范围描述取消。27 项 TUI 回归通过。,https://github.com/ros-claw/rosclaw/pull/745
 744,e5130c9214748e18695dc7bd5409e2e44d0f4bea,06a1ae541d456e9173b11f4209673acd42d3a051,integrate-small,PORT_TESTED,4facbd6,Generic navigation fails closed without backend,https://github.com/ros-claw/rosclaw/pull/744
-740,73fd61ec76b5ed99dcfcb1e859bdaef0bae632f6,503406f10ce38e9e9852482c57317910014bdf9a,integrate-small,QUEUED,,12文件生命周期修复，含lazy import和catalog writer停启；结构干净但要覆盖部分启动失败/重复stop/活线程。,https://github.com/ros-claw/rosclaw/pull/740
+740,73fd61ec76b5ed99dcfcb1e859bdaef0bae632f6,503406f10ce38e9e9852482c57317910014bdf9a,integrate-small,INTEGRATED_LOCAL,7291ad2,延迟导入以及 Practice writer 启停回收已移植，通过回归。边界测试在审计钩子安装前初始化标准库随机源。,https://github.com/ros-claw/rosclaw/pull/740
 735,5c3dcd3d5dda9950da2a86b9d2d78a39bcbe1ad5,4cd13056cab53de24768fc39f76b877a8902c9d7,integrate-small,PORT_PARTIAL,173e886,"Name, shape, finite value and limit validation. Original CI changes and fixture tree pending review.",https://github.com/ros-claw/rosclaw/pull/735
 727,cb7d34f2de03d2fc307b44921f0e3ae4eb12260c,05f38df6a18f6c30417d8f309d26ed377b9c8d77,port-fix,QUEUED,,从旧Native链仅移植交付证据不足/legacy failure解释；保持证据缺失不会升级成功。,https://github.com/ros-claw/rosclaw/pull/727
 725,05f38df6a18f6c30417d8f309d26ed377b9c8d77,a14830c87fc6da71e66aeb625cd010da772ffb7d,port-fix,QUEUED,,仅移植编辑后的完整UTF-8字节数反馈；与main已有Python进程输出字节修复区分。,https://github.com/ros-claw/rosclaw/pull/725
