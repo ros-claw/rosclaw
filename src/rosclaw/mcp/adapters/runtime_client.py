@@ -788,6 +788,16 @@ class RuntimeClient:
             required_evidence=required_evidence,
             timeout_sec=timeout_sec,
         )
+        if action_id and mode.value == "SHADOW" and isinstance(self._daemon_client, DaemonClient):
+            try:
+                result = await asyncio.to_thread(self._daemon_client.reconcile_action, action)
+            except DaemonRequestError as exc:
+                if exc.code != "ACTION_NOT_FOUND":
+                    self._raise_daemon_error("request_action", exc)
+            except Exception as exc:  # noqa: BLE001
+                self._raise_daemon_error("request_action", exc)
+            else:
+                return self._action_result_metadata(result, mode.value)
         operation = self._submit_action(action, mode.value, timeout_sec, wait_timeout_sec)
         if mode.value == "SHADOW" and self._supervise_shadow:
             return await self._await_host_operation(operation)
@@ -1554,6 +1564,14 @@ class RuntimeClient:
             )
         except Exception as exc:  # noqa: BLE001
             self._raise_daemon_error("get_action_status", exc)
+        return self._action_result_metadata(result, "UNKNOWN")
+
+    async def get_execution_receipt(self, action_id: str) -> dict[str, Any]:
+        """Read the historical receipt from the daemon."""
+        try:
+            result = await asyncio.to_thread(self._daemon_client.get_execution_receipt, action_id)
+        except Exception as exc:  # noqa: BLE001
+            self._raise_daemon_error("get_execution_receipt", exc)
         return self._action_result_metadata(result, "UNKNOWN")
 
     async def get_approval_status(self, request_id: str) -> dict[str, Any]:

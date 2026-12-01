@@ -181,7 +181,7 @@ class DaemonClient:
                 raise
             action_id = payload.get("action_id")
             try:
-                result = self.call("action.reconcile", {"action": payload})
+                result = self.reconcile_action(payload)
             except DaemonClientError as query_error:
                 if query_error.code == "ACTION_ID_CONFLICT":
                     raise
@@ -198,7 +198,14 @@ class DaemonClient:
         self._remember_action_lease(result)
         return result
 
-    def _remember_action_lease(self, result: dict[str, Any], *, renew_immediately: bool = False) -> None:
+    def reconcile_action(self, action: ActionEnvelope | dict[str, Any]) -> dict[str, Any]:
+        """Look up the immutable request without creating a session or renewing a lease."""
+        payload = action.to_dict() if isinstance(action, ActionEnvelope) else action
+        return self.call("action.reconcile", {"action": payload})
+
+    def _remember_action_lease(
+        self, result: dict[str, Any], *, renew_immediately: bool = False
+    ) -> None:
         if result.get("state") in {"FINISHED", "CANCELLED"}:
             return
         action_id = result.get("action_id")

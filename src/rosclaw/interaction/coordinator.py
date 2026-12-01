@@ -27,15 +27,16 @@ _PRIVATE_RESULT_KEYS = {
 }
 
 
-def _public_result(value: Any) -> Any:
+def public_action_result(value: Any) -> Any:
+    """Project an action result without private control-plane fields."""
     if isinstance(value, dict):
         return {
-            key: _public_result(item)
+            key: public_action_result(item)
             for key, item in value.items()
             if str(key).lower() not in _PRIVATE_RESULT_KEYS and "permit" not in str(key).lower()
         }
     if isinstance(value, list):
-        return [_public_result(item) for item in value]
+        return [public_action_result(item) for item in value]
     return value
 
 
@@ -73,13 +74,14 @@ class InteractionCoordinator:
                     "decision": "APPROVAL_CHANNEL_UNAVAILABLE",
                     "error_code": str(getattr(exc, "code", "APPROVAL_CHANNEL_UNAVAILABLE")),
                     "message": str(exc),
+                    "error_details": public_action_result(getattr(exc, "details", {})),
                     "action_display": public_card,
                     "command_dispatched": False,
                     "usable_for_real_execution": False,
                 }
             channel = "mcp_url" if capabilities.url_elicitation else "async_pending"
             return {
-                **_public_result(pending),
+                **public_action_result(pending),
                 "ok": False,
                 "decision": "APPROVAL_PENDING",
                 "error_code": "APPROVAL_PENDING",
@@ -136,11 +138,13 @@ class InteractionCoordinator:
                 "decision": "FAILED",
                 "error_code": str(getattr(exc, "code", "INTERACTION_FAILED")),
                 "message": str(exc),
+                "error_details": public_action_result(getattr(exc, "details", {})),
+                "action_id": approval_request.get("action_id"),
                 "action_display": public_card,
-                "command_dispatched": False,
+                "command_dispatched": None,
                 "usable_for_real_execution": False,
             }
-        public = _public_result(result)
+        public = public_action_result(result)
         return {
             **public,
             "interaction": {

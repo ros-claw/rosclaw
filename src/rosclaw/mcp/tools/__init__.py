@@ -17,7 +17,8 @@ from mcp.server.fastmcp import Context
 
 from rosclaw.agent.tool_catalog import MCP_TOOL_SAFETY_LEVELS
 from rosclaw.firstboot.workspace import get_rosclaw_home
-from rosclaw.interaction import ActionDisplay, InteractionClient, InteractionCoordinator
+from rosclaw.harness import HarnessClient, HarnessError
+from rosclaw.interaction import ActionDisplay
 from rosclaw.mcp.adapters.runtime_client import RuntimeClient
 from rosclaw.mcp.schemas.common import MCPError, make_error, make_response
 
@@ -25,6 +26,7 @@ ToolFunc = Callable[..., Any]
 
 # Populated by the server after building the RuntimeClient.
 _CLIENT: RuntimeClient | None = None
+_HARNESS: HarnessClient | None = None
 
 # Populated by the server so audit logs can include project/runtime context.
 _PROJECT_ROOT: str | None = None
@@ -33,9 +35,10 @@ _AGENT_CLIENT: str = "claude-code"
 
 
 def set_client(client: RuntimeClient) -> None:
-    """Inject the shared RuntimeClient before serving requests."""
-    global _CLIENT
+    """Inject RuntimeClient and share its lifecycle with the harness facade."""
+    global _CLIENT, _HARNESS
     _CLIENT = client
+    _HARNESS = HarnessClient(runtime=client)
 
 
 def set_context(
@@ -58,6 +61,12 @@ def _client() -> RuntimeClient:
     if _CLIENT is None:
         raise MCPError("CLIENT_NOT_INITIALIZED", "RuntimeClient has not been set for MCP tools.")
     return _CLIENT
+
+
+def _harness() -> HarnessClient:
+    if _HARNESS is None:
+        raise MCPError("CLIENT_NOT_INITIALIZED", "HarnessClient has not been set for MCP tools.")
+    return _HARNESS
 
 
 def _redact_for_audit(arguments: dict[str, Any]) -> dict[str, Any]:
@@ -174,6 +183,14 @@ def _tool_wrapper(name: str, coro_factory: Callable[..., Any]) -> ToolFunc:
         try:
             data = await coro_factory(*args, **kwargs)
             envelope = make_response(data, trace_id=trace_id, runtime_profile=_RUNTIME_PROFILE)
+        except HarnessError as exc:
+            envelope = make_error(
+                exc.code,
+                str(exc),
+                details=exc.details,
+                trace_id=trace_id,
+                runtime_profile=_RUNTIME_PROFILE,
+            )
         except MCPError as exc:
             envelope = exc.to_envelope(trace_id=trace_id, runtime_profile=_RUNTIME_PROFILE)
         except Exception as exc:  # noqa: BLE001
@@ -207,7 +224,7 @@ def _tool_wrapper(name: str, coro_factory: Callable[..., Any]) -> ToolFunc:
 
 async def _get_robot_state() -> dict[str, Any]:
     """Return current body state, readiness, and risk summary."""
-    return await _client().get_robot_state()
+    return await _harness().get_robot_state()
 
 
 async def _list_skills(skill_type: str | None = None, full_ids: bool = False) -> dict[str, Any]:
@@ -377,7 +394,7 @@ async def _practice_query(episode_id: str | None = None, limit: int = 10) -> dic
 
 async def _emergency_stop(reason: str) -> dict[str, Any]:
     """Request daemon E-Stop and return its physical-stop evidence."""
-    return await _client().emergency_stop(reason)
+    return await _harness().stop(reason)
 
 
 # ---------------------------------------------------------------------------
@@ -400,6 +417,7 @@ async def _request_action(
     required_evidence: str = "TASK_VERIFIED",
     timeout_sec: float = 30.0,
     wait_timeout_sec: float = 2.0,
+    deadline_at: str | None = None,
 ) -> dict[str, Any]:
     """Submit SHADOW work; use request_guarded_action for REAL execution."""
     if str(execution_mode).upper() == "REAL":
@@ -413,13 +431,14 @@ async def _request_action(
                 "usable_for_real_execution": False,
             },
         )
-    return await _client().request_action(
+    return await _harness().submit(
         capability_id=capability_id,
         arguments=arguments,
         execution_mode=execution_mode,
         body_snapshot_hash=body_snapshot_hash,
         body_id=body_id,
         action_id=action_id,
+        deadline_at=deadline_at,
         required_evidence=required_evidence,
         timeout_sec=timeout_sec,
         wait_timeout_sec=wait_timeout_sec,
@@ -450,51 +469,48 @@ async def _request_guarded_action(
     display = ActionDisplay(
         title=title,
         summary=summary,
-        body={"body_id": body_id or _client().robot_id, "capability_id": capability_id},
+        body={"body_id": body_id or _harness().robot_id, "capability_id": capability_id},
         risk_tier=str(risk_tier).upper(),  # type: ignore[arg-type]
         physical_effects=physical_effects,
         constraints=constraints or [],
         verification=verification or [],
         abort=abort or [],
     )
-    prepared = _client().prepare_operator_action(
-        capability_id=capability_id,
-        arguments=arguments,
-        body_snapshot_hash=body_snapshot_hash,
-        body_id=body_id,
-        action_id=action_id,
-        deadline_at=deadline_at,
-        required_evidence=required_evidence,
-        timeout_sec=timeout_sec,
-        display=display.model_dump(mode="json"),
-    )
-    coordinator = InteractionCoordinator(InteractionClient(_client()))
-    return await coordinator.complete_prepared(
-        ctx,
-        prepared_action=prepared,
-        approval_request=prepared.approval_request,
+    return await _harness()._submit_guarded(
+        {
+            "capability_id": capability_id,
+            "arguments": arguments,
+            "body_snapshot_hash": body_snapshot_hash,
+            "body_id": body_id,
+            "action_id": action_id,
+            "deadline_at": deadline_at,
+            "required_evidence": required_evidence,
+            "timeout_sec": timeout_sec,
+        },
         wait_timeout_sec=wait_timeout_sec,
+        display=display,
+        interaction_context=ctx,
     )
 
 
 async def _get_action_status(action_id: str) -> dict[str, Any]:
     """Read daemon queue state and any terminal ExecutionReceipt."""
-    return await _client().get_action_status(action_id)
+    return await _harness().status(action_id)
 
 
 async def _get_approval_status(request_id: str) -> dict[str, Any]:
     """Read an owned Operator Broker proposal without exposing decision secrets."""
-    return await _client().get_approval_status(request_id)
+    return await _harness().approval_status(request_id)
 
 
 async def _cancel_approval(request_id: str) -> dict[str, Any]:
     """Cancel an owned pending proposal before an Operator decides it."""
-    return await _client().cancel_approval(request_id)
+    return await _harness().cancel_approval(request_id)
 
 
 async def _cancel_action(action_id: str) -> dict[str, Any]:
     """Cancel queued work or request scoped cancellation when the executor supports it."""
-    return await _client().cancel_action(action_id)
+    return await _harness().cancel(action_id)
 
 
 # ---------------------------------------------------------------------------
@@ -513,8 +529,8 @@ async def _get_body_state(include_runtime: bool = True) -> dict[str, Any]:
 
 
 async def _list_body_capabilities(status: str = "all") -> dict[str, Any]:
-    """List capabilities grouped by status."""
-    return await _client().list_body_capabilities(status=status)
+    """List body capability status and daemon-registered executors."""
+    return await _harness().capabilities(status=status)
 
 
 async def _query_body(question: str) -> dict[str, Any]:
@@ -612,8 +628,13 @@ async def _run_product_demo(
     }
 
 
-async def _get_execution_receipt(run_reference: str = "latest") -> dict[str, Any]:
-    """Read and integrity-check a persisted ExecutionReceipt."""
+async def _get_execution_receipt(
+    run_reference: str = "latest", *, action_id: str | None = None
+) -> dict[str, Any]:
+    """Read an action receipt or an integrity-checked product run."""
+    if action_id is not None:
+        return await _harness().receipt(action_id)
+
     from rosclaw.product.runs import ProductRunStore, RunNotFoundError, RunStoreError
 
     try:
@@ -631,8 +652,13 @@ async def _get_execution_receipt(run_reference: str = "latest") -> dict[str, Any
     }
 
 
-async def _explain_execution(run_reference: str = "latest") -> dict[str, Any]:
-    """Explain what ROSClaw requested, guarded, executed, and verified."""
+async def _explain_execution(
+    run_reference: str = "latest", *, action_id: str | None = None
+) -> dict[str, Any]:
+    """Explain a daemon action or a product run using its receipt."""
+    if action_id is not None:
+        return await _harness().explain(action_id)
+
     from rosclaw.product.explain import explain_receipt
     from rosclaw.product.runs import ProductRunStore, RunNotFoundError, RunStoreError
 
