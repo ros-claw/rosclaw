@@ -1,0 +1,51 @@
+{
+  "schema_version": "rosclaw.rescue.deployment.v1",
+  "captured_at": null,
+  "rosclaw": {
+    "version": null,
+    "source_sha": null,
+    "install_origin": null,
+    "artifact_sha256": null,
+    "python_version": null,
+    "daemon_generation": null,
+    "runtime_uid_boundary_verified": null
+  },
+  "host": {
+    "name": null,
+    "version": null,
+    "model_id": null
+  },
+  "limo": {
+    "model": null,
+    "firmware_version": null,
+    "base_motion_mode": null,
+    "ros_distribution": null,
+    "worker_python_version": null,
+    "adapter_sha": null,
+    "pack_ref": null,
+    "pack_manifest_digest": null,
+    "pack_signature_status": null,
+    "body_id": null,
+    "body_snapshot_hash": null,
+    "move_base_status": null,
+    "cmd_vel_owner": null,
+    "device_deadman": null,
+    "physical_stop_mechanism": null,
+    "stop_time_bound_sec": null,
+    "stop_distance_bound_m": null
+  },
+  "network": {
+    "topology_summary": null,
+    "ros_clock_domain": null,
+    "time_sync_method": null
+  },
+  "trace": {
+    "prompt_ref": null,
+    "proposal_id": null,
+    "decision_receipt_id": null,
+    "action_id": null,
+    "ros_goal_id": null,
+    "feedback_ref": null,
+    "execution_receipt_ref": null
+  }
+}
