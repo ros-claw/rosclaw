@@ -17,10 +17,11 @@
  */
 
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { setTimeout as pause } from "node:timers/promises";
 
 async function makeBash(root: string, rosclawHome: string, mode: string, bwrapPath?: () => string | null) {
 	const { buildWorkspacePackTools } = await import("../src/tools/workspace-pack.js");
@@ -38,7 +39,7 @@ async function makeBash(root: string, rosclawHome: string, mode: string, bwrapPa
 async function run(bash: { execute: Function }, command: string): Promise<{ text: string; isError: boolean }> {
 	const result = await bash.execute(
 		`c${Math.floor(Math.random() * 1e9)}`,
-		{ command },
+		{ command, timeout_sec: 5 },
 		new AbortController().signal,
 		async () => {},
 		{} as never,
@@ -70,9 +71,8 @@ test("P0-6/R1-2b: REAL 无 bwrap → 依然 fail closed（不裸跑）", async (
 });
 
 test("P0-6: 敏感路径遮蔽清单覆盖凭据/控制面", async () => {
-	const { _sensitiveMasks } = await import("../src/tools/workspace-pack.js");
-	const masks = _sensitiveMasks("/home/u", "/home/u/.rosclaw");
-	const joined = masks.join(" ");
+	const { _sensitivePaths } = await import("../src/tools/workspace-pack.js");
+	const paths = _sensitivePaths("/home/u", "/home/u/.rosclaw");
 	for (const path of [
 		"/home/u/.ssh",
 		"/home/u/.gnupg",
@@ -80,7 +80,7 @@ test("P0-6: 敏感路径遮蔽清单覆盖凭据/控制面", async () => {
 		"/home/u/.rosclaw/agentd",
 		"/home/u/.rosclaw/run",
 	]) {
-		assert.ok(joined.includes(path), `遮蔽清单缺 ${path}——治理可经 shell 绕过`);
+		assert.ok(paths.includes(path), `遮蔽清单缺 ${path}——治理可经 shell 绕过`);
 	}
 });
 
@@ -135,4 +135,50 @@ test("P0-6: REAL/SHADOW 语义保持（遮蔽同样生效）", async (t) => {
 	const bash = await makeBash(root, rosclawHome, "REAL", () => "/usr/bin/bwrap");
 	const cred = await run(bash, `cat ${rosclawHome}/agent/auth.json 2>&1 || echo MASKED`);
 	assert.match(cred.text, /MASKED/);
+});
+
+test("P0-6: clean state directory stays private as credentials appear", async (t) => {
+	const { _bwrapAvailable } = await import("../src/tools/workspace-pack.js");
+	if (!_bwrapAvailable()) {
+		t.skip("bwrap unavailable");
+		return;
+	}
+	const root = mkdtempSync(join(tmpdir(), "p06-fresh-"));
+	t.after(() => rmSync(root, { recursive: true, force: true }));
+	const state = join(root, "state");
+	const workspace = join(state, "workspace");
+	const token = join(state, "agent", "auth.json");
+	mkdirSync(workspace, { recursive: true });
+	writeFileSync(join(state, "public.txt"), "PUBLIC");
+	const bash = await makeBash(workspace, state, "REAL", () => "/usr/bin/bwrap");
+	const running = run(bash, `
+		set -e
+		test "$(cat ${state}/public.txt)" = PUBLIC
+		touch ready
+		while test ! -f proceed; do sleep 0.02; done
+		test ! -r ${token}
+		test ! -w ${state}
+		echo PRIVATE
+	`);
+	try {
+		for (let attempt = 0; attempt < 100 && !existsSync(join(workspace, "ready")); attempt++) {
+			await pause(20);
+		}
+		mkdirSync(join(state, "agent"));
+		writeFileSync(token, "SECRET");
+	} finally {
+		writeFileSync(join(workspace, "proceed"), "");
+	}
+	const out = await running;
+	assert.match(out.text, /exit=0[^]*PRIVATE/, out.text);
+});
+
+test("P0-6: a writable workspace cannot cover private state", async (t) => {
+	const root = mkdtempSync(join(tmpdir(), "p06-overlap-"));
+	t.after(() => rmSync(root, { recursive: true, force: true }));
+	const bash = await makeBash(root, join(root, "state"), "REAL", () => "/usr/bin/bwrap");
+	const out = await run(bash, "touch forbidden");
+	assert.ok(out.isError, out.text);
+	assert.match(out.text, /Writable workspace overlaps credential storage/);
+	assert.ok(!existsSync(join(root, "forbidden")));
 });
