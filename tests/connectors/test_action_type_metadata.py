@@ -225,6 +225,20 @@ def test_unknown_ros_version_never_assumes_ros2_service():
     assert transport.calls == []
 
 
+@pytest.mark.parametrize("distro", ["humble", "unknown"])
+def test_humble_uses_graph_types_without_calling_broken_action_type(distro):
+    transport = FixtureTransport(response(action_servers=["/nav", "/unknown"]))
+    profile = RosApiProfile(RosVersion.ROS2, distro, "/rosapi", "rosapi_msgs/srv")
+    graph = RosGraphDiscovery(transport, profile)
+    graph._service_types["/nav/_action/send_goal"] = "nav2_msgs/action/NavigateToPose_SendGoal"
+
+    assert [(a.name, a.action_type) for a in graph.list_actions()] == [
+        ("/nav", "nav2_msgs/action/NavigateToPose"),
+        ("/unknown", ""),
+    ]
+    assert transport.calls == [("/rosapi/action_servers", {})]
+
+
 def test_cached_generated_services_supply_type_only_if_consistent():
     missing = RosTransportResult(ok=False, error="service not found")
     graph = discovery(FixtureTransport(missing, missing))

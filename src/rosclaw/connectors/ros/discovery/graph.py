@@ -486,26 +486,29 @@ class RosGraphDiscovery:
         if not isinstance(action, str) or not action.strip() or action != action.strip():
             return ""
 
-        result = self._call_rosapi("action_type", {"action": action})
         candidates: set[str] = set()
-        if (
-            result.ok
-            and not result.error
-            and isinstance(result.data, dict)
-            and result.data.get("result", True) is True
-        ):
-            raw = _extract_values(result.data).get("type")
-            if isinstance(raw, str):
-                raw = raw.strip()
-                if re.fullmatch(
-                    r"[A-Za-z][A-Za-z0-9_]*/(?:action/)?[A-Za-z][A-Za-z0-9_]*",
-                    raw,
-                ):
-                    parts = raw.split("/")
-                    candidates.add(f"{parts[0]}/action/{parts[-1]}")
+        # The Humble rosapi advertises this service, but its callback can
+        # terminate the node by calling an unavailable rclpy graph method.
+        if self._profile.distro not in {"humble", "unknown"}:
+            result = self._call_rosapi("action_type", {"action": action})
+            if (
+                result.ok
+                and not result.error
+                and isinstance(result.data, dict)
+                and result.data.get("result", True) is True
+            ):
+                raw = _extract_values(result.data).get("type")
+                if isinstance(raw, str):
+                    raw = raw.strip()
+                    if re.fullmatch(
+                        r"[A-Za-z][A-Za-z0-9_]*/(?:action/)?[A-Za-z][A-Za-z0-9_]*",
+                        raw,
+                    ):
+                        parts = raw.split("/")
+                        candidates.add(f"{parts[0]}/action/{parts[-1]}")
 
         # Use only already-discovered, genuine generated service type metadata.
-        # No additional calls: strict transports permit one action_type probe.
+        # No additional calls are needed for these cached types.
         # The namespace selects metadata; it does not supply the type name.
         for operation, suffix in (("send_goal", "_SendGoal"), ("get_result", "_GetResult")):
             raw = self._service_types.get(f"{action.rstrip('/')}/_action/{operation}")
