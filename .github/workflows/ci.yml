@@ -360,8 +360,8 @@ jobs:
           manifest-file: ${{ env.UV_INSTALL_MANIFEST }}
           checksum: '1468ebd5a5541121837c5a2817b9972ba6090fa6caa3d142620850a47fb75154'
 
-      - name: Install default runtime
-        run: uv pip install -e . --system
+      - name: Install runtime with simulation for receipt acceptance
+        run: uv pip install -e ".[sim]" --system
 
       - name: Check canonical status
         run: python scripts/product/render_status.py --check
