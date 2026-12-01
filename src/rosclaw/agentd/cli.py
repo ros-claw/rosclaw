@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import importlib.util
 import json
 import os
 import sys
@@ -53,7 +54,20 @@ def _release_lock(lock: Path) -> None:
         pass
 
 
+def _native_runtime_available() -> bool:
+    if importlib.util.find_spec("fastapi") is not None:
+        return True
+    print(
+        "Native Agent 需要可选依赖。请在当前 ROSClaw 环境安装 `pip install 'rosclaw[native]'`。",
+        file=sys.stderr,
+    )
+    return False
+
+
 def cmd_start(args: argparse.Namespace) -> int:
+    if not _native_runtime_available():
+        return 2
+
     import uvicorn
 
     from rosclaw.agentd.service import AgentService, create_app
@@ -508,6 +522,8 @@ def _cmd_chat_impl(args: argparse.Namespace, home: Path) -> int:
             "rosclaw chat 即 Native Agent，无需 --engine/--legacy。",
             file=sys.stderr,
         )
+        return 2
+    if not _native_runtime_available():
         return 2
     # P1-A1：chat 准入读 Pi 配置单源（agent/settings.json+models.json——
     # chat 引擎实际消费的那份），不再读 config.yaml 模型段。
