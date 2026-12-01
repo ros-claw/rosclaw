@@ -22,6 +22,7 @@ from pathlib import Path
 from tests.agentd.test_product_journey import (
     PtySession,
     _chunk,
+    _decision_messages,
     _sse,
     _tool_call_frames,
 )
@@ -46,7 +47,7 @@ class _DirectWorkFake:
 
     def answer(self, body: dict) -> bytes:
         self.requests.append(body)
-        messages = body.get("messages", [])
+        messages = _decision_messages(body.get("messages", []))
         has_tool_result = bool(messages) and messages[-1].get("role") == "tool"
         if not body.get("stream"):
             return json.dumps(
