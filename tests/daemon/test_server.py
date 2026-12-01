@@ -919,6 +919,69 @@ def test_emergency_stop_uses_daemon_driver_even_if_async_subsystems_are_absent(
     assert receipt["requested_source"] == "test"
 
 
+def test_explicit_stop_receipt_survives_reopening_the_daemon_ledger(tmp_path: Path) -> None:
+    database = tmp_path / "ledger.sqlite3"
+    key = tmp_path / "ledger.key"
+    peer = PeerCredentials(pid=os.getpid(), uid=os.geteuid(), gid=os.getegid())
+    with DaemonLedger(database, key_path=key) as ledger:
+        service = DaemonControlPlane(runtime=_runtime(), ledger=ledger)
+        service.start()
+        try:
+            receipt = service.emergency_stop(
+                "operator stop", source="test", timeout_sec=0.1, peer=peer
+            )
+            assert receipt["ledger_recorded"] is True
+        finally:
+            service.close()
+
+    with DaemonLedger(database, key_path=key) as ledger:
+        events = ledger.events(entity_kind="EMERGENCY_STOP", entity_id=receipt["request_id"])
+    assert len(events) == 1
+    assert events[0].event_type == "EMERGENCY_STOP_RECEIPT"
+    assert events[0].payload["source"].endswith("/test")
+    assert events[0].payload["receipt"]["authenticated_peer"] == peer.to_dict()
+    assert events[0].payload["receipt"]["physical_stop_observed"] is False
+
+
+def test_stop_reaches_driver_when_recording_its_receipt_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    delivered = threading.Event()
+
+    class Driver:
+        def emergency_stop(self) -> dict[str, Any]:
+            delivered.set()
+            return {"acknowledged": True, "physical_stop_observed": False}
+
+    runtime = _runtime()
+    runtime.register_driver("stop-fixture", Driver())
+    peer = PeerCredentials(pid=os.getpid(), uid=os.geteuid(), gid=os.getegid())
+    with DaemonLedger(tmp_path / "ledger.sqlite3", key_path=tmp_path / "ledger.key") as ledger:
+        service = DaemonControlPlane(runtime=runtime, ledger=ledger)
+        service.start()
+        original_append = ledger.append
+
+        def fail_stop_write(event_type, **kwargs):
+            if event_type == "EMERGENCY_STOP_RECEIPT":
+                assert delivered.is_set()
+                raise LedgerError("fixture disk full")
+            return original_append(event_type, **kwargs)
+
+        monkeypatch.setattr(ledger, "append", fail_stop_write)
+        try:
+            receipt = service.emergency_stop(
+                "operator stop", source="test", timeout_sec=0.1, peer=peer
+            )
+            assert receipt["ledger_recorded"] is False
+            assert receipt["driver_acknowledged"] is True
+            assert receipt["physical_stop_observed"] is False
+            status = service.get_runtime_status(peer)
+            assert status["emergency_stop_latched"] is True
+            assert status["ledger"]["write_failed"] is True
+        finally:
+            service.close()
+
+
 def test_unexpected_executor_failure_produces_terminal_failure_receipt(
     daemon_client: tuple[DaemonClient, Runtime, PermitAuthority, RosclawDaemon],
     monkeypatch: pytest.MonkeyPatch,

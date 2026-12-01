@@ -2073,6 +2073,20 @@ class DaemonControlPlane:
             )
         payload["authenticated_peer"] = peer.to_dict()
         payload["requested_source"] = source
+        ledger_recorded = False
+        if self.ledger is not None:
+            try:
+                self.ledger.append(
+                    "EMERGENCY_STOP_RECEIPT",
+                    entity_kind="EMERGENCY_STOP",
+                    entity_id=str(payload.get("request_id") or f"estop_{uuid.uuid4().hex}"),
+                    payload={"source": authenticated_source, "receipt": payload},
+                )
+                ledger_recorded = True
+            except Exception as exc:  # noqa: BLE001 — preserve the returned stop evidence
+                with self._lock:
+                    self._mark_ledger_failure_locked(exc)
+        payload["ledger_recorded"] = ledger_recorded
         return payload
 
     def acknowledge_recovery(
