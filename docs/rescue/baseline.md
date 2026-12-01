@@ -13,10 +13,10 @@
 | T05 | 移植通用导航、心跳活性、紧凑协议 JSON、ROS 版本和动作类型识别、LeRobot 映射与 CLI 诊断。 | 完整 ROS transport deadline 与 Humble 兼容镜像仍在队列。 |
 | T08 | 已安装 wheel 经 stdio 和 Unix socket 单次派发 SHADOW。车载 ARM 通过读取服务与 Pack 状态，操作员 Broker 已启动。 | 本机串口权限修复需 OS 管理员认证，生产 Pack 候选需发布方签名。设备导航未启动，实际移动与停机测量待执行。 |
 | T12 | 复查 86 个 PR 的精确 head/base、四个已包含 head 及 main 保护规则。首批吸收已测试的补丁，修复 Native 启动隔离诊断和旅程失败证据。手动运行候选远端 CI。 | [PR 处置表](pr-resolution.csv)记录吸收范围与提交。正式整合和发布需要当前候选通过所需工作流。 |
-| T06、T09 | App、CLI、Native、MCP 共用 `DaemonClient` 执行接口。stdio harness 发布九项基础工具和两项审批工具。默认 wheel 安装不引入 Native 或 MuJoCo，`[sim]`、`[native]` 可选。 | 保留兼容 MCP profile。独立 SDK 发布契约与宿主等价测试待验。 |
+| T06、T09 | Python `HarnessClient` 与 MCP 共用 daemon 动作、审批、取消、停止和回执。通过本地 Unix socket 的 SHADOW、REAL Broker 夹具证明两者合同一致。stdio harness 有九项基础工具和两项审批工具。默认 wheel 使用核心依赖，`[sim]`、`[native]` 可选。 | App 和 Native 继续经 `DaemonClient` 使用原有会话与工作流。实际宿主模型旅程与真机任务待验。 |
 | T10 | 移植 #740 的 Practice writer 生命周期。Receipt 索引和 dashboard JSONL 使用有界后台队列。显式急停在分发后写入认证 ledger，记录失败和驱动反馈分别返回。 | 200 ms 文件 I/O 注入、部分写入和队列压力已验证。Legacy Practice 摄取和关停类停止的单独 ledger 记录仍待完善。 |
-| T11 | 同一机器人技能生成 Codex 和 Claude 各自的 manifest 与 MCP 配置。实际 Codex CLI 读到插件和工具，Claude CLI 通过 manifest 检查。 | Claude 和 Codex 的 REAL 旅程、Pi 版本与交互兼容，以及 MCP Tasks 扩展待验。 |
-| T07、T13 | 继续使用现有按单个动作签名的授权。 | 范围授权、真机 A/B、停止包络、发布与回滚演练待验。 |
+| T11 | 同一机器人技能生成 Codex 和 Claude 各自的 manifest 与 MCP 配置。实际 Codex CLI 读到插件和工具，Claude CLI 通过 manifest 检查，独立安装的 Pi 1.7.0 通过 stdio 找到同样的 11 项工具。 | Claude、Codex、Pi 的模型与 Limo REAL 旅程，以及 MCP Tasks 扩展待验。 |
+| T07、T13 | 继续使用现有按单个动作签名的授权。回滚脚本在独立目录中通过外部测试签名和内容校验，拒绝篡改后，切回完整的上一版本并保留失败版本。 | 范围授权、真机 A/B、停止包络、正式发布与现场回滚演练待验。 |
 
 ## 版本与安装证据
 
