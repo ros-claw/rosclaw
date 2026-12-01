@@ -474,3 +474,114 @@ def test_proposal_audit_failure_revokes_permit_and_prevents_dispatch(
     assert status["hardware_actions_executed"] == 0
     assert status["ledger"]["write_failed"] is True
     assert status["supervision_state"] == "ESTOPPED"
+
+
+async def test_late_signed_decision_reconciles_existing_action_without_new_grant(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from rosclaw.agentd.config import load_agent_config
+    from rosclaw.agentd.consent_channel import DaemonConsentChannel
+    from rosclaw.agentd.operator_socket import OperatorSocketServer, display_hash_for, operator_call
+    from rosclaw.agentd.service import AgentService
+    from rosclaw.contracts.operator.approval import ActionDisplayV1, ApprovalRequestV2
+
+    action = _action("late-decision")
+    runtime = _runtime()
+    dispatches = []
+
+    def execute(envelope: ActionEnvelope) -> ActionExecutionResult:
+        dispatches.append(envelope.action_id)
+        return _executor(envelope)
+
+    runtime.action_gateway.register_executor(action.capability_id, ExecutionMode.REAL, execute)
+    with DaemonLedger(
+        tmp_path / "state" / "ledger.sqlite3", key_path=tmp_path / "state" / "ledger.key"
+    ) as ledger:
+        daemon = RosclawDaemon(
+            service=DaemonControlPlane(runtime=runtime, ledger=ledger),
+            socket_path=tmp_path / "daemon.sock",
+        )
+        daemon.start()
+        client = DaemonClient(socket_path=daemon.socket_path)
+        service = AgentService(load_agent_config(tmp_path / "config.yaml"), tmp_path / "agent")
+        service._daemon_client = client
+        service._consent_channel = DaemonConsentChannel(
+            client,
+            actor_id=action.actor_id,
+            body_id=action.body_id,
+            body_hash=action.body_snapshot_hash,
+        )
+        socket_path = tmp_path / "operator.sock"
+        operator = OperatorSocketServer(service, socket_path)
+        await operator.start()
+        try:
+            mission = service.create_mission("Check late decision admission")
+            request_id = "req-late-decision"
+            display = ActionDisplayV1(title="Move one finger", summary="Bounded fixture")
+            proposal = client.create_operator_proposal(
+                action,
+                display=display.model_dump(mode="json"),
+                ttl_sec=60.0,
+                client_reference={"mission_id": mission.mission_id, "agent_request_id": request_id},
+            )["proposal"]
+            card = service._broker.create_request(
+                ApprovalRequestV2(
+                    request_id=request_id,
+                    mission_id=mission.mission_id,
+                    principal="operator-shift-a",
+                    body_id=action.body_id,
+                    effective_body_hash=action.body_snapshot_hash,
+                    mode="REAL",
+                    action_display=display,
+                    context_id="ctx-test",
+                    context_revision=1,
+                    created_at=proposal["created_at"],
+                    expires_at=proposal["expires_at"],
+                    daemon_proposal_id=proposal["request_id"],
+                    daemon_action_id=action.action_id,
+                    daemon_capability_id=action.capability_id,
+                    daemon_action_intent_hash=proposal["action_intent_hash"],
+                )
+            )
+            identity = make_identity(tmp_path / "operatord")
+            register_identity(client, identity)
+            accepted = decide_via_proof(
+                client,
+                proposal["request_id"],
+                identity,
+                "ACCEPT",
+                principal_id="operator-shift-a",
+                channel="operator_cli",
+                reason="Reviewed exact bounded action",
+            )
+            final = client.wait_for_action(action.action_id, timeout_sec=2)
+            assert final["receipt"]["final_state"] == "COMPLETED"
+
+            after_expiry = datetime.fromisoformat(proposal["expires_at"]) + timedelta(seconds=1)
+            monkeypatch.setattr("rosclaw.kernel.contracts.utc_now", lambda: after_expiry)
+            params = {
+                "request_id": request_id,
+                "display_hash": display_hash_for(card),
+                "approve": True,
+                "decision_receipt": accepted["decision_receipt"],
+            }
+            applied = await operator_call(socket_path, "approvals.apply_decision", params)
+            assert applied["ok"] is True, applied
+            assert applied["action_id"] == action.action_id
+            assert applied["grant_id"] is None
+            assert service.pending_approvals(mission.mission_id) == []
+
+            replay = await operator_call(socket_path, "approvals.apply_decision", params)
+            assert replay["ok"] is True, replay
+            assert replay["action_id"] == action.action_id
+            altered = {**params["decision_receipt"], "operator_principal": "someone-else"}
+            rejected = await operator_call(
+                socket_path, "approvals.apply_decision", {**params, "decision_receipt": altered}
+            )
+            assert rejected["ok"] is False
+            assert service.list_grants() == []
+            assert dispatches == [action.action_id]
+        finally:
+            await operator.stop()
+            await service.close()
+            daemon.stop()

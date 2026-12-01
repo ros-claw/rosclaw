@@ -342,10 +342,13 @@ class OperatorDaemon:
         )
         if not applied.get("ok"):
             return applied
+        action = result.get("action")
+        action_id = action.get("action_id") if isinstance(action, dict) else None
         return {
             "ok": True,
             "approved": decision == ACCEPT,
             "grant_id": applied.get("grant_id"),
+            "action_id": applied.get("action_id") or action_id,
             "principal": principal,
             "daemon_decided": True,
             "receipt_id": receipt.get("proposal_id", ""),
