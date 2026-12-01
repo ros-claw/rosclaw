@@ -586,6 +586,7 @@ if sys.argv[1:] == ["--recover-goal"]:
 else:
     path = Path(os.environ["ROSCLAW_LIMO_GOAL_RECORD"])
     path.write_text(json.dumps({expected_scope!r}))
+    os.write(2, bytes([255]))
     os.kill(os.getpid(), signal.SIGKILL)
 """,
         encoding="utf-8",

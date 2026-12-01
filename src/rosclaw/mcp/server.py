@@ -95,6 +95,7 @@ def serve(
         fixture_mode=fixture_mode,
         supervise_shadow=transport == "stdio",
         supervise_real=transport == "stdio",
+        require_sync_real=transport != "stdio",
     )
     set_client(client)
     set_context(

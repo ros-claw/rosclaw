@@ -8,6 +8,7 @@ import json
 import logging
 import os
 import uuid
+from collections.abc import Coroutine
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -65,6 +66,7 @@ class RuntimeClient:
         operator_confirm: Any | None = None,
         supervise_shadow: bool = True,
         supervise_real: bool = False,
+        require_sync_real: bool = False,
     ):
         self.project_root = project_root
         self.robot_id = robot_id or "rosclaw_default"
@@ -76,7 +78,10 @@ class RuntimeClient:
         self._operator_confirm = operator_confirm
         self._supervise_shadow = supervise_shadow
         self._supervise_real = supervise_real
+        self._require_sync_real = require_sync_real
         self._action_supervisors: dict[str, _ActionSupervisor] = {}
+        self._host_operations: set[asyncio.Task[dict[str, Any]]] = set()
+        self._closing = False
         self._runtime: Any | None = None
         self._runtime_error: str | None = None
         self._adapter_cache: dict[str, Any] | None = None
@@ -783,6 +788,14 @@ class RuntimeClient:
             required_evidence=required_evidence,
             timeout_sec=timeout_sec,
         )
+        operation = self._submit_action(action, mode.value, timeout_sec, wait_timeout_sec)
+        if mode.value == "SHADOW" and self._supervise_shadow:
+            return await self._await_host_operation(operation)
+        return await operation
+
+    async def _submit_action(
+        self, action: Any, mode: str, timeout_sec: float, wait_timeout_sec: float
+    ) -> dict[str, Any]:
         managed_session = action.session_id == action.action_id and not os.environ.get(
             "ROSCLAW_AGENT_SESSION"
         )
@@ -808,10 +821,19 @@ class RuntimeClient:
             }
             if creation_id is not None:
                 session_options["creation_id"] = creation_id
-            await asyncio.to_thread(lambda: self._daemon_client.create_session(**session_options))
+            session = await asyncio.to_thread(
+                lambda: self._daemon_client.create_session(**session_options)
+            )
+            owns_session = (
+                managed_session
+                if creation_id is None
+                else (
+                    isinstance(session, dict) and session.get("session_created_by_request") is True
+                )
+            )
             session_cleanup_due = True
             ticket = await asyncio.to_thread(self._daemon_client.request_action, action)
-            if mode.value == "SHADOW" and self._supervise_shadow:
+            if mode == "SHADOW" and self._supervise_shadow and owns_session:
                 self._start_action_supervisor(
                     action, ticket, creation_id, owns_session=managed_session
                 )
@@ -849,9 +871,27 @@ class RuntimeClient:
                     action.session_id, "request_action_failed", creation_id
                 )
             self._raise_daemon_error("request_action", exc)
-        if managed_session and result.get("state") in {"FINISHED", "CANCELLED"}:
+        if owns_session and result.get("state") in {"FINISHED", "CANCELLED"}:
             await self._close_managed_session(action.session_id, "action_finished", creation_id)
-        return self._action_result_metadata(result, mode.value)
+        return self._action_result_metadata(result, mode)
+
+    async def _await_host_operation(
+        self, operation: Coroutine[Any, Any, dict[str, Any]]
+    ) -> dict[str, Any]:
+        """Keep admission and acknowledgement tied to the transport lifetime."""
+        if self._closing:
+            operation.close()
+            raise MCPError("ACTION_HOST_CLOSED", "The action transport is closing.")
+        task = asyncio.create_task(operation)
+        self._host_operations.add(task)
+        task.add_done_callback(self._host_operation_done)
+        return await asyncio.shield(task)
+
+    def _host_operation_done(self, task: asyncio.Task[dict[str, Any]]) -> None:
+        self._host_operations.discard(task)
+        if not task.cancelled():
+            # Retrieve failures even if the tool waiter already detached.
+            task.exception()
 
     def _start_action_supervisor(
         self,
@@ -990,6 +1030,12 @@ class RuntimeClient:
 
     async def aclose(self) -> None:
         """End this transport's action supervision and close its owned Sessions."""
+        self._closing = True
+        operations = tuple(self._host_operations)
+        for operation in operations:
+            operation.cancel()
+        if operations:
+            await asyncio.gather(*operations, return_exceptions=True)
         pending = tuple(self._action_supervisors.items())
         for _, supervisor in pending:
             supervisor.task.cancel()
@@ -1083,7 +1129,31 @@ class RuntimeClient:
                 "OPERATOR_PRINCIPAL_REQUIRED",
                 "A trusted operator principal is required for REAL confirmation.",
             )
+        if self._require_sync_real and wait_timeout_sec < max(
+            0.0, (action.deadline_at - datetime.now(UTC)).total_seconds()
+        ):
+            raise MCPError(
+                "REAL_TRANSPORT_REQUIRES_WAIT",
+                "Use the stdio harness for live REAL tickets, or wait through the action deadline.",
+            )
         reason = str(confirmation.get("reason") or "Accepted through MCP elicitation")
+        operation = self._submit_confirmed_action(
+            prepared, expected_hash, principal_id, reason, wait_timeout_sec, permit_ttl_sec
+        )
+        if self._supervise_real:
+            return await self._await_host_operation(operation)
+        return await operation
+
+    async def _submit_confirmed_action(
+        self,
+        prepared: PreparedOperatorAction,
+        expected_hash: Any,
+        principal_id: str,
+        reason: str,
+        wait_timeout_sec: float,
+        permit_ttl_sec: float,
+    ) -> dict[str, Any]:
+        action = prepared.action
         creation_id = uuid.uuid4().hex
         owns_session = False
         proposal_id = ""
@@ -1118,6 +1188,13 @@ class RuntimeClient:
                 decision = await self._read_committed_operator_acceptance(
                     proposal_id, action, expected_hash, before.get("daemon_instance_id")
                 )
+            if (
+                isinstance(decision, dict)
+                and decision.get("error_code") == "OPERATOR_DECISION_UNKNOWN"
+            ):
+                decision = await self._read_committed_operator_acceptance(
+                    proposal_id, action, expected_hash, before.get("daemon_instance_id")
+                )
             if not isinstance(decision, dict) or decision.get("ok") is not True:
                 detail = decision.get("error") if isinstance(decision, dict) else decision
                 raise RuntimeError(f"rosclaw-operatord rejected MCP confirmation: {detail}")
@@ -1129,7 +1206,7 @@ class RuntimeClient:
             result = await asyncio.to_thread(
                 self._daemon_client.track_action_lease, action.action_id
             )
-            if self._supervise_real:
+            if self._supervise_real and owns_session:
                 self._start_action_supervisor(
                     action, result, creation_id, owns_session=owns_session
                 )
@@ -1158,7 +1235,7 @@ class RuntimeClient:
                 )
             raise
         except Exception as exc:  # noqa: BLE001
-            if proposal_id:
+            if proposal_id and owns_session:
                 with contextlib.suppress(Exception):
                     await asyncio.to_thread(
                         self._daemon_client.cancel_operator_proposal, proposal_id
@@ -1261,6 +1338,11 @@ class RuntimeClient:
         from rosclaw.daemon.permits import action_intent_hash
 
         expected_hash = prepared.approval_request.get("action_intent_hash")
+        if self._require_sync_real:
+            raise MCPError(
+                "REAL_TRANSPORT_REQUIRES_WAIT",
+                "Use the stdio harness to supervise a deferred REAL approval.",
+            )
         if action_intent_hash(prepared.action) != expected_hash:
             raise MCPError(
                 "OPERATOR_PROPOSAL_INTENT_MISMATCH",
@@ -1290,6 +1372,7 @@ class RuntimeClient:
         proposal = result.get("proposal")
         if (
             self._supervise_real
+            and result.get("session_created_by_request") is True
             and isinstance(proposal, dict)
             and proposal.get("action_id") == prepared.action.action_id
             and isinstance(proposal.get("request_id"), str)

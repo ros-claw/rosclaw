@@ -68,6 +68,7 @@ class OperatorProposal:
     failure_message: str | None = None
     transitions: list[dict[str, Any]] = field(default_factory=list)
     audited_transition_count: int = 0
+    session_creation_id: str | None = field(default=None, repr=False)
     # 二次复核 R1/P0-6：创建方（agentd）携带的不透明绑定引用
     # {agent_request_id, mission_id}——daemon 不解释，原样进入
     # challenge/receipt，agentd 侧精确比对。

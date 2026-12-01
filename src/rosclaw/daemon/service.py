@@ -301,7 +301,10 @@ class DaemonControlPlane:
         except SessionError as exc:
             raise ControlPlaneError(exc.code, exc.message) from exc
         self._append_session_event("SESSION_CREATED", session)
-        return {"session": session.to_dict()}
+        result: dict[str, Any] = {"session": session.to_dict()}
+        if creation_id is not None:
+            result["session_created_by_request"] = session.creation_id == creation_id
+        return result
 
     def create_operator_proposal(
         self,
@@ -334,12 +337,11 @@ class DaemonControlPlane:
             if not new_proposal:
                 result = self._operator_submission_result(proposal)
                 if session_creation_id is not None:
-                    with contextlib.suppress(SessionError):
-                        session = self.sessions.get_session(proposal.action.session_id, peer)
-                        result["session_created_by_request"] = (
-                            session.creation_id == session_creation_id
-                        )
+                    result["session_created_by_request"] = (
+                        proposal.session_creation_id == session_creation_id
+                    )
                 return result
+            creation_token = session_creation_id or uuid.uuid4().hex
             session_ttl_ms = min(
                 3_600_000,
                 max(60_000, int(float(ttl_sec) * 1000) + 10_000, action.lease_ttl_ms),
@@ -352,8 +354,10 @@ class DaemonControlPlane:
                 capability_scope=[proposal.action.capability_id],
                 ttl_ms=session_ttl_ms,
                 peer=peer,
-                creation_id=session_creation_id,
+                creation_id=creation_token,
             )
+            if session.creation_id == creation_token:
+                proposal.session_creation_id = creation_token
         except (OperatorProposalError, SessionError) as exc:
             raise ControlPlaneError(exc.code, exc.message) from exc
         self._append_session_event("SESSION_CREATED", session)
@@ -387,7 +391,7 @@ class DaemonControlPlane:
             "command_dispatched": False,
             "permit_exposed": False,
             "session_created_by_request": (
-                session_creation_id is not None and session.creation_id == session_creation_id
+                session_creation_id is not None and proposal.session_creation_id == session_creation_id
             ),
         }
 
@@ -431,13 +435,15 @@ class DaemonControlPlane:
                 )
             self.operator_proposals.transition(proposal, ProposalState.CANCELLED)
             self._append_operator_event("OPERATOR_PROPOSAL_CANCELLED", proposal)
-            with contextlib.suppress(SessionError):
-                session = self.sessions.close_session(
-                    proposal.action.session_id,
-                    proposal.origin_peer,
-                    reason="operator_proposal_cancelled",
-                )
-                self._append_session_event("SESSION_CLOSED", session)
+            if proposal.session_creation_id is not None:
+                with contextlib.suppress(SessionError):
+                    session = self.sessions.close_session(
+                        proposal.action.session_id,
+                        proposal.origin_peer,
+                        reason="operator_proposal_cancelled",
+                        creation_id=proposal.session_creation_id,
+                    )
+                    self._append_session_event("SESSION_CLOSED", session)
             return self._operator_submission_result(proposal)
 
     def list_pending_operator_proposals(self, peer: PeerCredentials) -> dict[str, Any]:

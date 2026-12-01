@@ -627,7 +627,10 @@ class _LimoFixedWorkerExecutor:
                     action, exc.result, str(exc), scoped_cancel=exc.scoped_cancel
                 )
                 if exc.recovery_stop is not None:
-                    failed.verification_result["recovery_stop_evidence"] = exc.recovery_stop
+                    failed.verification_result = {
+                        **(failed.verification_result or {}),
+                        "recovery_stop_evidence": exc.recovery_stop,
+                    }
                 return failed
             return ActionExecutionResult(
                 final_state=ActionState.FAILED,
@@ -857,7 +860,18 @@ class LimoNavigationExecutor(_LimoFixedWorkerExecutor):
         if not self._active_cancel_supported:
             return self._run_managed_worker(action, None)
         with tempfile.TemporaryDirectory(prefix="rosclaw-limo-goal-") as directory:
-            return self._run_managed_worker(action, Path(directory) / "goal.json")
+            goal_record = Path(directory) / "goal.json"
+            try:
+                return self._run_managed_worker(action, goal_record)
+            except (OSError, UnicodeError, subprocess.SubprocessError) as exc:
+                if not goal_record.is_file():
+                    raise
+                raise _LimoNavigationStopError(
+                    "LIMO_NAVIGATION_STOP_UNVERIFIED",
+                    f"Navigation worker communication failed: {exc}",
+                    worker_started=True,
+                    recovery_stop=self._recover_owned_goal(action, goal_record),
+                ) from exc
 
     def _run_managed_worker(
         self, action: ActionEnvelope, goal_record: Path | None
@@ -883,6 +897,7 @@ class LimoNavigationExecutor(_LimoFixedWorkerExecutor):
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
+                errors="replace",
                 env=env,
             )
             worker = _LimoNavigationProcess(action_id=action.action_id, process=process)
@@ -906,6 +921,9 @@ class LimoNavigationExecutor(_LimoFixedWorkerExecutor):
                 try:
                     stdout, stderr = process.communicate(input=request, timeout=self._STOP_POLL_SEC)
                 except subprocess.TimeoutExpired:
+                    if goal_record is not None and process.poll() is not None:
+                        # Descendants may inherit the pipes even after the action worker dies.
+                        break
                     request = None
                     continue
                 with self._worker_lock:
@@ -965,6 +983,11 @@ class LimoNavigationExecutor(_LimoFixedWorkerExecutor):
                     else None
                 ),
             )
+        except (OSError, UnicodeError, subprocess.SubprocessError):
+            with self._worker_lock:
+                if goal_record is not None and goal_record.is_file():
+                    self._stop_latched = True
+            raise
         finally:
             try:
                 if process.poll() is None:
@@ -1038,7 +1061,11 @@ class LimoNavigationExecutor(_LimoFixedWorkerExecutor):
         with goal_record.open(encoding="utf-8") as record_file:
             record = json.loads(record_file.read(2048))
         goal_id = record.get("ros_goal_id") if isinstance(record, dict) else None
-        if not isinstance(goal_id, str) or not goal_id or record.get("action_id") != action.action_id:
+        if (
+            not isinstance(goal_id, str)
+            or not goal_id
+            or record.get("action_id") != action.action_id
+        ):
             raise ValueError("Recorded goal does not belong to the active action")
         return goal_id
 

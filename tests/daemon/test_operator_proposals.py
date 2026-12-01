@@ -12,9 +12,10 @@ from typing import Any
 
 import pytest
 
+from rosclaw.agentd.operator_socket import operator_call
 from rosclaw.contracts.operator.decision import compute_display_hash
 from rosclaw.core.runtime import Runtime, RuntimeConfig
-from rosclaw.daemon.client import DaemonClient, DaemonRequestError
+from rosclaw.daemon.client import DaemonClient, DaemonRequestError, DaemonResponseLostError
 from rosclaw.daemon.ledger import DaemonLedger, LedgerError
 from rosclaw.daemon.protocol import PeerCredentials
 from rosclaw.daemon.server import RosclawDaemon
@@ -29,6 +30,7 @@ from rosclaw.kernel import (
     VerificationPolicy,
 )
 from rosclaw.mcp.adapters.runtime_client import RuntimeClient
+from rosclaw.operatord.server import OperatorDaemon
 from tests.operator_proof import (
     build_proof,
     decide_via_proof,
@@ -433,14 +435,49 @@ def test_operator_broker_supervises_origin_owned_action_lease(tmp_path: Path) ->
     assert terminal["receipt"]["errors"] == []
 
 
+def test_cancelling_proposal_preserves_preexisting_session(tmp_path: Path) -> None:
+    peer = PeerCredentials(pid=101, uid=os.geteuid(), gid=os.getegid())
+    action = _action("reuse-existing-session")
+    with DaemonLedger(tmp_path / "ledger.sqlite3", key_path=tmp_path / "ledger.key") as ledger:
+        service = DaemonControlPlane(runtime=_runtime(), ledger=ledger)
+        service.start()
+        try:
+            service.create_session(
+                session_id=action.session_id,
+                actor_id=action.actor_id,
+                agent_framework=action.agent_framework,
+                body_scope=[action.body_id],
+                capability_scope=[action.capability_id],
+                ttl_ms=70_000,
+                peer=peer,
+                creation_id="original-session-owner",
+            )
+            created = service.create_operator_proposal(
+                action,
+                display={"title": "Shared session proposal"},
+                ttl_sec=60,
+                peer=peer,
+                session_creation_id="different-creation",
+            )
+            assert created["session_created_by_request"] is False
+            service.cancel_operator_proposal(created["proposal"]["request_id"], peer)
+            assert service.get_session(action.session_id, peer)["session"]["state"] == "ACTIVE"
+        finally:
+            service.close()
+
+
 @pytest.mark.asyncio
-@pytest.mark.parametrize("confirmation_path", ["inline", "deferred", "lost_ack"])
+@pytest.mark.parametrize(
+    "confirmation_path", ["inline", "deferred", "lost_ack", "lost_broker_ack", "wait_cancelled"]
+)
 async def test_stdio_owner_renews_confirmed_action_without_model_polls_and_closes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, confirmation_path: str
 ) -> None:
     runtime = _runtime()
     started = threading.Event()
     release = threading.Event()
+    decision_admitted = asyncio.Event()
+    deliver_reply = asyncio.Event()
 
     def execute(action: ActionEnvelope) -> ActionExecutionResult:
         started.set()
@@ -458,11 +495,32 @@ async def test_stdio_owner_renews_confirmed_action_without_model_polls_and_close
         identity = make_identity(tmp_path / "operator")
         register_identity(client, identity)
         broker_client = DaemonClient(socket_path=daemon.socket_path)
+        operator_broker = None
+        broker_socket = tmp_path / "broker.sock"
+        if confirmation_path == "lost_broker_ack":
+            call = broker_client.call
+
+            def drop_decision_reply(method, params=None):
+                result = call(method, params)
+                if method == "operator.proposal.decide":
+                    raise DaemonResponseLostError("DAEMON_UNAVAILABLE", "lost daemon decide reply")
+                return result
+
+            monkeypatch.setattr(broker_client, "call", drop_decision_reply)
+            operator_broker = OperatorDaemon(
+                identity=identity, socket_path=broker_socket, daemon_client=broker_client
+            )
+            await operator_broker.start()
 
         async def approve(params):
+            if operator_broker is not None:
+                return await operator_call(broker_socket, "approvals.confirm_mcp_form", params)
             result = await asyncio.to_thread(
                 decide_via_proof, broker_client, params["request_id"], identity
             )
+            if confirmation_path == "wait_cancelled":
+                decision_admitted.set()
+                await deliver_reply.wait()
             if confirmation_path == "lost_ack":
                 raise TimeoutError("broker response lost after the exact decision")
             return {"ok": True, "approved": True, "action": result["action"]}
@@ -495,7 +553,7 @@ async def test_stdio_owner_renews_confirmed_action_without_model_polls_and_close
                 await approve({"request_id": proposal["proposal"]["request_id"]})
                 ticket = client.get_action_status(prepared.action.action_id)
             else:
-                ticket = await facade.confirm_operator_action(
+                confirmation = facade.confirm_operator_action(
                     prepared,
                     principal_id="operator-1",
                     confirmation={
@@ -504,6 +562,17 @@ async def test_stdio_owner_renews_confirmed_action_without_model_polls_and_close
                     },
                     wait_timeout_sec=0.01,
                 )
+                if confirmation_path == "wait_cancelled":
+                    waiter = asyncio.create_task(confirmation)
+                    async with asyncio.timeout(2.0):
+                        await decision_admitted.wait()
+                    ticket = client.get_action_status(prepared.action.action_id)
+                    waiter.cancel()
+                    with pytest.raises(asyncio.CancelledError):
+                        await waiter
+                    deliver_reply.set()
+                else:
+                    ticket = await confirmation
             assert await asyncio.to_thread(started.wait, 2.0)
             await asyncio.sleep(1.0)
             progress = client.get_action_status(ticket["action_id"])
@@ -520,6 +589,8 @@ async def test_stdio_owner_renews_confirmed_action_without_model_polls_and_close
         finally:
             release.set()
             await facade.aclose()
+            if operator_broker is not None:
+                await operator_broker.stop()
             daemon.stop()
 
 

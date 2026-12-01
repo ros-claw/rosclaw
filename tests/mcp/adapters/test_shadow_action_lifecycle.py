@@ -91,6 +91,35 @@ async def test_short_shadow_wait_returns_same_ticket_and_renews_without_polling(
     await facade.aclose()
 
 
+async def test_tool_wait_cancel_after_admission_keeps_live_host_owner(shadow_boundary, monkeypatch):
+    facade, daemon, released, _dispatched = shadow_boundary
+    request = daemon.request_action
+    admitted = threading.Event()
+    deliver_reply = threading.Event()
+
+    def wait_before_delivering_reply(action):
+        ticket = request(action)
+        admitted.set()
+        assert deliver_reply.wait(2.0)
+        return ticket
+
+    monkeypatch.setattr(daemon, "request_action", wait_before_delivering_reply)
+    tool = asyncio.create_task(_submit(facade, action_id="host-still-alive"))
+    try:
+        assert await asyncio.to_thread(admitted.wait, 2.0)
+        tool.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await tool
+        deliver_reply.set()
+        await asyncio.sleep(0.25)
+        assert daemon.get_session("host-still-alive")["session"]["state"] == "ACTIVE"
+        assert daemon.get_action_status("host-still-alive")["state"] == "RUNNING"
+        assert not released.is_set()
+    finally:
+        deliver_reply.set()
+        await facade.aclose()
+
+
 async def test_lost_create_ack_closes_new_session_without_dispatch(shadow_boundary, monkeypatch):
     facade, daemon, _released, dispatched = shadow_boundary
     create = daemon.create_session

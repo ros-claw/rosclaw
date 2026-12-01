@@ -50,6 +50,16 @@ class DaemonRequestError(DaemonClientError):
     """rosclawd rejected a well-formed request."""
 
 
+def submission_outcome_unknown(error: DaemonClientError) -> bool:
+    """A request may have committed before its authenticated reply was lost."""
+    return isinstance(error, DaemonResponseLostError) or error.code in {
+        "TRUNCATED_FRAME",
+        "INVALID_RESPONSE",
+        "INVALID_RESPONSE_PROTOCOL",
+        "RESPONSE_ID_MISMATCH",
+    }
+
+
 def get_daemon_socket_path(path: str | Path | None = None) -> Path:
     """Resolve an explicit, environment, or workspace daemon socket path."""
 
@@ -167,12 +177,7 @@ class DaemonClient:
         try:
             result = self.call("action.request", {"action": payload})
         except DaemonClientError as exc:
-            if not isinstance(exc, DaemonResponseLostError) and exc.code not in {
-                "TRUNCATED_FRAME",
-                "INVALID_RESPONSE",
-                "INVALID_RESPONSE_PROTOCOL",
-                "RESPONSE_ID_MISMATCH",
-            }:
+            if not submission_outcome_unknown(exc):
                 raise
             action_id = payload.get("action_id")
             try:
