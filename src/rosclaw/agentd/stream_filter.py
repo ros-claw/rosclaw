@@ -8,12 +8,13 @@ other content (including ordinary code fences) passes through.
 
 from __future__ import annotations
 
+import re
 from collections.abc import Callable
 
-_MARKER = '"schema_version": "rosclaw.decision.v1"'
+_MARKER = re.compile(r'"schema_version"\s*:\s*"rosclaw\.decision\.v1"')
 _FENCE = "```"
 #: max chars after a fence that may still turn into a decision block
-_LOOKAHEAD = len(_MARKER) + 16
+_LOOKAHEAD = 64
 
 
 class DecisionBlockFilter:
@@ -38,7 +39,7 @@ class DecisionBlockFilter:
         text = self._pending
         self._pending = ""
         fence = text.find(_FENCE)
-        if fence != -1 and _MARKER in text[fence:]:
+        if fence != -1 and _MARKER.search(text, fence):
             text = text[:fence]
         if text:
             self._sink(text)
@@ -59,7 +60,7 @@ class DecisionBlockFilter:
                 self._sink(before)
             self._pending = self._pending[fence:]
             tail = self._pending
-            if _MARKER in tail:
+            if _MARKER.search(tail):
                 self._suppressing = True
                 self._pending = ""
                 return
