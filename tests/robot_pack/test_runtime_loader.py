@@ -563,6 +563,43 @@ signal.pause()
     assert result.verification_result["physical_stop_observed"] is False
 
 
+def test_killed_navigation_worker_recovers_only_the_recorded_goal(tmp_path) -> None:
+    instance, source = _limo_instance(tmp_path)
+    action = _limo_navigation_action(instance)
+    executor = LimoNavigationExecutor(
+        instance,
+        adapter_source=source,
+        python_executable=sys.executable,
+        active_cancel_supported=True,
+    )
+    expected_scope = {"action_id": action.action_id, "ros_goal_id": "goal:owned"}
+    executor.worker_path.write_text(
+        f"""
+import json, os, signal, sys
+from pathlib import Path
+
+payload = json.load(sys.stdin)
+if sys.argv[1:] == ["--recover-goal"]:
+    assert payload == {expected_scope!r}
+    evidence = dict(payload, ros_goal_cancel_confirmed=True, physical_stop_observed=False)
+    print(json.dumps(dict(protocol="rosclaw.limo.worker.v1", ok=True, recovered_stop=evidence)))
+else:
+    path = Path(os.environ["ROSCLAW_LIMO_GOAL_RECORD"])
+    path.write_text(json.dumps({expected_scope!r}))
+    os.kill(os.getpid(), signal.SIGKILL)
+""",
+        encoding="utf-8",
+    )
+
+    result = executor(action)
+
+    assert result.final_state is ActionState.FAILED
+    assert result.dispatch_result["accepted"] is None
+    assert result.verification_result["recovery_stop_evidence"]["ros_goal_id"] == "goal:owned"
+    assert result.verification_result["physical_stop_observed"] is False
+    assert executor(action).errors[0]["code"] == "EMERGENCY_STOP_LATCHED"
+
+
 def test_limo_navigation_executor_returns_task_verified_receipt(tmp_path) -> None:
     instance, source = _limo_instance(tmp_path)
     action = _limo_navigation_action(instance)
@@ -578,7 +615,9 @@ def test_limo_navigation_executor_returns_task_verified_receipt(tmp_path) -> Non
 
 
 @pytest.mark.parametrize("fresh", [True, False])
-def test_candidate_navigation_verification_requires_fresh_pose_and_odometry(tmp_path, fresh) -> None:
+def test_candidate_navigation_verification_requires_fresh_pose_and_odometry(
+    tmp_path, fresh
+) -> None:
     instance, source = _limo_instance(tmp_path)
     action = _limo_navigation_action(instance)
     payload = _limo_navigation_worker_payload(action)
