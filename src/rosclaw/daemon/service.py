@@ -671,24 +671,6 @@ class DaemonControlPlane:
                     "PROPOSAL_DAEMON_GENERATION_MISMATCH",
                     "Proposal belongs to a previous daemon generation",
                 )
-            if proposal.state in {ProposalState.SUBMITTED, ProposalState.TERMINAL}:
-                if normalized_decision is not OperatorDecision.ACCEPT:
-                    raise ControlPlaneError(
-                        "PROPOSAL_ALREADY_DECIDED", "Accepted proposal cannot be declined"
-                    )
-                self._synchronize_operator_proposal(proposal)
-                return self._operator_submission_result(proposal)
-            if proposal.state is ProposalState.DECLINED:
-                if normalized_decision is OperatorDecision.DECLINE:
-                    return self._operator_submission_result(proposal)
-                raise ControlPlaneError(
-                    "PROPOSAL_ALREADY_DECIDED", "Declined proposal cannot be accepted"
-                )
-            if proposal.state not in {ProposalState.CREATED, ProposalState.PRESENTED}:
-                raise ControlPlaneError(
-                    "PROPOSAL_NOT_PENDING",
-                    f"Proposal is no longer pending ({proposal.state.value})",
-                )
             # P0-3/P0-6：proof 的 challenge 必须与 daemon 持有的 proposal
             # 逐字段一致（含同一个 challenge_nonce）。
             expected = self._operator_challenge_for(proposal).payload()
@@ -710,6 +692,17 @@ class DaemonControlPlane:
                 raise ControlPlaneError(
                     "PROPOSAL_CHALLENGE_MISMATCH",
                     "Operator challenge does not match the live proposal",
+                )
+            if proposal.state in {
+                ProposalState.SUBMITTED,
+                ProposalState.TERMINAL,
+                ProposalState.DECLINED,
+            }:
+                return self._repeat_operator_decision(proposal, parsed_proof, normalized_principal)
+            if proposal.state not in {ProposalState.CREATED, ProposalState.PRESENTED}:
+                raise ControlPlaneError(
+                    "PROPOSAL_NOT_PENDING",
+                    f"Proposal is no longer pending ({proposal.state.value})",
                 )
             self._require_decided_within_window(parsed_proof, proposal)
             if action_intent_hash(proposal.action) != proposal.action_intent_hash:
@@ -832,6 +825,33 @@ class DaemonControlPlane:
             result["decision_receipt"] = receipt.to_dict()
             return result
 
+    def _repeat_operator_decision(
+        self,
+        proposal: OperatorProposal,
+        proof: OperatorDecisionProofV1,
+        principal: str,
+    ) -> dict[str, Any]:
+        receipt = proposal.decision_receipt
+        if receipt is None:
+            raise ControlPlaneError(
+                "DECISION_OUTCOME_UNKNOWN",
+                f"Decision receipt unavailable. Reconcile action {proposal.action.action_id!r}.",
+            )
+        expected = {
+            "decision": proof.decision,
+            "operator_enrollment_id": proof.enrollment_id,
+            "operator_principal": principal,
+            "human_confirmation_method": proof.human_confirmation_method,
+            "decided_at": proof.decided_at,
+        }
+        if any(receipt.get(key) != value for key, value in expected.items()):
+            raise ControlPlaneError(
+                "PROPOSAL_ALREADY_DECIDED",
+                "The completed proposal is bound to a different operator decision.",
+            )
+        self._synchronize_operator_proposal(proposal)
+        return {**self._operator_submission_result(proposal), "decision_receipt": dict(receipt)}
+
     def _require_decided_within_window(
         self, proof: OperatorDecisionProofV1, proposal: OperatorProposal
     ) -> None:
@@ -882,12 +902,16 @@ class DaemonControlPlane:
             canonical_args_hash=proposal.action_intent_hash,
             display_hash=self._proposal_display_hash(proposal),
         ).sign(self._daemon_identity.private_key)
-        proposal.decision_receipt = receipt.to_dict()
         self._append_operator_event(
             "OPERATOR_DECISION_RECEIPT_ISSUED",
             proposal,
-            extra={"receipt_id": receipt.receipt_id, "decision": proof.decision},
+            extra={
+                "receipt_id": receipt.receipt_id,
+                "decision": proof.decision,
+                "decision_receipt": receipt.to_dict(),
+            },
         )
+        proposal.decision_receipt = receipt.to_dict()
         return receipt
 
     def heartbeat_session(self, session_id: str, peer: PeerCredentials) -> dict[str, Any]:
@@ -895,12 +919,17 @@ class DaemonControlPlane:
         try:
             session = self.sessions.heartbeat(session_id, peer)
         except SessionError as exc:
-            if exc.code == "SESSION_EXPIRED":
-                with contextlib.suppress(SessionError):
-                    expired = self.sessions.get_session(session_id, peer)
-                    self._handle_lost_session(expired)
+            self._propagate_expired_session(session_id, peer, exc)
             raise ControlPlaneError(exc.code, exc.message) from exc
         return {"session": session.to_dict()}
+
+    def _propagate_expired_session(
+        self, session_id: str, peer: PeerCredentials, error: SessionError
+    ) -> None:
+        if error.code == "SESSION_EXPIRED":
+            with contextlib.suppress(SessionError):
+                expired = self.sessions.get_session(session_id, peer)
+                self._handle_lost_session(expired)
 
     def close_session(
         self,
@@ -934,28 +963,35 @@ class DaemonControlPlane:
         peer: PeerCredentials,
     ) -> dict[str, Any]:
         self._require_running()
-        with self._lock:
-            job = self._jobs.get(action_id) or self._load_persisted_job(action_id)
-            if job is None:
-                raise ControlPlaneError("ACTION_NOT_FOUND", f"No action {action_id!r} exists")
-            self._require_job_owner(job, peer)
-            if job.action.session_id != session_id:
-                raise ControlPlaneError(
-                    "ACTION_SESSION_MISMATCH",
-                    "Action lease belongs to a different Agent Session",
-                )
-            if job.state not in {"QUEUED", "RUNNING"} or job.terminal_override is not None:
-                raise ControlPlaneError("ACTION_NOT_ACTIVE", "Action lease is no longer active")
-            session_peer = job.peer if peer.uid == os.geteuid() else peer
-            try:
+        session_peer = peer
+        try:
+            with self._lock:
+                job = self._jobs.get(action_id) or self._load_persisted_job(action_id)
+                if job is None:
+                    raise ControlPlaneError("ACTION_NOT_FOUND", f"No action {action_id!r} exists")
+                self._require_job_owner(job, peer)
+                if job.action.session_id != session_id:
+                    raise ControlPlaneError(
+                        "ACTION_SESSION_MISMATCH",
+                        "Action lease belongs to a different Agent Session",
+                    )
+                if job.state not in {"QUEUED", "RUNNING"} or job.terminal_override is not None:
+                    raise ControlPlaneError("ACTION_NOT_ACTIVE", "Action lease is no longer active")
+                now = utc_now()
+                monotonic_now = time.monotonic()
+                if job.action.deadline_at is not None and now >= job.action.deadline_at:
+                    raise ControlPlaneError("ACTION_DEADLINE_EXPIRED", "Action deadline has passed")
+                if monotonic_now >= job.lease_expires_monotonic:
+                    raise ControlPlaneError("ACTION_LEASE_EXPIRED", "Action lease has expired")
+                session_peer = job.peer if peer.uid == os.geteuid() else peer
                 self.sessions.heartbeat(session_id, session_peer)
-            except SessionError as exc:
-                raise ControlPlaneError(exc.code, exc.message) from exc
-            now = utc_now()
-            job.last_lease_renewed_at = now
-            job.lease_expires_at = now + timedelta(milliseconds=job.action.lease_ttl_ms)
-            job.lease_expires_monotonic = time.monotonic() + job.action.lease_ttl_ms / 1000.0
-            lease = job.to_dict()["action_lease"]
+                job.last_lease_renewed_at = now
+                job.lease_expires_at = now + timedelta(milliseconds=job.action.lease_ttl_ms)
+                job.lease_expires_monotonic = monotonic_now + job.action.lease_ttl_ms / 1000.0
+                lease = job.to_dict()["action_lease"]
+        except SessionError as exc:
+            self._propagate_expired_session(session_id, session_peer, exc)
+            raise ControlPlaneError(exc.code, exc.message) from exc
         self._append_lease_event(action_id, session_id, "ACTION_LEASE_RENEWED", lease)
         return {"action_id": action_id, "session_id": session_id, "action_lease": lease}
 
@@ -2699,6 +2735,7 @@ def _validate_persisted_receipt(
         ActionState.FAILED,
         ActionState.CANCELLED,
         ActionState.TIMED_OUT,
+        ActionState.ORPHANED,
         ActionState.DEGRADED,
     }:
         raise LedgerIntegrityError("persisted receipt is not terminal")

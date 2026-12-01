@@ -6,10 +6,12 @@ import os
 import threading
 import time
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 
 import pytest
 
 from rosclaw.core.runtime import Runtime, RuntimeConfig
+from rosclaw.daemon.ledger import DaemonLedger
 from rosclaw.daemon.protocol import PeerCredentials
 from rosclaw.daemon.service import ControlPlaneError, DaemonControlPlane
 from rosclaw.daemon.session_manager import SessionError, SessionManager
@@ -232,7 +234,7 @@ def test_action_expired_in_queue_never_reaches_executor() -> None:
     assert receipt["errors"][-1]["code"] == "ACTION_DEADLINE_EXPIRED"
 
 
-def test_session_close_orphans_active_action_and_revokes_ownership() -> None:
+def test_session_close_orphans_active_action_and_revokes_ownership(tmp_path: Path) -> None:
     runtime = _runtime()
     started = threading.Event()
     release = threading.Event()
@@ -241,7 +243,10 @@ def test_session_close_orphans_active_action_and_revokes_ownership() -> None:
         ExecutionMode.SHADOW,
         _blocking_executor(started, release),
     )
-    service = DaemonControlPlane(runtime=runtime)
+    database = tmp_path / "ledger.sqlite3"
+    key = tmp_path / "ledger.key"
+    ledger = DaemonLedger(database, key_path=key)
+    service = DaemonControlPlane(runtime=runtime, ledger=ledger)
     peer = PeerCredentials(pid=11, uid=os.geteuid(), gid=os.getegid())
     action = _action("action-session-close", ttl_ms=1_000)
     service.start()
@@ -263,12 +268,20 @@ def test_session_close_orphans_active_action_and_revokes_ownership() -> None:
     finally:
         release.set()
         service.close()
+        ledger.close()
 
     receipt = status["receipt"]
     assert isinstance(receipt, dict)
     assert receipt["final_state"] == "ORPHANED"
     assert receipt["errors"][-1]["code"] == "AGENT_SESSION_LOST"
     assert runtime.emergency_stop_latched is True
+    with DaemonLedger(database, key_path=key) as reopened:
+        restarted = DaemonControlPlane(runtime=_runtime(), ledger=reopened)
+        restarted.start()
+        try:
+            assert restarted.get_execution_receipt(action.action_id, peer)["receipt"] == receipt
+        finally:
+            restarted.close()
 
 
 def test_continue_until_deadline_does_not_claim_or_request_stop_on_client_loss() -> None:
@@ -336,6 +349,67 @@ def test_action_lease_renewal_heartbeats_session_and_keeps_action_active() -> No
     receipt = status["receipt"]
     assert isinstance(receipt, dict)
     assert receipt["final_state"] == "COMPLETED"
+
+
+def test_late_heartbeat_cannot_revive_action_between_watchdog_ticks() -> None:
+    runtime = _runtime()
+    started = threading.Event()
+    release = threading.Event()
+    runtime.action_gateway.register_executor(
+        "fixture.long-action", ExecutionMode.SHADOW, _blocking_executor(started, release)
+    )
+    service = DaemonControlPlane(runtime=runtime)
+    service._watchdog.interval_sec = 10.0
+    peer = PeerCredentials(pid=11, uid=os.geteuid(), gid=os.getegid())
+    action = _action("action-late-heartbeat")
+    service.start()
+    try:
+        submitted = service.request_action(action, peer)
+        assert started.wait(timeout=1.0)
+        # Keep the watchdog idle to simulate renewal reaching the daemon first.
+        time.sleep(0.15)
+        with pytest.raises(ControlPlaneError) as expired:
+            service.renew_action_lease(action.action_id, action.session_id, peer)
+        assert expired.value.code == "ACTION_LEASE_EXPIRED"
+        current = service.get_action_status(action.action_id, peer)["action_lease"]
+        assert current["expires_at"] == submitted["action_lease"]["expires_at"]
+        service._watchdog_tick()
+        assert runtime.emergency_stop_latched is True
+        release.set()
+        status = _wait_state(service, action.action_id, peer, "FINISHED")
+        assert status["error_code"] == "ACTION_LEASE_EXPIRED"
+    finally:
+        release.set()
+        service.close()
+
+
+def test_renewal_that_discovers_session_expiry_applies_orphan_policy() -> None:
+    runtime = _runtime()
+    started = threading.Event()
+    release = threading.Event()
+    runtime.action_gateway.register_executor(
+        "fixture.long-action", ExecutionMode.SHADOW, _blocking_executor(started, release)
+    )
+    service = DaemonControlPlane(runtime=runtime)
+    service._watchdog.interval_sec = 10.0
+    peer = PeerCredentials(pid=11, uid=os.geteuid(), gid=os.getegid())
+    action = _action("action-lost-session-renewal", ttl_ms=2_000)
+    service.start()
+    try:
+        service.request_action(action, peer)
+        assert started.wait(timeout=1.0)
+        session = service.sessions.get_session(action.session_id, peer)
+        session.expires_monotonic = time.monotonic() - 1.0
+        with pytest.raises(ControlPlaneError) as expired:
+            service.renew_action_lease(action.action_id, action.session_id, peer)
+        assert expired.value.code == "SESSION_EXPIRED"
+        assert runtime.emergency_stop_latched is True
+        release.set()
+        status = _wait_state(service, action.action_id, peer, "FINISHED")
+        assert status["error_code"] == "AGENT_SESSION_LOST"
+    finally:
+        release.set()
+        service.close()
 
 
 def test_daemon_generation_starts_disarmed_and_requires_service_uid_to_arm() -> None:

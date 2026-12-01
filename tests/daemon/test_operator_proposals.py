@@ -124,16 +124,33 @@ def test_broker_accepts_exact_proposal_without_exposing_challenge_or_permit(
             assert pending[0]["challenge_nonce"]
             identity = make_identity(tmp_path / "operatord")
             register_identity(client, identity)
-            decided = decide_via_proof(
-                client,
-                public["request_id"],
-                identity,
-                "ACCEPT",
-                principal_id="operator-shift-a",
-                channel="operator_cli",
-                reason="Reviewed exact bounded action",
-            )
+            challenge = client.get_operator_challenge(public["request_id"])["challenge"]
+            proof = build_proof(identity, challenge, "ACCEPT")
+            decision_args = {
+                "decision": "ACCEPT",
+                "principal_id": "operator-shift-a",
+                "channel": "operator_cli",
+                "reason": "Reviewed exact bounded action",
+                "proof": proof,
+            }
+            decided = client.decide_operator_proposal(public["request_id"], **decision_args)
             terminal = client.wait_for_action(public["action_id"], timeout_sec=2.0)
+            repeated = client.decide_operator_proposal(public["request_id"], **decision_args)
+            assert repeated["decision_receipt"] == decided["decision_receipt"]
+            assert repeated["action"]["action_id"] == public["action_id"]
+
+            unrelated = client.create_operator_proposal(
+                _action("action-unrelated"),
+                display={"title": "Another proposal"},
+                ttl_sec=60.0,
+            )["proposal"]
+            other_challenge = client.get_operator_challenge(unrelated["request_id"])["challenge"]
+            other_proof = build_proof(identity, other_challenge, "ACCEPT")
+            with pytest.raises(DaemonRequestError) as rejected:
+                client.decide_operator_proposal(
+                    public["request_id"], **{**decision_args, "proof": other_proof}
+                )
+            assert rejected.value.code == "OPERATOR_PROOF_CHALLENGE_MISMATCH"
             proposal_status = client.get_operator_proposal(public["request_id"])
             duplicate = client.create_operator_proposal(
                 proposed_action,
