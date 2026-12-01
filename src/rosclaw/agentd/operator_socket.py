@@ -341,7 +341,7 @@ class OperatorSocketServer:
                 ok, error = await service.verify_decision_receipt(
                     receipt, card, expected_decision="ACCEPT" if approve else "DECLINE"
                 )
-            if approve and (existing or error == "receipt expired"):
+            if approve and not ok:
                 action_id, error = await service.reconcile_admitted_decision(receipt, card)
                 if action_id is not None:
                     return {

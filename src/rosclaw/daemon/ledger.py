@@ -31,6 +31,18 @@ class LedgerIntegrityError(LedgerError):
     """Persisted ledger content failed an integrity invariant."""
 
 
+class LedgerDeadlineError(LedgerError):
+    """An admission's authorization expired before its ledger commit."""
+
+
+@dataclass(frozen=True)
+class LedgerEntry:
+    event_type: str
+    entity_kind: str
+    entity_id: str
+    payload: dict[str, Any]
+
+
 @dataclass(frozen=True)
 class LedgerEvent:
     """One immutable, authenticated daemon state transition."""
@@ -81,7 +93,7 @@ class DaemonLedger:
                     raise LedgerIntegrityError(
                         "daemon ledger rollback detected: an existing ledger is empty"
                     )
-                self._append_locked(
+                self.append(
                     "LEDGER_CREATED",
                     entity_kind="LEDGER",
                     entity_id=LEDGER_SCHEMA_VERSION,
@@ -114,19 +126,23 @@ class DaemonLedger:
     ) -> LedgerEvent:
         """Durably append one authenticated event."""
 
-        _validate_identifier("event_type", event_type)
-        _validate_identifier("entity_kind", entity_kind)
-        _validate_identifier("entity_id", entity_id)
-        if not isinstance(payload, dict):
-            raise TypeError("ledger payload must be a JSON object")
+        return self.append_many((LedgerEntry(event_type, entity_kind, entity_id, payload),))[0]
+
+    def append_many(
+        self, entries: tuple[LedgerEntry, ...], *, not_after: datetime | None = None
+    ) -> list[LedgerEvent]:
+        """Atomically append related state transitions to the authenticated chain."""
+        if not entries:
+            raise ValueError("ledger transaction must contain at least one entry")
+        for entry in entries:
+            _validate_identifier("event_type", entry.event_type)
+            _validate_identifier("entity_kind", entry.entity_kind)
+            _validate_identifier("entity_id", entry.entity_id)
+            if not isinstance(entry.payload, dict):
+                raise TypeError("ledger payload must be a JSON object")
         with self._lock:
             self._require_open()
-            return self._append_locked(
-                event_type,
-                entity_kind=entity_kind,
-                entity_id=entity_id,
-                payload=payload,
-            )
+            return self._append_locked(entries, not_after)
 
     def events(
         self,
@@ -228,62 +244,71 @@ class DaemonLedger:
 
     def _append_locked(
         self,
-        event_type: str,
-        *,
-        entity_kind: str,
-        entity_id: str,
-        payload: dict[str, Any],
-    ) -> LedgerEvent:
-        payload_json = _canonical_json(payload)
-        created_at = _utc_now()
+        entries: tuple[LedgerEntry, ...],
+        not_after: datetime | None,
+    ) -> list[LedgerEvent]:
+        events = []
         self._connection.execute("BEGIN IMMEDIATE")
         try:
             self._verify_external_changes_locked()
             previous_sequence, previous_mac = self._head_locked()
-            sequence = previous_sequence + 1
-            event_mac = _event_mac(
-                self._key,
-                sequence=sequence,
-                event_type=event_type,
-                entity_kind=entity_kind,
-                entity_id=entity_id,
-                created_at=created_at,
-                payload_json=payload_json,
-                previous_mac=previous_mac,
-            )
+            for entry in entries:
+                event = self._insert_locked(entry, previous_sequence + 1, previous_mac)
+                events.append(event)
+                previous_sequence, previous_mac = event.sequence, event.event_mac
+            if not_after is not None and datetime.now(UTC) >= not_after:
+                raise LedgerDeadlineError("authorization expired before durable action admission")
             # Advance the independently signed head before committing the event.
             # A crash between these writes makes the next startup fail closed
             # instead of accepting a committed event whose rollback is unwitnessed.
-            self._write_anchor(sequence, event_mac)
-            self._connection.execute(
-                """
-                INSERT INTO ledger_events (
-                    sequence, event_type, entity_kind, entity_id, created_at,
-                    payload_json, previous_mac, event_mac
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    sequence,
-                    event_type,
-                    entity_kind,
-                    entity_id,
-                    created_at,
-                    payload_json,
-                    previous_mac,
-                    event_mac,
-                ),
-            )
+            self._write_anchor(previous_sequence, previous_mac)
             self._connection.execute("COMMIT")
+        except LedgerDeadlineError:
+            self._connection.execute("ROLLBACK")
+            raise
         except Exception as exc:
             with contextlib.suppress(sqlite3.Error):
                 self._connection.execute("ROLLBACK")
             self._failure = f"{type(exc).__name__}: {exc}"[:512]
             raise
+        return events
+
+    def _insert_locked(self, entry: LedgerEntry, sequence: int, previous_mac: str) -> LedgerEvent:
+        payload_json = _canonical_json(entry.payload)
+        created_at = _utc_now()
+        event_mac = _event_mac(
+            self._key,
+            sequence=sequence,
+            event_type=entry.event_type,
+            entity_kind=entry.entity_kind,
+            entity_id=entry.entity_id,
+            created_at=created_at,
+            payload_json=payload_json,
+            previous_mac=previous_mac,
+        )
+        self._connection.execute(
+            """
+            INSERT INTO ledger_events (
+                sequence, event_type, entity_kind, entity_id, created_at,
+                payload_json, previous_mac, event_mac
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                sequence,
+                entry.event_type,
+                entry.entity_kind,
+                entry.entity_id,
+                created_at,
+                payload_json,
+                previous_mac,
+                event_mac,
+            ),
+        )
         return LedgerEvent(
             sequence=sequence,
-            event_type=event_type,
-            entity_kind=entity_kind,
-            entity_id=entity_id,
+            event_type=entry.event_type,
+            entity_kind=entry.entity_kind,
+            entity_id=entry.entity_id,
             created_at=created_at,
             payload=cast(dict[str, Any], json.loads(payload_json)),
             previous_mac=previous_mac,

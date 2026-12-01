@@ -1174,27 +1174,27 @@ class AgentService:
         return proposal.get("state") in ("SUBMITTED", "TERMINAL", "DECLINED")
 
     async def daemon_identity(self) -> dict | None:
-        """daemon 签名公钥（验证 DecisionReceiptV1）；进程内缓存。
+        """Read the daemon signing key and current generation.
 
         信任锚：daemon socket 的本机 UID/组隔离；公钥本身无需保密。
         """
         if self._daemon_client is None:
             return None
-        cached = getattr(self, "_daemon_identity_cache", None)
-        if cached is not None:
-            return cached
         try:
-            identity = await asyncio.to_thread(self._daemon_client.daemon_identity)
+            return await asyncio.to_thread(self._daemon_client.daemon_identity)
         except Exception:  # noqa: BLE001 - 取不到即无法验证（fail closed）
             return None
-        self._daemon_identity_cache = identity
-        return identity
 
     def approval_request(self, request_id: str) -> ApprovalRequestV2 | None:
         return self._broker.get_request(request_id)
 
     async def _validate_decision_receipt(
-        self, receipt_data: dict, card: ApprovalRequestV2, expected_decision: str
+        self,
+        receipt_data: dict,
+        card: ApprovalRequestV2,
+        expected_decision: str,
+        *,
+        historical: bool = False,
     ) -> tuple[DecisionReceiptV1 | None, str]:
         from rosclaw.agentd.operator_socket import display_hash_for
 
@@ -1209,7 +1209,9 @@ class AgentService:
             return None, "daemon identity unavailable — cannot verify receipt"
         if receipt.daemon_key_id != str(identity.get("daemon_key_id", "")):
             return None, "receipt signed by an unknown daemon key"
-        if receipt.daemon_instance_id != str(identity.get("daemon_instance_id", "")):
+        if not historical and receipt.daemon_instance_id != str(
+            identity.get("daemon_instance_id", "")
+        ):
             return None, "receipt belongs to a different daemon generation"
         if not receipt.verify_signature(str(identity.get("public_key_pem", ""))):
             return None, "receipt signature invalid"
@@ -1264,7 +1266,9 @@ class AgentService:
 
         from rosclaw.daemon.client import DaemonClientError
 
-        receipt, error = await self._validate_decision_receipt(receipt_data, card, "ACCEPT")
+        receipt, error = await self._validate_decision_receipt(
+            receipt_data, card, "ACCEPT", historical=True
+        )
         if receipt is None:
             return None, error
         if self._daemon_client is None or not card.daemon_action_id:
