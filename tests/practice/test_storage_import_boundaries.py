@@ -28,6 +28,7 @@ def _common_source():
     return r"""
 import importlib
 import os
+import random  # Initialize the stdlib RNG before installing the device I/O audit hook.
 from pathlib import Path
 import sys
 
