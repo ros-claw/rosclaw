@@ -1,0 +1,108 @@
+"""Exercise the MCP/Unix-socket action lifecycle with a local SHADOW executor."""
+
+from __future__ import annotations
+
+import asyncio
+import threading
+from types import SimpleNamespace
+
+import pytest
+
+from rosclaw.daemon.client import DaemonClient, DaemonUnavailableError
+from rosclaw.daemon.server import RosclawDaemon
+from rosclaw.daemon.service import DaemonControlPlane
+from rosclaw.mcp.adapters.runtime_client import RuntimeClient
+from rosclaw.mcp.schemas.common import MCPError
+
+
+@pytest.fixture
+def shadow_boundary(tmp_path, monkeypatch):
+    monkeypatch.delenv("ROSCLAW_AGENT_SESSION", raising=False)
+    released = threading.Event()
+    dispatched = []
+
+    def submit(action):
+        dispatched.append(action.action_id)
+        released.wait(timeout=4)
+        return {"action_id": action.action_id, "final_state": "COMPLETED"}
+
+    def reject(action, *, state, **_kwargs):
+        return SimpleNamespace(to_dict=lambda: {"final_state": state.value})
+
+    runtime = SimpleNamespace(
+        submit_action=submit,
+        action_gateway=SimpleNamespace(reject=reject),
+        request_emergency_stop=lambda *_args, **_kwargs: released.set(),
+        stop=released.set,
+    )
+    service = DaemonControlPlane(runtime=runtime)
+    socket_path = tmp_path / "daemon.sock"
+    daemon = RosclawDaemon(service=service, socket_path=socket_path)
+    daemon.start()
+    client = DaemonClient(socket_path=socket_path)
+    facade = RuntimeClient(
+        project_root=tmp_path, robot_id="fixture", runtime_profile={}, daemon_client=client
+    )
+    try:
+        yield facade, client, released, dispatched
+    finally:
+        released.set()
+        daemon.stop()
+
+
+async def _submit(facade, **kwargs):
+    return await facade.request_action(
+        capability_id="fixture.shadow",
+        body_snapshot_hash="sha256:fixture",
+        arguments={},
+        wait_timeout_sec=0.03,
+        **kwargs,
+    )
+
+
+async def test_short_shadow_wait_returns_same_ticket_and_renews_without_polling(
+    shadow_boundary, monkeypatch
+):
+    facade, daemon, released, dispatched = shadow_boundary
+    build_action = facade._build_action
+
+    def short_lease(**kwargs):
+        action, mode = build_action(**kwargs)
+        action.lease_ttl_ms = 500
+        action.renew_interval_ms = 100
+        return action, mode
+
+    monkeypatch.setattr(facade, "_build_action", short_lease)
+    ticket = await _submit(facade)
+    assert ticket["state"] in {"QUEUED", "RUNNING"}
+    action_id = ticket["action_id"]
+    await asyncio.sleep(0.8)
+    status = daemon.call("action.status", {"action_id": action_id})
+    assert status["state"] == "RUNNING"
+    assert status["action_lease"]["last_renewed_at"] > ticket["action_lease"]["last_renewed_at"]
+
+    released.set()
+    final = await asyncio.to_thread(daemon.wait_for_action, action_id, timeout_sec=2)
+    assert final["receipt"]["final_state"] == "COMPLETED"
+    assert dispatched == [action_id]
+    async with asyncio.timeout(2):
+        while daemon.get_session(ticket["session_id"])["session"]["state"] != "CLOSED":
+            await asyncio.sleep(0.02)
+    await facade.aclose()
+
+
+async def test_lost_create_ack_closes_new_session_without_dispatch(shadow_boundary, monkeypatch):
+    facade, daemon, _released, dispatched = shadow_boundary
+    create = daemon.create_session
+    session_ids = []
+
+    def lose_ack(**kwargs):
+        response = create(**kwargs)
+        session_ids.append(response["session"]["session_id"])
+        raise DaemonUnavailableError("DAEMON_UNAVAILABLE", "injected lost session response")
+
+    monkeypatch.setattr(daemon, "create_session", lose_ack)
+    with pytest.raises(MCPError, match="injected lost session response"):
+        await _submit(facade)
+    assert daemon.get_session(session_ids[0])["session"]["state"] == "CLOSED"
+    assert dispatched == []

@@ -8,12 +8,13 @@ import logging
 import os
 import uuid
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, NoReturn
 
 from rosclaw.body.registry import BodyRegistryManager
 from rosclaw.body.resolver import BodyResolver
+from rosclaw.daemon.client import DaemonRequestError
 from rosclaw.firstboot.workspace import get_rosclaw_home
 from rosclaw.mcp.adapters.memory_client import MemoryClient
 from rosclaw.mcp.adapters.practice_client import PracticeClient
@@ -53,6 +54,7 @@ class RuntimeClient:
         fixture_mode: bool = False,
         daemon_client: Any | None = None,
         operator_confirm: Any | None = None,
+        supervise_shadow: bool = True,
     ):
         self.project_root = project_root
         self.robot_id = robot_id or "rosclaw_default"
@@ -64,6 +66,8 @@ class RuntimeClient:
             daemon_client = DaemonClient()
         self._daemon_client = daemon_client
         self._operator_confirm = operator_confirm
+        self._supervise_shadow = supervise_shadow
+        self._shadow_supervisors: dict[str, asyncio.Task[None]] = {}
         self._runtime: Any | None = None
         self._runtime_error: str | None = None
         self._adapter_cache: dict[str, Any] | None = None
@@ -771,7 +775,11 @@ class RuntimeClient:
             timeout_sec=timeout_sec,
         )
         managed_session = action.session_id == action.action_id
-        session_created = False
+        # Only a freshly generated ID can be owned before the daemon acknowledges
+        # creation. A caller-provided ID may already name a live Session.
+        session_created = (
+            managed_session and not action_id and not os.environ.get("ROSCLAW_AGENT_SESSION")
+        )
         try:
             session_ttl_ms = min(
                 3_600_000,
@@ -790,11 +798,19 @@ class RuntimeClient:
             ticket = await asyncio.to_thread(self._daemon_client.request_action, action)
             result = ticket
             if wait_timeout_sec > 0:
-                result = await asyncio.to_thread(
-                    self._daemon_client.wait_for_action,
-                    action.action_id,
-                    timeout_sec=wait_timeout_sec,
-                )
+                try:
+                    result = await asyncio.to_thread(
+                        self._daemon_client.wait_for_action,
+                        action.action_id,
+                        timeout_sec=wait_timeout_sec,
+                    )
+                except DaemonRequestError as exc:
+                    if (
+                        mode.value != "SHADOW"
+                        or not self._supervise_shadow
+                        or exc.code != "ACTION_WAIT_TIMEOUT"
+                    ):
+                        raise
         except asyncio.CancelledError:
             # Cancelling to_thread does not stop its synchronous lease-renewal
             # wait. Close only the ephemeral Session owned by this call; the
@@ -850,7 +866,73 @@ class RuntimeClient:
                     action.session_id,
                     exc,
                 )
+        if (
+            managed_session
+            and mode.value == "SHADOW"
+            and result.get("state") in {"QUEUED", "RUNNING"}
+            and self._supervise_shadow
+            and isinstance(result.get("action_lease"), dict)
+            and action.action_id not in self._shadow_supervisors
+        ):
+            self._shadow_supervisors[action.action_id] = asyncio.create_task(
+                self._supervise_shadow_action(action)
+            )
         return self._action_result_metadata(result, mode.value)
+
+    async def _supervise_shadow_action(self, action: Any) -> None:
+        """Keep an admitted SHADOW action bounded to the lifetime of this host."""
+        interval = action.renew_interval_ms / 1000.0
+        deadline = asyncio.get_running_loop().time() + max(
+            0.0, (action.deadline_at - datetime.now(UTC)).total_seconds()
+        )
+        close_reason = "shadow_supervision_ended"
+        try:
+            while asyncio.get_running_loop().time() < deadline:
+                try:
+                    await asyncio.to_thread(
+                        self._daemon_client.renew_action_lease, action.action_id, action.session_id
+                    )
+                except DaemonRequestError as exc:
+                    if exc.code == "ACTION_NOT_ACTIVE":
+                        close_reason = "action_finished"
+                        return
+                    raise
+                remaining = deadline - asyncio.get_running_loop().time()
+                await asyncio.sleep(max(0.0, min(interval, remaining)))
+            # The daemon owns deadline enforcement and the resulting receipt.
+            return
+        except Exception as exc:
+            logger.warning("SHADOW supervision ended for %s: %s", action.action_id, exc)
+        finally:
+            self._shadow_supervisors.pop(action.action_id, None)
+            # Closing a Session at its deadline can race the daemon's deadline
+            # watchdog and hide the real terminal reason.
+            if asyncio.get_running_loop().time() < deadline:
+                await self._close_shadow_session(action.session_id, close_reason)
+
+    async def _close_shadow_session(self, session_id: str, reason: str) -> None:
+        from anyio import CancelScope
+
+        with CancelScope(shield=True):
+            try:
+                await asyncio.to_thread(
+                    self._daemon_client.close_session, session_id, reason=reason
+                )
+            except Exception as exc:
+                logger.warning("Could not close SHADOW session %s: %s", session_id, exc)
+
+    async def aclose(self) -> None:
+        """End SHADOW supervision when the owning MCP server exits."""
+        pending = tuple(self._shadow_supervisors.items())
+        for _, task in pending:
+            task.cancel()
+        if pending:
+            await asyncio.gather(*(task for _, task in pending), return_exceptions=True)
+            # A task can be cancelled before its coroutine starts.
+            for session_id, task in pending:
+                if self._shadow_supervisors.get(session_id) is task:
+                    self._shadow_supervisors.pop(session_id)
+                    await self._close_shadow_session(session_id, "shadow_host_closed")
 
     def prepare_operator_action(
         self,
