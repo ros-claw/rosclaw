@@ -181,7 +181,7 @@ class RuntimeConfig:
     # from the legacy flat fields"; an explicitly passed model always wins.
     knowledge: Any = None  # rosclaw.config.KnowledgeConfig | dict | None
     evolution: Any = None  # rosclaw.config.EvolutionConfig | dict | None
-    # Persist all EventBus events to ~/.rosclaw/events/live.jsonl for dashboard tail
+    # Project EventBus events to ~/.rosclaw/events/live.jsonl for dashboard tail
     enable_event_persistence: bool = True
     # Structured ROSClaw Trace. Model/tool I/O is redacted by default.
     enable_tracing: bool = True
@@ -339,13 +339,6 @@ class Runtime(LifecycleMixin):
 
         # Initialize EventBus subscriptions for internal coordination
         self._setup_internal_subscriptions()
-
-        # Attach persistent JSONL sink so dashboards can tail live events
-        if self.config.enable_event_persistence:
-            from rosclaw.core.event_sink import JsonlEventSink
-
-            self._event_sink = JsonlEventSink(home=workspace_home)
-            self._event_sink.attach(self.event_bus)
 
         # Trace persistence has its own bounded writer thread: observation
         # cannot block a provider, sandbox, or robot-control call.
@@ -896,6 +889,16 @@ class Runtime(LifecycleMixin):
                 self._sandbox.execute_action,
             )
 
+        if self.config.enable_event_persistence:
+            try:
+                from rosclaw.core.event_sink import JsonlEventSink
+
+                self._event_sink = JsonlEventSink(home=workspace_home)
+                self._event_sink.attach(self.event_bus)
+            except Exception as exc:
+                logger.warning("Dashboard event persistence unavailable: %s", exc)
+                self._event_sink = None
+
         if self._receipt_projector is not None:
             try:
                 self._receipt_projector.subscribe()
@@ -1124,9 +1127,8 @@ class Runtime(LifecycleMixin):
     def _do_stop(self) -> None:
         """Stop all modules gracefully."""
         logger.info("Shutting down...")
-        if self._event_sink is not None:
-            self._event_sink.close()
-            self._event_sink = None
+        if self._event_sink is not None and not self._event_sink.close():
+            logger.warning("Dashboard event persistence still has a write in progress")
         # PR-DF-16B: drain + stop the distillation worker first.
         if self._memory_distillation is not None:
             try:
@@ -3796,6 +3798,7 @@ class Runtime(LifecycleMixin):
             "event_bus": {
                 "topics": self.event_bus.topics,
                 "history_size": len(self.event_bus._event_history),
+                "persistence": self._event_sink.status() if self._event_sink is not None else None,
             },
             "modules": {
                 "firewall": self._firewall is not None,

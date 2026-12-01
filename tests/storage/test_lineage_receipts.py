@@ -6,6 +6,7 @@ import threading
 import time
 
 from rosclaw.core.event_bus import Event, EventBus
+from rosclaw.core.event_sink import JsonlEventSink
 from rosclaw.core.event_topics import EventTopics
 from rosclaw.core.runtime import Runtime, RuntimeConfig
 from rosclaw.daemon.ledger import DaemonLedger
@@ -140,21 +141,30 @@ def test_action_gateway_returns_receipt_while_projection_is_blocked():
     assert store.count("execution_receipts", {"action_id": action.action_id}) == 1
 
 
-def test_daemon_persists_terminal_receipt_and_latches_stop_with_blocked_index(tmp_path):
-    entered = threading.Event()
+def test_daemon_persists_terminal_and_stop_receipts_with_blocked_optional_writers(tmp_path):
+    index_entered = threading.Event()
+    dashboard_entered = threading.Event()
     release = threading.Event()
 
     class SlowIndex(InMemoryStructuredStore):
         def insert(self, table, record):
-            entered.set()
+            index_entered.set()
             assert release.wait(5)
             return super().insert(table, record)
+
+    class SlowDashboard(JsonlEventSink):
+        def _write(self, record):
+            dashboard_entered.set()
+            assert release.wait(5)
+            super()._write(record)
 
     bus = EventBus()
     store = SlowIndex()
     store.connect()
     projector = ReceiptProjector(bus, store)
     projector.subscribe()
+    dashboard = SlowDashboard(home=tmp_path)
+    dashboard.attach(bus)
     runtime = Runtime(RuntimeConfig(robot_id="fixture"), event_bus=bus)
     peer = PeerCredentials(pid=os.getpid(), uid=os.geteuid(), gid=os.getegid())
     action = ActionEnvelope(
@@ -174,7 +184,8 @@ def test_daemon_persists_terminal_receipt_and_latches_stop_with_blocked_index(tm
         service.start()
         try:
             service.request_action(action, peer)
-            assert entered.wait(2)
+            assert index_entered.wait(2)
+            assert dashboard_entered.wait(2)
             deadline = time.monotonic() + 1
             while time.monotonic() < deadline:
                 status = service.get_action_status(action.action_id, peer)
@@ -191,11 +202,15 @@ def test_daemon_persists_terminal_receipt_and_latches_stop_with_blocked_index(tm
             )
             assert runtime.emergency_stop_latched
             assert stop["physical_stop_observed"] is False
+            assert stop["ledger_recorded"] is True
+            stop_events = ledger.events(entity_kind="EMERGENCY_STOP", entity_id=stop["request_id"])
+            assert len(stop_events) == 1
             assert store.count("execution_receipts", {}) == 0
         finally:
             release.set()
             service.close()
             projector.unsubscribe()
+            dashboard.close()
 
 
 def test_receipt_projection_reports_queue_overflow_and_bounded_shutdown():
