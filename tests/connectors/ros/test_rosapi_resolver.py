@@ -124,3 +124,21 @@ def test_profile_helpers():
     )
     assert p.service("nodes") == "/rosapi/nodes"
     assert p.service_type("nodes") == "rosapi_msgs/srv/nodes"
+
+
+@pytest.mark.parametrize("error", ["service timeout", "service permission denied"])
+def test_transport_failure_does_not_identify_ros1(error):
+    transport = MockTransport()
+    for _ in range(3):
+        transport.queue_response(RosTransportResult(ok=False, error=error))
+    with pytest.raises(RosApiDetectionError, match=error):
+        RosApiResolver(transport).resolve()
+
+
+def test_missing_version_service_requires_positive_ros1_distro_evidence():
+    transport = MockTransport()
+    for _ in range(2):
+        transport.queue_response(RosTransportResult(ok=False, error="service not found"))
+    transport.queue_response(RosTransportResult(ok=False, error="service timeout"))
+    with pytest.raises(RosApiDetectionError):
+        RosApiResolver(transport).resolve()
