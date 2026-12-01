@@ -690,7 +690,13 @@ class DaemonControlPlane:
                 "PROPOSAL_NOT_PENDING",
                 f"Proposal is no longer pending ({proposal.state.value})",
             )
-        return {"challenge": self._operator_challenge_for(proposal).payload()}
+        return {
+            "challenge": self._operator_challenge_for(proposal).payload(),
+            "action_timing": {
+                "deadline_at": _iso(proposal.action.deadline_at),
+                "verification_timeout_sec": proposal.action.verification_policy.timeout_sec,
+            },
+        }
 
     def _require_operator_reader(self, peer: PeerCredentials, operation: str) -> None:
         """daemon 管理员或已登记且 active 的 operator UID（P0-4.1）。"""

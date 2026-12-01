@@ -217,8 +217,13 @@ def test_daemon_challenge_hash_matches_agentd_projected_card_id(tmp_path: Path) 
                 "mission_id": "mission-real",
             },
         )["proposal"]
-        challenge = service.get_operator_challenge(proposal["request_id"], daemon_peer)["challenge"]
+        approval = service.get_operator_challenge(proposal["request_id"], daemon_peer)
+        challenge = approval["challenge"]
 
+    assert approval["action_timing"] == {
+        "deadline_at": proposal["deadline_at"],
+        "verification_timeout_sec": 2.0,
+    }
     assert challenge["agent_request_id"] == "appr-agentd-projected-card"
     assert challenge["display_hash"] == compute_display_hash(
         request_id="appr-agentd-projected-card",

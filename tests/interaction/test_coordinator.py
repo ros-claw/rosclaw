@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import UTC, datetime
 from types import SimpleNamespace
 from typing import Any
 
@@ -9,6 +10,7 @@ import pytest
 
 from rosclaw.interaction import InteractionClient, InteractionCoordinator
 from rosclaw.interaction.capability_detection import detect_interaction_capabilities
+from rosclaw.kernel import ActionEnvelope, ExecutionMode, VerificationPolicy
 
 
 class FakeBackend:
@@ -94,10 +96,22 @@ def test_capability_detection_uses_negotiated_capabilities() -> None:
 async def test_accept_dispatches_and_redacts_internal_control_plane_fields() -> None:
     backend = FakeBackend()
     context = FakeContext()
+    action = ActionEnvelope(
+        action_id="action-1",
+        actor_id="fixture",
+        agent_framework="mcp",
+        session_id="session-1",
+        body_id="fixture",
+        capability_id="navigation.navigate_to_pose",
+        arguments={},
+        execution_mode=ExecutionMode.REAL,
+        deadline_at=datetime(2030, 1, 2, 3, 4, 5, tzinfo=UTC),
+        verification_policy=VerificationPolicy(timeout_sec=12.5),
+    )
     result = await InteractionCoordinator(InteractionClient(backend)).complete_prepared(
         context,
-        prepared_action=object(),
-        approval_request=_approval(),
+        prepared_action=SimpleNamespace(action=action),
+        approval_request={**_approval(), "deadline_at": "2031-01-01T00:00:00Z"},
     )
     assert result["state"] == "QUEUED"
     assert result["interaction"]["decision"] == "CONFIRMED"
@@ -106,6 +120,8 @@ async def test_accept_dispatches_and_redacts_internal_control_plane_fields() -> 
     assert backend.confirmed == 1
     assert context.progress == [0.1, 0.5, 1.0]
     assert "Move robot" in context.messages[0]
+    assert "Total action deadline: 2030-01-02T03:04:05Z" in context.messages[0]
+    assert "Verification timeout: 12.5 s" in context.messages[0]
 
 
 @pytest.mark.asyncio

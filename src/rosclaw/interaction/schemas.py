@@ -54,10 +54,19 @@ class ActionDisplay(BaseModel):
             **data,
         )
 
-    def render_text(self) -> str:
+    def render_text(
+        self,
+        *,
+        deadline_at: str | None = None,
+        verification_timeout_sec: float | None = None,
+    ) -> str:
         """Render a compact confirmation card for MCP clients."""
 
         lines = [self.title, self.summary, f"Risk: {self.risk_tier}"]
+        if deadline_at is not None:
+            lines.append(f"Total action deadline: {deadline_at}")
+        if verification_timeout_sec is not None:
+            lines.append(f"Verification timeout: {verification_timeout_sec:g} s")
         if self.body:
             lines.append(f"Action: {self.body}")
         for label, values in (

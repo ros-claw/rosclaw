@@ -288,6 +288,7 @@ class OperatorDaemon:
         # P0-1：真实前台 Y/N。tty 的回答就是决定（params.approve 仅是
         # 调用方意图；超时/EOF/N 一律 deny）。
         if self._require_human_presence:
+            timing = challenge_raw.get("action_timing") or {}
             prompt = render_card(
                 title=str(card.get("title", proposal_id)),
                 summary=str(card.get("summary", "")),
@@ -298,6 +299,8 @@ class OperatorDaemon:
                 display_hash=challenge.display_hash,
                 challenge_nonce=challenge.challenge_nonce,
                 expires_at=challenge.expires_at,
+                deadline_at=timing.get("deadline_at"),
+                verification_timeout_sec=timing.get("verification_timeout_sec"),
             )
             answer = await asyncio.to_thread(confirm_on_requester_tty, peer_pid, prompt)
             if answer.decision is None:

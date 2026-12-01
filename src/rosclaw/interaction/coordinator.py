@@ -13,6 +13,7 @@ from rosclaw.interaction.capability_detection import (
 )
 from rosclaw.interaction.client import InteractionClient
 from rosclaw.interaction.schemas import ActionDisplay
+from rosclaw.kernel import ActionEnvelope
 
 _PRIVATE_RESULT_KEYS = {
     "action_intent_hash",
@@ -96,7 +97,16 @@ class InteractionCoordinator:
 
         await self._progress(ctx, 0.1, "Waiting for operator confirmation")
         try:
-            decision = await request_form_confirmation(ctx, message=display.render_text())
+            action = getattr(prepared_action, "action", None)
+            timing = {}
+            if isinstance(action, ActionEnvelope):
+                # The intent hash covers these envelope fields. Render them
+                # from the action submitted for confirmation.
+                timing = {
+                    "deadline_at": action.to_dict()["deadline_at"],
+                    "verification_timeout_sec": action.verification_policy.timeout_sec,
+                }
+            decision = await request_form_confirmation(ctx, message=display.render_text(**timing))
             if decision != "accept":
                 return {
                     "ok": False,
