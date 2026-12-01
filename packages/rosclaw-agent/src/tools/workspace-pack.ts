@@ -21,7 +21,7 @@ import {
 	appendFileSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, realpathSync, writeFileSync,
 } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join, resolve, sep } from "node:path";
+import { basename, dirname, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { Type } from "@earendil-works/pi-ai";
@@ -117,6 +117,21 @@ function containsPath(directory: string, path: string): boolean {
 	return path === directory || path.startsWith(directory.endsWith(sep) ? directory : directory + sep);
 }
 
+function canonicalMountPath(path: string): string {
+	const missing: string[] = [];
+	let ancestor = path;
+	for (;;) {
+		try {
+			return join(realpathSync(ancestor), ...missing);
+		} catch (err) {
+			const parent = dirname(ancestor);
+			if ((err as NodeJS.ErrnoException).code !== "ENOENT" || parent === ancestor) throw err;
+			missing.unshift(basename(ancestor));
+			ancestor = parent;
+		}
+	}
+}
+
 function projectDirectory(args: string[], directory: string, protectedPaths: string[]): void {
 	for (const entry of readdirSync(directory, { withFileTypes: true })) {
 		const path = join(directory, entry.name);
@@ -136,7 +151,8 @@ function projectDirectory(args: string[], directory: string, protectedPaths: str
 	}
 }
 
-function sandboxMounts(writeRoots: string[], protectedPaths: string[]): string[] {
+function sandboxMounts(writeRoots: string[], paths: string[]): string[] {
+	const protectedPaths = [...new Set(paths.map(canonicalMountPath))];
 	const projectionParents = new Set<string>();
 	for (const path of protectedPaths) {
 		const entry = lstatSync(path, { throwIfNoEntry: false });

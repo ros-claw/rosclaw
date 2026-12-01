@@ -17,7 +17,7 @@
  */
 
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -181,4 +181,18 @@ test("P0-6: a writable workspace cannot cover private state", async (t) => {
 	assert.ok(out.isError, out.text);
 	assert.match(out.text, /Writable workspace overlaps credential storage/);
 	assert.ok(!existsSync(join(root, "forbidden")));
+});
+
+test("P0-6: writable overlap is rejected through a symlinked state parent", async (t) => {
+	const root = mkdtempSync(join(tmpdir(), "p06-aliased-"));
+	t.after(() => rmSync(root, { recursive: true, force: true }));
+	const workspace = join(root, "workspace");
+	const alias = join(root, "alias");
+	mkdirSync(join(workspace, "state"), { recursive: true });
+	symlinkSync(workspace, alias, "dir");
+	const bash = await makeBash(workspace, join(alias, "state"), "REAL", () => "/usr/bin/bwrap");
+	const out = await run(bash, "touch forbidden");
+	assert.ok(out.isError, out.text);
+	assert.match(out.text, /Writable workspace overlaps credential storage/);
+	assert.ok(!existsSync(join(workspace, "forbidden")));
 });
