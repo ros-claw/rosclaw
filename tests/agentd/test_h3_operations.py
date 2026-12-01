@@ -139,3 +139,41 @@ class TestOperationLifecycle:
         await ops._record_terminal(op["operation_id"], "SUCCEEDED")
         again = ops.get(op["operation_id"])
         assert again["state"] == "CANCELLED"
+
+
+async def test_liveness_sweep_needs_new_progress_to_recover(tmp_path: Path) -> None:
+    from datetime import UTC, datetime, timedelta
+
+    from rosclaw.task_kernel.operation_manager import OperationManager
+
+    conn, kernel = _kernel(tmp_path)
+    task_id = _task(kernel, tmp_path)
+    operations = OperationManager(kernel, conn)
+    await operations.start(
+        task_id=task_id,
+        attempt_id="att_1",
+        kind="process",
+        argv=[sys.executable, "-c", "import time; time.sleep(30)"],
+    )
+    operation_id = conn.execute("SELECT operation_id FROM operations").fetchone()[0]
+    # Let the process finish its initial spawn transition before aging the heartbeat.
+    async with asyncio.timeout(3):
+        while operations.get(operation_id)["state"] != "RUNNING":
+            await asyncio.sleep(0.01)
+    try:
+        old = (datetime.now(UTC) - timedelta(seconds=90)).isoformat()
+        conn.execute(
+            "UPDATE operations SET heartbeat_at = ? WHERE operation_id = ?", (old, operation_id)
+        )
+
+        assert await operations.sweep_liveness() == {"degraded": 1, "resumed": 0}
+        assert await operations.sweep_liveness() == {"degraded": 0, "resumed": 0}
+        assert operations.get(operation_id)["heartbeat_at"] == old
+
+        operations.report_progress(operation_id, {"phase": "working"})
+        assert await operations.sweep_liveness() == {"degraded": 0, "resumed": 1}
+        assert operations.get(operation_id)["state"] == "RUNNING"
+    finally:
+        await operations.cancel(operation_id)
+        await operations.close()
+        conn.close()
