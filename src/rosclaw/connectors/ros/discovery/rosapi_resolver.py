@@ -171,10 +171,20 @@ class RosApiResolver:
         )
 
     def _detect_legacy_ros2(self, prefix: str) -> RosApiProfile | None:
-        result = self._transport.call_service(
-            f"{prefix}/service_type", {"service": f"{prefix}/topics"}, timeout_sec=1.0
-        )
-        if not result.ok or _extract_values(result.data).get("type") != "rosapi_msgs/srv/Topics":
+        result = self._transport.call_service(f"{prefix}/topics", {}, timeout_sec=1.0)
+        values = _extract_values(result.data)
+        topics, types = values.get("topics"), values.get("types")
+        if not result.ok or not isinstance(topics, list) or not isinstance(types, list):
+            return None
+        core_topics = {
+            ("/rosout", "rcl_interfaces/msg/Log"),
+            ("/parameter_events", "rcl_interfaces/msg/ParameterEvent"),
+        }
+        if len(topics) != len(types) or not any(
+            (topic, msg_type) in core_topics
+            for topic, msg_type in zip(topics, types, strict=True)
+            if isinstance(topic, str) and isinstance(msg_type, str)
+        ):
             return None
         return RosApiProfile(
             version=RosVersion.ROS2,
