@@ -329,9 +329,16 @@ def test_isolated_install_uses_runtime_python_for_pip(tmp_path: Path):
     ]
 
 
-def test_force_rejects_non_venv_directory(tmp_path: Path):
+def test_force_rejects_non_venv_directory(tmp_path: Path, monkeypatch):
     runtime_path = tmp_path / "not-a-venv"
     runtime_path.mkdir()
+    existing_file = runtime_path / "keep.txt"
+    existing_file.write_text("keep", encoding="utf-8")
+    # Exercise path validation independently of the interpreter on the runner.
+    monkeypatch.setattr(
+        "rosclaw.integrations.lerobot.env_manager.find_python312",
+        lambda preferred: tmp_path / "python3.12",
+    )
 
     with pytest.raises(RuntimeError, match="does not look like a venv"):
         LeRobotEnvManager().create_isolated_env(
@@ -339,3 +346,5 @@ def test_force_rejects_non_venv_directory(tmp_path: Path):
             python_executable=sys.executable,
             force=True,
         )
+
+    assert existing_file.read_text(encoding="utf-8") == "keep"

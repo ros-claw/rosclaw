@@ -252,7 +252,7 @@ def _prepare_server_workspace(tmp_path: Path) -> tuple[Path, Path]:
     return project_root, rosclaw_home
 
 
-async def _exercise_p0_tools(session: ClientSession) -> None:
+async def _exercise_p0_tools(session: ClientSession, *, deferred_approval: bool) -> None:
     """Call every advertised P0 tool, including the receipt-dependent workflow."""
     called: set[str] = set()
     for tool_name, arguments in P0_TOOL_CALLS:
@@ -313,37 +313,39 @@ async def _exercise_p0_tools(session: ClientSession) -> None:
         tool_name="request_guarded_action",
         expected_ok=True,
     )
-    assert guarded_payload["data"]["decision"] == "APPROVAL_PENDING"
+    guarded_data = guarded_payload["data"]
+    assert guarded_data["command_dispatched"] is False
+    assert guarded_payload["usable_for_real_execution"] is False
     assert "permit" not in str(guarded_payload).lower()
     called.add("request_guarded_action")
 
-    proposal = guarded_payload["data"]["proposal"]
-    request_id = proposal["request_id"]
-    status_result = await session.call_tool(
-        "get_approval_status",
-        arguments={"request_id": request_id},
-    )
-    status_payload = _envelope(
-        status_result.content[0].text,
-        tool_name="get_approval_status",
-        expected_ok=True,
-    )
-    assert status_payload["data"]["proposal"]["state"] == "CREATED"
-    assert "challenge_nonce" not in str(status_payload)
-    called.add("get_approval_status")
+    if deferred_approval:
+        assert guarded_data["decision"] == "APPROVAL_PENDING"
+        request_id = guarded_data["proposal"]["request_id"]
+    else:
+        assert guarded_data["decision"] == "APPROVAL_CHANNEL_UNAVAILABLE"
+        assert guarded_data["error_code"] == "REAL_TRANSPORT_REQUIRES_WAIT"
+        assert "proposal" not in guarded_data
+        request_id = "proposal-e2e-nonexistent"
 
-    cancel_result = await session.call_tool(
-        "cancel_approval",
-        arguments={"request_id": request_id},
-    )
-    cancel_payload = _envelope(
-        cancel_result.content[0].text,
-        tool_name="cancel_approval",
-        expected_ok=True,
-    )
-    assert cancel_payload["data"]["proposal"]["state"] == "CANCELLED"
-    assert cancel_payload["data"]["command_dispatched"] is False
-    called.add("cancel_approval")
+    for tool_name, expected_state in (
+        ("get_approval_status", "CREATED"),
+        ("cancel_approval", "CANCELLED"),
+    ):
+        result = await session.call_tool(tool_name, arguments={"request_id": request_id})
+        payload = _envelope(
+            result.content[0].text,
+            tool_name=tool_name,
+            expected_ok=deferred_approval,
+        )
+        if deferred_approval:
+            assert payload["data"]["proposal"]["state"] == expected_state
+            assert "challenge_nonce" not in str(payload)
+            if expected_state == "CANCELLED":
+                assert payload["data"]["command_dispatched"] is False
+        else:
+            assert payload["error"]["code"] == "PROPOSAL_NOT_FOUND"
+        called.add(tool_name)
 
     shadow_result = await session.call_tool(
         "request_action",
@@ -433,7 +435,7 @@ async def test_stdio_smoke(tmp_path: Path) -> None:
             discovered = {t.name for t in tools.tools}
             assert discovered == EXPECTED_TOOLS
 
-            await _exercise_p0_tools(session)
+            await _exercise_p0_tools(session, deferred_approval=True)
     finally:
         await _terminate_process(daemon_proc)
 
@@ -493,7 +495,7 @@ async def test_http_smoke(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> No
     host = "127.0.0.1"
     port = _find_free_port(host)
     project_root, rosclaw_home = _prepare_server_workspace(tmp_path)
-    daemon_proc, _socket_path = await _start_daemon(rosclaw_home)
+    daemon_proc, socket_path = await _start_daemon(rosclaw_home)
     proc = await _start_server(
         "--transport",
         "http",
@@ -521,7 +523,11 @@ async def test_http_smoke(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> No
             discovered = {t.name for t in tools.tools}
             assert discovered == EXPECTED_TOOLS
 
-            await _exercise_p0_tools(session)
+            await _exercise_p0_tools(session, deferred_approval=False)
+
+        status = await asyncio.to_thread(DaemonClient(socket_path=socket_path).get_runtime_status)
+        assert status["operator_proposals"]["total"] == 0
+        assert status["hardware_actions_executed"] == 0
     finally:
         await _terminate_process(proc)
         await _terminate_process(daemon_proc)
