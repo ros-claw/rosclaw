@@ -104,28 +104,27 @@ def test_event_bus_returns_while_dashboard_writer_is_blocked(tmp_path, monkeypat
     assert [json.loads(row)["topic"] for row in rows] == ["robot.emergency_stop"]
 
 
-def test_event_sink_preserves_history_at_archive_capacity(tmp_path) -> None:
-    sink = JsonlEventSink(home=tmp_path, rotate_mb=0.002, max_archives=1)
-    bus = EventBus()
-    sink.attach(bus)
-    try:
-        for index in range(3):
-            bus.publish(Event(f"test.{index}", {"blob": "x" * 1100}, event_id=f"record-{index}"))
-        assert sink.flush(2)
-        status = sink.status()
-        assert status["completed"] == 2
-        assert status["failed"] == 1
-        assert status["last_failure"] == {
-            "job_id": "record-2",
-            "reason": "EventArchiveCapacityError",
-        }
-        events = tmp_path / "events"
-        assert (
-            json.loads((events / "live.jsonl.001").read_text(encoding="utf-8"))["topic"] == "test.0"
-        )
-        assert json.loads((events / "live.jsonl").read_text(encoding="utf-8"))["topic"] == "test.1"
-    finally:
-        sink.close()
+def test_event_sink_keeps_recent_archives_and_continues_after_restart(tmp_path) -> None:
+    for indices in (range(4), range(4, 6)):
+        sink = JsonlEventSink(home=tmp_path, rotate_mb=0.002, max_archives=2)
+        bus = EventBus()
+        sink.attach(bus)
+        try:
+            for index in indices:
+                bus.publish(Event(f"test.{index}", {"blob": "x" * 1100}))
+            assert sink.flush(2)
+            assert sink.status()["completed"] == len(indices)
+            assert sink.status()["failed"] == 0
+        finally:
+            sink.close()
+
+    events = tmp_path / "events"
+    archives = sorted(events.glob("live.jsonl.[0-9]*"))
+    assert [json.loads(path.read_text(encoding="utf-8"))["topic"] for path in archives] == [
+        "test.3",
+        "test.4",
+    ]
+    assert json.loads((events / "live.jsonl").read_text(encoding="utf-8"))["topic"] == "test.5"
 
 
 def test_partial_dashboard_write_is_reported_and_next_record_is_readable(

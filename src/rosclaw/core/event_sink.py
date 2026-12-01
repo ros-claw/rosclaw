@@ -12,16 +12,14 @@ import math
 from pathlib import Path
 from typing import Any
 
+from filelock import FileLock
+
 from rosclaw.core.event_bus import Event, EventBus
 from rosclaw.core.immutable import freeze
 from rosclaw.core.postprocessing import PostprocessingWorker
 from rosclaw.firstboot.workspace import resolve_home
 
 logger = logging.getLogger("rosclaw.core.event_sink")
-
-
-class EventArchiveCapacityError(RuntimeError):
-    """The configured dashboard archive slots are full."""
 
 
 def _summary_text(value: Any, limit: int = 256) -> str | int | float | bool | None:
@@ -37,7 +35,7 @@ class JsonlEventSink:
         home: ROSClaw workspace root. Defaults to ``ROSCLAW_HOME`` or ``~/.rosclaw``.
         filename: Name of the JSONL file inside ``home/events/``.
         rotate_mb: Rotate the file when it exceeds this size.
-        max_archives: Stop appending when the rotation slots are full.
+        max_archives: Number of recent rotated files to retain.
         queue_capacity: Maximum waiting records in addition to one active write.
     """
 
@@ -67,6 +65,8 @@ class JsonlEventSink:
         self._home = resolve_home(str(home) if home else None)
         self._events_dir = self._home / "events"
         self._path = self._events_dir / filename_value
+        self._archive_prefix = self._path.with_suffix(".jsonl").name + "."
+        self._write_lock = FileLock(self._events_dir / f".{self._archive_prefix}lock", timeout=0.25)
         self._rotate_bytes = int(rotate_mb * 1024 * 1024)
         self._max_record_bytes = int(max_record_mb * 1024 * 1024)
         self._max_archives = max_archives
@@ -77,12 +77,17 @@ class JsonlEventSink:
         )
 
     def _rotate(self) -> None:
-        for suffix in range(1, self._max_archives + 1):
-            rotated = self._path.with_suffix(f".jsonl.{suffix:03d}")
-            if not rotated.exists():
-                self._path.rename(rotated)
-                return
-        raise EventArchiveCapacityError("Dashboard event archive capacity reached")
+        archives = []
+        for path in self._events_dir.iterdir():
+            suffix = path.name.removeprefix(self._archive_prefix)
+            if suffix != path.name and suffix.isascii() and suffix.isdecimal():
+                archives.append((int(suffix), path))
+        archives.sort()
+        sequence = archives[-1][0] + 1 if archives else 1
+        excess = max(0, len(archives) - self._max_archives + 1)
+        for _, oldest in archives[:excess]:
+            oldest.unlink()
+        self._path.rename(self._events_dir / f"{self._archive_prefix}{sequence:03d}")
 
     def _write(self, record: dict[str, Any]) -> None:
         line = json.dumps(record, ensure_ascii=False, default=str)
@@ -133,6 +138,10 @@ class JsonlEventSink:
             )
 
         self._events_dir.mkdir(parents=True, exist_ok=True)
+        with self._write_lock:
+            self._append(line, encoded_size)
+
+    def _append(self, line: str, encoded_size: int) -> None:
         if self._rotate_bytes and self._path.exists():
             size = self._path.stat().st_size
             encoded_size += int(self._needs_record_separator)
