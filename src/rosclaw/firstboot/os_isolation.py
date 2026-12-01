@@ -25,10 +25,16 @@ _BWRAP_SMOKE_TIMEOUT_S = 5.0
 def _bwrap_smoke(bwrap_path: str) -> tuple[bool, str]:
     """真实 smoke：present 不等于 usable——云 VM 常见 user namespace
     受限（bwrap 装了但 --unshare-all 直接失败）。"""
+    command = [bwrap_path, "--unshare-all"]
+    # true is normally dynamic and /bin can be an /usr symlink. Mount both
+    # the command and its system loader inside the isolated namespace.
+    for directory in ("/usr", "/bin", "/lib", "/lib64", "/lib32"):
+        if Path(directory).is_dir():
+            command.extend(("--ro-bind", directory, directory))
+    true_binary = "/usr/bin/true" if Path("/usr/bin/true").is_file() else "/bin/true"
     try:
         proc = subprocess.run(
-            [bwrap_path, "--unshare-all", "--ro-bind", "/usr", "/usr",
-             "--", "true"],
+            [*command, "--", true_binary],
             capture_output=True, text=True, timeout=_BWRAP_SMOKE_TIMEOUT_S,
         )
     except subprocess.TimeoutExpired:

@@ -956,18 +956,33 @@ class TestProductJourney:
         # 用户路径就是直接 chat；Operator 初始化必须在 TUI 内单键完成。
         # 七审 PR-SEVEN-7：journey 运行期间源码 checkout 改名隐藏——
         # 安装产物若偷偷引用仓库路径，旅程必然失败。
+        (tmp_path / "journey-scope.json").write_text(
+            json.dumps(self._journey_scope, indent=1), encoding="utf-8"
+        )
         try:
             with _hidden_source_checkout():
                 assert not REPO.exists(), "源码 checkout 隐藏失败"
                 self._run_journey(rosclaw, env, home, fake)
-        except BaseException:
-            self._dump_failure_state(home)
+        except BaseException as exc:
+            with contextlib.suppress(Exception):
+                self._dump_failure_state(home)
+            with contextlib.suppress(OSError):
+                (tmp_path / "sanitized_assertions.json").write_text(
+                    json.dumps(
+                        {
+                            "schema_version": "rosclaw.journey_evidence.v2",
+                            "result": "failed",
+                            "failure_type": type(exc).__name__,
+                            "verdicts": getattr(self, "_journey_verdicts", {}),
+                            "journey_scope": self._journey_scope,
+                        },
+                        indent=1,
+                    ),
+                    encoding="utf-8",
+                )
             raise
         finally:
             fake.close()
-        (tmp_path / "journey-scope.json").write_text(
-            json.dumps(self._journey_scope, indent=1), encoding="utf-8"
-        )
 
     def test_journey_b_ask_every_time(self, tmp_path: Path) -> None:
         """七审 PR-SEVEN-7 Journey B：SIM ask-every-time——
@@ -1704,7 +1719,12 @@ class TestProductJourney:
             # 探测单源 = os_isolation.probe_os_isolation（功能 smoke，
             # 不是 which——本机 bwrap 装了但 RTM_NEWADDR 被拒）。
             # （模块级 import——journey 运行期间源码 checkout 隐藏。）
-            if not probe_os_isolation()["isolation_ready"]:
+            installed_probe = json.loads(
+                (home / "agent" / "os-isolation.json").read_text(encoding="utf-8")
+            )
+            isolation_ready = installed_probe["isolation_ready"]
+            assert isolation_ready is probe_os_isolation()["isolation_ready"]
+            if not isolation_ready:
                 # W06 §10.2：文案如实（宿主执行 + 进程内
                 # provenance），一次性显示。
                 session.expect("本机无 OS 隔离".encode(), timeout=30)
@@ -1734,7 +1754,7 @@ class TestProductJourney:
             # 执行，不弹批准卡——R1-a 的降级确认卡退役（REAL/SHADOW
             # fail closed 不变）。降级主机上结果带 TOOL_LAYER_ONLY
             # 诚实标记。
-            if not probe_os_isolation()["isolation_ready"]:
+            if not isolation_ready:
                 self._journey_verdicts["sim_shell_auto_no_card"] = True
             # PR-H1：Native 直接完成（不委派）——同一 session 的工具执行。
             session.expect("已直接完成日志总结".encode(), timeout=180)

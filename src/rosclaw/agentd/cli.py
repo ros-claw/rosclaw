@@ -618,6 +618,10 @@ def _chat_pi(home: Path, args: argparse.Namespace) -> int:
     except SystemExit as exc:
         print(str(exc), file=sys.stderr)
         return 2
+    from rosclaw.firstboot.os_isolation import probe_and_persist
+
+    # Native consumes this same functional probe before showing its first screen.
+    probe_and_persist(home)
     node, entry = runtime
     config = load_agent_config(home / "config.yaml")
     # P0-7（0827 审计·真实 K3 复验实证）：retry 预算只在 setup 写
