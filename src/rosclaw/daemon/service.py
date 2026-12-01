@@ -2424,6 +2424,35 @@ class DaemonControlPlane:
         for job in running:
             self._stop_overridden_action(job)
 
+        get_driver = getattr(self.runtime, "get_driver", None)
+        if not callable(get_driver):
+            return
+        with self._lock:
+            if (
+                not self._running
+                or self._supervision_state is not SupervisionState.ARMED
+                or self._ledger_write_failed
+            ):
+                return
+            for job in self._jobs.values():
+                action = job.action
+                if (
+                    action.execution_mode is not ExecutionMode.REAL
+                    or job.state != "RUNNING"
+                    or job.terminal_override is not None
+                    or job.cancel_requested
+                ):
+                    continue
+                checked_at = time.monotonic()
+                if checked_at >= job.lease_expires_monotonic or (
+                    action.deadline_at is not None and datetime.now(UTC) >= action.deadline_at
+                ):
+                    continue
+                driver = get_driver(action.capability_id)
+                report = getattr(driver, "report_action_supervision", None)
+                if callable(report):
+                    report(action.action_id, checked_at)
+
     def _handle_lost_session(self, session: AgentSession) -> None:
         try:
             revoked = self.permits.revoke_session(

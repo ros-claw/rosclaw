@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import math
 import os
 import stat
+import struct
 import subprocess
 import tempfile
 import threading
@@ -775,6 +777,7 @@ class _LimoNavigationStopError(RuntimeError):
 class _LimoNavigationProcess:
     action_id: str
     process: subprocess.Popen[str]
+    supervision_fd: int | None = None
     stop_requested_at: float | None = None
     scoped_cancel: bool = False
 
@@ -897,6 +900,22 @@ class LimoNavigationExecutor(_LimoFixedWorkerExecutor):
         worker.process.terminate()
         return True
 
+    def report_action_supervision(self, action_id: str, checked_at: float) -> None:
+        """Forward the daemon's latest safety check to its exact active worker."""
+        with self._worker_lock:
+            worker = self._active_worker
+            if (
+                worker is None
+                or worker.action_id != action_id
+                or worker.supervision_fd is None
+                or worker.stop_requested_at is not None
+                or self._stop_latched
+            ):
+                return
+            # A non-reading worker cannot extend the previous timestamp.
+            with contextlib.suppress(BlockingIOError, BrokenPipeError):
+                os.write(worker.supervision_fd, struct.pack("!d", checked_at))
+
     def _run_worker(self, action: ActionEnvelope) -> subprocess.CompletedProcess[str]:
         if not self._active_cancel_supported:
             return self._run_managed_worker(action, None)
@@ -943,16 +962,35 @@ class LimoNavigationExecutor(_LimoFixedWorkerExecutor):
                 raise _LimoNavigationStopError(
                     "LIMO_RECOVERY_REQUIRED", "A previous LIMO goal has not been reconciled"
                 )
-            process = subprocess.Popen(
-                command,
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                errors="replace",
-                env=env,
+            progress = os.pipe() if goal_record is not None else None
+            try:
+                if progress is not None:
+                    read_fd, write_fd = progress
+                    os.set_blocking(read_fd, False)
+                    os.set_blocking(write_fd, False)
+                    env["ROSCLAW_LIMO_SUPERVISION_FD"] = str(read_fd)
+                process = subprocess.Popen(
+                    command,
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    errors="replace",
+                    env=env,
+                    pass_fds=(progress[0],) if progress is not None else (),
+                )
+            except BaseException:
+                if progress is not None:
+                    os.close(progress[1])
+                raise
+            finally:
+                if progress is not None:
+                    os.close(progress[0])
+            worker = _LimoNavigationProcess(
+                action_id=action.action_id,
+                process=process,
+                supervision_fd=progress[1] if progress is not None else None,
             )
-            worker = _LimoNavigationProcess(action_id=action.action_id, process=process)
             self._active_worker = worker
 
         deadline = time.monotonic() + self._worker_timeout_sec(action)
@@ -1059,6 +1097,9 @@ class LimoNavigationExecutor(_LimoFixedWorkerExecutor):
                     if pipe is not None:
                         pipe.close()
                 with self._worker_lock:
+                    if worker.supervision_fd is not None:
+                        os.close(worker.supervision_fd)
+                        worker.supervision_fd = None
                     if self._active_worker is worker and process.poll() is not None:
                         self._active_worker = None
 

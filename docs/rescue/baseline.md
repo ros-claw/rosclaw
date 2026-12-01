@@ -6,7 +6,7 @@
 
 | 任务 | 本轮实现 | 验收边界 |
 | --- | --- | --- |
-| T01 | Limo 导航 executor 管理一次性 worker，并有独立急停。候选 adapter 在发 goal 前同步 goal 文件和目录。daemon 能在 worker 非正常退出后或 daemon 重启时，从持久记录启动 helper 取消确切 goal。 | 已通过子进程组强制终止夹具，以及车载 Melodic 的隔离 actionlib 验证。daemon 不可用期间仍需要控制器端保障，实测停止时间与距离待验。 |
+| T01 | Limo 导航 executor 管理一次性 worker，并有独立急停。候选 adapter 在发 goal 前同步 goal 文件和目录。daemon 能从持久记录启动 helper 取消确切 goal。候选控制器只接受有近期 daemon 监督的导航指令。 | 已通过子进程组强制终止、车载 Melodic 隔离 actionlib 和虚拟串口台架。台架覆盖 daemon 与 worker 崩溃，以及 daemon 暂停。真机停止时间与距离待验。 |
 | T02 | stdio MCP 的 SHADOW、REAL 和待确认任务由宿主监督。短等待与工具等待取消保留原动作。查询为纯读，App、CLI 和 Native 的同步等待显式续租。宿主退出清理自己创建的 Session，拒绝迟到续租。 | HTTP 和 SSE 的 REAL 入口要求同步等待覆盖整个动作期限。实际宿主长时间延迟和所有代次切换待验。 |
 | T03 | 已签名的决定、动作受理和 permit 消费使用同一 ledger 事务，提交后才排队。授权读取可跨 daemon 代次对账，重复 MCP 确认只查询原动作。审批卡展示已绑定的总期限和验证时限。 | 已覆盖写入失败、持久化后未排队、派发后丢 ACK、终态落库前中断、迟到决定和过期新申请。独立的排队、执行和总预算 schema 仍待完成。 |
 | T04 | 独立 adapter 候选保留 `limo.navigation.v2`。缺省 readiness 引用在准备审批时采集。ROS1 worker 派发前检查扫描、里程计与 map 到 base_link 共同时间，并在结果中记录源时间。 | 车载 Melodic 的内存 TF 验证通过。正式安装仍需要锁定 adapter 的受信 Pack，完整时钟代次、配置变化与硬件联调仍待验。 |
@@ -22,7 +22,7 @@
 
 - 已对照审计的 86 个 open PR，其中 56 个 draft。#778–#781 的精确 head 均是基线祖先。分支保护返回 13 项严格所需检查。两次先期 CI 已执行，首轮跨 UID、Product Acceptance 和 ROS2 DDS 通过，第二轮 Type Check 通过。完整候选的检查按各自 SHA 读取。 [首轮 CI](https://github.com/ros-claw/rosclaw/actions/runs/46680955121) · [第二轮 CI](https://github.com/ros-claw/rosclaw/actions/runs/46684151142)
 - 现有签名 Robot Pack 为 `limo-ros1@0.1.32`，manifest digest 为 `sha256:a33ea6258d68762110e0c145dbacd023dc311be0083419fdefd362ec332dc77b`，锁定 `0c7cf9a92510dc8867faf404a946d8131ba956ff`。已在临时工作区安装，签名合同校验通过。adapter Git HEAD、安装记录和签名包锁定值一致，支持等级为 `H1_CONTRACT_VERIFIED`。
-- Adapter 候选 `5aed499ed53841fdf010126c9995b0f8938a2495` 已发布到候选分支，并纳入待签署的 Limo Pack `0.1.33rc2` 草案。 [Adapter 分支](https://github.com/ros-claw/limo-ros-mcp/tree/rescue/limo-stop-readiness)
+- Adapter 候选 `5ee5b2d1a5e1b086e499e88d2c1222ce7e08bd04` 已发布到候选分支，并纳入待签署的 Limo Pack `0.1.33rc3` 草案。 [Adapter 分支](https://github.com/ros-claw/limo-ros-mcp/tree/rescue/limo-stop-readiness)
 - 本机 Python 3.12.13、MuJoCo 3.13.0、MCP 1.30.0。Codex CLI 0.172.0 和 Claude CLI 2.1.305 已用于实际宿主包验证。Limo 车辆部署与 ROS1/Python 2 状态见 [现场记录](limo-field.md)。
 - 本机历史 ROSCLAW_HOME 应用了另一条检出线的 migration 013，主线基线与救援候选的原始迁移内容一致。测试使用独立 ROSCLAW_HOME。历史数据库的升级须另行核对，保留校验失败停止行为。
 

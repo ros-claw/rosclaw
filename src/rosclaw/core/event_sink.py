@@ -12,8 +12,6 @@ import math
 from pathlib import Path
 from typing import Any
 
-from filelock import FileLock
-
 from rosclaw.core.event_bus import Event, EventBus
 from rosclaw.core.immutable import freeze
 from rosclaw.core.postprocessing import PostprocessingWorker
@@ -49,6 +47,8 @@ class JsonlEventSink:
         max_archives: int = 4,
         queue_capacity: int = 128,
     ):
+        from filelock import FileLock
+
         filename_value = str(filename)
         if not filename_value or Path(filename_value).name != filename_value:
             raise ValueError("Event sink filename must be a plain file name")

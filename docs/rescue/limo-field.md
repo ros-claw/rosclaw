@@ -14,17 +14,17 @@
 
 ## 停止证据
 
-适配器候选 `5aed499ed53841fdf010126c9995b0f8938a2495` 在发布导航 goal 前把 ID 同步到 daemon 私有的持久目录。worker 能协作取消确切 goal。worker 非正常退出或 daemon 在进程组退出后重启，可由独立 helper 取消相同 goal。证据不全时保留记录并锁存导航。
+适配器候选 `5ee5b2d1a5e1b086e499e88d2c1222ce7e08bd04` 在发布导航 goal 前把 ID 同步到 daemon 私有的持久目录。worker 能协作取消确切 goal。worker 非正常退出或 daemon 在进程组退出后重启，可由独立 helper 取消相同 goal。证据不全时保留记录并锁存导航。 [Adapter 候选](https://github.com/ros-claw/limo-ros-mcp/commit/5ee5b2d1a5e1b086e499e88d2c1222ce7e08bd04)
 
 - 在车载 Melodic 和 Python 2.7 上运行两个独立的 loopback ROS master。合成 action server 确认了协作取消的 `PREEMPTED` 终态。独立 helper 的测试中，原 goal 退出且另一个无关 goal 保持 `ACTIVE`。
 - 停止证据区分 ROS 终态、后续新鲜里程计和物理观测。夹具提供模拟里程计，`physical_stop_observed=false`。对应的 JSON 为 `melodic-goal-fixture.json` 和 `melodic-independent-stop-fixture.json`。
 - 本地夹具同时强制终止父进程和 worker，重建 executor 后只向独立 helper 提交原 goal。车载 Melodic/Python 2.7 的内存 TF 验证使用 AMCL 未来 `20.1` 秒样本，合成链路采用真实共同时间 `19.9` 秒。记录为 `melodic-timestamped-transform-fixture.json`。
-- 车上已有的驱动候选在 `/home/agilex/rosclaw/jev/runtime-ws/hardware.launch` 启用速度和底盘模式流 watchdog。若 daemon 与 worker 同时退出、`move_base` 继续发速度，现有模式无法判定所有者失效。控制器端要单独覆盖这一场景。最坏停止时间和距离尚待实测。
+- 新驱动候选要求 `move_base` 使用指定的速度输入路径，并在每次写运动指令前验证 daemon 对当前动作的监督时间。使用 ROS Melodic 编译的候选驱动在虚拟串口台架中通过了 daemon `SIGKILL`、worker `SIGKILL` 与 daemon `SIGSTOP` 三组注入，分别在 235.1、235.3、235.7 ms 观察到零速帧。规划器一直发布，恢复 daemon 后也没有观察到后续非零帧。真机最坏停止时间和距离尚待测量。 [控制器构建与台架记录](https://github.com/ros-claw/limo-ros-mcp/blob/5ee5b2d1a5e1b086e499e88d2c1222ce7e08bd04/controller/README.md)
 
 ## 安装证据与发布条件
 
 车载 ARM 临时安装冒烟通过现有 Pack 签名校验和固定 UID 的状态查询。默认 wheel 与 Native extra 已在本机独立环境安装验证。生产 daemon 仍运行表中版本。
 
-`0.1.33rc2` Pack 草案锁定上述 adapter 提交，manifest 摘要是 `sha256:a154f9f990ef55a75daac0dee012294815c70a416945b185b9c30f9ebad97b86`。schema、组件与文件校验通过。可信安装检查指出缺少发布签名 `signatures/manifest.ed25519`。待签署 ZIP 的 SHA256 为 `d4621c9bd29148ae9643961b914c54331a536c232f08c00393544cf1bf97b870`。
+`0.1.33rc3` Pack 草案锁定上述 adapter 提交，manifest 摘要是 `sha256:13d2f667c6efd9ee9479c00218b37129ca1cba480675ccb0412e92a5b2684a90`。schema、组件与 12 个文件的校验通过。候选 wheel 将现有发布公钥 `rosclaw-limo-pack-v10` 扩展到这个精确版本。可信安装需要发布环境生成 `signatures/manifest.ed25519`。待签署 ZIP 的 SHA256 为 `a7c0697823f5628be132a849a499a2582e3ec56085e94deed99473e447150aa0`。
 
 正式部署依次验证管理员修复和 `boundary_ready`、受信签名与 adapter HEAD 及实例绑定、控制器所有权失效保护、生产 ROS 观测、Broker 审批与真实停止。建图、初始定位、导航和停止包络的现场记录，以及用户此前完整失败链仍待补齐。

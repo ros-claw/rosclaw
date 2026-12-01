@@ -485,6 +485,68 @@ def _limo_stop_evidence() -> dict[str, Any]:
     }
 
 
+def test_daemon_supervision_reaches_only_the_exact_managed_limo_worker(tmp_path) -> None:
+    instance, source = _limo_instance(tmp_path)
+    action = _limo_navigation_action(instance)
+    payload = _limo_navigation_worker_payload(action)
+    payload.update(
+        ros_goal_id="goal:supervision-fixture",
+        dispatched_ros_time_sec=11.0,
+        stopped_odometry=_limo_stop_evidence()["stopped_odometry"],
+        final_transform_observation={
+            "clock_domain": "ros",
+            "source_time_sec": 12.0,
+            "checked_time_sec": 12.1,
+            "age_sec": 0.1,
+        },
+    )
+    executor = _navigation_fixture_worker(instance, source, payload, active_cancel_supported=True)
+    fixture = executor.worker_path.read_text(encoding="utf-8")
+    executor.worker_path.write_text(
+        "import os, select, struct, time\n"
+        "fd = int(os.environ['ROSCLAW_LIMO_SUPERVISION_FD'])\n"
+        "assert select.select([fd], [], [], 2)[0], 'no daemon supervision'\n"
+        "checked_at = struct.unpack('!d', os.read(fd, 8))[0]\n"
+        "assert 0 <= time.monotonic() - checked_at < 0.25\n"
+        + fixture,
+        encoding="utf-8",
+    )
+    runtime = Runtime(RuntimeConfig(robot_id=instance.instance_id))
+    runtime.register_driver(action.capability_id, executor)
+    runtime.action_gateway.register_executor(action.capability_id, ExecutionMode.REAL, executor)
+    peer = PeerCredentials(pid=os.getpid(), uid=os.geteuid(), gid=os.getegid())
+    permits = PermitAuthority()
+    assert action.authorization.approval_id is not None
+    permits.register(
+        ExecutionPermit(
+            permit_id=action.authorization.approval_id,
+            principal_id="operator",
+            peer_uid=peer.uid,
+            body_id=instance.instance_id,
+            body_snapshot_hash=instance.body_snapshot_hash,
+            capabilities=(action.capability_id,),
+            action_intent_hash=action_intent_hash(action),
+            expires_at=datetime.now(UTC) + timedelta(minutes=1),
+        )
+    )
+    service = DaemonControlPlane(runtime=runtime, permits=permits)
+    service.start()
+    try:
+        service.arm_runtime("Synthetic LIMO worker supervision test", peer)
+        service.request_action(action, peer)
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline:
+            result = service.get_action_status(action.action_id, peer)
+            if result["state"] == "FINISHED":
+                receipt = result["receipt"]
+                assert receipt["final_state"] == "COMPLETED", receipt["errors"]
+                return
+            time.sleep(0.01)
+        pytest.fail("daemon did not finish the supervised fixture action")
+    finally:
+        service.close()
+
+
 def _limo_interrupted_payload(action: ActionEnvelope, stop: dict[str, Any]) -> dict[str, Any]:
     return {
         "protocol": "rosclaw.limo.worker.v1",
