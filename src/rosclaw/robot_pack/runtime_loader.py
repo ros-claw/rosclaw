@@ -1025,8 +1025,10 @@ class LimoNavigationExecutor(_LimoFixedWorkerExecutor):
         linear = odometry.get("linear_speed_mps")
         angular = odometry.get("angular_speed_radps")
         return (
-            type(linear) in {int, float}
-            and type(angular) in {int, float}
+            isinstance(linear, (int, float))
+            and not isinstance(linear, bool)
+            and isinstance(angular, (int, float))
+            and not isinstance(angular, bool)
             and 0 <= linear <= 0.03
             and 0 <= angular <= 0.08
             and cls._valid_ros_observation(odometry, after_sec=after_sec)
@@ -1140,7 +1142,11 @@ class LimoNavigationExecutor(_LimoFixedWorkerExecutor):
             return "Base did not verify stopped after navigation"
         if self._active_cancel_supported:
             dispatched_ros = result.get("dispatched_ros_time_sec")
-            if type(dispatched_ros) not in {int, float} or not 0 < dispatched_ros < math.inf:
+            if (
+                isinstance(dispatched_ros, bool)
+                or not isinstance(dispatched_ros, (int, float))
+                or not 0 < dispatched_ros < math.inf
+            ):
                 return "Navigation worker did not record the ROS dispatch time"
             final_transform = result.get("final_transform_observation")
             if not isinstance(final_transform, dict) or not self._valid_ros_observation(
