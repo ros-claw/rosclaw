@@ -6,15 +6,15 @@
 
 | 任务 | 本轮实现 | 验收边界 |
 | --- | --- | --- |
-| T01 | Limo 导航 executor 管理一次性 worker，并有独立急停。候选 adapter 在发 goal 前持久记录其身份。daemon 能在 worker 非正常退出后启动独立 helper 取消该 goal，保留 ROS 终态与后续里程计。 | 已通过 daemon 与子进程夹具，以及车载 Melodic 的隔离 actionlib 验证。整个进程组失效仍需要控制器端保障，实测停止时间与距离待验。 |
+| T01 | Limo 导航 executor 管理一次性 worker，并有独立急停。候选 adapter 在发 goal 前同步 goal 文件和目录。daemon 能在 worker 非正常退出后或 daemon 重启时，从持久记录启动 helper 取消确切 goal。 | 已通过子进程组强制终止夹具，以及车载 Melodic 的隔离 actionlib 验证。daemon 不可用期间仍需要控制器端保障，实测停止时间与距离待验。 |
 | T02 | stdio MCP 的 SHADOW、REAL 和待确认任务由宿主监督。短等待与工具等待取消保留原动作。查询为纯读，App、CLI 和 Native 的同步等待显式续租。宿主退出清理自己创建的 Session，拒绝迟到续租。 | HTTP 和 SSE 的 REAL 入口要求同步等待覆盖整个动作期限。实际宿主长时间延迟和所有代次切换待验。 |
-| T03 | agentd 核验迟到的签名决定并对账原动作。daemon 把签名决定入账，按原 challenge、签名主体和动作身份对账。MCP 和 Broker 两段分别通过丢 ACK 注入。 | 跨 daemon 重启的受理与签署窗口、完整故障矩阵和新预算模型待验。 |
-| T04 | 独立 adapter 候选保留 `limo.navigation.v2`。缺省 readiness 引用由适配器在准备审批时采集。ROS1 worker 在发 goal 前检查扫描、里程计时间和取消标记，并在结果中记录源时间。 | 需要新发行的 adapter SHA 与受信签名 Robot Pack。TF、稳定配置、完整时钟代次和硬件联调仍待验证。 |
+| T03 | 已签名的决定、动作受理和 permit 消费使用同一 ledger 事务，提交后才排队。授权读取可跨 daemon 代次对账，重复 MCP 确认只查询原动作。审批卡展示已绑定的总期限和验证时限。 | 已覆盖写入失败、持久化后未排队、派发后丢 ACK、终态落库前中断、迟到决定和过期新申请。独立的排队、执行和总预算 schema 仍待完成。 |
+| T04 | 独立 adapter 候选保留 `limo.navigation.v2`。缺省 readiness 引用在准备审批时采集。ROS1 worker 派发前检查扫描、里程计与 map 到 base_link 共同时间，并在结果中记录源时间。 | 车载 Melodic 的内存 TF 验证通过。正式安装仍需要锁定 adapter 的受信 Pack，完整时钟代次、配置变化与硬件联调仍待验。 |
 | T05 | 移植通用导航、心跳活性、紧凑协议 JSON、ROS 版本和动作类型识别、LeRobot 映射与 CLI 诊断。 | 完整 ROS transport deadline 与 Humble 兼容镜像仍在队列。 |
 | T08 | 已安装 wheel 经 stdio 和 Unix socket 单次派发 SHADOW。车载 ARM 通过读取服务与 Pack 状态，操作员 Broker 已启动。 | 本机串口权限修复需 OS 管理员认证，生产 Pack 候选需发布方签名。设备导航未启动，实际移动与停机测量待执行。 |
 | T12 | 复查 86 个 PR 的精确 head/base、四个已包含 head 及 main 保护规则。首批吸收已测试的补丁，修复 Native 启动隔离诊断和旅程失败证据。手动运行候选远端 CI。 | [PR 处置表](pr-resolution.csv)记录吸收范围与提交。正式整合和发布需要当前候选通过所需工作流。 |
 | T06、T09 | App、CLI、Native、MCP 共用 `DaemonClient` 执行接口。stdio harness 发布九项基础工具和两项审批工具。默认 wheel 安装不引入 Native 或 MuJoCo，`[sim]`、`[native]` 可选。 | 保留兼容 MCP profile。独立 SDK 发布契约与宿主等价测试待验。 |
-| T10 | 移植 #740 的 Practice 延迟导入与 writer 生命周期，验证启动失败、停止、重启及有界 writer 队列。 | 视频与向量索引的异步化、慢盘延迟和磁盘满矩阵仍待完成。 |
+| T10 | 移植 #740 的 Practice writer 生命周期。Receipt 索引和 dashboard JSONL 使用有界后台队列。显式急停在分发后写入认证 ledger，记录失败和驱动反馈分别返回。 | 200 ms 文件 I/O 注入、部分写入和队列压力已验证。Legacy Practice 摄取和关停类停止的单独 ledger 记录仍待完善。 |
 | T11 | 同一机器人技能生成 Codex 和 Claude 各自的 manifest 与 MCP 配置。实际 Codex CLI 读到插件和工具，Claude CLI 通过 manifest 检查。 | Claude 和 Codex 的 REAL 旅程、Pi 版本与交互兼容，以及 MCP Tasks 扩展待验。 |
 | T07、T13 | 继续使用现有按单个动作签名的授权。 | 范围授权、真机 A/B、停止包络、发布与回滚演练待验。 |
 
@@ -22,8 +22,9 @@
 
 - 已对照审计的 86 个 open PR，其中 56 个 draft。#778–#781 的精确 head 均是基线祖先。分支保护返回 13 项严格所需检查。两次先期 CI 已执行，首轮跨 UID、Product Acceptance 和 ROS2 DDS 通过，第二轮 Type Check 通过。完整候选的检查按各自 SHA 读取。 [首轮 CI](https://github.com/ros-claw/rosclaw/actions/runs/46680955121) · [第二轮 CI](https://github.com/ros-claw/rosclaw/actions/runs/46684151142)
 - 现有签名 Robot Pack 为 `limo-ros1@0.1.32`，manifest digest 为 `sha256:a33ea6258d68762110e0c145dbacd023dc311be0083419fdefd362ec332dc77b`，锁定 `0c7cf9a92510dc8867faf404a946d8131ba956ff`。已在临时工作区安装，签名合同校验通过。adapter Git HEAD、安装记录和签名包锁定值一致，支持等级为 `H1_CONTRACT_VERIFIED`。
-- Adapter 候选 `f07261888841bd4d083d0ae75db9e36065309396` 已发布到候选分支。此 revision 已纳入待签署的 Limo Pack 草案。 [Adapter 分支](https://github.com/ros-claw/limo-ros-mcp/tree/rescue/limo-stop-readiness)
+- Adapter 候选 `5aed499ed53841fdf010126c9995b0f8938a2495` 已发布到候选分支，并纳入待签署的 Limo Pack `0.1.33rc2` 草案。 [Adapter 分支](https://github.com/ros-claw/limo-ros-mcp/tree/rescue/limo-stop-readiness)
 - 本机 Python 3.12.13、MuJoCo 3.13.0、MCP 1.30.0。Codex CLI 0.172.0 和 Claude CLI 2.1.305 已用于实际宿主包验证。Limo 车辆部署与 ROS1/Python 2 状态见 [现场记录](limo-field.md)。
+- 本机历史 ROSCLAW_HOME 应用了另一条检出线的 migration 013，主线基线与救援候选的原始迁移内容一致。测试使用独立 ROSCLAW_HOME。历史数据库的升级须另行核对，保留校验失败停止行为。
 
 ## 五个基线反例
 
