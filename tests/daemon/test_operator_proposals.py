@@ -31,6 +31,7 @@ from rosclaw.kernel import (
     VerificationPolicy,
 )
 from rosclaw.mcp.adapters.runtime_client import RuntimeClient
+from rosclaw.mcp.schemas.common import MCPError
 from rosclaw.operatord.server import OperatorDaemon
 from tests.operator_proof import (
     build_proof,
@@ -522,7 +523,11 @@ async def test_stdio_owner_renews_confirmed_action_without_model_polls_and_close
             if operator_broker is not None:
                 return await operator_call(broker_socket, "approvals.confirm_mcp_form", params)
             result = await asyncio.to_thread(
-                decide_via_proof, broker_client, params["request_id"], identity
+                decide_via_proof,
+                broker_client,
+                params["request_id"],
+                identity,
+                principal_id=params.get("requested_principal", "operator-1"),
             )
             if confirmation_path == "wait_cancelled":
                 decision_admitted.set()
@@ -858,6 +863,89 @@ def test_first_submission_after_proposal_expiry_is_rejected(
             assert ledger.events(entity_kind="ACTION") == []
         finally:
             service.close()
+
+
+async def test_mcp_confirmation_retries_audited_action_after_daemon_restart(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runtime = _runtime()
+    dispatches = []
+
+    def execute(envelope: ActionEnvelope) -> ActionExecutionResult:
+        dispatches.append(envelope.action_id)
+        return _executor(envelope)
+
+    runtime.action_gateway.register_executor("rh56.finger.move", ExecutionMode.REAL, execute)
+    with DaemonLedger(tmp_path / "state" / "ledger.sqlite3") as ledger:
+        socket_path = tmp_path / "daemon.sock"
+        daemon = RosclawDaemon(
+            service=DaemonControlPlane(runtime=runtime, ledger=ledger), socket_path=socket_path
+        )
+        daemon.start()
+        client = DaemonClient(socket_path=socket_path)
+        identity = make_identity(tmp_path / "operatord")
+        register_identity(client, identity)
+        operator_calls = []
+
+        async def approve(params: dict[str, Any]) -> dict[str, Any]:
+            operator_calls.append(params["request_id"])
+            result = await asyncio.to_thread(
+                decide_via_proof,
+                client,
+                params["request_id"],
+                identity,
+                "ACCEPT",
+                principal_id=params["requested_principal"],
+            )
+            return {"ok": True, "approved": True, "action": result["action"]}
+
+        facade = RuntimeClient(
+            project_root=tmp_path,
+            robot_id="rh56-test",
+            runtime_profile={},
+            daemon_client=client,
+            operator_confirm=approve,
+        )
+        prepared = facade.prepare_operator_action(
+            capability_id="rh56.finger.move",
+            arguments={"finger": "index"},
+            body_snapshot_hash="sha256:body",
+            required_evidence="DRIVER_CONFIRMED",
+        )
+        confirmation = {
+            "accepted": True,
+            "action_intent_hash": prepared.approval_request["action_intent_hash"],
+        }
+        try:
+            initial = await facade.confirm_operator_action(
+                prepared, principal_id="operator-1", confirmation=confirmation
+            )
+            assert initial["receipt"]["final_state"] == "COMPLETED"
+            daemon.stop()
+            daemon = RosclawDaemon(
+                service=DaemonControlPlane(runtime=_runtime(), ledger=ledger),
+                socket_path=socket_path,
+            )
+            daemon.start()
+
+            def unexpected_lease(*args: Any, **kwargs: Any) -> None:
+                pytest.fail("historical retry attempted to adopt an action lease")
+
+            monkeypatch.setattr(client, "track_action_lease", unexpected_lease)
+            recovered = await facade.confirm_operator_action(
+                prepared, principal_id="operator-1", confirmation=confirmation
+            )
+            assert recovered["receipt"] == initial["receipt"]
+            with pytest.raises(MCPError) as mismatch:
+                await facade.confirm_operator_action(
+                    prepared, principal_id="another-operator", confirmation=confirmation
+                )
+            assert mismatch.value.code == "OPERATOR_DECISION_UNKNOWN"
+            assert len(operator_calls) == 1
+        finally:
+            await facade.aclose()
+            daemon.stop()
+    assert dispatches == [prepared.action.action_id]
 
 
 @pytest.mark.parametrize("restart", [False, True])

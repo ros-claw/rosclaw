@@ -1156,6 +1156,7 @@ class RuntimeClient:
         action = prepared.action
         creation_id = uuid.uuid4().hex
         owns_session = False
+        historical = False
         proposal_id = ""
         session_closed = False
         session_cleanup_error: str | None = None
@@ -1173,6 +1174,16 @@ class RuntimeClient:
             if not isinstance(proposal, dict) or not proposal.get("request_id"):
                 raise RuntimeError("rosclawd returned no operator proposal")
             proposal_id = str(proposal["request_id"])
+            daemon_generation = proposal.get("daemon_instance_id")
+            historical = proposal.get("state") in {"SUBMITTED", "TERMINAL"}
+            if historical:
+                await self._read_committed_operator_acceptance(
+                    proposal_id, action, expected_hash, daemon_generation, principal_id
+                )
+                result = await asyncio.to_thread(
+                    self._daemon_client.get_action_status, action.action_id
+                )
+                return self._confirmed_action_result(result, expected_hash)
             decision_params = {
                 "request_id": proposal_id,
                 "action_intent_hash": expected_hash,
@@ -1186,14 +1197,14 @@ class RuntimeClient:
                     decision = await self._send_operator_confirmation(decision_params)
             except (OSError, json.JSONDecodeError):
                 decision = await self._read_committed_operator_acceptance(
-                    proposal_id, action, expected_hash, before.get("daemon_instance_id")
+                    proposal_id, action, expected_hash, daemon_generation, principal_id
                 )
             if (
                 isinstance(decision, dict)
                 and decision.get("error_code") == "OPERATOR_DECISION_UNKNOWN"
             ):
                 decision = await self._read_committed_operator_acceptance(
-                    proposal_id, action, expected_hash, before.get("daemon_instance_id")
+                    proposal_id, action, expected_hash, daemon_generation, principal_id
                 )
             if not isinstance(decision, dict) or decision.get("ok") is not True:
                 detail = decision.get("error") if isinstance(decision, dict) else decision
@@ -1227,7 +1238,7 @@ class RuntimeClient:
                         action.action_id,
                     )
         except asyncio.CancelledError:
-            if action.action_id not in self._action_supervisors:
+            if not historical and action.action_id not in self._action_supervisors:
                 await asyncio.shield(
                     self._close_managed_session(
                         action.session_id, "confirmation_wait_cancelled", creation_id
@@ -1240,7 +1251,10 @@ class RuntimeClient:
                     await asyncio.to_thread(
                         self._daemon_client.cancel_operator_proposal, proposal_id
                     )
-            await self._close_managed_session(action.session_id, "confirmation_failed", creation_id)
+            if not historical:
+                await self._close_managed_session(
+                    action.session_id, "confirmation_failed", creation_id
+                )
             if isinstance(exc, MCPError):
                 raise
             self._raise_daemon_error("confirm_operator_action", exc)
@@ -1268,6 +1282,23 @@ class RuntimeClient:
                     action.session_id,
                     exc,
                 )
+        return self._confirmed_action_result(
+            result,
+            expected_hash,
+            armed_by_confirmation=armed_by_confirmation,
+            session_closed=session_closed,
+            session_cleanup_error=session_cleanup_error,
+        )
+
+    def _confirmed_action_result(
+        self,
+        result: dict[str, Any],
+        expected_hash: Any,
+        *,
+        armed_by_confirmation: bool = False,
+        session_closed: bool = False,
+        session_cleanup_error: str | None = None,
+    ) -> dict[str, Any]:
         return {
             **self._action_result_metadata(result, "REAL"),
             "operator_confirmation": {
@@ -1294,8 +1325,15 @@ class RuntimeClient:
         )
 
     async def _read_committed_operator_acceptance(
-        self, proposal_id: str, action: Any, intent_hash: Any, daemon_generation: Any
+        self,
+        proposal_id: str,
+        action: Any,
+        intent_hash: Any,
+        daemon_generation: Any,
+        principal_id: str,
     ) -> dict[str, Any]:
+        from rosclaw.contracts.operator.decision import DecisionReceiptV1
+
         response = await asyncio.to_thread(self._daemon_client.get_operator_proposal, proposal_id)
         proposal = response.get("proposal")
         expected = {
@@ -1307,19 +1345,29 @@ class RuntimeClient:
             "capability_id": action.capability_id,
             "execution_mode": "REAL",
             "daemon_instance_id": daemon_generation,
+            "operator_principal": principal_id.strip(),
         }
-        receipt = proposal.get("decision_receipt") if isinstance(proposal, dict) else None
         if (
             daemon_generation
             and isinstance(proposal, dict)
             and all(proposal.get(field) == value for field, value in expected.items())
             and proposal.get("state") in {"SUBMITTED", "TERMINAL"}
-            and isinstance(receipt, dict)
-            and receipt.get("decision") == "ACCEPT"
-            and receipt.get("canonical_args_hash") == intent_hash
-            and receipt.get("proposal_id") == proposal_id
         ):
-            return {"ok": True, "approved": True}
+            with contextlib.suppress(KeyError, TypeError, ValueError):
+                receipt = DecisionReceiptV1.from_dict(proposal["decision_receipt"])
+                identity = await asyncio.to_thread(self._daemon_client.daemon_identity)
+                if (
+                    receipt.decision == "ACCEPT"
+                    and receipt.proposal_id == proposal_id
+                    and receipt.canonical_args_hash == intent_hash
+                    and receipt.operator_principal == principal_id.strip()
+                    and receipt.daemon_instance_id == daemon_generation
+                    and receipt.capability_id == action.capability_id
+                    and receipt.execution_mode == "REAL"
+                    and receipt.daemon_key_id == identity.get("daemon_key_id")
+                    and receipt.verify_signature(str(identity.get("public_key_pem") or ""))
+                ):
+                    return {"ok": True, "approved": True}
         raise MCPError(
             "OPERATOR_DECISION_UNKNOWN",
             "The broker response was lost. Query the original proposal and action IDs.",
