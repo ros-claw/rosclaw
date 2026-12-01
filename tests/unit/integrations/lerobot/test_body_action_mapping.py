@@ -238,3 +238,48 @@ def test_map_action_proposal_v2() -> None:
     mapped = map_action_proposal_to_body(proposal, mapping)
     assert not mapped.blocked
     assert mapped.body_action_values == [0.5, -0.5]
+
+
+def test_mapping_blocks_duplicate_names_and_inconsistent_chunk_shape(
+    exact_policy_space, exact_body_space
+):
+    exact_policy_space.names = ["j1", "j1", "j3"]
+    exact_policy_space.shape = [2, 3]
+    mapping = generate_action_mapping(exact_policy_space, exact_body_space)
+    assert mapping.is_blocked()
+    assert any("Duplicate policy action names" in reason for reason in mapping.block_reasons)
+    assert any("shape" in reason for reason in mapping.block_reasons)
+
+
+@pytest.mark.parametrize("bad_value", [float("nan"), float("inf"), "bad", True, []])
+def test_mapped_chunk_reports_bad_value_with_position(bad_value):
+    from rosclaw.body.action_mapping.schema import MappedAction
+
+    mapped = MappedAction(
+        body_action_values=[0.0, 0.0, 0.0, bad_value],
+        body_joint_names=["j1", "j2"],
+        compatibility=MappingCompatibility.EXACT,
+        blocked=False,
+        block_reasons=[],
+        warnings=[],
+        chunk_size=2,
+    )
+    report = validate_mapped_action(mapped)
+    assert report["blocked"]
+    assert "$.body_action_values[3], joint j2, chunk 1" in report["issues"][0]
+
+
+def test_mapped_action_blocks_invalid_joint_bounds():
+    from rosclaw.body.action_mapping.schema import MappedAction
+
+    mapped = MappedAction(
+        body_action_values=[0.0],
+        body_joint_names=["j1"],
+        compatibility=MappingCompatibility.EXACT,
+        blocked=False,
+        block_reasons=[],
+        warnings=[],
+    )
+    report = validate_mapped_action(mapped, joint_limits={"j1": {"lower": float("nan")}})
+    assert report["blocked"]
+    assert "$.joint_limits.j1.lower" in report["issues"][0]
