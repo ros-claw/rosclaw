@@ -1002,15 +1002,9 @@ class LimoNavigationExecutor(_LimoFixedWorkerExecutor):
         )
 
     @staticmethod
-    def _valid_stopped_odometry(odometry: dict[str, Any]) -> bool:
-        fields = (
-            "source_time_sec",
-            "checked_time_sec",
-            "age_sec",
-            "linear_speed_mps",
-            "angular_speed_radps",
-        )
-        values = [odometry.get(field) for field in fields]
+    def _valid_ros_observation(observation: dict[str, Any], *, after_sec: float = 0.0) -> bool:
+        fields = ("source_time_sec", "checked_time_sec", "age_sec")
+        values = [observation.get(field) for field in fields]
         if any(
             isinstance(value, bool)
             or not isinstance(value, (float, int))
@@ -1018,14 +1012,24 @@ class LimoNavigationExecutor(_LimoFixedWorkerExecutor):
             for value in values
         ):
             return False
-        source, checked, age, linear, angular = cast(list[float], values)
+        source, checked, age = cast(list[float], values)
         return (
-            odometry.get("clock_domain") == "ros"
-            and 0 < source <= checked
+            observation.get("clock_domain") == "ros"
+            and after_sec < source <= checked
             and 0 <= age <= 3.0
             and math.isclose(checked - source, age, abs_tol=1e-6)
+        )
+
+    @classmethod
+    def _valid_stopped_odometry(cls, odometry: dict[str, Any], *, after_sec: float = 0.0) -> bool:
+        linear = odometry.get("linear_speed_mps")
+        angular = odometry.get("angular_speed_radps")
+        return (
+            type(linear) in {int, float}
+            and type(angular) in {int, float}
             and 0 <= linear <= 0.03
             and 0 <= angular <= 0.08
+            and cls._valid_ros_observation(odometry, after_sec=after_sec)
         )
 
     def _validate_arguments(self, arguments: dict[str, Any]) -> tuple[str, str] | None:
@@ -1132,8 +1136,19 @@ class LimoNavigationExecutor(_LimoFixedWorkerExecutor):
             angular = float(stopped["angular_speed_radps"])
         except (KeyError, TypeError, ValueError):
             return "Stopped odometry verification is malformed"
-        if linear > 0.03 or angular > 0.08:
+        if not (0 <= linear <= 0.03 and 0 <= angular <= 0.08):
             return "Base did not verify stopped after navigation"
+        if self._active_cancel_supported:
+            dispatched_ros = result.get("dispatched_ros_time_sec")
+            if type(dispatched_ros) not in {int, float} or not 0 < dispatched_ros < math.inf:
+                return "Navigation worker did not record the ROS dispatch time"
+            final_transform = result.get("final_transform_observation")
+            if not isinstance(final_transform, dict) or not self._valid_ros_observation(
+                final_transform, after_sec=dispatched_ros
+            ):
+                return "Navigation requires a fresh map transform measured after dispatch"
+            if not self._valid_stopped_odometry(stopped, after_sec=dispatched_ros):
+                return "Navigation requires fresh stopped odometry measured after dispatch"
         preflight = result.get("preflight")
         if (
             not isinstance(preflight, dict)
@@ -1225,6 +1240,7 @@ class LimoNavigationExecutor(_LimoFixedWorkerExecutor):
                     "observed_final_pose": result["observed_final_pose"],
                     "preflight": result["preflight"],
                     "stopped_odometry": result["stopped_odometry"],
+                    "final_transform_observation": result.get("final_transform_observation"),
                     "map_to_base_after": result["map_to_base_after"],
                     "motion_evidence": motion,
                     "completed_wall_time": result["completed_wall_time"],

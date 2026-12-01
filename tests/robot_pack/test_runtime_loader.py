@@ -447,9 +447,14 @@ def test_limo_shadow_executor_validates_without_worker_dispatch(tmp_path, monkey
     assert result.verification_result["success"] is True
 
 
-def _navigation_fixture_worker(instance, source, payload) -> LimoNavigationExecutor:
+def _navigation_fixture_worker(
+    instance, source, payload, *, active_cancel_supported=False
+) -> LimoNavigationExecutor:
     executor = LimoNavigationExecutor(
-        instance, adapter_source=source, python_executable=sys.executable
+        instance,
+        adapter_source=source,
+        python_executable=sys.executable,
+        active_cancel_supported=active_cancel_supported,
     )
     executor.worker_path.write_text(
         "import json, sys\n"
@@ -570,6 +575,36 @@ def test_limo_navigation_executor_returns_task_verified_receipt(tmp_path) -> Non
     assert result.dispatch_result["terminal_state"] == 3
     assert result.dispatch_result["motion_observed"] is True
     assert result.verification_result["success"] is True
+
+
+@pytest.mark.parametrize("fresh", [True, False])
+def test_candidate_navigation_verification_requires_fresh_pose_and_odometry(tmp_path, fresh) -> None:
+    instance, source = _limo_instance(tmp_path)
+    action = _limo_navigation_action(instance)
+    payload = _limo_navigation_worker_payload(action)
+    stopped = _limo_stop_evidence()["stopped_odometry"]
+    pose = {
+        "clock_domain": "ros",
+        "source_time_sec": 12.0 if fresh else 10.0,
+        "checked_time_sec": 12.1,
+        "age_sec": 0.1 if fresh else 2.1,
+    }
+    payload.update(
+        ros_goal_id="goal:owned",
+        dispatched_ros_time_sec=11.0,
+        stopped_odometry=stopped,
+        final_transform_observation=pose,
+    )
+    executor = _navigation_fixture_worker(instance, source, payload, active_cancel_supported=True)
+
+    result = executor(action)
+
+    assert result.final_state is (ActionState.COMPLETED if fresh else ActionState.FAILED)
+    assert result.dispatch_result["accepted"] is True
+    if fresh:
+        assert result.observations[0]["final_transform_observation"] == pose
+    else:
+        assert "fresh map transform" in result.errors[0]["message"]
 
 
 def test_limo_navigation_executor_rejects_success_without_expected_motion(tmp_path) -> None:
