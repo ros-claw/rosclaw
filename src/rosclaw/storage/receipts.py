@@ -15,10 +15,13 @@ from __future__ import annotations
 
 import json
 import logging
+import threading
 import time
 from typing import Any
 
 from rosclaw.core.event_topics import EventTopics
+from rosclaw.core.immutable import freeze
+from rosclaw.core.postprocessing import PostprocessingWorker
 
 from .lineage import LineageRepository
 
@@ -35,33 +38,54 @@ class ReceiptProjector:
         event_bus: Any,
         structured_store: Any,
         lineage: LineageRepository | None = None,
+        *,
+        queue_capacity: int = 64,
     ) -> None:
         self._bus = event_bus
         self._store = structured_store
         self._lineage = lineage
+        self._subscription_lock = threading.Lock()
         self._subscribed = False
+        self._worker = PostprocessingWorker(
+            "receipt-projection-worker", self._project_job, queue_capacity=queue_capacity
+        )
 
     def subscribe(self) -> None:
-        if self._bus is None or self._subscribed:
-            return
-        self._bus.subscribe(EventTopics.ACTION_RECEIPT, self._on_receipt)
-        self._subscribed = True
-        logger.info("ReceiptProjector subscribed")
+        with self._subscription_lock:
+            if self._bus is None or self._subscribed:
+                return
+            self._worker.start()
+            try:
+                self._bus.subscribe(EventTopics.ACTION_RECEIPT, self._on_receipt)
+            except Exception:
+                self._worker.stop(timeout=0.25)
+                raise
+            self._subscribed = True
 
-    def unsubscribe(self) -> None:
-        if self._bus is None or not self._subscribed:
-            return
-        self._bus.unsubscribe(EventTopics.ACTION_RECEIPT, self._on_receipt)
-        self._subscribed = False
+    def unsubscribe(self, *, timeout: float = 0.25) -> bool:
+        """Stop accepting events and bound the wait for optional work."""
+        with self._subscription_lock:
+            if self._subscribed:
+                self._bus.unsubscribe(EventTopics.ACTION_RECEIPT, self._on_receipt)
+                self._subscribed = False
+            return self._worker.stop(timeout)
+
+    def drain(self, timeout: float) -> bool:
+        return self._worker.drain(timeout)
+
+    def status(self) -> dict[str, Any]:
+        return self._worker.status()
 
     def _on_receipt(self, event: Any) -> None:
         payload = getattr(event, "payload", None)
-        if not isinstance(payload, dict):
+        action_id = payload.get("action_id") if isinstance(payload, dict) else None
+        if not isinstance(action_id, str) or not action_id:
             return
-        try:
-            self.project(payload, trace_id=getattr(event, "trace_id", "") or "")
-        except Exception as exc:  # noqa: BLE001 — projection must never break execution
-            logger.info("receipt projection failed (non-fatal): %s", exc)
+        self._worker.submit(action_id, (freeze(payload), getattr(event, "trace_id", "") or ""))
+
+    def _project_job(self, job: tuple[dict[str, Any], str]) -> None:
+        receipt, trace_id = job
+        self.project(receipt, trace_id=trace_id)
 
     def project(self, receipt: dict[str, Any], *, trace_id: str = "") -> str | None:
         """Upsert one receipt record; returns the row id (idempotent)."""

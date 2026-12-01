@@ -896,6 +896,13 @@ class Runtime(LifecycleMixin):
                 self._sandbox.execute_action,
             )
 
+        if self._receipt_projector is not None:
+            try:
+                self._receipt_projector.subscribe()
+            except Exception as exc:
+                logger.warning("Receipt projection unavailable: %s", exc)
+                self._receipt_projector = None
+
         logger.info("Initialization complete")
 
     def _create_data_plane(self, workspace_home: Any) -> Any:
@@ -990,7 +997,6 @@ class Runtime(LifecycleMixin):
                 self._receipt_projector = ReceiptProjector(
                     self.event_bus, ctx.structured_store, lineage=self._lineage
                 )
-                self._receipt_projector.subscribe()
         except Exception as exc:  # noqa: BLE001
             logger.info("Receipt projection unavailable: %s", exc)
         http_url = self.config.seekdb_http_url
@@ -1131,10 +1137,10 @@ class Runtime(LifecycleMixin):
         # PR-DF-14: receipt projector off the bus.
         if self._receipt_projector is not None:
             try:
-                self._receipt_projector.unsubscribe()
+                if not self._receipt_projector.unsubscribe():
+                    logger.warning("Receipt projection still has an index write in progress")
             except Exception as exc:  # noqa: BLE001
                 logger.warning("ReceiptProjector unsubscribe failed (non-fatal): %s", exc)
-            self._receipt_projector = None
         # PR-DF-11: insight service off the bus.
         if self._memory_insights is not None:
             try:
@@ -3815,6 +3821,9 @@ class Runtime(LifecycleMixin):
                 }
             ),
             "body_sense": sense_status,
+            "receipt_projection": (
+                self._receipt_projector.status() if self._receipt_projector is not None else None
+            ),
             "embodied_memory": {
                 "attached": self.config.embodied_memory is not None,
                 "has_world_objects": (self._memory.has_embodied_memory if self._memory else False),

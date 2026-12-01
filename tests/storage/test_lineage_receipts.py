@@ -1,7 +1,17 @@
 """PR-DF-14: execution_receipts + lineage_edges — projector and repository."""
 
+import errno
+import os
+import threading
+import time
+
 from rosclaw.core.event_bus import Event, EventBus
 from rosclaw.core.event_topics import EventTopics
+from rosclaw.core.runtime import Runtime, RuntimeConfig
+from rosclaw.daemon.ledger import DaemonLedger
+from rosclaw.daemon.protocol import PeerCredentials
+from rosclaw.daemon.service import DaemonControlPlane
+from rosclaw.kernel import ActionEnvelope, ActionGateway, ActionState, ExecutionMode
 from rosclaw.memory.seekdb_client import InMemoryStructuredStore, SQLiteStructuredStore
 from rosclaw.storage.lineage import LineageRepository
 from rosclaw.storage.receipts import ReceiptProjector
@@ -65,6 +75,8 @@ def test_receipt_projector_writes_and_links():
             trace_id="trace_1",
         )
     )
+    assert proj.drain(2)
+    assert proj.unsubscribe()
     rows = store.query("execution_receipts", {"action_id": "act_1"})
     assert len(rows) == 1
     row = rows[0]
@@ -80,33 +92,189 @@ def test_receipt_projector_writes_and_links():
     assert store.count("execution_receipts", {"action_id": "act_1"}) == 1
 
 
-def test_receipt_projector_failure_never_raises():
-    class _DeadStore:
-        def insert(self, *a, **k):
-            raise ConnectionError("down")
+def test_action_gateway_returns_receipt_while_projection_is_blocked():
+    entered = threading.Event()
+    release = threading.Event()
+    returned = threading.Event()
 
-        def query(self, *a, **k):
-            raise ConnectionError("down")
+    class SlowIndex(InMemoryStructuredStore):
+        def insert(self, table, record):
+            entered.set()
+            assert release.wait(5)
+            return super().insert(table, record)
 
     bus = EventBus()
-    proj = ReceiptProjector(bus, _DeadStore(), lineage=None)
-    proj.subscribe()
-    bus.publish(
-        Event(topic=EventTopics.ACTION_RECEIPT, payload={"action_id": "act_x"})
-    )  # must not raise
+    store = SlowIndex()
+    store.connect()
+    projector = ReceiptProjector(bus, store)
+    projector.subscribe()
+    gateway = ActionGateway(event_bus=bus)
+    action = ActionEnvelope(
+        action_id="slow-index",
+        actor_id="fixture",
+        agent_framework="pytest",
+        session_id="fixture",
+        body_id="fixture",
+        body_snapshot_hash="sha256:fixture",
+        capability_id="sandbox.reach",
+        arguments={},
+        execution_mode=ExecutionMode.FIXTURE,
+    )
+
+    def submit():
+        gateway.submit(action)
+        returned.set()
+
+    submitter = threading.Thread(target=submit)
+    submitter.start()
+    try:
+        assert entered.wait(2)
+        assert returned.wait(0.5), "optional index blocked the gateway receipt"
+        assert gateway.get_receipt(action.action_id).final_state is ActionState.FAILED
+        assert projector.status()["pending"] == 1
+        assert store.count("execution_receipts", {}) == 0
+    finally:
+        release.set()
+        submitter.join(5)
+        projector.unsubscribe()
+    assert store.count("execution_receipts", {"action_id": action.action_id}) == 1
+
+
+def test_daemon_persists_terminal_receipt_and_latches_stop_with_blocked_index(tmp_path):
+    entered = threading.Event()
+    release = threading.Event()
+
+    class SlowIndex(InMemoryStructuredStore):
+        def insert(self, table, record):
+            entered.set()
+            assert release.wait(5)
+            return super().insert(table, record)
+
+    bus = EventBus()
+    store = SlowIndex()
+    store.connect()
+    projector = ReceiptProjector(bus, store)
+    projector.subscribe()
+    runtime = Runtime(RuntimeConfig(robot_id="fixture"), event_bus=bus)
+    peer = PeerCredentials(pid=os.getpid(), uid=os.geteuid(), gid=os.getegid())
+    action = ActionEnvelope(
+        action_id="durable-during-slow-index",
+        actor_id="fixture",
+        agent_framework="pytest",
+        session_id="fixture",
+        body_id="fixture",
+        body_snapshot_hash="sha256:fixture",
+        capability_id="sandbox.reach",
+        arguments={},
+        execution_mode=ExecutionMode.SHADOW,
+    )
+
+    with DaemonLedger(tmp_path / "ledger.sqlite3", key_path=tmp_path / "ledger.key") as ledger:
+        service = DaemonControlPlane(runtime=runtime, ledger=ledger)
+        service.start()
+        try:
+            service.request_action(action, peer)
+            assert entered.wait(2)
+            deadline = time.monotonic() + 1
+            while time.monotonic() < deadline:
+                status = service.get_action_status(action.action_id, peer)
+                if status["state"] == "FINISHED":
+                    break
+                time.sleep(0.01)
+            else:
+                raise AssertionError("daemon terminal state waited on the optional index")
+            events = ledger.events(entity_kind="ACTION", entity_id=action.action_id)
+            assert events[-1].event_type == "ACTION_TERMINAL"
+            assert events[-1].payload["receipt"] == status["receipt"]
+            stop = service.emergency_stop(
+                "fixture stop", source="pytest", timeout_sec=0.1, peer=peer
+            )
+            assert runtime.emergency_stop_latched
+            assert stop["physical_stop_observed"] is False
+            assert store.count("execution_receipts", {}) == 0
+        finally:
+            release.set()
+            service.close()
+            projector.unsubscribe()
+
+
+def test_receipt_projection_reports_queue_overflow_and_bounded_shutdown():
+    entered = threading.Event()
+    release = threading.Event()
+
+    class SlowIndex(InMemoryStructuredStore):
+        def insert(self, table, record):
+            entered.set()
+            assert release.wait(5)
+            return super().insert(table, record)
+
+    bus = EventBus()
+    store = SlowIndex()
+    store.connect()
+    projector = ReceiptProjector(bus, store, queue_capacity=1)
+    projector.subscribe()
+    try:
+        bus.publish(Event(EventTopics.ACTION_RECEIPT, {"action_id": "active"}))
+        assert entered.wait(2)
+        bus.publish(Event(EventTopics.ACTION_RECEIPT, {"action_id": "queued"}))
+        bus.publish(Event(EventTopics.ACTION_RECEIPT, {"action_id": "overflow"}))
+        status = projector.status()
+        assert status["pending"] == 2
+        assert status["failed"] == 1
+        assert status["last_failure"] == {"job_id": "overflow", "reason": "queue_full"}
+
+        assert projector.unsubscribe(timeout=0.01) is False
+        status = projector.status()
+        assert status["pending"] == 1
+        assert status["failed"] == 2
+        assert status["last_failure"] == {"job_id": "queued", "reason": "shutdown"}
+    finally:
+        release.set()
+        assert projector.unsubscribe(timeout=2) is True
+    assert projector.unsubscribe() is True
+    assert {row["action_id"] for row in store.query("execution_receipts", {})} == {"active"}
+
+
+def test_receipt_projection_recovers_after_disk_full():
+    class FailingIndex(InMemoryStructuredStore):
+        def insert(self, table, record):
+            if record["action_id"] == "disk-full":
+                raise OSError(errno.ENOSPC, "index volume full")
+            return super().insert(table, record)
+
+    bus = EventBus()
+    store = FailingIndex()
+    store.connect()
+    projector = ReceiptProjector(bus, store)
+    projector.subscribe()
+    try:
+        bus.publish(Event(EventTopics.ACTION_RECEIPT, {"action_id": "disk-full"}))
+        bus.publish(Event(EventTopics.ACTION_RECEIPT, {"action_id": "next"}))
+        assert projector.drain(2)
+        status = projector.status()
+        assert status["pending"] == 0
+        assert status["failed"] == 1
+        assert status["last_failure"] == {"job_id": "disk-full", "reason": "OSError"}
+        assert {row["action_id"] for row in store.query("execution_receipts", {})} == {"next"}
+    finally:
+        projector.unsubscribe()
 
 
 def test_schemas_in_structured_store(tmp_path):
     """execution_receipts + lineage_edges exist in the SQLite schema set."""
     store = SQLiteStructuredStore(str(tmp_path / "k.sqlite"))
     store.connect()
-    store.insert(
-        "execution_receipts", {"id": "r1", "action_id": "a1", "final_state": "SUCCEEDED"}
-    )
+    store.insert("execution_receipts", {"id": "r1", "action_id": "a1", "final_state": "SUCCEEDED"})
     store.insert(
         "lineage_edges",
-        {"id": "l1", "from_type": "receipt", "from_id": "r1", "relation": "generated_from",
-         "to_type": "action", "to_id": "a1"},
+        {
+            "id": "l1",
+            "from_type": "receipt",
+            "from_id": "r1",
+            "relation": "generated_from",
+            "to_type": "action",
+            "to_id": "a1",
+        },
     )
     assert store.count("execution_receipts", {}) == 1
     assert store.count("lineage_edges", {}) == 1
