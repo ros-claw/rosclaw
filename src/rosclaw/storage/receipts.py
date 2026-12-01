@@ -1,6 +1,6 @@
 """ReceiptProjector (PR-DF-14 / flywheel §21-22).
 
-Async projection of kernel ExecutionReceipts into the data plane's
+Async projection of standalone or committed daemon ExecutionReceipts into the data plane's
 ``execution_receipts`` table, plus the first lineage edges
 (``action --generated_from--> receipt``).
 

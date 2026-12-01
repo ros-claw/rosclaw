@@ -84,6 +84,13 @@ class ActionGateway:
         with self._lock:
             return self._receipts.get(action_id)
 
+    def defer_receipt_events(self) -> Any | None:
+        """Hand receipt publication to the daemon that finalizes and records outcomes."""
+        with self._lock:
+            event_bus = self._event_bus
+            self._event_bus = None
+            return event_bus
+
     def request_executor_cancel(self, action: ActionEnvelope) -> bool:
         """Request cancellation only from the executor currently handling this action."""
         with self._lock:
@@ -758,7 +765,8 @@ class ActionGateway:
         temporary.replace(receipt_path)
 
     def _publish_receipt(self, receipt: ExecutionReceipt) -> None:
-        if self._event_bus is None:
+        event_bus = self._event_bus
+        if event_bus is None:
             return
         try:
             from rosclaw.core.event_bus import Event, EventPriority
@@ -768,7 +776,7 @@ class ActionGateway:
                 if receipt.final_state in {ActionState.BLOCKED, ActionState.FAILED}
                 else EventPriority.NORMAL
             )
-            self._event_bus.publish(
+            event_bus.publish(
                 Event(
                     topic="rosclaw.runtime.action.receipt",
                     payload=receipt.to_dict(),

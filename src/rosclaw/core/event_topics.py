@@ -85,7 +85,8 @@ class EventTopics:
     MEMORY_INSIGHT_CREATED = "rosclaw.memory.insight"
 
     # ── Receipts (PR-DF-14, §21/§42) ──
-    ACTION_RECEIPT = "rosclaw.runtime.action.receipt"  # kernel gateway publication
+    # Standalone gateway receipt or committed daemon receipt.
+    ACTION_RECEIPT = "rosclaw.runtime.action.receipt"
     RECEIPT_VERIFIED = "rosclaw.receipt.verified"
 
     # ── How / Recovery ──

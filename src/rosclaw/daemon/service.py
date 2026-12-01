@@ -22,6 +22,9 @@ from rosclaw.contracts.operator.decision import (
     OperatorDecisionProofV1,
     verify_b64,
 )
+from rosclaw.core.event_bus import Event, EventBus, EventPriority
+from rosclaw.core.event_topics import EventTopics
+from rosclaw.core.postprocessing import PostprocessingWorker
 from rosclaw.daemon.health import SupervisionState
 from rosclaw.daemon.identity import DaemonIdentity
 from rosclaw.daemon.ledger import (
@@ -45,6 +48,7 @@ from rosclaw.daemon.worker_manager import WorkerError, WorkerManager
 from rosclaw.kernel import (
     RECEIPT_SCHEMA_VERSION,
     ActionEnvelope,
+    ActionGateway,
     ActionState,
     AuthorizationContext,
     EvidenceLevel,
@@ -205,6 +209,16 @@ class DaemonControlPlane:
             self._restore_jobs_from_ledger()
             self._restore_recovery_from_ledger()
             self._invalidate_previous_generation_operator_proposals()
+        self._receipt_events: PostprocessingWorker[LedgerEvent] | None = None
+        gateway = getattr(self.runtime, "action_gateway", None)
+        if isinstance(gateway, ActionGateway):
+            event_bus = gateway.defer_receipt_events()
+            if event_bus is not None and self.ledger is not None:
+                self._receipt_events = PostprocessingWorker(
+                    "daemon-receipt-publisher",
+                    lambda event: _publish_terminal_receipt(event_bus, event),
+                    queue_capacity=64,
+                )
 
     def start(self) -> None:
         with self._lock:
@@ -212,6 +226,12 @@ class DaemonControlPlane:
                 raise RuntimeError("DaemonControlPlane cannot restart after close")
             if self._running:
                 return
+            if self._receipt_events is not None:
+                try:
+                    self._receipt_events.start()
+                except RuntimeError as exc:
+                    logger.warning("Daemon receipt events unavailable: %s", exc)
+                    self._receipt_events = None
             self._recover_incomplete_jobs_locked()
             self._evict_terminal_jobs_locked(reserve_slot=False)
             self._running = True
@@ -275,6 +295,7 @@ class DaemonControlPlane:
                 "watchdog": self._watchdog.status(),
                 "workers": self.workers.status(),
                 "ledger": self._ledger_status_locked(),
+                "receipt_events": self._receipt_events.status() if self._receipt_events else None,
                 "recovery": {
                     "required": self._recovery_required,
                     "action_ids": list(self._recovery_action_ids),
@@ -2197,6 +2218,8 @@ class DaemonControlPlane:
             )
         self.workers.close()
         self._executor.shutdown(wait=True, cancel_futures=True)
+        if self._receipt_events is not None and not self._receipt_events.stop(timeout=0.25):
+            logger.warning("Daemon receipt publisher is still processing an event")
         with contextlib.suppress(Exception):
             self.runtime.stop()
 
@@ -2680,7 +2703,7 @@ class DaemonControlPlane:
             return
         if job.receipt is None or job.finished_at is None:
             raise LedgerIntegrityError("terminal daemon action is missing receipt metadata")
-        self.ledger.append(
+        committed = self.ledger.append(
             "ACTION_TERMINAL",
             entity_kind="ACTION",
             entity_id=job.action.action_id,
@@ -2690,6 +2713,8 @@ class DaemonControlPlane:
                 "receipt": job.receipt,
             },
         )
+        if self._receipt_events is not None:
+            self._receipt_events.submit(job.action.action_id, committed)
 
     def _restore_jobs_from_ledger(self) -> None:
         assert self.ledger is not None
@@ -3015,6 +3040,23 @@ class DaemonControlPlane:
             "ACTION_OWNERSHIP_MISMATCH",
             "The authenticated Unix peer does not own this action.",
         )
+
+
+def _publish_terminal_receipt(event_bus: EventBus, event: LedgerEvent) -> None:
+    receipt = event.payload["receipt"]
+    event_bus.publish(
+        Event(
+            topic=EventTopics.ACTION_RECEIPT,
+            payload=receipt,
+            source="rosclawd",
+            priority=(
+                EventPriority.NORMAL
+                if receipt.get("final_state") == ActionState.COMPLETED.value
+                else EventPriority.HIGH
+            ),
+            trace_id=receipt.get("trace_id") or "",
+        )
+    )
 
 
 def _iso(value: datetime | None) -> str | None:

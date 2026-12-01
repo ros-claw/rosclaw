@@ -5,14 +5,23 @@ import os
 import threading
 import time
 
+import pytest
+
 from rosclaw.core.event_bus import Event, EventBus
 from rosclaw.core.event_sink import JsonlEventSink
 from rosclaw.core.event_topics import EventTopics
 from rosclaw.core.runtime import Runtime, RuntimeConfig
-from rosclaw.daemon.ledger import DaemonLedger
+from rosclaw.daemon.ledger import DaemonLedger, LedgerError
 from rosclaw.daemon.protocol import PeerCredentials
 from rosclaw.daemon.service import DaemonControlPlane
-from rosclaw.kernel import ActionEnvelope, ActionGateway, ActionState, ExecutionMode
+from rosclaw.kernel import (
+    ActionEnvelope,
+    ActionExecutionResult,
+    ActionGateway,
+    ActionState,
+    EvidenceLevel,
+    ExecutionMode,
+)
 from rosclaw.memory.seekdb_client import InMemoryStructuredStore, SQLiteStructuredStore
 from rosclaw.storage.lineage import LineageRepository
 from rosclaw.storage.receipts import ReceiptProjector
@@ -211,6 +220,83 @@ def test_daemon_persists_terminal_and_stop_receipts_with_blocked_optional_writer
             service.close()
             projector.unsubscribe()
             dashboard.close()
+
+
+@pytest.mark.parametrize("commit_terminal", [True, False])
+def test_daemon_projects_only_committed_terminal_receipt(tmp_path, monkeypatch, commit_terminal):
+    started = threading.Event()
+    release_executor = threading.Event()
+    terminal_pending = threading.Event()
+    release_ledger = threading.Event()
+    bus = EventBus()
+    store = _store()
+    projector = ReceiptProjector(bus, store)
+    projector.subscribe()
+    runtime = Runtime(RuntimeConfig(robot_id="fixture"), event_bus=bus)
+    action = ActionEnvelope(
+        action_id="lease-override",
+        actor_id="fixture",
+        agent_framework="pytest",
+        session_id="fixture",
+        body_id="fixture",
+        body_snapshot_hash="sha256:fixture",
+        capability_id="sandbox.reach",
+        arguments={},
+        execution_mode=ExecutionMode.SHADOW,
+    )
+
+    def execute(_action):
+        started.set()
+        assert release_executor.wait(5)
+        return ActionExecutionResult(
+            final_state=ActionState.COMPLETED, evidence_level=EvidenceLevel.TASK_VERIFIED
+        )
+
+    runtime.action_gateway.register_executor(action.capability_id, ExecutionMode.SHADOW, execute)
+    peer = PeerCredentials(pid=os.getpid(), uid=os.geteuid(), gid=os.getegid())
+    with DaemonLedger(tmp_path / "ledger.sqlite3") as ledger:
+        append = ledger.append
+
+        def record_terminal(event_type, **kwargs):
+            if event_type == "ACTION_TERMINAL":
+                terminal_pending.set()
+                assert release_ledger.wait(5)
+                if not commit_terminal:
+                    raise LedgerError("fixture terminal commit failure")
+            return append(event_type, **kwargs)
+
+        monkeypatch.setattr(ledger, "append", record_terminal)
+        service = DaemonControlPlane(runtime=runtime, ledger=ledger)
+        service.start()
+        try:
+            service.request_action(action, peer)
+            assert started.wait(2)
+            service.close_session(action.session_id, peer)
+            release_executor.set()
+            assert terminal_pending.wait(2)
+            assert runtime.action_gateway.get_receipt(action.action_id).final_state is (
+                ActionState.COMPLETED
+            )
+            assert projector.drain(2)
+            assert store.query("execution_receipts", {"action_id": action.action_id}) == []
+        finally:
+            release_executor.set()
+            release_ledger.set()
+            service.close()
+            assert projector.unsubscribe(timeout=2)
+
+        rows = store.query("execution_receipts", {"action_id": action.action_id})
+        events = bus.get_history(topic=EventTopics.ACTION_RECEIPT)
+        durable = ledger.events(entity_kind="ACTION", entity_id=action.action_id)
+        if commit_terminal:
+            assert [row["final_state"] for row in rows] == ["ORPHANED"]
+            assert [event.source for event in events] == ["rosclawd"]
+            assert durable[-1].event_type == "ACTION_TERMINAL"
+            assert events[0].payload == durable[-1].payload["receipt"]
+        else:
+            assert rows == []
+            assert events == []
+            assert all(event.event_type != "ACTION_TERMINAL" for event in durable)
 
 
 def test_receipt_projection_reports_queue_overflow_and_bounded_shutdown():
