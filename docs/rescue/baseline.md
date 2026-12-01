@@ -1,4 +1,4 @@
-# ROSClaw 救援首轮交付
+# ROSClaw 救援实施记录
 
 实施分支为 `integration/rescue-harness`，从远端 `main` 的 `8edd694066490416aa5fd53d39978f0d81f68fbb` 建立。原工作树位于同机的旧检出。隔离工作树用于源码修复，另有基线复查和安装旅程工作树。
 
@@ -6,14 +6,15 @@
 
 | 任务 | 本轮实现 | 验收边界 |
 | --- | --- | --- |
-| T01 | Limo 导航 executor 持有一次性 worker。急停走独立分发，先于 daemon 状态锁和同步事件回调触达 worker。超时先请求协作清理。 | 进程信号、目标取消和实测停车分别取证。固定版 worker 的信号转发没有结构化 ROS 取消回执。设备 deadman、运行中精准取消和物理停止包络待验。 |
-| T02 | stdio MCP 的 SHADOW 短等待返回同一动作。存活的 MCP 独立续租。创建 ACK 丢失按本次创建身份清理。提交 ACK 丢失以完整不可变信封查同一动作，查不到报 `OUTCOME_UNKNOWN`。 | REAL、HTTP MCP 和所有入口的纯读状态迁移仍待完成。现有 REAL 续租路径仍依赖轮询。 |
-| T03 | agentd 用签名、授权人、意图、动作、Body 和 daemon 代次核对迟到的已经受理决定。存档和本地卡状态同一事务落库，重放返回原动作。 | 已受理决定的迟到回执回归通过。daemon 受理与签署之间的崩溃窗口、端到端 operatord ACK 丢失及新预算模型待验。 |
+| T01 | Limo 导航 executor 持有一次性 worker。急停独立分发。候选协议按动作所有权取消确切 goal，并记录 ROS 取消终态和后续里程计。 | 已通过 daemon 与子进程夹具。设备断流 watchdog、worker 强制终止后的独立停止通道及物理停止包络待验。 |
+| T02 | stdio MCP 的 SHADOW 短等待返回同一动作，由宿主独立续租。ACK 丢失按原身份清理或对账。拒绝迟到的续租，保留可在重启后查询的 `ORPHANED` 回执。 | REAL、HTTP MCP 和所有入口的纯读状态迁移仍待完成。现有 REAL 续租路径仍依赖轮询。 |
+| T03 | agentd 核验迟到的签名决定并对账原动作。daemon 把签名决定入账，只在原 challenge、决定和授权人匹配时返回原回执。 | 已受理决定的迟到回执与同决定重试回归通过。受理与签署的崩溃窗口、跨进程 ACK 故障全矩阵及新预算模型待验。 |
 | T04 | 独立 adapter 候选保留 `limo.navigation.v2`。缺省 readiness 引用由适配器在准备审批时采集。ROS1 worker 在发 goal 前检查扫描、里程计时间和取消标记，并在结果中记录源时间。 | 需要新发行的 adapter SHA 与受信签名 Robot Pack。TF、稳定配置、完整时钟代次和硬件联调仍待验证。 |
 | T05 | 移植通用导航、心跳活性、紧凑协议 JSON、ROS 版本和动作类型识别、LeRobot 映射与 CLI 诊断。 | 完整 ROS transport deadline 与 Humble 兼容镜像仍在队列。 |
-| T08 | 已安装 wheel 通过真实 stdio MCP 和认证 Unix socket 的 SHADOW 夹具冒烟。安装并核验现有签名包的 contract。 | 缺实际 Limo、Melodic/Python 2 worker 部署和新签名 adapter 绑定。 |
+| T08 | 已安装 wheel 通过 stdio MCP 到 Unix socket 的 SHADOW 单次派发。对 Limo 的 ARM 主机完成只读部署核查。 | 设备 ROS 导航与 Broker 未运行，权限预检失败。候选 Pack 待发布人签名。实际移动和停机测量待执行。 |
 | T12 | 复查精确 PR head/base、四个已包含 head 及 main 保护规则。修复 Native 启动隔离探测和旅程失败证据。 | 本地候选验证和远端所需 CI 分别记录。PR 队列保存在本目录。 |
-| T06、T07、T09–T11、T13 | 保留原计划。 | 共用 SDK、范围授权、轻量依赖、插件化、Native 默认路径切换和 A/B 发布依赖前述闭环。 |
+| T06、T09 | opt-in harness 目录含九项基础工具和两项审批工具。精简依赖环境下，已安装 wheel 的 MCP、基础 doctor、status 与 daemon status 通过。 | SDK 与多宿主契约对齐、默认依赖及 Native 可选资源拆分待完成。 |
+| T07、T10、T11、T13 | 保留原计划。 | 范围授权、异步非关键记录、宿主插件与 A/B 实测仍待完成。 |
 
 ## 版本与安装证据
 
@@ -38,6 +39,7 @@
 
 - [52 项验收记录](acceptance-matrix.csv)
 - [86 项 PR 处置记录](pr-resolution.csv)
+- [Limo 现场部署核查](limo-field.md)
 
 ## 本地验证
 
