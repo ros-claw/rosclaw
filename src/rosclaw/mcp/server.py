@@ -94,6 +94,7 @@ def serve(
         runtime_profile=project_profile.runtime_profile,
         fixture_mode=fixture_mode,
         supervise_shadow=transport == "stdio",
+        supervise_real=transport == "stdio",
     )
     set_client(client)
     set_context(

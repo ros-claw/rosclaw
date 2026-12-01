@@ -311,6 +311,7 @@ class DaemonControlPlane:
         ttl_sec: float,
         peer: PeerCredentials,
         client_reference: dict[str, str] | None = None,
+        session_creation_id: str | None = None,
     ) -> dict[str, Any]:
         """Create a daemon-owned pending proposal without accepting caller approval claims."""
 
@@ -331,7 +332,14 @@ class DaemonControlPlane:
             )
             new_proposal = proposal.audited_transition_count == 0
             if not new_proposal:
-                return self._operator_submission_result(proposal)
+                result = self._operator_submission_result(proposal)
+                if session_creation_id is not None:
+                    with contextlib.suppress(SessionError):
+                        session = self.sessions.get_session(proposal.action.session_id, peer)
+                        result["session_created_by_request"] = (
+                            session.creation_id == session_creation_id
+                        )
+                return result
             session_ttl_ms = min(
                 3_600_000,
                 max(60_000, int(float(ttl_sec) * 1000) + 10_000, action.lease_ttl_ms),
@@ -344,6 +352,7 @@ class DaemonControlPlane:
                 capability_scope=[proposal.action.capability_id],
                 ttl_ms=session_ttl_ms,
                 peer=peer,
+                creation_id=session_creation_id,
             )
         except (OperatorProposalError, SessionError) as exc:
             raise ControlPlaneError(exc.code, exc.message) from exc
@@ -377,6 +386,9 @@ class DaemonControlPlane:
             "decision": "APPROVAL_PENDING",
             "command_dispatched": False,
             "permit_exposed": False,
+            "session_created_by_request": (
+                session_creation_id is not None and session.creation_id == session_creation_id
+            ),
         }
 
     def get_operator_proposal(

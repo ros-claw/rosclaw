@@ -83,6 +83,7 @@ class _FakeDaemonClient:
         *,
         display: dict[str, Any],
         ttl_sec: float,
+        session_creation_id: str | None = None,
     ) -> dict[str, Any]:
         request_id = f"proposal-{action.action_id}"
         self.proposals[request_id] = action
@@ -97,6 +98,7 @@ class _FakeDaemonClient:
             }
         )
         return {
+            "session_created_by_request": session_creation_id is not None,
             "proposal": {
                 "request_id": request_id,
                 "action_intent_hash": "bound-by-runtime-test",
@@ -143,6 +145,12 @@ class _FakeDaemonClient:
     def close_session(self, session_id: str, *, reason: str) -> dict[str, Any]:
         self.closed_sessions.append((session_id, reason))
         return {"session_id": session_id, "state": "CLOSED"}
+
+    def close_owned_session(
+        self, session_id: str, *, creation_id: str, reason: str
+    ) -> dict[str, Any]:
+        assert creation_id
+        return self.close_session(session_id, reason=reason)
 
     def wait_for_action(self, action_id: str, *, timeout_sec: float) -> dict[str, Any]:
         if self.wait_error is not None:

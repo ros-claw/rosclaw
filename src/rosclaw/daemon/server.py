@@ -389,6 +389,11 @@ class RosclawDaemon:
                         if isinstance(params.get("client_reference"), dict)
                         else None
                     ),
+                    session_creation_id=(
+                        _required_id(params, "session_creation_id")
+                        if "session_creation_id" in params
+                        else None
+                    ),
                 ),
                 False,
             )

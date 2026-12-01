@@ -193,7 +193,9 @@ class DaemonClient:
         self._remember_action_lease(result)
         return result
 
-    def _remember_action_lease(self, result: dict[str, Any]) -> None:
+    def _remember_action_lease(self, result: dict[str, Any], *, renew_immediately: bool = False) -> None:
+        if result.get("state") in {"FINISHED", "CANCELLED"}:
+            return
         action_id = result.get("action_id")
         session_id = result.get("session_id")
         lease = result.get("action_lease")
@@ -203,18 +205,26 @@ class DaemonClient:
                 interval_sec = max(0.1, interval_ms / 1000.0)
                 self._action_leases[action_id] = (
                     session_id,
-                    time.monotonic() + interval_sec,
+                    time.monotonic() + (0.0 if renew_immediately else interval_sec),
                     interval_sec,
                 )
 
     def get_action_status(self, action_id: str) -> dict[str, Any]:
+        """Read the canonical ticket without renewing its Action Lease or Session."""
+        return self.call("action.status", {"action_id": action_id})
+
+    def _renew_tracked_action_if_due(self, action_id: str) -> None:
         lease = self._action_leases.get(action_id)
         if lease is not None and time.monotonic() >= lease[1]:
             session_id, _next_renewal, interval_sec = lease
             try:
                 self.renew_action_lease(action_id, session_id)
             except DaemonRequestError as exc:
-                if exc.code != "ACTION_NOT_ACTIVE":
+                if exc.code not in {
+                    "ACTION_NOT_ACTIVE",
+                    "ACTION_LEASE_EXPIRED",
+                    "ACTION_DEADLINE_EXPIRED",
+                }:
                     raise
                 # The action may have reached a terminal state between the previous
                 # status poll and this renewal.  Drop the stale local lease and read
@@ -226,10 +236,10 @@ class DaemonClient:
                     time.monotonic() + interval_sec,
                     interval_sec,
                 )
-        status = self.call("action.status", {"action_id": action_id})
-        if status.get("state") in {"FINISHED", "CANCELLED"}:
-            self._action_leases.pop(action_id, None)
-        return status
+
+    def stop_tracking_action_lease(self, action_id: str) -> None:
+        """Drop the synchronous waiter's plan when its transport owner takes over."""
+        self._action_leases.pop(action_id, None)
 
     def track_action_lease(self, action_id: str) -> dict[str, Any]:
         """Adopt renewal responsibility for an action submitted by a trusted broker.
@@ -239,7 +249,7 @@ class DaemonClient:
         """
 
         status = self.get_action_status(action_id)
-        self._remember_action_lease(status)
+        self._remember_action_lease(status, renew_immediately=True)
         return status
 
     def get_execution_receipt(self, action_id: str) -> dict[str, Any]:
@@ -329,6 +339,7 @@ class DaemonClient:
         display: dict[str, Any],
         ttl_sec: float = 60.0,
         client_reference: dict[str, str] | None = None,
+        session_creation_id: str | None = None,
     ) -> dict[str, Any]:
         """Create an exact pending proposal; this never accepts or dispatches it."""
 
@@ -336,6 +347,8 @@ class DaemonClient:
         params: dict[str, Any] = {"action": payload, "display": display, "ttl_sec": ttl_sec}
         if client_reference:
             params["client_reference"] = dict(client_reference)
+        if session_creation_id is not None:
+            params["session_creation_id"] = session_creation_id
         return self.call("operator.proposal.create", params)
 
     def get_operator_proposal(self, request_id: str) -> dict[str, Any]:
@@ -397,10 +410,12 @@ class DaemonClient:
         timeout_sec: float = 30.0,
         poll_interval_sec: float = 0.01,
     ) -> dict[str, Any]:
-        """Poll until an action reaches a terminal scheduler state."""
+        """Wait for terminal status, supervising leases for actions this client owns."""
 
         deadline = time.monotonic() + max(0.0, timeout_sec)
         while True:
+            if time.monotonic() < deadline:
+                self._renew_tracked_action_if_due(action_id)
             status = self.get_action_status(action_id)
             if status.get("state") in {"FINISHED", "CANCELLED"}:
                 self._action_leases.pop(action_id, None)

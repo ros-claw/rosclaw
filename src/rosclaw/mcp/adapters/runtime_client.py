@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import logging
 import os
 import uuid
@@ -34,6 +35,14 @@ class PreparedOperatorAction:
     approval_request: dict[str, Any]
 
 
+@dataclass(frozen=True)
+class _ActionSupervisor:
+    task: asyncio.Task[None]
+    session_id: str
+    creation_id: str | None
+    owns_session: bool
+
+
 class RuntimeClient:
     """Lazy-initializing client over the existing ROSClaw Runtime components.
 
@@ -55,6 +64,7 @@ class RuntimeClient:
         daemon_client: Any | None = None,
         operator_confirm: Any | None = None,
         supervise_shadow: bool = True,
+        supervise_real: bool = False,
     ):
         self.project_root = project_root
         self.robot_id = robot_id or "rosclaw_default"
@@ -65,7 +75,8 @@ class RuntimeClient:
         self._daemon_client = daemon_client
         self._operator_confirm = operator_confirm
         self._supervise_shadow = supervise_shadow
-        self._shadow_supervisors: dict[str, tuple[asyncio.Task[None], str | None]] = {}
+        self._supervise_real = supervise_real
+        self._action_supervisors: dict[str, _ActionSupervisor] = {}
         self._runtime: Any | None = None
         self._runtime_error: str | None = None
         self._adapter_cache: dict[str, Any] | None = None
@@ -800,6 +811,10 @@ class RuntimeClient:
             await asyncio.to_thread(lambda: self._daemon_client.create_session(**session_options))
             session_cleanup_due = True
             ticket = await asyncio.to_thread(self._daemon_client.request_action, action)
+            if mode.value == "SHADOW" and self._supervise_shadow:
+                self._start_action_supervisor(
+                    action, ticket, creation_id, owns_session=managed_session
+                )
             result = ticket
             if wait_timeout_sec > 0:
                 try:
@@ -809,17 +824,17 @@ class RuntimeClient:
                         timeout_sec=wait_timeout_sec,
                     )
                 except DaemonRequestError as exc:
-                    if (
-                        mode.value != "SHADOW"
-                        or not self._supervise_shadow
-                        or exc.code != "ACTION_WAIT_TIMEOUT"
-                    ):
+                    if exc.code != "ACTION_WAIT_TIMEOUT":
                         raise
         except asyncio.CancelledError:
             # Cancelling the await leaves the to_thread call running. Revoke
             # only this request's Session creation and let rosclawd apply its
             # orphan policy if the action was admitted.
-            if session_cleanup_due and managed_session:
+            if (
+                session_cleanup_due
+                and managed_session
+                and action.action_id not in self._action_supervisors
+            ):
                 await asyncio.shield(
                     self._close_managed_session(
                         action.session_id, "request_action_cancelled", creation_id
@@ -836,28 +851,71 @@ class RuntimeClient:
             self._raise_daemon_error("request_action", exc)
         if managed_session and result.get("state") in {"FINISHED", "CANCELLED"}:
             await self._close_managed_session(action.session_id, "action_finished", creation_id)
-        if (
-            managed_session
-            and mode.value == "SHADOW"
-            and result.get("state") in {"QUEUED", "RUNNING"}
-            and self._supervise_shadow
-            and isinstance(result.get("action_lease"), dict)
-            and action.action_id not in self._shadow_supervisors
-        ):
-            self._shadow_supervisors[action.action_id] = (
-                asyncio.create_task(self._supervise_shadow_action(action, creation_id)),
-                creation_id,
-            )
         return self._action_result_metadata(result, mode.value)
 
-    async def _supervise_shadow_action(self, action: Any, creation_id: str | None) -> None:
-        """Keep an admitted SHADOW action bounded to the lifetime of this host."""
+    def _start_action_supervisor(
+        self,
+        action: Any,
+        ticket: dict[str, Any],
+        creation_id: str | None,
+        *,
+        owns_session: bool,
+    ) -> None:
+        if (
+            ticket.get("state") not in {"QUEUED", "RUNNING"}
+            or not isinstance(ticket.get("action_lease"), dict)
+            or ticket.get("action_id") != action.action_id
+            or ticket.get("session_id") != action.session_id
+            or action.action_id in self._action_supervisors
+        ):
+            return
+        self._launch_action_supervisor(action, creation_id, owns_session=owns_session)
+
+    def _launch_action_supervisor(
+        self,
+        action: Any,
+        creation_id: str | None,
+        *,
+        owns_session: bool,
+        pending_proposal_id: str | None = None,
+    ) -> None:
+        if action.action_id in self._action_supervisors:
+            return
+        if isinstance(self._daemon_client, DaemonClient):
+            self._daemon_client.stop_tracking_action_lease(action.action_id)
+        self._action_supervisors[action.action_id] = _ActionSupervisor(
+            task=asyncio.create_task(
+                self._supervise_action(
+                    action,
+                    creation_id,
+                    owns_session=owns_session,
+                    pending_proposal_id=pending_proposal_id,
+                )
+            ),
+            session_id=action.session_id,
+            creation_id=creation_id,
+            owns_session=owns_session,
+        )
+
+    async def _supervise_action(
+        self,
+        action: Any,
+        creation_id: str | None,
+        *,
+        owns_session: bool,
+        pending_proposal_id: str | None,
+    ) -> None:
+        """Renew an admitted action only while its host and execution deadline remain active."""
         interval = action.renew_interval_ms / 1000.0
         deadline = asyncio.get_running_loop().time() + max(
             0.0, (action.deadline_at - datetime.now(UTC)).total_seconds()
         )
-        close_reason = "shadow_supervision_ended"
+        close_reason = "host_action_supervision_ended"
         try:
+            if pending_proposal_id is not None and not await self._wait_for_operator_admission(
+                pending_proposal_id, action.action_id, deadline, interval
+            ):
+                return
             while asyncio.get_running_loop().time() < deadline:
                 try:
                     await asyncio.to_thread(
@@ -867,19 +925,44 @@ class RuntimeClient:
                     if exc.code == "ACTION_NOT_ACTIVE":
                         close_reason = "action_finished"
                         return
+                    if exc.code in {"ACTION_LEASE_EXPIRED", "ACTION_DEADLINE_EXPIRED"}:
+                        # The watchdog owns the terminal reason for an expired action.
+                        owns_session = False
+                        return
                     raise
                 remaining = deadline - asyncio.get_running_loop().time()
                 await asyncio.sleep(max(0.0, min(interval, remaining)))
             # The daemon owns deadline enforcement and the resulting receipt.
             return
         except Exception as exc:
-            logger.warning("SHADOW supervision ended for %s: %s", action.action_id, exc)
+            logger.warning("Action supervision ended for %s: %s", action.action_id, exc)
         finally:
-            self._shadow_supervisors.pop(action.action_id, None)
             # Closing a Session at its deadline can race the daemon's deadline
             # watchdog and hide the real terminal reason.
-            if asyncio.get_running_loop().time() < deadline:
-                await self._close_managed_session(action.session_id, close_reason, creation_id)
+            try:
+                if owns_session and asyncio.get_running_loop().time() < deadline:
+                    await self._close_managed_session(action.session_id, close_reason, creation_id)
+            finally:
+                self._action_supervisors.pop(action.action_id, None)
+
+    async def _wait_for_operator_admission(
+        self, request_id: str, action_id: str, deadline: float, interval: float
+    ) -> bool:
+        while asyncio.get_running_loop().time() < deadline:
+            response = await asyncio.to_thread(
+                self._daemon_client.get_operator_proposal, request_id
+            )
+            proposal = response.get("proposal")
+            if not isinstance(proposal, dict) or proposal.get("action_id") != action_id:
+                return False
+            state = proposal.get("state")
+            if state in {"SUBMITTED", "TERMINAL"}:
+                return True
+            if state not in {"CREATED", "PRESENTED", "ACCEPTED", "PERMIT_ISSUED"}:
+                return False
+            remaining = deadline - asyncio.get_running_loop().time()
+            await asyncio.sleep(max(0.0, min(interval, 0.25, remaining)))
+        return False
 
     async def _close_managed_session(
         self, session_id: str, reason: str, creation_id: str | None
@@ -906,17 +989,20 @@ class RuntimeClient:
                 logger.warning("Could not close managed session %s: %s", session_id, exc)
 
     async def aclose(self) -> None:
-        """End SHADOW supervision when the owning MCP server exits."""
-        pending = tuple(self._shadow_supervisors.items())
-        for _, (task, _) in pending:
-            task.cancel()
+        """End this transport's action supervision and close its owned Sessions."""
+        pending = tuple(self._action_supervisors.items())
+        for _, supervisor in pending:
+            supervisor.task.cancel()
         if pending:
-            await asyncio.gather(*(task for _, (task, _) in pending), return_exceptions=True)
+            await asyncio.gather(*(value.task for _, value in pending), return_exceptions=True)
             # A task can be cancelled before its coroutine starts.
-            for session_id, (task, creation_id) in pending:
-                if self._shadow_supervisors.get(session_id) == (task, creation_id):
-                    self._shadow_supervisors.pop(session_id)
-                    await self._close_managed_session(session_id, "shadow_host_closed", creation_id)
+            for action_id, supervisor in pending:
+                if self._action_supervisors.get(action_id) == supervisor:
+                    self._action_supervisors.pop(action_id)
+                    if supervisor.owns_session:
+                        await self._close_managed_session(
+                            supervisor.session_id, "action_host_closed", supervisor.creation_id
+                        )
 
     def prepare_operator_action(
         self,
@@ -935,6 +1021,7 @@ class RuntimeClient:
 
         from rosclaw.daemon.permits import action_intent_hash
 
+        action_id = action_id or f"action_{uuid.uuid4().hex}"
         action, _mode = self._build_action(
             capability_id=capability_id,
             arguments=arguments,
@@ -997,6 +1084,8 @@ class RuntimeClient:
                 "A trusted operator principal is required for REAL confirmation.",
             )
         reason = str(confirmation.get("reason") or "Accepted through MCP elicitation")
+        creation_id = uuid.uuid4().hex
+        owns_session = False
         proposal_id = ""
         session_closed = False
         session_cleanup_error: str | None = None
@@ -1007,7 +1096,9 @@ class RuntimeClient:
                 action,
                 display=dict(prepared.approval_request.get("display") or {}),
                 ttl_sec=min(60.0, max(1.0, float(permit_ttl_sec))),
+                session_creation_id=creation_id,
             )
+            owns_session = pending.get("session_created_by_request") is True
             proposal = pending.get("proposal")
             if not isinstance(proposal, dict) or not proposal.get("request_id"):
                 raise RuntimeError("rosclawd returned no operator proposal")
@@ -1019,16 +1110,13 @@ class RuntimeClient:
                 "reason": reason,
                 "requested_principal": principal_id,
             }
-            if self._operator_confirm is not None:
-                decision = await self._operator_confirm(decision_params)
-            else:
-                from rosclaw.agentd.operator_socket import operator_call
-                from rosclaw.operatord.server import default_operatord_socket
-
-                decision = await operator_call(
-                    default_operatord_socket(get_rosclaw_home()),
-                    "approvals.confirm_mcp_form",
-                    decision_params,
+            try:
+                remaining = max(0.0, (action.deadline_at - datetime.now(UTC)).total_seconds())
+                async with asyncio.timeout(remaining):
+                    decision = await self._send_operator_confirmation(decision_params)
+            except (OSError, json.JSONDecodeError):
+                decision = await self._read_committed_operator_acceptance(
+                    proposal_id, action, expected_hash, before.get("daemon_instance_id")
                 )
             if not isinstance(decision, dict) or decision.get("ok") is not True:
                 detail = decision.get("error") if isinstance(decision, dict) else decision
@@ -1041,6 +1129,10 @@ class RuntimeClient:
             result = await asyncio.to_thread(
                 self._daemon_client.track_action_lease, action.action_id
             )
+            if self._supervise_real:
+                self._start_action_supervisor(
+                    action, result, creation_id, owns_session=owns_session
+                )
             if wait_timeout_sec > 0:
                 try:
                     result = await asyncio.to_thread(
@@ -1051,33 +1143,44 @@ class RuntimeClient:
                 except Exception as exc:  # noqa: BLE001 - preserve accepted long action
                     if str(getattr(exc, "code", "")) != "ACTION_WAIT_TIMEOUT":
                         raise
-                    # A bounded MCP wait is not an execution failure.  The broker already
-                    # submitted the action and this DaemonClient owns its renewal schedule;
-                    # return the live ticket so later status polls can keep renewing it.
+                    # The broker already submitted this action. Hand its live ticket to
+                    # the transport owner without requiring another tool call.
                     result = await asyncio.to_thread(
                         self._daemon_client.get_action_status,
                         action.action_id,
                     )
-            after = await asyncio.to_thread(self._daemon_client.get_runtime_status)
-            armed_by_confirmation = (
-                str(before.get("supervision_state")) != "ARMED"
-                and str(after.get("supervision_state")) == "ARMED"
-            )
+        except asyncio.CancelledError:
+            if action.action_id not in self._action_supervisors:
+                await asyncio.shield(
+                    self._close_managed_session(
+                        action.session_id, "confirmation_wait_cancelled", creation_id
+                    )
+                )
+            raise
         except Exception as exc:  # noqa: BLE001
             if proposal_id:
                 with contextlib.suppress(Exception):
                     await asyncio.to_thread(
                         self._daemon_client.cancel_operator_proposal, proposal_id
                     )
+            await self._close_managed_session(action.session_id, "confirmation_failed", creation_id)
             if isinstance(exc, MCPError):
                 raise
             self._raise_daemon_error("confirm_operator_action", exc)
 
-        if result.get("state") in {"FINISHED", "CANCELLED"}:
+        armed_by_confirmation = False
+        with contextlib.suppress(Exception):
+            after = await asyncio.to_thread(self._daemon_client.get_runtime_status)
+            armed_by_confirmation = (
+                str(before.get("supervision_state")) != "ARMED"
+                and str(after.get("supervision_state")) == "ARMED"
+            )
+        if owns_session and result.get("state") in {"FINISHED", "CANCELLED"}:
             try:
                 await asyncio.to_thread(
-                    self._daemon_client.close_session,
+                    self._daemon_client.close_owned_session,
                     action.session_id,
+                    creation_id=creation_id,
                     reason="confirmed_action_finished",
                 )
                 session_closed = True
@@ -1103,6 +1206,49 @@ class RuntimeClient:
             },
         }
 
+    async def _send_operator_confirmation(self, params: dict[str, Any]) -> Any:
+        if self._operator_confirm is not None:
+            return await self._operator_confirm(params)
+        from rosclaw.agentd.operator_socket import operator_call
+        from rosclaw.operatord.server import default_operatord_socket
+
+        return await operator_call(
+            default_operatord_socket(get_rosclaw_home()), "approvals.confirm_mcp_form", params
+        )
+
+    async def _read_committed_operator_acceptance(
+        self, proposal_id: str, action: Any, intent_hash: Any, daemon_generation: Any
+    ) -> dict[str, Any]:
+        response = await asyncio.to_thread(self._daemon_client.get_operator_proposal, proposal_id)
+        proposal = response.get("proposal")
+        expected = {
+            "request_id": proposal_id,
+            "action_id": action.action_id,
+            "action_intent_hash": intent_hash,
+            "body_id": action.body_id,
+            "body_snapshot_hash": action.body_snapshot_hash,
+            "capability_id": action.capability_id,
+            "execution_mode": "REAL",
+            "daemon_instance_id": daemon_generation,
+        }
+        receipt = proposal.get("decision_receipt") if isinstance(proposal, dict) else None
+        if (
+            daemon_generation
+            and isinstance(proposal, dict)
+            and all(proposal.get(field) == value for field, value in expected.items())
+            and proposal.get("state") in {"SUBMITTED", "TERMINAL"}
+            and isinstance(receipt, dict)
+            and receipt.get("decision") == "ACCEPT"
+            and receipt.get("canonical_args_hash") == intent_hash
+            and receipt.get("proposal_id") == proposal_id
+        ):
+            return {"ok": True, "approved": True}
+        raise MCPError(
+            "OPERATOR_DECISION_UNKNOWN",
+            "The broker response was lost. Query the original proposal and action IDs.",
+            details={"request_id": proposal_id, "action_id": action.action_id},
+        )
+
     async def defer_operator_action(
         self,
         prepared: PreparedOperatorAction,
@@ -1120,15 +1266,40 @@ class RuntimeClient:
                 "OPERATOR_PROPOSAL_INTENT_MISMATCH",
                 "Prepared action no longer matches its displayed operator proposal.",
             )
+        creation_id = uuid.uuid4().hex
         try:
             result = await asyncio.to_thread(
                 self._daemon_client.create_operator_proposal,
                 prepared.action,
                 display=dict(display or prepared.approval_request.get("display") or {}),
                 ttl_sec=ttl_sec,
+                session_creation_id=creation_id,
             )
+        except asyncio.CancelledError:
+            await asyncio.shield(
+                self._close_managed_session(
+                    prepared.action.session_id, "proposal_wait_cancelled", creation_id
+                )
+            )
+            raise
         except Exception as exc:  # noqa: BLE001
+            await self._close_managed_session(
+                prepared.action.session_id, "proposal_failed", creation_id
+            )
             self._raise_daemon_error("defer_operator_action", exc)
+        proposal = result.get("proposal")
+        if (
+            self._supervise_real
+            and isinstance(proposal, dict)
+            and proposal.get("action_id") == prepared.action.action_id
+            and isinstance(proposal.get("request_id"), str)
+        ):
+            self._launch_action_supervisor(
+                prepared.action,
+                creation_id,
+                owns_session=result.get("session_created_by_request") is True,
+                pending_proposal_id=proposal["request_id"],
+            )
         return {
             **self._action_result_metadata(result, "REAL"),
             "permit_injected": False,
@@ -1252,13 +1423,6 @@ class RuntimeClient:
             )
         except Exception as exc:  # noqa: BLE001
             self._raise_daemon_error("get_action_status", exc)
-        if result.get("state") in {"FINISHED", "CANCELLED"}:
-            with contextlib.suppress(Exception):
-                await asyncio.to_thread(
-                    self._daemon_client.close_session,
-                    action_id,
-                    reason="polled_action_finished",
-                )
         return self._action_result_metadata(result, "UNKNOWN")
 
     async def get_approval_status(self, request_id: str) -> dict[str, Any]:
