@@ -7,7 +7,10 @@ import json
 import math
 import os
 import subprocess
+import threading
+import time
 import unicodedata
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, cast
@@ -608,16 +611,18 @@ class _LimoFixedWorkerExecutor:
                 "LIMO_WORKER_INTEGRITY_ERROR",
                 f"Revision-locked LIMO {self.operation} worker is missing or unsafe",
             )
-        request = self._worker_request(action)
         try:
-            completed = subprocess.run(
-                [self.python_executable, str(self.worker_path)],
-                input=json.dumps(request, separators=(",", ":")),
-                capture_output=True,
-                text=True,
-                check=False,
-                timeout=self._worker_timeout_sec(action),
-                env=LimoInitialPoseExecutor._worker_environment(),
+            completed = self._run_worker(action)
+        except _LimoNavigationStopError as exc:
+            if not exc.worker_started:
+                return _failed_result(exc.code, str(exc))
+            return ActionExecutionResult(
+                final_state=ActionState.FAILED,
+                evidence_level=EvidenceLevel.REQUESTED,
+                policy_decision={"allowed": True},
+                dispatch_result={"accepted": None},
+                verification_result={"success": False, "physical_stop_observed": False},
+                errors=[{"code": exc.code, "message": str(exc)}],
             )
         except (OSError, subprocess.SubprocessError) as exc:
             return _failed_result("LIMO_WORKER_LAUNCH_FAILED", str(exc))
@@ -641,6 +646,17 @@ class _LimoFixedWorkerExecutor:
         if verification_error is not None:
             return self._verification_failure_result(action, result, verification_error)
         return self._success_result(action, result)
+
+    def _run_worker(self, action: ActionEnvelope) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [self.python_executable, str(self.worker_path)],
+            input=json.dumps(self._worker_request(action), separators=(",", ":")),
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=self._worker_timeout_sec(action),
+            env=LimoInitialPoseExecutor._worker_environment(),
+        )
 
     def _validate_action(
         self, action: ActionEnvelope, *, require_authorization: bool
@@ -706,6 +722,20 @@ class _LimoFixedWorkerExecutor:
         )
 
 
+class _LimoNavigationStopError(RuntimeError):
+    def __init__(self, code: str, message: str, *, worker_started: bool = False) -> None:
+        super().__init__(message)
+        self.code = code
+        self.worker_started = worker_started
+
+
+@dataclass
+class _LimoNavigationProcess:
+    action_id: str
+    process: subprocess.Popen[str]
+    stop_requested_at: float | None = None
+
+
 class LimoNavigationExecutor(_LimoFixedWorkerExecutor):
     """Daemon-owned move_base executor with fresh ROS preflight and stop verification."""
 
@@ -728,6 +758,122 @@ class LimoNavigationExecutor(_LimoFixedWorkerExecutor):
             "expected_effect",
         }
     )
+
+    # Allow the pinned worker to cancel its own move_base goal before cleaning up.
+    _STOP_GRACE_SEC = 3.0
+    _STOP_POLL_SEC = 0.2
+
+    def __init__(
+        self,
+        instance: RobotInstanceConfig,
+        *,
+        adapter_source: Path,
+        python_executable: str = "/usr/bin/python2",
+    ) -> None:
+        super().__init__(
+            instance, adapter_source=adapter_source, python_executable=python_executable
+        )
+        self._worker_lock = threading.Lock()
+        self._active_worker: _LimoNavigationProcess | None = None
+        self._stop_latched = False
+
+    def emergency_stop(self) -> dict[str, Any]:
+        """Signal the owned worker independently of its blocking action call."""
+        with self._worker_lock:
+            self._stop_latched = True
+            worker = self._active_worker
+            signal_sent = worker is not None and self._request_worker_stop(worker)
+            return {
+                "action_id": worker.action_id if worker else None,
+                "worker_signal_sent": signal_sent,
+                "acknowledged": False,
+                "physical_stop_observed": False,
+                "execution_mode": "REAL",
+                "code": "STOP_UNVERIFIED",
+            }
+
+    def _request_worker_stop(self, worker: _LimoNavigationProcess) -> bool:
+        if worker.stop_requested_at is not None or worker.process.poll() is not None:
+            return False
+        worker.stop_requested_at = time.monotonic()
+        worker.process.terminate()
+        return True
+
+    def _run_worker(self, action: ActionEnvelope) -> subprocess.CompletedProcess[str]:
+        request: str | None = json.dumps(self._worker_request(action), separators=(",", ":"))
+        command = [self.python_executable, str(self.worker_path)]
+        with self._worker_lock:
+            if self._stop_latched:
+                raise _LimoNavigationStopError(
+                    "EMERGENCY_STOP_LATCHED", "LIMO navigation is locked"
+                )
+            if self._active_worker is not None:
+                raise _LimoNavigationStopError(
+                    "RESOURCE_BUSY", "LIMO navigation already has a worker"
+                )
+            process = subprocess.Popen(
+                command,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                env=LimoInitialPoseExecutor._worker_environment(),
+            )
+            worker = _LimoNavigationProcess(action_id=action.action_id, process=process)
+            self._active_worker = worker
+
+        deadline = time.monotonic() + self._worker_timeout_sec(action)
+        try:
+            while True:
+                with self._worker_lock:
+                    now = time.monotonic()
+                    if now >= deadline and worker.stop_requested_at is None:
+                        self._stop_latched = True
+                        self._request_worker_stop(worker)
+                    stop_at = worker.stop_requested_at
+                    if stop_at is not None and now >= stop_at + self._STOP_GRACE_SEC:
+                        process.kill()
+                        break
+                    if stop_at is None and now >= deadline and process.poll() is not None:
+                        # A descendant could still hold the pipes after the worker exited.
+                        break
+                try:
+                    stdout, stderr = process.communicate(input=request, timeout=self._STOP_POLL_SEC)
+                except subprocess.TimeoutExpired:
+                    request = None
+                    continue
+                with self._worker_lock:
+                    if worker.stop_requested_at is None:
+                        self._active_worker = None
+                        assert process.returncode is not None
+                        return subprocess.CompletedProcess(
+                            command, process.returncode, stdout, stderr
+                        )
+                break
+            raise _LimoNavigationStopError(
+                "LIMO_NAVIGATION_STOP_UNVERIFIED",
+                "LIMO navigation worker was interrupted or timed out without verified stop evidence.",
+                worker_started=True,
+            )
+        finally:
+            try:
+                if process.poll() is None:
+                    # An unexpected I/O failure must also give the worker a chance to cancel.
+                    with self._worker_lock:
+                        self._stop_latched = True
+                        self._request_worker_stop(worker)
+                    try:
+                        process.wait(timeout=self._STOP_GRACE_SEC)
+                    except subprocess.TimeoutExpired:
+                        process.kill()
+                        process.wait(timeout=1.0)
+            finally:
+                for pipe in (process.stdin, process.stdout, process.stderr):
+                    if pipe is not None:
+                        pipe.close()
+                with self._worker_lock:
+                    if self._active_worker is worker and process.poll() is not None:
+                        self._active_worker = None
 
     def _validate_arguments(self, arguments: dict[str, Any]) -> tuple[str, str] | None:
         code = "LIMO_NAVIGATION_CONTRACT_INVALID"
@@ -1607,6 +1753,7 @@ def load_daemon_robot_pack(
         elif capability.id == "limo.navigate_to_pose" and capability.safety_class == "actuation":
             assert limo_adapter_source is not None
             executor = LimoNavigationExecutor(instance, adapter_source=limo_adapter_source)
+            runtime.register_driver(capability.id, executor)
             runtime.action_gateway.register_executor(
                 capability.id,
                 ExecutionMode.SHADOW,

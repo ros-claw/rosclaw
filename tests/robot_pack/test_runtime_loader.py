@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+import json
 import os
+import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -443,19 +446,25 @@ def test_limo_shadow_executor_validates_without_worker_dispatch(tmp_path, monkey
     assert result.verification_result["success"] is True
 
 
-def test_limo_navigation_executor_returns_task_verified_receipt(tmp_path, monkeypatch) -> None:
+def _navigation_fixture_worker(instance, source, payload) -> LimoNavigationExecutor:
+    executor = LimoNavigationExecutor(
+        instance, adapter_source=source, python_executable=sys.executable
+    )
+    executor.worker_path.write_text(
+        "import json, sys\n"
+        "assert json.load(sys.stdin)['operation'] == 'NAVIGATE_TO_POSE'\n"
+        f"print({json.dumps(payload)!r})\n",
+        encoding="utf-8",
+    )
+    return executor
+
+
+def test_limo_navigation_executor_returns_task_verified_receipt(tmp_path) -> None:
     instance, source = _limo_instance(tmp_path)
     action = _limo_navigation_action(instance)
     payload = _limo_navigation_worker_payload(action)
 
-    def fake_run(command, **kwargs):
-        assert command[0] == "/usr/bin/python2"
-        request = __import__("json").loads(kwargs["input"])
-        assert request["operation"] == "NAVIGATE_TO_POSE"
-        return SimpleNamespace(returncode=0, stdout=__import__("json").dumps(payload), stderr="")
-
-    monkeypatch.setattr("rosclaw.robot_pack.runtime_loader.subprocess.run", fake_run)
-    result = LimoNavigationExecutor(instance, adapter_source=source)(action)
+    result = _navigation_fixture_worker(instance, source, payload)(action)
 
     assert result.final_state is ActionState.COMPLETED
     assert result.evidence_level is EvidenceLevel.TASK_VERIFIED
@@ -464,20 +473,12 @@ def test_limo_navigation_executor_returns_task_verified_receipt(tmp_path, monkey
     assert result.verification_result["success"] is True
 
 
-def test_limo_navigation_executor_rejects_success_without_expected_motion(
-    tmp_path, monkeypatch
-) -> None:
+def test_limo_navigation_executor_rejects_success_without_expected_motion(tmp_path) -> None:
     instance, source = _limo_instance(tmp_path)
     action = _limo_navigation_action(instance)
     payload = _limo_navigation_worker_payload(action, motion_observed=False)
-    monkeypatch.setattr(
-        "rosclaw.robot_pack.runtime_loader.subprocess.run",
-        lambda *_args, **_kwargs: SimpleNamespace(
-            returncode=0, stdout=__import__("json").dumps(payload), stderr=""
-        ),
-    )
 
-    result = LimoNavigationExecutor(instance, adapter_source=source)(action)
+    result = _navigation_fixture_worker(instance, source, payload)(action)
 
     assert result.final_state is ActionState.FAILED
     assert result.errors[0]["code"] == "LIMO_NAVIGATION_VERIFICATION_FAILED"
@@ -489,22 +490,14 @@ def test_limo_navigation_executor_rejects_success_without_expected_motion(
     assert result.observations[0]["motion_evidence"]["movement_expected"] is True
 
 
-def test_limo_navigation_executor_preserves_dispatch_when_pose_misses_tolerance(
-    tmp_path, monkeypatch
-) -> None:
+def test_limo_navigation_executor_preserves_dispatch_when_pose_misses_tolerance(tmp_path) -> None:
     instance, source = _limo_instance(tmp_path)
     action = _limo_navigation_action(instance)
     payload = _limo_navigation_worker_payload(action)
     payload["yaw_error_rad"] = 0.08
     action.arguments["goal_tolerance"]["yaw_rad"] = 0.05
-    monkeypatch.setattr(
-        "rosclaw.robot_pack.runtime_loader.subprocess.run",
-        lambda *_args, **_kwargs: SimpleNamespace(
-            returncode=0, stdout=__import__("json").dumps(payload), stderr=""
-        ),
-    )
 
-    result = LimoNavigationExecutor(instance, adapter_source=source)(action)
+    result = _navigation_fixture_worker(instance, source, payload)(action)
 
     assert result.final_state is ActionState.FAILED
     assert result.evidence_level is EvidenceLevel.DRIVER_CONFIRMED
@@ -525,20 +518,14 @@ def test_limo_navigation_executor_preserves_dispatch_when_pose_misses_tolerance(
     assert result.errors[0]["code"] == "LIMO_NAVIGATION_VERIFICATION_FAILED"
 
 
-def test_limo_navigation_executor_reports_goal_already_satisfied(tmp_path, monkeypatch) -> None:
+def test_limo_navigation_executor_reports_goal_already_satisfied(tmp_path) -> None:
     instance, source = _limo_instance(tmp_path)
     action = _limo_navigation_action(instance)
     payload = _limo_navigation_worker_payload(
         action, movement_expected=False, motion_observed=False
     )
-    monkeypatch.setattr(
-        "rosclaw.robot_pack.runtime_loader.subprocess.run",
-        lambda *_args, **_kwargs: SimpleNamespace(
-            returncode=0, stdout=__import__("json").dumps(payload), stderr=""
-        ),
-    )
 
-    result = LimoNavigationExecutor(instance, adapter_source=source)(action)
+    result = _navigation_fixture_worker(instance, source, payload)(action)
 
     assert result.final_state is ActionState.COMPLETED
     assert result.dispatch_result["movement_expected"] is False
@@ -664,9 +651,7 @@ def test_limo_speech_executor_returns_energy_verified_receipt(tmp_path, monkeypa
 
     def run_worker(*_args, **kwargs):
         worker_call.update(kwargs)
-        return SimpleNamespace(
-            returncode=0, stdout=__import__("json").dumps(payload), stderr=""
-        )
+        return SimpleNamespace(returncode=0, stdout=__import__("json").dumps(payload), stderr="")
 
     monkeypatch.setattr("rosclaw.robot_pack.runtime_loader.subprocess.run", run_worker)
 
@@ -748,7 +733,7 @@ def test_limo_fixed_worker_shadows_never_dispatch(
     assert result.dispatch_result["hardware_dispatched"] is False
 
 
-def test_daemon_loader_registers_limo_initial_pose_executor(tmp_path) -> None:
+def test_daemon_loader_routes_stop_to_active_limo_navigation(tmp_path) -> None:
     home = tmp_path / "limo-home"
     RobotPackStore(home).install("limo")
     InstalledRegistry(home=home).add(
@@ -763,7 +748,7 @@ def test_daemon_loader_registers_limo_initial_pose_executor(tmp_path) -> None:
             extra={"repo_commit": "0c7cf9a92510dc8867faf404a946d8131ba956ff"},
         )
     )
-    configure_robot_instance(
+    instance, _ = configure_robot_instance(
         "limo",
         home=home,
         instance_id="limo",
@@ -773,9 +758,13 @@ def test_daemon_loader_registers_limo_initial_pose_executor(tmp_path) -> None:
         allow_offline=True,
         switch_active=True,
     )
-    runtime = SimpleNamespace(action_gateway=_Gateway())
+    runtime = Runtime(RuntimeConfig(robot_id="limo", enable_event_persistence=False))
+    gateway = _Gateway()
+    loader_runtime = SimpleNamespace(
+        action_gateway=gateway, register_driver=runtime.register_driver
+    )
 
-    status = load_daemon_robot_pack(runtime, robot_id="limo", home=home)
+    status = load_daemon_robot_pack(loader_runtime, robot_id="limo", home=home)
 
     assert status is not None
     assert status["pack_ref"].endswith("limo-ros1@0.1.32")
@@ -789,14 +778,62 @@ def test_daemon_loader_registers_limo_initial_pose_executor(tmp_path) -> None:
         "limo.speak_text:SHADOW",
         "limo.speak_text:REAL",
     ]
-    assert isinstance(runtime.action_gateway.registrations[0][2], LimoInitialPoseShadowExecutor)
-    assert isinstance(runtime.action_gateway.registrations[1][2], LimoInitialPoseExecutor)
-    assert isinstance(runtime.action_gateway.registrations[2][2], LimoNavigationShadowExecutor)
-    assert isinstance(runtime.action_gateway.registrations[3][2], LimoNavigationExecutor)
-    assert isinstance(runtime.action_gateway.registrations[4][2], LimoToneShadowExecutor)
-    assert isinstance(runtime.action_gateway.registrations[5][2], LimoToneExecutor)
-    assert isinstance(runtime.action_gateway.registrations[6][2], LimoSpeechShadowExecutor)
-    assert isinstance(runtime.action_gateway.registrations[7][2], LimoSpeechExecutor)
+    assert isinstance(gateway.registrations[0][2], LimoInitialPoseShadowExecutor)
+    assert isinstance(gateway.registrations[1][2], LimoInitialPoseExecutor)
+    assert isinstance(gateway.registrations[2][2], LimoNavigationShadowExecutor)
+    assert isinstance(gateway.registrations[3][2], LimoNavigationExecutor)
+    assert isinstance(gateway.registrations[4][2], LimoToneShadowExecutor)
+    assert isinstance(gateway.registrations[5][2], LimoToneExecutor)
+    assert isinstance(gateway.registrations[6][2], LimoSpeechShadowExecutor)
+    assert isinstance(gateway.registrations[7][2], LimoSpeechExecutor)
+
+    executor = gateway.registrations[3][2]
+    assert isinstance(executor, LimoNavigationExecutor)
+    assert runtime.get_driver("limo.navigate_to_pose") is executor
+
+    ready = tmp_path / "worker-ready"
+    stopped = tmp_path / "worker-signal"
+    executor.python_executable = sys.executable
+    executor.worker_path.parent.mkdir(parents=True)
+    executor.worker_path.write_text(
+        f"""
+import signal
+import sys
+import time
+from pathlib import Path
+
+def stop(*_):
+    Path({str(stopped)!r}).touch()
+    sys.exit(1)
+
+signal.signal(signal.SIGTERM, stop)
+sys.stdin.read()
+Path({str(ready)!r}).touch()
+time.sleep(5)
+""",
+        encoding="utf-8",
+    )
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        action = _limo_navigation_action(instance)
+        execution = pool.submit(executor, action)
+        wait_until = time.monotonic() + 2
+        while not ready.exists() and time.monotonic() < wait_until:
+            time.sleep(0.01)
+        assert ready.exists()
+
+        receipt = runtime.request_emergency_stop("test stop", timeout_sec=1.0)
+        assert receipt.driver_results["limo.navigate_to_pose"]["worker_signal_sent"] is True
+        assert receipt.driver_results["limo.navigate_to_pose"]["action_id"] == action.action_id
+        assert receipt.driver_acknowledged is False
+        assert receipt.physical_stop_observed is False
+
+        result = execution.result(timeout=2)
+        assert stopped.exists()
+        assert result.errors[0]["code"] == "LIMO_NAVIGATION_STOP_UNVERIFIED"
+        assert result.dispatch_result["accepted"] is None
+
+    result = executor(_limo_navigation_action(instance))
+    assert result.errors[0]["code"] == "EMERGENCY_STOP_LATCHED"
 
 
 def test_signed_limo_pack_runs_tone_through_daemon_permit_and_receipt(
