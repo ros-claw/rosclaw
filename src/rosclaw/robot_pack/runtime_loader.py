@@ -805,6 +805,7 @@ class LimoNavigationExecutor(_LimoFixedWorkerExecutor):
     # Allow the pinned worker to cancel its own move_base goal before cleaning up.
     _STOP_GRACE_SEC = 3.0
     _STOP_POLL_SEC = 0.2
+    _GOAL_TERMINAL_STATES = frozenset({2, 3, 4, 5, 8})
 
     def __init__(
         self,
@@ -1061,8 +1062,8 @@ class LimoNavigationExecutor(_LimoFixedWorkerExecutor):
                     if self._active_worker is worker and process.poll() is not None:
                         self._active_worker = None
 
-    @staticmethod
-    def _reports_terminal_goal(action: ActionEnvelope, result: dict[str, Any]) -> bool:
+    @classmethod
+    def _reports_terminal_goal(cls, action: ActionEnvelope, result: dict[str, Any]) -> bool:
         if (
             result.get("protocol") != "rosclaw.limo.worker.v1"
             or result.get("operation") != "NAVIGATE_TO_POSE"
@@ -1073,13 +1074,8 @@ class LimoNavigationExecutor(_LimoFixedWorkerExecutor):
         if result.get("ok") is True:
             return result.get("terminal_state") == 3
         evidence = result.get("stop_evidence")
-        return isinstance(evidence, dict) and evidence.get("ros_goal_terminal_state") in (
-            2,
-            3,
-            4,
-            5,
-            8,
-        )
+        state = evidence.get("ros_goal_terminal_state") if isinstance(evidence, dict) else None
+        return type(state) is int and state in cls._GOAL_TERMINAL_STATES
 
     def _recover_owned_goal(self, action: ActionEnvelope, goal_record: Path) -> dict[str, Any]:
         with self._worker_lock:
@@ -1113,7 +1109,10 @@ class LimoNavigationExecutor(_LimoFixedWorkerExecutor):
                 or result.get("ok") is not True
             ):
                 raise ValueError("Recovery reply did not match the owned goal")
-            if evidence.get("ros_goal_cancel_confirmed") is True:
+            terminal_state = evidence.get("ros_goal_terminal_state")
+            if evidence.get("ros_goal_cancel_confirmed") is True or (
+                type(terminal_state) is int and terminal_state in self._GOAL_TERMINAL_STATES
+            ):
                 self._clear_recovery_record(goal_record)
             return {**evidence, "physical_stop_observed": False}
         except (OSError, ValueError, subprocess.SubprocessError) as exc:
@@ -1131,9 +1130,10 @@ class LimoNavigationExecutor(_LimoFixedWorkerExecutor):
         goal_id = record.get("ros_goal_id") if isinstance(record, dict) else None
         if (
             not isinstance(action_id, str)
-            or not 0 < len(action_id) <= 128
+            or not 0 < len(action_id) <= 256
             or not isinstance(goal_id, str)
-            or not 0 < len(goal_id) <= 1024
+            or not 0 < len(goal_id) <= 512
+            or any(not 32 <= ord(character) < 127 for character in goal_id)
         ):
             raise ValueError("Invalid LIMO navigation goal identity")
         return action_id, goal_id

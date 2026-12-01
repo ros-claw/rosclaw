@@ -603,8 +603,12 @@ else:
     assert executor(action).errors[0]["code"] == "EMERGENCY_STOP_LATCHED"
 
 
-@pytest.mark.parametrize("cancel_confirmed", [True, False])
-def test_limo_restart_reconciles_stored_goal_and_latches_navigation(tmp_path, cancel_confirmed):
+@pytest.mark.parametrize(
+    ("terminal_state", "cancel_confirmed"), [(2, True), (3, False), (4, False), (None, False)]
+)
+def test_limo_restart_reconciles_stored_goal_and_latches_navigation(
+    tmp_path, terminal_state, cancel_confirmed
+):
     instance, source = _limo_instance(tmp_path)
     action = _limo_navigation_action(instance)
     pending = tmp_path / "private-recovery" / "goal.json"
@@ -624,7 +628,8 @@ import json, sys
 assert sys.argv[1:] == ["--recover-goal"]
 payload = json.load(sys.stdin)
 assert payload == {expected!r}
-evidence = dict(payload, ros_goal_cancel_confirmed={cancel_confirmed!r})
+evidence = dict(payload, ros_goal_cancel_confirmed={cancel_confirmed!r},
+    ros_goal_terminal_state={terminal_state!r})
 print(json.dumps(dict(protocol="rosclaw.limo.worker.v1", ok=True, recovered_stop=evidence)))
 """,
         encoding="utf-8",
@@ -640,9 +645,10 @@ print(json.dumps(dict(protocol="rosclaw.limo.worker.v1", ok=True, recovered_stop
     evidence = after_restart.reconcile_interrupted_goal()
 
     assert evidence == dict(
-        expected, ros_goal_cancel_confirmed=cancel_confirmed, physical_stop_observed=False
+        expected, ros_goal_cancel_confirmed=cancel_confirmed, ros_goal_terminal_state=terminal_state,
+        physical_stop_observed=False,
     )
-    assert pending.exists() is not cancel_confirmed
+    assert pending.exists() is (terminal_state is None)
     assert after_restart(action).errors[0]["code"] == "EMERGENCY_STOP_LATCHED"
 
 
