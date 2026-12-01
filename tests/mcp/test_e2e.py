@@ -447,7 +447,9 @@ async def test_stdio_harness_profile_keeps_guarded_actions_and_approval_tools(
         command=sys.executable,
         args=[
             "-m",
-            "rosclaw.mcp.server",
+            "rosclaw.entrypoint",
+            "mcp",
+            "serve",
             "--tool-profile",
             "harness",
             "--project-root",

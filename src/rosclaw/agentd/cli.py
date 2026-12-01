@@ -18,7 +18,6 @@ from rosclaw.agentd.onboarding import PROVIDER_CHOICES, configure_model, doctor
 from rosclaw.agentd.pi_entry import (
     find_pi_agent_entry as _find_pi_agent_entry,
 )
-from rosclaw.agentd.service import AgentService, create_app
 
 LOCK_NAME = "agentd/agentd.lock"
 
@@ -56,6 +55,8 @@ def _release_lock(lock: Path) -> None:
 
 def cmd_start(args: argparse.Namespace) -> int:
     import uvicorn
+
+    from rosclaw.agentd.service import AgentService, create_app
 
     home = _home(args)
     from rosclaw.agentd.pi_config import pi_model_configured
@@ -618,6 +619,7 @@ def _chat_pi(home: Path, args: argparse.Namespace) -> int:
     except SystemExit as exc:
         print(str(exc), file=sys.stderr)
         return 2
+    from rosclaw.agentd.service import AgentService, create_app
     from rosclaw.firstboot.os_isolation import probe_and_persist
 
     # Native consumes this same functional probe before showing its first screen.
