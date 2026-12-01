@@ -45,6 +45,23 @@ class RosApiResolver:
     """Detect ROS version and rosapi service layout via rosbridge."""
 
     CANDIDATE_PREFIXES = ["/rosapi", "/rosapi_node"]
+    ROS1_DISTROS = frozenset(
+        {
+            "boxturtle",
+            "cturtle",
+            "diamondback",
+            "electric",
+            "fuerte",
+            "groovy",
+            "hydro",
+            "indigo",
+            "jade",
+            "kinetic",
+            "lunar",
+            "melodic",
+            "noetic",
+        }
+    )
 
     def __init__(self, transport):
         self._transport = transport
@@ -83,7 +100,7 @@ class RosApiResolver:
             elif status:
                 last_error = status
 
-        # 2. get_ros_version service does not exist on any prefix -> likely ROS1.
+        # 2. Older ROS1 deployments can identify themselves through /rosdistro.
         if not_found_count == len(self.CANDIDATE_PREFIXES):
             ros1_profile = self._detect_ros1()
             if ros1_profile is not None:
@@ -108,7 +125,7 @@ class RosApiResolver:
         if not result.ok:
             logger.debug("get_ros_version failed for %s: %s", prefix, result.error)
             error = result.error or "unknown"
-            if "not found" in error.lower() or "service" in error.lower():
+            if "not found" in error.lower():
                 return None, "not_found"
             return None, error
 
@@ -116,10 +133,10 @@ class RosApiResolver:
         version_number = values.get("version")
         distro = values.get("distro", "")
 
-        if not isinstance(version_number, int):
-            return None, "not_found"
+        if type(version_number) is not int or version_number not in {1, 2}:
+            return None, "invalid ROS version metadata"
 
-        if version_number >= 2:
+        if version_number == 2:
             return RosApiProfile(
                 version=RosVersion.ROS2,
                 distro=distro or "unknown",
@@ -137,9 +154,11 @@ class RosApiResolver:
     def _detect_ros1(self) -> RosApiProfile | None:
         prefix = "/rosapi"
         distro = self._get_ros1_distro(prefix)
+        if distro not in self.ROS1_DISTROS:
+            return None
         return RosApiProfile(
             version=RosVersion.ROS1,
-            distro=distro or "unknown",
+            distro=distro,
             service_prefix=prefix,
             type_prefix="rosapi",
         )
