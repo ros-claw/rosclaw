@@ -134,7 +134,7 @@ test("ordinary commands and the no-default-timeout policy remain",async()=>{
 test("spawn failure returns promptly and clears the explicit timer",async()=>{
  const root=mkdtempSync(join(tmpdir(),"workspace-spawn-"));
  try {
-  const out=await bounded(bash(root,{bwrapPath:()=>join(root,"nonexistent")})("echo never",10));
+  const out=await bounded(bash(root,{rosclawHome:undefined,bwrapPath:()=>join(root,"nonexistent")})("echo never",10));
   assert.match(out.content[0].text,/spawn error:.*ENOENT/);
  } finally {cleanup(root);}
 });
