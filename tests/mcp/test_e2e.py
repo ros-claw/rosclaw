@@ -439,6 +439,47 @@ async def test_stdio_smoke(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
+async def test_stdio_harness_profile_keeps_guarded_actions_and_approval_tools(
+    tmp_path: Path,
+) -> None:
+    project_root, rosclaw_home = _prepare_server_workspace(tmp_path)
+    params = StdioServerParameters(
+        command=sys.executable,
+        args=[
+            "-m",
+            "rosclaw.mcp.server",
+            "--tool-profile",
+            "harness",
+            "--project-root",
+            str(project_root),
+            "--robot-id",
+            "sim_ur5e",
+        ],
+        env=_server_env(rosclaw_home),
+    )
+    async with stdio_client(params) as (read, write), ClientSession(read, write) as session:
+        await session.initialize()
+        tools = {tool.name: tool for tool in (await session.list_tools()).tools}
+
+    assert set(tools) == {
+        "get_robot_state",
+        "list_body_capabilities",
+        "request_action",
+        "request_guarded_action",
+        "get_action_status",
+        "cancel_action",
+        "emergency_stop",
+        "get_execution_receipt",
+        "explain_execution",
+        "get_approval_status",
+        "cancel_approval",
+    }
+    assert tools["get_action_status"].annotations.readOnlyHint is True
+    assert tools["request_guarded_action"].meta["operatorConfirmation"] == "internal"
+    assert tools["emergency_stop"].meta["physicalExecution"] is True
+
+
+@pytest.mark.asyncio
 async def test_http_smoke(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Discover and exercise every P0 tool through the streamable HTTP transport."""
     # The MCP SDK delegates proxy handling to httpx.  Some developer machines
