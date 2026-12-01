@@ -47,6 +47,20 @@ def test_ros2_jazzy_with_rosapi_node_prefix():
     assert profile.service_prefix == "/rosapi_node"
 
 
+def test_humble_rosapi_without_version_service_uses_positive_ros2_type():
+    transport = MockTransport()
+    for prefix in ("/rosapi", "/rosapi_node"):
+        transport.queue_response(
+            RosTransportResult(ok=False, error=f"Service {prefix}/get_ros_version does not exist")
+        )
+    transport.queue_response(RosTransportResult(ok=False, error="parameter not found"))
+    transport.queue_json({"op": "service_response", "values": {"type": "rosapi_msgs/srv/Topics"}})
+    profile = RosApiResolver(transport).resolve()
+    assert profile.version == RosVersion.ROS2
+    assert profile.service_prefix == "/rosapi"
+    assert profile.distro == "unknown"
+
+
 def test_ros1_fallback():
     transport = MockTransport()
     # get_ros_version fails on both prefixes.

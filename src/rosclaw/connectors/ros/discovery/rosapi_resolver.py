@@ -100,11 +100,16 @@ class RosApiResolver:
             elif status:
                 last_error = status
 
-        # 2. Older ROS1 deployments can identify themselves through /rosdistro.
+        # Older rosapi versions may omit get_ros_version. Require positive
+        # evidence from the parameter server or ROS2 service graph.
         if not_found_count == len(self.CANDIDATE_PREFIXES):
             ros1_profile = self._detect_ros1()
             if ros1_profile is not None:
                 return ros1_profile
+            for prefix in self.CANDIDATE_PREFIXES:
+                profile = self._detect_legacy_ros2(prefix)
+                if profile is not None:
+                    return profile
 
         raise RosApiDetectionError(
             f"Could not detect ROS version; rosbridge may be unreachable or rosapi not running: {last_error or 'unknown'}"
@@ -125,7 +130,9 @@ class RosApiResolver:
         if not result.ok:
             logger.debug("get_ros_version failed for %s: %s", prefix, result.error)
             error = result.error or "unknown"
-            if "not found" in error.lower():
+            if "not found" in error.lower() or error.lower() == (
+                f"service {prefix}/get_ros_version does not exist"
+            ):
                 return None, "not_found"
             return None, error
 
@@ -161,6 +168,19 @@ class RosApiResolver:
             distro=distro,
             service_prefix=prefix,
             type_prefix="rosapi",
+        )
+
+    def _detect_legacy_ros2(self, prefix: str) -> RosApiProfile | None:
+        result = self._transport.call_service(
+            f"{prefix}/service_type", {"service": f"{prefix}/topics"}, timeout_sec=1.0
+        )
+        if not result.ok or _extract_values(result.data).get("type") != "rosapi_msgs/srv/Topics":
+            return None
+        return RosApiProfile(
+            version=RosVersion.ROS2,
+            distro="unknown",
+            service_prefix=prefix,
+            type_prefix="rosapi_msgs/srv",
         )
 
     def _get_ros1_distro(self, prefix: str) -> str:
