@@ -865,6 +865,68 @@ def test_first_submission_after_proposal_expiry_is_rejected(
             service.close()
 
 
+def test_admission_rolls_back_when_anchor_sync_crosses_proposal_expiry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    action = _action("action-expired-during-admission")
+    runtime = _runtime()
+    dispatches = []
+
+    def execute(envelope: ActionEnvelope) -> ActionExecutionResult:
+        dispatches.append(envelope.action_id)
+        return _executor(envelope)
+
+    runtime.action_gateway.register_executor(action.capability_id, ExecutionMode.REAL, execute)
+    peer = PeerCredentials(pid=100, uid=os.geteuid(), gid=os.getegid())
+    database = tmp_path / "state" / "ledger.sqlite3"
+    with DaemonLedger(database) as ledger:
+        service = DaemonControlPlane(runtime=runtime, ledger=ledger)
+        service.start()
+        try:
+            proposal, decision = _prepare_exact_decision(service, tmp_path, action, peer)
+            expires_at = datetime.fromisoformat(proposal["expires_at"])
+            now = expires_at - timedelta(milliseconds=250)
+
+            class AdmissionClock(datetime):
+                @classmethod
+                def now(cls, tz=None):
+                    return now.astimezone(tz) if tz is not None else now.replace(tzinfo=None)
+
+            monkeypatch.setattr("rosclaw.daemon.service.utc_now", lambda: now)
+            monkeypatch.setattr("rosclaw.daemon.ledger.datetime", AdmissionClock)
+            monkeypatch.setattr("rosclaw.daemon.permits.datetime", AdmissionClock)
+            write_anchor = ledger._write_anchor
+
+            def sync_anchor(sequence, event_mac):
+                nonlocal now
+                write_anchor(sequence, event_mac)
+                event = ledger._connection.execute(
+                    "SELECT event_type FROM ledger_events WHERE sequence = ?", (sequence,)
+                ).fetchone()
+                if event["event_type"] == "PERMIT_CONSUMED":
+                    now = expires_at + timedelta(milliseconds=250)
+
+            monkeypatch.setattr(ledger, "_write_anchor", sync_anchor)
+            with pytest.raises(ControlPlaneError) as rejected:
+                service.decide_operator_proposal(proposal["request_id"], peer=peer, **decision)
+            assert rejected.value.code == "PROPOSAL_EXPIRED"
+        finally:
+            service.close()
+
+    assert dispatches == []
+    with DaemonLedger(database) as reopened:
+        assert reopened.events(entity_kind="ACTION", entity_id=action.action_id) == []
+        permit_events = reopened.events(entity_kind="PERMIT")
+        assert all(event.event_type != "PERMIT_CONSUMED" for event in permit_events)
+        permit = next(
+            event.payload["permit"]
+            for event in permit_events
+            if event.event_type == "PERMIT_REGISTERED"
+        )
+        assert datetime.fromisoformat(permit["expires_at"]) == expires_at
+        assert reopened.status()["integrity_verified"] is True
+
+
 async def test_mcp_confirmation_retries_audited_action_after_daemon_restart(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -251,7 +251,8 @@ class DaemonLedger:
         self._connection.execute("BEGIN IMMEDIATE")
         try:
             self._verify_external_changes_locked()
-            previous_sequence, previous_mac = self._head_locked()
+            original_sequence, original_mac = self._head_locked()
+            previous_sequence, previous_mac = original_sequence, original_mac
             for entry in entries:
                 event = self._insert_locked(entry, previous_sequence + 1, previous_mac)
                 events.append(event)
@@ -262,6 +263,9 @@ class DaemonLedger:
             # A crash between these writes makes the next startup fail closed
             # instead of accepting a committed event whose rollback is unwitnessed.
             self._write_anchor(previous_sequence, previous_mac)
+            if not_after is not None and datetime.now(UTC) >= not_after:
+                self._write_anchor(original_sequence, original_mac)
+                raise LedgerDeadlineError("authorization expired before durable action admission")
             self._connection.execute("COMMIT")
         except LedgerDeadlineError:
             self._connection.execute("ROLLBACK")

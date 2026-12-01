@@ -889,10 +889,7 @@ class DaemonControlPlane:
                     proposal.action,
                     principal_id=normalized_principal,
                     target_peer_uid=proposal.origin_peer.uid,
-                    expires_in_sec=min(
-                        60.0,
-                        max(1.0, (proposal.expires_at - utc_now()).total_seconds()),
-                    ),
+                    authorization_expires_at=proposal.expires_at,
                     reason=normalized_reason,
                     approval_context={
                         "proposal_request_id": proposal.request_id,
@@ -1327,7 +1324,7 @@ class DaemonControlPlane:
         *,
         principal_id: str,
         target_peer_uid: int,
-        expires_in_sec: float,
+        authorization_expires_at: datetime,
         reason: str,
         approval_context: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
@@ -1340,7 +1337,8 @@ class DaemonControlPlane:
             action,
             principal_id=principal_id,
             target_peer_uid=target_peer_uid,
-            expires_in_sec=expires_in_sec,
+            expires_in_sec=60.0,
+            authorization_expires_at=authorization_expires_at,
             reason=reason,
             operator_peer=daemon_self,
             approval_context=context,
@@ -1356,6 +1354,7 @@ class DaemonControlPlane:
         reason: str,
         operator_peer: PeerCredentials,
         approval_context: dict[str, Any] | None = None,
+        authorization_expires_at: datetime | None = None,
     ) -> dict[str, Any]:
         self._require_running()
         normalized_reason = self._reason(reason, "permit reason")
@@ -1423,6 +1422,10 @@ class DaemonControlPlane:
                 "Action deadline expired before operator permit issuance",
             )
         expires_at = min(now + timedelta(seconds=permit_ttl), deadline)
+        if authorization_expires_at is not None:
+            if now >= authorization_expires_at:
+                raise ControlPlaneError("PROPOSAL_EXPIRED", "Operator proposal has expired")
+            expires_at = min(expires_at, authorization_expires_at)
         expected_executor = f"{action.capability_id}:{ExecutionMode.REAL.value}"
         with self._lock:
             if self._supervision_state is not SupervisionState.ARMED:
