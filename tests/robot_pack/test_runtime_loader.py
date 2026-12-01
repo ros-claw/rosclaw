@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import json
 import os
+import signal
+import subprocess
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -599,6 +601,155 @@ else:
     assert result.verification_result["recovery_stop_evidence"]["ros_goal_id"] == "goal:owned"
     assert result.verification_result["physical_stop_observed"] is False
     assert executor(action).errors[0]["code"] == "EMERGENCY_STOP_LATCHED"
+
+
+@pytest.mark.parametrize("cancel_confirmed", [True, False])
+def test_limo_restart_reconciles_stored_goal_and_latches_navigation(tmp_path, cancel_confirmed):
+    instance, source = _limo_instance(tmp_path)
+    action = _limo_navigation_action(instance)
+    pending = tmp_path / "private-recovery" / "goal.json"
+    executor = LimoNavigationExecutor(
+        instance,
+        adapter_source=source,
+        python_executable=sys.executable,
+        active_cancel_supported=True,
+        recovery_record=pending,
+    )
+    expected = {"action_id": action.action_id, "ros_goal_id": "goal:before-daemon-crash"}
+    pending.write_text(json.dumps(expected), encoding="utf-8")
+    pending.chmod(0o600)
+    executor.worker_path.write_text(
+        f"""
+import json, sys
+assert sys.argv[1:] == ["--recover-goal"]
+payload = json.load(sys.stdin)
+assert payload == {expected!r}
+evidence = dict(payload, ros_goal_cancel_confirmed={cancel_confirmed!r})
+print(json.dumps(dict(protocol="rosclaw.limo.worker.v1", ok=True, recovered_stop=evidence)))
+""",
+        encoding="utf-8",
+    )
+
+    after_restart = LimoNavigationExecutor(
+        instance,
+        adapter_source=source,
+        python_executable=sys.executable,
+        active_cancel_supported=True,
+        recovery_record=pending,
+    )
+    evidence = after_restart.reconcile_interrupted_goal()
+
+    assert evidence == dict(
+        expected, ros_goal_cancel_confirmed=cancel_confirmed, physical_stop_observed=False
+    )
+    assert pending.exists() is not cancel_confirmed
+    assert after_restart(action).errors[0]["code"] == "EMERGENCY_STOP_LATCHED"
+
+
+def test_limo_terminal_worker_removes_persistent_goal_record(tmp_path):
+    instance, source = _limo_instance(tmp_path)
+    action = _limo_navigation_action(instance)
+    payload = _limo_navigation_worker_payload(action)
+    payload.update(
+        ros_goal_id="goal:completed",
+        dispatched_ros_time_sec=11.0,
+        stopped_odometry=_limo_stop_evidence()["stopped_odometry"],
+        final_transform_observation={
+            "clock_domain": "ros",
+            "source_time_sec": 12.0,
+            "checked_time_sec": 12.1,
+            "age_sec": 0.1,
+        },
+    )
+    pending = tmp_path / "private-recovery" / "goal.json"
+    executor = LimoNavigationExecutor(
+        instance,
+        adapter_source=source,
+        python_executable=sys.executable,
+        active_cancel_supported=True,
+        recovery_record=pending,
+    )
+    executor.worker_path.write_text(
+        f"""
+import json, os, sys
+from pathlib import Path
+request = json.load(sys.stdin)
+record = Path(os.environ["ROSCLAW_LIMO_GOAL_RECORD"])
+assert record == Path({str(pending)!r})
+record.write_text(json.dumps(dict(action_id=request['action_id'], ros_goal_id='goal:completed')))
+record.chmod(0o600)
+print({json.dumps(payload)!r})
+""",
+        encoding="utf-8",
+    )
+
+    assert executor(action).final_state is ActionState.COMPLETED
+    assert not pending.exists()
+    assert executor.reconcile_interrupted_goal() is None
+
+
+def test_limo_goal_remains_recoverable_after_both_processes_die(tmp_path):
+    instance, source = _limo_instance(tmp_path)
+    action = _limo_navigation_action(instance)
+    record = tmp_path / "private-recovery" / "goal.json"
+    ready = tmp_path / "goal-published"
+    executor = LimoNavigationExecutor(
+        instance,
+        adapter_source=source,
+        python_executable=sys.executable,
+        active_cancel_supported=True,
+        recovery_record=record,
+    )
+    executor.worker_path.write_text(
+        f"""
+import json, os, signal, sys
+from pathlib import Path
+
+request = json.load(sys.stdin)
+if sys.argv[1:] == ["--recover-goal"]:
+    assert request == {{'action_id': {action.action_id!r}, 'ros_goal_id': 'goal:daemon-killed'}}
+    evidence = dict(request, ros_goal_cancel_confirmed=True)
+    print(json.dumps(dict(protocol='rosclaw.limo.worker.v1', ok=True, recovered_stop=evidence)))
+else:
+    path = os.environ['ROSCLAW_LIMO_GOAL_RECORD']
+    with os.fdopen(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), 'w') as stream:
+        json.dump(dict(action_id=request['action_id'], ros_goal_id='goal:daemon-killed'), stream)
+    Path({str(ready)!r}).touch()
+    signal.pause()
+""",
+        encoding="utf-8",
+    )
+    runner = f"""
+from pathlib import Path
+from types import SimpleNamespace
+from rosclaw.robot_pack.runtime_loader import LimoNavigationExecutor
+from rosclaw.kernel import ActionEnvelope
+
+instance = SimpleNamespace(instance_id={instance.instance_id!r},
+    body_snapshot_hash={instance.body_snapshot_hash!r},
+    adapter=SimpleNamespace(component_id={instance.adapter.component_id!r}))
+executor = LimoNavigationExecutor(instance, adapter_source=Path({str(source)!r}),
+    python_executable={sys.executable!r}, active_cancel_supported=True,
+    recovery_record=Path({str(record)!r}))
+executor(ActionEnvelope.from_dict({action.to_dict()!r}))
+"""
+    env = {**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[2] / "src")}
+    process = subprocess.Popen([sys.executable, "-c", runner], start_new_session=True, env=env)
+    try:
+        deadline = time.monotonic() + 4
+        while not ready.exists() and process.poll() is None and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert ready.exists() and record.exists()
+    finally:
+        if process.poll() is None:
+            os.killpg(process.pid, signal.SIGKILL)
+        process.wait(timeout=2)
+
+    recovered = executor.reconcile_interrupted_goal()
+    assert recovered is not None and recovered["ros_goal_cancel_confirmed"] is True
+    assert recovered["ros_goal_id"] == "goal:daemon-killed"
+    assert recovered["physical_stop_observed"] is False
+    assert not record.exists()
 
 
 def test_limo_navigation_executor_returns_task_verified_receipt(tmp_path) -> None:
