@@ -493,7 +493,7 @@ async def _cancel_approval(request_id: str) -> dict[str, Any]:
 
 
 async def _cancel_action(action_id: str) -> dict[str, Any]:
-    """Cancel queued work without claiming that active hardware stopped."""
+    """Cancel queued work or request scoped cancellation when the executor supports it."""
     return await _client().cancel_action(action_id)
 
 

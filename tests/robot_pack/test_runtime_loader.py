@@ -8,6 +8,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 import yaml
@@ -457,6 +458,104 @@ def _navigation_fixture_worker(instance, source, payload) -> LimoNavigationExecu
         encoding="utf-8",
     )
     return executor
+
+
+def _limo_stop_evidence() -> dict[str, Any]:
+    return {
+        "ros_goal_id": "goal:owned",
+        "cancel_requested": True,
+        "ros_goal_terminal_state": 2,
+        "ros_goal_cancel_confirmed": True,
+        "stopped_odometry": {
+            "clock_domain": "ros",
+            "source_time_sec": 12.0,
+            "checked_time_sec": 12.1,
+            "age_sec": 0.1,
+            "linear_speed_mps": 0.0,
+            "angular_speed_radps": 0.0,
+        },
+        "physical_stop_observed": False,
+    }
+
+
+def _limo_interrupted_payload(action: ActionEnvelope, stop: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "protocol": "rosclaw.limo.worker.v1",
+        "operation": "NAVIGATE_TO_POSE",
+        "action_id": action.action_id,
+        "ok": False,
+        "accepted": True,
+        "error": "navigation worker interrupted",
+        "stop_evidence": stop,
+    }
+
+
+def test_limo_worker_failure_preserves_exact_goal_and_stop_evidence(tmp_path) -> None:
+    instance, source = _limo_instance(tmp_path)
+    action = _limo_navigation_action(instance)
+    stop = _limo_stop_evidence()
+    executor = _navigation_fixture_worker(instance, source, _limo_interrupted_payload(action, stop))
+
+    result = executor(action)
+
+    assert result.final_state is ActionState.FAILED
+    assert result.dispatch_result["accepted"] is True
+    assert result.dispatch_result["ros_goal_id"] == "goal:owned"
+    assert result.verification_result["stop_evidence"] == stop
+    assert result.verification_result["physical_stop_observed"] is False
+
+
+@pytest.mark.parametrize("confirmed_stop", [True, False])
+def test_active_cancel_targets_owned_worker_and_waits_for_evidence(
+    tmp_path, confirmed_stop
+) -> None:
+    instance, source = _limo_instance(tmp_path)
+    action = _limo_navigation_action(instance)
+    stop = _limo_stop_evidence()
+    if not confirmed_stop:
+        stop["stopped_odometry"] = None
+    result_json = json.dumps(_limo_interrupted_payload(action, stop))
+    ready = tmp_path / "cancel-worker-ready"
+    executor = LimoNavigationExecutor(
+        instance,
+        adapter_source=source,
+        python_executable=sys.executable,
+        active_cancel_supported=True,
+    )
+    executor.worker_path.write_text(
+        f"""
+import os, signal, sys
+from pathlib import Path
+
+def stop(*_):
+    print({result_json!r})
+    sys.exit(1)
+
+assert int(os.environ["ROSCLAW_LIMO_WORKER_PARENT_PID"]) == os.getppid()
+signal.signal(signal.SIGTERM, stop)
+sys.stdin.read()
+Path({str(ready)!r}).touch()
+signal.pause()
+""",
+        encoding="utf-8",
+    )
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        execution = pool.submit(executor, action)
+        deadline = time.monotonic() + 2
+        while not ready.exists() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        try:
+            assert ready.exists()
+            assert executor.request_cancel("other-action") is False
+            assert not execution.done()
+            assert executor.request_cancel(action.action_id) is True
+            result = execution.result(timeout=2)
+        finally:
+            if not execution.done():
+                executor.emergency_stop()
+
+    assert result.final_state is (ActionState.CANCELLED if confirmed_stop else ActionState.FAILED)
+    assert result.verification_result["physical_stop_observed"] is False
 
 
 def test_limo_navigation_executor_returns_task_verified_receipt(tmp_path) -> None:

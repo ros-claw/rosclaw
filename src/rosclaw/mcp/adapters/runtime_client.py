@@ -1286,7 +1286,7 @@ class RuntimeClient:
         return self._action_result_metadata(result, "REAL")
 
     async def cancel_action(self, action_id: str) -> dict[str, Any]:
-        """Cancel only before dispatch; active motion requires emergency_stop."""
+        """Request cancellation and read the terminal receipt for the outcome."""
 
         try:
             result = await asyncio.to_thread(
