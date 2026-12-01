@@ -120,6 +120,42 @@ async def test_tool_wait_cancel_after_admission_keeps_live_host_owner(shadow_bou
         await facade.aclose()
 
 
+async def test_continuous_status_reads_do_not_keep_an_unowned_action_alive(
+    shadow_boundary, monkeypatch
+):
+    facade, daemon, released, dispatched = shadow_boundary
+    original = facade._build_action
+
+    def short_lease(**kwargs):
+        action, mode = original(**kwargs)
+        action.lease_ttl_ms = 550
+        action.renew_interval_ms = 100
+        return action, mode
+
+    monkeypatch.setattr(facade, "_build_action", short_lease)
+    monkeypatch.setattr(facade, "_supervise_shadow", False)
+    ticket = await _submit(facade, action_id="no-supervisor")
+    renewed_at = None
+    reads = 0
+    async with asyncio.timeout(3):
+        while True:
+            status = await asyncio.to_thread(daemon.get_action_status, ticket["action_id"])
+            if status["state"] == "FINISHED":
+                break
+            if status["state"] == "RUNNING":
+                current = status["action_lease"]["last_renewed_at"]
+                renewed_at = current if renewed_at is None else renewed_at
+                assert current == renewed_at
+                reads += 1
+            await asyncio.sleep(0.05)
+
+    assert reads >= 3
+    assert status["receipt"]["final_state"] == "TIMED_OUT"
+    assert status["error_code"] == "ACTION_LEASE_EXPIRED"
+    assert released.is_set()
+    assert dispatched == [ticket["action_id"]]
+
+
 async def test_lost_create_ack_closes_new_session_without_dispatch(shadow_boundary, monkeypatch):
     facade, daemon, _released, dispatched = shadow_boundary
     create = daemon.create_session
