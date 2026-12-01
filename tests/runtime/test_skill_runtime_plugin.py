@@ -162,3 +162,22 @@ def test_runtime_handler_failure_is_recorded() -> None:
     assert entry is not None
     assert entry.execution_count == 1
     assert entry.success_rate == 0.0
+
+
+def test_navigation_without_backend_is_blocked_in_skill_executor() -> None:
+    from rosclaw.runtime.handlers.navigation import _handle_navigate_to
+
+    executor, registry, _ = _make_executor()
+    get_runtime_plugin().register("navigate_to", _handle_navigate_to)
+    entry = SkillEntry(
+        name="navigate_to", description="Generic navigation", skill_type="programmed"
+    )
+    registry.register(entry)
+
+    result = executor.execute("navigate_to", {"target": "dock"})
+
+    assert result["status"] == "blocked"
+    assert result["handler_result"]["reason"] == "NAVIGATION_BACKEND_UNAVAILABLE"
+    assert result["handler_result"]["target"] == "dock"
+    assert entry.execution_count == 1
+    assert entry.success_rate == 0.0
