@@ -1310,6 +1310,15 @@ class DaemonControlPlane:
         self._append_lease_event(action_id, session_id, "ACTION_LEASE_RENEWED", lease)
         return {"action_id": action_id, "session_id": session_id, "action_lease": lease}
 
+    def _propagate_expired_session(
+        self, session_id: str, peer: PeerCredentials, error: SessionError
+    ) -> None:
+        # Only the heartbeat that transitions an ACTIVE Session to LOST reports expiry.
+        if error.code == "SESSION_EXPIRED":
+            with contextlib.suppress(SessionError):
+                expired = self.sessions.get_session(session_id, peer)
+                self._handle_lost_session(expired)
+
     def arm_runtime(self, reason: str, peer: PeerCredentials) -> dict[str, Any]:
         self._require_daemon_uid(peer, "arm rosclawd")
         return self._arm_core(reason, peer)

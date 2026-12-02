@@ -236,11 +236,12 @@ class DaemonClient:
                     "ACTION_NOT_ACTIVE",
                     "ACTION_LEASE_EXPIRED",
                     "ACTION_DEADLINE_EXPIRED",
+                    "SESSION_EXPIRED",
+                    "SESSION_NOT_ACTIVE",
                 }:
                     raise
-                # The action may have reached a terminal state between the previous
-                # status poll and this renewal.  Drop the stale local lease and read
-                # the canonical terminal status below.
+                # Stop trying to renew, while continuing to read the canonical action
+                # status and its eventual terminal receipt.
                 self._action_leases.pop(action_id, None)
             else:
                 self._action_leases[action_id] = (

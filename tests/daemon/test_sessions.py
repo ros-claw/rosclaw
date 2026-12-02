@@ -11,6 +11,7 @@ from pathlib import Path
 import pytest
 
 from rosclaw.core.runtime import Runtime, RuntimeConfig
+from rosclaw.daemon import service as daemon_service
 from rosclaw.daemon.ledger import DaemonLedger
 from rosclaw.daemon.protocol import PeerCredentials
 from rosclaw.daemon.service import ControlPlaneError, DaemonControlPlane
@@ -351,7 +352,8 @@ def test_action_lease_renewal_heartbeats_session_and_keeps_action_active() -> No
     assert receipt["final_state"] == "COMPLETED"
 
 
-def test_late_heartbeat_cannot_revive_action_between_watchdog_ticks() -> None:
+@pytest.mark.parametrize("code", ["ACTION_LEASE_EXPIRED", "ACTION_DEADLINE_EXPIRED"])
+def test_late_renewal_cannot_revive_action_between_watchdog_ticks(monkeypatch, code) -> None:
     runtime = _runtime()
     started = threading.Event()
     release = threading.Event()
@@ -359,32 +361,48 @@ def test_late_heartbeat_cannot_revive_action_between_watchdog_ticks() -> None:
         "fixture.long-action", ExecutionMode.SHADOW, _blocking_executor(started, release)
     )
     service = DaemonControlPlane(runtime=runtime)
-    service._watchdog.interval_sec = 10.0
-    service._safety_watchdog.interval_sec = 10.0
     peer = PeerCredentials(pid=11, uid=os.geteuid(), gid=os.getegid())
-    action = _action("action-late-heartbeat")
+    action = _action("action-late-renewal", ttl_ms=10_000, deadline_sec=30.0)
     service.start()
     try:
-        submitted = service.request_action(action, peer)
+        service._watchdog.stop()
+        service._safety_watchdog.stop()
+        service.request_action(action, peer)
         assert started.wait(timeout=1.0)
-        # Keep the watchdog idle to simulate renewal reaching the daemon first.
-        time.sleep(0.15)
+        before = service.get_action_status(action.action_id, peer)["action_lease"]
+        session_before = service.get_session(action.session_id, peer)
+        if code == "ACTION_LEASE_EXPIRED":
+            with service._lock:
+                service._jobs[action.action_id].lease_expires_monotonic = time.monotonic() - 1
+        else:
+            expired_at = action.deadline_at
+
+            class DeadlineClock(datetime):
+                @classmethod
+                def now(cls, tz=None):
+                    return expired_at
+
+            monkeypatch.setattr(daemon_service, "utc_now", lambda: expired_at)
+            monkeypatch.setattr(daemon_service, "datetime", DeadlineClock)
+
         with pytest.raises(ControlPlaneError) as expired:
             service.renew_action_lease(action.action_id, action.session_id, peer)
-        assert expired.value.code == "ACTION_LEASE_EXPIRED"
-        current = service.get_action_status(action.action_id, peer)["action_lease"]
-        assert current["expires_at"] == submitted["action_lease"]["expires_at"]
+        assert expired.value.code == code
+        assert service.get_action_status(action.action_id, peer)["action_lease"] == before
+        assert service.get_session(action.session_id, peer) == session_before
+
         service._watchdog_stop_tick()
         assert runtime.emergency_stop_latched is True
         release.set()
         status = _wait_state(service, action.action_id, peer, "FINISHED")
-        assert status["error_code"] == "ACTION_LEASE_EXPIRED"
+        assert status["final_state"] == "TIMED_OUT"
+        assert status["error_code"] == code
     finally:
         release.set()
         service.close()
 
 
-def test_renewal_that_discovers_session_expiry_applies_orphan_policy() -> None:
+def test_renewal_that_discovers_session_expiry_applies_orphan_policy(monkeypatch) -> None:
     runtime = _runtime()
     started = threading.Event()
     release = threading.Event()
@@ -392,22 +410,54 @@ def test_renewal_that_discovers_session_expiry_applies_orphan_policy() -> None:
         "fixture.long-action", ExecutionMode.SHADOW, _blocking_executor(started, release)
     )
     service = DaemonControlPlane(runtime=runtime)
-    service._watchdog.interval_sec = 10.0
-    service._safety_watchdog.interval_sec = 10.0
-    peer = PeerCredentials(pid=11, uid=os.geteuid(), gid=os.getegid())
-    action = _action("action-lost-session-renewal", ttl_ms=2_000)
+    daemon_peer = PeerCredentials(pid=11, uid=os.geteuid(), gid=os.getegid())
+    owner = PeerCredentials(pid=12, uid=os.geteuid() + 1, gid=os.getegid() + 1)
+    action = _action("action-expired-session-renewal", ttl_ms=10_000)
+    handle_lost = service._handle_lost_session
+    handled = []
+
+    def handle_outside_locks(session):
+        available = []
+
+        def probe_from_another_thread():
+            for lock in (service._lock, service._safety_lock, service.sessions._lock):
+                acquired = lock.acquire(blocking=False)
+                available.append(acquired)
+                if acquired:
+                    lock.release()
+
+        probe = threading.Thread(target=probe_from_another_thread)
+        probe.start()
+        probe.join(timeout=1.0)
+        assert available == [True, True, True]
+        handled.append(session.session_id)
+        handle_lost(session)
+
+    monkeypatch.setattr(service, "_handle_lost_session", handle_outside_locks)
     service.start()
     try:
-        service.request_action(action, peer)
+        service._watchdog.stop()
+        service._safety_watchdog.stop()
+        service.request_action(action, owner)
         assert started.wait(timeout=1.0)
-        session = service.sessions.get_session(action.session_id, peer)
-        session.expires_monotonic = time.monotonic() - 1.0
+        session = service.sessions.get_session(action.session_id, owner)
+        session.expires_monotonic = time.monotonic() - 1
+
         with pytest.raises(ControlPlaneError) as expired:
-            service.renew_action_lease(action.action_id, action.session_id, peer)
+            service.renew_action_lease(action.action_id, action.session_id, daemon_peer)
         assert expired.value.code == "SESSION_EXPIRED"
         assert runtime.emergency_stop_latched is True
+        assert service.get_session(action.session_id, owner)["session"]["state"] == "LOST"
+
+        with pytest.raises(ControlPlaneError) as inactive:
+            service.renew_action_lease(action.action_id, action.session_id, daemon_peer)
+        assert inactive.value.code == "ACTION_NOT_ACTIVE"
+        service._watchdog_tick()
+        assert handled == [action.session_id]
+
         release.set()
-        status = _wait_state(service, action.action_id, peer, "FINISHED")
+        status = _wait_state(service, action.action_id, owner, "FINISHED")
+        assert status["final_state"] == "ORPHANED"
         assert status["error_code"] == "AGENT_SESSION_LOST"
     finally:
         release.set()
