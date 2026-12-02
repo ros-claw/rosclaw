@@ -2,6 +2,7 @@
 
 import copy
 import json
+import os
 import sys
 from types import SimpleNamespace
 
@@ -37,6 +38,8 @@ def observations(tmp_path_factory):
                 ).values
             except ValueError as exc:
                 if str(exc).startswith("SIM_RENDER_UNAVAILABLE"):
+                    if os.environ.get("ROSCLAW_REQUIRE_VISION_RENDER") == "1":
+                        pytest.fail(f"INFRASTRUCTURE_FAILURE: {exc}")
                     pytest.skip(str(exc))
                 raise
             seg_ref = observed["camera_segmentation:" + camera]["observation_manifest_ref"]
@@ -247,3 +250,76 @@ def test_renderer_worker_initial_state_mismatch_still_rejected_as_evidence_failu
 
 
 # Linux CI contract. Only an exact missing selected SONAME is known unavailable.
+
+
+def test_independent_depth_uses_a_fresh_renderer(tmp_path, monkeypatch):
+    import mujoco
+
+    from benchmarks.harnessbench.vision_oracle import _WORKER
+    from rosclaw.sim.backends.mujoco import owned_renderer
+
+    requests = []
+
+    class SingleRenderContext:
+        def __enter__(self):
+            self.rendered = False
+            return self
+
+        def __exit__(self, *args):
+            return None
+
+        def update_scene(self, data, *, camera):
+            assert camera == "cam_b"
+
+        def enable_segmentation_rendering(self):
+            self.channel = "segmentation"
+
+        def enable_depth_rendering(self):
+            self.channel = "depth"
+
+        def render(self):
+            assert not self.rendered, "the second channel inherited renderer state"
+            self.rendered = True
+            requests.append(self.channel)
+            if self.channel == "depth":
+                return np.zeros((480, 640), dtype=np.float32)
+            return np.zeros((480, 640, 2), dtype=np.int32)
+
+    monkeypatch.setattr(owned_renderer, "create_renderer", lambda *args: SingleRenderContext())
+    model = mujoco.MjModel.from_xml_string(V03_MODEL)
+    data = mujoco.MjData(model)
+    mujoco.mj_forward(model, data)
+    spec = mujoco.mjtState.mjSTATE_INTEGRATION
+    vector = np.zeros(mujoco.mj_stateSize(model, spec))
+    mujoco.mj_getState(model, data, vector, spec)
+    request_file = tmp_path / "request.json"
+    request_file.write_text(
+        json.dumps(
+            {
+                "xml": V03_MODEL,
+                "vector": vector.tolist(),
+                "camera": "cam_b",
+                "body": "cube",
+                "kind": "depth",
+                "out": str(tmp_path / "output.npz"),
+                "metadata": str(tmp_path / "metadata.json"),
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(sys, "argv", ["-c", str(request_file)])
+    exec(compile(_WORKER, "<vision_oracle_worker>", "exec"), {})
+    assert requests == ["segmentation", "depth"]
+
+
+def test_legacy_cgl_depth_accepts_only_measured_readback_precision():
+    from benchmarks.harnessbench.vision_oracle import _matching_depth_pixels
+
+    expected = np.array([1.2466271, 0.4423527, 1.2466271, 0.4423527, 1.2], dtype=np.float32)
+    observed = np.array([1.2466182, 0.4423591, 1.2467271, 0.4423727, np.inf], dtype=np.float32)
+    clipping = {"near_clip_m": 0.01, "far_clip_m": 50.0}
+    assert not _matching_depth_pixels(observed, expected, clipping).any()
+    clipping["legacy_cgl_depth"] = True
+    assert _matching_depth_pixels(observed, expected, clipping).tolist() == [
+        True, True, False, False, False,
+    ]

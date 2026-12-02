@@ -17,6 +17,8 @@ import {
 import { resourcePolicy, trustFilterContextFiles } from "../../extension/resource-policy.js";
 import { verifyBundledSkills } from "../../extension/bundled-skills.js";
 import { createSharedModelRuntime } from "./pi-model-runtime.js";
+import type { ExplicitModel } from "./pi-model-override.js";
+import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
 import { ModelRequestAdmission } from "./model-request-admission.js";
 import type { ModelRequestAdmissionPolicy } from "../../native/model-request-policy.js";
 import { filterModelTools, MODEL_TOOL_NAMES } from "../../tools/surface.js";
@@ -43,6 +45,7 @@ import { buildInspectTool } from "../../tools/inspect.js";
 import { buildReadOnlyTaskTools } from "../../tools/task-read.js";
 import { buildStatusTool } from "../../tools/status.js";
 import { managePiTranscript, TranscriptWriter } from "./transcript-writer.js";
+import { OwnedOperationInterrupt } from "../../native/owned-operation-interrupt.js";
 
 export interface RosclawRuntimeOptions {
 	cwd: string;
@@ -56,6 +59,8 @@ export interface RosclawRuntimeOptions {
 	missionId?: string;
 	/** NA-FIX-2：--resume/--continue 打开的既有 session（否则新建）。 */
 	sessionManager?: import("@earendil-works/pi-coding-agent").SessionManager;
+	explicitModel?: ExplicitModel;
+	explicitThinking?: ThinkingLevel;
 	transcriptWriter?: TranscriptWriter;
 	/** WP-P0-3：本次启动是恢复——session_start 展示 Resume Report。 */
 	resumed?: boolean;
@@ -83,6 +88,7 @@ export function loadSystemPrompt(): string {
 
 export interface RosclawRuntime {
 	settleOperations(): Promise<void>;
+	ownedOperations: OwnedOperationInterrupt;
 	runtime: AgentSessionRuntime;
 	active: ActiveSessionContext;
 	/** P0-NA-12：唯一 session/mission/lease 事务协调器——main 的初始
@@ -112,6 +118,7 @@ export async function createRosclawRuntime(
 		leaseState: "NONE",
 		actionsAllowed: false,
 	});
+	const ownedOperations = new OwnedOperationInterrupt(options.rosclawHome, () => active.current);
 	// P0-NA-12：coordinator 拥有 leaseManager；扩展 hook 与 main 初始
 	// 绑定都经它，lease_token 绝不丢弃、heartbeat 唯一。
 	const leaseManager = new SessionLeaseManager(options.rosclawHome);
@@ -138,7 +145,15 @@ export async function createRosclawRuntime(
 	// PR-SIX-5：UI/回答语言策略（持久化；launcher 可经 ROSCLAW_UI_LOCALE
 	// 覆盖）。
 	const locale = new LocaleManager(agentDir);
-	const settingsManager = SettingsManager.create(options.cwd, agentDir);
+	const loadedSettings = SettingsManager.create(options.cwd, agentDir);
+	const settingsManager = options.explicitModel ? SettingsManager.inMemory(loadedSettings.getGlobalSettings()) : loadedSettings;
+	if (options.explicitModel) {
+		settingsManager.applyOverrides(loadedSettings.getProjectSettings());
+		settingsManager.applyOverrides({ retry: {
+			...settingsManager.getRetrySettings(), enabled: false, maxRetries: 0,
+			provider: { ...settingsManager.getProviderRetrySettings(), maxRetries: 0 },
+		} });
+	}
 	if (admission) {
 		// Runtime configuration only. Leave the operator's settings file alone.
 		const retrySettings = settingsManager.getRetrySettings.bind(settingsManager);
@@ -160,12 +175,13 @@ export async function createRosclawRuntime(
 	}
 	// 凭据后端按 profile：developer=加固文件（0600/原子写/fsync），
 	// robot=env-only（写即拒）。十审 W1：与 Worker 共用同一构造逻辑。
-	const modelRuntime = await createSharedModelRuntime(agentDir, options.profile);
+	const modelRuntime = options.explicitModel?.modelRuntime ?? await createSharedModelRuntime(agentDir, options.profile);
 	const systemPrompt = loadSystemPrompt();
 	// PR-N5D：扩展工厂先于 session 创建注册——创建后回填引用，
 	// 供物化工具激活（setActiveToolsByName）。
 	const lateSession: { session?: { setActiveToolsByName(names: string[]): void } } = {};
 
+	const initialSessionManager = options.sessionManager ?? SessionManager.create(options.cwd, `${agentDir}/sessions`);
 	const runtime = await createAgentSessionRuntime(
 		async ({ cwd, sessionManager, sessionStartEvent }) => {
 			writer.claimSession(sessionManager);
@@ -213,6 +229,7 @@ export async function createRosclawRuntime(
 							name: "rosclaw",
 							factory: createRosclawExtension({
 								onOperationWatcher: watcher => { operationWatcher = watcher; },
+								ownedOperations,
 								profile: options.profile,
 								version: options.version,
 								systemPrompt,
@@ -273,6 +290,7 @@ export async function createRosclawRuntime(
 				// PR-H3：process 工具（长 Operation——立即返回 operation_id）。
 				...buildProcessTools({
 					rosclawHome: options.rosclawHome,
+					ownedOperations,
 					active,
 					center,
 				}),
@@ -325,10 +343,12 @@ export async function createRosclawRuntime(
 					center,
 				}),
 			]);
+			const initialModel = sessionManager === initialSessionManager ? options.explicitModel : undefined;
 			const result = await createAgentSessionFromServices({
 				services,
 				sessionManager,
 				sessionStartEvent,
+				...(initialModel ? { model: initialModel.model, thinkingLevel: options.explicitThinking } : {}),
 				// PR-N5D：静态 allowlist 无法容纳物化工具名（snapshot
 				// 在 mission 绑定后才可知）——不再传 tools allowlist；
 				// 模型面由扩展在 session_start/before_agent_start 经
@@ -352,16 +372,14 @@ export async function createRosclawRuntime(
 			agentDir,
 			// 初始 session：--resume/--continue 用打开的既有 session；
 			// 否则新建于默认 session 目录。
-			sessionManager:
-				options.sessionManager ??
-				SessionManager.create(options.cwd, `${agentDir}/sessions`),
+			sessionManager: initialSessionManager,
 		},
 	).catch((err) => {
 		writer.releaseExcept();
 		throw err;
 	});
 	managePiTranscript(runtime, writer);
-	return { runtime, active, coordinator, leaseManager, settleOperations: async () => {
+	return { runtime, active, coordinator, leaseManager, ownedOperations, settleOperations: async () => {
 		if (!operationWatcher) throw new Error("Native OperationWatcher is not bound");
 		await operationWatcher.settle(runtime.session);
 	} };

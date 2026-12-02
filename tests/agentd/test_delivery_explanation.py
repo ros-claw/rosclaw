@@ -7,7 +7,56 @@ from pathlib import Path
 import pytest
 
 from rosclaw.agentd.pi_bridge.tool_dispatch import PiToolDispatcher
-from tests.agentd.test_pi_tool_bridge import _request, _setup
+from tests.agentd.test_pi_tool_bridge import _issue_lease, _request, _setup
+
+
+@pytest.mark.parametrize("tool", ["rosclaw_deliver", "rosclaw_artifact_register"])
+@pytest.mark.parametrize(
+    "schema_claim",
+    [{"schema_path": "schema.json"}, {"schema_digest": "a" * 64}, {"schema_path": None}],
+    ids=["path", "digest", "explicit-null"],
+)
+async def test_explicit_schema_delivery_cannot_fall_back_to_ordinary_registration(
+    tmp_path, tool, schema_claim,
+):
+    service, mission = await _setup(tmp_path)
+    try:
+        lease = await _issue_lease(service, mission)
+        payload = tmp_path / "report.json"
+        payload.write_bytes(b"{invalid-json")
+        schema = tmp_path / "schema.json"
+        schema.write_bytes(b'{"type":"object","required":["report"]}')
+        arguments = {"path": str(payload), "media_type": "application/json", "role": "report"}
+        dispatcher = PiToolDispatcher(service)
+        request = _request(
+            tool, mission=mission.mission_id, idem="typed", lease=lease,
+            arguments={**arguments, **schema_claim},
+        )
+        rejected = await dispatcher.execute(request, caller_pid=1, caller_uid=1000)
+        assert (rejected.ok, rejected.status, rejected.error_code) == (
+            False, "REJECTED", "ARTIFACT_SCHEMA_UNSUPPORTED",
+        )
+        assert not rejected.artifact_refs
+        assert (await dispatcher.execute(request, caller_pid=1, caller_uid=1000)) == rejected
+        conn = service._task_kernel._conn
+        for table in ("tasks", "task_revisions", "task_session_bindings", "operations", "artifacts"):
+            assert conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0] == 0
+        assert not tuple(tmp_path.glob("artifact-*"))
+        assert payload.read_bytes() == b"{invalid-json"
+        assert schema.read_bytes() == b'{"type":"object","required":["report"]}'
+
+        plain = await dispatcher.execute(
+            _request(tool, mission=mission.mission_id, idem="plain", lease=lease, arguments=arguments),
+            caller_pid=1, caller_uid=1000,
+        )
+        assert plain.ok and plain.status == "REGISTERED"
+        row = conn.execute("SELECT producer, metadata_json FROM artifacts").fetchone()
+        assert row["producer"] == "model:rosclaw_artifact_register"
+        metadata = json.loads(row["metadata_json"])
+        assert metadata["role"] == "report"
+        assert metadata["evidence_tier"] == "EXPERIMENTAL"
+    finally:
+        await service.close()
 
 
 async def test_delivery_preserves_declared_role_in_artifact_identity(tmp_path):

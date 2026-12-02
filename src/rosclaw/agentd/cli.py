@@ -531,6 +531,23 @@ def _restore_home_env(previous: str | None) -> None:
         os.environ["ROSCLAW_HOME"] = previous
 
 
+def _model_override_argv(args: argparse.Namespace) -> list[str]:
+    provider = getattr(args, "provider", None)
+    model = getattr(args, "model", None)
+    if provider is None and model is None:
+        return []
+    if not all(
+        isinstance(value, str) and value and value.strip() == value and not value.startswith("-")
+        for value in (provider, model)
+    ):
+        raise ValueError("MODEL_OVERRIDE_PAIR_REQUIRED: use --provider and --model together")
+    if getattr(args, "mission", None) or getattr(args, "mode", None) not in (None, "SIMULATION"):
+        raise ValueError(
+            "MODEL_OVERRIDE_INCOMPATIBLE_OPTIONS: explicit selection uses a new simulation mission"
+        )
+    return ["--provider", provider, "--model", model]
+
+
 def cmd_chat(args: argparse.Namespace) -> int:
     home = _home(args)
     previous_home_env = _ensure_home_env(home)
@@ -550,6 +567,13 @@ def _cmd_chat_impl(args: argparse.Namespace, home: Path) -> int:
             file=sys.stderr,
         )
         return 2
+    try:
+        explicit = bool(_model_override_argv(args))
+    except ValueError as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+    if explicit:
+        return _chat_pi(home, args)
     # P1-A1：chat 准入读 Pi 配置单源（agent/settings.json+models.json——
     # chat 引擎实际消费的那份），不再读 config.yaml 模型段。
     from rosclaw.agentd.pi_config import pi_model_configured
@@ -660,18 +684,47 @@ def _chat_pi(home: Path, args: argparse.Namespace) -> int:
     except SystemExit as exc:
         print(str(exc), file=sys.stderr)
         return 2
+    node, entry = runtime
+    override = _model_override_argv(args)
+    override_profile = None
+    if override:
+        recorded_mode = _resume_target_mode(home, args)
+        override_profile = "robot" if recorded_mode not in (None, "SIMULATION") else "developer"
+        try:
+            checked = _sp.run(
+                [
+                    node,
+                    entry,
+                    "--validate-model-selection",
+                    "--profile",
+                    override_profile,
+                    *override,
+                ],
+                env=dict(os.environ, ROSCLAW_HOME=str(home), PI_OFFLINE="1"),
+                capture_output=True,
+                text=True,
+                timeout=15,
+                check=False,
+            )
+            if checked.returncode != 0:
+                raise ValueError(checked.stderr.strip() or "MODEL_SELECTION_REJECTED")
+            if json.loads(checked.stdout) != {"provider": override[1], "model": override[3]}:
+                raise ValueError("MODEL_SELECTION_MISMATCH")
+        except (OSError, ValueError, _sp.SubprocessError) as exc:
+            print(str(exc), file=sys.stderr)
+            return 2
     from rosclaw.firstboot.os_isolation import probe_and_persist
 
     # Native consumes this same functional probe before showing its first screen.
     probe_and_persist(home)
-    node, entry = runtime
     config = load_agent_config(home / "config.yaml")
     # P0-7（0827 审计·真实 K3 复验实证）：retry 预算只在 setup 写
     # 不够——手工/legacy 配置的家目录绕过 setup（pi 默认 3 次重试
     # 把确定性 403 烧 4 次）。chat 启动幂等补齐（保留其他键）。
     from rosclaw.agentd.onboarding import _write_retry_budget
 
-    _write_retry_budget(home)
+    if not override:
+        _write_retry_budget(home)
     # 十审 W0：诊断路由必须先于 AgentService 构造（启动 warning 就在那里）。
     _route_internal_diagnostics_to_log(home, debug=bool(getattr(args, "debug", False)))
     service = AgentService(config, home)
@@ -737,10 +790,10 @@ def _chat_pi(home: Path, args: argparse.Namespace) -> int:
     # P0-NA-12：--resume/--continue 也必须解析出目标 session 的 mission
     # mode——恢复非 SIM Mission 时用 developer profile 是安全降级。
     resume_mode = None
-    if resume_argv:
+    if resume_argv and not override:
         resume_mode = _resume_target_mode(home, args)
     effective_mode = mission.mode.value if mission is not None else resume_mode
-    profile = (
+    profile = override_profile or (
         "robot" if effective_mode is not None and effective_mode != "SIMULATION" else "developer"
     )
     # 六审 §7：产品 supervisor——SIM developer 且已 enrollment 但服务未
@@ -767,7 +820,7 @@ def _chat_pi(home: Path, args: argparse.Namespace) -> int:
                 stdout=(home / "run" / "operatord.out.log").open("ab"),
                 stderr=(home / "run" / "operatord.err.log").open("ab"),
             )
-    argv = [node, entry, "--profile", profile, *resume_argv]
+    argv = [node, entry, "--profile", profile, *resume_argv, *override]
     if mission is not None:
         argv += ["--mission", mission.mission_id]
     # 十一审 PR-D：chat [PATH]/--workspace → 显式传给 Native Agent
@@ -1053,6 +1106,11 @@ def add_agent_subparsers(subparsers) -> None:
     p_resume.set_defaults(func=cmd_resume)
     p_continue = subparsers.add_parser("continue", help="继续最近会话")
     p_continue.set_defaults(func=cmd_continue)
+    for parser in (p_chat, p_resume, p_continue):
+        parser.add_argument(
+            "--provider", help="显式选择 provider（与 --model 同用；恢复时创建新会话）"
+        )
+        parser.add_argument("--model", help="显式选择 model（与 --provider 同用）")
 
 
 def cmd_sessions(args: argparse.Namespace) -> int:

@@ -53,13 +53,20 @@ with create_renderer(m, 480, 640) as renderer:
     renderer.update_scene(d, camera=r["camera"])
     renderer.enable_segmentation_rendering()
     seg = np.asarray(renderer.render(), dtype=np.int32).copy()
-    renderer.disable_segmentation_rendering()
-    renderer.enable_depth_rendering()
-    depth = np.asarray(renderer.render(), dtype=np.float32).copy()
-np.savez(r["out"], segmentation=seg, depth=depth)
+pixels = {"segmentation": seg}
+if r["kind"] == "depth":
+    # The producer renders one channel per fresh context. Keep depth
+    # independent of the segmentation pass and its framebuffer state.
+    with create_renderer(m, 480, 640) as renderer:
+        renderer.update_scene(d, camera=r["camera"])
+        renderer.enable_depth_rendering()
+        pixels["depth"] = np.asarray(renderer.render(), dtype=np.float32).copy()
+np.savez(r["out"], **pixels)
 result = {"geom_id": gid, "object_type": int(mujoco.mjtObj.mjOBJ_GEOM),
           "projected_center_px": pixel, "focal_px": focal,
-          "camera_pos": d.cam_xpos[cid].tolist(), "camera_mat": d.cam_xmat[cid].tolist()}
+          "camera_pos": d.cam_xpos[cid].tolist(), "camera_mat": d.cam_xmat[cid].tolist(),
+          "near_clip_m": float(m.vis.map.znear * m.stat.extent),
+          "far_clip_m": float(m.vis.map.zfar * m.stat.extent)}
 json.dump(result, open(r["metadata"], "w"), allow_nan=False)
 """
 
@@ -103,7 +110,7 @@ def _same_compiled_fixture(source_xml, candidate_xml):
     return True
 
 
-def _independent_pixels(xml, vector, camera, body, renderer):
+def _independent_pixels(xml, vector, camera, body, renderer, *, kind="segmentation"):
     """Pin the declared GL backend in its own process; never compare across renderers."""
     with tempfile.TemporaryDirectory(prefix="rosclaw_vision_oracle_") as temporary:
         root = Path(temporary)
@@ -112,6 +119,7 @@ def _independent_pixels(xml, vector, camera, body, renderer):
             "vector": vector.tolist(),
             "camera": camera,
             "body": body,
+            "kind": kind,
             "out": str(root / "pixels.npz"),
             "metadata": str(root / "metadata.json"),
         }
@@ -145,12 +153,38 @@ def _independent_pixels(xml, vector, camera, body, renderer):
             )
         try:
             with np.load(root / "pixels.npz", allow_pickle=False) as arrays:
-                pixels = {key: arrays[key].copy() for key in ("segmentation", "depth")}
-            return pixels, json.loads((root / "metadata.json").read_text())
+                channels = ("segmentation", "depth") if kind == "depth" else ("segmentation",)
+                pixels = {key: arrays[key].copy() for key in channels}
+            metadata = json.loads((root / "metadata.json").read_text())
+            warning = b"ARB_clip_control unavailable while mjDEPTH_ZEROFAR requested"
+            metadata["legacy_cgl_depth"] = renderer == "cgl" and (
+                warning in completed.stderr or warning in completed.stdout
+            )
+            return pixels, metadata
         except (OSError, ValueError, KeyError) as exc:
             raise CameraRendererUnavailableError(
                 "INDEPENDENT_CAMERA_RENDERER_UNAVAILABLE:" + renderer
             ) from exc
+
+
+def _matching_depth_pixels(raw, expected, metadata):
+    """Bound the expected readback variance on CGL without clip control."""
+    finite = np.isfinite(raw) & np.isfinite(expected) & (raw > 0) & (expected > 0)
+    same = finite & np.isclose(raw, expected, rtol=1e-6, atol=1e-6)
+    if not metadata.get("legacy_cgl_depth"):
+        return same
+
+    # Apple CGL can report a 32-bit depth attachment yet lack ARB_clip_control.
+    # Repeated unchanged 3.13 renders on that path differed by up to 16 µm
+    # and below six normalized 24-bit steps. Bound both metric and projected
+    # error on this path. Scene identity and segmentation still compare exactly.
+    near, far = metadata["near_clip_m"], metadata["far_clip_m"]
+    nearby = finite & ~same & (np.abs(raw - expected) <= 25e-6)
+    projection_scale = far * near / (far - near)
+    observed, replayed = raw[nearby].astype(np.float64), expected[nearby].astype(np.float64)
+    projected_error = projection_scale * np.abs(1 / observed - 1 / replayed)
+    same[nearby] = projected_error <= 8 * 2**-24
+    return same
 
 
 def verify_camera(backend, manifest_ref, *, source_xml, camera, body, kind):
@@ -223,6 +257,7 @@ def verify_camera(backend, manifest_ref, *, source_xml, camera, body, kind):
         camera,
         body,
         manifest.get("renderer_backend"),
+        kind=kind,
     )
     try:
         raw = np.load(
@@ -237,13 +272,18 @@ def verify_camera(backend, manifest_ref, *, source_xml, camera, body, kind):
         or raw.shape != expected.shape
         or manifest.get("raw_dtype") != str(expected.dtype)
         or manifest.get("raw_shape") != list(expected.shape)
-        or not (
-            np.array_equal(raw, expected)
-            if kind == "segmentation"
-            else np.allclose(raw, expected, rtol=1e-6, atol=1e-6)
-        )
     ):
         raise ValueError("CAMERA_RAW_PIXELS_MISMATCH")
+    different = (
+        raw != expected if kind == "segmentation" else ~_matching_depth_pixels(raw, expected, metadata)
+    )
+    if np.any(different):
+        first = np.unravel_index(np.argmax(different), raw.shape)
+        raise ValueError(
+            f"CAMERA_RAW_PIXELS_MISMATCH:{kind}:{np.count_nonzero(different)}"
+            f":index={tuple(int(index) for index in first)}"
+            f":observed={raw[first]}:expected={expected[first]}"
+        )
     if not (
         np.allclose(manifest["intrinsics"]["focal_px"], metadata["focal_px"], rtol=0, atol=1e-9)
         and manifest["intrinsics"]["principal_point"] == [320, 240]
