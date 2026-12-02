@@ -70,6 +70,47 @@ async def _setup_with_artifact(tmp_path: Path):
 
 
 class TestArtifactBridgeReadOnly:
+    async def test_resolver_checks_owned_payload_and_reports_ledger_identity(self, tmp_path: Path) -> None:
+        from rosclaw.agentd.pi_bridge.server import PiBridgeServer
+        from tests.agentd.test_pi_tool_bridge import _setup
+
+        service, mission = await _setup(tmp_path)
+        try:
+            kernel = service._task_kernel
+            task = kernel.ensure_task_for_effect(
+                mission_id=mission.mission_id, session_ref="pi_1", backend_native_id="pi_1",
+                cwd=str(tmp_path),
+            )
+            source = tmp_path / "report.json"
+            source.write_bytes(b'{"status":"original"}')
+            artifact = kernel.register_artifact(
+                task_id=task["task_id"], path=str(source), media_type="application/json",
+                producer="model:rosclaw_artifact_register", metadata={"role": "report"},
+            )
+            source.unlink()
+            bridge = PiBridgeServer(service, tmp_path / "run" / "b.sock")
+            params = {"token": service.control_token, "mission_id": mission.mission_id,
+                      "artifact_id": artifact["artifact_id"]}
+            result = await bridge._dispatch("user:local:1000", 1, "pi.artifact.resolve", params)
+            assert result["ok"], result
+            view = result["artifact"]
+            assert view["path"] == artifact["path"]
+            assert view["digest"] == f"sha256:{artifact['sha256']}"
+            snapshot = Path(view["path"])
+            snapshot.chmod(0o600)
+            snapshot.write_bytes(b'{"status":"modified"}')
+            rejected = await bridge._dispatch("user:local:1000", 2, "pi.artifact.resolve", params)
+            assert rejected["ok"] is False
+            assert rejected["code"] == "ARTIFACT_PAYLOAD_CHANGED"
+            assert "artifact" not in rejected
+            assert view["revision"] == 1
+            assert view["producer"] == "model:rosclaw_artifact_register"
+            assert view["role"] == "report"
+            assert view["payload_storage"] == "owned_snapshot_v1"
+            assert len(kernel.artifacts_for_revision(task["task_id"], 1)) == 1
+        finally:
+            await service.close()
+
     async def test_artifact_list_latest_task(self, tmp_path: Path) -> None:
         """pi.artifact.list 缺省=最新任务——返回带绝对路径的视图。"""
         from rosclaw.agentd.pi_bridge.server import PiBridgeServer

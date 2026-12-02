@@ -25,10 +25,13 @@ from pathlib import Path
 import pytest
 
 from rosclaw.agentd.pi_entry import find_pi_agent_entry
+from tests.agentd.test_h1_native_work import _FakeServer as _NativeWorkFakeServer
 from tests.agentd.test_product_journey import (
+    FakeModelServer,
     PtySession,
     _chunk,
     _decision_messages,
+    _FakeResponseIdentity,
     _sse,
     _tool_call_frames,
 )
@@ -122,34 +125,6 @@ class _CompactJourneyFake:
         return self._text_answer("好的，继续。")
 
 
-class _FakeResponseIdentity:
-    """Assign one process-unique ID to all frames of an HTTP response."""
-
-    _lock = threading.Lock()
-    _sequence = 0
-
-    @classmethod
-    def apply(cls, payload: bytes, *, stream: bool) -> bytes:
-        with cls._lock:
-            cls._sequence += 1
-            response_id = f"chatcmpl-fake-{cls._sequence}"
-
-        def rewrite(data: bytes) -> bytes:
-            message = json.loads(data)
-            message["id"] = response_id
-            return json.dumps(message, ensure_ascii=False).encode()
-
-        if not stream:
-            return rewrite(payload)
-        lines = []
-        for line in payload.splitlines(keepends=True):
-            if line.startswith(b"data: ") and line.strip() != b"data: [DONE]":
-                end = len(line.rstrip(b"\r\n"))
-                line = b"data: " + rewrite(line[6:end]) + line[end:]
-            lines.append(line)
-        return b"".join(lines)
-
-
 class _Handler(BaseHTTPRequestHandler):
     fake: _CompactJourneyFake
 
@@ -185,8 +160,17 @@ class _FakeServer:
         self.server.server_close()
 
 
-def test_fake_responses_keep_one_identity_per_request() -> None:
-    server = _FakeServer()
+@pytest.mark.parametrize(
+    ("family", "server_type", "json_content"),
+    [
+        ("compact", _FakeServer, "pong"),
+        ("product", FakeModelServer, "Worker 分析结果：日志要点已归纳（fake worker）。"),
+        ("h1", _NativeWorkFakeServer, "pong"),
+    ],
+    ids=["compact", "product", "h1"],
+)
+def test_fake_responses_keep_one_identity_per_request(family, server_type, json_content) -> None:
+    server = server_type()
 
     def call(stream: bool):
         connection = HTTPConnection("127.0.0.1", server.port, timeout=5)
@@ -208,11 +192,18 @@ def test_fake_responses_keep_one_identity_per_request() -> None:
             assert frames[-1] == b"[DONE]"
             objects = [json.loads(frame) for frame in frames[:-1]]
             assert len(objects) >= 2
-            assert objects[0]["choices"][0]["delta"]["content"].startswith("摘要：")
-            assert objects[-1]["choices"][0]["finish_reason"] == "stop"
+            if family == "h1":
+                tool_call = objects[1]["choices"][0]["delta"]["tool_calls"][0]
+                assert tool_call["id"] == "call_write"
+                assert tool_call["function"]["name"] == "write"
+                assert objects[-1]["choices"][0]["finish_reason"] == "tool_calls"
+            else:
+                prefix = "摘要：" if family == "compact" else "你好，我是 ROSClaw Native Agent。"
+                assert objects[0]["choices"][0]["delta"]["content"].startswith(prefix)
+                assert objects[-1]["choices"][0]["finish_reason"] == "stop"
         else:
             objects = [json.loads(payload)]
-            assert objects[0]["choices"][0]["message"]["content"] == "pong"
+            assert objects[0]["choices"][0]["message"]["content"] == json_content
         identities = {obj["id"] for obj in objects}
         assert len(identities) == 1
         return identities.pop(), content_type

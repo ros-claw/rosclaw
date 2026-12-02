@@ -851,8 +851,26 @@ class MujocoBackend:
         values = (
             observe_mod.observe_channels(model, data, physics_channels) if physics_channels else {}
         )
+        camera_model_digest = self._model_digest(manifest) if camera_channels else None
         for channel in camera_channels:
-            values[channel] = self._observe_camera(manifest, model, data, channel)
+            value = {
+                **self._observe_camera(manifest, model, data, channel),
+                "model_ref": model_ref,
+                "model_digest": camera_model_digest,
+                "state_ref": state_ref,
+            }
+            value["observation_manifest_ref"] = self.store.put(
+                "renders",
+                {
+                    "kind": "camera_observation",
+                    "schema_version": "rosclaw.sim.camera.v2",
+                    "channel": channel,
+                    **value,
+                    "trust_level": "SIMULATED",
+                    "usable_for_real_execution": False,
+                },
+            )
+            values[channel] = value
 
         return ObservationResult(
             backend="mujoco",
@@ -891,7 +909,7 @@ class MujocoBackend:
             "mat": [float(v) for v in data.cam_xmat[camera_id]],
         }
 
-        gif_backend, artifact_ref, dtype = self._render_camera_frame_subprocess(
+        render_backend, artifact_ref, dtype, raw_metadata = self._render_camera_frame_subprocess(
             manifest, model, data, kind=kind, camera_name=camera_name, width=width, height=height
         )
         return {
@@ -902,8 +920,9 @@ class MujocoBackend:
             "camera": camera_name,
             "intrinsics": intrinsics,
             "extrinsics": extrinsics,
-            "renderer_backend": gif_backend,
+            "renderer_backend": render_backend,
             "simulation_time": float(data.time),
+            **raw_metadata,
         }
 
     @staticmethod
@@ -925,10 +944,12 @@ class MujocoBackend:
         camera_name: str,
         width: int,
         height: int,
-    ) -> tuple[str, str, str]:
+    ) -> tuple[str, str, str, dict[str, Any]]:
         """Render one camera frame in an isolated process."""
+        import io
         import json
         import tempfile
+        import zipfile
 
         dtype_map = {
             "camera_rgb": "uint8",
@@ -943,27 +964,40 @@ class MujocoBackend:
                 target = tmp_path / name
                 target.parent.mkdir(parents=True, exist_ok=True)
                 target.write_bytes(blob)
+            vector, state_spec = state_v2.capture_state_v2(model, data)
+            output = tmp_path / "camera-frame"
             request = {
                 "model_path": str(model_file),
-                "state": {
-                    "time": float(data.time),
-                    "qpos": [float(v) for v in data.qpos],
-                    "qvel": [float(v) for v in data.qvel],
-                    "ctrl": [float(v) for v in data.ctrl],
-                },
+                "state_vector": vector.tolist(),
+                "state_spec": state_spec,
                 "camera": camera_name,
                 "kind": kind,
                 "width": width,
                 "height": height,
-                "out": str(tmp_path / "frame.png"),
+                "out": str(output),
             }
             request_file = tmp_path / "request.json"
             request_file.write_text(json.dumps(request), encoding="utf-8")
 
-            frame, render_backend = _run_renderer_worker(
-                _CAMERA_WORKER_CODE, request_file, tmp_path / "frame.png"
-            )
-            return render_backend, self.store.put("renders", frame), dtype_map[kind]
+            frame, render_backend = _run_renderer_worker(_CAMERA_WORKER_CODE, request_file, output)
+            if kind == "camera_rgb":
+                metadata: dict[str, Any] = {
+                    "artifact_semantics": "color_rgb",
+                    "units": "uint8_srgb",
+                }
+            else:
+                # Read both artifacts from the same successful backend attempt.
+                try:
+                    with zipfile.ZipFile(io.BytesIO(frame)) as bundle:
+                        frame = bundle.read("preview.png")
+                        raw = bundle.read("raw.npy")
+                        metadata = json.loads(bundle.read("metadata.json"))
+                except (KeyError, ValueError, zipfile.BadZipFile) as exc:
+                    raise ValueError(
+                        "SIM_CAMERA_RAW_MISSING: invalid lossless camera output"
+                    ) from exc
+                metadata["raw_artifact_ref"] = self.store.put("renders", raw)
+            return render_backend, self.store.put("renders", frame), dtype_map[kind], metadata
 
     # -- 渲染（MH6，规格 §32） --------------------------------------------------
 
@@ -1887,8 +1921,10 @@ def _spec_from_xml_assets(xml_text: str, assets: dict[str, bytes]):  # noqa: ANN
 
 
 _CAMERA_WORKER_CODE = r"""
+import io
 import json
 import sys
+import zipfile
 import mujoco
 import numpy as np
 from PIL import Image
@@ -1897,32 +1933,56 @@ from rosclaw.sim.backends.mujoco.owned_renderer import create_renderer
 request = json.loads(open(sys.argv[1], encoding="utf-8").read())
 model = mujoco.MjModel.from_xml_path(request["model_path"])
 data = mujoco.MjData(model)
-state = request["state"]
-data.time = float(state["time"])
-for i, v in enumerate(state["qpos"]):
-    data.qpos[i] = v
-for i, v in enumerate(state["qvel"]):
-    data.qvel[i] = v
-for i, v in enumerate(state["ctrl"]):
-    data.ctrl[i] = v
+spec = mujoco.mjtState(request["state_spec"])
+vector = np.asarray(request["state_vector"], dtype=np.float64)
+if vector.shape != (mujoco.mj_stateSize(model, spec),) or not np.isfinite(vector).all():
+    raise ValueError("SIM_CAMERA_STATE_INVALID")
+mujoco.mj_setState(model, data, vector, spec)
 mujoco.mj_forward(model, data)
 
+kind = request["kind"]
 with create_renderer(model, request["height"], request["width"]) as renderer:
     renderer.update_scene(data, camera=request["camera"])
-    kind = request["kind"]
     if kind == "camera_depth":
         renderer.enable_depth_rendering()
-        depth = np.asarray(renderer.render(), dtype=np.float64)
+        raw = np.asarray(renderer.render(), dtype=np.float32).copy()
+        metadata = {
+            "raw_units": "metre", "raw_channels": ["camera_forward_depth"],
+            "depth_definition": "distance_along_camera_forward_axis",
+            "view_encoding": "per_frame_normalized_uint16",
+        }
+        depth = raw.astype(np.float64)
         finite = depth[np.isfinite(depth)]
         norm = np.zeros_like(depth)
         if finite.size:
             lo, hi = float(finite.min()), float(finite.max())
             norm = np.clip((depth - lo) / max(hi - lo, 1e-9), 0.0, 1.0)
-        Image.fromarray((norm * 65535).astype(np.uint16), mode="I;16").save(request["out"])
+        preview = Image.fromarray((norm * 65535).astype(np.uint16))
     elif kind == "camera_segmentation":
         renderer.enable_segmentation_rendering()
-        seg = np.asarray(renderer.render())[:, :, 0].astype(np.uint8)
-        Image.fromarray(seg).save(request["out"])
+        raw = np.asarray(renderer.render(), dtype=np.int32).copy()
+        metadata = {
+            "raw_units": "categorical", "raw_channels": ["object_id", "object_type"],
+            "background": [-1, -1], "object_type_enum": "mujoco.mjtObj",
+            "view_encoding": "object_id_mod_256_uint8",
+        }
+        preview = Image.fromarray(raw[:, :, 0].astype(np.uint8))
     else:
-        Image.fromarray(renderer.render()).save(request["out"])
+        preview = Image.fromarray(np.asarray(renderer.render()).copy())
+
+if kind == "camera_rgb":
+    preview.save(request["out"], format="PNG")
+else:
+    encoded = io.BytesIO()
+    preview.save(encoded, format="PNG")
+    array = io.BytesIO()
+    np.save(array, raw, allow_pickle=False)
+    metadata.update(
+        raw_format="npy", raw_dtype=str(raw.dtype), raw_shape=list(raw.shape),
+        artifact_semantics="visualization_only",
+    )
+    with zipfile.ZipFile(request["out"], "w") as bundle:
+        bundle.writestr("preview.png", encoded.getvalue())
+        bundle.writestr("raw.npy", array.getvalue())
+        bundle.writestr("metadata.json", json.dumps(metadata, allow_nan=False))
 """

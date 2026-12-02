@@ -18,6 +18,22 @@
   /import /reload 强制语义——P0-8：input hook 在 dispatch 之后，单靠
   InputGuard 拦不住内建）。
 
+## patch-05：Native transcript writer reservation
+
+The pinned SDK calls the host reservation before explicit open, continuation,
+replacement writes, and picker rename. Continuation keeps the SDK's existing selection order.
+The fork callback runs before the destination JSONL becomes visible. Listing,
+preview, and read-only resume reports acquire no reservation.
+
+ROSClaw uses a token-owned `.owner.json` sidecar for each canonical transcript.
+Release requires confirmed session disposal. A crash or unconfirmed close can
+leave a claim. Existing claims are never reclaimed automatically. Inspect the
+recorded owner and resolve stale claims only when the writer is verified dead
+and all cooperating processes are stopped. On Linux the record includes the
+boot ID and start ticks when available. Keep the claim if ownership is unclear.
+This protocol applies to cooperating Native processes on a local filesystem.
+Hardlinked transcripts are refused on writable open.
+
 应用方式：`npm install` 后 postinstall 自动执行
 `node patches/apply-upstream-patches.mjs`。锚点文本在上游升级后若
 漂移，补丁应用器**硬失败**（拒绝产出静默不生效的包）——升级 Pi 时

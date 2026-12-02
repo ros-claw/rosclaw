@@ -13,12 +13,28 @@ from pathlib import Path
 OWNED_SNAPSHOT = "owned_snapshot_v1"
 
 
-def artifact_source_path(artifact: dict) -> str:
+def artifact_metadata(artifact: dict) -> dict:
     try:
         metadata = json.loads(artifact.get("metadata_json") or "{}")
     except (TypeError, ValueError):
-        metadata = None
-    if isinstance(metadata, dict) and metadata.get("payload_storage") == OWNED_SNAPSHOT:
+        return {}
+    return metadata if isinstance(metadata, dict) else {}
+
+
+def artifact_provenance(artifact: dict) -> dict:
+    metadata = artifact_metadata(artifact)
+    role = metadata.get("role")
+    return {
+        "revision": artifact["revision"],
+        "producer": artifact["producer"],
+        "role": role if isinstance(role, str) else None,
+        "payload_storage": OWNED_SNAPSHOT if metadata.get("payload_storage") == OWNED_SNAPSHOT else None,
+    }
+
+
+def artifact_source_path(artifact: dict) -> str:
+    metadata = artifact_metadata(artifact)
+    if metadata.get("payload_storage") == OWNED_SNAPSHOT:
         source = metadata.get("source_path")
         if isinstance(source, str) and source:
             return source
@@ -35,9 +51,7 @@ def _directory(path: Path, *, create: bool = False):
             if create:
                 with suppress(FileExistsError):
                     os.mkdir(part, dir_fd=descriptor)
-            child = os.open(
-                part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=descriptor
-            )
+            child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=descriptor)
             os.close(descriptor)
             descriptor = child
         yield descriptor
@@ -45,11 +59,10 @@ def _directory(path: Path, *, create: bool = False):
         os.close(descriptor)
 
 
-def read_regular_file(path: Path, *, size_bytes: int | None = None) -> bytes:
+@contextmanager
+def _regular_file(path: Path, size_bytes: int | None):
     with _directory(path.parent) as directory:
-        fd = os.open(
-            path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory
-        )
+        fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
         with os.fdopen(fd, "rb") as handle:
             before = os.fstat(handle.fileno())
             if not stat.S_ISREG(before.st_mode):
@@ -57,13 +70,21 @@ def read_regular_file(path: Path, *, size_bytes: int | None = None) -> bytes:
             expected = before.st_size if size_bytes is None else size_bytes
             if expected != before.st_size:
                 raise ValueError("ARTIFACT_PAYLOAD_CHANGED")
-            content = handle.read(expected + 1)
+            yield handle, expected
             after = os.fstat(handle.fileno())
-            if len(content) != expected or (before.st_mtime_ns, before.st_ctime_ns) != (
-                after.st_mtime_ns, after.st_ctime_ns
+            if (before.st_mtime_ns, before.st_ctime_ns) != (
+                after.st_mtime_ns,
+                after.st_ctime_ns,
             ):
                 raise ValueError("ARTIFACT_PAYLOAD_CHANGED")
-    return content
+
+
+def read_regular_file(path: Path, *, size_bytes: int | None = None) -> bytes:
+    with _regular_file(path, size_bytes) as (handle, expected):
+        content = handle.read(expected + 1)
+        if len(content) != expected:
+            raise ValueError("ARTIFACT_PAYLOAD_CHANGED")
+        return content
 
 
 def read_artifact_payload(path: Path, sha256: str, size_bytes: int | None) -> bytes:
@@ -76,6 +97,30 @@ def read_artifact_payload(path: Path, sha256: str, size_bytes: int | None) -> by
     return content
 
 
+def verify_artifact_payload(path: Path, sha256: str, size_bytes: int) -> None:
+    """Check a stored path without retaining the payload in memory."""
+    digest = hashlib.sha256()
+    try:
+        with _regular_file(path, size_bytes) as (handle, remaining):
+            while remaining:
+                chunk = handle.read(min(remaining, 1024 * 1024))
+                if not chunk:
+                    raise ValueError("ARTIFACT_PAYLOAD_CHANGED")
+                digest.update(chunk)
+                remaining -= len(chunk)
+            if handle.read(1):
+                raise ValueError("ARTIFACT_PAYLOAD_CHANGED")
+    except OSError as exc:
+        raise ValueError("ARTIFACT_PAYLOAD_UNAVAILABLE") from exc
+    if digest.hexdigest() != sha256.removeprefix("sha256:"):
+        raise ValueError("ARTIFACT_PAYLOAD_CHANGED")
+
+
+def sync_directory(path: Path) -> None:
+    with _directory(path) as descriptor:
+        os.fsync(descriptor)
+
+
 def write_snapshot(home: Path, name: str, content: bytes) -> Path:
     directory = Path(tempfile.mkdtemp(prefix="artifact-", dir=home.resolve()))
     snapshot = directory / name
@@ -85,6 +130,8 @@ def write_snapshot(home: Path, name: str, content: bytes) -> Path:
             handle.flush()
             os.fchmod(handle.fileno(), 0o400)
             os.fsync(handle.fileno())
+        sync_directory(directory)
+        sync_directory(directory.parent)
     except OSError:
         snapshot.unlink(missing_ok=True)
         directory.rmdir()

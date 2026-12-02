@@ -580,6 +580,34 @@ class _FakeModel:
         return b"".join(frames)
 
 
+class _FakeResponseIdentity:
+    """Assign one process-unique ID to all frames of an HTTP response."""
+
+    _lock = threading.Lock()
+    _sequence = 0
+
+    @classmethod
+    def apply(cls, payload: bytes, *, stream: bool) -> bytes:
+        with cls._lock:
+            cls._sequence += 1
+            response_id = f"chatcmpl-fake-{cls._sequence}"
+
+        def rewrite(data: bytes) -> bytes:
+            message = json.loads(data)
+            message["id"] = response_id
+            return json.dumps(message, ensure_ascii=False).encode()
+
+        if not stream:
+            return rewrite(payload)
+        lines = []
+        for line in payload.splitlines(keepends=True):
+            if line.startswith(b"data: ") and line.strip() != b"data: [DONE]":
+                end = len(line.rstrip(b"\r\n"))
+                line = b"data: " + rewrite(line[6:end]) + line[end:]
+            lines.append(line)
+        return b"".join(lines)
+
+
 class _Handler(BaseHTTPRequestHandler):
     fake: _FakeModel  # class attr injected by factory
 
@@ -593,9 +621,10 @@ class _Handler(BaseHTTPRequestHandler):
 
             _th.Event().wait(120)
             return
-        payload = self.fake.answer(body)
+        stream = bool(body.get("stream"))
+        payload = _FakeResponseIdentity.apply(self.fake.answer(body), stream=stream)
         self.send_response(200)
-        ctype = "text/event-stream" if body.get("stream") else "application/json"
+        ctype = "text/event-stream" if stream else "application/json"
         self.send_header("content-type", ctype)
         self.send_header("content-length", str(len(payload)))
         self.end_headers()
@@ -620,6 +649,7 @@ class FakeModelServer:
 
     def close(self) -> None:
         self.server.shutdown()
+        self.server.server_close()
 
 
 def _free_port() -> int:

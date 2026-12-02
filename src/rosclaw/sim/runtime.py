@@ -52,12 +52,18 @@ class SimulationRuntime:
 
     def snapshot(self, model_ref: str, state_ref: str | None = None) -> dict[str, Any]:
         if state_ref is None:
-            ref = self._backend.initial_state(model_ref)
+            ref = self._backend.initial_state_v2(model_ref)
         else:
             snap = self._backend.store.get(state_ref)
             if not isinstance(snap, dict):
                 raise ValueError(f"REF_NOT_FOUND: {state_ref!r} is not a state snapshot")
-            ref = self._backend.snapshot_state(model_ref, snap)
+            if snap.get("kind") == "state_snapshot_v2":
+                model, data = self._backend.restore_state_v2(model_ref, state_ref)
+                ref = self._backend.capture_and_store_v2(
+                    model_ref, model, data, fidelity=snap["fidelity"]
+                )
+            else:
+                ref = self._backend.snapshot_state(model_ref, snap)
         return {"state_ref": ref, "model_ref": model_ref}
 
     def observe(self, model_ref: str, state_ref: str, channels: list[str]) -> dict[str, Any]:

@@ -13,6 +13,7 @@
 // 一律关闭（host_managed：只有 ROSClaw signed release 能升级本产物，
 // 内部 harness 不得自行更新）。同样必须在 pi 模块加载前设定。
 import { VERSION } from "./version.js";
+import { parseModelRequestAdmission } from "./native/model-request-policy.js";
 
 process.env.PI_SKIP_VERSION_CHECK = "1";
 
@@ -103,6 +104,8 @@ async function main(): Promise<number> {
 		profile, initialMessage, print, probe, deepProbe, missionId, workspace,
 		resumeSessionId, resumeSessionPath, browseSessions, continueLast,
 	} = parseArgs(process.argv.slice(2));
+	const modelRequestAdmission = parseModelRequestAdmission(process.env.ROSCLAW_NATIVE_MODEL_REQUEST_ADMISSION);
+	if (probe && modelRequestAdmission) throw new Error("MODEL_REQUEST_ADMISSION_SESSION_REQUIRED");
 	// PR-HP2：Pi SDK 调用全部经 harness/pi/ 帮助函数——本文件不再
 	// 直接引用 Pi 包。
 	const {
@@ -127,123 +130,133 @@ async function main(): Promise<number> {
 		// 便宜探测（默认）以 chat_ok 为收敛；deep 才要求 tool call。
 		return report.reachable && report.chat_ok && (deepProbe ? report.tool_call_ok : true) ? 0 : 1;
 	}
-	// WP-P0-1（总纲 §5.1）：恢复路径全部经 Pi SessionManager 公开
-	// API——不再有手写目录扫描/mtime 排序/文件名拼接（Pi 文件名可含
-	// 时间前缀，拼接 id 是格式漂移风险）。
-	const { WorkspaceStore } = await import("./session/workspace.js");
-	const workspaceStore = new WorkspaceStore(rosclawHome);
-	// PR-N1：ActiveTaskContext 在 session 创建前解析并冻结——
-	// runtime/工具/bridge/artifact/verifier/header 全从这里取路径。
-	const { resolveTaskContext } = await import("./native/active-task-context.js");
-	let taskContext = resolveTaskContext({
-		rosclawHome,
-		cwd: process.cwd(),  // 唯一允许的进程 cwd 读取（启动解析输入）
-		mode: "SIMULATION",
-		explicitWorkspace: workspace,
-	});
-	// 持久化绑定规则与旧 resolveStartupWorkspace 一致（explicit/git
-	// 会 bind；restored/default 不覆盖既有绑定）。
-	if (taskContext.workspaceSource === "explicit" || taskContext.workspaceSource === "git") {
-		workspaceStore.bind(taskContext.workspaceRoot);
-	}
-	const startupWs = { bound: workspaceStore.current, auto: taskContext.workspaceSource === "git" };
-	let initialSession: import("./harness/pi/pi-sessions.js").SessionManager | undefined;
-	const sessionDir = `${rosclawHome}/agent/sessions`;
-	if (browseSessions) {
-		const { browseSessions: openPicker } = await import("./harness/pi/pi-picker.js");
-		const picked = await openPicker(
-			(onProgress) => listPiSessions(taskContext.workspaceRoot, sessionDir, onProgress),
-			(onProgress) => listAllPiSessions(sessionDir, onProgress),
-		);
-		if (!picked) return 0;  // 用户取消——干净退出，不建会话
-		initialSession = openPiSession(picked, sessionDir);
-	} else if (resumeSessionPath) {
-		initialSession = openPiSession(resumeSessionPath, sessionDir);
-	} else if (resumeSessionId) {
-		// 兼容路径：`chat --resume <id>`——精确 ID/唯一前缀经
-		// listAll 解析（拒绝路径穿越由解析保证）。
-		const { resolveSessionQuery } = await import("./harness/pi/pi-resolve.js");
-		const sessions = await listAllPiSessions(sessionDir);
-		const hit = resolveSessionQuery(resumeSessionId, sessions);
-		if (!hit.ok) {
-			console.error(
-				hit.error === "AMBIGUOUS"
-					? `会话不唯一（${hit.candidates.length} 个候选）——请用 rosclaw resume 打开选择器`
-					: `会话 ${resumeSessionId} 不存在——rosclaw sessions 查看全部`,
+	const { TranscriptWriter } = await import("./harness/pi/transcript-writer.js");
+	const transcriptWriter = new TranscriptWriter();
+	let disposeTranscript: () => Promise<void> = async () => transcriptWriter.releaseExcept();
+	try {
+		// WP-P0-1（总纲 §5.1）：恢复路径全部经 Pi SessionManager 公开
+		// API——不再有手写目录扫描/mtime 排序/文件名拼接（Pi 文件名可含
+		// 时间前缀，拼接 id 是格式漂移风险）。
+		const { WorkspaceStore } = await import("./session/workspace.js");
+		const workspaceStore = new WorkspaceStore(rosclawHome);
+		// PR-N1：ActiveTaskContext 在 session 创建前解析并冻结——
+		// runtime/工具/bridge/artifact/verifier/header 全从这里取路径。
+		const { resolveTaskContext } = await import("./native/active-task-context.js");
+		let taskContext = resolveTaskContext({
+			rosclawHome,
+			cwd: process.cwd(),  // 唯一允许的进程 cwd 读取（启动解析输入）
+			mode: "SIMULATION",
+			explicitWorkspace: workspace,
+		});
+		// 持久化绑定规则与旧 resolveStartupWorkspace 一致（explicit/git
+		// 会 bind；restored/default 不覆盖既有绑定）。
+		if (taskContext.workspaceSource === "explicit" || taskContext.workspaceSource === "git") {
+			workspaceStore.bind(taskContext.workspaceRoot);
+		}
+		const startupWs = { bound: workspaceStore.current, auto: taskContext.workspaceSource === "git" };
+		let initialSession: import("./harness/pi/pi-sessions.js").SessionManager | undefined;
+		const sessionDir = `${rosclawHome}/agent/sessions`;
+		if (browseSessions) {
+			const { browseSessions: openPicker } = await import("./harness/pi/pi-picker.js");
+			const picked = await openPicker(
+				(onProgress) => listPiSessions(taskContext.workspaceRoot, sessionDir, onProgress),
+				(onProgress) => listAllPiSessions(sessionDir, onProgress),
 			);
-			return 2;
+			if (!picked) return 0;  // 用户取消——干净退出，不建会话
+			initialSession = openPiSession(picked, sessionDir, transcriptWriter);
+		} else if (resumeSessionPath) {
+			initialSession = openPiSession(resumeSessionPath, sessionDir, transcriptWriter);
+		} else if (resumeSessionId) {
+			// 兼容路径：`chat --resume <id>`——精确 ID/唯一前缀经
+			// listAll 解析（拒绝路径穿越由解析保证）。
+			const { resolveSessionQuery } = await import("./harness/pi/pi-resolve.js");
+			const sessions = await listAllPiSessions(sessionDir);
+			const hit = resolveSessionQuery(resumeSessionId, sessions);
+			if (!hit.ok) {
+				console.error(
+					hit.error === "AMBIGUOUS"
+						? `会话不唯一（${hit.candidates.length} 个候选）——请用 rosclaw resume 打开选择器`
+						: `会话 ${resumeSessionId} 不存在——rosclaw sessions 查看全部`,
+				);
+				return 2;
+			}
+			initialSession = openPiSession(hit.path, sessionDir, transcriptWriter);
+		} else if (continueLast) {
+			initialSession = continueRecentPiSession(taskContext.workspaceRoot, sessionDir, transcriptWriter);
 		}
-		initialSession = openPiSession(hit.path, sessionDir);
-	} else if (continueLast) {
-		initialSession = continueRecentPiSession(taskContext.workspaceRoot, sessionDir);
+		const isResume = Boolean(
+			resumeSessionId || resumeSessionPath || browseSessions || continueLast,
+		);
+		// N4.2：resume 的 workspace 以会话记录为准（优先于 cwd 推导）。
+		if (isResume && initialSession) {
+			const resumedCwd = initialSession.getCwd();
+			if (resumedCwd) {
+				taskContext = resolveTaskContext({
+					rosclawHome,
+					cwd: process.cwd(),  // 唯一允许的进程 cwd 读取（启动解析输入）
+					mode: "SIMULATION",
+					explicitWorkspace: workspace,
+					resumedWorkspace: resumedCwd,
+				});
+			}
+		}
+		// 十一审 PR-D：Workspace 一等状态——显式 --workspace > cwd git 自动
+		// 绑定 > 既有绑定。
+		const { runtime, coordinator, leaseManager, settleOperations } = await createRosclawRuntime({
+			cwd: taskContext.workspaceRoot,
+			taskContext,
+			rosclawHome,
+			profile,
+			version: VERSION,
+			...(modelRequestAdmission ? { modelRequestAdmission } : {}),
+			workspaceStore,
+			transcriptWriter,
+			workspaceAutoBound: startupWs.auto,
+			...(missionId ? { missionId } : {}),
+			...(initialSession ? { sessionManager: initialSession } : {}),
+			...(isResume ? { resumed: true } : {}),
+		});
+		disposeTranscript = runtime.dispose;
+		// P0-NA-12：初始绑定统一经 coordinator——lease/heartbeat/fresh
+		// context/原子状态替换是一个事务，lease_token 绝不丢弃。
+		// PR-SIX-1：显式 --mission 也必须经 coordinator（attachInitialMission
+		// 写回 leaseState=ACTIVE）——此前直接 leaseManager.bind，header 显示
+		// Action LOCKED 而动作实际可执行（假锁）。
+		const sessionId = runtime.session.sessionManager.getSessionId();
+		if (missionId) {
+			const outcome = await coordinator.attachInitialMission(sessionId, missionId);
+			if (!outcome.ok) {
+				console.error(`初始 Mission 接入失败：${outcome.reason}`);
+				return 2;
+			}
+		} else if (resumeSessionId || resumeSessionPath || browseSessions || continueLast) {
+			// 恢复路径：重接既有绑定（丢失/已归档 → coordinator 新建 SIM
+			// 绑定并明确告知）——不再"只看到 header 就算恢复"。
+			const outcome = await coordinator.resumeInitial(sessionId);
+			if (!outcome.ok) {
+				console.error(`恢复绑定失败：${outcome.reason}`);
+				return 2;
+			}
+		}
+		if (print) {
+			try {
+				// 非 TTY 单发模式（冒烟/脚本）。
+				return await runPiPrint(runtime, {
+					settleOperations,
+					...(initialMessage ? { initialMessage } : {}),
+				});
+			} finally {
+				await leaseManager.release();
+			}
+		}
+		return await runPiInteractive(runtime, {
+			verbose: false,
+			afterDispose: () => leaseManager.release(),
+			...(initialMessage ? { initialMessage } : {}),
+		});
+	} finally {
+		await disposeTranscript();
 	}
-	const isResume = Boolean(
-		resumeSessionId || resumeSessionPath || browseSessions || continueLast,
-	);
-	// N4.2：resume 的 workspace 以会话记录为准（优先于 cwd 推导）。
-	if (isResume && initialSession) {
-		const resumedCwd = initialSession.getCwd();
-		if (resumedCwd) {
-			taskContext = resolveTaskContext({
-				rosclawHome,
-				cwd: process.cwd(),  // 唯一允许的进程 cwd 读取（启动解析输入）
-				mode: "SIMULATION",
-				explicitWorkspace: workspace,
-				resumedWorkspace: resumedCwd,
-			});
-		}
-	}
-	// 十一审 PR-D：Workspace 一等状态——显式 --workspace > cwd git 自动
-	// 绑定 > 既有绑定。
-	const { runtime, coordinator, leaseManager, settleOperations } = await createRosclawRuntime({
-		cwd: taskContext.workspaceRoot,
-		taskContext,
-		rosclawHome,
-		profile,
-		version: VERSION,
-		workspaceStore,
-		workspaceAutoBound: startupWs.auto,
-		...(missionId ? { missionId } : {}),
-		...(initialSession ? { sessionManager: initialSession } : {}),
-		...(isResume ? { resumed: true } : {}),
-	});
-	// P0-NA-12：初始绑定统一经 coordinator——lease/heartbeat/fresh
-	// context/原子状态替换是一个事务，lease_token 绝不丢弃。
-	// PR-SIX-1：显式 --mission 也必须经 coordinator（attachInitialMission
-	// 写回 leaseState=ACTIVE）——此前直接 leaseManager.bind，header 显示
-	// Action LOCKED 而动作实际可执行（假锁）。
-	const sessionId = runtime.session.sessionManager.getSessionId();
-	if (missionId) {
-		const outcome = await coordinator.attachInitialMission(sessionId, missionId);
-		if (!outcome.ok) {
-			console.error(`初始 Mission 接入失败：${outcome.reason}`);
-			return 2;
-		}
-	} else if (resumeSessionId || resumeSessionPath || browseSessions || continueLast) {
-		// 恢复路径：重接既有绑定（丢失/已归档 → coordinator 新建 SIM
-		// 绑定并明确告知）——不再"只看到 header 就算恢复"。
-		const outcome = await coordinator.resumeInitial(sessionId);
-		if (!outcome.ok) {
-			console.error(`恢复绑定失败：${outcome.reason}`);
-			return 2;
-		}
-	}
-	if (print) {
-		try {
-			// 非 TTY 单发模式（冒烟/脚本）。
-			return await runPiPrint(runtime, {
-				settleOperations,
-				...(initialMessage ? { initialMessage } : {}),
-			});
-		} finally {
-			await leaseManager.release();
-		}
-	}
-	return await runPiInteractive(runtime, {
-		verbose: false,
-		afterDispose: () => leaseManager.release(),
-		...(initialMessage ? { initialMessage } : {}),
-	});
 }
 
 main().then(

@@ -11,12 +11,14 @@ import {
 	SessionManager,
 	runPrintMode,
 } from "@earendil-works/pi-coding-agent";
+import type { TranscriptWriter } from "./transcript-writer.js";
 
 export { SessionManager };
 
 /** 打开既有 session（精确路径由调用方经 resolveSessionQuery 解析）。 */
-export function openPiSession(path: string, sessionDir: string): SessionManager {
-	return SessionManager.open(path, sessionDir);
+export function openPiSession(path: string, sessionDir: string, writer: TranscriptWriter): SessionManager {
+	if (SessionManager.open.length !== 4) throw new Error("NATIVE_TRANSCRIPT_PATCH_REQUIRED");
+	return SessionManager.open(path, sessionDir, undefined, (file) => writer.claim(file));
 }
 
 export function listPiSessions(
@@ -37,8 +39,10 @@ export function listAllPiSessions(
 export function continueRecentPiSession(
 	workspaceRoot: string,
 	sessionDir: string,
+	writer: TranscriptWriter,
 ): SessionManager | undefined {
-	return SessionManager.continueRecent(workspaceRoot, sessionDir);
+	if (SessionManager.continueRecent.length !== 3) throw new Error("NATIVE_TRANSCRIPT_PATCH_REQUIRED");
+	return SessionManager.continueRecent(workspaceRoot, sessionDir, (file) => writer.claim(file));
 }
 
 /** 交互模式（TUI）。 */
@@ -48,11 +52,7 @@ export async function runPiInteractive(
 ): Promise<number> {
 	let closing: Promise<void> | undefined;
 	const dispose = () => closing ??= (async () => {
-		const session = runtime.session;
-		await session.abort();
-		if (!session.isIdle) throw new Error("SESSION_CLOSE_IDLE_UNCONFIRMED");
 		await runtime.dispose();
-		if (!session.isIdle) throw new Error("SESSION_CLOSE_IDLE_UNCONFIRMED");
 		await options.afterDispose();
 	})();
 	// Pi awaits runtime disposal before exiting the process. Keep the terminal

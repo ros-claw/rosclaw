@@ -30,6 +30,8 @@ def test_interactive_quit_reports_the_active_mission_lease_outcome(tmp_path, rel
     )
     try:
         session.expect(b"ROSClaw Native Agent", timeout=15)
+        transcripts = home / "agent" / "sessions"
+        [writer] = transcripts.glob("*.jsonl.owner.json")
         database = home / "agentd" / "missions.db"
         with closing(sqlite3.connect(f"{database.as_uri()}?mode=ro", uri=True)) as conn:
             [(lease_id,)] = conn.execute("SELECT lease_id FROM pi_session_leases").fetchall()
@@ -50,6 +52,7 @@ def test_interactive_quit_reports_the_active_mission_lease_outcome(tmp_path, rel
                 continue
         returncode = session.proc.wait(timeout=6)
         assert (returncode != 0) is release_rejected
+        assert not writer.exists()
         with closing(sqlite3.connect(f"{database.as_uri()}?mode=ro", uri=True)) as conn:
             row = conn.execute(
                 "SELECT 1 FROM pi_session_leases WHERE lease_id = ?", (lease_id,)

@@ -527,6 +527,8 @@ class TaskKernel:
         producer_operation_id: str = "",
         producer: str = "model:tool",
         metadata: dict | None = None,
+        captured_bytes: bytes | None = None,
+        captured_sha256: str | None = None,
     ) -> dict[str, Any]:
         """登记交付物：实读文件算 sha256/size（不存在的文件拒绝登记）。
         登记才进交付列表——模型口头提到不算。
@@ -534,24 +536,35 @@ class TaskKernel:
         PR-N0：producer 区分受信管道（'kernel:<pipeline>'——内核内部
         登记）与模型工具调用（'model:<tool>'）；相对路径只按任务
         workspace 根解析（禁止按 session cwd 猜——cwd 分裂是事故
-        根因之一），找不到时报错带实际解析根。"""
+        根因之一），找不到时报错带实际解析根。
+
+        Kernel producers may bind already captured bytes to their digest and
+        the task's current evidence zone. Their source path records provenance.
+        """
         task = self.get_task(task_id)
         if task is None:
             raise ValueError(f"unknown task {task_id!r}")
+        revision = int(task["active_revision"])
         workspace = Path(str(task["workspace_path"])).resolve()
         file = Path(path)
-        if not file.is_absolute():
-            file = workspace / file
-        file = file.resolve()
-        if not file.exists():
-            raise ValueError(
-                f"artifact 不存在: {path}（解析根: {workspace}）"
-            )
-        # WP-8：运行区纪律——scratch 是草稿区，不得登记为交付物；
-        # outputs/evidence 登记记录 zone（交付/证据可归因）。
-        zone = zone_of(
-            self._home, task_id, int(task["active_revision"]), file
-        )
+        if captured_bytes is not None or captured_sha256 is not None:
+            if not producer.startswith("kernel:"):
+                raise ValueError("ARTIFACT_CAPTURE_KERNEL_ONLY")
+            if not isinstance(captured_bytes, bytes) or not isinstance(captured_sha256, str):
+                raise ValueError("ARTIFACT_CAPTURE_INVALID")
+            evidence = run_dir(self._home.resolve(), task_id, revision) / "evidence"
+            if file.parent != evidence or file.name in {"", ".."}:
+                raise ValueError("ARTIFACT_CAPTURE_SCOPE_MISMATCH")
+            # Retain the producer's captured path as provenance even if the
+            # staged file is replaced after the producer captured its bytes.
+            zone = "evidence"
+        else:
+            if not file.is_absolute():
+                file = workspace / file
+            file = file.resolve()
+            if not file.exists():
+                raise ValueError(f"artifact 不存在: {path}（解析根: {workspace}）")
+            zone = zone_of(self._home, task_id, revision, file)
         if zone == "scratch":
             raise ValueError(
                 f"SCRATCH_NOT_DELIVERABLE: {file} 在 scratch 草稿区——"
@@ -566,12 +579,13 @@ class TaskKernel:
                 "该目录只接受内核管道登记；模型的交付物请写 outputs/"
             )
         try:
-            content = read_regular_file(file)
+            content = captured_bytes if captured_bytes is not None else read_regular_file(file)
         except OSError as exc:
             raise ValueError("ARTIFACT_PAYLOAD_UNAVAILABLE") from exc
         # Replay a digest only within the same revision and provenance.
-        revision = int(task["active_revision"])
         digest = hashlib.sha256(content).hexdigest()
+        if captured_sha256 is not None and digest != captured_sha256:
+            raise ValueError("ARTIFACT_CAPTURE_DIGEST_MISMATCH")
         candidates = self._conn.execute(
             "SELECT * FROM artifacts WHERE task_id = ? AND revision = ? AND sha256 = ? "
             "AND producer = ? AND COALESCE(producer_operation_id, '') = ? AND media_type = ? "
@@ -586,6 +600,7 @@ class TaskKernel:
                 continue
             if not isinstance(prior_metadata, dict) or (
                 prior_metadata.get("role") != role or (prior_metadata.get("zone") or "") != zone
+                or prior_metadata.get("captured_sha256") != captured_sha256
             ):
                 continue
             if prior_metadata.get("payload_storage") != OWNED_SNAPSHOT:
@@ -610,6 +625,10 @@ class TaskKernel:
         # N4.1：模型自产证据标 EXPERIMENTAL——通过 qualification 前
         # 不当正式能力证据（N 调整方案 §二）。
         meta = dict(metadata or {})
+        if captured_sha256 is None:
+            meta.pop("captured_sha256", None)
+        else:
+            meta["captured_sha256"] = captured_sha256
         if zone:
             meta["zone"] = zone
             record["zone"] = zone

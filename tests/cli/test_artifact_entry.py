@@ -51,7 +51,7 @@ def _make_artifact(home: Path) -> tuple[str, Path, str]:
     payload.write_bytes(b"rosclaw-0901-artifact-payload" * 8)
     record = kernel.register_artifact(
         task_id=task_id, path=str(payload), media_type="application/octet-stream",
-        producer="kernel:test",
+        producer="kernel:test", metadata={"role": "report"},
     )
     conn.commit()
     conn.close()
@@ -90,6 +90,22 @@ class TestArtifactCliReachable:
         shown = _run(tmp_path, "artifact", "show", artifact_id, "--json")
         view = json.loads(shown.stdout)
         assert view["path"] == str(snapshot) and view["source_path"] == str(payload)
+        assert view["revision"] == 1
+        assert view["producer"] == "kernel:test"
+        assert view["role"] == "report"
+        assert view["payload_storage"] == "owned_snapshot_v1"
+
+    def test_path_rejects_same_length_payload_mutation(self, tmp_path: Path) -> None:
+        artifact_id, source, _ = _make_artifact(tmp_path)
+        listed = _run(tmp_path, "artifact", "show", artifact_id, "--json")
+        snapshot = Path(json.loads(listed.stdout)["path"])
+        source.unlink()
+        snapshot.chmod(0o600)
+        snapshot.write_bytes(b"X" * snapshot.stat().st_size)
+        result = _run(tmp_path, "artifact", "path", artifact_id)
+        assert result.returncode == 3
+        assert not result.stdout
+        assert "ARTIFACT_PAYLOAD_CHANGED" in result.stderr
 
     def test_open_never_prints_help(self, tmp_path: Path) -> None:
         artifact_id, _payload, _ = _make_artifact(tmp_path)
