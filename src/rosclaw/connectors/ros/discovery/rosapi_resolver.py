@@ -11,7 +11,7 @@ import logging
 import math
 import time
 from dataclasses import dataclass
-from enum import StrEnum
+from enum import Enum, StrEnum
 from typing import Any
 
 from rosclaw.connectors.ros.transport.base import RosTransportResult
@@ -43,6 +43,15 @@ class RosApiProfile:
 
 class RosApiDetectionError(Exception):
     """Raised when the rosapi profile cannot be determined."""
+
+
+class _ProbeStatus(Enum):
+    SERVICE_ABSENT = "service absent"
+
+
+def _probe_share(deadline: float, probes_left: int) -> float:
+    now = time.monotonic()
+    return now + (deadline - now) / probes_left
 
 
 class RosApiResolver:
@@ -97,25 +106,30 @@ class RosApiResolver:
     def _detect(self, deadline: float) -> RosApiProfile:
         not_found_count = 0
         last_error: str | None = None
+        prefix_count = len(self.CANDIDATE_PREFIXES)
 
         # 1. Try get_ros_version on candidate prefixes.
-        for prefix in self.CANDIDATE_PREFIXES:
-            profile, status = self._call_get_ros_version(prefix, deadline)
+        for index, prefix in enumerate(self.CANDIDATE_PREFIXES):
+            # Leave time for other namespaces and legacy detection.
+            probe_deadline = _probe_share(deadline, prefix_count - index + 1)
+            profile, status = self._call_get_ros_version(prefix, probe_deadline)
             if profile is not None:
                 return profile
-            if status == "not_found":
+            if status is _ProbeStatus.SERVICE_ABSENT:
                 not_found_count += 1
-            elif status:
+            elif isinstance(status, str):
                 last_error = status
 
         # Older rosapi versions may omit get_ros_version. Require positive
         # evidence from the parameter server or ROS2 service graph.
-        if not_found_count == len(self.CANDIDATE_PREFIXES):
-            ros1_profile = self._detect_ros1(deadline)
+        if not_found_count == prefix_count:
+            ros1_profile = self._detect_ros1(_probe_share(deadline, prefix_count + 1))
             if ros1_profile is not None:
                 return ros1_profile
-            for prefix in self.CANDIDATE_PREFIXES:
-                profile = self._detect_legacy_ros2(prefix, deadline)
+            for index, prefix in enumerate(self.CANDIDATE_PREFIXES):
+                profile = self._detect_legacy_ros2(
+                    prefix, _probe_share(deadline, prefix_count - index)
+                )
                 if profile is not None:
                     return profile
 
@@ -144,12 +158,12 @@ class RosApiResolver:
 
     def _call_get_ros_version(
         self, prefix: str, deadline: float
-    ) -> tuple[RosApiProfile | None, str | None]:
+    ) -> tuple[RosApiProfile | None, _ProbeStatus | str | None]:
         """Call get_ros_version and classify the outcome.
 
         Returns:
             (profile, None) on success,
-            (None, "not_found") if the service does not exist,
+            (None, SERVICE_ABSENT) if the service does not exist,
             (None, error_message) for network/transport errors.
         """
         service = f"{prefix}/get_ros_version"
@@ -164,7 +178,7 @@ class RosApiResolver:
                 f"service {service} does not exist",
                 f"service {service} is not available",
             }:
-                return None, "not_found"
+                return None, _ProbeStatus.SERVICE_ABSENT
             return None, error
 
         values = _extract_values(result)
@@ -178,6 +192,10 @@ class RosApiResolver:
         distro = distro.strip()
         if distro and not (distro.isascii() and distro.isalpha()):
             return None, "invalid ROS version distro metadata"
+        if (version_number == 2 and distro in self.ROS1_DISTROS) or (
+            version_number == 1 and distro not in self.ROS1_DISTROS | {"", "unknown"}
+        ):
+            return None, "invalid ROS version and distro pairing"
 
         if version_number == 2:
             return RosApiProfile(
@@ -216,11 +234,15 @@ class RosApiResolver:
             ("/rosout", "rcl_interfaces/msg/Log"),
             ("/parameter_events", "rcl_interfaces/msg/ParameterEvent"),
         }
-        if len(topics) != len(types) or not any(
-            (topic, msg_type) in core_topics
+        if len(topics) != len(types):
+            return None
+        core_names = {topic for topic, _ in core_topics}
+        observed_core = {
+            (topic, msg_type)
             for topic, msg_type in zip(topics, types, strict=True)
-            if isinstance(topic, str) and isinstance(msg_type, str)
-        ):
+            if isinstance(topic, str) and topic in core_names and isinstance(msg_type, str)
+        }
+        if not observed_core or not observed_core <= core_topics:
             return None
         return RosApiProfile(
             version=RosVersion.ROS2,

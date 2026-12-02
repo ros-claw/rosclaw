@@ -88,15 +88,58 @@ def test_failed_lookups_share_one_budget_without_falling_back(monkeypatch):
         "/rosapi/get_ros_version",
         "/rosapi_node/get_ros_version",
     ]
-    assert [duration for _, duration in calls] == pytest.approx([0.1, 0.03])
+    assert sum(duration for _, duration in calls) <= 0.1
 
 
-def test_gateway_not_found_does_not_prove_absence_of_a_ros_service():
+def test_silent_first_namespace_leaves_budget_for_second_namespace(monkeypatch):
+    from rosclaw.connectors.ros.discovery import rosapi_resolver
+
+    now = [5.0]
+    calls = []
+    monkeypatch.setattr(rosapi_resolver.time, "monotonic", lambda: now[0])
+
+    class AliasedRosapi:
+        def call_service(self, service, args, *, timeout_sec):
+            calls.append(service)
+            if service == "/rosapi/get_ros_version":
+                now[0] += timeout_sec
+                return RosTransportResult(ok=False, error="deadline expired")
+            assert service == "/rosapi_node/get_ros_version"
+            return _make_service_response({"version": 2, "distro": "jazzy"})
+
+    profile = RosApiResolver(AliasedRosapi()).resolve(timeout_sec=0.2)
+    assert profile.service_prefix == "/rosapi_node"
+    assert len(calls) == 2
+
+
+def test_silent_ros1_parameter_leaves_budget_for_typed_humble_topics(monkeypatch):
+    from rosclaw.connectors.ros.discovery import rosapi_resolver
+
+    now = [5.0]
+    monkeypatch.setattr(rosapi_resolver.time, "monotonic", lambda: now[0])
+
+    class LegacyRosapi:
+        def call_service(self, service, args, *, timeout_sec):
+            if service.endswith("/get_ros_version"):
+                return RosTransportResult(ok=False, error="service not found")
+            if service.endswith("/get_param"):
+                now[0] += timeout_sec
+                return RosTransportResult(ok=False, error="deadline expired")
+            assert service == "/rosapi/topics"
+            return _make_service_response(
+                {"topics": ["/rosout"], "types": ["rcl_interfaces/msg/Log"]}
+            )
+
+    assert RosApiResolver(LegacyRosapi()).resolve(timeout_sec=0.2).version == RosVersion.ROS2
+
+
+@pytest.mark.parametrize("error", ["HTTP proxy route not found", "not_found"])
+def test_gateway_not_found_does_not_prove_absence_of_a_ros_service(error):
     transport = MockTransport()
-    transport.queue_response(RosTransportResult(ok=False, error="HTTP proxy route not found"))
+    transport.queue_response(RosTransportResult(ok=False, error=error))
     transport.queue_response(RosTransportResult(ok=False, error="not found"))
     transport.queue_json({"op": "service_response", "values": {"value": "noetic"}})
-    with pytest.raises(RosApiDetectionError, match="HTTP proxy route not found"):
+    with pytest.raises(RosApiDetectionError, match=error):
         RosApiResolver(transport).resolve()
     assert len(transport.requests) == 2
 
@@ -107,6 +150,8 @@ def test_gateway_not_found_does_not_prove_absence_of_a_ros_service():
         {"op": "publish", "values": {"version": 2, "distro": "humble"}},
         {"result": False, "values": {"version": 1, "distro": "melodic"}},
         {"result": True, "values": {"version": 2, "distro": {"unexpected": "humble"}}},
+        {"result": True, "values": {"version": 2, "distro": "noetic"}},
+        {"result": True, "values": {"version": 1, "distro": "humble"}},
     ],
 )
 def test_false_or_malformed_evidence_cannot_resolve_ros_version(data):
@@ -116,6 +161,22 @@ def test_false_or_malformed_evidence_cannot_resolve_ros_version(data):
     with pytest.raises(RosApiDetectionError, match="invalid ROS version"):
         RosApiResolver(transport).resolve()
     assert len(transport.requests) == 2
+
+
+def test_conflicting_core_topic_metadata_cannot_prove_legacy_ros2():
+    transport = MockTransport()
+    for _ in range(3):
+        transport.queue_response(RosTransportResult(ok=False, error="service not found"))
+    transport.queue_response(
+        _make_service_response(
+            {
+                "topics": ["/rosout", "/rosout"],
+                "types": ["rcl_interfaces/msg/Log", "rosgraph_msgs/Log"],
+            }
+        )
+    )
+    with pytest.raises(RosApiDetectionError):
+        RosApiResolver(transport).resolve()
 
 
 def test_ros1_fallback():
