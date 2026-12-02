@@ -286,6 +286,7 @@ jobs:
           pytest
           tests/sim
           tests/eval/mujoco_harness_live
+          tests/test_harnessbench_vision_oracle.py
           -q
           -m 'not integration and not deployment'
 
