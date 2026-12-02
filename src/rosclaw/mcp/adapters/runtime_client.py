@@ -782,15 +782,18 @@ class RuntimeClient:
                 3_600_000,
                 max(60_000, int((float(timeout_sec) + 30.0) * 1000)),
             )
+            session_options: dict[str, Any] = {
+                "session_id": action.session_id,
+                "actor_id": action.actor_id,
+                "agent_framework": action.agent_framework,
+                "body_scope": [action.body_id],
+                "capability_scope": [action.capability_id],
+                "ttl_ms": session_ttl_ms,
+            }
+            if creation_id is not None:
+                session_options["creation_id"] = creation_id
             session = await asyncio.to_thread(
-                self._daemon_client.create_session,
-                session_id=action.session_id,
-                actor_id=action.actor_id,
-                agent_framework=action.agent_framework,
-                body_scope=[action.body_id],
-                capability_scope=[action.capability_id],
-                ttl_ms=session_ttl_ms,
-                **({"creation_id": creation_id} if creation_id is not None else {}),
+                lambda: self._daemon_client.create_session(**session_options)
             )
             cleanup_due = managed_session and (
                 creation_id is None or session.get("session_created_by_request") is True
