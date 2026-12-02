@@ -202,7 +202,7 @@ async function main(): Promise<number> {
 		}
 		// 十一审 PR-D：Workspace 一等状态——显式 --workspace > cwd git 自动
 		// 绑定 > 既有绑定。
-		const { runtime, coordinator, leaseManager, settleOperations } = await createRosclawRuntime({
+		const { runtime, coordinator, leaseManager, settleOperations, ownedOperations } = await createRosclawRuntime({
 			cwd: taskContext.workspaceRoot,
 			taskContext,
 			rosclawHome,
@@ -251,6 +251,7 @@ async function main(): Promise<number> {
 		}
 		return await runPiInteractive(runtime, {
 			verbose: false,
+			ownedOperations,
 			afterDispose: () => leaseManager.release(),
 			...(initialMessage ? { initialMessage } : {}),
 		});

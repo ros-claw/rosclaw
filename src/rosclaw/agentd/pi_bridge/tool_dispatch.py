@@ -20,7 +20,7 @@ from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
 from rosclaw.agentd.pi_bridge.delivery_explanation import delivery_outcome_details
-from rosclaw.agentd.pi_bridge.session_binding import SessionBindingStore
+from rosclaw.agentd.pi_bridge.session_binding import BindingError, SessionBindingStore
 from rosclaw.contracts.pi.tool_request import PiToolRequestV1, PiToolResultV1
 from rosclaw.task_kernel.operation_manager import OperationManager
 from rosclaw.task_kernel.process_identity import ProcessIdentity
@@ -351,6 +351,7 @@ class PiToolDispatcher:
     def __init__(self, service: AgentService) -> None:
         self._service = service
         self._bindings = SessionBindingStore(service._store.connection)
+        self._ui_turn_id: str | None = None
 
     async def execute(
         self,
@@ -358,10 +359,12 @@ class PiToolDispatcher:
         *,
         caller_pid: int | None = None,
         caller_uid: int | None = None,
+        ui_turn_id: str | None = None,
     ) -> PiToolResultV1:
         conn = self._service._store.connection
         self._caller_pid = caller_pid
         self._caller_uid = caller_uid
+        self._ui_turn_id = ui_turn_id
         # A cache key identifies a transport retry, not authority over another
         # mission/session or intent. Keep provenance private to this store; a
         # context refresh does not authorize a second execution of that intent.
@@ -1033,6 +1036,7 @@ class PiToolDispatcher:
         task = kernel.active_task_for(request.mission_id, request.pi_session_id)
         if task is None:
             raise ToolBridgeError("NO_ACTIVE_TASK", "无活跃任务——先发送任务消息（输入事务绑定）")
+        ui_owner = self._process_turn_owner(request, task)
         op = await self._service._operation_manager.start(
             task_id=task["task_id"],
             attempt_id="main",
@@ -1042,6 +1046,14 @@ class PiToolDispatcher:
         )
         state = str(op["state"])
         admitted = state in {"QUEUED", "ADMITTED", "RUNNING"}
+        ui_receipt = {}
+        if ui_owner is not None and admitted:
+            receipt, writer_lease, revision = ui_owner
+            ui_receipt = {
+                "ui_operation_receipt": {**receipt, "operation_id": op["operation_id"]},
+                "ui_operation_writer_lease": writer_lease,
+                "ui_operation_task_revision": revision,
+            }
         return PiToolResultV1(
             request_id=request.request_id,
             ok=state not in {"FAILED", "LOST", "CANCELLED"},
@@ -1057,6 +1069,43 @@ class PiToolDispatcher:
             details={"operation_id": op["operation_id"], "operation_state": state},
             reconciliation_required=state == "LOST",
             error_code=op.get("failure_code") if state == "LOST" else None,
+            **ui_receipt,
+        )
+
+    def _process_turn_owner(
+        self, request: PiToolRequestV1, task: dict
+    ) -> tuple[dict[str, str], str, int] | None:
+        """Capture the issued turn and writer before starting the operation."""
+        if not self._ui_turn_id or self._caller_pid is None or self._caller_uid is None:
+            return None
+        from rosclaw.agentd.turn_store import TurnStore
+
+        try:
+            writer = self._bindings.require_writer(
+                request.mission_id,
+                request.pi_session_id,
+                owner_pid=self._caller_pid,
+                owner_uid=self._caller_uid,
+            )
+        except BindingError:
+            return None
+        turn = TurnStore(self._service._store.connection).latest_for_session(request.pi_session_id)
+        if (
+            turn is None
+            or turn["mission_id"] != request.mission_id
+            or turn["turn_id"] != self._ui_turn_id
+        ):
+            return None
+        return (
+            {
+                "mission_id": request.mission_id,
+                "session_ref": request.pi_session_id,
+                "task_id": task["task_id"],
+                "turn_id": self._ui_turn_id,
+                "idempotency_key": request.idempotency_key,
+            },
+            writer.lease_id,
+            task["active_revision"],
         )
 
     def _bound_operation(self, request: PiToolRequestV1) -> dict:
