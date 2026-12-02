@@ -17,19 +17,27 @@ from tests.agentd.test_product_journey import PtySession
 @pytest.mark.parametrize(
     ("document", "error"),
     [
-        ({"allowedTools": ["read"]}, b"TOOL_CALL_POLICY_UNSUPPORTED"),
-        ({"allowedTools": [], "exactPaths": {}}, b"TOOL_CALL_POLICY_UNSUPPORTED"),
+        ('{"allowedTools":["read"]}', b"TOOL_CALL_POLICY_UNSUPPORTED"),
+        ('{"allowedTools":[],"exactPaths":{}}', b"TOOL_CALL_POLICY_UNSUPPORTED"),
         (
-            {"allowedTools": [], "modelUsagePreadmission": {"version": 1, "mode": "strict"}},
+            '{"allowedTools":[],"modelUsagePreadmission":{"version":1,"mode":"strict"}}',
             b"TOOL_CALL_POLICY_UNSUPPORTED",
         ),
-        ({"allowedTools": [], "visibleBudgetMode": None}, b"INVALID_TOOL_CALL_POLICY"),
+        ('{"allowedTools":[],"visibleBudgetMode":null}', b"INVALID_TOOL_CALL_POLICY"),
+        ('{"allowedTools":[],"maxTotalCalls":1e-999}', b"TOOL_CALL_POLICY_UNSUPPORTED"),
+        ('{"allowedTools":[],"maxTotalCalls":-0.0001E-999}', b"TOOL_CALL_POLICY_UNSUPPORTED"),
+        ('{"allowedTools":[],"maxTotalCalls":false}', b"TOOL_CALL_POLICY_UNSUPPORTED"),
+        (
+            r'{"allowedTools":[],"maxTotalCalls":1,"ma\u0078TotalCalls":0}',
+            b"INVALID_TOOL_CALL_POLICY",
+        ),
+        ('{"allowedTools":["read"],"allowedTools":[]}', b"INVALID_TOOL_CALL_POLICY"),
     ],
 )
 def test_unsupported_policy_leaves_the_native_home_unopened(tmp_path, document, error):
     home = tmp_path / "unused-home"
     policy = tmp_path / "policy.json"
-    policy.write_text(json.dumps(document), encoding="utf-8")
+    policy.write_text(document, encoding="utf-8")
     result = subprocess.run(
         [
             sys.executable,
@@ -58,6 +66,13 @@ def test_policy_size_bound_and_invalid_json(tmp_path):
         policy.write_bytes(document)
         with pytest.raises(ValueError, match="INVALID_TOOL_CALL_POLICY"):
             _validate_no_tool_policy(str(policy))
+
+
+def test_policy_accepts_exact_zero_in_json_number_forms(tmp_path):
+    policy = tmp_path / "policy.json"
+    for number in ("0", "-0", "0e-999", "-0.00E+999999999999999999999"):
+        policy.write_text(f'{{"allowedTools":[],"maxTotalCalls":{number}}}', encoding="utf-8")
+        assert _validate_no_tool_policy(str(policy)) == policy.resolve()
 
 
 def test_policy_alias_resolves_but_canonical_target_cannot_be_replaced(tmp_path, monkeypatch):
@@ -153,7 +168,7 @@ def test_native_chat_enforces_zero_tools_on_the_wire(tmp_path, request, mode):
 
     policy = tmp_path / "policy.json"
     policy.write_text(
-        json.dumps({"allowedTools": [], "visibleBudget": True, "visibleBudgetMode": "compact"}),
+        '{"allowedTools":[],"maxTotalCalls":-0.00E+999,"visibleBudget":true,"visibleBudgetMode":"compact"}',
         encoding="utf-8",
     )
     policy_arg = policy

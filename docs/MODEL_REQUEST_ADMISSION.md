@@ -24,8 +24,8 @@ Opt-in disables the SDK agent retry loop and passes zero provider retries for ro
 
 Pass `rosclaw chat --tool-call-policy FILE` to disable model tool calls for that Native runtime, including any session the runtime opens. A minimal policy file contains `{"allowedTools":[]}`. Omit the option to keep the usual tool availability.
 
-Policy files must be regular UTF-8 JSON files of at most 4 KiB. The CLI accepts aliases that resolve to a regular policy file. This option requires the operating system's no-follow and nonblocking file-open support.
+Policy files must be regular UTF-8 JSON files of at most 4 KiB. Duplicate keys fail with `INVALID_TOOL_CALL_POLICY`. The CLI accepts aliases that resolve to a regular policy file. This option requires the operating system's no-follow and nonblocking file-open support.
 
 Set `"visibleBudget":true` to include a zero-budget snapshot in the system prompt for model turns. The optional `"visibleBudgetMode":"compact"` includes the policy digest and zero counters. The default `"full"` includes the zero limits as well. Both modes apply to the system prompt.
 
-The file can also specify `"maxCalls":{}` and `"maxTotalCalls":0`. Other policy fields, nonempty allowlists, and positive call budgets fail with `TOOL_CALL_POLICY_UNSUPPORTED`. Model request admission uses its own setting above.
+The file can also specify `"maxCalls":{}` and `"maxTotalCalls":0`. Numeric forms of exact zero, such as `-0.00e+3`, are accepted. Other policy fields, nonempty allowlists, and nonzero call budgets fail with `TOOL_CALL_POLICY_UNSUPPORTED`. Model request admission uses its own setting above.

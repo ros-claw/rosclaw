@@ -617,14 +617,32 @@ def _model_override_argv(args: argparse.Namespace) -> list[str]:
     return ["--provider", provider, "--model", model]
 
 
+def _parse_tool_policy_float(token: str) -> int | None:
+    """Keep only exact zero among fractional or exponent-form JSON numbers."""
+    mantissa = token.lower().partition("e")[0]
+    return 0 if all(char in "-0." for char in mantissa) else None
+
+
+def _unique_tool_policy_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("duplicate JSON object key")
+    return result
+
+
 def _validate_no_tool_policy(path_arg: str) -> Path:
     """Reject unsupported restrictions before the launcher reads model settings."""
     try:
         path = Path(path_arg).expanduser().resolve(strict=True)
-        policy = json.loads(read_regular_file(path, max_bytes=MAX_TOOL_POLICY_BYTES).decode("utf-8"))
+        policy = json.loads(
+            read_regular_file(path, max_bytes=MAX_TOOL_POLICY_BYTES).decode("utf-8"),
+            parse_float=_parse_tool_policy_float,
+            object_pairs_hook=_unique_tool_policy_object,
+        )
     except (AttributeError, OSError, RuntimeError, ValueError) as exc:
         raise ValueError(
-            f"INVALID_TOOL_CALL_POLICY: expected a readable UTF-8 JSON file up to {MAX_TOOL_POLICY_BYTES} bytes"
+            "INVALID_TOOL_CALL_POLICY: expected a readable UTF-8 JSON file "
+            f"up to {MAX_TOOL_POLICY_BYTES} bytes with unique keys"
         ) from exc
     if not isinstance(policy, dict) or not isinstance(policy.get("allowedTools"), list):
         raise ValueError("INVALID_TOOL_CALL_POLICY: allowedTools must be an array")

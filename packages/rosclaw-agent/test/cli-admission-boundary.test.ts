@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { loadNoToolPolicy } from "../src/native/tool-call-policy.js";
 
 test("unsupported tool policy fails before the Native runtime initializes", (t) => {
 	const root = mkdtempSync(join(tmpdir(), "rosclaw-unsupported-tool-policy-"));
@@ -73,6 +74,26 @@ test("Native rejects oversized and malformed tool policy files", t => {
 		assert.ifError(result.error);
 		assert.equal(result.status, 2, result.stderr);
 		assert.match(result.stderr, expected);
+	}
+});
+
+test("Native accepts only exact numeric zero and unique JSON keys", t => {
+	const root = mkdtempSync(join(tmpdir(), "rosclaw-exact-tool-policy-"));
+	t.after(() => rmSync(root, { recursive: true, force: true }));
+	const path = join(root, "policy.json");
+	for (const number of ["0", "-0", "0e-999", "-0.00E+999999999999999999999"]) {
+		writeFileSync(path, `{"allowedTools":[],"maxTotalCalls":${number}}`);
+		assert.deepEqual(loadNoToolPolicy(path), { visibleBudget: false, visibleBudgetMode: "full" });
+	}
+	for (const [document, expected] of [
+		['{"allowedTools":[],"maxTotalCalls":1e-999}', /TOOL_CALL_POLICY_UNSUPPORTED/],
+		['{"allowedTools":[],"maxTotalCalls":-0.0001E-999}', /TOOL_CALL_POLICY_UNSUPPORTED/],
+		['{"allowedTools":[],"maxTotalCalls":false}', /TOOL_CALL_POLICY_UNSUPPORTED/],
+		[String.raw`{"allowedTools":[],"maxTotalCalls":1,"ma\u0078TotalCalls":0}`, /INVALID_TOOL_CALL_POLICY/],
+		['{"allowedTools":["read"],"allowedTools":[]}', /INVALID_TOOL_CALL_POLICY/],
+	] as const) {
+		writeFileSync(path, document);
+		assert.throws(() => loadNoToolPolicy(path), expected);
 	}
 });
 
