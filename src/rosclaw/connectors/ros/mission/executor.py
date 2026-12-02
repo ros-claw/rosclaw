@@ -36,6 +36,10 @@ from rosclaw.kernel import (
 logger = logging.getLogger(__name__)
 
 
+class _BoundaryStageTimeoutError(TimeoutError):
+    """The boundary budget ran out before a goal was dispatched."""
+
+
 class SimulationWitness:
     """Read-only receiver on a separate connection from the action client."""
 
@@ -357,10 +361,26 @@ class RosCoverageSimulationExecutor:
         return {"polygons": [{"points": points + [dict(points[0])]}], "frame_id": frame}
 
     def _run_goal(
-        self, name, action_type, args, goal_id, deadline, *, goal_timeout_sec=45, stage="REPAIR"
+        self,
+        name,
+        action_type,
+        args,
+        goal_id,
+        deadline,
+        *,
+        goal_timeout_sec=45,
+        stage="REPAIR",
+        stage_deadline=None,
     ):
-        if self.stopping.is_set() or time.monotonic() >= deadline:
-            raise RuntimeError("simulation recovery stopped before dispatch")
+        def check_pre_dispatch():
+            now = time.monotonic()
+            if self.stopping.is_set() or now >= deadline:
+                raise RuntimeError("simulation recovery stopped before dispatch")
+            if stage_deadline is not None and now >= stage_deadline:
+                raise _BoundaryStageTimeoutError
+            return now
+
+        check_pre_dispatch()
         observed = self.witness.fresh()
         remaining = observed.get("lease_remaining_sec")
         # The active mission heartbeat already maintains these states. Require
@@ -375,17 +395,29 @@ class RosCoverageSimulationExecutor:
         if not enabled_and_leased:
             with self.lease_enable_lock:
                 for service in ("/rosclaw_sim/lease", "/rosclaw_sim/cleaning"):
-                    if self.stopping.is_set() or time.monotonic() >= deadline:
-                        raise RuntimeError("simulation recovery stopped before dispatch")
+                    check_pre_dispatch()
                     response = self._service(service, {"data": True})
-                    if not response.ok or response.data.get("values", {}).get("success") is not True:
-                        raise RuntimeError("simulation recovery actuator did not acknowledge enable")
+                    if (
+                        not response.ok
+                        or response.data.get("values", {}).get("success") is not True
+                    ):
+                        raise RuntimeError(
+                            "simulation recovery actuator did not acknowledge enable"
+                        )
         done, result = threading.Event(), {}
         # Witness sampling and service acknowledgements consume action time.
-        prepared_at = time.monotonic()
-        if self.stopping.is_set() or prepared_at >= deadline:
-            raise RuntimeError("simulation recovery stopped before dispatch")
+        prepared_at = check_pre_dispatch()
         goal_deadline = min(deadline, prepared_at + goal_timeout_sec)
+        if stage_deadline is not None:
+            goal_deadline = min(goal_deadline, stage_deadline)
+        terminal_at = None
+
+        def on_result(status, values):
+            nonlocal terminal_at
+            terminal_at = time.monotonic()
+            result.update(status=status, result=values)
+            done.set()
+
         self._audit_event("goal_started", {"nav_goal_id": goal_id, "stage": stage, "goal": args})
         # Audit and lock acquisition can also consume the remaining budget.
         # Serialize publishing the new goal with emergency_stop's cancellation
@@ -393,7 +425,7 @@ class RosCoverageSimulationExecutor:
         with self.lease_enable_lock:
             self._check_navigation_supervision()
             with self.lock:
-                if self.stopping.is_set() or time.monotonic() >= goal_deadline:
+                if check_pre_dispatch() >= goal_deadline:
                     raise RuntimeError("simulation recovery stopped before dispatch")
                 self.goal_id = goal_id
             self.client.send_goal(
@@ -404,27 +436,34 @@ class RosCoverageSimulationExecutor:
                 on_feedback=lambda data: self._audit_event(
                     "nav_feedback", {"nav_goal_id": goal_id, "stage": stage, "values": data}
                 ),
-                on_result=lambda status, values: (
-                    result.update(status=status, result=values),
-                    done.set(),
-                ),
+                on_result=on_result,
             )
-        while not done.wait(0.1):
-            self.witness.fresh()
-            if self.stopping.is_set() or time.monotonic() > deadline:
+        timeout_cancelled = False
+        while not done.wait(max(0.0, min(0.1, goal_deadline - time.monotonic()))):
+            now = time.monotonic()
+            if done.is_set():
+                break
+            if self.stopping.is_set() or now >= deadline:
                 self.client.cancel_goal(goal_id)
                 done.wait(3)
                 raise RuntimeError("simulation action lost lease, interrupted or timed out")
-            if time.monotonic() > goal_deadline:
+            if now >= goal_deadline:
                 self.client.cancel_goal(goal_id)
                 if not done.wait(3):
                     raise RuntimeError("timed-out repair goal cancellation was not acknowledged")
-                if result.get("status") != STATUS_CANCELED:
-                    raise RuntimeError("timed-out repair goal cancellation did not return CANCELED")
-                result.update(timed_out=True, goal_timeout_sec=goal_timeout_sec)
-                self._audit_event("goal_ended", {"nav_goal_id": goal_id, "result": result})
-                return result
+                timeout_cancelled = True
+                break
+            self.witness.fresh()
+        # A terminal callback can win the wait after expiry. Retain the actual
+        # result while recording that it arrived outside the allowed budget.
+        assert terminal_at is not None
+        if terminal_at >= goal_deadline:
+            result.update(timed_out=True, goal_timeout_sec=goal_deadline - prepared_at)
         self._audit_event("goal_ended", {"nav_goal_id": goal_id, "result": result})
+        if timeout_cancelled and result.get("status") != STATUS_CANCELED:
+            raise RuntimeError("timed-out repair goal cancellation did not return CANCELED")
+        if self.stopping.is_set() or terminal_at >= deadline:
+            raise RuntimeError("simulation action lost lease, interrupted or timed out")
         return result
 
     def _boundary(self, initial_result, action_id, deadline):
@@ -435,6 +474,7 @@ class RosCoverageSimulationExecutor:
             result = {"status": "SKIPPED", "reason": "upstream main goal did not succeed"}
             self._audit_event("boundary_decision", result)
             return result
+        until = min(deadline, time.monotonic() + 180)
         targets = rectangular_boundary_targets(
             self.boundary_centers,
             self.witness.fresh(),
@@ -464,27 +504,42 @@ class RosCoverageSimulationExecutor:
             }
             for p in targets
         ]
+
+        def run_boundary_goal(name, action_type, args, goal_id, goal_timeout_sec):
+            try:
+                return self._run_goal(
+                    name,
+                    action_type,
+                    args,
+                    goal_id,
+                    deadline,
+                    goal_timeout_sec=goal_timeout_sec,
+                    stage="BOUNDARY_PASS",
+                    stage_deadline=until,
+                )
+            except _BoundaryStageTimeoutError:
+                return None
+
         if self.boundary_strategy == "sequential":
-            until = time.monotonic() + 180
             results = []
             for index, pose in enumerate(poses):
-                remaining = until - time.monotonic()
-                if remaining <= 0:
+                if until < deadline and time.monotonic() >= until:
+                    result = None
+                else:
+                    result = run_boundary_goal(
+                        "/navigate_to_pose",
+                        "nav2_msgs/action/NavigateToPose",
+                        {"pose": pose},
+                        f"{action_id}:boundary:{index}",
+                        45,
+                    )
+                if result is None:
                     return {
                         "status": "FAILED",
                         "reason": "boundary stage budget exhausted",
                         "waypoint_count": len(targets),
                         "nav_goal_results": results,
                     }
-                result = self._run_goal(
-                    "/navigate_to_pose",
-                    "nav2_msgs/action/NavigateToPose",
-                    {"pose": pose},
-                    f"{action_id}:boundary:{index}",
-                    deadline,
-                    goal_timeout_sec=min(45, remaining),
-                    stage="BOUNDARY_PASS",
-                )
                 results.append(result)
                 if result.get("status") != STATUS_SUCCEEDED or result.get("timed_out"):
                     return {
@@ -497,17 +552,23 @@ class RosCoverageSimulationExecutor:
                 "waypoint_count": len(targets),
                 "nav_goal_results": results,
             }
-        result = self._run_goal(
+        result = run_boundary_goal(
             "/navigate_through_poses",
             "nav2_msgs/action/NavigateThroughPoses",
             {"poses": poses},
             f"{action_id}:boundary",
-            deadline,
-            goal_timeout_sec=180,
-            stage="BOUNDARY_PASS",
+            180,
         )
+        if result is None:
+            return {
+                "status": "FAILED",
+                "reason": "boundary stage budget exhausted",
+                "waypoint_count": len(targets),
+            }
         return {
-            "status": "SUCCEEDED" if result.get("status") == STATUS_SUCCEEDED else "FAILED",
+            "status": "SUCCEEDED"
+            if result.get("status") == STATUS_SUCCEEDED and not result.get("timed_out")
+            else "FAILED",
             "waypoint_count": len(targets),
             "nav_goal_result": result,
         }
