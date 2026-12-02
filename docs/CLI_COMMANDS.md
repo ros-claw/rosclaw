@@ -304,6 +304,22 @@
 | `agent doctor` | Diagnose ROSClaw agent onboarding configuration. | `rosclaw agent doctor [-h] [--project-root PROJECT_ROOT] [--skip-secrets] {universal,all,claude-code,codex,openclaw}` |
 | `agent test` | Run onboarding and MCP tests for ROSClaw agent integrations. | `rosclaw agent test [-h] [--project-root PROJECT_ROOT] [--quick] [--verbose] [--mcp-probe] {universal,all,claude-code,codex,openclaw}` |
 
+### Export an artifact with a local JSON schema
+
+Use `rosclaw artifact show "$ARTIFACT_ID" --json` to find the recorded task, revision and role. Review the local schema and its SHA-256 before requesting the export.
+
+```sh
+rosclaw artifact export "$ARTIFACT_ID" report.json \
+  --schema ./report.schema.json --schema-sha256 "$REVIEWED_SCHEMA_DIGEST" \
+  --expect-task "$TASK_ID" --expect-revision "$REVISION" --expect-role report
+```
+
+All five options are required together. Scoped export checks the reviewed schema digest, task, revision, role and stored artifact digest. It validates the owned snapshot bytes before creating the destination. Success prints JSON with those identities, the recorded producer, both digests and the exported path. The check applies to that invocation.
+
+The schema is a bounded JSON Schema subset. It supports types, `const`, `enum`, object properties and required keys, array items, additional properties and numeric or length bounds. The schema limit is 64 KiB and the artifact limit is 256 KiB. Local and remote references are rejected. Use `rosclaw artifact export` without the schema options for an ordinary digest-verified copy.
+
+Numeric comparisons use exact decimal values. Each JSON number may have up to 1,024 characters and an explicit exponent from −2,048 to 2,048. An artifact value must use an integer token such as `1` to satisfy the schema type `integer`.
+
 ## Config commands
 
 | Command | Description | Usage |

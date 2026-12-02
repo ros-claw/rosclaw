@@ -14,6 +14,7 @@
 // 内部 harness 不得自行更新）。同样必须在 pi 模块加载前设定。
 import { VERSION } from "./version.js";
 import { parseModelRequestAdmission } from "./native/model-request-policy.js";
+import { loadNoToolPolicy } from "./native/tool-call-policy.js";
 
 process.env.PI_SKIP_VERSION_CHECK = "1";
 
@@ -44,6 +45,7 @@ interface CliArgs {
 	provider?: string;
 	model?: string;
 	validateModelSelection: boolean;
+	toolCallPolicyPath?: string;
 }
 
 function parseArgs(argv: string[]): CliArgs {
@@ -61,6 +63,7 @@ function parseArgs(argv: string[]): CliArgs {
 	let provider: string | undefined;
 	let model: string | undefined;
 	let validateModelSelection = false;
+	let toolCallPolicyPath: string | undefined;
 	for (let i = 0; i < argv.length; i += 1) {
 		if (argv[i] === "--provider" || argv[i] === "--model") {
 			const flag = argv[i];
@@ -72,7 +75,9 @@ function parseArgs(argv: string[]): CliArgs {
 		} else if (argv[i] === "--validate-model-selection") {
 			validateModelSelection = true;
 		} else if (argv[i] === "--tool-call-policy" || argv[i].startsWith("--tool-call-policy=")) {
-			throw new Error("TOOL_CALL_POLICY_UNSUPPORTED: this Native runtime cannot enforce --tool-call-policy");
+			if (toolCallPolicyPath !== undefined) throw new Error("INVALID_TOOL_CALL_POLICY: duplicate option");
+			toolCallPolicyPath = argv[i] === "--tool-call-policy" ? argv[++i] : argv[i].slice("--tool-call-policy=".length);
+			if (!toolCallPolicyPath || toolCallPolicyPath.startsWith("--")) throw new Error("INVALID_TOOL_CALL_POLICY: file required");
 		} else if (argv[i] === "--workspace" && argv[i + 1]) {
 			workspace = argv[i + 1];
 			i += 1;
@@ -115,6 +120,7 @@ function parseArgs(argv: string[]): CliArgs {
 		throw new Error("MODEL_OVERRIDE_INCOMPATIBLE_OPTIONS");
 	}
 	return {
+		toolCallPolicyPath,
 		provider, model, validateModelSelection,
 		profile, initialMessage, print, probe, deepProbe, missionId, workspace,
 		resumeSessionId, resumeSessionPath, browseSessions, continueLast,
@@ -126,7 +132,10 @@ async function main(): Promise<number> {
 		profile, initialMessage, print, probe, deepProbe, missionId, workspace,
 		resumeSessionId, resumeSessionPath, browseSessions, continueLast,
 		provider, model, validateModelSelection,
+		toolCallPolicyPath,
 	} = parseArgs(process.argv.slice(2));
+	const toolCallPolicy = toolCallPolicyPath ? loadNoToolPolicy(toolCallPolicyPath) : undefined;
+	if (toolCallPolicy && (probe || validateModelSelection)) throw new Error("TOOL_CALL_POLICY_SESSION_REQUIRED");
 	const modelRequestAdmission = parseModelRequestAdmission(process.env.ROSCLAW_NATIVE_MODEL_REQUEST_ADMISSION);
 	if (probe && modelRequestAdmission) throw new Error("MODEL_REQUEST_ADMISSION_SESSION_REQUIRED");
 	// PR-HP2：Pi SDK 调用全部经 harness/pi/ 帮助函数——本文件不再
@@ -251,6 +260,7 @@ async function main(): Promise<number> {
 			profile,
 			version: VERSION,
 			...(modelRequestAdmission ? { modelRequestAdmission } : {}),
+			...(toolCallPolicy ? { toolCallPolicy } : {}),
 			...(explicitModel ? { explicitModel, explicitThinking: fork?.thinking } : {}),
 			workspaceStore,
 			transcriptWriter,

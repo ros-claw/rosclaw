@@ -18,6 +18,7 @@ from rosclaw.robot_pack.instance import (
 )
 from rosclaw.robot_pack.store import RobotPackStore, RobotPackStoreError
 from rosclaw.robot_pack.verification import verify_installed_robot_pack
+from rosclaw.robot_pack.verifier import RobotPackVerificationError
 
 _ROBOT_PACK_COMMANDS = frozenset({"discover", "install", "add", "configure", "verify", "status"})
 
@@ -232,6 +233,8 @@ def cmd_robot_install(args: argparse.Namespace) -> int:
     source = str(args.source)
     try:
         RobotPackCatalog().resolve(source)
+    except RobotPackVerificationError as exc:
+        return _print_error(args, "ROBOT_PACK_INSTALL_FAILED", str(exc))
     except RobotPackNotFoundError:
         candidate = Path(source).expanduser()
         if candidate.exists() or "/" in source or source.startswith("rosclaw:"):
