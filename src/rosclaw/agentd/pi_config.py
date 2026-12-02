@@ -14,7 +14,9 @@
 from __future__ import annotations
 
 import json
+import math
 import re
+import time
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -109,12 +111,73 @@ def pi_model_configured(home: Path) -> bool:
 #  endpoint/模型目录/auth 解析，models.json 无需条目；此处只为
 #  doctor/status 展示。新 provider 进内置目录时同步此表。
 BUILTIN_PROVIDER_VIEWS = {
+    "openai-codex": {
+        "base_url": "https://chatgpt.com/backend-api",
+        "api": "openai-codex-responses",
+        "api_key_ref": "",
+    },
     "kimi-coding": {
         "base_url": "https://api.kimi.com/coding/v1",
         "api": "openai-completions",
         "api_key_ref": "env:KIMI_API_KEY",
     },
 }
+
+
+def select_builtin_pi_model(home: Path, provider: str, model: str) -> None:
+    """Select an upstream model while preserving existing local preferences."""
+    path = home / "agent" / "settings.json"
+    try:
+        settings = json.loads(path.read_text(encoding="utf-8-sig"))
+    except FileNotFoundError:
+        settings = {}
+    if not isinstance(settings, dict):
+        raise ValueError("settings.json must contain an object")
+    settings.update(defaultProvider=provider, defaultModel=model)
+    _write_json(path, settings)
+
+
+def _codex_credential_status(home: Path) -> str:
+    try:
+        credentials = json.loads((home / "agent" / "auth.json").read_text(encoding="utf-8-sig"))
+    except FileNotFoundError:
+        return "MISSING"
+    except (OSError, ValueError):
+        return "INVALID"
+    if not isinstance(credentials, dict):
+        return "INVALID"
+    if "openai-codex" not in credentials:
+        return "MISSING"
+    entry = credentials["openai-codex"]
+    if not isinstance(entry, dict) or entry.get("type") != "oauth":
+        return "INVALID"
+    if not all(isinstance(entry.get(key), str) and entry[key].strip() for key in ("access", "refresh")):
+        return "INVALID"
+    expires = entry.get("expires")
+    if type(expires) not in (int, float):
+        return "INVALID"
+    try:
+        if not math.isfinite(expires):
+            return "INVALID"
+    except OverflowError:
+        return "INVALID"
+    return "UNEXPIRED_LOCAL" if expires > time.time() * 1000 else "EXPIRED"
+
+
+def codex_oauth_status(home: Path) -> dict:
+    credential_status = _codex_credential_status(home)
+    state, detail = {
+        "UNEXPIRED_LOCAL": ("READY", "本地 OAuth 元数据完整且未过期"),
+        "EXPIRED": ("NEEDS_SETUP", "本地 OAuth 凭据已过期，实际使用时可能刷新，可先尝试现有登录"),
+        "MISSING": ("NEEDS_LOGIN", "本地 OAuth 凭据缺失，请在 chat 内使用 /login"),
+        "INVALID": ("NEEDS_LOGIN", "本地 OAuth 元数据无效或不可读取，请在 chat 内使用 /login"),
+    }[credential_status]
+    return {
+        "state": state,
+        "detail": detail + "（未联网验证，不证明认证成功或模型权益）",
+        "credential_status": credential_status,
+        "network_verified": False,
+    }
 
 
 #: provider → 认可的 env 凭据键（P1-A3：credential 单源报告）。

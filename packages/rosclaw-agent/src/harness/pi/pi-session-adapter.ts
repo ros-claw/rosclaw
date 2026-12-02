@@ -18,8 +18,13 @@ export class PiHarnessSession implements HarnessSession {
 	readonly sessionRef: HarnessSessionRef;
 	readonly cwd: string;
 	private readonly _session: AgentSession;
+	private closing?: Promise<void>;
 
-	constructor(session: AgentSession, cwd: string) {
+	constructor(
+		session: AgentSession,
+		cwd: string,
+		private readonly dispose = async () => { await session.dispose(); },
+	) {
 		this._session = session;
 		this.cwd = cwd;
 		this.sessionRef = {
@@ -28,16 +33,21 @@ export class PiHarnessSession implements HarnessSession {
 		};
 	}
 
+	private writableSession(): AgentSession {
+		if (this.closing) throw new Error("HARNESS_SESSION_CLOSED");
+		return this._session;
+	}
+
 	async prompt(input: HarnessInput): Promise<void> {
-		await this._session.prompt(input.text);
+		await this.writableSession().prompt(input.text);
 	}
 
 	async steer(input: HarnessInput): Promise<void> {
-		await this._session.steer(input.text);
+		await this.writableSession().steer(input.text);
 	}
 
 	async followUp(input: HarnessInput): Promise<void> {
-		await this._session.followUp(input.text);
+		await this.writableSession().followUp(input.text);
 	}
 
 	async *events(): AsyncIterable<HarnessEvent> {
@@ -74,7 +84,7 @@ export class PiHarnessSession implements HarnessSession {
 
 	async compact(instruction?: string): Promise<{ ok: boolean; detail?: string }> {
 		try {
-			await this._session.compact(instruction);
+			await this.writableSession().compact(instruction);
 			return { ok: true };
 		} catch (err) {
 			return { ok: false, detail: (err as Error).message };
@@ -83,18 +93,19 @@ export class PiHarnessSession implements HarnessSession {
 
 	async setModel(model: { provider: string; model: string }): Promise<void> {
 		// ModelRegistry 在运行时装配——经 session 的 modelRegistry 解析。
-		const registry = (this._session as unknown as {
+		const session = this.writableSession();
+		const registry = (session as unknown as {
 			modelRegistry?: { find(provider: string, id: string): unknown };
 		}).modelRegistry;
 		const found = registry?.find(model.provider, model.model);
 		if (!found) {
 			throw new Error(`MODEL_NOT_FOUND: ${model.provider}/${model.model}`);
 		}
-		await this._session.setModel(found as never);
+		await session.setModel(found as never);
 	}
 
 	async setThinking(level: string): Promise<void> {
-		(this._session as unknown as { setThinkingLevel?(l: string): void })
+		(this.writableSession() as unknown as { setThinkingLevel?(l: string): void })
 			.setThinkingLevel?.(level);
 	}
 
@@ -108,8 +119,8 @@ export class PiHarnessSession implements HarnessSession {
 		}
 	}
 
-	async close(): Promise<void> {
-		this._session.dispose();
+	close(): Promise<void> {
+		return this.closing ??= Promise.resolve().then(this.dispose);
 	}
 }
 

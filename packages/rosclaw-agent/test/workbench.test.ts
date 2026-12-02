@@ -8,7 +8,7 @@
  */
 
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -62,6 +62,22 @@ test("write/edit 真实落盘且拒绝越界", async () => {
 		{} as never,
 	);
 	assert.ok(missing.isError);
+});
+
+test("edit writes replacement text with literal dollar sequences", async (t) => {
+	const { ws, byName } = await makeWorkbench();
+	t.after(() => rmSync(ws, { recursive: true, force: true }));
+	const file = join(ws, "snippet.txt");
+	writeFileSync(file, "前 keep\nneedle\n後 keep\n");
+	const edited = await byName.edit.execute(
+		"literal-edit",
+		{ path: "snippet.txt", old_text: "needle", new_text: "$& $$ $' $`" },
+		undefined,
+		undefined,
+		{} as never,
+	);
+	assert.ok(!edited.isError);
+	assert.deepEqual(readFileSync(file), Buffer.from("前 keep\n$& $$ $' $`\n後 keep\n"));
 });
 
 test("bash 白名单：允许 echo/python，拒绝 curl/sudo/pip/未列出", async () => {
