@@ -136,6 +136,7 @@ async def test_install_generates_cross_agent_files(
     captured = capsys.readouterr()
     assert "ROSClaw universal agent integration installed." in captured.out
     assert "rosclaw agent install --project-root . --skip-secrets" in captured.out
+    assert f"exact {len(P0_AGENT_MCP_TOOLS)}-tool boundary" in captured.out
     assert "rosclaw agent test universal --project-root . --quick --mcp-probe" in captured.out
     assert "Generated configs pin the exact Python environment" in captured.out
 
