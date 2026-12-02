@@ -3,10 +3,11 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import { createRosclawExtension } from "../src/extension/index.js";
+import type { bridgeCall } from "../src/bridge/bridge-client.js";
 
 type Handler = (event: unknown, ctx: unknown) => Promise<unknown>;
 
-async function collectHandlers() {
+async function collectHandlers(centerCall?: typeof bridgeCall, home = "/tmp/rh-test") {
 	const handlers = new Map<string, Handler>();
 	const registered = new Map<string, Handler[]>();
 	const commands = new Map<string, { description?: string; handler: (args: string, ctx: unknown) => Promise<void> }>();
@@ -41,27 +42,83 @@ async function collectHandlers() {
 	});
 	const call = async () => ({ ok: false, error: "no bridge in test" });
 	const coordinator = new AgentSessionCoordinator({
-		rosclawHome: "/tmp/rh-test",
+		rosclawHome: home,
 		active,
-		leaseManager: new SessionLeaseManager("/tmp/rh-test", call),
+		leaseManager: new SessionLeaseManager(home, call),
 		notify: () => undefined,
 		call,
 	});
 	const { ProductStateCenter } = await import("../src/session/state-center.js");
 	const { LocaleManager } = await import("../src/i18n/locale.js");
 	const center = new ProductStateCenter({
-		rosclawHome: "/tmp/rh-test",
+		rosclawHome: home,
 		active,
-		operatorSocket: "/tmp/rh-test/run/operatord.sock",
+		operatorSocket: `${home}/run/operatord.sock`,
 		productVersion: "0.1.0",
-		call: call as never,
+		call: centerCall ?? call,
 		operatorCallFn: async () => ({ ok: false }),
 	});
-	const locale = new LocaleManager("/tmp/rh-test/agent");
-	const factory = createRosclawExtension({ profile: "developer", version: "0.1.0", systemPrompt: "TEST PROMPT", active, coordinator, center, locale, rosclawHome: "/tmp/rh-test", taskContext: resolveTaskContext({ rosclawHome: "/tmp/rh-test", cwd: "/tmp", mode: "SIMULATION" }) });
+	const locale = new LocaleManager(`${home}/agent`);
+	const factory = createRosclawExtension({ profile: "developer", version: "0.1.0", systemPrompt: "TEST PROMPT", active, coordinator, center, locale, rosclawHome: home, taskContext: resolveTaskContext({ rosclawHome: home, cwd: "/tmp", mode: "SIMULATION" }) });
 	factory(pi as never);
 	return { handlers, commands, active, registered, center };
 }
+
+test("lifecycle audit uses the configured bridge without promoting kernel readiness", async () => {
+	const { mkdtemp, rm } = await import("node:fs/promises");
+	const { tmpdir } = await import("node:os");
+	const { join } = await import("node:path");
+	const { contentHash } = await import("../src/extension/event-mirror.js");
+	const home = await mkdtemp(join(tmpdir(), "rosclaw-mirror-transport-"));
+	const events: Array<Record<string, unknown>> = [];
+	let controlUnavailable = true;
+	let auditUnavailable = false;
+	let statusCalls = 0;
+	try {
+		const { active, center, registered } = await collectHandlers(async (target, method, params) => {
+			assert.equal(target, home);
+			if (method === "pi.status") {
+				statusCalls++;
+				if (controlUnavailable) throw new Error("fixture control bridge unavailable");
+				return { ok: true };
+			}
+			if (method === "pi.capabilities") return { ok: false };
+			assert.equal(method, "pi.events.batch");
+			const batch = params?.events as Array<Record<string, unknown>>;
+			events.push(...batch);
+			if (auditUnavailable) throw new Error("fixture audit transport unavailable");
+			return { ok: true, stored: batch.length };
+		}, home);
+		active.patch({ sessionId: "pi_recorded", missionId: "mis_recorded" });
+		await center.call("pi.capabilities");
+		await assert.rejects(center.call("pi.status"), /control bridge unavailable/);
+		assert.equal(center.snapshot().kernel, "UNREACHABLE");
+		const content = [{ type: "text", text: "unmirrored fixture text" }];
+		const event = { message: { role: "assistant", model: "fixture-model", stopReason: "stop", content } };
+		for (const hook of registered.get("message_end") ?? []) await hook(event, {});
+
+		assert.equal(events.length, 1);
+		assert.equal(events[0].event_type, "message_end");
+		assert.equal(events[0].pi_session_id, "pi_recorded");
+		assert.equal(events[0].mission_id, "mis_recorded");
+		assert.equal(events[0].content_hash, contentHash(JSON.stringify(content)));
+		assert.equal(JSON.stringify(events).includes("unmirrored fixture text"), false);
+		assert.equal(center.snapshot().kernel, "UNREACHABLE");
+		assert.equal(active.current.actionsAllowed, false);
+
+		controlUnavailable = false;
+		await center.call("pi.status");
+		const previousStatusCalls = statusCalls;
+		auditUnavailable = true;
+		for (const hook of registered.get("turn_end") ?? []) await hook(event, {});
+		assert.equal(events.length, 2);
+		assert.equal(events[1].event_type, "turn_end");
+		assert.equal(center.snapshot().kernel, "READY");
+		assert.equal(statusCalls, previousStatusCalls);
+	} finally {
+		await rm(home, { recursive: true, force: true });
+	}
+});
 
 test("per-LLM Pi context hook is wired and fails closed on unavailable observations", async () => {
 	const { handlers, active } = await collectHandlers();

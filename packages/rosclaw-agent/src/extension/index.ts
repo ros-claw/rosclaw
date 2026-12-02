@@ -1456,6 +1456,7 @@ export function createRosclawExtension(options: RosclawExtensionOptions): Extens
 			options.rosclawHome,
 			options.active.current.sessionId,
 			options.active.current.missionId ?? "",
+			(_home, _method, params) => center.recordLifecycleEvents(params?.events),
 		);
 		const mirrorSession = options.active;
 		if (mirror) {
