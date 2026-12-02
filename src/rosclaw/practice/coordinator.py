@@ -10,7 +10,7 @@ import time
 from typing import Any
 
 from rosclaw.core.event_bus import Event, EventBus
-from rosclaw.core.lifecycle import LifecycleMixin
+from rosclaw.core.lifecycle import LifecycleMixin, LifecycleState
 from rosclaw.memory.seekdb_client import StructuredStore
 from rosclaw.practice.adapters.base import SourceAdapter
 from rosclaw.practice.adapters.mock_agent_adapter import MockAgentAdapter
@@ -64,6 +64,8 @@ class PracticeCoordinator(LifecycleMixin):
         self._summary: PracticeSummary | None = None
         self._poll_thread: threading.Thread | None = None
         self._stop_event = threading.Event()
+        self._stop_cleanup_pending = False
+        self._stop_session_finalized = False
         self._poll_hz = 10.0
         self._event_count = 0
         self._source_event_count = 0
@@ -83,6 +85,23 @@ class PracticeCoordinator(LifecycleMixin):
     # ------------------------------------------------------------------
     # Lifecycle
     # ------------------------------------------------------------------
+
+    def initialize(self) -> None:
+        if self._stop_cleanup_pending:
+            raise RuntimeError("Practice cleanup is incomplete; retry stop() before initializing")
+        super().initialize()
+
+    def stop(self) -> None:
+        if self.state is not LifecycleState.STOPPED or not self._stop_cleanup_pending:
+            super().stop()
+            return
+        # LifecycleMixin moves to STOPPED even if shutdown raised. Only this
+        # coordinator retains work that can be retried in that state.
+        self._lifecycle_state = LifecycleState.SHUTTING_DOWN
+        try:
+            self._do_stop()
+        finally:
+            self._lifecycle_state = LifecycleState.STOPPED
 
     def _do_initialize(self) -> None:
         # A failed stop may have left a producer alive. Do not forget its
@@ -110,14 +129,16 @@ class PracticeCoordinator(LifecycleMixin):
         self._start_session()
 
     def _do_stop(self) -> None:
-        try:
-            if self._session is not None:
-                self._stop_session()
-        finally:
-            # Never drain/retire the catalog underneath a live producer.
-            if self._poll_thread is not None and self._poll_thread.is_alive():
-                raise RuntimeError("Practice poll thread is still alive; retry cleanup")
-            self.catalog.suspend_writers()
+        self._stop_cleanup_pending = True
+        if self._session is not None and not self._stop_session_finalized:
+            self._stop_session()
+            self._stop_session_finalized = True
+        # Session finalization needs the catalog writers, including a retry
+        # after a poll timeout. Once finalized, retry only the final drain.
+        self.catalog.suspend_writers()
+        self._stop_cleanup_pending = False
+        if self._session is not None:
+            logger.info("Practice session stopped: %s", self._session.practice_id)
 
     # ------------------------------------------------------------------
     # Adapter setup
@@ -182,6 +203,7 @@ class PracticeCoordinator(LifecycleMixin):
             raise
 
     def _assemble_session(self) -> None:
+        self._stop_session_finalized = False
         self._source_event_count = 0
         self._failure_labels = []
         practice_id = generate_practice_id()
@@ -317,7 +339,7 @@ class PracticeCoordinator(LifecycleMixin):
         if self._poll_thread is not None:
             self._poll_thread.join(timeout=2.0)
             if self._poll_thread.is_alive():
-                raise RuntimeError("Practice poll thread did not stop")
+                raise RuntimeError("Practice poll thread is still alive; retry stop()")
 
         for adapter in self._adapters:
             try:
@@ -543,16 +565,6 @@ class PracticeCoordinator(LifecycleMixin):
                         source="practice_coordinator",
                     )
                 )
-
-        # Final drain must not create replacement workers just for queries.
-        # Unlike best-effort fact verification, ownership cleanup must fail
-        # visibly if durability or worker termination cannot be confirmed.
-        self.catalog.suspend_writers()
-
-        logger.info(
-            "Practice session stopped: %s",
-            self._session.practice_id if self._session else "unknown",
-        )
 
     # ------------------------------------------------------------------
     # Event loop

@@ -130,10 +130,15 @@ class BodyObservationSource(ObservationSource):
                 else:
                     pos = getattr(joint, "position_rad", 0.0) or 0.0
                 joint_positions.append(float(pos))
-        return {
+        observation: dict[str, Any] = {
             "observation.state": joint_positions,
             "task": "",
         }
+        # Forward local monotonic evidence supplied by the producer. BodyState's
+        # wall timestamp and the time we retrieved it cannot establish freshness.
+        if isinstance(state.raw, dict) and "captured_at_monotonic_ns" in state.raw:
+            observation["captured_at_monotonic_ns"] = state.raw["captured_at_monotonic_ns"]
+        return observation
 
     def is_exhausted(self, step_index: int) -> bool:
         return False

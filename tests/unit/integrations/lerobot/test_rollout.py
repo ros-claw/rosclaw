@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import time
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock, patch
 
@@ -95,6 +97,71 @@ def test_fixture_observation_source(observation_fixture: Path) -> None:
     obs = source.get_observation(0)
     assert obs["observation.state"] == [0.1, 0.2, 0.3]
     assert source.is_exhausted(2)
+
+
+@pytest.mark.parametrize(
+    ("scenario", "expected", "calls"),
+    [
+        ("normal", RolloutStopReason.COMPLETED, 1),
+        ("unknown_partial", RolloutStopReason.OBSERVATION_REQUIRED_MISSING, 0),
+    ],
+)
+def test_shadow_contract_uses_builtin_mock_producer_evidence(
+    tmp_path: Path, mock_body, scenario, expected, calls
+) -> None:
+    from rosclaw.integrations.lerobot.contracts import ObservationContract, ObservationFeature
+    from rosclaw.integrations.lerobot.rollout.loop import run_shadow_loop
+
+    contract = ObservationContract(
+        id="mock-joints",
+        policy={},
+        body={},
+        features={
+            "observation.state": ObservationFeature(
+                source={"names": ["left_hip_pitch", "left_knee", "left_ankle"]},
+                shape=[3],
+            ),
+        },
+    )
+    config = RolloutConfig(
+        mode=RolloutMode.SHADOW,
+        policy_path="mock/policy",
+        body_override=mock_body,
+        collector="mock",
+        scenario=scenario,
+        observation_contract=contract,
+        steps=1,
+        control_hz=0.0,
+        run_sandbox_preflight=False,
+        trace_path=tmp_path / "shadow.jsonl",
+    )
+    runtime = _make_runtime_manager_mock()
+    with patch(
+        "rosclaw.integrations.lerobot.rollout.loop.PersistentRuntimeManager", return_value=runtime
+    ):
+        result = run_shadow_loop(config)
+
+    assert result.stop_reason == expected, result.errors
+    assert result.steps_completed == calls
+    assert [call.args[0] for call in runtime.call.call_args_list].count("INFER") == calls
+
+
+def test_rh56_observations_retain_the_exact_transport_capture() -> None:
+    from rosclaw.body.rh56.transport import RH56Feedback
+    from rosclaw.integrations.lerobot.rollout.loop import _build_snapshot
+    from rosclaw.integrations.lerobot.rollout.rh56_observation_source import RH56ObservationSource
+
+    feedback = RH56Feedback.zero()
+    feedback.timestamp_monotonic_ns = time.monotonic_ns() - 20_000_000
+    source = RH56ObservationSource(
+        SimpleNamespace(read_state=lambda: feedback),
+        SimpleNamespace(action_order=[f"joint_{index}" for index in range(6)]),
+    )
+
+    snapshot = _build_snapshot(source.get_observation(0), 0, "rh56")
+
+    assert snapshot.captured_at_monotonic_ns == feedback.timestamp_monotonic_ns
+    assert snapshot.receipt_at_monotonic_ns > feedback.timestamp_monotonic_ns
 
 
 def test_rollout_metrics_summary() -> None:
