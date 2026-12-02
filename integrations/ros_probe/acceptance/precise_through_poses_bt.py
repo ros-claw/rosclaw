@@ -11,7 +11,14 @@ from xml.etree import ElementTree as ET
 def prepare_precise_through_poses_bt(output, original, *, xy_goal_tolerance):
     if type(original) is not bytes or not 0 < len(original) <= 128_000:
         raise ValueError("bounded original installed through-poses BT required")
-    if b"<!DOCTYPE" in original.upper() or b"<!ENTITY" in original.upper():
+    try:
+        source = original.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ValueError("original installed through-poses BT must be UTF-8 XML") from exc
+    if "\x00" in source:
+        raise ValueError("original installed through-poses BT must be UTF-8 XML")
+    markup = source.upper()
+    if "<!DOCTYPE" in markup or "<!ENTITY" in markup:
         raise ValueError("external BT source entities refused")
     if (
         type(xy_goal_tolerance) not in (int, float)
@@ -19,7 +26,7 @@ def prepare_precise_through_poses_bt(output, original, *, xy_goal_tolerance):
         or not 0 < xy_goal_tolerance <= 0.05
     ):
         raise ValueError("existing precise goal-checker position tolerance required")
-    tree = ET.fromstring(original, parser=ET.XMLParser(target=ET.TreeBuilder(insert_comments=True)))
+    tree = ET.fromstring(source, parser=ET.XMLParser(target=ET.TreeBuilder(insert_comments=True)))
     pipelines = tree.findall(".//PipelineSequence[@name='NavigateWithReplanning']")
     removals = tree.findall(".//RemovePassedGoals")
     if tree.get("BTCPP_format") != "4" or len(pipelines) != 1 or len(removals) != 1:

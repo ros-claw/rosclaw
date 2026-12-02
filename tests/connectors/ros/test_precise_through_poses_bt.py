@@ -127,6 +127,16 @@ def test_unexpected_installed_template_rejected_before_write(tmp_path, source):
     assert not list(tmp_path.iterdir())
 
 
+@pytest.mark.parametrize("encoding", ["utf-16", "utf-16-le", "utf-16-be"])
+def test_alternate_xml_encoding_cannot_hide_entity_declaration(tmp_path, encoding):
+    text = '<!DOCTYPE root [<!ENTITY coarse "0.7">]>\n' + ORIGINAL.decode("utf-8").replace(
+        'radius="0.7"', 'radius="&coarse;"'
+    )
+    with pytest.raises(ValueError, match="UTF-8"):
+        m.prepare_precise_through_poses_bt(tmp_path, text.encode(encoding), xy_goal_tolerance=0.025)
+    assert not list(tmp_path.iterdir())
+
+
 def test_original_evidence_cannot_be_overwritten(tmp_path):
     m.prepare_precise_through_poses_bt(tmp_path, ORIGINAL, xy_goal_tolerance=0.025)
     before = {p.name: p.read_bytes() for p in tmp_path.iterdir()}
