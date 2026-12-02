@@ -309,6 +309,7 @@ class TestReceiptContract:
 @pytest.mark.parametrize("verified", [True, False])
 async def test_receipt_artifacts_enter_existing_task_registry_only_after_verification(tmp_path, monkeypatch, verified):
     import hashlib
+    import json
 
     import rosclaw.agentd.action_dispatch as dispatch
 
@@ -333,8 +334,18 @@ async def test_receipt_artifacts_enter_existing_task_registry_only_after_verific
         if verified:
             assert len(result["artifact_refs"]) == 1
             ref = result["artifact_refs"][0]
-            assert ref["path"] == str(artifact)
-            assert ref["digest"] == hashlib.sha256(artifact.read_bytes()).hexdigest()
+            contents = artifact.read_bytes()
+            snapshot = Path(ref["path"])
+            assert snapshot != artifact
+            assert snapshot.read_bytes() == contents
+            assert ref["digest"] == hashlib.sha256(contents).hexdigest()
+            recorded = service._task_kernel._conn.execute(
+                "SELECT metadata_json FROM artifacts WHERE artifact_id = ?",
+                (ref["artifact_id"],),
+            ).fetchone()
+            assert json.loads(recorded["metadata_json"])["source_path"] == str(artifact)
+            artifact.write_bytes(b'{"verification_status":"FAIL"}\n')
+            assert snapshot.read_bytes() == contents
             assert result["task_outcome"] is not None
         else:
             assert result["artifact_refs"] == []
