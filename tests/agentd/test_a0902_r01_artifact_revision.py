@@ -66,6 +66,20 @@ class TestArtifactRevisionScope:
         assert row is not None
         assert int(row["revision"]) == 1
 
+    def test_same_bytes_in_a_new_revision_get_a_current_reference(self, tmp_path: Path) -> None:
+        kernel = _kernel(tmp_path)
+        task_id = _task(kernel, tmp_path)
+        old = _register(kernel, task_id, tmp_path, "same.mp4")
+        kernel.bind_message(
+            mission_id="m1", session_ref="s1", backend_native_id="s1",
+            message_id="msg_2", text="重新提交同一交付物",
+            cwd=str(tmp_path), body_id="sim/ur5e",
+        )
+        current = _register(kernel, task_id, tmp_path, "same.mp4")
+        assert current != old
+        assert [a["artifact_id"] for a in kernel.artifacts_for_revision(task_id, 1)] == [old]
+        assert [a["artifact_id"] for a in kernel.artifacts_for_revision(task_id, 2)] == [current]
+
     def test_new_revision_verification_ignores_old_artifacts(
         self, tmp_path: Path
     ) -> None:

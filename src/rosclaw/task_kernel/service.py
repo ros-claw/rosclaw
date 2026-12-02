@@ -560,17 +560,26 @@ class TaskKernel:
                 f"EVIDENCE_KERNEL_ONLY: {file} 在 evidence 受信区——"
                 "该目录只接受内核管道登记；模型的交付物请写 outputs/"
             )
-        # P0-E：幂等 upsert——同 task 同内容（sha256）返回既有
-        # ArtifactRef（同文件登记十次仍只有一个引用；内容变化才
-        # 产生新引用——内容寻址，不是路径寻址）。
+        # Replay a digest only within the same revision and provenance.
+        revision = int(task["active_revision"])
         digest = hashlib.sha256(content).hexdigest()
-        existing = self._conn.execute(
-            "SELECT * FROM artifacts WHERE task_id = ? AND sha256 = ?",
-            (task_id, digest),
-        ).fetchone()
-        if existing is not None:
+        candidates = self._conn.execute(
+            "SELECT * FROM artifacts WHERE task_id = ? AND revision = ? AND sha256 = ? "
+            "AND producer = ? AND COALESCE(producer_operation_id, '') = ? AND media_type = ? "
+            "ORDER BY rowid",
+            (task_id, revision, digest, producer, producer_operation_id, media_type),
+        )
+        role = (metadata or {}).get("role")
+        for existing in candidates:
+            try:
+                prior_metadata = json.loads(existing["metadata_json"])
+            except (TypeError, ValueError):
+                continue
+            if not isinstance(prior_metadata, dict) or (
+                prior_metadata.get("role") != role or (prior_metadata.get("zone") or "") != zone
+            ):
+                continue
             record = dict(existing)
-            record["metadata_json"] = str(existing["metadata_json"])
             record["idempotent_replay"] = True
             return record
         artifact_id = new_id("art")
@@ -578,6 +587,7 @@ class TaskKernel:
         record = {
             "artifact_id": artifact_id,
             "task_id": task_id,
+            "revision": revision,
             "path": str(file),
             "media_type": media_type,
             "sha256": digest,
