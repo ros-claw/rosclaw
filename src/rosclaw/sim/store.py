@@ -17,6 +17,7 @@ Maturity: experimental（ADR-0000 §4）。
 
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import json
 import os
@@ -79,6 +80,9 @@ class SimStore:
     ) -> str:
         """写入不可变对象并返回其 ref（同内容幂等）。
 
+        The object and its entry in the partition are synced before returning.
+        Durability of the enclosing task namespace is a separate concern.
+
         max_bytes：显式单次预算覆盖（默认沿用 store 级策略 64MB）。
         仅允许**调用方在代码中显式声明**的合法大工件路径使用
         （如 .mjz 自包含模型导出，见 backend.export_model_mjz），
@@ -114,24 +118,37 @@ class SimStore:
         target = self._root / partition / f"{ref}{suffix}"
         self._assert_inside(target)
 
-        if target.exists() or target.is_symlink():
+        target.parent.mkdir(parents=True, exist_ok=True)
+        self._assert_inside(target)
+        directory_fd = os.open(target.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            # Serialize the existence check and publication for cooperating puts.
+            fcntl.flock(directory_fd, fcntl.LOCK_EX)
             if target.is_symlink():
                 raise ValueError(f"STORE_PATH_ESCAPE: {target} is a symlink")
-            existing = target.read_bytes()
-            if existing == data:
-                return ref  # 幂等
-            raise ValueError(f"STORE_IMMUTABLE_VIOLATION: {ref!r} exists with different content")
-
-        target.parent.mkdir(parents=True, exist_ok=True)
-        # 同目录临时文件 + os.replace 原子落盘。
-        fd, tmp_name = tempfile.mkstemp(dir=target.parent, prefix=".tmp_")
-        try:
-            with os.fdopen(fd, "wb") as fh:
-                fh.write(data)
-            os.replace(tmp_name, target)
-        except BaseException:
-            Path(tmp_name).unlink(missing_ok=True)
-            raise
+            if target.exists():
+                descriptor = os.open(target, os.O_RDONLY | os.O_NOFOLLOW)
+                with os.fdopen(descriptor, "rb") as existing:
+                    if existing.read() != data:
+                        raise ValueError(
+                            f"STORE_IMMUTABLE_VIOLATION: {ref!r} exists with different content"
+                        )
+                    # A previous put may have published without acknowledging.
+                    os.fsync(existing.fileno())
+            else:
+                fd, tmp_name = tempfile.mkstemp(dir=target.parent, prefix=".tmp_")
+                try:
+                    with os.fdopen(fd, "wb") as output:
+                        output.write(data)
+                        output.flush()
+                        os.fsync(output.fileno())
+                    os.replace(tmp_name, target)
+                except BaseException:
+                    Path(tmp_name).unlink(missing_ok=True)
+                    raise
+            os.fsync(directory_fd)
+        finally:
+            os.close(directory_fd)
         return ref
 
     # -- 读取 ---------------------------------------------------------------
