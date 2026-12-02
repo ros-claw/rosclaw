@@ -1600,22 +1600,36 @@ class PiBridgeServer:
                 }
             dispatcher = PiToolDispatcher(service)
             ui_turn_id = params.get("ui_turn_id")
+            caller_uid = int(principal.rsplit(":", 1)[-1])
             try:
                 # 六审 §5.5.2：dispatcher 的动作路径也要 caller 身份——
                 # SO_PEERCRED 真值注入，JSON 不可覆写。
                 result = await dispatcher.execute(
                     tool_request,
                     caller_pid=peer_pid,
-                    caller_uid=int(principal.rsplit(":", 1)[-1]),
+                    caller_uid=caller_uid,
                     ui_turn_id=ui_turn_id if isinstance(ui_turn_id, str) else None,
                 )
             except ToolBridgeError as exc:
                 return {"ok": False, "error": exc.message, "code": exc.code}
+            payload = result.model_dump(
+                mode="json", exclude={"ui_operation_writer_lease", "ui_operation_task_revision"}
+            )
+            if "ui_operation_receipt" in payload:
+                # Ordinary idempotency replay is UID-bound. The editor's proof
+                # is private to the writer process and lease that issued it.
+                writer = self._bindings.writer_of(tool_request.mission_id)
+                if (
+                    writer is None
+                    or writer.pi_session_id != tool_request.pi_session_id
+                    or writer.owner_pid != peer_pid
+                    or writer.owner_uid != caller_uid
+                    or writer.lease_id != (result.model_extra or {}).get("ui_operation_writer_lease")
+                ):
+                    payload.pop("ui_operation_receipt")
             return {
                 "ok": result.ok,
-                "result": result.model_dump(
-                    mode="json", exclude={"ui_operation_writer_lease", "ui_operation_task_revision"}
-                ),
+                "result": payload,
                 "code": result.error_code,
             }
         return {"ok": False, "error": f"unknown method {method!r}", "code": "METHOD_NOT_FOUND"}

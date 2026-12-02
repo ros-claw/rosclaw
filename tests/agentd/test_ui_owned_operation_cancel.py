@@ -53,25 +53,29 @@ async def test_owned_editor_stop_leaves_previous_turn_process_running(tmp_path):
         )
         return result["turn"]["turn_id"]
 
-    async def start(turn, key):
+    async def start_result(turn, key, *, peer=pid):
         params = _request(
             "rosclaw_process_start",
             mission=mission_id,
             idem=key,
             arguments={"command": "exec sleep 60"},
         ).model_dump()
-        result = await call("pi.tools.execute", {"request": params, "ui_turn_id": turn})
+        result = await call("pi.tools.execute", {"request": params, "ui_turn_id": turn}, peer=peer)
         assert result["ok"], result
-        return result["result"]["ui_operation_receipt"]
+        return result["result"]
 
     render = subprocess.Popen(["sleep", "60"], start_new_session=True)
     sim_render._track_render_proc(render)
     try:
         first = await record("first task instruction")
-        previous = await start(first, "previous_turn_operation")
+        previous = (await start_result(first, "previous_turn_operation"))["ui_operation_receipt"]
+        foreign_replay = await start_result(first, "previous_turn_operation", peer=pid + 1)
+        assert foreign_replay["details"]["operation_id"] == previous["operation_id"]
+        assert "ui_operation_receipt" not in foreign_replay
         second = await record("second instruction for the same task")
-        assert await start(second, "previous_turn_operation") == previous
-        current = await start(second, "current_turn_operation")
+        replay = await start_result(second, "previous_turn_operation")
+        assert replay["ui_operation_receipt"] == previous
+        current = (await start_result(second, "current_turn_operation"))["ui_operation_receipt"]
         assert previous["task_id"] == current["task_id"]
         assert (await call("pi.op.cancel_owned", previous))["code"] == "OWNERSHIP_STALE"
         assert (await call("pi.op.cancel_owned", current, peer=pid + 1))[
@@ -86,6 +90,13 @@ async def test_owned_editor_stop_leaves_previous_turn_process_running(tmp_path):
         assert ops.get(current["operation_id"])["state"] == "CANCELLED"
         assert ops.get(previous["operation_id"])["state"] == "RUNNING"
         assert render.poll() is None
+
+        bridge._bindings.acquire_lease(
+            mission_id=mission_id, pi_session_id="pi_1", owner_pid=pid, owner_uid=uid
+        )
+        replay_after_reacquire = await start_result(second, "current_turn_operation")
+        assert "ui_operation_receipt" not in replay_after_reacquire
+        assert (await call("pi.op.cancel_owned", current))["code"] == "OWNERSHIP_MISMATCH"
     finally:
         try:
             await service.close()
