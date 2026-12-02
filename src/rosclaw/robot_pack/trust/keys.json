@@ -120,7 +120,8 @@
         "ros-claw/limo-ros1@0.1.30",
         "ros-claw/limo-ros1@0.1.31",
         "ros-claw/limo-ros1@0.1.32",
-        "ros-claw/limo-ros1@0.1.33rc3"
+        "ros-claw/limo-ros1@0.1.33rc3",
+        "ros-claw/limo-ros1@0.1.33rc4"
       ],
       "created_at": "2026-08-07T00:00:00Z"
     }
