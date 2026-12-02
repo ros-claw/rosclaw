@@ -1843,11 +1843,12 @@ import json
 import sys
 import mujoco
 from PIL import Image
+from rosclaw.sim.backends.mujoco.owned_renderer import create_renderer
 
 request = json.loads(open(sys.argv[1], encoding="utf-8").read())
 model = mujoco.MjModel.from_xml_path(request["model_path"])
 frames = []
-with mujoco.Renderer(model, request["height"], request["width"]) as renderer:
+with create_renderer(model, request["height"], request["width"]) as renderer:
     for snapshot in request["states"]:
         data = mujoco.MjData(model)
         data.time = float(snapshot["t"])
@@ -1891,6 +1892,7 @@ import sys
 import mujoco
 import numpy as np
 from PIL import Image
+from rosclaw.sim.backends.mujoco.owned_renderer import create_renderer
 
 request = json.loads(open(sys.argv[1], encoding="utf-8").read())
 model = mujoco.MjModel.from_xml_path(request["model_path"])
@@ -1905,7 +1907,7 @@ for i, v in enumerate(state["ctrl"]):
     data.ctrl[i] = v
 mujoco.mj_forward(model, data)
 
-with mujoco.Renderer(model, request["height"], request["width"]) as renderer:
+with create_renderer(model, request["height"], request["width"]) as renderer:
     renderer.update_scene(data, camera=request["camera"])
     kind = request["kind"]
     if kind == "camera_depth":
