@@ -4,11 +4,10 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
-import stat
-from pathlib import Path
 from typing import TYPE_CHECKING, Any
-from uuid import uuid4
+
+from rosclaw.task_kernel.artifact_payload import publish_copy, read_artifact_payload
+from rosclaw.task_kernel.run_store import run_dir
 
 if TYPE_CHECKING:
     from rosclaw.agentd.service import AgentService
@@ -49,48 +48,27 @@ def project_observation(
     if len(content) > MAX_OBSERVATION_BYTES:
         raise ValueError("Public observation exceeds bounded artifact size")
     digest = hashlib.sha256(content).hexdigest()
-    folder = Path(str(task["run_dir"])) / "evidence"
-    # The task creates this zone. Do not create another output tree in a project.
-    directory = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-    filename = f"ros-observation-{digest}.json"
-    try:
-        if not _existing_matches(directory, filename, content):
-            temporary = ".ros-observation-" + uuid4().hex + ".tmp"
-            descriptor = os.open(
-                temporary,
-                os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
-                0o600,
-                dir_fd=directory,
-            )
-            try:
-                with os.fdopen(descriptor, "wb") as stream:
-                    stream.write(content)
-                    stream.flush()
-                    os.fsync(stream.fileno())
-                try:
-                    # Publish only complete bytes; never overwrite an existing artifact.
-                    os.link(
-                        temporary,
-                        filename,
-                        src_dir_fd=directory,
-                        dst_dir_fd=directory,
-                        follow_symlinks=False,
-                    )
-                except FileExistsError:
-                    if not _existing_matches(directory, filename, content):
-                        raise ValueError("Concurrent observation artifact disappeared") from None
-            finally:
-                os.unlink(temporary, dir_fd=directory)
-            os.fsync(directory)
-    finally:
-        os.close(directory)
-    path = folder / filename
+    task_id = str(task["task_id"])
+    revision = int(task["active_revision"])
+    folder = run_dir(kernel._home.resolve(), task_id, revision) / "evidence"
+    path = folder / f"ros-observation-{digest}.json"
+    # Preserve the run-zone copy. The ledger registers the captured bytes and
+    # exposes its separately owned snapshot to consumers.
+    if path.exists() or path.is_symlink():
+        read_artifact_payload(path, digest, len(content))
+    else:
+        try:
+            publish_copy(path, content)
+        except FileExistsError:
+            read_artifact_payload(path, digest, len(content))
     ref = kernel.register_artifact(
-        task_id=str(task["task_id"]),
+        task_id=task_id,
         path=str(path),
         media_type="application/json",
         producer="kernel:capability:" + projection["capability_id"],
         metadata={"scope": "public_ROS_observation", "task_success_asserted": False},
+        captured_bytes=content,
+        captured_sha256=digest,
     )
     if ref["sha256"] != digest or ref["size_bytes"] != len(content):
         raise ValueError("Registered observation differs from captured bytes")
@@ -106,7 +84,7 @@ def project_observation(
         "artifact_refs": [
             {
                 "artifact_id": ref["artifact_id"],
-                "path": str(path),
+                "path": str(ref["path"]),
                 "sha256": digest,
                 "size_bytes": len(content),
                 "media_type": "application/json",
@@ -114,18 +92,3 @@ def project_observation(
             }
         ],
     }
-
-
-def _existing_matches(directory: int, filename: str, content: bytes) -> bool:
-    try:
-        descriptor = os.open(
-            filename, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory
-        )
-    except FileNotFoundError:
-        return False
-    with os.fdopen(descriptor, "rb") as stream:
-        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
-            raise ValueError("Observation artifact must be a regular file")
-        if stream.read(MAX_OBSERVATION_BYTES + 1) != content:
-            raise ValueError("Observation artifact content changed")
-    return True
