@@ -22,6 +22,8 @@ from pathlib import Path
 from tests.agentd.test_product_journey import (
     PtySession,
     _chunk,
+    _decision_messages,
+    _FakeResponseIdentity,
     _sse,
     _tool_call_frames,
 )
@@ -46,7 +48,7 @@ class _DirectWorkFake:
 
     def answer(self, body: dict) -> bytes:
         self.requests.append(body)
-        messages = body.get("messages", [])
+        messages = _decision_messages(body.get("messages", []))
         has_tool_result = bool(messages) and messages[-1].get("role") == "tool"
         if not body.get("stream"):
             return json.dumps(
@@ -98,9 +100,10 @@ class _Handler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:
         length = int(self.headers.get("Content-Length", "0"))
         body = json.loads(self.rfile.read(length) or b"{}")
-        payload = self.fake.answer(body)
+        stream = bool(body.get("stream"))
+        payload = _FakeResponseIdentity.apply(self.fake.answer(body), stream=stream)
         self.send_response(200)
-        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Content-Type", "text/event-stream" if stream else "application/json")
         self.send_header("Content-Length", str(len(payload)))
         self.end_headers()
         self.wfile.write(payload)
@@ -120,6 +123,7 @@ class _FakeServer:
 
     def close(self) -> None:
         self.server.shutdown()
+        self.server.server_close()
 
 
 def _prepare_home(tmp_path: Path, base_url: str) -> tuple[Path, dict[str, str]]:
@@ -151,7 +155,7 @@ def _prepare_home(tmp_path: Path, base_url: str) -> tuple[Path, dict[str, str]]:
                         "models": [{
                             "id": "fake-k3",
                             "name": "Fake K3",
-                            "contextWindow": 8192,
+                            "contextWindow": 65536,
                             "maxTokens": 4096,
                         }],
                     }
@@ -192,6 +196,13 @@ class TestNativeWorksDirectly:
             produced = list(tmp_path.rglob("hello.txt"))
             assert produced, "write 工具未真实落盘"
             assert produced[0].read_text().strip() == "hello-rosclaw"
+            assert any(
+                message.get("role") == "tool"
+                and message.get("tool_call_id") == "call_bash"
+                and "hello-rosclaw" in str(message.get("content", ""))
+                for request in fake.fake.requests
+                for message in request.get("messages", [])
+            ), "bash 工具未返回实际文件内容"
             # 零裂变：没有 WorkOrder、没有 task execution、没有第二个
             # Pi session。
             db_path = home / "agentd" / "missions.db"
