@@ -10,6 +10,8 @@ import argparse
 import asyncio
 import json
 import os
+import re
+import sqlite3
 import sys
 from pathlib import Path
 
@@ -106,15 +108,18 @@ def cmd_status(args: argparse.Namespace) -> int:
 # ----------------------------------------------------------------------
 
 
-def _artifact_rows(args: argparse.Namespace, artifact_id: str = ""):
-    from rosclaw.agentd.mission.store import MissionStore
-
+def _artifact_rows(args: argparse.Namespace, artifact_id: str = "", *, read_only: bool = False):
     home = _home(args)
     db_path = home / "agentd" / "missions.db"
     if not db_path.exists():
         return None, []
-    store = MissionStore(db_path)
-    conn = store.connection
+    if read_only:
+        conn = sqlite3.connect(db_path.absolute().as_uri() + "?mode=ro", uri=True)
+        conn.row_factory = sqlite3.Row
+    else:
+        from rosclaw.agentd.mission.store import MissionStore
+
+        conn = MissionStore(db_path).connection
     if artifact_id:
         rows = conn.execute(
             "SELECT * FROM artifacts WHERE artifact_id = ?", (artifact_id,),
@@ -272,19 +277,60 @@ def cmd_artifact_path(args: argparse.Namespace) -> int:
 
 
 def cmd_artifact_export(args: argparse.Namespace) -> int:
-    from rosclaw.task_kernel.artifact_payload import publish_copy, read_artifact_payload
+    from rosclaw.task_kernel.artifact_payload import (
+        OWNED_SNAPSHOT,
+        publish_copy,
+        read_artifact_payload,
+    )
 
-    conn, rows = _artifact_rows(args, str(args.artifact_id))
+    schema = getattr(args, "schema", None)
+    schema_digest = getattr(args, "schema_sha256", None)
+    task_id = getattr(args, "expect_task", None)
+    revision = getattr(args, "expect_revision", None)
+    role = getattr(args, "expect_role", None)
+    typed = any(option is not None for option in (schema, schema_digest, task_id, revision, role))
+    if typed:
+        if not schema or not schema_digest or not task_id or not role or not revision or revision < 1:
+            print("ARTIFACT_SCHEMA_SCOPE_REQUIRED", file=sys.stderr)
+            return 2
+        schema_digest = schema_digest.removeprefix("sha256:")
+        if not re.fullmatch(r"[0-9a-f]{64}", schema_digest):
+            print("ARTIFACT_SCHEMA_DIGEST_INVALID", file=sys.stderr)
+            return 2
+    try:
+        conn, rows = _artifact_rows(args, str(args.artifact_id), read_only=typed)
+    except sqlite3.Error:
+        if not typed:
+            raise
+        print("ARTIFACT_LEDGER_UNAVAILABLE", file=sys.stderr)
+        return 3
     if conn is None or not rows:
+        if conn is not None:
+            conn.close()
         print(f"未知交付物 {args.artifact_id!r}（rosclaw artifact list 可查）")
         return 2
+    conn.close()
     row = rows[0]
     view = _artifact_view(row)
     source = Path(view["path"])
     try:
+        if typed:
+            from rosclaw.task_kernel.artifact_schema import (
+                MAX_ARTIFACT_BYTES,
+                validate_export_schema,
+            )
+
+            if (view["task_id"], view["revision"], view["role"]) != (task_id, revision, role):
+                raise ValueError("ARTIFACT_SCHEMA_SCOPE_MISMATCH")
+            if view["payload_storage"] != OWNED_SNAPSHOT:
+                raise ValueError("ARTIFACT_SCHEMA_SNAPSHOT_REQUIRED")
+            if view["size_bytes"] > MAX_ARTIFACT_BYTES:
+                raise ValueError("ARTIFACT_SCHEMA_PAYLOAD_TOO_LARGE")
         content = read_artifact_payload(source, str(row["sha256"]), view["size_bytes"])
+        if typed:
+            validate_export_schema(Path(schema).absolute(), schema_digest, content)
     except ValueError as exc:
-        print(str(exc))
+        print(str(exc), file=sys.stderr if typed else sys.stdout)
         return 3
     dest = Path(os.path.abspath(str(args.dest)))
     if dest.is_symlink():
@@ -300,8 +346,31 @@ def cmd_artifact_export(args: argparse.Namespace) -> int:
     except (OSError, ValueError) as exc:
         print(f"EXPORT_TARGET_REJECTED: {exc}")
         return 4
-    print(f"已导出：{dest}（{view['size_bytes']}B，{view['digest'][:19]}…）")
+    if typed:
+        print(json.dumps({
+            "artifact_id": view["artifact_id"],
+            "task_id": task_id,
+            "revision": revision,
+            "role": role,
+            "producer": view["producer"],
+            "artifact_digest": view["digest"],
+            "schema_digest": f"sha256:{schema_digest}",
+            "path": str(dest),
+        }))
+    else:
+        print(f"已导出：{dest}（{view['size_bytes']}B，{view['digest'][:19]}…）")
     return 0
+
+
+def _artifact_export_arguments(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("artifact_id")
+    parser.add_argument("dest")
+    parser.add_argument("--schema", help="Local JSON schema for this export")
+    parser.add_argument("--schema-sha256", help="Expected SHA-256 of the exact schema file")
+    parser.add_argument("--expect-task", help="Task ID recorded on the artifact")
+    parser.add_argument("--expect-revision", type=int, help="Revision recorded on the artifact")
+    parser.add_argument("--expect-role", help="Role recorded on the artifact")
+    parser.set_defaults(func=cmd_artifact_export)
 
 
 def dispatch_artifact_argv(argv: list[str]) -> int | None:
@@ -335,9 +404,7 @@ def dispatch_artifact_argv(argv: list[str]) -> int | None:
     p_open.add_argument("artifact_id")
     p_open.set_defaults(func=cmd_artifact_open)
     p_export = sub.add_parser("export", help="导出交付物到指定路径")
-    p_export.add_argument("artifact_id")
-    p_export.add_argument("dest")
-    p_export.set_defaults(func=cmd_artifact_export)
+    _artifact_export_arguments(p_export)
     args = parser.parse_args(argv[1:])
     # --home 由 _home(args) 统一解析（env ROSCLAW_HOME 回落）。
     return args.func(args)
@@ -972,9 +1039,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_ao.add_argument("artifact_id")
     p_ao.set_defaults(func=cmd_artifact_open)
     p_ae = art_sub.add_parser("export", help="导出交付物到指定路径")
-    p_ae.add_argument("artifact_id")
-    p_ae.add_argument("dest")
-    p_ae.set_defaults(func=cmd_artifact_export)
+    _artifact_export_arguments(p_ae)
 
     return parser
 
@@ -1042,9 +1107,7 @@ def add_agent_subparsers(subparsers) -> None:
     p_ao.add_argument("artifact_id")
     p_ao.set_defaults(func=cmd_artifact_open)
     p_ae = art_sub.add_parser("export", help="导出交付物到指定路径")
-    p_ae.add_argument("artifact_id")
-    p_ae.add_argument("dest")
-    p_ae.set_defaults(func=cmd_artifact_export)
+    _artifact_export_arguments(p_ae)
 
     p_chat = subparsers.add_parser("chat", help="chat with the Native Agent")
     # 十一审 PR-D：rosclaw chat [PATH]——Project workspace 一等状态。

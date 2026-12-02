@@ -24,7 +24,12 @@ from pathlib import Path
 import pytest
 
 
-def _make_artifact(home: Path) -> tuple[str, Path, str]:
+def _make_artifact(
+    home: Path,
+    *,
+    content: bytes = b"rosclaw-0901-artifact-payload" * 8,
+    producer: str = "kernel:test",
+) -> tuple[str, Path, str]:
     """在 tmp home 建一个真实 artifact（落盘账本——CLI subprocess
     读的是 home/agentd/missions.db）。"""
     import sqlite3
@@ -48,10 +53,10 @@ def _make_artifact(home: Path) -> tuple[str, Path, str]:
     )
     task_id = str(bound["task_id"])
     payload = home / "demo.bin"
-    payload.write_bytes(b"rosclaw-0901-artifact-payload" * 8)
+    payload.write_bytes(content)
     record = kernel.register_artifact(
         task_id=task_id, path=str(payload), media_type="application/octet-stream",
-        producer="kernel:test", metadata={"role": "report"},
+        producer=producer, metadata={"role": "report"},
     )
     conn.commit()
     conn.close()
@@ -67,6 +72,147 @@ def _run(home: Path, *argv: str) -> subprocess.CompletedProcess:
         capture_output=True, text=True, timeout=60,
         env={**os.environ, "ROSCLAW_HOME": str(home)},
     )
+
+
+@pytest.fixture
+def typed_artifact(tmp_path):
+    content = b'{"report":"original"}\n'
+    artifact_id, source, _ = _make_artifact(
+        tmp_path, content=content, producer="model:rosclaw_artifact_register",
+    )
+    shown = json.loads(_run(tmp_path, "artifact", "show", artifact_id, "--json").stdout)
+    schema = tmp_path / "schema.json"
+    schema.write_bytes(
+        b'{"type":"object","required":["report"],"properties":{"report":{"type":"string"}},'
+        b'"additionalProperties":false}'
+    )
+    options = {
+        "--schema": str(schema),
+        "--schema-sha256": hashlib.sha256(schema.read_bytes()).hexdigest(),
+        "--expect-task": shown["task_id"],
+        "--expect-revision": str(shown["revision"]),
+        "--expect-role": shown["role"],
+    }
+    dest = tmp_path / "out" / "report.json"
+    return artifact_id, source, Path(shown["path"]), schema, content, options, dest
+
+
+def _typed_export(home, artifact_id, dest, options):
+    return _run(home, "artifact", "export", artifact_id, str(dest),
+                *(part for option in options.items() for part in option))
+
+
+def test_typed_export_binds_ledger_scope_and_exact_schema_bytes(tmp_path, typed_artifact):
+    artifact_id, source, snapshot, _, content, opts, dest = typed_artifact
+    source.write_bytes(b'{"report":"changed!"}\n')
+    db_path = tmp_path / "agentd" / "missions.db"
+    before = db_path.read_bytes()
+    result = _typed_export(tmp_path, artifact_id, dest, opts)
+    assert result.returncode == 0, result.stderr
+    receipt = json.loads(result.stdout)
+    assert receipt == {
+        "artifact_id": artifact_id,
+        "task_id": opts["--expect-task"],
+        "revision": 1,
+        "role": "report",
+        "producer": "model:rosclaw_artifact_register",
+        "artifact_digest": "sha256:" + hashlib.sha256(content).hexdigest(),
+        "schema_digest": "sha256:" + opts["--schema-sha256"],
+        "path": str(dest),
+    }
+    assert dest.read_bytes() == content == snapshot.read_bytes()
+    assert not dest.samefile(snapshot)
+    assert db_path.read_bytes() == before
+
+
+@pytest.mark.parametrize(
+    ("field", "other"),
+    [("--expect-task", "other-task"), ("--expect-revision", "2"), ("--expect-role", "diagnostic")],
+)
+def test_typed_export_rejects_scope_mismatch_before_destination(tmp_path, typed_artifact, field, other):
+    artifact_id, _, _, _, _, opts, dest = typed_artifact
+    result = _typed_export(tmp_path, artifact_id, dest, {**opts, field: other})
+    assert result.returncode == 3
+    assert "ARTIFACT_SCHEMA_SCOPE_MISMATCH" in result.stderr
+    assert not dest.parent.exists()
+
+
+@pytest.mark.parametrize(
+    ("change", "code"),
+    [
+        ("schema-drift", "ARTIFACT_SCHEMA_DIGEST_MISMATCH"),
+        ("schema-invalid", "ARTIFACT_SCHEMA_INVALID"),
+        ("remote-ref", "ARTIFACT_SCHEMA_UNSUPPORTED"),
+        ("not-matching", "ARTIFACT_SCHEMA_VALIDATION_FAILED"),
+        ("snapshot-drift", "ARTIFACT_PAYLOAD_CHANGED"),
+        ("symlink", "ARTIFACT_SCHEMA_UNAVAILABLE"),
+        ("parent-symlink", "ARTIFACT_SCHEMA_UNAVAILABLE"),
+        ("fifo", "ARTIFACT_SCHEMA_UNAVAILABLE"),
+        ("schema-limit", "ARTIFACT_SCHEMA_TOO_LARGE"),
+        ("partial", "ARTIFACT_SCHEMA_SCOPE_REQUIRED"),
+    ],
+)
+def test_typed_export_rejects_changed_or_unsafe_evidence_before_destination(
+    tmp_path, typed_artifact, change, code,
+):
+    artifact_id, _, snapshot, schema, content, opts, dest = typed_artifact
+    if change == "schema-drift":
+        schema.write_bytes(schema.read_bytes().replace(b"report", b"hidden"))
+    elif change in {"schema-invalid", "remote-ref", "not-matching"}:
+        schema.write_bytes({
+            "schema-invalid": b'{"type":"object","type":"object"}',
+            "remote-ref": b'{"properties":{"report":{"$ref":"https://invalid.example/s.json"}}}',
+            "not-matching": b'{"type":"object","required":["secret-key"]}',
+        }[change])
+        opts["--schema-sha256"] = hashlib.sha256(schema.read_bytes()).hexdigest()
+    elif change == "snapshot-drift":
+        snapshot.chmod(0o600)
+        snapshot.write_bytes(content.replace(b"original", b"modified"))
+    elif change == "symlink":
+        origin = schema.with_name("schema-origin.json")
+        schema.rename(origin)
+        schema.symlink_to(origin)
+    elif change == "parent-symlink":
+        alias = tmp_path / "alias"
+        alias.symlink_to(tmp_path, target_is_directory=True)
+        opts["--schema"] = str(alias / schema.name)
+    elif change == "fifo":
+        import os
+
+        schema.unlink()
+        os.mkfifo(schema)
+    elif change == "schema-limit":
+        schema.write_bytes(b" " * (64 * 1024 + 1))
+    else:
+        del opts["--schema-sha256"]
+    before = (tmp_path / "agentd" / "missions.db").read_bytes()
+    result = _typed_export(tmp_path, artifact_id, dest, opts)
+    assert result.returncode == (2 if change == "partial" else 3), result
+    assert code in result.stderr, result
+    assert "secret-key" not in result.stderr
+    assert not dest.parent.exists()
+    assert (tmp_path / "agentd" / "missions.db").read_bytes() == before
+
+
+def test_typed_export_requires_owned_snapshot_and_bounded_payload(tmp_path, typed_artifact):
+    import sqlite3
+    from contextlib import closing
+
+    artifact_id, source, _, _, _, opts, dest = typed_artifact
+    db_path = tmp_path / "agentd" / "missions.db"
+    with closing(sqlite3.connect(db_path)) as conn, conn:
+        conn.execute(
+            "UPDATE artifacts SET path = ?, metadata_json = ? WHERE artifact_id = ?",
+            (str(source), '{"role":"report"}', artifact_id),
+        )
+    result = _typed_export(tmp_path, artifact_id, dest, opts)
+    assert result.returncode == 3 and "ARTIFACT_SCHEMA_SNAPSHOT_REQUIRED" in result.stderr
+    oversized_id, _, _ = _make_artifact(tmp_path, content=b" " * (256 * 1024 + 1))
+    shown = json.loads(_run(tmp_path, "artifact", "show", oversized_id, "--json").stdout)
+    opts["--expect-task"] = shown["task_id"]
+    result = _typed_export(tmp_path, oversized_id, dest, opts)
+    assert result.returncode == 3 and "ARTIFACT_SCHEMA_PAYLOAD_TOO_LARGE" in result.stderr
+    assert not dest.parent.exists()
 
 
 class TestArtifactCliReachable:
