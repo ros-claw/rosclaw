@@ -12,7 +12,7 @@ import {
 	ModelRuntime,
 	SessionManager,
 	SettingsManager,
-	type AgentSessionRuntime,
+	AgentSessionRuntime,
 } from "@earendil-works/pi-coding-agent";
 import { resourcePolicy, trustFilterContextFiles } from "../../extension/resource-policy.js";
 import { verifyBundledSkills } from "../../extension/bundled-skills.js";
@@ -40,6 +40,7 @@ import { buildInspectTool } from "../../tools/inspect.js";
 
 import { buildReadOnlyTaskTools } from "../../tools/task-read.js";
 import { buildStatusTool } from "../../tools/status.js";
+import { managePiTranscript, TranscriptWriter } from "./transcript-writer.js";
 
 export interface RosclawRuntimeOptions {
 	cwd: string;
@@ -52,6 +53,7 @@ export interface RosclawRuntimeOptions {
 	missionId?: string;
 	/** NA-FIX-2：--resume/--continue 打开的既有 session（否则新建）。 */
 	sessionManager?: import("@earendil-works/pi-coding-agent").SessionManager;
+	transcriptWriter?: TranscriptWriter;
 	/** WP-P0-3：本次启动是恢复——session_start 展示 Resume Report。 */
 	resumed?: boolean;
 	/** 十一审 PR-D：Workspace 一等状态。 */
@@ -89,6 +91,10 @@ export interface RosclawRuntime {
 export async function createRosclawRuntime(
 	options: RosclawRuntimeOptions,
 ): Promise<RosclawRuntime> {
+	if (typeof AgentSessionRuntime.prototype.setBeforeSessionFileWrite !== "function") {
+		throw new Error("NATIVE_TRANSCRIPT_PATCH_REQUIRED");
+	}
+	const writer = options.transcriptWriter ?? new TranscriptWriter();
 	let operationWatcher: import("../../native/operation-watcher.js").OperationWatcher | undefined;
 	const active = new ActiveSessionContext({
 		sessionId: "",
@@ -151,6 +157,7 @@ export async function createRosclawRuntime(
 
 	const runtime = await createAgentSessionRuntime(
 		async ({ cwd, sessionManager, sessionStartEvent }) => {
+			writer.claimSession(sessionManager);
 			const services = await createAgentSessionServices({
 				cwd,
 				agentDir,
@@ -334,7 +341,11 @@ export async function createRosclawRuntime(
 				options.sessionManager ??
 				SessionManager.create(options.cwd, `${agentDir}/sessions`),
 		},
-	);
+	).catch((err) => {
+		writer.releaseExcept();
+		throw err;
+	});
+	managePiTranscript(runtime, writer);
 	return { runtime, active, coordinator, leaseManager, settleOperations: async () => {
 		if (!operationWatcher) throw new Error("Native OperationWatcher is not bound");
 		await operationWatcher.settle(runtime.session);

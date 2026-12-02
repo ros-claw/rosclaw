@@ -20,6 +20,8 @@ import type {
 	NativeHarnessBackend,
 } from "../port.js";
 import { PiHarnessSession } from "./pi-session-adapter.js";
+import { openPiSession } from "./pi-sessions.js";
+import { TranscriptWriter } from "./transcript-writer.js";
 
 export const PI_BACKEND_ID = "pi";
 
@@ -88,10 +90,7 @@ export function createPiBackend(): NativeHarnessBackend {
 			});
 			// RosclawRuntime.runtime = AgentSessionRuntime → .session 才是
 			// AgentSession（与 main.ts 的 runtime.session 同一对象）。
-			const session = (runtime as unknown as {
-				runtime: { session: import("@earendil-works/pi-coding-agent").AgentSession };
-			}).runtime.session;
-			return new PiHarnessSession(session, options.cwd);
+			return new PiHarnessSession(runtime.runtime.session, options.cwd, runtime.runtime.dispose);
 		},
 		async resume(ref: HarnessSessionRef): Promise<HarnessSession> {
 			if (ref.backendId !== PI_BACKEND_ID) {
@@ -99,7 +98,6 @@ export function createPiBackend(): NativeHarnessBackend {
 					`HARNESS_SESSION_LOST: backend ${ref.backendId} 的 session 不能由 pi resume`,
 				);
 			}
-			const { SessionManager } = await import("@earendil-works/pi-coding-agent");
 			const rosclawHome = `${process.env.ROSCLAW_HOME ?? `${process.env.HOME}/.rosclaw`}`;
 			const sessionDir = `${rosclawHome}/agent/sessions`;
 			// nativeRef（session id）→ 真实路径（精确 ID/唯一前缀——
@@ -112,26 +110,27 @@ export function createPiBackend(): NativeHarnessBackend {
 					`HARNESS_SESSION_LOST: session ${ref.nativeRef} ${hit.error}`,
 				);
 			}
-			const opened = SessionManager.open(hit.path, sessionDir);
-			const runtime = await (await import("./pi-runtime.js")).createRosclawRuntime({
-				cwd: opened.getCwd() ?? process.cwd(),
-				rosclawHome,
-				profile: "developer",
-				version: "0.0.0",
-				taskContext: (await import("../../native/active-task-context.js"))
-					.resolveTaskContext({
-						rosclawHome,
-						cwd: opened.getCwd() ?? process.cwd(),
-						mode: "SIMULATION",
-						resumedWorkspace: opened.getCwd() ?? undefined,
-					}) as never,
-				sessionManager: opened,
-				resumed: true,
-			});
-			const session = (runtime as unknown as {
-				runtime: { session: import("@earendil-works/pi-coding-agent").AgentSession };
-			}).runtime.session;
-			return new PiHarnessSession(session, opened.getCwd() ?? "");
+			const { createRosclawRuntime } = await import("./pi-runtime.js");
+			const { resolveTaskContext } = await import("../../native/active-task-context.js");
+			const transcriptWriter = new TranscriptWriter();
+			try {
+				const opened = openPiSession(hit.path, sessionDir, transcriptWriter);
+				const cwd = opened.getCwd();
+				const { runtime } = await createRosclawRuntime({
+					cwd,
+					rosclawHome,
+					profile: "developer",
+					version: "0.0.0",
+					taskContext: resolveTaskContext({ rosclawHome, cwd, mode: "SIMULATION", resumedWorkspace: cwd }),
+					sessionManager: opened,
+					transcriptWriter,
+					resumed: true,
+				});
+				return new PiHarnessSession(runtime.session, cwd, runtime.dispose);
+			} catch (err) {
+				transcriptWriter.releaseExcept();
+				throw err;
+			}
 		},
 	};
 }
