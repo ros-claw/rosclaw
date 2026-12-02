@@ -10,11 +10,11 @@
 | T02 | stdio MCP 的 SHADOW、REAL 和待确认任务由宿主监督。短等待与工具等待取消保留原动作。查询为纯读，App、CLI 和 Native 的同步等待显式续租。宿主退出清理自己创建的 Session，拒绝迟到续租。 | HTTP 和 SSE 的 REAL 入口要求同步等待覆盖整个动作期限。实际宿主长时间延迟和所有代次切换待验。 |
 | T03 | 已签名的决定、动作受理和 permit 消费使用同一 ledger 事务，提交后才排队。授权读取可跨 daemon 代次对账，重复 MCP 确认只查询原动作。审批卡展示已绑定的总期限和验证时限。 | 已覆盖写入失败、持久化后未排队、派发后丢 ACK、终态落库前中断、迟到决定和过期新申请。独立的排队、执行和总预算 schema 仍待完成。 |
 | T04 | 独立 adapter 候选保留 `limo.navigation.v2`。缺省 readiness 引用在准备审批时采集。ROS1 worker 派发前检查扫描、里程计与 map 到 base_link 共同时间，并在结果中记录源时间。 | 车载 Melodic 的内存 TF 验证通过。正式安装仍需要锁定 adapter 的受信 Pack，完整时钟代次、配置变化与硬件联调仍待验。 |
-| T05 | 移植通用导航、心跳活性、紧凑协议 JSON、ROS 版本和动作类型识别、LeRobot 映射与 CLI 诊断。 | 完整 ROS transport deadline 与 Humble 兼容镜像仍在队列。 |
+| T05 | 移植通用导航、心跳活性、紧凑协议 JSON、ROS 版本和动作类型识别、LeRobot 映射与 CLI 诊断。ROSBridge RPC 对连接、发送和回包共用一个期限。已写入但回执结果未知时保留原请求 ID。 | 已验证 DNS 模拟阻塞、实际 socket 写阻塞和响应丢失。旧 Humble 镜像在读取 action 类型时退出 rosapi，修复镜像返回真实类型并继续提供服务。未带来可信类型证据的图发现仍保留未知。 |
 | T08 | 已安装 wheel 经 stdio 和 Unix socket 单次派发 SHADOW。车载 ARM 通过读取服务与 Pack 状态，操作员 Broker 已启动。 | 本机串口权限修复需 OS 管理员认证，生产 Pack 候选需发布方签名。设备导航未启动，实际移动与停机测量待执行。 |
 | T12 | 复查 86 个 PR 的精确 head/base、四个已包含 head 及 main 保护规则。首批吸收已测试的补丁，修复 Native 启动隔离诊断和旅程失败证据。手动运行候选远端 CI。 | [PR 处置表](pr-resolution.csv)记录吸收范围与提交。正式整合和发布需要当前候选通过所需工作流。 |
-| T06、T09 | Python `HarnessClient` 与 MCP 共用 daemon 动作、审批、取消、停止和回执。通过本地 Unix socket 的 SHADOW、REAL Broker 夹具证明两者合同一致。stdio harness 有九项基础工具和两项审批工具。默认 wheel 使用核心依赖，`[sim]`、`[native]` 可选。 | App 和 Native 继续经 `DaemonClient` 使用原有会话与工作流。实际宿主模型旅程与真机任务待验。 |
-| T10 | 移植 #740 的 Practice writer 生命周期。Receipt 索引和 dashboard JSONL 使用有界后台队列。显式急停在分发后写入认证 ledger，记录失败和驱动反馈分别返回。 | 200 ms 文件 I/O 注入、部分写入和队列压力已验证。Legacy Practice 摄取和关停类停止的单独 ledger 记录仍待完善。 |
+| T06、T09 | Python `HarnessClient` 与 MCP 共用 daemon 动作、审批、取消、停止和回执。通过本地 Unix socket 的 SHADOW、REAL Broker 夹具证明两者合同一致。stdio harness 有九项基础工具和两项审批工具。默认 wheel 使用核心依赖，`[sim]`、`[native]` 可选。Native wheel 升级按完整 JS 内容选择运行时，并核对实际启动入口的构建戳。 | 隐藏源码后的同一 venv 升级验证了 Native 新启动与旧会话继续。相同候选 wheel 的最小安装验证了工具发现及缺少 Native extra 时的安装指引。宿主模型加真机的组合仍待验。 |
+| T10 | 移植 #740 的 Practice writer 生命周期。Receipt 索引、dashboard JSONL 和 `receipt.json` 副本使用有界后台队列。副本在终态 ledger 提交后生成，待导出字段和已存在的证据引用独立。显式急停在分发后写入认证 ledger。 | 文件写入阻塞与部分 ENOSPC 注入后，终态仍可读，急停仍到达夹具驱动。副本队列在进程内，崩溃可能丢失未导出的副本，已提交 ledger 仍可查证。关停类停止的单独 ledger 记录仍待完善。 |
 | T11 | 同一机器人技能生成 Codex 和 Claude 各自的 manifest 与 MCP 配置。实际 Codex CLI 读到插件和工具，Claude CLI 通过 manifest 检查，独立安装的 Pi 1.7.0 通过 stdio 找到同样的 11 项工具。 | Claude、Codex、Pi 的模型与 Limo REAL 旅程，以及 MCP Tasks 扩展待验。 |
 | T07、T13 | 继续使用现有按单个动作签名的授权。回滚脚本在独立目录中通过外部测试签名和内容校验，拒绝篡改后，切回完整的上一版本并保留失败版本。 | 范围授权、真机 A/B、停止包络、正式发布与现场回滚演练待验。 |
 
