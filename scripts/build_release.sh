@@ -168,7 +168,7 @@ if not _upstream_lock.exists():
 if _upstream_lock.exists():
     _lock = json.loads(_upstream_lock.read_text())
     info["pi_version"] = str(_lock.get("package_version", ""))
-    info["pi_commit"] = str(_lock.get("source_commit", ""))
+    info["pi_commit"] = str(_lock.get("source_commit") or "")
 for pkg in ("rosclaw-tui", "rosclaw-agent"):
     pkg_dir = stage / "packages" / pkg
     lock = pkg_dir / "package-lock.json"
