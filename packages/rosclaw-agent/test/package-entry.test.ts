@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
 
@@ -19,9 +19,18 @@ test("pi dependencies are exactly pinned (no ^ ranges)", () => {
 		assert.ok(!version.startsWith("^") && !version.startsWith("~"), `${name} must be exact-pinned`);
 		assert.equal(version, PI_PIN, `${name} must be ${PI_PIN}`);
 	}
-	for (const version of Object.values(pkg.overrides)) {
-		assert.equal(version, PI_PIN);
+	for (const name of Object.keys(pkg.dependencies)) {
+		assert.equal(new Map(Object.entries(pkg.overrides)).get(name), PI_PIN);
 	}
+});
+
+test("cross-spawn uses the patched 7.1.2 release in the installed closure", () => {
+	assert.equal(new Map(Object.entries(pkg.overrides)).get("cross-spawn"), "7.1.2");
+	const lock = JSON.parse(readFileSync(join(import.meta.dirname, "..", "..", "package-lock.json"), "utf8"));
+	const resolved = Object.entries(lock.packages as Record<string, { version?: string }>)
+		.filter(([path]) => path.endsWith("/cross-spawn"));
+	assert.ok(resolved.length > 0);
+	for (const [path, dependency] of resolved) assert.equal(dependency.version, "7.1.2", path);
 });
 
 test("node engine floor matches Pi requirement", () => {
