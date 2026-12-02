@@ -282,6 +282,7 @@ jobs:
       - name: Run simulation harness with real offscreen rendering
         env:
           ROSCLAW_REQUIRE_OSMESA: ${{ runner.os == 'Linux' && '1' || '0' }}
+          ROSCLAW_REQUIRE_VISION_RENDER: '1'
         run: >-
           pytest
           tests/sim

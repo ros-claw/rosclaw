@@ -2,6 +2,7 @@
 
 import copy
 import json
+import os
 import sys
 from types import SimpleNamespace
 
@@ -37,6 +38,8 @@ def observations(tmp_path_factory):
                 ).values
             except ValueError as exc:
                 if str(exc).startswith("SIM_RENDER_UNAVAILABLE"):
+                    if os.environ.get("ROSCLAW_REQUIRE_VISION_RENDER") == "1":
+                        pytest.fail(f"INFRASTRUCTURE_FAILURE: {exc}")
                     pytest.skip(str(exc))
                 raise
             seg_ref = observed["camera_segmentation:" + camera]["observation_manifest_ref"]
