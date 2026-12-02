@@ -6,10 +6,14 @@ rosclaw-agent dist 入口，不能经 cli（循环 import）。
 
 from __future__ import annotations
 
+import hashlib
 import os
 import shutil
 import subprocess
 from pathlib import Path
+
+_ENTRY = Path("dist/src/main.js")
+_STAGE_METADATA = ("package.json", "package-lock.json")
 
 
 class JsRuntimeBootstrapError(RuntimeError):
@@ -64,7 +68,7 @@ def _wheel_embedded_entry(pkg: str, *, package_root: Path | None = None) -> str 
     """W11 §15.1：wheel 内嵌 JS（rosclaw/js_stage/<pkg>/dist/src/
     main.js——共同 staging 产物，与离线 tar 同一构建输入）。"""
     root = package_root if package_root is not None else _wheel_package_root()
-    entry = root / "js_stage" / pkg / "dist" / "src" / "main.js"
+    entry = root / "js_stage" / pkg / _ENTRY
     return str(entry) if entry.exists() else None
 
 
@@ -76,8 +80,8 @@ def _wheel_embedded_entry(pkg: str, *, package_root: Path | None = None) -> str 
 # （Cannot find package '@earendil-works/pi-coding-agent'）。
 # 修复：首跑把嵌入 package.json/lock/dist 复制到用户态运行时根，
 # npm ci --omit=dev 装生产依赖（Node 模块解析沿 main.js 向上找
-# node_modules——dist 与 node_modules 必须同根）。幂等靠 lock
-# digest 标记；失败诚实报错带手动命令（不静默返回 broken entry）。
+# node_modules——dist 与 node_modules 必须同根）。缓存按完整 staging
+# 内容寻址：依赖锁未变化时，升级也必须加载当前 wheel 内的 JS。
 
 
 def _js_runtime_base() -> Path:
@@ -87,13 +91,24 @@ def _js_runtime_base() -> Path:
     return Path.home() / ".rosclaw" / "js-runtime"
 
 
-def _embedded_lock_digest(pkg: str, package_root: Path) -> str:
-    import hashlib
+def _runtime_root(pkg: str, stage: Path) -> Path:
+    files = [stage / name for name in _STAGE_METADATA]
+    for directory in ("dist", "patches"):
+        files.extend(p for p in (stage / directory).rglob("*") if p.is_file())
+    digest = hashlib.sha256()
+    for path in sorted(files):
+        digest.update(path.relative_to(stage).as_posix().encode())
+        digest.update(b"\0")
+        digest.update(hashlib.sha256(path.read_bytes()).digest())
+    return _js_runtime_base() / pkg / digest.hexdigest()
 
-    lock = package_root / "js_stage" / pkg / "package-lock.json"
-    if not lock.exists():
-        return ""
-    return hashlib.sha256(lock.read_bytes()).hexdigest()
+
+def _runtime_ready(root: Path) -> bool:
+    return (
+        (root / ".ready").is_file()
+        and (root / "node_modules").is_dir()
+        and (root / _ENTRY).is_file()
+    )
 
 
 def js_runtime_state(pkg: str) -> dict:
@@ -103,17 +118,11 @@ def js_runtime_state(pkg: str) -> dict:
     npm（联网装依赖只能发生在用户发起 chat 的时刻）。
     """
     package_root = _wheel_package_root()
-    embedded = (package_root / "js_stage" / pkg / "dist" / "src" / "main.js").exists()
-    root = _js_runtime_base() / pkg
-    marker = root / ".lock-digest"
-    bootstrapped = (
-        embedded
-        and marker.exists()
-        and marker.read_text(encoding="utf-8").strip()
-        == _embedded_lock_digest(pkg, package_root)
-        and (root / "node_modules").is_dir()
-        and (root / "dist" / "src" / "main.js").exists()
-    )
+    stage = package_root / "js_stage" / pkg
+    embedded = (stage / _ENTRY).is_file()
+    complete = embedded and all((stage / name).is_file() for name in _STAGE_METADATA)
+    root = _runtime_root(pkg, stage) if complete else _js_runtime_base() / pkg
+    bootstrapped = complete and _runtime_ready(root)
     return {
         "embedded": embedded,
         "bootstrapped": bootstrapped,
@@ -130,26 +139,19 @@ def ensure_js_runtime(
 ) -> Path:
     """保证 wheel 安装布局的 JS 依赖闭包可用，返回运行时根。
 
-    幂等：lock digest + node_modules + entry 齐 → 直接复用。
+    幂等：同一 staging 内容成功 bootstrap → 直接复用。
     失败抛 JsRuntimeBootstrapError（原因 + 手动命令指引）。
     npm_runner：测试注入（cmd, cwd) -> CompletedProcess。
     """
     package_root = package_root or _wheel_package_root()
     stage = package_root / "js_stage" / pkg
-    if not (stage / "dist" / "src" / "main.js").exists():
+    if any(not (stage / name).is_file() for name in (*_STAGE_METADATA, _ENTRY)):
         raise JsRuntimeBootstrapError(
             f"JS_RUNTIME_BOOTSTRAP_FAILED: wheel 内无 {pkg} 嵌入 JS"
-            f"（{stage} 不存在）——安装不完整，请重装 rosclaw"
+            f"（{stage} 缺少必要文件）——安装不完整，请重装 rosclaw"
         )
-    root = _js_runtime_base() / pkg
-    digest = _embedded_lock_digest(pkg, package_root)
-    marker = root / ".lock-digest"
-    if (
-        marker.exists()
-        and marker.read_text(encoding="utf-8").strip() == digest
-        and (root / "node_modules").is_dir()
-        and (root / "dist" / "src" / "main.js").exists()
-    ):
+    root = _runtime_root(pkg, stage)
+    if _runtime_ready(root):
         return root
 
     import filelock
@@ -157,14 +159,11 @@ def ensure_js_runtime(
     root.mkdir(parents=True, exist_ok=True)
     with filelock.FileLock(str(root / ".bootstrap.lock"), timeout=300):
         # 拿锁后重查（并发 bootstrap 只跑一次）。
-        if (
-            marker.exists()
-            and marker.read_text(encoding="utf-8").strip() == digest
-            and (root / "node_modules").is_dir()
-            and (root / "dist" / "src" / "main.js").exists()
-        ):
+        if _runtime_ready(root):
             return root
-        for name in ("package.json", "package-lock.json"):
+        marker = root / ".ready"
+        marker.unlink(missing_ok=True)
+        for name in _STAGE_METADATA:
             shutil.copy2(stage / name, root / name)
         # postinstall 补丁器是运行时依赖（package.json postinstall
         # 指向 patches/——缺它 npm ci 即死，G-1a 实证）。
@@ -199,7 +198,7 @@ def ensure_js_runtime(
                 f"{result.returncode}（{tail}）——可手动重试："
                 f"cd {root} && npm ci --omit=dev"
             )
-        marker.write_text(digest, encoding="utf-8")
+        marker.touch()
     return root
 
 
@@ -222,18 +221,18 @@ def package_entry(
     if entry_env:
         return entry_env
     repo_entry = (
-        Path(__file__).resolve().parents[3] / "packages" / pkg / "dist" / "src" / "main.js"
+        Path(__file__).resolve().parents[3] / "packages" / pkg / _ENTRY
     )
     if repo_entry.exists():
         return str(repo_entry)
     root = _install_prefix_root()
     if root is not None:
-        installed = root / "packages" / pkg / "dist" / "src" / "main.js"
+        installed = root / "packages" / pkg / _ENTRY
         if installed.exists():
             return str(installed)
     if bootstrap and _wheel_embedded_entry(pkg):
         runtime_root = ensure_js_runtime(pkg, npm_runner=npm_runner)
-        return str(runtime_root / "dist" / "src" / "main.js")
+        return str(runtime_root / _ENTRY)
     return _wheel_embedded_entry(pkg)
 
 

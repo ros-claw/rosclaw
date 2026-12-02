@@ -73,6 +73,51 @@ class TestCollectDiagnostics:
             })
         assert "INSTALLATION_VERSION_MISMATCH" in str(exc.value)
 
+    def test_installed_wheel_diagnostics_resolve_the_embedded_entry(self, tmp_path, monkeypatch):
+        from rosclaw import version_diag
+        from rosclaw.agentd import pi_entry
+
+        package_root = tmp_path / "env" / "site-packages" / "rosclaw"
+        pkg = package_root / "js_stage" / "rosclaw-agent"
+        entry = pkg / "dist" / "src" / "main.js"
+        entry.parent.mkdir(parents=True)
+        entry.write_text("// Native entry")
+        (pkg / "dist" / "build-stamp.json").write_text('{"commit":"embedded-commit"}')
+        (package_root / "_build_stamp.json").write_text('{"commit":"embedded-commit"}')
+        monkeypatch.delenv("ROSCLAW_AGENT_ENTRY", raising=False)
+        monkeypatch.setenv("ROSCLAW_JS_RUNTIME_ROOT", str(tmp_path / "runtime"))
+        monkeypatch.setattr(pi_entry, "__file__", str(package_root / "agentd" / "pi_entry.py"))
+        monkeypatch.setattr(version_diag, "_pkg_root", lambda: package_root)
+
+        diag = version_diag.collect_diagnostics(home=tmp_path)
+        assert diag["ts_dist"]["entry"] == str(entry)
+        assert diag["ts_dist"]["commit"] == "embedded-commit"
+        assert diag["mixed_build"] is False
+        assert not (tmp_path / "runtime").exists()
+
+    def test_chat_rejects_the_actual_runtime_entry_with_the_wrong_stamp(
+        self, tmp_path, monkeypatch, capsys
+    ):
+        from argparse import Namespace
+
+        from rosclaw import version_diag
+        from rosclaw.agentd import cli
+
+        entry = tmp_path / "cache" / "dist" / "src" / "main.js"
+        entry.parent.mkdir(parents=True)
+        entry.write_text("// stale Native entry")
+        (entry.parents[1] / "build-stamp.json").write_text('{"commit":"old-commit"}')
+        monkeypatch.setattr(cli, "_find_pi_agent_entry", lambda **_opts: ("node", str(entry)))
+        monkeypatch.setattr(version_diag, "is_stamped_install", lambda: True)
+        monkeypatch.setattr(version_diag, "wheel_commit", lambda: "new-commit")
+        monkeypatch.setattr(
+            "rosclaw.firstboot.os_isolation.probe_and_persist",
+            lambda _home: pytest.fail("chat must reject the mismatch before service startup"),
+        )
+
+        assert cli._chat_pi(tmp_path, Namespace()) == 2
+        assert "INSTALLATION_VERSION_MISMATCH" in capsys.readouterr().err
+
 
 class TestVersionCli:
     def test_version_diagnostic_json(self, tmp_path: Path, capsys) -> None:

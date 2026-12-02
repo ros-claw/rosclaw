@@ -17,6 +17,7 @@
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import subprocess
 from pathlib import Path
@@ -72,7 +73,7 @@ class TestBootstrap:
     def test_first_run_bootstraps_and_resolves_runtime_entry(self, fake_wheel):
         npm = _fake_npm_ok(fake_wheel["runtime_root"])
         root = pi_entry.ensure_js_runtime("rosclaw-agent", npm_runner=npm)
-        assert root == fake_wheel["runtime_root"] / "rosclaw-agent"
+        assert root.parent == fake_wheel["runtime_root"] / "rosclaw-agent"
         assert len(npm.calls) == 1, "首跑必须跑一次 npm ci"
         assert npm.calls[0][0].endswith("npm") and npm.calls[0][1] == "ci"
         assert (root / "node_modules").is_dir()
@@ -94,6 +95,46 @@ class TestBootstrap:
         (fake_wheel["stage"] / "package-lock.json").write_text('{"v": 2}')
         pi_entry.ensure_js_runtime("rosclaw-agent", npm_runner=npm)
         assert len(npm.calls) == 2, "升级（lock 变化）必须重新 bootstrap"
+
+    def test_upgrade_replaces_a_legacy_runtime_with_the_same_lock(self, fake_wheel):
+        stage = fake_wheel["stage"]
+        lock_digest = hashlib.sha256((stage / "package-lock.json").read_bytes()).hexdigest()
+        legacy = fake_wheel["runtime_root"] / "rosclaw-agent"
+        legacy_entry = legacy / "dist" / "src" / "main.js"
+        legacy_entry.parent.mkdir(parents=True)
+        legacy_entry.write_text("// old release")
+        (legacy / "node_modules").mkdir()
+        (legacy / ".lock-digest").write_text(lock_digest)
+
+        assert pi_entry.js_runtime_state("rosclaw-agent")["needs_bootstrap"]
+        npm = _fake_npm_ok(fake_wheel["runtime_root"])
+        root = pi_entry.ensure_js_runtime("rosclaw-agent", npm_runner=npm)
+        assert (root / "dist" / "src" / "main.js").read_bytes() == (
+            stage / "dist" / "src" / "main.js"
+        ).read_bytes()
+        assert len(npm.calls) == 1
+        assert legacy_entry.read_text() == "// old release"
+        state = pi_entry.js_runtime_state("rosclaw-agent")
+        assert state["bootstrapped"]
+        assert state["runtime_root"] == str(root)
+
+    @pytest.mark.parametrize(
+        "asset", ["package.json", "dist/src/main.js", "patches/apply-upstream-patches.mjs"]
+    )
+    def test_unchanged_lock_does_not_reuse_changed_runtime_assets(self, fake_wheel, asset):
+        npm = _fake_npm_ok(fake_wheel["runtime_root"])
+        old = pi_entry.ensure_js_runtime("rosclaw-agent", npm_runner=npm)
+        staged_asset = fake_wheel["stage"] / asset
+        old_content = staged_asset.read_bytes()
+        new_content = old_content + b"\n"
+        staged_asset.write_bytes(new_content)
+
+        assert pi_entry.js_runtime_state("rosclaw-agent")["needs_bootstrap"]
+        new = pi_entry.ensure_js_runtime("rosclaw-agent", npm_runner=npm)
+        assert new != old
+        assert len(npm.calls) == 2
+        assert (old / asset).read_bytes() == old_content
+        assert (new / asset).read_bytes() == new_content
 
     def test_npm_failure_is_honest(self, fake_wheel):
         def _bad_npm(cmd, cwd):

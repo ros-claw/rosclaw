@@ -619,6 +619,7 @@ def _chat_pi(home: Path, args: argparse.Namespace) -> int:
             file=sys.stderr,
         )
         return 2
+    node, entry = runtime
     # P0-5：安装一致性门禁——wheel 与 TS dist 混合构建（0823 报告/
     # 实例漂移事故）直接阻断，不带着不可信的能力声明进会话。
     from rosclaw.version_diag import (
@@ -631,7 +632,7 @@ def _chat_pi(home: Path, args: argparse.Namespace) -> int:
         # 只约束带构建戳的安装产物；源码 checkout（无戳）不阻断
         # ——开发树 python/TS 各自演进是常态。
         if is_stamped_install():
-            assert_installation_coherent(collect_diagnostics(home=home))
+            assert_installation_coherent(collect_diagnostics(home=home, ts_entry=entry))
     except SystemExit as exc:
         print(str(exc), file=sys.stderr)
         return 2
@@ -640,7 +641,6 @@ def _chat_pi(home: Path, args: argparse.Namespace) -> int:
 
     # Native consumes this same functional probe before showing its first screen.
     probe_and_persist(home)
-    node, entry = runtime
     config = load_agent_config(home / "config.yaml")
     # P0-7（0827 审计·真实 K3 复验实证）：retry 预算只在 setup 写
     # 不够——手工/legacy 配置的家目录绕过 setup（pi 默认 3 次重试
