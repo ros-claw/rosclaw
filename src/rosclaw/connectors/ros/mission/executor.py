@@ -15,7 +15,10 @@ from pathlib import Path
 
 from rosclaw.connectors.ros.action_client import STATUS_CANCELED, STATUS_SUCCEEDED
 from rosclaw.connectors.ros.diagnosis.coverage_audit import CoverageAuditLog, digest
-from rosclaw.connectors.ros.mission.boundary_pass import rectangular_boundary_targets
+from rosclaw.connectors.ros.mission.boundary_pass import (
+    inset_corner_boundary_targets,
+    rectangular_boundary_targets,
+)
 from rosclaw.connectors.ros.mission.navigation_binding import SimulationNavigationBinding
 from rosclaw.connectors.ros.mission.navigation_supervision import NavigationExecutionSupervision
 from rosclaw.connectors.ros.mission.recovery import MissedRegionRecovery
@@ -34,6 +37,8 @@ from rosclaw.kernel import (
 )
 
 logger = logging.getLogger(__name__)
+_OPEN_BOUNDARY_STRATEGY = "through_poses_tracking_inset_open_segments"
+_BOUNDARY_BT_MOUNT = "/evidence/boundary-through-poses.xml"
 
 
 class _BoundaryStageTimeoutError(TimeoutError):
@@ -187,6 +192,8 @@ class RosCoverageSimulationExecutor:
         boundary_pass=False,
         boundary_strategy="through_poses",
         boundary_centers=None,
+        boundary_segment_count=None,
+        boundary_tracking_bt_sha256=None,
         navigation_binding=None,
         navigation_supervision=None,
     ):
@@ -241,13 +248,52 @@ class RosCoverageSimulationExecutor:
         self.audit_metadata = dict(audit_metadata or {})
         if type(boundary_pass) is not bool:
             raise ValueError("boundary pass must be a configured boolean")
-        if boundary_strategy not in ("through_poses", "sequential"):
+        if boundary_strategy not in ("through_poses", "sequential", _OPEN_BOUNDARY_STRATEGY):
             raise ValueError("unknown configured boundary strategy")
+        if boundary_strategy == _OPEN_BOUNDARY_STRATEGY:
+            if (
+                not boundary_pass
+                or type(boundary_segment_count) is not int
+                or boundary_segment_count != 2
+            ):
+                raise ValueError("open boundary requires exactly two registered segments")
+            if (
+                type(boundary_tracking_bt_sha256) is not str
+                or len(boundary_tracking_bt_sha256) != 64
+                or any(c not in "0123456789abcdef" for c in boundary_tracking_bt_sha256)
+            ):
+                raise ValueError("open boundary requires the frozen tracking BT SHA256")
+            resolution = grid.get("resolution") if grid is not None else None
+            if (
+                type(resolution) not in (int, float)
+                or not math.isfinite(resolution)
+                or resolution <= 0
+            ):
+                raise ValueError(
+                    "open boundary requires an existing finite positive grid resolution"
+                )
+        elif boundary_segment_count is not None or boundary_tracking_bt_sha256 is not None:
+            raise ValueError("boundary segment metadata requires its registered strategy")
         self.boundary_pass = boundary_pass
         self.boundary_strategy = boundary_strategy
+        self.boundary_tracking_bt_sha256 = boundary_tracking_bt_sha256
         self.boundary_centers = tuple(
             recovery_centers if boundary_centers is None else boundary_centers
         )
+        if boundary_strategy == _OPEN_BOUNDARY_STRATEGY:
+            self._verify_boundary_tracking_bt()
+
+    def _verify_boundary_tracking_bt(self):
+        path = self.output.parent / "boundary-through-poses.xml"
+        if path.is_symlink() or not path.is_file():
+            raise RuntimeError("owned boundary tracking BT is missing or redirected")
+        with path.open("rb") as stream:
+            raw = stream.read(128_001)
+        if (
+            not 0 < len(raw) <= 128_000
+            or hashlib.sha256(raw).hexdigest() != self.boundary_tracking_bt_sha256
+        ):
+            raise RuntimeError("owned boundary tracking BT source SHA256 mismatch")
 
     def _audit_event(self, kind, payload):
         if self.audit is not None:
@@ -381,6 +427,11 @@ class RosCoverageSimulationExecutor:
             return now
 
         check_pre_dispatch()
+        tracked_boundary_goal = (
+            stage == "BOUNDARY_PASS" and self.boundary_strategy == _OPEN_BOUNDARY_STRATEGY
+        )
+        if tracked_boundary_goal:
+            self._verify_boundary_tracking_bt()
         observed = self.witness.fresh()
         remaining = observed.get("lease_remaining_sec")
         # The active mission heartbeat already maintains these states. Require
@@ -424,6 +475,8 @@ class RosCoverageSimulationExecutor:
         # so a concurrent stop cannot cancel its ID before it is sent.
         with self.lease_enable_lock:
             self._check_navigation_supervision()
+            if tracked_boundary_goal:
+                self._verify_boundary_tracking_bt()
             with self.lock:
                 if check_pre_dispatch() >= goal_deadline:
                     raise RuntimeError("simulation recovery stopped before dispatch")
@@ -475,13 +528,35 @@ class RosCoverageSimulationExecutor:
             self._audit_event("boundary_decision", result)
             return result
         until = min(deadline, time.monotonic() + 180)
-        targets = rectangular_boundary_targets(
-            self.boundary_centers,
-            self.witness.fresh(),
-            edge_midpoints=self.boundary_strategy == "sequential",
-        )
+        entry = self.witness.fresh()
+        open_segments = self.boundary_strategy == _OPEN_BOUNDARY_STRATEGY
+        geometry = {}
+        if open_segments:
+            resolution = self.grid["resolution"]
+            targets = inset_corner_boundary_targets(
+                self.boundary_centers, entry, resolution=resolution
+            )
+            geometry = {
+                "boundary_segment_count": 2,
+                "boundary_corner_inset_cells": 1,
+                "boundary_grid_resolution_m": resolution,
+                "boundary_tracking_bt_sha256": self.boundary_tracking_bt_sha256,
+                "boundary_tracking_prune_radius_m": 0.1,
+                "original_targets": rectangular_boundary_targets(
+                    self.boundary_centers, entry, edge_midpoints=True
+                ),
+            }
+        else:
+            targets = rectangular_boundary_targets(
+                self.boundary_centers, entry, edge_midpoints=self.boundary_strategy == "sequential"
+            )
         if not targets:
-            result = {"status": "SKIPPED", "reason": "legal rectangular corners unavailable"}
+            result = {
+                "status": "SKIPPED",
+                "reason": "legal inset corners unavailable"
+                if open_segments
+                else "legal rectangular corners unavailable",
+            }
             self._audit_event("boundary_decision", result)
             return result
         self._audit_event(
@@ -492,6 +567,7 @@ class RosCoverageSimulationExecutor:
                 "waypoint_count": len(targets),
                 "strategy": self.boundary_strategy,
                 "evidence_role": "Nav2 targets, no predicted coverage credit",
+                **geometry,
             },
         )
         poses = [
@@ -520,36 +596,56 @@ class RosCoverageSimulationExecutor:
             except _BoundaryStageTimeoutError:
                 return None
 
-        if self.boundary_strategy == "sequential":
+        if self.boundary_strategy == "sequential" or open_segments:
+            summary = {"waypoint_count": len(targets)}
+            if open_segments:
+                if len(poses) != 9 or poses[0] != poses[-1] or poses[0] == poses[4]:
+                    raise RuntimeError(
+                        "two open boundary segments require nine closed route targets"
+                    )
+                name = "/navigate_through_poses"
+                action_type = "nav2_msgs/action/NavigateThroughPoses"
+                # Nav2 resolves the tree inside the fixture's owned evidence mount.
+                goal_args = [
+                    {"poses": segment, "behavior_tree": _BOUNDARY_BT_MOUNT}
+                    for segment in (poses[:5], poses[4:])
+                ]
+                goal_timeout_sec = 180
+                summary["segment_count"] = 2
+            else:
+                name = "/navigate_to_pose"
+                action_type = "nav2_msgs/action/NavigateToPose"
+                goal_args = [{"pose": pose} for pose in poses]
+                goal_timeout_sec = 45
             results = []
-            for index, pose in enumerate(poses):
+            for index, args in enumerate(goal_args):
                 if until < deadline and time.monotonic() >= until:
                     result = None
                 else:
                     result = run_boundary_goal(
-                        "/navigate_to_pose",
-                        "nav2_msgs/action/NavigateToPose",
-                        {"pose": pose},
+                        name,
+                        action_type,
+                        args,
                         f"{action_id}:boundary:{index}",
-                        45,
+                        goal_timeout_sec,
                     )
                 if result is None:
                     return {
                         "status": "FAILED",
                         "reason": "boundary stage budget exhausted",
-                        "waypoint_count": len(targets),
+                        **summary,
                         "nav_goal_results": results,
                     }
                 results.append(result)
                 if result.get("status") != STATUS_SUCCEEDED or result.get("timed_out"):
                     return {
                         "status": "FAILED",
-                        "waypoint_count": len(targets),
+                        **summary,
                         "nav_goal_results": results,
                     }
             return {
                 "status": "SUCCEEDED",
-                "waypoint_count": len(targets),
+                **summary,
                 "nav_goal_results": results,
             }
         result = run_boundary_goal(
