@@ -118,9 +118,12 @@ def test_captured_observation_remains_exact_when_staging_changes_before_registra
     staging.unlink()
     kernel._conn.commit()
     destination = tmp_path / "observation-export.json"
-    assert cmd_artifact_export(Namespace(
-        home=kernel._home, artifact_id=ref["artifact_id"], dest=destination
-    )) == 0
+    assert (
+        cmd_artifact_export(
+            Namespace(home=kernel._home, artifact_id=ref["artifact_id"], dest=destination)
+        )
+        == 0
+    )
     assert destination.read_bytes() == captured
 
 
@@ -130,15 +133,21 @@ def test_captured_bytes_require_kernel_provenance_and_exact_digest(context, fail
     kernel = service._task_kernel
     valid_source = Path(task["run_dir"]) / "evidence" / "capture.json"
     content = b'{"captured": true}\n'
-    producer = "model:rosclaw_artifact_register" if failure == "producer" else "kernel:capability:test"
+    producer = (
+        "model:rosclaw_artifact_register" if failure == "producer" else "kernel:capability:test"
+    )
     source = workspace / "capture.json" if failure == "scope" else valid_source
     source.write_bytes(content)
     digest = "0" * 64 if failure == "digest" else hashlib.sha256(content).hexdigest()
 
     with pytest.raises(ValueError, match="ARTIFACT_CAPTURE_"):
         kernel.register_artifact(
-            task_id=task["task_id"], path=str(source), media_type="application/json",
-            producer=producer, captured_bytes=content, captured_sha256=digest,
+            task_id=task["task_id"],
+            path=str(source),
+            media_type="application/json",
+            producer=producer,
+            captured_bytes=content,
+            captured_sha256=digest,
         )
     assert kernel.artifacts_for_revision(task["task_id"]) == []
     assert not list(kernel._home.glob("artifact-*"))
@@ -152,8 +161,10 @@ def test_raw_artifact_metadata_cannot_supply_capture_provenance(context):
     source.write_bytes(content)
     digest = hashlib.sha256(content).hexdigest()
     args = {
-        "task_id": task["task_id"], "path": str(source),
-        "media_type": "application/json", "producer": "kernel:capability:test",
+        "task_id": task["task_id"],
+        "path": str(source),
+        "media_type": "application/json",
+        "producer": "kernel:capability:test",
     }
     raw = kernel.register_artifact(**args, metadata={"captured_sha256": digest})
     assert "captured_sha256" not in json.loads(raw["metadata_json"])
@@ -215,6 +226,36 @@ def test_large_artifact_budget_fails_explicitly_before_writing(context, monkeypa
     with pytest.raises(ToolBridgeError):
         _envelope_result(request, envelope(), service=service)
     assert not list((Path(task["run_dir"]) / "evidence").iterdir())
+
+
+@pytest.mark.parametrize("sync_target", ["evidence", "snapshot_parent"])
+def test_observation_does_not_register_unsynced_directory(context, monkeypatch, sync_target):
+    import os
+
+    service, request, task, _workspace = context
+    kernel = service._task_kernel
+    directory = Path(task["run_dir"]) / "evidence" if sync_target == "evidence" else kernel._home
+    target = directory.stat()
+    fsync = os.fsync
+    attempts = []
+
+    def fail_directory(fd):
+        info = os.fstat(fd)
+        if (info.st_dev, info.st_ino) == (target.st_dev, target.st_ino):
+            attempts.append(sync_target)
+            raise OSError("injected observation directory sync failure")
+        fsync(fd)
+
+    with monkeypatch.context() as patches:
+        patches.setattr(os, "fsync", fail_directory)
+        with pytest.raises(ToolBridgeError):
+            _envelope_result(request, envelope(), service=service)
+
+    assert attempts == [sync_target]
+    assert not kernel.artifacts_for_revision(task["task_id"])
+    assert not list(kernel._home.glob("artifact-*"))
+    result = _envelope_result(request, envelope(), service=service)
+    assert result.ok and len(kernel.artifacts_for_revision(task["task_id"])) == 1
 
 
 def test_existing_content_is_never_overwritten_to_match_an_observation(context):

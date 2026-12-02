@@ -6,7 +6,7 @@ import hashlib
 import json
 from typing import TYPE_CHECKING, Any
 
-from rosclaw.task_kernel.artifact_payload import publish_copy, read_artifact_payload
+from rosclaw.task_kernel.artifact_payload import publish_copy, read_artifact_payload, sync_directory
 from rosclaw.task_kernel.run_store import run_dir
 
 if TYPE_CHECKING:
@@ -61,6 +61,7 @@ def project_observation(
             publish_copy(path, content)
         except FileExistsError:
             read_artifact_payload(path, digest, len(content))
+    sync_directory(folder)
     ref = kernel.register_artifact(
         task_id=task_id,
         path=str(path),
