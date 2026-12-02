@@ -119,3 +119,24 @@ def test_schema_does_not_equate_integer_and_float_tokens(tmp_path):
     answer["result"]["values"]["goals"][0]["terminal_event"] = 5.0
     (workspace / "answer.json").write_text(json.dumps(answer), encoding="utf-8")
     assert judge(task_id, workspace)["code"] == "WRONG_RESULT"
+
+
+def test_aggregate_does_not_mix_h20_with_action_verification(tmp_path):
+    from benchmarks.harnessbench.runner import aggregate, error_record
+
+    task = "H20-SUBJECT-7"
+    workspace = stage_workspace(tmp_path, task)
+    (workspace / "answer.json").write_text(json.dumps(_answer("SUBJECT")))
+
+    fixture = error_record(RuntimeError("unused"), "B", task, 1)
+    fixture["oracle"] = judge(task, workspace)
+    fixture["verdict"] = "DONE"
+    infra_error = error_record(RuntimeError("synthetic transport failure"), "B", task, 2)
+    normal = error_record(RuntimeError("unused"), "B", "R02", 1)
+    normal["oracle"] = {"task_success": True, "verified_success": True, "false_success": False}
+    normal["verdict"] = "VERIFIED"
+
+    baseline = aggregate([normal])
+    mixed = aggregate([fixture, infra_error, normal])
+    assert mixed["B"] == baseline["B"]
+    assert mixed["fixture_only"]["B"] == {"runs": 2, "passed": 1, "infra_errors": 1}

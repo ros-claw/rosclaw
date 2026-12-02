@@ -570,9 +570,24 @@ def aggregate(records: list[dict[str, Any]]) -> dict[str, Any]:
     95% Wilson CI；wall time 给 median 与 P95；infra retry 单列
     （API 波次故障不算能力失败）。
     """
+    fixture_ids = {
+        task_id for task_id, task in TASKS.items()
+        if task.oracle and task.oracle.get("scope") == "FIXTURE_ONLY"
+    }
+    fixture_summary: dict[str, dict[str, int]] = {}
+    action_records = []
+    for row in records:
+        if row.get("task_id") not in fixture_ids:
+            action_records.append(row)
+            continue
+        counts = fixture_summary.setdefault(row["leg"], {"runs": 0, "passed": 0, "infra_errors": 0})
+        counts["runs"] += 1
+        counts["passed"] += bool(row["oracle"].get("task_success"))
+        counts["infra_errors"] += row.get("verdict") == "ERROR"
+
     summary: dict[str, Any] = {}
     for leg in ("A", "B"):
-        rows = [r for r in records if r["leg"] == leg]
+        rows = [r for r in action_records if r["leg"] == leg]
         if not rows:
             continue
         total = len(rows)
@@ -597,4 +612,6 @@ def aggregate(records: list[dict[str, Any]]) -> dict[str, Any]:
             "python_loc_median": sorted(r["python_loc"] for r in rows)[total // 2],
             "xml_loc_median": sorted(r["xml_loc"] for r in rows)[total // 2],
         }
+    if fixture_summary:
+        summary["fixture_only"] = fixture_summary
     return summary
