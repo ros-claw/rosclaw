@@ -43,15 +43,37 @@ export function continueRecentPiSession(
 
 /** 交互模式（TUI）。 */
 export async function runPiInteractive(
-	runtime: unknown,
-	options: { verbose?: boolean; initialMessage?: string },
+	runtime: AgentSessionRuntime,
+	options: { verbose?: boolean; initialMessage?: string; afterDispose: () => Promise<void> },
 ): Promise<number> {
-	const mode = new InteractiveMode(runtime as never, {
+	let closing: Promise<void> | undefined;
+	const dispose = () => closing ??= (async () => {
+		const session = runtime.session;
+		await session.abort();
+		if (!session.isIdle) throw new Error("SESSION_CLOSE_IDLE_UNCONFIRMED");
+		await runtime.dispose();
+		if (!session.isIdle) throw new Error("SESSION_CLOSE_IDLE_UNCONFIRMED");
+		await options.afterDispose();
+	})();
+	// Pi awaits runtime disposal before exiting the process. Keep the terminal
+	// and signal lifecycle in the SDK and settle the session at that boundary.
+	const host = new Proxy(runtime, {
+		get(target, key) {
+			if (key === "dispose") return dispose;
+			const value = Reflect.get(target, key, target);
+			return typeof value === "function" ? value.bind(target) : value;
+		},
+	});
+	const mode = new InteractiveMode(host, {
 		verbose: options.verbose ?? false,
 		...(options.initialMessage ? { initialMessage: options.initialMessage } : {}),
 	});
-	await mode.run();
-	return 0;
+	try {
+		await mode.run();
+		return 0;
+	} finally {
+		await dispose();
+	}
 }
 
 /** The SDK still owns prompting, rebinding, output, signals and disposal.
