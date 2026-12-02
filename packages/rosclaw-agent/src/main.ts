@@ -55,7 +55,9 @@ function parseArgs(argv: string[]): CliArgs {
 	let continueLast = false;
 	let workspace: string | undefined;
 	for (let i = 0; i < argv.length; i += 1) {
-		if (argv[i] === "--workspace" && argv[i + 1]) {
+		if (argv[i] === "--tool-call-policy" || argv[i].startsWith("--tool-call-policy=")) {
+			throw new Error("TOOL_CALL_POLICY_UNSUPPORTED: this Native runtime cannot enforce --tool-call-policy");
+		} else if (argv[i] === "--workspace" && argv[i + 1]) {
 			workspace = argv[i + 1];
 			i += 1;
 		} else if (argv[i] === "--profile" && argv[i + 1]) {
@@ -97,6 +99,10 @@ function parseArgs(argv: string[]): CliArgs {
 }
 
 async function main(): Promise<number> {
+	const {
+		profile, initialMessage, print, probe, deepProbe, missionId, workspace,
+		resumeSessionId, resumeSessionPath, browseSessions, continueLast,
+	} = parseArgs(process.argv.slice(2));
 	// PR-HP2：Pi SDK 调用全部经 harness/pi/ 帮助函数——本文件不再
 	// 直接引用 Pi 包。
 	const {
@@ -104,10 +110,6 @@ async function main(): Promise<number> {
 		openPiSession, runPiInteractive, runPiPrint,
 	} = await import("./harness/pi/pi-sessions.js");
 	const { createRosclawRuntime } = await import("./harness/pi/pi-runtime.js");
-	const {
-		profile, initialMessage, print, probe, deepProbe, missionId, workspace,
-		resumeSessionId, resumeSessionPath, browseSessions, continueLast,
-	} = parseArgs(process.argv.slice(2));
 	const rosclawHome = rosclawHomeEnv;
 	if (probe) {
 		// P1-A1：headless 探测通道——输出单行 JSON（无 secret），
@@ -226,21 +228,22 @@ async function main(): Promise<number> {
 			return 2;
 		}
 	}
-	try {
-		if (print) {
+	if (print) {
+		try {
 			// 非 TTY 单发模式（冒烟/脚本）。
 			return await runPiPrint(runtime, {
 				settleOperations,
 				...(initialMessage ? { initialMessage } : {}),
 			});
+		} finally {
+			await leaseManager.release();
 		}
-		return await runPiInteractive(runtime, {
-			verbose: false,
-			...(initialMessage ? { initialMessage } : {}),
-		});
-	} finally {
-		await leaseManager.release();
 	}
+	return await runPiInteractive(runtime, {
+		verbose: false,
+		afterDispose: () => leaseManager.release(),
+		...(initialMessage ? { initialMessage } : {}),
+	});
 }
 
 main().then(

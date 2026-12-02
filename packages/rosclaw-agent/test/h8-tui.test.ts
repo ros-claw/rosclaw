@@ -61,6 +61,23 @@ test("H8: 失败与修订也上 Activity", () => {
 	assert.match(joined, /缺少产物/);
 });
 
+test("Activity distinguishes delivery integrity, configured checks, and legacy PASS", () => {
+	const [integrity, configured, legacy] = renderTaskActivity([
+		ev(1, "verification.completed", {
+			status: "PASS", checks: 1,
+			verification_scope: "artifact_integrity_only", task_semantic_verification: "UNVERIFIED",
+		}),
+		ev(2, "verification.completed", {
+			status: "PASS", checks: 2,
+			verification_scope: "configured_acceptance", task_semantic_verification: "CONFIGURED_CHECKS_ONLY",
+		}),
+		ev(3, "verification.completed", { status: "PASS", checks: [{}] }),
+	]);
+	assert.match(integrity, /交付文件完整性.*任务语义未验证.*1 项检查/);
+	assert.match(configured, /已配置或声明的条件.*未确认整体目标达成.*2 项检查/);
+	assert.match(legacy, /验收范围未知.*未确认目标达成.*1 项检查/);
+});
+
 test("H8: Logs 渲染 operation.output 尾部", () => {
 	const lines = renderOperationLogs([
 		ev(1, "operation.started", { operation_id: "op_1", kind: "process", argv: ["python3", "sim.py"] }),

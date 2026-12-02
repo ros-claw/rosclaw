@@ -6,9 +6,11 @@ workspace（不谎称 Project）；任务产物登记与 bash 在同一根。
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import sqlite3
+import stat
 import sys
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -20,6 +22,7 @@ from rosclaw.agentd.pi_entry import find_pi_agent_entry
 from tests.agentd.test_product_journey import (
     PtySession,
     _chunk,
+    _decision_messages,
     _sse,
     _tool_call_frames,
 )
@@ -31,14 +34,14 @@ pytestmark = pytest.mark.skipif(
 
 
 class _WriteAndDoneFake:
-    """write → artifact_register → task_finish → 最终回答。"""
+    """write → deliver → 最终回答。"""
 
     def __init__(self) -> None:
         self.requests: list[dict] = []
 
     def answer(self, body: dict) -> bytes:
         self.requests.append(body)
-        messages = body.get("messages", [])
+        messages = _decision_messages(body.get("messages", []))
         if not body.get("stream"):
             return json.dumps({
                 "id": "c", "object": "chat.completion", "created": 1,
@@ -51,7 +54,6 @@ class _WriteAndDoneFake:
             call_id = str(messages[-1].get("tool_call_id", ""))
             nxt = {
                 "call_write": ("call_art", "rosclaw_deliver", {"path": "note.txt"}),
-                "call_art": ("call_fin", "rosclaw_task_finish", {"summary": "完成"}),
             }.get(call_id)
             if nxt is not None:
                 frames = _tool_call_frames(nxt[0], nxt[1], json.dumps(nxt[2]))
@@ -127,7 +129,7 @@ def _prepare_home(tmp_path: Path, base_url: str) -> tuple[Path, dict[str, str]]:
                 "journey-fake": {
                     "name": "Journey Fake", "baseUrl": base_url,
                     "api": "openai-completions", "apiKey": "$FAKE_JOURNEY_KEY",
-                    "models": [{"id": "fake-k3", "name": "Fake K3", "contextWindow": 8192, "maxTokens": 4096}],
+                    "models": [{"id": "fake-k3", "name": "Fake K3", "contextWindow": 65536, "maxTokens": 4096}],
                 }
             }
         }),
@@ -135,7 +137,7 @@ def _prepare_home(tmp_path: Path, base_url: str) -> tuple[Path, dict[str, str]]:
     )
     env = dict(
         os.environ, ROSCLAW_HOME=str(home), TERM="xterm",
-        FAKE_JOURNEY_KEY="sk-fake-journey", ROSCLAW_UI_LOCALE="zh-CN",
+        FAKE_JOURNEY_KEY="sk-fake-journey", ROSCLAW_UI_LOCALE="zh-CN", PI_OFFLINE="1",
     )
     return home, env
 
@@ -161,21 +163,41 @@ class TestSingleWorkspace:
             session.expect("任务完成。".encode(), timeout=240)
             # write 真实落在 workspace（同一根）。
             assert (workdir / "note.txt").read_text().strip() == "n1-marker"
-            # 账本：任务 SUCCEEDED + 产物行指向同一根。
+            # 账本：任务工作区、来源路径和 owned snapshot 都可核对。
             db = sqlite3.connect(home / "agentd" / "missions.db")
             try:
                 task = db.execute(
-                    "SELECT state, workspace_path FROM tasks "
+                    "SELECT state, workspace_path, task_id, active_revision FROM tasks "
                     "ORDER BY created_at DESC LIMIT 1"
                 ).fetchone()
                 assert task and task[0] == "SUCCEEDED", task
                 assert str(task[1]) == str(workdir), (
                     f"任务 workspace 与实际工作目录分裂: {task[1]} != {workdir}"
                 )
-                art = db.execute(
-                    "SELECT path FROM artifacts ORDER BY created_at DESC LIMIT 1"
-                ).fetchone()
-                assert art and str(art[0]).startswith(str(workdir)), art
+                rows = db.execute(
+                    "SELECT task_id, revision, path, media_type, sha256, size_bytes, metadata_json "
+                    "FROM artifacts WHERE task_id=?",
+                    (task[2],),
+                ).fetchall()
+                assert len(rows) == 1, rows
+                task_id, revision, stored_path, media_type, digest, size, raw_metadata = rows[0]
+                assert task_id == task[2] and revision == task[3] == 1
+                assert media_type == "application/octet-stream"
+                metadata = json.loads(raw_metadata)
+                source = (workdir / "note.txt").resolve(strict=True)
+                assert metadata["source_path"] == str(source)
+                assert metadata["payload_storage"] == "owned_snapshot_v1"
+                payload = Path(stored_path)
+                assert payload == payload.resolve(strict=True)
+                assert payload.parent.parent == home.resolve(strict=True)
+                assert payload.parent.name.startswith("artifact-") and payload.name == source.name
+                info = payload.lstat()
+                assert stat.S_ISREG(info.st_mode) and info.st_mode & 0o222 == 0
+                assert info.st_nlink == 1 and not payload.samefile(source)
+                expected = b"n1-marker\n"
+                assert payload.read_bytes() == source.read_bytes() == expected
+                assert size == info.st_size == len(expected)
+                assert digest == hashlib.sha256(expected).hexdigest()
             finally:
                 db.close()
             session.expect_with_resend(b"rosclaw continue", "/quit\r", timeout=60)

@@ -305,6 +305,9 @@ class RosGraphDiscovery:
         return {"type": message_type, "fields": parsed.get("fields", parsed)}
 
     def list_services(self) -> list[RosServiceInfo]:
+        # Generated service types are evidence for this refresh only.
+        # A failed or empty listing must also retire the previous evidence.
+        self._service_types.clear()
         result = self._call_rosapi("services")
         if not result.ok:
             logger.warning("list_services failed: %s", result.error)
@@ -359,18 +362,35 @@ class RosGraphDiscovery:
         )
 
     def list_actions(self) -> list[RosActionInfo]:
-        # rosapi/action_servers is available in rosbridge for ROS2.
+        # Both pinned ROS versions return action_servers; retain the legacy
+        # actions alias, but never let conflicting declarations hide an action.
         result = self._call_rosapi("action_servers")
-        if not result.ok:
+        if not result.ok or result.error:
             logger.debug("list_actions not supported or failed: %s", result.error)
+            return []
+        if isinstance(result.data, dict) and result.data.get("result") is False:
             return []
 
         values = _extract_values(result.data)
-        action_names = values.get("actions") or values.get("action_servers") or []
+        if (
+            "actions" in values
+            and "action_servers" in values
+            and values["actions"] != values["action_servers"]
+        ):
+            raise ValueError("ROS_ACTION_METADATA_INVALID: conflicting action name arrays")
+        action_names = values.get("action_servers", values.get("actions", []))
+        if not isinstance(action_names, list) or any(
+            not isinstance(name, str) or not name.strip() or name != name.strip()
+            for name in action_names
+        ):
+            raise ValueError("ROS_ACTION_METADATA_INVALID: expected action name array")
 
         infos: list[RosActionInfo] = []
         for name in action_names:
             action_type = self._get_action_type(name)
+            if not action_type:
+                logger.warning("ROS_ACTION_TYPE_UNRESOLVED: %s", name)
+            # Keep unresolved action names visible for diagnosis.
             info = RosActionInfo(name=name, action_type=action_type)
             self._classify_action(info)
             infos.append(info)
@@ -462,9 +482,52 @@ class RosGraphDiscovery:
         return [node] if node else []
 
     def _get_action_type(self, action: str) -> str:
-        # There is no standard rosapi action_type service; return empty.
-        # Providers may override this by subscribing to the action topics.
-        return ""
+        # The pinned ROS1 rosapi has no ActionType service. Do not invent a
+        # type from the action name or from generated topic suffixes.
+        if self._profile.version != RosVersion.ROS2:
+            return ""
+        if not isinstance(action, str) or not action.strip() or action != action.strip():
+            return ""
+
+        candidates: set[str] = set()
+        # The Humble rosapi advertises this service, but its callback can
+        # terminate the node by calling an unavailable rclpy graph method.
+        if self._profile.distro not in {"humble", "unknown"}:
+            result = self._call_rosapi("action_type", {"action": action})
+            if (
+                result.ok
+                and not result.error
+                and isinstance(result.data, dict)
+                and result.data.get("result", True) is True
+            ):
+                raw = _extract_values(result.data).get("type")
+                if isinstance(raw, str):
+                    raw = raw.strip()
+                    if re.fullmatch(
+                        r"[A-Za-z][A-Za-z0-9_]*/(?:action/)?[A-Za-z][A-Za-z0-9_]*",
+                        raw,
+                    ):
+                        parts = raw.split("/")
+                        candidates.add(f"{parts[0]}/action/{parts[-1]}")
+
+        # Use only already-discovered, genuine generated service type metadata.
+        # No additional calls are needed for these cached types.
+        # The namespace selects metadata; it does not supply the type name.
+        for operation, suffix in (("send_goal", "_SendGoal"), ("get_result", "_GetResult")):
+            raw = self._service_types.get(f"{action.rstrip('/')}/_action/{operation}")
+            if raw:
+                if not isinstance(raw, str):
+                    return ""
+                match = re.fullmatch(
+                    r"([A-Za-z][A-Za-z0-9_]*)/action/([A-Za-z][A-Za-z0-9_]*)" + re.escape(suffix),
+                    raw,
+                )
+                if not match:
+                    return ""
+                candidates.add(f"{match[1]}/action/{match[2]}")
+        if len(candidates) != 1:
+            return ""
+        return next(iter(candidates))
 
     def _denormalize_msg(self, canonical: str) -> str:
         if self._profile.version == RosVersion.ROS1:

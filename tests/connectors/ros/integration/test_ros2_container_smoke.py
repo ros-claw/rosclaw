@@ -13,6 +13,7 @@ import os
 import shutil
 import socket
 import subprocess
+import threading
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -20,6 +21,7 @@ from urllib.parse import urlparse
 
 import pytest
 
+from rosclaw.connectors.ros.action_client import STATUS_CANCELED, STATUS_SUCCEEDED, Ros2ActionClient
 from rosclaw.connectors.ros.cli.ros_cli import cmd_doctor_ros
 from rosclaw.connectors.ros.compiler import CapabilityManifestCompiler
 from rosclaw.connectors.ros.discovery import RosGraphDiscovery
@@ -162,6 +164,53 @@ def test_doctor_reports_healthy(deployed_ros_stack: str) -> None:
     args = SimpleNamespace(endpoint=deployed_ros_stack)
     rc = cmd_doctor_ros(args)
     assert rc == 0, f"rosclaw doctor --ros returned {rc}"
+
+
+def test_humble_rosapi_reports_live_action_type_without_exiting(deployed_ros_stack: str) -> None:
+    """Read type metadata through the actual container's ActionType service."""
+    ep = RosbridgeEndpoint.from_url(deployed_ros_stack)
+    with RosbridgeTransport(endpoint=ep, max_retries=0) as transport:
+        action = "/turtle1/rotate_absolute"
+        result = transport.call_service("/rosapi/action_type", {"action": action})
+        assert result.ok and result.data is not None, result.error
+        assert result.data["values"]["type"] == "turtlesim/action/RotateAbsolute"
+        assert transport.call_service("/rosapi/topics", {}).ok
+
+
+def test_humble_rosbridge_delivers_native_cancel_while_goal_is_running(
+    deployed_ros_stack: str,
+) -> None:
+    endpoint = RosbridgeEndpoint.from_url(deployed_ros_stack)
+    client = Ros2ActionClient(RosbridgeTransport(endpoint=endpoint))
+
+    def run_goal(goal_id: str, theta: float, *, cancel: bool) -> list[int]:
+        feedback = threading.Event()
+        finished = threading.Event()
+        statuses = []
+
+        def record_result(status: int, _result: dict) -> None:
+            statuses.append(status)
+            finished.set()
+
+        client.send_goal(
+            action="/turtle1/rotate_absolute",
+            action_type="turtlesim/action/RotateAbsolute",
+            args={"theta": theta},
+            goal_id=goal_id,
+            on_feedback=lambda _result: feedback.set(),
+            on_result=record_result,
+        )
+        if cancel:
+            assert feedback.wait(5), "ROS did not report an active goal"
+            assert client.cancel_goal(goal_id), "Cancellation could not be dispatched"
+        assert finished.wait(10), f"No native result for {goal_id}"
+        return statuses
+
+    try:
+        assert run_goal("smoke-complete", 0.25, cancel=False) == [STATUS_SUCCEEDED]
+        assert run_goal("smoke-cancel", -3.0, cancel=True) == [STATUS_CANCELED]
+    finally:
+        client.close()
 
 
 def test_discovery_finds_turtlesim_capabilities(deployed_ros_stack: str) -> None:

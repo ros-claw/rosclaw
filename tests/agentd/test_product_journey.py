@@ -876,6 +876,126 @@ class PtySession:
                 self.proc.kill()
 
 
+def _session_entries(home: Path) -> dict[Path, list[dict]]:
+    """Read complete session entries while Pi can still be writing the last line."""
+    entries_by_session = {}
+    for path in (home / "agent" / "sessions").glob("*.jsonl"):
+        entries = []
+        for line in path.read_bytes().splitlines(keepends=True):
+            if not line.endswith(b"\n"):
+                break
+            entries.append(json.loads(line))
+        entries_by_session[path] = entries
+    return entries_by_session
+
+
+def _session_boundary(home: Path) -> dict[Path, int]:
+    return {path: len(entries) for path, entries in _session_entries(home).items()}
+
+
+def _message_text(message: dict) -> str:
+    content = message.get("content", "")
+    if isinstance(content, list):
+        return "".join(str(block.get("text", "")) for block in content if isinstance(block, dict))
+    return str(content)
+
+
+def _expect_session_turn(
+    home: Path,
+    boundary: dict[Path, int],
+    prompt: str,
+    *,
+    stop_reason: str,
+    response: str = "",
+    provider_error: str | None = None,
+    timeout: float = 60,
+) -> Path:
+    """Require a terminal assistant entry after this exact user prompt in one session."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        for path, entries in _session_entries(home).items():
+            turn_started = terminal = typed_error = False
+            for entry in entries[boundary.get(path, 0):]:
+                message = entry.get("message", {})
+                if entry.get("type") == "message" and message.get("role") == "user":
+                    text = _message_text(message)
+                    if text.startswith("<ROSCLAW_TRUSTED_CONTEXT>"):
+                        continue
+                    if turn_started:
+                        break
+                    turn_started = text == prompt
+                if not turn_started:
+                    continue
+                if (
+                    entry.get("type") == "message"
+                    and message.get("role") == "assistant"
+                    and message.get("stopReason") == stop_reason
+                    and (stop_reason != "stop" or not message.get("errorMessage"))
+                    and (not response or response in _message_text(message))
+                ):
+                    terminal = True
+                if (
+                    entry.get("type") == "custom"
+                    and entry.get("customType") == "rosclaw.provider_error"
+                    and entry.get("data", {}).get("code") == provider_error
+                ):
+                    typed_error = True
+                if terminal and (provider_error is None or typed_error):
+                    return path
+        time.sleep(0.05)
+    raise AssertionError(
+        f"No fresh session turn for {prompt!r} with stopReason={stop_reason} "
+        f"and provider error {provider_error!r}"
+    )
+
+
+def _task_session_identity(home: Path) -> tuple[list, list]:
+    import sqlite3
+
+    with contextlib.closing(sqlite3.connect(home / "agentd" / "missions.db")) as db:
+        bindings = db.execute(
+            "SELECT pi_session_id, mission_id FROM pi_session_bindings "
+            "WHERE status = 'ACTIVE' ORDER BY pi_session_id, mission_id"
+        ).fetchall()
+        revisions = db.execute(
+            "SELECT task_id, active_revision FROM tasks ORDER BY task_id"
+        ).fetchall()
+    assert bindings and revisions, "Watchdog requires an existing session, task and revision"
+    return bindings, revisions
+
+
+def _exercise_provider_stall(session: PtySession, home: Path, fake: FakeModelServer) -> None:
+    identity = _task_session_identity(home)
+    boundary = _session_boundary(home)
+    with session._lock:
+        clean_at = len(session.clean)
+    stall_prompt = "再聊聊这个任务"
+    fake.fake.stall = True
+    try:
+        session.send(stall_prompt + "\r")
+        session.expect("响应迟滞".encode(), timeout=40, after=clean_at)
+        session.expect("已取消本次请求".encode(), timeout=60, after=clean_at)
+        cancelled_session = _expect_session_turn(
+            home, boundary, stall_prompt, stop_reason="aborted",
+            provider_error="PROVIDER_RESPONSE_TIMEOUT",
+        )
+    finally:
+        fake.fake.stall = False
+    assert _task_session_identity(home) == identity, "Cancellation changed session, task or revision"
+
+    boundary = _session_boundary(home)
+    with session._lock:
+        clean_at = len(session.clean)
+    recovery_prompt = "你这是啥？请继续解释同一任务（watchdog 恢复验证）"
+    session.send(recovery_prompt + "\r")
+    session.expect("刚才的任务".encode(), timeout=60, after=clean_at)
+    recovered_session = _expect_session_turn(
+        home, boundary, recovery_prompt, stop_reason="stop", response="刚才的任务"
+    )
+    assert recovered_session == cancelled_session, "Recovery moved to another session file"
+    assert _task_session_identity(home) == identity, "Recovery changed session, task or revision"
+
+
 def _prepare_installed_chat(
     tmp_path: Path, fake: FakeModelServer, prefix: Path, *, sim_policy: str | None = None
 ) -> tuple[Path, dict[str, str], Path]:
@@ -1933,11 +2053,7 @@ class TestProductJourney:
             self._journey_verdicts["revision_no_fake_success"] = True
             # 0902 R1-b（审计 §7）：provider 停滞——分阶段看门狗提示
             # +取消，不再静默 300s（fake server 挂起不应答的故障注入）。
-            fake.fake.stall = True
-            session.send("再聊聊这个任务\r")
-            session.expect("响应迟滞".encode(), timeout=40)  # 10s 提示
-            session.expect("已取消本次请求".encode(), timeout=60)  # 30s 取消
-            fake.fake.stall = False
+            _exercise_provider_stall(session, home, fake)
             self._journey_verdicts["provider_stall_watchdog"] = True
             # 0901 P0-1（硬 Gate B）：安装产物的 `rosclaw artifact` 一族
             # 真实可达——list 不回落顶层帮助、path 给绝对路径（0901

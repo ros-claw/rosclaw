@@ -22,7 +22,7 @@ test("终态呈现空闲门控：流式中延迟，空闲后呈现", async () =>
 	const watcher = new OperationWatcher({
 		call: async (method: string, params: Record<string, unknown>) => {
 			if (method === "pi.kernel.events") {
-				const after = Number((params as { last_seq?: number }).last_seq ?? 0);
+				const after = Number((params as { after_seq?: number }).after_seq ?? 0);
 				return { ok: true, events: events.filter((e) => e.seq > after) };
 			}
 			if (method === "pi.coordinator.consider") {
@@ -71,7 +71,7 @@ test("中间态 verification.completed(FAIL) 不呈现；task.terminal 才发布
 	const watcher = new OperationWatcher({
 		call: async (method: string, params: Record<string, unknown>) => {
 			if (method === "pi.kernel.events") {
-				const after = Number((params as { last_seq?: number }).last_seq ?? 0);
+				const after = Number((params as { after_seq?: number }).after_seq ?? 0);
 				return { ok: true, events: events.filter((e) => e.seq > after) };
 			}
 			if (method === "pi.coordinator.consider") {

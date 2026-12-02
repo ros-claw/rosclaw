@@ -135,6 +135,7 @@ def _artifact_rows(args: argparse.Namespace, artifact_id: str = ""):
 
 
 def _artifact_view(row: dict) -> dict:
+    from rosclaw.task_kernel.artifact_payload import artifact_source_path
     from rosclaw.task_kernel.deliverables import artifact_delivery_kind
 
     raw_digest = str(row["sha256"])
@@ -144,6 +145,7 @@ def _artifact_view(row: dict) -> dict:
         "kind": artifact_delivery_kind(row),
         "media_type": str(row["media_type"]),
         "path": str(row["path"]),
+        "source_path": artifact_source_path(row),
         "size_bytes": int(row["size_bytes"]),
         "digest": (
             raw_digest
@@ -176,14 +178,22 @@ def cmd_artifact_list(args: argparse.Namespace) -> int:
 
 
 def cmd_artifact_open(args: argparse.Namespace) -> int:
+    from rosclaw.task_kernel.artifact_payload import read_artifact_payload
+
     conn, rows = _artifact_rows(args, str(args.artifact_id))
     if conn is None or not rows:
         print(f"未知交付物 {args.artifact_id!r}（rosclaw artifact list 可查）")
         return 2
-    view = _artifact_view(rows[0])
+    row = rows[0]
+    view = _artifact_view(row)
     path = Path(view["path"])
     if not path.exists():
         print(f"交付物文件缺失：{path}（账本登记于 {view['task_id']}）")
+        return 3
+    try:
+        read_artifact_payload(path, str(row["sha256"]), view["size_bytes"])
+    except ValueError as exc:
+        print(str(exc))
         return 3
     import shutil
 
@@ -203,6 +213,8 @@ def cmd_artifact_open(args: argparse.Namespace) -> int:
     # SSH/纯终端：给可复制路径 + 导出提示（OSC 8 链接是有显示时
     # 的增强，不是依赖）。
     print(f"{path}")
+    if view["source_path"] != view["path"]:
+        print(f"来源（仅用于溯源）：{view['source_path']}")
     print(f"（无显示环境——导出查看：rosclaw artifact export {view['artifact_id']} <path>）")
     return 0
 
@@ -231,6 +243,8 @@ def cmd_artifact_show(args: argparse.Namespace) -> int:
     print(f"digest:    {view['digest']}")
     print(f"task:      {view['task_id']}")
     print(f"path:      {view['path']}")
+    if view["source_path"] != view["path"]:
+        print(f"source     {view['source_path']} (provenance)")
     if lineage:
         print(f"lineage:   {json.dumps(lineage, ensure_ascii=False)[:200]}")
     return 0
@@ -247,27 +261,34 @@ def cmd_artifact_path(args: argparse.Namespace) -> int:
 
 
 def cmd_artifact_export(args: argparse.Namespace) -> int:
-    import shutil
+    from rosclaw.task_kernel.artifact_payload import publish_copy, read_artifact_payload
 
     conn, rows = _artifact_rows(args, str(args.artifact_id))
     if conn is None or not rows:
         print(f"未知交付物 {args.artifact_id!r}（rosclaw artifact list 可查）")
         return 2
-    view = _artifact_view(rows[0])
-    src = Path(view["path"])
-    if not src.exists():
-        print(f"交付物文件缺失：{src}（账本登记于 {view['task_id']}）")
+    row = rows[0]
+    view = _artifact_view(row)
+    source = Path(view["path"])
+    try:
+        content = read_artifact_payload(source, str(row["sha256"]), view["size_bytes"])
+    except ValueError as exc:
+        print(str(exc))
         return 3
-    dest = Path(str(args.dest))
+    dest = Path(os.path.abspath(str(args.dest)))
+    if dest.is_symlink():
+        print("EXPORT_TARGET_UNSAFE")
+        return 4
     if dest.is_dir():
-        dest = dest / src.name
-    # W07 §11.2/§6.4：目标已存在不静默覆盖（与 api.export 的
-    # EXPORT_TARGET_EXISTS 同一纪律——导出是证据链动作）。
-    if dest.exists():
+        dest = dest / source.name
+    try:
+        publish_copy(dest, content, create_parents=True)
+    except FileExistsError:
         print(f"导出目标已存在：{dest}（不静默覆盖——换个路径或先删除）")
         return 4
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(src, dest)
+    except (OSError, ValueError) as exc:
+        print(f"EXPORT_TARGET_REJECTED: {exc}")
+        return 4
     print(f"已导出：{dest}（{view['size_bytes']}B，{view['digest'][:19]}…）")
     return 0
 
@@ -742,10 +763,11 @@ def _chat_pi(home: Path, args: argparse.Namespace) -> int:
         ROSCLAW_HOME=str(home),
         ROSCLAW_PRODUCT_VERSION=_product_version,
     )
+    close_failed = False
     try:
-        return _sp.call(argv, env=env)  # noqa: S603 - fixed entry
+        child_outcome = _sp.call(argv, env=env)  # noqa: S603 - fixed entry
     except KeyboardInterrupt:
-        return 0
+        child_outcome = 0
     finally:
         server.should_exit = True
         # 六审 SIX-6：先等服务真正停下，再在同一 loop 上跑 close——
@@ -754,6 +776,7 @@ def _chat_pi(home: Path, args: argparse.Namespace) -> int:
         try:
             asyncio.run_coroutine_threadsafe(service.close(), server_loop).result(timeout=15)
         except Exception as exc:  # noqa: BLE001 - 退出路径诚实记录
+            close_failed = True
             print(f"内核关闭异常：{type(exc).__name__}: {exc}", file=sys.stderr)
         finally:
             server_loop.call_soon_threadsafe(server_loop.stop)
@@ -762,6 +785,7 @@ def _chat_pi(home: Path, args: argparse.Namespace) -> int:
         # 不碰——managed_operatord 只在本进程启动时非空）。
         if managed_operatord is not None:
             managed_operatord.terminate()
+    return 2 if close_failed and child_outcome == 0 else child_outcome
 
 
 def _resume_target_mode(home: Path, args: argparse.Namespace) -> str | None:

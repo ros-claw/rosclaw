@@ -6,6 +6,33 @@ import { AgentSessionCoordinator } from "../src/session/coordinator.js";
 import { SessionLeaseManager } from "../src/session/lease-manager.js";
 import { shouldCancelSwitch, shouldCancelTree } from "../src/session/lifecycle.js";
 
+test("writer lease release reports unconfirmed outcomes and retains the exact binding for retry", async () => {
+	const attempts: Record<string, unknown>[] = [];
+	const manager = new SessionLeaseManager("/tmp/rh", async (_home, method, params) => {
+		if (method === "pi.session.bind") {
+			return { ok: true, binding: { binding_id: "psb_1" }, lease_token: "token" };
+		}
+		assert.equal(method, "pi.session.release");
+		attempts.push(params ?? {});
+		if (attempts.length === 1) throw new Error("bridge unavailable");
+		return { ok: true, released: attempts.length === 3 };
+	});
+	const binding = await manager.bind("pi_sess_1", "mis_1");
+
+	await assert.rejects(manager.release(), /bridge unavailable/);
+	assert.equal(manager.active, binding);
+	await assert.rejects(manager.release(), /SESSION_LEASE_RELEASE_UNCONFIRMED/);
+	assert.equal(manager.active, binding);
+	await manager.release();
+
+	assert.equal(manager.active, null);
+	assert.deepEqual(attempts, Array.from({ length: 3 }, () => ({
+		mission_id: "mis_1",
+		pi_session_id: "pi_sess_1",
+		lease_token: "token",
+	})));
+});
+
 function fakeBridge(responses: Record<string, Record<string, unknown>>) {
 	const calls: Array<{ method: string; params: Record<string, unknown> }> = [];
 	const call = async (_home: string, method: string, params: Record<string, unknown> = {}) => {
@@ -69,7 +96,7 @@ test("resumeInitial with healthy binding reattaches (rebound=true)", async () =>
 			mission_archived: false,
 		},
 		"pi.session.bind": { ok: true, binding: { binding_id: "psb_2" }, lease_token: "t" },
-		"pi.session.release": { ok: true },
+		"pi.session.release": { ok: true, released: true },
 		"pi.context": { ok: false },
 	});
 	const { coordinator, active } = makeCoordinator(call);
@@ -85,7 +112,7 @@ test("resumeInitial without binding creates fresh SIM binding (never guesses)", 
 		"pi.session.binding.get": { ok: true, binding: null },
 		"pi.mission.create": { ok: true, mission_id: "mis_fresh" },
 		"pi.session.bind": { ok: true, binding: { binding_id: "psb_3" }, lease_token: "t" },
-		"pi.session.release": { ok: true },
+		"pi.session.release": { ok: true, released: true },
 		"pi.context": { ok: false },
 	});
 	const { coordinator, active } = makeCoordinator(call);
@@ -104,7 +131,7 @@ test("archived mission rebinds to fresh SIM mission with notice", async () => {
 		},
 		"pi.mission.create": { ok: true, mission_id: "mis_new2" },
 		"pi.session.bind": { ok: true, binding: { binding_id: "psb_4" }, lease_token: "t" },
-		"pi.session.release": { ok: true },
+		"pi.session.release": { ok: true, released: true },
 		"pi.context": { ok: false },
 	});
 	const { coordinator, active, notes } = makeCoordinator(call);
@@ -122,7 +149,7 @@ test("failed bind enters NEEDS_BINDING — mission cleared, no half-switch", asy
 			mission_archived: false,
 		},
 		"pi.session.bind": { ok: false, error: "WRITER_HELD", code: "WRITER_HELD" },
-		"pi.session.release": { ok: true },
+		"pi.session.release": { ok: true, released: true },
 	});
 	const { coordinator, active } = makeCoordinator(call, "mis_x");
 	const outcome = await coordinator.resumeInitial("pi_sess_busy");
@@ -194,8 +221,7 @@ test("100 次 A↔B 切换 soak：任何时刻只有一个 writer，无半切换
 				leases.set(mis, sess);
 				return { ok: true, binding: { binding_id: `psb_${sess}` }, lease_token: `tok_${sess}` };
 			case "pi.session.release":
-				if (leases.get(mis) === sess) leases.delete(mis);
-				return { ok: true };
+				return { ok: true, released: leases.get(mis) === sess && leases.delete(mis) };
 			case "pi.session.heartbeat":
 				return leases.get(mis) === sess
 					? { ok: true, lease: {} }
@@ -235,7 +261,7 @@ test("场景 B（P0-4E）：A 的 body/rev 不得被带进 context 失败的 B",
 			mission_archived: false,
 		},
 		"pi.session.bind": { ok: true, binding: { binding_id: "psb_B" }, lease_token: "t" },
-		"pi.session.release": { ok: true },
+		"pi.session.release": { ok: true, released: true },
 		"pi.context": { ok: false, error: "bridge down" },
 	});
 	const { coordinator, active } = makeCoordinator(call, "mis_A");
@@ -279,7 +305,7 @@ test("revision 0 的合法 FRESH envelope 正确显示 FRESH（不再误判 LOAD
 			mission_archived: false,
 		},
 		"pi.session.bind": { ok: true, binding: { binding_id: "psb_f0" }, lease_token: "t" },
-		"pi.session.release": { ok: true },
+		"pi.session.release": { ok: true, released: true },
 		"pi.context": {
 			ok: true,
 			context: {
@@ -328,7 +354,7 @@ test("heartbeat 连续失败 → LEASE_LOST + 动作禁行", async () => {
 			mission_archived: false,
 		},
 		"pi.session.bind": { ok: true, binding: { binding_id: "psb_hb" }, lease_token: "t" },
-		"pi.session.release": { ok: true },
+		"pi.session.release": { ok: true, released: true },
 		"pi.context": { ok: false },
 	});
 	const call = async (home: string, method: string, params: Record<string, unknown> = {}) => {

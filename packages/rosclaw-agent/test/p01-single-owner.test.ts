@@ -106,7 +106,7 @@ test("watcher 终态：确定性呈现一次（display, 无 triggerTurn）+ 重�
 	const watcher = new OperationWatcher({
 		call: async (method: string, params: Record<string, unknown>) => {
 			if (method === "pi.kernel.events") {
-				const after = Number((params as { last_seq?: number }).last_seq ?? 0);
+				const after = Number((params as { after_seq?: number }).after_seq ?? 0);
 				return { ok: true, events: events.filter((e) => e.seq > after) };
 			}
 			if (method === "pi.coordinator.consider") {
@@ -165,7 +165,7 @@ test("watcher 修订重跑：同 task 新 revision 再执行 → 终态再次呈
 	const watcher = new OperationWatcher({
 		call: async (method: string, params: Record<string, unknown>) => {
 			if (method === "pi.kernel.events") {
-				const after = Number((params as { last_seq?: number }).last_seq ?? 0);
+				const after = Number((params as { after_seq?: number }).after_seq ?? 0);
 				return { ok: true, events: events.filter((e) => e.seq > after) };
 			}
 			if (method === "pi.coordinator.consider") {

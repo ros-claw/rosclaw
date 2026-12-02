@@ -373,30 +373,42 @@ class RosCoverageSimulationExecutor:
             and remaining > 0.5
         )
         if not enabled_and_leased:
-            lease = self._service("/rosclaw_sim/lease", {"data": True})
-            enabled = self._service("/rosclaw_sim/cleaning", {"data": True})
-            if not all(
-                r.ok and r.data.get("values", {}).get("success") is True for r in (lease, enabled)
-            ):
-                raise RuntimeError("simulation recovery actuator did not acknowledge enable")
+            with self.lease_enable_lock:
+                for service in ("/rosclaw_sim/lease", "/rosclaw_sim/cleaning"):
+                    if self.stopping.is_set() or time.monotonic() >= deadline:
+                        raise RuntimeError("simulation recovery stopped before dispatch")
+                    response = self._service(service, {"data": True})
+                    if not response.ok or response.data.get("values", {}).get("success") is not True:
+                        raise RuntimeError("simulation recovery actuator did not acknowledge enable")
         done, result = threading.Event(), {}
-        goal_deadline = min(deadline, time.monotonic() + goal_timeout_sec)
-        with self.lock:
-            self.goal_id = goal_id
+        # Witness sampling and service acknowledgements consume action time.
+        prepared_at = time.monotonic()
+        if self.stopping.is_set() or prepared_at >= deadline:
+            raise RuntimeError("simulation recovery stopped before dispatch")
+        goal_deadline = min(deadline, prepared_at + goal_timeout_sec)
         self._audit_event("goal_started", {"nav_goal_id": goal_id, "stage": stage, "goal": args})
-        self.client.send_goal(
-            action=name,
-            action_type=action_type,
-            args=args,
-            goal_id=goal_id,
-            on_feedback=lambda data: self._audit_event(
-                "nav_feedback", {"nav_goal_id": goal_id, "stage": stage, "values": data}
-            ),
-            on_result=lambda status, values: (
-                result.update(status=status, result=values),
-                done.set(),
-            ),
-        )
+        # Audit and lock acquisition can also consume the remaining budget.
+        # Serialize publishing the new goal with emergency_stop's cancellation
+        # so a concurrent stop cannot cancel its ID before it is sent.
+        with self.lease_enable_lock:
+            self._check_navigation_supervision()
+            with self.lock:
+                if self.stopping.is_set() or time.monotonic() >= goal_deadline:
+                    raise RuntimeError("simulation recovery stopped before dispatch")
+                self.goal_id = goal_id
+            self.client.send_goal(
+                action=name,
+                action_type=action_type,
+                args=args,
+                goal_id=goal_id,
+                on_feedback=lambda data: self._audit_event(
+                    "nav_feedback", {"nav_goal_id": goal_id, "stage": stage, "values": data}
+                ),
+                on_result=lambda status, values: (
+                    result.update(status=status, result=values),
+                    done.set(),
+                ),
+            )
         while not done.wait(0.1):
             self.witness.fresh()
             if self.stopping.is_set() or time.monotonic() > deadline:

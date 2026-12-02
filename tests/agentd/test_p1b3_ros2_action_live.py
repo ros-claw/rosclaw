@@ -111,15 +111,6 @@ class FakeRosbridgeActionServer:
             self._loop.call_soon_threadsafe(self._loop.stop)
 
 
-def _wait(predicate, timeout: float = 10.0, label: str = "") -> None:
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        if predicate():
-            return
-        time.sleep(0.1)
-    raise AssertionError(f"timeout waiting: {label}")
-
-
 class TestRos2ActionLiveJourney:
     def test_full_action_lifecycle(self, tmp_path: Path) -> None:
         server = FakeRosbridgeActionServer()
@@ -158,24 +149,20 @@ class TestRos2ActionLiveJourney:
                     client=client,
                 )
                 await mgr.cancel(op2["operation_id"], reason="journey-stop")
-                # Keep the request loop alive until the listener callback or
-                # bounded cancel grace commits the terminal state.  Closing
-                # asyncio.run immediately after cancel races a valid callback
-                # against loop shutdown under full-suite load.
-                deadline = asyncio.get_running_loop().time() + 20.0
-                while (
-                    mgr.get(op2["operation_id"])["state"] != "CANCELLED"
-                    and asyncio.get_running_loop().time() < deadline
-                ):
-                    await asyncio.sleep(0.05)
+                # Read both terminal events on the same loop that owns the ROS callbacks.
+                async with asyncio.timeout(20.0):
+                    while (
+                        mgr.get(op["operation_id"])["state"] != "SUCCEEDED"
+                        or mgr.get(op2["operation_id"])["state"] != "CANCELLED"
+                    ):
+                        await asyncio.sleep(0.05)
                 return op
 
             op = asyncio.run(run())
             op_id = op["operation_id"]
 
-            _wait(lambda: mgr.get(op_id)["state"] == "SUCCEEDED",
-                  label="goal1 SUCCEEDED")
             row = mgr.get(op_id)
+            assert row["state"] == "SUCCEEDED"
             assert row["goal_id"], "缺 goal_id"
             assert row["provider"] == "ros2_action"
             assert row["result_ref"], "缺 result_ref"
@@ -188,16 +175,7 @@ class TestRos2ActionLiveJourney:
                 (op_id,),
             ).fetchall()
             assert len(rows) == 1
-            _wait(lambda: conn.execute(
-                "SELECT state FROM operations WHERE operation_id = ?",
-                (rows[0]["operation_id"],),
-            ).fetchone()["state"] == "CANCELLED", timeout=30.0,
-                  label="goal2 CANCELLED")
-            final = conn.execute(
-                "SELECT state, cancel_reason FROM operations "
-                "WHERE operation_id = ?",
-                (rows[0]["operation_id"],),
-            ).fetchone()
+            final = rows[0]
             assert final["state"] == "CANCELLED"
             assert final["cancel_reason"] == "journey-stop"
             assert server.cancelled, "cancel_goal 未到服务端"

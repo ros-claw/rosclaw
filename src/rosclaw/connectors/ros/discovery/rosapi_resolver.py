@@ -8,9 +8,13 @@ from __future__ import annotations
 
 import json
 import logging
+import math
+import time
 from dataclasses import dataclass
-from enum import StrEnum
+from enum import Enum, StrEnum
 from typing import Any
+
+from rosclaw.connectors.ros.transport.base import RosTransportResult
 
 logger = logging.getLogger("rosclaw.connectors.ros.discovery.rosapi_resolver")
 
@@ -41,10 +45,36 @@ class RosApiDetectionError(Exception):
     """Raised when the rosapi profile cannot be determined."""
 
 
+class _ProbeStatus(Enum):
+    SERVICE_ABSENT = "service absent"
+
+
+def _probe_share(deadline: float, probes_left: int) -> float:
+    now = time.monotonic()
+    return now + (deadline - now) / probes_left
+
+
 class RosApiResolver:
     """Detect ROS version and rosapi service layout via rosbridge."""
 
     CANDIDATE_PREFIXES = ["/rosapi", "/rosapi_node"]
+    ROS1_DISTROS = frozenset(
+        {
+            "boxturtle",
+            "cturtle",
+            "diamondback",
+            "electric",
+            "fuerte",
+            "groovy",
+            "hydro",
+            "indigo",
+            "jade",
+            "kinetic",
+            "lunar",
+            "melodic",
+            "noetic",
+        }
+    )
 
     def __init__(self, transport):
         self._transport = transport
@@ -53,12 +83,16 @@ class RosApiResolver:
     # ------------------------------------------------------------------
     # Public API
     # ------------------------------------------------------------------
-    def resolve(self, force: bool = False) -> RosApiProfile:
+    def resolve(self, force: bool = False, *, timeout_sec: float | None = None) -> RosApiProfile:
         """Resolve (or return cached) rosapi profile."""
         if self._profile is not None and not force:
             return self._profile
 
-        profile = self._detect()
+        if timeout_sec is None:
+            timeout_sec = getattr(getattr(self._transport, "endpoint", None), "timeout_sec", 5.0)
+        if not math.isfinite(timeout_sec) or timeout_sec <= 0:
+            raise RosApiDetectionError("ROS discovery deadline expired")
+        profile = self._detect(time.monotonic() + timeout_sec)
         self._profile = profile
         return profile
 
@@ -69,57 +103,101 @@ class RosApiResolver:
     # ------------------------------------------------------------------
     # Detection logic
     # ------------------------------------------------------------------
-    def _detect(self) -> RosApiProfile:
+    def _detect(self, deadline: float) -> RosApiProfile:
         not_found_count = 0
         last_error: str | None = None
+        prefix_count = len(self.CANDIDATE_PREFIXES)
 
         # 1. Try get_ros_version on candidate prefixes.
-        for prefix in self.CANDIDATE_PREFIXES:
-            profile, status = self._call_get_ros_version(prefix)
+        for index, prefix in enumerate(self.CANDIDATE_PREFIXES):
+            # Leave time for other namespaces and legacy detection.
+            probe_deadline = _probe_share(deadline, prefix_count - index + 1)
+            profile, status = self._call_get_ros_version(prefix, probe_deadline)
             if profile is not None:
                 return profile
-            if status == "not_found":
+            if status is _ProbeStatus.SERVICE_ABSENT:
                 not_found_count += 1
-            elif status:
+            elif isinstance(status, str):
                 last_error = status
 
-        # 2. get_ros_version service does not exist on any prefix -> likely ROS1.
-        if not_found_count == len(self.CANDIDATE_PREFIXES):
-            ros1_profile = self._detect_ros1()
+        # Older rosapi versions may omit get_ros_version. Require positive
+        # evidence from the parameter server or ROS2 service graph.
+        if not_found_count == prefix_count:
+            ros1_profile = self._detect_ros1(_probe_share(deadline, prefix_count + 1))
             if ros1_profile is not None:
                 return ros1_profile
+            for index, prefix in enumerate(self.CANDIDATE_PREFIXES):
+                profile = self._detect_legacy_ros2(
+                    prefix, _probe_share(deadline, prefix_count - index)
+                )
+                if profile is not None:
+                    return profile
 
+        if time.monotonic() >= deadline:
+            raise RosApiDetectionError("ROS discovery deadline expired")
         raise RosApiDetectionError(
             f"Could not detect ROS version; rosbridge may be unreachable or rosapi not running: {last_error or 'unknown'}"
         )
 
-    def _call_get_ros_version(self, prefix: str) -> tuple[RosApiProfile | None, str | None]:
+    def _probe(
+        self,
+        service: str,
+        args: dict[str, Any],
+        deadline: float,
+        *,
+        ceiling_sec: float | None = None,
+    ) -> RosTransportResult:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return RosTransportResult(ok=False, error="ROS discovery deadline expired")
+        timeout = min(remaining, ceiling_sec) if ceiling_sec is not None else remaining
+        result = self._transport.call_service(service, args, timeout_sec=timeout)
+        if time.monotonic() >= deadline:
+            return RosTransportResult(ok=False, error="ROS discovery deadline expired")
+        return result
+
+    def _call_get_ros_version(
+        self, prefix: str, deadline: float
+    ) -> tuple[RosApiProfile | None, _ProbeStatus | str | None]:
         """Call get_ros_version and classify the outcome.
 
         Returns:
             (profile, None) on success,
-            (None, "not_found") if the service does not exist,
+            (None, SERVICE_ABSENT) if the service does not exist,
             (None, error_message) for network/transport errors.
         """
-        result = self._transport.call_service(
-            f"{prefix}/get_ros_version",
-            {},
-        )
-        if not result.ok:
+        service = f"{prefix}/get_ros_version"
+        result = self._probe(service, {}, deadline)
+        if not result.is_ok:
             logger.debug("get_ros_version failed for %s: %s", prefix, result.error)
             error = result.error or "unknown"
-            if "not found" in error.lower() or "service" in error.lower():
-                return None, "not_found"
+            if error.strip().lower().rstrip(".") in {
+                "not found",
+                "service not found",
+                f"service {service} not found",
+                f"service {service} does not exist",
+                f"service {service} is not available",
+            }:
+                return None, _ProbeStatus.SERVICE_ABSENT
             return None, error
 
-        values = _extract_values(result.data)
+        values = _extract_values(result)
         version_number = values.get("version")
         distro = values.get("distro", "")
 
-        if not isinstance(version_number, int):
-            return None, "not_found"
+        if type(version_number) is not int or version_number not in {1, 2}:
+            return None, "invalid ROS version metadata"
+        if not isinstance(distro, str):
+            return None, "invalid ROS version distro metadata"
+        distro = distro.strip()
+        if distro and not (distro.isascii() and distro.isalpha()):
+            return None, "invalid ROS version distro metadata"
+        if (version_number == 2 and distro in self.ROS1_DISTROS) or (
+            version_number == 1 and distro not in self.ROS1_DISTROS | {"", "unknown"}
+        ):
+            return None, "invalid ROS version and distro pairing"
 
-        if version_number >= 2:
+        if version_number == 2:
             return RosApiProfile(
                 version=RosVersion.ROS2,
                 distro=distro or "unknown",
@@ -129,48 +207,87 @@ class RosApiResolver:
         # ROS1 explicitly reports version 1.
         return RosApiProfile(
             version=RosVersion.ROS1,
-            distro=distro or self._get_ros1_distro(prefix),
+            distro=distro or self._get_ros1_distro(prefix, deadline) or "unknown",
             service_prefix=prefix,
             type_prefix="rosapi",
         ), None
 
-    def _detect_ros1(self) -> RosApiProfile | None:
+    def _detect_ros1(self, deadline: float) -> RosApiProfile | None:
         prefix = "/rosapi"
-        distro = self._get_ros1_distro(prefix)
+        distro = self._get_ros1_distro(prefix, deadline)
+        if distro not in self.ROS1_DISTROS:
+            return None
         return RosApiProfile(
             version=RosVersion.ROS1,
-            distro=distro or "unknown",
+            distro=distro,
             service_prefix=prefix,
             type_prefix="rosapi",
         )
 
-    def _get_ros1_distro(self, prefix: str) -> str:
-        result = self._transport.call_service(
+    def _detect_legacy_ros2(self, prefix: str, deadline: float) -> RosApiProfile | None:
+        result = self._probe(f"{prefix}/topics", {}, deadline, ceiling_sec=1.0)
+        values = _extract_values(result)
+        topics, types = values.get("topics"), values.get("types")
+        if not isinstance(topics, list) or not isinstance(types, list):
+            return None
+        core_topics = {
+            ("/rosout", "rcl_interfaces/msg/Log"),
+            ("/parameter_events", "rcl_interfaces/msg/ParameterEvent"),
+        }
+        if len(topics) != len(types):
+            return None
+        core_names = {topic for topic, _ in core_topics}
+        observed_core = {
+            (topic, msg_type)
+            for topic, msg_type in zip(topics, types, strict=True)
+            if isinstance(topic, str) and topic in core_names and isinstance(msg_type, str)
+        }
+        if not observed_core or not observed_core <= core_topics:
+            return None
+        return RosApiProfile(
+            version=RosVersion.ROS2,
+            distro="unknown",
+            service_prefix=prefix,
+            type_prefix="rosapi_msgs/srv",
+        )
+
+    def _get_ros1_distro(self, prefix: str, deadline: float) -> str:
+        result = self._probe(
             f"{prefix}/get_param",
             {"name": "/rosdistro"},
+            deadline,
         )
-        if not result.ok:
+        values = _extract_values(result)
+        if values.get("successful", True) is not True:
             return ""
-        values = _extract_values(result.data)
         value = values.get("value")
         if isinstance(value, str):
             # ROS1 rosapi may return the parameter as a JSON-encoded string.
             try:
                 decoded = json.loads(value)
-                if isinstance(decoded, str):
-                    value = decoded
+                if not isinstance(decoded, str):
+                    return ""
+                value = decoded
             except json.JSONDecodeError:
                 pass
-            return value.strip().strip("/").split("/")[-1]
+            value = value.strip().removeprefix("/opt/ros/").rstrip("/")
+            if value in self.ROS1_DISTROS:
+                return value
         return ""
 
 
 # ------------------------------------------------------------------
 # Helpers
 # ------------------------------------------------------------------
-def _extract_values(response_data: dict[str, Any] | None) -> dict[str, Any]:
+def _extract_values(result: RosTransportResult) -> dict[str, Any]:
     """Extract the ``values`` dict from a rosbridge service response."""
-    if not isinstance(response_data, dict):
+    response_data = result.data
+    if (
+        not result.is_ok
+        or not isinstance(response_data, dict)
+        or response_data.get("result", True) is not True
+        or response_data.get("op", "service_response") != "service_response"
+    ):
         return {}
     values = response_data.get("values")
     if isinstance(values, dict):

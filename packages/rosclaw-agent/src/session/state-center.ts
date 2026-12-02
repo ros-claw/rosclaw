@@ -336,6 +336,11 @@ export class ProductStateCenter {
 		}
 	}
 
+	/** Audit delivery shares the configured daemon transport and carries no readiness decision. */
+	recordLifecycleEvents(events: unknown): Promise<Record<string, unknown>> {
+		return this.callFn(this.deps.rosclawHome, "pi.events.batch", { events });
+	}
+
 	/** operatord readiness 真实探测（30s 缓存；force 用于动作门前）。 */
 	async probeOperator(force = false): Promise<OperatorState> {
 		const now = Date.now();

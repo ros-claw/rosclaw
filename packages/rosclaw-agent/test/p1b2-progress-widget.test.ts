@@ -5,7 +5,7 @@
  * 每 2s 对每个 op 发 pi.op.get（N 个 op N 次调用）。
  *
  * 断言 V2：
- * 1. 稳态 tick 只发 pi.kernel.events（task_id + last_seq 增量游标）——
+ * 1. 稳态 tick 只发 pi.kernel.events（task_id + after_seq 增量游标）——
  *    不再每个 op 一次 pi.op.get（注册时一次性取 task_id 除外）；
  * 2. operation.output/progress 事件 → sink.setWidget 以 operation_id
  *    为 key 原位更新（同 key 覆盖，不追加）；
@@ -37,7 +37,7 @@ function harness(opts: {
 			if (method === "pi.kernel.get") return { task: opts.task ?? null };
 			if (method === "pi.kernel.events") {
 				const taskId = String(params.task_id);
-				const since = Number(params.last_seq ?? 0);
+				const since = Number(params.after_seq ?? 0);
 				seqs.set(taskId, since);
 				const events = (opts.eventsByTask?.[taskId] ?? []).filter(
 					(e) => Number(e.seq) > since,
@@ -74,10 +74,10 @@ test("稳态 tick 只发 pi.kernel.events（无逐 op pi.op.get）", async () =>
 	const getCalls = h.calls.filter((c) => c.method === "pi.op.get");
 	assert.ok(eventCalls.length >= 1, "未走 pi.kernel.events 增量流");
 	assert.equal(getCalls.length <= 1, true, "稳态仍逐 op 轮询");
-	// 第二 tick：events 游标前进（last_seq 带上次位置）。
+	// 第二 tick：events 游标前进（after_seq 带上次位置）。
 	await (w as never as { tick(): Promise<void> }).tick();
 	const second = h.calls.filter((c) => c.method === "pi.kernel.events").pop();
-	assert.ok(Number(second?.params.last_seq ?? 0) >= 0);
+	assert.ok(Number(second?.params.after_seq ?? 0) >= 0);
 });
 
 test("operation.output 事件 → setWidget 按 operation_id 原位更新", async () => {

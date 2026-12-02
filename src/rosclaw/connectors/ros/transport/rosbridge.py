@@ -6,12 +6,16 @@ No ROS Python imports.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
+import math
 import socket
 import threading
 import time
 import uuid
+from collections.abc import Callable
+from concurrent.futures import Future
 from typing import Any
 
 from rosclaw.connectors.ros.transport.base import (
@@ -22,6 +26,53 @@ from rosclaw.connectors.ros.transport.base import (
 logger = logging.getLogger("rosclaw.connectors.ros.transport.rosbridge")
 
 _LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1", "[::1]"}
+_DEADLINE_ERROR = "rosbridge request deadline expired"
+
+
+class _RequestTransaction:
+    def __init__(self, deadline: float) -> None:
+        self.deadline = deadline
+        self._lock = threading.Lock()
+        self._cancelled = False
+        self._finished = False
+        self._socket: Any | None = None
+
+    @property
+    def remaining(self) -> float:
+        return max(0.0, self.deadline - time.monotonic())
+
+    @property
+    def attempted_write(self) -> bool:
+        with self._lock:
+            return self._socket is not None
+
+    def begin_write(self, websocket: Any) -> bool:
+        with self._lock:
+            if self._cancelled or self.remaining == 0 or self._socket is not None:
+                return False
+            self._socket = websocket
+            return True
+
+    def owns_read(self, websocket: Any) -> bool:
+        with self._lock:
+            return not self._cancelled and self.remaining > 0 and websocket is self._socket
+
+    def finish(self) -> None:
+        with self._lock:
+            self._finished = True
+
+    def cancel(self, abort_socket: Callable[[Any], None]) -> None:
+        with self._lock:
+            if self._finished or self._cancelled:
+                return
+            self._cancelled = True
+            if self._socket is not None:
+                abort_socket(self._socket)
+
+    def incomplete_result(self, request_id: str, error: str) -> RosTransportResult:
+        if self.attempted_write:
+            error += "; request may have been delivered"
+        return RosTransportResult(ok=False, error=error, request_id=request_id)
 
 
 class RosbridgeTransport:
@@ -41,7 +92,9 @@ class RosbridgeTransport:
         self.endpoint = endpoint or RosbridgeEndpoint()
         self._ws: Any | None = None
         self._lock = threading.RLock()
+        self._dial_lock = threading.Lock()
         self._receive_lock = threading.Lock()
+        self._request_slot = threading.Lock()
         self._max_retries = max(0, max_retries)
         self._dry_run = dry_run
         self._closed = False
@@ -55,18 +108,19 @@ class RosbridgeTransport:
 
         with self._lock:
             if self._closed:
-                return RosTransportResult(
-                    ok=False,
-                    error="transport is closed",
-                )
-            if self._ws is not None and getattr(self._ws, "connected", False):
-                return RosTransportResult(ok=True)
+                return RosTransportResult(ok=False, error="transport is closed")
+        with self._dial_lock:
+            with self._lock:
+                if self._closed:
+                    return RosTransportResult(ok=False, error="transport is closed")
+                if self._ws is not None and getattr(self._ws, "connected", False):
+                    return RosTransportResult(ok=True)
 
             direct_socket: socket.socket | None = None
             try:
                 import websocket
 
-                connection_options: dict[str, Any] = {}
+                connection_options: dict[str, Any] = {"enable_multithread": True}
                 if self.endpoint.scheme == "ws" and self.endpoint.host.lower() in _LOOPBACK_HOSTS:
                     # websocket-client otherwise honors HTTP(S)_PROXY from the
                     # environment.  A local rosbridge endpoint must never be
@@ -78,12 +132,17 @@ class RosbridgeTransport:
                         timeout=self.endpoint.timeout_sec,
                     )
                     connection_options["socket"] = direct_socket
-                self._ws = websocket.create_connection(
+                connection = websocket.create_connection(
                     self.endpoint.url,
                     timeout=self.endpoint.timeout_sec,
                     **connection_options,
                 )
                 direct_socket = None  # websocket-client owns it after a successful handshake.
+                with self._lock:
+                    if self._closed:
+                        connection.shutdown()
+                        return RosTransportResult(ok=False, error="transport is closed")
+                    self._ws = connection
                 logger.info("Connected to rosbridge at %s", self.endpoint.url)
                 return RosTransportResult(ok=True)
             except ImportError as exc:
@@ -98,21 +157,20 @@ class RosbridgeTransport:
                     direct_socket.close()
                 error = f"Failed to connect to {self.endpoint.url}: {exc}"
                 logger.error(error)
-                self._ws = None
                 return RosTransportResult(ok=False, error=error, raw=str(exc))
 
     def close(self) -> None:
         with self._lock:
             self._closed = True
-            if self._ws is not None:
-                try:
-                    if getattr(self._ws, "connected", False):
-                        self._ws.close()
-                        logger.info("Closed rosbridge connection")
-                except Exception as exc:
-                    logger.warning("Error closing rosbridge connection: %s", exc)
-                finally:
-                    self._ws = None
+            websocket = self._ws
+            self._ws = None
+        if websocket is not None:
+            try:
+                if websocket.connected:
+                    websocket.close()
+                    logger.info("Closed rosbridge connection")
+            except Exception as exc:
+                logger.warning("Error closing rosbridge connection: %s", exc)
 
     def __enter__(self):
         return self
@@ -123,7 +181,9 @@ class RosbridgeTransport:
     # ------------------------------------------------------------------
     # Low-level send / receive
     # ------------------------------------------------------------------
-    def send(self, message: dict[str, Any]) -> RosTransportResult:
+    def send(
+        self, message: dict[str, Any], *, _transaction: _RequestTransaction | None = None
+    ) -> RosTransportResult:
         if self._dry_run:
             return RosTransportResult(ok=True, data={"dry_run": True})
 
@@ -134,29 +194,38 @@ class RosbridgeTransport:
         with self._lock:
             if self._closed or self._ws is None:
                 return RosTransportResult(ok=False, error="transport is closed")
-            try:
-                payload = json.dumps(message)
-            except (TypeError, ValueError) as exc:
-                error = f"JSON serialization failed: {exc}"
-                logger.error(error)
-                return RosTransportResult(ok=False, error=error, raw=str(exc))
+            websocket = self._ws
+        try:
+            payload = json.dumps(message)
+        except (TypeError, ValueError) as exc:
+            error = f"JSON serialization failed: {exc}"
+            logger.error(error)
+            return RosTransportResult(ok=False, error=error, raw=str(exc))
 
-            try:
-                self._ws.send(payload)
-                return RosTransportResult(ok=True)
-            except Exception as exc:
-                error = f"Send failed: {exc}"
-                logger.error(error)
-                self._invalidate()
-                return RosTransportResult(ok=False, error=error, raw=str(exc))
+        if _transaction is not None and not _transaction.begin_write(websocket):
+            return RosTransportResult(ok=False, error=_DEADLINE_ERROR)
+        try:
+            websocket.send(payload)
+            return RosTransportResult(ok=True)
+        except Exception as exc:
+            error = f"Send failed: {exc}"
+            logger.error(error)
+            self._invalidate(websocket)
+            return RosTransportResult(ok=False, error=error, raw=str(exc))
 
-    def receive(self, timeout_sec: float | None = None) -> RosTransportResult:
+    def receive(
+        self,
+        timeout_sec: float | None = None,
+        *,
+        _transaction: _RequestTransaction | None = None,
+    ) -> RosTransportResult:
         if self._dry_run:
             return RosTransportResult(ok=False, error="dry_run: no receive")
 
-        conn = self.connect()
-        if not conn.ok:
-            return conn
+        if _transaction is None:
+            conn = self.connect()
+            if not conn.ok:
+                return conn
 
         # A blocking read must not hold the connection/write lock: action
         # listeners otherwise starve goal dispatch and cancellation. The
@@ -167,6 +236,12 @@ class RosbridgeTransport:
                 if self._closed or self._ws is None:
                     return RosTransportResult(ok=False, error="transport is closed")
                 websocket = self._ws
+            if _transaction is not None:
+                if not _transaction.owns_read(websocket):
+                    return RosTransportResult(
+                        ok=False, error="rosbridge request socket unavailable"
+                    )
+                actual_timeout = min(actual_timeout, _transaction.remaining)
             try:
                 websocket.settimeout(actual_timeout)
                 raw = websocket.recv()
@@ -179,15 +254,17 @@ class RosbridgeTransport:
                     return RosTransportResult(ok=True, data=None, raw=None)
                 error = f"Receive failed after {actual_timeout}s: {exc}"
                 logger.warning(error)
-                with self._lock:
-                    if self._ws is websocket:
-                        self._invalidate()
+                self._invalidate(websocket)
                 return RosTransportResult(ok=False, error=error, raw=str(exc))
 
             try:
                 if isinstance(raw, bytes):
                     raw = raw.decode("utf-8", errors="replace")
                 data = json.loads(raw)
+                if not isinstance(data, dict):
+                    return RosTransportResult(
+                        ok=False, error="malformed rosbridge envelope", raw=raw
+                    )
                 return RosTransportResult(ok=True, data=data, raw=raw)
             except (json.JSONDecodeError, TypeError) as exc:
                 error = f"Invalid JSON from rosbridge: {exc}"
@@ -205,8 +282,9 @@ class RosbridgeTransport:
         """Send a message and wait for a matching response by id.
 
         The message is augmented with a generated ``id`` if it does not
-        already contain one.  Responses are matched on ``id`` to avoid
-        interleaving with unsolicited rosbridge messages.
+        already contain one. Responses are matched on ``id`` to avoid interleaving
+        with unsolicited messages. The budget includes the request slot,
+        dial, write, and response. Only failures before writing can be retried.
         """
         request_id = message.get("id") or f"rosclaw_{uuid.uuid4().hex[:12]}"
         message = {**message, "id": request_id}
@@ -218,62 +296,108 @@ class RosbridgeTransport:
                 request_id=request_id,
             )
 
+        with self._lock:
+            if self._closed:
+                return RosTransportResult(
+                    ok=False, error="transport is closed", request_id=request_id
+                )
+        budget = timeout_sec if timeout_sec is not None else self.endpoint.timeout_sec
+        if not math.isfinite(budget) or budget <= 0:
+            return RosTransportResult(ok=False, error=_DEADLINE_ERROR, request_id=request_id)
+        transaction = _RequestTransaction(time.monotonic() + min(budget, threading.TIMEOUT_MAX))
+        if not self._request_slot.acquire(
+            timeout=min(transaction.remaining, threading.TIMEOUT_MAX)
+        ):
+            return RosTransportResult(ok=False, error=_DEADLINE_ERROR, request_id=request_id)
+        result: Future[RosTransportResult] = Future()
+
+        def run() -> None:
+            try:
+                try:
+                    response = self._perform_request(message, request_id, transaction)
+                except Exception as exc:
+                    logger.exception("rosbridge request worker failed")
+                    transaction.cancel(self._invalidate)
+                    response = transaction.incomplete_result(request_id, str(exc))
+                transaction.finish()
+                result.set_result(response)
+            finally:
+                self._request_slot.release()
+
+        # DNS/handshake can block inside the library. Keep at most one owned
+        # transaction per transport and prevent a late dial from sending.
+        worker = threading.Thread(target=run, daemon=True, name="rosbridge-request")
+        try:
+            worker.start()
+        except RuntimeError as exc:
+            self._request_slot.release()
+            return RosTransportResult(ok=False, error=str(exc), request_id=request_id)
+        try:
+            return result.result(timeout=min(transaction.remaining, threading.TIMEOUT_MAX))
+        except TimeoutError:
+            transaction.cancel(self._invalidate)
+            return transaction.incomplete_result(request_id, _DEADLINE_ERROR)
+
+    def _perform_request(
+        self, message: dict[str, Any], request_id: str, transaction: _RequestTransaction
+    ) -> RosTransportResult:
         last_error: str | None = None
-        deadline = time.monotonic() + (
-            timeout_sec if timeout_sec is not None else self.endpoint.timeout_sec
-        )
         for _attempt in range(self._max_retries + 1):
-            if time.monotonic() >= deadline:
-                last_error = "rosbridge request deadline expired"
+            if transaction.remaining == 0:
                 break
-            send_result = self.send(message)
+            send_result = self.send(message, _transaction=transaction)
             if not send_result.ok:
                 last_error = send_result.error
-                self._invalidate()
+                if transaction.attempted_write:
+                    break
                 continue
 
-            for _ in range(10):  # bounded spin on unsolicited messages
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    last_error = "rosbridge request deadline expired"
+            while transaction.remaining > 0:
+                recv_result = self.receive(
+                    timeout_sec=transaction.remaining, _transaction=transaction
+                )
+                if transaction.remaining == 0:
                     break
-                recv_result = self.receive(timeout_sec=remaining)
                 if not recv_result.ok:
                     last_error = recv_result.error
-                    self._invalidate()
                     break
                 data = recv_result.data or {}
                 if data.get("id") == request_id:
-                    if data.get("op") == "status" and data.get("level") == "error":
-                        return RosTransportResult(
-                            ok=False,
-                            error=str(data.get("msg", "rosbridge rejected request")),
-                            data=data,
-                            request_id=request_id,
-                        )
-                    if message.get("op") == "call_service" and data.get("op") != "service_response":
+                    op = data.get("op")
+                    service_call = message.get("op") == "call_service"
+                    error = None
+                    if op == "status" and data.get("level") == "error":
+                        error = str(data.get("msg") or "rosbridge rejected request")
+                    elif service_call and op != "service_response":
+                        # Status updates and notifications cannot acknowledge a service.
                         continue
-                    if data.get("result") is False:
-                        return RosTransportResult(
-                            ok=False,
-                            error=str(data.get("values", "ROS service failed")),
-                            data=data,
-                            request_id=request_id,
-                        )
+                    elif service_call and data.get("service") != message.get("service"):
+                        error = "mismatched service response"
+                    elif data.get("result") is False:
+                        error = str(data.get("values") or "ROS service failed")
+                    elif service_call and data.get("result") is not True:
+                        error = "malformed service response result"
+                    elif (
+                        service_call
+                        and "values" in data
+                        and not isinstance(data["values"], (dict, list))
+                    ):
+                        error = "malformed service response values"
                     return RosTransportResult(
-                        ok=True,
+                        ok=error is None,
                         data=data,
+                        error=error,
                         raw=recv_result.raw,
                         request_id=request_id,
                     )
                 # Unsolicited message (publish, service response for another id)
                 logger.debug("Ignoring unsolicited rosbridge message: %s", data.get("op"))
+            # Once a write was attempted, losing the reply leaves the result unknown.
+            break
 
-        return RosTransportResult(
-            ok=False,
-            error=last_error or "request failed",
-            request_id=request_id,
-        )
+        error = _DEADLINE_ERROR if transaction.remaining == 0 else (last_error or "request failed")
+        transaction.cancel(self._invalidate)
+        return transaction.incomplete_result(request_id, error)
 
     # ------------------------------------------------------------------
     # Convenience wrappers around rosbridge ops
@@ -416,6 +540,13 @@ class RosbridgeTransport:
     # ------------------------------------------------------------------
     # Internal helpers
     # ------------------------------------------------------------------
-    def _invalidate(self) -> None:
+    def _invalidate(self, websocket: Any) -> None:
         with self._lock:
+            if websocket is not self._ws:
+                return
             self._ws = None
+        # Detach first so newly started I/O cannot reuse the failed connection.
+        with contextlib.suppress(OSError, AttributeError):
+            websocket.abort()
+        with contextlib.suppress(OSError, AttributeError):
+            websocket.shutdown()

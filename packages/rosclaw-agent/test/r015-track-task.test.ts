@@ -29,7 +29,7 @@ test("trackTask：进度 widget + 终态一次 followUp + untrack", async () => 
 		call: async (method: string, params: Record<string, unknown>) => {
 			if (method === "pi.kernel.events") {
 				// 游标增量（不重不漏）。
-				const after = Number((params as { last_seq?: number }).last_seq ?? 0);
+				const after = Number((params as { after_seq?: number }).after_seq ?? 0);
 				tick += 1;
 				return { ok: true, events: events.filter((e) => e.seq > after) };
 			}
