@@ -322,6 +322,16 @@ def _code_loc(workspace: Path) -> dict[str, int]:
 def stage_workspace(base: Path, task_id: str) -> Path:
     """独立 task workspace（§7.1）：task.md + staged files，别无他物。"""
     task = TASKS[task_id]
+    if task.oracle and task.oracle.get("scope") == "FIXTURE_ONLY":
+        from rosclaw.task_kernel.artifact_payload import publish_copy
+
+        # Resolve an operator's output alias before starting the solver. Keep the
+        # workspace leaf fixed so staging and judging both reject redirection.
+        base = base.absolute()
+        base = base.parent.resolve() / base.name
+        for rel, content in {"task.md": task.prompt, **task.staged_files}.items():
+            publish_copy(base / rel, content.encode("utf-8"), create_parents=True)
+        return base
     base.mkdir(parents=True, exist_ok=True)
     (base / "task.md").write_text(task.prompt, encoding="utf-8")
     for rel, content in task.staged_files.items():
@@ -446,9 +456,10 @@ def run_leg(
     profile = MODEL_PROFILES[model]
 
     task = TASKS[task_id]
-    work = out_root / f"{leg.lower()}_{task_id.lower()}_{model}_run{run_idx}"
-    stage_workspace(work, task_id)
-    hint = _B_TOOL_HINT if leg == "B" else _A_TOOL_HINT
+    work = stage_workspace(out_root / f"{leg.lower()}_{task_id.lower()}_{model}_run{run_idx}", task_id)
+    hint = ""
+    if not task.oracle or task.oracle.get("scope") != "FIXTURE_ONLY":
+        hint = _B_TOOL_HINT if leg == "B" else _A_TOOL_HINT
     prompt = task.prompt + hint
 
     started = time.monotonic()

@@ -121,6 +121,65 @@ def test_schema_does_not_equate_integer_and_float_tokens(tmp_path):
     assert judge(task_id, workspace)["code"] == "WRONG_RESULT"
 
 
+def test_staging_accepts_operator_output_alias_but_judge_rejects_workspace_replacement(tmp_path):
+    parent = tmp_path / "real"
+    parent.mkdir()
+    alias = tmp_path / "alias"
+    alias.symlink_to(parent, target_is_directory=True)
+    task_id = "H20-SUBJECT-7"
+
+    workspace = stage_workspace(alias / "run", task_id)
+    (workspace / "answer.json").write_text(json.dumps(_answer("SUBJECT")), encoding="utf-8")
+    assert judge(task_id, workspace)["code"] == "ACCEPT"
+
+    moved = workspace.with_name("moved")
+    workspace.rename(moved)
+    workspace.symlink_to(moved, target_is_directory=True)
+    assert judge(task_id, workspace)["code"] == "INPUT_INTEGRITY"
+
+
+def test_staging_does_not_overwrite_an_existing_fixture_path(tmp_path):
+    outside = tmp_path / "outside.txt"
+    outside.write_text("original", encoding="utf-8")
+    workspace = tmp_path / "work"
+    workspace.mkdir()
+    (workspace / "task.md").symlink_to(outside)
+    with pytest.raises((OSError, ValueError)):
+        stage_workspace(workspace, "H20-SUBJECT-7")
+    assert outside.read_text(encoding="utf-8") == "original"
+
+
+def test_fixture_runner_sends_the_exact_offline_prompt(tmp_path, monkeypatch):
+    from benchmarks.harnessbench import runner
+    from tests.agentd import test_product_journey
+
+    sent = []
+
+    class FixtureSession:
+        def __init__(self, *_args, cwd, **_kwargs):
+            self.cwd = cwd
+
+        def expect(self, *_args, **_kwargs):
+            pass
+
+        def send(self, prompt):
+            sent.append(prompt)
+            (self.cwd / "answer.json").write_text(json.dumps(_answer("SUBJECT")), encoding="utf-8")
+
+        def stop(self):
+            pass
+
+    monkeypatch.setattr(test_product_journey, "PtySession", FixtureSession)
+    monkeypatch.setattr(runner, "_prepare_home_with_profile", lambda home, _profile: (home, {}))
+    monkeypatch.setattr(runner, "_wait_settled", lambda *_args, **_kwargs: 0)
+    monkeypatch.setitem(runner.MODEL_PROFILES, "fixture-profile", {})
+
+    task_id = "H20-SUBJECT-7"
+    result = runner.run_leg("B", task_id, tmp_path, 1, model="fixture-profile")
+    assert sent == [TASKS[task_id].prompt + "\r"]
+    assert result["oracle"]["code"] == "ACCEPT"
+
+
 def test_aggregate_does_not_mix_h20_with_action_verification(tmp_path):
     from benchmarks.harnessbench.runner import aggregate, error_record
 
