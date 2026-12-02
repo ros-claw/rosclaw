@@ -72,6 +72,22 @@ export function attachPiEditorInterrupt(mode: InteractiveMode, request: () => vo
 	};
 }
 
+/** Resolve using the same Pi continuation order and stop before the SDK opens the file. */
+export function findRecentPiSessionPath(workspaceRoot: string, sessionDir: string): string | undefined {
+	if (SessionManager.continueRecent.length !== 3) throw new Error("NATIVE_TRANSCRIPT_PATCH_REQUIRED");
+	const selected = new Error();
+	let path: string | undefined;
+	try {
+		SessionManager.continueRecent(workspaceRoot, sessionDir, (file) => {
+			path = file;
+			throw selected;
+		});
+	} catch (err) {
+		if (err !== selected) throw err;
+	}
+	return path;
+}
+
 /** 交互模式（TUI）。 */
 export async function runPiInteractive(
 	runtime: AgentSessionRuntime,
