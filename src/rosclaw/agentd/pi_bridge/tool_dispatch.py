@@ -947,24 +947,27 @@ class PiToolDispatcher:
             )
         except ValueError as exc:
             raise ToolBridgeError("ARTIFACT_MISSING", str(exc)) from exc
+        artifact_id = str(artifact["artifact_id"])
+        filename = json.dumps({"filename": _Path(artifact["path"]).name}, ensure_ascii=True)
         if appended_post_terminal:
-            return PiToolResultV1(
-                request_id=request.request_id,
-                ok=True,
-                status="REGISTERED",
-                summary=(
-                    f"追加交付已登记：{_Path(artifact['path']).name}"
-                    f"（{artifact['size_bytes']}B）"
-                    f"artifact_id={artifact['artifact_id']}——任务保持 "
-                    f"{task['state']}（审计历史不变，未复活任务）；"
-                    "用户有新目标时会开始新任务"
-                ),
+            registration = (
+                f"追加交付已登记（{artifact['size_bytes']}B）——任务保持 "
+                f"{task['state']}（审计历史不变，未复活任务）；"
+                "用户有新目标时会开始新任务"
             )
+        else:
+            registration = f"交付物已登记（{artifact['size_bytes']}B）"
         return PiToolResultV1(
             request_id=request.request_id,
             ok=True,
             status="REGISTERED",
-            summary=f"交付物已登记：{_Path(artifact['path']).name}（{artifact['size_bytes']}B）artifact_id={artifact['artifact_id']}",
+            summary=(
+                f"artifact_ref={artifact_id}\n"
+                f"sha256={artifact['sha256']}\n"
+                f"{filename}\n"
+                f"使用产物引用时，复制 artifact_ref 的 ID 值。\n{registration}"
+            ),
+            artifact_refs=[artifact_id],
         )
 
     async def _task_finish(self, request: PiToolRequestV1) -> PiToolResultV1:
