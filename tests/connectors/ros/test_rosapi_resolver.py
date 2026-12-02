@@ -55,15 +55,67 @@ def test_humble_rosapi_without_version_service_uses_typed_core_topics():
         )
     transport.queue_response(RosTransportResult(ok=False, error="parameter not found"))
     transport.queue_json(
-        {"op": "service_response", "values": {
-            "topics": ["/rosout", "/turtle1/cmd_vel"],
-            "types": ["rcl_interfaces/msg/Log", "geometry_msgs/msg/Twist"],
-        }}
+        {
+            "op": "service_response",
+            "values": {
+                "topics": ["/rosout", "/turtle1/cmd_vel"],
+                "types": ["rcl_interfaces/msg/Log", "geometry_msgs/msg/Twist"],
+            },
+        }
     )
     profile = RosApiResolver(transport).resolve()
     assert profile.version == RosVersion.ROS2
     assert profile.service_prefix == "/rosapi"
     assert profile.distro == "unknown"
+
+
+def test_failed_lookups_share_one_budget_without_falling_back(monkeypatch):
+    from rosclaw.connectors.ros.discovery import rosapi_resolver
+
+    now = [3.0]
+    calls = []
+    monkeypatch.setattr(rosapi_resolver.time, "monotonic", lambda: now[0])
+
+    class SlowRosapi:
+        def call_service(self, service, args, *, timeout_sec):
+            calls.append((service, timeout_sec))
+            now[0] += min(timeout_sec, 0.07)
+            return RosTransportResult(ok=False, error="not found")
+
+    with pytest.raises(RosApiDetectionError, match="deadline"):
+        RosApiResolver(SlowRosapi()).resolve(timeout_sec=0.1)
+    assert [service for service, _ in calls] == [
+        "/rosapi/get_ros_version",
+        "/rosapi_node/get_ros_version",
+    ]
+    assert [duration for _, duration in calls] == pytest.approx([0.1, 0.03])
+
+
+def test_gateway_not_found_does_not_prove_absence_of_a_ros_service():
+    transport = MockTransport()
+    transport.queue_response(RosTransportResult(ok=False, error="HTTP proxy route not found"))
+    transport.queue_response(RosTransportResult(ok=False, error="not found"))
+    transport.queue_json({"op": "service_response", "values": {"value": "noetic"}})
+    with pytest.raises(RosApiDetectionError, match="HTTP proxy route not found"):
+        RosApiResolver(transport).resolve()
+    assert len(transport.requests) == 2
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        {"op": "publish", "values": {"version": 2, "distro": "humble"}},
+        {"result": False, "values": {"version": 1, "distro": "melodic"}},
+        {"result": True, "values": {"version": 2, "distro": {"unexpected": "humble"}}},
+    ],
+)
+def test_false_or_malformed_evidence_cannot_resolve_ros_version(data):
+    transport = MockTransport()
+    transport.queue_json(data)
+    transport.queue_response(RosTransportResult(ok=False, error="not found"))
+    with pytest.raises(RosApiDetectionError, match="invalid ROS version"):
+        RosApiResolver(transport).resolve()
+    assert len(transport.requests) == 2
 
 
 def test_ros1_fallback():
