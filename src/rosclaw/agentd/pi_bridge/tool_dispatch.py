@@ -18,6 +18,7 @@ import json
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
+from rosclaw.agentd.pi_bridge.delivery_explanation import delivery_outcome_details
 from rosclaw.agentd.pi_bridge.session_binding import SessionBindingStore
 from rosclaw.contracts.pi.tool_request import PiToolRequestV1, PiToolResultV1
 
@@ -545,8 +546,7 @@ class PiToolDispatcher:
         return await self._dispatch(request)
 
     def _coordinator_consider(self, request: PiToolRequestV1, result: PiToolResultV1) -> None:
-        """P0-D：effectful 完成后的自动收尾评估——outcome 摘要附进
-        工具结果 details（模型看到结果，无需新回合）。"""
+        """P0-D：effectful 完成后将验收状态附进结果，交付工具同时展示说明。"""
         try:
             kernel = self._service._task_kernel
             task = kernel.latest_task_for(request.mission_id, request.pi_session_id)
@@ -556,13 +556,13 @@ class PiToolDispatcher:
 
             outcome = TaskCoordinator(kernel).consider(str(task["task_id"]))
             if outcome is not None:
-                details = dict(result.details or {})
-                details["task_outcome"] = {
-                    "lifecycle": outcome["lifecycle"],
-                    "verification": outcome["verification"],
-                    "delivery": outcome["delivery"],
-                }
+                details = dict(getattr(result, "details", None) or {})
+                task_outcome = delivery_outcome_details(outcome)
+                details["task_outcome"] = task_outcome
                 result.details = details
+                if request.tool_name in ("rosclaw_deliver", "rosclaw_artifact_register"):
+                    # Registration uses prose. Capability results may contain JSON.
+                    result.summary += f"。{task_outcome['explanation']}"
         except Exception:
             # 收尾评估失败不影响工具结果本身（下轮再评估）。
             return
