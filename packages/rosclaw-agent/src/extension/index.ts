@@ -64,9 +64,11 @@ import { ROSCLAW_SHORTCUTS } from "./shortcuts.js";
 import { StableIdDeduper } from "./dedup.js";
 import { AutoNamer } from "../session/auto-name.js";
 import { formatPolicyAutoNotice } from "../ui/tool-display.js";
+import type { OwnedOperationInterrupt } from "../native/owned-operation-interrupt.js";
 import { classifyNotice, NotificationLevelFilter } from "../ui/levels.js";
 
 export interface RosclawExtensionOptions {
+	ownedOperations?: OwnedOperationInterrupt;
 	/** The existing Native host owns headless Operation settlement. */
 	onOperationWatcher?: (watcher: OperationWatcher) => void;
 	profile: "developer" | "robot";
@@ -471,6 +473,10 @@ export function createRosclawExtension(options: RosclawExtensionOptions): Extens
 		pi.on("input", async (event, _ctx) => {
 			const text = String((event as { text?: string }).text ?? "").trim();
 			if (!text || text.startsWith("/")) return { action: "continue" as const };
+			const inputGeneration = options.ownedOperations?.beginInput();
+			const fromIdleEditor = inputGeneration !== undefined && event.source === "interactive"
+				&& event.streamingBehavior === undefined && _ctx.isIdle();
+			let recordedTurn: unknown;
 			// WP-7：命名权交给 AutoNamer——首个"驱动工具活动"的输入
 			// 才命名（真实任务的确定性信号；闲聊会话不谎报任务名）。
 			autoNamer.noteInput(text);
@@ -480,11 +486,12 @@ export function createRosclawExtension(options: RosclawExtensionOptions): Extens
 			try {
 				const sessionId = options.active.current.sessionId;
 				if (sessionId) {
-					await center.call("pi.turn.record", {
+					const record = await center.call("pi.turn.record", {
 						pi_session_id: sessionId,
 						text,
 						source: "interactive",
 					});
+					if (record.ok === true && fromIdleEditor) recordedTurn = record.turn;
 				}
 			} catch {
 				// 落账失败不阻塞输入。
@@ -625,6 +632,11 @@ export function createRosclawExtension(options: RosclawExtensionOptions): Extens
 					"info",
 				);
 				return { action: "handled" as const };
+			}
+			if (inputGeneration !== undefined) {
+				options.ownedOperations?.acceptInput(inputGeneration, recordedTurn, (text, level) => {
+					latestCtx?.ui.notify(text, level);
+				});
 			}
 			return { action: "continue" as const };
 		});
@@ -1273,10 +1285,8 @@ export function createRosclawExtension(options: RosclawExtensionOptions): Extens
 			center.noteProviderOk();
 			return undefined;
 		});
-		// G-4（0916 三审 B-2）：Esc/Ctrl-C 中断级联标记——pi 内部
-		// abort 只停模型回合，后台 operation（渲染/仿真子进程）照跑。
-		// watchdog 的停滞 abort 不是用户中断（不级联——后台操作与
-		// Provider 停滞无关，继续跑是对的）。
+		// Assistant abort is a model outcome. Only a real editor interrupt may
+		// cancel operations issued to the current interactive turn.
 		let watchdogAbortedTurn = false;
 		pi.on("message_end", async (event) => {
 			// PR-H7（§8.4）：provider 错误分类——403 配额≠鉴权错误；
@@ -1284,41 +1294,7 @@ export function createRosclawExtension(options: RosclawExtensionOptions): Extens
 			const msg = event.message as { role?: string; stopReason?: string; errorMessage?: string };
 			const watchdogTimeout = msg.role === "assistant"
 				&& msg.stopReason === "aborted" && watchdogAbortedTurn;
-			if (msg.role === "assistant" && msg.stopReason === "aborted") {
-				if (watchdogAbortedTurn) {
-					watchdogAbortedTurn = false;
-				} else {
-					// 用户 Esc/Ctrl-C：级联停本会话活跃 task 的在途
-					// operation（账本 CANCELLED + 进程组 killpg）。
-					try {
-						const missionId = options.active.current.missionId;
-						const sessionRef = options.active.current.sessionId;
-						const res = (await center.call("pi.session.interrupt", {
-							mission_id: missionId ?? "",
-							session_ref: sessionRef ?? "",
-						})) as {
-							ok?: boolean;
-							operations_cancelled?: number;
-							operations_cancelling?: number;
-							operations_cancel_unconfirmed?: number;
-							reconciliation_required?: boolean;
-						};
-						const stopped = res?.operations_cancelled ?? 0;
-						const unsettled = (res?.operations_cancelling ?? 0) + (res?.operations_cancel_unconfirmed ?? 0);
-						const needsReconciliation = unsettled > 0 || res?.reconciliation_required === true;
-						if (res?.ok && (stopped > 0 || needsReconciliation)) {
-							latestCtx?.ui.notify(
-								needsReconciliation
-									? "已中断模型回合；部分后台操作的取消结果待确认"
-									: `已中断——后台操作已停 ${stopped} 个（账本 CANCELLED）`,
-								needsReconciliation ? "warning" : "info",
-							);
-						}
-					} catch {
-						// 级联失败不掩盖中断本身（回合已停）。
-					}
-				}
-			}
+			if (watchdogTimeout) watchdogAbortedTurn = false;
 			if (msg.role === "assistant" && (msg.stopReason === "error" || msg.errorMessage || watchdogTimeout)) {
 				const raw = String(msg.errorMessage ?? "");
 				const classified = classifyModelError(raw, { watchdogTimeout });
@@ -1371,7 +1347,7 @@ export function createRosclawExtension(options: RosclawExtensionOptions): Extens
 				// 不得宣称"已取消"（假取消文案）；诚实提示手动中断。
 				if (latestCtx && !latestCtx.isIdle()) {
 					if (typeof latestCtx.abort === "function") {
-						watchdogAbortedTurn = true; // G-4：非用户中断，不级联
+						watchdogAbortedTurn = true; // Classify the provider timeout without cancelling daemon operations.
 						latestCtx.abort();
 					} else if (latestCtx.hasUI) {
 						latestCtx.ui.notify(
@@ -1410,6 +1386,7 @@ export function createRosclawExtension(options: RosclawExtensionOptions): Extens
 			stallWatchdog.resumeFromTool();
 		});
 		pi.on("agent_end", async () => {
+			options.ownedOperations?.finishTurn();
 			stallWatchdog.turnEnded();
 		});
 		pi.on("turn_end", async () => {
