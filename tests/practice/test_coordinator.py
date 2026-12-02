@@ -382,3 +382,93 @@ def test_coordinator_initialize_failure_retires_workers_and_can_retry(tmp_path):
     finally:
         coord.stop()
         coord.catalog.close()
+
+
+def test_coordinator_public_stop_can_retry_after_poll_timeout(tmp_path, monkeypatch):
+    import threading
+
+    import pytest
+
+    from rosclaw.core.lifecycle import LifecycleState
+
+    coord = PracticeCoordinator(ownership_config(tmp_path))
+    original_tick = coord.tick
+    entered = threading.Event()
+    release = threading.Event()
+
+    def blocked_tick():
+        entered.set()
+        assert release.wait(timeout=15)
+        original_tick()
+
+    try:
+        with monkeypatch.context() as patches:
+            patches.setattr(coord, "tick", blocked_tick)
+            coord.initialize()
+            workers = owned_catalog_workers(coord.catalog)
+            coord.start()
+            assert entered.wait(timeout=5)
+            poller = coord._poll_thread
+            session = coord.session
+            with pytest.raises(RuntimeError, match="poll thread.*alive"):
+                coord.stop()
+            assert poller.is_alive()
+            assert coord.summary is None
+            assert all(worker.is_alive() for worker in workers)
+            release.set()
+            poller.join(timeout=5)
+            assert not poller.is_alive()
+            coord.stop()
+
+        assert coord.state is LifecycleState.STOPPED
+        assert_workers_terminated(workers)
+        assert coord.summary.practice_id == session.practice_id
+        assert coord.catalog.count_events(session.practice_id) == coord.summary.event_count
+        coord.initialize()
+        replacements = owned_catalog_workers(coord.catalog)
+        assert len(replacements) == 2
+        assert all(worker not in workers and worker.is_alive() for worker in replacements)
+        coord.start()
+        coord.tick()
+        coord.stop()
+        assert coord.summary.practice_id != session.practice_id
+        assert_workers_terminated(replacements)
+    finally:
+        release.set()
+        coord.stop()
+        coord.catalog.close()
+
+
+def test_coordinator_drain_retry_does_not_finalize_session_twice(tmp_path, monkeypatch):
+    import pytest
+
+    coord = PracticeCoordinator(ownership_config(tmp_path))
+    try:
+        coord.initialize()
+        coord.start()
+        coord.tick()
+        workers = owned_catalog_workers(coord.catalog)
+
+        def fail_to_drain():
+            raise RuntimeError("catalog drain interrupted")
+
+        with monkeypatch.context() as patches:
+            patches.setattr(coord.catalog, "suspend_writers", fail_to_drain)
+            with pytest.raises(RuntimeError, match="catalog drain interrupted"):
+                coord.stop()
+
+        summary = coord.summary
+        with pytest.raises(RuntimeError, match="retry stop"):
+            coord.initialize()
+        coord.stop()
+
+        assert coord.summary is summary
+        assert_workers_terminated(workers)
+        assert owned_catalog_workers(coord.catalog) == ()
+        events = (summary.artifact_dir / "raw" / "events.jsonl").read_text().splitlines()
+        assert sum(json.loads(event)["event_type"] == "runtime.stop" for event in events) == 1
+        coord.initialize()
+        coord.stop()
+    finally:
+        coord.stop()
+        coord.catalog.close()
