@@ -16,6 +16,7 @@ list/open/export 只在 rosclaw-agentd 可达，entrypoint dispatch 链
 from __future__ import annotations
 
 import hashlib
+import json
 import subprocess
 import sys
 from pathlib import Path
@@ -81,14 +82,22 @@ class TestArtifactCliReachable:
         artifact_id, payload, _ = _make_artifact(tmp_path)
         result = _run(tmp_path, "artifact", "path", artifact_id)
         assert result.returncode == 0, result.stderr
-        assert str(payload) in result.stdout, result.stdout
+        assert len(result.stdout.splitlines()) == 1
+        snapshot = Path(result.stdout.strip())
+        assert snapshot.is_absolute() and snapshot != payload
+        assert snapshot.read_bytes() == payload.read_bytes()
+        assert not snapshot.samefile(payload)
+        shown = _run(tmp_path, "artifact", "show", artifact_id, "--json")
+        view = json.loads(shown.stdout)
+        assert view["path"] == str(snapshot) and view["source_path"] == str(payload)
 
     def test_open_never_prints_help(self, tmp_path: Path) -> None:
-        artifact_id, payload, _ = _make_artifact(tmp_path)
+        artifact_id, _payload, _ = _make_artifact(tmp_path)
         result = _run(tmp_path, "artifact", "open", artifact_id)
         assert "usage: rosclaw" not in result.stdout, result.stdout[:200]
         # 无显示环境：打路径（SSH 一等）。
-        assert str(payload) in result.stdout, result.stdout
+        snapshot = _run(tmp_path, "artifact", "path", artifact_id).stdout.strip()
+        assert snapshot in result.stdout, result.stdout
 
     def test_export_digest_consistent(self, tmp_path: Path) -> None:
         artifact_id, _payload, digest = _make_artifact(tmp_path)

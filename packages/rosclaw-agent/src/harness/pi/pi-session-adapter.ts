@@ -116,7 +116,7 @@ export class PiHarnessSession implements HarnessSession {
 /** Pi 私有事件 → HarnessEvent（唯一映射点）。 */
 function mapPiEvent(event: { type?: string } & Record<string, unknown>): HarnessEvent | undefined {
 	const turnId = String(event.turnId ?? "");
-	const callId = String(event.callId ?? event.id ?? "");
+	const callId = String(event.toolCallId ?? event.callId ?? event.id ?? "");
 	switch (event.type) {
 		case "turn_start":
 			return { type: "turn.started", turnId };
@@ -137,7 +137,11 @@ function mapPiEvent(event: { type?: string } & Record<string, unknown>): Harness
 			return event.isError
 				? {
 						type: "tool.failed", callId,
-						error: { code: "PROVIDER_UNAVAILABLE", message: String(event.result ?? ""), retryable: false },
+					error: {
+						code: event.toolName === "bash" ? "TOOL_EXECUTION_FAILED" : "PROVIDER_UNAVAILABLE",
+						message: event.toolName === "bash" ? "Workspace command failed" : String(event.result ?? ""),
+						retryable: false,
+					},
 					}
 				: { type: "tool.completed", callId, result: event.result };
 		case "auto_compaction_start":

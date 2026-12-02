@@ -23,6 +23,7 @@ import math
 from pathlib import Path
 from typing import Any, Protocol
 
+from rosclaw.task_kernel.artifact_payload import artifact_source_path
 from rosclaw.task_kernel.verifier import verify_acceptance, verify_artifacts
 
 
@@ -69,7 +70,7 @@ class FixtureProhibitionVerifier:
     def check(self, ctx: dict[str, Any]) -> list[str]:
         failures = []
         for artifact in ctx["artifacts"]:
-            if "tests/fixtures" in str(artifact.get("path", "")):
+            if "tests/fixtures" in str(artifact.get("path", "")) or "tests/fixtures" in artifact_source_path(artifact):
                 failures.append(
                     "RESOURCE_PROVENANCE_FAILED: 产物引用测试夹具 "
                     f"{Path(str(artifact['path'])).name}——正式任务不得使用 "

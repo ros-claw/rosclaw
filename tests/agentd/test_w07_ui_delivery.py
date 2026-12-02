@@ -42,7 +42,7 @@ def _home_with_artifact(tmp_path: Path) -> tuple[Path, str, Path]:
     )
     conn.commit()
     conn.close()
-    return home, str(art["artifact_id"]), payload
+    return home, str(art["artifact_id"]), Path(art["path"])
 
 
 def _run(argv: list[str], home: Path, monkeypatch, capsys):

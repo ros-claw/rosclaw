@@ -1840,6 +1840,7 @@ import sys
 
 backend = sys.argv[1]
 os.environ["MUJOCO_GL"] = backend
+os.environ["PYOPENGL_PLATFORM"] = backend
 
 import mujoco
 from PIL import Image
@@ -1893,6 +1894,7 @@ import sys
 
 backend = sys.argv[1]
 os.environ["MUJOCO_GL"] = backend
+os.environ["PYOPENGL_PLATFORM"] = backend
 
 import mujoco
 import numpy as np

@@ -226,21 +226,22 @@ async function main(): Promise<number> {
 			return 2;
 		}
 	}
-	try {
-		if (print) {
+	if (print) {
+		try {
 			// 非 TTY 单发模式（冒烟/脚本）。
 			return await runPiPrint(runtime, {
 				settleOperations,
 				...(initialMessage ? { initialMessage } : {}),
 			});
+		} finally {
+			await leaseManager.release();
 		}
-		return await runPiInteractive(runtime, {
-			verbose: false,
-			...(initialMessage ? { initialMessage } : {}),
-		});
-	} finally {
-		await leaseManager.release();
 	}
+	return await runPiInteractive(runtime, {
+		verbose: false,
+		afterDispose: () => leaseManager.release(),
+		...(initialMessage ? { initialMessage } : {}),
+	});
 }
 
 main().then(

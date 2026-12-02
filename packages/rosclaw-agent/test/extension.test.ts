@@ -82,10 +82,111 @@ test("Pi tool-result hook marks canonical rejection as an error without losing r
 	assert.deepEqual(await hook({ toolName: "rosclaw_request_action", details: { ok: true, status: "COMPLETED" } }, {}), undefined);
 	assert.deepEqual(await hook({ toolName: "rosclaw_request_action", details: { ok: false, status: "DECLINED" } }, {}), undefined);
 	assert.deepEqual(await hook({ toolName: "read", details, isError: false }, {}), undefined);
+	assert.deepEqual(await hook({ toolName: "bash", details: { error: "denied" }, isError: false }, {}), { isError: true });
 	for (const status of ["UNKNOWN", "CANCELLED", "EXPIRED"]) {
 		assert.deepEqual(await hook({ toolName: "rosclaw_request_action", details: { ok: false, status } }, {}), { isError: true });
 	}
 	assert.equal(details.error_code, "NEEDS_REPLAN");
+});
+
+test("parallel SDK bash results preserve call identity and exit evidence", { timeout: 5000 }, async () => {
+	const { mkdtemp, readFile, rm } = await import("node:fs/promises");
+	const { tmpdir } = await import("node:os");
+	const { join } = await import("node:path");
+	const { runAgentLoop } = await import("@earendil-works/pi-agent-core");
+	const { createAssistantMessageEventStream } = await import("@earendil-works/pi-ai");
+	const { SessionManager } = await import("@earendil-works/pi-coding-agent");
+	const { PiHarnessSession } = await import("../src/harness/pi/pi-session-adapter.js");
+	const { buildWorkspacePackTools } = await import("../src/tools/workspace-pack.js");
+	const { handlers } = await collectHandlers();
+	const hook = handlers.get("tool_result");
+	assert.ok(hook);
+	const root = await mkdtemp(join(tmpdir(), "rosclaw-parallel-tool-result-"));
+	let releaseFailed!: () => void;
+	const succeeded = new Promise<void>(resolve => { releaseFailed = resolve; });
+	const gateTimeout = setTimeout(releaseFailed, 2000);
+	let receive: (event: unknown) => void = () => {};
+	try {
+		const session = SessionManager.create(root, join(root, "sessions"));
+		const bash = buildWorkspacePackTools({ root, bwrapPath: () => null }).find(tool => tool.name === "bash");
+		assert.ok(bash);
+		const adapter = new PiHarnessSession({
+			sessionId: session.getSessionId(),
+			subscribe(listener: typeof receive) {
+				receive = listener;
+				return () => { receive = () => {}; };
+			},
+		} as never, root);
+		const collected = (async () => {
+			const endings = [];
+			for await (const event of adapter.events()) {
+				if (event.type === "turn.started" && event.turnId === "fixture-finished") break;
+				if (event.type !== "tool.completed" && event.type !== "tool.failed") continue;
+				endings.push([event.callId, event.type, event.type === "tool.failed" ? event.error.code : null]);
+			}
+			return endings;
+		})();
+		const model = {
+			id: "fixture", name: "fixture", api: "openai-completions", provider: "fixture",
+			baseUrl: "https://invalid.local", reasoning: false, input: ["text"],
+			contextWindow: 4096, maxTokens: 100, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+		} as const;
+		let turns = 0;
+		const ends: Array<[string, boolean, unknown]> = [];
+		await runAgentLoop([{ role: "user", content: "use local fixtures", timestamp: 0 }], {
+			systemPrompt: "Local shell-result fixture", messages: [],
+			tools: [{ ...bash, execute: async (id, args, signal, update) => {
+				if (id === "failed") await succeeded;
+				return bash.execute(id, args, signal, update, {} as never);
+			} }],
+		}, {
+			model: { ...model, input: ["text"] },
+			convertToLlm: messages => messages as never,
+			toolExecution: "parallel",
+			afterToolCall: ({ toolCall, result, isError }) => hook({
+				toolName: toolCall.name, toolCallId: toolCall.id, details: result.details, isError,
+			}, {}) as Promise<{ isError: boolean } | undefined>,
+		}, event => {
+			receive(event);
+			if (event.type === "tool_execution_end") {
+				ends.push([event.toolCallId, event.isError, event.result.details?.exitCode]);
+				if (event.toolCallId === "succeeded") releaseFailed();
+			}
+			if (event.type === "message_end" && (event.message.role === "user"
+				|| event.message.role === "assistant" || event.message.role === "toolResult")) {
+				session.appendMessage(event.message);
+			}
+		}, undefined, () => {
+			const first = turns++ === 0;
+			const reason = first ? "toolUse" : "stop";
+			const stream = createAssistantMessageEventStream();
+			stream.push({ type: "done", reason, message: {
+				role: "assistant", api: model.api, provider: model.provider, model: model.id,
+				content: first ? [
+					{ type: "toolCall", id: "failed", name: "bash", arguments: { command: "exit 7" } },
+					{ type: "toolCall", id: "succeeded", name: "bash", arguments: { command: "printf ok" } },
+				] : [{ type: "text", text: "fixture done" }],
+				usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0,
+					cost: { ...model.cost, total: 0 } }, stopReason: reason, timestamp: 0,
+			} });
+			return stream;
+		});
+		receive({ type: "turn_start", turnId: "fixture-finished" });
+		assert.deepEqual(await collected, [
+			["succeeded", "tool.completed", null],
+			["failed", "tool.failed", "TOOL_EXECUTION_FAILED"],
+		]);
+		assert.deepEqual(ends, [["succeeded", false, 0], ["failed", true, 7]]);
+		const entries = (await readFile(session.getSessionFile()!, "utf8")).trim().split("\n").map(line => JSON.parse(line));
+		const persisted = entries.filter(entry => entry.message?.role === "toolResult").map(({ message }) =>
+			[message.toolCallId, message.isError, message.details.exitCode]);
+		assert.deepEqual(persisted.sort(), [["failed", true, 7], ["succeeded", false, 0]]);
+	} finally {
+		clearTimeout(gateTimeout);
+		releaseFailed();
+		receive({ type: "turn_start", turnId: "fixture-finished" });
+		await rm(root, { recursive: true, force: true });
+	}
 });
 
 test("user_bash is fully replaced by a policy refusal (PNA-0 safety)", async () => {

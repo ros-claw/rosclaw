@@ -20,6 +20,12 @@ from pathlib import Path
 from typing import Any
 
 from rosclaw.contracts.common import new_id
+from rosclaw.task_kernel.artifact_payload import (
+    OWNED_SNAPSHOT,
+    read_artifact_payload,
+    read_regular_file,
+    write_snapshot,
+)
 from rosclaw.task_kernel.run_store import ensure_run, run_dir, zone_of
 
 #: root task 状态机（§9.4）：ACTIVE 子态 + TERMINAL。
@@ -541,7 +547,6 @@ class TaskKernel:
             raise ValueError(
                 f"artifact 不存在: {path}（解析根: {workspace}）"
             )
-        content = file.read_bytes()
         # WP-8：运行区纪律——scratch 是草稿区，不得登记为交付物；
         # outputs/evidence 登记记录 zone（交付/证据可归因）。
         zone = zone_of(
@@ -560,17 +565,33 @@ class TaskKernel:
                 f"EVIDENCE_KERNEL_ONLY: {file} 在 evidence 受信区——"
                 "该目录只接受内核管道登记；模型的交付物请写 outputs/"
             )
-        # P0-E：幂等 upsert——同 task 同内容（sha256）返回既有
-        # ArtifactRef（同文件登记十次仍只有一个引用；内容变化才
-        # 产生新引用——内容寻址，不是路径寻址）。
+        try:
+            content = read_regular_file(file)
+        except OSError as exc:
+            raise ValueError("ARTIFACT_PAYLOAD_UNAVAILABLE") from exc
+        # Replay a digest only within the same revision and provenance.
+        revision = int(task["active_revision"])
         digest = hashlib.sha256(content).hexdigest()
-        existing = self._conn.execute(
-            "SELECT * FROM artifacts WHERE task_id = ? AND sha256 = ?",
-            (task_id, digest),
-        ).fetchone()
-        if existing is not None:
+        candidates = self._conn.execute(
+            "SELECT * FROM artifacts WHERE task_id = ? AND revision = ? AND sha256 = ? "
+            "AND producer = ? AND COALESCE(producer_operation_id, '') = ? AND media_type = ? "
+            "ORDER BY rowid",
+            (task_id, revision, digest, producer, producer_operation_id, media_type),
+        )
+        role = (metadata or {}).get("role")
+        for existing in candidates:
+            try:
+                prior_metadata = json.loads(existing["metadata_json"])
+            except (TypeError, ValueError):
+                continue
+            if not isinstance(prior_metadata, dict) or (
+                prior_metadata.get("role") != role or (prior_metadata.get("zone") or "") != zone
+            ):
+                continue
+            read_artifact_payload(Path(existing["path"]), digest, int(existing["size_bytes"]))
+            if prior_metadata.get("payload_storage") != OWNED_SNAPSHOT:
+                raise ValueError("ARTIFACT_LEGACY_REPLAY_UNOWNED")
             record = dict(existing)
-            record["metadata_json"] = str(existing["metadata_json"])
             record["idempotent_replay"] = True
             return record
         artifact_id = new_id("art")
@@ -578,6 +599,7 @@ class TaskKernel:
         record = {
             "artifact_id": artifact_id,
             "task_id": task_id,
+            "revision": revision,
             "path": str(file),
             "media_type": media_type,
             "sha256": digest,
@@ -589,6 +611,8 @@ class TaskKernel:
         if zone:
             meta["zone"] = zone
             record["zone"] = zone
+        else:
+            meta.pop("zone", None)
         if producer.startswith("model:"):
             meta.setdefault("evidence_tier", "EXPERIMENTAL")
         # WP-4：血缘图——带 render receipt 的交付物在登记时推导并
@@ -626,23 +650,32 @@ class TaskKernel:
             lineage["task_id"] = task_id
             lineage["revision"] = int(task["active_revision"])
             meta["lineage"] = lineage
+        meta.update(source_path=str(file), payload_storage=OWNED_SNAPSHOT)
         meta_json = json.dumps(meta, ensure_ascii=False)
+        try:
+            snapshot = write_snapshot(self._home, file.name, content)
+        except OSError as exc:
+            raise ValueError("ARTIFACT_SNAPSHOT_WRITE_FAILED") from exc
         # 0902 R0-1：产物打 revision 戳——验收/交付只认当前 revision
         # 的产物（0902 实证：旧 revision 的 scene 视频在新 revision
         # 被计入 → PASS/DELIVERED 假成功）。
-        self._conn.execute(
-            "INSERT INTO artifacts (artifact_id, task_id, revision, path, "
-            "media_type, sha256, size_bytes, producer_operation_id, "
-            "producer, metadata_json, created_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            (artifact_id, task_id, int(task["active_revision"]),
-             str(file), media_type, record["sha256"],
-             len(content), producer_operation_id or None, producer,
-             meta_json, now),
-        )
+        try:
+            self._conn.execute(
+                "INSERT INTO artifacts (artifact_id, task_id, revision, path, "
+                "media_type, sha256, size_bytes, producer_operation_id, "
+                "producer, metadata_json, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (artifact_id, task_id, revision, str(snapshot), media_type, digest,
+                 len(content), producer_operation_id or None, producer, meta_json, now),
+            )
+        except sqlite3.Error:
+            snapshot.unlink(missing_ok=True)
+            snapshot.parent.rmdir()
+            raise
         self._emit(task_id, "artifact.created",
-                   {"artifact_id": artifact_id, "path": str(file),
+                   {"artifact_id": artifact_id, "path": str(snapshot),
                     "bytes": len(content)})
+        record["path"] = str(snapshot)
         record["metadata_json"] = meta_json
         # 0901 P0-2：登记即投影——outputs/ 是即时投影视图（不等
         # coordinator PASS；PARTIAL/FAIL 任务的已产出交付物也必须
@@ -679,18 +712,30 @@ class TaskKernel:
         task = self.get_task(task_id)
         if task is None:
             raise ValueError(f"unknown task {task_id!r}")
+        from rosclaw.task_kernel.verifier import VERIFICATION_SCOPE_FIELDS, verdict_for
+
         if task["state"] in TASK_TERMINAL:
             # 幂等：SUCCEEDED 重放返回既有终态 + 原 receipt。
             prior = self._conn.execute(
-                "SELECT verification_id FROM verifications WHERE task_id = ? "
+                "SELECT verification_id, revision, checks_json FROM verifications WHERE task_id = ? "
                 "AND status = 'PASS' ORDER BY rowid DESC LIMIT 1",
                 (task_id,),
             ).fetchone()
-            return {
+            result = {
                 "status": task["state"],
                 "already_terminal": True,
                 "verification_id": str(prior["verification_id"]) if prior else "",
             }
+            if prior and prior["revision"] == task["active_revision"]:
+                try:
+                    checks = json.loads(prior["checks_json"])
+                except (TypeError, ValueError):
+                    checks = None
+                if isinstance(checks, dict):
+                    result.update(
+                        {key: checks[key] for key in VERIFICATION_SCOPE_FIELDS if key in checks}
+                    )
+            return result
         artifacts = [
             dict(r)
             for r in self._conn.execute(
@@ -700,8 +745,6 @@ class TaskKernel:
                 (task_id, int(task["active_revision"]), *artifact_ids),
             ).fetchall()
         ] if artifact_ids else []
-        from rosclaw.task_kernel.verifier import verdict_for
-
         rev_row = self._conn.execute(
             "SELECT acceptance_json FROM task_revisions WHERE task_id = ? "
             "AND revision = ?",
@@ -1006,12 +1049,20 @@ class TaskKernel:
             trusted_evidence_present=trusted_present,
             extra_failures=provenance_failures,
         )
+        if any(item.get("required") and item.get("kind") for item in spec_deliverables):
+            verdict["verification_scope"] = (
+                "configured_acceptance_and_deliverables"
+                if verdict["verification_scope"] == "configured_acceptance"
+                else "declared_deliverables"
+            )
+            verdict["task_semantic_verification"] = "CONFIGURED_CHECKS_ONLY"
+        scope = {key: verdict[key] for key in VERIFICATION_SCOPE_FIELDS}
         now = datetime.now(UTC).isoformat()
         if verdict["status"] == "PASS":
             verification_id = new_id("vrf")
             # P0-5：误差事实与分级随验收行持久化（checks_json 是
             # 审计面——误差/分级不回填就无从复核"接近阈值"）。
-            checks_payload: dict[str, Any] = {"checks": verdict["checks"]}
+            checks_payload: dict[str, Any] = {"checks": verdict["checks"], **scope}
             # 0902 R0-3：PASS 附带逐条 RequirementCoverage（审计面——
             # "每条要求都被证据满足"可复核，不是一句 PASS）。
             if grade:
@@ -1032,17 +1083,18 @@ class TaskKernel:
             )
             self._emit(task_id, "verification.completed",
                        {"verification_id": verification_id, "status": "PASS",
-                        "checks": verdict["checks"],
+                        "checks": verdict["checks"], **scope,
                         **({"grade": grade} if grade else {})})
             self.transition(task_id, "SUCCEEDED", reason="verification_passed")
-            return {"status": "SUCCEEDED", "verification_id": verification_id}
+            return {"status": "SUCCEEDED", "verification_id": verification_id, **scope}
         # REPAIR_REQUIRED：回同一 session（task 保持活跃——修复不新建）。
         self._emit(task_id, "verification.completed",
-                   {"status": "FAIL", "failures": verdict["failures"]})
+                   {"status": "FAIL", "failures": verdict["failures"], **scope})
         return {
             "status": "REPAIR_REQUIRED",
             "failures": verdict["failures"],
             "checks": verdict["checks"],
+            **scope,
         }
 
     #: 具身执行工具（用了这些 = 行为任务——受信证据规则才武装）。

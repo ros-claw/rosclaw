@@ -668,6 +668,10 @@ export function createRosclawExtension(options: RosclawExtensionOptions): Extens
 		// Preserve the structured receipt and use its supported result hook.
 		pi.on("tool_result", async (event) => {
 			const details = (event.details ?? {}) as Record<string, unknown>;
+			if (event.toolName === "bash" && (details.error === "denied"
+				|| (details.workspace_bash_result === "v1" && details.ok === false))) {
+				return { isError: true };
+			}
 			// Projected and legacy bridge results carry the same explicit result
 			// contract. This is failure reporting, never an execution authority.
 			if (details.rosclaw_bridge_result !== "v1"

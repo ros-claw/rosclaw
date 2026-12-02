@@ -76,9 +76,11 @@ export function renderTaskActivity(events: KernelEvent[]): string[] {
 				);
 				break;
 			case "verification.completed": {
-				if (String(p.status) === "PASS") {
-					const checks = Array.isArray(p.checks) ? p.checks.length : 0;
-					lines.push(`✓ 验收通过（${checks} 项检查）`);
+				if (p.status === "PASS" || p.status === "PASS_NEAR_LIMIT") {
+					const checks = Array.isArray(p.checks) ? p.checks.length : p.checks;
+					const count = typeof checks === "number" && Number.isSafeInteger(checks) && checks >= 0
+						? `（${checks} 项检查）` : "";
+					lines.push(`ℹ ${verificationPassLabel(p)}${count}`);
 				} else {
 					const failures = Array.isArray(p.failures) ? p.failures : [];
 					lines.push(
@@ -94,6 +96,23 @@ export function renderTaskActivity(events: KernelEvent[]): string[] {
 	}
 	if (!lines.length) lines.push("（还没有任务活动）");
 	return lines;
+}
+
+function verificationPassLabel(payload: Record<string, unknown>): string {
+	const scope = payload.verification_scope;
+	if (scope === "artifact_integrity_only") {
+		return "已检查交付文件完整性，任务语义未验证";
+	}
+	if (scope === "summary_nonempty_only") {
+		return "已记录回复，任务语义未验证";
+	}
+	const semantic = payload.task_semantic_verification;
+	if ((semantic === "CONFIGURED_CHECKS_ONLY" && (scope === "configured_acceptance"
+		|| scope === "configured_acceptance_and_deliverables" || scope === "declared_deliverables"))
+		|| (scope === "configured_criteria" && (semantic === "CONFIGURED_CHECKS_ONLY" || semantic === "VERIFIED"))) {
+		return "验收限于已配置或声明的条件，未确认整体目标达成";
+	}
+	return "校验记录 PASS，验收范围未知，未确认目标达成";
 }
 
 /** operation.output 尾部渲染（/logs）。 */

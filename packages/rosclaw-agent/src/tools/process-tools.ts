@@ -38,7 +38,7 @@ export function buildProcessTools(ctx: BridgeToolContext): ToolDefinition[] {
 		defineTool({
 			name: "process_status",
 			label: "Process Status",
-			description: "Read an operation's authoritative state (RUNNING/SUCCEEDED/FAILED/CANCELLED + heartbeat).",
+			description: "Read the operation ledger state, recorded producer heartbeat, and a separate instantaneous process identity observation for locally owned processes. UNKNOWN leaves absence unresolved. Progress, readiness, safety and stop confirmation require independent evidence. Status reads leave the operation unchanged.",
 			parameters: Type.Object({
 				operation_id: Type.String(),
 			}),

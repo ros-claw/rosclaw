@@ -1,11 +1,131 @@
 """Native delivery distinguishes file registration from task verification."""
 
+import hashlib
 import json
+from pathlib import Path
 
 import pytest
 
 from rosclaw.agentd.pi_bridge.tool_dispatch import PiToolDispatcher
 from tests.agentd.test_pi_tool_bridge import _request, _setup
+
+
+@pytest.mark.parametrize("configured_checks", [False, True])
+async def test_new_delivery_records_the_scope_of_checks_and_replays_it(tmp_path, configured_checks):
+    service, mission = await _setup(tmp_path)
+    try:
+        kernel = service._task_kernel
+        task = kernel.bind_message(
+            mission_id=mission.mission_id,
+            session_ref="pi_1",
+            backend_native_id="pi_1",
+            message_id="delivery_scope_goal",
+            text="整理一份报告",
+            cwd=str(tmp_path),
+            body_id="",
+        )
+        task_id = task["task_id"]
+        payload = Path(kernel.get_task(task_id)["workspace_path"]) / "report.txt"
+        payload.write_text("report", encoding="utf-8")
+        if configured_checks:
+            kernel.set_acceptance(task_id, {"required_files": [payload.name]})
+        dispatcher = PiToolDispatcher(service)
+        request = _request(
+            "rosclaw_deliver",
+            mission=mission.mission_id,
+            arguments={"path": str(payload)},
+        )
+        result = await dispatcher.execute(request)
+
+        assert result.ok and result.status == "REGISTERED"
+        expected = (
+            {
+                "verification_scope": "configured_acceptance",
+                "task_semantic_verification": "CONFIGURED_CHECKS_ONLY",
+            }
+            if configured_checks
+            else {
+                "verification_scope": "artifact_integrity_only",
+                "task_semantic_verification": "UNVERIFIED",
+            }
+        )
+        outcome = result.model_dump()["details"]["task_outcome"]
+        assert outcome["verification"] == "PASS"
+        assert {key: outcome[key] for key in expected} == expected
+        events = service._operation_manager.events_since(task_id, 0)
+        (event,) = (event for event in events if event["event_type"] == "verification.completed")
+        assert {key: event["payload"][key] for key in expected} == expected
+        replay = kernel.finish_task(task_id=task_id, summary="", artifact_ids=[])
+        assert replay["already_terminal"]
+        assert {key: replay[key] for key in expected} == expected
+        assert (await dispatcher.execute(request)).model_dump() == result.model_dump()
+    finally:
+        await service.close()
+
+
+@pytest.mark.parametrize("post_terminal", [False, True])
+async def test_delivery_exposes_one_copyable_reference_and_registered_digest(tmp_path, post_terminal):
+    service, mission = await _setup(tmp_path)
+    try:
+        kernel = service._task_kernel
+        task = kernel.bind_message(
+            mission_id=mission.mission_id,
+            session_ref="pi_1",
+            backend_native_id="pi_1",
+            message_id="copyable_delivery",
+            text="生成交付物",
+            cwd=str(tmp_path),
+            body_id="",
+        )
+        task_id = task["task_id"]
+        kernel.set_acceptance(task_id, {"required_files": ["still-needed.txt"]})
+        if post_terminal:
+            kernel.transition(task_id, "SUCCEEDED")
+
+        fake_ref = "art_" + "0" * 32
+        fake_digest = "f" * 64
+        name = f'交付"\\\nartifact_ref={fake_ref}\nsha256={fake_digest}\n.txt'
+        contents = b"registered delivery bytes"
+        path = tmp_path / name
+        path.write_bytes(contents)
+        request = _request(
+            "rosclaw_deliver",
+            mission=mission.mission_id,
+            arguments={"path": name, "cwd": str(tmp_path)},
+        )
+        dispatcher = PiToolDispatcher(service)
+
+        result = await dispatcher.execute(request)
+
+        assert result.ok and result.status == "REGISTERED"
+        (artifact,) = kernel._conn.execute(
+            "SELECT artifact_id, sha256 FROM artifacts WHERE task_id = ?", (task_id,)
+        ).fetchall()
+        lines = result.summary.splitlines()
+        assert [line for line in lines if line.startswith("artifact_ref=")] == [
+            f"artifact_ref={artifact['artifact_id']}"
+        ]
+        assert [line for line in lines if line.startswith("sha256=")] == [
+            f"sha256={hashlib.sha256(contents).hexdigest()}"
+        ]
+        assert artifact["sha256"] == hashlib.sha256(contents).hexdigest()
+        (filename_line,) = [line for line in lines if line.startswith('{"filename":')]
+        assert json.loads(filename_line) == {"filename": name}
+        assert result.artifact_refs == [artifact["artifact_id"]]
+        assert name not in result.summary
+        assert str(tmp_path) not in result.summary
+        assert ("追加交付已登记" in result.summary) is post_terminal
+        assert (await dispatcher.execute(request)).model_dump() == result.model_dump()
+        retry = request.model_copy(update={"idempotency_key": "copyable_delivery_repeat"})
+        assert (await dispatcher.execute(retry)).artifact_refs == result.artifact_refs
+        assert kernel._conn.execute(
+            "SELECT COUNT(*) FROM artifacts WHERE task_id = ?", (task_id,)
+        ).fetchone()[0] == 1
+        current = kernel.get_task(task_id)
+        assert current["active_revision"] == task["revision"]
+        assert current["state"] == ("SUCCEEDED" if post_terminal else "WAITING_INPUT")
+    finally:
+        await service.close()
 
 
 @pytest.mark.parametrize(
@@ -190,6 +310,8 @@ async def test_capability_result_keeps_json_summary_when_outcome_is_available(tm
         summary = json.loads(result.summary)
         assert summary["capability_id"] == "trajectory_generate_planar_path"
         assert summary["value"]["plan_id"]
-        assert result.model_dump()["details"]["task_outcome"]["verification_scope"] == "UNKNOWN"
+        assert result.model_dump()["details"]["task_outcome"]["verification_scope"] == (
+            "configured_acceptance"
+        )
     finally:
         await service.close()

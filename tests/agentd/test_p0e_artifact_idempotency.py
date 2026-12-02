@@ -75,6 +75,35 @@ class TestArtifactIdempotency:
         )["artifact_id"]
         assert first != second, "内容变了引用没变——不是内容寻址"
 
+    def test_equal_bytes_cannot_reuse_another_role_producer_or_operation(self, tmp_path: Path) -> None:
+        kernel, conn = _kernel(tmp_path)
+        task_id = _make_task(kernel, tmp_path)
+        source = tmp_path / "report.txt"
+        source.write_text("same bytes", encoding="utf-8")
+
+        def register(*, role="report", producer="model:tool", operation="", media="text/plain"):
+            return kernel.register_artifact(
+                task_id=task_id,
+                path=str(source),
+                media_type=media,
+                producer=producer,
+                producer_operation_id=operation,
+                metadata={"role": role},
+            )["artifact_id"]
+
+        first = register()
+        assert register() == first
+        refs = {
+            first,
+            register(role="diagnostic"),
+            register(producer="kernel:test"),
+            register(operation="op_other"),
+            register(media="application/octet-stream"),
+        }
+        assert len(refs) == 5
+        rows = conn.execute("SELECT artifact_id FROM artifacts WHERE task_id = ?", (task_id,))
+        assert {row[0] for row in rows} == refs
+
 
 class TestKernelOwnedEvidence:
     def test_model_register_under_evidence_rejected(

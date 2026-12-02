@@ -15,12 +15,15 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
 from rosclaw.agentd.pi_bridge.delivery_explanation import delivery_outcome_details
 from rosclaw.agentd.pi_bridge.session_binding import SessionBindingStore
 from rosclaw.contracts.pi.tool_request import PiToolRequestV1, PiToolResultV1
+from rosclaw.task_kernel.operation_manager import OperationManager
+from rosclaw.task_kernel.process_identity import ProcessIdentity
 
 if TYPE_CHECKING:
     from rosclaw.agentd.service import AgentService
@@ -67,6 +70,59 @@ class ToolBridgeError(RuntimeError):
         self.code = code
         self.message = message
         self.retryable = retryable
+
+
+def _observe_process_status(operation: dict) -> dict:
+    """Observe recorded producer time and the exact local identity independently."""
+    heartbeat_at = None
+    age_s = None
+    raw_heartbeat = operation.get("heartbeat_at")
+    if isinstance(raw_heartbeat, str) and len(raw_heartbeat) <= 128:
+        try:
+            recorded = datetime.fromisoformat(raw_heartbeat)
+            if recorded.tzinfo is not None:
+                heartbeat_at = recorded.astimezone(UTC).isoformat()
+                age = (datetime.now(UTC) - recorded).total_seconds()
+                if age >= 0:
+                    age_s = round(age, 3)
+        except (ValueError, OverflowError):
+            pass
+
+    identity_status, reason = _observe_process_identity(operation)
+    return {
+        "observed_at": datetime.now(UTC).isoformat(),
+        "producer_freshness": {"heartbeat_at": heartbeat_at, "age_s": age_s},
+        "process_identity": {"status": identity_status, "reason": reason},
+        "limits": (
+            "Heartbeat records producer freshness. Identity is instantaneous. UNKNOWN leaves "
+            "absence unresolved. Progress, readiness, safety and stop confirmation require "
+            "independent evidence."
+        ),
+    }
+
+
+def _observe_process_identity(operation: dict) -> tuple[str, str]:
+    if operation.get("provider") != "process":
+        return "UNKNOWN", "NOT_PROCESS_PROVIDER"
+    checkpoint = operation.get("checkpoint_json")
+    if type(operation.get("pid")) is not int or not isinstance(checkpoint, str):
+        return "UNKNOWN", "STORED_IDENTITY_INVALID_OR_ABSENT"
+    if len(checkpoint) > 16384:
+        return "UNKNOWN", "STORED_IDENTITY_INVALID_OR_ABSENT"
+    try:
+        stored = OperationManager._saved_process_identity(operation)
+    except RecursionError:
+        stored = None
+    if stored is None:
+        return "UNKNOWN", "STORED_IDENTITY_INVALID_OR_ABSENT"
+    if stored.uid not in {os.getuid(), os.geteuid()}:
+        return "UNKNOWN", "STORED_IDENTITY_OUTSIDE_LOCAL_UID_BOUNDARY"
+    current = ProcessIdentity.capture(stored.pid)
+    if current is None:
+        return "UNKNOWN", "CURRENT_IDENTITY_UNAVAILABLE"
+    if current != stored:
+        return "UNKNOWN", "CURRENT_IDENTITY_MISMATCH"
+    return "OBSERVED_IDENTITY_PRESENT", "EXACT_IDENTITY_MATCH"
 
 
 #: 自动登记扫描的 artifact 键（0824 总纲 §8.1：可信 capability
@@ -891,24 +947,27 @@ class PiToolDispatcher:
             )
         except ValueError as exc:
             raise ToolBridgeError("ARTIFACT_MISSING", str(exc)) from exc
+        artifact_id = str(artifact["artifact_id"])
+        filename = json.dumps({"filename": _Path(artifact["path"]).name}, ensure_ascii=True)
         if appended_post_terminal:
-            return PiToolResultV1(
-                request_id=request.request_id,
-                ok=True,
-                status="REGISTERED",
-                summary=(
-                    f"追加交付已登记：{_Path(artifact['path']).name}"
-                    f"（{artifact['size_bytes']}B）"
-                    f"artifact_id={artifact['artifact_id']}——任务保持 "
-                    f"{task['state']}（审计历史不变，未复活任务）；"
-                    "用户有新目标时会开始新任务"
-                ),
+            registration = (
+                f"追加交付已登记（{artifact['size_bytes']}B）——任务保持 "
+                f"{task['state']}（审计历史不变，未复活任务）；"
+                "用户有新目标时会开始新任务"
             )
+        else:
+            registration = f"交付物已登记（{artifact['size_bytes']}B）"
         return PiToolResultV1(
             request_id=request.request_id,
             ok=True,
             status="REGISTERED",
-            summary=f"交付物已登记：{_Path(artifact['path']).name}（{artifact['size_bytes']}B）artifact_id={artifact['artifact_id']}",
+            summary=(
+                f"artifact_ref={artifact_id}\n"
+                f"sha256={artifact['sha256']}\n"
+                f"{filename}\n"
+                f"使用产物引用时，复制 artifact_ref 的 ID 值。\n{registration}"
+            ),
+            artifact_refs=[artifact_id],
         )
 
     async def _task_finish(self, request: PiToolRequestV1) -> PiToolResultV1:
@@ -1014,13 +1073,32 @@ class PiToolDispatcher:
 
     async def _process_status(self, request: PiToolRequestV1) -> PiToolResultV1:
         op = self._bound_operation(request)
+        observation = _observe_process_status(op)
+        freshness = observation["producer_freshness"]
+        identity = observation["process_identity"]
+        age = freshness["age_s"]
+        state = str(op["state"])
+        limits = observation["limits"]
+        if state == "DEGRADED":
+            limits += " DEGRADED does not identify the cause."
+        elif state == "CANCELING":
+            limits += " Cancellation is pending."
         return PiToolResultV1(
             request_id=request.request_id,
             ok=True,
-            status=str(op["state"]),
+            status=state,
+            operation={
+                **{key: op.get(key) for key in ("operation_id", "task_id", "revision", "state")},
+                "failure_code": op.get("failure_code"),
+                "observation": observation,
+            },
             summary=(
-                f"operation {op['operation_id']}: {op['state']}"
+                f"operation {op['operation_id']}: {state}"
                 + (f"（{op['failure_code']}）" if op.get("failure_code") else "")
+                + f". Recorded producer heartbeat_at={freshness['heartbeat_at'] or 'UNKNOWN'}, "
+                + f"age_s={age if age is not None else 'UNKNOWN'}. "
+                + f"identity={identity['status']} ({identity['reason']}) "
+                + f"at {observation['observed_at']}. {limits}"
             ),
         )
 

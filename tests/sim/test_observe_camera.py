@@ -6,6 +6,10 @@ extrinsics + simulation_time——不把图像数组塞进 JSON。
 
 from __future__ import annotations
 
+import os
+import subprocess
+import sys
+
 import pytest
 
 CAM_MODEL = """<mujoco model="cam_world">
@@ -98,3 +102,49 @@ def test_mixed_channels_in_one_call(backend) -> None:
     assert "joint_positions" in result.values
     assert "camera_rgb:top" in result.values
     assert "contact_summary" in result.values
+
+
+@pytest.fixture(scope="module")
+def require_egl() -> None:
+    """Probe the host independently of the ROSClaw renderer workers."""
+    if sys.platform != "linux":
+        pytest.skip("This regression requires a Linux EGL runtime")
+    probe = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "from mujoco.egl import GLContext; "
+            "context = GLContext(64, 64); context.make_current(); context.free()",
+        ],
+        env={**os.environ, "MUJOCO_GL": "egl", "PYOPENGL_PLATFORM": "egl"},
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    if probe.returncode != 0:
+        pytest.skip(f"EGL context unavailable: {probe.stderr.strip()}")
+
+
+@pytest.mark.usefixtures("require_egl")
+def test_camera_worker_uses_selected_platform(backend, monkeypatch) -> None:
+    b, ref = backend
+    state = b.initial_state_v2(ref.model_ref)
+    monkeypatch.setenv("PYOPENGL_PLATFORM", "osmesa")
+
+    observed = b.observe(ref.model_ref, state, ["camera_rgb:top"])
+
+    value = observed.values["camera_rgb:top"]
+    assert value["renderer_backend"] == "egl"
+    assert b.store.get(value["artifact_ref"]).startswith(b"\x89PNG\r\n\x1a\n")
+
+
+@pytest.mark.usefixtures("require_egl")
+def test_gif_worker_uses_selected_platform(backend, monkeypatch) -> None:
+    b, ref = backend
+    trace = b.rollout(ref.model_ref, controller={"hold": True}, steps=5)
+    monkeypatch.setenv("PYOPENGL_PLATFORM", "osmesa")
+
+    rendered = b.render(trace.trace_ref, camera="top", width=64, height=64)
+
+    assert rendered["renderer_backend"] == "egl"
+    assert b.store.get(rendered["artifact_ref"]).startswith(b"GIF")

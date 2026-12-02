@@ -15,7 +15,7 @@ test("headless settlement consumes actual terminal events and same-session follo
 				return {events: polls < 2 ? [] : [
 					{seq:1,event_type:"operation.completed",operation_id:"op_first",payload:{state:"SUCCEEDED"}},
 					...(polls > 2 ? [{seq:2,event_type:"operation.completed",operation_id:"op_follow",payload:{state:"SUCCEEDED"}}] : []),
-				].filter(e => e.seq > Number(params.last_seq))};
+				].filter(e => e.seq > Number(params.after_seq))};
 			}
 			return {};
 		},

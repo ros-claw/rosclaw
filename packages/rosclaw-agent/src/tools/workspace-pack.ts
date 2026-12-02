@@ -193,6 +193,15 @@ function sandboxMounts(writeRoots: string[], paths: string[]): string[] {
 	return args;
 }
 
+interface BashOutcome {
+	output: string;
+	exitCode: number | null;
+	termSignal: NodeJS.Signals | null;
+	timedOut: boolean;
+	aborted: boolean;
+	settlementUnknown: boolean;
+}
+
 export function buildWorkspacePackTools(options: WorkspacePackOptions): ToolDefinition[] {
 	const root = options.root;
 	const scrubbedEnv = scrubEnv(process.env);
@@ -305,7 +314,7 @@ export function buildWorkspacePackTools(options: WorkspacePackOptions): ToolDefi
 					+ "SIM 任务沙箱降级运行，凭据/控制面在 shell 可达"
 					+ "（风险已告知）]\n";
 			}
-			const output = await new Promise<string>((resolvePromise) => {
+			const { output, ...outcome } = await new Promise<BashOutcome>((resolvePromise) => {
 				let spawnCmd = "sh";
 				let spawnArgs = ["-c", command];
 				if (sandboxed && bwrap) {
@@ -334,13 +343,13 @@ export function buildWorkspacePackTools(options: WorkspacePackOptions): ToolDefi
 				let signalResult = "not_requested";
 				let drainTimer: NodeJS.Timeout | null = null;
 				let timer: NodeJS.Timeout | null = null;
-				const finish = (text: string) => {
+				const finish = (text: string, exitCode: number | null, termSignal: NodeJS.Signals | null, settlementUnknown = false) => {
 					if (settled) return;
 					settled = true;
 					if (timer) clearTimeout(timer);
 					if (drainTimer) clearTimeout(drainTimer);
 					signal?.removeEventListener("abort", onAbort);
-					resolvePromise(text);
+					resolvePromise({ output: text, exitCode, termSignal, timedOut, aborted: cancelled, settlementUnknown });
 				};
 				const header = (code: number | null, unknown = false) =>
 					`exit=${unknown ? "UNKNOWN" : code ?? "signal"} wall=${Date.now() - started}ms`
@@ -373,7 +382,7 @@ export function buildWorkspacePackTools(options: WorkspacePackOptions): ToolDefi
 					drainTimer = setTimeout(() => {
 						child.stdout?.destroy();
 						child.stderr?.destroy();
-						finish(`${degradedMarker}${header(null, true)}\n${buf.slice(0, MAX_OUTPUT_BYTES)}`);
+						finish(`${degradedMarker}${header(null, true)}\n${buf.slice(0, MAX_OUTPUT_BYTES)}`, null, null, true);
 					}, 500);
 				};
 				const onAbort = () => terminate("cancelled");
@@ -386,13 +395,14 @@ export function buildWorkspacePackTools(options: WorkspacePackOptions): ToolDefi
 				if (timeoutMs !== null) {
 					timer = setTimeout(() => terminate("timeout"), timeoutMs);
 				}
-				child.on("close", (code) => {
+				child.on("close", (code, termSignal) => {
 					finish(
 						`${degradedMarker}${header(code)}\n${buf.slice(0, MAX_OUTPUT_BYTES)}`,
+						code, termSignal,
 					);
 				});
 				child.on("error", (err) => {
-					finish(`spawn error: ${err.message}`);
+					finish(`spawn error: ${err.message}`, null, null);
 				});
 				if (signal?.aborted) onAbort();
 				else signal?.addEventListener("abort", onAbort, { once: true });
@@ -405,9 +415,11 @@ export function buildWorkspacePackTools(options: WorkspacePackOptions): ToolDefi
 					// 日志失败不阻塞工具结果
 				}
 			}
+			const ok = outcome.exitCode === 0 && !outcome.timedOut && !outcome.aborted && !outcome.settlementUnknown;
 			return {
 				content: [{ type: "text" as const, text: output }],
-				details: { command: command.slice(0, 200) },
+				details: { command: command.slice(0, 200), workspace_bash_result: "v1", ok, ...outcome },
+				isError: !ok,
 			};
 		},
 	});

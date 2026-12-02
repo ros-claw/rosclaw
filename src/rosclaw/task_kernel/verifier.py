@@ -10,13 +10,15 @@
 
 from __future__ import annotations
 
-import hashlib
 import subprocess
 from pathlib import Path
 from typing import Any
 
+from rosclaw.task_kernel.artifact_payload import artifact_source_path, read_artifact_payload
+
 #: 验收解释器白名单（与十六审 GUARDED_VERIFIER 一致——拒绝 shell）。
 _ARGV0_ALLOWLIST = frozenset({"python3", "python", "pytest"})
+VERIFICATION_SCOPE_FIELDS = ("verification_scope", "task_semantic_verification")
 
 
 def verify_artifacts(conn_artifacts: list[dict], workspace: Path) -> list[str]:
@@ -24,16 +26,13 @@ def verify_artifacts(conn_artifacts: list[dict], workspace: Path) -> list[str]:
     failures: list[str] = []
     for artifact in conn_artifacts:
         path = Path(str(artifact["path"]))
-        if not path.exists():
-            failures.append(f"artifact 不存在: {path.name}")
+        try:
+            content = read_artifact_payload(path, str(artifact["sha256"]), artifact.get("size_bytes"))
+        except ValueError as exc:
+            failures.append(f"artifact 无法验证或 hash 失配: {path.name} ({exc})")
             continue
-        size = path.stat().st_size
-        if size == 0:
+        if not content:
             failures.append(f"artifact 为空: {path.name}")
-            continue
-        digest = hashlib.sha256(path.read_bytes()).hexdigest()
-        if digest != str(artifact["sha256"]):
-            failures.append(f"artifact hash 失配（登记后被改写）: {path.name}")
     return failures
 
 
@@ -108,7 +107,7 @@ def verdict_for(
     failures = verify_artifacts(artifacts, workspace)
     # PR-N4（§8.4）：正式任务产物引用测试夹具 → 直接失败。
     for artifact in artifacts:
-        if "tests/fixtures" in str(artifact.get("path", "")):
+        if "tests/fixtures" in str(artifact.get("path", "")) or "tests/fixtures" in artifact_source_path(artifact):
             failures.append(
                 "RESOURCE_PROVENANCE_FAILED: 产物引用测试夹具 "
                 f"{Path(str(artifact['path'])).name}——正式任务不得使用 "
@@ -132,8 +131,15 @@ def verdict_for(
                 "ACCEPTANCE_MISSING: 无 artifact、无验收定义、无总结——"
                 "零证据不得成功"
             )
+    scope = "summary_nonempty_only"
+    if acc_checks:
+        scope = "configured_acceptance"
+    elif artifacts:
+        scope = "artifact_integrity_only"
     return {
         "status": "PASS" if not failures else "REPAIR_REQUIRED",
         "checks": checks,
         "failures": failures,
+        "verification_scope": scope,
+        "task_semantic_verification": "CONFIGURED_CHECKS_ONLY" if acc_checks else "UNVERIFIED",
     }

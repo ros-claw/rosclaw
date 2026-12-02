@@ -180,7 +180,10 @@ class TestNoFalseSuccess:
         art = kernel.register_artifact(
             task_id=task_id, path="out.txt", media_type="text/plain",
         )
-        assert Path(art["path"]).resolve() == (ws / "out.txt").resolve()
+        source = (ws / "out.txt").resolve()
+        assert json.loads(art["metadata_json"])["source_path"] == str(source)
+        assert Path(art["path"]) != source
+        assert Path(art["path"]).read_bytes() == b"ok"
         try:
             kernel.register_artifact(
                 task_id=task_id, path="missing.txt", media_type="text/plain",
