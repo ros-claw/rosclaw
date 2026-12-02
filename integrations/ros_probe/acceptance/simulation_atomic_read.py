@@ -4,6 +4,18 @@ import os
 import stat
 
 
+def _content_metadata(info):
+    return (
+        info.st_dev,
+        info.st_ino,
+        info.st_size,
+        info.st_mtime_ns,
+        info.st_mode,
+        info.st_uid,
+        info.st_gid,
+    )
+
+
 def read_bounded_regular(path, limit, *, allow_atomic_unlink=False):
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     try:
@@ -12,47 +24,33 @@ def read_bounded_regular(path, limit, *, allow_atomic_unlink=False):
             raise ValueError("bounded original regular file required")
         raw = os.read(fd, limit + 1)
         after = os.fstat(fd)
-        unchanged_content_metadata = (before.st_size, before.st_mtime_ns) == (
-            after.st_size,
-            after.st_mtime_ns,
-        )
-        atomic_unlink_only = (
-            allow_atomic_unlink is True
-            and before.st_nlink == 1
-            and after.st_nlink == 0
-            and unchanged_content_metadata
-        )
-        if len(raw) != before.st_size or not unchanged_content_metadata:
+        if len(raw) != before.st_size or _content_metadata(before) != _content_metadata(after):
             raise ValueError("original observation changed during read")
-        if before.st_ctime_ns != after.st_ctime_ns and not atomic_unlink_only:
-            # Linux rename can expose the replaced inode's zero link count
-            # before its ctime update, or the incoming inode before its rename
-            # ctime update. Link-count transitions alone do not identify this
-            # race. Only explicit mutable snapshots may verify the SAME open
-            # inode again; immutable originals retain the strict ctime rule.
-            if allow_atomic_unlink is not True:
-                raise ValueError("original observation changed during read")
-            repeated = os.pread(fd, limit + 1, 0)
-            final = os.fstat(fd)
-            stable_fields = (
-                "st_dev",
-                "st_ino",
-                "st_size",
-                "st_mtime_ns",
-                "st_mode",
-                "st_uid",
-                "st_gid",
-            )
-            if (
-                repeated != raw
-                or final.st_ctime_ns != after.st_ctime_ns
-                or any(
-                    len({getattr(info, key) for info in (before, after, final)}) != 1
-                    for key in stable_fields
-                )
-                or not 0 <= final.st_nlink <= after.st_nlink <= before.st_nlink <= 1
+        if allow_atomic_unlink is not True:
+            # An unlink can become visible before the inode's ctime changes.
+            if before.st_nlink == 0 or (before.st_nlink, before.st_ctime_ns) != (
+                after.st_nlink,
+                after.st_ctime_ns,
             ):
                 raise ValueError("original observation changed during read")
+            return raw
+
+        # A write in the same filesystem tick can leave both timestamps
+        # unchanged. Check the bytes on the same open descriptor, which still
+        # refers to the old snapshot if the pathname was atomically replaced.
+        repeated = os.pread(fd, len(raw) + 1, 0)
+        final = os.fstat(fd)
+        link_counts = (before.st_nlink, after.st_nlink, final.st_nlink)
+        ctimes = (before.st_ctime_ns, after.st_ctime_ns, final.st_ctime_ns)
+        metadata_changed = len(set(link_counts)) != 1 or len(set(ctimes)) != 1
+        rename_possible = 0 <= final.st_nlink <= after.st_nlink <= before.st_nlink <= 1
+        if (
+            repeated != raw
+            or _content_metadata(after) != _content_metadata(final)
+            or (metadata_changed and not rename_possible)
+            or (final.st_ctime_ns != after.st_ctime_ns and final.st_nlink != 0)
+        ):
+            raise ValueError("original observation changed during read")
         return raw
     finally:
         os.close(fd)

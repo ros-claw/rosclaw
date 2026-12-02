@@ -2,6 +2,7 @@
 
 import importlib
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -14,12 +15,42 @@ def module(monkeypatch):
     return importlib.import_module("simulation_atomic_read")
 
 
+def freeze_file_timestamps(module, monkeypatch, path):
+    """Model filesystem timestamps that remain fixed within one clock tick."""
+    original_stat = module.os.fstat
+    before = path.stat()
+
+    def stable_timestamps(fd):
+        info = original_stat(fd)
+        if (info.st_dev, info.st_ino) != (before.st_dev, before.st_ino):
+            return info
+        return SimpleNamespace(
+            st_mtime_ns=before.st_mtime_ns,
+            st_ctime_ns=before.st_ctime_ns,
+            **{
+                key: getattr(info, key)
+                for key in (
+                    "st_dev",
+                    "st_ino",
+                    "st_size",
+                    "st_mode",
+                    "st_uid",
+                    "st_gid",
+                    "st_nlink",
+                )
+            },
+        )
+
+    monkeypatch.setattr(module.os, "fstat", stable_timestamps)
+
+
 @pytest.mark.parametrize("allow_atomic", [False, True])
 def test_atomic_replacement_keeps_original_bytes_but_strict_assets_refuse_unlink(
     module, monkeypatch, tmp_path, allow_atomic
 ):
     path = tmp_path / "current.json"
     path.write_bytes(b"original")
+    freeze_file_timestamps(module, monkeypatch, path)
     fresh = tmp_path / "new.json"
     fresh.write_bytes(b"new-data")
     original_read = module.os.read
@@ -41,6 +72,7 @@ def test_atomic_replacement_keeps_original_bytes_but_strict_assets_refuse_unlink
 def test_in_place_change_is_rejected_even_for_mutable_snapshot(module, monkeypatch, tmp_path):
     path = tmp_path / "current.json"
     path.write_bytes(b"original")
+    freeze_file_timestamps(module, monkeypatch, path)
     original_read = module.os.read
 
     def mutate(fd, limit):
@@ -68,8 +100,6 @@ def test_symlink_and_oversize_are_always_refused(module, tmp_path):
 def test_atomic_snapshot_verifies_bytes_when_rename_ctime_arrives_late(
     module, monkeypatch, tmp_path, link_count
 ):
-    from types import SimpleNamespace
-
     path = tmp_path / "current.json"
     path.write_bytes(b"original")
     original_stat = module.os.fstat
@@ -99,6 +129,7 @@ def test_same_size_write_with_restored_mtime_is_rejected_by_second_byte_read(
     path.write_bytes(b"original")
     original_read = module.os.read
     before = path.stat()
+    freeze_file_timestamps(module, monkeypatch, path)
 
     def mutate_and_restore_mtime(fd, limit):
         raw = original_read(fd, limit)
@@ -115,6 +146,7 @@ def test_atomic_snapshot_rejects_permissions_change(module, monkeypatch, tmp_pat
     path = tmp_path / "current.json"
     path.write_bytes(b"original")
     path.chmod(0o600)
+    freeze_file_timestamps(module, monkeypatch, path)
     original_read = module.os.read
 
     def change_permissions(fd, limit):
