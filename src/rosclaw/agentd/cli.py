@@ -193,14 +193,22 @@ def cmd_artifact_list(args: argparse.Namespace) -> int:
 
 
 def cmd_artifact_open(args: argparse.Namespace) -> int:
+    from rosclaw.task_kernel.artifact_payload import read_artifact_payload
+
     conn, rows = _artifact_rows(args, str(args.artifact_id))
     if conn is None or not rows:
         print(f"未知交付物 {args.artifact_id!r}（rosclaw artifact list 可查）")
         return 2
-    view = _artifact_view(rows[0])
+    row = rows[0]
+    view = _artifact_view(row)
     path = Path(view["path"])
     if not path.exists():
         print(f"交付物文件缺失：{path}（账本登记于 {view['task_id']}）")
+        return 3
+    try:
+        read_artifact_payload(path, str(row["sha256"]), view["size_bytes"])
+    except ValueError as exc:
+        print(str(exc))
         return 3
     import shutil
 

@@ -305,6 +305,9 @@ class RosGraphDiscovery:
         return {"type": message_type, "fields": parsed.get("fields", parsed)}
 
     def list_services(self) -> list[RosServiceInfo]:
+        # Generated service types are evidence for this refresh only.
+        # A failed or empty listing must also retire the previous evidence.
+        self._service_types.clear()
         result = self._call_rosapi("services")
         if not result.ok:
             logger.warning("list_services failed: %s", result.error)

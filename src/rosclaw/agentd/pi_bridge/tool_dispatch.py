@@ -910,6 +910,9 @@ class PiToolDispatcher:
         path = str(request.arguments.get("path", ""))
         if not path:
             raise ToolBridgeError("INVALID_ARGUMENTS", "path required")
+        role = request.arguments.get("role")
+        if role is not None and not isinstance(role, str):
+            raise ToolBridgeError("INVALID_ARGUMENTS", "role must be a string")
         # PR-N0：确定性解析——相对路径依次按会话 cwd（模型实际工作
         # 目录）与任务 workspace 解析成绝对路径后交 kernel；两处都不
         # 存在时报错列出两个实际根（禁止反复猜路径）。真正的单一事实
@@ -930,20 +933,19 @@ class PiToolDispatcher:
                 f"artifact 不存在: {path}（已查会话目录 {session_cwd or '—'} "
                 f"与任务工作区 {task_ws}）",
             )
+        metadata = {"role": role} if role is not None else {}
+        if appended_post_terminal:
+            metadata.update(
+                appended_post_terminal=True,
+                task_state_at_registration=str(task["state"]),
+            )
         try:
             artifact = kernel.register_artifact(
                 task_id=task["task_id"],
                 path=resolved,
                 media_type=str(request.arguments.get("media_type", "application/octet-stream")),
                 producer="model:rosclaw_artifact_register",
-                metadata=(
-                    {
-                        "appended_post_terminal": True,
-                        "task_state_at_registration": str(task["state"]),
-                    }
-                    if appended_post_terminal
-                    else None
-                ),
+                metadata=metadata,
             )
         except ValueError as exc:
             raise ToolBridgeError("ARTIFACT_MISSING", str(exc)) from exc

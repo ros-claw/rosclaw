@@ -588,9 +588,11 @@ class TaskKernel:
                 prior_metadata.get("role") != role or (prior_metadata.get("zone") or "") != zone
             ):
                 continue
-            read_artifact_payload(Path(existing["path"]), digest, int(existing["size_bytes"]))
             if prior_metadata.get("payload_storage") != OWNED_SNAPSHOT:
-                raise ValueError("ARTIFACT_LEGACY_REPLAY_UNOWNED")
+                # A new registration can own the newly verified bytes while the
+                # historical reference continues to describe its original path.
+                continue
+            read_artifact_payload(Path(existing["path"]), digest, int(existing["size_bytes"]))
             record = dict(existing)
             record["idempotent_replay"] = True
             return record

@@ -64,14 +64,22 @@ FREEJOINT_VARIANTS = [
 
 
 def _variant_mjcf(name: str, with_ball: bool) -> str:
+    # Give the hinge independent inertia without adding a stabilizer or
+    # changing the controller. The larger wrist clears the parent capsule.
+    option = '\n  <option timestep="0.002"/>' if with_ball else ""
+    parent_geom = (
+        '<geom type="capsule" size="0.05 0.1" mass="1"/>'
+        if with_ball else '<geom type="capsule" size="0.01 0.1"/>'
+    )
     ball = """
-      <body name="wrist" pos="0 0 0.1">
+      <body name="wrist" pos="0 0 0.22">
         <joint name="wrist_ball" type="ball"/>
-        <geom type="sphere" size="0.01"/>
+        <geom type="sphere" size="0.05" mass="0.5"/>
       </body>""" if with_ball else ""
     ball_act = """
-    <motor name="ball_motor" joint="wrist_ball" ctrlrange="-1 1"/>""" if with_ball else ""
-    return f"""<mujoco model="{name}">
+    <motor name="ball_motor" joint="wrist_ball" ctrlrange="-1 1"
+           gear="1 0 0 0 0 0"/>""" if with_ball else ""
+    return f"""<mujoco model="{name}">{option}
   <worldbody>
     <body name="free_obj" pos="0 0 0.1">
       <freejoint name="obj_free"/>
@@ -79,7 +87,7 @@ def _variant_mjcf(name: str, with_ball: bool) -> str:
     </body>
     <body name="arm" pos="0.3 0 0.3">
       <joint name="shoulder" type="hinge" axis="0 0 1"/>
-      <geom type="capsule" size="0.01 0.1"/>
+      {parent_geom}
       {ball}
     </body>
   </worldbody>
@@ -120,9 +128,17 @@ class TestL01UnfamiliarModel:
             task_root=tmp_path,
         )
         trace = api.read_trace(op, task_root=tmp_path)
-        sample = trace["states"][-1]
-        assert len(sample["qpos"]) == nq  # 完整状态（W03）
-        assert len(sample["ctrl"]) == nu
+        states = trace["states"]
+        # MuJoCo can reset state/time after a numerical failure while still
+        # returning correctly sized samples. Verify the full requested run.
+        assert len(states) == 30
+        assert [sample["t"] for sample in states] == pytest.approx(
+            [step * 0.002 for step in range(1, 31)]
+        )
+        for sample in states:
+            assert len(sample["qpos"]) == nq  # 完整状态（W03）
+            assert len(sample["qvel"]) == nv
+            assert sample["ctrl"] == pytest.approx([0.2] * nu)
         rec = _record(
             {"id": f"L01/{name}", "tier": "physics"}, "PASS",
             {"nq": nq, "nv": nv, "nu": nu}, started,

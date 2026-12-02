@@ -6,6 +6,7 @@ ROS1 has actionlib's five-topic name discovery but no ActionType service.
 
 from __future__ import annotations
 
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -248,3 +249,38 @@ def test_cached_generated_services_supply_type_only_if_consistent():
 
     graph._service_types["/nav/_action/get_result"] = "different_msgs/action/Other_GetResult"
     assert graph.get_action_type("/nav") == ""
+
+
+@pytest.mark.parametrize("change", ["replaced", "removed", "unavailable"])
+def test_rediscovery_never_uses_previous_generated_service_types(change):
+    service_name = "/nav/_action/send_goal"
+    replies = {
+        "/rosapi/services": response(services=[service_name]),
+        "/rosapi/service_type": response(type="nav2_msgs/action/First_SendGoal"),
+        "/rosapi/service_node": response(node="/navigator"),
+        "/rosapi/action_servers": response(action_servers=["/nav"]),
+    }
+    type_queries = []
+
+    def call_service(service, args, *, timeout_sec=None):
+        if service == "/rosapi/service_type":
+            type_queries.append(args["service"])
+        return replies[service]
+
+    profile = RosApiProfile(RosVersion.ROS2, "humble", "/rosapi", "rosapi_msgs/srv")
+    graph = RosGraphDiscovery(SimpleNamespace(call_service=call_service), profile)
+    graph.list_services()
+    assert graph.list_actions()[0].action_type == "nav2_msgs/action/First"
+
+    if change == "replaced":
+        replies["/rosapi/service_type"] = response(type="nav2_msgs/action/Second_SendGoal")
+    elif change == "removed":
+        replies["/rosapi/services"] = response(services=[])
+    else:
+        replies["/rosapi/services"] = RosTransportResult(ok=False, error="disconnected")
+    graph.list_services()
+
+    assert graph.list_actions()[0].action_type == (
+        "nav2_msgs/action/Second" if change == "replaced" else ""
+    )
+    assert type_queries == [service_name] * (2 if change == "replaced" else 1)

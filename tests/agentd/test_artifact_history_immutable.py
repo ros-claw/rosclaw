@@ -11,7 +11,7 @@ from pathlib import Path
 
 import pytest
 
-from rosclaw.agentd.cli import cmd_artifact_export
+from rosclaw.agentd.cli import cmd_artifact_export, cmd_artifact_open
 from rosclaw.storage.migrations import MigrationRunner
 from rosclaw.task_kernel.projection import project_deliverables
 from rosclaw.task_kernel.service import TaskKernel
@@ -149,7 +149,7 @@ def test_same_bytes_new_actual_revision_gets_current_ref(store, tmp_path):
 
 
 @pytest.mark.parametrize("kind", ["tamper", "missing", "symlink", "parent_symlink", "legacy"])
-def test_export_rejects_unavailable_or_corrupt_payload_without_destination(store, tmp_path, kind):
+def test_open_and_export_reject_unavailable_or_corrupt_payload(store, tmp_path, kind):
     source = tmp_path / "original.bin"
     source.write_bytes(b"AAAA")
     record = register(store, source)
@@ -173,9 +173,38 @@ def test_export_rejects_unavailable_or_corrupt_payload_without_destination(store
         if kind == "symlink":
             payload.symlink_to(source)
     dest = tmp_path / "absent-parent" / "out.bin"
+    assert cmd_artifact_open(argparse.Namespace(
+        home=str(store[2]), artifact_id=record["artifact_id"],
+    )) == 3
     assert export(store, record, dest) == 3
     assert not dest.exists()
     assert not dest.parent.exists()
+
+
+def test_legacy_registration_remains_readable_and_new_registration_owns_bytes(store, tmp_path):
+    source = tmp_path / "legacy.bin"
+    source.write_bytes(b"unchanged legacy bytes")
+    legacy = register(store, source)
+    kernel, task, home = store
+    kernel._conn.execute(
+        "UPDATE artifacts SET path = ?, metadata_json = '{}' WHERE artifact_id = ?",
+        (str(source), legacy["artifact_id"]),
+    )
+    kernel._conn.commit()
+    assert cmd_artifact_open(argparse.Namespace(
+        home=str(home), artifact_id=legacy["artifact_id"],
+    )) == 0
+
+    owned = register(store, source)
+    assert owned["artifact_id"] != legacy["artifact_id"]
+    assert register(store, source)["artifact_id"] == owned["artifact_id"]
+    rows = {
+        row["artifact_id"]: row for row in kernel.artifacts_for_revision(task, 1)
+    }
+    assert rows[legacy["artifact_id"]]["path"] == str(source)
+    assert rows[legacy["artifact_id"]]["metadata_json"] == "{}"
+    source.unlink()
+    assert_payload(owned, b"unchanged legacy bytes")
 
 
 @pytest.mark.parametrize("kind", ["file", "symlink", "dangling", "parent_symlink"])

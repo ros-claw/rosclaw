@@ -10,6 +10,53 @@ from rosclaw.agentd.pi_bridge.tool_dispatch import PiToolDispatcher
 from tests.agentd.test_pi_tool_bridge import _request, _setup
 
 
+async def test_delivery_preserves_declared_role_in_artifact_identity(tmp_path):
+    service, mission = await _setup(tmp_path)
+    try:
+        kernel = service._task_kernel
+        task = kernel.bind_message(
+            mission_id=mission.mission_id,
+            session_ref="pi_1",
+            backend_native_id="pi_1",
+            message_id="delivery_roles",
+            text="生成报告和诊断材料",
+            cwd=str(tmp_path),
+            body_id="",
+        )
+        kernel.set_acceptance(task["task_id"], {"required_files": ["still-needed.txt"]})
+        path = tmp_path / "payload.txt"
+        path.write_text("same bytes", encoding="utf-8")
+        dispatcher = PiToolDispatcher(service)
+
+        async def deliver(role, key):
+            return await dispatcher.execute(
+                _request(
+                    "rosclaw_deliver",
+                    mission=mission.mission_id,
+                    arguments={"path": str(path), "role": role},
+                    idem=key,
+                )
+            )
+
+        report = await deliver("report", "report-first")
+        diagnostic = await deliver("diagnostic_source", "diagnostic-first")
+        replay = await deliver("report", "report-replay")
+
+        assert report.ok and diagnostic.ok and replay.ok
+        assert report.artifact_refs != diagnostic.artifact_refs
+        assert replay.artifact_refs == report.artifact_refs
+        rows = kernel._conn.execute(
+            "SELECT artifact_id, metadata_json FROM artifacts WHERE task_id = ?",
+            (task["task_id"],),
+        ).fetchall()
+        assert {row["artifact_id"]: json.loads(row["metadata_json"])["role"] for row in rows} == {
+            report.artifact_refs[0]: "report",
+            diagnostic.artifact_refs[0]: "diagnostic_source",
+        }
+    finally:
+        await service.close()
+
+
 @pytest.mark.parametrize("configured_checks", [False, True])
 async def test_new_delivery_records_the_scope_of_checks_and_replays_it(tmp_path, configured_checks):
     service, mission = await _setup(tmp_path)

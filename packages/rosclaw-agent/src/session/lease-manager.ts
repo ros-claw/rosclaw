@@ -55,14 +55,18 @@ export class SessionLeaseManager {
 	/** 切换前显式释放旧 lease（NA-FIX-2 事务的一步）。 */
 	async release(): Promise<void> {
 		this.stopHeartbeat();
-		if (this.current) {
-			await this.call(this.rosclawHome, "pi.session.release", {
-				mission_id: this.current.missionId,
-				pi_session_id: this.current.piSessionId,
-				lease_token: this.current.leaseToken,
-			}).catch(() => undefined);
-			this.current = null;
+		const binding = this.current;
+		if (!binding) return;
+		const response = await this.call(this.rosclawHome, "pi.session.release", {
+			mission_id: binding.missionId,
+			pi_session_id: binding.piSessionId,
+			lease_token: binding.leaseToken,
+		});
+		if (!response.ok || response.released !== true) {
+			const reason = response.code ?? response.error ?? "agentd did not acknowledge release";
+			throw new Error(`SESSION_LEASE_RELEASE_UNCONFIRMED: ${String(reason)}`);
 		}
+		if (this.current === binding) this.current = null;
 	}
 
 	private heartbeatFailures = 0;
