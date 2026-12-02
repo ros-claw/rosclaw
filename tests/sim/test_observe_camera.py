@@ -6,9 +6,12 @@ extrinsics + simulation_time——不把图像数组塞进 JSON。
 
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 import sys
+from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -60,7 +63,8 @@ def test_camera_rgb_returns_artifact(backend) -> None:
     assert len(value["extrinsics"]["pos"]) == 3
     assert value["extrinsics"]["pos"] == pytest.approx([0, 0, 1.5])
     assert value["simulation_time"] == pytest.approx(0.0)
-    assert value["renderer_backend"] in ("egl", "osmesa")  # 实际后端，不是环境声明
+    allowed_backends = ("cgl",) if sys.platform == "darwin" else ("egl", "osmesa")
+    assert value["renderer_backend"] in allowed_backends
 
     blob = b.store.get(value["artifact_ref"])
     assert isinstance(blob, bytes)
@@ -148,3 +152,103 @@ def test_gif_worker_uses_selected_platform(backend, monkeypatch) -> None:
 
     assert rendered["renderer_backend"] == "egl"
     assert b.store.get(rendered["artifact_ref"]).startswith(b"GIF")
+
+
+@pytest.mark.parametrize("worker", ["camera", "gif"])
+def test_darwin_workers_select_cgl_and_override_inherited_opengl(worker, backend, monkeypatch):
+    b, ref = backend
+    calls = []
+
+    def run_worker(command, *, env=None, **_):
+        output = Path(json.loads(Path(command[-1]).read_text(encoding="utf-8"))["out"])
+        output.write_bytes(b"rendered")
+        calls.append((env["MUJOCO_GL"], env["PYOPENGL_PLATFORM"]) if env else None)
+        return SimpleNamespace(returncode=0, stderr="")
+
+    monkeypatch.setenv("MUJOCO_GL", "egl")
+    monkeypatch.setenv("PYOPENGL_PLATFORM", "osmesa")
+    monkeypatch.setattr(subprocess, "run", run_worker)
+    monkeypatch.setattr(sys, "platform", "darwin")
+    if worker == "camera":
+        state = b.initial_state_v2(ref.model_ref)
+        render_backend = b.observe(ref.model_ref, state, ["camera_rgb:top"]).values[
+            "camera_rgb:top"
+        ]["renderer_backend"]
+    else:
+        manifest = {"mjcf_xml": CAM_MODEL, "assets": {}}
+        _, render_backend = b._render_gif_subprocess(
+            manifest, [], camera="top", width=64, height=64
+        )
+    assert render_backend == "cgl"
+    assert calls == [("cgl", "darwin")]
+    assert os.environ["MUJOCO_GL"] == "egl"
+    assert os.environ["PYOPENGL_PLATFORM"] == "osmesa"
+
+
+def test_linux_renderer_does_not_reuse_a_failed_workers_output(backend, monkeypatch):
+    b, _ = backend
+    calls = []
+
+    def run_worker(command, *, env=None, **_):
+        output = Path(json.loads(Path(command[-1]).read_text(encoding="utf-8"))["out"])
+        if not calls:
+            calls.append("failed")
+            output.write_bytes(b"stale")
+            return SimpleNamespace(returncode=1, stderr="failed")
+        calls.append("missing")
+        return SimpleNamespace(returncode=0, stderr="")
+
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(subprocess, "run", run_worker)
+    with pytest.raises(ValueError, match="SIM_RENDER_UNAVAILABLE"):
+        b._render_gif_subprocess(
+            {"mjcf_xml": CAM_MODEL, "assets": {}}, [], camera="top", width=64, height=64
+        )
+    assert calls == ["failed", "missing"]
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="Apple CGL runtime required")
+def test_darwin_cgl_produces_camera_and_trace_artifacts(backend, monkeypatch):
+    b, ref = backend
+    monkeypatch.setenv("PYOPENGL_PLATFORM", "osmesa")
+    state = b.initial_state_v2(ref.model_ref)
+    image = b.observe(ref.model_ref, state, ["camera_rgb:top"]).values["camera_rgb:top"]
+    trace = b.rollout(ref.model_ref, controller={"hold": True}, steps=5)
+    gif = b.render(trace.trace_ref, camera="top", width=64, height=64)
+
+    assert image["renderer_backend"] == gif["renderer_backend"] == "cgl"
+    assert b.store.get(image["artifact_ref"]).startswith(b"\x89PNG\r\n\x1a\n")
+    assert b.store.get(gif["artifact_ref"]).startswith(b"GIF")
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux OSMesa runtime required")
+def test_linux_camera_falls_back_to_real_osmesa(backend, monkeypatch):
+    run = subprocess.run
+    candidate_env = {**os.environ, "MUJOCO_GL": "osmesa", "PYOPENGL_PLATFORM": "osmesa"}
+    probe = run(
+        [
+            sys.executable,
+            "-c",
+            "from mujoco.osmesa import GLContext; "
+            "ctx = GLContext(64, 64); ctx.make_current(); ctx.free()",
+        ],
+        env=candidate_env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    if probe.returncode and os.environ.get("ROSCLAW_REQUIRE_OSMESA") != "1":
+        pytest.skip(f"OSMesa context unavailable: {probe.stderr.strip()}")
+    assert probe.returncode == 0, probe.stderr
+
+    def fail_egl(command, *, env, **kwargs):
+        if env["MUJOCO_GL"] == "egl":
+            return SimpleNamespace(returncode=1, stderr="injected EGL failure")
+        return run(command, env=env, **kwargs)
+
+    b, ref = backend
+    state = b.initial_state_v2(ref.model_ref)
+    monkeypatch.setattr(subprocess, "run", fail_egl)
+    image = b.observe(ref.model_ref, state, ["camera_rgb:top"]).values["camera_rgb:top"]
+    assert image["renderer_backend"] == "osmesa"
+    assert b.store.get(image["artifact_ref"]).startswith(b"\x89PNG\r\n\x1a\n")

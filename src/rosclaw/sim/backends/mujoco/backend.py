@@ -926,10 +926,8 @@ class MujocoBackend:
         width: int,
         height: int,
     ) -> tuple[str, str, str]:
-        """单帧相机渲染（隔离子进程，egl→osmesa，绝不走 auto）。"""
+        """Render one camera frame in an isolated process."""
         import json
-        import subprocess
-        import sys
         import tempfile
 
         dtype_map = {
@@ -962,20 +960,10 @@ class MujocoBackend:
             request_file = tmp_path / "request.json"
             request_file.write_text(json.dumps(request), encoding="utf-8")
 
-            errors = []
-            for candidate in ("egl", "osmesa"):
-                proc = subprocess.run(
-                    [sys.executable, "-c", _CAMERA_WORKER_CODE, candidate, str(request_file)],
-                    capture_output=True,
-                    text=True,
-                    timeout=120,
-                )
-                if proc.returncode == 0 and (tmp_path / "frame.png").is_file():
-                    artifact_ref = self.store.put("renders", (tmp_path / "frame.png").read_bytes())
-                    return candidate, artifact_ref, dtype_map[kind]
-                tail = (proc.stderr or "").strip().splitlines()
-                errors.append(f"{candidate}: {tail[-1] if tail else 'native crash'}")
-            raise ValueError("SIM_RENDER_UNAVAILABLE: " + "; ".join(errors)) from None
+            frame, render_backend = _run_renderer_worker(
+                _CAMERA_WORKER_CODE, request_file, tmp_path / "frame.png"
+            )
+            return render_backend, self.store.put("renders", frame), dtype_map[kind]
 
     # -- 渲染（MH6，规格 §32） --------------------------------------------------
 
@@ -1035,17 +1023,8 @@ class MujocoBackend:
         width: int,
         height: int,
     ) -> tuple[bytes, str]:
-        """整个渲染在**隔离子进程**完成（WP3 实证纪律：GL 上下文创建
-        在宿主进程内可能 native abort——Jetson 上 egl/osmesa/glfw
-        三类后端的初始化崩溃都实测复现过）。
-
-        后端 egl → osmesa 逐个尝试，绝不走 auto（auto 会选 glfw——
-        递归初始化崩 libc++abi）。返回 (GIF 字节, 实际使用的后端)——
-        记录真实后端，不是环境声明（0915 §十一）。
-        """
+        """Render a trace without loading a GL context in the daemon process."""
         import json
-        import subprocess
-        import sys
         import tempfile
 
         with tempfile.TemporaryDirectory(prefix="rosclaw_render_") as tmp:
@@ -1067,19 +1046,7 @@ class MujocoBackend:
             request_file = tmp_path / "request.json"
             request_file.write_text(json.dumps(request), encoding="utf-8")
 
-            errors = []
-            for candidate in ("egl", "osmesa"):
-                proc = subprocess.run(
-                    [sys.executable, "-c", _RENDER_WORKER_CODE, candidate, str(request_file)],
-                    capture_output=True,
-                    text=True,
-                    timeout=120,
-                )
-                if proc.returncode == 0 and (tmp_path / "out.gif").is_file():
-                    return (tmp_path / "out.gif").read_bytes(), candidate
-                tail = (proc.stderr or "").strip().splitlines()
-                errors.append(f"{candidate}: {tail[-1] if tail else 'native crash'}")
-            raise ValueError("SIM_RENDER_UNAVAILABLE: " + "; ".join(errors)) from None
+            return _run_renderer_worker(_RENDER_WORKER_CODE, request_file, tmp_path / "out.gif")
 
     # -- 物理诚实审计（MH4，规格 §17-§19） ------------------------------------
 
@@ -1833,35 +1800,67 @@ def _metrics_close(actual: dict[str, Any], expected: dict[str, Any]) -> bool:
     return True
 
 
+def _run_renderer_worker(code: str, request: Path, output: Path) -> tuple[bytes, str]:
+    """Choose an explicit offscreen backend and accept output from its own attempt."""
+    import os
+    import subprocess
+    import sys
+
+    platforms = (
+        (("cgl", "darwin"),)
+        if sys.platform == "darwin"
+        else (
+            ("egl", "egl"),
+            ("osmesa", "osmesa"),
+        )
+    )
+    errors = []
+    for backend, pyopengl_platform in platforms:
+        output.unlink(missing_ok=True)
+        try:
+            proc = subprocess.run(
+                [sys.executable, "-c", code, str(request)],
+                env={**os.environ, "MUJOCO_GL": backend, "PYOPENGL_PLATFORM": pyopengl_platform},
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+        except subprocess.TimeoutExpired:
+            errors.append(f"{backend}: timed out")
+            continue
+        if proc.returncode == 0:
+            if output.is_file() and output.stat().st_size:
+                return output.read_bytes(), backend
+            errors.append(f"{backend}: no rendered output")
+        else:
+            tail = (proc.stderr or "").strip().splitlines()
+            errors.append(f"{backend}: {tail[-1] if tail else f'exited {proc.returncode}'}")
+    raise ValueError("SIM_RENDER_UNAVAILABLE: " + "; ".join(errors))
+
+
 _RENDER_WORKER_CODE = r"""
 import json
-import os
 import sys
-
-backend = sys.argv[1]
-os.environ["MUJOCO_GL"] = backend
-os.environ["PYOPENGL_PLATFORM"] = backend
-
 import mujoco
 from PIL import Image
+from rosclaw.sim.backends.mujoco.owned_renderer import create_renderer
 
-request = json.loads(open(sys.argv[2], encoding="utf-8").read())
+request = json.loads(open(sys.argv[1], encoding="utf-8").read())
 model = mujoco.MjModel.from_xml_path(request["model_path"])
-renderer = mujoco.Renderer(model, request["height"], request["width"])
 frames = []
-for snapshot in request["states"]:
-    data = mujoco.MjData(model)
-    data.time = float(snapshot["t"])
-    for i, v in enumerate(snapshot["qpos"]):
-        data.qpos[i] = v
-    for i, v in enumerate(snapshot["qvel"]):
-        data.qvel[i] = v
-    for i, v in enumerate(snapshot["ctrl"]):
-        data.ctrl[i] = v
-    mujoco.mj_forward(model, data)
-    renderer.update_scene(data, camera=request.get("camera") or -1)
-    frames.append(Image.fromarray(renderer.render()))
-renderer.close()
+with create_renderer(model, request["height"], request["width"]) as renderer:
+    for snapshot in request["states"]:
+        data = mujoco.MjData(model)
+        data.time = float(snapshot["t"])
+        for i, v in enumerate(snapshot["qpos"]):
+            data.qpos[i] = v
+        for i, v in enumerate(snapshot["qvel"]):
+            data.qvel[i] = v
+        for i, v in enumerate(snapshot["ctrl"]):
+            data.ctrl[i] = v
+        mujoco.mj_forward(model, data)
+        renderer.update_scene(data, camera=request.get("camera") or -1)
+        frames.append(Image.fromarray(renderer.render()))
 frames[0].save(
     request["out"], format="GIF", save_all=True,
     append_images=frames[1:], duration=80, loop=0,
@@ -1889,18 +1888,13 @@ def _spec_from_xml_assets(xml_text: str, assets: dict[str, bytes]):  # noqa: ANN
 
 _CAMERA_WORKER_CODE = r"""
 import json
-import os
 import sys
-
-backend = sys.argv[1]
-os.environ["MUJOCO_GL"] = backend
-os.environ["PYOPENGL_PLATFORM"] = backend
-
 import mujoco
 import numpy as np
 from PIL import Image
+from rosclaw.sim.backends.mujoco.owned_renderer import create_renderer
 
-request = json.loads(open(sys.argv[2], encoding="utf-8").read())
+request = json.loads(open(sys.argv[1], encoding="utf-8").read())
 model = mujoco.MjModel.from_xml_path(request["model_path"])
 data = mujoco.MjData(model)
 state = request["state"]
@@ -1913,23 +1907,22 @@ for i, v in enumerate(state["ctrl"]):
     data.ctrl[i] = v
 mujoco.mj_forward(model, data)
 
-renderer = mujoco.Renderer(model, request["height"], request["width"])
-renderer.update_scene(data, camera=request["camera"])
-kind = request["kind"]
-if kind == "camera_depth":
-    renderer.enable_depth_rendering()
-    depth = np.asarray(renderer.render(), dtype=np.float64)
-    finite = depth[np.isfinite(depth)]
-    norm = np.zeros_like(depth)
-    if finite.size:
-        lo, hi = float(finite.min()), float(finite.max())
-        norm = np.clip((depth - lo) / max(hi - lo, 1e-9), 0.0, 1.0)
-    Image.fromarray((norm * 65535).astype(np.uint16), mode="I;16").save(request["out"])
-elif kind == "camera_segmentation":
-    renderer.enable_segmentation_rendering()
-    seg = np.asarray(renderer.render())[:, :, 0].astype(np.uint8)
-    Image.fromarray(seg).save(request["out"])
-else:
-    Image.fromarray(renderer.render()).save(request["out"])
-renderer.close()
+with create_renderer(model, request["height"], request["width"]) as renderer:
+    renderer.update_scene(data, camera=request["camera"])
+    kind = request["kind"]
+    if kind == "camera_depth":
+        renderer.enable_depth_rendering()
+        depth = np.asarray(renderer.render(), dtype=np.float64)
+        finite = depth[np.isfinite(depth)]
+        norm = np.zeros_like(depth)
+        if finite.size:
+            lo, hi = float(finite.min()), float(finite.max())
+            norm = np.clip((depth - lo) / max(hi - lo, 1e-9), 0.0, 1.0)
+        Image.fromarray((norm * 65535).astype(np.uint16), mode="I;16").save(request["out"])
+    elif kind == "camera_segmentation":
+        renderer.enable_segmentation_rendering()
+        seg = np.asarray(renderer.render())[:, :, 0].astype(np.uint8)
+        Image.fromarray(seg).save(request["out"])
+    else:
+        Image.fromarray(renderer.render()).save(request["out"])
 """
