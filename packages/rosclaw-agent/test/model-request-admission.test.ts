@@ -10,6 +10,7 @@ import test, { type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 
+import { normalizeContext } from "@earendil-works/pi-ai";
 import type { AgentSession } from "@earendil-works/pi-coding-agent";
 import { createRosclawRuntime, type RosclawRuntime } from "../src/harness/pi/pi-runtime.js";
 import { resolveTaskContext } from "../src/native/active-task-context.js";
@@ -170,7 +171,7 @@ test("simultaneous SDK stream entries hold allowance before dispatch", async (t)
 	const { runtime, requestCount } = await nativeSession(t, { ...policy, inclusiveInputLimit: 13 });
 	const model = runtime.session.model;
 	assert.ok(model);
-	const context = { messages: [{ role: "user" as const, content: "fixture", timestamp: Date.now() }] };
+	const context = normalizeContext({ messages: [{ role: "user", content: "fixture", timestamp: Date.now() }] });
 	const options = { apiKey: "loopback-fixture" };
 	const agent = runtime.session.agent;
 	await assert.rejects(async () => agent.streamFunction(model, context, { ...options, signal: AbortSignal.abort() }),
@@ -186,7 +187,7 @@ test("cancelling a dispatched HTTP stream leaves further provider requests close
 	const model = runtime.session.model;
 	assert.ok(model);
 	const agent = runtime.session.agent;
-	const context = { messages: [{ role: "user" as const, content: "fixture", timestamp: Date.now() }] };
+	const context = normalizeContext({ messages: [{ role: "user", content: "fixture", timestamp: Date.now() }] });
 	const controller = new AbortController();
 	const stream = await agent.streamFunction(model, context, { apiKey: "loopback-fixture", signal: controller.signal });
 	await firstDispatch;
