@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import hashlib
 import json
-import math
 import stat
+from decimal import Decimal
 from pathlib import Path
 
 from rosclaw.task_kernel.artifact_payload import read_regular_file
@@ -13,6 +13,9 @@ from rosclaw.task_kernel.artifact_payload import read_regular_file
 MAX_ARTIFACT_BYTES = 256 * 1024
 _MAX_SCHEMA_BYTES = 64 * 1024
 _MAX_DEPTH = 64
+_MAX_NUMBER_CHARS = 1024
+_MAX_DECIMAL_EXPONENT = 2048
+_LENGTH_KEYWORDS = frozenset({"minItems", "maxItems", "minLength", "maxLength"})
 _SCHEMA_KEYWORDS = frozenset(
     {
         "type",
@@ -68,9 +71,22 @@ def _object(pairs: list[tuple[str, object]]) -> dict[str, object]:
     return result
 
 
-def _finite_float(token: str) -> float:
-    value = float(token)
-    if not math.isfinite(value):
+def _bounded_integer(token: str) -> int:
+    if len(token) > _MAX_NUMBER_CHARS:
+        raise ValueError
+    return int(token)
+
+
+def _bounded_decimal(token: str) -> Decimal:
+    if len(token) > _MAX_NUMBER_CHARS:
+        raise ValueError
+    _, separator, exponent = token.lower().partition("e")
+    if separator:
+        magnitude = exponent.lstrip("+-").lstrip("0") or "0"
+        if len(magnitude) > 4 or int(magnitude) > _MAX_DECIMAL_EXPONENT:
+            raise ValueError
+    value = Decimal(token)
+    if not value.is_finite():
         raise ValueError
     return value
 
@@ -82,8 +98,9 @@ def _parse_json(raw: bytes, *, maximum_nodes: int, error: str) -> object:
         value = json.loads(
             text,
             object_pairs_hook=_object,
-            parse_float=_finite_float,
-            parse_constant=_finite_float,
+            parse_int=_bounded_integer,
+            parse_float=_bounded_decimal,
+            parse_constant=_bounded_decimal,
         )
     except (ValueError, RecursionError) as exc:
         raise ValueError(error) from exc
@@ -106,6 +123,12 @@ def _check_schema_vocabulary(schema: object) -> None:
         raise ValueError("ARTIFACT_SCHEMA_INVALID")
     if schema.keys() - _SCHEMA_KEYWORDS:
         raise ValueError("ARTIFACT_SCHEMA_UNSUPPORTED")
+    # The meta-schema allows integral numeric length bounds. Its integer type
+    # checker does not recognize Decimal, so convert only those exact bounds.
+    for keyword in _LENGTH_KEYWORDS.intersection(schema):
+        bound = schema[keyword]
+        if isinstance(bound, Decimal) and bound == bound.to_integral_value():
+            schema[keyword] = int(bound)
     if "properties" in schema:
         properties = schema["properties"]
         if not isinstance(properties, dict):

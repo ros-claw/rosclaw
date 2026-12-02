@@ -318,6 +318,8 @@ All five options are required together. Scoped export checks the reviewed schema
 
 The schema is a bounded JSON Schema subset. It supports types, `const`, `enum`, object properties and required keys, array items, additional properties and numeric or length bounds. The schema limit is 64 KiB and the artifact limit is 256 KiB. Local and remote references are rejected. Use `rosclaw artifact export` without the schema options for an ordinary digest-verified copy.
 
+Numeric comparisons use exact decimal values. Each JSON number may have up to 1,024 characters and an explicit exponent from −2,048 to 2,048. An artifact value must use an integer token such as `1` to satisfy the schema type `integer`.
+
 ## Config commands
 
 | Command | Description | Usage |

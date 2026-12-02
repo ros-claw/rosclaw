@@ -75,10 +75,12 @@ def _run(home: Path, *argv: str) -> subprocess.CompletedProcess:
 
 
 @pytest.fixture
-def typed_artifact(tmp_path):
-    content = b'{"report":"original"}\n'
+def typed_artifact(tmp_path, request):
+    content = getattr(request, "param", b'{"report":"original"}\n')
     artifact_id, source, _ = _make_artifact(
-        tmp_path, content=content, producer="model:rosclaw_artifact_register",
+        tmp_path,
+        content=content,
+        producer="model:rosclaw_artifact_register",
     )
     shown = json.loads(_run(tmp_path, "artifact", "show", artifact_id, "--json").stdout)
     schema = tmp_path / "schema.json"
@@ -135,6 +137,60 @@ def test_typed_export_rejects_scope_mismatch_before_destination(tmp_path, typed_
     assert result.returncode == 3
     assert "ARTIFACT_SCHEMA_SCOPE_MISMATCH" in result.stderr
     assert not dest.parent.exists()
+
+
+@pytest.mark.parametrize(
+    ("typed_artifact", "schema_json", "error"),
+    [
+        (
+            b"9007199254740992.0",
+            b'{"minimum":9007199254740993.0}',
+            "ARTIFACT_SCHEMA_VALIDATION_FAILED",
+        ),
+        (b"1e-999", b'{"const":0}', "ARTIFACT_SCHEMA_VALIDATION_FAILED"),
+        (b"1.000000000000000001", b'{"const":1}', "ARTIFACT_SCHEMA_VALIDATION_FAILED"),
+        (b"1.000000000000000001", b'{"enum":[1]}', "ARTIFACT_SCHEMA_VALIDATION_FAILED"),
+        (b"1.0", b'{"type":"integer"}', "ARTIFACT_SCHEMA_VALIDATION_FAILED"),
+        (b"0e999999999", b'{"const":0}', "ARTIFACT_JSON_INVALID"),
+        (b"0.0" + b"0" * 5000, b'{"const":0}', "ARTIFACT_JSON_INVALID"),
+        (b"0", b'{"const":0e999999999}', "ARTIFACT_SCHEMA_INVALID"),
+    ],
+    indirect=["typed_artifact"],
+)
+def test_typed_export_rejects_inexact_or_unbounded_numbers(
+    tmp_path, typed_artifact, schema_json, error
+):
+    artifact_id, _, _, schema, _, opts, dest = typed_artifact
+    schema.write_bytes(schema_json)
+    opts["--schema-sha256"] = hashlib.sha256(schema_json).hexdigest()
+    db_path = tmp_path / "agentd" / "missions.db"
+    before = db_path.read_bytes()
+    result = _typed_export(tmp_path, artifact_id, dest, opts)
+    assert result.returncode == 3, result
+    assert error in result.stderr, result
+    assert not dest.parent.exists()
+    assert db_path.read_bytes() == before
+
+
+@pytest.mark.parametrize(
+    ("typed_artifact", "schema_json"),
+    [
+        (b"9007199254740993.00\n", b'{"type":"number","minimum":9007199254740993.0}'),
+        (b"1e-999\n", b'{"enum":[1e-999]}'),
+        (b"1\n", b'{"type":"integer","const":1.0}'),
+        (b"[1]\n", b'{"items":{"type":"integer"},"minItems":1.0}'),
+    ],
+    indirect=["typed_artifact"],
+)
+def test_typed_export_accepts_exact_numbers_without_rewriting_bytes(
+    tmp_path, typed_artifact, schema_json
+):
+    artifact_id, _, _, schema, content, opts, dest = typed_artifact
+    schema.write_bytes(schema_json)
+    opts["--schema-sha256"] = hashlib.sha256(schema_json).hexdigest()
+    result = _typed_export(tmp_path, artifact_id, dest, opts)
+    assert result.returncode == 0, result
+    assert dest.read_bytes() == content
 
 
 @pytest.mark.parametrize(
