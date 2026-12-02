@@ -27,4 +27,8 @@
 
 `0.1.33rc3` Pack 草案锁定上述 adapter 提交，manifest 摘要是 `sha256:13d2f667c6efd9ee9479c00218b37129ca1cba480675ccb0412e92a5b2684a90`。schema、组件与 12 个文件的校验通过。候选 wheel 将现有发布公钥 `rosclaw-limo-pack-v10` 扩展到这个精确版本。可信安装需要发布环境生成 `signatures/manifest.ed25519`。待签署 ZIP 的 SHA256 为 `a7c0697823f5628be132a849a499a2582e3ec56085e94deed99473e447150aa0`。
 
+2026-12-02，后续候选 `4bbf47e8` 把同一发布公钥的授权范围扩展到 `0.1.33rc4`。该 Pack 固定 Adapter `79f1923cdd2574ff48d71f3f37177c19abd02b44`，manifest 摘要为 `sha256:cc6b5a6d281534d50df59d198693fdf4e1569aa6f5ebf04d8ce605fee3d2ccf8`，待签 ZIP 的 SHA-256 为 `fcf926ff4544c49607ad93c9ad3a47394f2201e2cc28909cb5e61e2e6e728e15`。12 个载荷文件及 loader 合约通过校验，隔离安装使用测试签名验证 Adapter HEAD、实例与 Body 和停止驱动的绑定。发布方签名仍待生成。 [rc4 Adapter](https://github.com/ros-claw/limo-ros-mcp/commit/79f1923cdd2574ff48d71f3f37177c19abd02b44)
+
+最近成功读取的设备边界仍为 `boundary_ready=false`。本轮的只读 SSH 复查触发 Tailscale 二次认证，设备状态以最近成功的读取为准。
+
 正式部署依次验证管理员修复和 `boundary_ready`、受信签名与 adapter HEAD 及实例绑定、控制器所有权失效保护、生产 ROS 观测、Broker 审批与真实停止。建图、初始定位、导航和停止包络的现场记录，以及用户此前完整失败链仍待补齐。
