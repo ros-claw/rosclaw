@@ -282,6 +282,7 @@ class DaemonControlPlane:
         capability_scope: list[str],
         ttl_ms: int,
         peer: PeerCredentials,
+        creation_id: str | None = None,
     ) -> dict[str, Any]:
         self._require_running()
         try:
@@ -293,11 +294,15 @@ class DaemonControlPlane:
                 capability_scope=capability_scope,
                 ttl_ms=ttl_ms,
                 peer=peer,
+                creation_id=creation_id,
             )
         except SessionError as exc:
             raise ControlPlaneError(exc.code, exc.message) from exc
         self._append_session_event("SESSION_CREATED", session)
-        return {"session": session.to_dict()}
+        result: dict[str, Any] = {"session": session.to_dict()}
+        if creation_id is not None:
+            result["session_created_by_request"] = session.creation_id == creation_id
+        return result
 
     def create_operator_proposal(
         self,
@@ -891,10 +896,7 @@ class DaemonControlPlane:
         try:
             session = self.sessions.heartbeat(session_id, peer)
         except SessionError as exc:
-            if exc.code == "SESSION_EXPIRED":
-                with contextlib.suppress(SessionError):
-                    expired = self.sessions.get_session(session_id, peer)
-                    self._handle_lost_session(expired)
+            self._propagate_expired_session(session_id, peer, exc)
             raise ControlPlaneError(exc.code, exc.message) from exc
         return {"session": session.to_dict()}
 
@@ -904,10 +906,13 @@ class DaemonControlPlane:
         peer: PeerCredentials,
         *,
         reason: str = "client_closed",
+        creation_id: str | None = None,
     ) -> dict[str, Any]:
         self._require_running()
         try:
-            session = self.sessions.close_session(session_id, peer, reason=reason)
+            session = self.sessions.close_session(
+                session_id, peer, reason=reason, creation_id=creation_id
+            )
         except SessionError as exc:
             raise ControlPlaneError(exc.code, exc.message) from exc
         self._handle_lost_session(session)
@@ -927,30 +932,46 @@ class DaemonControlPlane:
         peer: PeerCredentials,
     ) -> dict[str, Any]:
         self._require_running()
-        with self._lock:
-            job = self._jobs.get(action_id) or self._load_persisted_job(action_id)
-            if job is None:
-                raise ControlPlaneError("ACTION_NOT_FOUND", f"No action {action_id!r} exists")
-            self._require_job_owner(job, peer)
-            if job.action.session_id != session_id:
-                raise ControlPlaneError(
-                    "ACTION_SESSION_MISMATCH",
-                    "Action lease belongs to a different Agent Session",
-                )
-            if job.state not in {"QUEUED", "RUNNING"} or job.terminal_override is not None:
-                raise ControlPlaneError("ACTION_NOT_ACTIVE", "Action lease is no longer active")
-            session_peer = job.peer if peer.uid == os.geteuid() else peer
-            try:
+        session_peer = peer
+        try:
+            with self._lock:
+                job = self._jobs.get(action_id) or self._load_persisted_job(action_id)
+                if job is None:
+                    raise ControlPlaneError("ACTION_NOT_FOUND", f"No action {action_id!r} exists")
+                self._require_job_owner(job, peer)
+                if job.action.session_id != session_id:
+                    raise ControlPlaneError(
+                        "ACTION_SESSION_MISMATCH",
+                        "Action lease belongs to a different Agent Session",
+                    )
+                if job.state not in {"QUEUED", "RUNNING"} or job.terminal_override is not None:
+                    raise ControlPlaneError("ACTION_NOT_ACTIVE", "Action lease is no longer active")
+                now = utc_now()
+                monotonic_now = time.monotonic()
+                if job.action.deadline_at is not None and now >= job.action.deadline_at:
+                    raise ControlPlaneError("ACTION_DEADLINE_EXPIRED", "Action deadline has passed")
+                if monotonic_now >= job.lease_expires_monotonic:
+                    raise ControlPlaneError("ACTION_LEASE_EXPIRED", "Action lease has expired")
+                session_peer = job.peer if peer.uid == os.geteuid() else peer
                 self.sessions.heartbeat(session_id, session_peer)
-            except SessionError as exc:
-                raise ControlPlaneError(exc.code, exc.message) from exc
-            now = utc_now()
-            job.last_lease_renewed_at = now
-            job.lease_expires_at = now + timedelta(milliseconds=job.action.lease_ttl_ms)
-            job.lease_expires_monotonic = time.monotonic() + job.action.lease_ttl_ms / 1000.0
-            lease = job.to_dict()["action_lease"]
+                job.last_lease_renewed_at = now
+                job.lease_expires_at = now + timedelta(milliseconds=job.action.lease_ttl_ms)
+                job.lease_expires_monotonic = monotonic_now + job.action.lease_ttl_ms / 1000.0
+                lease = job.to_dict()["action_lease"]
+        except SessionError as exc:
+            self._propagate_expired_session(session_id, session_peer, exc)
+            raise ControlPlaneError(exc.code, exc.message) from exc
         self._append_lease_event(action_id, session_id, "ACTION_LEASE_RENEWED", lease)
         return {"action_id": action_id, "session_id": session_id, "action_lease": lease}
+
+    def _propagate_expired_session(
+        self, session_id: str, peer: PeerCredentials, error: SessionError
+    ) -> None:
+        # Only the heartbeat that transitions an ACTIVE Session to LOST reports expiry.
+        if error.code == "SESSION_EXPIRED":
+            with contextlib.suppress(SessionError):
+                expired = self.sessions.get_session(session_id, peer)
+                self._handle_lost_session(expired)
 
     def arm_runtime(self, reason: str, peer: PeerCredentials) -> dict[str, Any]:
         self._require_daemon_uid(peer, "arm rosclawd")
