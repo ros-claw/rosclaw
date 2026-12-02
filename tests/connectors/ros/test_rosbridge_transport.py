@@ -300,6 +300,93 @@ def test_request_budget_interrupts_a_blocked_write():
         reader.close()
 
 
+def test_timeout_after_worker_completion_does_not_abort_the_reused_socket(monkeypatch):
+    from concurrent.futures import Future
+
+    from rosclaw.connectors.ros.transport import rosbridge
+
+    class RacedTimeout(Future):
+        def result(self, timeout):
+            super().result(1.0)
+            raise TimeoutError
+
+    class Connection:
+        connected = True
+        aborted = False
+
+        def send(self, payload):
+            pass
+
+        def abort(self):
+            self.aborted = True
+
+    connection = Connection()
+    transport = RosbridgeTransport()
+    transport._ws = connection
+    monkeypatch.setattr(rosbridge, "Future", RacedTimeout)
+    monkeypatch.setattr(
+        transport,
+        "receive",
+        lambda **_: RosTransportResult(
+            ok=True,
+            data={"id": "first", "op": "service_response", "service": "/fixture", "result": True},
+        ),
+    )
+    result = transport.request({"op": "call_service", "id": "first", "service": "/fixture"})
+    assert not result.ok
+    assert transport._ws is connection and not connection.aborted
+
+
+def test_direct_write_uses_a_new_socket_while_expired_request_aborts(monkeypatch):
+    import socket
+
+    first_write = threading.Event()
+    abort_started = threading.Event()
+    allow_abort = threading.Event()
+    released_write = threading.Event()
+    direct_writes = []
+
+    class StalledConnection:
+        connected = True
+
+        def send(self, payload):
+            first_write.set()
+            released_write.wait(1.0)
+            raise OSError("first socket closed")
+
+        def abort(self):
+            abort_started.set()
+            allow_abort.wait(1.0)
+            released_write.set()
+
+        def shutdown(self):
+            pass
+
+    class ReplacementConnection:
+        connected = True
+
+        def send(self, payload):
+            direct_writes.append(payload)
+
+    transport = RosbridgeTransport(RosbridgeEndpoint(host="fixture.invalid"))
+    transport._ws = StalledConnection()
+    monkeypatch.setattr(socket, "getaddrinfo", lambda *args: pytest.fail("unexpected DNS"))
+    monkeypatch.setattr(
+        "websocket.create_connection", lambda *args, **kwargs: ReplacementConnection()
+    )
+    pending = threading.Thread(
+        target=transport.call_service, args=("/fixture/slow", {}), kwargs={"timeout_sec": 0.1}
+    )
+    pending.start()
+    try:
+        assert first_write.wait(1.0) and abort_started.wait(1.0)
+        result = transport.send({"op": "cancel_action_goal", "id": "fixture"})
+        assert result.ok and len(direct_writes) == 1
+    finally:
+        allow_abort.set()
+        pending.join(2.0)
+
+
 @pytest.mark.parametrize(
     "reply",
     [
@@ -311,9 +398,11 @@ def test_service_protocol_rejection_is_not_an_acknowledgement(monkeypatch, reply
     transport = RosbridgeTransport()
     monkeypatch.setattr(transport, "send", lambda _, **kwargs: RosTransportResult(ok=True))
     monkeypatch.setattr(
-        transport, "receive", lambda **_: RosTransportResult(ok=True, data={"id": "r", **reply})
+        transport,
+        "receive",
+        lambda **_: RosTransportResult(ok=True, data={"id": "r", "service": "/fixture", **reply}),
     )
-    result = transport.request({"op": "call_service", "id": "r"})
+    result = transport.request({"op": "call_service", "id": "r", "service": "/fixture"})
     assert not result.ok
     assert "rejected" in result.error
 
@@ -322,6 +411,7 @@ def test_service_protocol_rejection_is_not_an_acknowledgement(monkeypatch, reply
     ("reply", "expected"),
     [
         ({"result": 1, "values": {}}, "malformed service response result"),
+        ({"values": {}}, "malformed service response result"),
         ({"result": True, "values": "not an object"}, "malformed service response values"),
         ({"service": "/wrong", "values": {}}, "mismatched service response"),
     ],
@@ -333,12 +423,47 @@ def test_service_response_must_match_its_request_and_wire_shape(monkeypatch, rep
         transport,
         "receive",
         lambda **_: RosTransportResult(
-            ok=True, data={"id": "r", "op": "service_response", **reply}
+            ok=True, data={"id": "r", "op": "service_response", "service": "/fixture/read", **reply}
         ),
     )
     result = transport.request({"op": "call_service", "id": "r", "service": "/fixture/read"})
     assert not result.ok
     assert expected in result.error
+
+
+@pytest.mark.parametrize("values", [{}, {"values": []}])
+def test_legacy_empty_service_reply_preserves_explicit_ack(monkeypatch, values):
+    transport = RosbridgeTransport()
+    monkeypatch.setattr(transport, "send", lambda _, **kwargs: RosTransportResult(ok=True))
+    monkeypatch.setattr(
+        transport,
+        "receive",
+        lambda **_: RosTransportResult(
+            ok=True,
+            data={
+                "id": "r",
+                "op": "service_response",
+                "service": "/fixture",
+                "result": True,
+                **values,
+            },
+        ),
+    )
+    assert transport.request({"op": "call_service", "id": "r", "service": "/fixture"}).ok
+
+
+def test_closed_transport_returns_without_waiting_for_stalled_dial_or_request():
+    transport = RosbridgeTransport()
+    with transport._dial_lock, transport._request_slot:
+        transport.close()
+        assert not transport.call_service("/fixture", {}, timeout_sec=0.02).ok
+        # A broken fast path would wait for the held dial slot. Run it in a
+        # separate thread and let the locks go even when the assertion fails.
+        commands = []
+        sender = threading.Thread(target=lambda: commands.append(transport.send({"op": "publish"})))
+        sender.start()
+        sender.join(0.2)
+        assert commands and "closed" in commands[0].error
 
 
 def test_blocking_listener_does_not_starve_goal_or_cancel_writes():
