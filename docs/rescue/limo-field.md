@@ -31,4 +31,8 @@
 
 最近成功读取的设备边界仍为 `boundary_ready=false`。本轮的只读 SSH 复查触发 Tailscale 二次认证，设备状态以最近成功的读取为准。
 
+`0.1.33rc5` Pack 草案锁定 Adapter `252b4b0f635f0f0d87c7019dbf38151a0817f0f9`，合入相机冷启动修复与静态地图一致性检查。草案 manifest 摘要为 `sha256:36fb63c051476c310a87135f0fa25caedc264fc5b07e3b68ee2498decc8fe5f6`。12 个载荷文件及 loader 合约通过校验。同行的 core 草案将既有发布公钥精确授权到 `0.1.33rc5`，安装仍需要该发布键对草案签名。正式启动时须核对规划器和定位实际加载的地图。 [rc5 Adapter](https://github.com/ros-claw/limo-ros-mcp/pull/43)
+
+`0.1.33rc5` Adapter 在隔离的 Melodic PTY 台架通过三组进程故障注入，最慢在 247.8 ms 观察到模拟底盘串口零速帧。真机停车时间、距离和位置证据待现场测量。此次只读复查时，Tailscale 路径要求会话认证，局域网路径拒绝 SSH 登录凭据。
+
 正式部署依次验证管理员修复和 `boundary_ready`、受信签名与 adapter HEAD 及实例绑定、控制器所有权失效保护、生产 ROS 观测、Broker 审批与真实停止。建图、初始定位、导航和停止包络的现场记录，以及用户此前完整失败链仍待补齐。
