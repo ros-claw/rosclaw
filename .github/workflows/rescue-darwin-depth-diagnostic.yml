@@ -1,0 +1,19 @@
+name: Darwin depth diagnostic
+on:
+  push:
+    branches: [integration/rescue-darwin-depth-verify]
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: macos-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v7.0.0
+      - uses: actions/setup-python@v6.3.0
+        with:
+          python-version: '3.11'
+      - name: Install exact rendering dependencies
+        run: python -m pip install -e . 'mujoco==3.13.0' 'PyOpenGL==3.1.10'
+      - name: Compare first-draw depth across native processes
+        run: python tools/diagnostics/rescue_darwin_depth_comparison.py
