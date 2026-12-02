@@ -474,10 +474,12 @@ export function buildWorkspacePackTools(options: WorkspacePackOptions): ToolDefi
 				if (occurrences !== 1) {
 					return denied(`oldText 出现 ${occurrences} 次（必须恰好 1 次）`);
 				}
-				writeFileSync(p, text.replace(oldText, String(params.newText)), "utf-8");
+				const updatedText = text.replace(oldText, () => String(params.newText));
+				const writtenBytes = Buffer.byteLength(updatedText, "utf-8");
+				writeFileSync(p, updatedText, "utf-8");
 				return {
-					content: [{ type: "text" as const, text: `edited ${p}` }],
-					details: { path: p },
+					content: [{ type: "text" as const, text: `edited ${p} (${writtenBytes} UTF-8 bytes written)` }],
+					details: { path: p, writtenBytes },
 				};
 			} catch (err) {
 				return denied((err as Error).message);
