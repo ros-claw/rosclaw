@@ -124,7 +124,9 @@ export class RosclawTuiApp {
 			if (matchesKey(data, "ctrl+c")) {
 				if (this.state.turnInFlight) {
 					void this.client.cancelTurn(this.options.missionId);
-					this.print(new Text(chalk.dim("已请求取消当前 turn（已派发动作不受影响）")));
+					this.print(
+						new Text(chalk.dim("已请求取消当前任务的在途及排队操作。请核查动作终态和停止证据。")),
+					);
 				} else if (this.lastCtrlC) {
 					// 双击 Ctrl+C 退出（turn 空闲时）。
 					this.stop();

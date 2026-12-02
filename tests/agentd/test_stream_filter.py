@@ -45,3 +45,7 @@ class TestFilter:
         # remainder is correct. But if no marker follows, prose survives.
         text = '前文```json\n{"other": 1}\n```后文'
         assert _run([text]) == text
+
+    def test_compact_decision_split_across_deltas(self) -> None:
+        text = '回答正文```json\n{"schema_version":"rosclaw.decision.v1","decision_id":"d"}\n```'
+        assert _run([text[i : i + 5] for i in range(0, len(text), 5)]) == "回答正文"

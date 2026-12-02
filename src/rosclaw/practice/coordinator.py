@@ -10,7 +10,7 @@ import time
 from typing import Any
 
 from rosclaw.core.event_bus import Event, EventBus
-from rosclaw.core.lifecycle import LifecycleMixin
+from rosclaw.core.lifecycle import LifecycleMixin, LifecycleState
 from rosclaw.memory.seekdb_client import StructuredStore
 from rosclaw.practice.adapters.base import SourceAdapter
 from rosclaw.practice.adapters.mock_agent_adapter import MockAgentAdapter
@@ -46,6 +46,15 @@ class PracticeCoordinator(LifecycleMixin):
         self.config = config or PracticeConfig()
         self.layout = PracticeLayout(self.config.data_root)
         self.catalog = PracticeCatalog(self.layout.catalog_db_path)
+        try:
+            self._assemble(runtime_bus, recorder)
+        except BaseException:
+            self.catalog.close()
+            raise
+
+    def _assemble(self, runtime_bus, recorder) -> None:
+        """Finish construction inside the catalog ownership boundary."""
+        self._adapters_built = False
         self._event_bus = self.config.event_bus or EventBus()
         self._runtime_bus = runtime_bus or RuntimeBus(event_bus=self._event_bus)
         self._recorder = recorder
@@ -55,6 +64,8 @@ class PracticeCoordinator(LifecycleMixin):
         self._summary: PracticeSummary | None = None
         self._poll_thread: threading.Thread | None = None
         self._stop_event = threading.Event()
+        self._stop_cleanup_pending = False
+        self._stop_session_finalized = False
         self._poll_hz = 10.0
         self._event_count = 0
         self._source_event_count = 0
@@ -75,15 +86,59 @@ class PracticeCoordinator(LifecycleMixin):
     # Lifecycle
     # ------------------------------------------------------------------
 
+    def initialize(self) -> None:
+        if self._stop_cleanup_pending:
+            raise RuntimeError("Practice cleanup is incomplete; retry stop() before initializing")
+        super().initialize()
+
+    def stop(self) -> None:
+        if self.state is not LifecycleState.STOPPED or not self._stop_cleanup_pending:
+            super().stop()
+            return
+        # LifecycleMixin moves to STOPPED even if shutdown raised. Only this
+        # coordinator retains work that can be retried in that state.
+        self._lifecycle_state = LifecycleState.SHUTTING_DOWN
+        try:
+            self._do_stop()
+        finally:
+            self._lifecycle_state = LifecycleState.STOPPED
+
     def _do_initialize(self) -> None:
-        self.layout.ensure_directories()
-        self._build_adapters()
+        # A failed stop may have left a producer alive. Do not forget its
+        # identity or retire its database resources during reinitialization.
+        if self._poll_thread is not None and self._poll_thread.is_alive():
+            raise RuntimeError("Cannot initialize while the previous poll thread is alive")
+        try:
+            self.catalog.resume_writers()
+            self.layout.ensure_directories()
+            self._session = None
+            self._poll_thread = None
+            if not self._adapters_built:
+                previous = list(self._adapters)
+                try:
+                    self._build_adapters()
+                except BaseException:
+                    self._adapters = previous
+                    raise
+                self._adapters_built = True
+        except BaseException:
+            self.catalog.suspend_writers()
+            raise
 
     def _do_start(self) -> None:
         self._start_session()
 
     def _do_stop(self) -> None:
-        self._stop_session()
+        self._stop_cleanup_pending = True
+        if self._session is not None and not self._stop_session_finalized:
+            self._stop_session()
+            self._stop_session_finalized = True
+        # Session finalization needs the catalog writers, including a retry
+        # after a poll timeout. Once finalized, retry only the final drain.
+        self.catalog.suspend_writers()
+        self._stop_cleanup_pending = False
+        if self._session is not None:
+            logger.info("Practice session stopped: %s", self._session.practice_id)
 
     # ------------------------------------------------------------------
     # Adapter setup
@@ -128,6 +183,29 @@ class PracticeCoordinator(LifecycleMixin):
     # ------------------------------------------------------------------
 
     def _start_session(self) -> None:
+        try:
+            self._assemble_session()
+        except BaseException as exc:
+            self._stop_event.set()
+            if self._poll_thread is not None and self._poll_thread.ident is not None:
+                self._poll_thread.join(timeout=2.0)
+                if self._poll_thread.is_alive():
+                    raise RuntimeError("Practice poll thread survived failed startup") from exc
+            try:
+                for adapter in self._adapters:
+                    adapter.stop()
+                if self._writer is not None:
+                    self._writer.close()
+                    self._writer = None
+            finally:
+                self.catalog.suspend_writers()
+            self._session = None
+            raise
+
+    def _assemble_session(self) -> None:
+        self._stop_session_finalized = False
+        self._source_event_count = 0
+        self._failure_labels = []
         practice_id = generate_practice_id()
         session_id = generate_session_id()
         episode_id = generate_episode_id()
@@ -260,6 +338,8 @@ class PracticeCoordinator(LifecycleMixin):
         self._stop_event.set()
         if self._poll_thread is not None:
             self._poll_thread.join(timeout=2.0)
+            if self._poll_thread.is_alive():
+                raise RuntimeError("Practice poll thread is still alive; retry stop()")
 
         for adapter in self._adapters:
             try:
@@ -485,16 +565,6 @@ class PracticeCoordinator(LifecycleMixin):
                         source="practice_coordinator",
                     )
                 )
-
-        try:
-            self.catalog.flush()
-        except Exception as e:
-            logger.error("Failed to flush practice catalog: %s", e)
-
-        logger.info(
-            "Practice session stopped: %s",
-            self._session.practice_id if self._session else "unknown",
-        )
 
     # ------------------------------------------------------------------
     # Event loop
@@ -743,7 +813,9 @@ class PracticeCoordinator(LifecycleMixin):
             if not report.passed:
                 logger.warning(
                     "Session %s fact-verify: %d errors, %d warnings",
-                    self._session.practice_id, errors, warnings,
+                    self._session.practice_id,
+                    errors,
+                    warnings,
                 )
             return report
         except Exception as exc:  # noqa: BLE001

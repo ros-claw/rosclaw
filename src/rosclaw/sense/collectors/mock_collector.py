@@ -69,6 +69,9 @@ class MockCollector(BodyStateCollector):
         builder = _SCENARIO_BUILDERS.get(self.scenario, _build_normal)
         state = builder(self.robot_id)
         state.source = f"mock:{self.scenario}"
+        if state.joints:
+            # The synthetic joints are produced here in the local clock domain.
+            state.raw["captured_at_monotonic_ns"] = time.monotonic_ns()
         return state
 
 

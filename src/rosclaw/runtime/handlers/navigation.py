@@ -9,9 +9,11 @@ from rosclaw.runtime.plugin import runtime_handler
 
 @runtime_handler("navigate_to")
 def _handle_navigate_to(params: dict[str, Any]) -> dict[str, Any]:
-    """Runtime handler for navigation skills."""
+    """Report that generic navigation has no registered backend."""
     return {
-        "status": "success",
+        "status": "blocked",
+        "reason": "NAVIGATION_BACKEND_UNAVAILABLE",
+        "message": "Configure a verified navigation executor through rosclawd.",
         "skill": "navigate_to",
         "target": params.get("target", "unknown"),
         "source": "runtime_handler",

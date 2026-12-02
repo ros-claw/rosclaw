@@ -10,15 +10,30 @@ from __future__ import annotations
 import asyncio
 import json
 
+import pytest
+
 # Reuse the hermetic official-registry fixture (local file:// registry);
 # rosclaw_home comes from the root tests/conftest.py.
 from tests.skill.conftest import official_registry  # noqa: F401
 
 
+@pytest.fixture(autouse=True)
+def fixture_host_context(monkeypatch):
+    from rosclaw.skill import resolver
+
+    # The packaged test planner handles Jammy and Noble. The actual runner
+    # can be newer, so test the supported HostOps path with explicit facts.
+    monkeypatch.setattr(
+        resolver,
+        "detect_host_context",
+        lambda: {"os": "ubuntu", "os_version": "24.04", "arch": "amd64"},
+    )
+
+
 def _call(tool, **kwargs) -> dict:
     """Invoke an envelope-wrapped MCP tool and return the data payload."""
     envelope = json.loads(asyncio.run(tool(**kwargs)))
-    assert envelope["ok"] is True, envelope
+    assert envelope["ok"] is True, json.dumps(envelope, ensure_ascii=False)
     return envelope["data"]
 
 

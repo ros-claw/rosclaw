@@ -17,8 +17,11 @@
  */
 
 import { execFileSync, spawn } from "node:child_process";
-import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { dirname, join, resolve, sep } from "node:path";
+import {
+	appendFileSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, realpathSync, writeFileSync,
+} from "node:fs";
+import { homedir } from "node:os";
+import { basename, dirname, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { Type } from "@earendil-works/pi-ai";
@@ -97,12 +100,9 @@ export interface WorkspacePackOptions {
 	beforeEffect?: () => Promise<void>;
 }
 
-/** P0-6：沙箱内必须遮蔽的敏感路径（凭据/控制面/云凭据）。
- *  无条件遮蔽（不过滤存在性）——--tmpfs 对不存在路径同样成立
- *  （沙箱内呈现为空目录）：不向外泄漏"哪些路径存在"，会话中
- *  新建的凭据文件也被覆盖。 */
-export function _sensitiveMasks(homeDir: string, rosclawHome?: string): string[] {
-	const candidates = [
+/** Paths whose contents must remain outside the workspace shell. */
+export function _sensitivePaths(homeDir: string, rosclawHome?: string): string[] {
+	return [
 		`${homeDir}/.ssh`,
 		`${homeDir}/.gnupg`,
 		`${homeDir}/.aws`,
@@ -110,11 +110,86 @@ export function _sensitiveMasks(homeDir: string, rosclawHome?: string): string[]
 		...(rosclawHome
 			? [`${rosclawHome}/agent`, `${rosclawHome}/agentd`, `${rosclawHome}/run`]
 			: []),
-	];
-	const args: string[] = [];
-	for (const path of candidates) {
-		args.push("--tmpfs", path);
+	].map((path) => resolve(path));
+}
+
+function containsPath(directory: string, path: string): boolean {
+	return path === directory || path.startsWith(directory.endsWith(sep) ? directory : directory + sep);
+}
+
+function canonicalMountPath(path: string): string {
+	const missing: string[] = [];
+	let ancestor = path;
+	for (;;) {
+		try {
+			return join(realpathSync(ancestor), ...missing);
+		} catch (err) {
+			const parent = dirname(ancestor);
+			if ((err as NodeJS.ErrnoException).code !== "ENOENT" || parent === ancestor) throw err;
+			missing.unshift(basename(ancestor));
+			ancestor = parent;
+		}
 	}
+}
+
+function projectDirectory(args: string[], directory: string, protectedPaths: string[]): void {
+	for (const entry of readdirSync(directory, { withFileTypes: true })) {
+		const path = join(directory, entry.name);
+		if (protectedPaths.includes(path)) continue;
+		const descendants = protectedPaths.filter((protectedPath) => containsPath(path, protectedPath));
+		if (descendants.length) {
+			if (!entry.isDirectory()) {
+				throw new Error(`Cannot isolate credential paths inside ${path}`);
+			}
+			args.push("--dir", path);
+			projectDirectory(args, path, descendants);
+		} else if (entry.isSymbolicLink()) {
+			args.push("--symlink", readlinkSync(path), path);
+		} else {
+			args.push("--ro-bind", path, path);
+		}
+	}
+}
+
+function sandboxMounts(writeRoots: string[], paths: string[]): string[] {
+	const protectedPaths = [...new Set(paths.map(canonicalMountPath))];
+	const projectionParents = new Set<string>();
+	for (const path of protectedPaths) {
+		const entry = lstatSync(path, { throwIfNoEntry: false });
+		if (entry?.isDirectory()) continue;
+		if (entry?.isSymbolicLink()) {
+			throw new Error(`Credential directory is a symlink: ${path}`);
+		}
+		let parent = dirname(path);
+		while (parent !== sep && !lstatSync(parent, { throwIfNoEntry: false })?.isDirectory()) {
+			parent = dirname(parent);
+		}
+		if (parent === sep) throw new Error(`Cannot isolate credential path ${path}`);
+		projectionParents.add(parent);
+	}
+	const projected = [...projectionParents].filter((path, _, all) =>
+		!all.some((parent) => parent !== path && containsPath(parent, path)),
+	);
+	const workspacePaths = [...new Set(writeRoots.map((path) => realpathSync(path)))];
+	for (const workspace of workspacePaths) {
+		if (protectedPaths.some((path) => containsPath(path, workspace) || containsPath(workspace, path))) {
+			throw new Error(`Writable workspace overlaps credential storage: ${workspace}`);
+		}
+	}
+	const args: string[] = ["--ro-bind", "/", "/"];
+	for (const directory of projected) {
+		// A readonly host bind cannot create a missing mount target. Project
+		// the parent into the namespace so later host files stay hidden too.
+		args.push("--tmpfs", directory);
+		projectDirectory(args, directory, protectedPaths.filter((path) => containsPath(directory, path)));
+		args.push("--remount-ro", directory);
+	}
+	for (const path of protectedPaths) {
+		if (!projected.some((directory) => containsPath(directory, path))) {
+			args.push("--tmpfs", path);
+		}
+	}
+	for (const path of workspacePaths) args.push("--bind", path, path);
 	return args;
 }
 
@@ -202,6 +277,17 @@ export function buildWorkspacePackTools(options: WorkspacePackOptions): ToolDefi
 				? options.bwrapPath()
 				: (_bwrapAvailable() ? "/usr/bin/bwrap" : null);
 			const sandboxed = bwrap !== null;
+			let mounts: string[] = [];
+			if (sandboxed) {
+				try {
+					mounts = sandboxMounts(
+						[root, ...(options.extraRoots?.() ?? [])],
+						_sensitivePaths(homedir(), options.rosclawHome),
+					);
+				} catch (err) {
+					return denied(`Cannot isolate workspace: ${(err as Error).message}`);
+				}
+			}
 			let degradedMarker = "";
 			if (!sandboxed) {
 				if (strict) {
@@ -225,17 +311,7 @@ export function buildWorkspacePackTools(options: WorkspacePackOptions): ToolDefi
 				if (sandboxed && bwrap) {
 					spawnCmd = bwrap;
 					spawnArgs = [
-						"--ro-bind", "/", "/",
-						// P0-6：凭据/控制面遮蔽（顺序在 ro-bind 之后、
-						// workspace rw 之前——socket/token/私钥不可读，
-						// 治理链不可经 shell 绕过）。
-						..._sensitiveMasks(
-							process.env.HOME ?? "", options.rosclawHome,
-						),
-						// workspace 与任务 scratch 区可写（其余宿主只读）。
-						...[root, ...(options.extraRoots?.() ?? [])].flatMap(
-							(r) => ["--bind", r, r],
-						),
+						...mounts,
 						"--unshare-net",
 						"--dev", "/dev", // 全新 devtmpfs——真设备不可见
 						"--chdir", effectiveCwd,

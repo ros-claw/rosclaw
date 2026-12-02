@@ -72,6 +72,39 @@ def generate_action_mapping(
             allow_partial=allow_partial,
         )
 
+    for label, names in (
+        ("policy action", policy_space.names),
+        ("body joint", body_space.joint_names),
+    ):
+        if any(not isinstance(name, str) or not name.strip() for name in names):
+            block_reasons.append(f"Invalid {label} names: expected nonempty strings")
+        elif len(set(names)) != len(names):
+            block_reasons.append(f"Duplicate {label} names are not allowed")
+
+    shape = policy_space.shape
+    if shape:
+        chunks = policy_space.chunk_size
+        expected = (
+            [chunks, len(policy_space.names)]
+            if policy_space.is_chunked
+            else [len(policy_space.names)]
+        )
+        if (
+            not isinstance(shape, (list, tuple))
+            or any(type(size) is not int or size <= 0 for size in shape)
+            or (policy_space.is_chunked and (type(chunks) is not int or chunks <= 0))
+            or list(shape) != expected
+        ):
+            block_reasons.append(f"Policy action shape {shape!r} does not match {expected!r}")
+    if block_reasons:
+        return ActionMapping(
+            policy_space=policy_space,
+            body_space=body_space,
+            compatibility=MappingCompatibility.INCOMPATIBLE,
+            block_reasons=block_reasons,
+            allow_partial=allow_partial,
+        )
+
     policy_name_to_index = {name: i for i, name in enumerate(policy_space.names)}
     body_name_to_index = {name: i for i, name in enumerate(body_space.joint_names)}
 
@@ -128,9 +161,7 @@ def generate_action_mapping(
 
     matched = [j for j in joints if j.policy_index >= 0]
     unmatched_body = [j for j in joints if j.policy_index < 0]
-    unmatched_policy = [
-        name for name in policy_space.names if name not in body_space.joint_names
-    ]
+    unmatched_policy = [name for name in policy_space.names if name not in body_space.joint_names]
 
     if not matched:
         compatibility = MappingCompatibility.INCOMPATIBLE
@@ -199,9 +230,7 @@ def map_action_to_body(
             body_joint_names=[],
             compatibility=mapping.compatibility,
             blocked=True,
-            block_reasons=[
-                f"Action length mismatch: expected {expected} values, got {total}"
-            ],
+            block_reasons=[f"Action length mismatch: expected {expected} values, got {total}"],
             warnings=mapping.warnings,
         )
 

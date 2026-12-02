@@ -27,9 +27,16 @@ def _run_cli(capsys: pytest.CaptureFixture[str], *argv: str) -> tuple[int, str, 
 
 
 @pytest.fixture
-def installed_ros_install(official_registry, rosclaw_home):
+def installed_ros_install(official_registry, rosclaw_home, monkeypatch):
+    from rosclaw.skill import resolver
     from rosclaw.skill.installer import SkillInstaller
 
+    # Use a host supported by the packaged test planner on every runner.
+    monkeypatch.setattr(
+        resolver,
+        "detect_host_context",
+        lambda: {"os": "ubuntu", "os_version": "24.04", "arch": "amd64"},
+    )
     SkillInstaller(rosclaw_home).install("ros-claw/ros_install")
     return rosclaw_home
 
@@ -59,8 +66,7 @@ class TestSkillRunPlan:
         )
         assert rc == 0
         target = json.loads(out)["target"]
-        assert target["os"] == "ubuntu"
-        assert target["arch"] in {"amd64", "arm64", "x86_64", "aarch64"}
+        assert target == {"os": "ubuntu", "version": "24.04", "arch": "amd64"}
 
 
 class TestSkillRunAuthorization:
