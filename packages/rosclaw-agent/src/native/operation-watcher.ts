@@ -1,7 +1,7 @@
 /** OperationWatcher V2（P1-B2，0824 总纲 §12.3）——operation 事件流
  *  驱动：progress 流式进 TUI + 终态一次性 followUp。
  *
- * - 每个 tick 只发 pi.kernel.events（task_id + last_seq 增量游标，
+ * - 每个 tick 只发 pi.kernel.events（task_id + after_seq 增量游标，
  *   不重不漏）——不再逐 op 轮询 pi.op.get（注册时一次性取 task_id
  *   除外）；
  * - operation.output/progress 事件 → sink.setWidget 按 operation_id
@@ -40,6 +40,8 @@ interface WatcherSink {
 interface OperationWatcherDeps {
 	call: (method: string, params: Record<string, unknown>) => Promise<Record<string, unknown>>;
 	sink: () => WatcherSink | undefined;
+	/** Local monotonic time in milliseconds. */
+	now?: () => number;
 }
 
 interface KernelEvent {
@@ -64,6 +66,7 @@ export class OperationWatcher {
 	private readonly delivered = new Set<string>();
 	private readonly seqByTask = new Map<string, number>();
 	private readonly lastLineByOp = new Map<string, string>();
+	private readonly lastObservationByWidget = new Map<string, number | undefined>();
 	/** R0-1.5：自动路由任务跟踪（task_id 集合——plan 进度 +
 	 *  终态一次 followUp）。 */
 	private readonly trackedTasks = new Set<string>();
@@ -108,6 +111,7 @@ export class OperationWatcher {
 		if (this.timer) clearInterval(this.timer);
 		this.timer = undefined;
 		this.lifecycle.abort();
+		for (const key of this.lastObservationByWidget.keys()) this.clearMonitor(key);
 	}
 
 	/** Wait only for this watcher's owned work and the same session's follow-ups.
@@ -145,23 +149,30 @@ export class OperationWatcher {
 	}
 
 	/** 注册解析（每个 op 仅一次）：task_id 是事件流订阅键。 */
-	private async resolvePending(): Promise<void> {
+	private async resolvePending(signal: AbortSignal): Promise<void> {
 		for (const operationId of [...this.pending]) {
+			const monitorKey = `monitor:pending:${operationId}`;
+			let result: Record<string, unknown> | undefined;
 			try {
-				const result = await this.deps.call("pi.op.get", {
+				result = await this.deps.call("pi.op.get", {
 					operation_id: operationId,
 				});
-				if (this.lifecycle.signal.aborted) return;
-				const op = (result.operation ?? {}) as Record<string, unknown>;
-				const taskId = String(op.task_id ?? "");
-				if (!taskId) continue; // 桥暂不可知——下周期再试（不报假死）
-				this.pending.delete(operationId);
-				this.tracked.set(operationId, taskId);
-				if (TERMINAL_STATES.has(String(op.state ?? ""))) {
-					await this.handleTerminal(operationId, op);
-				}
 			} catch {
 				// 桥暂不可用——下周期再试。
+			}
+			if (signal.aborted) return;
+			const op = (result?.operation ?? {}) as Record<string, unknown>;
+			const taskId = String(op.task_id ?? "");
+			if (result?.ok === false || !taskId) {
+				this.updateMonitor(monitorKey, "unavailable");
+				continue;
+			}
+			this.clearMonitor(monitorKey);
+			this.pending.delete(operationId);
+			this.tracked.set(operationId, taskId);
+			if (TERMINAL_STATES.has(String(op.state ?? ""))) {
+				await this.handleTerminal(operationId, op);
+				if (signal.aborted) return;
 			}
 		}
 	}
@@ -174,9 +185,10 @@ export class OperationWatcher {
 	}
 
 	private async poll(): Promise<void> {
-		if (this.lifecycle.signal.aborted) return;
-		await this.resolvePending();
-		if (this.lifecycle.signal.aborted) return;
+		const signal = this.lifecycle.signal;
+		if (signal.aborted) return;
+		await this.resolvePending(signal);
+		if (signal.aborted) return;
 		if (!this.tracked.size && !this.trackedTasks.size
 			&& !this.pendingTerminalTasks.size) return;
 		const sink = this.deps.sink();
@@ -185,17 +197,23 @@ export class OperationWatcher {
 			...new Set([...this.tracked.values(), ...this.trackedTasks]),
 		];
 		for (const taskId of taskIds) {
-			let events: KernelEvent[] = [];
+			const monitorKey = `monitor:task:${taskId}`;
+			let result: Record<string, unknown> | undefined;
 			try {
-				const result = await this.deps.call("pi.kernel.events", {
+				result = await this.deps.call("pi.kernel.events", {
 					task_id: taskId,
-					last_seq: this.seqByTask.get(taskId) ?? 0,
+					after_seq: this.seqByTask.get(taskId) ?? 0,
 				});
-				events = (result.events ?? []) as KernelEvent[];
 			} catch {
-				continue; // 桥暂不可用——下周期从同游标重放（不重不漏）
+				// Retry from the current cursor after a failed observation.
 			}
-			if (this.lifecycle.signal.aborted) return;
+			if (signal.aborted) return;
+			if (result?.ok === false || !Array.isArray(result?.events)) {
+				this.updateMonitor(monitorKey, "unavailable");
+				continue;
+			}
+			const events = result.events as KernelEvent[];
+			this.updateMonitor(monitorKey, events.length ? "observation received" : "no new output");
 			for (const event of events) {
 				this.seqByTask.set(taskId, Math.max(
 					this.seqByTask.get(taskId) ?? 0, Number(event.seq) || 0,
@@ -203,6 +221,7 @@ export class OperationWatcher {
 				const operationId = String(event.operation_id ?? "");
 				if (this.trackedTasks.has(taskId)) {
 					await this.handleTaskEvent(taskId, event);
+					if (signal.aborted) return;
 				}
 				if (!operationId || !this.tracked.has(operationId)) continue;
 				if (event.event_type === "operation.output") {
@@ -221,6 +240,7 @@ export class OperationWatcher {
 						task_id: taskId,
 						state: String(event.payload?.state ?? ""),
 					});
+					if (signal.aborted) return;
 				}
 			}
 		}
@@ -228,7 +248,27 @@ export class OperationWatcher {
 		// （seq 游标已前进——靠 pending 集合重试，不是重放事件）。
 		for (const taskId of [...this.pendingTerminalTasks]) {
 			await this.presentTerminal(taskId);
+			if (signal.aborted) return;
 		}
+		const activeTasks = new Set([...this.tracked.values(), ...this.trackedTasks, ...this.pendingTerminalTasks]);
+		for (const taskId of taskIds) {
+			if (!activeTasks.has(taskId)) this.clearMonitor(`monitor:task:${taskId}`);
+		}
+	}
+
+	private updateMonitor(key: string, status: "unavailable" | "no new output" | "observation received"): void {
+		const now = this.deps.now?.() ?? performance.now();
+		// Successful reads refresh the bridge observation, independently of worker heartbeat.
+		const last = status === "unavailable" ? this.lastObservationByWidget.get(key) : now;
+		this.lastObservationByWidget.set(key, last);
+		const age = last === undefined ? "no successful observation yet"
+			: `last successful observation ${Math.max(0, Math.floor((now - last) / 1000))} seconds ago`;
+		const label = status === "unavailable" ? status : `connected/${status}`;
+		this.deps.sink()?.setWidget?.(key, [`monitor ${label}; ${age}; worker state unknown`]);
+	}
+
+	private clearMonitor(key: string): void {
+		if (this.lastObservationByWidget.delete(key)) this.deps.sink()?.setWidget?.(key, undefined);
 	}
 
 	private upsertWidget(sink: WatcherSink | undefined, operationId: string, line: string): void {
