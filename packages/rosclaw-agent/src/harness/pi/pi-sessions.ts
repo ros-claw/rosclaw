@@ -12,6 +12,7 @@ import {
 	runPrintMode,
 } from "@earendil-works/pi-coding-agent";
 import type { TranscriptWriter } from "./transcript-writer.js";
+import type { OwnedOperationInterrupt } from "../../native/owned-operation-interrupt.js";
 
 export { SessionManager };
 
@@ -45,13 +46,45 @@ export function continueRecentPiSession(
 	return SessionManager.continueRecent(workspaceRoot, sessionDir, (file) => writer.claim(file));
 }
 
+/** The editor and the SDK must both accept the same interrupt gesture. */
+export function attachPiEditorInterrupt(mode: InteractiveMode, request: () => void): void {
+	const input = mode as unknown as {
+		defaultEditor?: { handleInput(data: string): void };
+		keybindings?: { matches(data: string, action: "app.interrupt"): boolean };
+		restoreQueuedMessagesToEditor?: (options?: { abort?: boolean; currentText?: string }) => number;
+	};
+	const { defaultEditor, keybindings, restoreQueuedMessagesToEditor } = input;
+	if (!defaultEditor || !keybindings || typeof restoreQueuedMessagesToEditor !== "function") return;
+	const handleInput = defaultEditor.handleInput;
+	let interruptKey = false;
+	defaultEditor.handleInput = function (data) {
+		const prior = interruptKey;
+		interruptKey = keybindings.matches(data, "app.interrupt");
+		try { handleInput.call(this, data); }
+		finally { interruptKey = prior; }
+	};
+	// Pi 0.85 aborts the Agent here. Pi 1.3 aborts its Session at the same
+	// boundary. Programmatic aborts also reach here without editor input.
+	input.restoreQueuedMessagesToEditor = function (options) {
+		const result = restoreQueuedMessagesToEditor.call(this, options);
+		if (interruptKey && options?.abort === true) request();
+		return result;
+	};
+}
+
 /** 交互模式（TUI）。 */
 export async function runPiInteractive(
 	runtime: AgentSessionRuntime,
-	options: { verbose?: boolean; initialMessage?: string; afterDispose: () => Promise<void> },
+	options: {
+		verbose?: boolean;
+		initialMessage?: string;
+		afterDispose: () => Promise<void>;
+		ownedOperations?: OwnedOperationInterrupt;
+	},
 ): Promise<number> {
 	let closing: Promise<void> | undefined;
 	const dispose = () => closing ??= (async () => {
+		await options.ownedOperations?.drain();
 		await runtime.dispose();
 		await options.afterDispose();
 	})();
@@ -68,6 +101,8 @@ export async function runPiInteractive(
 		verbose: options.verbose ?? false,
 		...(options.initialMessage ? { initialMessage: options.initialMessage } : {}),
 	});
+	const ownedOperations = options.ownedOperations;
+	if (ownedOperations) attachPiEditorInterrupt(mode, () => ownedOperations.interrupt());
 	try {
 		await mode.run();
 		return 0;

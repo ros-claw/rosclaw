@@ -11,10 +11,12 @@ import { Type } from "@earendil-works/pi-ai";
 import { defineTool, type ToolDefinition } from "@earendil-works/pi-coding-agent";
 
 import type { ActiveSessionContext } from "../session/active-context.js";
+import type { OwnedOperationInterrupt } from "../native/owned-operation-interrupt.js";
 import type { ProductStateCenter } from "../session/state-center.js";
 
 export interface BridgeToolContext {
 	rosclawHome: string;
+	ownedOperations?: OwnedOperationInterrupt;
 	/** NA-FIX-1/2：动态 session 上下文（执行时读取，不捕获启动值）。 */
 	active: ActiveSessionContext;
 	/** PR-SIX-1：唯一状态中心——工具的桥调用经 center.call（UDS 失败
@@ -68,9 +70,15 @@ export async function executeVia(
 		requested_at: new Date().toISOString(),
 		actor: { engine: "pi", process_id: process.pid, uid: process.getuid?.() ?? 0 },
 	};
-	const response = await ctx.center.call("pi.tools.execute", { request });
+	const turn = toolName === "rosclaw_process_start" ? ctx.ownedOperations?.currentTurn() : undefined;
+	const response = await ctx.center.call("pi.tools.execute", turn
+		? { request, ui_turn_id: turn.turn_id } : { request });
 	const result = (response.result ?? {}) as { ok?: boolean; summary?: string; error_code?: string; status?: string; reconciliation_required?: boolean };
 	const ok = response.ok === true;
+	if (ok && turn) {
+		ctx.ownedOperations?.record(turn, request.idempotency_key,
+			(result as { ui_operation_receipt?: unknown }).ui_operation_receipt);
+	}
 	const status = result.status ?? (ok ? "COMPLETED" : "UNKNOWN");
 	return {
 		content: [

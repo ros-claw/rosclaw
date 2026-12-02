@@ -43,6 +43,7 @@ import { buildInspectTool } from "../../tools/inspect.js";
 import { buildReadOnlyTaskTools } from "../../tools/task-read.js";
 import { buildStatusTool } from "../../tools/status.js";
 import { managePiTranscript, TranscriptWriter } from "./transcript-writer.js";
+import { OwnedOperationInterrupt } from "../../native/owned-operation-interrupt.js";
 
 export interface RosclawRuntimeOptions {
 	cwd: string;
@@ -83,6 +84,7 @@ export function loadSystemPrompt(): string {
 
 export interface RosclawRuntime {
 	settleOperations(): Promise<void>;
+	ownedOperations: OwnedOperationInterrupt;
 	runtime: AgentSessionRuntime;
 	active: ActiveSessionContext;
 	/** P0-NA-12：唯一 session/mission/lease 事务协调器——main 的初始
@@ -112,6 +114,7 @@ export async function createRosclawRuntime(
 		leaseState: "NONE",
 		actionsAllowed: false,
 	});
+	const ownedOperations = new OwnedOperationInterrupt(options.rosclawHome, () => active.current);
 	// P0-NA-12：coordinator 拥有 leaseManager；扩展 hook 与 main 初始
 	// 绑定都经它，lease_token 绝不丢弃、heartbeat 唯一。
 	const leaseManager = new SessionLeaseManager(options.rosclawHome);
@@ -213,6 +216,7 @@ export async function createRosclawRuntime(
 							name: "rosclaw",
 							factory: createRosclawExtension({
 								onOperationWatcher: watcher => { operationWatcher = watcher; },
+								ownedOperations,
 								profile: options.profile,
 								version: options.version,
 								systemPrompt,
@@ -273,6 +277,7 @@ export async function createRosclawRuntime(
 				// PR-H3：process 工具（长 Operation——立即返回 operation_id）。
 				...buildProcessTools({
 					rosclawHome: options.rosclawHome,
+					ownedOperations,
 					active,
 					center,
 				}),
@@ -361,7 +366,7 @@ export async function createRosclawRuntime(
 		throw err;
 	});
 	managePiTranscript(runtime, writer);
-	return { runtime, active, coordinator, leaseManager, settleOperations: async () => {
+	return { runtime, active, coordinator, leaseManager, ownedOperations, settleOperations: async () => {
 		if (!operationWatcher) throw new Error("Native OperationWatcher is not bound");
 		await operationWatcher.settle(runtime.session);
 	} };

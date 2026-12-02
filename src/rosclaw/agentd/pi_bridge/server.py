@@ -1573,6 +1573,8 @@ class PiBridgeServer:
         if method == "pi.op.cancel":
             await service._operation_manager.cancel(str(params.get("operation_id", "")))
             return {"ok": True}
+        if method == "pi.op.cancel_owned":
+            return await self._cancel_owned_operation(principal, peer_pid, params)
         if method == "pi.kernel.events":
             # seq 重放（断线从 last_seq+1——不重不漏）。
             events = service._operation_manager.events_since(
@@ -1597,6 +1599,7 @@ class PiBridgeServer:
                     "code": "INVALID_REQUEST",
                 }
             dispatcher = PiToolDispatcher(service)
+            ui_turn_id = params.get("ui_turn_id")
             try:
                 # 六审 §5.5.2：dispatcher 的动作路径也要 caller 身份——
                 # SO_PEERCRED 真值注入，JSON 不可覆写。
@@ -1604,12 +1607,72 @@ class PiBridgeServer:
                     tool_request,
                     caller_pid=peer_pid,
                     caller_uid=int(principal.rsplit(":", 1)[-1]),
+                    ui_turn_id=ui_turn_id if isinstance(ui_turn_id, str) else None,
                 )
             except ToolBridgeError as exc:
                 return {"ok": False, "error": exc.message, "code": exc.code}
             return {
                 "ok": result.ok,
-                "result": result.model_dump(mode="json"),
+                "result": result.model_dump(
+                    mode="json", exclude={"ui_operation_writer_lease", "ui_operation_task_revision"}
+                ),
                 "code": result.error_code,
             }
         return {"ok": False, "error": f"unknown method {method!r}", "code": "METHOD_NOT_FOUND"}
+
+    async def _cancel_owned_operation(
+        self, principal: str, peer_pid: int, params: dict[str, Any]
+    ) -> dict[str, Any]:
+        """Cancel an exact process receipt issued to this editor's current turn."""
+        from rosclaw.agentd.turn_store import TurnStore
+
+        keys = (
+            "mission_id", "session_ref", "task_id", "operation_id", "turn_id", "idempotency_key"
+        )
+        if any(not isinstance(params.get(key), str) or not params[key] for key in keys):
+            return {"ok": False, "code": "OWNERSHIP_REQUIRED"}
+        mission_id, session_ref = params["mission_id"], params["session_ref"]
+        try:
+            writer = self._bindings.require_writer(
+                mission_id,
+                session_ref,
+                owner_pid=peer_pid,
+                owner_uid=int(principal.rsplit(":", 1)[-1]),
+            )
+        except BindingError:
+            return {"ok": False, "code": "CALLER_MISMATCH"}
+        binding = self._bindings.binding_for_session(session_ref)
+        if binding is None or binding.mission_id != mission_id:
+            return {"ok": False, "code": "CALLER_MISMATCH"}
+
+        service = self._service
+        conn = service._store.connection
+        row = conn.execute(
+            "SELECT response_json FROM pi_tool_idempotency "
+            "WHERE idempotency_key = ? AND tool_name = 'rosclaw_process_start'",
+            (params["idempotency_key"],),
+        ).fetchone()
+        issued = json.loads(row["response_json"]) if row is not None else {}
+        if (
+            issued.get("ui_operation_receipt") != {key: params[key] for key in keys}
+            or issued.get("ui_operation_writer_lease") != writer.lease_id
+        ):
+            return {"ok": False, "code": "OWNERSHIP_MISMATCH"}
+        task = service._task_kernel.active_task_for(mission_id, session_ref)
+        turn = TurnStore(conn).latest_for_session(session_ref)
+        if (
+            task is None
+            or task["task_id"] != params["task_id"]
+            or task["active_revision"] != issued.get("ui_operation_task_revision")
+            or turn is None
+            or turn["mission_id"] != mission_id
+            or turn["turn_id"] != params["turn_id"]
+        ):
+            return {"ok": False, "code": "OWNERSHIP_STALE"}
+        operation = service._operation_manager.get(params["operation_id"])
+        if operation.get("task_id") != params["task_id"] or operation.get("kind") != "process":
+            return {"ok": False, "code": "OWNERSHIP_MISMATCH"}
+        report = await service._operation_manager.cancel_many(
+            [params["operation_id"]], reason="user_interrupt"
+        )
+        return {"ok": True, **report}
