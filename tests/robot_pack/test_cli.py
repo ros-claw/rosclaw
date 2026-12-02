@@ -57,6 +57,24 @@ def test_install_and_status_use_robot_integration_product_language(
     assert status_payload["readiness"]["contract_verified"] is True
 
 
+def test_install_reports_signature_rejection_as_json(copied_pack, tmp_path, capsys) -> None:
+    (copied_pack / "signatures/manifest.ed25519").unlink()
+    home = tmp_path / "home"
+
+    code = dispatch_robot_pack_argv(
+        ["robot", "install", str(copied_pack), "--home", str(home), "--json"]
+    )
+    captured = capsys.readouterr()
+    payload = json.loads(captured.out)
+
+    assert code == 2
+    assert payload["ok"] is False
+    assert payload["error"]["code"] == "ROBOT_PACK_INSTALL_FAILED"
+    assert "required signature missing" in payload["error"]["message"]
+    assert captured.err == ""
+    assert not home.exists()
+
+
 def test_offline_configuration_does_not_pass_read_only_verification(
     tmp_path: Path,
     capsys,
