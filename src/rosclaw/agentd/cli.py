@@ -135,7 +135,7 @@ def _artifact_rows(args: argparse.Namespace, artifact_id: str = ""):
 
 
 def _artifact_view(row: dict) -> dict:
-    from rosclaw.task_kernel.artifact_payload import artifact_source_path
+    from rosclaw.task_kernel.artifact_payload import artifact_provenance, artifact_source_path
     from rosclaw.task_kernel.deliverables import artifact_delivery_kind
 
     raw_digest = str(row["sha256"])
@@ -146,6 +146,7 @@ def _artifact_view(row: dict) -> dict:
         "media_type": str(row["media_type"]),
         "path": str(row["path"]),
         "source_path": artifact_source_path(row),
+        **artifact_provenance(row),
         "size_bytes": int(row["size_bytes"]),
         "digest": (
             raw_digest
@@ -178,7 +179,7 @@ def cmd_artifact_list(args: argparse.Namespace) -> int:
 
 
 def cmd_artifact_open(args: argparse.Namespace) -> int:
-    from rosclaw.task_kernel.artifact_payload import read_artifact_payload
+    from rosclaw.task_kernel.artifact_payload import verify_artifact_payload
 
     conn, rows = _artifact_rows(args, str(args.artifact_id))
     if conn is None or not rows:
@@ -191,7 +192,7 @@ def cmd_artifact_open(args: argparse.Namespace) -> int:
         print(f"交付物文件缺失：{path}（账本登记于 {view['task_id']}）")
         return 3
     try:
-        read_artifact_payload(path, str(row["sha256"]), view["size_bytes"])
+        verify_artifact_payload(path, str(row["sha256"]), view["size_bytes"])
     except ValueError as exc:
         print(str(exc))
         return 3
@@ -221,18 +222,14 @@ def cmd_artifact_open(args: argparse.Namespace) -> int:
 
 def cmd_artifact_show(args: argparse.Namespace) -> int:
     """0901 P0-1：类型/大小/摘要/任务/血缘详情。"""
+    from rosclaw.task_kernel.artifact_payload import artifact_metadata
+
     conn, rows = _artifact_rows(args, str(args.artifact_id))
     if conn is None or not rows:
         print(f"未知交付物 {args.artifact_id!r}（rosclaw artifact list 可查）")
         return 2
     view = _artifact_view(rows[0])
-    meta = rows[0].get("metadata_json")
-    lineage = {}
-    if isinstance(meta, str):
-        import contextlib
-
-        with contextlib.suppress(ValueError):
-            lineage = (json.loads(meta) or {}).get("lineage") or {}
+    lineage = artifact_metadata(rows[0]).get("lineage") or {}
     if getattr(args, "json", False):
         print(json.dumps({**view, "lineage": lineage}, ensure_ascii=False, indent=2))
         return 0
@@ -242,6 +239,11 @@ def cmd_artifact_show(args: argparse.Namespace) -> int:
     print(f"size:      {view['size_bytes']}B")
     print(f"digest:    {view['digest']}")
     print(f"task:      {view['task_id']}")
+    print(f"revision:  {view['revision']}")
+    if view["producer"]:
+        print(f"producer:  {view['producer']}")
+    if view["role"]:
+        print(f"role:      {view['role']}")
     print(f"path:      {view['path']}")
     if view["source_path"] != view["path"]:
         print(f"source     {view['source_path']} (provenance)")
@@ -252,11 +254,20 @@ def cmd_artifact_show(args: argparse.Namespace) -> int:
 
 def cmd_artifact_path(args: argparse.Namespace) -> int:
     """0901 P0-1：只输出绝对路径（SSH/脚本一等）。"""
+    from rosclaw.task_kernel.artifact_payload import verify_artifact_payload
+
     conn, rows = _artifact_rows(args, str(args.artifact_id))
     if conn is None or not rows:
         print(f"未知交付物 {args.artifact_id!r}", file=sys.stderr)
         return 2
-    print(_artifact_view(rows[0])["path"])
+    row = rows[0]
+    path = Path(row["path"])
+    try:
+        verify_artifact_payload(path, str(row["sha256"]), int(row["size_bytes"]))
+    except ValueError as exc:
+        print(str(exc), file=sys.stderr)
+        return 3
+    print(path)
     return 0
 
 
@@ -313,11 +324,11 @@ def dispatch_artifact_argv(argv: list[str]) -> int | None:
     p_list.add_argument("--task", default="", help="按 task_id 过滤")
     p_list.add_argument("--json", action="store_true", help="机器可读输出")
     p_list.set_defaults(func=cmd_artifact_list)
-    p_show = sub.add_parser("show", help="交付物详情（类型/大小/任务/血缘）")
+    p_show = sub.add_parser("show", help="交付物详情（类型/大小/任务/来源）")
     p_show.add_argument("artifact_id")
     p_show.add_argument("--json", action="store_true", help="机器可读输出")
     p_show.set_defaults(func=cmd_artifact_show)
-    p_path = sub.add_parser("path", help="只输出绝对路径（SSH/脚本可用）")
+    p_path = sub.add_parser("path", help="校验交付物并输出绝对路径")
     p_path.add_argument("artifact_id")
     p_path.set_defaults(func=cmd_artifact_path)
     p_open = sub.add_parser("open", help="打开交付物（无显示环境给路径）")

@@ -11,7 +11,7 @@ from pathlib import Path
 
 import pytest
 
-from rosclaw.agentd.cli import cmd_artifact_export, cmd_artifact_open
+from rosclaw.agentd.cli import cmd_artifact_export, cmd_artifact_open, cmd_artifact_path
 from rosclaw.storage.migrations import MigrationRunner
 from rosclaw.task_kernel.projection import project_deliverables
 from rosclaw.task_kernel.service import TaskKernel
@@ -149,7 +149,7 @@ def test_same_bytes_new_actual_revision_gets_current_ref(store, tmp_path):
 
 
 @pytest.mark.parametrize("kind", ["tamper", "missing", "symlink", "parent_symlink", "legacy"])
-def test_open_and_export_reject_unavailable_or_corrupt_payload(store, tmp_path, kind):
+def test_path_open_and_export_reject_unavailable_or_corrupt_payload(store, tmp_path, capsys, kind):
     source = tmp_path / "original.bin"
     source.write_bytes(b"AAAA")
     record = register(store, source)
@@ -173,6 +173,12 @@ def test_open_and_export_reject_unavailable_or_corrupt_payload(store, tmp_path, 
         if kind == "symlink":
             payload.symlink_to(source)
     dest = tmp_path / "absent-parent" / "out.bin"
+    assert cmd_artifact_path(argparse.Namespace(
+        home=str(store[2]), artifact_id=record["artifact_id"],
+    )) == 3
+    captured = capsys.readouterr()
+    assert not captured.out
+    assert "ARTIFACT_PAYLOAD_" in captured.err
     assert cmd_artifact_open(argparse.Namespace(
         home=str(store[2]), artifact_id=record["artifact_id"],
     )) == 3
@@ -181,7 +187,7 @@ def test_open_and_export_reject_unavailable_or_corrupt_payload(store, tmp_path, 
     assert not dest.parent.exists()
 
 
-def test_legacy_registration_remains_readable_and_new_registration_owns_bytes(store, tmp_path):
+def test_legacy_registration_remains_readable_and_new_registration_owns_bytes(store, tmp_path, capsys):
     source = tmp_path / "legacy.bin"
     source.write_bytes(b"unchanged legacy bytes")
     legacy = register(store, source)
@@ -191,6 +197,10 @@ def test_legacy_registration_remains_readable_and_new_registration_owns_bytes(st
         (str(source), legacy["artifact_id"]),
     )
     kernel._conn.commit()
+    assert cmd_artifact_path(argparse.Namespace(
+        home=str(home), artifact_id=legacy["artifact_id"],
+    )) == 0
+    assert capsys.readouterr().out == str(source) + "\n"
     assert cmd_artifact_open(argparse.Namespace(
         home=str(home), artifact_id=legacy["artifact_id"],
     )) == 0
@@ -233,10 +243,10 @@ def test_export_never_overwrites_or_follows_destination_symlink(store, tmp_path,
         assert not dest.exists()
 
 
-def test_large_binary_basename_zone_and_directory_export(store):
+def test_large_binary_basename_zone_and_directory_export(store, capsys):
     kernel, task, home = store
     source = home / "runs" / task / "r1" / "outputs" / "movie.mp4"
-    source.write_bytes(b"\x00\xff" * 262145)
+    source.write_bytes(b"\x00\xff" * (512 * 1024 + 1))
     record = kernel.register_artifact(
         task_id=task,
         path=str(source),
@@ -251,6 +261,10 @@ def test_large_binary_basename_zone_and_directory_export(store):
     assert meta["zone"] == "outputs"
     assert meta["source_path"] == str(source)
     assert meta["payload_storage"] == "owned_snapshot_v1"
+    assert cmd_artifact_path(argparse.Namespace(
+        home=str(home), artifact_id=record["artifact_id"],
+    )) == 0
+    assert capsys.readouterr().out == record["path"] + "\n"
     dest = home / "export"
     dest.mkdir()
     assert export(store, record, dest) == 0

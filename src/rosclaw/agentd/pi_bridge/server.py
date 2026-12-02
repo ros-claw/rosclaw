@@ -1460,6 +1460,11 @@ class PiBridgeServer:
                 "artifacts": kernel.artifact_refs_for(task_id),
             }
         if method == "pi.artifact.resolve":
+            from rosclaw.task_kernel.artifact_payload import (
+                artifact_provenance,
+                verify_artifact_payload,
+            )
+
             artifact_id = str(params.get("artifact_id", ""))
             conn = service._task_kernel._conn
             row = conn.execute(
@@ -1478,11 +1483,21 @@ class PiBridgeServer:
 
             record = dict(row)
             raw_digest = str(record["sha256"])
+            try:
+                await asyncio.to_thread(
+                    verify_artifact_payload,
+                    Path(record["path"]),
+                    raw_digest,
+                    int(record["size_bytes"]),
+                )
+            except ValueError as exc:
+                return {"ok": False, "code": str(exc), "error": str(exc)}
             return {
                 "ok": True,
                 "artifact": {
                     "artifact_id": artifact_id,
                     "task_id": str(record["task_id"]),
+                    **artifact_provenance(record),
                     "kind": artifact_delivery_kind(record),
                     "media_type": str(record["media_type"]),
                     "path": str(record["path"]),
