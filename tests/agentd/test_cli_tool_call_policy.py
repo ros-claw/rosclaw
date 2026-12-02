@@ -4,9 +4,11 @@ import json
 import os
 import subprocess
 import sys
+from pathlib import Path
 
 import pytest
 
+from rosclaw.agentd.cli import _validate_no_tool_policy
 from rosclaw.agentd.pi_entry import find_pi_agent_entry
 from tests.agentd.test_n1_single_workspace import _FakeServer, _prepare_home
 from tests.agentd.test_product_journey import PtySession
@@ -45,6 +47,40 @@ def test_unsupported_policy_leaves_the_native_home_unopened(tmp_path, document, 
     assert result.returncode == 2
     assert error in result.stderr
     assert not home.exists()
+
+
+def test_policy_size_bound_and_invalid_json(tmp_path):
+    policy = tmp_path / "policy.json"
+    valid = b'{"allowedTools": []}'
+    policy.write_bytes(valid.ljust(4096))
+    assert _validate_no_tool_policy(str(policy)) == policy.resolve()
+    for document in (valid.ljust(4097), b'{"allowedTools":'):
+        policy.write_bytes(document)
+        with pytest.raises(ValueError, match="INVALID_TOOL_CALL_POLICY"):
+            _validate_no_tool_policy(str(policy))
+
+
+def test_policy_alias_resolves_but_canonical_target_cannot_be_replaced(tmp_path, monkeypatch):
+    path = tmp_path / "policy.json"
+    alias = tmp_path / "alias.json"
+    replacement = tmp_path / "replacement.json"
+    for candidate in (path, replacement):
+        candidate.write_text('{"allowedTools": []}', encoding="utf-8")
+    alias.symlink_to(path.name)
+    assert _validate_no_tool_policy(str(alias)) == path.resolve()
+
+    resolve = Path.resolve
+
+    def replace_after_resolve(self, *, strict=False):
+        result = resolve(self, strict=strict)
+        if self == alias:
+            result.unlink()
+            result.symlink_to(replacement.name)
+        return result
+
+    monkeypatch.setattr(Path, "resolve", replace_after_resolve)
+    with pytest.raises(ValueError, match="INVALID_TOOL_CALL_POLICY"):
+        _validate_no_tool_policy(str(alias))
 
 
 @pytest.mark.skipif(not find_pi_agent_entry(), reason="Native Agent dist is not built")
@@ -120,6 +156,10 @@ def test_native_chat_enforces_zero_tools_on_the_wire(tmp_path, request, mode):
         json.dumps({"allowedTools": [], "visibleBudget": True, "visibleBudgetMode": "compact"}),
         encoding="utf-8",
     )
+    policy_arg = policy
+    if mode == "new":
+        policy_arg = tmp_path / "selected-policy.json"
+        policy_arg.symlink_to(policy.name)
     session = PtySession(
         [
             sys.executable,
@@ -128,7 +168,7 @@ def test_native_chat_enforces_zero_tools_on_the_wire(tmp_path, request, mode):
             "chat",
             *options,
             "--tool-call-policy",
-            str(policy),
+            str(policy_arg),
         ],
         env,
         log_path=tmp_path / "zero-tool.log",

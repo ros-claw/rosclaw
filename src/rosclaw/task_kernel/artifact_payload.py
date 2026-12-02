@@ -79,8 +79,13 @@ def _regular_file(path: Path, size_bytes: int | None):
                 raise ValueError("ARTIFACT_PAYLOAD_CHANGED")
 
 
-def read_regular_file(path: Path, *, size_bytes: int | None = None) -> bytes:
+def read_regular_file(
+    path: Path, *, size_bytes: int | None = None, max_bytes: int | None = None
+) -> bytes:
+    """Read a stable regular file with optional exact and maximum sizes."""
     with _regular_file(path, size_bytes) as (handle, expected):
+        if max_bytes is not None and expected > max_bytes:
+            raise ValueError("ARTIFACT_PAYLOAD_TOO_LARGE")
         content = handle.read(expected + 1)
         if len(content) != expected:
             raise ValueError("ARTIFACT_PAYLOAD_CHANGED")

@@ -21,8 +21,10 @@ from rosclaw.agentd.pi_entry import (
     find_pi_agent_entry as _find_pi_agent_entry,
 )
 from rosclaw.agentd.service import AgentService, create_app
+from rosclaw.task_kernel.artifact_payload import read_regular_file
 
 LOCK_NAME = "agentd/agentd.lock"
+MAX_TOOL_POLICY_BYTES = 4096
 
 
 def _home(args: argparse.Namespace) -> Path:
@@ -619,11 +621,11 @@ def _validate_no_tool_policy(path_arg: str) -> Path:
     """Reject unsupported restrictions before the launcher reads model settings."""
     try:
         path = Path(path_arg).expanduser().resolve(strict=True)
-        if not path.is_file():
-            raise ValueError("expected a regular file")
-        policy = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, RuntimeError, ValueError) as exc:
-        raise ValueError("INVALID_TOOL_CALL_POLICY: expected a readable JSON file") from exc
+        policy = json.loads(read_regular_file(path, max_bytes=MAX_TOOL_POLICY_BYTES).decode("utf-8"))
+    except (AttributeError, OSError, RuntimeError, ValueError) as exc:
+        raise ValueError(
+            f"INVALID_TOOL_CALL_POLICY: expected a readable UTF-8 JSON file up to {MAX_TOOL_POLICY_BYTES} bytes"
+        ) from exc
     if not isinstance(policy, dict) or not isinstance(policy.get("allowedTools"), list):
         raise ValueError("INVALID_TOOL_CALL_POLICY: allowedTools must be an array")
     supported = {"allowedTools", "maxCalls", "maxTotalCalls", "visibleBudget", "visibleBudgetMode"}
