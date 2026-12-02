@@ -81,7 +81,7 @@ def test_healthy_worker_reports_ready_and_fresh_heartbeat() -> None:
 
 
 def test_crashed_worker_restarts_with_new_connection_generation() -> None:
-    changes: list[tuple[str | None, str]] = []
+    changes: list[tuple[str | None, str | None]] = []
     manager = WorkerManager(
         monitor_interval_sec=0.01,
         on_generation_change=lambda _worker, old, new: changes.append((old, new)),
@@ -170,11 +170,54 @@ def test_worker_generation_change_estops_and_disarms_daemon() -> None:
     assert status["supervision_state"] == "ESTOPPED"
 
 
+def test_worker_loss_estops_even_when_restart_budget_is_exhausted() -> None:
+    service = DaemonControlPlane(runtime=_runtime())
+    service.workers.register(
+        WorkerSpec(worker_id="adapter", command=_command("crash", after=0.15), restart_limit=0)
+    )
+    peer = PeerCredentials(pid=11, uid=os.geteuid(), gid=os.getegid())
+    service.start()
+    try:
+        service.control_worker("start", "adapter", peer)
+        service.arm_runtime("test preflight complete", peer)
+        _wait_for(lambda: service.workers.get_status("adapter")["state"] == "FAILED")
+        _wait_for(lambda: service.runtime.emergency_stop_latched)
+        status = service.get_runtime_status(peer)
+        assert status["supervision_state"] == "ESTOPPED"
+        assert status["workers"]["workers"][0]["connection_id"] is None
+    finally:
+        service.close()
+
+
+@pytest.mark.parametrize("operation", ["stop", "restart"])
+def test_daemon_latches_stop_before_retiring_an_active_worker(operation, monkeypatch) -> None:
+    service = DaemonControlPlane(runtime=_runtime())
+    service.workers.register(WorkerSpec(worker_id="adapter", command=_command("healthy")))
+    peer = PeerCredentials(pid=11, uid=os.geteuid(), gid=os.getegid())
+    service.start()
+    try:
+        service.control_worker("start", "adapter", peer)
+        service.arm_runtime("test preflight complete", peer)
+        original = service.workers.stop_worker
+
+        def stop_worker(worker_id):
+            assert service.runtime.emergency_stop_latched is True
+            return original(worker_id)
+
+        with monkeypatch.context() as pending:
+            pending.setattr(service.workers, "stop_worker", stop_worker)
+            response = service.control_worker(operation, "adapter", peer)
+        assert response["stop_receipt"]["source"] == f"rosclawd.worker_{operation}"
+        assert service.get_runtime_status(peer)["supervision_state"] == "ESTOPPED"
+    finally:
+        service.close()
+
+
 def test_generation_callback_runs_without_worker_manager_lock() -> None:
     callback_results: list[bool] = []
     manager: WorkerManager
 
-    def callback(_worker: str, _old: str | None, _new: str) -> None:
+    def callback(_worker: str, _old: str | None, _new: str | None) -> None:
         inspected = threading.Event()
 
         def inspect_status() -> None:

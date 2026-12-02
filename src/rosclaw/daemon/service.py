@@ -1776,13 +1776,21 @@ class DaemonControlPlane:
     ) -> dict[str, Any]:
         self._require_daemon_uid(peer, f"{operation} Adapter workers")
         self._require_running()
+        stop_receipt = None
         try:
             if operation == "start":
                 status = self.workers.start_worker(worker_id)
-            elif operation == "stop":
-                status = self.workers.stop_worker(worker_id)
-            elif operation == "restart":
-                status = self.workers.restart_worker(worker_id)
+            elif operation in {"stop", "restart"}:
+                if self.workers.get_status(worker_id)["connection_id"] is not None:
+                    stop_receipt = self._stop_for_worker_change(
+                        worker_id,
+                        reason=f"Operator requested {operation} of Adapter worker {worker_id}",
+                        source=f"rosclawd.worker_{operation}",
+                    )
+                if operation == "stop":
+                    status = self.workers.stop_worker(worker_id)
+                else:
+                    status = self.workers.restart_worker(worker_id)
             else:
                 raise ControlPlaneError(
                     "INVALID_WORKER_OPERATION",
@@ -1790,6 +1798,8 @@ class DaemonControlPlane:
                 )
         except WorkerError as exc:
             raise ControlPlaneError(exc.code, exc.message) from exc
+        if stop_receipt is not None:
+            return {"worker": status, "stop_receipt": stop_receipt}
         return {"worker": status}
 
     def request_action(
@@ -2151,6 +2161,7 @@ class DaemonControlPlane:
         payload = {
             **receipt,
             "request_id": receipt.get("request_id") or f"estop_{uuid.uuid4().hex}",
+            "source": source,
         }
         ledger_recorded = False
         if self.ledger is not None:
@@ -2665,20 +2676,36 @@ class DaemonControlPlane:
         self,
         worker_id: str,
         old_connection_id: str | None,
-        new_connection_id: str,
+        new_connection_id: str | None,
     ) -> None:
         if old_connection_id is None:
             return
-        self._request_safety_stop(
-            f"Adapter worker {worker_id} changed connection generation "
-            f"from {old_connection_id} to {new_connection_id}",
+        if new_connection_id is None:
+            self._stop_for_worker_change(
+                worker_id,
+                reason=f"Adapter worker {worker_id} lost connection {old_connection_id}",
+                source="rosclawd.worker_loss",
+            )
+            return
+        self._stop_for_worker_change(
+            worker_id,
+            reason=(
+                f"Adapter worker {worker_id} changed connection generation "
+                f"from {old_connection_id} to {new_connection_id}"
+            ),
             source="rosclawd.worker_generation",
         )
+
+    def _stop_for_worker_change(
+        self, worker_id: str, *, reason: str, source: str
+    ) -> dict[str, Any]:
+        stop_receipt = self._request_safety_stop(reason, source=source)
         try:
             self.permits.revoke_all(reason=f"worker_generation_changed:{worker_id}")
         except Exception as exc:  # noqa: BLE001
             with self._lock:
                 self._mark_ledger_failure_locked(exc)
+        return stop_receipt
 
     @staticmethod
     def _apply_terminal_override(job: _ActionJob, receipt: dict[str, Any]) -> dict[str, Any]:

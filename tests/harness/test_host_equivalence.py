@@ -266,7 +266,11 @@ async def test_controls_and_observation_error_match_mcp(harness):
     assert cancel["cancel_requested"] is True
     assert cancel["physical_stop_observed"] is False
     stop = await direct.stop("fixture stop")
-    assert stop == _data(await tools.emergency_stop("fixture stop"))
+    mcp_stop = _data(await tools.emergency_stop("fixture stop"))
+    sdk_request_id = stop.pop("request_id")
+    mcp_request_id = mcp_stop.pop("request_id")
+    assert sdk_request_id and mcp_request_id and sdk_request_id != mcp_request_id
+    assert stop == mcp_stop
     assert stop["driver_acknowledged"] is True
     assert stop["physical_stop_observed"] is False
     release.set()
