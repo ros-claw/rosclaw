@@ -17,6 +17,8 @@ import sqlite3
 import sys
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
+from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -26,11 +28,12 @@ from rosclaw.agentd.pi_entry import find_pi_agent_entry
 from tests.agentd.test_product_journey import (
     PtySession,
     _chunk,
+    _decision_messages,
     _sse,
     _tool_call_frames,
 )
 
-pytestmark = pytest.mark.skipif(
+requires_native = pytest.mark.skipif(
     not find_pi_agent_entry(),
     reason="无 Node/dist（CI 全回归 job 未构建）——诚实 skip",
 )
@@ -52,7 +55,7 @@ class _CompactJourneyFake:
 
     def answer(self, body: dict) -> bytes:
         self.requests.append(body)
-        messages = body.get("messages", [])
+        messages = _decision_messages(body.get("messages", []))
         last = messages[-1] if messages else {}
         self.debug.append(
             f"tools={bool(body.get('tools'))} "
@@ -75,8 +78,7 @@ class _CompactJourneyFake:
                     "usage": {"prompt_tokens": 5, "completion_tokens": 5},
                 },
             ).encode()
-        # trusted context 注入在 typed input 之后也是 user 角色——
-        # 不能只看最后一条；全部 user 文本合并判定。
+        # Use the genuine user messages after removing the injected context.
         user_texts = []
         for m in messages:
             if m.get("role") == "user":
@@ -120,6 +122,34 @@ class _CompactJourneyFake:
         return self._text_answer("好的，继续。")
 
 
+class _FakeResponseIdentity:
+    """Assign one process-unique ID to all frames of an HTTP response."""
+
+    _lock = threading.Lock()
+    _sequence = 0
+
+    @classmethod
+    def apply(cls, payload: bytes, *, stream: bool) -> bytes:
+        with cls._lock:
+            cls._sequence += 1
+            response_id = f"chatcmpl-fake-{cls._sequence}"
+
+        def rewrite(data: bytes) -> bytes:
+            message = json.loads(data)
+            message["id"] = response_id
+            return json.dumps(message, ensure_ascii=False).encode()
+
+        if not stream:
+            return rewrite(payload)
+        lines = []
+        for line in payload.splitlines(keepends=True):
+            if line.startswith(b"data: ") and line.strip() != b"data: [DONE]":
+                end = len(line.rstrip(b"\r\n"))
+                line = b"data: " + rewrite(line[6:end]) + line[end:]
+            lines.append(line)
+        return b"".join(lines)
+
+
 class _Handler(BaseHTTPRequestHandler):
     fake: _CompactJourneyFake
 
@@ -129,9 +159,10 @@ class _Handler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:
         length = int(self.headers.get("Content-Length", "0"))
         body = json.loads(self.rfile.read(length) or b"{}")
-        payload = self.fake.answer(body)
+        stream = bool(body.get("stream"))
+        payload = _FakeResponseIdentity.apply(self.fake.answer(body), stream=stream)
         self.send_response(200)
-        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Content-Type", "text/event-stream" if stream else "application/json")
         self.send_header("Content-Length", str(len(payload)))
         self.end_headers()
         self.wfile.write(payload)
@@ -151,6 +182,69 @@ class _FakeServer:
 
     def close(self) -> None:
         self.server.shutdown()
+        self.server.server_close()
+
+
+def test_fake_responses_keep_one_identity_per_request() -> None:
+    server = _FakeServer()
+
+    def call(stream: bool):
+        connection = HTTPConnection("127.0.0.1", server.port, timeout=5)
+        try:
+            connection.request(
+                "POST",
+                "/v1/chat/completions",
+                body=json.dumps({"stream": stream}).encode(),
+                headers={"Content-Type": "application/json"},
+            )
+            response = connection.getresponse()
+            assert response.status == 200
+            content_type = response.headers.get_content_type()
+            payload = response.read()
+        finally:
+            connection.close()
+        if stream:
+            frames = [line.removeprefix(b"data: ") for line in payload.splitlines() if line]
+            assert frames[-1] == b"[DONE]"
+            objects = [json.loads(frame) for frame in frames[:-1]]
+            assert len(objects) >= 2
+            assert objects[0]["choices"][0]["delta"]["content"].startswith("摘要：")
+            assert objects[-1]["choices"][0]["finish_reason"] == "stop"
+        else:
+            objects = [json.loads(payload)]
+            assert objects[0]["choices"][0]["message"]["content"] == "pong"
+        identities = {obj["id"] for obj in objects}
+        assert len(identities) == 1
+        return identities.pop(), content_type
+
+    try:
+        with ThreadPoolExecutor(max_workers=4) as workers:
+            responses = list(workers.map(call, [True, False, False, True]))
+        assert len({identity for identity, _ in responses}) == 4
+        assert [content_type for _, content_type in responses] == [
+            "text/event-stream", "application/json", "application/json", "text/event-stream"
+        ]
+    finally:
+        server.close()
+
+
+def test_compact_fixture_keeps_tool_result_after_injected_context() -> None:
+    fake = _CompactJourneyFake()
+    request = {
+        "stream": True,
+        "tools": [{"type": "function", "function": {"name": "rosclaw_deliver"}}],
+        "messages": [
+            {"role": "user", "content": "Generate report.txt and deliver it"},
+            {"role": "tool", "tool_call_id": "call_write", "content": "Wrote report.txt"},
+            {"role": "user", "content": "<ROSCLAW_TRUSTED_CONTEXT>before next call</ROSCLAW_TRUSTED_CONTEXT>"},
+        ],
+    }
+
+    payload = fake.answer(request)
+
+    assert b'"name": "rosclaw_deliver"' in payload
+    assert b'"name": "write"' not in payload
+    assert fake.requests[-1] == request
 
 
 def _prepare_home(tmp_path: Path, base_url: str) -> tuple[Path, dict[str, str]]:
@@ -207,17 +301,19 @@ def _prepare_home(tmp_path: Path, base_url: str) -> tuple[Path, dict[str, str]]:
     return home, env
 
 
-def _wait_summary_request(fake: _CompactJourneyFake, timeout: float = 240.0) -> None:
-    """等 Pi compaction 的摘要请求到达 fake（= /compact 已被处理）。"""
+def _wait_summary_request(
+    fake: _CompactJourneyFake, first_request: int, timeout: float = 240.0
+) -> None:
+    """Wait for the streaming summary request caused by the manual compact."""
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
-        # compaction 的 generateSummary 调用不带 tools——与正常回合区分。
-        if any(not body.get("tools") for body in fake.requests):
+        if any(body.get("stream") and not body.get("tools") for body in fake.requests[first_request:]):
             return
         time.sleep(1.0)
     raise AssertionError("compaction 摘要请求未到达（/compact 未生效）")
 
 
+@requires_native
 class TestCompactTaskRefsJourney:
     def test_compact_then_next_turn_carries_task_anchor(self, tmp_path: Path) -> None:
         fake = _FakeServer()
@@ -253,10 +349,12 @@ class TestCompactTaskRefsJourney:
                 time.sleep(1.5)
 
             # /compact——fake 的摘要故意不含 refs。
+            first_summary_request = len(fake.fake.requests)
             session.send("/compact\r")
-            _wait_summary_request(fake.fake)
+            _wait_summary_request(fake.fake, first_summary_request)
 
             # compact 后的下一回合：锚必须随上下文到达模型。
+            first_followup_request = len(fake.fake.requests)
             session.send("继续\r")
             # convertToLlm 把 custom 消息转为 role=user 的纯内容——请求
             # 里没有 customType 字面量；锚的判别标记是内容里的
@@ -265,9 +363,10 @@ class TestCompactTaskRefsJourney:
             deadline = time.monotonic() + 240
             seen_anchor = ""
             while time.monotonic() < deadline:
-                last = fake.fake.requests[-1] if fake.fake.requests else {}
+                followup = fake.fake.requests[first_followup_request:]
+                last = followup[-1] if followup else {}
                 texts = json.dumps(last.get("messages", []), ensure_ascii=False)
-                if "TaskRefs" in texts:
+                if "ROSClaw TaskRefs 锚" in texts:
                     seen_anchor = texts
                     break
                 time.sleep(1.0)
