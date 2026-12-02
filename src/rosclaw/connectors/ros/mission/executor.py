@@ -8,6 +8,7 @@ import hashlib
 import json
 import logging
 import math
+import stat
 import threading
 import time
 from datetime import UTC, datetime
@@ -35,6 +36,7 @@ from rosclaw.kernel import (
     EvidenceLevel,
     ExecutionMode,
 )
+from rosclaw.task_kernel.artifact_payload import read_regular_file
 
 logger = logging.getLogger(__name__)
 _OPEN_BOUNDARY_STRATEGY = "through_poses_tracking_inset_open_segments"
@@ -173,7 +175,11 @@ class SimulationWitness:
 
 
 class RosCoverageSimulationExecutor:
-    """Configured inside rosclawd; action intents cannot select ROS endpoints."""
+    """Configured inside rosclawd; action intents cannot select ROS endpoints.
+
+    The optional boundary tree digest pins file contents. Fixture qualification
+    and evidence-mount verification belong to the caller that enables the mode.
+    """
 
     def __init__(
         self,
@@ -284,15 +290,20 @@ class RosCoverageSimulationExecutor:
             self._verify_boundary_tracking_bt()
 
     def _verify_boundary_tracking_bt(self):
-        path = self.output.parent / "boundary-through-poses.xml"
-        if path.is_symlink() or not path.is_file():
-            raise RuntimeError("owned boundary tracking BT is missing or redirected")
-        with path.open("rb") as stream:
-            raw = stream.read(128_001)
-        if (
-            not 0 < len(raw) <= 128_000
-            or hashlib.sha256(raw).hexdigest() != self.boundary_tracking_bt_sha256
-        ):
+        path = (self.output.parent / "boundary-through-poses.xml").absolute()
+        try:
+            metadata = path.lstat()
+            if not stat.S_ISREG(metadata.st_mode):
+                raise RuntimeError("owned boundary tracking BT is missing or redirected")
+            if not 0 < metadata.st_size <= 128_000:
+                raise RuntimeError("owned boundary tracking BT size out of bounds")
+            # The descriptor checks protect against replacement after lstat.
+            raw = read_regular_file(path, size_bytes=metadata.st_size)
+        except (OSError, ValueError) as exc:
+            raise RuntimeError(
+                "owned boundary tracking BT is missing or redirected, or changed during read"
+            ) from exc
+        if hashlib.sha256(raw).hexdigest() != self.boundary_tracking_bt_sha256:
             raise RuntimeError("owned boundary tracking BT source SHA256 mismatch")
 
     def _audit_event(self, kind, payload):
@@ -541,7 +552,6 @@ class RosCoverageSimulationExecutor:
                 "boundary_corner_inset_cells": 1,
                 "boundary_grid_resolution_m": resolution,
                 "boundary_tracking_bt_sha256": self.boundary_tracking_bt_sha256,
-                "boundary_tracking_prune_radius_m": 0.1,
                 "original_targets": rectangular_boundary_targets(
                     self.boundary_centers, entry, edge_midpoints=True
                 ),

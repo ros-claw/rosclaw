@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import os
 import runpy
 from pathlib import Path
 from types import SimpleNamespace
@@ -219,3 +220,74 @@ def test_matching_bytes_at_redirected_behavior_tree_are_refused(tmp_path, prepar
     path.symlink_to(redirected)
     with pytest.raises(RuntimeError, match="missing or redirected"):
         executor._boundary({"status": 4}, "root", float("inf"))
+
+
+def test_admission_rejects_redirected_behavior_tree_directory(tmp_path, prepared):
+    owned = tmp_path / "owned"
+    owned.mkdir()
+    (tmp_path / "boundary-through-poses.xml").rename(owned / "boundary-through-poses.xml")
+    redirected = tmp_path / "redirected"
+    redirected.symlink_to(owned, target_is_directory=True)
+    with pytest.raises(RuntimeError, match="missing or redirected"):
+        make_executor(redirected, None, fresh, boundary_tracking_bt_sha256=prepared)
+
+
+@pytest.mark.parametrize("size", [0, 128_001])
+def test_admission_rejects_behavior_tree_size_outside_bound(tmp_path, monkeypatch, size):
+    raw = b"x" * size
+    (tmp_path / "boundary-through-poses.xml").write_bytes(raw)
+
+    def unexpected_open(*args, **kwargs):
+        pytest.fail("invalid-size behavior tree was opened")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "open", unexpected_open)
+        patch.setattr(os, "open", unexpected_open)
+        with pytest.raises(RuntimeError, match="size out of bounds"):
+            make_executor(
+                tmp_path, None, fresh, boundary_tracking_bt_sha256=hashlib.sha256(raw).hexdigest()
+            )
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="FIFO creation requires POSIX")
+def test_fifo_replacement_at_final_dispatch_open_does_not_block(tmp_path, monkeypatch, prepared):
+    def unexpected_goal(**goal):
+        pytest.fail(f"no goal authorized after tree replacement: {goal['goal_id']}")
+
+    client = SimpleNamespace(send_goal=unexpected_goal)
+    executor = make_executor(tmp_path, client, fresh, boundary_tracking_bt_sha256=prepared)
+    path = tmp_path / "boundary-through-poses.xml"
+    path_open, descriptor_open = Path.open, os.open
+    final_check = False
+    replaced = False
+
+    def arm_final_check():
+        nonlocal final_check
+        final_check = True
+
+    def replace_with_fifo():
+        nonlocal replaced
+        path.unlink()
+        os.mkfifo(path)
+        replaced = True
+
+    def reject_blocking_open(candidate, *args, **kwargs):
+        if final_check and candidate == path:
+            replace_with_fifo()
+            pytest.fail("ordinary file open would block on the replacement FIFO")
+        return path_open(candidate, *args, **kwargs)
+
+    def guarded_descriptor_open(name, flags, *args, **kwargs):
+        if final_check and name == path.name and kwargs.get("dir_fd") is not None:
+            replace_with_fifo()
+            assert flags & os.O_NONBLOCK
+            assert flags & os.O_NOFOLLOW
+        return descriptor_open(name, flags, *args, **kwargs)
+
+    monkeypatch.setattr(executor, "_check_navigation_supervision", arm_final_check)
+    monkeypatch.setattr(Path, "open", reject_blocking_open)
+    monkeypatch.setattr(os, "open", guarded_descriptor_open)
+    with pytest.raises(RuntimeError, match="missing or redirected"):
+        executor._boundary({"status": 4}, "root", float("inf"))
+    assert replaced
+    assert executor.goal_id is None
