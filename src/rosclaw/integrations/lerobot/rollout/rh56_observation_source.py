@@ -29,6 +29,7 @@ class RH56ObservationSource(ObservationSource):
           "observation.status": [6 status bitfields],
           "state_names": profile.action_order,
           "task": task,
+          "captured_at_monotonic_ns": original transport capture time,
           "observation_age_ms": age of the feedback snapshot,
         }
 
@@ -70,6 +71,7 @@ class RH56ObservationSource(ObservationSource):
             "observation.status": list(feedback.status_bits),
             "state_names": list(self.profile.action_order),
             "task": self.task,
+            "captured_at_monotonic_ns": feedback.timestamp_monotonic_ns,
             "observation_age_ms": age_ms,
         }
 

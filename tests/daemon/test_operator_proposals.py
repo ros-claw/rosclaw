@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import os
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -372,9 +374,10 @@ def test_daemon_restart_durably_invalidates_pending_proposal(tmp_path: Path) -> 
 
 def test_operator_broker_supervises_origin_owned_action_lease(tmp_path: Path) -> None:
     runtime = _runtime()
+    finish = threading.Event()
 
     def slow_executor(action: ActionEnvelope) -> ActionExecutionResult:
-        time.sleep(1.3)
+        assert finish.wait(8), "test driver never received the recorded renewal"
         return _executor(action)
 
     runtime.action_gateway.register_executor("rh56.finger.move", ExecutionMode.REAL, slow_executor)
@@ -392,7 +395,7 @@ def test_operator_broker_supervises_origin_owned_action_lease(tmp_path: Path) ->
             public = client.create_operator_proposal(
                 _action(
                     "action-broker-lease",
-                    lease_ttl_ms=1_000,
+                    lease_ttl_ms=4_000,
                     renew_interval_ms=200,
                 ),
                 display={"title": "Slow bounded action"},
@@ -409,8 +412,28 @@ def test_operator_broker_supervises_origin_owned_action_lease(tmp_path: Path) ->
                 channel="operator_cli",
                 reason="Supervise until terminal receipt",
             )
-            terminal = client.wait_for_action(public["action_id"], timeout_sec=3.0)
+            action_id = public["action_id"]
+            # The origin's waiter must renew its broker-admitted action while
+            # the fixture driver is still running. Observe the durable event
+            # instead of racing a fixed sleep against runner scheduling.
+            with ThreadPoolExecutor(max_workers=1) as waiter:
+                waiting = waiter.submit(client.wait_for_action, action_id, timeout_sec=8.0)
+                try:
+                    deadline = time.monotonic() + 5.0
+                    while time.monotonic() < deadline:
+                        events = ledger.events(entity_kind="ACTION_LEASE", entity_id=action_id)
+                        if any(event.event_type == "ACTION_LEASE_RENEWED" for event in events):
+                            break
+                        if waiting.done():
+                            pytest.fail(f"Action finished before renewal: {waiting.result()}")
+                        time.sleep(0.02)
+                    else:
+                        pytest.fail("Origin waiter did not record an action lease renewal")
+                finally:
+                    finish.set()
+                terminal = waiting.result()
         finally:
+            finish.set()
             daemon.stop()
 
     assert terminal["receipt"]["final_state"] == "COMPLETED", terminal
