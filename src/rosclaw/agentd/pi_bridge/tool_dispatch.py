@@ -558,6 +558,13 @@ class PiToolDispatcher:
             )
         if request.tool_name not in _TOOL_TABLE:
             raise ToolBridgeError("TOOL_UNKNOWN", f"unknown tool {request.tool_name!r}")
+        if request.tool_name in ("rosclaw_deliver", "rosclaw_artifact_register") and (
+            "schema_path" in request.arguments or "schema_digest" in request.arguments
+        ):
+            raise ToolBridgeError(
+                "ARTIFACT_SCHEMA_UNSUPPORTED",
+                "Declared artifact schema validation is unavailable in this Native runtime.",
+            )
         # 4.5 PR-N5C 单一 Effect Contract：rosclaw_* 工具在执行前解析
         # 并冻结 effect（tool.effect_resolved 事件，含 capability/
         # arguments digest）；不可解析 fail closed——审批/并发/Verifier
