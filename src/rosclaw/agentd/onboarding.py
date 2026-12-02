@@ -28,11 +28,12 @@ from rosclaw.agentd.models.profiles import (
 )
 from rosclaw.agentd.pi_config import (
     read_pi_model_config,
+    select_builtin_pi_model,
     write_pi_model_config,
 )
 from rosclaw.agentd.pi_probe import pi_probe_home
 
-PROVIDER_CHOICES = ("kimi-code", "kimi-api", "openai-compat", "local", "skip")
+PROVIDER_CHOICES = ("kimi-code", "kimi-api", "openai-codex", "openai-compat", "local", "skip")
 
 _TEMPLATES = {
     "kimi-code": {
@@ -70,6 +71,19 @@ def configure_model(
         raise ValueError(f"unknown provider choice {choice!r}")
     if choice == "skip":
         return {"configured": False, "reason": "user chose to configure later"}
+    if choice == "openai-codex":
+        if base_url is not None or api_key_ref is not None:
+            raise ValueError("openai-codex uses built-in OAuth; no base_url or api_key_ref")
+        selected_model = model or "gpt-5.4"
+        select_builtin_pi_model(home, choice, selected_model)
+        return {
+            "configured": True,
+            "config_path": str(home / "agent"),
+            "provider": choice,
+            "model": selected_model,
+            "api_key_ref": "",
+            "auth_mode": "oauth",
+        }
     if choice == "kimi-code" and not base_url and not model:
         # 0914 PR-1（审计 §3.5）：默认映射到 Pi 内置 kimi-coding——
         # 实测等价（2026-08-01）：同一 api.kimi.com/coding/v1、同一

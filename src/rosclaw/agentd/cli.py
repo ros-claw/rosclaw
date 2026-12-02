@@ -436,6 +436,16 @@ def cmd_init(args: argparse.Namespace) -> int:
     if not summary.get("configured"):
         print(json.dumps(summary, ensure_ascii=False))
         return 0
+    if summary.get("auth_mode") == "oauth":
+        from rosclaw.agentd.pi_config import codex_oauth_status
+
+        local_status = codex_oauth_status(home)
+        if getattr(args, "json", False):
+            print(json.dumps({"configure": summary, "model_status": local_status}, ensure_ascii=False))
+        else:
+            print(f"模型已配置：{summary['provider']} / {summary['model']}")
+            print(f"{local_status['state']}：{local_status['detail']}")
+        return 0
     # R0-7（0826 体验审计 §2.7）：默认便宜探测（auth+models+
     # chat——严格 tool call 归 `rosclaw agentd doctor --deep`）。
     report = doctor(home)
