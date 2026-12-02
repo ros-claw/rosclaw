@@ -78,8 +78,10 @@ def test_any_original_resource_change_latches_even_after_rollback(module, tmp_pa
     elif fault == "manifest":
         (root / "collision-asset-originals.json").write_text("[]")
     elif fault == "file_replace_same_bytes":
-        path.unlink()
-        path.write_bytes(binary())
+        # Allocate a separate inode before replacing the original path.
+        replacement = tmp_path / "replacement.stl"
+        replacement.write_bytes(binary())
+        replacement.replace(path)
     elif fault == "file_symlink":
         other = tmp_path / "other.stl"
         other.write_bytes(binary())

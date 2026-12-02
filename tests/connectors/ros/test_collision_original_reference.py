@@ -105,8 +105,10 @@ def test_sdk_continuity_registers_actual_document_and_latches_file_replacement(
     assets._REGISTERED_ORIGINALS.clear()
     assert guard.verify()
     original = tmp_path / "collision-asset-originals.json"
-    original.unlink()
-    original.write_bytes(raw)
+    # Stage the new file while the original inode is still allocated.
+    replacement = tmp_path / "replacement-originals.json"
+    replacement.write_bytes(raw)
+    replacement.replace(original)
     with pytest.raises(ValueError, match="file identity changed"):
         guard.verify()
     with pytest.raises(ValueError, match="permanently latched"):
