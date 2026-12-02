@@ -68,6 +68,7 @@ test("Native recorder owns an open, switch and fork until the relevant session c
 		const activeSecond = await backend.resume(ref("second"));
 		try {
 			const secondBytes = readFileSync(second);
+			await assert.rejects(runtime.renameSessionFile(second, "blocked rename"), /SESSION_IN_USE/);
 			await assert.rejects(runtime.switchSession(second), /SESSION_IN_USE/);
 			assert.equal(runtime.session.sessionFile, first);
 			assert.deepEqual(readFileSync(second), secondBytes);
@@ -75,6 +76,11 @@ test("Native recorder owns an open, switch and fork until the relevant session c
 			await activeSecond.close();
 		}
 		await assert.rejects(activeSecond.setThinking("low"), /HARNESS_SESSION_CLOSED/);
+		await runtime.renameSessionFile(second, "recorded rename");
+		assert.equal(existsSync(sidecar(second)), false);
+		assert.equal((await listAllPiSessions(sessionDir)).find(item => item.path === second)?.name, "recorded rename");
+		await runtime.renameSessionFile(link, "rename current session");
+		assert.equal(runtime.session.sessionManager.getSessionName(), "rename current session");
 		await assert.rejects(runtime.switchSession(missingCwd), /working directory|does not exist/i);
 		assert.equal(runtime.session.sessionFile, first);
 		assert.equal(existsSync(sidecar(missingCwd)), false);

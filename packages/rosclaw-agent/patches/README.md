@@ -21,7 +21,7 @@
 ## patch-05：Native transcript writer reservation
 
 The pinned SDK calls the host reservation before explicit open, continuation,
-and replacement writes. Continuation keeps the SDK's existing selection order.
+replacement writes, and picker rename. Continuation keeps the SDK's existing selection order.
 The fork callback runs before the destination JSONL becomes visible. Listing,
 preview, and read-only resume reports acquire no reservation.
 

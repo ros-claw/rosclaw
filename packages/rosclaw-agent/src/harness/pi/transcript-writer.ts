@@ -4,6 +4,8 @@ import { basename, dirname, resolve } from "node:path";
 import type { AgentSessionRuntime, SessionManager } from "@earendil-works/pi-coding-agent";
 
 export class TranscriptInUseError extends Error {
+	readonly code = "SESSION_IN_USE";
+
 	constructor(path: string) {
 		super(`SESSION_IN_USE: ${basename(path)} has a Native transcript writer or needs writer recovery`);
 	}
@@ -125,6 +127,8 @@ export function managePiTranscript(runtime: AgentSessionRuntime, writer: Transcr
 	runtime.fork = (...args) => replace(() => fork(...args));
 	const importFromJsonl = runtime.importFromJsonl.bind(runtime);
 	runtime.importFromJsonl = (...args) => replace(() => importFromJsonl(...args));
+	const renameSessionFile = runtime.renameSessionFile.bind(runtime);
+	runtime.renameSessionFile = (...args) => replace(() => renameSessionFile(...args));
 
 	const dispose = runtime.dispose.bind(runtime);
 	runtime.dispose = () => closing ??= Promise.resolve().then(async () => {

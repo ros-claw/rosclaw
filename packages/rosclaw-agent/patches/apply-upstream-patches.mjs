@@ -181,6 +181,17 @@ const PATCHES = [
 	},
 	{
 		target: T("@earendil-works", "pi-coding-agent", "dist", "core", "agent-session-runtime.js"),
+		name: "patch-05: reserve the picker rename write",
+		anchor: "    async dispose() {\n        await emitSessionShutdownEvent(this.session.extensionRunner, {",
+		replacement: "    async renameSessionFile(sessionPath, name) {\n"
+			+ "        const path = resolvePath(sessionPath);\n"
+			+ "        const sameSession = this.beforeSessionFileWrite?.(path);\n"
+			+ "        const manager = sameSession ? this.session.sessionManager : SessionManager.open(path);\n"
+			+ "        manager.appendSessionInfo(name);\n    }\n"
+			+ "    async dispose() {\n        await emitSessionShutdownEvent(this.session.extensionRunner, {",
+	},
+	{
+		target: T("@earendil-works", "pi-coding-agent", "dist", "core", "agent-session-runtime.js"),
 		name: "patch-05: reserve switch after preflight and before open",
 		anchor: "        const sessionManager = SessionManager.open(sessionPath, undefined, options?.cwdOverride);",
 		replacement: "        const sameSession = this.beforeSessionFileWrite?.(resolvePath(sessionPath));\n"
@@ -218,6 +229,27 @@ const PATCHES = [
 		name: "patch-05: type the runtime reservation callback",
 		anchor: "    private emitBeforeSwitch;",
 		replacement: "    setBeforeSessionFileWrite(callback: (path: string) => boolean): void;\n    private emitBeforeSwitch;",
+	},
+	{
+		target: T("@earendil-works", "pi-coding-agent", "dist", "core", "agent-session-runtime.d.ts"),
+		name: "patch-05: type the picker rename operation",
+		anchor: "    dispose(): Promise<void>;",
+		replacement: "    renameSessionFile(path: string, name: string): Promise<void>;\n"
+			+ "    dispose(): Promise<void>;",
+	},
+	{
+		target: T("@earendil-works", "pi-coding-agent", "dist", "modes", "interactive", "interactive-mode.js"),
+		name: "patch-05: reserve picker rename before opening a transcript",
+		anchor: "                    const mgr = SessionManager.open(sessionFilePath);\n                    mgr.appendSessionInfo(next);",
+		replacement: "                    await this.runtimeHost.renameSessionFile(sessionFilePath, next);",
+	},
+	{
+		target: T("@earendil-works", "pi-coding-agent", "dist", "modes", "interactive", "interactive-mode.js"),
+		name: "patch-05: keep the current session after a busy switch target",
+		anchor: '            return this.handleFatalRuntimeError("Failed to resume session", error);',
+		replacement: "            if (error?.code === 'SESSION_IN_USE') {\n"
+			+ "                this.showError(error.message);\n                return { cancelled: true };\n            }\n"
+			+ '            return this.handleFatalRuntimeError("Failed to resume session", error);',
 	},
 ];
 

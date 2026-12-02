@@ -91,7 +91,8 @@ export interface RosclawRuntime {
 export async function createRosclawRuntime(
 	options: RosclawRuntimeOptions,
 ): Promise<RosclawRuntime> {
-	if (typeof AgentSessionRuntime.prototype.setBeforeSessionFileWrite !== "function") {
+	if (typeof AgentSessionRuntime.prototype.setBeforeSessionFileWrite !== "function"
+		|| typeof AgentSessionRuntime.prototype.renameSessionFile !== "function") {
 		throw new Error("NATIVE_TRANSCRIPT_PATCH_REQUIRED");
 	}
 	const writer = options.transcriptWriter ?? new TranscriptWriter();
