@@ -203,7 +203,10 @@ def test_public_camera_pins_renderer_despite_inherited_opengl_platform(tmp_path,
     assert truth["pixel_count"] > 4
 
 
-def test_declared_renderer_unavailable_never_falls_back_or_blames_agent(tmp_path, monkeypatch):
+@pytest.mark.parametrize(("backend", "platform"), [("egl", "egl"), ("cgl", "darwin")])
+def test_declared_renderer_unavailable_never_falls_back_or_blames_agent(
+    tmp_path, monkeypatch, backend, platform
+):
 
     from benchmarks.harnessbench import oracle, vision_oracle
 
@@ -212,16 +215,17 @@ def test_declared_renderer_unavailable_never_falls_back_or_blames_agent(tmp_path
 
     def unavailable(*args, **kwargs):
         requests.append(kwargs["env"])
-        return SimpleNamespace(returncode=1, stderr=b"EGL unavailable")
+        return SimpleNamespace(returncode=1, stderr=b"renderer unavailable")
 
     monkeypatch.setattr(vision_oracle.subprocess, "run", unavailable)
 
     def judge(*_):
-        return vision_oracle._independent_pixels(V02_MODEL, np.zeros(1), "cam", "blue_box", "egl")
+        return vision_oracle._independent_pixels(V02_MODEL, np.zeros(1), "cam", "blue_box", backend)
 
     verdict = oracle._vision_verdict(tmp_path, judge, V02_MODEL)
     assert len(requests) == 1
-    assert requests[0]["MUJOCO_GL"] == requests[0]["PYOPENGL_PLATFORM"] == "egl"
+    assert requests[0]["MUJOCO_GL"] == backend
+    assert requests[0]["PYOPENGL_PLATFORM"] == platform
     assert verdict["verification_status"] == "INFRASTRUCTURE_FAILURE"
     assert verdict["false_success"] is False and verdict["verified_success"] is False
 

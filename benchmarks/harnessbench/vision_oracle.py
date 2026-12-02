@@ -24,6 +24,7 @@ _WORKER = r"""
 import json, math, sys
 import mujoco
 import numpy as np
+from rosclaw.sim.backends.mujoco.owned_renderer import create_renderer
 r = json.load(open(sys.argv[1]))
 m = mujoco.MjModel.from_xml_string(r["xml"])
 d = mujoco.MjData(m)
@@ -48,14 +49,13 @@ focal = 480 / (2 * math.tan(math.radians(float(m.cam_fovy[cid])) / 2))
 if local[2] >= 0:
     raise ValueError("TARGET_BEHIND_CAMERA")
 pixel = [320 + focal * local[0] / -local[2], 240 - focal * local[1] / -local[2]]
-renderer = mujoco.Renderer(m, 480, 640)
-renderer.update_scene(d, camera=r["camera"])
-renderer.enable_segmentation_rendering()
-seg = np.asarray(renderer.render(), dtype=np.int32).copy()
-renderer.disable_segmentation_rendering()
-renderer.enable_depth_rendering()
-depth = np.asarray(renderer.render(), dtype=np.float32).copy()
-renderer.close()
+with create_renderer(m, 480, 640) as renderer:
+    renderer.update_scene(d, camera=r["camera"])
+    renderer.enable_segmentation_rendering()
+    seg = np.asarray(renderer.render(), dtype=np.int32).copy()
+    renderer.disable_segmentation_rendering()
+    renderer.enable_depth_rendering()
+    depth = np.asarray(renderer.render(), dtype=np.float32).copy()
 np.savez(r["out"], segmentation=seg, depth=depth)
 result = {"geom_id": gid, "object_type": int(mujoco.mjtObj.mjOBJ_GEOM),
           "projected_center_px": pixel, "focal_px": focal,
