@@ -28,6 +28,7 @@ from rosclaw.agentd.pi_entry import find_pi_agent_entry
 from tests.agentd.test_product_journey import (
     PtySession,
     _chunk,
+    _decision_messages,
     _sse,
     _tool_call_frames,
 )
@@ -54,7 +55,7 @@ class _CompactJourneyFake:
 
     def answer(self, body: dict) -> bytes:
         self.requests.append(body)
-        messages = body.get("messages", [])
+        messages = _decision_messages(body.get("messages", []))
         last = messages[-1] if messages else {}
         self.debug.append(
             f"tools={bool(body.get('tools'))} "
@@ -77,8 +78,7 @@ class _CompactJourneyFake:
                     "usage": {"prompt_tokens": 5, "completion_tokens": 5},
                 },
             ).encode()
-        # trusted context 注入在 typed input 之后也是 user 角色——
-        # 不能只看最后一条；全部 user 文本合并判定。
+        # Use the genuine user messages after removing the injected context.
         user_texts = []
         for m in messages:
             if m.get("role") == "user":
@@ -228,6 +228,25 @@ def test_fake_responses_keep_one_identity_per_request() -> None:
         server.close()
 
 
+def test_compact_fixture_keeps_tool_result_after_injected_context() -> None:
+    fake = _CompactJourneyFake()
+    request = {
+        "stream": True,
+        "tools": [{"type": "function", "function": {"name": "rosclaw_deliver"}}],
+        "messages": [
+            {"role": "user", "content": "Generate report.txt and deliver it"},
+            {"role": "tool", "tool_call_id": "call_write", "content": "Wrote report.txt"},
+            {"role": "user", "content": "<ROSCLAW_TRUSTED_CONTEXT>before next call</ROSCLAW_TRUSTED_CONTEXT>"},
+        ],
+    }
+
+    payload = fake.answer(request)
+
+    assert b'"name": "rosclaw_deliver"' in payload
+    assert b'"name": "write"' not in payload
+    assert fake.requests[-1] == request
+
+
 def _prepare_home(tmp_path: Path, base_url: str) -> tuple[Path, dict[str, str]]:
     home = tmp_path / "rh"
     (home / "run").mkdir(parents=True, exist_ok=True)
@@ -282,12 +301,13 @@ def _prepare_home(tmp_path: Path, base_url: str) -> tuple[Path, dict[str, str]]:
     return home, env
 
 
-def _wait_summary_request(fake: _CompactJourneyFake, timeout: float = 240.0) -> None:
-    """等 Pi compaction 的摘要请求到达 fake（= /compact 已被处理）。"""
+def _wait_summary_request(
+    fake: _CompactJourneyFake, first_request: int, timeout: float = 240.0
+) -> None:
+    """Wait for the streaming summary request caused by the manual compact."""
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
-        # compaction 的 generateSummary 调用不带 tools——与正常回合区分。
-        if any(not body.get("tools") for body in fake.requests):
+        if any(body.get("stream") and not body.get("tools") for body in fake.requests[first_request:]):
             return
         time.sleep(1.0)
     raise AssertionError("compaction 摘要请求未到达（/compact 未生效）")
@@ -329,10 +349,12 @@ class TestCompactTaskRefsJourney:
                 time.sleep(1.5)
 
             # /compact——fake 的摘要故意不含 refs。
+            first_summary_request = len(fake.fake.requests)
             session.send("/compact\r")
-            _wait_summary_request(fake.fake)
+            _wait_summary_request(fake.fake, first_summary_request)
 
             # compact 后的下一回合：锚必须随上下文到达模型。
+            first_followup_request = len(fake.fake.requests)
             session.send("继续\r")
             # convertToLlm 把 custom 消息转为 role=user 的纯内容——请求
             # 里没有 customType 字面量；锚的判别标记是内容里的
@@ -341,9 +363,10 @@ class TestCompactTaskRefsJourney:
             deadline = time.monotonic() + 240
             seen_anchor = ""
             while time.monotonic() < deadline:
-                last = fake.fake.requests[-1] if fake.fake.requests else {}
+                followup = fake.fake.requests[first_followup_request:]
+                last = followup[-1] if followup else {}
                 texts = json.dumps(last.get("messages", []), ensure_ascii=False)
-                if "TaskRefs" in texts:
+                if "ROSClaw TaskRefs 锚" in texts:
                     seen_anchor = texts
                     break
                 time.sleep(1.0)
