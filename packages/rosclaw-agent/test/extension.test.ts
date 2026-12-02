@@ -191,7 +191,7 @@ test("parallel SDK bash results preserve call identity and exit evidence", { tim
 		let turns = 0;
 		const ends: Array<[string, boolean, unknown]> = [];
 		await runAgentLoop([{ role: "user", content: "use local fixtures", timestamp: 0 }], {
-			systemPrompt: "Local shell-result fixture", messages: [],
+			messages: [{ role: "system", content: "Local shell-result fixture", timestamp: 0 }],
 			tools: [{ ...bash, execute: async (id, args, signal, update) => {
 				if (id === "failed") await succeeded;
 				return bash.execute(id, args, signal, update, {} as never);

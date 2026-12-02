@@ -1,7 +1,20 @@
 {
-  "package_version": "0.85.1",
-  "source_commit": "d981de1229ef899957bbe968bc8dcda02a21f477",
+  "package_version": "1.3.0",
+  "source_commit": "71023aec1546d6d677a65669c5665c0927ce0dd0",
+  "source_commit_status": "VERIFIED",
+  "source_commit_authority": "The official GitHub tag and verified npm SLSA statements match the source commit and tarball digests.",
+  "source_ref": "refs/tags/v1.3.0",
+  "source_release_url": "https://github.com/earendil-works/pi/releases/tag/v1.3.0",
+  "source_provenance_url": "https://registry.npmjs.org/-/npm/v1/attestations/@earendil-works%2fpi-coding-agent@1.3.0",
   "license": "MIT",
-  "package_lock_sha256": "deeaa3cc24a5e392c12b51d56b6e1d454495c755f5ef52360173f5524ed14dc9",
-  "characterization_suite_version": "1"
+  "package_lock_sha256": "49d3c1cef263f4b7b377421a700127226125efeb5271d298db4e7a4a87f9e211",
+  "characterization_suite_version": "1",
+  "package_integrities": {
+    "@earendil-works/pi-coding-agent": "sha512-V/WoCjA2hQSe3QLWIUB24cTRdtEdeLiIzkDqU5RMXV6VWuD+KGZnzVBMhglwdnQTySkehZsjt8a3g6Jd2g4nnw==",
+    "@earendil-works/pi-agent-core": "sha512-2jvpxZs47PFD5mSQb/yK0pGHJ5yO7Nu22u9mFjHbSLRgu62vZ9rupimDSIp4arnqOadyv0AWvYHtCSpFoJV7ag==",
+    "@earendil-works/pi-ai": "sha512-KaBI8x7q7sPoFUXICNGD9efHzDG+oRNwVvkA9jdIsSQWH1RjFssOlEGsbLtewUPPgCrvmz0l2KTgSLXTyj3acw==",
+    "@earendil-works/pi-tui": "sha512-AlKvEwEWyVtnuw7SVb4N/mUhlfIohyFslUNWarZVdLHHSdt3ca5EhMLwTzblBpDpaofSz+f+tAHie6CfxVrWKA==",
+    "@earendil-works/pi-mcp": "sha512-lbktLplmdGamM2t460Q0ziNEfpUEHDTVNf79g/AialJ3XZ+SHgNqa/OJXRR+fU+GV/l+gBhRPcyP8XkQlv8Avw==",
+    "@earendil-works/pi-codemode": "sha512-2G9tmbsPhgzwfz7cmzJpbLSLqOx3eu22Gbzm+Wc3HqeZMjLQS4F3KfAabozVhv7uEjq3k2O1dZTHmhhWr2xbfQ=="
+  }
 }

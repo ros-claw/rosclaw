@@ -1,6 +1,6 @@
 # ROSClaw 上游薄补丁（NA-FIX-3，规格 §5/§23.4）
 
-目标包：`@earendil-works/pi-coding-agent@0.85.1`。
+目标包：`@earendil-works/pi-coding-agent@1.3.0`，发布包完整性记录见 `../pi-upstream.lock.json`。
 预算：< 60 LOC。只加通用扩展点，不 fork AgentLoop/Provider/Session 格式。
 
 ## patch-01：AppIdentity / resumeCommandFormatter
