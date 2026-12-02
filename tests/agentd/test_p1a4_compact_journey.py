@@ -17,6 +17,8 @@ import sqlite3
 import sys
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
+from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -30,7 +32,7 @@ from tests.agentd.test_product_journey import (
     _tool_call_frames,
 )
 
-pytestmark = pytest.mark.skipif(
+requires_native = pytest.mark.skipif(
     not find_pi_agent_entry(),
     reason="无 Node/dist（CI 全回归 job 未构建）——诚实 skip",
 )
@@ -120,6 +122,34 @@ class _CompactJourneyFake:
         return self._text_answer("好的，继续。")
 
 
+class _FakeResponseIdentity:
+    """Assign one process-unique ID to all frames of an HTTP response."""
+
+    _lock = threading.Lock()
+    _sequence = 0
+
+    @classmethod
+    def apply(cls, payload: bytes, *, stream: bool) -> bytes:
+        with cls._lock:
+            cls._sequence += 1
+            response_id = f"chatcmpl-fake-{cls._sequence}"
+
+        def rewrite(data: bytes) -> bytes:
+            message = json.loads(data)
+            message["id"] = response_id
+            return json.dumps(message, ensure_ascii=False).encode()
+
+        if not stream:
+            return rewrite(payload)
+        lines = []
+        for line in payload.splitlines(keepends=True):
+            if line.startswith(b"data: ") and line.strip() != b"data: [DONE]":
+                end = len(line.rstrip(b"\r\n"))
+                line = b"data: " + rewrite(line[6:end]) + line[end:]
+            lines.append(line)
+        return b"".join(lines)
+
+
 class _Handler(BaseHTTPRequestHandler):
     fake: _CompactJourneyFake
 
@@ -129,9 +159,10 @@ class _Handler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:
         length = int(self.headers.get("Content-Length", "0"))
         body = json.loads(self.rfile.read(length) or b"{}")
-        payload = self.fake.answer(body)
+        stream = bool(body.get("stream"))
+        payload = _FakeResponseIdentity.apply(self.fake.answer(body), stream=stream)
         self.send_response(200)
-        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Content-Type", "text/event-stream" if stream else "application/json")
         self.send_header("Content-Length", str(len(payload)))
         self.end_headers()
         self.wfile.write(payload)
@@ -151,6 +182,50 @@ class _FakeServer:
 
     def close(self) -> None:
         self.server.shutdown()
+        self.server.server_close()
+
+
+def test_fake_responses_keep_one_identity_per_request() -> None:
+    server = _FakeServer()
+
+    def call(stream: bool):
+        connection = HTTPConnection("127.0.0.1", server.port, timeout=5)
+        try:
+            connection.request(
+                "POST",
+                "/v1/chat/completions",
+                body=json.dumps({"stream": stream}).encode(),
+                headers={"Content-Type": "application/json"},
+            )
+            response = connection.getresponse()
+            assert response.status == 200
+            content_type = response.headers.get_content_type()
+            payload = response.read()
+        finally:
+            connection.close()
+        if stream:
+            frames = [line.removeprefix(b"data: ") for line in payload.splitlines() if line]
+            assert frames[-1] == b"[DONE]"
+            objects = [json.loads(frame) for frame in frames[:-1]]
+            assert len(objects) >= 2
+            assert objects[0]["choices"][0]["delta"]["content"].startswith("摘要：")
+            assert objects[-1]["choices"][0]["finish_reason"] == "stop"
+        else:
+            objects = [json.loads(payload)]
+            assert objects[0]["choices"][0]["message"]["content"] == "pong"
+        identities = {obj["id"] for obj in objects}
+        assert len(identities) == 1
+        return identities.pop(), content_type
+
+    try:
+        with ThreadPoolExecutor(max_workers=4) as workers:
+            responses = list(workers.map(call, [True, False, False, True]))
+        assert len({identity for identity, _ in responses}) == 4
+        assert [content_type for _, content_type in responses] == [
+            "text/event-stream", "application/json", "application/json", "text/event-stream"
+        ]
+    finally:
+        server.close()
 
 
 def _prepare_home(tmp_path: Path, base_url: str) -> tuple[Path, dict[str, str]]:
@@ -218,6 +293,7 @@ def _wait_summary_request(fake: _CompactJourneyFake, timeout: float = 240.0) -> 
     raise AssertionError("compaction 摘要请求未到达（/compact 未生效）")
 
 
+@requires_native
 class TestCompactTaskRefsJourney:
     def test_compact_then_next_turn_carries_task_anchor(self, tmp_path: Path) -> None:
         fake = _FakeServer()
