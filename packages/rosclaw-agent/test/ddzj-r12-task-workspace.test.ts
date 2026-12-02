@@ -14,7 +14,7 @@
  */
 
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -84,6 +84,30 @@ test("R1-2a: edit 在 extraRoots 下可用", async () => {
 	);
 	assert.ok(!out.isError, out.content[0]?.text);
 	assert.equal(readFileSync(target, "utf-8"), "world");
+});
+
+test("edit reports full UTF-8 bytes written after each literal replacement", async (t) => {
+	const dir = mkdtempSync(join(tmpdir(), "workspace-edit-bytes-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const target = join(dir, "letters.txt");
+	writeFileSync(target, "汉😀\r\nTARGET\r\n尾", "utf-8");
+	const edit = (await makeTools(dir, dir)).find((tool) => tool.name === "edit")!;
+	const updated = "汉😀\r\n$&|🚀\r\n尾";
+
+	const result = await edit.execute(
+		"edit", { path: target, oldText: "TARGET", newText: "$&|🚀" } as never,
+		undefined, undefined, {} as never,
+	);
+	assert.deepEqual(result.details, { path: target, writtenBytes: 21 });
+	assert.deepEqual(result.content, [{ type: "text", text: `edited ${target} (21 UTF-8 bytes written)` }]);
+	assert.deepEqual(readFileSync(target), Buffer.from(updated, "utf-8"));
+
+	const emptied = await edit.execute(
+		"empty", { path: target, oldText: updated, newText: "" } as never,
+		undefined, undefined, {} as never,
+	);
+	assert.deepEqual(emptied.details, { path: target, writtenBytes: 0 });
+	assert.equal(readFileSync(target).length, 0);
 });
 
 test("R1-2a: bash cwd 限定允许的根——scratch 可运行脚本，越界拒绝", async () => {
