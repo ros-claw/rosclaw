@@ -9,7 +9,7 @@ from types import SimpleNamespace
 import pytest
 
 from rosclaw import version_diag
-from rosclaw.agentd import cli, onboarding, pi_config, service
+from rosclaw.agentd import cli, onboarding, pi_config
 from rosclaw.firstboot import os_isolation
 from rosclaw.operatord.enrollment import IDENTITY_FILE
 
@@ -72,15 +72,14 @@ def launch(tmp_path, monkeypatch):
         stderr.close()
         return SimpleNamespace(terminate=lambda: events.append("managed operator terminated"))
 
-    monkeypatch.setattr(cli, "_native_runtime_available", lambda: True)
     monkeypatch.setattr(cli, "_find_pi_agent_entry", lambda **_: ("fixture-node", "fixture-entry"))
     monkeypatch.setattr(cli, "_route_internal_diagnostics_to_log", lambda *_a, **_k: None)
     monkeypatch.setattr(pi_config, "pi_model_configured", lambda _home: True)
     monkeypatch.setattr(version_diag, "is_stamped_install", lambda: False)
     monkeypatch.setattr(os_isolation, "probe_and_persist", lambda _home: None)
     monkeypatch.setattr(onboarding, "_write_retry_budget", lambda _home: None)
-    monkeypatch.setattr(service, "AgentService", FixtureService)
-    monkeypatch.setattr(service, "create_app", lambda _service: None)
+    monkeypatch.setattr(cli, "AgentService", FixtureService)
+    monkeypatch.setattr(cli, "create_app", lambda _service: None)
     monkeypatch.setitem(
         sys.modules,
         "uvicorn",
