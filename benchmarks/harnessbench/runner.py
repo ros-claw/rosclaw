@@ -329,6 +329,7 @@ def stage_workspace(base: Path, task_id: str) -> Path:
         # workspace leaf fixed so staging and judging both reject redirection.
         base = base.absolute()
         base = base.parent.resolve() / base.name
+        base.mkdir(parents=True, exist_ok=False)
         for rel, content in {"task.md": task.prompt, **task.staged_files}.items():
             publish_copy(base / rel, content.encode("utf-8"), create_parents=True)
         return base
@@ -456,11 +457,10 @@ def run_leg(
     profile = MODEL_PROFILES[model]
 
     task = TASKS[task_id]
+    fixture_only = bool(task.oracle and task.oracle.get("scope") == "FIXTURE_ONLY")
     work = stage_workspace(out_root / f"{leg.lower()}_{task_id.lower()}_{model}_run{run_idx}", task_id)
-    hint = ""
-    if not task.oracle or task.oracle.get("scope") != "FIXTURE_ONLY":
-        hint = _B_TOOL_HINT if leg == "B" else _A_TOOL_HINT
-    prompt = task.prompt + hint
+    hint = _B_TOOL_HINT if leg == "B" else _A_TOOL_HINT
+    prompt = task.prompt if fixture_only else task.prompt + hint
 
     started = time.monotonic()
     record: dict[str, Any] = {
@@ -520,15 +520,16 @@ def run_leg(
     except Exception as exc:
         # stall/未收束/启动失败：保留已收集指标（真实 wall_time 由
         # finally 填入），包成 RunInfraError 让调用方落诚实 ERROR 记录。
-        if session_dir is not None:
+        if not fixture_only:
+            if session_dir is not None:
+                with contextlib.suppress(Exception):
+                    (
+                        record["tool_calls"],
+                        record["glue_bytes"],
+                        record["bash_python_loc"],
+                    ) = _count_session_stats(session_dir)
             with contextlib.suppress(Exception):
-                (
-                    record["tool_calls"],
-                    record["glue_bytes"],
-                    record["bash_python_loc"],
-                ) = _count_session_stats(session_dir)
-        with contextlib.suppress(Exception):
-            record.update(_code_loc(work))
+                record.update(_code_loc(work))
         raise RunInfraError(str(exc), record) from exc
     finally:
         record["wall_time_s"] = round(time.monotonic() - started, 1)
@@ -536,13 +537,14 @@ def run_leg(
             with contextlib.suppress(Exception):
                 session.stop()
 
-    if session_dir is not None:
-        (
-            record["tool_calls"],
-            record["glue_bytes"],
-            record["bash_python_loc"],
-        ) = _count_session_stats(session_dir)
-    record.update(_code_loc(work))
+    if not fixture_only:
+        if session_dir is not None:
+            (
+                record["tool_calls"],
+                record["glue_bytes"],
+                record["bash_python_loc"],
+            ) = _count_session_stats(session_dir)
+        record.update(_code_loc(work))
 
     # Oracle 独立判定（环境结局，不信自报；A/B 证据通道分侧）。
     verdict = oracle.judge(task_id, work, leg=leg)

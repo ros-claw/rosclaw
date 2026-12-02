@@ -73,7 +73,7 @@ def test_exact_archived_identity_and_independent_answer_via_harnessbench(tmp_pat
 
 def test_input_replacement_and_forged_registry_digest_are_rejected(tmp_path, monkeypatch):
     task_id = "H20-SUBJECT-7"
-    workspace = stage_workspace(tmp_path, task_id)
+    workspace = stage_workspace(tmp_path / "work", task_id)
     original = (workspace / "input.json").read_bytes()
     changed = original.replace(b"result_success", b"result_failure")
     assert changed != original and len(changed) == len(original)
@@ -114,7 +114,7 @@ def test_unsafe_or_unbounded_solver_answers_fail_closed(tmp_path, leaf):
 
 def test_schema_does_not_equate_integer_and_float_tokens(tmp_path):
     task_id = "H20-SUBJECT-7"
-    workspace = stage_workspace(tmp_path, task_id)
+    workspace = stage_workspace(tmp_path / "work", task_id)
     answer = _answer("SUBJECT")
     answer["result"]["values"]["goals"][0]["terminal_event"] = 5.0
     (workspace / "answer.json").write_text(json.dumps(answer), encoding="utf-8")
@@ -149,11 +149,22 @@ def test_staging_does_not_overwrite_an_existing_fixture_path(tmp_path):
     assert outside.read_text(encoding="utf-8") == "original"
 
 
+def test_fixture_staging_rejects_a_workspace_with_a_stale_answer(tmp_path):
+    workspace = tmp_path / "work"
+    workspace.mkdir()
+    (workspace / "answer.json").write_text(json.dumps(_answer("SUBJECT")), encoding="utf-8")
+    with pytest.raises(FileExistsError):
+        stage_workspace(workspace, "H20-SUBJECT-7")
+
+
 def test_fixture_runner_sends_the_exact_offline_prompt(tmp_path, monkeypatch):
     from benchmarks.harnessbench import runner
     from tests.agentd import test_product_journey
 
     sent = []
+
+    def reject_metrics(*_args):
+        pytest.fail("fixture-only runs must not read solver code or session metrics")
 
     class FixtureSession:
         def __init__(self, *_args, cwd, **_kwargs):
@@ -172,6 +183,8 @@ def test_fixture_runner_sends_the_exact_offline_prompt(tmp_path, monkeypatch):
     monkeypatch.setattr(test_product_journey, "PtySession", FixtureSession)
     monkeypatch.setattr(runner, "_prepare_home_with_profile", lambda home, _profile: (home, {}))
     monkeypatch.setattr(runner, "_wait_settled", lambda *_args, **_kwargs: 0)
+    monkeypatch.setattr(runner, "_count_session_stats", reject_metrics)
+    monkeypatch.setattr(runner, "_code_loc", reject_metrics)
     monkeypatch.setitem(runner.MODEL_PROFILES, "fixture-profile", {})
 
     task_id = "H20-SUBJECT-7"
@@ -184,7 +197,7 @@ def test_aggregate_does_not_mix_h20_with_action_verification(tmp_path):
     from benchmarks.harnessbench.runner import aggregate, error_record
 
     task = "H20-SUBJECT-7"
-    workspace = stage_workspace(tmp_path, task)
+    workspace = stage_workspace(tmp_path / "work", task)
     (workspace / "answer.json").write_text(json.dumps(_answer("SUBJECT")))
 
     fixture = error_record(RuntimeError("unused"), "B", task, 1)
