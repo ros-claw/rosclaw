@@ -360,6 +360,7 @@ def test_late_heartbeat_cannot_revive_action_between_watchdog_ticks() -> None:
     )
     service = DaemonControlPlane(runtime=runtime)
     service._watchdog.interval_sec = 10.0
+    service._safety_watchdog.interval_sec = 10.0
     peer = PeerCredentials(pid=11, uid=os.geteuid(), gid=os.getegid())
     action = _action("action-late-heartbeat")
     service.start()
@@ -373,7 +374,7 @@ def test_late_heartbeat_cannot_revive_action_between_watchdog_ticks() -> None:
         assert expired.value.code == "ACTION_LEASE_EXPIRED"
         current = service.get_action_status(action.action_id, peer)["action_lease"]
         assert current["expires_at"] == submitted["action_lease"]["expires_at"]
-        service._watchdog_tick()
+        service._watchdog_stop_tick()
         assert runtime.emergency_stop_latched is True
         release.set()
         status = _wait_state(service, action.action_id, peer, "FINISHED")
@@ -392,6 +393,7 @@ def test_renewal_that_discovers_session_expiry_applies_orphan_policy() -> None:
     )
     service = DaemonControlPlane(runtime=runtime)
     service._watchdog.interval_sec = 10.0
+    service._safety_watchdog.interval_sec = 10.0
     peer = PeerCredentials(pid=11, uid=os.geteuid(), gid=os.getegid())
     action = _action("action-lost-session-renewal", ttl_ms=2_000)
     service.start()

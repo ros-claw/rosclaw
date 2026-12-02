@@ -167,6 +167,7 @@ class RosclawDaemon:
             if listener is not None:
                 with contextlib.suppress(OSError):
                     listener.close()
+        self.service.close()
         current = threading.current_thread()
         if self._accept_thread is not None and self._accept_thread is not current:
             self._accept_thread.join(timeout=2.0)
@@ -175,7 +176,6 @@ class RosclawDaemon:
         for thread in client_threads:
             if thread is not current:
                 thread.join(timeout=self.request_timeout_sec + 1.0)
-        self.service.close()
         self._unlink_owned_socket()
 
     def _prepare_socket_path(self, group_id: int | None) -> None:

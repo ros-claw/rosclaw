@@ -248,6 +248,16 @@ class SessionManager:
                     expired.append(session)
         return expired
 
+    def is_live(self, session_id: str, *, now_monotonic: float) -> bool:
+        """Read liveness for an already admitted action without expiring its session."""
+        with self._lock:
+            session = self._sessions.get(session_id)
+            return (
+                session is not None
+                and session.state is SessionState.ACTIVE
+                and now_monotonic < session.expires_monotonic
+            )
+
     def get_session(self, session_id: str, peer: PeerCredentials) -> AgentSession:
         with self._lock:
             session = self._get(session_id)
