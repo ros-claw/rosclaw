@@ -282,6 +282,7 @@ class DaemonControlPlane:
         capability_scope: list[str],
         ttl_ms: int,
         peer: PeerCredentials,
+        creation_id: str | None = None,
     ) -> dict[str, Any]:
         self._require_running()
         try:
@@ -293,11 +294,15 @@ class DaemonControlPlane:
                 capability_scope=capability_scope,
                 ttl_ms=ttl_ms,
                 peer=peer,
+                creation_id=creation_id,
             )
         except SessionError as exc:
             raise ControlPlaneError(exc.code, exc.message) from exc
         self._append_session_event("SESSION_CREATED", session)
-        return {"session": session.to_dict()}
+        result: dict[str, Any] = {"session": session.to_dict()}
+        if creation_id is not None:
+            result["session_created_by_request"] = session.creation_id == creation_id
+        return result
 
     def create_operator_proposal(
         self,
@@ -904,10 +909,13 @@ class DaemonControlPlane:
         peer: PeerCredentials,
         *,
         reason: str = "client_closed",
+        creation_id: str | None = None,
     ) -> dict[str, Any]:
         self._require_running()
         try:
-            session = self.sessions.close_session(session_id, peer, reason=reason)
+            session = self.sessions.close_session(
+                session_id, peer, reason=reason, creation_id=creation_id
+            )
         except SessionError as exc:
             raise ControlPlaneError(exc.code, exc.message) from exc
         self._handle_lost_session(session)

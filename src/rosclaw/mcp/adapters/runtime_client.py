@@ -14,6 +14,7 @@ from typing import Any, NoReturn
 
 from rosclaw.body.registry import BodyRegistryManager
 from rosclaw.body.resolver import BodyResolver
+from rosclaw.daemon.client import DaemonClient, DaemonRequestError
 from rosclaw.firstboot.workspace import get_rosclaw_home
 from rosclaw.mcp.adapters.memory_client import MemoryClient
 from rosclaw.mcp.adapters.practice_client import PracticeClient
@@ -59,8 +60,6 @@ class RuntimeClient:
         self.runtime_profile = runtime_profile or {}
         self.fixture_mode = fixture_mode
         if daemon_client is None:
-            from rosclaw.daemon.client import DaemonClient
-
             daemon_client = DaemonClient()
         self._daemon_client = daemon_client
         self._operator_confirm = operator_confirm
@@ -771,13 +770,19 @@ class RuntimeClient:
             timeout_sec=timeout_sec,
         )
         managed_session = action.session_id == action.action_id
-        session_created = False
+        creation_id = (
+            uuid.uuid4().hex
+            if managed_session and isinstance(self._daemon_client, DaemonClient)
+            else None
+        )
+        # The daemon may commit creation before its reply reaches this client.
+        cleanup_due = creation_id is not None
         try:
             session_ttl_ms = min(
                 3_600_000,
                 max(60_000, int((float(timeout_sec) + 30.0) * 1000)),
             )
-            await asyncio.to_thread(
+            session = await asyncio.to_thread(
                 self._daemon_client.create_session,
                 session_id=action.session_id,
                 actor_id=action.actor_id,
@@ -785,8 +790,11 @@ class RuntimeClient:
                 body_scope=[action.body_id],
                 capability_scope=[action.capability_id],
                 ttl_ms=session_ttl_ms,
+                **({"creation_id": creation_id} if creation_id is not None else {}),
             )
-            session_created = True
+            cleanup_due = managed_session and (
+                creation_id is None or session.get("session_created_by_request") is True
+            )
             ticket = await asyncio.to_thread(self._daemon_client.request_action, action)
             result = ticket
             if wait_timeout_sec > 0:
@@ -796,61 +804,49 @@ class RuntimeClient:
                     timeout_sec=wait_timeout_sec,
                 )
         except asyncio.CancelledError:
-            # Cancelling to_thread does not stop its synchronous lease-renewal
-            # wait. Close only the ephemeral Session owned by this call; the
-            # daemon applies its existing orphan policy to the exact action.
-            # MCP runs inside AnyIO scopes, so shield this bounded RPC cleanup
-            # from that scope's repeated cancellation. Never invent a receipt.
-            if session_created and managed_session:
-                from anyio import CancelScope
-
-                with CancelScope(shield=True):
-                    try:
-                        await asyncio.shield(
-                            asyncio.to_thread(
-                                self._daemon_client.close_session,
-                                action.session_id,
-                                reason="request_action_cancelled",
-                            )
-                        )
-                    except Exception as cleanup_exc:  # noqa: BLE001
-                        logger.warning(
-                            "Could not close cancelled action session %s: %s",
-                            action.session_id,
-                            cleanup_exc,
-                        )
+            if cleanup_due:
+                await self._close_request_session(
+                    action.session_id, "request_action_cancelled", creation_id
+                )
             raise
         except MCPError:
             raise
         except Exception as exc:  # noqa: BLE001
-            if session_created and managed_session:
-                try:
-                    await asyncio.to_thread(
-                        self._daemon_client.close_session,
-                        action.session_id,
-                        reason="request_action_failed",
-                    )
-                except Exception as cleanup_exc:  # noqa: BLE001
-                    logger.warning(
-                        "Could not close failed action session %s: %s",
-                        action.session_id,
-                        cleanup_exc,
-                    )
+            if cleanup_due and getattr(exc, "code", None) != "DAEMON_UPGRADE_REQUIRED":
+                await self._close_request_session(
+                    action.session_id, "request_action_failed", creation_id
+                )
             self._raise_daemon_error("request_action", exc)
-        if managed_session and result.get("state") in {"FINISHED", "CANCELLED"}:
-            try:
-                await asyncio.to_thread(
-                    self._daemon_client.close_session,
-                    action.session_id,
-                    reason="action_finished",
-                )
-            except Exception as exc:  # noqa: BLE001
-                logger.warning(
-                    "Could not close terminal action session %s: %s",
-                    action.session_id,
-                    exc,
-                )
+        if cleanup_due and result.get("state") in {"FINISHED", "CANCELLED"}:
+            await self._close_request_session(action.session_id, "action_finished", creation_id)
         return self._action_result_metadata(result, mode.value)
+
+    async def _close_request_session(
+        self, session_id: str, reason: str, creation_id: str | None
+    ) -> None:
+        from anyio import CancelScope
+
+        # A create running in a thread may still reach the daemon after cancellation.
+        with CancelScope(shield=True):
+            try:
+                if creation_id is None:
+                    close = asyncio.to_thread(
+                        self._daemon_client.close_session, session_id, reason=reason
+                    )
+                else:
+                    close = asyncio.to_thread(
+                        self._daemon_client.close_owned_session,
+                        session_id,
+                        creation_id=creation_id,
+                        reason=reason,
+                    )
+                await asyncio.shield(close)
+            except Exception as exc:  # noqa: BLE001
+                if not isinstance(exc, DaemonRequestError) or exc.code not in {
+                    "SESSION_NOT_FOUND",
+                    "SESSION_CREATION_MISMATCH",
+                }:
+                    logger.warning("Could not close request Session %s: %s", session_id, exc)
 
     def prepare_operator_action(
         self,

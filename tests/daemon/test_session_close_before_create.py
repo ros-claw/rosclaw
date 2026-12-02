@@ -12,7 +12,7 @@ from rosclaw.daemon.session_manager import SessionError, SessionManager
 pytest_plugins = ("tests.daemon.test_server",)
 
 
-def create(manager, peer, session_id="late-session"):
+def create(manager, peer, session_id="late-session", **options):
     return manager.create_session(
         session_id=session_id,
         actor_id="fixture-owner",
@@ -21,6 +21,7 @@ def create(manager, peer, session_id="late-session"):
         capability_scope=["fixture.action"],
         ttl_ms=1000,
         peer=peer,
+        **options,
     )
 
 
@@ -64,6 +65,29 @@ def test_other_ids_and_existing_close_keep_original_contract():
     with pytest.raises(SessionError) as terminal:
         create(manager, peer, "another-session")
     assert terminal.value.code == "SESSION_ID_CONFLICT"
+
+
+def test_scoped_close_revokes_only_the_matching_attempt_and_checks_unix_owner():
+    manager = SessionManager()
+    peer = PeerCredentials(pid=11, uid=1001, gid=1001)
+    other = PeerCredentials(pid=12, uid=1002, gid=1002)
+    with pytest.raises(SessionError) as absent:
+        manager.close_session("late-session", peer, creation_id="first-attempt")
+    assert absent.value.code == "SESSION_NOT_FOUND"
+    with pytest.raises(SessionError) as revoked:
+        create(manager, peer, creation_id="first-attempt")
+    assert revoked.value.code == "SESSION_CREATION_REVOKED"
+
+    session = create(manager, peer, creation_id="second-attempt")
+    assert "creation_id" not in session.to_dict()
+    with pytest.raises(SessionError) as foreign:
+        manager.close_session("late-session", other, creation_id="second-attempt")
+    assert foreign.value.code == "SESSION_OWNERSHIP_MISMATCH"
+    with pytest.raises(SessionError) as collision:
+        manager.close_session("late-session", peer, creation_id="first-attempt")
+    assert collision.value.code == "SESSION_CREATION_MISMATCH"
+    assert session.state.value == "ACTIVE"
+    assert manager.close_session("late-session", peer, creation_id="second-attempt").state.value == "CLOSED"
 
 
 def test_actual_uds_cleanup_precedes_delayed_creation(daemon_client, monkeypatch):

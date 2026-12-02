@@ -223,18 +223,31 @@ class DaemonClient:
         body_scope: list[str],
         capability_scope: list[str],
         ttl_ms: int = 10_000,
+        creation_id: str | None = None,
     ) -> dict[str, Any]:
-        return self.call(
-            "session.create",
-            {
-                "session_id": session_id,
-                "actor_id": actor_id,
-                "agent_framework": agent_framework,
-                "body_scope": body_scope,
-                "capability_scope": capability_scope,
-                "ttl_ms": ttl_ms,
-            },
-        )
+        params = {
+            "session_id": session_id,
+            "actor_id": actor_id,
+            "agent_framework": agent_framework,
+            "body_scope": body_scope,
+            "capability_scope": capability_scope,
+            "ttl_ms": ttl_ms,
+        }
+        if creation_id is None:
+            return self.call("session.create", params)
+        params["creation_id"] = creation_id
+        try:
+            result = self.call("session.create_owned", params)
+        except DaemonRequestError as exc:
+            if exc.code != "METHOD_NOT_ALLOWED":
+                raise
+            raise DaemonRequestError(
+                "DAEMON_UPGRADE_REQUIRED",
+                "Upgrade rosclawd to the same release as the MCP client for owned Session creation",
+            ) from exc
+        if not isinstance(result.get("session_created_by_request"), bool):
+            raise DaemonRequestError("INVALID_RESPONSE", "Missing Session creation ownership acknowledgement")
+        return result
 
     def heartbeat_session(self, session_id: str) -> dict[str, Any]:
         return self.call("session.heartbeat", {"session_id": session_id})
@@ -244,6 +257,15 @@ class DaemonClient:
 
     def close_session(self, session_id: str, *, reason: str = "client_closed") -> dict[str, Any]:
         return self.call("session.close", {"session_id": session_id, "reason": reason})
+
+    def close_owned_session(
+        self, session_id: str, *, creation_id: str, reason: str
+    ) -> dict[str, Any]:
+        """Close only the Session admitted by this creation attempt."""
+        return self.call(
+            "session.close_owned",
+            {"session_id": session_id, "creation_id": creation_id, "reason": reason},
+        )
 
     def renew_action_lease(self, action_id: str, session_id: str) -> dict[str, Any]:
         return self.call(
