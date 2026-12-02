@@ -24,7 +24,8 @@ services:
         no_proxy: ${ROSCLAW_DOCKER_BUILD_NO_PROXY:-}
     image: rosclaw/ros2-humble-bridge:latest
     container_name: ${ROSBRIDGE_CONTAINER_NAME:-rosclaw-ros2-humble-bridge}
-    command: ["turtlesim"]
+    # Keep the same WebSocket responsive to cancel_action_goal during execution.
+    command: ["turtlesim", "send_action_goals_in_new_thread:=true"]
     ports:
       - "${ROSBRIDGE_HOST_PORT:-9090}:9090"
     networks:
