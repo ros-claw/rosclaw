@@ -17,6 +17,8 @@ import {
 import { resourcePolicy, trustFilterContextFiles } from "../../extension/resource-policy.js";
 import { verifyBundledSkills } from "../../extension/bundled-skills.js";
 import { createSharedModelRuntime } from "./pi-model-runtime.js";
+import { ModelRequestAdmission } from "./model-request-admission.js";
+import type { ModelRequestAdmissionPolicy } from "../../native/model-request-policy.js";
 import { filterModelTools, MODEL_TOOL_NAMES } from "../../tools/surface.js";
 import { buildWorkspacePackTools } from "../../tools/workspace-pack.js";
 import { buildProcessTools } from "../../tools/process-tools.js";
@@ -50,6 +52,7 @@ export interface RosclawRuntimeOptions {
 	rosclawHome: string;
 	profile: "developer" | "robot";
 	version: string;
+	modelRequestAdmission?: ModelRequestAdmissionPolicy;
 	missionId?: string;
 	/** NA-FIX-2：--resume/--continue 打开的既有 session（否则新建）。 */
 	sessionManager?: import("@earendil-works/pi-coding-agent").SessionManager;
@@ -96,6 +99,8 @@ export async function createRosclawRuntime(
 		throw new Error("NATIVE_TRANSCRIPT_PATCH_REQUIRED");
 	}
 	const writer = options.transcriptWriter ?? new TranscriptWriter();
+	const admission = options.modelRequestAdmission === undefined
+		? undefined : new ModelRequestAdmission(options.modelRequestAdmission);
 	let operationWatcher: import("../../native/operation-watcher.js").OperationWatcher | undefined;
 	const active = new ActiveSessionContext({
 		sessionId: "",
@@ -134,6 +139,11 @@ export async function createRosclawRuntime(
 	// 覆盖）。
 	const locale = new LocaleManager(agentDir);
 	const settingsManager = SettingsManager.create(options.cwd, agentDir);
+	if (admission) {
+		// Runtime configuration only. Leave the operator's settings file alone.
+		const retrySettings = settingsManager.getRetrySettings.bind(settingsManager);
+		settingsManager.getRetrySettings = () => ({ ...retrySettings(), enabled: false, maxRetries: 0 });
+	}
 	// P1-1：raw reasoning 默认不显示（live + resumed history 同策；
 	// debug 可在 /settings 手动打开）。
 	settingsManager.setHideThinkingBlock(true);
@@ -326,6 +336,10 @@ export async function createRosclawRuntime(
 				// 物化名），customTools 仍经 filterModelTools 过滤。
 				customTools,
 			});
+			if (admission) {
+				const agent = result.session.agent;
+				agent.streamFunction = admission.wrap(agent.streamFunction.bind(agent));
+			}
 			lateSession.session = result.session;
 			return {
 				...result,

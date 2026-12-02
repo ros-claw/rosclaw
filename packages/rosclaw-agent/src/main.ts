@@ -13,6 +13,7 @@
 // 一律关闭（host_managed：只有 ROSClaw signed release 能升级本产物，
 // 内部 harness 不得自行更新）。同样必须在 pi 模块加载前设定。
 import { VERSION } from "./version.js";
+import { parseModelRequestAdmission } from "./native/model-request-policy.js";
 
 process.env.PI_SKIP_VERSION_CHECK = "1";
 
@@ -103,6 +104,8 @@ async function main(): Promise<number> {
 		profile, initialMessage, print, probe, deepProbe, missionId, workspace,
 		resumeSessionId, resumeSessionPath, browseSessions, continueLast,
 	} = parseArgs(process.argv.slice(2));
+	const modelRequestAdmission = parseModelRequestAdmission(process.env.ROSCLAW_NATIVE_MODEL_REQUEST_ADMISSION);
+	if (probe && modelRequestAdmission) throw new Error("MODEL_REQUEST_ADMISSION_SESSION_REQUIRED");
 	// PR-HP2：Pi SDK 调用全部经 harness/pi/ 帮助函数——本文件不再
 	// 直接引用 Pi 包。
 	const {
@@ -205,6 +208,7 @@ async function main(): Promise<number> {
 			rosclawHome,
 			profile,
 			version: VERSION,
+			...(modelRequestAdmission ? { modelRequestAdmission } : {}),
 			workspaceStore,
 			transcriptWriter,
 			workspaceAutoBound: startupWs.auto,
