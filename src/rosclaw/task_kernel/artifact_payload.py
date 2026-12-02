@@ -35,9 +35,7 @@ def _directory(path: Path, *, create: bool = False):
             if create:
                 with suppress(FileExistsError):
                     os.mkdir(part, dir_fd=descriptor)
-            child = os.open(
-                part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=descriptor
-            )
+            child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=descriptor)
             os.close(descriptor)
             descriptor = child
         yield descriptor
@@ -47,9 +45,7 @@ def _directory(path: Path, *, create: bool = False):
 
 def read_regular_file(path: Path, *, size_bytes: int | None = None) -> bytes:
     with _directory(path.parent) as directory:
-        fd = os.open(
-            path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory
-        )
+        fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
         with os.fdopen(fd, "rb") as handle:
             before = os.fstat(handle.fileno())
             if not stat.S_ISREG(before.st_mode):
@@ -60,7 +56,8 @@ def read_regular_file(path: Path, *, size_bytes: int | None = None) -> bytes:
             content = handle.read(expected + 1)
             after = os.fstat(handle.fileno())
             if len(content) != expected or (before.st_mtime_ns, before.st_ctime_ns) != (
-                after.st_mtime_ns, after.st_ctime_ns
+                after.st_mtime_ns,
+                after.st_ctime_ns,
             ):
                 raise ValueError("ARTIFACT_PAYLOAD_CHANGED")
     return content
@@ -76,6 +73,11 @@ def read_artifact_payload(path: Path, sha256: str, size_bytes: int | None) -> by
     return content
 
 
+def sync_directory(path: Path) -> None:
+    with _directory(path) as descriptor:
+        os.fsync(descriptor)
+
+
 def write_snapshot(home: Path, name: str, content: bytes) -> Path:
     directory = Path(tempfile.mkdtemp(prefix="artifact-", dir=home.resolve()))
     snapshot = directory / name
@@ -85,6 +87,8 @@ def write_snapshot(home: Path, name: str, content: bytes) -> Path:
             handle.flush()
             os.fchmod(handle.fileno(), 0o400)
             os.fsync(handle.fileno())
+        sync_directory(directory)
+        sync_directory(directory.parent)
     except OSError:
         snapshot.unlink(missing_ok=True)
         directory.rmdir()

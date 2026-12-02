@@ -53,7 +53,7 @@ class _WriteAndDoneFake:
         if has_tool_result:
             call_id = str(messages[-1].get("tool_call_id", ""))
             nxt = {
-                "call_write": ("call_art", "rosclaw_deliver", {"path": "note.txt"}),
+                "call_write": ("call_art", "rosclaw_deliver", {"path": "note.txt", "role": "report"}),
             }.get(call_id)
             if nxt is not None:
                 frames = _tool_call_frames(nxt[0], nxt[1], json.dumps(nxt[2]))
@@ -175,18 +175,22 @@ class TestSingleWorkspace:
                     f"任务 workspace 与实际工作目录分裂: {task[1]} != {workdir}"
                 )
                 rows = db.execute(
-                    "SELECT task_id, revision, path, media_type, sha256, size_bytes, metadata_json "
+                    "SELECT task_id, revision, path, media_type, sha256, size_bytes, metadata_json, producer "
                     "FROM artifacts WHERE task_id=?",
                     (task[2],),
                 ).fetchall()
                 assert len(rows) == 1, rows
-                task_id, revision, stored_path, media_type, digest, size, raw_metadata = rows[0]
+                task_id, revision, stored_path, media_type, digest, size, raw_metadata, producer = rows[0]
                 assert task_id == task[2] and revision == task[3] == 1
                 assert media_type == "application/octet-stream"
+                assert producer == "model:rosclaw_artifact_register"
                 metadata = json.loads(raw_metadata)
                 source = (workdir / "note.txt").resolve(strict=True)
                 assert metadata["source_path"] == str(source)
                 assert metadata["payload_storage"] == "owned_snapshot_v1"
+                assert metadata["role"] == "report"
+                assert metadata["evidence_tier"] == "EXPERIMENTAL"
+                assert "captured_sha256" not in metadata
                 payload = Path(stored_path)
                 assert payload == payload.resolve(strict=True)
                 assert payload.parent.parent == home.resolve(strict=True)

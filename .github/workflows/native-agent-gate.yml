@@ -85,6 +85,28 @@ jobs:
         run: |
           .venv/bin/python -m pytest tests/agentd/test_product_journey.py tests/agentd/test_hf5_4_action_result_ui.py tests/agentd/test_h4_verifier_live.py -q --tb=short \
             --junitxml=/tmp/junit-journey.xml
+      - name: Test Native continuation, delivery, and shutdown with the built package
+        env:
+          ROSCLAW_AGENT_ENTRY: ${{ github.workspace }}/packages/rosclaw-agent/dist/src/main.js
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y fd-find
+          mkdir -p "$RUNNER_TEMP/native-test-bin"
+          ln -s "$(command -v fdfind)" "$RUNNER_TEMP/native-test-bin/fd"
+          export PATH="$RUNNER_TEMP/native-test-bin:$PATH"
+          test -f "$ROSCLAW_AGENT_ENTRY"
+          .venv/bin/python -m pytest -q --tb=short --junitxml=/tmp/junit-native-regressions.xml \
+            tests/agentd/test_n1_single_workspace.py \
+            tests/agentd/test_h8_tui_journey.py \
+            tests/agentd/test_p1a4_compact_journey.py \
+            tests/agentd/test_native_interactive_shutdown.py
+          .venv/bin/python - <<'PY'
+          from xml.etree import ElementTree
+
+          suites = ElementTree.parse("/tmp/junit-native-regressions.xml").getroot()
+          tests = suites.findall(".//testcase")
+          assert tests and all(test.find("skipped") is None for test in tests)
+          PY
       # 六审 §9.2.4：publishable 证据先 curate 成单份（pytest-0/
       # pytest-current/test_*0/test_*current 的 glob 会把同一 PTY 日志
       # 打包多份）。
