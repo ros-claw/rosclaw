@@ -162,6 +162,20 @@ class OperatorBroker:
             return None
         return self._mint_grant(request, principal)
 
+    def mark_daemon_admitted(self, request_id: str, *, principal: str, decided_at: str) -> bool:
+        """Record verified daemon admission as history without minting a grant."""
+        updated = self._conn.execute(
+            "UPDATE operator_requests SET status = 'APPROVED', decided_by = ?, decided_at = ? "
+            "WHERE request_id = ? AND status IN ('PENDING', 'EXPIRED')",
+            (principal, decided_at, request_id),
+        )
+        if updated.rowcount == 1:
+            return True
+        request = self.get_request(request_id)
+        if request is None or request.status is not ApprovalStatus.APPROVED:
+            raise ValidationError(f"request {request_id!r} cannot be reconciled as approved")
+        return False
+
     def cancel_request(self, request_id: str, *, principal: str) -> None:
         """WP-P0-7（总纲 §7.4）：取消传播——撤销未消费的审批请求。
         仅 PENDING 可撤销；取消是终态（不产 grant、不可再决定）。"""

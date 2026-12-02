@@ -919,6 +919,69 @@ def test_emergency_stop_uses_daemon_driver_even_if_async_subsystems_are_absent(
     assert receipt["requested_source"] == "test"
 
 
+def test_explicit_stop_receipt_survives_reopening_the_daemon_ledger(tmp_path: Path) -> None:
+    database = tmp_path / "ledger.sqlite3"
+    key = tmp_path / "ledger.key"
+    peer = PeerCredentials(pid=os.getpid(), uid=os.geteuid(), gid=os.getegid())
+    with DaemonLedger(database, key_path=key) as ledger:
+        service = DaemonControlPlane(runtime=_runtime(), ledger=ledger)
+        service.start()
+        try:
+            receipt = service.emergency_stop(
+                "operator stop", source="test", timeout_sec=0.1, peer=peer
+            )
+            assert receipt["ledger_recorded"] is True
+        finally:
+            service.close()
+
+    with DaemonLedger(database, key_path=key) as ledger:
+        events = ledger.events(entity_kind="EMERGENCY_STOP", entity_id=receipt["request_id"])
+    assert len(events) == 1
+    assert events[0].event_type == "EMERGENCY_STOP_RECEIPT"
+    assert events[0].payload["source"].endswith("/test")
+    assert events[0].payload["receipt"]["authenticated_peer"] == peer.to_dict()
+    assert events[0].payload["receipt"]["physical_stop_observed"] is False
+
+
+def test_stop_reaches_driver_when_recording_its_receipt_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    delivered = threading.Event()
+
+    class Driver:
+        def emergency_stop(self) -> dict[str, Any]:
+            delivered.set()
+            return {"acknowledged": True, "physical_stop_observed": False}
+
+    runtime = _runtime()
+    runtime.register_driver("stop-fixture", Driver())
+    peer = PeerCredentials(pid=os.getpid(), uid=os.geteuid(), gid=os.getegid())
+    with DaemonLedger(tmp_path / "ledger.sqlite3", key_path=tmp_path / "ledger.key") as ledger:
+        service = DaemonControlPlane(runtime=runtime, ledger=ledger)
+        service.start()
+        original_append = ledger.append
+
+        def fail_stop_write(event_type, **kwargs):
+            if event_type == "EMERGENCY_STOP_RECEIPT":
+                assert delivered.is_set()
+                raise LedgerError("fixture disk full")
+            return original_append(event_type, **kwargs)
+
+        monkeypatch.setattr(ledger, "append", fail_stop_write)
+        try:
+            receipt = service.emergency_stop(
+                "operator stop", source="test", timeout_sec=0.1, peer=peer
+            )
+            assert receipt["ledger_recorded"] is False
+            assert receipt["driver_acknowledged"] is True
+            assert receipt["physical_stop_observed"] is False
+            status = service.get_runtime_status(peer)
+            assert status["emergency_stop_latched"] is True
+            assert status["ledger"]["write_failed"] is True
+        finally:
+            service.close()
+
+
 def test_unexpected_executor_failure_produces_terminal_failure_receipt(
     daemon_client: tuple[DaemonClient, Runtime, PermitAuthority, RosclawDaemon],
     monkeypatch: pytest.MonkeyPatch,
@@ -1346,6 +1409,57 @@ def test_queue_rejection_does_not_evict_retained_action_evidence(
         daemon.stop()
 
 
+def test_owner_cancel_reports_request_before_active_action_is_terminal(tmp_path: Path) -> None:
+    running = threading.Event()
+    release = threading.Event()
+    requested = []
+    action = _shadow_action(action_id="action-active-cancel")
+    owner = PeerCredentials(pid=101, uid=os.geteuid(), gid=os.getegid())
+    outsider = PeerCredentials(pid=102, uid=os.geteuid() + 1, gid=os.getegid())
+
+    class Executor:
+        def __call__(self, envelope: ActionEnvelope) -> ActionExecutionResult:
+            running.set()
+            assert release.wait(3.0)
+            return ActionExecutionResult(
+                final_state=ActionState.CANCELLED,
+                evidence_level=EvidenceLevel.REQUESTED,
+            )
+
+        def request_cancel(self, action_id: str) -> bool:
+            requested.append(action_id)
+            return action_id == action.action_id
+
+    runtime = _runtime()
+    runtime.action_gateway.register_executor(action.capability_id, ExecutionMode.SHADOW, Executor())
+    database = tmp_path / "ledger.sqlite3"
+    key = tmp_path / "ledger.key"
+    with DaemonLedger(database, key_path=key) as ledger:
+        service = DaemonControlPlane(runtime=runtime, ledger=ledger)
+        service.start()
+        try:
+            service.request_action(action, owner)
+            assert running.wait(2.0)
+            with pytest.raises(ControlPlaneError) as denied:
+                service.cancel_action(action.action_id, outsider)
+            assert denied.value.code == "ACTION_OWNERSHIP_MISMATCH"
+            pending = service.cancel_action(action.action_id, owner)
+            assert pending["cancel_requested"] is True
+            assert pending["cancelled"] is False
+            assert pending["state"] == "RUNNING"
+            assert service.cancel_action(action.action_id, owner) == pending
+            assert requested == [action.action_id]
+            assert service.get_action_status(action.action_id, owner)["cancel_requested"] is True
+        finally:
+            release.set()
+            service.close()
+        restored = service._load_persisted_job(action.action_id)
+
+    assert restored is not None
+    assert restored.to_dict()["cancel_requested"] is True
+    assert restored.to_dict()["final_state"] == "CANCELLED"
+
+
 def test_real_action_history_fails_closed_instead_of_reusing_action_ids(
     tmp_path: Path,
 ) -> None:
@@ -1547,3 +1661,275 @@ def test_daemon_refuses_to_replace_non_socket_paths(tmp_path: Path, kind: str) -
         daemon.start()
 
     assert socket_path.exists()
+
+
+def test_stop_reaches_driver_while_daemon_state_lock_and_event_listener_are_blocked(
+    daemon_client: tuple[DaemonClient, Runtime, PermitAuthority, RosclawDaemon],
+) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    client, runtime, _, daemon = daemon_client
+    stop_delivered = threading.Event()
+    release_listener = threading.Event()
+
+    class Driver:
+        def emergency_stop(self) -> dict[str, Any]:
+            stop_delivered.set()
+            return {"acknowledged": True, "physical_stop_observed": False}
+
+    def slow_listener(_event):
+        release_listener.wait(2)
+
+    runtime.register_driver("stop-fixture", Driver())
+    runtime.event_bus.subscribe("robot.emergency_stop", slow_listener)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with daemon.service._lock:
+            response = pool.submit(client.emergency_stop, "operator halt")
+            try:
+                assert stop_delivered.wait(0.6)
+            finally:
+                release_listener.set()
+        receipt = response.result(timeout=2)
+    assert receipt["driver_acknowledged"] is True
+    assert receipt["physical_stop_observed"] is False
+
+
+@pytest.mark.parametrize("source", ["shutdown", "disarm", "worker_generation", "watchdog"])
+def test_automatic_stop_precedes_blocked_state_and_ledger_and_is_durable(
+    tmp_path: Path, source: str
+) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    delivered = threading.Event()
+    release_action = threading.Event()
+    action_started = threading.Event()
+
+    class Driver:
+        def emergency_stop(self) -> dict[str, Any]:
+            delivered.set()
+            return {"acknowledged": True, "physical_stop_observed": False}
+
+    def execute(_action: ActionEnvelope) -> ActionExecutionResult:
+        action_started.set()
+        assert release_action.wait(5)
+        return ActionExecutionResult(
+            final_state=ActionState.COMPLETED, evidence_level=EvidenceLevel.TASK_VERIFIED
+        )
+
+    runtime = _runtime()
+    runtime.register_driver("stop-fixture", Driver())
+    peer = PeerCredentials(pid=os.getpid(), uid=os.geteuid(), gid=os.getegid())
+    database = tmp_path / "ledger.sqlite3"
+    with DaemonLedger(database) as ledger, ThreadPoolExecutor(max_workers=1) as pool:
+        service = DaemonControlPlane(runtime=runtime, ledger=ledger)
+        daemon = RosclawDaemon(service=service, socket_path=tmp_path / "run" / "d.sock")
+        daemon.start()
+        service.arm_runtime("fixture", peer)
+        try:
+            if source == "watchdog":
+                action = _shadow_action(action_id="watchdog-stop-fixture")
+                action.lease_ttl_ms = 250
+                action.renew_interval_ms = 100
+                runtime.action_gateway.register_executor(
+                    action.capability_id, ExecutionMode.SHADOW, execute
+                )
+                service.request_action(action, peer)
+                assert action_started.wait(2)
+
+            with service._lock, ledger._lock:
+                future = None
+                if source == "shutdown":
+                    future = pool.submit(daemon.stop)
+                elif source == "disarm":
+                    future = pool.submit(service.disarm_runtime, "fixture", peer)
+                elif source == "worker_generation":
+                    future = pool.submit(
+                        service._on_worker_generation_change,
+                        "worker",
+                        "generation-1",
+                        "generation-2",
+                    )
+                assert delivered.wait(0.8), f"{source} waited for the daemon state or ledger lock"
+
+            if future is not None:
+                future.result(timeout=2)
+            if source == "watchdog":
+                release_action.set()
+                deadline = time.monotonic() + 2
+                while time.monotonic() < deadline:
+                    status = service.get_action_status(action.action_id, peer)
+                    if status["state"] == "FINISHED":
+                        break
+                    time.sleep(0.01)
+                else:
+                    pytest.fail("watchdog action did not finish")
+                assert status["receipt"]["final_state"] == "TIMED_OUT"
+                assert status["receipt"]["safety_stop"]["driver_acknowledged"] is True
+        finally:
+            release_action.set()
+            daemon.stop()
+
+    with DaemonLedger(database) as ledger:
+        events = [
+            event
+            for event in ledger.events(entity_kind="EMERGENCY_STOP")
+            if event.payload["source"] == f"rosclawd.{source}"
+        ]
+    assert len(events) == 1
+    assert events[0].event_type == "EMERGENCY_STOP_RECEIPT"
+    assert events[0].entity_id == events[0].payload["receipt"]["request_id"]
+    assert events[0].payload["receipt"]["driver_acknowledged"] is True
+    assert events[0].payload["receipt"]["physical_stop_observed"] is False
+
+
+def test_worker_generation_stop_precedes_a_slow_permit_revocation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    delivered = threading.Event()
+    revoking = threading.Event()
+    release_revoke = threading.Event()
+
+    class Driver:
+        def emergency_stop(self) -> dict[str, Any]:
+            delivered.set()
+            return {"acknowledged": True, "physical_stop_observed": False}
+
+    runtime = _runtime()
+    runtime.register_driver("stop-fixture", Driver())
+    database = tmp_path / "ledger.sqlite3"
+    with DaemonLedger(database) as ledger, ThreadPoolExecutor(max_workers=1) as pool:
+        service = DaemonControlPlane(runtime=runtime, ledger=ledger)
+        service.start()
+        action = _real_action(action_id="generation-action", approval_id="generation-permit")
+        service.permits.register(
+            ExecutionPermit(
+                permit_id="generation-permit",
+                principal_id="operator-1",
+                peer_uid=os.geteuid(),
+                body_id=action.body_id,
+                body_snapshot_hash=action.body_snapshot_hash,
+                capabilities=(action.capability_id,),
+                action_intent_hash=action_intent_hash(action),
+                expires_at=datetime.now(UTC) + timedelta(minutes=1),
+                max_uses=1,
+            )
+        )
+        original_append = ledger.append
+
+        def slow_append(event_type, **kwargs):
+            if event_type == "PERMIT_REVOKED":
+                revoking.set()
+                assert release_revoke.wait(3)
+            return original_append(event_type, **kwargs)
+
+        monkeypatch.setattr(ledger, "append", slow_append)
+        try:
+            change = pool.submit(
+                service._on_worker_generation_change, "worker", "generation-1", "generation-2"
+            )
+            try:
+                assert revoking.wait(1)
+                assert delivered.is_set(), "worker stop waited for permit revocation"
+            finally:
+                release_revoke.set()
+            change.result(timeout=2)
+        finally:
+            service.close()
+
+    with DaemonLedger(database) as ledger:
+        stop = next(
+            event
+            for event in ledger.events(entity_kind="EMERGENCY_STOP")
+            if event.payload["source"] == "rosclawd.worker_generation"
+        )
+        revoke = next(
+            event
+            for event in ledger.events(entity_kind="PERMIT", entity_id="generation-permit")
+            if event.event_type == "PERMIT_REVOKED"
+        )
+    assert stop.sequence < revoke.sequence
+
+
+def test_disarm_blocks_real_dispatch_while_runtime_stop_is_pending(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    entering_stop = threading.Event()
+    release_stop = threading.Event()
+    runtime = _runtime()
+    original_stop = runtime.request_emergency_stop
+
+    def hold_stop(reason, *, source, timeout_sec):
+        if source == "rosclawd.disarm":
+            entering_stop.set()
+            assert release_stop.wait(3)
+        return original_stop(reason, source=source, timeout_sec=timeout_sec)
+
+    dispatched = []
+
+    def execute(action: ActionEnvelope) -> ActionExecutionResult:
+        dispatched.append(action.action_id)
+        return ActionExecutionResult(
+            final_state=ActionState.COMPLETED, evidence_level=EvidenceLevel.DRIVER_CONFIRMED
+        )
+
+    monkeypatch.setattr(runtime, "request_emergency_stop", hold_stop)
+    action = _real_action(action_id="pending-stop-action")
+    runtime.action_gateway.register_executor(action.capability_id, ExecutionMode.REAL, execute)
+    peer = PeerCredentials(pid=os.getpid(), uid=os.geteuid(), gid=os.getegid())
+    with (
+        DaemonLedger(tmp_path / "ledger.sqlite3") as ledger,
+        ThreadPoolExecutor(max_workers=1) as pool,
+    ):
+        service = DaemonControlPlane(runtime=runtime, ledger=ledger)
+        client_daemon = RosclawDaemon(service=service, socket_path=tmp_path / "run" / "d.sock")
+        client_daemon.start()
+        client = DaemonClient(socket_path=client_daemon.socket_path, timeout_sec=2)
+        try:
+            client.create_session(
+                session_id=action.session_id,
+                actor_id=action.actor_id,
+                agent_framework=action.agent_framework,
+                body_scope=[action.body_id],
+                capability_scope=[action.capability_id],
+                ttl_ms=60_000,
+            )
+            client.arm_runtime("fixture")
+            issued = client.issue_execution_permit(
+                action,
+                principal_id="operator-1",
+                target_peer_uid=peer.uid,
+                expires_in_sec=10,
+                reason="fixture",
+            )
+            stop = pool.submit(service.disarm_runtime, "fixture", peer)
+            try:
+                assert entering_stop.wait(1)
+                assert runtime.emergency_stop_latched is False
+                status = client.get_runtime_status()
+                assert status["emergency_stop_latched"] is True
+                assert status["supervision_state"] == "ESTOPPED"
+                with pytest.raises(DaemonRequestError) as arm:
+                    client.arm_runtime("attempt to re-arm during stop")
+                assert arm.value.code == "EMERGENCY_STOP_LATCHED"
+                with pytest.raises(DaemonRequestError) as permit:
+                    client.issue_execution_permit(
+                        action,
+                        principal_id="operator-1",
+                        target_peer_uid=peer.uid,
+                        expires_in_sec=10,
+                        reason="attempt to authorize while stop is pending",
+                    )
+                assert permit.value.code == "EMERGENCY_STOP_LATCHED"
+                submitted = client.request_action(issued["authorized_action"])
+                blocked = client.wait_for_action(submitted["action_id"], timeout_sec=1)["receipt"]
+                assert blocked["final_state"] == "BLOCKED"
+                assert dispatched == []
+            finally:
+                release_stop.set()
+            assert stop.result(timeout=2)["stop_receipt"]["ledger_recorded"] is True
+        finally:
+            client_daemon.stop()

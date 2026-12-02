@@ -125,7 +125,7 @@ class WorkerManager:
         self,
         *,
         monitor_interval_sec: float = 0.05,
-        on_generation_change: Callable[[str, str | None, str], None] | None = None,
+        on_generation_change: Callable[[str, str | None, str | None], None] | None = None,
     ) -> None:
         self.monitor_interval_sec = max(0.01, float(monitor_interval_sec))
         self._on_generation_change = on_generation_change
@@ -362,7 +362,7 @@ class WorkerManager:
                 self._monitor_worker(worker_id)
 
     def _monitor_worker(self, worker_id: str) -> None:
-        generation_change: tuple[str, str | None, str] | None = None
+        generation_change: tuple[str, str | None, str | None] | None = None
         with self._lock:
             worker = self._workers.get(worker_id)
             if worker is None or not worker.desired_running:
@@ -392,11 +392,15 @@ class WorkerManager:
             if not worker.desired_running or self._stop.is_set():
                 return
             worker.process = None
+            old_connection_id = worker.connection_id
             try:
                 generation_change = self._spawn_locked(worker, is_restart=True)
             except WorkerError:
                 worker.state = WorkerState.FAILED
                 worker.desired_running = False
+                worker.connection_id = None
+                if old_connection_id is not None:
+                    generation_change = (worker_id, old_connection_id, None)
         if generation_change is not None:
             self._notify_generation_change(*generation_change)
 
@@ -439,8 +443,9 @@ class WorkerManager:
         self,
         worker_id: str,
         old_connection_id: str | None,
-        new_connection_id: str,
+        new_connection_id: str | None,
     ) -> None:
+        """Report a connection replacement or a loss with no replacement."""
         callback = self._on_generation_change
         if callback is None:
             return

@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import os
+import sqlite3
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -12,9 +14,10 @@ from typing import Any
 
 import pytest
 
+from rosclaw.agentd.operator_socket import operator_call
 from rosclaw.contracts.operator.decision import compute_display_hash
 from rosclaw.core.runtime import Runtime, RuntimeConfig
-from rosclaw.daemon.client import DaemonClient, DaemonRequestError
+from rosclaw.daemon.client import DaemonClient, DaemonRequestError, DaemonResponseLostError
 from rosclaw.daemon.ledger import DaemonLedger, LedgerError
 from rosclaw.daemon.protocol import PeerCredentials
 from rosclaw.daemon.server import RosclawDaemon
@@ -28,6 +31,9 @@ from rosclaw.kernel import (
     ExecutionMode,
     VerificationPolicy,
 )
+from rosclaw.mcp.adapters.runtime_client import RuntimeClient
+from rosclaw.mcp.schemas.common import MCPError
+from rosclaw.operatord.server import OperatorDaemon
 from tests.operator_proof import (
     build_proof,
     decide_via_proof,
@@ -126,16 +132,33 @@ def test_broker_accepts_exact_proposal_without_exposing_challenge_or_permit(
             assert pending[0]["challenge_nonce"]
             identity = make_identity(tmp_path / "operatord")
             register_identity(client, identity)
-            decided = decide_via_proof(
-                client,
-                public["request_id"],
-                identity,
-                "ACCEPT",
-                principal_id="operator-shift-a",
-                channel="operator_cli",
-                reason="Reviewed exact bounded action",
-            )
+            challenge = client.get_operator_challenge(public["request_id"])["challenge"]
+            proof = build_proof(identity, challenge, "ACCEPT")
+            decision_args = {
+                "decision": "ACCEPT",
+                "principal_id": "operator-shift-a",
+                "channel": "operator_cli",
+                "reason": "Reviewed exact bounded action",
+                "proof": proof,
+            }
+            decided = client.decide_operator_proposal(public["request_id"], **decision_args)
             terminal = client.wait_for_action(public["action_id"], timeout_sec=2.0)
+            repeated = client.decide_operator_proposal(public["request_id"], **decision_args)
+            assert repeated["decision_receipt"] == decided["decision_receipt"]
+            assert repeated["action"]["action_id"] == public["action_id"]
+
+            unrelated = client.create_operator_proposal(
+                _action("action-unrelated"),
+                display={"title": "Another proposal"},
+                ttl_sec=60.0,
+            )["proposal"]
+            other_challenge = client.get_operator_challenge(unrelated["request_id"])["challenge"]
+            other_proof = build_proof(identity, other_challenge, "ACCEPT")
+            with pytest.raises(DaemonRequestError) as rejected:
+                client.decide_operator_proposal(
+                    public["request_id"], **{**decision_args, "proof": other_proof}
+                )
+            assert rejected.value.code == "OPERATOR_PROOF_CHALLENGE_MISMATCH"
             proposal_status = client.get_operator_proposal(public["request_id"])
             duplicate = client.create_operator_proposal(
                 proposed_action,
@@ -196,10 +219,13 @@ def test_daemon_challenge_hash_matches_agentd_projected_card_id(tmp_path: Path) 
                 "mission_id": "mission-real",
             },
         )["proposal"]
-        challenge = service.get_operator_challenge(proposal["request_id"], daemon_peer)[
-            "challenge"
-        ]
+        approval = service.get_operator_challenge(proposal["request_id"], daemon_peer)
+        challenge = approval["challenge"]
 
+    assert approval["action_timing"] == {
+        "deadline_at": proposal["deadline_at"],
+        "verification_timeout_sec": 2.0,
+    }
     assert challenge["agent_request_id"] == "appr-agentd-projected-card"
     assert challenge["display_hash"] == compute_display_hash(
         request_id="appr-agentd-projected-card",
@@ -286,9 +312,7 @@ def test_agent_uid_cannot_list_or_decide_operator_proposals(tmp_path: Path) -> N
         # 顺带覆盖"空 proof"与"无 enrollment 抢注不可能"。
         intruder = make_identity(tmp_path / "intruder")
         daemon_peer = PeerCredentials(pid=100, uid=os.geteuid(), gid=os.getegid())
-        challenge = service.get_operator_challenge(proposal["request_id"], daemon_peer)[
-            "challenge"
-        ]
+        challenge = service.get_operator_challenge(proposal["request_id"], daemon_peer)["challenge"]
         with pytest.raises(ControlPlaneError) as denied_decision:
             service.decide_operator_proposal(
                 proposal["request_id"],
@@ -440,6 +464,169 @@ def test_operator_broker_supervises_origin_owned_action_lease(tmp_path: Path) ->
     assert terminal["receipt"]["errors"] == []
 
 
+def test_cancelling_proposal_preserves_preexisting_session(tmp_path: Path) -> None:
+    peer = PeerCredentials(pid=101, uid=os.geteuid(), gid=os.getegid())
+    action = _action("reuse-existing-session")
+    with DaemonLedger(tmp_path / "ledger.sqlite3", key_path=tmp_path / "ledger.key") as ledger:
+        service = DaemonControlPlane(runtime=_runtime(), ledger=ledger)
+        service.start()
+        try:
+            service.create_session(
+                session_id=action.session_id,
+                actor_id=action.actor_id,
+                agent_framework=action.agent_framework,
+                body_scope=[action.body_id],
+                capability_scope=[action.capability_id],
+                ttl_ms=70_000,
+                peer=peer,
+                creation_id="original-session-owner",
+            )
+            created = service.create_operator_proposal(
+                action,
+                display={"title": "Shared session proposal"},
+                ttl_sec=60,
+                peer=peer,
+                session_creation_id="different-creation",
+            )
+            assert created["session_created_by_request"] is False
+            service.cancel_operator_proposal(created["proposal"]["request_id"], peer)
+            assert service.get_session(action.session_id, peer)["session"]["state"] == "ACTIVE"
+        finally:
+            service.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "confirmation_path", ["inline", "deferred", "lost_ack", "lost_broker_ack", "wait_cancelled"]
+)
+async def test_stdio_owner_renews_confirmed_action_without_model_polls_and_closes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, confirmation_path: str
+) -> None:
+    runtime = _runtime()
+    started = threading.Event()
+    release = threading.Event()
+    decision_admitted = asyncio.Event()
+    deliver_reply = asyncio.Event()
+
+    def execute(action: ActionEnvelope) -> ActionExecutionResult:
+        started.set()
+        assert release.wait(timeout=5)
+        return _executor(action)
+
+    runtime.action_gateway.register_executor("rh56.finger.move", ExecutionMode.REAL, execute)
+    with DaemonLedger(tmp_path / "ledger.sqlite3", key_path=tmp_path / "ledger.key") as ledger:
+        daemon = RosclawDaemon(
+            service=DaemonControlPlane(runtime=runtime, ledger=ledger),
+            socket_path=tmp_path / "rosclawd.sock",
+        )
+        daemon.start()
+        client = DaemonClient(socket_path=daemon.socket_path)
+        identity = make_identity(tmp_path / "operator")
+        register_identity(client, identity)
+        broker_client = DaemonClient(socket_path=daemon.socket_path)
+        operator_broker = None
+        broker_socket = tmp_path / "broker.sock"
+        if confirmation_path == "lost_broker_ack":
+            call = broker_client.call
+
+            def drop_decision_reply(method, params=None):
+                result = call(method, params)
+                if method == "operator.proposal.decide":
+                    raise DaemonResponseLostError("DAEMON_UNAVAILABLE", "lost daemon decide reply")
+                return result
+
+            monkeypatch.setattr(broker_client, "call", drop_decision_reply)
+            operator_broker = OperatorDaemon(
+                identity=identity, socket_path=broker_socket, daemon_client=broker_client
+            )
+            await operator_broker.start()
+
+        async def approve(params):
+            if operator_broker is not None:
+                return await operator_call(broker_socket, "approvals.confirm_mcp_form", params)
+            result = await asyncio.to_thread(
+                decide_via_proof,
+                broker_client,
+                params["request_id"],
+                identity,
+                principal_id=params.get("requested_principal", "operator-1"),
+            )
+            if confirmation_path == "wait_cancelled":
+                decision_admitted.set()
+                await deliver_reply.wait()
+            if confirmation_path == "lost_ack":
+                raise TimeoutError("broker response lost after the exact decision")
+            return {"ok": True, "approved": True, "action": result["action"]}
+
+        facade = RuntimeClient(
+            project_root=tmp_path,
+            robot_id="rh56-test",
+            runtime_profile={},
+            daemon_client=client,
+            operator_confirm=approve,
+            supervise_real=True,
+        )
+        original = facade._build_action
+
+        def with_short_lease(**kwargs):
+            action, mode = original(**kwargs)
+            action.lease_ttl_ms = 750
+            action.renew_interval_ms = 125
+            return action, mode
+
+        monkeypatch.setattr(facade, "_build_action", with_short_lease)
+        prepared = facade.prepare_operator_action(
+            capability_id="rh56.finger.move",
+            arguments={"finger": "index"},
+            body_snapshot_hash="sha256:body",
+        )
+        try:
+            if confirmation_path == "deferred":
+                proposal = await facade.defer_operator_action(prepared)
+                await approve({"request_id": proposal["proposal"]["request_id"]})
+                ticket = client.get_action_status(prepared.action.action_id)
+            else:
+                confirmation = facade.confirm_operator_action(
+                    prepared,
+                    principal_id="operator-1",
+                    confirmation={
+                        "accepted": True,
+                        "action_intent_hash": prepared.approval_request["action_intent_hash"],
+                    },
+                    wait_timeout_sec=0.01,
+                )
+                if confirmation_path == "wait_cancelled":
+                    waiter = asyncio.create_task(confirmation)
+                    async with asyncio.timeout(2.0):
+                        await decision_admitted.wait()
+                    ticket = client.get_action_status(prepared.action.action_id)
+                    waiter.cancel()
+                    with pytest.raises(asyncio.CancelledError):
+                        await waiter
+                    deliver_reply.set()
+                else:
+                    ticket = await confirmation
+            assert await asyncio.to_thread(started.wait, 2.0)
+            await asyncio.sleep(1.0)
+            progress = client.get_action_status(ticket["action_id"])
+            assert progress["state"] == "RUNNING"
+            assert (
+                progress["action_lease"]["last_renewed_at"]
+                > ticket["action_lease"]["last_renewed_at"]
+            )
+            await facade.aclose()
+            assert client.get_session(prepared.action.session_id)["session"]["state"] == "CLOSED"
+            release.set()
+            terminal = client.wait_for_action(ticket["action_id"], timeout_sec=2.0)
+            assert terminal["receipt"]["final_state"] == "ORPHANED"
+        finally:
+            release.set()
+            await facade.aclose()
+            if operator_broker is not None:
+                await operator_broker.stop()
+            daemon.stop()
+
+
 def test_proposal_audit_failure_revokes_permit_and_prevents_dispatch(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -466,9 +653,7 @@ def test_proposal_audit_failure_revokes_permit_and_prevents_dispatch(
             operator_uid=identity.uid,
             peer=daemon_peer,
         )
-        challenge = service.get_operator_challenge(created["request_id"], daemon_peer)[
-            "challenge"
-        ]
+        challenge = service.get_operator_challenge(created["request_id"], daemon_peer)["challenge"]
         original_append = ledger.append
 
         def fail_permit_transition(event_type: str, **kwargs: Any):
@@ -497,3 +682,470 @@ def test_proposal_audit_failure_revokes_permit_and_prevents_dispatch(
     assert status["hardware_actions_executed"] == 0
     assert status["ledger"]["write_failed"] is True
     assert status["supervision_state"] == "ESTOPPED"
+
+
+def _prepare_exact_decision(
+    service: DaemonControlPlane, tmp_path: Path, action: ActionEnvelope, peer: PeerCredentials
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    proposal = service.create_operator_proposal(
+        action, display={"title": "Move one finger"}, ttl_sec=60.0, peer=peer
+    )["proposal"]
+    identity = make_identity(tmp_path / "operatord", uid=peer.uid)
+    service.register_operator_enrollment(
+        identity.enrollment_id,
+        public_key_pem=identity.public_key_pem,
+        operator_uid=identity.uid,
+        peer=PeerCredentials(pid=100, uid=os.geteuid(), gid=os.getegid()),
+    )
+    challenge = service.get_operator_challenge(proposal["request_id"], peer)["challenge"]
+    return proposal, {
+        "decision": "ACCEPT",
+        "principal_id": "operator-shift-a",
+        "channel": "operator_cli",
+        "reason": "Reviewed exact action",
+        "proof": build_proof(identity, challenge, "ACCEPT"),
+    }
+
+
+def test_receipt_write_failure_rolls_back_action_admission(tmp_path: Path) -> None:
+    action = _action("action-failed-admission")
+    runtime = _runtime()
+    dispatches = []
+
+    def execute(envelope: ActionEnvelope) -> ActionExecutionResult:
+        dispatches.append(envelope.action_id)
+        return _executor(envelope)
+
+    runtime.action_gateway.register_executor(action.capability_id, ExecutionMode.REAL, execute)
+    database = tmp_path / "state" / "ledger.sqlite3"
+    peer = PeerCredentials(pid=100, uid=os.geteuid(), gid=os.getegid())
+    with DaemonLedger(database) as ledger:
+        service = DaemonControlPlane(runtime=runtime, ledger=ledger)
+        service.start()
+        try:
+            proposal, decision = _prepare_exact_decision(service, tmp_path, action, peer)
+            with sqlite3.connect(database) as connection:
+                connection.executescript("""
+                    CREATE TRIGGER fail_decision_receipt BEFORE INSERT ON ledger_events
+                    WHEN NEW.event_type = 'OPERATOR_DECISION_RECEIPT_ISSUED'
+                    BEGIN
+                        SELECT RAISE(ABORT, 'injected decision receipt write failure');
+                    END;
+                    """)
+            with pytest.raises(ControlPlaneError) as failure:
+                service.decide_operator_proposal(proposal["request_id"], peer=peer, **decision)
+            assert failure.value.code == "LEDGER_UNAVAILABLE"
+            with pytest.raises(ControlPlaneError) as missing:
+                service.get_action_status(action.action_id, peer)
+            assert missing.value.code == "LEDGER_UNAVAILABLE"
+        finally:
+            service.close()
+
+    assert dispatches == []
+    with DaemonLedger(database) as reopened:
+        assert reopened.events(entity_kind="ACTION", entity_id=action.action_id) == []
+        assert all(event.event_type != "PERMIT_CONSUMED" for event in reopened.events())
+
+
+@pytest.mark.parametrize(
+    ("fault", "terminal_code", "expected_dispatches"),
+    [
+        ("enqueue", "DAEMON_RESTART_CANCELLED_BEFORE_DISPATCH", 0),
+        ("ack", "DAEMON_RESTART_OUTCOME_UNKNOWN", 1),
+        ("terminal_write", "DAEMON_RESTART_OUTCOME_UNKNOWN", 1),
+    ],
+)
+def test_restart_reconciles_exact_admission_without_dispatching_again(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    fault: str,
+    terminal_code: str,
+    expected_dispatches: int,
+) -> None:
+    class InterruptedProcess(BaseException):
+        pass
+
+    def interrupt(*args: Any, **kwargs: Any) -> None:
+        raise InterruptedProcess()
+
+    action = _action("action-crash-window")
+    dispatches = []
+    runtime = _runtime()
+
+    def execute(envelope: ActionEnvelope) -> ActionExecutionResult:
+        dispatches.append(envelope.action_id)
+        if fault == "ack":
+            interrupt()
+        return _executor(envelope)
+
+    runtime.action_gateway.register_executor(action.capability_id, ExecutionMode.REAL, execute)
+    database = tmp_path / "state" / "ledger.sqlite3"
+    owner = PeerCredentials(pid=100, uid=os.geteuid() + 2000, gid=os.getegid())
+    unrelated = PeerCredentials(pid=101, uid=owner.uid + 1, gid=owner.gid)
+    with DaemonLedger(database) as ledger:
+        first = DaemonControlPlane(runtime=runtime, ledger=ledger)
+        first.start()
+        try:
+            proposal, decision = _prepare_exact_decision(first, tmp_path, action, owner)
+            request_id = proposal["request_id"]
+            with monkeypatch.context() as patch:
+                if fault == "enqueue":
+                    patch.setattr(first._executor, "submit", interrupt)
+                    with pytest.raises(InterruptedProcess):
+                        first.decide_operator_proposal(request_id, peer=owner, **decision)
+                else:
+                    if fault == "terminal_write":
+                        patch.setattr(first, "_persist_terminal_job", interrupt)
+                    first.decide_operator_proposal(request_id, peer=owner, **decision)
+                    first._executor.shutdown(wait=True)
+        finally:
+            first.close()
+
+    second_runtime = _runtime()
+    second_runtime.action_gateway.register_executor(
+        action.capability_id, ExecutionMode.REAL, execute
+    )
+    with DaemonLedger(database) as ledger:
+        second = DaemonControlPlane(runtime=second_runtime, ledger=ledger)
+        second.start()
+        try:
+            history = second.get_operator_proposal(request_id, owner)["proposal"]
+            assert history["state"] == "TERMINAL"
+            assert history["daemon_instance_id"] == proposal["daemon_instance_id"]
+            assert (
+                history["daemon_instance_id"] != second.daemon_identity_dict()["daemon_instance_id"]
+            )
+            repeated = second.decide_operator_proposal(request_id, peer=owner, **decision)
+            assert repeated["decision_receipt"] == history["decision_receipt"]
+            assert repeated["action"]["action_id"] == action.action_id
+            assert repeated["action"]["error_code"] == terminal_code
+            same_request = second.create_operator_proposal(
+                action, display={"title": "Move one finger"}, ttl_sec=60.0, peer=owner
+            )
+            assert same_request["proposal"]["request_id"] == request_id
+            assert same_request["action"]["action_id"] == action.action_id
+            for changed in (
+                {"body_snapshot_hash": "sha256:other-body"},
+                {"arguments": {"finger": "middle", "delta_raw": 5}},
+                {"session_id": "another-session"},
+            ):
+                with pytest.raises(ControlPlaneError) as conflict:
+                    second.create_operator_proposal(
+                        ActionEnvelope.from_dict({**action.to_dict(), **changed}),
+                        display={"title": "Move one finger"},
+                        ttl_sec=60.0,
+                        peer=owner,
+                    )
+                assert conflict.value.code == "PROPOSAL_ACTION_ID_CONFLICT"
+            with pytest.raises(ControlPlaneError) as wrong_reader:
+                second.get_operator_proposal(request_id, unrelated)
+            assert wrong_reader.value.code == "PROPOSAL_OWNERSHIP_MISMATCH"
+            with pytest.raises(ControlPlaneError) as wrong_uid:
+                second.decide_operator_proposal(request_id, peer=unrelated, **decision)
+            assert wrong_uid.value.code == "PERMISSION_DENIED"
+            for changed in (
+                {"principal_id": "another-shift"},
+                {"channel": "another-channel"},
+                {
+                    "proof": {
+                        **decision["proof"],
+                        "signature_b64": "altered-signature",
+                    }
+                },
+            ):
+                with pytest.raises(ControlPlaneError):
+                    second.decide_operator_proposal(
+                        request_id, peer=owner, **{**decision, **changed}
+                    )
+            consumed = [event for event in ledger.events() if event.event_type == "PERMIT_CONSUMED"]
+            assert len(consumed) == 1
+        finally:
+            second.close()
+    assert dispatches == [action.action_id] * expected_dispatches
+
+
+def test_first_submission_after_proposal_expiry_is_rejected(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    action = _action("action-unadmitted-expired")
+    runtime = _runtime()
+    runtime.action_gateway.register_executor(action.capability_id, ExecutionMode.REAL, _executor)
+    peer = PeerCredentials(pid=100, uid=os.geteuid(), gid=os.getegid())
+    with DaemonLedger(tmp_path / "state" / "ledger.sqlite3") as ledger:
+        service = DaemonControlPlane(runtime=runtime, ledger=ledger)
+        service.start()
+        try:
+            proposal, decision = _prepare_exact_decision(service, tmp_path, action, peer)
+            expired = datetime.fromisoformat(proposal["expires_at"]) + timedelta(seconds=1)
+            monkeypatch.setattr("rosclaw.daemon.service.utc_now", lambda: expired)
+            with pytest.raises(ControlPlaneError) as rejected:
+                service.decide_operator_proposal(proposal["request_id"], peer=peer, **decision)
+            assert rejected.value.code == "PROPOSAL_EXPIRED"
+            assert ledger.events(entity_kind="PERMIT") == []
+            assert ledger.events(entity_kind="ACTION") == []
+        finally:
+            service.close()
+
+
+def test_admission_rolls_back_when_anchor_sync_crosses_proposal_expiry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    action = _action("action-expired-during-admission")
+    runtime = _runtime()
+    dispatches = []
+
+    def execute(envelope: ActionEnvelope) -> ActionExecutionResult:
+        dispatches.append(envelope.action_id)
+        return _executor(envelope)
+
+    runtime.action_gateway.register_executor(action.capability_id, ExecutionMode.REAL, execute)
+    peer = PeerCredentials(pid=100, uid=os.geteuid(), gid=os.getegid())
+    database = tmp_path / "state" / "ledger.sqlite3"
+    with DaemonLedger(database) as ledger:
+        service = DaemonControlPlane(runtime=runtime, ledger=ledger)
+        service.start()
+        try:
+            proposal, decision = _prepare_exact_decision(service, tmp_path, action, peer)
+            expires_at = datetime.fromisoformat(proposal["expires_at"])
+            now = expires_at - timedelta(milliseconds=250)
+
+            class AdmissionClock(datetime):
+                @classmethod
+                def now(cls, tz=None):
+                    return now.astimezone(tz) if tz is not None else now.replace(tzinfo=None)
+
+            monkeypatch.setattr("rosclaw.daemon.service.utc_now", lambda: now)
+            monkeypatch.setattr("rosclaw.daemon.ledger.datetime", AdmissionClock)
+            monkeypatch.setattr("rosclaw.daemon.permits.datetime", AdmissionClock)
+            write_anchor = ledger._write_anchor
+
+            def sync_anchor(sequence, event_mac):
+                nonlocal now
+                write_anchor(sequence, event_mac)
+                event = ledger._connection.execute(
+                    "SELECT event_type FROM ledger_events WHERE sequence = ?", (sequence,)
+                ).fetchone()
+                if event["event_type"] == "PERMIT_CONSUMED":
+                    now = expires_at + timedelta(milliseconds=250)
+
+            monkeypatch.setattr(ledger, "_write_anchor", sync_anchor)
+            with pytest.raises(ControlPlaneError) as rejected:
+                service.decide_operator_proposal(proposal["request_id"], peer=peer, **decision)
+            assert rejected.value.code == "PROPOSAL_EXPIRED"
+        finally:
+            service.close()
+
+    assert dispatches == []
+    with DaemonLedger(database) as reopened:
+        assert reopened.events(entity_kind="ACTION", entity_id=action.action_id) == []
+        permit_events = reopened.events(entity_kind="PERMIT")
+        assert all(event.event_type != "PERMIT_CONSUMED" for event in permit_events)
+        permit = next(
+            event.payload["permit"]
+            for event in permit_events
+            if event.event_type == "PERMIT_REGISTERED"
+        )
+        assert datetime.fromisoformat(permit["expires_at"]) == expires_at
+        assert reopened.status()["integrity_verified"] is True
+
+
+async def test_mcp_confirmation_retries_audited_action_after_daemon_restart(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runtime = _runtime()
+    dispatches = []
+
+    def execute(envelope: ActionEnvelope) -> ActionExecutionResult:
+        dispatches.append(envelope.action_id)
+        return _executor(envelope)
+
+    runtime.action_gateway.register_executor("rh56.finger.move", ExecutionMode.REAL, execute)
+    with DaemonLedger(tmp_path / "state" / "ledger.sqlite3") as ledger:
+        socket_path = tmp_path / "daemon.sock"
+        daemon = RosclawDaemon(
+            service=DaemonControlPlane(runtime=runtime, ledger=ledger), socket_path=socket_path
+        )
+        daemon.start()
+        client = DaemonClient(socket_path=socket_path)
+        identity = make_identity(tmp_path / "operatord")
+        register_identity(client, identity)
+        operator_calls = []
+
+        async def approve(params: dict[str, Any]) -> dict[str, Any]:
+            operator_calls.append(params["request_id"])
+            result = await asyncio.to_thread(
+                decide_via_proof,
+                client,
+                params["request_id"],
+                identity,
+                "ACCEPT",
+                principal_id=params["requested_principal"],
+            )
+            return {"ok": True, "approved": True, "action": result["action"]}
+
+        facade = RuntimeClient(
+            project_root=tmp_path,
+            robot_id="rh56-test",
+            runtime_profile={},
+            daemon_client=client,
+            operator_confirm=approve,
+        )
+        prepared = facade.prepare_operator_action(
+            capability_id="rh56.finger.move",
+            arguments={"finger": "index"},
+            body_snapshot_hash="sha256:body",
+            required_evidence="DRIVER_CONFIRMED",
+        )
+        confirmation = {
+            "accepted": True,
+            "action_intent_hash": prepared.approval_request["action_intent_hash"],
+        }
+        try:
+            initial = await facade.confirm_operator_action(
+                prepared, principal_id="operator-1", confirmation=confirmation
+            )
+            assert initial["receipt"]["final_state"] == "COMPLETED"
+            daemon.stop()
+            daemon = RosclawDaemon(
+                service=DaemonControlPlane(runtime=_runtime(), ledger=ledger),
+                socket_path=socket_path,
+            )
+            daemon.start()
+
+            def unexpected_lease(*args: Any, **kwargs: Any) -> None:
+                pytest.fail("historical retry attempted to adopt an action lease")
+
+            monkeypatch.setattr(client, "track_action_lease", unexpected_lease)
+            recovered = await facade.confirm_operator_action(
+                prepared, principal_id="operator-1", confirmation=confirmation
+            )
+            assert recovered["receipt"] == initial["receipt"]
+            with pytest.raises(MCPError) as mismatch:
+                await facade.confirm_operator_action(
+                    prepared, principal_id="another-operator", confirmation=confirmation
+                )
+            assert mismatch.value.code == "OPERATOR_DECISION_UNKNOWN"
+            assert len(operator_calls) == 1
+        finally:
+            await facade.aclose()
+            daemon.stop()
+    assert dispatches == [prepared.action.action_id]
+
+
+@pytest.mark.parametrize("restart", [False, True])
+async def test_late_signed_decision_reconciles_existing_action_without_new_grant(
+    tmp_path: Path, monkeypatch, restart: bool
+) -> None:
+    from rosclaw.agentd.config import load_agent_config
+    from rosclaw.agentd.consent_channel import DaemonConsentChannel
+    from rosclaw.agentd.operator_socket import OperatorSocketServer, display_hash_for, operator_call
+    from rosclaw.agentd.service import AgentService
+    from rosclaw.contracts.operator.approval import ActionDisplayV1, ApprovalRequestV2
+
+    action = _action("late-decision")
+    runtime = _runtime()
+    dispatches = []
+
+    def execute(envelope: ActionEnvelope) -> ActionExecutionResult:
+        dispatches.append(envelope.action_id)
+        return _executor(envelope)
+
+    runtime.action_gateway.register_executor(action.capability_id, ExecutionMode.REAL, execute)
+    with DaemonLedger(
+        tmp_path / "state" / "ledger.sqlite3", key_path=tmp_path / "state" / "ledger.key"
+    ) as ledger:
+        daemon = RosclawDaemon(
+            service=DaemonControlPlane(runtime=runtime, ledger=ledger),
+            socket_path=tmp_path / "daemon.sock",
+        )
+        daemon.start()
+        client = DaemonClient(socket_path=daemon.socket_path)
+        service = AgentService(load_agent_config(tmp_path / "config.yaml"), tmp_path / "agent")
+        service._daemon_client = client
+        service._consent_channel = DaemonConsentChannel(
+            client,
+            actor_id=action.actor_id,
+            body_id=action.body_id,
+            body_hash=action.body_snapshot_hash,
+        )
+        socket_path = tmp_path / "operator.sock"
+        operator = OperatorSocketServer(service, socket_path)
+        await operator.start()
+        try:
+            mission = service.create_mission("Check late decision admission")
+            request_id = "req-late-decision"
+            display = ActionDisplayV1(title="Move one finger", summary="Bounded fixture")
+            proposal = client.create_operator_proposal(
+                action,
+                display=display.model_dump(mode="json"),
+                ttl_sec=60.0,
+                client_reference={"mission_id": mission.mission_id, "agent_request_id": request_id},
+            )["proposal"]
+            card = service._broker.create_request(
+                ApprovalRequestV2(
+                    request_id=request_id,
+                    mission_id=mission.mission_id,
+                    principal="operator-shift-a",
+                    body_id=action.body_id,
+                    effective_body_hash=action.body_snapshot_hash,
+                    mode="REAL",
+                    action_display=display,
+                    context_id="ctx-test",
+                    context_revision=1,
+                    created_at=proposal["created_at"],
+                    expires_at=proposal["expires_at"],
+                    daemon_proposal_id=proposal["request_id"],
+                    daemon_action_id=action.action_id,
+                    daemon_capability_id=action.capability_id,
+                    daemon_action_intent_hash=proposal["action_intent_hash"],
+                )
+            )
+            identity = make_identity(tmp_path / "operatord")
+            register_identity(client, identity)
+            accepted = decide_via_proof(
+                client,
+                proposal["request_id"],
+                identity,
+                "ACCEPT",
+                principal_id="operator-shift-a",
+                channel="operator_cli",
+                reason="Reviewed exact bounded action",
+            )
+            final = client.wait_for_action(action.action_id, timeout_sec=2)
+            assert final["receipt"]["final_state"] == "COMPLETED"
+            if restart:
+                daemon.stop()
+                daemon = RosclawDaemon(
+                    service=DaemonControlPlane(runtime=_runtime(), ledger=ledger),
+                    socket_path=daemon.socket_path,
+                )
+                daemon.start()
+
+            after_expiry = datetime.fromisoformat(proposal["expires_at"]) + timedelta(seconds=1)
+            monkeypatch.setattr("rosclaw.kernel.contracts.utc_now", lambda: after_expiry)
+            params = {
+                "request_id": request_id,
+                "display_hash": display_hash_for(card),
+                "approve": True,
+                "decision_receipt": accepted["decision_receipt"],
+            }
+            applied = await operator_call(socket_path, "approvals.apply_decision", params)
+            assert applied["ok"] is True, applied
+            assert applied["action_id"] == action.action_id
+            assert applied["grant_id"] is None
+            assert service.pending_approvals(mission.mission_id) == []
+
+            replay = await operator_call(socket_path, "approvals.apply_decision", params)
+            assert replay["ok"] is True, replay
+            assert replay["action_id"] == action.action_id
+            altered = {**params["decision_receipt"], "operator_principal": "someone-else"}
+            rejected = await operator_call(
+                socket_path, "approvals.apply_decision", {**params, "decision_receipt": altered}
+            )
+            assert rejected["ok"] is False
+            assert service.list_grants() == []
+            assert dispatches == [action.action_id]
+        finally:
+            await operator.stop()
+            await service.close()
+            daemon.stop()

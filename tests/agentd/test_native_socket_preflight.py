@@ -16,7 +16,8 @@ def test_long_home_fails_before_native_bootstrap_or_service_mutation(tmp_path, m
         cli, "_find_pi_agent_entry", lambda **_: pytest.fail("bootstrap must not run")
     )
     monkeypatch.setattr(
-        cli, "AgentService", lambda *_: pytest.fail("service must not be constructed")
+        "rosclaw.agentd.service.AgentService",
+        lambda *_: pytest.fail("service must not be constructed"),
     )
     assert cli._chat_pi(home, SimpleNamespace()) == 2
     assert not home.exists()

@@ -36,6 +36,9 @@ if [ "${ROSCLAW_DEV_SOURCE:-0}" = "1" ]; then
   "$VENV_DIR/bin/python" -m pip install --no-cache-dir --upgrade pip wheel setuptools
   "$VENV_DIR/bin/python" -m pip install --no-cache-dir -e .
   export PATH="$VENV_DIR/bin:$PATH"
+  rosclaw doctor --level package
+  # This journey selects a simulated robot and checks its physics with doctor.
+  "$VENV_DIR/bin/python" -m pip install --no-cache-dir -e '.[sim]'
   mkdir -p "$ROSCLAW_HOME/state"
   "$VENV_DIR/bin/python" - <<'PY' > "$ROSCLAW_HOME/state/install_id"
 import uuid

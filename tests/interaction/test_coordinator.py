@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+from datetime import UTC, datetime
 from types import SimpleNamespace
 from typing import Any
 
@@ -9,6 +11,7 @@ import pytest
 
 from rosclaw.interaction import InteractionClient, InteractionCoordinator
 from rosclaw.interaction.capability_detection import detect_interaction_capabilities
+from rosclaw.kernel import ActionEnvelope, ExecutionMode, VerificationPolicy
 
 
 class FakeBackend:
@@ -94,10 +97,22 @@ def test_capability_detection_uses_negotiated_capabilities() -> None:
 async def test_accept_dispatches_and_redacts_internal_control_plane_fields() -> None:
     backend = FakeBackend()
     context = FakeContext()
+    action = ActionEnvelope(
+        action_id="action-1",
+        actor_id="fixture",
+        agent_framework="mcp",
+        session_id="session-1",
+        body_id="fixture",
+        capability_id="navigation.navigate_to_pose",
+        arguments={},
+        execution_mode=ExecutionMode.REAL,
+        deadline_at=datetime(2030, 1, 2, 3, 4, 5, tzinfo=UTC),
+        verification_policy=VerificationPolicy(timeout_sec=12.5),
+    )
     result = await InteractionCoordinator(InteractionClient(backend)).complete_prepared(
         context,
-        prepared_action=object(),
-        approval_request=_approval(),
+        prepared_action=SimpleNamespace(action=action),
+        approval_request={**_approval(), "deadline_at": "2031-01-01T00:00:00Z"},
     )
     assert result["state"] == "QUEUED"
     assert result["interaction"]["decision"] == "CONFIRMED"
@@ -106,6 +121,8 @@ async def test_accept_dispatches_and_redacts_internal_control_plane_fields() -> 
     assert backend.confirmed == 1
     assert context.progress == [0.1, 0.5, 1.0]
     assert "Move robot" in context.messages[0]
+    assert "Total action deadline: 2030-01-02T03:04:05Z" in context.messages[0]
+    assert "Verification timeout: 12.5 s" in context.messages[0]
 
 
 @pytest.mark.asyncio
@@ -125,6 +142,31 @@ async def test_decline_and_missing_channel_never_dispatch() -> None:
     assert declined["decision"] == "CANCELLED"
     assert unavailable["decision"] == "APPROVAL_CHANNEL_UNAVAILABLE"
     assert backend.confirmed == 0
+
+
+@pytest.mark.asyncio
+async def test_cancelled_confirmation_wait_leaves_admitted_action_with_live_host() -> None:
+    admitted = asyncio.Event()
+
+    class WaitingBackend(FakeBackend):
+        async def confirm_operator_action(self, prepared: Any, **kwargs: Any) -> dict[str, Any]:
+            await super().confirm_operator_action(prepared, **kwargs)
+            admitted.set()
+            await asyncio.Future()
+            raise AssertionError("The request waiter should have been cancelled")
+
+    backend = WaitingBackend()
+    coordinator = InteractionCoordinator(InteractionClient(backend))
+    waiter = asyncio.create_task(coordinator.complete_prepared(
+        FakeContext(), prepared_action=object(), approval_request=_approval()
+    ))
+    await asyncio.wait_for(admitted.wait(), timeout=1.0)
+    waiter.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await waiter
+
+    assert backend.confirmed == 1
+    assert backend.cancelled == []
 
 
 @pytest.mark.asyncio

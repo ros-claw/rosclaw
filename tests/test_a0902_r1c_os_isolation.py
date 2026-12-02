@@ -130,7 +130,7 @@ def test_native_launcher_refreshes_probe_before_agent_start(tmp_path, monkeypatc
         assert observation["bwrap"]["detail"] == "injected namespace failure"
         raise ReachedAgentError
 
-    monkeypatch.setattr(cli, "AgentService", check_probe_before_start)
+    monkeypatch.setattr("rosclaw.agentd.service.AgentService", check_probe_before_start)
     monkeypatch.setattr(
         "rosclaw.firstboot.os_isolation._bwrap_smoke",
         lambda _path: (False, "injected namespace failure"),

@@ -71,7 +71,7 @@ jobs:
         run: |
           python -m venv .venv
           .venv/bin/python -m pip install --upgrade pip
-          .venv/bin/python -m pip install -e . pytest pytest-asyncio
+          .venv/bin/python -m pip install -e ".[native]" pytest pytest-asyncio
       - name: Install Node deps (rosclaw-agent)
         run: |
           cd packages/rosclaw-agent
@@ -204,7 +204,7 @@ jobs:
         run: |
           python -m venv .venv
           .venv/bin/python -m pip install --upgrade pip
-          .venv/bin/python -m pip install -e . pytest pytest-asyncio
+          .venv/bin/python -m pip install -e ".[native]" pytest pytest-asyncio
       - name: Install Node deps (rosclaw-agent)
         run: |
           cd packages/rosclaw-agent
@@ -257,7 +257,7 @@ jobs:
         run: |
           python -m venv .venv
           .venv/bin/python -m pip install --upgrade pip
-          .venv/bin/python -m pip install -e . pytest pytest-asyncio
+          .venv/bin/python -m pip install -e ".[native]" pytest pytest-asyncio
       - name: Install Node deps (rosclaw-agent)
         run: |
           cd packages/rosclaw-agent
@@ -309,7 +309,7 @@ jobs:
         run: |
           python -m venv .venv
           .venv/bin/python -m pip install --upgrade pip
-          .venv/bin/python -m pip install -e . pytest pytest-asyncio
+          .venv/bin/python -m pip install -e ".[native]" pytest pytest-asyncio
       - name: Install Node deps (rosclaw-agent)
         run: |
           cd packages/rosclaw-agent
@@ -423,7 +423,7 @@ jobs:
         run: |
           python -m venv .venv
           .venv/bin/python -m pip install --upgrade pip
-          .venv/bin/python -m pip install -e . pytest pytest-asyncio
+          .venv/bin/python -m pip install -e ".[native]" pytest pytest-asyncio
       - name: Install Node deps (rosclaw-agent)
         run: |
           cd packages/rosclaw-agent

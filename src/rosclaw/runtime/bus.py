@@ -15,13 +15,15 @@ import uuid
 from collections.abc import Callable, Coroutine
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from pydantic import BaseModel
 
 from rosclaw.core.event_bus import Event, EventBus, get_global_event_bus
-from rosclaw.core.event_sink import JsonlEventSink
 from rosclaw.runtime.event import RuntimeEvent
+
+if TYPE_CHECKING:
+    from rosclaw.core.event_sink import JsonlEventSink
 
 logger = logging.getLogger("rosclaw.runtime.bus")
 

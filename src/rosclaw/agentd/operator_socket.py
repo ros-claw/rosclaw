@@ -314,9 +314,9 @@ class OperatorSocketServer:
         request_id = str(params.get("request_id", ""))
         provided_hash = str(params.get("display_hash", ""))
         approve = bool(params.get("approve"))
-        pending = {r.request_id: r for r in service.pending_approvals()}
-        card = pending.get(request_id)
-        if card is None:
+        card = service.approval_request(request_id)
+        existing = card is not None and card.status.value != "PENDING"
+        if card is None or (existing and not (approve and card.daemon_proposal_id)):
             return {"ok": False, "error": "unknown_or_decided request_id"}
         expected = display_hash_for(card)
         if not provided_hash or provided_hash != expected:
@@ -335,7 +335,23 @@ class OperatorSocketServer:
                         "decision_receipt (DecisionReceiptV1)"
                     ),
                 }
-            ok, error = await service.verify_decision_receipt(receipt, card)
+            if existing:
+                ok, error = False, "existing decision"
+            else:
+                ok, error = await service.verify_decision_receipt(
+                    receipt, card, expected_decision="ACCEPT" if approve else "DECLINE"
+                )
+            if approve and not ok:
+                action_id, error = await service.reconcile_admitted_decision(receipt, card)
+                if action_id is not None:
+                    return {
+                        "ok": True,
+                        "approved": True,
+                        "grant_id": None,
+                        "action_id": action_id,
+                        "principal": principal,
+                        "profile": profile,
+                    }
             if not ok:
                 return {"ok": False, "error": f"receipt rejected: {error}"}
             if not approve:
