@@ -164,6 +164,17 @@ def test_doctor_reports_healthy(deployed_ros_stack: str) -> None:
     assert rc == 0, f"rosclaw doctor --ros returned {rc}"
 
 
+def test_humble_rosapi_reports_live_action_type_without_exiting(deployed_ros_stack: str) -> None:
+    """Read type metadata through the actual container's ActionType service."""
+    ep = RosbridgeEndpoint.from_url(deployed_ros_stack)
+    with RosbridgeTransport(endpoint=ep, max_retries=0) as transport:
+        action = "/turtle1/rotate_absolute"
+        result = transport.call_service("/rosapi/action_type", {"action": action})
+        assert result.ok and result.data is not None, result.error
+        assert result.data["values"]["type"] == "turtlesim/action/RotateAbsolute"
+        assert transport.call_service("/rosapi/topics", {}).ok
+
+
 def test_discovery_finds_turtlesim_capabilities(deployed_ros_stack: str) -> None:
     """RosGraphDiscovery sees the turtlesim command and observation topics."""
     ep = RosbridgeEndpoint.from_url(deployed_ros_stack)
