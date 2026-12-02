@@ -27,6 +27,7 @@ from typing import Any
 
 from rosclaw.contracts.common import new_id
 from rosclaw.task_kernel.service import TaskKernel
+from rosclaw.task_kernel.verifier import VERIFICATION_SCOPE_FIELDS
 
 #: 媒体/交付类失败前缀（execution 已成功，只 delivery 待修）。
 _DELIVERY_FAILURE_PREFIXES = ("RENDER_", "MEDIA_", "DELIVERABLE_")
@@ -138,6 +139,7 @@ class TaskCoordinator:
             return None
         frozen = self._kernel.get_acceptance_spec(task_id) or {}
         verdict = self._verify(task, artifacts, frozen)
+        scope = {key: verdict[key] for key in VERIFICATION_SCOPE_FIELDS if key in verdict}
         failures = list(verdict.get("failures") or [])
         # 目标声明媒体交付物（视频/GIF/MP4/动画）但零媒体交付——
         # 执行成功 ≠ 交付成功（0824 金丝雀实证：模型只 rollout 不
@@ -200,6 +202,7 @@ class TaskCoordinator:
                 created_at=now,
                 workspace_projection=projection,
             )
+            outcome.update(scope)
             self._store_outcome(task_id, revision, outcome, now)
             return outcome
         # FAIL：区分 delivery 待修（媒体/交付类）与 verification 失败。
@@ -231,6 +234,7 @@ class TaskCoordinator:
                 delivery=delivery,
                 created_at=now,
             )
+            outcome.update(scope)
             directive = self._repair_directive(task_id, revision, failures, now)
             outcome["repair_directive"] = directive
             # 瞬态不落库——修复后下一次 consider 重算。
@@ -256,6 +260,7 @@ class TaskCoordinator:
             delivery="PARTIAL" if artifacts else "NONE",
             created_at=now,
         )
+        outcome.update(scope)
         outcome["repair_directive"] = directive
         if int(seen["n"]) > 1:
             # 同指纹再现 → WAITING_INPUT（持久化——重放不再重试）。

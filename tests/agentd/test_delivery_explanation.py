@@ -1,11 +1,65 @@
 """Native delivery distinguishes file registration from task verification."""
 
 import json
+from pathlib import Path
 
 import pytest
 
 from rosclaw.agentd.pi_bridge.tool_dispatch import PiToolDispatcher
 from tests.agentd.test_pi_tool_bridge import _request, _setup
+
+
+@pytest.mark.parametrize("configured_checks", [False, True])
+async def test_new_delivery_records_the_scope_of_checks_and_replays_it(tmp_path, configured_checks):
+    service, mission = await _setup(tmp_path)
+    try:
+        kernel = service._task_kernel
+        task = kernel.bind_message(
+            mission_id=mission.mission_id,
+            session_ref="pi_1",
+            backend_native_id="pi_1",
+            message_id="delivery_scope_goal",
+            text="整理一份报告",
+            cwd=str(tmp_path),
+            body_id="",
+        )
+        task_id = task["task_id"]
+        payload = Path(kernel.get_task(task_id)["workspace_path"]) / "report.txt"
+        payload.write_text("report", encoding="utf-8")
+        if configured_checks:
+            kernel.set_acceptance(task_id, {"required_files": [payload.name]})
+        dispatcher = PiToolDispatcher(service)
+        request = _request(
+            "rosclaw_deliver",
+            mission=mission.mission_id,
+            arguments={"path": str(payload)},
+        )
+        result = await dispatcher.execute(request)
+
+        assert result.ok and result.status == "REGISTERED"
+        expected = (
+            {
+                "verification_scope": "configured_acceptance",
+                "task_semantic_verification": "CONFIGURED_CHECKS_ONLY",
+            }
+            if configured_checks
+            else {
+                "verification_scope": "artifact_integrity_only",
+                "task_semantic_verification": "UNVERIFIED",
+            }
+        )
+        outcome = result.model_dump()["details"]["task_outcome"]
+        assert outcome["verification"] == "PASS"
+        assert {key: outcome[key] for key in expected} == expected
+        events = service._operation_manager.events_since(task_id, 0)
+        (event,) = (event for event in events if event["event_type"] == "verification.completed")
+        assert {key: event["payload"][key] for key in expected} == expected
+        replay = kernel.finish_task(task_id=task_id, summary="", artifact_ids=[])
+        assert replay["already_terminal"]
+        assert {key: replay[key] for key in expected} == expected
+        assert (await dispatcher.execute(request)).model_dump() == result.model_dump()
+    finally:
+        await service.close()
 
 
 @pytest.mark.parametrize(
@@ -190,6 +244,8 @@ async def test_capability_result_keeps_json_summary_when_outcome_is_available(tm
         summary = json.loads(result.summary)
         assert summary["capability_id"] == "trajectory_generate_planar_path"
         assert summary["value"]["plan_id"]
-        assert result.model_dump()["details"]["task_outcome"]["verification_scope"] == "UNKNOWN"
+        assert result.model_dump()["details"]["task_outcome"]["verification_scope"] == (
+            "configured_acceptance"
+        )
     finally:
         await service.close()

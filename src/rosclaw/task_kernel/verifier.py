@@ -17,6 +17,7 @@ from typing import Any
 
 #: 验收解释器白名单（与十六审 GUARDED_VERIFIER 一致——拒绝 shell）。
 _ARGV0_ALLOWLIST = frozenset({"python3", "python", "pytest"})
+VERIFICATION_SCOPE_FIELDS = ("verification_scope", "task_semantic_verification")
 
 
 def verify_artifacts(conn_artifacts: list[dict], workspace: Path) -> list[str]:
@@ -132,8 +133,15 @@ def verdict_for(
                 "ACCEPTANCE_MISSING: 无 artifact、无验收定义、无总结——"
                 "零证据不得成功"
             )
+    scope = "summary_nonempty_only"
+    if acc_checks:
+        scope = "configured_acceptance"
+    elif artifacts:
+        scope = "artifact_integrity_only"
     return {
         "status": "PASS" if not failures else "REPAIR_REQUIRED",
         "checks": checks,
         "failures": failures,
+        "verification_scope": scope,
+        "task_semantic_verification": "CONFIGURED_CHECKS_ONLY" if acc_checks else "UNVERIFIED",
     }
