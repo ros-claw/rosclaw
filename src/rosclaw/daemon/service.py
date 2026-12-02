@@ -24,6 +24,7 @@ from rosclaw.contracts.operator.decision import (
 )
 from rosclaw.core.event_bus import Event, EventBus, EventPriority
 from rosclaw.core.event_topics import EventTopics
+from rosclaw.core.immutable import freeze
 from rosclaw.core.postprocessing import PostprocessingWorker
 from rosclaw.daemon.health import SupervisionState
 from rosclaw.daemon.identity import DaemonIdentity
@@ -56,6 +57,7 @@ from rosclaw.kernel import (
     OrphanPolicy,
 )
 from rosclaw.kernel.contracts import utc_now
+from rosclaw.kernel.receipt_artifacts import export_receipt_artifact
 from rosclaw.operator import (
     OperatorDecision,
     OperatorProposal,
@@ -210,9 +212,14 @@ class DaemonControlPlane:
             self._restore_recovery_from_ledger()
             self._invalidate_previous_generation_operator_proposals()
         self._receipt_events: PostprocessingWorker[LedgerEvent] | None = None
+        self._receipt_artifact_exports: PostprocessingWorker[dict[str, Any]] | None = None
         gateway = getattr(self.runtime, "action_gateway", None)
         if isinstance(gateway, ActionGateway):
-            event_bus = gateway.defer_receipt_events()
+            event_bus = gateway.defer_receipt_events(artifact_exports=self.ledger is not None)
+            if self.ledger is not None:
+                self._receipt_artifact_exports = PostprocessingWorker(
+                    "daemon-receipt-artifact-writer", export_receipt_artifact, queue_capacity=64
+                )
             if event_bus is not None and self.ledger is not None:
                 self._receipt_events = PostprocessingWorker(
                     "daemon-receipt-publisher",
@@ -232,6 +239,11 @@ class DaemonControlPlane:
                 except RuntimeError as exc:
                     logger.warning("Daemon receipt events unavailable: %s", exc)
                     self._receipt_events = None
+            if self._receipt_artifact_exports is not None:
+                try:
+                    self._receipt_artifact_exports.start()
+                except RuntimeError as exc:
+                    logger.warning("Daemon receipt artifact writer unavailable: %s", exc)
             self._recover_incomplete_jobs_locked()
             self._evict_terminal_jobs_locked(reserve_slot=False)
             self._running = True
@@ -296,6 +308,11 @@ class DaemonControlPlane:
                 "workers": self.workers.status(),
                 "ledger": self._ledger_status_locked(),
                 "receipt_events": self._receipt_events.status() if self._receipt_events else None,
+                "receipt_artifact_exports": (
+                    self._receipt_artifact_exports.status()
+                    if self._receipt_artifact_exports
+                    else None
+                ),
                 "recovery": {
                     "required": self._recovery_required,
                     "action_ids": list(self._recovery_action_ids),
@@ -2218,6 +2235,9 @@ class DaemonControlPlane:
             )
         self.workers.close()
         self._executor.shutdown(wait=True, cancel_futures=True)
+        artifacts = self._receipt_artifact_exports
+        if artifacts is not None and not artifacts.stop(timeout=0.25):
+            logger.warning("Daemon receipt artifact writer is still processing an export")
         if self._receipt_events is not None and not self._receipt_events.stop(timeout=0.25):
             logger.warning("Daemon receipt publisher is still processing an event")
         with contextlib.suppress(Exception):
@@ -2744,6 +2764,9 @@ class DaemonControlPlane:
         )
         if self._receipt_events is not None:
             self._receipt_events.submit(job.action.action_id, committed)
+        receipt = committed.payload["receipt"]
+        if self._receipt_artifact_exports is not None and "receipt_artifact_export" in receipt:
+            self._receipt_artifact_exports.submit(job.action.action_id, receipt)
 
     def _restore_jobs_from_ledger(self) -> None:
         assert self.ledger is not None
@@ -3076,7 +3099,7 @@ def _publish_terminal_receipt(event_bus: EventBus, event: LedgerEvent) -> None:
     event_bus.publish(
         Event(
             topic=EventTopics.ACTION_RECEIPT,
-            payload=receipt,
+            payload=freeze(receipt),
             source="rosclawd",
             priority=(
                 EventPriority.NORMAL

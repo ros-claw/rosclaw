@@ -24,6 +24,7 @@ from rosclaw.kernel.contracts import (
     evidence_domain_for_mode,
     utc_now,
 )
+from rosclaw.kernel.receipt_artifacts import write_receipt_artifact
 from rosclaw.kernel.resource_manager import ResourceManager
 
 ActionExecutor = Callable[[ActionEnvelope], ActionExecutionResult]
@@ -45,6 +46,7 @@ class ActionGateway:
         tracer: Any | None = None,
     ) -> None:
         self._event_bus = event_bus
+        self._defer_receipt_artifacts = False
         self._resources = resource_manager or ResourceManager()
         self._executors: dict[tuple[str, ExecutionMode], ActionExecutor] = {}
         self._receipts: dict[str, ExecutionReceipt] = {}
@@ -84,11 +86,12 @@ class ActionGateway:
         with self._lock:
             return self._receipts.get(action_id)
 
-    def defer_receipt_events(self) -> Any | None:
-        """Hand receipt publication to the daemon that finalizes and records outcomes."""
+    def defer_receipt_events(self, *, artifact_exports: bool = False) -> Any | None:
+        """Hand receipt publication and optional copies to the ledger-backed daemon."""
         with self._lock:
             event_bus = self._event_bus
             self._event_bus = None
+            self._defer_receipt_artifacts = artifact_exports
             return event_bus
 
     def request_executor_cancel(self, action: ActionEnvelope) -> bool:
@@ -747,22 +750,22 @@ class ActionGateway:
             finished_at=utc_now(),
         )
 
-    @staticmethod
-    def _persist_receipt(receipt: ExecutionReceipt, artifact_directory: str | None) -> None:
+    def _persist_receipt(self, receipt: ExecutionReceipt, artifact_directory: str | None) -> None:
         if not artifact_directory:
             return
+        if self._defer_receipt_artifacts:
+            destination = Path(artifact_directory).absolute() / "receipt.json"
+            receipt.receipt_artifact_export = {
+                "state_at_commit": "PENDING",
+                "destination": str(destination),
+            }
+            return
         directory = Path(artifact_directory).resolve()
-        directory.mkdir(parents=True, exist_ok=True)
         receipt_path = directory / "receipt.json"
         receipt_uri = receipt_path.as_uri()
         if receipt_uri not in receipt.artifacts:
             receipt.artifacts.append(receipt_uri)
-        temporary = receipt_path.with_suffix(".json.tmp")
-        temporary.write_text(
-            json.dumps(receipt.to_dict(), indent=2, sort_keys=True, ensure_ascii=False),
-            encoding="utf-8",
-        )
-        temporary.replace(receipt_path)
+        write_receipt_artifact(receipt_path, receipt.to_dict())
 
     def _publish_receipt(self, receipt: ExecutionReceipt) -> None:
         event_bus = self._event_bus
