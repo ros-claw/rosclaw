@@ -615,6 +615,34 @@ def _model_override_argv(args: argparse.Namespace) -> list[str]:
     return ["--provider", provider, "--model", model]
 
 
+def _validate_no_tool_policy(path_arg: str) -> Path:
+    """Reject unsupported restrictions before the launcher reads model settings."""
+    try:
+        path = Path(path_arg).expanduser().resolve(strict=True)
+        if not path.is_file():
+            raise ValueError("expected a regular file")
+        policy = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise ValueError("INVALID_TOOL_CALL_POLICY: expected a readable JSON file") from exc
+    if not isinstance(policy, dict) or not isinstance(policy.get("allowedTools"), list):
+        raise ValueError("INVALID_TOOL_CALL_POLICY: allowedTools must be an array")
+    supported = {"allowedTools", "maxCalls", "maxTotalCalls", "visibleBudget", "visibleBudgetMode"}
+    total = policy.get("maxTotalCalls", 0)
+    if (
+        policy.keys() - supported
+        or policy["allowedTools"]
+        or policy.get("maxCalls", {}) != {}
+        or isinstance(total, bool)
+        or total != 0
+    ):
+        raise ValueError("TOOL_CALL_POLICY_UNSUPPORTED: Native currently supports only a zero-tool policy")
+    if not isinstance(policy.get("visibleBudget", False), bool) or policy.get(
+        "visibleBudgetMode", "full"
+    ) not in ("full", "compact"):
+        raise ValueError("INVALID_TOOL_CALL_POLICY: invalid budget notice settings")
+    return path
+
+
 def cmd_chat(args: argparse.Namespace) -> int:
     home = _home(args)
     previous_home_env = _ensure_home_env(home)
@@ -636,6 +664,9 @@ def _cmd_chat_impl(args: argparse.Namespace, home: Path) -> int:
         return 2
     try:
         explicit = bool(_model_override_argv(args))
+        policy_path = getattr(args, "tool_call_policy", None)
+        if policy_path is not None:
+            args.tool_call_policy = str(_validate_no_tool_policy(policy_path))
     except ValueError as exc:
         print(str(exc), file=sys.stderr)
         return 2
@@ -888,6 +919,8 @@ def _chat_pi(home: Path, args: argparse.Namespace) -> int:
                 stderr=(home / "run" / "operatord.err.log").open("ab"),
             )
     argv = [node, entry, "--profile", profile, *resume_argv, *override]
+    if getattr(args, "tool_call_policy", None) is not None:
+        argv += ["--tool-call-policy", args.tool_call_policy]
     if mission is not None:
         argv += ["--mission", mission.mission_id]
     # 十一审 PR-D：chat [PATH]/--workspace → 显式传给 Native Agent
@@ -1027,6 +1060,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_chat.add_argument("--mission", default=None)
     p_chat.add_argument("--mode", default=None, choices=["SIMULATION", "SHADOW", "REAL"])
     p_chat.add_argument("--goal", default=None)
+    p_chat.add_argument("--tool-call-policy", metavar="FILE", help="model tool policy JSON (zero tools)")
     p_chat.set_defaults(func=cmd_chat)
 
     p_art = sub.add_parser("artifact", help="交付物查看/打开/导出（R0-4）")
@@ -1157,6 +1191,7 @@ def add_agent_subparsers(subparsers) -> None:
         # 唯一前缀/标题（由 Pi 入口 TS 单份解析——P1-A5）。
         help="恢复会话：无参数打开选择器；或给 ID/唯一前缀/标题",
     )
+    p_chat.add_argument("--tool-call-policy", metavar="FILE", help="model tool policy JSON (zero tools)")
     p_chat.set_defaults(func=cmd_chat)
 
     # WP-P0-1（总纲 §4.2/§5.1）：会话可发现性——用户不再需要知道

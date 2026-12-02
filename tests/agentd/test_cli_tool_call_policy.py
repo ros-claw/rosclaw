@@ -1,0 +1,181 @@
+"""Exercise the opt-in no-tool policy with the actual Native launcher."""
+
+import json
+import os
+import subprocess
+import sys
+
+import pytest
+
+from rosclaw.agentd.pi_entry import find_pi_agent_entry
+from tests.agentd.test_n1_single_workspace import _FakeServer, _prepare_home
+from tests.agentd.test_product_journey import PtySession
+
+
+@pytest.mark.parametrize(
+    ("document", "error"),
+    [
+        ({"allowedTools": ["read"]}, b"TOOL_CALL_POLICY_UNSUPPORTED"),
+        ({"allowedTools": [], "exactPaths": {}}, b"TOOL_CALL_POLICY_UNSUPPORTED"),
+        (
+            {"allowedTools": [], "modelUsagePreadmission": {"version": 1, "mode": "strict"}},
+            b"TOOL_CALL_POLICY_UNSUPPORTED",
+        ),
+        ({"allowedTools": [], "visibleBudgetMode": None}, b"INVALID_TOOL_CALL_POLICY"),
+    ],
+)
+def test_unsupported_policy_leaves_the_native_home_unopened(tmp_path, document, error):
+    home = tmp_path / "unused-home"
+    policy = tmp_path / "policy.json"
+    policy.write_text(json.dumps(document), encoding="utf-8")
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "rosclaw.entrypoint",
+            "chat",
+            "--tool-call-policy",
+            str(policy),
+        ],
+        capture_output=True,
+        env={**os.environ, "ROSCLAW_HOME": str(home)},
+        timeout=15,
+        check=False,
+    )
+    assert result.returncode == 2
+    assert error in result.stderr
+    assert not home.exists()
+
+
+@pytest.mark.skipif(not find_pi_agent_entry(), reason="Native Agent dist is not built")
+@pytest.mark.parametrize("mode", ["new", "resume", "fork"])
+def test_native_chat_enforces_zero_tools_on_the_wire(tmp_path, request, mode):
+    fake = _FakeServer()
+    request.addfinalizer(fake.close)
+    home, env = _prepare_home(tmp_path, fake.base_url)
+    workdir = tmp_path / "workspace"
+    workdir.mkdir()
+    agent = home / "agent"
+    settings_path = agent / "settings.json"
+    settings = json.loads(settings_path.read_text(encoding="utf-8"))
+    settings["compaction"] = {"enabled": False}
+    settings_path.write_text(json.dumps(settings), encoding="utf-8")
+
+    transcript_dir = agent / "sessions"
+    options = []
+    source = None
+    source_bytes = b""
+    if mode != "new":
+        transcript_dir.mkdir()
+        source = transcript_dir / "2026-12-02T00-00-00-000Z_fixture-source.jsonl"
+        timestamp = "2026-12-02T00:00:00Z"
+        saved_tools = [
+            {"name": name, "description": "Previous tool", "parameters": {"type": "object"}}
+            for name in ("read", "write", "rosclaw_deliver")
+        ]
+        entries = [
+            {
+                "type": "session",
+                "id": "fixture-source",
+                "version": 3,
+                "timestamp": timestamp,
+                "cwd": str(workdir),
+            },
+            {
+                "type": "model_change",
+                "id": "model",
+                "parentId": None,
+                "timestamp": timestamp,
+                "provider": "journey-fake",
+                "modelId": "fake-k3",
+            },
+            {
+                "type": "message",
+                "id": "system",
+                "parentId": "model",
+                "timestamp": timestamp,
+                "message": {
+                    "role": "system",
+                    "timestamp": 1,
+                    "content": "Prior synthetic prompt",
+                    "toolsAdded": saved_tools,
+                },
+            },
+            {
+                "type": "message",
+                "id": "user",
+                "parentId": "system",
+                "timestamp": timestamp,
+                "message": {"role": "user", "timestamp": 2, "content": "Prior synthetic turn"},
+            },
+        ]
+        source_bytes = "\n".join(json.dumps(entry) for entry in entries).encode("utf-8") + b"\n"
+        source.write_bytes(source_bytes)
+        options += ["--resume", "fixture-source"]
+        if mode == "fork":
+            options += ["--provider", "journey-fake", "--model", "fake-k3"]
+
+    policy = tmp_path / "policy.json"
+    policy.write_text(
+        json.dumps({"allowedTools": [], "visibleBudget": True, "visibleBudgetMode": "compact"}),
+        encoding="utf-8",
+    )
+    session = PtySession(
+        [
+            sys.executable,
+            "-m",
+            "rosclaw.entrypoint",
+            "chat",
+            *options,
+            "--tool-call-policy",
+            str(policy),
+        ],
+        env,
+        log_path=tmp_path / "zero-tool.log",
+        cwd=workdir,
+    )
+    try:
+        session.expect(b"ROSClaw Native Agent", timeout=20)
+        session.send("Answer the local fixture turn.\r")
+        session.expect("任务完成。".encode(), timeout=25)
+        turn_payloads = [body for body in fake.fake.requests if body.get("stream")]
+        assert len(turn_payloads) == 3
+        for body in turn_payloads:
+            assert not body.get("tools")
+            system = "\n".join(
+                message["content"] for message in body["messages"] if message["role"] == "system"
+            )
+            assert system.count("ROSCLAW_TOOL_BUDGET_COMPACT_JSON:") == 1
+        assert not (workdir / "note.txt").exists()
+        for _ in range(20):
+            if session.proc.poll() is not None:
+                break
+            session.send("/quit\r")
+            try:
+                session.proc.wait(timeout=0.25)
+            except subprocess.TimeoutExpired:
+                continue
+        assert session.proc.wait(timeout=8) == 0
+        assert not list(transcript_dir.glob("*.owner.json"))
+        paths = list(transcript_dir.glob("*.jsonl"))
+        if mode == "fork":
+            assert source.read_bytes() == source_bytes
+            [active] = [path for path in paths if path != source]
+        else:
+            [active] = paths
+            if mode == "resume":
+                assert active == source
+                assert active.stat().st_size > len(source_bytes)
+        transcript = active.read_text(encoding="utf-8")
+        assert "ROSCLAW_TOOL_BUDGET_COMPACT_JSON:" not in transcript
+        entries = [json.loads(line) for line in transcript.splitlines()]
+        if mode == "fork":
+            assert entries[0]["parentSession"] == str(source)
+        messages = [entry.get("message", {}) for entry in entries]
+        assert [
+            (message["toolCallId"], message["isError"])
+            for message in messages
+            if message.get("role") == "toolResult"
+        ] == [("call_write", True), ("call_art", True)]
+    finally:
+        session.stop()
