@@ -322,6 +322,17 @@ def _code_loc(workspace: Path) -> dict[str, int]:
 def stage_workspace(base: Path, task_id: str) -> Path:
     """独立 task workspace（§7.1）：task.md + staged files，别无他物。"""
     task = TASKS[task_id]
+    if task.oracle and task.oracle.get("scope") == "FIXTURE_ONLY":
+        from rosclaw.task_kernel.artifact_payload import publish_copy
+
+        # Resolve an operator's output alias before starting the solver. Keep the
+        # workspace leaf fixed so staging and judging both reject redirection.
+        base = base.absolute()
+        base = base.parent.resolve() / base.name
+        base.mkdir(parents=True, exist_ok=False)
+        for rel, content in {"task.md": task.prompt, **task.staged_files}.items():
+            publish_copy(base / rel, content.encode("utf-8"), create_parents=True)
+        return base
     base.mkdir(parents=True, exist_ok=True)
     (base / "task.md").write_text(task.prompt, encoding="utf-8")
     for rel, content in task.staged_files.items():
@@ -446,10 +457,10 @@ def run_leg(
     profile = MODEL_PROFILES[model]
 
     task = TASKS[task_id]
-    work = out_root / f"{leg.lower()}_{task_id.lower()}_{model}_run{run_idx}"
-    stage_workspace(work, task_id)
+    fixture_only = bool(task.oracle and task.oracle.get("scope") == "FIXTURE_ONLY")
+    work = stage_workspace(out_root / f"{leg.lower()}_{task_id.lower()}_{model}_run{run_idx}", task_id)
     hint = _B_TOOL_HINT if leg == "B" else _A_TOOL_HINT
-    prompt = task.prompt + hint
+    prompt = task.prompt if fixture_only else task.prompt + hint
 
     started = time.monotonic()
     record: dict[str, Any] = {
@@ -509,15 +520,16 @@ def run_leg(
     except Exception as exc:
         # stall/未收束/启动失败：保留已收集指标（真实 wall_time 由
         # finally 填入），包成 RunInfraError 让调用方落诚实 ERROR 记录。
-        if session_dir is not None:
+        if not fixture_only:
+            if session_dir is not None:
+                with contextlib.suppress(Exception):
+                    (
+                        record["tool_calls"],
+                        record["glue_bytes"],
+                        record["bash_python_loc"],
+                    ) = _count_session_stats(session_dir)
             with contextlib.suppress(Exception):
-                (
-                    record["tool_calls"],
-                    record["glue_bytes"],
-                    record["bash_python_loc"],
-                ) = _count_session_stats(session_dir)
-        with contextlib.suppress(Exception):
-            record.update(_code_loc(work))
+                record.update(_code_loc(work))
         raise RunInfraError(str(exc), record) from exc
     finally:
         record["wall_time_s"] = round(time.monotonic() - started, 1)
@@ -525,13 +537,14 @@ def run_leg(
             with contextlib.suppress(Exception):
                 session.stop()
 
-    if session_dir is not None:
-        (
-            record["tool_calls"],
-            record["glue_bytes"],
-            record["bash_python_loc"],
-        ) = _count_session_stats(session_dir)
-    record.update(_code_loc(work))
+    if not fixture_only:
+        if session_dir is not None:
+            (
+                record["tool_calls"],
+                record["glue_bytes"],
+                record["bash_python_loc"],
+            ) = _count_session_stats(session_dir)
+        record.update(_code_loc(work))
 
     # Oracle 独立判定（环境结局，不信自报；A/B 证据通道分侧）。
     verdict = oracle.judge(task_id, work, leg=leg)
@@ -570,9 +583,24 @@ def aggregate(records: list[dict[str, Any]]) -> dict[str, Any]:
     95% Wilson CI；wall time 给 median 与 P95；infra retry 单列
     （API 波次故障不算能力失败）。
     """
+    fixture_ids = {
+        task_id for task_id, task in TASKS.items()
+        if task.oracle and task.oracle.get("scope") == "FIXTURE_ONLY"
+    }
+    fixture_summary: dict[str, dict[str, int]] = {}
+    action_records = []
+    for row in records:
+        if row.get("task_id") not in fixture_ids:
+            action_records.append(row)
+            continue
+        counts = fixture_summary.setdefault(row["leg"], {"runs": 0, "passed": 0, "infra_errors": 0})
+        counts["runs"] += 1
+        counts["passed"] += bool(row["oracle"].get("task_success"))
+        counts["infra_errors"] += row.get("verdict") == "ERROR"
+
     summary: dict[str, Any] = {}
     for leg in ("A", "B"):
-        rows = [r for r in records if r["leg"] == leg]
+        rows = [r for r in action_records if r["leg"] == leg]
         if not rows:
             continue
         total = len(rows)
@@ -597,4 +625,6 @@ def aggregate(records: list[dict[str, Any]]) -> dict[str, Any]:
             "python_loc_median": sorted(r["python_loc"] for r in rows)[total // 2],
             "xml_loc_median": sorted(r["xml_loc"] for r in rows)[total // 2],
         }
+    if fixture_summary:
+        summary["fixture_only"] = fixture_summary
     return summary
