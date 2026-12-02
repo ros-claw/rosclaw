@@ -153,7 +153,7 @@ def _prepare_home(tmp_path: Path, base_url: str) -> tuple[Path, dict[str, str]]:
                         "models": [{
                             "id": "fake-k3",
                             "name": "Fake K3",
-                            "contextWindow": 8192,
+                            "contextWindow": 65536,
                             "maxTokens": 4096,
                         }],
                     }
