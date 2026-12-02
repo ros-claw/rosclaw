@@ -373,12 +373,13 @@ class RosCoverageSimulationExecutor:
             and remaining > 0.5
         )
         if not enabled_and_leased:
-            lease = self._service("/rosclaw_sim/lease", {"data": True})
-            enabled = self._service("/rosclaw_sim/cleaning", {"data": True})
-            if not all(
-                r.ok and r.data.get("values", {}).get("success") is True for r in (lease, enabled)
-            ):
-                raise RuntimeError("simulation recovery actuator did not acknowledge enable")
+            with self.lease_enable_lock:
+                for service in ("/rosclaw_sim/lease", "/rosclaw_sim/cleaning"):
+                    if self.stopping.is_set() or time.monotonic() >= deadline:
+                        raise RuntimeError("simulation recovery stopped before dispatch")
+                    response = self._service(service, {"data": True})
+                    if not response.ok or response.data.get("values", {}).get("success") is not True:
+                        raise RuntimeError("simulation recovery actuator did not acknowledge enable")
         done, result = threading.Event(), {}
         # Witness sampling and service acknowledgements consume action time.
         prepared_at = time.monotonic()
@@ -390,6 +391,7 @@ class RosCoverageSimulationExecutor:
         # Serialize publishing the new goal with emergency_stop's cancellation
         # so a concurrent stop cannot cancel its ID before it is sent.
         with self.lease_enable_lock:
+            self._check_navigation_supervision()
             with self.lock:
                 if self.stopping.is_set() or time.monotonic() >= goal_deadline:
                     raise RuntimeError("simulation recovery stopped before dispatch")
