@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 
 
@@ -58,8 +59,14 @@ class TestSessionListing:
         from rosclaw.agentd.session_list import list_sessions
 
         sessions_dir = tmp_path / "agent" / "sessions"
-        self._write_session(sessions_dir, "abc123", "五角星轨迹仿真", "画五角星", "2026-08-10T10:00:00Z")
-        self._write_session(sessions_dir, "def456", "", "巡检", "2026-08-11T09:00:00Z")
+        older = self._write_session(
+            sessions_dir, "abc123", "五角星轨迹仿真", "画五角星", "2026-08-10T10:00:00Z"
+        )
+        newer = self._write_session(
+            sessions_dir, "def456", "", "巡检", "2026-08-11T09:00:00Z"
+        )
+        os.utime(older, (1_700_000_000, 1_700_000_000))
+        os.utime(newer, (1_700_000_060, 1_700_000_060))
         (sessions_dir / "broken.jsonl").write_text("{not json", encoding="utf-8")
         sessions = list_sessions(tmp_path)
         assert len(sessions) == 2, sessions
