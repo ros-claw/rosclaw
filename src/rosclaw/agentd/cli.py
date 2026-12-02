@@ -11,6 +11,8 @@ import asyncio
 import importlib.util
 import json
 import os
+import re
+import sqlite3
 import sys
 from pathlib import Path
 
@@ -19,8 +21,10 @@ from rosclaw.agentd.onboarding import PROVIDER_CHOICES, configure_model, doctor
 from rosclaw.agentd.pi_entry import (
     find_pi_agent_entry as _find_pi_agent_entry,
 )
+from rosclaw.task_kernel.artifact_payload import read_regular_file
 
 LOCK_NAME = "agentd/agentd.lock"
+MAX_TOOL_POLICY_BYTES = 4096
 
 
 def _home(args: argparse.Namespace) -> Path:
@@ -121,15 +125,18 @@ def cmd_status(args: argparse.Namespace) -> int:
 # ----------------------------------------------------------------------
 
 
-def _artifact_rows(args: argparse.Namespace, artifact_id: str = ""):
-    from rosclaw.agentd.mission.store import MissionStore
-
+def _artifact_rows(args: argparse.Namespace, artifact_id: str = "", *, read_only: bool = False):
     home = _home(args)
     db_path = home / "agentd" / "missions.db"
     if not db_path.exists():
         return None, []
-    store = MissionStore(db_path)
-    conn = store.connection
+    if read_only:
+        conn = sqlite3.connect(db_path.absolute().as_uri() + "?mode=ro", uri=True)
+        conn.row_factory = sqlite3.Row
+    else:
+        from rosclaw.agentd.mission.store import MissionStore
+
+        conn = MissionStore(db_path).connection
     if artifact_id:
         rows = conn.execute(
             "SELECT * FROM artifacts WHERE artifact_id = ?", (artifact_id,),
@@ -287,19 +294,60 @@ def cmd_artifact_path(args: argparse.Namespace) -> int:
 
 
 def cmd_artifact_export(args: argparse.Namespace) -> int:
-    from rosclaw.task_kernel.artifact_payload import publish_copy, read_artifact_payload
+    from rosclaw.task_kernel.artifact_payload import (
+        OWNED_SNAPSHOT,
+        publish_copy,
+        read_artifact_payload,
+    )
 
-    conn, rows = _artifact_rows(args, str(args.artifact_id))
+    schema = getattr(args, "schema", None)
+    schema_digest = getattr(args, "schema_sha256", None)
+    task_id = getattr(args, "expect_task", None)
+    revision = getattr(args, "expect_revision", None)
+    role = getattr(args, "expect_role", None)
+    typed = any(option is not None for option in (schema, schema_digest, task_id, revision, role))
+    if typed:
+        if not schema or not schema_digest or not task_id or not role or not revision or revision < 1:
+            print("ARTIFACT_SCHEMA_SCOPE_REQUIRED", file=sys.stderr)
+            return 2
+        schema_digest = schema_digest.removeprefix("sha256:")
+        if not re.fullmatch(r"[0-9a-f]{64}", schema_digest):
+            print("ARTIFACT_SCHEMA_DIGEST_INVALID", file=sys.stderr)
+            return 2
+    try:
+        conn, rows = _artifact_rows(args, str(args.artifact_id), read_only=typed)
+    except sqlite3.Error:
+        if not typed:
+            raise
+        print("ARTIFACT_LEDGER_UNAVAILABLE", file=sys.stderr)
+        return 3
     if conn is None or not rows:
+        if conn is not None:
+            conn.close()
         print(f"未知交付物 {args.artifact_id!r}（rosclaw artifact list 可查）")
         return 2
+    conn.close()
     row = rows[0]
     view = _artifact_view(row)
     source = Path(view["path"])
     try:
+        if typed:
+            from rosclaw.task_kernel.artifact_schema import (
+                MAX_ARTIFACT_BYTES,
+                validate_export_schema,
+            )
+
+            if (view["task_id"], view["revision"], view["role"]) != (task_id, revision, role):
+                raise ValueError("ARTIFACT_SCHEMA_SCOPE_MISMATCH")
+            if view["payload_storage"] != OWNED_SNAPSHOT:
+                raise ValueError("ARTIFACT_SCHEMA_SNAPSHOT_REQUIRED")
+            if view["size_bytes"] > MAX_ARTIFACT_BYTES:
+                raise ValueError("ARTIFACT_SCHEMA_PAYLOAD_TOO_LARGE")
         content = read_artifact_payload(source, str(row["sha256"]), view["size_bytes"])
+        if typed:
+            validate_export_schema(Path(schema).absolute(), schema_digest, content)
     except ValueError as exc:
-        print(str(exc))
+        print(str(exc), file=sys.stderr if typed else sys.stdout)
         return 3
     dest = Path(os.path.abspath(str(args.dest)))
     if dest.is_symlink():
@@ -315,8 +363,31 @@ def cmd_artifact_export(args: argparse.Namespace) -> int:
     except (OSError, ValueError) as exc:
         print(f"EXPORT_TARGET_REJECTED: {exc}")
         return 4
-    print(f"已导出：{dest}（{view['size_bytes']}B，{view['digest'][:19]}…）")
+    if typed:
+        print(json.dumps({
+            "artifact_id": view["artifact_id"],
+            "task_id": task_id,
+            "revision": revision,
+            "role": role,
+            "producer": view["producer"],
+            "artifact_digest": view["digest"],
+            "schema_digest": f"sha256:{schema_digest}",
+            "path": str(dest),
+        }))
+    else:
+        print(f"已导出：{dest}（{view['size_bytes']}B，{view['digest'][:19]}…）")
     return 0
+
+
+def _artifact_export_arguments(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("artifact_id")
+    parser.add_argument("dest")
+    parser.add_argument("--schema", help="Local JSON schema for this export")
+    parser.add_argument("--schema-sha256", help="Expected SHA-256 of the exact schema file")
+    parser.add_argument("--expect-task", help="Task ID recorded on the artifact")
+    parser.add_argument("--expect-revision", type=int, help="Revision recorded on the artifact")
+    parser.add_argument("--expect-role", help="Role recorded on the artifact")
+    parser.set_defaults(func=cmd_artifact_export)
 
 
 def dispatch_artifact_argv(argv: list[str]) -> int | None:
@@ -350,9 +421,7 @@ def dispatch_artifact_argv(argv: list[str]) -> int | None:
     p_open.add_argument("artifact_id")
     p_open.set_defaults(func=cmd_artifact_open)
     p_export = sub.add_parser("export", help="导出交付物到指定路径")
-    p_export.add_argument("artifact_id")
-    p_export.add_argument("dest")
-    p_export.set_defaults(func=cmd_artifact_export)
+    _artifact_export_arguments(p_export)
     args = parser.parse_args(argv[1:])
     # --home 由 _home(args) 统一解析（env ROSCLAW_HOME 回落）。
     return args.func(args)
@@ -563,6 +632,52 @@ def _model_override_argv(args: argparse.Namespace) -> list[str]:
     return ["--provider", provider, "--model", model]
 
 
+def _parse_tool_policy_float(token: str) -> int | None:
+    """Keep only exact zero among fractional or exponent-form JSON numbers."""
+    mantissa = token.lower().partition("e")[0]
+    return 0 if all(char in "-0." for char in mantissa) else None
+
+
+def _unique_tool_policy_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("duplicate JSON object key")
+    return result
+
+
+def _validate_no_tool_policy(path_arg: str) -> Path:
+    """Reject unsupported restrictions before the launcher reads model settings."""
+    try:
+        path = Path(path_arg).expanduser().resolve(strict=True)
+        policy = json.loads(
+            read_regular_file(path, max_bytes=MAX_TOOL_POLICY_BYTES).decode("utf-8"),
+            parse_float=_parse_tool_policy_float,
+            object_pairs_hook=_unique_tool_policy_object,
+        )
+    except (AttributeError, OSError, RuntimeError, ValueError) as exc:
+        raise ValueError(
+            "INVALID_TOOL_CALL_POLICY: expected a readable UTF-8 JSON file "
+            f"up to {MAX_TOOL_POLICY_BYTES} bytes with unique keys"
+        ) from exc
+    if not isinstance(policy, dict) or not isinstance(policy.get("allowedTools"), list):
+        raise ValueError("INVALID_TOOL_CALL_POLICY: allowedTools must be an array")
+    supported = {"allowedTools", "maxCalls", "maxTotalCalls", "visibleBudget", "visibleBudgetMode"}
+    total = policy.get("maxTotalCalls", 0)
+    if (
+        policy.keys() - supported
+        or policy["allowedTools"]
+        or policy.get("maxCalls", {}) != {}
+        or isinstance(total, bool)
+        or total != 0
+    ):
+        raise ValueError("TOOL_CALL_POLICY_UNSUPPORTED: Native currently supports only a zero-tool policy")
+    if not isinstance(policy.get("visibleBudget", False), bool) or policy.get(
+        "visibleBudgetMode", "full"
+    ) not in ("full", "compact"):
+        raise ValueError("INVALID_TOOL_CALL_POLICY: invalid budget notice settings")
+    return path
+
+
 def cmd_chat(args: argparse.Namespace) -> int:
     home = _home(args)
     previous_home_env = _ensure_home_env(home)
@@ -584,6 +699,9 @@ def _cmd_chat_impl(args: argparse.Namespace, home: Path) -> int:
         return 2
     try:
         explicit = bool(_model_override_argv(args))
+        policy_path = getattr(args, "tool_call_policy", None)
+        if policy_path is not None:
+            args.tool_call_policy = str(_validate_no_tool_policy(policy_path))
     except ValueError as exc:
         print(str(exc), file=sys.stderr)
         return 2
@@ -839,6 +957,8 @@ def _chat_pi(home: Path, args: argparse.Namespace) -> int:
                 stderr=(home / "run" / "operatord.err.log").open("ab"),
             )
     argv = [node, entry, "--profile", profile, *resume_argv, *override]
+    if getattr(args, "tool_call_policy", None) is not None:
+        argv += ["--tool-call-policy", args.tool_call_policy]
     if mission is not None:
         argv += ["--mission", mission.mission_id]
     # 十一审 PR-D：chat [PATH]/--workspace → 显式传给 Native Agent
@@ -978,6 +1098,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_chat.add_argument("--mission", default=None)
     p_chat.add_argument("--mode", default=None, choices=["SIMULATION", "SHADOW", "REAL"])
     p_chat.add_argument("--goal", default=None)
+    p_chat.add_argument("--tool-call-policy", metavar="FILE", help="model tool policy JSON (zero tools)")
     p_chat.set_defaults(func=cmd_chat)
 
     p_art = sub.add_parser("artifact", help="交付物查看/打开/导出（R0-4）")
@@ -990,9 +1111,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_ao.add_argument("artifact_id")
     p_ao.set_defaults(func=cmd_artifact_open)
     p_ae = art_sub.add_parser("export", help="导出交付物到指定路径")
-    p_ae.add_argument("artifact_id")
-    p_ae.add_argument("dest")
-    p_ae.set_defaults(func=cmd_artifact_export)
+    _artifact_export_arguments(p_ae)
 
     return parser
 
@@ -1060,9 +1179,7 @@ def add_agent_subparsers(subparsers) -> None:
     p_ao.add_argument("artifact_id")
     p_ao.set_defaults(func=cmd_artifact_open)
     p_ae = art_sub.add_parser("export", help="导出交付物到指定路径")
-    p_ae.add_argument("artifact_id")
-    p_ae.add_argument("dest")
-    p_ae.set_defaults(func=cmd_artifact_export)
+    _artifact_export_arguments(p_ae)
 
     p_chat = subparsers.add_parser("chat", help="chat with the Native Agent")
     # 十一审 PR-D：rosclaw chat [PATH]——Project workspace 一等状态。
@@ -1112,6 +1229,7 @@ def add_agent_subparsers(subparsers) -> None:
         # 唯一前缀/标题（由 Pi 入口 TS 单份解析——P1-A5）。
         help="恢复会话：无参数打开选择器；或给 ID/唯一前缀/标题",
     )
+    p_chat.add_argument("--tool-call-policy", metavar="FILE", help="model tool policy JSON (zero tools)")
     p_chat.set_defaults(func=cmd_chat)
 
     # WP-P0-1（总纲 §4.2/§5.1）：会话可发现性——用户不再需要知道

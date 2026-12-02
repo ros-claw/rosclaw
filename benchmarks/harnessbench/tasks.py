@@ -182,3 +182,11 @@ TASKS: dict[str, BenchTask] = {
 from benchmarks.harnessbench.tasks_v2 import V2_TASKS  # noqa: E402
 
 TASKS.update(V2_TASKS)
+
+from benchmarks.harnessbench.ros_action_trace_tasks import ROLES, make_action_trace_task  # noqa: E402
+
+for role in ROLES:
+    trace_task = make_action_trace_task(role)
+    if trace_task.task_id in TASKS:
+        raise ValueError(f"BENCH_TASK_ID_COLLISION: {trace_task.task_id}")
+    TASKS[trace_task.task_id] = trace_task

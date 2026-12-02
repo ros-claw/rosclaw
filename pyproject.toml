@@ -44,6 +44,8 @@ dependencies = [
     "filelock>=3.0.0",
     "cryptography>=42.0.0",
     "mcap>=1.2.0",
+    "jsonschema>=4.20.0",
+    "referencing>=0.28.4",
 ]
 
 [project.optional-dependencies]
@@ -127,7 +129,6 @@ dev = [
     "pytest-xdist>=3.5.0",
     "ruff>=0.1.0",
     "mypy>=1.5.0",
-    "jsonschema>=4.0.0",
     "rank-bm25>=0.2",
     "httpx2>=2.0.0",
     # PR-SDB-140: keep in lockstep with the seekdb extra above;
