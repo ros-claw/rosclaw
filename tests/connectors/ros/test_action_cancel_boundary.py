@@ -113,6 +113,48 @@ def test_one_safety_service_exception_does_not_skip_other_service(tmp_path):
     assert result["physical_stop_verified"] is False
 
 
+@pytest.mark.parametrize("interruption", ["stop", "action deadline", "goal deadline"])
+def test_repair_audit_cannot_authorize_a_late_goal(tmp_path, monkeypatch, interruption):
+    from rosclaw.connectors.ros.mission import executor as module
+
+    now = 10.0
+    monkeypatch.setattr(module.time, "monotonic", lambda: now)
+    instance = executor(tmp_path)
+    sent, cancelled = [], []
+    instance.witness = SimpleNamespace(
+        fresh=lambda: {"cleaning_enabled": True, "lease_remaining_sec": 1.0}
+    )
+    instance._service = lambda *_: RosTransportResult(ok=True, data={"values": {"success": True}})
+
+    def send_goal(**kwargs):
+        sent.append(kwargs["goal_id"])
+        kwargs["on_result"](4, {})
+
+    def audit(kind, _payload):
+        nonlocal now
+        if kind == "goal_started":
+            if interruption == "stop":
+                assert instance.emergency_stop()["acknowledged"]
+            else:
+                now = 12.0 if interruption == "action deadline" else 10.5
+
+    instance.client = SimpleNamespace(send_goal=send_goal, cancel_goal=cancelled.append)
+    instance._audit_event = audit
+
+    with pytest.raises(RuntimeError, match="stopped before dispatch"):
+        instance._run_goal(
+            "/navigate",
+            "nav2_msgs/action/NavigateToPose",
+            {},
+            "new",
+            deadline=12.0,
+            goal_timeout_sec=0.5,
+        )
+    assert sent == []
+    assert instance.goal_id == "owned"
+    assert cancelled == (["owned"] if interruption == "stop" else [])
+
+
 @pytest.mark.parametrize("terminal", [4, 6])
 def test_repair_timeout_rejects_non_cancel_terminal_as_ack(tmp_path, terminal):
     import time
