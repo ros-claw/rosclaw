@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import threading
+import time
+
 import pytest
 
 from rosclaw.connectors.ros.transport import (
@@ -173,10 +176,10 @@ def test_request_deadline_is_not_multiplied_by_empty_receives_and_retries(monkey
     clock = [0.0]
     monkeypatch.setattr(rosbridge.time, "monotonic", lambda: clock[0])
     transport = RosbridgeTransport(max_retries=2)
-    monkeypatch.setattr(transport, "send", lambda _: RosTransportResult(ok=True))
+    monkeypatch.setattr(transport, "send", lambda _, **kwargs: RosTransportResult(ok=True))
     waits = []
 
-    def receive(timeout_sec):
+    def receive(timeout_sec, **kwargs):
         waits.append(timeout_sec)
         clock[0] += timeout_sec
         return RosTransportResult(ok=True)
@@ -188,6 +191,115 @@ def test_request_deadline_is_not_multiplied_by_empty_receives_and_retries(monkey
     assert waits == [pytest.approx(0.3)]
 
 
+def test_request_budget_covers_uninterruptible_dial_and_discards_late_write(monkeypatch):
+    transport = RosbridgeTransport()
+    released = threading.Event()
+    entered = threading.Event()
+    finished = threading.Event()
+    dials = []
+    writes = []
+
+    class Connection:
+        connected = True
+
+        def send(self, payload):
+            writes.append(payload)
+            raise OSError("fixture write")
+
+    def connect():
+        dials.append(1)
+        entered.set()
+        released.wait(1.0)
+        transport._ws = Connection()
+        return RosTransportResult(ok=True)
+
+    monkeypatch.setattr(transport, "connect", connect)
+    original_send = transport.send
+
+    def send(*args, **kwargs):
+        try:
+            return original_send(*args, **kwargs)
+        finally:
+            finished.set()
+
+    monkeypatch.setattr(transport, "send", send)
+    try:
+        started = time.monotonic()
+        first = transport.call_service("/fixture/read", {}, timeout_sec=0.08)
+        assert entered.is_set() and not first.ok and "deadline" in first.error
+        assert time.monotonic() - started < 0.4
+        second = transport.call_service("/fixture/read", {}, timeout_sec=0.04)
+        assert not second.ok and "deadline" in second.error
+        assert dials == [1]
+    finally:
+        released.set()
+    assert finished.wait(1.0)
+    assert writes == []
+
+
+def test_disconnected_reply_does_not_replay_a_possibly_delivered_service(monkeypatch):
+    writes = []
+
+    class DroppedReply:
+        connected = True
+
+        def settimeout(self, timeout):
+            pass
+
+        def send(self, payload):
+            writes.append(payload)
+
+        def recv(self):
+            raise OSError("reply lost")
+
+        def abort(self):
+            pass
+
+        def shutdown(self):
+            pass
+
+    transport = RosbridgeTransport(max_retries=2)
+
+    def connect():
+        transport._ws = DroppedReply()
+        return RosTransportResult(ok=True)
+
+    monkeypatch.setattr(transport, "connect", connect)
+    result = transport.call_service("/fixture/non_idempotent", {}, timeout_sec=0.1)
+    assert not result.ok and "reply lost" in result.error
+    assert len(writes) == 1
+
+
+def test_request_budget_interrupts_a_blocked_write():
+    import socket
+
+    import websocket
+
+    transport = RosbridgeTransport()
+    connection = websocket.WebSocket()
+    writer, reader = socket.socketpair()
+    writer.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4096)
+    writer.settimeout(0.8)
+    connection.sock = writer
+    connection.connected = True
+    transport._ws = connection
+    try:
+        started = time.monotonic()
+        result = transport.call_service(
+            "/fixture/non_idempotent", {"n": "x" * 500_000}, timeout_sec=0.12
+        )
+        assert not result.ok and "deadline" in result.error
+        assert time.monotonic() - started < 0.5
+        assert transport._request_slot.acquire(timeout=0.4)
+        transport._request_slot.release()
+        if writer.fileno() >= 0:
+            writer.settimeout(0.3)
+            assert writer.recv(1) == b""
+    finally:
+        writer.close()
+        reader.close()
+
+
 @pytest.mark.parametrize(
     "reply",
     [
@@ -197,13 +309,36 @@ def test_request_deadline_is_not_multiplied_by_empty_receives_and_retries(monkey
 )
 def test_service_protocol_rejection_is_not_an_acknowledgement(monkeypatch, reply):
     transport = RosbridgeTransport()
-    monkeypatch.setattr(transport, "send", lambda _: RosTransportResult(ok=True))
+    monkeypatch.setattr(transport, "send", lambda _, **kwargs: RosTransportResult(ok=True))
     monkeypatch.setattr(
         transport, "receive", lambda **_: RosTransportResult(ok=True, data={"id": "r", **reply})
     )
     result = transport.request({"op": "call_service", "id": "r"})
     assert not result.ok
     assert "rejected" in result.error
+
+
+@pytest.mark.parametrize(
+    ("reply", "expected"),
+    [
+        ({"result": 1, "values": {}}, "malformed service response result"),
+        ({"result": True, "values": "not an object"}, "malformed service response values"),
+        ({"service": "/wrong", "values": {}}, "mismatched service response"),
+    ],
+)
+def test_service_response_must_match_its_request_and_wire_shape(monkeypatch, reply, expected):
+    transport = RosbridgeTransport()
+    monkeypatch.setattr(transport, "send", lambda _, **kwargs: RosTransportResult(ok=True))
+    monkeypatch.setattr(
+        transport,
+        "receive",
+        lambda **_: RosTransportResult(
+            ok=True, data={"id": "r", "op": "service_response", **reply}
+        ),
+    )
+    result = transport.request({"op": "call_service", "id": "r", "service": "/fixture/read"})
+    assert not result.ok
+    assert expected in result.error
 
 
 def test_blocking_listener_does_not_starve_goal_or_cancel_writes():
