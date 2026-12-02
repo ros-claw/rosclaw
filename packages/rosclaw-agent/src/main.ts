@@ -41,6 +41,9 @@ interface CliArgs {
 	resumeSessionPath?: string;
 	browseSessions: boolean;
 	continueLast: boolean;
+	provider?: string;
+	model?: string;
+	validateModelSelection: boolean;
 }
 
 function parseArgs(argv: string[]): CliArgs {
@@ -55,8 +58,20 @@ function parseArgs(argv: string[]): CliArgs {
 	let browseSessions = false;
 	let continueLast = false;
 	let workspace: string | undefined;
+	let provider: string | undefined;
+	let model: string | undefined;
+	let validateModelSelection = false;
 	for (let i = 0; i < argv.length; i += 1) {
-		if (argv[i] === "--tool-call-policy" || argv[i].startsWith("--tool-call-policy=")) {
+		if (argv[i] === "--provider" || argv[i] === "--model") {
+			const flag = argv[i];
+			const value = argv[++i];
+			if (!value || value.startsWith("-") || value.trim() !== value) throw new Error("MODEL_OVERRIDE_PAIR_REQUIRED");
+			if ((flag === "--provider" ? provider : model) !== undefined) throw new Error("DUPLICATE_MODEL_OVERRIDE");
+			if (flag === "--provider") provider = value;
+			else model = value;
+		} else if (argv[i] === "--validate-model-selection") {
+			validateModelSelection = true;
+		} else if (argv[i] === "--tool-call-policy" || argv[i].startsWith("--tool-call-policy=")) {
 			throw new Error("TOOL_CALL_POLICY_UNSUPPORTED: this Native runtime cannot enforce --tool-call-policy");
 		} else if (argv[i] === "--workspace" && argv[i + 1]) {
 			workspace = argv[i + 1];
@@ -93,7 +108,14 @@ function parseArgs(argv: string[]): CliArgs {
 			continueLast = true;
 		}
 	}
+	if ((provider === undefined) !== (model === undefined) || (validateModelSelection && !provider)) {
+		throw new Error("MODEL_OVERRIDE_PAIR_REQUIRED");
+	}
+	if (provider && (probe || (missionId && (resumeSessionId || resumeSessionPath || browseSessions || continueLast)))) {
+		throw new Error("MODEL_OVERRIDE_INCOMPATIBLE_OPTIONS");
+	}
 	return {
+		provider, model, validateModelSelection,
 		profile, initialMessage, print, probe, deepProbe, missionId, workspace,
 		resumeSessionId, resumeSessionPath, browseSessions, continueLast,
 	};
@@ -103,17 +125,25 @@ async function main(): Promise<number> {
 	const {
 		profile, initialMessage, print, probe, deepProbe, missionId, workspace,
 		resumeSessionId, resumeSessionPath, browseSessions, continueLast,
+		provider, model, validateModelSelection,
 	} = parseArgs(process.argv.slice(2));
 	const modelRequestAdmission = parseModelRequestAdmission(process.env.ROSCLAW_NATIVE_MODEL_REQUEST_ADMISSION);
 	if (probe && modelRequestAdmission) throw new Error("MODEL_REQUEST_ADMISSION_SESSION_REQUIRED");
 	// PR-HP2：Pi SDK 调用全部经 harness/pi/ 帮助函数——本文件不再
 	// 直接引用 Pi 包。
 	const {
-		continueRecentPiSession, listAllPiSessions, listPiSessions,
+		continueRecentPiSession, findRecentPiSessionPath, listAllPiSessions, listPiSessions,
 		openPiSession, runPiInteractive, runPiPrint,
 	} = await import("./harness/pi/pi-sessions.js");
 	const { createRosclawRuntime } = await import("./harness/pi/pi-runtime.js");
+	const { resolveExplicitModel, forkPiSessionForOverride } = await import("./harness/pi/pi-model-override.js");
 	const rosclawHome = rosclawHomeEnv;
+	const agentDir = `${rosclawHome}/agent`;
+	const explicitModel = provider && model ? await resolveExplicitModel(agentDir, profile, provider, model) : undefined;
+	if (validateModelSelection && explicitModel) {
+		console.log(JSON.stringify({ provider: explicitModel.model.provider, model: explicitModel.model.id }));
+		return 0;
+	}
 	if (probe) {
 		// P1-A1：headless 探测通道——输出单行 JSON（无 secret），
 		// Python onboarding/doctor 解析；不建会话、不进 TUI。
@@ -155,7 +185,13 @@ async function main(): Promise<number> {
 		}
 		const startupWs = { bound: workspaceStore.current, auto: taskContext.workspaceSource === "git" };
 		let initialSession: import("./harness/pi/pi-sessions.js").SessionManager | undefined;
-		const sessionDir = `${rosclawHome}/agent/sessions`;
+		const sessionDir = `${agentDir}/sessions`;
+		let fork: ReturnType<typeof forkPiSessionForOverride> | undefined;
+		const selectRecorded = (path: string) => {
+			if (!explicitModel) return openPiSession(path, sessionDir, transcriptWriter);
+			fork = forkPiSessionForOverride(path, sessionDir, agentDir, transcriptWriter, explicitModel);
+			return fork.session;
+		};
 		if (browseSessions) {
 			const { browseSessions: openPicker } = await import("./harness/pi/pi-picker.js");
 			const picked = await openPicker(
@@ -163,9 +199,9 @@ async function main(): Promise<number> {
 				(onProgress) => listAllPiSessions(sessionDir, onProgress),
 			);
 			if (!picked) return 0;  // 用户取消——干净退出，不建会话
-			initialSession = openPiSession(picked, sessionDir, transcriptWriter);
+			initialSession = selectRecorded(picked);
 		} else if (resumeSessionPath) {
-			initialSession = openPiSession(resumeSessionPath, sessionDir, transcriptWriter);
+			initialSession = selectRecorded(resumeSessionPath);
 		} else if (resumeSessionId) {
 			// 兼容路径：`chat --resume <id>`——精确 ID/唯一前缀经
 			// listAll 解析（拒绝路径穿越由解析保证）。
@@ -180,9 +216,15 @@ async function main(): Promise<number> {
 				);
 				return 2;
 			}
-			initialSession = openPiSession(hit.path, sessionDir, transcriptWriter);
+			initialSession = selectRecorded(hit.path);
 		} else if (continueLast) {
-			initialSession = continueRecentPiSession(taskContext.workspaceRoot, sessionDir, transcriptWriter);
+			if (explicitModel) {
+				const path = findRecentPiSessionPath(taskContext.workspaceRoot, sessionDir);
+				if (!path) throw new Error("NO_RECORDED_SESSION");
+				initialSession = selectRecorded(path);
+			} else {
+				initialSession = continueRecentPiSession(taskContext.workspaceRoot, sessionDir, transcriptWriter);
+			}
 		}
 		const isResume = Boolean(
 			resumeSessionId || resumeSessionPath || browseSessions || continueLast,
@@ -202,13 +244,14 @@ async function main(): Promise<number> {
 		}
 		// 十一审 PR-D：Workspace 一等状态——显式 --workspace > cwd git 自动
 		// 绑定 > 既有绑定。
-		const { runtime, coordinator, leaseManager, settleOperations } = await createRosclawRuntime({
+		const { runtime, coordinator, leaseManager, settleOperations, ownedOperations } = await createRosclawRuntime({
 			cwd: taskContext.workspaceRoot,
 			taskContext,
 			rosclawHome,
 			profile,
 			version: VERSION,
 			...(modelRequestAdmission ? { modelRequestAdmission } : {}),
+			...(explicitModel ? { explicitModel, explicitThinking: fork?.thinking } : {}),
 			workspaceStore,
 			transcriptWriter,
 			workspaceAutoBound: startupWs.auto,
@@ -223,6 +266,13 @@ async function main(): Promise<number> {
 		// 写回 leaseState=ACTIVE）——此前直接 leaseManager.bind，header 显示
 		// Action LOCKED 而动作实际可执行（假锁）。
 		const sessionId = runtime.session.sessionManager.getSessionId();
+		if (explicitModel) {
+			const actual = runtime.session.model;
+			if (actual?.provider !== provider || actual?.id !== model || (fork && runtime.session.thinkingLevel !== fork.thinking)) {
+				throw new Error("MODEL_OVERRIDE_RESTORATION_MISMATCH");
+			}
+			console.error(`Selected ${provider}/${model} · effort ${runtime.session.thinkingLevel} · ${fork ? `source ${fork.sourceId} → ` : ""}session ${sessionId}`);
+		}
 		if (missionId) {
 			const outcome = await coordinator.attachInitialMission(sessionId, missionId);
 			if (!outcome.ok) {
@@ -232,7 +282,9 @@ async function main(): Promise<number> {
 		} else if (resumeSessionId || resumeSessionPath || browseSessions || continueLast) {
 			// 恢复路径：重接既有绑定（丢失/已归档 → coordinator 新建 SIM
 			// 绑定并明确告知）——不再"只看到 header 就算恢复"。
-			const outcome = await coordinator.resumeInitial(sessionId);
+			const outcome = fork
+				? await coordinator.beginNew(sessionId, "fork")
+				: await coordinator.resumeInitial(sessionId);
 			if (!outcome.ok) {
 				console.error(`恢复绑定失败：${outcome.reason}`);
 				return 2;
@@ -251,6 +303,7 @@ async function main(): Promise<number> {
 		}
 		return await runPiInteractive(runtime, {
 			verbose: false,
+			ownedOperations,
 			afterDispose: () => leaseManager.release(),
 			...(initialMessage ? { initialMessage } : {}),
 		});
