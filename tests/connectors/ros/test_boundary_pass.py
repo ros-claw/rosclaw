@@ -114,3 +114,46 @@ def test_sequential_boundary_audits_each_goal_and_stops_on_failure_or_budget(
         assert kwargs["stage"] == "BOUNDARY_PASS"
         assert 0 < kwargs["goal_timeout_sec"] <= 45
     assert "coverage_ratio" not in result
+
+
+@pytest.mark.parametrize("strategy", ["through_poses", "sequential"])
+def test_boundary_cannot_dispatch_after_witness_uses_remaining_action_time(
+    tmp_path, monkeypatch, strategy
+):
+    from types import SimpleNamespace
+
+    from rosclaw.connectors.ros.mission import executor as module
+
+    now = 10.0
+    sent = []
+
+    def fresh():
+        nonlocal now
+        now += 1.0
+        return {"x": 1, "y": 1, "cleaning_enabled": True, "lease_remaining_sec": 2.0}
+
+    def send_goal(**kwargs):
+        sent.append(kwargs["goal_id"])
+        kwargs["on_result"](4, {})
+
+    monkeypatch.setattr(module.time, "monotonic", lambda: now)
+    executor = module.RosCoverageSimulationExecutor(
+        owner="daemon_test",
+        client=SimpleNamespace(send_goal=send_goal),
+        control=None,
+        witness=SimpleNamespace(fresh=fresh),
+        output=tmp_path,
+        body_id="fixture",
+        body_snapshot_hash="body",
+        grid={"frame_id": "map"},
+        recovery_centers=[(-1, -1), (-1, 1), (1, -1), (1, 1), (0, -1), (0, 1), (-1, 0), (1, 0)],
+        boundary_pass=True,
+        boundary_strategy=strategy,
+    )
+
+    with pytest.raises(RuntimeError, match="stopped before dispatch"):
+        executor._boundary({"status": 4}, "root", 12.0)
+
+    assert now == 12.0
+    assert sent == []
+    assert executor.goal_id is None

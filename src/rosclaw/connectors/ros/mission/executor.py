@@ -380,9 +380,13 @@ class RosCoverageSimulationExecutor:
             ):
                 raise RuntimeError("simulation recovery actuator did not acknowledge enable")
         done, result = threading.Event(), {}
-        goal_deadline = min(deadline, time.monotonic() + goal_timeout_sec)
         with self.lock:
+            # Witness sampling and service acknowledgements consume action time.
+            prepared_at = time.monotonic()
+            if self.stopping.is_set() or prepared_at >= deadline:
+                raise RuntimeError("simulation recovery stopped before dispatch")
             self.goal_id = goal_id
+        goal_deadline = min(deadline, prepared_at + goal_timeout_sec)
         self._audit_event("goal_started", {"nav_goal_id": goal_id, "stage": stage, "goal": args})
         self.client.send_goal(
             action=name,
