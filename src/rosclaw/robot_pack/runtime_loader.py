@@ -2,12 +2,19 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import math
 import os
+import stat
+import struct
 import subprocess
+import tempfile
+import threading
+import time
 import unicodedata
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, cast
@@ -49,6 +56,11 @@ def validate_daemon_loader_contract(
 
     errors: list[str] = []
     for capability in manifest.capabilities:
+        if (
+            capability.active_cancel_protocol is not None
+            and capability.id != "limo.navigate_to_pose"
+        ):
+            errors.append(f"active cancel protocol is unsupported for {capability.id}")
         expected = _DAEMON_EXECUTOR_CONTRACTS.get(capability.id)
         if expected is None:
             errors.append(f"no daemon executor is implemented for {capability.id}")
@@ -608,16 +620,32 @@ class _LimoFixedWorkerExecutor:
                 "LIMO_WORKER_INTEGRITY_ERROR",
                 f"Revision-locked LIMO {self.operation} worker is missing or unsafe",
             )
-        request = self._worker_request(action)
         try:
-            completed = subprocess.run(
-                [self.python_executable, str(self.worker_path)],
-                input=json.dumps(request, separators=(",", ":")),
-                capture_output=True,
-                text=True,
-                check=False,
-                timeout=self._worker_timeout_sec(action),
-                env=LimoInitialPoseExecutor._worker_environment(),
+            completed = self._run_worker(action)
+        except _LimoNavigationStopError as exc:
+            if not exc.worker_started:
+                return _failed_result(exc.code, str(exc))
+            if exc.result is not None:
+                failed = self._worker_failure_result(
+                    action, exc.result, str(exc), scoped_cancel=exc.scoped_cancel
+                )
+                if exc.recovery_stop is not None:
+                    failed.verification_result = {
+                        **(failed.verification_result or {}),
+                        "recovery_stop_evidence": exc.recovery_stop,
+                    }
+                return failed
+            return ActionExecutionResult(
+                final_state=ActionState.FAILED,
+                evidence_level=EvidenceLevel.REQUESTED,
+                policy_decision={"allowed": True},
+                dispatch_result={"accepted": None},
+                verification_result={
+                    "success": False,
+                    "physical_stop_observed": False,
+                    "recovery_stop_evidence": exc.recovery_stop,
+                },
+                errors=[{"code": exc.code, "message": str(exc)}],
             )
         except (OSError, subprocess.SubprocessError) as exc:
             return _failed_result("LIMO_WORKER_LAUNCH_FAILED", str(exc))
@@ -633,14 +661,34 @@ class _LimoFixedWorkerExecutor:
             or result.get("ok") is not True
         ):
             message = result.get("error") if isinstance(result, dict) else completed.stderr
-            return _failed_result(
-                f"LIMO_{self.operation}_FAILED",
-                str(message or "fixed-operation worker failed"),
+            return self._worker_failure_result(
+                action, result, str(message or "fixed-operation worker failed")
             )
         verification_error = self._validate_result(action, result)
         if verification_error is not None:
             return self._verification_failure_result(action, result, verification_error)
         return self._success_result(action, result)
+
+    def _worker_failure_result(
+        self,
+        action: ActionEnvelope,
+        result: object,
+        message: str,
+        *,
+        scoped_cancel: bool = False,
+    ) -> ActionExecutionResult:
+        return _failed_result(f"LIMO_{self.operation}_FAILED", message)
+
+    def _run_worker(self, action: ActionEnvelope) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [self.python_executable, str(self.worker_path)],
+            input=json.dumps(self._worker_request(action), separators=(",", ":")),
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=self._worker_timeout_sec(action),
+            env=LimoInitialPoseExecutor._worker_environment(),
+        )
 
     def _validate_action(
         self, action: ActionEnvelope, *, require_authorization: bool
@@ -706,6 +754,34 @@ class _LimoFixedWorkerExecutor:
         )
 
 
+class _LimoNavigationStopError(RuntimeError):
+    def __init__(
+        self,
+        code: str,
+        message: str,
+        *,
+        worker_started: bool = False,
+        result: dict[str, Any] | None = None,
+        scoped_cancel: bool = False,
+        recovery_stop: dict[str, Any] | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.code = code
+        self.worker_started = worker_started
+        self.result = result
+        self.scoped_cancel = scoped_cancel
+        self.recovery_stop = recovery_stop
+
+
+@dataclass
+class _LimoNavigationProcess:
+    action_id: str
+    process: subprocess.Popen[str]
+    supervision_fd: int | None = None
+    stop_requested_at: float | None = None
+    scoped_cancel: bool = False
+
+
 class LimoNavigationExecutor(_LimoFixedWorkerExecutor):
     """Daemon-owned move_base executor with fresh ROS preflight and stop verification."""
 
@@ -728,6 +804,486 @@ class LimoNavigationExecutor(_LimoFixedWorkerExecutor):
             "expected_effect",
         }
     )
+
+    # Allow the pinned worker to cancel its own move_base goal before cleaning up.
+    _STOP_GRACE_SEC = 3.0
+    _STOP_POLL_SEC = 0.2
+    _GOAL_TERMINAL_STATES = frozenset({2, 3, 4, 5, 8})
+
+    def __init__(
+        self,
+        instance: RobotInstanceConfig,
+        *,
+        adapter_source: Path,
+        python_executable: str = "/usr/bin/python2",
+        active_cancel_supported: bool = False,
+        recovery_record: Path | None = None,
+    ) -> None:
+        super().__init__(
+            instance, adapter_source=adapter_source, python_executable=python_executable
+        )
+        self._worker_lock = threading.Lock()
+        self._active_worker: _LimoNavigationProcess | None = None
+        self._stop_latched = False
+        self._active_cancel_supported = active_cancel_supported
+        self._recovery_record = recovery_record if active_cancel_supported else None
+        if self._recovery_record is not None:
+            directory = self._recovery_record.parent
+            directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+            metadata = directory.lstat()
+            if (
+                not stat.S_ISDIR(metadata.st_mode)
+                or metadata.st_uid != os.geteuid()
+                or stat.S_IMODE(metadata.st_mode) & 0o077
+            ):
+                raise RobotPackRuntimeError("LIMO goal recovery directory must be daemon-private")
+
+    def reconcile_interrupted_goal(self) -> dict[str, Any] | None:
+        """Cancel a previous daemon's exact goal and keep navigation latched for this boot."""
+        record = self._recovery_record
+        if record is None:
+            return None
+        with self._worker_lock:
+            if self._active_worker is not None:
+                return None
+            try:
+                metadata = record.lstat()
+            except FileNotFoundError:
+                return None
+            self._stop_latched = True
+            try:
+                if (
+                    not stat.S_ISREG(metadata.st_mode)
+                    or metadata.st_uid != os.geteuid()
+                    or stat.S_IMODE(metadata.st_mode) & 0o077
+                ):
+                    raise ValueError("LIMO goal recovery record is not daemon-private")
+                if not self._trusted_worker_path():
+                    raise ValueError("Revision-locked LIMO recovery worker is missing or unsafe")
+                action_id, goal_id = self._read_goal_scope(record)
+            except (OSError, ValueError) as exc:
+                return {"error": str(exc)[:256], "physical_stop_observed": False}
+        return self._recover_recorded_goal(action_id, goal_id, record)
+
+    def request_cancel(self, action_id: str) -> bool:
+        """Ask only the worker for this action to cancel its own goal."""
+        if not self._active_cancel_supported:
+            return False
+        with self._worker_lock:
+            worker = self._active_worker
+            if worker is None or worker.action_id != action_id:
+                return False
+            if worker.scoped_cancel:
+                return True
+            worker.scoped_cancel = self._request_worker_stop(worker)
+            return worker.scoped_cancel
+
+    def emergency_stop(self) -> dict[str, Any]:
+        """Signal the owned worker independently of its blocking action call."""
+        with self._worker_lock:
+            self._stop_latched = True
+            worker = self._active_worker
+            signal_sent = worker is not None and self._request_worker_stop(worker)
+            return {
+                "action_id": worker.action_id if worker else None,
+                "worker_signal_sent": signal_sent,
+                "acknowledged": False,
+                "physical_stop_observed": False,
+                "execution_mode": "REAL",
+                "code": "STOP_UNVERIFIED",
+            }
+
+    def _request_worker_stop(self, worker: _LimoNavigationProcess) -> bool:
+        if worker.stop_requested_at is not None or worker.process.poll() is not None:
+            return False
+        worker.stop_requested_at = time.monotonic()
+        worker.process.terminate()
+        return True
+
+    def report_action_supervision(self, action_id: str, checked_at: float) -> None:
+        """Forward the daemon's latest safety check to its exact active worker."""
+        with self._worker_lock:
+            worker = self._active_worker
+            if (
+                worker is None
+                or worker.action_id != action_id
+                or worker.supervision_fd is None
+                or worker.stop_requested_at is not None
+                or self._stop_latched
+            ):
+                return
+            # A non-reading worker cannot extend the previous timestamp.
+            with contextlib.suppress(BlockingIOError, BrokenPipeError):
+                os.write(worker.supervision_fd, struct.pack("!d", checked_at))
+
+    def _run_worker(self, action: ActionEnvelope) -> subprocess.CompletedProcess[str]:
+        if not self._active_cancel_supported:
+            return self._run_managed_worker(action, None)
+        if self._recovery_record is not None:
+            return self._run_recorded_worker(action, self._recovery_record)
+        with tempfile.TemporaryDirectory(prefix="rosclaw-limo-goal-") as directory:
+            return self._run_recorded_worker(action, Path(directory) / "goal.json")
+
+    def _run_recorded_worker(
+        self, action: ActionEnvelope, goal_record: Path
+    ) -> subprocess.CompletedProcess[str]:
+        try:
+            return self._run_managed_worker(action, goal_record)
+        except (OSError, UnicodeError, subprocess.SubprocessError) as exc:
+            if not goal_record.is_file():
+                raise
+            raise _LimoNavigationStopError(
+                "LIMO_NAVIGATION_STOP_UNVERIFIED",
+                f"Navigation worker communication failed: {exc}",
+                worker_started=True,
+                recovery_stop=self._recover_owned_goal(action, goal_record),
+            ) from exc
+
+    def _run_managed_worker(
+        self, action: ActionEnvelope, goal_record: Path | None
+    ) -> subprocess.CompletedProcess[str]:
+        request: str | None = json.dumps(self._worker_request(action), separators=(",", ":"))
+        command = [self.python_executable, str(self.worker_path)]
+        env = LimoInitialPoseExecutor._worker_environment()
+        env["ROSCLAW_LIMO_WORKER_PARENT_PID"] = str(os.getpid())
+        if goal_record is not None:
+            env["ROSCLAW_LIMO_GOAL_RECORD"] = str(goal_record)
+        with self._worker_lock:
+            if self._stop_latched:
+                raise _LimoNavigationStopError(
+                    "EMERGENCY_STOP_LATCHED", "LIMO navigation is locked"
+                )
+            if self._active_worker is not None:
+                raise _LimoNavigationStopError(
+                    "RESOURCE_BUSY", "LIMO navigation already has a worker"
+                )
+            if goal_record is not None and (goal_record.exists() or goal_record.is_symlink()):
+                self._stop_latched = True
+                raise _LimoNavigationStopError(
+                    "LIMO_RECOVERY_REQUIRED", "A previous LIMO goal has not been reconciled"
+                )
+            progress = os.pipe() if goal_record is not None else None
+            try:
+                if progress is not None:
+                    read_fd, write_fd = progress
+                    os.set_blocking(read_fd, False)
+                    os.set_blocking(write_fd, False)
+                    env["ROSCLAW_LIMO_SUPERVISION_FD"] = str(read_fd)
+                process = subprocess.Popen(
+                    command,
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    errors="replace",
+                    env=env,
+                    pass_fds=(progress[0],) if progress is not None else (),
+                )
+            except BaseException:
+                if progress is not None:
+                    os.close(progress[1])
+                raise
+            finally:
+                if progress is not None:
+                    os.close(progress[0])
+            worker = _LimoNavigationProcess(
+                action_id=action.action_id,
+                process=process,
+                supervision_fd=progress[1] if progress is not None else None,
+            )
+            self._active_worker = worker
+
+        deadline = time.monotonic() + self._worker_timeout_sec(action)
+        try:
+            while True:
+                with self._worker_lock:
+                    now = time.monotonic()
+                    if now >= deadline and worker.stop_requested_at is None:
+                        self._stop_latched = True
+                        self._request_worker_stop(worker)
+                    stop_at = worker.stop_requested_at
+                    if stop_at is not None and now >= stop_at + self._STOP_GRACE_SEC:
+                        process.kill()
+                        break
+                    if stop_at is None and now >= deadline and process.poll() is not None:
+                        # A descendant could still hold the pipes after the worker exited.
+                        break
+                try:
+                    stdout, stderr = process.communicate(input=request, timeout=self._STOP_POLL_SEC)
+                except subprocess.TimeoutExpired:
+                    if goal_record is not None and process.poll() is not None:
+                        # Descendants may inherit the pipes even after the action worker dies.
+                        break
+                    request = None
+                    continue
+                with self._worker_lock:
+                    stop_requested = worker.stop_requested_at is not None
+                result: Any = None
+                if len(stdout.encode("utf-8")) <= 262_144:
+                    try:
+                        result = json.loads(stdout)
+                    except ValueError:
+                        result = None
+                terminal = isinstance(result, dict) and self._reports_terminal_goal(action, result)
+                if terminal and goal_record is not None and goal_record.is_file():
+                    try:
+                        recorded_goal = self._read_owned_goal(action, goal_record)
+                    except (OSError, ValueError):
+                        terminal = False
+                    else:
+                        stop_evidence = result.get("stop_evidence")
+                        reported_goal = (
+                            stop_evidence.get("ros_goal_id")
+                            if isinstance(stop_evidence, dict)
+                            else result.get("ros_goal_id")
+                        )
+                        terminal = reported_goal == recorded_goal
+                        if terminal:
+                            self._clear_recovery_record(goal_record)
+                if not terminal and goal_record is not None and goal_record.is_file():
+                    recovery_stop = self._recover_owned_goal(action, goal_record)
+                    raise _LimoNavigationStopError(
+                        "LIMO_NAVIGATION_STOP_UNVERIFIED",
+                        "The worker exited without a terminal goal result. Recovery was requested.",
+                        worker_started=True,
+                        result=result
+                        if isinstance(result, dict) and self._is_dispatched_failure(action, result)
+                        else None,
+                        recovery_stop=recovery_stop,
+                    )
+                if not stop_requested or (
+                    worker.scoped_cancel and process.returncode == 0 and terminal
+                ):
+                    assert process.returncode is not None
+                    return subprocess.CompletedProcess(command, process.returncode, stdout, stderr)
+                if isinstance(result, dict) and self._is_dispatched_failure(action, result):
+                    raise _LimoNavigationStopError(
+                        "LIMO_NAVIGATION_STOP_UNVERIFIED",
+                        "LIMO navigation worker was interrupted.",
+                        worker_started=True,
+                        result=result,
+                        scoped_cancel=worker.scoped_cancel,
+                    )
+                break
+            raise _LimoNavigationStopError(
+                "LIMO_NAVIGATION_STOP_UNVERIFIED",
+                "LIMO navigation worker was interrupted or timed out without verified stop evidence.",
+                worker_started=True,
+                recovery_stop=(
+                    self._recover_owned_goal(action, goal_record)
+                    if goal_record is not None and goal_record.is_file()
+                    else None
+                ),
+            )
+        except (OSError, UnicodeError, subprocess.SubprocessError):
+            with self._worker_lock:
+                if goal_record is not None and goal_record.is_file():
+                    self._stop_latched = True
+            raise
+        finally:
+            try:
+                if process.poll() is None:
+                    # An unexpected I/O failure must also give the worker a chance to cancel.
+                    with self._worker_lock:
+                        self._stop_latched = True
+                        self._request_worker_stop(worker)
+                    try:
+                        process.wait(timeout=self._STOP_GRACE_SEC)
+                    except subprocess.TimeoutExpired:
+                        process.kill()
+                        process.wait(timeout=1.0)
+            finally:
+                for pipe in (process.stdin, process.stdout, process.stderr):
+                    if pipe is not None:
+                        pipe.close()
+                with self._worker_lock:
+                    if worker.supervision_fd is not None:
+                        os.close(worker.supervision_fd)
+                        worker.supervision_fd = None
+                    if self._active_worker is worker and process.poll() is not None:
+                        self._active_worker = None
+
+    @classmethod
+    def _reports_terminal_goal(cls, action: ActionEnvelope, result: dict[str, Any]) -> bool:
+        if (
+            result.get("protocol") != "rosclaw.limo.worker.v1"
+            or result.get("operation") != "NAVIGATE_TO_POSE"
+            or result.get("action_id") != action.action_id
+            or result.get("accepted") is not True
+        ):
+            return False
+        if result.get("ok") is True:
+            return result.get("terminal_state") == 3
+        evidence = result.get("stop_evidence")
+        state = evidence.get("ros_goal_terminal_state") if isinstance(evidence, dict) else None
+        return type(state) is int and state in cls._GOAL_TERMINAL_STATES
+
+    def _recover_owned_goal(self, action: ActionEnvelope, goal_record: Path) -> dict[str, Any]:
+        with self._worker_lock:
+            self._stop_latched = True
+        try:
+            goal_id = self._read_owned_goal(action, goal_record)
+        except (OSError, ValueError) as exc:
+            return {"error": str(exc)[:256], "physical_stop_observed": False}
+        return self._recover_recorded_goal(action.action_id, goal_id, goal_record)
+
+    def _recover_recorded_goal(
+        self, action_id: str, goal_id: str, goal_record: Path
+    ) -> dict[str, Any]:
+        try:
+            completed = subprocess.run(
+                [self.python_executable, str(self.worker_path), "--recover-goal"],
+                input=json.dumps({"action_id": action_id, "ros_goal_id": goal_id}),
+                capture_output=True,
+                text=True,
+                check=True,
+                timeout=self._STOP_GRACE_SEC,
+                env=LimoInitialPoseExecutor._worker_environment(),
+            )
+            result = json.loads(completed.stdout[:262_144])
+            evidence = result.get("recovered_stop") if isinstance(result, dict) else None
+            if (
+                not isinstance(evidence, dict)
+                or evidence.get("action_id") != action_id
+                or evidence.get("ros_goal_id") != goal_id
+                or result.get("protocol") != "rosclaw.limo.worker.v1"
+                or result.get("ok") is not True
+            ):
+                raise ValueError("Recovery reply did not match the owned goal")
+            terminal_state = evidence.get("ros_goal_terminal_state")
+            if evidence.get("ros_goal_cancel_confirmed") is True or (
+                type(terminal_state) is int and terminal_state in self._GOAL_TERMINAL_STATES
+            ):
+                self._clear_recovery_record(goal_record)
+            return {**evidence, "physical_stop_observed": False}
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            return {"error": str(exc)[:256], "physical_stop_observed": False}
+
+    @staticmethod
+    def _read_goal_scope(goal_record: Path) -> tuple[str, str]:
+        descriptor = os.open(goal_record, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(descriptor, encoding="utf-8") as record_file:
+            if not stat.S_ISREG(os.fstat(record_file.fileno()).st_mode):
+                raise ValueError("Invalid LIMO navigation goal record file")
+            encoded = record_file.read(2049)
+        record = json.loads(encoded) if len(encoded) <= 2048 else None
+        action_id = record.get("action_id") if isinstance(record, dict) else None
+        goal_id = record.get("ros_goal_id") if isinstance(record, dict) else None
+        if (
+            not isinstance(action_id, str)
+            or not 0 < len(action_id) <= 256
+            or not isinstance(goal_id, str)
+            or not 0 < len(goal_id) <= 512
+            or any(not 32 <= ord(character) < 127 for character in goal_id)
+        ):
+            raise ValueError("Invalid LIMO navigation goal identity")
+        return action_id, goal_id
+
+    def _read_owned_goal(self, action: ActionEnvelope, goal_record: Path) -> str:
+        action_id, goal_id = self._read_goal_scope(goal_record)
+        if action_id != action.action_id:
+            raise ValueError("Recorded goal does not belong to the active action")
+        return goal_id
+
+    def _clear_recovery_record(self, goal_record: Path) -> None:
+        if goal_record == self._recovery_record:
+            goal_record.unlink()
+            directory = os.open(goal_record.parent, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(directory)
+            finally:
+                os.close(directory)
+
+    @staticmethod
+    def _is_dispatched_failure(action: ActionEnvelope, result: dict[str, Any]) -> bool:
+        return (
+            result.get("protocol") == "rosclaw.limo.worker.v1"
+            and result.get("action_id") == action.action_id
+            and result.get("operation") == "NAVIGATE_TO_POSE"
+            and result.get("ok") is False
+            and result.get("accepted") is True
+        )
+
+    def _worker_failure_result(
+        self,
+        action: ActionEnvelope,
+        result: object,
+        message: str,
+        *,
+        scoped_cancel: bool = False,
+    ) -> ActionExecutionResult:
+        if not isinstance(result, dict) or not self._is_dispatched_failure(action, result):
+            return super()._worker_failure_result(action, result, message)
+        evidence = result.get("stop_evidence")
+        stop = dict(evidence) if isinstance(evidence, dict) else {}
+        stop["physical_stop_observed"] = False
+        goal_id = stop.get("ros_goal_id")
+        acknowledged = (
+            isinstance(goal_id, str)
+            and bool(goal_id)
+            and stop.get("cancel_requested") is True
+            and stop.get("ros_goal_terminal_state") in (2, 8)
+            and stop.get("ros_goal_cancel_confirmed") is True
+        )
+        odometry = stop.get("stopped_odometry")
+        observed = isinstance(odometry, dict) and self._valid_stopped_odometry(odometry)
+        cancelled = scoped_cancel and acknowledged and observed
+        stop["ros_goal_cancel_confirmed"] = acknowledged
+        if not observed:
+            stop["stopped_odometry"] = None
+        code = "LIMO_NAVIGATION_FAILED"
+        if scoped_cancel:
+            code = "LIMO_NAVIGATION_CANCELLED" if cancelled else "LIMO_NAVIGATION_STOP_UNVERIFIED"
+        return ActionExecutionResult(
+            final_state=ActionState.CANCELLED if cancelled else ActionState.FAILED,
+            evidence_level=EvidenceLevel.DISPATCH_CONFIRMED,
+            policy_decision={"allowed": True},
+            dispatch_result={"accepted": True, "ros_goal_id": goal_id},
+            verification_result={
+                "success": False,
+                "physical_stop_observed": False,
+                "stop_evidence": stop,
+            },
+            errors=[
+                {
+                    "code": code,
+                    "message": str(result.get("error") or message),
+                }
+            ],
+        )
+
+    @staticmethod
+    def _valid_ros_observation(observation: dict[str, Any], *, after_sec: float = 0.0) -> bool:
+        fields = ("source_time_sec", "checked_time_sec", "age_sec")
+        values = [observation.get(field) for field in fields]
+        if any(
+            isinstance(value, bool)
+            or not isinstance(value, (float, int))
+            or not math.isfinite(value)
+            for value in values
+        ):
+            return False
+        source, checked, age = cast(list[float], values)
+        return (
+            observation.get("clock_domain") == "ros"
+            and after_sec < source <= checked
+            and 0 <= age <= 3.0
+            and math.isclose(checked - source, age, abs_tol=1e-6)
+        )
+
+    @classmethod
+    def _valid_stopped_odometry(cls, odometry: dict[str, Any], *, after_sec: float = 0.0) -> bool:
+        linear = odometry.get("linear_speed_mps")
+        angular = odometry.get("angular_speed_radps")
+        return (
+            isinstance(linear, (int, float))
+            and not isinstance(linear, bool)
+            and isinstance(angular, (int, float))
+            and not isinstance(angular, bool)
+            and 0 <= linear <= 0.03
+            and 0 <= angular <= 0.08
+            and cls._valid_ros_observation(odometry, after_sec=after_sec)
+        )
 
     def _validate_arguments(self, arguments: dict[str, Any]) -> tuple[str, str] | None:
         code = "LIMO_NAVIGATION_CONTRACT_INVALID"
@@ -804,6 +1360,10 @@ class LimoNavigationExecutor(_LimoFixedWorkerExecutor):
             or result.get("terminal_state") != 3
         ):
             return "Worker acknowledgement did not match the navigation action"
+        if self._active_cancel_supported and not (
+            isinstance(result.get("ros_goal_id"), str) and result["ros_goal_id"]
+        ):
+            return "Navigation worker did not identify the exact ROS goal"
         observed = result.get("observed_final_pose")
         if not isinstance(observed, dict) or set(observed) != {"frame_id", "x", "y", "yaw"}:
             return "Final AMCL pose is missing or malformed"
@@ -829,8 +1389,23 @@ class LimoNavigationExecutor(_LimoFixedWorkerExecutor):
             angular = float(stopped["angular_speed_radps"])
         except (KeyError, TypeError, ValueError):
             return "Stopped odometry verification is malformed"
-        if linear > 0.03 or angular > 0.08:
+        if not (0 <= linear <= 0.03 and 0 <= angular <= 0.08):
             return "Base did not verify stopped after navigation"
+        if self._active_cancel_supported:
+            dispatched_ros = result.get("dispatched_ros_time_sec")
+            if (
+                isinstance(dispatched_ros, bool)
+                or not isinstance(dispatched_ros, (int, float))
+                or not 0 < dispatched_ros < math.inf
+            ):
+                return "Navigation worker did not record the ROS dispatch time"
+            final_transform = result.get("final_transform_observation")
+            if not isinstance(final_transform, dict) or not self._valid_ros_observation(
+                final_transform, after_sec=dispatched_ros
+            ):
+                return "Navigation requires a fresh map transform measured after dispatch"
+            if not self._valid_stopped_odometry(stopped, after_sec=dispatched_ros):
+                return "Navigation requires fresh stopped odometry measured after dispatch"
         preflight = result.get("preflight")
         if (
             not isinstance(preflight, dict)
@@ -905,6 +1480,7 @@ class LimoNavigationExecutor(_LimoFixedWorkerExecutor):
                 "adapter": self.instance.adapter.component_id,
                 "operation": "NAVIGATE_TO_POSE",
                 "action_server": "/move_base",
+                "ros_goal_id": result.get("ros_goal_id"),
                 "terminal_state": result["terminal_state"],
                 "terminal_text": result["terminal_text"],
                 "movement_expected": movement_expected,
@@ -921,6 +1497,7 @@ class LimoNavigationExecutor(_LimoFixedWorkerExecutor):
                     "observed_final_pose": result["observed_final_pose"],
                     "preflight": result["preflight"],
                     "stopped_odometry": result["stopped_odometry"],
+                    "final_transform_observation": result.get("final_transform_observation"),
                     "map_to_base_after": result["map_to_base_after"],
                     "motion_evidence": motion,
                     "completed_wall_time": result["completed_wall_time"],
@@ -1581,6 +2158,7 @@ def load_daemon_robot_pack(
 
     registered: list[str] = []
     limo_adapter_source: Path | None = None
+    navigation_recovery: dict[str, Any] | None = None
     if any(capability.id.startswith("limo.") for capability in manifest.capabilities):
         record_entry = InstalledRegistry(home=resolved_home).get(current_adapter.server_name)
         if record_entry is None:
@@ -1606,7 +2184,20 @@ def load_daemon_robot_pack(
             registered.append(f"{capability.id}:SHADOW")
         elif capability.id == "limo.navigate_to_pose" and capability.safety_class == "actuation":
             assert limo_adapter_source is not None
-            executor = LimoNavigationExecutor(instance, adapter_source=limo_adapter_source)
+            supports_cancel = capability.active_cancel_protocol == "limo.move_base.cancel.v1"
+            recovery_record = None
+            if supports_cancel:
+                identity = f"{instance.instance_id}\x00{instance.device.stable_uri}".encode()
+                device_key = hashlib.sha256(identity).hexdigest()
+                recovery_record = resolved_home / "robots" / "limo-goal-recovery" / f"{device_key}.json"
+            executor = LimoNavigationExecutor(
+                instance,
+                adapter_source=limo_adapter_source,
+                active_cancel_supported=supports_cancel,
+                recovery_record=recovery_record,
+            )
+            runtime.register_driver(capability.id, executor)
+            navigation_recovery = executor.reconcile_interrupted_goal()
             runtime.action_gateway.register_executor(
                 capability.id,
                 ExecutionMode.SHADOW,
@@ -1657,6 +2248,8 @@ def load_daemon_robot_pack(
         "registered_executors": registered,
         "safety": instance.safety,
     }
+    if navigation_recovery is not None:
+        status["interrupted_navigation_recovery"] = navigation_recovery
     runtime.robot_pack_status = status
     return status
 

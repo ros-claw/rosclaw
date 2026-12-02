@@ -10,6 +10,7 @@ from typing import Any
 from rosclaw.agent.detectors import build_project_profile
 from rosclaw.agent.harness_readiness import inspect_codex_project_trust
 from rosclaw.agent.init_claude_code import AgentConfigConflictError, _generate_files
+from rosclaw.agent.tool_catalog import P0_AGENT_MCP_TOOLS
 from rosclaw.agent.validate import validate_project
 
 AGENT_TARGETS = ("universal", "all", "claude-code", "codex", "openclaw")
@@ -92,7 +93,7 @@ def cmd_agent_install(args: argparse.Namespace) -> int:
     print("Validate the framework-resolved CLI and MCP server:")
     print("  `rosclaw agent test universal --project-root . --quick --mcp-probe`")
     print("  Generated configs pin the exact Python environment used above; the")
-    print("  probe must discover the exact 22-tool boundary.")
+    print(f"  probe must discover the exact {len(P0_AGENT_MCP_TOOLS)}-tool boundary.")
 
     if validation.warnings:
         print("Warnings:")

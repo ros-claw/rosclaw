@@ -10,16 +10,19 @@ import argparse
 import json
 
 #: 产品级入口（root help 默认只显示这些）。
-SLIM_HELP = """ROSClaw — Embodied Agent Runtime
+SLIM_HELP = """ROSClaw — Robot Harness
 
 Get started
+  agent install  Connect a coding agent to the robot harness
+  status         Show runtime and embodiment status
+  doctor         Diagnose installation and safety readiness
+
+Native Agent (optional)
   chat        Start the Native Agent
   continue    Continue the most recent session
   resume      Resume a session (picker / id / title)
   sessions    List and search sessions
   setup       Configure model, body and integrations
-  status      Show runtime and embodiment status
-  doctor      Diagnose installation and safety readiness
 
 Runtime
   start       Start ROSClaw services
@@ -74,6 +77,7 @@ COMMAND_REGISTRY: dict[str, tuple[str, str]] = {
     "restart": ("runtime", "Restart services"),
     "dashboard": ("runtime", "Open the dashboard"),
     "agent": ("core", "Native Agent management (agentd)"),
+    "agent install": ("core", "Connect a coding agent to the robot harness"),
     "operatord": ("safety", "Independent operator authorization process"),
     "daemon": ("safety", "rosclawd control plane inspection"),
     "release verify": ("safety", "Verify a release bundle offline"),
@@ -112,11 +116,7 @@ def dispatch_root_cli(argv: list[str]) -> int | None:
             json.dumps(
                 {
                     "schema_version": "rosclaw.commands.v1",
-                    "product_entries": [
-                        line.strip().split()[0]
-                        for line in SLIM_HELP.splitlines()
-                        if line.startswith(("  chat", "  setup", "  status", "  doctor"))
-                    ],
+                    "product_entries": ["agent install", "status", "doctor"],
                     "registry": {
                         name: {"group": group, "summary": summary}
                         for name, (group, summary) in COMMAND_REGISTRY.items()

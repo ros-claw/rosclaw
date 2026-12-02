@@ -2,6 +2,7 @@
 
 import asyncio
 import threading
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -39,8 +40,9 @@ async def test_cancel_closes_only_its_owned_session_and_preserves_unknown_outcom
         wait_for_action=wait,
         close_session=close,
     )
-    client = RuntimeClient.__new__(RuntimeClient)
-    client._daemon_client = daemon
+    client = RuntimeClient(
+        project_root=Path.cwd(), robot_id="fixture", runtime_profile={}, daemon_client=daemon
+    )
     client._build_action = lambda **kwargs: (action, SimpleNamespace(value="SIMULATION"))
     task = asyncio.create_task(
         client.request_action(

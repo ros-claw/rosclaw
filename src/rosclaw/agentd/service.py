@@ -35,6 +35,8 @@ from rosclaw.contracts.agent.mission import (
     MissionSessionV1,
 )
 from rosclaw.contracts.common import ValidationError
+from rosclaw.contracts.operator.approval import ApprovalRequestV2
+from rosclaw.contracts.operator.decision import DecisionReceiptV1
 from rosclaw.task_kernel.service import TASK_ACTIVE
 
 AGENTD_DIR = "agentd"
@@ -1172,46 +1174,47 @@ class AgentService:
         return proposal.get("state") in ("SUBMITTED", "TERMINAL", "DECLINED")
 
     async def daemon_identity(self) -> dict | None:
-        """daemon 签名公钥（验证 DecisionReceiptV1）；进程内缓存。
+        """Read the daemon signing key and current generation.
 
         信任锚：daemon socket 的本机 UID/组隔离；公钥本身无需保密。
         """
         if self._daemon_client is None:
             return None
-        cached = getattr(self, "_daemon_identity_cache", None)
-        if cached is not None:
-            return cached
         try:
-            identity = await asyncio.to_thread(self._daemon_client.daemon_identity)
+            return await asyncio.to_thread(self._daemon_client.daemon_identity)
         except Exception:  # noqa: BLE001 - 取不到即无法验证（fail closed）
             return None
-        self._daemon_identity_cache = identity
-        return identity
 
-    async def verify_decision_receipt(self, receipt_data: dict, card) -> tuple[bool, str]:
-        """R3/P0-6：只接受 daemon 签名有效、decision=ACCEPT、所有字段与
-        本地卡片精确相等、未过期、未重放的 DecisionReceiptV1。
+    def approval_request(self, request_id: str) -> ApprovalRequestV2 | None:
+        return self._broker.get_request(request_id)
 
-        返回 (ok, error)；ok=False 时 error 为人类可读原因。
-        DECLINE receipt 用 ``verify_decline_receipt``（同样验证签名与
-        字段，但只用于关闭请求，绝不生成 grant）。
-        """
+    async def _validate_decision_receipt(
+        self,
+        receipt_data: dict,
+        card: ApprovalRequestV2,
+        expected_decision: str,
+        *,
+        historical: bool = False,
+    ) -> tuple[DecisionReceiptV1 | None, str]:
         from rosclaw.agentd.operator_socket import display_hash_for
-        from rosclaw.contracts.operator.decision import DecisionReceiptV1
 
         try:
             receipt = DecisionReceiptV1.from_dict(receipt_data)
         except (ValueError, KeyError, TypeError) as exc:
-            return False, f"invalid receipt: {exc}"
+            return None, f"invalid receipt: {exc}"
+        if receipt.decision != expected_decision:
+            return None, "receipt decision does not match the requested decision"
         identity = await self.daemon_identity()
         if identity is None:
-            return False, "daemon identity unavailable — cannot verify receipt"
+            return None, "daemon identity unavailable — cannot verify receipt"
         if receipt.daemon_key_id != str(identity.get("daemon_key_id", "")):
-            return False, "receipt signed by an unknown daemon key"
-        if receipt.daemon_instance_id != str(identity.get("daemon_instance_id", "")):
-            return False, "receipt belongs to a different daemon generation"
+            return None, "receipt signed by an unknown daemon key"
+        if not historical and receipt.daemon_instance_id != str(
+            identity.get("daemon_instance_id", "")
+        ):
+            return None, "receipt belongs to a different daemon generation"
         if not receipt.verify_signature(str(identity.get("public_key_pem", ""))):
-            return False, "receipt signature invalid"
+            return None, "receipt signature invalid"
         mismatches: list[str] = []
         if receipt.proposal_id != (card.daemon_proposal_id or ""):
             mismatches.append("proposal_id")
@@ -1228,7 +1231,18 @@ class AgentService:
         if receipt.display_hash != display_hash_for(card):
             mismatches.append("display_hash")
         if mismatches:
-            return False, "receipt fields do not match the local card: " + ", ".join(mismatches)
+            return None, "receipt fields do not match the local card: " + ", ".join(mismatches)
+        return receipt, ""
+
+    async def verify_decision_receipt(
+        self, receipt_data: dict, card: ApprovalRequestV2, *, expected_decision: str = "ACCEPT"
+    ) -> tuple[bool, str]:
+        """Verify a decision before it can affect authorization."""
+        receipt, error = await self._validate_decision_receipt(
+            receipt_data, card, expected_decision
+        )
+        if receipt is None:
+            return False, error
         try:
             expires = datetime.fromisoformat(receipt.expires_at.replace("Z", "+00:00"))
         except ValueError:
@@ -1243,7 +1257,84 @@ class AgentService:
             return False, "receipt replay — this challenge nonce was already applied"
         return True, ""
 
-    def _record_decision_receipt(self, receipt) -> bool:
+    async def reconcile_admitted_decision(
+        self, receipt_data: dict, card: ApprovalRequestV2
+    ) -> tuple[str | None, str]:
+        """Recover a daemon admission without creating a grant or an action."""
+        import json
+        import sqlite3
+
+        from rosclaw.daemon.client import DaemonClientError
+
+        receipt, error = await self._validate_decision_receipt(
+            receipt_data, card, "ACCEPT", historical=True
+        )
+        if receipt is None:
+            return None, error
+        if self._daemon_client is None or not card.daemon_action_id:
+            return None, "daemon admission unavailable"
+        try:
+            response = await asyncio.to_thread(
+                self._daemon_client.get_operator_proposal, receipt.proposal_id
+            )
+            action = await asyncio.to_thread(
+                self._daemon_client.call, "action.status", {"action_id": card.daemon_action_id}
+            )
+        except DaemonClientError:
+            return None, "daemon admission unavailable"
+        proposal = response.get("proposal") or {}
+        if (
+            proposal.get("state") not in {"SUBMITTED", "TERMINAL"}
+            or proposal.get("decision_receipt") != receipt.to_dict()
+            or proposal.get("action_id") != card.daemon_action_id
+            or proposal.get("body_id") != card.body_id
+            or proposal.get("body_snapshot_hash") != card.effective_body_hash
+            or proposal.get("action_intent_hash") != card.daemon_action_intent_hash
+            or proposal.get("daemon_instance_id") != receipt.daemon_instance_id
+            or proposal.get("operator_principal") != receipt.operator_principal
+            or action.get("action_id") != card.daemon_action_id
+            or action.get("body_id") != card.body_id
+            or action.get("capability_id") != receipt.capability_id
+            or action.get("execution_mode") != receipt.execution_mode
+        ):
+            return None, "receipt does not match an admitted daemon action"
+        # Record the signed history and close the local card together. Retrying
+        # this transaction restores the same action ID without minting a grant.
+        conn = self._store.connection
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            previous = conn.execute(
+                "SELECT payload_json FROM decision_receipts WHERE receipt_id = ?",
+                (receipt.receipt_id,),
+            ).fetchone()
+            if previous is None:
+                if not self._record_decision_receipt(receipt, commit=False):
+                    raise ValidationError("decision nonce belongs to a different receipt")
+            elif json.loads(previous["payload_json"]) != receipt.to_dict():
+                raise ValidationError("recorded receipt does not match daemon admission")
+            changed = self._broker.mark_daemon_admitted(
+                card.request_id, principal=receipt.operator_principal, decided_at=receipt.decided_at
+            )
+            conn.commit()
+        except (sqlite3.Error, ValidationError) as exc:
+            conn.rollback()
+            return None, str(exc)
+        if changed:
+            from rosclaw.contracts.agent.agent_event import AgentEventType
+
+            await self._events.append(
+                card.mission_id,
+                AgentEventType.APPROVAL_DECIDED,
+                {
+                    "request_id": card.request_id,
+                    "approved": True,
+                    "grant_id": None,
+                    "action_id": card.daemon_action_id,
+                },
+            )
+        return card.daemon_action_id, ""
+
+    def _record_decision_receipt(self, receipt, *, commit: bool = True) -> bool:
         """持久化 receipt（challenge_nonce UNIQUE = 跨重启重放防线）。"""
         import json as _json
         import sqlite3 as _sqlite3
@@ -1264,7 +1355,8 @@ class AgentService:
                     _datetime.now(_UTC).isoformat(),
                 ),
             )
-            self._store.connection.commit()
+            if commit:
+                self._store.connection.commit()
         except _sqlite3.IntegrityError:
             return False
         return True

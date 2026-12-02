@@ -1,10 +1,16 @@
 from __future__ import annotations
 
+import json
 import os
+import signal
+import subprocess
+import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 import yaml
@@ -443,19 +449,383 @@ def test_limo_shadow_executor_validates_without_worker_dispatch(tmp_path, monkey
     assert result.verification_result["success"] is True
 
 
-def test_limo_navigation_executor_returns_task_verified_receipt(tmp_path, monkeypatch) -> None:
+def _navigation_fixture_worker(
+    instance, source, payload, *, active_cancel_supported=False
+) -> LimoNavigationExecutor:
+    executor = LimoNavigationExecutor(
+        instance,
+        adapter_source=source,
+        python_executable=sys.executable,
+        active_cancel_supported=active_cancel_supported,
+    )
+    executor.worker_path.write_text(
+        "import json, sys\n"
+        "assert json.load(sys.stdin)['operation'] == 'NAVIGATE_TO_POSE'\n"
+        f"print({json.dumps(payload)!r})\n",
+        encoding="utf-8",
+    )
+    return executor
+
+
+def _limo_stop_evidence() -> dict[str, Any]:
+    return {
+        "ros_goal_id": "goal:owned",
+        "cancel_requested": True,
+        "ros_goal_terminal_state": 2,
+        "ros_goal_cancel_confirmed": True,
+        "stopped_odometry": {
+            "clock_domain": "ros",
+            "source_time_sec": 12.0,
+            "checked_time_sec": 12.1,
+            "age_sec": 0.1,
+            "linear_speed_mps": 0.0,
+            "angular_speed_radps": 0.0,
+        },
+        "physical_stop_observed": False,
+    }
+
+
+def test_daemon_supervision_reaches_only_the_exact_managed_limo_worker(tmp_path) -> None:
+    instance, source = _limo_instance(tmp_path)
+    action = _limo_navigation_action(instance)
+    payload = _limo_navigation_worker_payload(action)
+    payload.update(
+        ros_goal_id="goal:supervision-fixture",
+        dispatched_ros_time_sec=11.0,
+        stopped_odometry=_limo_stop_evidence()["stopped_odometry"],
+        final_transform_observation={
+            "clock_domain": "ros",
+            "source_time_sec": 12.0,
+            "checked_time_sec": 12.1,
+            "age_sec": 0.1,
+        },
+    )
+    executor = _navigation_fixture_worker(instance, source, payload, active_cancel_supported=True)
+    fixture = executor.worker_path.read_text(encoding="utf-8")
+    executor.worker_path.write_text(
+        "import os, select, struct, time\n"
+        "fd = int(os.environ['ROSCLAW_LIMO_SUPERVISION_FD'])\n"
+        "assert select.select([fd], [], [], 2)[0], 'no daemon supervision'\n"
+        "checked_at = struct.unpack('!d', os.read(fd, 8))[0]\n"
+        "assert 0 <= time.monotonic() - checked_at < 0.25\n"
+        + fixture,
+        encoding="utf-8",
+    )
+    runtime = Runtime(RuntimeConfig(robot_id=instance.instance_id))
+    runtime.register_driver(action.capability_id, executor)
+    runtime.action_gateway.register_executor(action.capability_id, ExecutionMode.REAL, executor)
+    peer = PeerCredentials(pid=os.getpid(), uid=os.geteuid(), gid=os.getegid())
+    permits = PermitAuthority()
+    assert action.authorization.approval_id is not None
+    permits.register(
+        ExecutionPermit(
+            permit_id=action.authorization.approval_id,
+            principal_id="operator",
+            peer_uid=peer.uid,
+            body_id=instance.instance_id,
+            body_snapshot_hash=instance.body_snapshot_hash,
+            capabilities=(action.capability_id,),
+            action_intent_hash=action_intent_hash(action),
+            expires_at=datetime.now(UTC) + timedelta(minutes=1),
+        )
+    )
+    service = DaemonControlPlane(runtime=runtime, permits=permits)
+    service.start()
+    try:
+        service.arm_runtime("Synthetic LIMO worker supervision test", peer)
+        service.request_action(action, peer)
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline:
+            result = service.get_action_status(action.action_id, peer)
+            if result["state"] == "FINISHED":
+                receipt = result["receipt"]
+                assert receipt["final_state"] == "COMPLETED", receipt["errors"]
+                return
+            time.sleep(0.01)
+        pytest.fail("daemon did not finish the supervised fixture action")
+    finally:
+        service.close()
+
+
+def _limo_interrupted_payload(action: ActionEnvelope, stop: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "protocol": "rosclaw.limo.worker.v1",
+        "operation": "NAVIGATE_TO_POSE",
+        "action_id": action.action_id,
+        "ok": False,
+        "accepted": True,
+        "error": "navigation worker interrupted",
+        "stop_evidence": stop,
+    }
+
+
+def test_limo_worker_failure_preserves_exact_goal_and_stop_evidence(tmp_path) -> None:
+    instance, source = _limo_instance(tmp_path)
+    action = _limo_navigation_action(instance)
+    stop = _limo_stop_evidence()
+    executor = _navigation_fixture_worker(instance, source, _limo_interrupted_payload(action, stop))
+
+    result = executor(action)
+
+    assert result.final_state is ActionState.FAILED
+    assert result.dispatch_result["accepted"] is True
+    assert result.dispatch_result["ros_goal_id"] == "goal:owned"
+    assert result.verification_result["stop_evidence"] == stop
+    assert result.verification_result["physical_stop_observed"] is False
+
+
+@pytest.mark.parametrize("confirmed_stop", [True, False])
+def test_active_cancel_targets_owned_worker_and_waits_for_evidence(
+    tmp_path, confirmed_stop
+) -> None:
+    instance, source = _limo_instance(tmp_path)
+    action = _limo_navigation_action(instance)
+    stop = _limo_stop_evidence()
+    if not confirmed_stop:
+        stop["stopped_odometry"] = None
+    result_json = json.dumps(_limo_interrupted_payload(action, stop))
+    ready = tmp_path / "cancel-worker-ready"
+    executor = LimoNavigationExecutor(
+        instance,
+        adapter_source=source,
+        python_executable=sys.executable,
+        active_cancel_supported=True,
+    )
+    executor.worker_path.write_text(
+        f"""
+import os, signal, sys
+from pathlib import Path
+
+def stop(*_):
+    print({result_json!r})
+    sys.exit(1)
+
+assert int(os.environ["ROSCLAW_LIMO_WORKER_PARENT_PID"]) == os.getppid()
+signal.signal(signal.SIGTERM, stop)
+sys.stdin.read()
+Path({str(ready)!r}).touch()
+signal.pause()
+""",
+        encoding="utf-8",
+    )
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        execution = pool.submit(executor, action)
+        deadline = time.monotonic() + 2
+        while not ready.exists() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        try:
+            assert ready.exists()
+            assert executor.request_cancel("other-action") is False
+            assert not execution.done()
+            assert executor.request_cancel(action.action_id) is True
+            result = execution.result(timeout=2)
+        finally:
+            if not execution.done():
+                executor.emergency_stop()
+
+    assert result.final_state is (ActionState.CANCELLED if confirmed_stop else ActionState.FAILED)
+    assert result.verification_result["physical_stop_observed"] is False
+
+
+def test_killed_navigation_worker_recovers_only_the_recorded_goal(tmp_path) -> None:
+    instance, source = _limo_instance(tmp_path)
+    action = _limo_navigation_action(instance)
+    executor = LimoNavigationExecutor(
+        instance,
+        adapter_source=source,
+        python_executable=sys.executable,
+        active_cancel_supported=True,
+    )
+    expected_scope = {"action_id": action.action_id, "ros_goal_id": "goal:owned"}
+    executor.worker_path.write_text(
+        f"""
+import json, os, signal, sys
+from pathlib import Path
+
+payload = json.load(sys.stdin)
+if sys.argv[1:] == ["--recover-goal"]:
+    assert payload == {expected_scope!r}
+    evidence = dict(payload, ros_goal_cancel_confirmed=True, physical_stop_observed=False)
+    print(json.dumps(dict(protocol="rosclaw.limo.worker.v1", ok=True, recovered_stop=evidence)))
+else:
+    path = Path(os.environ["ROSCLAW_LIMO_GOAL_RECORD"])
+    path.write_text(json.dumps({expected_scope!r}))
+    os.write(2, bytes([255]))
+    os.kill(os.getpid(), signal.SIGKILL)
+""",
+        encoding="utf-8",
+    )
+
+    result = executor(action)
+
+    assert result.final_state is ActionState.FAILED
+    assert result.dispatch_result["accepted"] is None
+    assert result.verification_result["recovery_stop_evidence"]["ros_goal_id"] == "goal:owned"
+    assert result.verification_result["physical_stop_observed"] is False
+    assert executor(action).errors[0]["code"] == "EMERGENCY_STOP_LATCHED"
+
+
+@pytest.mark.parametrize(
+    ("terminal_state", "cancel_confirmed"), [(2, True), (3, False), (4, False), (None, False)]
+)
+def test_limo_restart_reconciles_stored_goal_and_latches_navigation(
+    tmp_path, terminal_state, cancel_confirmed
+):
+    instance, source = _limo_instance(tmp_path)
+    action = _limo_navigation_action(instance)
+    pending = tmp_path / "private-recovery" / "goal.json"
+    executor = LimoNavigationExecutor(
+        instance,
+        adapter_source=source,
+        python_executable=sys.executable,
+        active_cancel_supported=True,
+        recovery_record=pending,
+    )
+    expected = {"action_id": action.action_id, "ros_goal_id": "goal:before-daemon-crash"}
+    pending.write_text(json.dumps(expected), encoding="utf-8")
+    pending.chmod(0o600)
+    executor.worker_path.write_text(
+        f"""
+import json, sys
+assert sys.argv[1:] == ["--recover-goal"]
+payload = json.load(sys.stdin)
+assert payload == {expected!r}
+evidence = dict(payload, ros_goal_cancel_confirmed={cancel_confirmed!r},
+    ros_goal_terminal_state={terminal_state!r})
+print(json.dumps(dict(protocol="rosclaw.limo.worker.v1", ok=True, recovered_stop=evidence)))
+""",
+        encoding="utf-8",
+    )
+
+    after_restart = LimoNavigationExecutor(
+        instance,
+        adapter_source=source,
+        python_executable=sys.executable,
+        active_cancel_supported=True,
+        recovery_record=pending,
+    )
+    evidence = after_restart.reconcile_interrupted_goal()
+
+    assert evidence == dict(
+        expected, ros_goal_cancel_confirmed=cancel_confirmed, ros_goal_terminal_state=terminal_state,
+        physical_stop_observed=False,
+    )
+    assert pending.exists() is (terminal_state is None)
+    assert after_restart(action).errors[0]["code"] == "EMERGENCY_STOP_LATCHED"
+
+
+def test_limo_terminal_worker_removes_persistent_goal_record(tmp_path):
+    instance, source = _limo_instance(tmp_path)
+    action = _limo_navigation_action(instance)
+    payload = _limo_navigation_worker_payload(action)
+    payload.update(
+        ros_goal_id="goal:completed",
+        dispatched_ros_time_sec=11.0,
+        stopped_odometry=_limo_stop_evidence()["stopped_odometry"],
+        final_transform_observation={
+            "clock_domain": "ros",
+            "source_time_sec": 12.0,
+            "checked_time_sec": 12.1,
+            "age_sec": 0.1,
+        },
+    )
+    pending = tmp_path / "private-recovery" / "goal.json"
+    executor = LimoNavigationExecutor(
+        instance,
+        adapter_source=source,
+        python_executable=sys.executable,
+        active_cancel_supported=True,
+        recovery_record=pending,
+    )
+    executor.worker_path.write_text(
+        f"""
+import json, os, sys
+from pathlib import Path
+request = json.load(sys.stdin)
+record = Path(os.environ["ROSCLAW_LIMO_GOAL_RECORD"])
+assert record == Path({str(pending)!r})
+record.write_text(json.dumps(dict(action_id=request['action_id'], ros_goal_id='goal:completed')))
+record.chmod(0o600)
+print({json.dumps(payload)!r})
+""",
+        encoding="utf-8",
+    )
+
+    assert executor(action).final_state is ActionState.COMPLETED
+    assert not pending.exists()
+    assert executor.reconcile_interrupted_goal() is None
+
+
+def test_limo_goal_remains_recoverable_after_both_processes_die(tmp_path):
+    instance, source = _limo_instance(tmp_path)
+    action = _limo_navigation_action(instance)
+    record = tmp_path / "private-recovery" / "goal.json"
+    ready = tmp_path / "goal-published"
+    executor = LimoNavigationExecutor(
+        instance,
+        adapter_source=source,
+        python_executable=sys.executable,
+        active_cancel_supported=True,
+        recovery_record=record,
+    )
+    executor.worker_path.write_text(
+        f"""
+import json, os, signal, sys
+from pathlib import Path
+
+request = json.load(sys.stdin)
+if sys.argv[1:] == ["--recover-goal"]:
+    assert request == {{'action_id': {action.action_id!r}, 'ros_goal_id': 'goal:daemon-killed'}}
+    evidence = dict(request, ros_goal_cancel_confirmed=True)
+    print(json.dumps(dict(protocol='rosclaw.limo.worker.v1', ok=True, recovered_stop=evidence)))
+else:
+    path = os.environ['ROSCLAW_LIMO_GOAL_RECORD']
+    with os.fdopen(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), 'w') as stream:
+        json.dump(dict(action_id=request['action_id'], ros_goal_id='goal:daemon-killed'), stream)
+    Path({str(ready)!r}).touch()
+    signal.pause()
+""",
+        encoding="utf-8",
+    )
+    runner = f"""
+from pathlib import Path
+from types import SimpleNamespace
+from rosclaw.robot_pack.runtime_loader import LimoNavigationExecutor
+from rosclaw.kernel import ActionEnvelope
+
+instance = SimpleNamespace(instance_id={instance.instance_id!r},
+    body_snapshot_hash={instance.body_snapshot_hash!r},
+    adapter=SimpleNamespace(component_id={instance.adapter.component_id!r}))
+executor = LimoNavigationExecutor(instance, adapter_source=Path({str(source)!r}),
+    python_executable={sys.executable!r}, active_cancel_supported=True,
+    recovery_record=Path({str(record)!r}))
+executor(ActionEnvelope.from_dict({action.to_dict()!r}))
+"""
+    env = {**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[2] / "src")}
+    process = subprocess.Popen([sys.executable, "-c", runner], start_new_session=True, env=env)
+    try:
+        deadline = time.monotonic() + 4
+        while not ready.exists() and process.poll() is None and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert ready.exists() and record.exists()
+    finally:
+        if process.poll() is None:
+            os.killpg(process.pid, signal.SIGKILL)
+        process.wait(timeout=2)
+
+    recovered = executor.reconcile_interrupted_goal()
+    assert recovered is not None and recovered["ros_goal_cancel_confirmed"] is True
+    assert recovered["ros_goal_id"] == "goal:daemon-killed"
+    assert recovered["physical_stop_observed"] is False
+    assert not record.exists()
+
+
+def test_limo_navigation_executor_returns_task_verified_receipt(tmp_path) -> None:
     instance, source = _limo_instance(tmp_path)
     action = _limo_navigation_action(instance)
     payload = _limo_navigation_worker_payload(action)
 
-    def fake_run(command, **kwargs):
-        assert command[0] == "/usr/bin/python2"
-        request = __import__("json").loads(kwargs["input"])
-        assert request["operation"] == "NAVIGATE_TO_POSE"
-        return SimpleNamespace(returncode=0, stdout=__import__("json").dumps(payload), stderr="")
-
-    monkeypatch.setattr("rosclaw.robot_pack.runtime_loader.subprocess.run", fake_run)
-    result = LimoNavigationExecutor(instance, adapter_source=source)(action)
+    result = _navigation_fixture_worker(instance, source, payload)(action)
 
     assert result.final_state is ActionState.COMPLETED
     assert result.evidence_level is EvidenceLevel.TASK_VERIFIED
@@ -464,20 +834,44 @@ def test_limo_navigation_executor_returns_task_verified_receipt(tmp_path, monkey
     assert result.verification_result["success"] is True
 
 
-def test_limo_navigation_executor_rejects_success_without_expected_motion(
-    tmp_path, monkeypatch
+@pytest.mark.parametrize("fresh", [True, False])
+def test_candidate_navigation_verification_requires_fresh_pose_and_odometry(
+    tmp_path, fresh
 ) -> None:
     instance, source = _limo_instance(tmp_path)
     action = _limo_navigation_action(instance)
-    payload = _limo_navigation_worker_payload(action, motion_observed=False)
-    monkeypatch.setattr(
-        "rosclaw.robot_pack.runtime_loader.subprocess.run",
-        lambda *_args, **_kwargs: SimpleNamespace(
-            returncode=0, stdout=__import__("json").dumps(payload), stderr=""
-        ),
+    payload = _limo_navigation_worker_payload(action)
+    stopped = _limo_stop_evidence()["stopped_odometry"]
+    pose = {
+        "clock_domain": "ros",
+        "source_time_sec": 12.0 if fresh else 10.0,
+        "checked_time_sec": 12.1,
+        "age_sec": 0.1 if fresh else 2.1,
+    }
+    payload.update(
+        ros_goal_id="goal:owned",
+        dispatched_ros_time_sec=11.0,
+        stopped_odometry=stopped,
+        final_transform_observation=pose,
     )
+    executor = _navigation_fixture_worker(instance, source, payload, active_cancel_supported=True)
 
-    result = LimoNavigationExecutor(instance, adapter_source=source)(action)
+    result = executor(action)
+
+    assert result.final_state is (ActionState.COMPLETED if fresh else ActionState.FAILED)
+    assert result.dispatch_result["accepted"] is True
+    if fresh:
+        assert result.observations[0]["final_transform_observation"] == pose
+    else:
+        assert "fresh map transform" in result.errors[0]["message"]
+
+
+def test_limo_navigation_executor_rejects_success_without_expected_motion(tmp_path) -> None:
+    instance, source = _limo_instance(tmp_path)
+    action = _limo_navigation_action(instance)
+    payload = _limo_navigation_worker_payload(action, motion_observed=False)
+
+    result = _navigation_fixture_worker(instance, source, payload)(action)
 
     assert result.final_state is ActionState.FAILED
     assert result.errors[0]["code"] == "LIMO_NAVIGATION_VERIFICATION_FAILED"
@@ -489,22 +883,14 @@ def test_limo_navigation_executor_rejects_success_without_expected_motion(
     assert result.observations[0]["motion_evidence"]["movement_expected"] is True
 
 
-def test_limo_navigation_executor_preserves_dispatch_when_pose_misses_tolerance(
-    tmp_path, monkeypatch
-) -> None:
+def test_limo_navigation_executor_preserves_dispatch_when_pose_misses_tolerance(tmp_path) -> None:
     instance, source = _limo_instance(tmp_path)
     action = _limo_navigation_action(instance)
     payload = _limo_navigation_worker_payload(action)
     payload["yaw_error_rad"] = 0.08
     action.arguments["goal_tolerance"]["yaw_rad"] = 0.05
-    monkeypatch.setattr(
-        "rosclaw.robot_pack.runtime_loader.subprocess.run",
-        lambda *_args, **_kwargs: SimpleNamespace(
-            returncode=0, stdout=__import__("json").dumps(payload), stderr=""
-        ),
-    )
 
-    result = LimoNavigationExecutor(instance, adapter_source=source)(action)
+    result = _navigation_fixture_worker(instance, source, payload)(action)
 
     assert result.final_state is ActionState.FAILED
     assert result.evidence_level is EvidenceLevel.DRIVER_CONFIRMED
@@ -525,20 +911,14 @@ def test_limo_navigation_executor_preserves_dispatch_when_pose_misses_tolerance(
     assert result.errors[0]["code"] == "LIMO_NAVIGATION_VERIFICATION_FAILED"
 
 
-def test_limo_navigation_executor_reports_goal_already_satisfied(tmp_path, monkeypatch) -> None:
+def test_limo_navigation_executor_reports_goal_already_satisfied(tmp_path) -> None:
     instance, source = _limo_instance(tmp_path)
     action = _limo_navigation_action(instance)
     payload = _limo_navigation_worker_payload(
         action, movement_expected=False, motion_observed=False
     )
-    monkeypatch.setattr(
-        "rosclaw.robot_pack.runtime_loader.subprocess.run",
-        lambda *_args, **_kwargs: SimpleNamespace(
-            returncode=0, stdout=__import__("json").dumps(payload), stderr=""
-        ),
-    )
 
-    result = LimoNavigationExecutor(instance, adapter_source=source)(action)
+    result = _navigation_fixture_worker(instance, source, payload)(action)
 
     assert result.final_state is ActionState.COMPLETED
     assert result.dispatch_result["movement_expected"] is False
@@ -664,9 +1044,7 @@ def test_limo_speech_executor_returns_energy_verified_receipt(tmp_path, monkeypa
 
     def run_worker(*_args, **kwargs):
         worker_call.update(kwargs)
-        return SimpleNamespace(
-            returncode=0, stdout=__import__("json").dumps(payload), stderr=""
-        )
+        return SimpleNamespace(returncode=0, stdout=__import__("json").dumps(payload), stderr="")
 
     monkeypatch.setattr("rosclaw.robot_pack.runtime_loader.subprocess.run", run_worker)
 
@@ -748,7 +1126,7 @@ def test_limo_fixed_worker_shadows_never_dispatch(
     assert result.dispatch_result["hardware_dispatched"] is False
 
 
-def test_daemon_loader_registers_limo_initial_pose_executor(tmp_path) -> None:
+def test_daemon_loader_routes_stop_to_active_limo_navigation(tmp_path) -> None:
     home = tmp_path / "limo-home"
     RobotPackStore(home).install("limo")
     InstalledRegistry(home=home).add(
@@ -763,7 +1141,7 @@ def test_daemon_loader_registers_limo_initial_pose_executor(tmp_path) -> None:
             extra={"repo_commit": "0c7cf9a92510dc8867faf404a946d8131ba956ff"},
         )
     )
-    configure_robot_instance(
+    instance, _ = configure_robot_instance(
         "limo",
         home=home,
         instance_id="limo",
@@ -773,9 +1151,13 @@ def test_daemon_loader_registers_limo_initial_pose_executor(tmp_path) -> None:
         allow_offline=True,
         switch_active=True,
     )
-    runtime = SimpleNamespace(action_gateway=_Gateway())
+    runtime = Runtime(RuntimeConfig(robot_id="limo", enable_event_persistence=False))
+    gateway = _Gateway()
+    loader_runtime = SimpleNamespace(
+        action_gateway=gateway, register_driver=runtime.register_driver
+    )
 
-    status = load_daemon_robot_pack(runtime, robot_id="limo", home=home)
+    status = load_daemon_robot_pack(loader_runtime, robot_id="limo", home=home)
 
     assert status is not None
     assert status["pack_ref"].endswith("limo-ros1@0.1.32")
@@ -789,14 +1171,62 @@ def test_daemon_loader_registers_limo_initial_pose_executor(tmp_path) -> None:
         "limo.speak_text:SHADOW",
         "limo.speak_text:REAL",
     ]
-    assert isinstance(runtime.action_gateway.registrations[0][2], LimoInitialPoseShadowExecutor)
-    assert isinstance(runtime.action_gateway.registrations[1][2], LimoInitialPoseExecutor)
-    assert isinstance(runtime.action_gateway.registrations[2][2], LimoNavigationShadowExecutor)
-    assert isinstance(runtime.action_gateway.registrations[3][2], LimoNavigationExecutor)
-    assert isinstance(runtime.action_gateway.registrations[4][2], LimoToneShadowExecutor)
-    assert isinstance(runtime.action_gateway.registrations[5][2], LimoToneExecutor)
-    assert isinstance(runtime.action_gateway.registrations[6][2], LimoSpeechShadowExecutor)
-    assert isinstance(runtime.action_gateway.registrations[7][2], LimoSpeechExecutor)
+    assert isinstance(gateway.registrations[0][2], LimoInitialPoseShadowExecutor)
+    assert isinstance(gateway.registrations[1][2], LimoInitialPoseExecutor)
+    assert isinstance(gateway.registrations[2][2], LimoNavigationShadowExecutor)
+    assert isinstance(gateway.registrations[3][2], LimoNavigationExecutor)
+    assert isinstance(gateway.registrations[4][2], LimoToneShadowExecutor)
+    assert isinstance(gateway.registrations[5][2], LimoToneExecutor)
+    assert isinstance(gateway.registrations[6][2], LimoSpeechShadowExecutor)
+    assert isinstance(gateway.registrations[7][2], LimoSpeechExecutor)
+
+    executor = gateway.registrations[3][2]
+    assert isinstance(executor, LimoNavigationExecutor)
+    assert runtime.get_driver("limo.navigate_to_pose") is executor
+
+    ready = tmp_path / "worker-ready"
+    stopped = tmp_path / "worker-signal"
+    executor.python_executable = sys.executable
+    executor.worker_path.parent.mkdir(parents=True)
+    executor.worker_path.write_text(
+        f"""
+import signal
+import sys
+import time
+from pathlib import Path
+
+def stop(*_):
+    Path({str(stopped)!r}).touch()
+    sys.exit(1)
+
+signal.signal(signal.SIGTERM, stop)
+sys.stdin.read()
+Path({str(ready)!r}).touch()
+time.sleep(5)
+""",
+        encoding="utf-8",
+    )
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        action = _limo_navigation_action(instance)
+        execution = pool.submit(executor, action)
+        wait_until = time.monotonic() + 2
+        while not ready.exists() and time.monotonic() < wait_until:
+            time.sleep(0.01)
+        assert ready.exists()
+
+        receipt = runtime.request_emergency_stop("test stop", timeout_sec=1.0)
+        assert receipt.driver_results["limo.navigate_to_pose"]["worker_signal_sent"] is True
+        assert receipt.driver_results["limo.navigate_to_pose"]["action_id"] == action.action_id
+        assert receipt.driver_acknowledged is False
+        assert receipt.physical_stop_observed is False
+
+        result = execution.result(timeout=2)
+        assert stopped.exists()
+        assert result.errors[0]["code"] == "LIMO_NAVIGATION_STOP_UNVERIFIED"
+        assert result.dispatch_result["accepted"] is None
+
+    result = executor(_limo_navigation_action(instance))
+    assert result.errors[0]["code"] == "EMERGENCY_STOP_LATCHED"
 
 
 def test_signed_limo_pack_runs_tone_through_daemon_permit_and_receipt(

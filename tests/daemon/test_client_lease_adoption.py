@@ -25,7 +25,7 @@ def test_track_action_lease_reads_owner_checked_status_and_schedules_renewal(
     assert client._action_leases["action-via-operatord"][2] == 0.25
 
 
-def test_status_poll_renews_adopted_lease(monkeypatch) -> None:
+def test_status_poll_does_not_renew_adopted_lease(monkeypatch) -> None:
     client = DaemonClient.__new__(DaemonClient)
     client._action_leases = {
         "action-via-operatord": ("action-via-operatord", time.monotonic() - 1.0, 0.25)
@@ -43,14 +43,11 @@ def test_status_poll_renews_adopted_lease(monkeypatch) -> None:
     status = client.get_action_status("action-via-operatord")
 
     assert status["state"] == "RUNNING"
-    assert [method for method, _params in calls] == [
-        "action.lease.renew",
-        "action.status",
-    ]
-    assert client._action_leases["action-via-operatord"][1] > time.monotonic()
+    assert [method for method, _params in calls] == ["action.status"]
+    assert client._action_leases["action-via-operatord"][1] < time.monotonic()
 
 
-def test_status_poll_reads_terminal_state_when_lease_renewal_races_completion(
+def test_explicit_wait_reads_terminal_state_when_lease_renewal_races_completion(
     monkeypatch,
 ) -> None:
     action_id = "action-completed-before-renewal"
@@ -75,7 +72,7 @@ def test_status_poll_reads_terminal_state_when_lease_renewal_races_completion(
 
     monkeypatch.setattr(client, "call", call)
 
-    status = client.get_action_status(action_id)
+    status = client.wait_for_action(action_id, timeout_sec=1.0)
 
     assert status["state"] == "FINISHED"
     assert status["final_state"] == "FAILED"
@@ -86,7 +83,7 @@ def test_status_poll_reads_terminal_state_when_lease_renewal_races_completion(
     ]
 
 
-def test_status_poll_preserves_unexpected_lease_renewal_failures(monkeypatch) -> None:
+def test_explicit_wait_preserves_unexpected_lease_renewal_failures(monkeypatch) -> None:
     action_id = "action-renewal-failed"
     client = DaemonClient.__new__(DaemonClient)
     client._action_leases = {
@@ -100,7 +97,7 @@ def test_status_poll_preserves_unexpected_lease_renewal_failures(monkeypatch) ->
     monkeypatch.setattr(client, "call", call)
 
     try:
-        client.get_action_status(action_id)
+        client.wait_for_action(action_id, timeout_sec=1.0)
     except DaemonRequestError as exc:
         assert exc.code == "SESSION_EXPIRED"
     else:

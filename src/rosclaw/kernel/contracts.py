@@ -398,6 +398,7 @@ class ExecutionReceipt:
     transitions: list[StateTransition] = field(default_factory=list)
     started_at: datetime = field(default_factory=utc_now)
     finished_at: datetime = field(default_factory=utc_now)
+    receipt_artifact_export: dict[str, str] | None = None
 
     def __post_init__(self) -> None:
         self.mode = ExecutionMode(self.mode)
@@ -455,7 +456,7 @@ class ExecutionReceipt:
         )
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "schema_version": self.schema_version,
             "action_id": self.action_id,
             "trace_id": self.trace_id,
@@ -486,6 +487,9 @@ class ExecutionReceipt:
             "started_at": _iso(self.started_at),
             "finished_at": _iso(self.finished_at),
         }
+        if self.receipt_artifact_export is not None:
+            payload["receipt_artifact_export"] = dict(self.receipt_artifact_export)
+        return payload
 
 
 class EmergencyStopStatus(StrEnum):

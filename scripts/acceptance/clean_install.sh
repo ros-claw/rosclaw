@@ -25,7 +25,12 @@ command -v uv >/dev/null 2>&1 || {
 unset PYTHONPATH
 uv build --wheel --out-dir "${WORKSPACE}/dist" "${ROOT}"
 uv venv --python "${PYTHON_VERSION}" "${WORKSPACE}/venv"
-uv pip install --python "${WORKSPACE}/venv/bin/python" "${WORKSPACE}"/dist/*.whl
+WHEELS=("${WORKSPACE}"/dist/*.whl)
+if [[ "${#WHEELS[@]}" != 1 || ! -f "${WHEELS[0]}" ]]; then
+  echo "ERROR: clean install expected one built wheel." >&2
+  exit 2
+fi
+uv pip install --python "${WORKSPACE}/venv/bin/python" "${WHEELS[0]}"
 
 export ROSCLAW_HOME="${WORKSPACE}/home"
 CLI="${WORKSPACE}/venv/bin/rosclaw"
@@ -36,11 +41,37 @@ SOCKET="${ROSCLAW_HOME}/run/rosclawd.sock"
 "${CLI}" daemon --help >/dev/null
 "${CLI}" app --help >/dev/null
 "${DAEMON}" --help >/dev/null
+"${CLI}" doctor --level package --json >"${WORKSPACE}/doctor.json"
+"${CLI}" status --json >"${WORKSPACE}/status.json"
+"${WORKSPACE}/venv/bin/python" - "${CLI}" <<'PY'
+import asyncio
+import os
+import sys
+from importlib.util import find_spec
+
+from mcp import ClientSession, StdioServerParameters
+from mcp.client.stdio import stdio_client
+
+for package in ("mujoco", "mujoco_menagerie", "aiohttp", "fastapi", "openai"):
+    assert find_spec(package) is None, package
+
+async def check_tools():
+    server = StdioServerParameters(
+        command=sys.argv[1], args=["mcp", "serve", "--tool-profile", "harness"], env=os.environ.copy()
+    )
+    async with stdio_client(server) as streams, ClientSession(*streams) as session:
+        await session.initialize()
+        tools = {tool.name for tool in (await session.list_tools()).tools}
+        assert tools == {
+            "get_robot_state", "list_body_capabilities", "request_action", "request_guarded_action",
+            "get_action_status", "cancel_action", "emergency_stop", "get_execution_receipt",
+            "explain_execution", "get_approval_status", "cancel_approval",
+        }, tools
+
+asyncio.run(check_tools())
+PY
 "${CLI}" app install ros-claw/realsense-inspect --json >"${WORKSPACE}/app-install.json"
 "${CLI}" app validate realsense-inspect --json >"${WORKSPACE}/app-validate.json"
-"${CLI}" firstboot --yes --profile offline --no-telemetry >/dev/null
-"${CLI}" demo run ur5e-reach --json >"${WORKSPACE}/receipt.json"
-"${CLI}" explain latest --json >"${WORKSPACE}/explanation.json"
 
 "${DAEMON}" \
   --socket "${SOCKET}" \
@@ -158,6 +189,11 @@ if [[ -e "${SOCKET}" ]]; then
   echo "ERROR: restarted wheel-installed rosclawd left its socket behind." >&2
   exit 1
 fi
+
+uv pip install --python "${WORKSPACE}/venv/bin/python" "${WHEELS[0]}[sim]"
+"${CLI}" firstboot --yes --profile offline --no-telemetry >/dev/null
+"${CLI}" demo run ur5e-reach --json >"${WORKSPACE}/receipt.json"
+"${CLI}" explain latest --json >"${WORKSPACE}/explanation.json"
 
 "${WORKSPACE}/venv/bin/python" - "${WORKSPACE}" <<'PY'
 import json

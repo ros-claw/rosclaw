@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import Any, cast
 
 
-def explain_receipt(receipt: dict[str, Any], receipt_path: Path) -> dict[str, Any]:
+def explain_receipt(receipt: dict[str, Any], receipt_path: Path | None = None) -> dict[str, Any]:
     """Convert a receipt into the five questions a user or Agent needs answered."""
 
     policy = _mapping(receipt.get("policy_decision"))
@@ -41,7 +41,7 @@ def explain_receipt(receipt: dict[str, Any], receipt_path: Path) -> dict[str, An
         "schema_version": "rosclaw.run_explanation.v1",
         "run_id": receipt.get("action_id"),
         "trace_id": receipt.get("trace_id"),
-        "receipt_path": str(receipt_path),
+        "receipt_path": str(receipt_path) if receipt_path is not None else None,
         "requested": {
             "robot": receipt.get("body_id"),
             "body_snapshot_hash": body_hash,
