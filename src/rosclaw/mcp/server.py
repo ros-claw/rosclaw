@@ -86,7 +86,9 @@ def serve(
         raise ValueError(f"Unknown ROSClaw MCP tool profile {tool_profile!r}")
 
     root = Path(project_root) if project_root else Path.cwd()
-    project_profile = build_project_profile(project_root=root, profile=profile, robot=robot_id)
+    project_profile = build_project_profile(
+        project_root=project_root or None, profile=profile, robot=robot_id
+    )
 
     client = RuntimeClient(
         project_root=root,
@@ -201,7 +203,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument(
         "--project-root",
-        default=os.environ.get("ROSCLAW_PROJECT_ROOT", "."),
+        default=os.environ.get("ROSCLAW_PROJECT_ROOT"),
         help="Project root path",
     )
     parser.add_argument(

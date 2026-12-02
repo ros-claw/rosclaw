@@ -199,7 +199,7 @@ def build_project_profile(
     port: int | None = None,
 ) -> ProjectProfile:
     """Assemble a full project profile from explicit inputs and heuristics."""
-    root = find_project_root(project_root)
+    root = Path(project_root).resolve() if project_root is not None else find_project_root()
     profile_path = detect_runtime_profile(root, profile)
     runtime_profile = load_runtime_profile(profile_path)
     robot_id = detect_robot_id(root, runtime_profile, robot)
