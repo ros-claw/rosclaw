@@ -20,6 +20,12 @@ from pathlib import Path
 from typing import Any
 
 from rosclaw.contracts.common import new_id
+from rosclaw.task_kernel.artifact_payload import (
+    OWNED_SNAPSHOT,
+    read_artifact_payload,
+    read_regular_file,
+    write_snapshot,
+)
 from rosclaw.task_kernel.run_store import ensure_run, run_dir, zone_of
 
 #: root task 状态机（§9.4）：ACTIVE 子态 + TERMINAL。
@@ -541,7 +547,6 @@ class TaskKernel:
             raise ValueError(
                 f"artifact 不存在: {path}（解析根: {workspace}）"
             )
-        content = file.read_bytes()
         # WP-8：运行区纪律——scratch 是草稿区，不得登记为交付物；
         # outputs/evidence 登记记录 zone（交付/证据可归因）。
         zone = zone_of(
@@ -560,6 +565,10 @@ class TaskKernel:
                 f"EVIDENCE_KERNEL_ONLY: {file} 在 evidence 受信区——"
                 "该目录只接受内核管道登记；模型的交付物请写 outputs/"
             )
+        try:
+            content = read_regular_file(file)
+        except OSError as exc:
+            raise ValueError("ARTIFACT_PAYLOAD_UNAVAILABLE") from exc
         # Replay a digest only within the same revision and provenance.
         revision = int(task["active_revision"])
         digest = hashlib.sha256(content).hexdigest()
@@ -579,6 +588,9 @@ class TaskKernel:
                 prior_metadata.get("role") != role or (prior_metadata.get("zone") or "") != zone
             ):
                 continue
+            read_artifact_payload(Path(existing["path"]), digest, int(existing["size_bytes"]))
+            if prior_metadata.get("payload_storage") != OWNED_SNAPSHOT:
+                raise ValueError("ARTIFACT_LEGACY_REPLAY_UNOWNED")
             record = dict(existing)
             record["idempotent_replay"] = True
             return record
@@ -599,6 +611,8 @@ class TaskKernel:
         if zone:
             meta["zone"] = zone
             record["zone"] = zone
+        else:
+            meta.pop("zone", None)
         if producer.startswith("model:"):
             meta.setdefault("evidence_tier", "EXPERIMENTAL")
         # WP-4：血缘图——带 render receipt 的交付物在登记时推导并
@@ -636,23 +650,32 @@ class TaskKernel:
             lineage["task_id"] = task_id
             lineage["revision"] = int(task["active_revision"])
             meta["lineage"] = lineage
+        meta.update(source_path=str(file), payload_storage=OWNED_SNAPSHOT)
         meta_json = json.dumps(meta, ensure_ascii=False)
+        try:
+            snapshot = write_snapshot(self._home, file.name, content)
+        except OSError as exc:
+            raise ValueError("ARTIFACT_SNAPSHOT_WRITE_FAILED") from exc
         # 0902 R0-1：产物打 revision 戳——验收/交付只认当前 revision
         # 的产物（0902 实证：旧 revision 的 scene 视频在新 revision
         # 被计入 → PASS/DELIVERED 假成功）。
-        self._conn.execute(
-            "INSERT INTO artifacts (artifact_id, task_id, revision, path, "
-            "media_type, sha256, size_bytes, producer_operation_id, "
-            "producer, metadata_json, created_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            (artifact_id, task_id, int(task["active_revision"]),
-             str(file), media_type, record["sha256"],
-             len(content), producer_operation_id or None, producer,
-             meta_json, now),
-        )
+        try:
+            self._conn.execute(
+                "INSERT INTO artifacts (artifact_id, task_id, revision, path, "
+                "media_type, sha256, size_bytes, producer_operation_id, "
+                "producer, metadata_json, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (artifact_id, task_id, revision, str(snapshot), media_type, digest,
+                 len(content), producer_operation_id or None, producer, meta_json, now),
+            )
+        except sqlite3.Error:
+            snapshot.unlink(missing_ok=True)
+            snapshot.parent.rmdir()
+            raise
         self._emit(task_id, "artifact.created",
-                   {"artifact_id": artifact_id, "path": str(file),
+                   {"artifact_id": artifact_id, "path": str(snapshot),
                     "bytes": len(content)})
+        record["path"] = str(snapshot)
         record["metadata_json"] = meta_json
         # 0901 P0-2：登记即投影——outputs/ 是即时投影视图（不等
         # coordinator PASS；PARTIAL/FAIL 任务的已产出交付物也必须

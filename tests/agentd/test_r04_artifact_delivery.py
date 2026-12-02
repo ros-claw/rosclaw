@@ -109,7 +109,10 @@ class TestArtifactCli:
         out = capsys.readouterr().out
         listing = json.loads(out)
         assert any(
-            a["artifact_id"] == artifact_id and a["path"] == str(f)
+            a["artifact_id"] == artifact_id
+            and a["source_path"] == str(f)
+            and a["path"] != str(f)
+            and Path(a["path"]).read_bytes() == f.read_bytes()
             for a in listing
         ), listing
 
@@ -141,6 +144,8 @@ class TestArtifactCli:
         ])
         assert rc == 0
         out = capsys.readouterr().out
+        payload = Path(out.splitlines()[0])
+        assert payload != f and payload.read_bytes() == f.read_bytes(), out
         assert str(f) in out, out
 
     def test_artifact_open_unknown_id_honest(self, tmp_path: Path) -> None:
