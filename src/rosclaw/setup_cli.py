@@ -49,13 +49,19 @@ def _model_status(home: Path, *, probe: bool = False) -> dict:
     if not probe:
         try:
             from rosclaw.agentd.onboarding import read_pi_model_config
-            from rosclaw.agentd.pi_config import credential_source_report
+            from rosclaw.agentd.pi_config import codex_oauth_status, credential_source_report
 
             model = read_pi_model_config(home)
             if model is None:
                 return {
                     "state": "NEEDS_SETUP",
                     "detail": "未配置模型——`rosclaw setup model`",
+                }
+            if model.provider == "openai-codex":
+                return {
+                    "provider": model.provider,
+                    "model": model.model,
+                    **codex_oauth_status(home),
                 }
             # 凭据按已配置 provider 判定（别家 key 不算数——
             # kimi 配置 + 只有 anthropic key 仍是 NEEDS_SETUP；
@@ -348,7 +354,7 @@ _HELP = """rosclaw setup — 统一设置向导
 用法：
   rosclaw setup                    状态总览 + 下一步指引
   rosclaw setup status [--json]    机器可读状态
-  rosclaw setup model              配置模型提供方（Kimi/OpenAI 兼容/本地）
+  rosclaw setup model              配置模型提供方（Kimi/ChatGPT OAuth/OpenAI 兼容/本地）
   rosclaw setup body               查看/引导 Body 链接
   rosclaw setup operator           登记/启动独立授权进程
   rosclaw setup safety [POLICY]    SIM 审批策略（auto|ask-every-time）
