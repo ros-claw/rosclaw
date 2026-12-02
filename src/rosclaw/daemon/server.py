@@ -51,6 +51,7 @@ _ALLOWED_METHODS = frozenset(
         "action.cancel",
         "action.lease.renew",
         "session.create",
+        "session.create_owned",
         "session.heartbeat",
         "session.status",
         "session.close",
@@ -497,7 +498,7 @@ class RosclawDaemon:
                 ),
                 False,
             )
-        if method == "session.create":
+        if method in {"session.create", "session.create_owned"}:
             return (
                 self.service.create_session(
                     session_id=_required_id(params, "session_id"),
@@ -508,7 +509,9 @@ class RosclawDaemon:
                     ttl_ms=_required_int(params, "ttl_ms"),
                     peer=peer,
                     creation_id=(
-                        _required_id(params, "creation_id") if "creation_id" in params else None
+                        _required_id(params, "creation_id")
+                        if method == "session.create_owned" or "creation_id" in params
+                        else None
                     ),
                 ),
                 False,

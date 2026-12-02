@@ -93,9 +93,9 @@ class SessionManager:
         peer: PeerCredentials,
         creation_id: str | None = None,
     ) -> AgentSession:
+        session_id = _identifier(session_id, "session_id")
         if creation_id is not None:
             creation_id = _identifier(creation_id, "creation_id")
-        session_id = _identifier(session_id, "session_id")
         actor_id = _identifier(actor_id, "actor_id")
         agent_framework = _identifier(agent_framework, "agent_framework")
         normalized_bodies = _scope(body_scope, "body_scope")
@@ -103,9 +103,7 @@ class SessionManager:
         ttl_ms = _ttl(ttl_ms)
         with self._lock:
             if (peer.uid, session_id, None) in self._revoked_admissions or (
-                peer.uid,
-                session_id,
-                creation_id,
+                peer.uid, session_id, creation_id
             ) in self._revoked_admissions:
                 raise SessionError(
                     "SESSION_CREATION_REVOKED",
@@ -213,9 +211,9 @@ class SessionManager:
         reason: str = "client_closed",
         creation_id: str | None = None,
     ) -> AgentSession:
+        session_id = _identifier(session_id, "session_id")
         if creation_id is not None:
             creation_id = _identifier(creation_id, "creation_id")
-        session_id = _identifier(session_id, "session_id")
         with self._lock:
             session = self._sessions.get(session_id)
             if session is None:
@@ -227,7 +225,7 @@ class SessionManager:
                     "Agent Session does not exist; pending creation by this UID is revoked",
                 )
             self._require_owner(session, peer)
-            if creation_id is not None and creation_id != session.creation_id:
+            if creation_id is not None and session.creation_id != creation_id:
                 raise SessionError(
                     "SESSION_CREATION_MISMATCH",
                     "This creation attempt does not own the existing Agent Session",

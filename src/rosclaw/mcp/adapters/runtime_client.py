@@ -7,8 +7,9 @@ import contextlib
 import json
 import logging
 import os
+import threading
 import uuid
-from collections.abc import Coroutine
+from collections.abc import Callable, Coroutine
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -34,6 +35,31 @@ class PreparedOperatorAction:
 
     action: Any
     approval_request: dict[str, Any]
+
+
+class _ActionSubmission:
+    """Arbitrate waiter cancellation and entry into the daemon RPC worker."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._started = False
+        self._revoked = False
+
+    def revoke_if_pending(self) -> bool:
+        with self._lock:
+            if self._started:
+                return False
+            self._revoked = True
+            return True
+
+    def request(
+        self, submit: Callable[[Any], dict[str, Any]], action: Any
+    ) -> dict[str, Any]:
+        with self._lock:
+            if self._revoked:
+                raise asyncio.CancelledError
+            self._started = True
+        return submit(action)
 
 
 @dataclass(frozen=True)
@@ -798,13 +824,22 @@ class RuntimeClient:
                 self._raise_daemon_error("request_action", exc)
             else:
                 return self._action_result_metadata(result, mode.value)
-        operation = self._submit_action(action, mode.value, timeout_sec, wait_timeout_sec)
-        if mode.value == "SHADOW" and self._supervise_shadow:
-            return await self._await_host_operation(operation)
+        submission = _ActionSubmission() if mode.value == "SHADOW" and self._supervise_shadow else None
+        operation = self._submit_action(
+            action, mode.value, timeout_sec, wait_timeout_sec, submission=submission
+        )
+        if submission is not None:
+            return await self._await_host_operation(operation, submission=submission)
         return await operation
 
     async def _submit_action(
-        self, action: Any, mode: str, timeout_sec: float, wait_timeout_sec: float
+        self,
+        action: Any,
+        mode: str,
+        timeout_sec: float,
+        wait_timeout_sec: float,
+        *,
+        submission: _ActionSubmission | None = None,
     ) -> dict[str, Any]:
         managed_session = action.session_id == action.action_id and not os.environ.get(
             "ROSCLAW_AGENT_SESSION"
@@ -841,8 +876,12 @@ class RuntimeClient:
                     isinstance(session, dict) and session.get("session_created_by_request") is True
                 )
             )
-            session_cleanup_due = True
-            ticket = await asyncio.to_thread(self._daemon_client.request_action, action)
+            session_cleanup_due = owns_session
+            submit = self._daemon_client.request_action
+            if submission is None:
+                ticket = await asyncio.to_thread(submit, action)
+            else:
+                ticket = await asyncio.to_thread(submission.request, submit, action)
             if mode == "SHADOW" and self._supervise_shadow and owns_session:
                 self._start_action_supervisor(
                     action, ticket, creation_id, owns_session=managed_session
@@ -876,7 +915,7 @@ class RuntimeClient:
         except MCPError:
             raise
         except Exception as exc:  # noqa: BLE001
-            if session_cleanup_due and managed_session:
+            if session_cleanup_due and getattr(exc, "code", None) != "DAEMON_UPGRADE_REQUIRED":
                 await self._close_managed_session(
                     action.session_id, "request_action_failed", creation_id
                 )
@@ -886,7 +925,10 @@ class RuntimeClient:
         return self._action_result_metadata(result, mode)
 
     async def _await_host_operation(
-        self, operation: Coroutine[Any, Any, dict[str, Any]]
+        self,
+        operation: Coroutine[Any, Any, dict[str, Any]],
+        *,
+        submission: _ActionSubmission | None = None,
     ) -> dict[str, Any]:
         """Keep admission and acknowledgement tied to the transport lifetime."""
         if self._closing:
@@ -895,7 +937,18 @@ class RuntimeClient:
         task = asyncio.create_task(operation)
         self._host_operations.add(task)
         task.add_done_callback(self._host_operation_done)
-        return await asyncio.shield(task)
+        try:
+            return await asyncio.shield(task)
+        except asyncio.CancelledError:
+            if submission is not None and submission.revoke_if_pending():
+                # A cancelled waiter may detach from an in-flight submission. If only
+                # Session creation started, revoke that attempt before dispatching.
+                from anyio import CancelScope
+
+                task.cancel()
+                with CancelScope(shield=True):
+                    await asyncio.gather(task, return_exceptions=True)
+            raise
 
     def _host_operation_done(self, task: asyncio.Task[dict[str, Any]]) -> None:
         self._host_operations.discard(task)
