@@ -38,6 +38,7 @@ COMPACTION_PARAGRAPH = "具身系统知识段落。"
 COMPACTION_REPLY_END = "长答已完整结束。"
 COMPACTION_REPLY = f"详细展开：{COMPACTION_PARAGRAPH * 160}\n\n{COMPACTION_REPLY_END}"
 COMPACTION_PROMPT = "请详细展开具身系统知识"
+COMPACTION_SUMMARY = "## Goal\n保留已核验的动作、回执和后续会话。"
 
 
 def _sse(payload: dict) -> bytes:
@@ -171,12 +172,21 @@ class _FakeModel:
             if m.get("role") == "user" and not _text(m).startswith("<ROSCLAW_TRUSTED_CONTEXT>")
         ]
         text = user_texts[-1] if user_texts else ""
+        # Pi wraps historical user prompts in a standalone summary request.
+        # Those prompts must not match the live tool fixture branches below.
+        summarizing = text.startswith("<conversation>\n") and any(
+            message.get("role") in {"system", "developer"}
+            and _text(message).startswith("You are a context summarization assistant.")
+            for message in messages
+        )
         # 仅当最新一条消息是工具结果时才进入"工具已回→最终回答"分支——
         # 历史消息里的旧 tool 结果不能劫持后续 turn。
         has_tool_result = bool(messages) and messages[-1].get("role") == "tool"
         # native worker 走 legacy 非流式 complete：返回普通 JSON 而非 SSE。
         if not body.get("stream"):
-            answer_text = "Worker 分析结果：日志要点已归纳（fake worker）。"
+            answer_text = (
+                COMPACTION_SUMMARY if summarizing else "Worker 分析结果：日志要点已归纳（fake worker）。"
+            )
             return json.dumps(
                 {
                     "id": "chatcmpl-fake",
@@ -195,7 +205,10 @@ class _FakeModel:
                 ensure_ascii=False,
             ).encode()
         frames: list[bytes] = []
-        if has_tool_result:
+        if summarizing:
+            frames.append(_sse(_chunk(COMPACTION_SUMMARY)))
+            frames.append(_sse(_chunk("", "stop")))
+        elif has_tool_result:
             # tool result 已回 → 最终回答。按工具区分文本，避免旅程里
             # delegate 步骤的旧输出误匹配 action 步骤的等待。
             last_tool = messages[-1]
@@ -1635,7 +1648,11 @@ class TestProductJourney:
         while time.monotonic() < deadline:
             for path, entries in _session_entries(home).items():
                 for entry in entries[boundary.get(path, 0):]:
-                    if entry.get("type") == "compaction" and entry.get("id"):
+                    if (
+                        entry.get("type") == "compaction"
+                        and entry.get("id")
+                        and COMPACTION_SUMMARY in entry.get("summary", "")
+                    ):
                         self._compaction_entry_id = entry["id"]
                         return
             time.sleep(0.5)
