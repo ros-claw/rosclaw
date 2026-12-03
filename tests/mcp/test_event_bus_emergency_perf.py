@@ -11,9 +11,12 @@ from __future__ import annotations
 import asyncio
 import time
 
+import pytest
+
 from rosclaw.core.event_bus import Event, EventBus, EventPriority
 
 
+@pytest.mark.perf_serial
 def test_emergency_stop_sync_throughput() -> None:
     """1000 CRITICAL emergency-stop events must be dispatched synchronously in under 1s."""
     bus = EventBus()
