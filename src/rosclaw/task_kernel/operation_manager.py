@@ -212,7 +212,7 @@ class OperationManager:
         try:
             proc = await self._spawn(operation_id, argv, cwd, env, exitcode_path)
             self._procs[operation_id] = proc
-            identity = ProcessIdentity.capture(proc.pid)
+            identity = await ProcessIdentity.capture_started(proc)
             checkpoint = {
                 "schema_version": "rosclaw.operation.process_checkpoint.v1",
                 "process_identity": json.loads(identity.to_json()) if identity else None,
@@ -719,7 +719,9 @@ class OperationManager:
                         not any(known.same_birth(member) for known in members) for member in current
                     ):
                         return False
-                    if not signal_owned_members(members, signal.SIGKILL):
+                    # The original snapshot proves ownership of the survivors.
+                    # Only those still present need a handle for escalation.
+                    if not signal_owned_members(current, signal.SIGKILL):
                         return False
             return False
         except (OSError, ValueError, NotImplementedError):

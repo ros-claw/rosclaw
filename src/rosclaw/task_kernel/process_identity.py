@@ -5,12 +5,14 @@ No argv/environment plaintext is persisted; unknown identities are never adopted
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import ctypes
 import hashlib
 import json
 import os
 import signal
+import sys
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
@@ -67,8 +69,37 @@ class ProcessIdentity:
 
     @classmethod
     def capture(cls, pid: int) -> ProcessIdentity | None:
+        return cls._capture_at(pid, Path("/proc") / str(pid))
+
+    @classmethod
+    async def capture_started(cls, process: asyncio.subprocess.Process) -> ProcessIdentity | None:
+        if sys.platform != "linux" or process.returncode is not None:
+            return None
         try:
-            path = Path("/proc") / str(pid)
+            fd = os.open(f"/proc/{process.pid}", os.O_PATH | os.O_DIRECTORY)
+        except OSError:
+            return None
+        try:
+            # Keep reads on the original proc directory through startup. Exec
+            # can close the spawn pipe before the kernel publishes cmdline.
+            path = Path(f"/proc/self/fd/{fd}")
+            loop = asyncio.get_running_loop()
+            deadline = loop.time() + 0.1
+            while process.returncode is None:
+                identity = cls._capture_at(process.pid, path)
+                if identity is not None:
+                    return identity if identity.pgid == identity.sid == process.pid else None
+                remaining = deadline - loop.time()
+                if remaining <= 0:
+                    break
+                await asyncio.sleep(min(0.005, remaining))
+            return None
+        finally:
+            os.close(fd)
+
+    @classmethod
+    def _capture_at(cls, pid: int, path: Path) -> ProcessIdentity | None:
+        try:
             fields = (path / "stat").read_text().rpartition(")")[2].split()
             if fields[0] in ("Z", "X"):
                 return None

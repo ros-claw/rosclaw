@@ -99,6 +99,44 @@ async def test_cancel_recovered_process_waits_for_actual_stop(tmp_path, request)
         conn.close()
 
 
+@pytest.mark.parametrize("readable_after_exec", [True, False])
+async def test_spawn_checkpoints_only_observed_process_identity(
+    tmp_path, monkeypatch, readable_after_exec
+):
+    conn = _conn(tmp_path)
+    _task(conn)
+    manager = OperationManager(None, conn)
+    original_read_bytes = Path.read_bytes
+    cmdline_reads = 0
+
+    def cmdline_during_exec(path):
+        nonlocal cmdline_reads
+        if path.name == "cmdline":
+            cmdline_reads += 1
+            if cmdline_reads == 1 or not readable_after_exec:
+                return b""
+        return original_read_bytes(path)
+
+    monkeypatch.setattr(Path, "read_bytes", cmdline_during_exec)
+    try:
+        operation = await manager.start(
+            task_id="task_1",
+            attempt_id="",
+            kind="process",
+            argv=[sys.executable, "-c", "import time; time.sleep(30)"],
+        )
+        row = conn.execute(
+            "SELECT checkpoint_json FROM operations WHERE operation_id = ?",
+            (operation["operation_id"],),
+        ).fetchone()
+        checkpoint = json.loads(row["checkpoint_json"])["process_identity"]
+        expected = birth(operation["pid"]) if readable_after_exec else None
+        assert checkpoint == expected
+    finally:
+        await manager.close()
+        conn.close()
+
+
 @pytest.mark.parametrize("persistent", [False, True])
 async def test_post_signal_exit_inspection_is_reconciled_within_original_grace(
     tmp_path, request, monkeypatch, persistent
@@ -173,8 +211,10 @@ async def test_restart_finishes_persisted_cancellation_instead_of_watching_forev
 
 @pytest.mark.parametrize("publish_delay_s", [0.0, 0.2])
 async def test_recovered_subgroup_cleanup_survives_caller_loss_and_shutdown(
-    tmp_path, request, publish_delay_s
+    tmp_path, request, monkeypatch, publish_delay_s
 ):
+    from rosclaw.task_kernel import operation_manager as module
+
     conn = _conn(tmp_path)
     _task(conn)
     pid_file = tmp_path / "resistant-child.pid"
@@ -200,6 +240,15 @@ async def test_recovered_subgroup_cleanup_survives_caller_loss_and_shutdown(
         await asyncio.sleep(0.01)
     child = birth(int(pid_file.read_text()))
     assert child and child["sid"] == leader["sid"] and child["pgid"] != leader["pgid"]
+
+    original_signals = module.signal_owned_members
+
+    def signal_live_members(members, sig):
+        if sig == signal.SIGKILL:
+            assert {member.pid for member in members} == {child["pid"]}
+        return original_signals(members, sig)
+
+    monkeypatch.setattr(module, "signal_owned_members", signal_live_members)
 
     def cleanup_child():
         current = birth(child["pid"])
