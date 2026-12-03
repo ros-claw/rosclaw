@@ -122,6 +122,15 @@
         "ros-claw/limo-ros1@0.1.32"
       ],
       "created_at": "2026-08-07T00:00:00Z"
+    },
+    "rosclaw-limo-field-rc6-20261203": {
+      "algorithm": "ed25519",
+      "public_key_base64": "sDsDAt8d1L0SM+alJWk5rtuEFqM9P1G5f6yxnSokvHE=",
+      "status": "trusted",
+      "scopes": [
+        "ros-claw/limo-ros1@0.1.33rc6"
+      ],
+      "created_at": "2026-12-03T02:33:15Z"
     }
   }
 }
