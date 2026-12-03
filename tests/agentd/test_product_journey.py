@@ -35,12 +35,9 @@ BUILD = REPO / "scripts" / "build_release.sh"
 
 REASONING_MARKER = "SECRET_RAW_REASONING_123"
 COMPACTION_PARAGRAPH = "具身系统知识段落。"
-COMPACTION_REPLY = "详细展开：" + COMPACTION_PARAGRAPH * 4000
+COMPACTION_REPLY_END = "长答已完整结束。"
+COMPACTION_REPLY = f"详细展开：{COMPACTION_PARAGRAPH * 160}\n\n{COMPACTION_REPLY_END}"
 COMPACTION_PROMPT = "请详细展开具身系统知识"
-
-
-def _compaction_reply_end(turn: str) -> str:
-    return f"长答第{turn}轮已结束。"
 
 
 def _sse(payload: dict) -> bytes:
@@ -575,10 +572,8 @@ class _FakeModel:
                     ),
                 )
             )
-        elif long_turn := re.search(rf"{COMPACTION_PROMPT}（第([1-3])轮）", text):
-            # 长回答——用于把 session 推过 compaction 阈值（keepRecentTokens
-            # 默认 20000 tokens；compact 要真发生必须先有可裁剪内容）。
-            frames.append(_sse(_chunk(f"{COMPACTION_REPLY}\n\n{_compaction_reply_end(long_turn[1])}")))
+        elif COMPACTION_PROMPT in text:
+            frames.append(_sse(_chunk(COMPACTION_REPLY)))
             frames.append(_sse(_chunk("", "stop")))
         else:
             frames.append(_sse(_chunk("你好，我是 ROSClaw Native Agent。")))
@@ -1106,6 +1101,16 @@ class TestProductJourney:
         fake = FakeModelServer(log_path=tmp_path / "fake-requests.jsonl")
         prefix, _root = _build_and_install(tmp_path)
         home, env, rosclaw = _prepare_installed_chat(tmp_path, fake, prefix)
+        # This journey tests the explicit /compact command. Give the fixture
+        # a context window larger than its reserve and keep auto-compaction off.
+        settings_path = home / "agent" / "settings.json"
+        settings = json.loads(settings_path.read_text(encoding="utf-8"))
+        settings["compaction"] = {"enabled": False, "keepRecentTokens": 512, "reserveTokens": 4096}
+        settings_path.write_text(json.dumps(settings), encoding="utf-8")
+        models_path = home / "agent" / "models.json"
+        model_config = json.loads(models_path.read_text(encoding="utf-8"))
+        model_config["providers"]["journey-fake"]["models"][0]["contextWindow"] = 32768
+        models_path.write_text(json.dumps(model_config), encoding="utf-8")
         # 七审 PR-SEVEN-7：journey scope 随证据落盘（install_origin/
         # config_origin/robot_kit_digest/source_checkout_accessible）。
         self._journey_scope = _journey_scope(prefix, "A", checkout_accessible=False)
@@ -2127,17 +2132,12 @@ class TestProductJourney:
             self._journey_verdicts["open_shortcut_reachable_in_install"] = True
             # 7. /compact（HOTFIX-5：真断言——compact 完成、上下文与
             #    receipt 保留、summary 可用——不是只发命令后 sleep）。
-            #    先把 session 推过 keepRecentTokens 阈值（~20K tokens），
-            #    否则 compact 诚实报 "session too small" 什么都不做。
-            for turn in ("1", "2", "3"):
-                with session._lock:
-                    output_start = len(session.clean)
-                session.send(f"{COMPACTION_PROMPT}（第{turn}轮）\r")
-                # The heading can scroll away. The body and the unique reply
-                # ending require new assistant output for the current turn.
-                session.expect(COMPACTION_PARAGRAPH.encode(), timeout=90, after=output_start)
-                session.expect(_compaction_reply_end(turn).encode(), timeout=90, after=output_start)
-                time.sleep(0.5)
+            with session._lock:
+                output_start = len(session.clean)
+            session.send(COMPACTION_PROMPT + "\r")
+            session.expect(COMPACTION_PARAGRAPH.encode(), timeout=90, after=output_start)
+            session.expect(COMPACTION_REPLY_END.encode(), timeout=90, after=output_start)
+            time.sleep(0.5)
             compaction_boundary = _session_boundary(home)
             session.send("/compact\r")
             # compact 完成的结构性证据：session JSONL 出现 compaction 条目
