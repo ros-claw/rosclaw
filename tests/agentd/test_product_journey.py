@@ -34,6 +34,8 @@ REPO = Path(__file__).resolve().parents[2]
 BUILD = REPO / "scripts" / "build_release.sh"
 
 REASONING_MARKER = "SECRET_RAW_REASONING_123"
+COMPACTION_PARAGRAPH = "具身系统知识段落。"
+COMPACTION_REPLY = "详细展开：" + COMPACTION_PARAGRAPH * 4000
 
 
 def _sse(payload: dict) -> bytes:
@@ -571,7 +573,7 @@ class _FakeModel:
         elif "请详细展开" in text:
             # 长回答——用于把 session 推过 compaction 阈值（keepRecentTokens
             # 默认 20000 tokens；compact 要真发生必须先有可裁剪内容）。
-            frames.append(_sse(_chunk("详细展开：" + "具身系统知识段落。" * 4000)))
+            frames.append(_sse(_chunk(COMPACTION_REPLY)))
             frames.append(_sse(_chunk("", "stop")))
         else:
             frames.append(_sse(_chunk("你好，我是 ROSClaw Native Agent。")))
@@ -2124,10 +2126,19 @@ class TestProductJourney:
             #    receipt 保留、summary 可用——不是只发命令后 sleep）。
             #    先把 session 推过 keepRecentTokens 阈值（~20K tokens），
             #    否则 compact 诚实报 "session too small" 什么都不做。
+            long_prompt = "请详细展开具身系统知识"
             for _ in range(3):
-                session.send("请详细展开具身系统知识\r")
-                session.expect("详细展开".encode(), timeout=90)
-                time.sleep(0.5)
+                boundary = _session_boundary(home)
+                with session._lock:
+                    output_start = len(session.clean)
+                session.send(long_prompt + "\r")
+                # The reply can fill the viewport before its heading is rendered.
+                # Require visible assistant text and the full new terminal turn.
+                session.expect(COMPACTION_PARAGRAPH.encode(), timeout=90, after=output_start)
+                _expect_session_turn(
+                    home, boundary, long_prompt, stop_reason="stop",
+                    response=COMPACTION_REPLY, timeout=90,
+                )
             session.send("/compact\r")
             # compact 完成的结构性证据：session JSONL 出现 compaction 条目
             # （live UI 显示的是模型摘要文本，不稳定——不用它断言）。
