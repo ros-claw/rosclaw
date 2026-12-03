@@ -36,6 +36,11 @@ BUILD = REPO / "scripts" / "build_release.sh"
 REASONING_MARKER = "SECRET_RAW_REASONING_123"
 COMPACTION_PARAGRAPH = "具身系统知识段落。"
 COMPACTION_REPLY = "详细展开：" + COMPACTION_PARAGRAPH * 4000
+COMPACTION_PROMPT = "请详细展开具身系统知识"
+
+
+def _compaction_reply_end(turn: str) -> str:
+    return f"长答第{turn}轮已结束。"
 
 
 def _sse(payload: dict) -> bytes:
@@ -570,10 +575,10 @@ class _FakeModel:
                     ),
                 )
             )
-        elif "请详细展开" in text:
+        elif long_turn := re.search(rf"{COMPACTION_PROMPT}（第([1-3])轮）", text):
             # 长回答——用于把 session 推过 compaction 阈值（keepRecentTokens
             # 默认 20000 tokens；compact 要真发生必须先有可裁剪内容）。
-            frames.append(_sse(_chunk(COMPACTION_REPLY)))
+            frames.append(_sse(_chunk(f"{COMPACTION_REPLY}\n\n{_compaction_reply_end(long_turn[1])}")))
             frames.append(_sse(_chunk("", "stop")))
         else:
             frames.append(_sse(_chunk("你好，我是 ROSClaw Native Agent。")))
@@ -1616,19 +1621,17 @@ class TestProductJourney:
                 )
         self._journey_verdicts["reasoning_protocol_contract"] = True
 
-    def _expect_compaction_entry(self, home: Path, timeout: float = 60.0) -> None:
+    def _expect_compaction_entry(
+        self, home: Path, boundary: dict[Path, int], timeout: float = 60.0
+    ) -> None:
         """等待 session JSONL 出现 compaction 条目（compact 真完成的
         结构性证据——不是 UI 文本）。"""
         deadline = time.monotonic() + timeout
-        sessions_dir = home / "agent" / "sessions"
         while time.monotonic() < deadline:
-            for session_file in sessions_dir.glob("*.jsonl"):
-                for line in session_file.read_text(
-                    encoding="utf-8", errors="replace"
-                ).splitlines():
-                    if '"type": "compaction"' in line or '"type":"compaction"' in line:
-                        with contextlib.suppress(Exception):
-                            self._compaction_entry_id = json.loads(line).get("id")
+            for path, entries in _session_entries(home).items():
+                for entry in entries[boundary.get(path, 0):]:
+                    if entry.get("type") == "compaction" and entry.get("id"):
+                        self._compaction_entry_id = entry["id"]
                         return
             time.sleep(0.5)
         raise AssertionError("/compact 后 session 无 compaction 条目——compact 未真完成")
@@ -2126,23 +2129,20 @@ class TestProductJourney:
             #    receipt 保留、summary 可用——不是只发命令后 sleep）。
             #    先把 session 推过 keepRecentTokens 阈值（~20K tokens），
             #    否则 compact 诚实报 "session too small" 什么都不做。
-            long_prompt = "请详细展开具身系统知识"
-            for _ in range(3):
-                boundary = _session_boundary(home)
+            for turn in ("1", "2", "3"):
                 with session._lock:
                     output_start = len(session.clean)
-                session.send(long_prompt + "\r")
-                # The reply can fill the viewport before its heading is rendered.
-                # Require visible assistant text and the full new terminal turn.
+                session.send(f"{COMPACTION_PROMPT}（第{turn}轮）\r")
+                # The heading can scroll away. The body and the unique reply
+                # ending require new assistant output for the current turn.
                 session.expect(COMPACTION_PARAGRAPH.encode(), timeout=90, after=output_start)
-                _expect_session_turn(
-                    home, boundary, long_prompt, stop_reason="stop",
-                    response=COMPACTION_REPLY, timeout=90,
-                )
+                session.expect(_compaction_reply_end(turn).encode(), timeout=90, after=output_start)
+                time.sleep(0.5)
+            compaction_boundary = _session_boundary(home)
             session.send("/compact\r")
             # compact 完成的结构性证据：session JSONL 出现 compaction 条目
             # （live UI 显示的是模型摘要文本，不稳定——不用它断言）。
-            self._expect_compaction_entry(home, timeout=60)
+            self._expect_compaction_entry(home, compaction_boundary, timeout=60)
             # compact 后对话仍可用（context 保留 + model 可达）。
             time.sleep(1.0)
             session.send("你好\r")
