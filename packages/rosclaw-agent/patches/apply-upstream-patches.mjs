@@ -13,6 +13,29 @@ const T = (...parts) => join(here, "..", "node_modules", ...parts);
 
 const PATCHES = [
 	{
+		target: T("@earendil-works", "pi-coding-agent", "dist", "modes", "print-mode.js"),
+		name: "patch-06: wait for the same print cleanup on repeated signals",
+		anchor:
+			"    let disposed = false;\n" +
+			"    const signalCleanupHandlers = [];\n" +
+			"    const disposeRuntime = async () => {\n" +
+			"        if (disposed)\n" +
+			"            return;\n" +
+			"        disposed = true;\n" +
+			"        unsubscribe?.();\n" +
+			"        unsubscribeBackpressure?.();\n" +
+			"        await runtimeHost.dispose();\n" +
+			"    };",
+		replacement:
+			"    let disposing;\n" +
+			"    const signalCleanupHandlers = [];\n" +
+			"    const disposeRuntime = () => disposing ??= Promise.resolve().then(async () => {\n" +
+			"        unsubscribe?.();\n" +
+			"        unsubscribeBackpressure?.();\n" +
+			"        await runtimeHost.dispose();\n" +
+			"    });",
+	},
+	{
 		// WP-P0-1：清理旧版 hint（'rosclaw chat --resume <id>'）——旧
 		// patch 已应用的 node_modules 会残留旧 return（先 return 先生效）。
 		// optionalAnchor：全新 npm ci 的 pristine 上游没有这行，跳过。

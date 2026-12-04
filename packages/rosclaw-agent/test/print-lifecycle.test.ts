@@ -91,7 +91,7 @@ test("a settlement failure suppresses premature success text", () => {
     assert.deepEqual(result.phases, ['bind:first','prompt:first:work','settle-unknown','unsubscribe:first','dispose:first']);
 });
 
-test("SDK SIGTERM disposes during settlement without waiting for completion", {timeout:5000}, async () => {
+test("SDK SIGTERM settles disposal and releases the lease before exit", {timeout:5000}, async () => {
     const child = spawn(process.execPath, ['--input-type=module','-e', `
         import {runPiPrint} from './dist/src/harness/pi/pi-sessions.js';
         const keepAlive = setInterval(() => {}, 1000);
@@ -100,7 +100,9 @@ test("SDK SIGTERM disposes during settlement without waiting for completion", {t
         const host = {session,setRebindSession(){},async dispose(){
             clearInterval(keepAlive); console.error('DISPOSED');
         }};
-        await runPiPrint(host, {initialMessage:'work',settleOperations:async () => {
+        await runPiPrint(host, {initialMessage:'work',afterDispose:async () => {
+            console.error('LEASE_RELEASED');
+        },settleOperations:async () => {
             console.error('SETTLING'); await new Promise(() => {});
         }});
     `], {cwd:process.cwd(),stdio:['ignore','pipe','pipe']});
@@ -118,10 +120,51 @@ test("SDK SIGTERM disposes during settlement without waiting for completion", {t
         assert.equal(code, 143);
         assert.equal(signal, null);
         assert.match(diagnostics, /DISPOSED/);
+        assert.match(diagnostics, /DISPOSED[\s\S]*LEASE_RELEASED/);
         assert.equal(output, '');
     } finally {
         if (child.exitCode === null) child.kill('SIGKILL');
     }
+});
+
+test("repeated SDK SIGTERM waits for the same disposal and lease release", {timeout:5000}, async () => {
+	const child = spawn(process.execPath, ["--input-type=module", "-e", `
+		import {runPiPrint} from './dist/src/harness/pi/pi-sessions.js';
+		const keepAlive = setInterval(() => {}, 1000);
+		const session = {async bindExtensions(){}, subscribe(){return () => {};},
+			async prompt(){}, state:{messages:[]}};
+		const host = {session,setRebindSession(){},async dispose(){
+			console.error('DISPOSE_STARTED');
+			await new Promise(resolve => setTimeout(resolve, 150));
+			clearInterval(keepAlive);
+			console.error('DISPOSED');
+		}};
+		await runPiPrint(host, {initialMessage:'work',afterDispose:async () => console.error('LEASE_RELEASED'),
+			settleOperations:async () => {console.error('SETTLING'); await new Promise(() => {});}});
+	`], {cwd:process.cwd(),stdio:["ignore","pipe","pipe"]});
+	let diagnostics = "";
+	let sent = 0;
+	child.stderr.on("data", data => {
+		diagnostics += data;
+		if (sent === 0 && diagnostics.includes("SETTLING")) {
+			sent++;
+			child.kill("SIGTERM");
+		}
+		if (sent === 1 && diagnostics.includes("DISPOSE_STARTED")) {
+			sent++;
+			child.kill("SIGTERM");
+		}
+	});
+	try {
+		const [code, signal] = await once(child, "close");
+		assert.equal(sent, 2);
+		assert.equal(code, 143);
+		assert.equal(signal, null);
+		assert.match(diagnostics, /DISPOSE_STARTED[\s\S]*DISPOSED[\s\S]*LEASE_RELEASED/);
+		assert.equal(diagnostics.match(/LEASE_RELEASED/g)?.length, 1);
+	} finally {
+		if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+	}
 });
 
 
