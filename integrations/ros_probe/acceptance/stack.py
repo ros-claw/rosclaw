@@ -14,17 +14,40 @@ import yaml
 from ament_index_python.packages import get_package_share_directory
 from profiles import PROFILES
 
-from experiments import controller_parameters, gazebo_arguments, planning_parameters, validate_seed
+from experiments import (
+    COVERAGE_PRESETS,
+    OPEN_BOUNDARY_PRESETS,
+    controller_parameters,
+    gazebo_arguments,
+    open_boundary_registration,
+    planning_parameters,
+    prepare_open_boundary,
+    validate_seed,
+)
 
 ROOT = Path(__file__).resolve().parent
 OUTPUT = Path("/evidence")
 
 
-def prepare(controller_watchdog=True, profile_name="waffle", coverage_preset="baseline", seed=None):
+def prepare(
+    controller_watchdog=True,
+    profile_name="waffle",
+    coverage_preset="baseline",
+    seed=None,
+    *,
+    protocol=None,
+):
     profile = PROFILES[profile_name]
     candidate = planning_parameters(profile, coverage_preset)
     controller_candidate = controller_parameters(profile, coverage_preset)
     validate_seed(seed)
+    registration = None
+    if coverage_preset in OPEN_BOUNDARY_PRESETS.values():
+        if not controller_watchdog:
+            raise ValueError("open boundary pilot requires the bottom-level controller watchdog")
+        registration = open_boundary_registration(
+            protocol or {}, profile_name, coverage_preset, seed
+        )
     if profile_name == "burger" and not controller_watchdog:
         raise ValueError("Burger acceptance requires the bottom-level controller watchdog")
     OUTPUT.mkdir(exist_ok=True)
@@ -212,6 +235,21 @@ def prepare(controller_watchdog=True, profile_name="waffle", coverage_preset="ba
     params = yaml.safe_load((OUTPUT / "nav2.yaml").read_text())
     params["coverage_server"]["ros__parameters"].update(candidate)
     params["controller_server"]["ros__parameters"]["FollowPath"].update(controller_candidate)
+    boundary_experiment = {}
+    if registration is not None:
+        installed_bt = (
+            Path(get_package_share_directory("nav2_bt_navigator"))
+            / "behavior_trees/navigate_through_poses_w_replanning_and_recovery.xml"
+        )
+        boundary_experiment = prepare_open_boundary(
+            OUTPUT,
+            installed_bt.read_bytes(),
+            params["controller_server"]["ros__parameters"],
+            registration,
+        )
+        params["bt_navigator"]["ros__parameters"]["default_nav_through_poses_bt_xml"] = str(
+            OUTPUT / "repair-through-poses.xml"
+        )
     (OUTPUT / "nav2.yaml").write_text(yaml.safe_dump(params))
     (OUTPUT / "experiment.json").write_text(
         json.dumps(
@@ -236,6 +274,7 @@ def prepare(controller_watchdog=True, profile_name="waffle", coverage_preset="ba
                 "controller_parameters": controller_candidate,
                 "start_pose": {"x": 0.0, "y": 0.0, "yaw": 0.0},
                 "gazebo_arguments": gazebo_arguments(OUTPUT / "world.sdf", seed),
+                **boundary_experiment,
             },
             indent=2,
         )
@@ -256,19 +295,7 @@ def prepare(controller_watchdog=True, profile_name="waffle", coverage_preset="ba
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--profile", choices=PROFILES, default="waffle")
-    parser.add_argument(
-        "--coverage-preset",
-        choices=[
-            "baseline",
-            "diagonal",
-            "headland",
-            "perimeter",
-            "perimeter_sequential",
-            "perimeter_stateless",
-            "perimeter_stateless_headland",
-        ],
-        default="baseline",
-    )
+    parser.add_argument("--coverage-preset", choices=COVERAGE_PRESETS, default="baseline")
     parser.add_argument("--seed", type=int)
     parser.add_argument("--probe-snapshot-period-sec", type=float, default=1.0)
     parser.add_argument("--prepared-assets", type=Path)
@@ -298,6 +325,18 @@ def main():
         args.external_source_witness and args.source_only_observer and args.prepared_assets
     ):
         raise ValueError("readiness faults require the explicit source-only disposable fixture")
+    protocol = None
+    if args.coverage_preset in OPEN_BOUNDARY_PRESETS.values():
+        if (
+            args.prepared_assets
+            or args.navigation_only
+            or args.source_only_observer
+            or args.fault_acceptance
+            or not Path("/.dockerenv").is_file()
+            or os.getenv("ROS_LOCALHOST_ONLY") != "1"
+        ):
+            raise ValueError("open boundary pilot requires the isolated coverage fixture")
+        protocol = json.loads((OUTPUT / "protocol.json").read_bytes())
     from fixture_middleware import configure_service_reply_discovery
 
     os.environ.update(configure_service_reply_discovery(ROOT, OUTPUT, os.environ))
@@ -317,7 +356,13 @@ def main():
 
         check_prepared_assets(args.prepared_assets, args.expected_prepared_assets_sha256, OUTPUT)
     else:
-        prepare(args.controller_watchdog, args.profile, args.coverage_preset, args.seed)
+        prepare(
+            args.controller_watchdog,
+            args.profile,
+            args.coverage_preset,
+            args.seed,
+            protocol=protocol,
+        )
     if args.run_id and (
         len(args.run_id) != 32 or any(c not in "0123456789abcdef" for c in args.run_id)
     ):

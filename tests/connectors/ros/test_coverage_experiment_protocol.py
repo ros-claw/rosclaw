@@ -73,6 +73,7 @@ def test_failed_journey_stops_owned_fixture_and_retains_failure(tmp_path, monkey
     assert "incomplete journey" in result["failure"]
     assert any(call[:2] == ["docker", "stop"] for call in calls)
     assert not any(call[:2] == ["docker", "rm"] for call in calls)
+    assert (tmp_path / "candidate/container.log").read_text() == "owned-container\n"
     assert json.loads((tmp_path / "candidate/run-result.json").read_text()) == result
     assert (tmp_path / "candidate/protocol.json").read_text() == "{}"
 
@@ -129,3 +130,169 @@ def test_burger_combined_candidate_only_adds_screened_headland_to_stateless():
         experiments.planning_parameters(
             SimpleNamespace(name="waffle", coverage_width_m=0.5), "perimeter_stateless_headland"
         )
+
+
+OPEN_PRESETS = {
+    "waffle": "perimeter_stateless_overlap_boundary_tracking_open_segments",
+    "burger": "perimeter_stateless_clearance_boundary_tracking_open_segments",
+}
+ORIGINAL_SHA256 = "bccb78a1f06cea2a88dd86b028c0e2c7c167ac1ab3b0b799f87099b5181a2876"
+BOUNDARY_SHA256 = "2f4d3fd0e3fcfa38f0f16fcd1000fdb1b2edd7f2399f404d2ea9fd74cca8b88b"
+
+
+def open_protocol():
+    return {
+        "pilot_seeds": [112002],
+        "open_boundary_requalification": {
+            "selected_presets": OPEN_PRESETS,
+            "repair_strategy": "existing_repair_with_precise_waypoint_bt",
+            "source_commit": "a" * 40,
+            "image_id": "sha256:" + "a" * 64,
+            "candidate_boundary_strategy": "through_poses_tracking_inset_open_segments",
+            "candidate_boundary_corner_inset_cells": 1,
+            "candidate_boundary_segment_count": 2,
+            "candidate_boundary_stage_budget_sec": 180,
+            "candidate_boundary_waypoint_count": 9,
+            "candidate_boundary_tracking_prune_radius_m": 0.1,
+            "candidate_boundary_tracking_bt_original_sha256": ORIGINAL_SHA256,
+            "candidate_boundary_tracking_bt_sha256": BOUNDARY_SHA256,
+        },
+    }
+
+
+@pytest.mark.parametrize("name,width", [("waffle", 0.5), ("burger", 0.3)])
+def test_open_segment_candidates_bind_planner_and_controller_to_known_profiles(name, width):
+    profile = SimpleNamespace(name=name, coverage_width_m=width)
+    preset = OPEN_PRESETS[name]
+    expected = experiments.planning_parameters(profile)
+    expected["default_headland_width"] = 0.50
+    if name == "waffle":
+        expected["operation_width"] = 0.35
+    assert experiments.planning_parameters(profile, preset) == expected
+    assert experiments.controller_parameters(profile, preset) == {"stateful": False}
+    other_preset = next(value for key, value in OPEN_PRESETS.items() if key != name)
+    with pytest.raises(ValueError, match="registered.*profile"):
+        experiments.planning_parameters(profile, other_preset)
+
+
+@pytest.mark.parametrize(
+    "key,value",
+    [
+        ("candidate_boundary_segment_count", 2.0),
+        ("candidate_boundary_corner_inset_cells", True),
+        ("candidate_boundary_stage_budget_sec", 181),
+        ("candidate_boundary_waypoint_count", 8),
+        ("candidate_boundary_tracking_prune_radius_m", 0.11),
+        ("candidate_boundary_tracking_bt_original_sha256", "A" * 64),
+        ("repair_strategy", "pose_aware_robust_tracking_sequence"),
+        ("selected_presets", {"waffle": OPEN_PRESETS["waffle"]}),
+    ],
+)
+def test_open_segments_refuse_mutated_preregistration(key, value):
+    protocol = open_protocol()
+    protocol["open_boundary_requalification"][key] = value
+    with pytest.raises(ValueError):
+        experiments.open_boundary_registration(protocol, "waffle", OPEN_PRESETS["waffle"], 112002)
+
+
+def test_open_boundary_evidence_requires_registered_seed_and_both_bt_hashes(monkeypatch, tmp_path):
+    runner = ROOT / "integrations/ros_probe/acceptance"
+    monkeypatch.syspath_prepend(str(runner))
+    spec = importlib.util.spec_from_file_location(
+        "coverage_boundary_experiments", runner / "experiments.py"
+    )
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    protocol = open_protocol()
+    preset = OPEN_PRESETS["waffle"]
+    with pytest.raises(ValueError, match="seed"):
+        module.open_boundary_registration(protocol, "waffle", preset, 112003)
+    registration = module.open_boundary_registration(protocol, "waffle", preset, 112002)
+    original = (ROOT / "tests/fixtures/ros_expert/nav2/installed-through-poses.xml").read_bytes()
+    fields = module.prepare_open_boundary(
+        tmp_path,
+        original,
+        {
+            "FollowPath": {"lookahead_dist": 0.1},
+            "general_goal_checker": {"xy_goal_tolerance": 0.025},
+        },
+        registration,
+    )
+    assert fields["boundary_tracking_bt_sha256"] == BOUNDARY_SHA256
+    assert (tmp_path / "repair-through-poses.xml").is_file()
+    assert module.boundary_executor_kwargs(
+        {"profile": "waffle", "preset": preset, "seed": 112002, **fields},
+        protocol,
+    ) == {
+        "boundary_pass": True,
+        "boundary_strategy": "through_poses_tracking_inset_open_segments",
+        "boundary_segment_count": 2,
+        "boundary_tracking_bt_sha256": BOUNDARY_SHA256,
+    }
+    fields["boundary_tracking_bt_sha256"] = "f" * 64
+    with pytest.raises(ValueError, match="registration"):
+        module.boundary_executor_kwargs(
+            {"profile": "waffle", "preset": preset, "seed": 112002, **fields},
+            protocol,
+        )
+    with pytest.raises(ValueError, match="installed"):
+        module.prepare_open_boundary(tmp_path, original + b"\n", {}, registration)
+    changed_goal = tmp_path / "changed-goal-tolerance"
+    changed_goal.mkdir()
+    with pytest.raises(ValueError, match="25 mm"):
+        module.prepare_open_boundary(
+            changed_goal,
+            original,
+            {
+                "FollowPath": {"lookahead_dist": 0.1},
+                "general_goal_checker": {"xy_goal_tolerance": 0.05},
+            },
+            registration,
+        )
+
+
+def test_pair_rejects_mismatched_registered_image_before_container_creation(monkeypatch, tmp_path):
+    runner = ROOT / "integrations/ros_probe/acceptance"
+    monkeypatch.syspath_prepend(str(runner))
+    spec = importlib.util.spec_from_file_location(
+        "open_boundary_pairs", runner / "paired_efficiency.py"
+    )
+    pairs = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(pairs)
+    protocol_path = tmp_path / "protocol.json"
+    protocol_path.write_text(json.dumps(open_protocol()))
+    pair_path = tmp_path / "pair"
+    commands = []
+
+    def fake_command(args, **kwargs):
+        commands.append(args[:2])
+        return {
+            ("git", "status"): "",
+            ("git", "rev-parse"): "a" * 40,
+            ("docker", "image"): "sha256:" + "b" * 64,
+        }[tuple(args[:2])]
+
+    monkeypatch.setattr(pairs, "command", fake_command)
+    monkeypatch.setattr(pairs.signal, "signal", lambda *_: None)
+    monkeypatch.setattr(
+        pairs.sys,
+        "argv",
+        [
+            "paired_efficiency.py",
+            "--profile",
+            "waffle",
+            "--candidate",
+            OPEN_PRESETS["waffle"],
+            "--directory",
+            str(pair_path),
+            "--protocol",
+            str(protocol_path),
+            "--seed",
+            "112002",
+        ],
+    )
+    with pytest.raises(SystemExit) as stopped:
+        pairs.main()
+    assert stopped.value.code == 2
+    assert commands == [["git", "status"], ["git", "rev-parse"], ["docker", "image"]]
+    assert not pair_path.exists()

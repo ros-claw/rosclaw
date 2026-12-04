@@ -14,7 +14,13 @@ from pathlib import Path
 from observations import latest_completed_observation
 from profiles import PROFILES
 
-from experiments import planning_parameters, validate_seed
+from experiments import (
+    COVERAGE_PRESETS,
+    OPEN_BOUNDARY_PRESETS,
+    open_boundary_registration,
+    planning_parameters,
+    validate_seed,
+)
 
 ROOT = Path(__file__).resolve().parent
 REPOSITORY = ROOT.parents[2]
@@ -156,7 +162,7 @@ def run_arm(pair, arm, args, ordinal, image_id, commit):
                 f"{REPOSITORY}:/workspace:ro",
                 "-v",
                 f"{directory}:/evidence",
-                args.image,
+                image_id,
                 "bash",
                 "-c",
                 stack,
@@ -179,6 +185,11 @@ def run_arm(pair, arm, args, ordinal, image_id, commit):
                 command(["docker", "stop", "-t", "45", name], timeout=60)
             except Exception as exc:
                 row.update(status="FAIL", shutdown_failure=str(exc))
+            try:
+                logs = command(["docker", "logs", name], stderr=subprocess.STDOUT, timeout=20)
+                (directory / "container.log").write_text(logs + "\n")
+            except Exception as exc:
+                row["container_log_failure"] = str(exc)
         if row["status"] == "RUNNING":
             try:
                 with (directory / "audit.log").open("x") as log:
@@ -238,18 +249,7 @@ def main():
     parser.add_argument("--directory", type=Path, required=True)
     parser.add_argument("--protocol", type=Path, required=True)
     parser.add_argument("--profile", choices=PROFILES, required=True)
-    parser.add_argument(
-        "--candidate",
-        choices=[
-            "diagonal",
-            "headland",
-            "perimeter",
-            "perimeter_sequential",
-            "perimeter_stateless",
-            "perimeter_stateless_headland",
-        ],
-        required=True,
-    )
+    parser.add_argument("--candidate", choices=COVERAGE_PRESETS[1:], required=True)
     parser.add_argument("--seed", type=int, required=True)
     parser.add_argument("--phase", choices=["pilot", "evaluation"], default="pilot")
     parser.add_argument("--image", default="rosclaw/ros-expert-rebuilt:dad31022")
@@ -269,6 +269,16 @@ def main():
         parser.error("seed is not preregistered for this phase")
     if args.phase == "evaluation" and not protocol.get("evaluation_freeze"):
         parser.error("evaluation requires a recorded post-pilot configuration freeze")
+    registration = None
+    if args.candidate in OPEN_BOUNDARY_PRESETS.values():
+        if args.phase != "pilot":
+            parser.error("open boundary requalification is registered for pilot runs only")
+        try:
+            registration = open_boundary_registration(
+                protocol, args.profile, args.candidate, args.seed
+            )
+        except ValueError as exc:
+            parser.error(str(exc))
     if command(["git", "status", "--porcelain"], cwd=REPOSITORY):
         parser.error("physical paired runs require a clean committed worktree")
     commit = command(["git", "rev-parse", "HEAD"], cwd=REPOSITORY)
@@ -280,6 +290,10 @@ def main():
         ):
             parser.error("source or candidate differs from preregistered evaluation freeze")
     image_id = command(["docker", "image", "inspect", "--format", "{{.Id}}", args.image])
+    if registration is not None and (
+        registration["source_commit"] != commit or registration["image_id"] != image_id
+    ):
+        parser.error("source or image differs from the open boundary pilot registration")
     pair = args.directory.resolve()
     pair.mkdir(parents=True, exist_ok=False)
     (pair / "protocol.json").write_bytes(protocol_bytes)
