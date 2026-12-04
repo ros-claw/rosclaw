@@ -143,16 +143,27 @@ def _prepare_home(tmp_path: Path, base_url: str) -> tuple[Path, dict[str, str]]:
 
 
 class TestSingleWorkspace:
-    def test_plain_dir_start_honest_header_and_same_root(self, tmp_path: Path) -> None:
+    @pytest.mark.parametrize("scoped, explicit", [(False, True), (True, True), (True, False)],
+                             ids=["default", "scoped-delivery-explicit", "scoped-delivery-implicit"])
+    def test_plain_dir_start_honest_header_and_same_root(self, tmp_path: Path, scoped, explicit) -> None:
         """非 git 目录启动：header 显示真实 workspace（不谎称项目）；
         write/登记/账本全在同一根。"""
         fake = _FakeServer()
         home, env = _prepare_home(tmp_path, fake.base_url)
         workdir = tmp_path / "plain-work"
         workdir.mkdir()
+        policy_args = []
+        if scoped:
+            policy = tmp_path / "delivery-policy.json"
+            policy.write_text(json.dumps({
+                "allowedTools": ["write", "rosclaw_deliver"],
+                "exactPaths": {"rosclaw_deliver": ["note.txt"]},
+                "visibleBudget": True,
+            }), encoding="utf-8")
+            policy_args = ["--tool-call-policy", str(policy)]
         session = PtySession(
             [sys.executable, "-m", "rosclaw.entrypoint", "chat",
-             "--workspace", str(workdir)],
+             *(["--workspace", str(workdir)] if explicit else []), *policy_args],
             env, log_path=tmp_path / "pty-n1.log", cwd=workdir,
         )
         try:
@@ -163,6 +174,14 @@ class TestSingleWorkspace:
             session.expect("任务完成。".encode(), timeout=240)
             # write 真实落在 workspace（同一根）。
             assert (workdir / "note.txt").read_text().strip() == "n1-marker"
+            if scoped:
+                for payload in (body for body in fake.fake.requests if body.get("stream")):
+                    assert {tool["function"]["name"] for tool in payload["tools"]} == {"write", "rosclaw_deliver"}
+                    marker = "ROSCLAW_TOOL_POLICY_JSON:"
+                    [line] = [line for msg in payload["messages"] if msg["role"] == "system"
+                              for line in msg["content"].splitlines() if line.startswith(marker)]
+                    snapshot = json.loads(line.removeprefix(marker))
+                    assert snapshot["exactPaths"]["rosclaw_deliver"] == [str(workdir.resolve() / "note.txt")]
             # 账本：任务工作区、来源路径和 owned snapshot 都可核对。
             db = sqlite3.connect(home / "agentd" / "missions.db")
             try:

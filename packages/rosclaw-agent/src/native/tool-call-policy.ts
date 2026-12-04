@@ -142,7 +142,7 @@ export function loadToolCallPolicy(path: string): ToolCallPolicy {
 	const exactCommands = restrictions(Object.hasOwn(policy, "exactCommands") ? policy.exactCommands : {}, allowed,
 		["bash", "process_start"], isPolicyCommand);
 	const exactPaths = restrictions(Object.hasOwn(policy, "exactPaths") ? policy.exactPaths : {}, allowed,
-		["read", "write", "edit"], isPolicyPath);
+		["read", "write", "edit", "rosclaw_deliver"], isPolicyPath);
 	if (allowed.size === 0) return Object.freeze(notices);
 	return Object.freeze({ ...notices, allowedTools: Object.freeze([...allowed]),
 		maxCalls: Object.freeze(maxCalls as Record<string, number>), exactCommands, exactPaths,

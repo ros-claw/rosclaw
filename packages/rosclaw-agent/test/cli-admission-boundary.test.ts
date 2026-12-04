@@ -146,3 +146,20 @@ test("Native rejects a tool policy replaced by a FIFO before open", {
 	assert.equal(result.status, 2, result.stderr);
 	assert.match(result.stderr, /INVALID_TOOL_CALL_POLICY/);
 });
+
+test("built Native refuses exact delivery when agentd has not confirmed its scope", t => {
+	const root = mkdtempSync(join(tmpdir(), "rosclaw-delivery-policy-"));
+	t.after(() => rmSync(root, { recursive: true, force: true }));
+	const policy = join(root, "policy.json");
+	writeFileSync(policy, JSON.stringify({
+		allowedTools: ["rosclaw_deliver"], exactPaths: { rosclaw_deliver: ["fixture.txt"] },
+	}));
+	const entry = fileURLToPath(new URL("../src/main.js", import.meta.url));
+	const result = spawnSync(process.execPath, [entry, "--print", "--message", "/fixture",
+		"--workspace", root, "--tool-call-policy", policy], {
+		env: { ...process.env, ROSCLAW_HOME: root, PI_OFFLINE: "1" }, encoding: "utf8", timeout: 5000,
+	});
+	assert.ifError(result.error);
+	assert.equal(result.status, 2, result.stderr);
+	assert.match(result.stderr, /ARTIFACT_DELIVERY_SCOPE_UNAVAILABLE/);
+});

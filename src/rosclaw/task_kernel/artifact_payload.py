@@ -8,9 +8,64 @@ import os
 import stat
 import tempfile
 from contextlib import contextmanager, suppress
+from dataclasses import dataclass
 from pathlib import Path
 
 OWNED_SNAPSHOT = "owned_snapshot_v1"
+
+
+@dataclass(frozen=True, slots=True)
+class ExactDeliveryScope:
+    """Workspace and canonical files frozen by the local operator launcher."""
+
+    workspace: Path
+    paths: tuple[Path, ...]
+
+    @staticmethod
+    def _canonical(workspace: Path, declared: str, *, allow_missing: bool) -> Path:
+        path = workspace / declared
+        if not path.is_relative_to(workspace) or ".." in path.parts or path == workspace:
+            raise ValueError("ARTIFACT_DELIVERY_PATH_DENIED")
+        current = workspace
+        parts = path.relative_to(workspace).parts
+        for index, part in enumerate(parts):
+            item = current / part
+            try:
+                item.lstat()
+            except FileNotFoundError:
+                if allow_missing:
+                    return current.joinpath(*parts[index:])
+                raise
+            current = item.resolve(strict=True)
+            if not current.is_relative_to(workspace):
+                raise ValueError("ARTIFACT_DELIVERY_PATH_DENIED")
+            last = index == len(parts) - 1
+            if not (current.is_file() if last else current.is_dir()):
+                raise ValueError("ARTIFACT_DELIVERY_PATH_DENIED")
+        return current
+
+    @classmethod
+    def bind(cls, workspace: Path, declared: list[str]) -> ExactDeliveryScope:
+        try:
+            root = workspace.resolve(strict=True)
+            files = tuple(cls._canonical(root, path, allow_missing=True) for path in declared)
+            if not root.is_dir() or not files or len(set(files)) != len(files):
+                raise ValueError("invalid workspace or duplicate canonical files")
+        except (OSError, RuntimeError, ValueError) as exc:
+            raise ValueError("INVALID_TOOL_CALL_POLICY: could not bind exact delivery files") from exc
+        return cls(root, files)
+
+    def resolve(self, path: str) -> Path:
+        try:
+            candidate = self._canonical(self.workspace, path, allow_missing=False)
+        except (OSError, RuntimeError, ValueError) as exc:
+            raise ValueError("ARTIFACT_DELIVERY_PATH_DENIED") from exc
+        if candidate not in self.paths:
+            raise ValueError("ARTIFACT_DELIVERY_PATH_DENIED")
+        return candidate
+
+    def as_dict(self) -> dict:
+        return {"workspace_root": str(self.workspace), "paths": [str(path) for path in self.paths]}
 
 
 def artifact_metadata(artifact: dict) -> dict:

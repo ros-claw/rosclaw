@@ -368,6 +368,12 @@ class PiToolDispatcher:
         # A cache key identifies a transport retry, not authority over another
         # mission/session or intent. Keep provenance private to this store; a
         # context refresh does not authorize a second execution of that intent.
+        scope = self._service._exact_delivery_scope
+        delivery_binding = (
+            {"exact_delivery_scope": scope.as_dict()}
+            if scope is not None and request.tool_name in ("rosclaw_deliver", "rosclaw_artifact_register")
+            else {}
+        )
         binding = hashlib.sha256(
             json.dumps(
                 {
@@ -376,6 +382,7 @@ class PiToolDispatcher:
                     "tool_name": request.tool_name,
                     "arguments": request.arguments,
                     "caller_uid": caller_uid,
+                    **delivery_binding,
                 },
                 sort_keys=True,
                 separators=(",", ":"),
@@ -900,6 +907,15 @@ class PiToolDispatcher:
         revision，不改回 RUNNING、不 bump revision、不绑定未
         附着的新输入（迟到请求不得自动激活新 revision）。无任务
         史时保留 P0-C 交付优先 admission。"""
+        scope = self._service._exact_delivery_scope
+        path = str(request.arguments.get("path", ""))
+        if scope is not None:
+            try:
+                bound_path = scope.resolve(path)
+            except ValueError as exc:
+                raise ToolBridgeError("ARTIFACT_DELIVERY_PATH_DENIED", str(exc)) from exc
+        else:
+            bound_path = None
         kernel = self._service._task_kernel
         task = kernel.active_task_for(request.mission_id, request.pi_session_id)
         appended_post_terminal = False
@@ -917,7 +933,6 @@ class PiToolDispatcher:
                 task = kernel.active_task_for(request.mission_id, request.pi_session_id)
             if task is None:
                 raise ToolBridgeError("NO_ACTIVE_TASK", "无活跃任务")
-        path = str(request.arguments.get("path", ""))
         if not path:
             raise ToolBridgeError("INVALID_ARGUMENTS", "path required")
         role = request.arguments.get("role")
@@ -931,7 +946,9 @@ class PiToolDispatcher:
 
         session_cwd = str(request.arguments.get("cwd", "") or "")
         task_ws = str(task["workspace_path"])
-        if _Path(path).is_absolute():
+        if bound_path is not None:
+            resolved = str(bound_path)
+        elif _Path(path).is_absolute():
             resolved = path
         elif session_cwd and (_Path(session_cwd) / path).exists():
             resolved = str(_Path(session_cwd) / path)
@@ -956,9 +973,11 @@ class PiToolDispatcher:
                 media_type=str(request.arguments.get("media_type", "application/octet-stream")),
                 producer="model:rosclaw_artifact_register",
                 metadata=metadata,
+                exact_delivery_scope=scope,
             )
         except ValueError as exc:
-            raise ToolBridgeError("ARTIFACT_MISSING", str(exc)) from exc
+            code = "ARTIFACT_DELIVERY_PATH_DENIED" if str(exc) == "ARTIFACT_DELIVERY_PATH_DENIED" else "ARTIFACT_MISSING"
+            raise ToolBridgeError(code, str(exc)) from exc
         artifact_id = str(artifact["artifact_id"])
         filename = json.dumps({"filename": _Path(artifact["path"]).name}, ensure_ascii=True)
         if appended_post_terminal:

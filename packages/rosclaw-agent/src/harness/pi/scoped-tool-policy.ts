@@ -8,6 +8,7 @@ import { contentText } from "@earendil-works/pi-ai";
 import { detectSupportedImageMimeTypeFromFile, type ExtensionFactory, type ReadOperations,
 	type ToolDefinition } from "@earendil-works/pi-coding-agent";
 
+import { bridgeCall } from "../../bridge/bridge-client.js";
 import { isPolicyCommand, isPolicyPath, type ScopedToolPolicy } from "../../native/tool-call-policy.js";
 import { stripToolPolicyNotices, fullToolPolicyMarker, compactToolPolicyMarker } from "./tool-policy-notice.js";
 
@@ -97,6 +98,20 @@ export class ScopedToolBudget {
 			// Return a uniform application error for paths that could not be proven.
 		}
 		throw new Error("TOOL_CALL_POLICY_PATH_DENIED");
+	}
+
+	async confirmExactDelivery(rosclawHome: string): Promise<void> {
+		const files = this.paths.get("rosclaw_deliver");
+		if (!files) return;
+		try {
+			const scope = await bridgeCall(rosclawHome, "pi.tool_policy.exact_delivery");
+			if (scope.ok === true && scope.workspace_root === this.canonicalRoot && Array.isArray(scope.paths)
+				&& scope.paths.length === files.size && scope.paths.every(path => typeof path === "string" && files.has(path))
+				&& new Set(scope.paths).size === files.size) return;
+		} catch {
+			// Connection failure cannot establish that agentd will enforce the policy.
+		}
+		throw new Error("ARTIFACT_DELIVERY_SCOPE_UNAVAILABLE: agentd did not confirm the exact delivery files");
 	}
 
 	readOperations(): ReadOperations | undefined {

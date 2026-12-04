@@ -118,6 +118,7 @@ export async function createRosclawRuntime(
 	const toolPolicy = options.toolCallPolicy;
 	const scopedPolicy = toolPolicy && "allowedTools" in toolPolicy ? toolPolicy : undefined;
 	const scopedBudget = scopedPolicy && new ScopedToolBudget(options.cwd, scopedPolicy);
+	await scopedBudget?.confirmExactDelivery(options.rosclawHome);
 	const policyTools = toolPolicy ? scopedPolicy?.allowedTools ?? [] : undefined;
 	let operationWatcher: import("../../native/operation-watcher.js").OperationWatcher | undefined;
 	const active = new ActiveSessionContext({

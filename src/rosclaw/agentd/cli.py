@@ -22,7 +22,7 @@ from rosclaw.agentd.pi_entry import (
     find_pi_agent_entry as _find_pi_agent_entry,
 )
 from rosclaw.agentd.service import AgentService, create_app
-from rosclaw.task_kernel.artifact_payload import read_regular_file
+from rosclaw.task_kernel.artifact_payload import ExactDeliveryScope, read_regular_file
 
 LOCK_NAME = "agentd/agentd.lock"
 MAX_TOOL_POLICY_BYTES = 4096
@@ -649,7 +649,7 @@ def _unique_tool_policy_object(pairs: list[tuple[str, object]]) -> dict[str, obj
     return result
 
 
-def _validate_tool_call_policy(path_arg: str) -> Path:
+def _load_tool_call_policy(path_arg: str) -> tuple[Path, dict]:
     """Reject unsupported restrictions before the launcher reads model settings."""
     try:
         path = Path(path_arg).expanduser().resolve(strict=True)
@@ -705,13 +705,13 @@ def _validate_tool_call_policy(path_arg: str) -> Path:
                 return False
         return True
 
-    if not valid_scope("exactPaths", {"read", "write", "edit"}) or not valid_scope("exactCommands", {"bash", "process_start"}):
+    if not valid_scope("exactPaths", {"read", "write", "edit", "rosclaw_deliver"}) or not valid_scope("exactCommands", {"bash", "process_start"}):
         raise ValueError("TOOL_CALL_POLICY_UNSUPPORTED: invalid command or path scope")
     if not isinstance(policy.get("visibleBudget", False), bool) or policy.get(
         "visibleBudgetMode", "full"
     ) not in ("full", "compact"):
         raise ValueError("INVALID_TOOL_CALL_POLICY: invalid budget notice settings")
-    return path
+    return path, policy
 
 
 def cmd_chat(args: argparse.Namespace) -> int:
@@ -733,16 +733,25 @@ def _cmd_chat_impl(args: argparse.Namespace, home: Path) -> int:
             file=sys.stderr,
         )
         return 2
+    deliver_paths = None
     try:
         explicit = bool(_model_override_argv(args))
         policy_path = getattr(args, "tool_call_policy", None)
         if policy_path is not None:
-            args.tool_call_policy = str(_validate_tool_call_policy(policy_path))
+            path, policy = _load_tool_call_policy(policy_path)
+            args.tool_call_policy = str(path)
+            deliver_paths = policy.get("exactPaths", {}).get("rosclaw_deliver")
+            if deliver_paths is not None:
+                workspace = getattr(args, "workspace", None) or getattr(args, "path", None)
+                browsing = getattr(args, "resume", None) == "__picker__" and not getattr(args, "continue_last", False)
+                if not workspace and browsing:
+                    raise ValueError("ARTIFACT_DELIVERY_WORKSPACE_REQUIRED: set --workspace when using the session picker with exact delivery files")
     except ValueError as exc:
         print(str(exc), file=sys.stderr)
         return 2
+    delivery_options = {"exact_delivery_paths": deliver_paths} if deliver_paths is not None else {}
     if explicit:
-        return _chat_pi(home, args)
+        return _chat_pi(home, args, **delivery_options)
     # P1-A1：chat 准入读 Pi 配置单源（agent/settings.json+models.json——
     # chat 引擎实际消费的那份），不再读 config.yaml 模型段。
     from rosclaw.agentd.pi_config import pi_model_configured
@@ -761,12 +770,12 @@ def _cmd_chat_impl(args: argparse.Namespace, home: Path) -> int:
 
                 configure_model(home, "kimi-code")
                 print("已写入默认配置——正在进入 chat（请 /login）…")
-                return _chat_pi(home, args)
+                return _chat_pi(home, args, **delivery_options)
             print("已取消——稍后可运行 `rosclaw setup model` 或 `rosclaw chat`。", file=sys.stderr)
             return 2
         print("未配置模型。先运行 `rosclaw setup model`。", file=sys.stderr)
         return 2
-    return _chat_pi(home, args)
+    return _chat_pi(home, args, **delivery_options)
 
 
 def _route_internal_diagnostics_to_log(home: Path, *, debug: bool) -> None:
@@ -803,7 +812,9 @@ def _route_internal_diagnostics_to_log(home: Path, *, debug: bool) -> None:
         pass
 
 
-def _chat_pi(home: Path, args: argparse.Namespace) -> int:
+def _chat_pi(
+    home: Path, args: argparse.Namespace, *, exact_delivery_paths: list[str] | None = None
+) -> int:
     """engine=pi：agentd 内核（sockets/token）+ exec rosclaw-agent。
 
     规格 §2.1：Pi 是唯一主认知循环——Python AgentLoop 不接收用户 turn；
@@ -821,7 +832,7 @@ def _chat_pi(home: Path, args: argparse.Namespace) -> int:
     import threading
     import time
 
-    from rosclaw.agentd.pi_entry import JsRuntimeBootstrapError
+    from rosclaw.agentd.pi_entry import JsRuntimeBootstrapError, resolve_native_workspace
 
     try:
         runtime = _find_pi_agent_entry(bootstrap=True)
@@ -854,6 +865,17 @@ def _chat_pi(home: Path, args: argparse.Namespace) -> int:
         print(str(exc), file=sys.stderr)
         return 2
     node, entry = runtime
+    ws_arg = getattr(args, "workspace", None) or getattr(args, "path", None)
+    exact_delivery_scope = None
+    if exact_delivery_paths is not None:
+        try:
+            root = Path(ws_arg).expanduser() if ws_arg else resolve_native_workspace(
+                node, entry, home, resume=getattr(args, "resume", None), continue_last=getattr(args, "continue_last", False),
+            )
+            exact_delivery_scope = ExactDeliveryScope.bind(root, exact_delivery_paths)
+        except ValueError as exc:
+            print(str(exc), file=sys.stderr)
+            return 2
     override = _model_override_argv(args)
     override_profile = None
     if override:
@@ -896,7 +918,7 @@ def _chat_pi(home: Path, args: argparse.Namespace) -> int:
         _write_retry_budget(home)
     # 十审 W0：诊断路由必须先于 AgentService 构造（启动 warning 就在那里）。
     _route_internal_diagnostics_to_log(home, debug=bool(getattr(args, "debug", False)))
-    service = AgentService(config, home)
+    service = AgentService(config, home, exact_delivery_scope=exact_delivery_scope)
     # Mission：--mission 复用或新建（SIMULATION 默认）。
     # --continue/--resume 不预建 Mission（P0-2：由 session 切换事务
     # 在 Native Agent 侧恢复既有绑定）。
@@ -996,9 +1018,9 @@ def _chat_pi(home: Path, args: argparse.Namespace) -> int:
         argv += ["--mission", mission.mission_id]
     # 十一审 PR-D：chat [PATH]/--workspace → 显式传给 Native Agent
     # （git root 归一与自动绑定在 TS 侧）。
-    ws_arg = getattr(args, "workspace", None) or getattr(args, "path", None)
     if ws_arg:
-        argv += ["--workspace", str(Path(ws_arg).expanduser().resolve())]
+        workspace = exact_delivery_scope.workspace if exact_delivery_scope is not None else Path(ws_arg).expanduser().resolve()
+        argv += ["--workspace", str(workspace)]
     # P0-NA-16：产品版本由 Python launcher 显式传给 Node——TS 侧不得
     # 用内部 npm 子包版本冒充 ROSClaw 产品版本。
     from rosclaw import __version__ as _product_version

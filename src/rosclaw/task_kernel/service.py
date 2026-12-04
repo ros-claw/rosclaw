@@ -22,6 +22,7 @@ from typing import Any
 from rosclaw.contracts.common import new_id
 from rosclaw.task_kernel.artifact_payload import (
     OWNED_SNAPSHOT,
+    ExactDeliveryScope,
     read_artifact_payload,
     read_regular_file,
     write_snapshot,
@@ -529,6 +530,7 @@ class TaskKernel:
         metadata: dict | None = None,
         captured_bytes: bytes | None = None,
         captured_sha256: str | None = None,
+        exact_delivery_scope: ExactDeliveryScope | None = None,
     ) -> dict[str, Any]:
         """登记交付物：实读文件算 sha256/size（不存在的文件拒绝登记）。
         登记才进交付列表——模型口头提到不算。
@@ -548,6 +550,8 @@ class TaskKernel:
         workspace = Path(str(task["workspace_path"])).resolve()
         file = Path(path)
         if captured_bytes is not None or captured_sha256 is not None:
+            if exact_delivery_scope is not None:
+                raise ValueError("ARTIFACT_DELIVERY_PATH_DENIED")
             if not producer.startswith("kernel:"):
                 raise ValueError("ARTIFACT_CAPTURE_KERNEL_ONLY")
             if not isinstance(captured_bytes, bytes) or not isinstance(captured_sha256, str):
@@ -561,7 +565,7 @@ class TaskKernel:
         else:
             if not file.is_absolute():
                 file = workspace / file
-            file = file.resolve()
+            file = exact_delivery_scope.resolve(str(file)) if exact_delivery_scope is not None else file.resolve()
             if not file.exists():
                 raise ValueError(f"artifact 不存在: {path}（解析根: {workspace}）")
             zone = zone_of(self._home, task_id, revision, file)

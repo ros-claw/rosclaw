@@ -35,6 +35,7 @@ from rosclaw.contracts.agent.mission import (
     MissionSessionV1,
 )
 from rosclaw.contracts.common import ValidationError
+from rosclaw.task_kernel.artifact_payload import ExactDeliveryScope
 from rosclaw.task_kernel.service import TASK_ACTIVE
 
 AGENTD_DIR = "agentd"
@@ -93,12 +94,14 @@ class AgentService:
         rosclaw_home: Path,
         *,
         gateway: object | None = None,  # noqa: ARG002 - H9 过渡 shim
+        exact_delivery_scope: ExactDeliveryScope | None = None,
     ) -> None:
         # gateway 形参仅兼容既有调用方（bench/测试）——PR-H9 已删除
         # ModelGateway 装配，传入值不被保存或使用；新代码不得再传。
 
         self._config = config
         self._home = rosclaw_home
+        self._exact_delivery_scope = exact_delivery_scope
         # P0-8（0827 审计）：boot_id——每次进程启动唯一（会话间状态
         # 归因/日志关联的安装身份面）。
         import uuid as _uuid

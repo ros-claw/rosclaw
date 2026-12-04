@@ -82,9 +82,12 @@ async def _issue_lease(service, mission, session: str = "pi_1") -> str:
     return lease.context_lease_id
 
 
-async def _setup(tmp_path: Path):
+async def _setup(tmp_path: Path, *, exact_delivery_scope=None):
     config = load_agent_config(tmp_path / "config.yaml")
-    service = AgentService(config, tmp_path, gateway=MockModelGateway(mock_profile(), [_turn()] * 4))
+    service = AgentService(
+        config, tmp_path, gateway=MockModelGateway(mock_profile(), [_turn()] * 4),
+        exact_delivery_scope=exact_delivery_scope,
+    )
     mission = service.create_mission("tool bridge 测试")
     bindings = SessionBindingStore(service._store.connection)
     bindings.bind(
