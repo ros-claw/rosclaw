@@ -301,15 +301,12 @@ async function main(): Promise<number> {
 			}
 		}
 		if (print) {
-			try {
-				// 非 TTY 单发模式（冒烟/脚本）。
-				return await runPiPrint(runtime, {
-					settleOperations,
-					...(initialMessage ? { initialMessage } : {}),
-				});
-			} finally {
-				await leaseManager.release();
-			}
+			// The SDK's signal path can exit during disposal, before main's finally.
+			return await runPiPrint(runtime, {
+				settleOperations,
+				afterDispose: () => leaseManager.release(),
+				...(initialMessage ? { initialMessage } : {}),
+			});
 		}
 		return await runPiInteractive(runtime, {
 			verbose: false,

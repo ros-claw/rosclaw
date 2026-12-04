@@ -130,15 +130,23 @@ export async function runPiInteractive(
 /** The SDK still owns prompting, rebinding, output, signals and disposal.
  * Bind methods to their real receivers (SDK objects have private fields).
  */
-function settledPrintRuntime(
+function managedPrintRuntime(
 	runtime: AgentSessionRuntime,
-	settle: () => Promise<void>,
+	settle: (() => Promise<void>) | undefined,
+	afterDispose: (() => Promise<void>) | undefined,
 ): AgentSessionRuntime {
 	const sessions = new WeakMap<AgentSession, AgentSession>();
+	let closing: Promise<void> | undefined;
 	let settling = false;
 	return new Proxy(runtime, {
 		get(target, key) {
-			if (key !== "session") {
+			if (key === "dispose" && afterDispose) {
+				return () => closing ??= (async () => {
+					await target.dispose();
+					await afterDispose();
+				})();
+			}
+			if (key !== "session" || !settle) {
 				const value = Reflect.get(target, key, target);
 				return typeof value === "function" ? value.bind(target) : value;
 			}
@@ -177,11 +185,15 @@ function settledPrintRuntime(
 /** 非 TTY 单发模式（冒烟/脚本）。 */
 export async function runPiPrint(
 	runtime: unknown,
-	options: { initialMessage?: string; settleOperations?: () => Promise<void> },
+	options: {
+		initialMessage?: string;
+		settleOperations?: () => Promise<void>;
+		afterDispose?: () => Promise<void>;
+	},
 ): Promise<number> {
 	const host = runtime as AgentSessionRuntime;
-	return await runPrintMode(options.settleOperations
-		? settledPrintRuntime(host, options.settleOperations) : host, {
+	return await runPrintMode(options.settleOperations || options.afterDispose
+		? managedPrintRuntime(host, options.settleOperations, options.afterDispose) : host, {
 		mode: "text",
 		...(options.initialMessage ? { initialMessage: options.initialMessage } : {}),
 	});

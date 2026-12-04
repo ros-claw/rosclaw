@@ -57,6 +57,9 @@ dependencies = [
     "agent-client-protocol>=0.12.0",
     "pyyaml>=6.0",
     "fastapi>=0.100.0",
+    # FastAPI 0.165 calls the logging API with positional options. OTel 1.46
+    # requires keyword arguments. Remove the cap once FastAPI supports that API.
+    "opentelemetry-api<1.46",
     "uvicorn>=0.23.0",
     "websockets>=12.0",
     "websocket-client>=1.0.0",
