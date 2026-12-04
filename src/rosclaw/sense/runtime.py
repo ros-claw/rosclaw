@@ -53,6 +53,9 @@ class SenseRuntime(LifecycleMixin):
         config: SenseConfig,
         event_bus: EventBus,
         robot_id: str | None = None,
+        *,
+        collector: BodyStateCollectorABC | None = None,
+        observation_max_age_ms: int | None = None,
     ):
         super().__init__()  # type: ignore[no-untyped-call]
         self.config = config
@@ -68,7 +71,9 @@ class SenseRuntime(LifecycleMixin):
             override_path=config.thresholds_path,
         )
 
-        self._collector = self._create_collector()
+        self._collector = self._create_collector() if collector is None else collector
+        self._observation_max_age_ms = observation_max_age_ms
+        self._observation_clock: tuple[float, float] | None = None
         self._health_estimator = HealthEstimator()
         self._risk_estimator = RiskEstimator(self.thresholds)
         self._readiness_evaluator = ReadinessEvaluator(
@@ -144,11 +149,16 @@ class SenseRuntime(LifecycleMixin):
         try:
             state = self._collector.collect()
         except Exception as e:  # noqa: BLE001
-            logger.exception("Collector failed: %s", e)
+            if self._observation_max_age_ms is not None and isinstance(e, (ValueError, TypeError)):
+                logger.debug("Observation unavailable: %s", e)
+            else:
+                logger.exception("Collector failed: %s", e)
             state = self._degraded_state()
 
         with self._lock:
             self._storage.update_state(state)
+            if self._observation_max_age_ms is not None:
+                self._observation_clock = (time.monotonic(), time.time())
 
         if self.config.publish_events:
             self.event_bus.publish(state_updated_event(state))
@@ -206,6 +216,26 @@ class SenseRuntime(LifecycleMixin):
     def get_latest_state(self) -> BodyState | None:
         with self._lock:
             return self._storage.latest_state
+
+    def observation_freshness(self, state: BodyState | None) -> tuple[bool, int]:
+        """Age a cached sample without allowing a wall clock step to extend its life."""
+        with self._lock:
+            limit = self._observation_max_age_ms
+            clock = self._observation_clock
+            if (
+                limit is None
+                or clock is None
+                or state is None
+                or state is not self._storage.latest_state
+            ):
+                return True, 0
+            initial_monotonic, initial_wall = clock
+        wall_age_ms = (time.time() - state.timestamp) * 1000
+        elapsed_age_ms = (
+            initial_wall - state.timestamp + time.monotonic() - initial_monotonic
+        ) * 1000
+        age = max(wall_age_ms, elapsed_age_ms, 0)
+        return wall_age_ms < 0 or age > limit, int(age)
 
     def get_body_state(self) -> BodyState | None:
         """Alias for :meth:`get_latest_state`."""

@@ -153,6 +153,23 @@ daemon Permit issued by a human operator with `rosclaw daemon permit-issue`.
 The Agent-facing MCP surface cannot issue that Permit and does not expose raw
 `pyrealsense2`, arbitrary MCP invocation, or device paths.
 
+### Limo ROS1 pose observations
+
+A signed Limo ROS1 Pack can declare `observation.protocol` as
+`rosclaw.limo.robot-pose-worker.v2` and a `max_age_ms` between 500 and 5000.
+The daemon starts the read-only collector through the revision-locked Adapter.
+The operator must configure `ROS_MASTER_URI` in the daemon's service environment
+with an explicit port that matches the instance's `ros1://` host and port. The
+ROS Melodic environment must expose `rospy` and `tf` to `/usr/bin/python2`.
+An absent or mismatched endpoint is reported in the daemon's Pack status.
+
+`get_robot_state` reads the daemon's cached `map` → `base_link` pose and includes
+its original TF timestamp. If the collector has no valid sample, the call reports
+unavailable provenance. If an older cached sample exceeds the signed freshness
+limit, it is marked stale. Manual instance binding permits this read-only query.
+The response carries `usable_for_real_execution=false`. Action preflight,
+operator approval, and physical verification use their existing contracts.
+
 ## Support Tiers
 
 | Tier | Meaning |

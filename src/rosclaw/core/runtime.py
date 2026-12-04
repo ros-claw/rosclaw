@@ -33,11 +33,14 @@ from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FutureTimeoutError
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from rosclaw.core.event_bus import Event, EventBus, EventPriority
-from rosclaw.core.lifecycle import LifecycleMixin
+from rosclaw.core.lifecycle import LifecycleMixin, LifecycleState
 from rosclaw.firstboot.workspace import get_rosclaw_home
+
+if TYPE_CHECKING:
+    from rosclaw.sense.collectors.base import BodyStateCollector
 
 logger = logging.getLogger("rosclaw.core.runtime")
 
@@ -1879,6 +1882,30 @@ class Runtime(LifecycleMixin):
     @property
     def sense(self) -> Any | None:
         return self._sense
+
+    def configure_read_only_sense(
+        self, collector: "BodyStateCollector", *, max_age_ms: int
+    ) -> None:
+        """Attach a verified daemon collector before the Runtime starts."""
+        from rosclaw.sense.config import SenseConfig
+        from rosclaw.sense.runtime import SenseRuntime
+
+        with self._module_lock:
+            if self.state != LifecycleState.READY or self._sense is not None:
+                raise RuntimeError(
+                    "A verified observation collector must attach before daemon start"
+                )
+            sense = SenseRuntime(
+                SenseConfig(
+                    robot_id=self.config.robot_id, collector=collector.name, publish_events=False
+                ),
+                self.event_bus,
+                collector=collector,
+                observation_max_age_ms=max_age_ms,
+            )
+            sense.initialize()
+            self._modules.append(sense)
+            self._sense = sense
 
     @property
     def e_urdf(self) -> Any | None:
