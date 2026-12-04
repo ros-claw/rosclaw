@@ -11,6 +11,7 @@ import math
 import stat
 import threading
 import time
+from dataclasses import asdict
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -23,6 +24,7 @@ from rosclaw.connectors.ros.mission.boundary_pass import (
 from rosclaw.connectors.ros.mission.navigation_binding import SimulationNavigationBinding
 from rosclaw.connectors.ros.mission.navigation_supervision import NavigationExecutionSupervision
 from rosclaw.connectors.ros.mission.recovery import MissedRegionRecovery
+from rosclaw.connectors.ros.mission.repair_optimizer import RepairPose, rank_repair_poses
 from rosclaw.connectors.ros.verification.coverage import (
     CleaningPose,
     CoverageVerifier,
@@ -41,6 +43,9 @@ from rosclaw.task_kernel.artifact_payload import read_regular_file
 logger = logging.getLogger(__name__)
 _OPEN_BOUNDARY_STRATEGY = "through_poses_tracking_inset_open_segments"
 _BOUNDARY_BT_MOUNT = "/evidence/boundary-through-poses.xml"
+_REPAIR_TRACKING_STRATEGY = "pose_aware_robust_tracking_sequence"
+_REPAIR_SEQUENCE_STRATEGIES = ("pose_aware_robust_sequence", _REPAIR_TRACKING_STRATEGY)
+_REPAIR_BT_MOUNT = "/evidence/repair-tracking-through-poses.xml"
 
 
 class _BoundaryStageTimeoutError(TimeoutError):
@@ -200,11 +205,29 @@ class RosCoverageSimulationExecutor:
         boundary_centers=None,
         boundary_segment_count=None,
         boundary_tracking_bt_sha256=None,
+        repair_strategy="greedy",
+        repair_swath_yaw=0.0,
+        repair_budget_ms=500.0,
+        repair_tracking_bt_sha256=None,
         navigation_binding=None,
         navigation_supervision=None,
     ):
         if not owner.startswith("daemon_"):
             raise ValueError("daemon ownership is required")
+        if repair_strategy not in (
+            "greedy",
+            "pose_aware",
+            "pose_aware_robust",
+            *_REPAIR_SEQUENCE_STRATEGIES,
+        ):
+            raise ValueError("unknown configured SIM repair strategy")
+        if (
+            type(repair_swath_yaw) not in (int, float)
+            or not math.isfinite(repair_swath_yaw)
+            or type(repair_budget_ms) not in (int, float)
+            or not 0 < repair_budget_ms <= 1000
+        ):
+            raise ValueError("configured repair yaw/budget must be finite and bounded")
         if navigation_binding is not None and (
             not isinstance(navigation_binding, SimulationNavigationBinding)
             or navigation_binding.body_id != body_id
@@ -214,6 +237,8 @@ class RosCoverageSimulationExecutor:
             or recovery_centers
             or boundary_pass
             or boundary_centers
+            or repair_strategy != "greedy"
+            or repair_tracking_bt_sha256 is not None
         ):
             raise ValueError(
                 "navigation-only executor requires a matching immutable Body/witness binding without coverage configuration"
@@ -283,28 +308,51 @@ class RosCoverageSimulationExecutor:
         self.boundary_pass = boundary_pass
         self.boundary_strategy = boundary_strategy
         self.boundary_tracking_bt_sha256 = boundary_tracking_bt_sha256
+        self.repair_strategy = repair_strategy
+        self.repair_swath_yaw = repair_swath_yaw
+        self.repair_budget_ms = repair_budget_ms
+        self.repair_tracking_bt_sha256 = repair_tracking_bt_sha256
         self.boundary_centers = tuple(
             recovery_centers if boundary_centers is None else boundary_centers
         )
         if boundary_strategy == _OPEN_BOUNDARY_STRATEGY:
             self._verify_boundary_tracking_bt()
+        if repair_strategy == _REPAIR_TRACKING_STRATEGY:
+            if (
+                not boundary_pass
+                or boundary_strategy != _OPEN_BOUNDARY_STRATEGY
+                or type(repair_tracking_bt_sha256) is not str
+                or len(repair_tracking_bt_sha256) != 64
+                or any(c not in "0123456789abcdef" for c in repair_tracking_bt_sha256)
+            ):
+                raise ValueError("repair tracking requires an enabled source-bound inset fixture")
+            self._verified_repair_tracking_bt()
+        elif repair_tracking_bt_sha256 is not None:
+            raise ValueError("repair tracking BT is unavailable to other repair strategies")
 
     def _verify_boundary_tracking_bt(self):
-        path = (self.output.parent / "boundary-through-poses.xml").absolute()
+        self._verify_tracking_bt(_BOUNDARY_BT_MOUNT, "boundary", self.boundary_tracking_bt_sha256)
+
+    def _verified_repair_tracking_bt(self):
+        self._verify_tracking_bt(_REPAIR_BT_MOUNT, "repair", self.repair_tracking_bt_sha256)
+        return _REPAIR_BT_MOUNT
+
+    def _verify_tracking_bt(self, mount, role, expected_sha256):
+        path = (self.output.parent / Path(mount).name).absolute()
         try:
             metadata = path.lstat()
             if not stat.S_ISREG(metadata.st_mode):
-                raise RuntimeError("owned boundary tracking BT is missing or redirected")
+                raise RuntimeError(f"owned {role} tracking BT is missing or redirected")
             if not 0 < metadata.st_size <= 128_000:
-                raise RuntimeError("owned boundary tracking BT size out of bounds")
+                raise RuntimeError(f"owned {role} tracking BT size out of bounds")
             # The descriptor checks protect against replacement after lstat.
             raw = read_regular_file(path, size_bytes=metadata.st_size)
         except (OSError, ValueError) as exc:
             raise RuntimeError(
-                "owned boundary tracking BT is missing or redirected, or changed during read"
+                f"owned {role} tracking BT is missing or redirected, or changed during read"
             ) from exc
-        if hashlib.sha256(raw).hexdigest() != self.boundary_tracking_bt_sha256:
-            raise RuntimeError("owned boundary tracking BT source SHA256 mismatch")
+        if hashlib.sha256(raw).hexdigest() != expected_sha256:
+            raise RuntimeError(f"owned {role} tracking BT source SHA256 mismatch")
 
     def _audit_event(self, kind, payload):
         if self.audit is not None:
@@ -443,6 +491,15 @@ class RosCoverageSimulationExecutor:
         )
         if tracked_boundary_goal:
             self._verify_boundary_tracking_bt()
+        tracked_repair_goal = (
+            stage == "REPAIR"
+            and name == "/navigate_through_poses"
+            and self.repair_strategy == _REPAIR_TRACKING_STRATEGY
+        )
+        if tracked_repair_goal:
+            if args.get("behavior_tree") != _REPAIR_BT_MOUNT:
+                raise ValueError("repair tracking requires its owned container BT path")
+            self._verified_repair_tracking_bt()
         observed = self.witness.fresh()
         remaining = observed.get("lease_remaining_sec")
         # The active mission heartbeat already maintains these states. Require
@@ -488,6 +545,8 @@ class RosCoverageSimulationExecutor:
             self._check_navigation_supervision()
             if tracked_boundary_goal:
                 self._verify_boundary_tracking_bt()
+            if tracked_repair_goal:
+                self._verified_repair_tracking_bt()
             with self.lock:
                 if check_pre_dispatch() >= goal_deadline:
                     raise RuntimeError("simulation recovery stopped before dispatch")
@@ -701,6 +760,19 @@ class RosCoverageSimulationExecutor:
         goal_budget = min(
             240, max(60, 2 * math.ceil(len(verifier.accessible) / max(1, len(offsets))))
         )
+        dispatched_targets = 0
+        tracking = self.repair_strategy == _REPAIR_TRACKING_STRATEGY
+        sequence = self.repair_strategy in _REPAIR_SEQUENCE_STRATEGIES
+
+        def repair_pose(x, y, heading):
+            return {
+                "header": {"frame_id": "map"},
+                "pose": {
+                    "position": {"x": x, "y": y, "z": 0.0},
+                    "orientation": {"z": math.sin(heading / 2), "w": math.cos(heading / 2)},
+                },
+            }
+
         for index in range(goal_budget):
             samples = self.witness.since(consumed)
             consumed += len(samples)
@@ -728,7 +800,11 @@ class RosCoverageSimulationExecutor:
                 },
             )
             proposals = recovery.propose()
-            if not proposals["ready"] or not self.recovery_centers:
+            if (
+                dispatched_targets >= goal_budget
+                or not proposals["ready"]
+                or not self.recovery_centers
+            ):
                 break
             # Repair the largest measured hole before spending the bounded
             # budget on isolated boundary cells. Nav2 still owns every path.
@@ -765,40 +841,115 @@ class RosCoverageSimulationExecutor:
                 )
                 if ranking > best:
                     best, center = ranking, candidate
-            goal_id = f"{action_id}:repair:{index}"
-            result = self._run_goal(
-                "/navigate_to_pose",
-                "nav2_msgs/action/NavigateToPose",
-                {
-                    "pose": {
-                        "header": {"frame_id": "map"},
-                        "pose": {
-                            "position": {"x": center[0], "y": center[1], "z": 0.0},
-                            "orientation": {"z": math.sin(math.pi / 8), "w": math.cos(math.pi / 8)},
-                        },
-                    }
-                },
-                goal_id,
-                deadline,
-            )
-            nearby = [
-                i
-                for i in missed
-                if point_in_polygon(
-                    self.grid["origin"][0]
-                    + (i % self.grid["width"] + 0.5) * self.grid["resolution"]
-                    - center[0],
-                    self.grid["origin"][1]
-                    + (i // self.grid["width"] + 0.5) * self.grid["resolution"]
-                    - center[1],
-                    polygon,
+            heading = math.pi / 4
+            planned: tuple[RepairPose, ...] = ()
+            goal_polygon = polygon
+            if self.repair_strategy != "greedy":
+                ready_cells = {c for proposal in proposals["ready"] for c in proposal["cells"]}
+                selection = rank_repair_poses(
+                    self.grid,
+                    self.recovery_centers,
+                    ready_cells,
+                    current,
+                    attempts=recovery.attempts,
+                    swath_yaw=self.repair_swath_yaw,
+                    budget_ms=self.repair_budget_ms,
+                    robust_footprint=self.repair_strategy != "pose_aware",
+                    shared_sequence_overhead=tracking,
+                    intermediate_tracking_radius_m=0.1 if tracking else None,
                 )
-            ]
-            recovery.record_attempt(nearby or [cell], action_id=goal_id)
+                self._audit_event(
+                    "repair_candidate_selection",
+                    {
+                        "strategy": self.repair_strategy,
+                        "status": selection.status,
+                        "elapsed_ms": selection.elapsed_ms,
+                        "evaluated_poses": selection.evaluated_poses,
+                        "cost_model": selection.cost_model,
+                        **(
+                            {"predicted_dispatch_cost_sec": selection.predicted_dispatch_cost_sec}
+                            if tracking
+                            else {}
+                        ),
+                        "reward_model": selection.reward_model,
+                        "predicted_sequence": [asdict(pose) for pose in selection.poses],
+                        "credit_role": "prediction_only_never_measured_credit",
+                        "fallback": selection.status != "READY",
+                    },
+                )
+                if selection.status == "READY":
+                    selected = selection.poses[0]
+                    center, heading = (selected.x, selected.y), selected.yaw
+                    missed = sorted(ready_cells)
+                    cosine_goal, sine_goal = math.cos(heading), math.sin(heading)
+                    goal_polygon = [
+                        (px * cosine_goal - py * sine_goal, px * sine_goal + py * cosine_goal)
+                        for px, py in verifier.polygon
+                    ]
+                    if sequence:
+                        planned = selection.poses[: min(2, goal_budget - dispatched_targets)]
+                    if len(planned) == 2:
+                        shared = set(planned[0].predicted_new_cells) & set(
+                            planned[1].predicted_new_cells
+                        )
+                        if any(
+                            recovery.attempts.get(c, 0) + 2 > recovery.max_attempts for c in shared
+                        ):
+                            planned = planned[:1]
+            goal_id = f"{action_id}:repair:{index}"
+            if len(planned) == 2:
+                # These are requested targets. Only later witness samples enter the verifier.
+                goal: dict[str, object] = {"poses": [repair_pose(p.x, p.y, p.yaw) for p in planned]}
+                if tracking:
+                    goal["behavior_tree"] = self._verified_repair_tracking_bt()
+                result = self._run_goal(
+                    "/navigate_through_poses",
+                    "nav2_msgs/action/NavigateThroughPoses",
+                    goal,
+                    goal_id,
+                    deadline,
+                )
+                recovery.record_attempt_sequence(
+                    [p.predicted_new_cells for p in planned], action_id=goal_id
+                )
+            else:
+                result = self._run_goal(
+                    "/navigate_to_pose",
+                    "nav2_msgs/action/NavigateToPose",
+                    {"pose": repair_pose(*center, heading)},
+                    goal_id,
+                    deadline,
+                )
+                nearby = [
+                    i
+                    for i in missed
+                    if point_in_polygon(
+                        self.grid["origin"][0]
+                        + (i % self.grid["width"] + 0.5) * self.grid["resolution"]
+                        - center[0],
+                        self.grid["origin"][1]
+                        + (i // self.grid["width"] + 0.5) * self.grid["resolution"]
+                        - center[1],
+                        goal_polygon,
+                    )
+                ]
+                recovery.record_attempt(nearby or [cell], action_id=goal_id)
+            waypoint_count = max(1, len(planned))
+            dispatched_targets += waypoint_count
             records.append(
                 {
                     "goal_id": goal_id,
                     "target": center,
+                    **(
+                        {
+                            "planned_targets": [(p.x, p.y, p.yaw) for p in planned]
+                            if planned
+                            else [(*center, heading)],
+                            "waypoint_count": waypoint_count,
+                        }
+                        if self.repair_strategy != "greedy"
+                        else {}
+                    ),
                     "result": result,
                     "coverage_before": verifier.result()["coverage_ratio"],
                 }

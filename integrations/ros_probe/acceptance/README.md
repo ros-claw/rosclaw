@@ -193,3 +193,55 @@ enters canonical credit. Missing heading or causal observations remain UNKNOWN,
 including old runs' precise phase times. Predicted-but-missed cells are not
 automatically called tracking errors. Hash chains reject mutation/reordering
 and incomplete trailing records rather than silently repairing them.
+
+## Open-boundary paired pilot
+
+`paired_efficiency.py --phase pilot` supports the two profile-specific
+open-boundary candidates below. Each pair runs baseline and candidate with the
+same preregistered Gazebo seed in separate containers. The candidate uses two
+overlapping open segments and normally uses the existing repair planner with
+the 25 mm precise waypoint BT.
+
+Record the following values in `protocol.json` before starting a pair. Replace
+the commit, image ID and BT hashes with the exact values for the qualified
+build. Use the installed original Nav2 through-poses BT and the boundary BT
+generated from that source by `prepare_boundary_tracking_through_poses_bt`.
+
+```json
+{
+  "pilot_seeds": [112002],
+  "open_boundary_requalification": {
+    "selected_presets": {
+      "waffle": "perimeter_stateless_overlap_boundary_tracking_open_segments",
+      "burger": "perimeter_stateless_clearance_boundary_tracking_open_segments"
+    },
+    "repair_strategy": "existing_repair_with_precise_waypoint_bt",
+    "source_commit": "<clean committed worktree SHA>",
+    "image_id": "<Docker image ID including sha256 prefix>",
+    "candidate_boundary_strategy": "through_poses_tracking_inset_open_segments",
+    "candidate_boundary_corner_inset_cells": 1,
+    "candidate_boundary_segment_count": 2,
+    "candidate_boundary_stage_budget_sec": 180,
+    "candidate_boundary_waypoint_count": 9,
+    "candidate_boundary_tracking_prune_radius_m": 0.1,
+    "candidate_boundary_tracking_bt_original_sha256": "<installed BT SHA-256>",
+    "candidate_boundary_tracking_bt_sha256": "<transformed boundary BT SHA-256>"
+  }
+}
+```
+
+Use the registered `--profile`, `--candidate`, `--seed`, `--protocol` and
+`--image`, and choose a new `--directory` and unused port and ROS domain ranges.
+The runner preserves each arm's configuration and logs. The independent Gazebo
+observer, canonical verification and audit replay remain required for a measured
+result. A candidate also needs two successful boundary goal results. These pilots
+grant simulation evidence for the recorded seed and image.
+
+To run the bounded pose-aware optimizer on the candidate arm, set the frozen
+`repair_strategy` to `pose_aware_robust_tracking_sequence`. Add
+`candidate_repair_tracking_prune_radius_m` as `0.1`,
+`candidate_repair_shared_sequence_overhead` as `true`, and
+`candidate_repair_tracking_bt_sha256` as the hash of the separately generated
+repair-tracking BT. The baseline still uses ordinary repair. The verifier grants
+coverage from independent brush measurements. The audit records both requested
+repair goals and requested waypoints.

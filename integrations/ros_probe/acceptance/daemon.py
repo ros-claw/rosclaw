@@ -12,6 +12,9 @@ import time
 import uuid
 from pathlib import Path
 
+from profiles import PROFILES
+
+from experiments import OPEN_BOUNDARY_PRESETS, TRACKING_REPAIR_STRATEGY, boundary_executor_kwargs
 from rosclaw.body.resolver import BodyResolver
 from rosclaw.connectors.ros.action_client import Ros2ActionClient
 from rosclaw.connectors.ros.mission.executor import RosCoverageSimulationExecutor, SimulationWitness
@@ -57,6 +60,22 @@ def main():
 
     if kind not in {"coverage", "navigation_only", "governed_navigation"}:
         raise ValueError("unsupported simulation executor kind")
+    experiment = config.get("experiment", {})
+    protocol = {}
+    if experiment.get("preset") in OPEN_BOUNDARY_PRESETS.values():
+        profile = PROFILES.get(experiment.get("profile"))
+        endpoint = RosbridgeEndpoint.from_url(args.endpoint)
+        if (
+            profile is None
+            or profile.body_id != config["body_id"]
+            or endpoint.host != "127.0.0.1"
+            or endpoint.scheme != "ws"
+        ):
+            raise ValueError(
+                "open boundary pilot requires its known SIM Body and loopback endpoint"
+            )
+        protocol = json.loads((root / "protocol.json").read_bytes())
+    boundary = boundary_executor_kwargs(experiment, protocol)
     navigation_binding = None
     governed_facts = governed_context = p03_raw = None
     if kind in {"navigation_only", "governed_navigation"}:
@@ -240,10 +259,9 @@ def main():
         recovery_centers=() if navigation_binding else config["recovery_centers"],
         lease_control=transports[3],
         audit_metadata=freeze_audit_source(root, config),
-        boundary_pass=config.get("experiment", {}).get("boundary_pass", False),
-        boundary_strategy=config.get("experiment", {}).get("boundary_strategy", "through_poses"),
         boundary_centers=config.get("boundary_centers"),
         navigation_binding=navigation_binding,
+        **boundary,
     )
     capabilities = (
         ["navigation.navigate_to_pose"]
@@ -573,6 +591,20 @@ def freeze_audit_source(root, config):
         root / "experiment.json",
         root / "protocol.json",
     ]
+    experiment = config.get("experiment", {})
+    if experiment.get("preset") in OPEN_BOUNDARY_PRESETS.values():
+        roles = ["boundary", "repair"]
+        if experiment.get("repair_strategy") == TRACKING_REPAIR_STRATEGY:
+            roles.append("repair-tracking")
+            files.append(repository / "src/rosclaw/connectors/ros/mission/repair_optimizer.py")
+        files.extend(
+            [Path(__file__).with_name("precise_through_poses_bt.py")]
+            + [
+                root / f"{role}-through-poses{suffix}"
+                for role in roles
+                for suffix in (".original.xml", ".xml", "-source.json")
+            ]
+        )
     hashes = {str(p): hashlib.sha256(p.read_bytes()).hexdigest() for p in files if p.exists()}
     commit = subprocess.check_output(
         ["git", "rev-parse", "HEAD"], cwd=repository, text=True

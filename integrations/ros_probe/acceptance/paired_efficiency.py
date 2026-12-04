@@ -14,14 +14,86 @@ from pathlib import Path
 from observations import latest_completed_observation
 from profiles import PROFILES
 
-from experiments import planning_parameters, validate_seed
+from experiments import (
+    COVERAGE_PRESETS,
+    OPEN_BOUNDARY_PRESETS,
+    TRACKING_REPAIR_STRATEGY,
+    completed_open_boundary,
+    open_boundary_registration,
+    planning_parameters,
+    validate_seed,
+)
 
 ROOT = Path(__file__).resolve().parent
 REPOSITORY = ROOT.parents[2]
 
 
+def repair_request_counts(directory, *, repair_tracking=False):
+    """Retain requested goals and waypoints separately; neither proves arrival."""
+    from rosclaw.connectors.ros.diagnosis.coverage_audit import read_audit
+
+    if type(repair_tracking) is not bool:
+        raise ValueError("repair tracking count mode must be a boolean")
+    goals, targets, identities = 0, 0, set()
+    for path in sorted((directory / "actions").glob("coverage-audit-*.jsonl")):
+        for row in read_audit(path):
+            if row["kind"] != "goal_started" or row["payload"].get("stage") != "REPAIR":
+                continue
+            payload = row["payload"]
+            identity = (row["run_id"], payload["nav_goal_id"])
+            if identity in identities:
+                raise ValueError("duplicate original repair goal identity")
+            identities.add(identity)
+            args = payload["goal"]
+            if set(args) == {"pose"}:
+                count = 1
+            elif (
+                set(args) == {"poses"}
+                and type(args["poses"]) is list
+                and 1 <= len(args["poses"]) <= 2
+            ):
+                count = len(args["poses"])
+            elif (
+                repair_tracking
+                and set(args) == {"poses", "behavior_tree"}
+                and type(args["poses"]) is list
+                and len(args["poses"]) == 2
+                and args["behavior_tree"] == "/evidence/repair-tracking-through-poses.xml"
+            ):
+                count = 2
+            else:
+                raise ValueError("closed one/two waypoint repair request required")
+            goals += 1
+            targets += count
+    return {"repair_requested_goal_count": goals, "repair_requested_waypoint_count": targets}
+
+
 def command(args, **kwargs):
     return subprocess.check_output(args, text=True, **kwargs).strip()
+
+
+def isolated_network_id(name):
+    inspection = command(
+        [
+            "docker",
+            "network",
+            "inspect",
+            "--format",
+            '{{.Driver}} {{.Internal}} {{index .Options "com.docker.network.bridge.enable_icc"}} '
+            '{{index .Options "com.docker.network.bridge.enable_ip_masquerade"}} {{.Id}}',
+            name,
+        ]
+    ).split()
+    if (
+        len(inspection) != 5
+        or inspection[:4] != ["bridge", "false", "false", "false"]
+        or len(inspection[4]) != 64
+        or any(c not in "0123456789abcdef" for c in inspection[4])
+    ):
+        raise ValueError(
+            "SIM network requires a bridge with peer forwarding and masquerading disabled"
+        )
+    return inspection[4]
 
 
 def wait_ready(directory, container, timeout=180):
@@ -115,6 +187,9 @@ def run_arm(pair, arm, args, ordinal, image_id, commit):
     name = f"reh-n02-{args.profile}-{args.seed}-{arm}-{time.time_ns()}"
     port, domain = args.port_base + ordinal, args.domain_base + ordinal
     launched = False
+    tracked_pair = getattr(args, "tracking_repair", False)
+    tracked_candidate = tracked_pair and arm == "candidate"
+    network_id = getattr(args, "network_id", None)
     row = {
         "profile": args.profile,
         "seed": args.seed,
@@ -127,6 +202,10 @@ def run_arm(pair, arm, args, ordinal, image_id, commit):
         "port": port,
         "ros_domain_id": domain,
     }
+    if tracked_pair:
+        row["repair_strategy"] = TRACKING_REPAIR_STRATEGY if tracked_candidate else "greedy"
+    if network_id is not None:
+        row["container_network_id"] = network_id
     (directory / "run-result.json").write_text(json.dumps(row, indent=2) + "\n")
     try:
         stack = (
@@ -142,6 +221,7 @@ def run_arm(pair, arm, args, ordinal, image_id, commit):
                 "-d",
                 "--name",
                 name,
+                *(["--network", network_id] if network_id is not None else []),
                 "--gpus",
                 "all",
                 "-e",
@@ -156,7 +236,7 @@ def run_arm(pair, arm, args, ordinal, image_id, commit):
                 f"{REPOSITORY}:/workspace:ro",
                 "-v",
                 f"{directory}:/evidence",
-                args.image,
+                image_id,
                 "bash",
                 "-c",
                 stack,
@@ -179,6 +259,11 @@ def run_arm(pair, arm, args, ordinal, image_id, commit):
                 command(["docker", "stop", "-t", "45", name], timeout=60)
             except Exception as exc:
                 row.update(status="FAIL", shutdown_failure=str(exc))
+            try:
+                logs = command(["docker", "logs", name], stderr=subprocess.STDOUT, timeout=20)
+                (directory / "container.log").write_text(logs + "\n")
+            except Exception as exc:
+                row["container_log_failure"] = str(exc)
         if row["status"] == "RUNNING":
             try:
                 with (directory / "audit.log").open("x") as log:
@@ -222,6 +307,12 @@ def run_arm(pair, arm, args, ordinal, image_id, commit):
                     main_nav_goal_result=audit.get("main_nav_goal_result"),
                     optimization_status="PILOT_OBSERVATION_ONLY",
                 )
+                if row["preset"] in OPEN_BOUNDARY_PRESETS.values() and not completed_open_boundary(
+                    row["boundary_nav_goal_result"]
+                ):
+                    raise RuntimeError("registered open boundary did not complete both Nav2 goals")
+                if tracked_pair:
+                    row.update(repair_request_counts(directory, repair_tracking=tracked_candidate))
             except Exception as exc:
                 row.update(status="FAIL", failure=f"{type(exc).__name__}: {exc}")
         (directory / "run-result.json").write_text(json.dumps(row, indent=2) + "\n")
@@ -238,21 +329,11 @@ def main():
     parser.add_argument("--directory", type=Path, required=True)
     parser.add_argument("--protocol", type=Path, required=True)
     parser.add_argument("--profile", choices=PROFILES, required=True)
-    parser.add_argument(
-        "--candidate",
-        choices=[
-            "diagonal",
-            "headland",
-            "perimeter",
-            "perimeter_sequential",
-            "perimeter_stateless",
-            "perimeter_stateless_headland",
-        ],
-        required=True,
-    )
+    parser.add_argument("--candidate", choices=COVERAGE_PRESETS[1:], required=True)
     parser.add_argument("--seed", type=int, required=True)
     parser.add_argument("--phase", choices=["pilot", "evaluation"], default="pilot")
     parser.add_argument("--image", default="rosclaw/ros-expert-rebuilt:dad31022")
+    parser.add_argument("--docker-network", help="Use a verified isolated bridge for this SIM pair")
     parser.add_argument("--port-base", type=int, default=20191)
     parser.add_argument("--domain-base", type=int, default=201)
     parser.add_argument("--mission-timeout", type=int, default=900)
@@ -269,6 +350,16 @@ def main():
         parser.error("seed is not preregistered for this phase")
     if args.phase == "evaluation" and not protocol.get("evaluation_freeze"):
         parser.error("evaluation requires a recorded post-pilot configuration freeze")
+    registration = None
+    if args.candidate in OPEN_BOUNDARY_PRESETS.values():
+        if args.phase != "pilot":
+            parser.error("open boundary requalification is registered for pilot runs only")
+        try:
+            registration = open_boundary_registration(
+                protocol, args.profile, args.candidate, args.seed
+            )
+        except ValueError as exc:
+            parser.error(str(exc))
     if command(["git", "status", "--porcelain"], cwd=REPOSITORY):
         parser.error("physical paired runs require a clean committed worktree")
     commit = command(["git", "rev-parse", "HEAD"], cwd=REPOSITORY)
@@ -280,6 +371,27 @@ def main():
         ):
             parser.error("source or candidate differs from preregistered evaluation freeze")
     image_id = command(["docker", "image", "inspect", "--format", "{{.Id}}", args.image])
+    if registration is not None and (
+        registration["source_commit"] != commit or registration["image_id"] != image_id
+    ):
+        parser.error("source or image differs from the open boundary pilot registration")
+    args.tracking_repair = (
+        registration is not None and registration["repair_strategy"] == TRACKING_REPAIR_STRATEGY
+    )
+    args.network_id = None
+    if args.docker_network:
+        try:
+            args.network_id = isolated_network_id(args.docker_network)
+        except (ValueError, subprocess.CalledProcessError) as exc:
+            parser.error(str(exc))
+    if registration is not None and "container_network_ids" in registration:
+        networks = registration["container_network_ids"]
+        if (
+            not isinstance(networks, dict)
+            or not args.network_id
+            or networks.get(args.profile) != args.network_id
+        ):
+            parser.error("Docker network differs from the open boundary pilot registration")
     pair = args.directory.resolve()
     pair.mkdir(parents=True, exist_ok=False)
     (pair / "protocol.json").write_bytes(protocol_bytes)
@@ -294,6 +406,10 @@ def main():
         "candidate": args.candidate,
         "v1_done": False,
     }
+    if args.tracking_repair:
+        manifest["candidate_repair_strategy"] = TRACKING_REPAIR_STRATEGY
+    if args.network_id is not None:
+        manifest["container_network_id"] = args.network_id
     (pair / "pair-manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
     arms = ["baseline", "candidate"] if args.seed % 2 else ["candidate", "baseline"]
     try:
