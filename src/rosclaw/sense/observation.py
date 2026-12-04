@@ -28,7 +28,14 @@ def project_robot_state(sense: Any, robot_id: str) -> dict[str, Any]:
     if sense is None:
         raise SenseObservationError("SENSE_NOT_CONFIGURED", "Daemon Body Sense is not initialized.")
     try:
-        latest = sense.get_latest_state()
+        get_sample = getattr(sense, "get_observation_sample", None)
+        sample = get_sample() if get_sample is not None else None
+        if sample is None:
+            latest = sense.get_latest_state()
+            stale = getattr(sense, "is_stale", True)
+            age_ms = getattr(sense, "state_age_ms", 0)
+        else:
+            latest, stale, age_ms = sample
         body_state = _safe_dict(latest)
         raw_source = body_state.get("source")
         source = raw_source if isinstance(raw_source, str) else ""
@@ -42,12 +49,6 @@ def project_robot_state(sense: Any, robot_id: str) -> dict[str, Any]:
             raise SenseObservationError(
                 "STATE_PROVENANCE_UNAVAILABLE", f"No configured observation (source={source})."
             )
-        freshness = getattr(sense, "observation_freshness", None)
-        if freshness is None:
-            stale = getattr(sense, "is_stale", True)
-            age_ms = getattr(sense, "state_age_ms", 0)
-        else:
-            stale, age_ms = freshness(latest)
         if source.startswith("file_replay:"):
             mode, execution_mode, trust_level = "replay", "REPLAY", "RECORDED"
         elif (

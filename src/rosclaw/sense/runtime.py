@@ -146,6 +146,11 @@ class SenseRuntime(LifecycleMixin):
 
     def tick(self) -> BodySense:
         """Collect state, evaluate risk/readiness, summarize, store, publish."""
+        # Anchor the clock before sampling so even a step during collection
+        # cannot extend the sample's life when the result is cached.
+        clock = None
+        if self._observation_max_age_ms is not None:
+            clock = (time.monotonic(), time.time())
         try:
             state = self._collector.collect()
         except Exception as e:  # noqa: BLE001
@@ -157,8 +162,7 @@ class SenseRuntime(LifecycleMixin):
 
         with self._lock:
             self._storage.update_state(state)
-            if self._observation_max_age_ms is not None:
-                self._observation_clock = (time.monotonic(), time.time())
+            self._observation_clock = clock
 
         if self.config.publish_events:
             self.event_bus.publish(state_updated_event(state))
@@ -217,25 +221,24 @@ class SenseRuntime(LifecycleMixin):
         with self._lock:
             return self._storage.latest_state
 
-    def observation_freshness(self, state: BodyState | None) -> tuple[bool, int]:
-        """Age a cached sample without allowing a wall clock step to extend its life."""
+    def get_observation_sample(self) -> tuple[BodyState | None, bool, int] | None:
+        """Read the cached sample and its clock together for a freshness-bound collector."""
         with self._lock:
             limit = self._observation_max_age_ms
+            if limit is None:
+                return None
+            state = self._storage.latest_state
             clock = self._observation_clock
-            if (
-                limit is None
-                or clock is None
-                or state is None
-                or state is not self._storage.latest_state
-            ):
-                return True, 0
+            if clock is None or state is None:
+                return state, True, 0
             initial_monotonic, initial_wall = clock
+        # A wall clock step cannot extend the captured sample's lifetime.
         wall_age_ms = (time.time() - state.timestamp) * 1000
         elapsed_age_ms = (
             initial_wall - state.timestamp + time.monotonic() - initial_monotonic
         ) * 1000
         age = max(wall_age_ms, elapsed_age_ms, 0)
-        return wall_age_ms < 0 or age > limit, int(age)
+        return state, wall_age_ms < 0 or age > limit, int(age)
 
     def get_body_state(self) -> BodyState | None:
         """Alias for :meth:`get_latest_state`."""

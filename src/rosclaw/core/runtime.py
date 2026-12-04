@@ -3806,7 +3806,7 @@ class Runtime(LifecycleMixin):
     def get_status(self) -> dict:
         """Get comprehensive runtime status."""
         sense_status: dict[str, Any] = {
-            "enabled": self.config.enable_sense,
+            "enabled": self.config.enable_sense or self._sense is not None,
             "available": self._sense is not None,
         }
         if self._sense is not None:

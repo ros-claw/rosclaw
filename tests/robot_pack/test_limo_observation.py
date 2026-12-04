@@ -141,7 +141,8 @@ def test_unusable_tf_does_not_produce_a_body_snapshot(adapter, case):
 
 def test_wall_clock_step_does_not_extend_cached_pose_lifetime(adapter, monkeypatch):
     collector = _collector(adapter)
-    clock = SimpleNamespace(wall=time.time(), elapsed=100.0)
+    measured = collector.collect()
+    clock = SimpleNamespace(wall=measured.timestamp + 2.4, elapsed=100.0)
     sense = SenseRuntime(
         SenseConfig(collector=collector.name, publish_events=False),
         EventBus(),
@@ -152,13 +153,37 @@ def test_wall_clock_step_does_not_extend_cached_pose_lifetime(adapter, monkeypat
         "rosclaw.sense.runtime.time",
         SimpleNamespace(time=lambda: clock.wall, monotonic=lambda: clock.elapsed),
     )
+
+    def collect_across_wall_step():
+        clock.wall -= 1
+        return measured
+
+    monkeypatch.setattr(collector, "collect", collect_across_wall_step)
     sense.tick()
-    state = sense.get_latest_state()
-    assert state is not None
-    assert sense.observation_freshness(state)[0] is False
-    clock.elapsed += 3
-    stale, age_ms = sense.observation_freshness(state)
-    assert stale and age_ms > 2500
+    sample = sense.get_observation_sample()
+    assert sample is not None
+    state, stale, _ = sample
+    assert state is not None and not stale
+    clock.elapsed += 0.2
+    current = sense.get_observation_sample()
+    assert current is not None
+    assert current[0] is state and current[1] and current[2] > 2500
+
+
+def test_sense_without_signed_freshness_still_uses_legacy_status(adapter, monkeypatch):
+    from rosclaw.sense.observation import project_robot_state
+
+    collector = _collector(adapter)
+    sense = SenseRuntime(
+        SenseConfig(collector=collector.name, publish_events=False),
+        EventBus(),
+        collector=collector,
+    )
+    sense.tick()
+    monkeypatch.setattr(sense, "is_stale", False, raising=False)
+    monkeypatch.setattr(sense, "state_age_ms", 125, raising=False)
+    state = project_robot_state(sense, "fixture-limo")
+    assert state["mode"] == "live" and state["age_ms"] == 125
 
 
 def _sign_test_manifest(root, revision, trust, monkeypatch):
