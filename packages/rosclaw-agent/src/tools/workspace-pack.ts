@@ -98,6 +98,8 @@ export interface WorkspacePackOptions {
 	 *  admission（ensure_task_for_effect）——bash/write/edit
 	 *  执行前触发。 */
 	beforeEffect?: () => Promise<void>;
+	/** Revalidate scoped mutations after awaiting admission and just before local I/O. */
+	assertEffectPath?: (name: "write" | "edit", path: string) => void;
 }
 
 /** Paths whose contents must remain outside the workspace shell. */
@@ -226,6 +228,16 @@ export function buildWorkspacePackTools(options: WorkspacePackOptions): ToolDefi
 		details: { error: "denied", reason } as Record<string, unknown>,
 		isError: true,
 	});
+	const mutationPath = (name: "write" | "edit", target: string) => {
+		let path: string;
+		try {
+			path = resolveAllowed(target);
+		} catch (error) {
+			return denied((error as Error).message);
+		}
+		options.assertEffectPath?.(name, path);
+		return path;
+	};
 
 	const bashTool = defineTool({
 		name: "bash",
@@ -435,8 +447,9 @@ export function buildWorkspacePackTools(options: WorkspacePackOptions): ToolDefi
 		async execute(_id, params) {
 			// P0-C：首个 effectful call 的原子 admission。
 			await options.beforeEffect?.();
+			const p = mutationPath("write", String(params.path));
+			if (typeof p !== "string") return p;
 			try {
-				const p = resolveAllowed(String(params.path));
 				// 0903（§4.4）：产品核心源码只读——普通任务不得修改
 				// 正在运行的产品（改产品走开发流程：clone+PR）。
 				if (isProductSourcePath(p)) {
@@ -472,8 +485,9 @@ export function buildWorkspacePackTools(options: WorkspacePackOptions): ToolDefi
 		async execute(_id, params) {
 			// P0-C：首个 effectful call 的原子 admission。
 			await options.beforeEffect?.();
+			const p = mutationPath("edit", String(params.path));
+			if (typeof p !== "string") return p;
 			try {
-				const p = resolveAllowed(String(params.path));
 				if (isProductSourcePath(p)) {
 					return denied(
 						"拒绝编辑：目标是正在运行的 ROSClaw 产品核心源码（§4.4）"

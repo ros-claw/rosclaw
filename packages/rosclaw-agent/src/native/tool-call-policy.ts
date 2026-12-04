@@ -1,13 +1,60 @@
 import { closeSync, constants, fstatSync, openSync, readSync, realpathSync } from "node:fs";
+import { MODEL_TOOL_NAMES } from "../tools/surface.js";
 
 export interface NoToolPolicy {
 	readonly visibleBudget: boolean;
 	readonly visibleBudgetMode: "full" | "compact";
 }
 
-const supportedKeys = new Set(["allowedTools", "maxCalls", "maxTotalCalls", "visibleBudget", "visibleBudgetMode"]);
+export interface ScopedToolPolicy extends NoToolPolicy {
+	readonly allowedTools: readonly string[];
+	readonly maxCalls: Readonly<Record<string, number>>;
+	readonly maxTotalCalls?: number;
+	readonly exactCommands: Readonly<Record<string, readonly string[]>>;
+	readonly exactPaths: Readonly<Record<string, readonly string[]>>;
+}
+
+export type ToolCallPolicy = NoToolPolicy | ScopedToolPolicy;
+
+const supportedKeys = new Set(["allowedTools", "maxCalls", "maxTotalCalls", "exactCommands", "exactPaths",
+	"visibleBudget", "visibleBudgetMode"]);
 const maxPolicyBytes = 4096;
-const exactZero = /^-?0(?:\.0+)?(?:[eE][+-]?[0-9]+)?$/;
+
+function exactCount(value: number, source = ""): number | null {
+	if (!Number.isSafeInteger(value) || value < 0) return null;
+	const parts = /^(-?)([0-9]+)(?:\.([0-9]+))?(?:[eE]([+-]?[0-9]+))?$/.exec(source);
+	if (!parts) return null;
+	const [, negative, integer, fractional = "", exponent = "0"] = parts;
+	const digits = `${integer}${fractional}`.replace(/^0+/, "");
+	if (digits.length === 0) return 0;
+	if (negative || value === 0) return null;
+	const scale = Number(exponent) - fractional.length;
+	const significant = digits.replace(/0+$/, "");
+	return scale >= significant.length - digits.length ? value : null;
+}
+
+function record(value: unknown): value is Record<string, unknown> {
+	return !!value && typeof value === "object" && !Array.isArray(value);
+}
+
+export function isPolicyPath(value: unknown): value is string {
+	return typeof value === "string" && value.trim().length > 0 && !value.includes("\0")
+		&& !value.split(/[\\/]/).includes("..") && !value.endsWith("/");
+}
+
+function restrictions(value: unknown, allowed: Set<string>, eligible: readonly string[],
+	valid: (value: unknown) => boolean): Readonly<Record<string, readonly string[]>> {
+	if (!record(value)) throw new Error("TOOL_CALL_POLICY_UNSUPPORTED: invalid restrictions");
+	const entries = Object.entries(value);
+	for (const [tool, values] of entries) {
+		if (!allowed.has(tool) || !eligible.includes(tool) || !Array.isArray(values) || values.length === 0
+			|| new Set(values).size !== values.length || !values.every(valid)) {
+			throw new Error("TOOL_CALL_POLICY_UNSUPPORTED: invalid command or path scope");
+		}
+		Object.freeze(values);
+	}
+	return Object.freeze(value as Record<string, readonly string[]>);
+}
 
 function readPolicy(path: string): string {
 	const { O_RDONLY, O_NOFOLLOW, O_NONBLOCK } = constants;
@@ -36,9 +83,8 @@ function readPolicy(path: string): string {
 }
 
 function parsePolicyJson(source: string): unknown {
-	const policy: unknown = JSON.parse(source, (key, value: unknown, context?: { source: string }) => {
-		if (key !== "maxTotalCalls" || typeof value !== "number") return value;
-		return exactZero.test(context?.source ?? "") ? 0 : null;
+	const policy: unknown = JSON.parse(source, (_key, value: unknown, context?: { source: string }) => {
+		return typeof value === "number" ? exactCount(value, context?.source) : value;
 	});
 	// JSON.parse has already validated the grammar. Scan object boundaries and whole strings
 	// to catch keys that would otherwise be overwritten before the reviver sees them.
@@ -56,28 +102,43 @@ function parsePolicyJson(source: string): unknown {
 	return policy;
 }
 
-export function loadNoToolPolicy(path: string): NoToolPolicy {
+export function loadToolCallPolicy(path: string): ToolCallPolicy {
 	let raw: unknown;
 	try {
 		raw = parsePolicyJson(readPolicy(path));
 	} catch {
 		throw new Error(`INVALID_TOOL_CALL_POLICY: expected a readable UTF-8 JSON file up to ${maxPolicyBytes} bytes with unique keys`);
 	}
-	if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw new Error("INVALID_TOOL_CALL_POLICY");
-	const policy = raw as Record<string, unknown>;
+	if (!record(raw)) throw new Error("INVALID_TOOL_CALL_POLICY");
+	const policy = raw;
 	if (!Array.isArray(policy.allowedTools)) throw new Error("INVALID_TOOL_CALL_POLICY: allowedTools must be an array");
-	if (Object.keys(policy).some(key => !supportedKeys.has(key)) || policy.allowedTools.length
-		|| (Object.hasOwn(policy, "maxCalls") && (!policy.maxCalls || typeof policy.maxCalls !== "object"
-			|| Array.isArray(policy.maxCalls) || Object.keys(policy.maxCalls).length > 0))
-		|| (Object.hasOwn(policy, "maxTotalCalls") && policy.maxTotalCalls !== 0)) {
-		throw new Error("TOOL_CALL_POLICY_UNSUPPORTED: Native currently supports only a zero-tool policy");
+	const allowed = new Set<string>(policy.allowedTools);
+	if (Object.keys(policy).some(key => !supportedKeys.has(key)) || allowed.size !== policy.allowedTools.length
+		|| policy.allowedTools.some(name => !MODEL_TOOL_NAMES.includes(name))) {
+		throw new Error("TOOL_CALL_POLICY_UNSUPPORTED: expected distinct static Native tools");
 	}
 	if ((Object.hasOwn(policy, "visibleBudget") && typeof policy.visibleBudget !== "boolean")
 		|| (Object.hasOwn(policy, "visibleBudgetMode") && policy.visibleBudgetMode !== "full" && policy.visibleBudgetMode !== "compact")) {
 		throw new Error("INVALID_TOOL_CALL_POLICY: invalid budget notice settings");
 	}
-	return Object.freeze({
+	const notices: NoToolPolicy = {
 		visibleBudget: policy.visibleBudget === true,
 		visibleBudgetMode: policy.visibleBudgetMode === "compact" ? "compact" : "full",
+	};
+	const maxCalls = Object.hasOwn(policy, "maxCalls") ? policy.maxCalls : {};
+	const maxTotalCalls = policy.maxTotalCalls;
+	if (!record(maxCalls) || Object.entries(maxCalls).some(([name, count]) => !allowed.has(name)
+		|| typeof count !== "number" || !Number.isSafeInteger(count) || count < 0)
+		|| (Object.hasOwn(policy, "maxTotalCalls") && (typeof maxTotalCalls !== "number" || (allowed.size === 0 && maxTotalCalls !== 0)))) {
+		throw new Error("TOOL_CALL_POLICY_UNSUPPORTED: invalid call count");
+	}
+	const exactCommands = restrictions(Object.hasOwn(policy, "exactCommands") ? policy.exactCommands : {}, allowed,
+		["bash", "process_start"], value => typeof value === "string" && value.trim().length > 0 && !value.includes("\0"));
+	const exactPaths = restrictions(Object.hasOwn(policy, "exactPaths") ? policy.exactPaths : {}, allowed,
+		["read", "write", "edit"], isPolicyPath);
+	if (allowed.size === 0) return Object.freeze(notices);
+	return Object.freeze({ ...notices, allowedTools: Object.freeze([...allowed]),
+		maxCalls: Object.freeze(maxCalls as Record<string, number>), exactCommands, exactPaths,
+		maxTotalCalls: maxTotalCalls as number | undefined,
 	});
 }

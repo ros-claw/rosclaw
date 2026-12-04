@@ -1,4 +1,4 @@
-"""Exercise the opt-in no-tool policy with the actual Native launcher."""
+"""Exercise the opt-in tool policy with the actual Native launcher."""
 
 import json
 import os
@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from rosclaw.agentd.cli import _validate_no_tool_policy
+from rosclaw.agentd.cli import _validate_tool_call_policy
 from rosclaw.agentd.pi_entry import find_pi_agent_entry
 from tests.agentd.test_n1_single_workspace import _FakeServer, _prepare_home
 from tests.agentd.test_product_journey import PtySession
@@ -17,8 +17,10 @@ from tests.agentd.test_product_journey import PtySession
 @pytest.mark.parametrize(
     ("document", "error"),
     [
-        ('{"allowedTools":["read"]}', b"TOOL_CALL_POLICY_UNSUPPORTED"),
-        ('{"allowedTools":[],"exactPaths":{}}', b"TOOL_CALL_POLICY_UNSUPPORTED"),
+        ('{"allowedTools":["injected"]}', b"TOOL_CALL_POLICY_UNSUPPORTED"),
+        ('{"allowedTools":["read"],"exactPaths":{"read":["../outside"]}}', b"TOOL_CALL_POLICY_UNSUPPORTED"),
+        ('{"allowedTools":["read"],"exactCommands":{"read":["other"]}}', b"TOOL_CALL_POLICY_UNSUPPORTED"),
+        ('{"allowedTools":["read"],"maxCalls":{"read":1.00000000000000001}}', b"TOOL_CALL_POLICY_UNSUPPORTED"),
         (
             '{"allowedTools":[],"modelUsagePreadmission":{"version":1,"mode":"strict"}}',
             b"TOOL_CALL_POLICY_UNSUPPORTED",
@@ -61,18 +63,28 @@ def test_policy_size_bound_and_invalid_json(tmp_path):
     policy = tmp_path / "policy.json"
     valid = b'{"allowedTools": []}'
     policy.write_bytes(valid.ljust(4096))
-    assert _validate_no_tool_policy(str(policy)) == policy.resolve()
+    assert _validate_tool_call_policy(str(policy)) == policy.resolve()
     for document in (valid.ljust(4097), b'{"allowedTools":'):
         policy.write_bytes(document)
         with pytest.raises(ValueError, match="INVALID_TOOL_CALL_POLICY"):
-            _validate_no_tool_policy(str(policy))
+            _validate_tool_call_policy(str(policy))
 
 
 def test_policy_accepts_exact_zero_in_json_number_forms(tmp_path):
     policy = tmp_path / "policy.json"
     for number in ("0", "-0", "0e-999", "-0.00E+999999999999999999999"):
         policy.write_text(f'{{"allowedTools":[],"maxTotalCalls":{number}}}', encoding="utf-8")
-        assert _validate_no_tool_policy(str(policy)) == policy.resolve()
+        assert _validate_tool_call_policy(str(policy)) == policy.resolve()
+
+
+def test_policy_accepts_positive_native_scopes_with_exact_integer_limits(tmp_path):
+    policy = tmp_path / "policy.json"
+    policy.write_text(
+        '{"allowedTools":["read","bash"],"exactPaths":{"read":["fixture.txt"]},'
+        '"exactCommands":{"bash":["printf fixture"]},"maxCalls":{"read":2.0},"maxTotalCalls":3e0}',
+        encoding="utf-8",
+    )
+    assert _validate_tool_call_policy(str(policy)) == policy.resolve()
 
 
 def test_policy_alias_resolves_but_canonical_target_cannot_be_replaced(tmp_path, monkeypatch):
@@ -82,7 +94,7 @@ def test_policy_alias_resolves_but_canonical_target_cannot_be_replaced(tmp_path,
     for candidate in (path, replacement):
         candidate.write_text('{"allowedTools": []}', encoding="utf-8")
     alias.symlink_to(path.name)
-    assert _validate_no_tool_policy(str(alias)) == path.resolve()
+    assert _validate_tool_call_policy(str(alias)) == path.resolve()
 
     resolve = Path.resolve
 
@@ -95,12 +107,15 @@ def test_policy_alias_resolves_but_canonical_target_cannot_be_replaced(tmp_path,
 
     monkeypatch.setattr(Path, "resolve", replace_after_resolve)
     with pytest.raises(ValueError, match="INVALID_TOOL_CALL_POLICY"):
-        _validate_no_tool_policy(str(alias))
+        _validate_tool_call_policy(str(alias))
 
 
 @pytest.mark.skipif(not find_pi_agent_entry(), reason="Native Agent dist is not built")
-@pytest.mark.parametrize("mode", ["new", "resume", "fork"])
-def test_native_chat_enforces_zero_tools_on_the_wire(tmp_path, request, mode):
+@pytest.mark.parametrize(
+    ("mode", "scoped"), [("new", False), ("resume", False), ("fork", False), ("resume", True)],
+    ids=("zero-new", "zero-resume", "zero-fork", "scoped-resume"),
+)
+def test_native_chat_enforces_tool_policy_on_the_wire(tmp_path, request, mode, scoped):
     fake = _FakeServer()
     request.addfinalizer(fake.close)
     home, env = _prepare_home(tmp_path, fake.base_url)
@@ -167,8 +182,12 @@ def test_native_chat_enforces_zero_tools_on_the_wire(tmp_path, request, mode):
             options += ["--provider", "journey-fake", "--model", "fake-k3"]
 
     policy = tmp_path / "policy.json"
+    raw_policy = (
+        '{"allowedTools":["read"],"maxTotalCalls":1,"exactPaths":{"read":["fixture.txt"]}'
+        if scoped else '{"allowedTools":[],"maxTotalCalls":-0.00E+999'
+    )
     policy.write_text(
-        '{"allowedTools":[],"maxTotalCalls":-0.00E+999,"visibleBudget":true,"visibleBudgetMode":"compact"}',
+        raw_policy + ',"visibleBudget":true,"visibleBudgetMode":"compact"}',
         encoding="utf-8",
     )
     policy_arg = policy
@@ -196,7 +215,7 @@ def test_native_chat_enforces_zero_tools_on_the_wire(tmp_path, request, mode):
         turn_payloads = [body for body in fake.fake.requests if body.get("stream")]
         assert len(turn_payloads) == 3
         for body in turn_payloads:
-            assert not body.get("tools")
+            assert [tool["function"]["name"] for tool in body.get("tools", [])] == (["read"] if scoped else [])
             system = "\n".join(
                 message["content"] for message in body["messages"] if message["role"] == "system"
             )

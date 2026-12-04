@@ -16,16 +16,30 @@ ROSCLAW_NATIVE_MODEL_REQUEST_ADMISSION='{
 
 All four token counts must be positive safe integers. Each request reserves its configured input and output amounts before the SDK dispatches. The reservation shares the allowance with previous measured usage and other in-flight reservations. The CLI reports `MODEL_REQUEST_ALLOWANCE_EXHAUSTED` when either dimension has insufficient capacity.
 
-The runtime settles each request from its terminal SDK usage. Inclusive input adds uncached input, cache reads, and cache writes. A provider error, cancellation after dispatch, or missing or ambiguous input or output usage closes further dispatch with `MODEL_REQUEST_USAGE_UNKNOWN`. The retained SDK can represent omitted usage as zero, so zero inclusive input or zero output also closes the allowance. The same ledger covers replacement sessions and SDK summaries throughout the running Native process. An operator starts a fresh runtime to use a new allowance.
+The runtime settles each completed request from its terminal SDK usage. Inclusive input adds uncached input, cache reads, and cache writes. A provider error, cancellation after dispatch, or missing or ambiguous input or output usage closes further dispatch with `MODEL_REQUEST_USAGE_UNKNOWN`. Cancellation closes the allowance immediately while terminal usage is unresolved. The retained SDK can represent omitted usage as zero, so zero inclusive input or zero output also closes the allowance. The same ledger covers replacement sessions and SDK summaries throughout the running Native process. An operator starts a fresh runtime to use a new allowance.
 
 Opt-in disables the SDK agent retry loop and passes zero provider retries for routed model requests. The configured values are local allowances. The provider can use more tokens than a reservation, and the SDK can report fewer tokens than the provider bills. The runtime rejects `strict_billing`. Explicit model admission also requires a Native session, so the separate model probe refuses the setting.
 
-## Native zero-tool policy
+## Native tool-call policy
 
-Pass `rosclaw chat --tool-call-policy FILE` to disable model tool calls for that Native runtime, including any session the runtime opens. A minimal policy file contains `{"allowedTools":[]}`. Omit the option to keep the usual tool availability.
+Pass `rosclaw chat --tool-call-policy FILE` to restrict model tool calls across every session in the Native runtime. Omit the option to keep the usual tool availability. A minimal policy file contains `{"allowedTools":[]}` and gives the model no tools. A scoped policy can allow static Native tools and set limits on their use.
+
+```json
+{
+  "allowedTools": ["read", "bash"],
+  "exactPaths": { "read": ["notes/fixture.txt"] },
+  "exactCommands": { "bash": ["printf 'fixture\\n'"] },
+  "maxCalls": { "read": 2, "bash": 1 },
+  "maxTotalCalls": 2,
+  "visibleBudget": true,
+  "visibleBudgetMode": "compact"
+}
+```
 
 Policy files must be regular UTF-8 JSON files of at most 4 KiB. Duplicate keys fail with `INVALID_TOOL_CALL_POLICY`. The CLI accepts aliases that resolve to a regular policy file. This option requires the operating system's no-follow and nonblocking file-open support.
 
-Set `"visibleBudget":true` to include a zero-budget snapshot in the system prompt for model turns. The optional `"visibleBudgetMode":"compact"` includes the policy digest and zero counters. The default `"full"` includes the zero limits as well. Both modes apply to the system prompt.
+`maxCalls` and `maxTotalCalls` accept exact nonnegative safe integers. An omitted limit leaves that dimension uncapped. An invocation uses one call from both applicable limits once it passes the tool policy, even if the tool later returns an error. Arguments rejected by the policy consume no calls. The ledger stays with the Native runtime across session replacement.
 
-The file can also specify `"maxCalls":{}` and `"maxTotalCalls":0`. Numeric forms of exact zero, such as `-0.00e+3`, are accepted. Other policy fields, nonempty allowlists, and nonzero call budgets fail with `TOOL_CALL_POLICY_UNSUPPORTED`. Model request admission uses its own setting above.
+`exactCommands` applies to `bash` and `process_start` and compares the submitted command string literally. `exactPaths` applies to `read`, `write`, and `edit` and binds individual files inside the initial workspace. Existing workspace, operating system, daemon, and robot authorization checks still apply. Native tools registered dynamically from body capabilities are unavailable with an explicit tool policy.
+
+Set `"visibleBudget":true` to include a budget snapshot in model requests. `"visibleBudgetMode":"compact"` includes the policy digest and counters. The default `"full"` also includes the configured limits and exact arguments. Model request admission uses its own setting above.

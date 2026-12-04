@@ -13,6 +13,7 @@ import os
 import re
 import sqlite3
 import sys
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
 from rosclaw.agentd.config import load_agent_config
@@ -25,6 +26,16 @@ from rosclaw.task_kernel.artifact_payload import read_regular_file
 
 LOCK_NAME = "agentd/agentd.lock"
 MAX_TOOL_POLICY_BYTES = 4096
+# Mirror the static Native model surface used by the child to reject unknown tools
+# before this launcher opens the operator's home. Dynamic capabilities are not admitted.
+_POLICY_TOOLS = frozenset({
+    "read", "grep", "find", "ls", "edit", "write", "bash", "process_start", "process_status",
+    "process_output", "process_stop", "rosclaw_deliver", "rosclaw_status", "rosclaw_capabilities",
+    "rosclaw_observe", "rosclaw_verify", "rosclaw_request_action", "rosclaw_memory_query",
+    "rosclaw_inspect", "rosclaw_fail_safe", "rosclaw_stop_operation", "rosclaw_task_inspect",
+    "rosclaw_artifact_list", "rosclaw_artifact_resolve",
+})
+_MAX_TOOL_CALLS = 2**53 - 1
 
 
 def _home(args: argparse.Namespace) -> Path:
@@ -618,9 +629,17 @@ def _model_override_argv(args: argparse.Namespace) -> list[str]:
 
 
 def _parse_tool_policy_float(token: str) -> int | None:
-    """Keep only exact zero among fractional or exponent-form JSON numbers."""
+    """Accept exact safe integers without rounding or underflow."""
     mantissa = token.lower().partition("e")[0]
-    return 0 if all(char in "-0." for char in mantissa) else None
+    if all(char in "-0." for char in mantissa):
+        return 0
+    try:
+        value = Decimal(token)
+        if 0 < value <= _MAX_TOOL_CALLS and value == value.to_integral_value():
+            return int(value)
+    except InvalidOperation:
+        pass
+    return None
 
 
 def _unique_tool_policy_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
@@ -630,7 +649,7 @@ def _unique_tool_policy_object(pairs: list[tuple[str, object]]) -> dict[str, obj
     return result
 
 
-def _validate_no_tool_policy(path_arg: str) -> Path:
+def _validate_tool_call_policy(path_arg: str) -> Path:
     """Reject unsupported restrictions before the launcher reads model settings."""
     try:
         path = Path(path_arg).expanduser().resolve(strict=True)
@@ -646,16 +665,44 @@ def _validate_no_tool_policy(path_arg: str) -> Path:
         ) from exc
     if not isinstance(policy, dict) or not isinstance(policy.get("allowedTools"), list):
         raise ValueError("INVALID_TOOL_CALL_POLICY: allowedTools must be an array")
-    supported = {"allowedTools", "maxCalls", "maxTotalCalls", "visibleBudget", "visibleBudgetMode"}
+    supported = {"allowedTools", "maxCalls", "maxTotalCalls", "exactPaths", "exactCommands",
+                 "visibleBudget", "visibleBudgetMode"}
+    allowed = policy["allowedTools"]
+    if policy.keys() - supported or any(
+        not isinstance(name, str) or name not in _POLICY_TOOLS for name in allowed
+    ) or len(set(allowed)) != len(allowed):
+        raise ValueError("TOOL_CALL_POLICY_UNSUPPORTED: expected distinct static Native tools")
+
+    def valid_count(value: object) -> bool:
+        return type(value) is int and 0 <= value <= _MAX_TOOL_CALLS
+
     total = policy.get("maxTotalCalls", 0)
+    max_calls = policy.get("maxCalls", {})
     if (
-        policy.keys() - supported
-        or policy["allowedTools"]
-        or policy.get("maxCalls", {}) != {}
-        or isinstance(total, bool)
-        or total != 0
+        not valid_count(total)
+        or (not allowed and total != 0)
+        or not isinstance(max_calls, dict)
+        or any(name not in allowed or not valid_count(count) for name, count in max_calls.items())
     ):
-        raise ValueError("TOOL_CALL_POLICY_UNSUPPORTED: Native currently supports only a zero-tool policy")
+        raise ValueError("TOOL_CALL_POLICY_UNSUPPORTED: invalid call count")
+
+    def valid_scope(key: str, supported_tools: set[str]) -> bool:
+        restrictions = policy.get(key, {})
+        if not isinstance(restrictions, dict):
+            return False
+        for name, values in restrictions.items():
+            if name not in allowed or name not in supported_tools or not isinstance(values, list) or not values:
+                return False
+            if any(not isinstance(value, str) or not value.strip() or "\0" in value for value in values):
+                return False
+            if len(set(values)) != len(values):
+                return False
+            if key == "exactPaths" and any(value.endswith("/") or ".." in re.split(r"[\\/]", value) for value in values):
+                return False
+        return True
+
+    if not valid_scope("exactPaths", {"read", "write", "edit"}) or not valid_scope("exactCommands", {"bash", "process_start"}):
+        raise ValueError("TOOL_CALL_POLICY_UNSUPPORTED: invalid command or path scope")
     if not isinstance(policy.get("visibleBudget", False), bool) or policy.get(
         "visibleBudgetMode", "full"
     ) not in ("full", "compact"):
@@ -686,7 +733,7 @@ def _cmd_chat_impl(args: argparse.Namespace, home: Path) -> int:
         explicit = bool(_model_override_argv(args))
         policy_path = getattr(args, "tool_call_policy", None)
         if policy_path is not None:
-            args.tool_call_policy = str(_validate_no_tool_policy(policy_path))
+            args.tool_call_policy = str(_validate_tool_call_policy(policy_path))
     except ValueError as exc:
         print(str(exc), file=sys.stderr)
         return 2
@@ -1080,7 +1127,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_chat.add_argument("--mission", default=None)
     p_chat.add_argument("--mode", default=None, choices=["SIMULATION", "SHADOW", "REAL"])
     p_chat.add_argument("--goal", default=None)
-    p_chat.add_argument("--tool-call-policy", metavar="FILE", help="model tool policy JSON (zero tools)")
+    p_chat.add_argument("--tool-call-policy", metavar="FILE", help="model tool allowlist, exact scopes and call limits (JSON)")
     p_chat.set_defaults(func=cmd_chat)
 
     p_art = sub.add_parser("artifact", help="交付物查看/打开/导出（R0-4）")
@@ -1211,7 +1258,7 @@ def add_agent_subparsers(subparsers) -> None:
         # 唯一前缀/标题（由 Pi 入口 TS 单份解析——P1-A5）。
         help="恢复会话：无参数打开选择器；或给 ID/唯一前缀/标题",
     )
-    p_chat.add_argument("--tool-call-policy", metavar="FILE", help="model tool policy JSON (zero tools)")
+    p_chat.add_argument("--tool-call-policy", metavar="FILE", help="model tool allowlist, exact scopes and call limits (JSON)")
     p_chat.set_defaults(func=cmd_chat)
 
     # WP-P0-1（总纲 §4.2/§5.1）：会话可发现性——用户不再需要知道
