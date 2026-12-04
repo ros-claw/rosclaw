@@ -234,4 +234,5 @@ Use the registered `--profile`, `--candidate`, `--seed`, `--protocol` and
 `--image`, and choose a new `--directory` and unused port and ROS domain ranges.
 The runner preserves each arm's configuration and logs. The independent Gazebo
 observer, canonical verification and audit replay remain required for a measured
-result. These pilots grant simulation evidence for the recorded seed and image.
+result. A candidate also needs two successful boundary goal results. These pilots
+grant simulation evidence for the recorded seed and image.

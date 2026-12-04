@@ -31,6 +31,7 @@ _BOUNDARY_HASH_FIELDS = (
     "boundary_tracking_bt_sha256",
 )
 _REPAIR_STRATEGY = "existing_repair_with_precise_waypoint_bt"
+_ROS_GOAL_SUCCEEDED = 4  # action_msgs/msg/GoalStatus.STATUS_SUCCEEDED
 
 
 def planning_parameters(profile, preset="baseline"):
@@ -178,6 +179,25 @@ def boundary_executor_kwargs(experiment, protocol):
             for key in ("boundary_segment_count", "boundary_tracking_bt_sha256")
         },
     }
+
+
+def completed_open_boundary(result):
+    """Canonical cleaning can complete through repair after a skipped boundary."""
+    if not isinstance(result, dict) or result.get("status") != "SUCCEEDED":
+        return False
+    goals = result.get("nav_goal_results")
+    return (
+        result.get("segment_count") == _OPEN_BOUNDARY_FIELDS["boundary_segment_count"]
+        and result.get("waypoint_count") == _OPEN_BOUNDARY_FIELDS["boundary_waypoint_count"]
+        and isinstance(goals, list)
+        and len(goals) == result["segment_count"]
+        and all(
+            isinstance(goal, dict)
+            and goal.get("status") == _ROS_GOAL_SUCCEEDED
+            and not goal.get("timed_out")
+            for goal in goals
+        )
+    )
 
 
 def gazebo_arguments(world, seed=None):

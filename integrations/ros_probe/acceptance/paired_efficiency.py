@@ -17,6 +17,7 @@ from profiles import PROFILES
 from experiments import (
     COVERAGE_PRESETS,
     OPEN_BOUNDARY_PRESETS,
+    completed_open_boundary,
     open_boundary_registration,
     planning_parameters,
     validate_seed,
@@ -233,6 +234,10 @@ def run_arm(pair, arm, args, ordinal, image_id, commit):
                     main_nav_goal_result=audit.get("main_nav_goal_result"),
                     optimization_status="PILOT_OBSERVATION_ONLY",
                 )
+                if row["preset"] in OPEN_BOUNDARY_PRESETS.values() and not completed_open_boundary(
+                    row["boundary_nav_goal_result"]
+                ):
+                    raise RuntimeError("registered open boundary did not complete both Nav2 goals")
             except Exception as exc:
                 row.update(status="FAIL", failure=f"{type(exc).__name__}: {exc}")
         (directory / "run-result.json").write_text(json.dumps(row, indent=2) + "\n")

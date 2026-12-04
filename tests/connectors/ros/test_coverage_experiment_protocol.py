@@ -296,3 +296,34 @@ def test_pair_rejects_mismatched_registered_image_before_container_creation(monk
     assert stopped.value.code == 2
     assert commands == [["git", "status"], ["git", "rev-parse"], ["docker", "image"]]
     assert not pair_path.exists()
+
+
+@pytest.mark.parametrize(
+    "boundary",
+    [
+        None,
+        {"status": "SKIPPED", "reason": "upstream main goal did not succeed"},
+        {
+            "status": "SUCCEEDED",
+            "segment_count": 2,
+            "waypoint_count": 9,
+            "nav_goal_results": [{"status": 4}],
+        },
+        {
+            "status": "SUCCEEDED",
+            "segment_count": 2,
+            "waypoint_count": 9,
+            "nav_goal_results": [{"status": 4}, {"status": 4, "timed_out": True}],
+        },
+    ],
+)
+def test_open_boundary_pilot_requires_two_successful_goal_results(boundary):
+    assert not experiments.completed_open_boundary(boundary)
+    assert experiments.completed_open_boundary(
+        {
+            "status": "SUCCEEDED",
+            "segment_count": 2,
+            "waypoint_count": 9,
+            "nav_goal_results": [{"status": 4}, {"status": 4}],
+        }
+    )
