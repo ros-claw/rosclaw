@@ -67,12 +67,16 @@ def test_failed_journey_stops_owned_fixture_and_retains_failure(tmp_path, monkey
         candidate="diagonal",
         image="test-image",
         mission_timeout=900,
+        network_id="a" * 64,
     )
     result = pairs.run_arm(tmp_path, "candidate", args, 0, "test-digest", "test-commit")
     assert result["status"] == "FAIL"
     assert "incomplete journey" in result["failure"]
     assert any(call[:2] == ["docker", "stop"] for call in calls)
     assert not any(call[:2] == ["docker", "rm"] for call in calls)
+    launched = next(call for call in calls if call[:2] == ["docker", "run"])
+    assert launched[launched.index("--network") + 1] == args.network_id
+    assert result["container_network_id"] == args.network_id
     assert (tmp_path / "candidate/container.log").read_text() == "owned-container\n"
     assert json.loads((tmp_path / "candidate/run-result.json").read_text()) == result
     assert (tmp_path / "candidate/protocol.json").read_text() == "{}"
@@ -99,6 +103,20 @@ def test_startup_ready_does_not_wait_for_task_generated_snapshot(tmp_path, monke
     monkeypatch.setattr(pairs, "latest_completed_observation", lambda *args: sample)
     pairs.wait_ready(tmp_path, "mock-owned", timeout=1)
     assert not (tmp_path / "snapshot.json").exists()
+
+
+def test_private_bridge_requires_disabled_peer_forwarding_and_masquerading(monkeypatch):
+    runner = ROOT / "integrations/ros_probe/acceptance"
+    monkeypatch.syspath_prepend(str(runner))
+    spec = importlib.util.spec_from_file_location("private_pair", runner / "paired_efficiency.py")
+    pairs = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(pairs)
+    immutable_id = "a" * 64
+    monkeypatch.setattr(pairs, "command", lambda _: f"bridge false false false {immutable_id}")
+    assert pairs.isolated_network_id("waffle-sim") == immutable_id
+    monkeypatch.setattr(pairs, "command", lambda _: f"bridge false true true {immutable_id}")
+    with pytest.raises(ValueError, match="peer forwarding and masquerading disabled"):
+        pairs.isolated_network_id("shared-bridge")
 
 
 def test_rotation_latch_candidate_changes_no_speed_guard_or_planner_setting():

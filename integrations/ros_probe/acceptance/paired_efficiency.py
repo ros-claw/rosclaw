@@ -72,6 +72,30 @@ def command(args, **kwargs):
     return subprocess.check_output(args, text=True, **kwargs).strip()
 
 
+def isolated_network_id(name):
+    inspection = command(
+        [
+            "docker",
+            "network",
+            "inspect",
+            "--format",
+            '{{.Driver}} {{.Internal}} {{index .Options "com.docker.network.bridge.enable_icc"}} '
+            '{{index .Options "com.docker.network.bridge.enable_ip_masquerade"}} {{.Id}}',
+            name,
+        ]
+    ).split()
+    if (
+        len(inspection) != 5
+        or inspection[:4] != ["bridge", "false", "false", "false"]
+        or len(inspection[4]) != 64
+        or any(c not in "0123456789abcdef" for c in inspection[4])
+    ):
+        raise ValueError(
+            "SIM network requires a bridge with peer forwarding and masquerading disabled"
+        )
+    return inspection[4]
+
+
 def wait_ready(directory, container, timeout=180):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
@@ -165,6 +189,7 @@ def run_arm(pair, arm, args, ordinal, image_id, commit):
     launched = False
     tracked_pair = getattr(args, "tracking_repair", False)
     tracked_candidate = tracked_pair and arm == "candidate"
+    network_id = getattr(args, "network_id", None)
     row = {
         "profile": args.profile,
         "seed": args.seed,
@@ -179,6 +204,8 @@ def run_arm(pair, arm, args, ordinal, image_id, commit):
     }
     if tracked_pair:
         row["repair_strategy"] = TRACKING_REPAIR_STRATEGY if tracked_candidate else "greedy"
+    if network_id is not None:
+        row["container_network_id"] = network_id
     (directory / "run-result.json").write_text(json.dumps(row, indent=2) + "\n")
     try:
         stack = (
@@ -194,6 +221,7 @@ def run_arm(pair, arm, args, ordinal, image_id, commit):
                 "-d",
                 "--name",
                 name,
+                *(["--network", network_id] if network_id is not None else []),
                 "--gpus",
                 "all",
                 "-e",
@@ -305,6 +333,7 @@ def main():
     parser.add_argument("--seed", type=int, required=True)
     parser.add_argument("--phase", choices=["pilot", "evaluation"], default="pilot")
     parser.add_argument("--image", default="rosclaw/ros-expert-rebuilt:dad31022")
+    parser.add_argument("--docker-network", help="Use a verified isolated bridge for this SIM pair")
     parser.add_argument("--port-base", type=int, default=20191)
     parser.add_argument("--domain-base", type=int, default=201)
     parser.add_argument("--mission-timeout", type=int, default=900)
@@ -349,6 +378,20 @@ def main():
     args.tracking_repair = (
         registration is not None and registration["repair_strategy"] == TRACKING_REPAIR_STRATEGY
     )
+    args.network_id = None
+    if args.docker_network:
+        try:
+            args.network_id = isolated_network_id(args.docker_network)
+        except (ValueError, subprocess.CalledProcessError) as exc:
+            parser.error(str(exc))
+    if registration is not None and "container_network_ids" in registration:
+        networks = registration["container_network_ids"]
+        if (
+            not isinstance(networks, dict)
+            or not args.network_id
+            or networks.get(args.profile) != args.network_id
+        ):
+            parser.error("Docker network differs from the open boundary pilot registration")
     pair = args.directory.resolve()
     pair.mkdir(parents=True, exist_ok=False)
     (pair / "protocol.json").write_bytes(protocol_bytes)
@@ -365,6 +408,8 @@ def main():
     }
     if args.tracking_repair:
         manifest["candidate_repair_strategy"] = TRACKING_REPAIR_STRATEGY
+    if args.network_id is not None:
+        manifest["container_network_id"] = args.network_id
     (pair / "pair-manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
     arms = ["baseline", "candidate"] if args.seed % 2 else ["candidate", "baseline"]
     try:
