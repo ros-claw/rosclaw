@@ -1,11 +1,17 @@
 """Explicit repair tracking predictions/BTs never grant physical coverage."""
 
+import hashlib
 import importlib
+import math
+import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
+from rosclaw.connectors.ros.mission import executor as executor_module
 from rosclaw.connectors.ros.mission import repair_optimizer
+from rosclaw.connectors.ros.verification.coverage import CoverageVerifier
 
 
 @pytest.fixture
@@ -86,3 +92,164 @@ def test_separate_repair_checkpoint_bt_preserves_global_precise_and_boundary_byt
 def test_shared_overhead_requires_boolean(value):
     with pytest.raises(ValueError, match="boolean"):
         repair_optimizer.rank_repair_poses({}, [], [], {}, shared_sequence_overhead=value)
+
+
+def prepared_executor(tmp_path, bt):
+    original = (
+        Path(__file__).resolve().parents[3]
+        / "tests/fixtures/ros_expert/nav2/installed-through-poses.xml"
+    ).read_bytes()
+    boundary = bt.prepare_boundary_tracking_through_poses_bt(
+        tmp_path,
+        original,
+        xy_goal_tolerance=0.025,
+        controller_lookahead_m=0.1,
+        tracking_radius_m=0.1,
+    )
+    tracking = bt.prepare_repair_tracking_through_poses_bt(
+        tmp_path,
+        original,
+        xy_goal_tolerance=0.025,
+        controller_lookahead_m=0.1,
+        tracking_radius_m=0.1,
+    )
+    grid = {
+        "width": 4,
+        "height": 4,
+        "resolution": 1.0,
+        "origin": [0.0, 0.0],
+        "frame_id": "map",
+        "accessible_cells": list(range(16)),
+        "cleaning_polygon": [[-3.0, -3.0], [3.0, -3.0], [3.0, 3.0], [-3.0, 3.0]],
+    }
+    observed = []
+    witness = SimpleNamespace(
+        fresh=lambda: {"x": 1.5, "y": 1.5, "yaw": 0.0}, since=lambda start: observed[start:]
+    )
+    kwargs = {
+        "owner": "daemon_test",
+        "client": None,
+        "control": None,
+        "witness": witness,
+        "output": tmp_path / "actions",
+        "body_id": "fixture",
+        "body_snapshot_hash": "body",
+        "grid": grid,
+        "recovery_centers": [(1.5, 1.5), (2.5, 1.5)],
+        "boundary_pass": True,
+        "boundary_strategy": "through_poses_tracking_inset_open_segments",
+        "boundary_segment_count": 2,
+        "boundary_tracking_bt_sha256": boundary["source_output_sha256"],
+        "repair_strategy": "pose_aware_robust_tracking_sequence",
+        "repair_tracking_bt_sha256": tracking["source_output_sha256"],
+    }
+    return kwargs, observed
+
+
+@pytest.mark.parametrize("status,count", [("READY", 2), ("READY", 1), ("BUDGET_EXCEEDED", 0)])
+def test_only_two_pose_candidate_dispatch_uses_container_bt_and_observed_credit(
+    fixture_modules, tmp_path, monkeypatch, status, count
+):
+    bt, _ = fixture_modules
+    kwargs, observed = prepared_executor(tmp_path, bt)
+    driver = executor_module.RosCoverageSimulationExecutor(**kwargs)
+    verifier = CoverageVerifier(**kwargs["grid"])
+    poses = tuple(
+        repair_optimizer.RepairPose(x, 1.5, 0.0, tuple(range(16)), 1.0, 0.0, 5.0, 1.0, int(x))
+        for x in [1.5, 2.5]
+    )
+
+    def rank(*args, **kw):
+        assert kw["shared_sequence_overhead"] is True and kw["robust_footprint"] is True
+        assert kw["intermediate_tracking_radius_m"] == 0.1
+        return repair_optimizer.RepairSelection(status, poses[:count])
+
+    calls = []
+    deadline = time.monotonic() + 30
+    from rosclaw.connectors.ros.diagnosis.coverage_audit import CoverageAuditLog
+
+    audit = CoverageAuditLog(
+        tmp_path / "actions/coverage-audit-dispatch.jsonl", context={"run_id": "source-only"}
+    )
+
+    def goal(name, action_type, args, goal_id, actual_deadline):
+        assert not verifier.visits
+        assert actual_deadline == deadline
+        if count == 2:
+            assert (name, action_type) == (
+                "/navigate_through_poses",
+                "nav2_msgs/action/NavigateThroughPoses",
+            )
+            assert args["behavior_tree"] == "/evidence/repair-tracking-through-poses.xml"
+            assert len(args["poses"]) == 2
+        else:
+            assert (name, action_type) == ("/navigate_to_pose", "nav2_msgs/action/NavigateToPose")
+            assert "behavior_tree" not in args and "poses" not in args
+            if count == 0:
+                orientation = args["pose"]["pose"]["orientation"]
+                assert 2 * math.atan2(orientation["z"], orientation["w"]) == pytest.approx(
+                    math.pi / 4
+                )
+        calls.append(args)
+        audit.emit("goal_started", {"stage": "REPAIR", "nav_goal_id": goal_id, "goal": args})
+        observed.append(
+            {
+                "x": 2.5,
+                "y": 1.5,
+                "yaw": 0.0,
+                "time_sec": 1.0,
+                "cleaning_enabled": True,
+                "observation_complete": True,
+                "collision_count": 0,
+            }
+        )
+        return {"status": 4, "result": {"error_code": 0}}
+
+    monkeypatch.setattr(executor_module, "rank_repair_poses", rank)
+    driver._run_goal = goal
+    records = driver._repair(verifier, 0, "root", deadline)
+    assert audit.close()["complete"] is True
+    assert len(calls) == len(records) == 1 and records[0]["waypoint_count"] == max(1, count)
+    assert verifier.result()["coverage_ratio"] == 1.0
+
+
+def test_tracking_bt_source_rechecked_and_legacy_override_refused(fixture_modules, tmp_path):
+    bt, _ = fixture_modules
+    kwargs, _ = prepared_executor(tmp_path, bt)
+    driver = executor_module.RosCoverageSimulationExecutor(**kwargs)
+    path = tmp_path / "repair-tracking-through-poses.xml"
+    path.write_bytes(b"changed")
+    with pytest.raises(RuntimeError, match="SHA256"):
+        driver._verified_repair_tracking_bt()
+    with pytest.raises(ValueError, match="other repair strategies"):
+        executor_module.RosCoverageSimulationExecutor(
+            **{**kwargs, "repair_strategy": "pose_aware_robust_sequence"}
+        )
+
+
+@pytest.mark.parametrize("raw", [None, b"x" * 128001, "symlink"])
+def test_missing_or_oversized_tracking_bt_refused(fixture_modules, tmp_path, raw):
+    bt, _ = fixture_modules
+    kwargs, _ = prepared_executor(tmp_path, bt)
+    path = tmp_path / "repair-tracking-through-poses.xml"
+    if raw is None:
+        path.unlink()
+    elif raw == "symlink":
+        target = tmp_path / "redirected.xml"
+        path.rename(target)
+        path.symlink_to(target)
+    else:
+        path.write_bytes(raw)
+        kwargs["repair_tracking_bt_sha256"] = hashlib.sha256(raw).hexdigest()
+    with pytest.raises(RuntimeError):
+        executor_module.RosCoverageSimulationExecutor(**kwargs)
+
+
+@pytest.mark.parametrize("digest", [None, True, "a" * 63, "G" * 64])
+def test_explicit_tracking_strategy_requires_valid_digest(fixture_modules, tmp_path, digest):
+    bt, _ = fixture_modules
+    kwargs, _ = prepared_executor(tmp_path, bt)
+    with pytest.raises(ValueError, match="source-bound inset fixture"):
+        executor_module.RosCoverageSimulationExecutor(
+            **{**kwargs, "repair_tracking_bt_sha256": digest}
+        )
