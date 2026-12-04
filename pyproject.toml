@@ -65,6 +65,9 @@ native = [
     "aiohttp>=3.9.0",
     "agent-client-protocol>=0.12.0",
     "fastapi>=0.100.0",
+    # FastAPI 0.165 calls the logging API with positional options. OTel 1.46
+    # requires keyword arguments. Remove the cap once FastAPI supports that API.
+    "opentelemetry-api<1.46",
     "openai>=1.0.0",
 ]
 # ROS 2 Python/message packages are supplied by the selected ROS distribution
@@ -140,6 +143,7 @@ dev = [
 dashboard = [
     "rosclaw-dashboard>=1.0.0",
     "fastapi>=0.100.0",
+    "opentelemetry-api<1.46",
 ]
 all = [
     "rosclaw[ros2,dev,dashboard,knowledge,lerobot,seekdb,embedding]",
