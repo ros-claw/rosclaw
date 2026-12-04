@@ -97,6 +97,8 @@ test("Native accepts exact safe integer limits and unique JSON keys", t => {
 		['{"allowedTools":["read"],"maxCalls":{"read":0.99999999999999999}}', /TOOL_CALL_POLICY_UNSUPPORTED/],
 		['{"allowedTools":["read"],"maxTotalCalls":9007199254740992}', /TOOL_CALL_POLICY_UNSUPPORTED/],
 		['{"allowedTools":["read"],"exactPaths":{"read":["../target"]}}', /TOOL_CALL_POLICY_UNSUPPORTED/],
+		[JSON.stringify({ allowedTools: ["bash"], exactCommands: { bash: ["printf fixture\\ "] } }), /TOOL_CALL_POLICY_UNSUPPORTED/],
+		[JSON.stringify({ allowedTools: ["process_start"], exactCommands: { process_start: ["printf fixture\u0085"] } }), /TOOL_CALL_POLICY_UNSUPPORTED/],
 		[String.raw`{"allowedTools":[],"maxTotalCalls":1,"ma\u0078TotalCalls":0}`, /INVALID_TOOL_CALL_POLICY/],
 		['{"allowedTools":["read"],"allowedTools":[]}', /INVALID_TOOL_CALL_POLICY/],
 	] as const) {

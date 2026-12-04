@@ -8,7 +8,7 @@ import { contentText } from "@earendil-works/pi-ai";
 import { detectSupportedImageMimeTypeFromFile, type ExtensionFactory, type ReadOperations,
 	type ToolDefinition } from "@earendil-works/pi-coding-agent";
 
-import { isPolicyPath, type ScopedToolPolicy } from "../../native/tool-call-policy.js";
+import { isPolicyCommand, isPolicyPath, type ScopedToolPolicy } from "../../native/tool-call-policy.js";
 import { stripToolPolicyNotices, fullToolPolicyMarker, compactToolPolicyMarker } from "./tool-policy-notice.js";
 
 function inside(root: string, target: string): boolean {
@@ -42,19 +42,33 @@ function canonicalFile(root: string, canonicalRoot: string, path: unknown): stri
 	return canonical;
 }
 
+function canonicalJson(value: unknown): string {
+	if (Array.isArray(value)) return `[${value.map(canonicalJson).join(",")}]`;
+	if (value && typeof value === "object") {
+		const fields = value as Record<string, unknown>;
+		return `{${Object.keys(fields).sort().map(key => `${JSON.stringify(key)}:${canonicalJson(fields[key])}`).join(",")}}`;
+	}
+	return JSON.stringify(value);
+}
+
 /** One budget shared across all SDK sessions. An admission counts an invocation, even if the tool later fails. */
 export class ScopedToolBudget {
 	private readonly root: string;
 	private readonly canonicalRoot: string;
 	private readonly paths = new Map<string, ReadonlySet<string>>();
+	private readonly limits;
+	private readonly policyDigest: string;
 	private readonly used = new Map<string, number>();
 	private total = 0;
 
-	constructor(root: string, private readonly policy: ScopedToolPolicy) {
+	private readonly policy: ScopedToolPolicy;
+
+	constructor(root: string, policy: ScopedToolPolicy) {
+		this.policy = structuredClone(policy);
 		this.root = resolve(root);
 		this.canonicalRoot = realpathSync(this.root);
 		try {
-			for (const [tool, declared] of Object.entries(policy.exactPaths)) {
+			for (const [tool, declared] of Object.entries(this.policy.exactPaths)) {
 				const files = new Set(declared.map(path => canonicalFile(this.root, this.canonicalRoot, path)));
 				if (files.size !== declared.length) throw new Error("duplicate bound files");
 				this.paths.set(tool, files);
@@ -62,6 +76,15 @@ export class ScopedToolBudget {
 		} catch {
 			throw new Error("INVALID_TOOL_CALL_POLICY: could not bind exact workspace files");
 		}
+		const { allowedTools, exactCommands, maxCalls, maxTotalCalls } = this.policy;
+		this.limits = {
+			allowedTools, exactCommands, maxCalls, maxTotalCalls: maxTotalCalls ?? null,
+			...(this.paths.size ? {
+				workspaceRoot: this.canonicalRoot,
+				exactPaths: Object.fromEntries([...this.paths].map(([tool, files]) => [tool, [...files]])),
+			} : {}),
+		};
+		this.policyDigest = createHash("sha256").update(canonicalJson(this.limits)).digest("hex");
 	}
 
 	assertPath(name: string, path: unknown): string | undefined {
@@ -107,7 +130,7 @@ export class ScopedToolBudget {
 				const { name } = tool;
 				const input = params as Record<string, unknown>;
 				const commands = this.policy.exactCommands[name];
-				if (commands && (typeof input.command !== "string" || !commands.includes(input.command))) {
+				if (commands && (!isPolicyCommand(input.command) || !commands.includes(input.command))) {
 					throw new Error("TOOL_CALL_POLICY_COMMAND_DENIED");
 				}
 				this.assertPath(name, input.path);
@@ -126,25 +149,41 @@ export class ScopedToolBudget {
 		return pi => {
 			pi.on("tool_call", event => this.policy.allowedTools.includes(event.toolName) ? undefined
 				: { block: true as const, reason: "TOOL_CALL_POLICY_TOOL_DENIED" });
+			if (!this.policy.visibleBudget) return;
+			pi.on("tool_result", event => {
+				const content = event.content.map(part => part.type === "text"
+					? { ...part, text: stripToolPolicyNotices(part.text) }
+					: part);
+				const notice = this.policy.visibleBudgetMode === "compact"
+					? compactToolPolicyMarker + JSON.stringify({ policyDigest: this.policyDigest, ...this.counters() })
+					: this.fullNotice();
+				return {
+					content: [...content, { type: "text" as const, text: notice }],
+					structuredContent: event.structuredContent,
+				};
+			});
 		};
 	}
 
-	decorateContext(messages: AgentMessage[]): AgentMessage[] {
-		const { allowedTools, exactCommands, exactPaths, maxCalls, maxTotalCalls, visibleBudget, visibleBudgetMode } = this.policy;
-		const first = messages[0];
-		if (!visibleBudget || first?.role !== "system") return messages;
-		const limits = { allowedTools, exactCommands, exactPaths, maxCalls, maxTotalCalls: maxTotalCalls ?? null };
-		const counters = {
+	private counters() {
+		const { allowedTools, maxCalls, maxTotalCalls } = this.policy;
+		return {
 			usedCalls: Object.fromEntries(allowedTools.map(name => [name, this.used.get(name) ?? 0])),
 			usedTotal: this.total,
 			remainingCalls: Object.fromEntries(allowedTools.map(name => [name, maxCalls[name] === undefined
 				? null : maxCalls[name] - (this.used.get(name) ?? 0)])),
 			remainingTotal: maxTotalCalls === undefined ? null : maxTotalCalls - this.total,
 		};
-		const notice = visibleBudgetMode === "compact"
-			? compactToolPolicyMarker + JSON.stringify({ policyDigest: createHash("sha256").update(JSON.stringify(limits)).digest("hex"), ...counters })
-			: fullToolPolicyMarker + JSON.stringify({ ...limits, ...counters });
-		const content = `${stripToolPolicyNotices(contentText(first.content))}\n${notice}`;
+	}
+
+	private fullNotice(): string {
+		return fullToolPolicyMarker + JSON.stringify({ ...this.limits, ...this.counters() });
+	}
+
+	decorateContext(messages: AgentMessage[]): AgentMessage[] {
+		const first = messages[0];
+		if (!this.policy.visibleBudget || first?.role !== "system") return messages;
+		const content = `${stripToolPolicyNotices(contentText(first.content))}\n${this.fullNotice()}`;
 		return [{ ...first, content }, ...messages.slice(1)];
 	}
 }

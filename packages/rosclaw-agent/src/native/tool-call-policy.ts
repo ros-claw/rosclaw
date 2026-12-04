@@ -42,6 +42,13 @@ export function isPolicyPath(value: unknown): value is string {
 		&& !value.split(/[\\/]/).includes("..") && !value.endsWith("/");
 }
 
+export function isPolicyCommand(value: unknown): value is string {
+	// Both shell entry points trim arguments before spawning. Require an exact
+	// command to survive both JavaScript trim() and Python strip() unchanged.
+	return typeof value === "string" && value.length > 0 && value === value.trim() && !value.includes("\0")
+		&& !/^[\u001c-\u001f\u0085]|[\u001c-\u001f\u0085]$/u.test(value);
+}
+
 function restrictions(value: unknown, allowed: Set<string>, eligible: readonly string[],
 	valid: (value: unknown) => boolean): Readonly<Record<string, readonly string[]>> {
 	if (!record(value)) throw new Error("TOOL_CALL_POLICY_UNSUPPORTED: invalid restrictions");
@@ -133,7 +140,7 @@ export function loadToolCallPolicy(path: string): ToolCallPolicy {
 		throw new Error("TOOL_CALL_POLICY_UNSUPPORTED: invalid call count");
 	}
 	const exactCommands = restrictions(Object.hasOwn(policy, "exactCommands") ? policy.exactCommands : {}, allowed,
-		["bash", "process_start"], value => typeof value === "string" && value.trim().length > 0 && !value.includes("\0"));
+		["bash", "process_start"], isPolicyCommand);
 	const exactPaths = restrictions(Object.hasOwn(policy, "exactPaths") ? policy.exactPaths : {}, allowed,
 		["read", "write", "edit"], isPolicyPath);
 	if (allowed.size === 0) return Object.freeze(notices);

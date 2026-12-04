@@ -697,6 +697,10 @@ def _validate_tool_call_policy(path_arg: str) -> Path:
                 return False
             if len(set(values)) != len(values):
                 return False
+            if key == "exactCommands" and any(
+                value != value.strip() or value.startswith("\ufeff") or value.endswith("\ufeff") for value in values
+            ):
+                return False
             if key == "exactPaths" and any(value.endswith("/") or ".." in re.split(r"[\\/]", value) for value in values):
                 return False
         return True

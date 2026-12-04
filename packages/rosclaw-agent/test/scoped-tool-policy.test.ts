@@ -6,6 +6,8 @@ import test from "node:test";
 
 import { ScopedToolBudget } from "../src/harness/pi/scoped-tool-policy.js";
 import { loadToolCallPolicy } from "../src/native/tool-call-policy.js";
+import type { BridgeToolContext } from "../src/tools/bridge-tools.js";
+import { buildProcessTools } from "../src/tools/process-tools.js";
 import { buildWorkspacePackTools } from "../src/tools/workspace-pack.js";
 
 test("scoped mutations recheck after effect admission and command scope retains the workspace guard", async t => {
@@ -54,4 +56,40 @@ test("scoped mutations recheck after effect admission and command scope retains 
 	assert.throws(() => callBash("sudo scoped-fixture "), /TOOL_CALL_POLICY_COMMAND_DENIED/);
 	assert.match(JSON.stringify(await callBash("sudo scoped-fixture")), /DENIED: .*sudo/);
 	assert.equal(admissions, 3);
+});
+
+test("exact command checks run before guarded bash and before the process bridge", async t => {
+	const workspace = await mkdtemp(join(tmpdir(), "rosclaw-exact-command-"));
+	t.after(() => rm(workspace, { recursive: true, force: true }));
+	const command = "printf  '%s' 'fixture with spaces'";
+	const budget = new ScopedToolBudget(workspace, {
+		allowedTools: ["bash", "process_start"],
+		exactCommands: { bash: [command], process_start: [command] }, exactPaths: {},
+		maxCalls: { bash: 1, process_start: 1 }, visibleBudget: false, visibleBudgetMode: "full",
+	});
+	const requests: unknown[] = [];
+	const ctx = {
+		active: { current: { missionId: "fixture", sessionId: "fixture", mode: "SIMULATION" } },
+		center: { async call(method: string, parameters: { request: { arguments: unknown } }) {
+			assert.equal(method, "pi.tools.execute");
+			requests.push(parameters.request.arguments);
+			return { ok: true, result: { status: "STARTED" } };
+		} },
+	} as unknown as BridgeToolContext;
+	const bash = buildWorkspacePackTools({ root: workspace, bwrapPath: () => null }).find(tool => tool.name === "bash");
+	const process = buildProcessTools(ctx).find(tool => tool.name === "process_start");
+	assert.ok(bash && process);
+	for (const tool of [budget.wrap(bash), budget.wrap(process)]) {
+		const call = (value: string) => tool.execute("fixture", { command: value }, undefined, undefined, undefined!);
+		assert.throws(() => call(command.replace("  ", " ")), /TOOL_CALL_POLICY_COMMAND_DENIED/);
+		assert.equal(requests.length, 0);
+		const result = await call(command);
+		if (tool.name === "bash") {
+			assert.match(JSON.stringify(result), /exit=0.*fixture with spaces/);
+			assert.deepEqual(result.details?.command, command);
+		} else {
+			assert.deepEqual(requests, [{ command }]);
+		}
+		assert.throws(() => call(command), /TOOL_CALL_POLICY_LIMIT_REACHED/);
+	}
 });

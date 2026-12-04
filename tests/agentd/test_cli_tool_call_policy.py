@@ -20,6 +20,8 @@ from tests.agentd.test_product_journey import PtySession
         ('{"allowedTools":["injected"]}', b"TOOL_CALL_POLICY_UNSUPPORTED"),
         ('{"allowedTools":["read"],"exactPaths":{"read":["../outside"]}}', b"TOOL_CALL_POLICY_UNSUPPORTED"),
         ('{"allowedTools":["read"],"exactCommands":{"read":["other"]}}', b"TOOL_CALL_POLICY_UNSUPPORTED"),
+        ('{"allowedTools":["bash"],"exactCommands":{"bash":["printf fixture "]}}', b"TOOL_CALL_POLICY_UNSUPPORTED"),
+        ('{"allowedTools":["bash"],"exactCommands":{"bash":["\\ufeffprintf fixture"]}}', b"TOOL_CALL_POLICY_UNSUPPORTED"),
         ('{"allowedTools":["read"],"maxCalls":{"read":1.00000000000000001}}', b"TOOL_CALL_POLICY_UNSUPPORTED"),
         (
             '{"allowedTools":[],"modelUsagePreadmission":{"version":1,"mode":"strict"}}',
@@ -219,7 +221,15 @@ def test_native_chat_enforces_tool_policy_on_the_wire(tmp_path, request, mode, s
             system = "\n".join(
                 message["content"] for message in body["messages"] if message["role"] == "system"
             )
-            assert system.count("ROSCLAW_TOOL_BUDGET_COMPACT_JSON:") == 1
+            if scoped:
+                marker = "ROSCLAW_TOOL_POLICY_JSON:"
+                [notice] = [line for line in system.splitlines() if line.startswith(marker)]
+                snapshot = json.loads(notice.removeprefix(marker))
+                assert snapshot["exactPaths"] == {"read": [str(workdir.resolve() / "fixture.txt")]}
+                assert snapshot["maxTotalCalls"] == 1
+                assert "ROSCLAW_TOOL_BUDGET_COMPACT_JSON:" not in system
+            else:
+                assert system.count("ROSCLAW_TOOL_BUDGET_COMPACT_JSON:") == 1
         assert not (workdir / "note.txt").exists()
         for _ in range(20):
             if session.proc.poll() is not None:
