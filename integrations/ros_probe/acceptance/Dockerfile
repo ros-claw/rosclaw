@@ -23,4 +23,8 @@ COPY opennav_coverage /ws/src/opennav_coverage
 RUN . /opt/ros/jazzy/setup.sh && cd /ws && \
     colcon build --symlink-install --packages-up-to opennav_coverage_navigator \
       --cmake-args -DBUILD_TESTING=OFF -DCMAKE_BUILD_TYPE=Release
+# The independent witness imports the Core Body contracts under the ROS Python.
+RUN python3 -m pip install --no-cache-dir --target /opt/ros-expert-python pydantic==2.14.4 && \
+    python3 -m pip freeze --path /opt/ros-expert-python > /opt/ros-expert-python-lock.txt
+ENV PYTHONPATH=/opt/ros-expert-python
 WORKDIR /ws

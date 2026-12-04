@@ -340,9 +340,12 @@ def main():
     from fixture_middleware import configure_service_reply_discovery
 
     os.environ.update(configure_service_reply_discovery(ROOT, OUTPUT, os.environ))
-    os.environ["PYTHONPATH"] = (
-        str(ROOT.parents[2] / "src") + os.pathsep + os.getenv("PYTHONPATH", "")
-    )
+    # ROS launches Python file-based launch descriptions through an import loader.
+    # Its interpreter needs this directory to resolve the launch's sibling modules.
+    paths = [str(ROOT), str(ROOT.parents[2] / "src")]
+    if os.getenv("PYTHONPATH"):
+        paths.append(os.environ["PYTHONPATH"])
+    os.environ["PYTHONPATH"] = os.pathsep.join(paths)
     if args.prepared_assets:
         if (
             not args.source_only_observer
