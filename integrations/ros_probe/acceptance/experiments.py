@@ -31,6 +31,12 @@ _BOUNDARY_HASH_FIELDS = (
     "boundary_tracking_bt_sha256",
 )
 _REPAIR_STRATEGY = "existing_repair_with_precise_waypoint_bt"
+TRACKING_REPAIR_STRATEGY = "pose_aware_robust_tracking_sequence"
+_TRACKING_REPAIR_FIELDS = {
+    "repair_tracking_prune_radius_m": 0.1,
+    "repair_shared_sequence_overhead": True,
+}
+_TRACKING_REPAIR_HASH = "repair_tracking_bt_sha256"
 _ROS_GOAL_SUCCEEDED = 4  # action_msgs/msg/GoalStatus.STATUS_SUCCEEDED
 
 
@@ -84,7 +90,7 @@ def validate_seed(seed):
 
 
 def open_boundary_registration(protocol, profile, preset, seed):
-    """Require a separate pilot freeze for the port using main's existing repair."""
+    """Require a separate pilot freeze for the explicit boundary and repair recipe."""
     if preset not in OPEN_BOUNDARY_PRESETS.values() or OPEN_BOUNDARY_PRESETS.get(profile) != preset:
         raise ValueError("open boundary registration requires its known SIM profile and preset")
     seeds = protocol.get("pilot_seeds") if isinstance(protocol, dict) else None
@@ -99,10 +105,10 @@ def open_boundary_registration(protocol, profile, preset, seed):
     if (
         not isinstance(freeze, dict)
         or freeze.get("selected_presets") != OPEN_BOUNDARY_PRESETS
-        or freeze.get("repair_strategy") != _REPAIR_STRATEGY
+        or freeze.get("repair_strategy") not in (_REPAIR_STRATEGY, TRACKING_REPAIR_STRATEGY)
     ):
         raise ValueError(
-            "open boundary registration requires both known presets and existing repair"
+            "open boundary registration requires both known presets and bounded repair"
         )
     for field, expected in _OPEN_BOUNDARY_FIELDS.items():
         observed = freeze.get(f"candidate_{field}")
@@ -116,6 +122,19 @@ def open_boundary_registration(protocol, profile, preset, seed):
         value = freeze.get(field)
         if not isinstance(value, str) or not re.fullmatch(pattern, value):
             raise ValueError(f"open boundary registration requires the frozen {field}")
+    if freeze["repair_strategy"] == TRACKING_REPAIR_STRATEGY:
+        for field, expected in _TRACKING_REPAIR_FIELDS.items():
+            observed = freeze.get(f"candidate_{field}")
+            if type(observed) is not type(expected) or observed != expected:
+                raise ValueError(f"repair tracking registration requires {field}={expected}")
+        digest = freeze.get(f"candidate_{_TRACKING_REPAIR_HASH}")
+        if not isinstance(digest, str) or not re.fullmatch(r"[a-f0-9]{64}", digest):
+            raise ValueError("repair tracking registration requires its frozen BT SHA256")
+    elif any(
+        f"candidate_{field}" in freeze
+        for field in (*_TRACKING_REPAIR_FIELDS, _TRACKING_REPAIR_HASH)
+    ):
+        raise ValueError("repair tracking metadata requires its explicit strategy")
     return freeze
 
 
@@ -123,6 +142,7 @@ def prepare_open_boundary(output, original, controller, registration):
     from precise_through_poses_bt import (
         prepare_boundary_tracking_through_poses_bt,
         prepare_precise_through_poses_bt,
+        prepare_repair_tracking_through_poses_bt,
     )
 
     original_sha256 = hashlib.sha256(original).hexdigest()
@@ -141,12 +161,28 @@ def prepare_open_boundary(output, original, controller, registration):
     if report["source_output_sha256"] != registration["candidate_boundary_tracking_bt_sha256"]:
         raise ValueError("derived boundary tracking BT does not match the pilot registration")
     prepare_precise_through_poses_bt(output, original, xy_goal_tolerance=tolerance)
+    repair_fields = {}
+    if registration["repair_strategy"] == TRACKING_REPAIR_STRATEGY:
+        repair = prepare_repair_tracking_through_poses_bt(
+            output,
+            original,
+            xy_goal_tolerance=tolerance,
+            controller_lookahead_m=controller["FollowPath"]["lookahead_dist"],
+            tracking_radius_m=registration["candidate_repair_tracking_prune_radius_m"],
+        )
+        if repair["source_output_sha256"] != registration[f"candidate_{_TRACKING_REPAIR_HASH}"]:
+            raise ValueError("derived repair tracking BT does not match the pilot registration")
+        repair_fields = {
+            **_TRACKING_REPAIR_FIELDS,
+            _TRACKING_REPAIR_HASH: repair["source_output_sha256"],
+        }
     return {
         **_OPEN_BOUNDARY_FIELDS,
         "boundary_pass": True,
         "boundary_tracking_bt_original_sha256": original_sha256,
         "boundary_tracking_bt_sha256": report["source_output_sha256"],
-        "repair_strategy": _REPAIR_STRATEGY,
+        "repair_strategy": registration["repair_strategy"],
+        **repair_fields,
     }
 
 
@@ -155,7 +191,12 @@ def boundary_executor_kwargs(experiment, protocol):
         "boundary_pass": experiment.get("boundary_pass", False),
         "boundary_strategy": experiment.get("boundary_strategy", "through_poses"),
     }
+    tracking_metadata = experiment.get("repair_strategy") == TRACKING_REPAIR_STRATEGY or any(
+        field in experiment for field in (*_TRACKING_REPAIR_FIELDS, _TRACKING_REPAIR_HASH)
+    )
     if experiment.get("preset") not in OPEN_BOUNDARY_PRESETS.values():
+        if tracking_metadata:
+            raise ValueError("repair tracking metadata requires its registered candidate preset")
         if fields["boundary_strategy"] == _OPEN_BOUNDARY_FIELDS["boundary_strategy"]:
             raise ValueError("open boundary strategy requires its registered candidate preset")
         return fields
@@ -166,8 +207,15 @@ def boundary_executor_kwargs(experiment, protocol):
         **_OPEN_BOUNDARY_FIELDS,
         **{field: freeze[f"candidate_{field}"] for field in _BOUNDARY_HASH_FIELDS},
         "boundary_pass": True,
-        "repair_strategy": _REPAIR_STRATEGY,
+        "repair_strategy": freeze["repair_strategy"],
     }
+    repair = {}
+    if freeze["repair_strategy"] == TRACKING_REPAIR_STRATEGY:
+        digest = freeze[f"candidate_{_TRACKING_REPAIR_HASH}"]
+        expected.update(_TRACKING_REPAIR_FIELDS, **{_TRACKING_REPAIR_HASH: digest})
+        repair = {"repair_strategy": TRACKING_REPAIR_STRATEGY, _TRACKING_REPAIR_HASH: digest}
+    elif tracking_metadata:
+        raise ValueError("repair tracking metadata differs from open boundary registration")
     for key, value in expected.items():
         observed = experiment.get(key)
         if type(observed) is not type(value) or observed != value:
@@ -178,6 +226,7 @@ def boundary_executor_kwargs(experiment, protocol):
             key: experiment[key]
             for key in ("boundary_segment_count", "boundary_tracking_bt_sha256")
         },
+        **repair,
     }
 
 

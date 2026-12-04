@@ -14,7 +14,7 @@ from pathlib import Path
 
 from profiles import PROFILES
 
-from experiments import OPEN_BOUNDARY_PRESETS, boundary_executor_kwargs
+from experiments import OPEN_BOUNDARY_PRESETS, TRACKING_REPAIR_STRATEGY, boundary_executor_kwargs
 from rosclaw.body.resolver import BodyResolver
 from rosclaw.connectors.ros.action_client import Ros2ActionClient
 from rosclaw.connectors.ros.mission.executor import RosCoverageSimulationExecutor, SimulationWitness
@@ -591,12 +591,17 @@ def freeze_audit_source(root, config):
         root / "experiment.json",
         root / "protocol.json",
     ]
-    if config.get("experiment", {}).get("preset") in OPEN_BOUNDARY_PRESETS.values():
+    experiment = config.get("experiment", {})
+    if experiment.get("preset") in OPEN_BOUNDARY_PRESETS.values():
+        roles = ["boundary", "repair"]
+        if experiment.get("repair_strategy") == TRACKING_REPAIR_STRATEGY:
+            roles.append("repair-tracking")
+            files.append(repository / "src/rosclaw/connectors/ros/mission/repair_optimizer.py")
         files.extend(
             [Path(__file__).with_name("precise_through_poses_bt.py")]
             + [
                 root / f"{role}-through-poses{suffix}"
-                for role in ("boundary", "repair")
+                for role in roles
                 for suffix in (".original.xml", ".xml", "-source.json")
             ]
         )

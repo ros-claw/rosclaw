@@ -211,6 +211,11 @@ def test_only_two_pose_candidate_dispatch_uses_container_bt_and_observed_credit(
     assert audit.close()["complete"] is True
     assert len(calls) == len(records) == 1 and records[0]["waypoint_count"] == max(1, count)
     assert verifier.result()["coverage_ratio"] == 1.0
+    paired = importlib.import_module("paired_efficiency")
+    assert paired.repair_request_counts(tmp_path, repair_tracking=True) == {
+        "repair_requested_goal_count": 1,
+        "repair_requested_waypoint_count": max(1, count),
+    }
 
 
 def test_tracking_bt_source_rechecked_and_legacy_override_refused(fixture_modules, tmp_path):
@@ -225,6 +230,29 @@ def test_tracking_bt_source_rechecked_and_legacy_override_refused(fixture_module
         executor_module.RosCoverageSimulationExecutor(
             **{**kwargs, "repair_strategy": "pose_aware_robust_sequence"}
         )
+
+
+def test_repair_bt_changed_during_preflight_cannot_send_goal(fixture_modules, tmp_path):
+    bt, _ = fixture_modules
+    kwargs, _ = prepared_executor(tmp_path, bt)
+    sent = []
+    kwargs["client"] = SimpleNamespace(send_goal=lambda **goal: sent.append(goal))
+
+    def observed():
+        (tmp_path / "repair-tracking-through-poses.xml").write_bytes(b"replacement")
+        return {"cleaning_enabled": True, "lease_remaining_sec": 10}
+
+    kwargs["witness"].fresh = observed
+    driver = executor_module.RosCoverageSimulationExecutor(**kwargs)
+    with pytest.raises(RuntimeError, match="repair tracking BT source SHA256 mismatch"):
+        driver._run_goal(
+            "/navigate_through_poses",
+            "nav2_msgs/action/NavigateThroughPoses",
+            {"poses": [{}, {}], "behavior_tree": "/evidence/repair-tracking-through-poses.xml"},
+            "root:repair:0",
+            time.monotonic() + 5,
+        )
+    assert sent == []
 
 
 @pytest.mark.parametrize("raw", [None, b"x" * 128001, "symlink"])
@@ -253,3 +281,75 @@ def test_explicit_tracking_strategy_requires_valid_digest(fixture_modules, tmp_p
         executor_module.RosCoverageSimulationExecutor(
             **{**kwargs, "repair_tracking_bt_sha256": digest}
         )
+
+
+@pytest.mark.parametrize(
+    "tracking,goal",
+    [
+        (
+            False,
+            {"poses": [{}, {}], "behavior_tree": "/evidence/repair-tracking-through-poses.xml"},
+        ),
+        (
+            True,
+            {
+                "poses": [{}, {}],
+                "behavior_tree": "/home/operator/repair-tracking-through-poses.xml",
+            },
+        ),
+        (True, {"poses": [{}], "behavior_tree": "/evidence/repair-tracking-through-poses.xml"}),
+        (
+            True,
+            {"poses": [{}, {}, {}], "behavior_tree": "/evidence/repair-tracking-through-poses.xml"},
+        ),
+        (True, {"poses": [{}, {}], "behavior_tree": None}),
+        (True, {"pose": {}, "behavior_tree": "/evidence/repair-tracking-through-poses.xml"}),
+        (
+            True,
+            {
+                "poses": [{}, {}],
+                "behavior_tree": "/evidence/repair-tracking-through-poses.xml",
+                "unknown": 1,
+            },
+        ),
+        (1, {"pose": {}}),
+        ("true", {"pose": {}}),
+    ],
+)
+def test_tracking_audit_counts_reject_unregistered_request_shapes(
+    fixture_modules, tmp_path, tracking, goal
+):
+    from rosclaw.connectors.ros.diagnosis.coverage_audit import CoverageAuditLog
+
+    audit = CoverageAuditLog(
+        tmp_path / "actions/coverage-audit-invalid.jsonl", context={"run_id": "source-only"}
+    )
+    audit.emit("goal_started", {"stage": "REPAIR", "nav_goal_id": "repair", "goal": goal})
+    assert audit.close()["complete"] is True
+    paired = importlib.import_module("paired_efficiency")
+    with pytest.raises(ValueError):
+        paired.repair_request_counts(tmp_path, repair_tracking=tracking)
+
+
+def test_tracking_audit_counts_reject_duplicate_goal_identity(fixture_modules, tmp_path):
+    from rosclaw.connectors.ros.diagnosis.coverage_audit import CoverageAuditLog
+
+    for name in ("first", "second"):
+        audit = CoverageAuditLog(
+            tmp_path / f"actions/coverage-audit-{name}.jsonl", context={"run_id": "same-run"}
+        )
+        audit.emit(
+            "goal_started",
+            {
+                "stage": "REPAIR",
+                "nav_goal_id": "same-goal",
+                "goal": {
+                    "poses": [{}, {}],
+                    "behavior_tree": "/evidence/repair-tracking-through-poses.xml",
+                },
+            },
+        )
+        assert audit.close()["complete"] is True
+    paired = importlib.import_module("paired_efficiency")
+    with pytest.raises(ValueError, match="duplicate original repair goal identity"):
+        paired.repair_request_counts(tmp_path, repair_tracking=True)

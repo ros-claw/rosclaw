@@ -17,6 +17,7 @@ from profiles import PROFILES
 from experiments import (
     COVERAGE_PRESETS,
     OPEN_BOUNDARY_PRESETS,
+    TRACKING_REPAIR_STRATEGY,
     completed_open_boundary,
     open_boundary_registration,
     planning_parameters,
@@ -25,6 +26,46 @@ from experiments import (
 
 ROOT = Path(__file__).resolve().parent
 REPOSITORY = ROOT.parents[2]
+
+
+def repair_request_counts(directory, *, repair_tracking=False):
+    """Retain requested goals and waypoints separately; neither proves arrival."""
+    from rosclaw.connectors.ros.diagnosis.coverage_audit import read_audit
+
+    if type(repair_tracking) is not bool:
+        raise ValueError("repair tracking count mode must be a boolean")
+    goals, targets, identities = 0, 0, set()
+    for path in sorted((directory / "actions").glob("coverage-audit-*.jsonl")):
+        for row in read_audit(path):
+            if row["kind"] != "goal_started" or row["payload"].get("stage") != "REPAIR":
+                continue
+            payload = row["payload"]
+            identity = (row["run_id"], payload["nav_goal_id"])
+            if identity in identities:
+                raise ValueError("duplicate original repair goal identity")
+            identities.add(identity)
+            args = payload["goal"]
+            if set(args) == {"pose"}:
+                count = 1
+            elif (
+                set(args) == {"poses"}
+                and type(args["poses"]) is list
+                and 1 <= len(args["poses"]) <= 2
+            ):
+                count = len(args["poses"])
+            elif (
+                repair_tracking
+                and set(args) == {"poses", "behavior_tree"}
+                and type(args["poses"]) is list
+                and len(args["poses"]) == 2
+                and args["behavior_tree"] == "/evidence/repair-tracking-through-poses.xml"
+            ):
+                count = 2
+            else:
+                raise ValueError("closed one/two waypoint repair request required")
+            goals += 1
+            targets += count
+    return {"repair_requested_goal_count": goals, "repair_requested_waypoint_count": targets}
 
 
 def command(args, **kwargs):
@@ -122,6 +163,8 @@ def run_arm(pair, arm, args, ordinal, image_id, commit):
     name = f"reh-n02-{args.profile}-{args.seed}-{arm}-{time.time_ns()}"
     port, domain = args.port_base + ordinal, args.domain_base + ordinal
     launched = False
+    tracked_pair = getattr(args, "tracking_repair", False)
+    tracked_candidate = tracked_pair and arm == "candidate"
     row = {
         "profile": args.profile,
         "seed": args.seed,
@@ -134,6 +177,8 @@ def run_arm(pair, arm, args, ordinal, image_id, commit):
         "port": port,
         "ros_domain_id": domain,
     }
+    if tracked_pair:
+        row["repair_strategy"] = TRACKING_REPAIR_STRATEGY if tracked_candidate else "greedy"
     (directory / "run-result.json").write_text(json.dumps(row, indent=2) + "\n")
     try:
         stack = (
@@ -238,6 +283,8 @@ def run_arm(pair, arm, args, ordinal, image_id, commit):
                     row["boundary_nav_goal_result"]
                 ):
                     raise RuntimeError("registered open boundary did not complete both Nav2 goals")
+                if tracked_pair:
+                    row.update(repair_request_counts(directory, repair_tracking=tracked_candidate))
             except Exception as exc:
                 row.update(status="FAIL", failure=f"{type(exc).__name__}: {exc}")
         (directory / "run-result.json").write_text(json.dumps(row, indent=2) + "\n")
@@ -299,6 +346,9 @@ def main():
         registration["source_commit"] != commit or registration["image_id"] != image_id
     ):
         parser.error("source or image differs from the open boundary pilot registration")
+    args.tracking_repair = (
+        registration is not None and registration["repair_strategy"] == TRACKING_REPAIR_STRATEGY
+    )
     pair = args.directory.resolve()
     pair.mkdir(parents=True, exist_ok=False)
     (pair / "protocol.json").write_bytes(protocol_bytes)
@@ -313,6 +363,8 @@ def main():
         "candidate": args.candidate,
         "v1_done": False,
     }
+    if args.tracking_repair:
+        manifest["candidate_repair_strategy"] = TRACKING_REPAIR_STRATEGY
     (pair / "pair-manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
     arms = ["baseline", "candidate"] if args.seed % 2 else ["candidate", "baseline"]
     try:

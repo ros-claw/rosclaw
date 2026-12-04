@@ -199,8 +199,8 @@ and incomplete trailing records rather than silently repairing them.
 `paired_efficiency.py --phase pilot` supports the two profile-specific
 open-boundary candidates below. Each pair runs baseline and candidate with the
 same preregistered Gazebo seed in separate containers. The candidate uses two
-overlapping open segments and the existing repair planner with the 25 mm
-precise waypoint BT. The original PR's repair optimizer is outside this pilot.
+overlapping open segments and normally uses the existing repair planner with
+the 25 mm precise waypoint BT.
 
 Record the following values in `protocol.json` before starting a pair. Replace
 the commit, image ID and BT hashes with the exact values for the qualified
@@ -236,3 +236,12 @@ The runner preserves each arm's configuration and logs. The independent Gazebo
 observer, canonical verification and audit replay remain required for a measured
 result. A candidate also needs two successful boundary goal results. These pilots
 grant simulation evidence for the recorded seed and image.
+
+To run the bounded pose-aware optimizer on the candidate arm, set the frozen
+`repair_strategy` to `pose_aware_robust_tracking_sequence`. Add
+`candidate_repair_tracking_prune_radius_m` as `0.1`,
+`candidate_repair_shared_sequence_overhead` as `true`, and
+`candidate_repair_tracking_bt_sha256` as the hash of the separately generated
+repair-tracking BT. The baseline still uses ordinary repair. The verifier grants
+coverage from independent brush measurements. The audit records both requested
+repair goals and requested waypoints.

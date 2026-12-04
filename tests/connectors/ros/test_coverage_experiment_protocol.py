@@ -327,3 +327,69 @@ def test_open_boundary_pilot_requires_two_successful_goal_results(boundary):
             "nav_goal_results": [{"status": 4}, {"status": 4}],
         }
     )
+
+
+def open_tracking_protocol():
+    protocol = open_protocol()
+    protocol["open_boundary_requalification"].update(
+        repair_strategy="pose_aware_robust_tracking_sequence",
+        candidate_repair_tracking_prune_radius_m=0.1,
+        candidate_repair_tracking_bt_sha256=BOUNDARY_SHA256,
+        candidate_repair_shared_sequence_overhead=True,
+    )
+    return protocol
+
+
+@pytest.mark.parametrize(
+    "key,bad_value",
+    [
+        ("candidate_repair_tracking_prune_radius_m", True),
+        ("candidate_repair_tracking_prune_radius_m", None),
+        ("candidate_repair_tracking_bt_sha256", "f" * 63),
+        ("candidate_repair_shared_sequence_overhead", 1),
+        ("repair_strategy", "existing_repair_with_precise_waypoint_bt"),
+    ],
+)
+def test_repair_tracking_parameters_refuse_unfrozen_or_legacy_metadata(key, bad_value):
+    protocol = open_tracking_protocol()
+    protocol["open_boundary_requalification"][key] = bad_value
+    with pytest.raises(ValueError, match="repair tracking"):
+        experiments.open_boundary_registration(protocol, "waffle", OPEN_PRESETS["waffle"], 112002)
+
+
+def test_open_boundary_tracking_prepares_separate_bound_repair_source(monkeypatch, tmp_path):
+    monkeypatch.syspath_prepend(str(ROOT / "integrations/ros_probe/acceptance"))
+    protocol = open_tracking_protocol()
+    preset = OPEN_PRESETS["waffle"]
+    registration = experiments.open_boundary_registration(protocol, "waffle", preset, 112002)
+    original = (ROOT / "tests/fixtures/ros_expert/nav2/installed-through-poses.xml").read_bytes()
+    controller = {
+        "FollowPath": {"lookahead_dist": 0.1},
+        "general_goal_checker": {"xy_goal_tolerance": 0.025},
+    }
+    fields = experiments.prepare_open_boundary(tmp_path, original, controller, registration)
+    experiment = {"profile": "waffle", "preset": preset, "seed": 112002, **fields}
+    assert (tmp_path / "repair-tracking-through-poses.xml").read_bytes() == (
+        tmp_path / "boundary-through-poses.xml"
+    ).read_bytes()
+    assert (tmp_path / "repair-through-poses.xml").read_bytes() != (
+        tmp_path / "repair-tracking-through-poses.xml"
+    ).read_bytes()
+    runtime = experiments.boundary_executor_kwargs(experiment, protocol)
+    assert runtime["repair_strategy"] == "pose_aware_robust_tracking_sequence"
+    assert runtime["repair_tracking_bt_sha256"] == BOUNDARY_SHA256
+    for field in (
+        "repair_tracking_prune_radius_m",
+        "repair_tracking_bt_sha256",
+        "repair_shared_sequence_overhead",
+    ):
+        without = {key: value for key, value in experiment.items() if key != field}
+        with pytest.raises(ValueError, match="registration"):
+            experiments.boundary_executor_kwargs(without, protocol)
+    with pytest.raises(ValueError, match="repair tracking"):
+        experiments.boundary_executor_kwargs({**experiment, "preset": "baseline"}, open_protocol())
+    registration["candidate_repair_tracking_bt_sha256"] = "f" * 64
+    new_output = tmp_path / "new"
+    new_output.mkdir()
+    with pytest.raises(ValueError, match="repair tracking"):
+        experiments.prepare_open_boundary(new_output, original, controller, registration)
