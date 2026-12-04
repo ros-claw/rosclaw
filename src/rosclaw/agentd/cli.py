@@ -918,7 +918,8 @@ def _chat_pi(
         _write_retry_budget(home)
     # 十审 W0：诊断路由必须先于 AgentService 构造（启动 warning 就在那里）。
     _route_internal_diagnostics_to_log(home, debug=bool(getattr(args, "debug", False)))
-    service = AgentService(config, home, exact_delivery_scope=exact_delivery_scope)
+    service_options = {"exact_delivery_scope": exact_delivery_scope} if exact_delivery_scope is not None else {}
+    service = AgentService(config, home, **service_options)
     # Mission：--mission 复用或新建（SIMULATION 默认）。
     # --continue/--resume 不预建 Mission（P0-2：由 session 切换事务
     # 在 Native Agent 侧恢复既有绑定）。
