@@ -14,7 +14,7 @@
 // 内部 harness 不得自行更新）。同样必须在 pi 模块加载前设定。
 import { VERSION } from "./version.js";
 import { parseModelRequestAdmission } from "./native/model-request-policy.js";
-import { loadNoToolPolicy } from "./native/tool-call-policy.js";
+import { loadToolCallPolicy } from "./native/tool-call-policy.js";
 
 process.env.PI_SKIP_VERSION_CHECK = "1";
 
@@ -134,7 +134,7 @@ async function main(): Promise<number> {
 		provider, model, validateModelSelection,
 		toolCallPolicyPath,
 	} = parseArgs(process.argv.slice(2));
-	const toolCallPolicy = toolCallPolicyPath ? loadNoToolPolicy(toolCallPolicyPath) : undefined;
+	const toolCallPolicy = toolCallPolicyPath ? loadToolCallPolicy(toolCallPolicyPath) : undefined;
 	if (toolCallPolicy && (probe || validateModelSelection)) throw new Error("TOOL_CALL_POLICY_SESSION_REQUIRED");
 	const modelRequestAdmission = parseModelRequestAdmission(process.env.ROSCLAW_NATIVE_MODEL_REQUEST_ADMISSION);
 	if (probe && modelRequestAdmission) throw new Error("MODEL_REQUEST_ADMISSION_SESSION_REQUIRED");

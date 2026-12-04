@@ -7,7 +7,79 @@ from pathlib import Path
 import pytest
 
 from rosclaw.agentd.pi_bridge.tool_dispatch import PiToolDispatcher
+from rosclaw.task_kernel import service as task_service
+from rosclaw.task_kernel.artifact_payload import ExactDeliveryScope, read_artifact_payload
 from tests.agentd.test_pi_tool_bridge import _issue_lease, _request, _setup
+
+
+@pytest.mark.parametrize("tool", ["rosclaw_deliver", "rosclaw_artifact_register"])
+async def test_scoped_delivery_preserves_snapshot_and_rejects_outside_path(tmp_path, tool):
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    allowed = workspace / "allowed.txt"
+    denied = workspace / "denied.txt"
+    alias = workspace / "alias.txt"
+    allowed.write_bytes(b"approved fixture")
+    denied.write_bytes(b"other fixture")
+    alias.symlink_to(allowed.name)
+    scope = ExactDeliveryScope.bind(workspace, ["alias.txt"])
+    service, mission = await _setup(tmp_path, exact_delivery_scope=scope)
+    try:
+        dispatcher = PiToolDispatcher(service)
+
+        async def deliver(path, key):
+            return await dispatcher.execute(_request(
+                tool, mission=mission.mission_id, idem=key,
+                arguments={"path": str(path), "cwd": str(tmp_path)},
+            ))
+
+        result = await deliver("alias.txt", "scoped-ok")
+        assert result.ok and result.status == "REGISTERED"
+        kernel = service._task_kernel
+        artifact = kernel._conn.execute("SELECT * FROM artifacts").fetchone()
+        assert read_artifact_payload(Path(artifact["path"]), artifact["sha256"], artifact["size_bytes"]) == b"approved fixture"
+        assert json.loads(artifact["metadata_json"])["source_path"] == str(allowed)
+        assert (await deliver("alias.txt", "scoped-replay")).artifact_refs == result.artifact_refs
+
+        outside = await deliver(denied, "scoped-denied")
+        assert not outside.ok and outside.error_code == "ARTIFACT_DELIVERY_PATH_DENIED"
+        alias.unlink()
+        alias.symlink_to(denied.name)
+        retargeted = await deliver("alias.txt", "scoped-retargeted")
+        assert not retargeted.ok and retargeted.error_code == "ARTIFACT_DELIVERY_PATH_DENIED"
+        assert kernel._conn.execute("SELECT COUNT(*) FROM artifacts").fetchone()[0] == 1
+    finally:
+        await service.close()
+
+
+async def test_scoped_delivery_rejects_retarget_between_path_check_and_final_open(tmp_path, monkeypatch):
+    allowed = tmp_path / "allowed"
+    alternative = tmp_path / "outside"
+    allowed.mkdir()
+    alternative.mkdir()
+    target = allowed / "report.txt"
+    target.write_bytes(b"approved bytes")
+    (alternative / target.name).write_bytes(b"outside bytes")
+    service, mission = await _setup(tmp_path, exact_delivery_scope=ExactDeliveryScope.bind(tmp_path, ["allowed/report.txt"]))
+    actual_read = task_service.read_regular_file
+
+    def retarget_and_open(path):
+        assert path == target
+        allowed.rename(tmp_path / "moved")
+        allowed.symlink_to(alternative, target_is_directory=True)
+        return actual_read(path)
+
+    monkeypatch.setattr(task_service, "read_regular_file", retarget_and_open)
+    try:
+        result = await PiToolDispatcher(service).execute(_request(
+            "rosclaw_deliver", mission=mission.mission_id, idem="retarget-at-open",
+            arguments={"path": str(target)},
+        ))
+        assert not result.ok and result.error_code == "ARTIFACT_MISSING"
+        assert not result.artifact_refs
+        assert service._task_kernel._conn.execute("SELECT COUNT(*) FROM artifacts").fetchone()[0] == 0
+    finally:
+        await service.close()
 
 
 @pytest.mark.parametrize("tool", ["rosclaw_deliver", "rosclaw_artifact_register"])

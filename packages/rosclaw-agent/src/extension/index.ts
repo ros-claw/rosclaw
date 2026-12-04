@@ -95,6 +95,8 @@ export interface RosclawExtensionOptions {
 	taskContext: import("../native/active-task-context.js").ActiveTaskContext;
 	/** PR-N5D：创建后回填的 session 引用（物化工具激活用）。 */
 	lateSession?: { session?: { setActiveToolsByName(names: string[]): void } };
+	/** An explicit policy owns the SDK registration and active tool list. */
+	fixedToolSurface?: boolean;
 	/** 0902 R1-c（§5.3）：OS 隔离探测（测试可注入）——默认消费
 	 *  doctor 落盘的 os-isolation.json，无记录时回落 bwrap 存在性。 */
 	osIsolationProbe?: () => { isolationReady: boolean };
@@ -135,6 +137,7 @@ export function createRosclawExtension(options: RosclawExtensionOptions): Extens
 		// CAPABILITY_SNAPSHOT_CHANGED 拒绝，这里在下一回合前刷新）。
 		let materializedDigest = "";
 		const refreshCapabilityTools = async (): Promise<void> => {
+			if (options.fixedToolSurface) return;
 			const missionId = options.active.current.missionId;
 			if (!missionId) return;
 			const res = await center.call("pi.capability.snapshot", {
@@ -259,9 +262,7 @@ export function createRosclawExtension(options: RosclawExtensionOptions): Extens
 			operationWatcher.start();
 			// PR-N5D：无静态 allowlist——启动即把激活面钉回
 			// MODEL_TOOL_NAMES（+已物化名，digest 变化后重钉）。
-			options.lateSession?.session?.setActiveToolsByName([
-				...MODEL_TOOL_NAMES,
-			]);
+			if (!options.fixedToolSurface) options.lateSession?.session?.setActiveToolsByName([...MODEL_TOOL_NAMES]);
 			if (options.workspaceAutoBound && workspaceStore.current) {
 				notifyLeveled(ctx, `已自动绑定 Project：${workspaceStore.current}（/workspace show 查看）`, "info");
 			}

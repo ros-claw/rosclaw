@@ -6,6 +6,7 @@ rosclaw-agent dist 入口，不能经 cli（循环 import）。
 
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import subprocess
@@ -250,6 +251,49 @@ def find_pi_agent_entry(*, bootstrap: bool = False) -> tuple[str, str] | None:
     if not entry or not Path(entry).exists():
         return None
     return node, entry
+
+
+def resolve_native_workspace(
+    node: str, entry: str, home: Path, *, resume: str | None = None, continue_last: bool = False,
+) -> Path:
+    """Use the installed Native resolver before the launcher binds local policy."""
+    module = Path(entry).resolve().parent / "native" / "active-task-context.js"
+    script = """
+        const [module, home, mode, query] = process.argv.slice(1);
+        const { resolveTaskContext } = await import(module);
+        const options = { rosclawHome: home, cwd: process.cwd(), mode: "SIMULATION" };
+        let context = resolveTaskContext(options);
+        if (mode !== "new") {
+            const { findRecentPiSessionPath, listAllPiSessions } = await import(new URL("../harness/pi/pi-sessions.js", module));
+            const sessionDir = `${home}/agent/sessions`;
+            const sessions = await listAllPiSessions(sessionDir);
+            let recorded;
+            if (mode === "continue") {
+                const path = findRecentPiSessionPath(context.workspaceRoot, sessionDir);
+                recorded = sessions.find(session => session.path === path);
+                if (path && !recorded) throw new Error("SESSION_WORKSPACE_UNAVAILABLE");
+            } else {
+                const { resolveSessionQuery } = await import(new URL("../harness/pi/pi-resolve.js", module));
+                const selected = resolveSessionQuery(query, sessions);
+                if (!selected.ok) throw new Error(selected.error);
+                recorded = selected.info;
+            }
+            if (recorded?.cwd) context = resolveTaskContext({ ...options, resumedWorkspace: recorded.cwd });
+        }
+        console.log(JSON.stringify(context.workspaceRoot));
+    """
+    try:
+        result = subprocess.run(
+            [node, "--input-type=module", "--eval", script, module.as_uri(), str(home),
+             "continue" if continue_last else "resume" if resume else "new", resume or ""],
+            capture_output=True, text=True, timeout=10, check=True,
+        )
+        value = json.loads(result.stdout)
+        if not isinstance(value, str) or not Path(value).is_absolute():
+            raise ValueError("expected an absolute workspace")
+        return Path(value)
+    except (OSError, subprocess.SubprocessError, ValueError) as exc:
+        raise ValueError("ARTIFACT_DELIVERY_WORKSPACE_UNAVAILABLE: Native workspace could not be resolved") from exc
 
 
 def find_tui_runtime(*, bootstrap: bool = False) -> tuple[str, str] | None:

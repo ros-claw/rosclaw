@@ -5,13 +5,13 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { loadNoToolPolicy } from "../src/native/tool-call-policy.js";
+import { loadToolCallPolicy } from "../src/native/tool-call-policy.js";
 
 test("unsupported tool policy fails before the Native runtime initializes", (t) => {
 	const root = mkdtempSync(join(tmpdir(), "rosclaw-unsupported-tool-policy-"));
 	t.after(() => rmSync(root, { recursive: true, force: true }));
 	const path = join(root, "policy.json");
-	writeFileSync(path, JSON.stringify({ allowedTools: ["read"] }));
+	writeFileSync(path, JSON.stringify({ allowedTools: ["unknown_tool"] }));
 	const entry = fileURLToPath(new URL("../src/main.js", import.meta.url));
 	const importGuard = `
 		import { registerHooks } from "node:module";
@@ -77,23 +77,33 @@ test("Native rejects oversized and malformed tool policy files", t => {
 	}
 });
 
-test("Native accepts only exact numeric zero and unique JSON keys", t => {
+test("Native accepts exact safe integer limits and unique JSON keys", t => {
 	const root = mkdtempSync(join(tmpdir(), "rosclaw-exact-tool-policy-"));
 	t.after(() => rmSync(root, { recursive: true, force: true }));
 	const path = join(root, "policy.json");
 	for (const number of ["0", "-0", "0e-999", "-0.00E+999999999999999999999"]) {
 		writeFileSync(path, `{"allowedTools":[],"maxTotalCalls":${number}}`);
-		assert.deepEqual(loadNoToolPolicy(path), { visibleBudget: false, visibleBudgetMode: "full" });
+		assert.deepEqual(loadToolCallPolicy(path), { visibleBudget: false, visibleBudgetMode: "full" });
 	}
+	writeFileSync(path, '{"allowedTools":["read"],"maxCalls":{"read":20e-1},"maxTotalCalls":3.00}');
+	const positive = loadToolCallPolicy(path);
+	assert.ok("allowedTools" in positive);
+	assert.deepEqual(positive.maxCalls, { read: 2 });
+	assert.equal(positive.maxTotalCalls, 3);
 	for (const [document, expected] of [
 		['{"allowedTools":[],"maxTotalCalls":1e-999}', /TOOL_CALL_POLICY_UNSUPPORTED/],
 		['{"allowedTools":[],"maxTotalCalls":-0.0001E-999}', /TOOL_CALL_POLICY_UNSUPPORTED/],
 		['{"allowedTools":[],"maxTotalCalls":false}', /TOOL_CALL_POLICY_UNSUPPORTED/],
+		['{"allowedTools":["read"],"maxCalls":{"read":0.99999999999999999}}', /TOOL_CALL_POLICY_UNSUPPORTED/],
+		['{"allowedTools":["read"],"maxTotalCalls":9007199254740992}', /TOOL_CALL_POLICY_UNSUPPORTED/],
+		['{"allowedTools":["read"],"exactPaths":{"read":["../target"]}}', /TOOL_CALL_POLICY_UNSUPPORTED/],
+		[JSON.stringify({ allowedTools: ["bash"], exactCommands: { bash: ["printf fixture\\ "] } }), /TOOL_CALL_POLICY_UNSUPPORTED/],
+		[JSON.stringify({ allowedTools: ["process_start"], exactCommands: { process_start: ["printf fixture\u0085"] } }), /TOOL_CALL_POLICY_UNSUPPORTED/],
 		[String.raw`{"allowedTools":[],"maxTotalCalls":1,"ma\u0078TotalCalls":0}`, /INVALID_TOOL_CALL_POLICY/],
 		['{"allowedTools":["read"],"allowedTools":[]}', /INVALID_TOOL_CALL_POLICY/],
 	] as const) {
 		writeFileSync(path, document);
-		assert.throws(() => loadNoToolPolicy(path), expected);
+		assert.throws(() => loadToolCallPolicy(path), expected);
 	}
 });
 
@@ -135,4 +145,21 @@ test("Native rejects a tool policy replaced by a FIFO before open", {
 	assert.ifError(result.error);
 	assert.equal(result.status, 2, result.stderr);
 	assert.match(result.stderr, /INVALID_TOOL_CALL_POLICY/);
+});
+
+test("built Native refuses exact delivery when agentd has not confirmed its scope", t => {
+	const root = mkdtempSync(join(tmpdir(), "rosclaw-delivery-policy-"));
+	t.after(() => rmSync(root, { recursive: true, force: true }));
+	const policy = join(root, "policy.json");
+	writeFileSync(policy, JSON.stringify({
+		allowedTools: ["rosclaw_deliver"], exactPaths: { rosclaw_deliver: ["fixture.txt"] },
+	}));
+	const entry = fileURLToPath(new URL("../src/main.js", import.meta.url));
+	const result = spawnSync(process.execPath, [entry, "--print", "--message", "/fixture",
+		"--workspace", root, "--tool-call-policy", policy], {
+		env: { ...process.env, ROSCLAW_HOME: root, PI_OFFLINE: "1" }, encoding: "utf8", timeout: 5000,
+	});
+	assert.ifError(result.error);
+	assert.equal(result.status, 2, result.stderr);
+	assert.match(result.stderr, /ARTIFACT_DELIVERY_SCOPE_UNAVAILABLE/);
 });

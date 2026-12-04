@@ -1,4 +1,4 @@
-"""Exercise the opt-in no-tool policy with the actual Native launcher."""
+"""Exercise the opt-in tool policy with the actual Native launcher."""
 
 import json
 import os
@@ -8,8 +8,8 @@ from pathlib import Path
 
 import pytest
 
-from rosclaw.agentd.cli import _validate_no_tool_policy
-from rosclaw.agentd.pi_entry import find_pi_agent_entry
+from rosclaw.agentd.cli import _load_tool_call_policy
+from rosclaw.agentd.pi_entry import find_pi_agent_entry, resolve_native_workspace
 from tests.agentd.test_n1_single_workspace import _FakeServer, _prepare_home
 from tests.agentd.test_product_journey import PtySession
 
@@ -17,8 +17,12 @@ from tests.agentd.test_product_journey import PtySession
 @pytest.mark.parametrize(
     ("document", "error"),
     [
-        ('{"allowedTools":["read"]}', b"TOOL_CALL_POLICY_UNSUPPORTED"),
-        ('{"allowedTools":[],"exactPaths":{}}', b"TOOL_CALL_POLICY_UNSUPPORTED"),
+        ('{"allowedTools":["injected"]}', b"TOOL_CALL_POLICY_UNSUPPORTED"),
+        ('{"allowedTools":["read"],"exactPaths":{"read":["../outside"]}}', b"TOOL_CALL_POLICY_UNSUPPORTED"),
+        ('{"allowedTools":["read"],"exactCommands":{"read":["other"]}}', b"TOOL_CALL_POLICY_UNSUPPORTED"),
+        ('{"allowedTools":["bash"],"exactCommands":{"bash":["printf fixture "]}}', b"TOOL_CALL_POLICY_UNSUPPORTED"),
+        ('{"allowedTools":["bash"],"exactCommands":{"bash":["\\ufeffprintf fixture"]}}', b"TOOL_CALL_POLICY_UNSUPPORTED"),
+        ('{"allowedTools":["read"],"maxCalls":{"read":1.00000000000000001}}', b"TOOL_CALL_POLICY_UNSUPPORTED"),
         (
             '{"allowedTools":[],"modelUsagePreadmission":{"version":1,"mode":"strict"}}',
             b"TOOL_CALL_POLICY_UNSUPPORTED",
@@ -57,22 +61,72 @@ def test_unsupported_policy_leaves_the_native_home_unopened(tmp_path, document, 
     assert not home.exists()
 
 
+def test_exact_delivery_picker_requires_a_workspace_before_opening_home(tmp_path):
+    home = tmp_path / "unused-home"
+    policy = tmp_path / "deliver.json"
+    policy.write_text('{"allowedTools":["rosclaw_deliver"],"exactPaths":{"rosclaw_deliver":["fixture.txt"]}}')
+    result = subprocess.run(
+        [sys.executable, "-m", "rosclaw.entrypoint", "chat", "--resume", "--tool-call-policy", str(policy)],
+        capture_output=True, env={**os.environ, "ROSCLAW_HOME": str(home)}, timeout=15, check=False,
+    )
+    assert result.returncode == 2
+    assert b"ARTIFACT_DELIVERY_WORKSPACE_REQUIRED" in result.stderr
+    assert not home.exists()
+
+
+@pytest.mark.skipif(not find_pi_agent_entry(), reason="Native Agent dist is not built")
+def test_exact_delivery_workspace_uses_the_native_named_resume_selection(tmp_path, monkeypatch):
+    runtime = find_pi_agent_entry()
+    assert runtime is not None
+    home = tmp_path / "home"
+    current = tmp_path / "current"
+    workspace = tmp_path / "recorded"
+    current.mkdir()
+    workspace.mkdir()
+    transcript = home / "agent" / "sessions" / "2026-12-05T00-00-00-000Z_fixture.jsonl"
+    transcript.parent.mkdir(parents=True)
+    transcript.write_text(json.dumps({
+        "type": "session", "id": "fixture", "version": 3,
+        "cwd": str(workspace), "timestamp": "2026-12-05T00:00:00Z",
+    }) + "\n" + json.dumps({
+        "type": "message", "id": "in", "parentId": None, "timestamp": "2026-12-05T00:00:00Z",
+        "message": {"role": "user", "content": "Fixture", "timestamp": 1},
+    }) + "\n", encoding="utf-8")
+    before = transcript.read_bytes()
+    monkeypatch.chdir(current)
+    assert resolve_native_workspace(*runtime, home) == current
+    assert resolve_native_workspace(*runtime, home, resume="fixture") == workspace
+    monkeypatch.chdir(workspace)
+    assert resolve_native_workspace(*runtime, home, continue_last=True) == workspace
+    assert transcript.read_bytes() == before
+
+
 def test_policy_size_bound_and_invalid_json(tmp_path):
     policy = tmp_path / "policy.json"
     valid = b'{"allowedTools": []}'
     policy.write_bytes(valid.ljust(4096))
-    assert _validate_no_tool_policy(str(policy)) == policy.resolve()
+    assert _load_tool_call_policy(str(policy))[0] == policy.resolve()
     for document in (valid.ljust(4097), b'{"allowedTools":'):
         policy.write_bytes(document)
         with pytest.raises(ValueError, match="INVALID_TOOL_CALL_POLICY"):
-            _validate_no_tool_policy(str(policy))
+            _load_tool_call_policy(str(policy))
 
 
 def test_policy_accepts_exact_zero_in_json_number_forms(tmp_path):
     policy = tmp_path / "policy.json"
     for number in ("0", "-0", "0e-999", "-0.00E+999999999999999999999"):
         policy.write_text(f'{{"allowedTools":[],"maxTotalCalls":{number}}}', encoding="utf-8")
-        assert _validate_no_tool_policy(str(policy)) == policy.resolve()
+        assert _load_tool_call_policy(str(policy))[0] == policy.resolve()
+
+
+def test_policy_accepts_positive_native_scopes_with_exact_integer_limits(tmp_path):
+    policy = tmp_path / "policy.json"
+    policy.write_text(
+        '{"allowedTools":["read","bash"],"exactPaths":{"read":["fixture.txt"]},'
+        '"exactCommands":{"bash":["printf fixture"]},"maxCalls":{"read":2.0},"maxTotalCalls":3e0}',
+        encoding="utf-8",
+    )
+    assert _load_tool_call_policy(str(policy))[0] == policy.resolve()
 
 
 def test_policy_alias_resolves_but_canonical_target_cannot_be_replaced(tmp_path, monkeypatch):
@@ -82,7 +136,7 @@ def test_policy_alias_resolves_but_canonical_target_cannot_be_replaced(tmp_path,
     for candidate in (path, replacement):
         candidate.write_text('{"allowedTools": []}', encoding="utf-8")
     alias.symlink_to(path.name)
-    assert _validate_no_tool_policy(str(alias)) == path.resolve()
+    assert _load_tool_call_policy(str(alias))[0] == path.resolve()
 
     resolve = Path.resolve
 
@@ -95,12 +149,15 @@ def test_policy_alias_resolves_but_canonical_target_cannot_be_replaced(tmp_path,
 
     monkeypatch.setattr(Path, "resolve", replace_after_resolve)
     with pytest.raises(ValueError, match="INVALID_TOOL_CALL_POLICY"):
-        _validate_no_tool_policy(str(alias))
+        _load_tool_call_policy(str(alias))
 
 
 @pytest.mark.skipif(not find_pi_agent_entry(), reason="Native Agent dist is not built")
-@pytest.mark.parametrize("mode", ["new", "resume", "fork"])
-def test_native_chat_enforces_zero_tools_on_the_wire(tmp_path, request, mode):
+@pytest.mark.parametrize(
+    ("mode", "scoped"), [("new", False), ("resume", False), ("fork", False), ("resume", True)],
+    ids=("zero-new", "zero-resume", "zero-fork", "scoped-resume"),
+)
+def test_native_chat_enforces_tool_policy_on_the_wire(tmp_path, request, mode, scoped):
     fake = _FakeServer()
     request.addfinalizer(fake.close)
     home, env = _prepare_home(tmp_path, fake.base_url)
@@ -167,8 +224,12 @@ def test_native_chat_enforces_zero_tools_on_the_wire(tmp_path, request, mode):
             options += ["--provider", "journey-fake", "--model", "fake-k3"]
 
     policy = tmp_path / "policy.json"
+    raw_policy = (
+        '{"allowedTools":["read"],"maxTotalCalls":1,"exactPaths":{"read":["fixture.txt"]}'
+        if scoped else '{"allowedTools":[],"maxTotalCalls":-0.00E+999'
+    )
     policy.write_text(
-        '{"allowedTools":[],"maxTotalCalls":-0.00E+999,"visibleBudget":true,"visibleBudgetMode":"compact"}',
+        raw_policy + ',"visibleBudget":true,"visibleBudgetMode":"compact"}',
         encoding="utf-8",
     )
     policy_arg = policy
@@ -196,11 +257,19 @@ def test_native_chat_enforces_zero_tools_on_the_wire(tmp_path, request, mode):
         turn_payloads = [body for body in fake.fake.requests if body.get("stream")]
         assert len(turn_payloads) == 3
         for body in turn_payloads:
-            assert not body.get("tools")
+            assert [tool["function"]["name"] for tool in body.get("tools", [])] == (["read"] if scoped else [])
             system = "\n".join(
                 message["content"] for message in body["messages"] if message["role"] == "system"
             )
-            assert system.count("ROSCLAW_TOOL_BUDGET_COMPACT_JSON:") == 1
+            if scoped:
+                marker = "ROSCLAW_TOOL_POLICY_JSON:"
+                [notice] = [line for line in system.splitlines() if line.startswith(marker)]
+                snapshot = json.loads(notice.removeprefix(marker))
+                assert snapshot["exactPaths"] == {"read": [str(workdir.resolve() / "fixture.txt")]}
+                assert snapshot["maxTotalCalls"] == 1
+                assert "ROSCLAW_TOOL_BUDGET_COMPACT_JSON:" not in system
+            else:
+                assert system.count("ROSCLAW_TOOL_BUDGET_COMPACT_JSON:") == 1
         assert not (workdir / "note.txt").exists()
         for _ in range(20):
             if session.proc.poll() is not None:

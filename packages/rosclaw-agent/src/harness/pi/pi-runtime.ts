@@ -13,6 +13,10 @@ import {
 	SessionManager,
 	SettingsManager,
 	AgentSessionRuntime,
+	createFindToolDefinition,
+	createGrepToolDefinition,
+	createLsToolDefinition,
+	createReadToolDefinition,
 } from "@earendil-works/pi-coding-agent";
 import { resourcePolicy, trustFilterContextFiles } from "../../extension/resource-policy.js";
 import { verifyBundledSkills } from "../../extension/bundled-skills.js";
@@ -21,7 +25,8 @@ import type { ExplicitModel } from "./pi-model-override.js";
 import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
 import { ModelRequestAdmission } from "./model-request-admission.js";
 import { createNoToolPolicyExtension } from "./tool-policy-notice.js";
-import type { NoToolPolicy } from "../../native/tool-call-policy.js";
+import { ScopedToolBudget } from "./scoped-tool-policy.js";
+import type { ToolCallPolicy } from "../../native/tool-call-policy.js";
 import type { ModelRequestAdmissionPolicy } from "../../native/model-request-policy.js";
 import { filterModelTools, MODEL_TOOL_NAMES } from "../../tools/surface.js";
 import { buildWorkspacePackTools } from "../../tools/workspace-pack.js";
@@ -58,7 +63,7 @@ export interface RosclawRuntimeOptions {
 	profile: "developer" | "robot";
 	version: string;
 	modelRequestAdmission?: ModelRequestAdmissionPolicy;
-	toolCallPolicy?: NoToolPolicy;
+	toolCallPolicy?: ToolCallPolicy;
 	missionId?: string;
 	/** NA-FIX-2：--resume/--continue 打开的既有 session（否则新建）。 */
 	sessionManager?: import("@earendil-works/pi-coding-agent").SessionManager;
@@ -110,6 +115,11 @@ export async function createRosclawRuntime(
 	const writer = options.transcriptWriter ?? new TranscriptWriter();
 	const admission = options.modelRequestAdmission === undefined
 		? undefined : new ModelRequestAdmission(options.modelRequestAdmission);
+	const toolPolicy = options.toolCallPolicy;
+	const scopedPolicy = toolPolicy && "allowedTools" in toolPolicy ? toolPolicy : undefined;
+	const scopedBudget = scopedPolicy && new ScopedToolBudget(options.cwd, scopedPolicy);
+	await scopedBudget?.confirmExactDelivery(options.rosclawHome);
+	const policyTools = toolPolicy ? scopedPolicy?.allowedTools ?? [] : undefined;
 	let operationWatcher: import("../../native/operation-watcher.js").OperationWatcher | undefined;
 	const active = new ActiveSessionContext({
 		sessionId: "",
@@ -247,11 +257,12 @@ export async function createRosclawRuntime(
 								workspaceAutoBound: options.workspaceAutoBound === true,
 								taskContext: options.taskContext,
 								lateSession,
+								fixedToolSurface: policyTools !== undefined,
 							}),
 						},
-						...(options.toolCallPolicy ? [{
-							name: "rosclaw-zero-tool-policy",
-							factory: createNoToolPolicyExtension(options.toolCallPolicy),
+						...(toolPolicy ? [{
+							name: "rosclaw-tool-policy",
+							factory: scopedBudget?.extension() ?? createNoToolPolicyExtension(toolPolicy),
 						}] : []),
 					],
 				},
@@ -262,7 +273,7 @@ export async function createRosclawRuntime(
 			// 内建 + bash/write/edit 同名策略覆盖）+ Embodiment Pack。
 			// 普通任务不再委派第二个 Pi Session；task_submit/delegate/
 			// work_* 退出模型面（root task 权威在 InputController——H2）。
-			const customTools = options.toolCallPolicy ? [] : filterModelTools([
+			const nativeTools = toolPolicy && !scopedBudget ? [] : filterModelTools([
 				// 策略包装的工作工具（GUARDED_MAIN_SESSION——第一层过滤，
 				// 强隔离在 PR-H6）。
 				...buildWorkspacePackTools({
@@ -272,6 +283,7 @@ export async function createRosclawRuntime(
 					// 凭据/控制 token/bridge socket 不经 shell 可达）。
 					mode: () => active.current.mode,
 					rosclawHome: options.rosclawHome,
+					assertEffectPath: scopedBudget && ((name, path) => scopedBudget.assertPath(name, path)),
 					// R1-2a：任务沙箱 scratch 区是 write/edit/bash 的额外
 					// 允许根（活跃任务 run dir——Pi 任务代码不写项目树）。
 					extraRoots: () => {
@@ -350,13 +362,20 @@ export async function createRosclawRuntime(
 					center,
 				}),
 			]);
+			const customTools = scopedBudget ? [...nativeTools,
+				createReadToolDefinition(cwd, { autoResizeImages: settingsManager.getImageAutoResize(), operations: scopedBudget.readOperations() }),
+				createGrepToolDefinition(cwd), createFindToolDefinition(cwd), createLsToolDefinition(cwd),
+			].filter(tool => policyTools?.includes(tool.name)).map(tool => scopedBudget.wrap(tool)) : nativeTools;
+			if (policyTools && (customTools.length !== policyTools.length || new Set(customTools.map(tool => tool.name)).size !== policyTools.length)) {
+				throw new Error("TOOL_CALL_POLICY_ENFORCEMENT_UNAVAILABLE");
+			}
 			const initialModel = sessionManager === initialSessionManager ? options.explicitModel : undefined;
 			const result = await createAgentSessionFromServices({
 				services,
 				sessionManager,
 				sessionStartEvent,
 				...(initialModel ? { model: initialModel.model, thinkingLevel: options.explicitThinking } : {}),
-				...(options.toolCallPolicy ? { noTools: "all" as const, tools: [] } : {}),
+				...(policyTools ? { noTools: "all" as const, tools: [...policyTools] } : {}),
 				// PR-N5D：静态 allowlist 无法容纳物化工具名（snapshot
 				// 在 mission 绑定后才可知）——不再传 tools allowlist；
 				// 模型面由扩展在 session_start/before_agent_start 经
@@ -364,13 +383,21 @@ export async function createRosclawRuntime(
 				// 物化名），customTools 仍经 filterModelTools 过滤。
 				customTools,
 			});
-			if (options.toolCallPolicy && result.session.getAllTools().length !== 0) {
+			if (policyTools && (result.session.getAllTools().length !== policyTools.length
+				|| result.session.getAllTools().some(tool => !policyTools.includes(tool.name)))) {
 				result.session.dispose();
 				throw new Error("TOOL_CALL_POLICY_ENFORCEMENT_UNAVAILABLE");
 			}
 			if (admission) {
 				const agent = result.session.agent;
 				agent.streamFunction = admission.wrap(agent.streamFunction.bind(agent));
+			}
+			if (scopedBudget && scopedPolicy?.visibleBudget) {
+				const agent = result.session.agent;
+				const transform = agent.transformContext;
+				// Native's forced prompt replaces earlier SDK context projections.
+				agent.transformContext = async (messages, signal) =>
+					scopedBudget.decorateContext(transform ? await transform(messages, signal) : messages);
 			}
 			lateSession.session = result.session;
 			return {

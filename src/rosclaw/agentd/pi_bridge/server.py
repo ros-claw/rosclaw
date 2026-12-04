@@ -166,6 +166,11 @@ class PiBridgeServer:
         if not self._authorized(params):
             return {"ok": False, "error": "control token required", "code": "UNAUTHORIZED"}
         service = self._service
+        if method == "pi.tool_policy.exact_delivery":
+            scope = service._exact_delivery_scope
+            if scope is None:
+                return {"ok": False, "code": "ARTIFACT_DELIVERY_SCOPE_UNAVAILABLE"}
+            return {"ok": True, **scope.as_dict()}
         if method == "pi.session.bind":
             mission_id = str(params.get("mission_id", ""))
             mission = service.get_mission(mission_id)
