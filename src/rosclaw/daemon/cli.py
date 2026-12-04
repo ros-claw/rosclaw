@@ -528,7 +528,7 @@ def _cmd_security_check(args: argparse.Namespace) -> int:
     runtime_metadata = runtime_directory.stat()
     serial_devices = {
         path
-        for pattern in ("/dev/ttyUSB*", "/dev/ttyACM*", "/dev/serial/by-id/*")
+        for pattern in ("/dev/ttyUSB*", "/dev/ttyACM*", "/dev/ttyTHS*", "/dev/serial/by-id/*")
         for path in Path("/").glob(pattern.lstrip("/"))
     }
     readable_devices = sorted(

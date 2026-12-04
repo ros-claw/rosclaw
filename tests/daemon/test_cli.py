@@ -87,6 +87,16 @@ def test_daemon_security_check_same_uid_and_readable_ledger_fail_closed(
     database = tmp_path / "state" / "ledger.sqlite3"
     key = tmp_path / "state" / "ledger.key"
     monkeypatch.setenv("ROSCLAW_DAEMON_UID", str(os.geteuid()))
+    onboard_uart = tmp_path / "ttyTHS1"
+    onboard_uart.touch()
+    original_glob = Path.glob
+
+    def glob(path: Path, pattern: str):
+        if path == Path("/") and pattern == "dev/ttyTHS*":
+            return iter([onboard_uart])
+        return original_glob(path, pattern)
+
+    monkeypatch.setattr(Path, "glob", glob)
     with DaemonLedger(database, key_path=key) as ledger:
         daemon = RosclawDaemon(
             service=DaemonControlPlane(runtime=_runtime(), ledger=ledger),
@@ -103,6 +113,7 @@ def test_daemon_security_check_same_uid_and_readable_ledger_fail_closed(
     payload = json.loads(capsys.readouterr().out)
     assert result == 3
     assert payload["schema_version"] == "rosclaw.daemon.security_check.v2"
+    assert str(onboard_uart) in payload["accessible_serial_devices"]
     assert payload["process_separated"] is False
     assert payload["privilege_separated"] is False
     assert payload["daemon_observed_client"] is True

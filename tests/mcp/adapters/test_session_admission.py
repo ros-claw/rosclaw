@@ -5,6 +5,7 @@ import threading
 from types import SimpleNamespace
 
 import pytest
+import pytest_asyncio
 
 from rosclaw.daemon.client import DaemonClient, DaemonRequestError, DaemonUnavailableError
 from rosclaw.daemon.server import RosclawDaemon
@@ -13,8 +14,8 @@ from rosclaw.mcp.adapters.runtime_client import RuntimeClient
 from rosclaw.mcp.schemas.common import MCPError
 
 
-@pytest.fixture
-def boundary(tmp_path, monkeypatch):
+@pytest_asyncio.fixture
+async def boundary(tmp_path, monkeypatch):
     monkeypatch.delenv("ROSCLAW_AGENT_SESSION", raising=False)
     dispatched = []
 
@@ -22,7 +23,11 @@ def boundary(tmp_path, monkeypatch):
         dispatched.append(action.action_id)
         return {"action_id": action.action_id, "final_state": "COMPLETED"}
 
-    runtime = SimpleNamespace(submit_action=submit, stop=lambda: None)
+    runtime = SimpleNamespace(
+        submit_action=submit,
+        request_emergency_stop=lambda *_args, **_kwargs: {"physical_stop_observed": False},
+        stop=lambda: None,
+    )
     service = DaemonControlPlane(runtime=runtime)
     socket_path = tmp_path / "d.sock"
     daemon = RosclawDaemon(service=service, socket_path=socket_path)
@@ -34,6 +39,7 @@ def boundary(tmp_path, monkeypatch):
     try:
         yield facade, client, service, dispatched
     finally:
+        await facade.aclose()
         daemon.stop()
 
 
@@ -113,11 +119,32 @@ async def test_legacy_daemon_rejects_owned_admission_before_creating_a_session(b
     with pytest.raises(MCPError) as unsupported:
         await facade.request_action(**_ACTION, action_id="legacy-daemon-action")
     assert unsupported.value.code == "DAEMON_UPGRADE_REQUIRED"
-    assert attempted == ["session.create_owned"]
+    assert attempted == ["action.reconcile", "session.create_owned"]
     assert dispatched == []
     with pytest.raises(DaemonRequestError) as absent:
         client.get_session("legacy-daemon-action")
     assert absent.value.code == "SESSION_NOT_FOUND"
+
+
+async def test_older_harness_client_keeps_its_scoped_creation_contract(boundary):
+    _facade, client, _service, dispatched = boundary
+    session_id, creation_id = "previous-harness-session", "previous-harness-attempt"
+    result = client.call(
+        "session.create",
+        {
+            "session_id": session_id,
+            "creation_id": creation_id,
+            "actor_id": "fixture-owner",
+            "agent_framework": "fixture",
+            "body_scope": ["fixture"],
+            "capability_scope": ["fixture.action"],
+            "ttl_ms": 60_000,
+        },
+    )
+    assert result.get("session_created_by_request") is True
+    closed = client.close_owned_session(session_id, creation_id=creation_id, reason="fixture")
+    assert closed["session"]["state"] == "CLOSED"
+    assert dispatched == []
 
 
 async def test_cancelled_create_cannot_arrive_after_its_cleanup(boundary, monkeypatch):
@@ -153,3 +180,48 @@ async def test_cancelled_create_cannot_arrive_after_its_cleanup(boundary, monkey
         client.get_session(action_id)
     assert absent.value.code == "SESSION_NOT_FOUND"
     assert dispatched == []
+
+
+async def test_cancelled_waiter_revokes_an_action_queued_for_its_submission_thread(
+    boundary, monkeypatch
+):
+    facade, client, _service, dispatched = boundary
+    entered, release, finished = threading.Event(), threading.Event(), threading.Event()
+    original_thread = asyncio.to_thread
+    original_call = client.call
+    action_requests = []
+
+    def call(method, params=None, **kwargs):
+        if method == "action.request":
+            action_requests.append(params["action"]["action_id"])
+        return original_call(method, params, **kwargs)
+
+    async def wait_for_worker(func, *args, **kwargs):
+        if func != client.request_action and client.request_action not in args:
+            return await original_thread(func, *args, **kwargs)
+
+        def queued_submission():
+            entered.set()
+            try:
+                assert release.wait(4), "fixture did not release Action submission"
+                return func(*args, **kwargs)
+            finally:
+                finished.set()
+
+        return await original_thread(queued_submission)
+
+    monkeypatch.setattr(client, "call", call)
+    monkeypatch.setattr(asyncio, "to_thread", wait_for_worker)
+    action_id = "queued-for-submission"
+    task = asyncio.create_task(facade.request_action(**_ACTION, action_id=action_id))
+    try:
+        assert await original_thread(entered.wait, 2)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    finally:
+        release.set()
+    assert await original_thread(finished.wait, 2)
+    assert action_requests == []
+    assert dispatched == []
+    assert client.get_session(action_id)["session"]["state"] == "CLOSED"

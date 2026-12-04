@@ -33,11 +33,14 @@ from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FutureTimeoutError
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from rosclaw.core.event_bus import Event, EventBus, EventPriority
-from rosclaw.core.lifecycle import LifecycleMixin
+from rosclaw.core.lifecycle import LifecycleMixin, LifecycleState
 from rosclaw.firstboot.workspace import get_rosclaw_home
+
+if TYPE_CHECKING:
+    from rosclaw.sense.collectors.base import BodyStateCollector
 
 logger = logging.getLogger("rosclaw.core.runtime")
 
@@ -181,7 +184,7 @@ class RuntimeConfig:
     # from the legacy flat fields"; an explicitly passed model always wins.
     knowledge: Any = None  # rosclaw.config.KnowledgeConfig | dict | None
     evolution: Any = None  # rosclaw.config.EvolutionConfig | dict | None
-    # Persist all EventBus events to ~/.rosclaw/events/live.jsonl for dashboard tail
+    # Project EventBus events to ~/.rosclaw/events/live.jsonl for dashboard tail
     enable_event_persistence: bool = True
     # Structured ROSClaw Trace. Model/tool I/O is redacted by default.
     enable_tracing: bool = True
@@ -339,13 +342,6 @@ class Runtime(LifecycleMixin):
 
         # Initialize EventBus subscriptions for internal coordination
         self._setup_internal_subscriptions()
-
-        # Attach persistent JSONL sink so dashboards can tail live events
-        if self.config.enable_event_persistence:
-            from rosclaw.core.event_sink import JsonlEventSink
-
-            self._event_sink = JsonlEventSink(home=workspace_home)
-            self._event_sink.attach(self.event_bus)
 
         # Trace persistence has its own bounded writer thread: observation
         # cannot block a provider, sandbox, or robot-control call.
@@ -896,6 +892,23 @@ class Runtime(LifecycleMixin):
                 self._sandbox.execute_action,
             )
 
+        if self.config.enable_event_persistence:
+            try:
+                from rosclaw.core.event_sink import JsonlEventSink
+
+                self._event_sink = JsonlEventSink(home=workspace_home)
+                self._event_sink.attach(self.event_bus)
+            except Exception as exc:
+                logger.warning("Dashboard event persistence unavailable: %s", exc)
+                self._event_sink = None
+
+        if self._receipt_projector is not None:
+            try:
+                self._receipt_projector.subscribe()
+            except Exception as exc:
+                logger.warning("Receipt projection unavailable: %s", exc)
+                self._receipt_projector = None
+
         logger.info("Initialization complete")
 
     def _create_data_plane(self, workspace_home: Any) -> Any:
@@ -990,7 +1003,6 @@ class Runtime(LifecycleMixin):
                 self._receipt_projector = ReceiptProjector(
                     self.event_bus, ctx.structured_store, lineage=self._lineage
                 )
-                self._receipt_projector.subscribe()
         except Exception as exc:  # noqa: BLE001
             logger.info("Receipt projection unavailable: %s", exc)
         http_url = self.config.seekdb_http_url
@@ -1118,9 +1130,8 @@ class Runtime(LifecycleMixin):
     def _do_stop(self) -> None:
         """Stop all modules gracefully."""
         logger.info("Shutting down...")
-        if self._event_sink is not None:
-            self._event_sink.close()
-            self._event_sink = None
+        if self._event_sink is not None and not self._event_sink.close():
+            logger.warning("Dashboard event persistence still has a write in progress")
         # PR-DF-16B: drain + stop the distillation worker first.
         if self._memory_distillation is not None:
             try:
@@ -1131,10 +1142,10 @@ class Runtime(LifecycleMixin):
         # PR-DF-14: receipt projector off the bus.
         if self._receipt_projector is not None:
             try:
-                self._receipt_projector.unsubscribe()
+                if not self._receipt_projector.unsubscribe():
+                    logger.warning("Receipt projection still has an index write in progress")
             except Exception as exc:  # noqa: BLE001
                 logger.warning("ReceiptProjector unsubscribe failed (non-fatal): %s", exc)
-            self._receipt_projector = None
         # PR-DF-11: insight service off the bus.
         if self._memory_insights is not None:
             try:
@@ -1544,6 +1555,18 @@ class Runtime(LifecycleMixin):
             )
             self._emergency_stop_latched = True
             self._emergency_stop_generation += 1
+            executor = (
+                ThreadPoolExecutor(max_workers=len(targets), thread_name_prefix="rosclaw-estop")
+                if targets
+                else None
+            )
+            futures = (
+                {name: executor.submit(self._mcp_drivers[name].emergency_stop) for name in targets}
+                if executor is not None
+                else {}
+            )
+            deadline = time.monotonic() + max(0.0, timeout_sec)
+            # Synchronous event consumers must never delay dispatch to a stop target.
             self.event_bus.publish(
                 Event(
                     topic="robot.emergency_stop",
@@ -1586,14 +1609,6 @@ class Runtime(LifecycleMixin):
                 self._record_emergency_stop_receipt(receipt)
                 return receipt
 
-            executor = ThreadPoolExecutor(
-                max_workers=len(targets),
-                thread_name_prefix="rosclaw-estop",
-            )
-            futures = {
-                name: executor.submit(self._mcp_drivers[name].emergency_stop) for name in targets
-            }
-            deadline = time.monotonic() + max(0.0, timeout_sec)
             acknowledged: list[str] = []
             unacknowledged: list[str] = []
             driver_results: dict[str, dict[str, Any]] = {}
@@ -1647,7 +1662,8 @@ class Runtime(LifecycleMixin):
                 else:
                     unacknowledged.append(name)
 
-            executor.shutdown(wait=False, cancel_futures=True)
+            if executor is not None:
+                executor.shutdown(wait=False, cancel_futures=True)
             all_acknowledged = len(acknowledged) == len(targets)
             all_physically_observed = all(
                 bool(driver_results[name].get("physical_stop_observed", False)) for name in targets
@@ -1866,6 +1882,30 @@ class Runtime(LifecycleMixin):
     @property
     def sense(self) -> Any | None:
         return self._sense
+
+    def configure_read_only_sense(
+        self, collector: "BodyStateCollector", *, max_age_ms: int
+    ) -> None:
+        """Attach a verified daemon collector before the Runtime starts."""
+        from rosclaw.sense.config import SenseConfig
+        from rosclaw.sense.runtime import SenseRuntime
+
+        with self._module_lock:
+            if self.state != LifecycleState.READY or self._sense is not None:
+                raise RuntimeError(
+                    "A verified observation collector must attach before daemon start"
+                )
+            sense = SenseRuntime(
+                SenseConfig(
+                    robot_id=self.config.robot_id, collector=collector.name, publish_events=False
+                ),
+                self.event_bus,
+                collector=collector,
+                observation_max_age_ms=max_age_ms,
+            )
+            sense.initialize()
+            self._modules.append(sense)
+            self._sense = sense
 
     @property
     def e_urdf(self) -> Any | None:
@@ -3766,7 +3806,7 @@ class Runtime(LifecycleMixin):
     def get_status(self) -> dict:
         """Get comprehensive runtime status."""
         sense_status: dict[str, Any] = {
-            "enabled": self.config.enable_sense,
+            "enabled": self.config.enable_sense or self._sense is not None,
             "available": self._sense is not None,
         }
         if self._sense is not None:
@@ -3785,6 +3825,7 @@ class Runtime(LifecycleMixin):
             "event_bus": {
                 "topics": self.event_bus.topics,
                 "history_size": len(self.event_bus._event_history),
+                "persistence": self._event_sink.status() if self._event_sink is not None else None,
             },
             "modules": {
                 "firewall": self._firewall is not None,
@@ -3810,6 +3851,9 @@ class Runtime(LifecycleMixin):
                 }
             ),
             "body_sense": sense_status,
+            "receipt_projection": (
+                self._receipt_projector.status() if self._receipt_projector is not None else None
+            ),
             "embodied_memory": {
                 "attached": self.config.embodied_memory is not None,
                 "has_world_objects": (self._memory.has_embodied_memory if self._memory else False),

@@ -45,10 +45,14 @@ ROS 2、MCP、仿真器、厂商 SDK 与机器人在下层接入。
 </div>
 
 ```bash
-curl -sSL https://rosclaw.io/get | bash
-rosclaw firstboot --yes --profile offline --no-telemetry
-rosclaw doctor --level verified
+python -m pip install rosclaw
+rosclaw doctor --level package
+rosclaw mcp serve --tool-profile harness
 ```
+
+把 stdio 命令配置到 Codex 或 Claude Code，也可安装对应的宿主插件。动作授权、执行、停止与回执由本机 daemon 处理。[快速开始](QUICKSTART.md) · [宿主插件](plugins/rosclaw-harness/README.md)
+
+MuJoCo 仿真使用 `rosclaw[sim]`，完整的 Native Agent 工作流使用 `rosclaw[native]`。通过 wheel 使用 Native 需要 Node.js 22.19 或更新版本。完整离线安装包包含 Native 和 Node 运行时。
 
 ---
 
@@ -91,7 +95,7 @@ ROSClaw 当前是 Alpha 软件。下表描述真实能力边界，不用路线�
 核心包支持 Python 3.11 至 3.13。隔离的 LeRobot 0.6 运行时和内置 RH56
 参考 policy 插件需要 Python 3.12+。
 
-默认安装保持首条仿真验证路径轻量。只有当当前进程还需要托管可选的
+当前进程需要托管可选的
 Know/How 语义服务及其模型运行时时，才安装 `rosclaw[knowledge]`。
 
 ### 执行模式

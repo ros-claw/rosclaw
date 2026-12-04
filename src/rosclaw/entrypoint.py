@@ -36,6 +36,18 @@ def _dispatch(argv: list[str]) -> int:
     if root is not None:
         return root
 
+    if argv[:2] == ["mcp", "serve"]:
+        from rosclaw.mcp.server import main as mcp_main
+
+        return mcp_main(argv[2:])
+
+    if argv[:1] == ["daemon"]:
+        from rosclaw.daemon.cli import dispatch_daemon_argv
+
+        daemon_result = dispatch_daemon_argv(argv)
+        if daemon_result is not None:
+            return daemon_result
+
     # PR-N3：inspect self/robot/capability/asset（生态索引自检）。
     from rosclaw.cognition.inspect_cli import dispatch_inspect_argv
 
@@ -60,23 +72,18 @@ def _dispatch(argv: list[str]) -> int:
     # 0901 P0-1：artifact 交付面挂进 `rosclaw` 入口（实证事故：
     # TerminalPresenter 给的 `rosclaw artifact open <id>` 此前落到
     # legacy parser 打顶层帮助——dispatch 链缺失，不是版本漂移）。
-    from rosclaw.agentd.cli import dispatch_artifact_argv
+    if argv[:1] == ["artifact"]:
+        from rosclaw.agentd.cli import dispatch_artifact_argv
 
-    result = dispatch_artifact_argv(argv)
-    if result is not None:
-        return result
+        result = dispatch_artifact_argv(argv)
+        if result is not None:
+            return result
 
     # P0-CLI-01：统一 setup 向导（model/body/operator/worker/integration）
     # 先于 legacy parser——legacy 的 setup 只有 lerobot，契约失真。
     from rosclaw.setup_cli import dispatch_setup_argv
 
     result = dispatch_setup_argv(argv)
-    if result is not None:
-        return result
-
-    from rosclaw.daemon.cli import dispatch_daemon_argv
-
-    result = dispatch_daemon_argv(argv)
     if result is not None:
         return result
 

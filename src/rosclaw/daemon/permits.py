@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
+from rosclaw.daemon.ledger import LedgerEntry
 from rosclaw.daemon.protocol import PeerCredentials
 from rosclaw.kernel import ActionEnvelope, AuthorizationContext
 
@@ -196,9 +197,14 @@ class PermitAuthority:
         self,
         action: ActionEnvelope,
         peer: PeerCredentials,
+        *,
+        admission_events: tuple[LedgerEntry, ...] = (),
+        admission_expires_at: datetime | None = None,
     ) -> PermitDecision:
         """Consume a matching permit and return daemon-authored authorization."""
 
+        if admission_events and self.ledger is None:
+            raise ValueError("operator action admission requires a durable ledger")
         caller = action.authorization
         denied = AuthorizationContext(
             principal_id=str(caller.principal_id),
@@ -292,7 +298,7 @@ class PermitAuthority:
                 )
 
             consumed_permit = self._consumed_actions.get(action.action_id)
-            if consumed_permit == permit_id:
+            if consumed_permit == permit_id and not admission_events:
                 return self._allow(permit)
             if consumed_permit is not None:
                 return PermitDecision(
@@ -310,17 +316,27 @@ class PermitAuthority:
                     denied,
                 )
             if self.ledger is not None:
-                self.ledger.append(
-                    "PERMIT_CONSUMED",
-                    entity_kind="PERMIT",
-                    entity_id=permit_id,
-                    payload={
-                        "permit_id": permit_id,
-                        "action_id": action.action_id,
-                        "peer_uid": peer.uid,
-                        "action_intent_hash": action_intent_hash(action),
-                    },
-                )
+                payload = {
+                    "permit_id": permit_id,
+                    "action_id": action.action_id,
+                    "peer_uid": peer.uid,
+                    "action_intent_hash": action_intent_hash(action),
+                }
+                if admission_events:
+                    self.ledger.append_many(
+                        (
+                            *admission_events,
+                            LedgerEntry("PERMIT_CONSUMED", "PERMIT", permit_id, payload),
+                        ),
+                        not_after=admission_expires_at,
+                    )
+                else:
+                    self.ledger.append(
+                        "PERMIT_CONSUMED",
+                        entity_kind="PERMIT",
+                        entity_id=permit_id,
+                        payload=payload,
+                    )
             self._uses[permit_id] = uses + 1
             self._consumed_actions[action.action_id] = permit_id
             return self._allow(permit)

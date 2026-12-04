@@ -22,7 +22,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
 import subprocess
 from pathlib import Path
 from typing import Any
@@ -83,36 +82,30 @@ def _tree_digest(root: Path, *, suffixes: tuple[str, ...] = ()) -> str:
     return "sha256:" + hasher.hexdigest()
 
 
-def _ts_dist() -> dict[str, Any]:
-    """rosclaw-agent dist：entry（与 pi_entry 同一解析顺序）+
-    stamp commit + dist 内容 digest。"""
-    entry = os.environ.get("ROSCLAW_AGENT_ENTRY", "")
-    dist_dir: Path | None = None
-    if entry:
-        dist_dir = Path(entry).resolve().parents[1]
-    else:
-        repo_entry = (
-            _repo_root() / "packages" / "rosclaw-agent" / "dist" / "src" / "main.js"
-        )
-        if repo_entry.exists():
-            entry = str(repo_entry)
-            dist_dir = repo_entry.parents[1]
-    if dist_dir is None or not dist_dir.is_dir():
-        return {"entry": entry or "unavailable", "commit": "unknown",
-                "dist_digest": "unavailable"}
+def _ts_dist(entry: str | None = None) -> dict[str, Any]:
+    """Inspect the selected Native entry or resolve it without bootstrapping."""
+    if entry is None:
+        from rosclaw.agentd.pi_entry import package_entry
+
+        entry = package_entry("rosclaw-agent", "ROSCLAW_AGENT_ENTRY")
+    if not entry or not Path(entry).is_file():
+        return {"entry": entry or "unavailable", "commit": "unknown", "dist_digest": "unavailable"}
+    dist_dir = Path(entry).resolve().parents[1]
     stamp = _read_stamp(dist_dir / "build-stamp.json")
-    commit = str(stamp.get("commit") or "") or _git_head(_repo_root()) or "unknown"
+    commit = stamp.get("commit")
+    if not commit and dist_dir == _repo_root() / "packages" / "rosclaw-agent" / "dist":
+        commit = _git_head(_repo_root())
     return {
         "entry": entry,
-        "commit": commit,
+        "commit": str(commit or "unknown"),
         "dist_digest": _tree_digest(dist_dir, suffixes=(".js", ".json")),
     }
 
 
-def extension_digest() -> str:
+def extension_digest(entry: str | None = None) -> str:
     """内联扩展子树 digest（dist/src/extension）。"""
-    ts = _ts_dist()
-    entry = str(ts.get("entry", ""))
+    if entry is None:
+        entry = _ts_dist()["entry"]
     if entry in ("", "unavailable"):
         return "unavailable"
     ext_dir = Path(entry).resolve().parent / "extension"
@@ -196,17 +189,17 @@ def _live_agentd(home: Path | None) -> dict[str, Any]:
     }
 
 
-def collect_diagnostics(*, home: Path | None = None) -> dict[str, Any]:
+def collect_diagnostics(*, home: Path | None = None, ts_entry: str | None = None) -> dict[str, Any]:
     """安装一致性快照 + 运行时身份（home 给运行时项——agentd
     version/boot_id/capability digest 来自活实例）。"""
     from rosclaw import __version__
 
-    ts = _ts_dist()
+    ts = _ts_dist(ts_entry)
     diag: dict[str, Any] = {
         "rosclaw_version": __version__,
         "wheel_commit": wheel_commit(),
         "ts_dist": ts,
-        "extension_digest": extension_digest(),
+        "extension_digest": extension_digest(ts["entry"]),
         "kit_digest": kit_digest(),
         "migration_revision": migration_revision(),
         "eurdf_generation": eurdf_generation(),

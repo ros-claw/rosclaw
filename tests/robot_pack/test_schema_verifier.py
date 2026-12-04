@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import shutil
 from pathlib import Path
 
 import yaml
@@ -19,6 +20,18 @@ def test_builtin_limo_pack_has_trusted_complete_integrity() -> None:
     assert result.trusted is True
     assert result.signature_status == "valid"
     assert entry.manifest.canonical_ref == "rosclaw://robot_pack/ros-claw/limo-ros1@0.1.32"
+
+
+def test_limo_release_key_scopes_rc5_and_still_checks_signature(tmp_path: Path) -> None:
+    root = tmp_path / "limo"
+    shutil.copytree(RobotPackCatalog().resolve("limo").root, root)
+    manifest = root / "robot-pack.yaml"
+    content = manifest.read_text(encoding="utf-8")
+    for version, status in (("0.1.33rc5", "invalid"), ("0.1.33rc6", "scope_mismatch")):
+        # The unchanged 0.1.32 signature cannot authenticate the modified manifest.
+        manifest.write_text(content.replace("\n  version: 0.1.32\n", f"\n  version: {version}\n"), encoding="utf-8")
+        result = verify_robot_pack(root)
+        assert result.signature_status == status and not result.trusted, result.errors
 
 
 def test_builtin_realsense_pack_has_trusted_complete_integrity(builtin_pack_root: Path) -> None:

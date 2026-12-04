@@ -28,9 +28,14 @@ def project_robot_state(sense: Any, robot_id: str) -> dict[str, Any]:
     if sense is None:
         raise SenseObservationError("SENSE_NOT_CONFIGURED", "Daemon Body Sense is not initialized.")
     try:
-        latest = sense.get_latest_state()
-        body_sense = sense.get_body_sense()
-        readiness = sense.get_readiness()
+        get_sample = getattr(sense, "get_observation_sample", None)
+        sample = get_sample() if get_sample is not None else None
+        if sample is None:
+            latest = sense.get_latest_state()
+            stale = getattr(sense, "is_stale", True)
+            age_ms = getattr(sense, "state_age_ms", 0)
+        else:
+            latest, stale, age_ms = sample
         body_state = _safe_dict(latest)
         raw_source = body_state.get("source")
         source = raw_source if isinstance(raw_source, str) else ""
@@ -57,7 +62,7 @@ def project_robot_state(sense: Any, robot_id: str) -> dict[str, Any]:
                 f"No live provenance (source={source or 'missing'}).",
             )
         else:
-            mode = "stale" if getattr(sense, "is_stale", True) else "live"
+            mode = "stale" if stale else "live"
             execution_mode = "UNKNOWN"
             trust_level = "STALE" if mode == "stale" else "OBSERVED"
         return {
@@ -67,10 +72,10 @@ def project_robot_state(sense: Any, robot_id: str) -> dict[str, Any]:
             "trust_level": trust_level,
             "usable_for_real_execution": False,
             "body_state": body_state,
-            "body_sense": _safe_dict(body_sense),
-            "readiness": _safe_dict(readiness),
-            "is_stale": getattr(sense, "is_stale", True),
-            "age_ms": getattr(sense, "state_age_ms", 0),
+            "body_sense": _safe_dict(sense.get_body_sense()),
+            "readiness": _safe_dict(sense.get_readiness()),
+            "is_stale": stale,
+            "age_ms": age_ms,
         }
     except SenseObservationError:
         raise

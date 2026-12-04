@@ -22,10 +22,16 @@ from rosclaw.contracts.operator.decision import (
     OperatorDecisionProofV1,
     verify_b64,
 )
+from rosclaw.core.event_bus import Event, EventBus, EventPriority
+from rosclaw.core.event_topics import EventTopics
+from rosclaw.core.immutable import freeze
+from rosclaw.core.postprocessing import PostprocessingWorker
 from rosclaw.daemon.health import SupervisionState
 from rosclaw.daemon.identity import DaemonIdentity
 from rosclaw.daemon.ledger import (
     DaemonLedger,
+    LedgerDeadlineError,
+    LedgerEntry,
     LedgerError,
     LedgerEvent,
     LedgerIntegrityError,
@@ -43,6 +49,7 @@ from rosclaw.daemon.worker_manager import WorkerError, WorkerManager
 from rosclaw.kernel import (
     RECEIPT_SCHEMA_VERSION,
     ActionEnvelope,
+    ActionGateway,
     ActionState,
     AuthorizationContext,
     EvidenceLevel,
@@ -50,6 +57,7 @@ from rosclaw.kernel import (
     OrphanPolicy,
 )
 from rosclaw.kernel.contracts import utc_now
+from rosclaw.kernel.receipt_artifacts import export_receipt_artifact
 from rosclaw.operator import (
     OperatorDecision,
     OperatorProposal,
@@ -88,9 +96,11 @@ class _ActionJob:
     last_lease_renewed_at: datetime | None = None
     session_lost: bool = False
     terminal_override: tuple[ActionState, str, str] | None = None
+    cancel_requested: bool = False
     stop_requested: bool = False
     stop_receipt: dict[str, Any] | None = None
     stop_completed: threading.Event = field(default_factory=threading.Event)
+    operator_proposal_id: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         receipt = self.receipt if isinstance(self.receipt, dict) else {}
@@ -108,6 +118,7 @@ class _ActionJob:
             "submitted_at": _iso(self.submitted_at),
             "started_at": _iso(self.started_at),
             "finished_at": _iso(self.finished_at),
+            "cancel_requested": self.cancel_requested,
             "session_id": self.action.session_id,
             "orphan_policy": self.action.orphan_policy.value,
             "action_lease": {
@@ -119,6 +130,14 @@ class _ActionJob:
             },
             "receipt": self.receipt,
         }
+
+
+@dataclass(frozen=True)
+class _OperatorAdmission:
+    proposal: OperatorProposal
+    proof: OperatorDecisionProofV1
+    receipt: DecisionReceiptV1
+    operator_uid: int
 
 
 class DaemonControlPlane:
@@ -172,11 +191,15 @@ class DaemonControlPlane:
         self._evicted_actions = 0
         self._jobs: dict[str, _ActionJob] = {}
         self._lock = threading.RLock()
+        # Stop election and active clocks must remain available during durable writes.
+        self._safety_lock = threading.Lock()
+        self._active_safety_jobs: dict[str, _ActionJob] = {}
+        self._stop_requested = threading.Event()
+        self._shutdown_requested = threading.Event()
         self._started_at = utc_now()
         self._instance_id = f"daemon_{uuid.uuid4().hex}"
         self._supervision_state = SupervisionState.STARTING
         self._running = False
-        self._closed = False
         self._hardware_actions_executed = 0
         self._emergency_stop_requests = 0
         self._recovery_required = False
@@ -188,22 +211,50 @@ class DaemonControlPlane:
             on_generation_change=self._on_worker_generation_change
         )
         self._watchdog = RuntimeWatchdog(self._watchdog_tick)
+        self._safety_watchdog = RuntimeWatchdog(self._watchdog_stop_tick)
         if self.ledger is not None:
             self._restore_jobs_from_ledger()
             self._restore_recovery_from_ledger()
             self._invalidate_previous_generation_operator_proposals()
+        self._receipt_events: PostprocessingWorker[LedgerEvent] | None = None
+        self._receipt_artifact_exports: PostprocessingWorker[dict[str, Any]] | None = None
+        gateway = getattr(self.runtime, "action_gateway", None)
+        if isinstance(gateway, ActionGateway):
+            event_bus = gateway.defer_receipt_events(artifact_exports=self.ledger is not None)
+            if self.ledger is not None:
+                self._receipt_artifact_exports = PostprocessingWorker(
+                    "daemon-receipt-artifact-writer", export_receipt_artifact, queue_capacity=64
+                )
+            if event_bus is not None and self.ledger is not None:
+                self._receipt_events = PostprocessingWorker(
+                    "daemon-receipt-publisher",
+                    lambda event: _publish_terminal_receipt(event_bus, event),
+                    queue_capacity=64,
+                )
 
     def start(self) -> None:
         with self._lock:
-            if self._closed:
+            if self._shutdown_requested.is_set():
                 raise RuntimeError("DaemonControlPlane cannot restart after close")
             if self._running:
                 return
+            if self._receipt_events is not None:
+                try:
+                    self._receipt_events.start()
+                except RuntimeError as exc:
+                    logger.warning("Daemon receipt events unavailable: %s", exc)
+                    self._receipt_events = None
+            if self._receipt_artifact_exports is not None:
+                try:
+                    self._receipt_artifact_exports.start()
+                except RuntimeError as exc:
+                    logger.warning("Daemon receipt artifact writer unavailable: %s", exc)
             self._recover_incomplete_jobs_locked()
             self._evict_terminal_jobs_locked(reserve_slot=False)
             self._running = True
             self._supervision_state = SupervisionState.DISARMED
         self._watchdog.start()
+        self._safety_watchdog.start()
         self.workers.start()
 
     def get_robot_state(self, peer: PeerCredentials) -> dict[str, Any]:
@@ -230,7 +281,7 @@ class DaemonControlPlane:
             executors = list(getattr(self.runtime.action_gateway, "registered_executors", ()))
             return {
                 "protocol_version": DAEMON_PROTOCOL_VERSION,
-                "running": self._running and not self._closed,
+                "running": self._running and not self._shutdown_requested.is_set(),
                 "daemon_pid": __import__("os").getpid(),
                 "daemon_uid": __import__("os").geteuid(),
                 "client_peer": peer.to_dict(),
@@ -238,12 +289,11 @@ class DaemonControlPlane:
                 "privilege_separated": peer.uid != __import__("os").geteuid(),
                 "southbound_owner": "rosclawd",
                 "daemon_instance_id": self._instance_id,
-                "supervision_state": self._supervision_state.value,
+                "supervision_state": self._effective_supervision_state().value,
                 "runtime_state": runtime_state,
                 "robot_id": str(getattr(getattr(self.runtime, "config", None), "robot_id", "")),
-                "emergency_stop_latched": bool(
-                    getattr(self.runtime, "emergency_stop_latched", False)
-                ),
+                "emergency_stop_latched": self._stop_requested.is_set()
+                or bool(getattr(self.runtime, "emergency_stop_latched", False)),
                 "emergency_stop_generation": getattr(
                     self.runtime, "emergency_stop_generation", None
                 ),
@@ -260,8 +310,15 @@ class DaemonControlPlane:
                 "sessions": self.sessions.status(),
                 "operator_proposals": self.operator_proposals.status(),
                 "watchdog": self._watchdog.status(),
+                "safety_watchdog": self._safety_watchdog.status(),
                 "workers": self.workers.status(),
                 "ledger": self._ledger_status_locked(),
+                "receipt_events": self._receipt_events.status() if self._receipt_events else None,
+                "receipt_artifact_exports": (
+                    self._receipt_artifact_exports.status()
+                    if self._receipt_artifact_exports
+                    else None
+                ),
                 "recovery": {
                     "required": self._recovery_required,
                     "action_ids": list(self._recovery_action_ids),
@@ -312,6 +369,7 @@ class DaemonControlPlane:
         ttl_sec: float,
         peer: PeerCredentials,
         client_reference: dict[str, str] | None = None,
+        session_creation_id: str | None = None,
     ) -> dict[str, Any]:
         """Create a daemon-owned pending proposal without accepting caller approval claims."""
 
@@ -321,6 +379,30 @@ class DaemonControlPlane:
                 "PROPOSAL_LEDGER_REQUIRED",
                 "Operator proposals require the durable daemon ledger",
             )
+        with self._operator_decision_lock:
+            previous = self._proposal_for_existing_action(action, peer)
+            if previous is not None:
+                return previous
+            return self._create_pending_operator_proposal(
+                action,
+                display=display,
+                ttl_sec=ttl_sec,
+                peer=peer,
+                client_reference=client_reference,
+                session_creation_id=session_creation_id,
+            )
+
+    def _create_pending_operator_proposal(
+        self,
+        action: ActionEnvelope,
+        *,
+        display: dict[str, Any],
+        ttl_sec: float,
+        peer: PeerCredentials,
+        client_reference: dict[str, str] | None,
+        session_creation_id: str | None,
+    ) -> dict[str, Any]:
+        assert self.ledger is not None
         try:
             proposal = self.operator_proposals.create(
                 action,
@@ -331,8 +413,20 @@ class DaemonControlPlane:
                 client_reference=client_reference,
             )
             new_proposal = proposal.audited_transition_count == 0
+            self._require_proposal_reader(proposal, peer)
+            if not _same_operator_action(proposal.action, action):
+                raise ControlPlaneError(
+                    "PROPOSAL_ACTION_ID_CONFLICT",
+                    "action_id is already bound to a different immutable request",
+                )
             if not new_proposal:
-                return self._operator_submission_result(proposal)
+                result = self._operator_submission_result(proposal)
+                if session_creation_id is not None:
+                    result["session_created_by_request"] = (
+                        proposal.session_creation_id == session_creation_id
+                    )
+                return result
+            creation_token = session_creation_id or uuid.uuid4().hex
             session_ttl_ms = min(
                 3_600_000,
                 max(60_000, int(float(ttl_sec) * 1000) + 10_000, action.lease_ttl_ms),
@@ -345,7 +439,10 @@ class DaemonControlPlane:
                 capability_scope=[proposal.action.capability_id],
                 ttl_ms=session_ttl_ms,
                 peer=peer,
+                creation_id=creation_token,
             )
+            if session.creation_id == creation_token:
+                proposal.session_creation_id = creation_token
         except (OperatorProposalError, SessionError) as exc:
             raise ControlPlaneError(exc.code, exc.message) from exc
         self._append_session_event("SESSION_CREATED", session)
@@ -378,23 +475,69 @@ class DaemonControlPlane:
             "decision": "APPROVAL_PENDING",
             "command_dispatched": False,
             "permit_exposed": False,
+            "session_created_by_request": (
+                session_creation_id is not None
+                and proposal.session_creation_id == session_creation_id
+            ),
         }
+
+    def _proposal_for_existing_action(
+        self, action: ActionEnvelope, peer: PeerCredentials
+    ) -> dict[str, Any] | None:
+        with self._lock:
+            job = self._jobs.get(action.action_id) or self._load_persisted_job(action.action_id)
+            if job is None:
+                return None
+            self._require_job_owner(job, peer)
+            if not _same_operator_action(action, job.action):
+                raise ControlPlaneError(
+                    "PROPOSAL_ACTION_ID_CONFLICT",
+                    "action_id is already bound to a different immutable request",
+                )
+            request_id = job.operator_proposal_id
+        if request_id is None:
+            # Older action submissions stored the proposal ID in permit provenance.
+            permit_id = job.action.authorization.approval_id
+            if permit_id and self.ledger is not None:
+                for event in self.ledger.events(entity_kind="PERMIT", entity_id=permit_id):
+                    if event.event_type == "PERMIT_REGISTERED":
+                        provenance = event.payload["permit"].get("authorization_provenance", {})
+                        request_id = provenance.get("proposal_request_id")
+                        break
+        if request_id is None:
+            raise ControlPlaneError(
+                "PROPOSAL_ACTION_ID_CONFLICT", "action_id has already been submitted"
+            )
+        recorded = self._recorded_operator_decision(request_id)
+        if recorded is None:
+            raise ControlPlaneError(
+                "DECISION_OUTCOME_UNKNOWN", "Reconcile the original action by its action_id"
+            )
+        proposal, _ = recorded
+        self._require_proposal_reader(proposal, peer)
+        return {**self._operator_submission_result(proposal), "session_created_by_request": False}
 
     def get_operator_proposal(
         self,
         request_id: str,
         peer: PeerCredentials,
     ) -> dict[str, Any]:
-        """Read a proposal as its Agent owner or as the daemon/operator UID."""
+        """Read a live or historical proposal as its owner or the daemon UID."""
 
-        try:
-            proposal = self.operator_proposals.get(request_id)
-        except OperatorProposalError as exc:
-            raise ControlPlaneError(exc.code, exc.message) from exc
-        self._require_proposal_reader(proposal, peer)
-        self._audit_expired_operator_proposal(proposal)
-        self._synchronize_operator_proposal(proposal)
-        return {"proposal": proposal.public_dict(), "permit_exposed": False}
+        with self._operator_decision_lock:
+            try:
+                proposal = self.operator_proposals.get(request_id)
+            except OperatorProposalError as exc:
+                recorded = self._recorded_operator_decision(request_id)
+                if recorded is None:
+                    raise ControlPlaneError(exc.code, exc.message) from exc
+                proposal, _ = recorded
+                self._require_proposal_reader(proposal, peer)
+            else:
+                self._require_proposal_reader(proposal, peer)
+                self._audit_expired_operator_proposal(proposal)
+                self._synchronize_operator_proposal(proposal)
+            return {"proposal": proposal.public_dict(), "permit_exposed": False}
 
     def cancel_operator_proposal(
         self,
@@ -420,31 +563,34 @@ class DaemonControlPlane:
                 )
             self.operator_proposals.transition(proposal, ProposalState.CANCELLED)
             self._append_operator_event("OPERATOR_PROPOSAL_CANCELLED", proposal)
-            with contextlib.suppress(SessionError):
-                session = self.sessions.close_session(
-                    proposal.action.session_id,
-                    proposal.origin_peer,
-                    reason="operator_proposal_cancelled",
-                )
-                self._append_session_event("SESSION_CLOSED", session)
+            if proposal.session_creation_id is not None:
+                with contextlib.suppress(SessionError):
+                    session = self.sessions.close_session(
+                        proposal.action.session_id,
+                        proposal.origin_peer,
+                        reason="operator_proposal_cancelled",
+                        creation_id=proposal.session_creation_id,
+                    )
+                    self._append_session_event("SESSION_CLOSED", session)
             return self._operator_submission_result(proposal)
 
     def list_pending_operator_proposals(self, peer: PeerCredentials) -> dict[str, Any]:
         """Return trusted broker views（P0-4.1：管理员或已登记 operator UID）。"""
 
         self._require_operator_reader(peer, "read pending operator proposals")
-        proposals = self.operator_proposals.pending()
-        for proposal in self.operator_proposals.all():
-            self._audit_expired_operator_proposal(proposal)
-        for proposal in proposals:
-            if proposal.state is ProposalState.CREATED:
-                self.operator_proposals.transition(proposal, ProposalState.PRESENTED)
-                self._append_operator_event("OPERATOR_PROPOSAL_PRESENTED", proposal)
-        return {
-            "schema_version": "rosclaw.operator.pending-list.v1",
-            "proposals": [proposal.operator_dict() for proposal in proposals],
-            "count": len(proposals),
-        }
+        with self._operator_decision_lock:
+            proposals = self.operator_proposals.pending()
+            for proposal in self.operator_proposals.all():
+                self._audit_expired_operator_proposal(proposal)
+            for proposal in proposals:
+                if proposal.state is ProposalState.CREATED:
+                    self.operator_proposals.transition(proposal, ProposalState.PRESENTED)
+                    self._append_operator_event("OPERATOR_PROPOSAL_PRESENTED", proposal)
+            return {
+                "schema_version": "rosclaw.operator.pending-list.v1",
+                "proposals": [proposal.operator_dict() for proposal in proposals],
+                "count": len(proposals),
+            }
 
     def register_operator_enrollment(
         self,
@@ -566,7 +712,7 @@ class DaemonControlPlane:
             canonical_args_hash=proposal.action_intent_hash,
             issued_at=_iso(proposal.created_at) or "",
             expires_at=_iso(proposal.expires_at) or "",
-            daemon_instance_id=self._instance_id,
+            daemon_instance_id=proposal.daemon_instance_id,
             agent_request_id=proposal.client_reference.get("agent_request_id", ""),
             mission_id=proposal.client_reference.get("mission_id", ""),
         )
@@ -588,7 +734,13 @@ class DaemonControlPlane:
                 "PROPOSAL_NOT_PENDING",
                 f"Proposal is no longer pending ({proposal.state.value})",
             )
-        return {"challenge": self._operator_challenge_for(proposal).payload()}
+        return {
+            "challenge": self._operator_challenge_for(proposal).payload(),
+            "action_timing": {
+                "deadline_at": _iso(proposal.action.deadline_at),
+                "verification_timeout_sec": proposal.action.verification_policy.timeout_sec,
+            },
+        }
 
     def _require_operator_reader(self, peer: PeerCredentials, operation: str) -> None:
         """daemon 管理员或已登记且 active 的 operator UID（P0-4.1）。"""
@@ -664,31 +816,23 @@ class DaemonControlPlane:
             )
         with self._operator_decision_lock:
             try:
-                proposal = self.operator_proposals.get(request_id)
+                proposal = self.operator_proposals.get(request_id, now=utc_now())
             except OperatorProposalError as exc:
+                recorded = self._recorded_operator_decision(request_id)
+                if recorded is not None:
+                    return self._repeat_operator_decision(
+                        recorded,
+                        parsed_proof,
+                        normalized_principal,
+                        normalized_channel,
+                        normalized_reason,
+                        peer,
+                    )
                 raise ControlPlaneError(exc.code, exc.message) from exc
             if proposal.daemon_instance_id != self._instance_id:
                 raise ControlPlaneError(
                     "PROPOSAL_DAEMON_GENERATION_MISMATCH",
                     "Proposal belongs to a previous daemon generation",
-                )
-            if proposal.state in {ProposalState.SUBMITTED, ProposalState.TERMINAL}:
-                if normalized_decision is not OperatorDecision.ACCEPT:
-                    raise ControlPlaneError(
-                        "PROPOSAL_ALREADY_DECIDED", "Accepted proposal cannot be declined"
-                    )
-                self._synchronize_operator_proposal(proposal)
-                return self._operator_submission_result(proposal)
-            if proposal.state is ProposalState.DECLINED:
-                if normalized_decision is OperatorDecision.DECLINE:
-                    return self._operator_submission_result(proposal)
-                raise ControlPlaneError(
-                    "PROPOSAL_ALREADY_DECIDED", "Declined proposal cannot be accepted"
-                )
-            if proposal.state not in {ProposalState.CREATED, ProposalState.PRESENTED}:
-                raise ControlPlaneError(
-                    "PROPOSAL_NOT_PENDING",
-                    f"Proposal is no longer pending ({proposal.state.value})",
                 )
             # P0-3/P0-6：proof 的 challenge 必须与 daemon 持有的 proposal
             # 逐字段一致（含同一个 challenge_nonce）。
@@ -712,6 +856,28 @@ class DaemonControlPlane:
                     "PROPOSAL_CHALLENGE_MISMATCH",
                     "Operator challenge does not match the live proposal",
                 )
+            if proposal.state in {
+                ProposalState.SUBMITTED,
+                ProposalState.TERMINAL,
+                ProposalState.DECLINED,
+            }:
+                self._synchronize_operator_proposal(proposal)
+                return self._repeat_operator_decision(
+                    self._recorded_operator_decision(request_id),
+                    parsed_proof,
+                    normalized_principal,
+                    normalized_channel,
+                    normalized_reason,
+                    peer,
+                )
+            if proposal.state is ProposalState.EXPIRED:
+                self._audit_expired_operator_proposal(proposal)
+                raise ControlPlaneError("PROPOSAL_EXPIRED", "Operator proposal has expired")
+            if proposal.state not in {ProposalState.CREATED, ProposalState.PRESENTED}:
+                raise ControlPlaneError(
+                    "PROPOSAL_NOT_PENDING",
+                    f"Proposal is no longer pending ({proposal.state.value})",
+                )
             self._require_decided_within_window(parsed_proof, proposal)
             if action_intent_hash(proposal.action) != proposal.action_intent_hash:
                 self._invalidate_operator_proposal(
@@ -730,7 +896,7 @@ class DaemonControlPlane:
                     decision_reason=normalized_reason,
                 )
                 self._append_operator_event("OPERATOR_PROPOSAL_DECLINED", proposal)
-                receipt = self._finalize_decision(proposal, parsed_proof, normalized_principal)
+                receipt = self._finalize_decline(proposal, parsed_proof, normalized_principal, peer)
                 result = self._operator_submission_result(proposal)
                 result["decision_receipt"] = receipt.to_dict()
                 return result
@@ -756,7 +922,7 @@ class DaemonControlPlane:
                 )
                 self._append_operator_event("OPERATOR_PROPOSAL_ACCEPTED", proposal)
                 with self._lock:
-                    armed = self._supervision_state is SupervisionState.ARMED
+                    armed = self._effective_supervision_state() is SupervisionState.ARMED
                 if not armed:
                     # P0-4：内部 arm——外部 peer 不再冒充 daemon。
                     self._arm_after_operator_decision(
@@ -767,10 +933,7 @@ class DaemonControlPlane:
                     proposal.action,
                     principal_id=normalized_principal,
                     target_peer_uid=proposal.origin_peer.uid,
-                    expires_in_sec=min(
-                        60.0,
-                        max(1.0, (proposal.expires_at - utc_now()).total_seconds()),
-                    ),
+                    authorization_expires_at=proposal.expires_at,
                     reason=normalized_reason,
                     approval_context={
                         "proposal_request_id": proposal.request_id,
@@ -793,15 +956,11 @@ class DaemonControlPlane:
                     raise ControlPlaneError(
                         "PERMIT_INJECTION_FAILED", "rosclawd produced no authorized action"
                     )
-                ticket = self.request_action(
+                receipt = self._sign_operator_receipt(proposal, parsed_proof, normalized_principal)
+                ticket = self._request_action(
                     ActionEnvelope.from_dict(authorized),
                     proposal.origin_peer,
-                )
-                self.operator_proposals.transition(proposal, ProposalState.SUBMITTED)
-                self._append_operator_event(
-                    "OPERATOR_PROPOSAL_SUBMITTED",
-                    proposal,
-                    extra={"action_id": proposal.action.action_id},
+                    admission=_OperatorAdmission(proposal, parsed_proof, receipt, peer.uid),
                 )
             except Exception as exc:
                 dispatch_may_have_started = proposal.state is ProposalState.SUBMITTED
@@ -827,11 +986,167 @@ class DaemonControlPlane:
                     "PROPOSAL_SUBMISSION_FAILED",
                     "Accepted proposal could not be submitted",
                 ) from exc
-            receipt = self._finalize_decision(proposal, parsed_proof, normalized_principal)
             result = self._operator_submission_result(proposal)
             result["action"] = ticket
             result["decision_receipt"] = receipt.to_dict()
             return result
+
+    def _repeat_operator_decision(
+        self,
+        recorded: tuple[OperatorProposal, dict[str, Any]] | None,
+        proof: OperatorDecisionProofV1,
+        principal: str,
+        channel: str,
+        reason: str,
+        peer: PeerCredentials,
+    ) -> dict[str, Any]:
+        if recorded is None:
+            raise ControlPlaneError(
+                "DECISION_OUTCOME_UNKNOWN",
+                "Decision receipt unavailable. Reconcile the original action.",
+            )
+        proposal, details = recorded
+        receipt = proposal.decision_receipt or {}
+        if proof.challenge != self._operator_challenge_for(proposal):
+            raise ControlPlaneError(
+                "OPERATOR_PROOF_CHALLENGE_MISMATCH",
+                "proof challenge does not match the recorded proposal",
+            )
+        expected = {
+            "decision": proof.decision,
+            "operator_enrollment_id": proof.enrollment_id,
+            "operator_principal": principal,
+            "human_confirmation_method": proof.human_confirmation_method,
+            "decided_at": proof.decided_at,
+        }
+        if (
+            any(receipt.get(key) != value for key, value in expected.items())
+            or (channel, reason) != (proposal.decision_channel, proposal.decision_reason)
+            or details.get("operator_uid", peer.uid) != peer.uid
+            or details.get("operator_proof", proof.to_dict()) != proof.to_dict()
+        ):
+            raise ControlPlaneError(
+                "PROPOSAL_ALREADY_DECIDED",
+                "The completed proposal is bound to a different operator decision.",
+            )
+        return {**self._operator_submission_result(proposal), "decision_receipt": dict(receipt)}
+
+    def _recorded_operator_decision(
+        self, request_id: str
+    ) -> tuple[OperatorProposal, dict[str, Any]] | None:
+        """Project a signed decision from authenticated ledger history."""
+        if self.ledger is None:
+            return None
+        try:
+            events = self.ledger.events(entity_kind="OPERATOR_PROPOSAL", entity_id=request_id)
+            issued = [
+                event for event in events if event.event_type == "OPERATOR_DECISION_RECEIPT_ISSUED"
+            ]
+            if not issued:
+                return None
+            if len(issued) != 1 or events[0].event_type != "OPERATOR_PROPOSAL_CREATED":
+                raise ValueError("operator decision has inconsistent ledger transitions")
+            created = events[0].payload
+            original = created["proposal"]
+            details = issued[0].payload
+            receipt = DecisionReceiptV1.from_dict(details["decision_receipt"])
+            proposal = OperatorProposal(
+                request_id=original["request_id"],
+                action=ActionEnvelope.from_dict(created["action"]),
+                action_intent_hash=original["action_intent_hash"],
+                display=original["display"],
+                origin_peer=PeerCredentials(
+                    pid=original["origin"]["pid"], uid=original["origin"]["uid"], gid=0
+                ),
+                created_at=_parse_persisted_time(original["created_at"], "created_at"),
+                expires_at=_parse_persisted_time(original["expires_at"], "expires_at"),
+                challenge_nonce=original["challenge_nonce"],
+                daemon_instance_id=original["daemon_instance_id"],
+                state=ProposalState(details["state"]),
+                operator_principal=details["operator_principal"],
+                decision_channel=details["decision_channel"],
+                decision_reason=details["decision_reason"],
+                decided_at=_parse_persisted_time(details["decided_at"], "decided_at"),
+                client_reference=original["client_reference"],
+                decision_receipt=receipt.to_dict(),
+            )
+            challenge = self._operator_challenge_for(proposal).payload()
+            bound_fields = (
+                "proposal_id",
+                "challenge_nonce",
+                "display_hash",
+                "execution_mode",
+                "capability_id",
+                "canonical_args_hash",
+                "expires_at",
+                "daemon_instance_id",
+                "agent_request_id",
+                "mission_id",
+            )
+            if (
+                proposal.request_id != request_id
+                or receipt.daemon_key_id != self._daemon_identity.key_id
+                or not receipt.verify_signature(self._daemon_identity.public_key_pem)
+                or receipt.operator_principal != proposal.operator_principal
+                or action_intent_hash(proposal.action) != proposal.action_intent_hash
+                or details.get("action_id") != proposal.action.action_id
+                or details.get("daemon_instance_id") != proposal.daemon_instance_id
+                or any(getattr(receipt, key) != challenge[key] for key in bound_fields)
+            ):
+                raise ValueError("operator decision does not match its original proposal")
+            if receipt.decision == OperatorDecision.ACCEPT.value:
+                self._bind_recorded_operator_action(proposal, events, details)
+            elif (
+                receipt.decision != OperatorDecision.DECLINE.value
+                or proposal.state is not ProposalState.DECLINED
+            ):
+                raise ValueError("operator decision does not match the final proposal state")
+            for event in events:
+                state = event.payload.get("state", ProposalState.CREATED.value)
+                if not proposal.transitions or proposal.transitions[-1]["state"] != state:
+                    proposal.transitions.append({"state": state, "at": event.created_at})
+            return proposal, details
+        except (KeyError, TypeError, ValueError, LedgerError) as exc:
+            with self._lock:
+                self._mark_ledger_failure_locked(exc)
+            raise ControlPlaneError(
+                "LEDGER_UNAVAILABLE", "rosclawd could not verify the historical operator decision"
+            ) from exc
+
+    def _bind_recorded_operator_action(
+        self, proposal: OperatorProposal, events: list[LedgerEvent], details: dict[str, Any]
+    ) -> None:
+        if proposal.state not in {ProposalState.SUBMITTED, ProposalState.TERMINAL} or not any(
+            event.event_type == "OPERATOR_PROPOSAL_SUBMITTED" for event in events
+        ):
+            raise ValueError("operator decision has no matching durable action admission")
+        with self._lock:
+            action_id = proposal.action.action_id
+            job = self._load_persisted_job(action_id)
+            if (
+                job is None
+                or not _same_operator_action(job.action, proposal.action)
+                or job.peer.uid != proposal.origin_peer.uid
+                or job.operator_proposal_id not in {None, proposal.request_id}
+                or job.action.authorization.principal_id != proposal.operator_principal
+                or not job.action.authorization.approval_id
+            ):
+                raise ValueError("operator decision is not bound to its original action")
+            if "operator_proof" in details:
+                assert self.ledger is not None
+                permit_events = self.ledger.events(
+                    entity_kind="PERMIT", entity_id=job.action.authorization.approval_id
+                )
+                if job.operator_proposal_id != proposal.request_id or not any(
+                    event.event_type == "PERMIT_CONSUMED"
+                    and event.payload.get("action_id") == action_id
+                    and event.payload.get("peer_uid") == proposal.origin_peer.uid
+                    and event.payload.get("action_intent_hash") == proposal.action_intent_hash
+                    for event in permit_events
+                ):
+                    raise ValueError("operator decision has no matching durable permit consumption")
+            if job.state in {"FINISHED", "CANCELLED"}:
+                proposal.state = ProposalState.TERMINAL
 
     def _require_decided_within_window(
         self, proof: OperatorDecisionProofV1, proposal: OperatorProposal
@@ -849,23 +1164,48 @@ class DaemonControlPlane:
             raise ControlPlaneError(
                 "INVALID_OPERATOR_PROOF", "decided_at predates the challenge (clock replay?)"
             )
-        if decided > proposal.expires_at:
+        if decided >= proposal.expires_at or utc_now() >= proposal.expires_at:
             raise ControlPlaneError(
                 "PROPOSAL_EXPIRED", "decision was made after the proposal expired"
             )
 
-    def _finalize_decision(
+    def _finalize_decline(
         self,
         proposal: OperatorProposal,
         proof: OperatorDecisionProofV1,
         principal: str,
+        peer: PeerCredentials,
     ) -> DecisionReceiptV1:
         """焚毁 nonce（持久化、跨重启防重放）并签发 DecisionReceiptV1。"""
         try:
             self._operator_registry.burn_nonce(proposal.challenge_nonce)
         except RegistryError as exc:
             raise ControlPlaneError(exc.code, exc.message) from exc
-        receipt = DecisionReceiptV1(
+        receipt = self._sign_operator_receipt(proposal, proof, principal)
+        self._append_operator_event(
+            "OPERATOR_DECISION_RECEIPT_ISSUED",
+            proposal,
+            extra=self._operator_receipt_details(proof, receipt, peer.uid),
+        )
+        proposal.decision_receipt = receipt.to_dict()
+        return receipt
+
+    @staticmethod
+    def _operator_receipt_details(
+        proof: OperatorDecisionProofV1, receipt: DecisionReceiptV1, operator_uid: int
+    ) -> dict[str, Any]:
+        return {
+            "receipt_id": receipt.receipt_id,
+            "decision": proof.decision,
+            "decision_receipt": receipt.to_dict(),
+            "operator_proof": proof.to_dict(),
+            "operator_uid": operator_uid,
+        }
+
+    def _sign_operator_receipt(
+        self, proposal: OperatorProposal, proof: OperatorDecisionProofV1, principal: str
+    ) -> DecisionReceiptV1:
+        return DecisionReceiptV1(
             proposal_id=proposal.request_id,
             decision=proof.decision,
             operator_enrollment_id=proof.enrollment_id,
@@ -874,7 +1214,7 @@ class DaemonControlPlane:
             challenge_nonce=proposal.challenge_nonce,
             decided_at=proof.decided_at,
             expires_at=_iso(proposal.expires_at) or "",
-            daemon_instance_id=self._instance_id,
+            daemon_instance_id=proposal.daemon_instance_id,
             daemon_key_id=self._daemon_identity.key_id,
             agent_request_id=proposal.client_reference.get("agent_request_id", ""),
             mission_id=proposal.client_reference.get("mission_id", ""),
@@ -883,13 +1223,6 @@ class DaemonControlPlane:
             canonical_args_hash=proposal.action_intent_hash,
             display_hash=self._proposal_display_hash(proposal),
         ).sign(self._daemon_identity.private_key)
-        proposal.decision_receipt = receipt.to_dict()
-        self._append_operator_event(
-            "OPERATOR_DECISION_RECEIPT_ISSUED",
-            proposal,
-            extra={"receipt_id": receipt.receipt_id, "decision": proof.decision},
-        )
-        return receipt
 
     def heartbeat_session(self, session_id: str, peer: PeerCredentials) -> dict[str, Any]:
         self._require_running()
@@ -899,6 +1232,14 @@ class DaemonControlPlane:
             self._propagate_expired_session(session_id, peer, exc)
             raise ControlPlaneError(exc.code, exc.message) from exc
         return {"session": session.to_dict()}
+
+    def _propagate_expired_session(
+        self, session_id: str, peer: PeerCredentials, error: SessionError
+    ) -> None:
+        if error.code == "SESSION_EXPIRED":
+            with contextlib.suppress(SessionError):
+                expired = self.sessions.get_session(session_id, peer)
+                self._handle_lost_session(expired)
 
     def close_session(
         self,
@@ -944,19 +1285,24 @@ class DaemonControlPlane:
                         "ACTION_SESSION_MISMATCH",
                         "Action lease belongs to a different Agent Session",
                     )
-                if job.state not in {"QUEUED", "RUNNING"} or job.terminal_override is not None:
-                    raise ControlPlaneError("ACTION_NOT_ACTIVE", "Action lease is no longer active")
-                now = utc_now()
-                monotonic_now = time.monotonic()
-                if job.action.deadline_at is not None and now >= job.action.deadline_at:
-                    raise ControlPlaneError("ACTION_DEADLINE_EXPIRED", "Action deadline has passed")
-                if monotonic_now >= job.lease_expires_monotonic:
-                    raise ControlPlaneError("ACTION_LEASE_EXPIRED", "Action lease has expired")
-                session_peer = job.peer if peer.uid == os.geteuid() else peer
-                self.sessions.heartbeat(session_id, session_peer)
-                job.last_lease_renewed_at = now
-                job.lease_expires_at = now + timedelta(milliseconds=job.action.lease_ttl_ms)
-                job.lease_expires_monotonic = monotonic_now + job.action.lease_ttl_ms / 1000.0
+                with self._safety_lock:
+                    if job.state not in {"QUEUED", "RUNNING"} or job.terminal_override is not None:
+                        raise ControlPlaneError(
+                            "ACTION_NOT_ACTIVE", "Action lease is no longer active"
+                        )
+                    now = utc_now()
+                    monotonic_now = time.monotonic()
+                    if job.action.deadline_at is not None and now >= job.action.deadline_at:
+                        raise ControlPlaneError(
+                            "ACTION_DEADLINE_EXPIRED", "Action deadline has passed"
+                        )
+                    if monotonic_now >= job.lease_expires_monotonic:
+                        raise ControlPlaneError("ACTION_LEASE_EXPIRED", "Action lease has expired")
+                    session_peer = job.peer if peer.uid == os.geteuid() else peer
+                    self.sessions.heartbeat(session_id, session_peer)
+                    job.last_lease_renewed_at = now
+                    job.lease_expires_at = now + timedelta(milliseconds=job.action.lease_ttl_ms)
+                    job.lease_expires_monotonic = monotonic_now + job.action.lease_ttl_ms / 1000.0
                 lease = job.to_dict()["action_lease"]
         except SessionError as exc:
             self._propagate_expired_session(session_id, session_peer, exc)
@@ -985,23 +1331,25 @@ class DaemonControlPlane:
 
     def _arm_core(self, reason: str, peer: PeerCredentials) -> dict[str, Any]:
         normalized = self._reason(reason, "arm reason")
-        with self._lock:
+        with self._lock, self._safety_lock:
             if self._recovery_required:
                 raise ControlPlaneError(
                     "RECOVERY_REVIEW_REQUIRED",
                     "Interrupted REAL work must be reviewed before arming",
                 )
-            if bool(getattr(self.runtime, "emergency_stop_latched", False)):
+            if self._stop_requested.is_set() or bool(
+                getattr(self.runtime, "emergency_stop_latched", False)
+            ):
                 raise ControlPlaneError(
                     "EMERGENCY_STOP_LATCHED",
                     "Restart rosclawd and complete preflight before re-arming",
                 )
-            if not self._running or self._closed:
+            if not self._running or self._shutdown_requested.is_set():
                 raise ControlPlaneError("DAEMON_STOPPING", "rosclawd is not running")
             self._supervision_state = SupervisionState.ARMED
         self._append_supervision_event("RUNTIME_ARMED", normalized, peer)
         return {
-            "supervision_state": self._supervision_state.value,
+            "supervision_state": self._effective_supervision_state().value,
             "reason": normalized,
             "daemon_instance_id": self._instance_id,
         }
@@ -1036,7 +1384,7 @@ class DaemonControlPlane:
         *,
         principal_id: str,
         target_peer_uid: int,
-        expires_in_sec: float,
+        authorization_expires_at: datetime,
         reason: str,
         approval_context: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
@@ -1049,7 +1397,8 @@ class DaemonControlPlane:
             action,
             principal_id=principal_id,
             target_peer_uid=target_peer_uid,
-            expires_in_sec=expires_in_sec,
+            expires_in_sec=60.0,
+            authorization_expires_at=authorization_expires_at,
             reason=reason,
             operator_peer=daemon_self,
             approval_context=context,
@@ -1065,6 +1414,7 @@ class DaemonControlPlane:
         reason: str,
         operator_peer: PeerCredentials,
         approval_context: dict[str, Any] | None = None,
+        authorization_expires_at: datetime | None = None,
     ) -> dict[str, Any]:
         self._require_running()
         normalized_reason = self._reason(reason, "permit reason")
@@ -1132,8 +1482,14 @@ class DaemonControlPlane:
                 "Action deadline expired before operator permit issuance",
             )
         expires_at = min(now + timedelta(seconds=permit_ttl), deadline)
+        if authorization_expires_at is not None:
+            if now >= authorization_expires_at:
+                raise ControlPlaneError("PROPOSAL_EXPIRED", "Operator proposal has expired")
+            expires_at = min(expires_at, authorization_expires_at)
         expected_executor = f"{action.capability_id}:{ExecutionMode.REAL.value}"
         with self._lock:
+            if self._shutdown_requested.is_set():
+                raise ControlPlaneError("DAEMON_STOPPING", "rosclawd is not running")
             if self._supervision_state is not SupervisionState.ARMED:
                 raise ControlPlaneError(
                     "RUNTIME_DISARMED",
@@ -1149,7 +1505,9 @@ class DaemonControlPlane:
                     "LEDGER_UNAVAILABLE",
                     "rosclawd durable ledger failed; no REAL permit can be issued",
                 )
-            if bool(getattr(self.runtime, "emergency_stop_latched", False)):
+            if self._stop_requested.is_set() or bool(
+                getattr(self.runtime, "emergency_stop_latched", False)
+            ):
                 raise ControlPlaneError(
                     "EMERGENCY_STOP_LATCHED",
                     "Restart rosclawd and complete preflight before permit issuance",
@@ -1288,7 +1646,28 @@ class DaemonControlPlane:
                 "PROPOSAL_LEDGER_REQUIRED",
                 "Operator proposal transitions require the durable daemon ledger",
             )
-        payload = {
+        entry = self._operator_event(event_type, proposal, extra=extra)
+        try:
+            self.ledger.append(
+                entry.event_type,
+                entity_kind=entry.entity_kind,
+                entity_id=entry.entity_id,
+                payload=entry.payload,
+            )
+            proposal.audited_transition_count = len(proposal.transitions)
+        except Exception as exc:  # noqa: BLE001
+            with self._lock:
+                self._mark_ledger_failure_locked(exc)
+            raise ControlPlaneError(
+                "LEDGER_UNAVAILABLE",
+                "rosclawd could not durably record the operator proposal transition",
+            ) from exc
+
+    @staticmethod
+    def _operator_event(
+        event_type: str, proposal: OperatorProposal, *, extra: dict[str, Any] | None = None
+    ) -> LedgerEntry:
+        payload: dict[str, Any] = {
             "request_id": proposal.request_id,
             "action_id": proposal.action.action_id,
             "action_intent_hash": proposal.action_intent_hash,
@@ -1301,21 +1680,7 @@ class DaemonControlPlane:
         }
         if extra:
             payload.update(extra)
-        try:
-            self.ledger.append(
-                event_type,
-                entity_kind="OPERATOR_PROPOSAL",
-                entity_id=proposal.request_id,
-                payload=payload,
-            )
-            proposal.audited_transition_count = len(proposal.transitions)
-        except Exception as exc:  # noqa: BLE001
-            with self._lock:
-                self._mark_ledger_failure_locked(exc)
-            raise ControlPlaneError(
-                "LEDGER_UNAVAILABLE",
-                "rosclawd could not durably record the operator proposal transition",
-            ) from exc
+        return LedgerEntry(event_type, "OPERATOR_PROPOSAL", proposal.request_id, payload)
 
     def _audit_expired_operator_proposal(self, proposal: OperatorProposal) -> None:
         if proposal.state is ProposalState.EXPIRED and proposal.audited_transition_count < len(
@@ -1388,12 +1753,12 @@ class DaemonControlPlane:
 
     def _disarm_core(self, reason: str, peer: PeerCredentials) -> dict[str, Any]:
         normalized = self._reason(reason, "disarm reason")
-        stop_receipt = self._request_safety_stop(f"runtime disarmed: {normalized}")
-        with self._lock:
-            self._supervision_state = SupervisionState.ESTOPPED
+        stop_receipt = self._request_safety_stop(
+            f"runtime disarmed: {normalized}", source="rosclawd.disarm"
+        )
         self._append_supervision_event("RUNTIME_DISARMED", normalized, peer)
         return {
-            "supervision_state": self._supervision_state.value,
+            "supervision_state": self._effective_supervision_state().value,
             "reason": normalized,
             "stop_receipt": stop_receipt,
         }
@@ -1420,13 +1785,21 @@ class DaemonControlPlane:
     ) -> dict[str, Any]:
         self._require_daemon_uid(peer, f"{operation} Adapter workers")
         self._require_running()
+        stop_receipt = None
         try:
             if operation == "start":
                 status = self.workers.start_worker(worker_id)
-            elif operation == "stop":
-                status = self.workers.stop_worker(worker_id)
-            elif operation == "restart":
-                status = self.workers.restart_worker(worker_id)
+            elif operation in {"stop", "restart"}:
+                if self.workers.get_status(worker_id)["connection_id"] is not None:
+                    stop_receipt = self._stop_for_worker_change(
+                        worker_id,
+                        reason=f"Operator requested {operation} of Adapter worker {worker_id}",
+                        source=f"rosclawd.worker_{operation}",
+                    )
+                if operation == "stop":
+                    status = self.workers.stop_worker(worker_id)
+                else:
+                    status = self.workers.restart_worker(worker_id)
             else:
                 raise ControlPlaneError(
                     "INVALID_WORKER_OPERATION",
@@ -1434,6 +1807,8 @@ class DaemonControlPlane:
                 )
         except WorkerError as exc:
             raise ControlPlaneError(exc.code, exc.message) from exc
+        if stop_receipt is not None:
+            return {"worker": status, "stop_receipt": stop_receipt}
         return {"worker": status}
 
     def request_action(
@@ -1442,7 +1817,17 @@ class DaemonControlPlane:
         peer: PeerCredentials,
     ) -> dict[str, Any]:
         """Idempotently enqueue an action without executing on the socket thread."""
+        return self._request_action(action, peer)
 
+    def _request_action(
+        self,
+        action: ActionEnvelope,
+        peer: PeerCredentials,
+        *,
+        admission: _OperatorAdmission | None = None,
+    ) -> dict[str, Any]:
+        if self._shutdown_requested.is_set():
+            raise ControlPlaneError("DAEMON_STOPPING", "rosclawd is not accepting actions")
         if len(action.action_id) > 256 or any(
             ord(character) < 0x20 for character in action.action_id
         ):
@@ -1461,14 +1846,14 @@ class DaemonControlPlane:
         except SessionError as exc:
             raise ControlPlaneError(exc.code, exc.message) from exc
         with self._lock:
-            if not self._running or self._closed:
+            if not self._running or self._shutdown_requested.is_set():
                 raise ControlPlaneError("DAEMON_STOPPING", "rosclawd is not accepting actions")
             existing = self._jobs.get(action.action_id) or self._load_persisted_job(
                 action.action_id
             )
             if existing is not None:
                 self._require_job_owner(existing, peer)
-                if existing.action.to_dict() != action.to_dict():
+                if admission is not None or existing.action.to_dict() != action.to_dict():
                     raise ControlPlaneError(
                         "ACTION_ID_CONFLICT",
                         (
@@ -1477,6 +1862,10 @@ class DaemonControlPlane:
                         ),
                     )
                 return existing.to_dict()
+            if admission is not None and self._stop_requested.is_set():
+                raise ControlPlaneError(
+                    "EMERGENCY_STOP_LATCHED", "Emergency stop latched before action admission"
+                )
             if action.deadline_at is None or utc_now() >= action.deadline_at:
                 raise ControlPlaneError(
                     "ACTION_DEADLINE_EXPIRED",
@@ -1514,26 +1903,10 @@ class DaemonControlPlane:
                     last_lease_renewed_at=now,
                     lease_expires_at=now + timedelta(milliseconds=action.lease_ttl_ms),
                     lease_expires_monotonic=time.monotonic() + action.lease_ttl_ms / 1000.0,
+                    operator_proposal_id=admission.proposal.request_id if admission else None,
                 )
                 if self.ledger is not None:
-                    try:
-                        self.ledger.append(
-                            "ACTION_SUBMITTED",
-                            entity_kind="ACTION",
-                            entity_id=action.action_id,
-                            payload={
-                                "action": action.to_dict(),
-                                "peer": peer.to_dict(),
-                                "submitted_at": _iso(job.submitted_at),
-                                "action_lease": job.to_dict()["action_lease"],
-                            },
-                        )
-                    except Exception as exc:  # noqa: BLE001
-                        self._mark_ledger_failure_locked(exc)
-                        raise ControlPlaneError(
-                            "LEDGER_UNAVAILABLE",
-                            "rosclawd could not durably record the action submission",
-                        ) from exc
+                    self._persist_action_submission(job, admission)
                 self._jobs[action.action_id] = job
             except Exception:
                 self._jobs.pop(action.action_id, None)
@@ -1569,10 +1942,66 @@ class DaemonControlPlane:
             )
             return job.to_dict()
 
+    def _persist_action_submission(
+        self, job: _ActionJob, admission: _OperatorAdmission | None
+    ) -> None:
+        assert self.ledger is not None
+        action = job.action
+        payload = {
+            "action": action.to_dict(),
+            "peer": job.peer.to_dict(),
+            "submitted_at": _iso(job.submitted_at),
+            "action_lease": job.to_dict()["action_lease"],
+        }
+        try:
+            if admission is None:
+                self.ledger.append(
+                    "ACTION_SUBMITTED",
+                    entity_kind="ACTION",
+                    entity_id=action.action_id,
+                    payload=payload,
+                )
+                return
+            proposal = admission.proposal
+            if utc_now() >= proposal.expires_at:
+                raise LedgerDeadlineError("authorization expired before durable action admission")
+            payload["operator_proposal_id"] = proposal.request_id
+            submitted = {"state": ProposalState.SUBMITTED.value}
+            receipt_details = self._operator_receipt_details(
+                admission.proof, admission.receipt, admission.operator_uid
+            )
+            events = (
+                LedgerEntry("ACTION_SUBMITTED", "ACTION", action.action_id, payload),
+                self._operator_event("OPERATOR_PROPOSAL_SUBMITTED", proposal, extra=submitted),
+                self._operator_event(
+                    "OPERATOR_DECISION_RECEIPT_ISSUED",
+                    proposal,
+                    extra={**submitted, **receipt_details},
+                ),
+            )
+            decision = self.permits.authorize(
+                action, job.peer, admission_events=events, admission_expires_at=proposal.expires_at
+            )
+        except LedgerDeadlineError as exc:
+            raise ControlPlaneError("PROPOSAL_EXPIRED", str(exc)) from exc
+        except Exception as exc:  # noqa: BLE001
+            self._mark_ledger_failure_locked(exc)
+            raise ControlPlaneError(
+                "LEDGER_UNAVAILABLE",
+                "rosclawd could not durably record the action submission",
+            ) from exc
+        if not decision.allowed:
+            raise ControlPlaneError(decision.code, decision.message)
+        self.operator_proposals.transition(proposal, ProposalState.SUBMITTED)
+        proposal.decision_receipt = admission.receipt.to_dict()
+        proposal.audited_transition_count = len(proposal.transitions)
+
     def get_action_status(
         self,
         action_id: str,
         peer: PeerCredentials | None = None,
+        *,
+        expected: ActionEnvelope | None = None,
     ) -> dict[str, Any]:
         with self._lock:
             job = self._jobs.get(action_id) or self._load_persisted_job(action_id)
@@ -1582,6 +2011,11 @@ class DaemonControlPlane:
                     f"No rosclawd action exists with id {action_id!r}",
                 )
             self._require_job_owner(job, peer)
+            if expected is not None and job.action.to_dict() != expected.to_dict():
+                raise ControlPlaneError(
+                    "ACTION_ID_CONFLICT",
+                    f"Action {action_id!r} is already bound to a different immutable request.",
+                )
             return job.to_dict()
 
     def get_execution_receipt(
@@ -1603,7 +2037,7 @@ class DaemonControlPlane:
         action_id: str,
         peer: PeerCredentials | None = None,
     ) -> dict[str, Any]:
-        """Cancel only work that has not started; never claim an active robot stopped."""
+        """Cancel queued work or request a scoped cancellation from an active executor."""
 
         with self._lock:
             job = self._jobs.get(action_id) or self._load_persisted_job(action_id)
@@ -1621,7 +2055,8 @@ class DaemonControlPlane:
                     "message": "Action is already terminal.",
                 }
             future = job.future
-            if job.state == "QUEUED" and future is not None and future.cancel():
+            if job.state == "QUEUED" and future is not None:
+                future.cancel()
                 receipt = self.runtime.action_gateway.reject(
                     job.action,
                     code="ACTION_CANCELLED_BEFORE_DISPATCH",
@@ -1648,6 +2083,34 @@ class DaemonControlPlane:
                     "state": job.state,
                     "receipt": job.receipt,
                 }
+            if job.state == "RUNNING" and job.terminal_override is None:
+                if not job.cancel_requested and self.runtime.action_gateway.request_executor_cancel(
+                    job.action
+                ):
+                    job.cancel_requested = True
+                    if self.ledger is not None:
+                        try:
+                            self.ledger.append(
+                                "ACTION_CANCEL_REQUESTED",
+                                entity_kind="ACTION",
+                                entity_id=action_id,
+                                payload={},
+                            )
+                        except Exception as exc:  # noqa: BLE001
+                            self._mark_ledger_failure_locked(exc)
+                            raise ControlPlaneError(
+                                "LEDGER_UNAVAILABLE",
+                                "rosclawd could not record the active cancellation request.",
+                            ) from exc
+                if job.cancel_requested:
+                    return {
+                        "action_id": action_id,
+                        "cancel_requested": True,
+                        "cancelled": False,
+                        "state": job.state,
+                        "physical_stop_observed": False,
+                        "message": "Cancellation requested. Read the terminal receipt for evidence.",
+                    }
             return {
                 "action_id": action_id,
                 "cancelled": False,
@@ -1669,26 +2132,64 @@ class DaemonControlPlane:
     ) -> dict[str, Any]:
         """Call the Runtime stop path directly, independent of the action queue."""
 
-        with self._lock:
-            self._emergency_stop_requests += 1
-            self._supervision_state = SupervisionState.ESTOPPED
         authenticated_source = f"rosclawd.peer.uid{peer.uid}.pid{peer.pid}/{source[:128]}"
+        self._note_stop_requested()
         receipt = self.runtime.request_emergency_stop(
             reason,
             source=authenticated_source,
             timeout_sec=timeout_sec,
         )
-        if isinstance(receipt, dict):
-            payload = dict(receipt)
-        elif hasattr(receipt, "to_dict"):
-            payload = receipt.to_dict()
-        else:
-            raise ControlPlaneError(
-                "INVALID_ESTOP_RECEIPT",
-                "Runtime returned an invalid emergency-stop receipt",
-            )
+        payload = self._stop_payload(receipt)
         payload["authenticated_peer"] = peer.to_dict()
         payload["requested_source"] = source
+        return self._record_stop_receipt(payload, authenticated_source)
+
+    def _note_stop_requested(self) -> None:
+        with self._safety_lock:
+            self._stop_requested.set()
+            self._emergency_stop_requests += 1
+
+    def _effective_supervision_state(self) -> SupervisionState:
+        if self._shutdown_requested.is_set():
+            return SupervisionState.STOPPING
+        if self._stop_requested.is_set():
+            return SupervisionState.ESTOPPED
+        return self._supervision_state
+
+    @staticmethod
+    def _stop_payload(receipt: Any) -> dict[str, Any]:
+        if isinstance(receipt, dict):
+            return dict(receipt)
+        if hasattr(receipt, "to_dict"):
+            return dict(receipt.to_dict())
+        raise ControlPlaneError(
+            "INVALID_ESTOP_RECEIPT", "Runtime returned an invalid emergency-stop receipt"
+        )
+
+    def _record_stop_receipt(self, receipt: dict[str, Any], source: str) -> dict[str, Any]:
+        payload = {
+            **receipt,
+            "request_id": receipt.get("request_id") or f"estop_{uuid.uuid4().hex}",
+            "source": source,
+        }
+        ledger_recorded = False
+        if self.ledger is not None:
+            try:
+                self.ledger.append(
+                    "EMERGENCY_STOP_RECEIPT",
+                    entity_kind="EMERGENCY_STOP",
+                    entity_id=str(payload["request_id"]),
+                    payload={
+                        "source": source,
+                        "daemon_instance_id": self._instance_id,
+                        "receipt": payload,
+                    },
+                )
+                ledger_recorded = True
+            except Exception as exc:  # noqa: BLE001 — preserve the returned stop evidence
+                with self._lock:
+                    self._mark_ledger_failure_locked(exc)
+        payload["ledger_recorded"] = ledger_recorded
         return payload
 
     def acknowledge_recovery(
@@ -1767,17 +2268,20 @@ class DaemonControlPlane:
     def close(self) -> None:
         """Latch E-Stop, reject new work, cancel queued jobs, and stop Runtime."""
 
-        with self._lock:
-            if self._closed:
+        with self._safety_lock:
+            if self._shutdown_requested.is_set():
                 return
+            self._shutdown_requested.set()
+            self._stop_requested.set()
+        self._request_safety_stop("rosclawd shutdown", source="rosclawd.shutdown")
+        with self._lock:
             self._running = False
-            self._closed = True
-            self._supervision_state = SupervisionState.STOPPING
             queued = [
                 job
                 for job in self._jobs.values()
                 if job.state == "QUEUED" and job.future is not None
             ]
+        self._safety_watchdog.stop()
         self._watchdog.stop()
         for job in queued:
             try:
@@ -1788,20 +2292,31 @@ class DaemonControlPlane:
                     job.action.action_id,
                 )
 
-        with contextlib.suppress(Exception):
-            self.runtime.request_emergency_stop(
-                "rosclawd shutdown",
-                source="rosclawd.shutdown",
-                timeout_sec=1.0,
-            )
         self.workers.close()
         self._executor.shutdown(wait=True, cancel_futures=True)
+        artifacts = self._receipt_artifact_exports
+        if artifacts is not None and not artifacts.stop(timeout=0.25):
+            logger.warning("Daemon receipt artifact writer is still processing an export")
+        if self._receipt_events is not None and not self._receipt_events.stop(timeout=0.25):
+            logger.warning("Daemon receipt publisher is still processing an event")
         with contextlib.suppress(Exception):
             self.runtime.stop()
 
     def _run_action(self, job: _ActionJob) -> dict[str, Any]:
         with self._lock:
+            if job.state == "CANCELLED" and job.receipt is not None:
+                return job.receipt
             if job.terminal_override is not None:
+                return self._finish_overridden_job_locked(job)
+            if self._shutdown_requested.is_set():
+                job.terminal_override = (
+                    ActionState.CANCELLED,
+                    "ACTION_CANCELLED_BEFORE_DISPATCH",
+                    "Action was cancelled while queued; no executor was dispatched.",
+                )
+                return self._finish_overridden_job_locked(job)
+            if not self.sessions.is_live(job.action.session_id, now_monotonic=time.monotonic()):
+                job.terminal_override = self._orphan_override(job)
                 return self._finish_overridden_job_locked(job)
             now = utc_now()
             if job.action.deadline_at is None or now >= job.action.deadline_at:
@@ -1843,6 +2358,8 @@ class DaemonControlPlane:
                     job.finished_at = utc_now()
                     job.receipt = receipt.to_dict()
                     return job.receipt
+            with self._safety_lock:
+                self._active_safety_jobs[job.action.action_id] = job
 
         action = job.action
         try:
@@ -1861,8 +2378,11 @@ class DaemonControlPlane:
                         state=ActionState.BLOCKED,
                     )
                 else:
-                    with self._lock:
-                        armed = self._supervision_state is SupervisionState.ARMED
+                    with self._lock, self._safety_lock:
+                        armed = (
+                            self._effective_supervision_state() is SupervisionState.ARMED
+                            and job.terminal_override is None
+                        )
                     if not armed:
                         receipt = self.runtime.action_gateway.reject(
                             action,
@@ -1895,14 +2415,31 @@ class DaemonControlPlane:
                 state=ActionState.FAILED,
             )
             receipt_payload = receipt.to_dict()
-        with self._lock:
+        with self._safety_lock:
+            self._active_safety_jobs.pop(action.action_id, None)
             overridden = job.terminal_override is not None
+        with self._lock:
+            unverified_cancel = (
+                job.cancel_requested
+                and action.execution_mode is ExecutionMode.REAL
+                and receipt_payload.get("final_state") not in {"COMPLETED", "CANCELLED"}
+            )
         if overridden:
             self._stop_overridden_action(job)
+        elif unverified_cancel:
+            stop = self._request_safety_stop(
+                f"action {action.action_id} active cancellation could not be verified",
+                source="rosclawd.cancel_unverified",
+            )
+            receipt_payload.setdefault("verification_result", {})["emergency_stop"] = stop
         with self._lock:
             if job.terminal_override is not None:
                 receipt_payload = self._apply_terminal_override(job, receipt_payload)
-            job.state = "FINISHED"
+            job.state = (
+                "CANCELLED"
+                if job.cancel_requested and receipt_payload.get("final_state") == "CANCELLED"
+                else "FINISHED"
+            )
             job.finished_at = utc_now()
             job.receipt = receipt_payload
             try:
@@ -1914,15 +2451,10 @@ class DaemonControlPlane:
                         [action.action_id],
                         [action.action_id],
                     )
-                    self._emergency_stop_requests += 1
-                    try:
-                        self.runtime.request_emergency_stop(
-                            "rosclawd could not persist a REAL terminal receipt",
-                            source="rosclawd.ledger_failure",
-                            timeout_sec=1.0,
-                        )
-                    except Exception:  # noqa: BLE001
-                        logger.exception("rosclawd ledger-failure E-Stop request failed")
+                    self._request_safety_stop(
+                        "rosclawd could not persist a REAL terminal receipt",
+                        source="rosclawd.ledger_failure",
+                    )
                 discard = getattr(self.runtime.action_gateway, "discard_receipt", None)
                 if callable(discard):
                     discard(action.action_id)
@@ -1944,6 +2476,60 @@ class DaemonControlPlane:
                 self._hardware_actions_executed += 1
         return receipt_payload
 
+    def _watchdog_stop_tick(self) -> None:
+        """Select stops for running actions without the lock used for ledger writes."""
+        if self._shutdown_requested.is_set():
+            return
+        monotonic_now = time.monotonic()
+        now = datetime.now(UTC)
+        expired = []
+        with self._safety_lock:
+            for job in self._active_safety_jobs.values():
+                if job.terminal_override is not None:
+                    continue
+                job.session_lost = not self.sessions.is_live(
+                    job.action.session_id, now_monotonic=monotonic_now
+                )
+                if (
+                    job.session_lost
+                    and job.action.orphan_policy is not OrphanPolicy.CONTINUE_UNTIL_DEADLINE
+                ):
+                    job.terminal_override = self._orphan_override(job)
+                else:
+                    job.terminal_override = self._expiry_override(job, now, monotonic_now)
+                if job.terminal_override is not None:
+                    expired.append(job)
+        for job in expired:
+            self._stop_overridden_action(job)
+
+    @staticmethod
+    def _orphan_override(job: _ActionJob) -> tuple[ActionState, str, str]:
+        return (
+            ActionState.ORPHANED,
+            "AGENT_SESSION_LOST",
+            f"Owning Agent Session was lost; orphan policy {job.action.orphan_policy.value} was applied.",
+        )
+
+    @staticmethod
+    def _expiry_override(
+        job: _ActionJob, now: datetime, monotonic_now: float
+    ) -> tuple[ActionState, str, str] | None:
+        if job.action.deadline_at is not None and now >= job.action.deadline_at:
+            return (
+                ActionState.TIMED_OUT,
+                "ACTION_DEADLINE_EXPIRED",
+                "Action exceeded its immutable deadline; safety stop requested.",
+            )
+        if monotonic_now >= job.lease_expires_monotonic and not (
+            job.session_lost and job.action.orphan_policy is OrphanPolicy.CONTINUE_UNTIL_DEADLINE
+        ):
+            return (
+                ActionState.TIMED_OUT,
+                "ACTION_LEASE_EXPIRED",
+                "Action lease was not renewed; safety stop requested.",
+            )
+        return None
+
     def _watchdog_tick(self) -> None:
         expired_sessions = self.sessions.expire_sessions()
         for session in expired_sessions:
@@ -1952,39 +2538,51 @@ class DaemonControlPlane:
         now_monotonic = time.monotonic()
         now = datetime.now(UTC)
         queued: list[_ActionJob] = []
-        running: list[_ActionJob] = []
         with self._lock:
-            if not self._running or self._closed:
+            if not self._running or self._shutdown_requested.is_set():
                 return
             for job in self._jobs.values():
-                if job.state not in {"QUEUED", "RUNNING"} or job.terminal_override is not None:
+                if job.state != "QUEUED" or job.terminal_override is not None:
                     continue
-                override: tuple[ActionState, str, str] | None = None
-                if job.action.deadline_at is not None and now >= job.action.deadline_at:
-                    override = (
-                        ActionState.TIMED_OUT,
-                        "ACTION_DEADLINE_EXPIRED",
-                        "Action exceeded its immutable deadline; safety stop requested.",
-                    )
-                elif now_monotonic >= job.lease_expires_monotonic and not (
-                    job.session_lost
-                    and job.action.orphan_policy is OrphanPolicy.CONTINUE_UNTIL_DEADLINE
-                ):
-                    override = (
-                        ActionState.TIMED_OUT,
-                        "ACTION_LEASE_EXPIRED",
-                        "Action lease was not renewed; safety stop requested.",
-                    )
+                override = self._expiry_override(job, now, now_monotonic)
                 if override is None:
                     continue
                 job.terminal_override = override
-                (queued if job.state == "QUEUED" else running).append(job)
+                queued.append(job)
         for job in queued:
             self._terminalize_queued_override(job)
-        for job in running:
-            self._stop_overridden_action(job)
+
+        get_driver = getattr(self.runtime, "get_driver", None)
+        if not callable(get_driver):
+            return
+        with self._lock:
+            if (
+                not self._running
+                or self._effective_supervision_state() is not SupervisionState.ARMED
+                or self._ledger_write_failed
+            ):
+                return
+            for job in self._jobs.values():
+                action = job.action
+                if (
+                    action.execution_mode is not ExecutionMode.REAL
+                    or job.state != "RUNNING"
+                    or job.terminal_override is not None
+                    or job.cancel_requested
+                ):
+                    continue
+                checked_at = time.monotonic()
+                if checked_at >= job.lease_expires_monotonic or (
+                    action.deadline_at is not None and datetime.now(UTC) >= action.deadline_at
+                ):
+                    continue
+                driver = get_driver(action.capability_id)
+                report = getattr(driver, "report_action_supervision", None)
+                if callable(report):
+                    report(action.action_id, checked_at)
 
     def _handle_lost_session(self, session: AgentSession) -> None:
+        self._watchdog_stop_tick()
         try:
             revoked = self.permits.revoke_session(
                 session.session_id,
@@ -1996,34 +2594,16 @@ class DaemonControlPlane:
             with self._lock:
                 self._mark_ledger_failure_locked(exc)
         queued: list[_ActionJob] = []
-        running: list[_ActionJob] = []
         with self._lock:
             for job in self._jobs.values():
-                if job.action.session_id != session.session_id or job.state not in {
-                    "QUEUED",
-                    "RUNNING",
-                }:
+                if job.action.session_id != session.session_id or job.state != "QUEUED":
                     continue
                 job.session_lost = True
-                if (
-                    job.state == "RUNNING"
-                    and job.action.orphan_policy is OrphanPolicy.CONTINUE_UNTIL_DEADLINE
-                ):
-                    continue
                 if job.terminal_override is None:
-                    job.terminal_override = (
-                        ActionState.ORPHANED,
-                        "AGENT_SESSION_LOST",
-                        (
-                            "Owning Agent Session was lost; orphan policy "
-                            f"{job.action.orphan_policy.value} was applied."
-                        ),
-                    )
-                (queued if job.state == "QUEUED" else running).append(job)
+                    job.terminal_override = self._orphan_override(job)
+                queued.append(job)
         for job in queued:
             self._terminalize_queued_override(job)
-        for job in running:
-            self._stop_overridden_action(job)
         self._append_session_event(
             "SESSION_LOST" if session.state.value == "LOST" else "SESSION_CLOSED",
             session,
@@ -2046,7 +2626,7 @@ class DaemonControlPlane:
             message=message,
             state=state,
         )
-        job.state = "FINISHED"
+        job.state = "CANCELLED" if state is ActionState.CANCELLED else "FINISHED"
         job.finished_at = utc_now()
         job.receipt = receipt.to_dict()
         try:
@@ -2056,7 +2636,7 @@ class DaemonControlPlane:
         return job.receipt
 
     def _stop_overridden_action(self, job: _ActionJob) -> None:
-        with self._lock:
+        with self._safety_lock:
             if job.stop_requested:
                 leader = False
             else:
@@ -2066,53 +2646,75 @@ class DaemonControlPlane:
             job.stop_completed.wait(timeout=2.0)
             return
         try:
-            receipt = self._request_safety_stop(
-                f"action {job.action.action_id} terminated by rosclawd watchdog"
+            self._request_safety_stop(
+                f"action {job.action.action_id} terminated by rosclawd watchdog",
+                source="rosclawd.watchdog",
+                job=job,
             )
-            with self._lock:
-                job.stop_receipt = receipt
         finally:
             job.stop_completed.set()
 
-    def _request_safety_stop(self, reason: str) -> dict[str, Any]:
-        with self._lock:
-            self._emergency_stop_requests += 1
-            self._supervision_state = SupervisionState.ESTOPPED
+    def _request_safety_stop(
+        self, reason: str, *, source: str, job: _ActionJob | None = None
+    ) -> dict[str, Any]:
+        self._note_stop_requested()
         try:
-            receipt = self.runtime.request_emergency_stop(
-                reason,
-                source="rosclawd.watchdog",
-                timeout_sec=1.0,
+            payload = self._stop_payload(
+                self.runtime.request_emergency_stop(reason, source=source, timeout_sec=1.0)
             )
-            if isinstance(receipt, dict):
-                return dict(receipt)
-            if hasattr(receipt, "to_dict"):
-                return receipt.to_dict()
-            return {"final_status": "FAILED", "error": "invalid stop receipt"}
         except Exception as exc:  # noqa: BLE001
-            logger.exception("rosclawd watchdog safety stop failed")
-            return {
+            logger.exception("Daemon safety stop failed (%s)", source)
+            payload = {
                 "final_status": "FAILED",
+                "reason": reason,
+                "request_dispatched": None,
+                "driver_acknowledged": False,
+                "physical_stop_observed": False,
                 "error": f"{type(exc).__name__}: {exc}"[:512],
             }
+        if not payload.get("request_id"):
+            payload["request_id"] = f"estop_{uuid.uuid4().hex}"
+        if job is not None:
+            # Action finalization can use the driver evidence while the standalone
+            # stop receipt is waiting for the ledger.
+            job.stop_receipt = payload
+            job.stop_completed.set()
+        return self._record_stop_receipt(payload, source)
 
     def _on_worker_generation_change(
         self,
         worker_id: str,
         old_connection_id: str | None,
-        new_connection_id: str,
+        new_connection_id: str | None,
     ) -> None:
         if old_connection_id is None:
             return
+        if new_connection_id is None:
+            self._stop_for_worker_change(
+                worker_id,
+                reason=f"Adapter worker {worker_id} lost connection {old_connection_id}",
+                source="rosclawd.worker_loss",
+            )
+            return
+        self._stop_for_worker_change(
+            worker_id,
+            reason=(
+                f"Adapter worker {worker_id} changed connection generation "
+                f"from {old_connection_id} to {new_connection_id}"
+            ),
+            source="rosclawd.worker_generation",
+        )
+
+    def _stop_for_worker_change(
+        self, worker_id: str, *, reason: str, source: str
+    ) -> dict[str, Any]:
+        stop_receipt = self._request_safety_stop(reason, source=source)
         try:
             self.permits.revoke_all(reason=f"worker_generation_changed:{worker_id}")
         except Exception as exc:  # noqa: BLE001
             with self._lock:
                 self._mark_ledger_failure_locked(exc)
-        self._request_safety_stop(
-            f"Adapter worker {worker_id} changed connection generation "
-            f"from {old_connection_id} to {new_connection_id}"
-        )
+        return stop_receipt
 
     @staticmethod
     def _apply_terminal_override(job: _ActionJob, receipt: dict[str, Any]) -> dict[str, Any]:
@@ -2200,8 +2802,10 @@ class DaemonControlPlane:
                 self._mark_ledger_failure_locked(exc)
 
     def _require_running(self) -> None:
+        if self._shutdown_requested.is_set():
+            raise ControlPlaneError("DAEMON_STOPPING", "rosclawd is not accepting work")
         with self._lock:
-            if not self._running or self._closed:
+            if not self._running or self._shutdown_requested.is_set():
                 raise ControlPlaneError("DAEMON_STOPPING", "rosclawd is not accepting work")
 
     @staticmethod
@@ -2263,7 +2867,7 @@ class DaemonControlPlane:
             return
         if job.receipt is None or job.finished_at is None:
             raise LedgerIntegrityError("terminal daemon action is missing receipt metadata")
-        self.ledger.append(
+        committed = self.ledger.append(
             "ACTION_TERMINAL",
             entity_kind="ACTION",
             entity_id=job.action.action_id,
@@ -2273,6 +2877,11 @@ class DaemonControlPlane:
                 "receipt": job.receipt,
             },
         )
+        if self._receipt_events is not None:
+            self._receipt_events.submit(job.action.action_id, committed)
+        receipt = committed.payload["receipt"]
+        if self._receipt_artifact_exports is not None and "receipt_artifact_export" in receipt:
+            self._receipt_artifact_exports.submit(job.action.action_id, receipt)
 
     def _restore_jobs_from_ledger(self) -> None:
         assert self.ledger is not None
@@ -2320,6 +2929,11 @@ class DaemonControlPlane:
                         event.payload.get("submitted_at"),
                         "submitted_at",
                     )
+                    operator_proposal_id = event.payload.get("operator_proposal_id")
+                    if operator_proposal_id is not None and (
+                        not isinstance(operator_proposal_id, str) or not operator_proposal_id
+                    ):
+                        raise ValueError("operator_proposal_id must be a non-empty string")
                     raw_lease = event.payload.get("action_lease")
                     if raw_lease is None:
                         last_renewed_at = submitted_at
@@ -2355,6 +2969,7 @@ class DaemonControlPlane:
                     submitted_at=submitted_at,
                     last_lease_renewed_at=last_renewed_at,
                     lease_expires_at=lease_expires_at,
+                    operator_proposal_id=operator_proposal_id,
                 )
                 continue
             if job is None:
@@ -2367,6 +2982,11 @@ class DaemonControlPlane:
                     event.payload.get("started_at"),
                     "started_at",
                 )
+                continue
+            if event.event_type == "ACTION_CANCEL_REQUESTED":
+                if job.state != "RUNNING" or job.cancel_requested:
+                    raise LedgerIntegrityError("persisted action has an invalid cancel request")
+                job.cancel_requested = True
                 continue
             if event.event_type == "ACTION_TERMINAL":
                 scheduler_state = event.payload.get("scheduler_state")
@@ -2480,6 +3100,7 @@ class DaemonControlPlane:
             for job in incomplete
             if job.state == "RUNNING" and job.action.execution_mode is ExecutionMode.REAL
         ]
+        recovery_event = None
         if unknown_real:
             newly_unknown = sorted(job.action.action_id for job in unknown_real)
             action_ids = sorted(set(self._recovery_action_ids).union(newly_unknown))
@@ -2489,28 +3110,25 @@ class DaemonControlPlane:
                 or action_ids != self._recovery_action_ids
                 or real_action_ids != self._recovery_real_action_ids
             ):
-                self.ledger.append(
-                    "RECOVERY_REQUIRED",
-                    entity_kind="RECOVERY",
-                    entity_id="rosclawd",
-                    payload={
-                        "action_ids": action_ids,
-                        "real_action_ids": real_action_ids,
-                        "required_at": _iso(utc_now()),
-                        "reason": "interrupted_real_action_outcome_unknown",
-                    },
-                )
+                recovery_event = {
+                    "action_ids": action_ids,
+                    "real_action_ids": real_action_ids,
+                    "required_at": _iso(utc_now()),
+                    "reason": "interrupted_real_action_outcome_unknown",
+                }
             self._merge_recovery_requirement_locked(action_ids, real_action_ids)
         if self._recovery_required:
-            try:
-                self._emergency_stop_requests += 1
-                self.runtime.request_emergency_stop(
-                    "rosclawd restart has pending interrupted REAL action recovery",
-                    source="rosclawd.restart_recovery",
-                    timeout_sec=1.0,
-                )
-            except Exception:  # noqa: BLE001
-                logger.exception("rosclawd restart recovery E-Stop request failed")
+            self._request_safety_stop(
+                "rosclawd restart has pending interrupted REAL action recovery",
+                source="rosclawd.restart_recovery",
+            )
+        if recovery_event is not None:
+            self.ledger.append(
+                "RECOVERY_REQUIRED",
+                entity_kind="RECOVERY",
+                entity_id="rosclawd",
+                payload=recovery_event,
+            )
 
         for job in incomplete:
             was_running = job.state == "RUNNING"
@@ -2589,8 +3207,33 @@ class DaemonControlPlane:
         )
 
 
+def _publish_terminal_receipt(event_bus: EventBus, event: LedgerEvent) -> None:
+    receipt = event.payload["receipt"]
+    event_bus.publish(
+        Event(
+            topic=EventTopics.ACTION_RECEIPT,
+            payload=freeze(receipt),
+            source="rosclawd",
+            priority=(
+                EventPriority.NORMAL
+                if receipt.get("final_state") == ActionState.COMPLETED.value
+                else EventPriority.HIGH
+            ),
+            trace_id=receipt.get("trace_id") or "",
+        )
+    )
+
+
 def _iso(value: datetime | None) -> str | None:
     return value.isoformat().replace("+00:00", "Z") if value is not None else None
+
+
+def _same_operator_action(left: ActionEnvelope, right: ActionEnvelope) -> bool:
+    expected = left.to_dict()
+    observed = right.to_dict()
+    expected.pop("authorization")
+    observed.pop("authorization")
+    return expected == observed
 
 
 def _parse_persisted_time(value: Any, field: str) -> datetime:
@@ -2652,6 +3295,7 @@ def _validate_persisted_receipt(
         ActionState.FAILED,
         ActionState.CANCELLED,
         ActionState.TIMED_OUT,
+        ActionState.ORPHANED,
         ActionState.DEGRADED,
     }:
         raise LedgerIntegrityError("persisted receipt is not terminal")

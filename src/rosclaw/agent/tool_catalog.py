@@ -2,6 +2,20 @@
 
 from __future__ import annotations
 
+HARNESS_ACTION_TOOLS: tuple[str, ...] = (
+    "get_robot_state",
+    "list_body_capabilities",
+    "request_action",
+    "request_guarded_action",
+    "get_action_status",
+    "cancel_action",
+    "emergency_stop",
+    "get_execution_receipt",
+    "explain_execution",
+)
+
+HARNESS_APPROVAL_TOOLS: tuple[str, ...] = ("get_approval_status", "cancel_approval")
+
 P0_CORE_TOOLS: tuple[str, ...] = (
     "get_robot_state",
     "list_skills",

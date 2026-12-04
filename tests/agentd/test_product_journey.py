@@ -34,6 +34,11 @@ REPO = Path(__file__).resolve().parents[2]
 BUILD = REPO / "scripts" / "build_release.sh"
 
 REASONING_MARKER = "SECRET_RAW_REASONING_123"
+COMPACTION_PARAGRAPH = "具身系统知识段落。"
+COMPACTION_REPLY_END = "长答已完整结束。"
+COMPACTION_REPLY = f"详细展开：{COMPACTION_PARAGRAPH * 160}\n\n{COMPACTION_REPLY_END}"
+COMPACTION_PROMPT = "请详细展开具身系统知识"
+COMPACTION_SUMMARY = "## Goal\n保留已核验的动作、回执和后续会话。"
 
 
 def _sse(payload: dict) -> bytes:
@@ -167,12 +172,21 @@ class _FakeModel:
             if m.get("role") == "user" and not _text(m).startswith("<ROSCLAW_TRUSTED_CONTEXT>")
         ]
         text = user_texts[-1] if user_texts else ""
+        # Pi wraps historical user prompts in a standalone summary request.
+        # Those prompts must not match the live tool fixture branches below.
+        summarizing = text.startswith("<conversation>\n") and any(
+            message.get("role") in {"system", "developer"}
+            and _text(message).startswith("You are a context summarization assistant.")
+            for message in messages
+        )
         # 仅当最新一条消息是工具结果时才进入"工具已回→最终回答"分支——
         # 历史消息里的旧 tool 结果不能劫持后续 turn。
         has_tool_result = bool(messages) and messages[-1].get("role") == "tool"
         # native worker 走 legacy 非流式 complete：返回普通 JSON 而非 SSE。
         if not body.get("stream"):
-            answer_text = "Worker 分析结果：日志要点已归纳（fake worker）。"
+            answer_text = (
+                COMPACTION_SUMMARY if summarizing else "Worker 分析结果：日志要点已归纳（fake worker）。"
+            )
             return json.dumps(
                 {
                     "id": "chatcmpl-fake",
@@ -191,7 +205,10 @@ class _FakeModel:
                 ensure_ascii=False,
             ).encode()
         frames: list[bytes] = []
-        if has_tool_result:
+        if summarizing:
+            frames.append(_sse(_chunk(COMPACTION_SUMMARY)))
+            frames.append(_sse(_chunk("", "stop")))
+        elif has_tool_result:
             # tool result 已回 → 最终回答。按工具区分文本，避免旅程里
             # delegate 步骤的旧输出误匹配 action 步骤的等待。
             last_tool = messages[-1]
@@ -568,10 +585,8 @@ class _FakeModel:
                     ),
                 )
             )
-        elif "请详细展开" in text:
-            # 长回答——用于把 session 推过 compaction 阈值（keepRecentTokens
-            # 默认 20000 tokens；compact 要真发生必须先有可裁剪内容）。
-            frames.append(_sse(_chunk("详细展开：" + "具身系统知识段落。" * 4000)))
+        elif COMPACTION_PROMPT in text:
+            frames.append(_sse(_chunk(COMPACTION_REPLY)))
             frames.append(_sse(_chunk("", "stop")))
         else:
             frames.append(_sse(_chunk("你好，我是 ROSClaw Native Agent。")))
@@ -1099,6 +1114,16 @@ class TestProductJourney:
         fake = FakeModelServer(log_path=tmp_path / "fake-requests.jsonl")
         prefix, _root = _build_and_install(tmp_path)
         home, env, rosclaw = _prepare_installed_chat(tmp_path, fake, prefix)
+        # This journey tests the explicit /compact command. Give the fixture
+        # a context window larger than its reserve and keep auto-compaction off.
+        settings_path = home / "agent" / "settings.json"
+        settings = json.loads(settings_path.read_text(encoding="utf-8"))
+        settings["compaction"] = {"enabled": False, "keepRecentTokens": 512, "reserveTokens": 4096}
+        settings_path.write_text(json.dumps(settings), encoding="utf-8")
+        models_path = home / "agent" / "models.json"
+        model_config = json.loads(models_path.read_text(encoding="utf-8"))
+        model_config["providers"]["journey-fake"]["models"][0]["contextWindow"] = 32768
+        models_path.write_text(json.dumps(model_config), encoding="utf-8")
         # 七审 PR-SEVEN-7：journey scope 随证据落盘（install_origin/
         # config_origin/robot_kit_digest/source_checkout_accessible）。
         self._journey_scope = _journey_scope(prefix, "A", checkout_accessible=False)
@@ -1614,19 +1639,21 @@ class TestProductJourney:
                 )
         self._journey_verdicts["reasoning_protocol_contract"] = True
 
-    def _expect_compaction_entry(self, home: Path, timeout: float = 60.0) -> None:
+    def _expect_compaction_entry(
+        self, home: Path, boundary: dict[Path, int], timeout: float = 60.0
+    ) -> None:
         """等待 session JSONL 出现 compaction 条目（compact 真完成的
         结构性证据——不是 UI 文本）。"""
         deadline = time.monotonic() + timeout
-        sessions_dir = home / "agent" / "sessions"
         while time.monotonic() < deadline:
-            for session_file in sessions_dir.glob("*.jsonl"):
-                for line in session_file.read_text(
-                    encoding="utf-8", errors="replace"
-                ).splitlines():
-                    if '"type": "compaction"' in line or '"type":"compaction"' in line:
-                        with contextlib.suppress(Exception):
-                            self._compaction_entry_id = json.loads(line).get("id")
+            for path, entries in _session_entries(home).items():
+                for entry in entries[boundary.get(path, 0):]:
+                    if (
+                        entry.get("type") == "compaction"
+                        and entry.get("id")
+                        and COMPACTION_SUMMARY in entry.get("summary", "")
+                    ):
+                        self._compaction_entry_id = entry["id"]
                         return
             time.sleep(0.5)
         raise AssertionError("/compact 后 session 无 compaction 条目——compact 未真完成")
@@ -2122,16 +2149,17 @@ class TestProductJourney:
             self._journey_verdicts["open_shortcut_reachable_in_install"] = True
             # 7. /compact（HOTFIX-5：真断言——compact 完成、上下文与
             #    receipt 保留、summary 可用——不是只发命令后 sleep）。
-            #    先把 session 推过 keepRecentTokens 阈值（~20K tokens），
-            #    否则 compact 诚实报 "session too small" 什么都不做。
-            for _ in range(3):
-                session.send("请详细展开具身系统知识\r")
-                session.expect("详细展开".encode(), timeout=90)
-                time.sleep(0.5)
+            with session._lock:
+                output_start = len(session.clean)
+            session.send(COMPACTION_PROMPT + "\r")
+            session.expect(COMPACTION_PARAGRAPH.encode(), timeout=90, after=output_start)
+            session.expect(COMPACTION_REPLY_END.encode(), timeout=90, after=output_start)
+            time.sleep(0.5)
+            compaction_boundary = _session_boundary(home)
             session.send("/compact\r")
             # compact 完成的结构性证据：session JSONL 出现 compaction 条目
             # （live UI 显示的是模型摘要文本，不稳定——不用它断言）。
-            self._expect_compaction_entry(home, timeout=60)
+            self._expect_compaction_entry(home, compaction_boundary, timeout=60)
             # compact 后对话仍可用（context 保留 + model 可达）。
             time.sleep(1.0)
             session.send("你好\r")

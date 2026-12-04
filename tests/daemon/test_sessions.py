@@ -6,11 +6,13 @@ import os
 import threading
 import time
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 
 import pytest
 
 from rosclaw.core.runtime import Runtime, RuntimeConfig
 from rosclaw.daemon import service as daemon_service
+from rosclaw.daemon.ledger import DaemonLedger
 from rosclaw.daemon.protocol import PeerCredentials
 from rosclaw.daemon.service import ControlPlaneError, DaemonControlPlane
 from rosclaw.daemon.session_manager import SessionError, SessionManager
@@ -233,7 +235,7 @@ def test_action_expired_in_queue_never_reaches_executor() -> None:
     assert receipt["errors"][-1]["code"] == "ACTION_DEADLINE_EXPIRED"
 
 
-def test_session_close_orphans_active_action_and_revokes_ownership() -> None:
+def test_session_close_orphans_active_action_and_revokes_ownership(tmp_path: Path) -> None:
     runtime = _runtime()
     started = threading.Event()
     release = threading.Event()
@@ -242,7 +244,10 @@ def test_session_close_orphans_active_action_and_revokes_ownership() -> None:
         ExecutionMode.SHADOW,
         _blocking_executor(started, release),
     )
-    service = DaemonControlPlane(runtime=runtime)
+    database = tmp_path / "ledger.sqlite3"
+    key = tmp_path / "ledger.key"
+    ledger = DaemonLedger(database, key_path=key)
+    service = DaemonControlPlane(runtime=runtime, ledger=ledger)
     peer = PeerCredentials(pid=11, uid=os.geteuid(), gid=os.getegid())
     action = _action("action-session-close", ttl_ms=1_000)
     service.start()
@@ -264,12 +269,20 @@ def test_session_close_orphans_active_action_and_revokes_ownership() -> None:
     finally:
         release.set()
         service.close()
+        ledger.close()
 
     receipt = status["receipt"]
     assert isinstance(receipt, dict)
     assert receipt["final_state"] == "ORPHANED"
     assert receipt["errors"][-1]["code"] == "AGENT_SESSION_LOST"
     assert runtime.emergency_stop_latched is True
+    with DaemonLedger(database, key_path=key) as reopened:
+        restarted = DaemonControlPlane(runtime=_runtime(), ledger=reopened)
+        restarted.start()
+        try:
+            assert restarted.get_execution_receipt(action.action_id, peer)["receipt"] == receipt
+        finally:
+            restarted.close()
 
 
 def test_continue_until_deadline_does_not_claim_or_request_stop_on_client_loss() -> None:
@@ -353,6 +366,7 @@ def test_late_renewal_cannot_revive_action_between_watchdog_ticks(monkeypatch, c
     service.start()
     try:
         service._watchdog.stop()
+        service._safety_watchdog.stop()
         service.request_action(action, peer)
         assert started.wait(timeout=1.0)
         before = service.get_action_status(action.action_id, peer)["action_lease"]
@@ -377,7 +391,7 @@ def test_late_renewal_cannot_revive_action_between_watchdog_ticks(monkeypatch, c
         assert service.get_action_status(action.action_id, peer)["action_lease"] == before
         assert service.get_session(action.session_id, peer) == session_before
 
-        service._watchdog_tick()
+        service._watchdog_stop_tick()
         assert runtime.emergency_stop_latched is True
         release.set()
         status = _wait_state(service, action.action_id, peer, "FINISHED")
@@ -406,7 +420,7 @@ def test_renewal_that_discovers_session_expiry_applies_orphan_policy(monkeypatch
         available = []
 
         def probe_from_another_thread():
-            for lock in (service._lock, service.sessions._lock):
+            for lock in (service._lock, service._safety_lock, service.sessions._lock):
                 acquired = lock.acquire(blocking=False)
                 available.append(acquired)
                 if acquired:
@@ -415,7 +429,7 @@ def test_renewal_that_discovers_session_expiry_applies_orphan_policy(monkeypatch
         probe = threading.Thread(target=probe_from_another_thread)
         probe.start()
         probe.join(timeout=1.0)
-        assert available == [True, True]
+        assert available == [True, True, True]
         handled.append(session.session_id)
         handle_lost(session)
 
@@ -423,6 +437,7 @@ def test_renewal_that_discovers_session_expiry_applies_orphan_policy(monkeypatch
     service.start()
     try:
         service._watchdog.stop()
+        service._safety_watchdog.stop()
         service.request_action(action, owner)
         assert started.wait(timeout=1.0)
         session = service.sessions.get_session(action.session_id, owner)

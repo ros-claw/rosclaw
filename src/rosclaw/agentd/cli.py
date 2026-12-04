@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import importlib.util
 import json
 import os
 import re
@@ -20,7 +21,6 @@ from rosclaw.agentd.onboarding import PROVIDER_CHOICES, configure_model, doctor
 from rosclaw.agentd.pi_entry import (
     find_pi_agent_entry as _find_pi_agent_entry,
 )
-from rosclaw.agentd.service import AgentService, create_app
 from rosclaw.task_kernel.artifact_payload import read_regular_file
 
 LOCK_NAME = "agentd/agentd.lock"
@@ -58,8 +58,23 @@ def _release_lock(lock: Path) -> None:
         pass
 
 
+def _native_runtime_available() -> bool:
+    if importlib.util.find_spec("fastapi") is not None:
+        return True
+    print(
+        "Native Agent 需要可选依赖。请在当前 ROSClaw 环境安装 `pip install 'rosclaw[native]'`。",
+        file=sys.stderr,
+    )
+    return False
+
+
 def cmd_start(args: argparse.Namespace) -> int:
+    if not _native_runtime_available():
+        return 2
+
     import uvicorn
+
+    from rosclaw.agentd.service import AgentService, create_app
 
     home = _home(args)
     from rosclaw.agentd.pi_config import pi_model_configured
@@ -690,6 +705,8 @@ def _cmd_chat_impl(args: argparse.Namespace, home: Path) -> int:
     except ValueError as exc:
         print(str(exc), file=sys.stderr)
         return 2
+    if not _native_runtime_available():
+        return 2
     if explicit:
         return _chat_pi(home, args)
     # P1-A1：chat 准入读 Pi 配置单源（agent/settings.json+models.json——
@@ -786,6 +803,7 @@ def _chat_pi(home: Path, args: argparse.Namespace) -> int:
             file=sys.stderr,
         )
         return 2
+    node, entry = runtime
     # P0-5：安装一致性门禁——wheel 与 TS dist 混合构建（0823 报告/
     # 实例漂移事故）直接阻断，不带着不可信的能力声明进会话。
     from rosclaw.version_diag import (
@@ -798,11 +816,10 @@ def _chat_pi(home: Path, args: argparse.Namespace) -> int:
         # 只约束带构建戳的安装产物；源码 checkout（无戳）不阻断
         # ——开发树 python/TS 各自演进是常态。
         if is_stamped_install():
-            assert_installation_coherent(collect_diagnostics(home=home))
+            assert_installation_coherent(collect_diagnostics(home=home, ts_entry=entry))
     except SystemExit as exc:
         print(str(exc), file=sys.stderr)
         return 2
-    node, entry = runtime
     override = _model_override_argv(args)
     override_profile = None
     if override:
@@ -831,6 +848,7 @@ def _chat_pi(home: Path, args: argparse.Namespace) -> int:
         except (OSError, ValueError, _sp.SubprocessError) as exc:
             print(str(exc), file=sys.stderr)
             return 2
+    from rosclaw.agentd.service import AgentService, create_app
     from rosclaw.firstboot.os_isolation import probe_and_persist
 
     # Native consumes this same functional probe before showing its first screen.

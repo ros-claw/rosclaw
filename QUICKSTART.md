@@ -1,6 +1,15 @@
 # ROSClaw Quick Start
 
-Choose the path that matches your goal. Each path starts from the same one-line install and then diverges.
+For Codex or Claude Code, install the robot harness in the host environment.
+
+```bash
+python -m pip install rosclaw
+rosclaw doctor --level package
+```
+
+Install the [host plugin](plugins/rosclaw-harness/README.md) or configure the host to run `rosclaw mcp serve --tool-profile harness` over stdio. Use the host's project trust and MCP activation flow. The host needs access to the daemon socket, and REAL requests require operator confirmation. For the legacy project configuration and broader tool catalog, run `rosclaw agent install --project-root . --skip-secrets`.
+
+Choose `rosclaw[sim]` for MuJoCo and rendering, or `rosclaw[native]` for the Native Agent and its simulation workflows. The existing full install script includes Native.
 
 ```bash
 curl -sSL https://rosclaw.io/get | bash

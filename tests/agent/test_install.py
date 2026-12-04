@@ -38,6 +38,22 @@ def _bootstrap_project(tmp_path: Path) -> None:
     (tmp_path / "pyproject.toml").write_text('[project]\nname = "rosclaw"\n', encoding="utf-8")
 
 
+def test_install_honors_explicit_project_root_inside_another_project(tmp_path: Path) -> None:
+    _bootstrap_project(tmp_path)
+    parent_guide = tmp_path / "AGENTS.md"
+    parent_guide.write_text("Parent project notes\n", encoding="utf-8")
+    nested = tmp_path / "new-project"
+    nested.mkdir()
+
+    assert cmd_agent_install(_make_args(nested)) == 0
+
+    assert parent_guide.read_text(encoding="utf-8") == "Parent project notes\n"
+    assert not (tmp_path / ".mcp.json").exists()
+    server_config = json.loads((nested / ".mcp.json").read_text(encoding="utf-8"))
+    assert server_config["rosclaw"]["project_root"] == str(nested)
+    assert (nested / ".codex/config.toml").is_file()
+
+
 async def test_install_generates_cross_agent_files(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
@@ -120,6 +136,7 @@ async def test_install_generates_cross_agent_files(
     captured = capsys.readouterr()
     assert "ROSClaw universal agent integration installed." in captured.out
     assert "rosclaw agent install --project-root . --skip-secrets" in captured.out
+    assert f"exact {len(P0_AGENT_MCP_TOOLS)}-tool boundary" in captured.out
     assert "rosclaw agent test universal --project-root . --quick --mcp-probe" in captured.out
     assert "Generated configs pin the exact Python environment" in captured.out
 

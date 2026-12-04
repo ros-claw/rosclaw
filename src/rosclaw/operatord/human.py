@@ -75,6 +75,8 @@ def render_card(
     display_hash: str,
     challenge_nonce: str,
     expires_at: str,
+    deadline_at: str | None = None,
+    verification_timeout_sec: float | None = None,
 ) -> str:
     lines = [
         "",
@@ -84,6 +86,10 @@ def render_card(
         f"│ 风险:     {risk_tier}    模式: {mode}",
         f"│ 能力:     {capability}",
     ]
+    if deadline_at is not None:
+        lines.append(f"│ 动作总截止时间 {deadline_at}")
+    if verification_timeout_sec is not None:
+        lines.append(f"│ 验证超时 {verification_timeout_sec:g} s")
     for key, value in sorted(parameters.items()):
         lines.append(f"│ 参数 {key} = {value}")
     lines += [

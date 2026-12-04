@@ -45,6 +45,7 @@ _ALLOWED_METHODS = frozenset(
         "operator.challenge.get",
         "daemon.identity",
         "action.request",
+        "action.reconcile",
         "action.status",
         "action.receipt",
         "action.cancel",
@@ -167,6 +168,7 @@ class RosclawDaemon:
             if listener is not None:
                 with contextlib.suppress(OSError):
                     listener.close()
+        self.service.close()
         current = threading.current_thread()
         if self._accept_thread is not None and self._accept_thread is not current:
             self._accept_thread.join(timeout=2.0)
@@ -175,7 +177,6 @@ class RosclawDaemon:
         for thread in client_threads:
             if thread is not current:
                 thread.join(timeout=self.request_timeout_sec + 1.0)
-        self.service.close()
         self._unlink_owned_socket()
 
     def _prepare_socket_path(self, group_id: int | None) -> None:
@@ -389,6 +390,11 @@ class RosclawDaemon:
                         if isinstance(params.get("client_reference"), dict)
                         else None
                     ),
+                    session_creation_id=(
+                        _required_id(params, "session_creation_id")
+                        if "session_creation_id" in params
+                        else None
+                    ),
                 ),
                 False,
             )
@@ -456,6 +462,9 @@ class RosclawDaemon:
             return self.service.daemon_identity_dict(), False
         if method == "action.request":
             return self.service.request_action(_required_action(params), peer), False
+        if method == "action.reconcile":
+            action = _required_action(params)
+            return self.service.get_action_status(action.action_id, peer, expected=action), False
         if method == "action.status":
             return (
                 self.service.get_action_status(
@@ -501,7 +510,7 @@ class RosclawDaemon:
                     peer=peer,
                     creation_id=(
                         _required_id(params, "creation_id")
-                        if method == "session.create_owned"
+                        if method == "session.create_owned" or "creation_id" in params
                         else None
                     ),
                 ),

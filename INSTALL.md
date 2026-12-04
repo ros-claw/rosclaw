@@ -54,6 +54,20 @@ rosclaw firstboot --yes --workspace /data/rosclaw
 - No telemetry is sent
 - `sudo` is never required
 
+### Upgrade an existing Native installation
+
+For a pip-managed installation, activate the existing ROSClaw environment and run:
+
+```bash
+python -m pip install --upgrade 'rosclaw[native]'
+rosclaw version --diagnostic --json
+rosclaw chat
+```
+
+The Native extra installs the Python dependencies for `rosclaw chat`. The published wheel supplies the JavaScript, and chat uses Node 22.19 or later and npm to prepare the runtime from the wheel. The first chat after an upgrade may need the npm registry or a populated npm cache. Keep using the existing `ROSCLAW_HOME` to access your saved configuration and sessions.
+
+For a ROSClaw release bundle, upgrade with the bundle installer. It supplies Node and the locked JavaScript dependencies for offline use.
+
 ---
 
 ## Developer Install from Source
