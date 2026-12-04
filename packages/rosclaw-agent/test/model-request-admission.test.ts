@@ -10,8 +10,9 @@ import test, { type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 
-import { normalizeContext } from "@earendil-works/pi-ai";
+import { createAssistantMessageEventStream, normalizeContext } from "@earendil-works/pi-ai";
 import type { AgentSession } from "@earendil-works/pi-coding-agent";
+import { ModelRequestAdmission } from "../src/harness/pi/model-request-admission.js";
 import { createRosclawRuntime, type RosclawRuntime } from "../src/harness/pi/pi-runtime.js";
 import { resolveTaskContext } from "../src/native/active-task-context.js";
 
@@ -192,9 +193,30 @@ test("cancelling a dispatched HTTP stream leaves further provider requests close
 	const stream = await agent.streamFunction(model, context, { apiKey: "loopback-fixture", signal: controller.signal });
 	await firstDispatch;
 	controller.abort();
-	assert.equal((await stream.result()).stopReason, "aborted");
 	await assert.rejects(async () => agent.streamFunction(model, context, { apiKey: "loopback-fixture" }),
 		/MODEL_REQUEST_USAGE_UNKNOWN/);
+	assert.equal((await stream.result()).stopReason, "aborted");
+	assert.equal(requestCount(), 1);
+});
+
+test("aborting an unresponsive provider settles usage immediately and does not accept a later terminal", { timeout: 5000 }, async (t) => {
+	const { runtime, requestCount } = await nativeSession(t, undefined);
+	const model = runtime.session.model;
+	assert.ok(model);
+	const context = normalizeContext({ messages: [{ role: "user", content: "fixture", timestamp: Date.now() }] });
+	const held = createAssistantMessageEventStream();
+	const completed = await (await runtime.session.agent.streamFunction(model, context, { apiKey: "loopback-fixture" })).result();
+	const admission = new ModelRequestAdmission(policy);
+	let starts = 0;
+	const stream = admission.wrap(() => { starts++; return held; });
+	const controller = new AbortController();
+	const first = await stream(model, context, { signal: controller.signal });
+	controller.abort();
+	await assert.rejects(async () => stream(model, context), /MODEL_REQUEST_USAGE_UNKNOWN/);
+	assert.equal((await first.result()).stopReason, "aborted");
+	held.push({ type: "done", reason: "stop", message: completed });
+	await assert.rejects(async () => stream(model, context), /MODEL_REQUEST_USAGE_UNKNOWN/);
+	assert.equal(starts, 1);
 	assert.equal(requestCount(), 1);
 });
 
