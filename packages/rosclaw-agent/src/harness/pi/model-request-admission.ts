@@ -1,3 +1,4 @@
+import { addAbortListener } from "node:events";
 import type { StreamFn } from "@earendil-works/pi-agent-core";
 import { createAssistantMessageEventStream, type AssistantMessage } from "@earendil-works/pi-ai";
 
@@ -53,22 +54,38 @@ export class ModelRequestAdmission {
 
 	wrap(original: StreamFn): StreamFn {
 		return async (model, context, options) => {
-			this.reserve(options?.signal);
-			let source: Awaited<ReturnType<StreamFn>>;
-			try {
-				source = await original(model, context, { ...options, maxRetries: 0 });
-			} catch (error) {
-				this.settle();
-				throw error;
-			}
+			const signal = options?.signal;
+			this.reserve(signal);
 			const output = createAssistantMessageEventStream();
+			let settled = false;
+			const complete = (message?: AssistantMessage): boolean => {
+				if (settled) return false;
+				settled = true;
+				abortListener?.[Symbol.dispose]();
+				this.settle(message);
+				return true;
+			};
+			const finishUnknown = (reason: "aborted" | "error") => {
+				if (!complete()) return;
+				output.push({ type: "error", reason, error: {
+					role: "assistant", api: model.api, provider: model.provider, model: model.id,
+					content: [], timestamp: Date.now(), stopReason: reason,
+					errorMessage: "MODEL_REQUEST_STREAM_USAGE_UNKNOWN",
+					usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0,
+						cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+				} });
+			};
+			// Cancellation after reservation is uncertain even if the provider can
+			// no longer supply a terminal. Close admission as soon as we learn of it.
+			const abortListener = signal && addAbortListener(signal, () => finishUnknown("aborted"));
 			void (async () => {
-				let settled = false;
 				try {
+					const source = await original(model, context, { ...options, maxRetries: 0 });
+					if (settled) return;
 					for await (const event of source) {
+						if (settled) return;
 						if (event.type === "done" || event.type === "error") {
-							settled = true;
-							this.settle(event.type === "done" ? event.message : undefined);
+							complete(event.type === "done" ? event.message : undefined);
 							output.push(event);
 							return;
 						}
@@ -77,16 +94,7 @@ export class ModelRequestAdmission {
 				} catch {
 					// The stream can no longer supply terminal usage.
 				}
-				if (settled) return;
-				this.settle();
-				const reason = options?.signal?.aborted ? "aborted" : "error";
-				output.push({ type: "error", reason, error: {
-					role: "assistant", api: model.api, provider: model.provider, model: model.id,
-					content: [], timestamp: Date.now(), stopReason: reason,
-					errorMessage: "MODEL_REQUEST_STREAM_USAGE_UNKNOWN",
-					usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0,
-						cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
-				} });
+				finishUnknown(signal?.aborted ? "aborted" : "error");
 			})();
 			return output;
 		};
