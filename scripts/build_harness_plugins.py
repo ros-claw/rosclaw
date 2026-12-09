@@ -11,7 +11,6 @@ from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
 PLUGIN_SOURCE = ROOT / "plugins" / "rosclaw-harness"
-SCHEMA_ROOT = "https://agent-plugins.org/schemas/1.0.0"
 
 
 def _write_json(root: Path, relative_path: str, data: dict[str, Any]) -> None:
@@ -21,12 +20,18 @@ def _write_json(root: Path, relative_path: str, data: dict[str, Any]) -> None:
 
 
 def build_harness_plugins(
-    output_dir: Path, executable: str, version: str, *, module: bool = False
+    output_dir: Path,
+    executable: str,
+    version: str,
+    *,
+    module: bool = False,
+    daemon_socket: Path | None = None,
 ) -> tuple[Path, Path]:
     """Generate both hosts' packages without overwriting an existing package."""
     codex = output_dir / "codex" / "rosclaw-harness"
     claude = output_dir / "claude" / "rosclaw-harness"
-    for target in (codex, claude):
+    marketplace = codex.parent / ".agents/plugins/marketplace.json"
+    for target in (codex, claude, marketplace):
         if target.exists() or target.is_symlink():
             raise FileExistsError(f"Plugin output already exists: {target}")
 
@@ -43,21 +48,20 @@ def build_harness_plugins(
         shutil.copytree(PLUGIN_SOURCE / "skills", plugin / "skills")
         shutil.copyfile(PLUGIN_SOURCE / "README.md", plugin / "README.md")
         shutil.copyfile(ROOT / "LICENSE", plugin / "LICENSE")
+        env = {"ROSCLAW_AGENT_CLIENT": client}
+        if daemon_socket is not None:
+            env["ROSCLAW_DAEMON_SOCKET"] = str(daemon_socket.expanduser().absolute())
         server = {
             "type": "stdio",
             "command": executable,
             "args": args,
-            "env": {"ROSCLAW_AGENT_CLIENT": client},
+            "env": env,
         }
         configuration = {"mcpServers": {"rosclaw": server}}
         _write_json(plugin, ".mcp.json", configuration)
         if client == "codex":
-            _write_json(
-                codex, "plugin.json", {"$schema": f"{SCHEMA_ROOT}/plugin.schema.json", **identity}
-            )
-            _write_json(
-                codex, "mcp.json", {"$schema": f"{SCHEMA_ROOT}/mcp.schema.json", **configuration}
-            )
+            # Codex CLI's portable loader does not register this local stdio
+            # server. Emit only the Codex-specific manifest in this package.
             _write_json(
                 codex,
                 ".codex-plugin/plugin.json",
@@ -65,6 +69,21 @@ def build_harness_plugins(
             )
         else:
             _write_json(claude, ".claude-plugin/plugin.json", identity)
+    _write_json(
+        codex.parent,
+        ".agents/plugins/marketplace.json",
+        {
+            "name": "rosclaw-local",
+            "plugins": [
+                {
+                    "name": identity["name"],
+                    "source": {"source": "local", "path": f"./{codex.name}"},
+                    "policy": {"installation": "AVAILABLE", "authentication": "ON_INSTALL"},
+                    "category": "Productivity",
+                }
+            ],
+        },
+    )
     return codex, claude
 
 
@@ -75,11 +94,18 @@ def main() -> int:
         "--executable", default="rosclaw", help="ROSClaw console script or installed Python"
     )
     parser.add_argument("--module", action="store_true", help="Invoke the selected Python with -m")
+    parser.add_argument(
+        "--daemon-socket", type=Path, help="Use a non-default local rosclawd socket"
+    )
     args = parser.parse_args()
     with (ROOT / "pyproject.toml").open("rb") as stream:
         version = tomllib.load(stream)["project"]["version"]
     for plugin in build_harness_plugins(
-        args.output_dir, args.executable, version, module=args.module
+        args.output_dir,
+        args.executable,
+        version,
+        module=args.module,
+        daemon_socket=args.daemon_socket,
     ):
         print(plugin)
     return 0

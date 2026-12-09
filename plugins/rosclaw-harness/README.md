@@ -1,8 +1,52 @@
 # ROSClaw Harness
 
-This plugin connects a local coding agent to ROSClaw's daemon-owned robot tools. Install the ROSClaw wheel on the machine running the host and make the `rosclaw` command available there. The host must be able to access the configured daemon socket. REAL actions use the operator confirmation flow.
+The plugin connects a local coding agent to ROSClaw's daemon-owned robot
+tools. Install ROSClaw from the same source revision used to generate the
+plugin. The host starts a local stdio MCP process and needs access to the
+`rosclawd` Unix socket. Use [Quick Start](https://github.com/ros-claw/rosclaw/blob/main/QUICKSTART.md) for the standalone
+MuJoCo demo. The Harness exposes eleven action, state, approval, and receipt
+tools. The project-scoped MCP setup also exposes the simulation demos.
 
-Begin with the robot state and capability list. Use the action ID to follow the task, cancel it, or read the terminal receipt. Report stop evidence separately from the cancellation request.
+## Codex CLI
+
+Run from a checkout containing `scripts/build_harness_plugins.py`. The commands
+below use a private environment and Python 3.11–3.13. Use a fresh output directory
+when rebuilding.
+
+```sh
+python3 -m venv .venv
+.venv/bin/python -m pip install .
+.venv/bin/python scripts/build_harness_plugins.py "$PWD/dist/host-plugins" \
+  --executable "$PWD/.venv/bin/rosclaw"
+codex plugin marketplace add "$PWD/dist/host-plugins/codex"
+codex plugin add rosclaw-harness@rosclaw-local
+```
+
+Open a new local Codex session and use `/mcp` to confirm that `rosclaw` exposes
+`get_robot_state`, `list_body_capabilities`, and `get_execution_receipt`. For a
+running daemon with a configured Body, ask Codex to report the robot state and
+its evidence source. `DAEMON_UNREACHABLE` indicates the local service or socket
+is unavailable. `SENSE_NOT_CONFIGURED` indicates that the daemon is reachable
+and needs a Body observation source. With a non-default socket, pass
+`--daemon-socket /absolute/path/to/rosclawd.sock` to the generator.
+
+This package layout was verified with Codex CLI 0.174.0. If replacing an older
+ROSClaw candidate, reinstall it from the generated marketplace. A project or
+user-level MCP entry can also be configured with an absolute executable path
+and `mcp serve --tool-profile harness` as its arguments.
+
+## Claude Code
+
+Use the Claude Code package from the same build.
+
+```sh
+claude --plugin-dir "$PWD/dist/host-plugins/claude/rosclaw-harness"
+```
+
+Start with robot state and capabilities. Keep the returned action ID to follow
+or cancel the task and read the terminal receipt. A REAL request requires the
+operator confirmation flow and a verified integration. For cancellation, report
+the request, goal acknowledgment, and physical stop observation separately.
 
 ## Pi
 

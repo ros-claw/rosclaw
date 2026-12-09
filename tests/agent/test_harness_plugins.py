@@ -7,16 +7,19 @@ from pathlib import Path
 from scripts.build_harness_plugins import build_harness_plugins
 
 
-def test_packages_share_one_skill_and_preserve_host_mcp_formats(tmp_path: Path) -> None:
+def test_packages_share_one_skill_and_use_host_mcp_formats(tmp_path: Path) -> None:
     codex, claude = build_harness_plugins(tmp_path, sys.executable, "1.3.0", module=True)
     skill = Path("skills/rosclaw-robot/SKILL.md")
     assert (codex / skill).read_bytes() == (claude / skill).read_bytes()
 
-    portable = json.loads((codex / "mcp.json").read_text())
-    legacy = json.loads((codex / ".mcp.json").read_text())
+    codex_manifest = json.loads((codex / ".codex-plugin/plugin.json").read_text())
+    codex_mcp = json.loads((codex / codex_manifest["mcpServers"]).read_text())
     claude_mcp = json.loads((claude / ".mcp.json").read_text())
-    assert portable["$schema"].endswith("/mcp.schema.json")
-    for manifest, host in [(portable, "codex"), (legacy, "codex"), (claude_mcp, "claude-code")]:
+    # Codex 0.174 loads the skill but drops stdio MCP when the portable
+    # manifest is present alongside the Codex-specific manifest.
+    assert not (codex / "plugin.json").exists()
+    assert not (codex / "mcp.json").exists()
+    for manifest, host in [(codex_mcp, "codex"), (claude_mcp, "claude-code")]:
         server = manifest["mcpServers"]["rosclaw"]
         assert server["type"] == "stdio"
         assert server["command"] == sys.executable
@@ -29,6 +32,22 @@ def test_packages_share_one_skill_and_preserve_host_mcp_formats(tmp_path: Path) 
             "harness",
         ]
         assert server["env"] == {"ROSCLAW_AGENT_CLIENT": host}
-    assert (codex / "plugin.json").is_file()
-    assert (codex / ".codex-plugin/plugin.json").is_file()
     assert (claude / ".claude-plugin/plugin.json").is_file()
+
+
+def test_codex_marketplace_references_generated_plugin(tmp_path: Path) -> None:
+    codex, _ = build_harness_plugins(tmp_path, sys.executable, "1.3.0")
+    marketplace = json.loads((codex.parent / ".agents/plugins/marketplace.json").read_text())
+    assert marketplace["name"] == "rosclaw-local"
+    (plugin,) = marketplace["plugins"]
+    assert plugin["name"] == "rosclaw-harness"
+    assert plugin["source"]["source"] == "local"
+    assert (codex.parent / plugin["source"]["path"]).resolve() == codex
+
+
+def test_packages_use_the_configured_daemon_socket(tmp_path: Path) -> None:
+    socket = tmp_path / "run" / "rosclawd.sock"
+    plugins = build_harness_plugins(tmp_path, sys.executable, "1.3.0", daemon_socket=socket)
+    for plugin in plugins:
+        config = json.loads((plugin / ".mcp.json").read_text())
+        assert config["mcpServers"]["rosclaw"]["env"]["ROSCLAW_DAEMON_SOCKET"] == str(socket)
