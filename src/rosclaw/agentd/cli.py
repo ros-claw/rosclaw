@@ -183,14 +183,13 @@ def cmd_learning_promote(args: argparse.Namespace) -> int:
 def cmd_doctor(args: argparse.Namespace) -> int:
     home = _home(args)
     topic = str(getattr(args, "topic", "") or "")
-    if topic:
-        # 十六审 P0-C：托管 runtime 探测（simulation 等）——不需要
-        # 模型凭据；报告托管解释器的真实 probe 结果。
-        from rosclaw.agentd.runtime_manager import doctor_runtime
+    if topic == "simulation":
+        from rosclaw.root_cli import print_simulation_diagnostic
 
-        report = doctor_runtime(home, topic)
-        print(json.dumps(report, ensure_ascii=False, indent=2))
-        return 0 if report.get("ready") else 1
+        return print_simulation_diagnostic()
+    if topic:
+        print(json.dumps({"runtime": f"rosclaw-{topic}", "ready": False, "error": "unknown runtime"}))
+        return 1
     report = doctor(home, deep=bool(getattr(args, "deep", False)))
     print(json.dumps(report, ensure_ascii=False, indent=2))
     ok_states = {"TOOL_READY", "CHAT_READY", "DEGRADED"}

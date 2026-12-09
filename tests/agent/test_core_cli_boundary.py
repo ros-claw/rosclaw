@@ -31,6 +31,19 @@ def test_core_commands_work_without_native_agent(tmp_path, monkeypatch, capsys):
     assert json.loads(capsys.readouterr().out)["ready"] is False
 
 
+def test_legacy_simulation_diagnostic_reports_the_same_installed_backend(
+    tmp_path, monkeypatch, capsys
+):
+    monkeypatch.setenv("ROSCLAW_HOME", str(tmp_path))
+    monkeypatch.setitem(sys.modules, "mujoco", None)
+    monkeypatch.setattr(sys, "argv", ["rosclaw", "doctor", "simulation"])
+    assert main() == 1
+    core = json.loads(capsys.readouterr().out)
+    monkeypatch.setattr(sys, "argv", ["rosclaw", "agentd", "doctor", "simulation"])
+    assert main() == 1
+    assert json.loads(capsys.readouterr().out) == core
+
+
 def test_interactive_firstboot_leaves_model_setup_with_the_host(tmp_path, monkeypatch, capsys):
     from argparse import Namespace
 

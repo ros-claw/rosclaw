@@ -93,17 +93,21 @@ def _topics_help(topic: str) -> str:
     return "\n".join(lines)
 
 
+def print_simulation_diagnostic() -> int:
+    from rosclaw.sim.capabilities import SimCapabilityError, probe_mujoco_capabilities
+
+    try:
+        report = {"ready": True, **probe_mujoco_capabilities().model_dump(mode="json")}
+    except (ImportError, OSError, SimCapabilityError) as exc:
+        report = {"ready": False, "backend": "mujoco", "error": str(exc)}
+    print(json.dumps(report, ensure_ascii=False, indent=2))
+    return 0 if report["ready"] else 1
+
+
 def dispatch_root_cli(argv: list[str]) -> int | None:
     """精简 root help / commands --json / topic help。未命中返回 None。"""
     if argv[:2] == ["doctor", "simulation"]:
-        from rosclaw.sim.capabilities import SimCapabilityError, probe_mujoco_capabilities
-
-        try:
-            report = {"ready": True, **probe_mujoco_capabilities().model_dump(mode="json")}
-        except (ImportError, OSError, SimCapabilityError) as exc:
-            report = {"ready": False, "backend": "mujoco", "error": str(exc)}
-        print(json.dumps(report, ensure_ascii=False, indent=2))
-        return 0 if report["ready"] else 1
+        return print_simulation_diagnostic()
     if not argv or argv == ["help"] or argv == ["-h"] or argv == ["--help"]:
         print(SLIM_HELP)
         return 0
