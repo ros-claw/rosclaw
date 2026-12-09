@@ -9356,6 +9356,8 @@ def main() -> int:
                 practice_parser.print_help()
                 return 1
         elif args.command == "db":
+            if getattr(args, "func", None):
+                return args.func(args)
             if args.db_command == "status":
                 return cmd_db_status(args)
             elif args.db_command == "doctor":

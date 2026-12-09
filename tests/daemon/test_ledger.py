@@ -39,6 +39,32 @@ def test_authenticated_event_survives_ledger_reopen(tmp_path: Path) -> None:
     assert status["event_count"] == 2  # LEDGER_CREATED + domain event
 
 
+def test_read_only_ledger_pages_verified_events_without_mutating_source(tmp_path: Path) -> None:
+    database = tmp_path / "state" / "ledger.sqlite3"
+    with DaemonLedger(database) as ledger:
+        for value in range(3):
+            ledger.append(
+                "ACTION_TERMINAL", entity_kind="ACTION", entity_id=str(value), payload={"n": value}
+            )
+        anchor = ledger.anchor_path
+        key = ledger.key_path
+    before = {path: path.read_bytes() for path in (database, anchor, key)}
+    with DaemonLedger(database, read_only=True) as ledger:
+        page = ledger.events(entity_kind="ACTION", after_sequence=1, limit=2)
+        assert [event.sequence for event in page] == [2, 3]
+        assert [event.sequence for event in ledger.events(after_sequence=3, limit=2)] == [4]
+        with pytest.raises(LedgerError, match="read-only"):
+            ledger.append("AUDIT", entity_kind="AUDIT", entity_id="x", payload={})
+    assert all(path.read_bytes() == data for path, data in before.items())
+
+
+def test_read_only_ledger_does_not_create_missing_source(tmp_path: Path) -> None:
+    database = tmp_path / "missing" / "ledger.sqlite3"
+    with pytest.raises(LedgerError, match="does not exist"):
+        DaemonLedger(database, read_only=True)
+    assert not database.parent.exists()
+
+
 def test_ledger_refuses_offline_payload_tampering(tmp_path: Path) -> None:
     database = tmp_path / "state" / "daemon-ledger.sqlite3"
     key = tmp_path / "secrets" / "daemon-ledger.key"

@@ -60,7 +60,9 @@ class LedgerEvent:
 class DaemonLedger:
     """Append-only SQLite ledger authenticated by a daemon-private HMAC key."""
 
-    def __init__(self, path: str | Path, *, key_path: str | Path | None = None) -> None:
+    def __init__(
+        self, path: str | Path, *, key_path: str | Path | None = None, read_only: bool = False
+    ) -> None:
         self.path = _absolute_path(path)
         self.key_path = _absolute_path(key_path if key_path is not None else f"{self.path}.key")
         self.anchor_path = _absolute_path(f"{self.path}.anchor")
@@ -68,14 +70,24 @@ class DaemonLedger:
         self._closed = False
         self._failure: str | None = None
         self._observed_data_version: int | None = None
-        _prepare_private_parent(self.path.parent)
-        _prepare_private_parent(self.key_path.parent)
+        self._read_only = read_only
+        if read_only:
+            for file in (self.path, self.key_path, self.anchor_path):
+                _assert_private_regular_file(file, required=True)
+            for parent in {self.path.parent, self.key_path.parent}:
+                _prepare_private_parent(parent, create=False)
+        else:
+            _prepare_private_parent(self.path.parent)
+            _prepare_private_parent(self.key_path.parent)
         self._database_existed = self.path.exists()
-        self._key = _load_or_create_key(self.key_path)
+        self._key = _load_or_create_key(self.key_path, create=not read_only)
         self._key_id = hashlib.sha256(self._key).hexdigest()
         self._connection = self._open_database()
         try:
-            self._initialize_schema()
+            if read_only:
+                self._connection.execute("BEGIN")
+            else:
+                self._initialize_schema()
             if self._event_count() == 0:
                 if self._database_existed or self.anchor_path.exists():
                     raise LedgerIntegrityError(
@@ -114,6 +126,8 @@ class DaemonLedger:
     ) -> LedgerEvent:
         """Durably append one authenticated event."""
 
+        if self._read_only:
+            raise LedgerError("daemon ledger is read-only")
         _validate_identifier("event_type", event_type)
         _validate_identifier("entity_kind", entity_kind)
         _validate_identifier("entity_id", entity_id)
@@ -133,26 +147,33 @@ class DaemonLedger:
         *,
         entity_kind: str | None = None,
         entity_id: str | None = None,
+        after_sequence: int = 0,
+        limit: int | None = None,
     ) -> list[LedgerEvent]:
         """Read verified events, optionally scoped to one durable entity."""
 
         if entity_id is not None and entity_kind is None:
             raise ValueError("entity_id filtering requires entity_kind")
+        if after_sequence < 0 or (limit is not None and limit < 1):
+            raise ValueError("invalid ledger page")
         with self._lock:
             self._require_open()
             self._verify_external_changes_locked()
             query = (
                 "SELECT sequence, event_type, entity_kind, entity_id, created_at, "
-                "payload_json, previous_mac, event_mac FROM ledger_events"
+                "payload_json, previous_mac, event_mac FROM ledger_events WHERE sequence > ?"
             )
-            parameters: tuple[str, ...] = ()
-            if entity_kind is not None and entity_id is not None:
-                query += " WHERE entity_kind = ? AND entity_id = ?"
-                parameters = (entity_kind, entity_id)
-            elif entity_kind is not None:
-                query += " WHERE entity_kind = ?"
-                parameters = (entity_kind,)
+            parameters: list[str | int] = [after_sequence]
+            if entity_kind is not None:
+                query += " AND entity_kind = ?"
+                parameters.append(entity_kind)
+            if entity_id is not None:
+                query += " AND entity_id = ?"
+                parameters.append(entity_id)
             query += " ORDER BY sequence"
+            if limit is not None:
+                query += " LIMIT ?"
+                parameters.append(limit)
             rows = self._connection.execute(query, parameters).fetchall()
             return [self._decode_event(row) for row in rows]
 
@@ -185,17 +206,19 @@ class DaemonLedger:
     def _open_database(self) -> sqlite3.Connection:
         _assert_private_regular_file(self.path, required=False)
         connection = sqlite3.connect(
-            str(self.path),
+            self.path.as_uri() + "?mode=ro" if self._read_only else str(self.path),
+            uri=self._read_only,
             check_same_thread=False,
             isolation_level=None,
             timeout=5.0,
         )
         try:
-            os.chmod(self.path, 0o600)
-            _assert_private_regular_file(self.path, required=True)
+            if not self._read_only:
+                os.chmod(self.path, 0o600)
+                _assert_private_regular_file(self.path, required=True)
+                connection.execute("PRAGMA journal_mode=DELETE")
+                connection.execute("PRAGMA synchronous=FULL")
             connection.row_factory = sqlite3.Row
-            connection.execute("PRAGMA journal_mode=DELETE")
-            connection.execute("PRAGMA synchronous=FULL")
             connection.execute("PRAGMA foreign_keys=ON")
             connection.execute("PRAGMA trusted_schema=OFF")
             connection.execute("PRAGMA busy_timeout=5000")
@@ -373,6 +396,8 @@ class DaemonLedger:
                 "daemon ledger rollback detected: signed anchor is not in the event chain"
             )
         if head_sequence > anchor_sequence:
+            if self._read_only:
+                raise LedgerIntegrityError("read-only ledger requires an anchor at the snapshot head")
             self._write_anchor(head_sequence, head_mac)
         elif not hmac.compare_digest(head_mac, anchor_head_mac):
             raise LedgerIntegrityError("daemon ledger anchor does not match the database head")
@@ -417,7 +442,7 @@ class DaemonLedger:
         return int(row[0])
 
     def _verify_external_changes_locked(self) -> None:
-        if self._observed_data_version is None:
+        if self._read_only or self._observed_data_version is None:
             return
         current = self._data_version_locked()
         try:
@@ -507,11 +532,13 @@ def _anchor_mac(key: bytes, fields: dict[str, Any]) -> str:
     return f"hmac-sha256:{hmac.new(key, message, hashlib.sha256).hexdigest()}"
 
 
-def _load_or_create_key(path: Path) -> bytes:
+def _load_or_create_key(path: Path, *, create: bool = True) -> bytes:
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
     try:
         descriptor = os.open(path, flags)
     except FileNotFoundError:
+        if not create:
+            raise
         create_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
         descriptor = os.open(path, create_flags, 0o600)
         key = os.urandom(32)
@@ -534,11 +561,12 @@ def _load_or_create_key(path: Path) -> bytes:
     return key
 
 
-def _prepare_private_parent(path: Path) -> None:
+def _prepare_private_parent(path: Path, *, create: bool = True) -> None:
     _assert_no_symlink_ancestry(path)
     if path.is_symlink():
         raise LedgerError(f"daemon ledger directory cannot be a symbolic link: {path}")
-    path.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if create:
+        path.mkdir(parents=True, exist_ok=True, mode=0o700)
     metadata = path.stat()
     if not stat.S_ISDIR(metadata.st_mode):
         raise LedgerError(f"daemon ledger parent must be a directory: {path}")

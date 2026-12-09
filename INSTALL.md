@@ -67,6 +67,22 @@ Existing task artifacts remain accessible with `rosclaw artifact list` and
 `rosclaw artifact export ID PATH`. These commands read the historical
 mission ledger without running the Native Agent.
 
+To recover committed execution receipts, point `rosclaw db receipt-facts`
+at a stopped daemon's ledger or a consistent private copy of its database,
+anchor and original key. The import leaves those files read-only. Use a
+separate operator-owned outbox and an explicit organization scope.
+
+```bash
+rosclaw db receipt-facts --ledger ./backup/ledger.sqlite3 \
+  --ledger-key ./backup/ledger.key --scope site-a \
+  --outbox ./private-receipts/outbox.sqlite --stage-only
+rosclaw db receipt-facts --outbox ./private-receipts/outbox.sqlite
+```
+
+The second command uses the SeekDB SQL DSN in `ROSCLAW_SEEKDB_URL`. It reports
+pending retries and dead letters. After a successful staging run, use the
+reported `last_sequence` with the same source and scope to resume scanning.
+
 ## Developer Install from Source
 
 If you want to modify ROSClaw itself, clone the repository and use the developer bootstrap.

@@ -1641,6 +1641,9 @@ def add_db_subparser(subparsers: Any) -> Any:
     """Add ``rosclaw db`` subcommands."""
     db_parser = subparsers.add_parser("db", help="Storage backend diagnostics")
     db_subparsers = db_parser.add_subparsers(dest="db_command")
+    from rosclaw.storage.receipt_facts import add_receipt_facts_parser
+
+    add_receipt_facts_parser(db_subparsers)
 
     status_parser = db_subparsers.add_parser("status", help="Show storage backend status")
     status_parser.add_argument("--json", action="store_true", help="Output JSON")
