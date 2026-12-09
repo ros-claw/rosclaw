@@ -1544,6 +1544,18 @@ class Runtime(LifecycleMixin):
             )
             self._emergency_stop_latched = True
             self._emergency_stop_generation += 1
+            executor = (
+                ThreadPoolExecutor(max_workers=len(targets), thread_name_prefix="rosclaw-estop")
+                if targets
+                else None
+            )
+            futures = (
+                {name: executor.submit(self._mcp_drivers[name].emergency_stop) for name in targets}
+                if executor is not None
+                else {}
+            )
+            deadline = time.monotonic() + max(0.0, timeout_sec)
+            # Synchronous event consumers must never delay dispatch to a stop target.
             self.event_bus.publish(
                 Event(
                     topic="robot.emergency_stop",
@@ -1586,14 +1598,6 @@ class Runtime(LifecycleMixin):
                 self._record_emergency_stop_receipt(receipt)
                 return receipt
 
-            executor = ThreadPoolExecutor(
-                max_workers=len(targets),
-                thread_name_prefix="rosclaw-estop",
-            )
-            futures = {
-                name: executor.submit(self._mcp_drivers[name].emergency_stop) for name in targets
-            }
-            deadline = time.monotonic() + max(0.0, timeout_sec)
             acknowledged: list[str] = []
             unacknowledged: list[str] = []
             driver_results: dict[str, dict[str, Any]] = {}
@@ -1647,7 +1651,8 @@ class Runtime(LifecycleMixin):
                 else:
                     unacknowledged.append(name)
 
-            executor.shutdown(wait=False, cancel_futures=True)
+            if executor is not None:
+                executor.shutdown(wait=False, cancel_futures=True)
             all_acknowledged = len(acknowledged) == len(targets)
             all_physically_observed = all(
                 bool(driver_results[name].get("physical_stop_observed", False)) for name in targets

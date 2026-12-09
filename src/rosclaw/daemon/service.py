@@ -1682,15 +1682,19 @@ class DaemonControlPlane:
     ) -> dict[str, Any]:
         """Call the Runtime stop path directly, independent of the action queue."""
 
-        with self._lock:
-            self._emergency_stop_requests += 1
-            self._supervision_state = SupervisionState.ESTOPPED
         authenticated_source = f"rosclawd.peer.uid{peer.uid}.pid{peer.pid}/{source[:128]}"
-        receipt = self.runtime.request_emergency_stop(
-            reason,
-            source=authenticated_source,
-            timeout_sec=timeout_sec,
-        )
+        try:
+            receipt = self.runtime.request_emergency_stop(
+                reason,
+                source=authenticated_source,
+                timeout_sec=timeout_sec,
+            )
+        finally:
+            # The runtime latches before stop fan-out. State and ledger activity
+            # can delay reporting but cannot delay delivery to the stop targets.
+            with self._lock:
+                self._emergency_stop_requests += 1
+                self._supervision_state = SupervisionState.ESTOPPED
         if isinstance(receipt, dict):
             payload = dict(receipt)
         elif hasattr(receipt, "to_dict"):

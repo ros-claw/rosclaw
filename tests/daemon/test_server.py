@@ -1547,3 +1547,34 @@ def test_daemon_refuses_to_replace_non_socket_paths(tmp_path: Path, kind: str) -
         daemon.start()
 
     assert socket_path.exists()
+
+
+def test_stop_reaches_driver_while_daemon_state_lock_and_event_listener_are_blocked(
+    daemon_client: tuple[DaemonClient, Runtime, PermitAuthority, RosclawDaemon],
+) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    client, runtime, _, daemon = daemon_client
+    stop_delivered = threading.Event()
+    release_listener = threading.Event()
+
+    class Driver:
+        def emergency_stop(self) -> dict[str, Any]:
+            stop_delivered.set()
+            return {"acknowledged": True, "physical_stop_observed": False}
+
+    def slow_listener(_event):
+        release_listener.wait(2)
+
+    runtime.register_driver("stop-fixture", Driver())
+    runtime.event_bus.subscribe("robot.emergency_stop", slow_listener)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with daemon.service._lock:
+            response = pool.submit(client.emergency_stop, "operator halt")
+            try:
+                assert stop_delivered.wait(0.6)
+            finally:
+                release_listener.set()
+        receipt = response.result(timeout=2)
+    assert receipt["driver_acknowledged"] is True
+    assert receipt["physical_stop_observed"] is False
