@@ -21,6 +21,8 @@ class FakeConnection:
         self.closed = False
         self.ping_calls = 0
         self.fail_ping = False
+        self.in_transaction = False
+        self.fail_rollback = False
 
     def close(self) -> None:
         self.closed = True
@@ -29,6 +31,11 @@ class FakeConnection:
         self.ping_calls += 1
         if self.fail_ping:
             raise ConnectionError("stale connection")
+
+    def rollback(self) -> None:
+        if self.fail_rollback:
+            raise ConnectionError("could not reset the transaction")
+        self.in_transaction = False
 
 
 def test_pool_creates_connection_on_first_acquire():
@@ -61,6 +68,24 @@ def test_pool_reuses_released_connection():
         assert conn2 is conn1
     assert len(created) == 1
     assert conn2.ping_calls == 1
+
+
+def test_pool_ends_successful_read_transaction_before_reuse():
+    pool = _ConnectionPool(creator=FakeConnection, pool_size=1)
+    with pool.acquire() as connection:
+        connection.in_transaction = True
+    with pool.acquire() as reused:
+        assert reused is connection
+        assert not reused.in_transaction
+
+
+def test_pool_discards_connection_when_transaction_reset_fails():
+    pool = _ConnectionPool(creator=FakeConnection, pool_size=1)
+    with pool.acquire() as connection:
+        connection.fail_rollback = True
+    assert connection.closed
+    with pool.acquire() as replacement:
+        assert replacement is not connection
 
 
 def test_pool_discards_unhealthy_released_connection():

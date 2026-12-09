@@ -1505,6 +1505,14 @@ class _ConnectionPool:
         return _PooledConnection(self, conn)
 
     def _release(self, conn: Any, is_broken: bool) -> None:
+        if conn is not None and not self._closed and not is_broken:
+            try:
+                # A successful SELECT can leave a transaction and its snapshot
+                # open when autocommit is disabled. Writes commit explicitly.
+                conn.rollback()
+            except Exception:
+                is_broken = True
+                logger.warning("Discarded MySQL connection after transaction reset failed")
         if self._closed or is_broken or conn is None:
             self._close_conn(conn)
             with self._lock:
