@@ -896,6 +896,20 @@ P0_TOOLS: list[ToolFunc] = [
     sim_interact,
 ]
 
+HARNESS_TOOLS: tuple[ToolFunc, ...] = (
+    get_robot_state,
+    list_body_capabilities,
+    request_action,
+    request_guarded_action,
+    get_action_status,
+    cancel_action,
+    emergency_stop,
+    get_execution_receipt,
+    explain_execution,
+    get_approval_status,
+    cancel_approval,
+)
+
 BODY_TOOLS: list[ToolFunc] = [
     list_bodies,
     get_body,
@@ -915,6 +929,7 @@ CAPABILITY_TOOLS: list[ToolFunc] = [
 
 __all__ = [
     "P0_TOOLS",
+    "HARNESS_TOOLS",
     "BODY_TOOLS",
     "CAPABILITY_TOOLS",
     "set_client",

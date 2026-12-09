@@ -26,7 +26,7 @@ from mcp.types import ToolAnnotations
 from rosclaw.agent.detectors import build_project_profile
 from rosclaw.agent.tool_catalog import MCP_TOOL_SAFETY_LEVELS
 from rosclaw.mcp.adapters.runtime_client import RuntimeClient
-from rosclaw.mcp.tools import P0_TOOLS, set_client, set_context
+from rosclaw.mcp.tools import HARNESS_TOOLS, P0_TOOLS, set_client, set_context
 
 logger = logging.getLogger("rosclaw.mcp.server")
 
@@ -74,9 +74,12 @@ def serve(
     project_root: str | None,
     log_level: str,
     fixture_mode: bool = False,
+    tool_profile: str = "compat",
 ) -> None:
     """Start the P0 MCP server."""
     _setup_logging(log_level)
+    if tool_profile not in {"compat", "harness"}:
+        raise ValueError(f"Unknown MCP tool profile {tool_profile!r}")
 
     root = Path(project_root) if project_root else Path.cwd()
     project_profile = build_project_profile(project_root=root, profile=profile, robot=robot_id)
@@ -101,6 +104,11 @@ def serve(
         "REAL requests use in-context operator confirmation; permits, sessions, and "
         "daemon arming remain internal. No raw ROS, serial, or vendor operation is exposed."
     )
+    if tool_profile == "harness":
+        instructions = (
+            "Read robot state and list capabilities before acting. Use request_guarded_action "
+            "for REAL requests. Keep the original action or approval ID and read its outcome."
+        )
 
     @asynccontextmanager
     async def lifespan(_server: FastMCP):
@@ -121,11 +129,16 @@ def serve(
         log_level=log_level.upper(),  # type: ignore[arg-type]
     )
 
-    for tool_func in P0_TOOLS:
+    for tool_func in HARNESS_TOOLS if tool_profile == "harness" else P0_TOOLS:
         annotations, meta = _tool_hints(tool_func.__name__)
         mcp.add_tool(tool_func, annotations=annotations, meta=meta)
 
-    if os.environ.get("ROSCLAW_ROS_EXPERT", "").lower() in {"1", "true", "yes", "on"}:
+    if tool_profile == "compat" and os.environ.get("ROSCLAW_ROS_EXPERT", "").lower() in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }:
         from rosclaw.connectors.ros.mcp.tools import register_ros_expert_tools
 
         register_ros_expert_tools(mcp)
@@ -192,6 +205,7 @@ def main(argv: list[str] | None = None) -> int:
         default=os.environ.get("ROSCLAW_MCP_FIXTURE", "").lower() in {"1", "true", "yes", "on"},
         help="Explicitly enable synthetic fixture responses; never valid for real execution",
     )
+    parser.add_argument("--tool-profile", choices=("compat", "harness"), default="compat")
     args = parser.parse_args(argv)
 
     try:
@@ -204,6 +218,7 @@ def main(argv: list[str] | None = None) -> int:
             project_root=args.project_root,
             log_level=args.log_level,
             fixture_mode=args.fixture,
+            tool_profile=args.tool_profile,
         )
     except KeyboardInterrupt:
         logger.info("Shutting down on interrupt")

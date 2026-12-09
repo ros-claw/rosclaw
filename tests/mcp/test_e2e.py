@@ -58,6 +58,40 @@ async def _start_server(*args: str, rosclaw_home: Path) -> asyncio.subprocess.Pr
     return proc
 
 
+@pytest.mark.asyncio
+async def test_harness_profile_advertises_only_robot_tools(tmp_path: Path) -> None:
+    params = StdioServerParameters(
+        command=sys.executable,
+        args=["-m", "rosclaw.entrypoint", "mcp", "serve", "--tool-profile", "harness", "--fixture"],
+        env={**_server_env(tmp_path), "ROSCLAW_ROS_EXPERT": "1"},
+    )
+    async with (
+        asyncio.timeout(15),
+        stdio_client(params) as (read, write),
+        ClientSession(read, write) as session,
+    ):
+        await session.initialize()
+        listed = await session.list_tools()
+        assert {tool.name for tool in listed.tools} == {
+            "get_robot_state",
+            "list_body_capabilities",
+            "request_action",
+            "request_guarded_action",
+            "get_action_status",
+            "cancel_action",
+            "emergency_stop",
+            "get_execution_receipt",
+            "explain_execution",
+            "get_approval_status",
+            "cancel_approval",
+        }
+        denied = await session.call_tool(
+            "request_action",
+            {"capability_id": "move", "arguments": {}, "execution_mode": "REAL"},
+        )
+        assert json.loads(denied.content[0].text)["error"]["code"] == "INTERACTION_REQUIRED"
+
+
 async def _start_daemon(rosclaw_home: Path) -> tuple[asyncio.subprocess.Process, Path]:
     socket_path = rosclaw_home / "run" / "rosclawd.sock"
     proc = await asyncio.create_subprocess_exec(
