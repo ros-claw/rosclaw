@@ -92,7 +92,7 @@ def run_daemon(
             previous_handlers: dict[signal.Signals, Any] = {}
 
             def _request_shutdown(_signum: int, _frame: Any) -> None:
-                daemon.request_shutdown()
+                daemon.mark_shutdown_signal()
 
             for signum in (signal.SIGINT, signal.SIGTERM):
                 previous_handlers[signum] = signal.getsignal(signum)

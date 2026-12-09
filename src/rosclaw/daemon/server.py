@@ -95,6 +95,7 @@ class RosclawDaemon:
         self._client_threads: set[threading.Thread] = set()
         self._client_slots = threading.BoundedSemaphore(self.max_clients)
         self._shutdown = threading.Event()
+        self._shutdown_signal = False
         self._lock = threading.RLock()
         self._socket_inode: int | None = None
 
@@ -143,12 +144,17 @@ class RosclawDaemon:
 
         try:
             self.start()
-            while not self._shutdown.wait(0.2):
-                pass
+            while not self._shutdown_signal:
+                if self._shutdown.wait(0.2):
+                    break
         except KeyboardInterrupt:
             pass
         finally:
             self.stop()
+
+    def mark_shutdown_signal(self) -> None:
+        """Record SIGTERM/SIGINT without entering locks from a signal handler."""
+        self._shutdown_signal = True
 
     def request_shutdown(self) -> None:
         self._shutdown.set()

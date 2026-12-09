@@ -6,6 +6,9 @@ import argparse
 import json
 import os
 import sqlite3
+import subprocess
+import sys
+import textwrap
 from pathlib import Path
 
 import pytest
@@ -56,6 +59,39 @@ def test_daemon_status_fast_path_returns_json(
     assert result == 0
     assert payload["running"] is True
     assert payload["southbound_owner"] == "rosclawd"
+
+
+def test_sigterm_does_not_reenter_the_daemon_shutdown_event(tmp_path, monkeypatch):
+    monkeypatch.setenv("ROSCLAW_HOME", str(tmp_path))
+    probe = textwrap.dedent("""
+        import os
+        import signal
+
+        from rosclaw.daemon.cli import main
+        from rosclaw.daemon.server import RosclawDaemon
+
+        original_start = RosclawDaemon.start
+
+        def start_with_signal(server):
+            original_start(server)
+            original_wait = server._shutdown.wait
+
+            def wait_with_signal(timeout):
+                server._shutdown.wait = original_wait
+                # Interrupt the foreground while it owns the Event condition.
+                with server._shutdown._cond:
+                    os.kill(os.getpid(), signal.SIGTERM)
+                return original_wait(timeout)
+
+            server._shutdown.wait = wait_with_signal
+
+        RosclawDaemon.start = start_with_signal
+        raise SystemExit(main(["--robot-id", "shutdown-fixture"]))
+    """)
+    result = subprocess.run(
+        [sys.executable, "-c", probe], capture_output=True, text=True, timeout=6, check=False
+    )
+    assert result.returncode == 0, result.stderr
 
 
 def test_daemon_status_missing_socket_fails_closed(
