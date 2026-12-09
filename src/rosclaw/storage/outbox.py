@@ -239,8 +239,8 @@ class OutboxStore:
         guarantee and lets the caller apply backpressure or stop safely.
 
         Enqueue is idempotent on ``idempotency_key``: enqueueing the same
-        logical entity twice returns the existing record id instead of
-        creating a duplicate.  When no key is supplied one is derived as
+        payload twice returns the existing record id. A key reused for a
+        different payload raises ValueError. When no key is supplied one is derived as
         ``<entity_type|record>:<entity_id|uuid>:<payload-hash-prefix>``.
         """
         record_id = str(uuid.uuid4())
@@ -252,18 +252,9 @@ class OutboxStore:
                 f"{entity_type or 'record'}:{entity_id or record_id}:{payload_sha[:16]}"
             )
         with self._lock:
-            existing = self._connection.execute(
-                "SELECT id FROM outbox WHERE target = ? AND idempotency_key = ?",
-                (target, idempotency_key),
-            ).fetchone()
+            existing = self._matching_outbox_id(target, idempotency_key, payload_sha)
             if existing is not None:
-                logger.info(
-                    "Outbox enqueue deduplicated by target/key %s/%s (existing %s)",
-                    target,
-                    idempotency_key,
-                    existing["id"],
-                )
-                return str(existing["id"])
+                return existing
             count = self._connection.execute(
                 f"SELECT COUNT(*) FROM outbox WHERE status IN ({_ACTIVE_PLACEHOLDERS})",
                 _ACTIVE_STATUSES,
@@ -299,19 +290,28 @@ class OutboxStore:
                 self._connection.commit()
             except sqlite3.IntegrityError:
                 self._connection.rollback()
-                existing = self._connection.execute(
-                    "SELECT id FROM outbox WHERE target = ? AND idempotency_key = ?",
-                    (target, idempotency_key),
-                ).fetchone()
+                existing = self._matching_outbox_id(target, idempotency_key, payload_sha)
                 if existing is not None:
-                    logger.info(
-                        "Outbox enqueue deduplicated by idempotency key %s (existing %s)",
-                        idempotency_key,
-                        existing["id"],
-                    )
-                    return str(existing["id"])
+                    return existing
                 raise
         return record_id
+
+    def _matching_outbox_id(self, target: str, key: str, payload_sha: str) -> str | None:
+        existing = self._connection.execute(
+            "SELECT id, payload_sha256, payload_json FROM outbox "
+            "WHERE target = ? AND idempotency_key = ?",
+            (target, key),
+        ).fetchone()
+        if existing is None:
+            return None
+        stored_sha = existing["payload_sha256"] or _canonical_sha256(
+            json.loads(existing["payload_json"])
+        )
+        if stored_sha != payload_sha:
+            raise ValueError(
+                f"Outbox target {target!r} and key {key!r} already contain a different payload"
+            )
+        return str(existing["id"])
 
     # ------------------------------------------------------------------
     # Claim / delivery lifecycle

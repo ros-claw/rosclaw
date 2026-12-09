@@ -57,6 +57,21 @@ def test_projection_outbox_enqueue():
     assert native.count("memory_items") == 0
 
 
+def test_distinct_mutations_of_a_memory_queue_separately():
+    from rosclaw.memory.seekdb_client import InMemoryStructuredStore
+    from rosclaw.storage.outbox import OutboxStore
+    from rosclaw.storage.seekdb_projection import MemoryRetrievalProjection
+
+    outbox = OutboxStore(db_path=":memory:")
+    projection = MemoryRetrievalProjection(InMemoryStructuredStore(), outbox=outbox)
+    active = {"id": "mem_1", "status": "active", "updated_at": 10}
+    superseded = {"id": "mem_1", "status": "superseded", "updated_at": 11}
+    projection.project(active)
+    projection.project(superseded)
+    projection.project(superseded)
+    assert [record.payload for record in outbox.records()] == [superseded, active]
+
+
 def test_target_filtered_worker_drains_only_its_target():
     """Two pipelines share one outbox; each worker claims only its target."""
     from rosclaw.memory.seekdb_client import InMemoryStructuredStore

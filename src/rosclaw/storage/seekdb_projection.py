@@ -8,10 +8,8 @@ Transition architecture::
         → Outbox       (durable, at-least-once)
         → SeekDB Projection  (native vector/BM25/hybrid retrieval index)
 
-The projection is *disposable*: it can be dropped and rebuilt from the local
-store at any time (:meth:`MemoryRetrievalProjection.rebuild`).  Projection writes are
-idempotent (keyed by ``memory:<memory_id>``), so outbox redelivery never
-duplicates the remote record.
+The projection can be rebuilt from the local store. Each local mutation queues
+separately and updates the same remote memory record.
 """
 
 from __future__ import annotations
@@ -19,6 +17,8 @@ from __future__ import annotations
 import logging
 import time
 from typing import Any
+
+from rosclaw.storage.outbox import _canonical_sha256
 
 logger = logging.getLogger("rosclaw.storage.seekdb_projection")
 
@@ -71,10 +71,11 @@ class MemoryRetrievalProjection:
             logger.warning("projection skipped: record without id")
             return
         if self._outbox is not None:
+            payload_digest = _canonical_sha256(item_record)
             self._outbox.enqueue(
                 PROJECTION_TARGET,
                 item_record,
-                idempotency_key=f"memory:{memory_id}:projection",
+                idempotency_key=f"memory:{memory_id}:projection:{payload_digest}",
                 entity_type="memory",
                 entity_id=str(memory_id),
             )

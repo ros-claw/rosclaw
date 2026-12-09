@@ -26,6 +26,18 @@ def test_enqueue_is_idempotent_on_key(outbox: OutboxStore) -> None:
     assert outbox.stats()["total"] == 1
 
 
+def test_enqueue_reports_content_conflict_without_replacing_original(outbox: OutboxStore) -> None:
+    first = outbox.enqueue("facts", {"a": 1, "b": 2}, idempotency_key="scope:obs:42")
+    assert outbox.enqueue("facts", {"b": 2, "a": 1}, idempotency_key="scope:obs:42") == first
+
+    with pytest.raises(ValueError, match="different payload"):
+        outbox.enqueue("facts", {"a": 999}, idempotency_key="scope:obs:42")
+
+    (original,) = outbox.records()
+    assert original.id == first
+    assert original.payload == {"a": 1, "b": 2}
+
+
 def test_idempotent_enqueue_succeeds_at_capacity(tmp_path: Path) -> None:
     store = OutboxStore(db_path=str(tmp_path / "outbox.sqlite"), max_records=1)
     store.connect()
