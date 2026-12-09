@@ -312,6 +312,7 @@ class DaemonControlPlane:
         ttl_sec: float,
         peer: PeerCredentials,
         client_reference: dict[str, str] | None = None,
+        session_creation_id: str | None = None,
     ) -> dict[str, Any]:
         """Create a daemon-owned pending proposal without accepting caller approval claims."""
 
@@ -332,6 +333,7 @@ class DaemonControlPlane:
             )
             new_proposal = proposal.audited_transition_count == 0
             if not new_proposal:
+                self._require_proposal_reader(proposal, peer)
                 return self._operator_submission_result(proposal)
             session_ttl_ms = min(
                 3_600_000,
@@ -345,6 +347,7 @@ class DaemonControlPlane:
                 capability_scope=[proposal.action.capability_id],
                 ttl_ms=session_ttl_ms,
                 peer=peer,
+                creation_id=session_creation_id,
             )
         except (OperatorProposalError, SessionError) as exc:
             raise ControlPlaneError(exc.code, exc.message) from exc
@@ -378,6 +381,9 @@ class DaemonControlPlane:
             "decision": "APPROVAL_PENDING",
             "command_dispatched": False,
             "permit_exposed": False,
+            "session_created_by_request": (
+                session_creation_id is not None and session.creation_id == session_creation_id
+            ),
         }
 
     def get_operator_proposal(
@@ -1573,6 +1579,8 @@ class DaemonControlPlane:
         self,
         action_id: str,
         peer: PeerCredentials | None = None,
+        *,
+        expected: ActionEnvelope | None = None,
     ) -> dict[str, Any]:
         with self._lock:
             job = self._jobs.get(action_id) or self._load_persisted_job(action_id)
@@ -1582,6 +1590,11 @@ class DaemonControlPlane:
                     f"No rosclawd action exists with id {action_id!r}",
                 )
             self._require_job_owner(job, peer)
+            if expected is not None and job.action.to_dict() != expected.to_dict():
+                raise ControlPlaneError(
+                    "ACTION_ID_CONFLICT",
+                    f"Action {action_id!r} is already bound to a different immutable request.",
+                )
             return job.to_dict()
 
     def get_execution_receipt(

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import os
 import threading
 import time
@@ -12,6 +13,7 @@ from typing import Any
 
 import pytest
 
+from rosclaw.agentd.operator_socket import operator_call
 from rosclaw.contracts.operator.decision import compute_display_hash
 from rosclaw.core.runtime import Runtime, RuntimeConfig
 from rosclaw.daemon.client import DaemonClient, DaemonRequestError
@@ -28,6 +30,8 @@ from rosclaw.kernel import (
     ExecutionMode,
     VerificationPolicy,
 )
+from rosclaw.mcp.adapters.runtime_client import RuntimeClient
+from rosclaw.operatord.server import OperatorDaemon
 from tests.operator_proof import (
     build_proof,
     decide_via_proof,
@@ -438,6 +442,121 @@ def test_operator_broker_supervises_origin_owned_action_lease(tmp_path: Path) ->
 
     assert terminal["receipt"]["final_state"] == "COMPLETED", terminal
     assert terminal["receipt"]["errors"] == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("confirmation_path", ["inline", "deferred", "late_ack", "lost_ack"])
+async def test_stdio_owner_renews_confirmed_action_without_model_polls_and_closes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, confirmation_path: str
+) -> None:
+    runtime = _runtime()
+    started = threading.Event()
+    release = threading.Event()
+    dispatches = []
+
+    def execute(action: ActionEnvelope) -> ActionExecutionResult:
+        dispatches.append(action.action_id)
+        started.set()
+        assert release.wait(timeout=12)
+        return _executor(action)
+
+    runtime.action_gateway.register_executor("rh56.finger.move", ExecutionMode.REAL, execute)
+    with DaemonLedger(tmp_path / "ledger.sqlite3", key_path=tmp_path / "ledger.key") as ledger:
+        daemon = RosclawDaemon(
+            service=DaemonControlPlane(runtime=runtime, ledger=ledger),
+            socket_path=tmp_path / "rosclawd.sock",
+        )
+        daemon.start()
+        client = DaemonClient(socket_path=daemon.socket_path)
+        identity = make_identity(tmp_path / "operator")
+        register_identity(client, identity)
+        broker_client = DaemonClient(socket_path=daemon.socket_path)
+        broker_socket = tmp_path / "operator.sock"
+        broker = OperatorDaemon(
+            identity=identity, socket_path=broker_socket, daemon_client=broker_client
+        )
+        await broker.start()
+        decide = broker_client.decide_operator_proposal
+
+        def decide_and_drop_reply(*args, **kwargs):
+            decide(*args, **kwargs)
+            raise DaemonRequestError("TRUNCATED_FRAME", "lost daemon decision response")
+
+        if confirmation_path == "lost_ack":
+            monkeypatch.setattr(broker_client, "decide_operator_proposal", decide_and_drop_reply)
+
+        async def approve(params):
+            if confirmation_path == "lost_ack":
+                return await operator_call(broker_socket, "approvals.confirm_mcp_form", params)
+            result = await asyncio.to_thread(
+                decide_via_proof,
+                broker_client,
+                params["request_id"],
+                identity,
+                principal_id="operator-1",
+            )
+            if confirmation_path == "late_ack":
+                await asyncio.sleep(5.1)
+                # Model the broker connection dropping after the confirmation window.
+                raise TimeoutError("broker response lost after the exact decision")
+            return {"ok": True, "approved": True, "action": result["action"]}
+
+        facade = RuntimeClient(
+            project_root=tmp_path,
+            robot_id="rh56-test",
+            runtime_profile={},
+            daemon_client=client,
+            operator_confirm=approve,
+        )
+        original = facade._build_action
+
+        def with_short_lease(**kwargs):
+            action, mode = original(**kwargs)
+            action.lease_ttl_ms = 750
+            action.renew_interval_ms = 125
+            return action, mode
+
+        monkeypatch.setattr(facade, "_build_action", with_short_lease)
+        prepared = facade.prepare_operator_action(
+            capability_id="rh56.finger.move",
+            arguments={"finger": "index"},
+            body_snapshot_hash="sha256:body",
+        )
+        try:
+            if confirmation_path == "deferred":
+                proposal = await facade.defer_operator_action(prepared)
+                await approve({"request_id": proposal["proposal"]["request_id"]})
+                ticket = client.get_action_status(prepared.action.action_id)
+            else:
+                ticket = await facade.confirm_operator_action(
+                    prepared,
+                    principal_id="operator-1",
+                    confirmation={
+                        "accepted": True,
+                        "action_intent_hash": prepared.approval_request["action_intent_hash"],
+                    },
+                    wait_timeout_sec=0.01,
+                    permit_ttl_sec=5.0 if confirmation_path == "late_ack" else 60.0,
+                )
+            assert await asyncio.to_thread(started.wait, 2.0)
+            await asyncio.sleep(1.0)
+            progress = client.get_action_status(ticket["action_id"])
+            assert progress["state"] == "RUNNING"
+            assert (
+                progress["action_lease"]["last_renewed_at"]
+                > ticket["action_lease"]["last_renewed_at"]
+            )
+            await facade.aclose()
+            assert client.get_session(prepared.action.session_id)["session"]["state"] == "CLOSED"
+            release.set()
+            terminal = client.wait_for_action(ticket["action_id"], timeout_sec=2.0)
+            assert terminal["receipt"]["final_state"] == "ORPHANED"
+            assert dispatches == [ticket["action_id"]]
+        finally:
+            release.set()
+            await facade.aclose()
+            await broker.stop()
+            daemon.stop()
 
 
 def test_proposal_audit_failure_revokes_permit_and_prevents_dispatch(

@@ -1,0 +1,272 @@
+"""Exercise the MCP/Unix-socket action lifecycle with a local SHADOW executor."""
+
+from __future__ import annotations
+
+import asyncio
+import os
+import sys
+import threading
+from dataclasses import replace
+from types import SimpleNamespace
+
+import pytest
+
+from rosclaw.daemon.client import DaemonClient, DaemonRequestError
+from rosclaw.daemon.server import RosclawDaemon
+from rosclaw.daemon.service import DaemonControlPlane
+from rosclaw.mcp.adapters.runtime_client import RuntimeClient
+
+
+@pytest.fixture
+def shadow_boundary(tmp_path, monkeypatch):
+    monkeypatch.delenv("ROSCLAW_AGENT_SESSION", raising=False)
+    released = threading.Event()
+    dispatched = []
+
+    def submit(action):
+        dispatched.append(action.action_id)
+        released.wait(timeout=150)
+        return {"action_id": action.action_id, "final_state": "COMPLETED"}
+
+    def reject(action, *, state, **_kwargs):
+        return SimpleNamespace(to_dict=lambda: {"final_state": state.value})
+
+    runtime = SimpleNamespace(
+        submit_action=submit,
+        action_gateway=SimpleNamespace(reject=reject),
+        request_emergency_stop=lambda *_args, **_kwargs: released.set(),
+        stop=released.set,
+    )
+    service = DaemonControlPlane(runtime=runtime)
+    socket_path = tmp_path / "daemon.sock"
+    daemon = RosclawDaemon(service=service, socket_path=socket_path)
+    daemon.start()
+    client = DaemonClient(socket_path=socket_path)
+    facade = RuntimeClient(
+        project_root=tmp_path, robot_id="fixture", runtime_profile={}, daemon_client=client
+    )
+    try:
+        yield facade, client, released, dispatched
+    finally:
+        released.set()
+        daemon.stop()
+
+
+async def _submit(facade, **kwargs):
+    return await facade.request_action(
+        capability_id="fixture.shadow",
+        body_snapshot_hash="sha256:fixture",
+        arguments={},
+        wait_timeout_sec=kwargs.pop("wait_timeout_sec", 0.03),
+        **kwargs,
+    )
+
+
+async def test_short_shadow_wait_returns_same_ticket_and_renews_without_polling(
+    shadow_boundary, monkeypatch
+):
+    facade, daemon, released, dispatched = shadow_boundary
+    build_action = facade._build_action
+
+    def short_lease(**kwargs):
+        action, mode = build_action(**kwargs)
+        action.lease_ttl_ms = 500
+        action.renew_interval_ms = 100
+        return action, mode
+
+    monkeypatch.setattr(facade, "_build_action", short_lease)
+    idle = float(os.environ.get("ROSCLAW_TEST_SHADOW_IDLE_SEC", "0.8"))
+    ticket = await _submit(
+        facade, wait_timeout_sec=min(2, idle / 10), timeout_sec=max(30, idle + 10)
+    )
+    assert ticket["state"] in {"QUEUED", "RUNNING"}
+    action_id = ticket["action_id"]
+    await asyncio.sleep(idle)
+    status = daemon.call("action.status", {"action_id": action_id})
+    assert status["state"] == "RUNNING"
+    assert status["action_lease"]["last_renewed_at"] > ticket["action_lease"]["last_renewed_at"]
+
+    released.set()
+    final = await asyncio.to_thread(daemon.wait_for_action, action_id, timeout_sec=2)
+    assert final["receipt"]["final_state"] == "COMPLETED"
+    assert dispatched == [action_id]
+    async with asyncio.timeout(2):
+        while daemon.get_session(ticket["session_id"])["session"]["state"] != "CLOSED":
+            await asyncio.sleep(0.02)
+    await facade.aclose()
+
+
+async def test_status_reads_cannot_extend_an_unowned_lease(shadow_boundary, monkeypatch):
+    facade, client, released, dispatched = shadow_boundary
+    build_action = facade._build_action
+
+    def short_lease(**kwargs):
+        action, mode = build_action(**kwargs)
+        action.lease_ttl_ms = 500
+        action.renew_interval_ms = 100
+        return action, mode
+
+    monkeypatch.setattr(facade, "_build_action", short_lease)
+    monkeypatch.setattr(facade, "_supervise_actions", False)
+    ticket = await _submit(facade, wait_timeout_sec=0)
+    action_id = ticket["action_id"]
+    async with asyncio.timeout(3):
+        while True:
+            status = await facade.get_action_status(action_id)
+            if status["state"] == "FINISHED":
+                break
+            assert (
+                status["action_lease"]["last_renewed_at"]
+                == ticket["action_lease"]["last_renewed_at"]
+            )
+            await asyncio.sleep(0.05)
+    assert status["receipt"]["final_state"] == "TIMED_OUT"
+    assert released.is_set()
+    assert dispatched == [action_id]
+
+
+async def test_lost_submission_reply_reconciles_original_request(shadow_boundary, monkeypatch):
+    facade, client, released, dispatched = shadow_boundary
+    original = client.call
+    calls = []
+
+    def drop_reply(method, params=None):
+        calls.append(method)
+        result = original(method, params)
+        if method == "action.request":
+            raise DaemonRequestError("TRUNCATED_FRAME", "injected loss after admission")
+        return result
+
+    monkeypatch.setattr(client, "call", drop_reply)
+    ticket = await _submit(facade, action_id="lost-reply")
+    assert ticket["action_id"] == "lost-reply"
+    assert calls.count("action.request") == calls.count("action.reconcile") == 1
+    assert dispatched == ["lost-reply"]
+    released.set()
+    terminal = await asyncio.to_thread(client.wait_for_action, "lost-reply", timeout_sec=2)
+    assert terminal["receipt"]["final_state"] == "COMPLETED"
+    await facade.aclose()
+
+
+async def test_host_close_ends_supervision_of_an_accepted_action(shadow_boundary):
+    facade, client, released, dispatched = shadow_boundary
+    ticket = await _submit(facade, action_id="host-closed")
+
+    await facade.aclose()
+
+    terminal = await asyncio.to_thread(client.wait_for_action, "host-closed", timeout_sec=2)
+    assert terminal["receipt"]["final_state"] == "ORPHANED"
+    assert client.get_session(ticket["session_id"])["session"]["state"] == "CLOSED"
+    assert released.is_set()
+    assert dispatched == ["host-closed"]
+
+
+async def test_reconciliation_rejects_different_request_with_same_id(shadow_boundary):
+    facade, client, _released, dispatched = shadow_boundary
+    action, _ = facade._build_action(
+        action_id="existing-action",
+        capability_id="fixture.shadow",
+        body_snapshot_hash="sha256:fixture",
+        arguments={"value": 1},
+        execution_mode="SHADOW",
+    )
+    client.request_action(action)
+    conflict = replace(action, arguments={"value": 2})
+
+    with pytest.raises(DaemonRequestError) as error:
+        client.call("action.reconcile", {"action": conflict.to_dict()})
+
+    assert error.value.code == "ACTION_ID_CONFLICT"
+    assert client.get_action_status(action.action_id)["action_id"] == action.action_id
+    assert dispatched == [action.action_id]
+
+
+async def test_tool_cancellation_during_admission_reply_keeps_host_supervision(
+    shadow_boundary, monkeypatch
+):
+    facade, client, _released, dispatched = shadow_boundary
+    original = client.request_action
+    admitted = threading.Event()
+    deliver = threading.Event()
+
+    def delay_reply(action):
+        ticket = original(action)
+        admitted.set()
+        assert deliver.wait(timeout=2)
+        return ticket
+
+    monkeypatch.setattr(client, "request_action", delay_reply)
+    tool = asyncio.create_task(_submit(facade, action_id="cancelled-wait"))
+    try:
+        assert await asyncio.to_thread(admitted.wait, 2)
+        tool.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await tool
+        deliver.set()
+        async with asyncio.timeout(2):
+            while "cancelled-wait" not in facade._action_supervisors:
+                await asyncio.sleep(0.01)
+        assert client.get_action_status("cancelled-wait")["state"] == "RUNNING"
+        assert dispatched == ["cancelled-wait"]
+    finally:
+        deliver.set()
+        await facade.aclose()
+
+
+async def test_host_process_kill_stops_renewing_without_replay(shadow_boundary):
+    _, client, released, dispatched = shadow_boundary
+    host_program = """
+import asyncio
+import sys
+from pathlib import Path
+from rosclaw.daemon.client import DaemonClient
+from rosclaw.mcp.adapters.runtime_client import RuntimeClient
+
+async def main():
+    host = RuntimeClient(
+        project_root=Path.cwd(),
+        robot_id='fixture',
+        runtime_profile={},
+        daemon_client=DaemonClient(socket_path=sys.argv[1]),
+    )
+    build_action = host._build_action
+    def short_lease(**kwargs):
+        action, mode = build_action(**kwargs)
+        action.lease_ttl_ms = 500
+        action.renew_interval_ms = 100
+        return action, mode
+    host._build_action = short_lease
+    ticket = await host.request_action(
+        capability_id='fixture.shadow', body_snapshot_hash='sha256:fixture',
+        action_id='killed-host', arguments={}, wait_timeout_sec=0.03,
+    )
+    print(ticket['action_id'], flush=True)
+    await asyncio.Event().wait()
+
+asyncio.run(main())
+"""
+    proc = await asyncio.create_subprocess_exec(
+        sys.executable,
+        "-c",
+        host_program,
+        str(client.socket_path),
+        stdout=asyncio.subprocess.PIPE,
+    )
+    try:
+        assert proc.stdout is not None
+        async with asyncio.timeout(5):
+            assert await proc.stdout.readline() == b"killed-host\n"
+        await asyncio.sleep(0.65)
+        assert client.get_action_status("killed-host")["state"] == "RUNNING"
+        proc.kill()
+        assert await proc.wait() == -9
+
+        final = await asyncio.to_thread(client.wait_for_action, "killed-host", timeout_sec=2)
+        assert final["receipt"]["final_state"] == "TIMED_OUT"
+        assert final["error_code"] == "ACTION_LEASE_EXPIRED"
+        assert released.is_set()
+        assert dispatched == ["killed-host"]
+    finally:
+        if proc.returncode is None:
+            proc.kill()
+            await proc.wait()

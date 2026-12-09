@@ -119,7 +119,7 @@ class OperatorDaemon:
         performs the resulting arm, Permit issuance, and submission.
         """
 
-        from rosclaw.daemon.client import DaemonClientError
+        from rosclaw.daemon.client import DaemonClientError, submission_outcome_unknown
 
         if self._daemon is None:
             return {"ok": False, "error": "rosclawd is not connected"}
@@ -170,6 +170,12 @@ class OperatorDaemon:
                 proof=proof.to_dict(),
             )
         except DaemonClientError as exc:
+            if submission_outcome_unknown(exc):
+                return {
+                    "ok": False,
+                    "error_code": "OPERATOR_DECISION_UNKNOWN",
+                    "error": "Decision response was lost. Query the original proposal.",
+                }
             return {"ok": False, "error": f"daemon decide failed: {exc.code}: {exc}"}
         receipt = submission.get("decision_receipt")
         if not isinstance(receipt, dict) or not receipt.get("signature_b64"):

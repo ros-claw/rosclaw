@@ -16,6 +16,7 @@ import argparse
 import logging
 import os
 import sys
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
@@ -85,6 +86,7 @@ def serve(
         robot_id=robot_id or project_profile.robot_id,
         runtime_profile=project_profile.runtime_profile,
         fixture_mode=fixture_mode,
+        supervise_actions=transport == "stdio",
     )
     set_client(client)
     set_context(
@@ -100,9 +102,20 @@ def serve(
         "daemon arming remain internal. No raw ROS, serial, or vendor operation is exposed."
     )
 
+    @asynccontextmanager
+    async def lifespan(_server: FastMCP):
+        from anyio import CancelScope
+
+        try:
+            yield {}
+        finally:
+            with CancelScope(shield=True):
+                await client.aclose()
+
     mcp = FastMCP(
         "rosclaw",
         instructions=instructions,
+        lifespan=lifespan if transport == "stdio" else None,
         host=host,
         port=port,
         log_level=log_level.upper(),  # type: ignore[arg-type]

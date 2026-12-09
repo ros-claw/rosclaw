@@ -38,12 +38,25 @@ class DaemonUnavailableError(DaemonClientError):
     """The daemon socket is absent or not accepting connections."""
 
 
+class DaemonResponseLostError(DaemonUnavailableError):
+    """The daemon may have received the request before the connection failed."""
+
+
 class DaemonSecurityError(DaemonClientError):
     """The daemon socket path violates a local security invariant."""
 
 
 class DaemonRequestError(DaemonClientError):
     """rosclawd rejected a well-formed request."""
+
+
+def submission_outcome_unknown(exc: DaemonClientError) -> bool:
+    return isinstance(exc, DaemonResponseLostError) or exc.code in {
+        "TRUNCATED_FRAME",
+        "INVALID_RESPONSE",
+        "INVALID_RESPONSE_PROTOCOL",
+        "RESPONSE_ID_MISMATCH",
+    }
 
 
 def get_daemon_socket_path(path: str | Path | None = None) -> Path:
@@ -97,6 +110,7 @@ class DaemonClient:
         request_id = str(request["request_id"])
         connection = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         connection.settimeout(timeout_sec or self.timeout_sec)
+        request_may_have_been_sent = False
         try:
             connection.connect(str(self.socket_path))
             daemon_peer = get_peer_credentials(connection)
@@ -126,12 +140,16 @@ class DaemonClient:
                         "expected_uid": self.expected_daemon_uid,
                     },
                 )
+            request_may_have_been_sent = True
             send_frame(connection, request)
             payload = receive_frame(connection)
         except DaemonProtocolError as exc:
             raise DaemonRequestError(exc.code, exc.message) from exc
         except (TimeoutError, ConnectionError, OSError) as exc:
-            raise DaemonUnavailableError(
+            error_class = (
+                DaemonResponseLostError if request_may_have_been_sent else DaemonUnavailableError
+            )
+            raise error_class(
                 "DAEMON_UNAVAILABLE",
                 f"rosclawd is unavailable at {self.socket_path}: {exc}",
                 details={"socket_path": str(self.socket_path)},
@@ -155,11 +173,33 @@ class DaemonClient:
 
     def request_action(self, action: ActionEnvelope | dict[str, Any]) -> dict[str, Any]:
         payload = action.to_dict() if isinstance(action, ActionEnvelope) else action
-        result = self.call("action.request", {"action": payload})
+        try:
+            result = self.call("action.request", {"action": payload})
+        except DaemonClientError as exc:
+            if not submission_outcome_unknown(exc):
+                raise
+            try:
+                result = self.call("action.reconcile", {"action": payload})
+            except DaemonClientError as query_error:
+                if query_error.code == "ACTION_ID_CONFLICT":
+                    raise
+                action_id = payload.get("action_id")
+                raise DaemonRequestError(
+                    "OUTCOME_UNKNOWN",
+                    f"Admission for action {action_id!r} could not be verified. Query its status.",
+                    details={
+                        "action_id": action_id,
+                        "dispatch_state": "UNKNOWN",
+                        "submission_error": exc.code,
+                        "reconciliation_error": query_error.code,
+                    },
+                ) from exc
         self._remember_action_lease(result)
         return result
 
     def _remember_action_lease(self, result: dict[str, Any]) -> None:
+        if result.get("state") in {"FINISHED", "CANCELLED"}:
+            return
         action_id = result.get("action_id")
         session_id = result.get("session_id")
         lease = result.get("action_lease")
@@ -174,6 +214,10 @@ class DaemonClient:
                 )
 
     def get_action_status(self, action_id: str) -> dict[str, Any]:
+        """Read the daemon's ticket and receipt without extending its lifetime."""
+        return self.call("action.status", {"action_id": action_id})
+
+    def _renew_tracked_action_if_due(self, action_id: str) -> None:
         lease = self._action_leases.get(action_id)
         if lease is not None and time.monotonic() >= lease[1]:
             session_id, _next_renewal, interval_sec = lease
@@ -197,10 +241,6 @@ class DaemonClient:
                     time.monotonic() + interval_sec,
                     interval_sec,
                 )
-        status = self.call("action.status", {"action_id": action_id})
-        if status.get("state") in {"FINISHED", "CANCELLED"}:
-            self._action_leases.pop(action_id, None)
-        return status
 
     def track_action_lease(self, action_id: str) -> dict[str, Any]:
         """Adopt renewal responsibility for an action submitted by a trusted broker.
@@ -212,6 +252,10 @@ class DaemonClient:
         status = self.get_action_status(action_id)
         self._remember_action_lease(status)
         return status
+
+    def stop_tracking_action_lease(self, action_id: str) -> None:
+        """Transfer renewal from the synchronous waiter to a transport owner."""
+        self._action_leases.pop(action_id, None)
 
     def get_execution_receipt(self, action_id: str) -> dict[str, Any]:
         return self.call("action.receipt", {"action_id": action_id})
@@ -251,7 +295,9 @@ class DaemonClient:
                 "Upgrade rosclawd to the same release as the MCP client for owned Session creation",
             ) from exc
         if not isinstance(result.get("session_created_by_request"), bool):
-            raise DaemonRequestError("INVALID_RESPONSE", "Missing Session creation ownership acknowledgement")
+            raise DaemonRequestError(
+                "INVALID_RESPONSE", "Missing Session creation ownership acknowledgement"
+            )
         return result
 
     def heartbeat_session(self, session_id: str) -> dict[str, Any]:
@@ -311,6 +357,7 @@ class DaemonClient:
         display: dict[str, Any],
         ttl_sec: float = 60.0,
         client_reference: dict[str, str] | None = None,
+        session_creation_id: str | None = None,
     ) -> dict[str, Any]:
         """Create an exact pending proposal; this never accepts or dispatches it."""
 
@@ -318,6 +365,8 @@ class DaemonClient:
         params: dict[str, Any] = {"action": payload, "display": display, "ttl_sec": ttl_sec}
         if client_reference:
             params["client_reference"] = dict(client_reference)
+        if session_creation_id is not None:
+            params["session_creation_id"] = session_creation_id
         return self.call("operator.proposal.create", params)
 
     def get_operator_proposal(self, request_id: str) -> dict[str, Any]:
@@ -379,10 +428,11 @@ class DaemonClient:
         timeout_sec: float = 30.0,
         poll_interval_sec: float = 0.01,
     ) -> dict[str, Any]:
-        """Poll until an action reaches a terminal scheduler state."""
+        """Wait for a terminal state and maintain any lease owned by this waiter."""
 
         deadline = time.monotonic() + max(0.0, timeout_sec)
         while True:
+            self._renew_tracked_action_if_due(action_id)
             status = self.get_action_status(action_id)
             if status.get("state") in {"FINISHED", "CANCELLED"}:
                 self._action_leases.pop(action_id, None)

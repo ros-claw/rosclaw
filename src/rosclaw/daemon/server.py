@@ -45,6 +45,7 @@ _ALLOWED_METHODS = frozenset(
         "operator.challenge.get",
         "daemon.identity",
         "action.request",
+        "action.reconcile",
         "action.status",
         "action.receipt",
         "action.cancel",
@@ -389,6 +390,11 @@ class RosclawDaemon:
                         if isinstance(params.get("client_reference"), dict)
                         else None
                     ),
+                    session_creation_id=(
+                        _required_id(params, "session_creation_id")
+                        if "session_creation_id" in params
+                        else None
+                    ),
                 ),
                 False,
             )
@@ -456,6 +462,9 @@ class RosclawDaemon:
             return self.service.daemon_identity_dict(), False
         if method == "action.request":
             return self.service.request_action(_required_action(params), peer), False
+        if method == "action.reconcile":
+            action = _required_action(params)
+            return self.service.get_action_status(action.action_id, peer, expected=action), False
         if method == "action.status":
             return (
                 self.service.get_action_status(

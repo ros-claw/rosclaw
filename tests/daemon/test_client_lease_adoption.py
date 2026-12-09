@@ -27,7 +27,7 @@ def test_track_action_lease_reads_owner_checked_status_and_schedules_renewal(
     assert client._action_leases["action-via-operatord"][2] == 0.25
 
 
-def test_status_poll_renews_adopted_lease(monkeypatch) -> None:
+def test_status_is_read_only_but_owned_wait_renews_adopted_lease(monkeypatch) -> None:
     client = DaemonClient.__new__(DaemonClient)
     client._action_leases = {
         "action-via-operatord": ("action-via-operatord", time.monotonic() - 1.0, 0.25)
@@ -45,6 +45,10 @@ def test_status_poll_renews_adopted_lease(monkeypatch) -> None:
     status = client.get_action_status("action-via-operatord")
 
     assert status["state"] == "RUNNING"
+    assert [method for method, _params in calls] == ["action.status"]
+    calls.clear()
+    with pytest.raises(DaemonRequestError, match="Timed out"):
+        client.wait_for_action("action-via-operatord", timeout_sec=0)
     assert [method for method, _params in calls] == [
         "action.lease.renew",
         "action.status",
@@ -62,7 +66,7 @@ def test_status_poll_renews_adopted_lease(monkeypatch) -> None:
         "SESSION_NOT_ACTIVE",
     ],
 )
-def test_status_poll_reads_canonical_status_when_lease_cannot_be_renewed(
+def test_wait_reads_canonical_status_when_lease_cannot_be_renewed(
     monkeypatch,
     code,
 ) -> None:
@@ -85,9 +89,7 @@ def test_status_poll_reads_canonical_status_when_lease_cannot_be_renewed(
 
     monkeypatch.setattr(client, "call", call)
 
-    first = client.get_action_status(action_id)
-    assert first["state"] == ("FINISHED" if code == "ACTION_NOT_ACTIVE" else "RUNNING")
-    status = client.get_action_status(action_id)
+    status = client.wait_for_action(action_id, timeout_sec=1)
 
     assert status["state"] == "FINISHED"
     assert status["final_state"] == "FAILED"
@@ -95,11 +97,10 @@ def test_status_poll_reads_canonical_status_when_lease_cannot_be_renewed(
     assert [method for method, _params in calls] == [
         "action.lease.renew",
         "action.status",
-        "action.status",
-    ]
+    ] + (["action.status"] if code != "ACTION_NOT_ACTIVE" else [])
 
 
-def test_status_poll_preserves_unexpected_lease_renewal_failures(monkeypatch) -> None:
+def test_wait_preserves_unexpected_lease_renewal_failures(monkeypatch) -> None:
     action_id = "action-renewal-failed"
     client = DaemonClient.__new__(DaemonClient)
     client._action_leases = {action_id: (action_id, time.monotonic() - 1.0, 0.25)}
@@ -111,7 +112,7 @@ def test_status_poll_preserves_unexpected_lease_renewal_failures(monkeypatch) ->
     monkeypatch.setattr(client, "call", call)
 
     try:
-        client.get_action_status(action_id)
+        client.wait_for_action(action_id)
     except DaemonRequestError as exc:
         assert exc.code == "SESSION_OWNERSHIP_MISMATCH"
     else:
