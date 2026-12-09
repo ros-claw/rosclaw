@@ -10,7 +10,7 @@
 
 ROSClaw v1.0 uses a two-stage installation model:
 
-1. **Bootstrap** — `curl -sSL https://rosclaw.io/get | bash` installs the CLI and creates a minimal workspace.
+1. **Bootstrap** — the [website installer](../INSTALL.md#install-the-pinned-alpha) installs the CLI in an isolated environment.
 2. **First Boot** — `rosclaw firstboot` generates your local runtime profile, MCP config, and telemetry preferences.
 
 Both stages are **offline-first, sudo-free, and robot-safe** by default:
@@ -27,7 +27,8 @@ Both stages are **offline-first, sudo-free, and robot-safe** by default:
 
 ```bash
 # 1. Install the CLI
-curl -sSL https://rosclaw.io/get | bash
+curl -fsSL https://rosclaw.io/get -o rosclaw-install.sh
+bash rosclaw-install.sh
 
 # 2. Run the interactive first-boot wizard
 rosclaw firstboot
@@ -45,45 +46,12 @@ rosclaw firstboot --yes --profile offline --no-telemetry
 
 ---
 
-## Bootstrap Script (`scripts/get.sh`)
+## Website installer
 
-The bootstrapper is the only command a new user needs to run.
-
-### What it does
-
-1. Detects the platform (Linux, macOS, Windows WSL).
-2. Finds a compatible Python (3.11+).
-3. Chooses the best install backend:
-   - `uv tool` if `uv` is installed
-   - `pipx` if `pipx` is installed
-   - Private venv at `~/.rosclaw/venv` otherwise
-4. Installs the `rosclaw` package.
-5. Creates the workspace skeleton at `ROSCLAW_HOME` (default `~/.rosclaw`).
-6. Writes `state/install.json` with install metadata.
-7. Runs `rosclaw doctor --bootstrap` if `rosclaw` is on `PATH`.
-8. Prints next-step instructions.
-
-### Environment variables
-
-| Variable | Default | Description |
-|----------|---------|-------------|
-| `ROSCLAW_HOME` | `~/.rosclaw` | Workspace path |
-| `ROSCLAW_CHANNEL` | `stable` | Package channel: `stable` or `dev` |
-| `ROSCLAW_PIP_SPEC` | `rosclaw` | PyPI package or URL spec |
-| `ROSCLAW_DRY_RUN` | `0` | Print actions without executing |
-| `NO_COLOR` | ` ` | Disable colored output |
-| `ROSCLAW_ASSUME_YES` | `0` | Non-interactive bootstrap (reserved) |
-
-### Exit codes and recovery
-
-| Code | Meaning | Recovery |
-|------|---------|----------|
-| `10` | Python >= 3.11 missing | Install Python 3.11+ or `uv` |
-| `11` | Unsupported platform | Use Linux, macOS, or WSL |
-| `20` | Package install failed | Check network/proxy; retry |
-| `21` | PEP 668 externally-managed env | Bootstrapper auto-falls back to venv |
-| `30` | Workspace permission denied | Fix ownership or set `ROSCLAW_HOME` |
-| `40` | Existing install conflict | Remove workspace or force reinstall |
+The installer verifies a pinned official Git commit, creates a private Python
+virtual environment, and writes a CLI wrapper. `rosclaw firstboot` creates the
+workspace in the next step. See [Installation](../INSTALL.md) for prerequisites,
+paths, and installer options.
 
 ---
 
@@ -248,7 +216,7 @@ PYTHONPATH=src pytest tests -q
 
 | Symptom | Cause | Solution |
 |---------|-------|----------|
-| `rosclaw: command not found` | PATH not updated | Add `export PATH="$HOME/.rosclaw/bin:$PATH"` to shell profile |
+| `rosclaw: command not found` | PATH not updated | Add `export PATH="$HOME/.local/bin:$PATH"` to shell profile |
 | `Python >= 3.11 is required` | Old Python | Install Python 3.11+ or `uv` |
 | PEP 668 error | Externally-managed environment | Bootstrapper falls back to private venv automatically |
 | Doctor reports missing modules | Dev install incomplete | Run `pip install -e .` from repo root |

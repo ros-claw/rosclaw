@@ -1,70 +1,47 @@
 # ROSClaw Quick Start
 
-Choose the path that matches your goal. Each path starts from the same one-line install and then diverges.
-
-```bash
-curl -sSL https://rosclaw.io/get | bash
-rosclaw firstboot
-```
-
----
-
 ## Path A: Local Simulation Only
 
-No robot required. Verify the install and run a MuJoCo demo in minutes.
+In a clean environment with Python 3.11–3.13, `venv`, and Git, install the
+website's pinned Alpha snapshot and run the UR5e demo.
 
 ```bash
-# 1. Verify
+curl -fsSL https://rosclaw.io/get -o rosclaw-install.sh
+bash rosclaw-install.sh
+export PATH="$HOME/.local/bin:$PATH"
 rosclaw --version
-rosclaw doctor
-
-# 2. List available robots
-rosclaw robot list
-
-# 3. Run a tabletop reach demo
-rosclaw sandbox run --robot sim_ur5e --world tabletop --task reach
-
-# 4. Inspect configuration
-rosclaw config show
-rosclaw profile current
+rosclaw firstboot --yes --profile offline --no-telemetry
+rosclaw demo run ur5e-reach
+rosclaw explain latest
 ```
 
-Expected: the sandbox prints scene info, runs the task, and exits cleanly.
-
-Common failures:
-
-- `rosclaw: command not found` — add `export PATH="$HOME/.rosclaw/bin:$PATH"` to your shell profile.
-- MuJoCo rendering fails on Linux — install `libglfw3` and `libglew2.2`.
-
-Next: read [docs/FIRSTBOOT.md](docs/FIRSTBOOT.md) and [docs/SAFETY.md](docs/SAFETY.md).
+The receipt should show `Execution mode: SIMULATION`, `Final state: COMPLETED`,
+and `TASK_VERIFIED`. ROS is optional for this demo. To use a specific Git
+revision or diagnose an install, see [INSTALL.md](INSTALL.md).
 
 ---
 
 ## Path B: Agent Integration
 
-Connect ROSClaw to Claude Code or any MCP-compatible agent.
+Use the project-scoped integration with the installed CLI from Path A. Run the
+following from the root of the Git repository you want to work in.
 
 ```bash
-# 1. Generate an MCP config for Claude Code
-rosclaw agent init claude-code
-
-# 2. Review the generated config
-rosclaw agent doctor claude-code
-
-# 3. Start the MCP server manually (optional)
-rosclaw mcp serve --transport stdio
+rosclaw agent install --project-root . --skip-secrets
+rosclaw agent test universal --project-root . --quick --mcp-probe
 ```
 
-The MCP config is written to `~/.rosclaw/config/mcp.json`. Point your agent at this file to expose read-only / simulation / emergency tools.
+Open the same repository in Codex, accept workspace trust, and run
+`rosclaw agent doctor codex --project-root .` to check the generated config.
+In Claude Code, approve the project MCP server and check it with
+`claude mcp get rosclaw`. Start a new agent session and ask it to list the
+available ROSClaw demos. The project catalog offers `list_product_demos`,
+`run_product_demo`, and `explain_execution` for the simulation workflow.
 
-Expected: `rosclaw agent doctor claude-code` reports the config path and tool count.
-
-Common failures:
-
-- `mcp.json` missing — re-run `rosclaw firstboot --enable-mcp`.
-- Agent cannot connect — check transport type (`stdio`, `http`, or `sse`).
-
-Next: read [docs/hub/README.md](docs/hub/README.md) to install skills for the agent.
+If the host lists no ROSClaw tools, check project trust, the executable path in
+its config, and the MCP probe output. Run the probe from the environment used
+to start the host. The [Harness candidate](https://github.com/ros-claw/rosclaw/pull/796)
+provides a separate local plugin with a focused action catalog.
 
 ---
 
@@ -119,7 +96,7 @@ rosclaw firstboot --dev --workspace .rosclaw --profile offline --no-telemetry --
 rosclaw doctor --full
 ```
 
-Expected: all tests pass and `rosclaw doctor --full` is green.
+`rosclaw doctor --full` reports the status of optional dependencies and hardware integrations.
 
 Common failures:
 
@@ -161,7 +138,7 @@ See [docs/hub/README.md](docs/hub/README.md) for the full Hub documentation and 
 
 | Symptom | Cause | Solution |
 |---------|-------|----------|
-| `rosclaw: command not found` | PATH not updated | Add `export PATH="$HOME/.rosclaw/bin:$PATH"` to shell profile |
+| `rosclaw: command not found` | PATH not updated | Add `export PATH="$HOME/.local/bin:$PATH"` to shell profile |
 | `Python >= 3.11 is required` | Old Python | Install Python 3.11+ or `uv` |
 | PEP 668 error | Externally-managed environment | Bootstrapper falls back to private venv automatically |
 | Doctor reports missing modules | Dev install incomplete | Run `pip install -e .` from repo root |

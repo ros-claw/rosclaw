@@ -44,11 +44,29 @@ ROS 2、MCP、仿真器、厂商 SDK 与机器人在下层接入。
 <a href="https://www.tongji.edu.cn/">同济大学</a> · <a href="https://srias.tongji.edu.cn/">上海自主智能无人系统科学中心</a>
 </div>
 
+## 快速开始
+
+ROSClaw 目前处于 **Alpha**。可以先在本地运行 MuJoCo 仿真，也可以通过 MCP
+让 Codex 或 Claude Code 读取能力和执行回执。动作授权、派发、取消和停止请求
+由 `rosclawd` 处理。真机就绪状态按具体设备和集成分别验收。
+
 ```bash
-curl -sSL https://rosclaw.io/get | bash
+curl -fsSL https://rosclaw.io/get -o rosclaw-install.sh
+bash rosclaw-install.sh
+export PATH="$HOME/.local/bin:$PATH"
 rosclaw firstboot --yes --profile offline --no-telemetry
-rosclaw doctor --level verified
+rosclaw demo run ur5e-reach
+rosclaw explain latest
 ```
+
+需要 Python **3.11–3.13**、`venv` 和 Git。仿真回执应显示 `SIMULATION`
+和 `TASK_VERIFIED`。官网安装脚本固定到 Alpha 快照，[GitHub Releases](https://github.com/ros-claw/rosclaw/releases)
+列出带标签的源码版本，[安装指南](INSTALL.md)说明如何安装指定提交。
+[公共 PyPI 同名条目](https://pypi.org/project/rosclaw/)目前是占位包，请使用官网脚本或官方 Git 仓库。
+
+**Codex 和 Claude Code** 的接入步骤见 [Agent 集成](QUICKSTART.md#path-b-agent-integration)。
+**Limo** 真机部署请结合 [Robot Pack 指南](docs/ROBOT_PACKS.md)和
+[Harness 候选的现场验收记录](https://github.com/ros-claw/rosclaw/pull/796)核对支持状态。
 
 ---
 
@@ -168,33 +186,6 @@ rosclaw daemon acknowledge-recovery --reason "已复核中断动作证据" --jso
 [docs/ROSCLAWD.md](docs/ROSCLAWD.md)。本地 HMAC 密钥和签名 Head 能检测普通
 篡改及单侧回滚，但不是 TPM 或远程见证，不能抵御可替换全部 daemon 状态的
 同所有者级攻击者。
-
----
-
-## 首次具身 / 快速开始
-
-安装 CLI 并运行交互式首次启动向导：
-
-```bash
-curl -sSL https://rosclaw.io/get | bash
-rosclaw firstboot
-rosclaw doctor --level verified
-```
-
-无需硬件即可运行本地仿真演示：
-
-```bash
-rosclaw demo run ur5e-reach
-rosclaw explain latest
-```
-
-无头或 CI 环境：
-
-```bash
-rosclaw firstboot --yes --profile offline --no-telemetry
-```
-
-查看 [QUICKSTART.md](QUICKSTART.md) 获取四条路径的详细指南：本地仿真、Agent 集成、机器人本体设置和开发者设置。
 
 ---
 
