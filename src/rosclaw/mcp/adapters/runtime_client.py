@@ -1254,7 +1254,7 @@ class RuntimeClient:
     async def _send_operator_confirmation(self, params: dict[str, Any]) -> dict[str, Any]:
         if self._operator_confirm is not None:
             return await self._operator_confirm(params)
-        from rosclaw.agentd.operator_socket import operator_call
+        from rosclaw.operator.transport import operator_call
         from rosclaw.operatord.server import default_operatord_socket
 
         return await operator_call(

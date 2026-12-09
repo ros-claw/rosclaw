@@ -18,12 +18,12 @@ from __future__ import annotations
 import asyncio
 import json
 import os
-import socket
-import struct
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from rosclaw.contracts.common import ValidationError
+from rosclaw.operator.transport import MAX_REQUEST_BYTES, peer_credentials
+from rosclaw.operator.transport import operator_call as operator_call
 
 if TYPE_CHECKING:
     from rosclaw.agentd.service import AgentService
@@ -72,26 +72,9 @@ def display_hash_for(request) -> str:
     )
 
 
-def _peer_credentials(conn: asyncio.StreamWriter) -> tuple[str, int]:
-    """SO_PEERCRED → (user:local:<uid>, pid)。取不到时 fail closed。"""
-    sock = conn.get_extra_info("socket")
-    if sock is None:
-        raise ValidationError("peer identity unavailable")
-    try:
-        creds = sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
-        pid, uid, _ = struct.unpack("3i", creds)
-        return f"user:local:{uid}", pid
-    except (AttributeError, OSError) as exc:
-        raise ValidationError(f"peer identity unavailable: {exc}") from exc
-
-
 def _peer_principal(conn: asyncio.StreamWriter) -> str:
     """SO_PEERCRED → user:local:<uid>。取不到时 fail closed（拒绝）。"""
-    return _peer_credentials(conn)[0]
-
-
-#: 单请求上限（防御性：无界 readline 是内存 DoS 面）。
-MAX_REQUEST_BYTES = 256 * 1024
+    return peer_credentials(conn)[0]
 
 
 class OperatorSocketServer:
@@ -385,19 +368,3 @@ class OperatorSocketServer:
             "principal": principal,
             "profile": profile,
         }
-
-
-async def operator_call(socket_path: Path, method: str, params: dict | None = None) -> dict:
-    """Client helper（TUI/CLI 共用）：一次 JSONL 请求。"""
-    reader, writer = await asyncio.open_unix_connection(str(socket_path))
-    try:
-        writer.write(
-            json.dumps({"method": method, "params": params or {}}, ensure_ascii=False).encode()
-            + b"\n"
-        )
-        await writer.drain()
-        line = await reader.readline()
-        return json.loads(line)  # type: ignore[no-any-return]
-    finally:
-        writer.close()
-        await writer.wait_closed()

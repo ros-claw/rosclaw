@@ -27,7 +27,6 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from rosclaw.agentd.operator_socket import OperatorSocketServer, operator_call
 from rosclaw.contracts.operator.decision import (
     ACCEPT,
     DECLINE,
@@ -35,6 +34,7 @@ from rosclaw.contracts.operator.decision import (
     OperatorDecisionProofV1,
     canonical_json,
 )
+from rosclaw.operator.transport import MAX_REQUEST_BYTES, operator_call, peer_credentials
 from rosclaw.operatord.enrollment import OperatorIdentity, load_identity
 from rosclaw.operatord.human import (
     confirm_on_requester_tty,
@@ -69,7 +69,7 @@ class OperatorDaemon:
         self._daemon = daemon_client
         self._require_human_presence = require_human_presence
         self._used_nonces: set[str] = set()
-        self._server: OperatorSocketServer | None = None
+        self._server: _OperatordSocketServer | None = None
 
     async def start(self) -> None:
         self._server = _OperatordSocketServer(self, self._path)
@@ -442,13 +442,13 @@ class OperatorDaemon:
         return {"ok": True, "estop": result, "principal": principal}
 
 
-class _OperatordSocketServer(OperatorSocketServer):
-    """复用 JSONL/peer-identity 机制；dispatch 转给 OperatorDaemon。"""
+class _OperatordSocketServer:
+    """Authenticate Unix socket peers and dispatch requests to OperatorDaemon."""
 
     def __init__(self, daemon: OperatorDaemon, socket_path: Path) -> None:
         self._daemon = daemon
         self._path = socket_path
-        self._server = None
+        self._server: asyncio.AbstractServer | None = None
 
     async def start(self) -> None:
         self._path.parent.mkdir(parents=True, exist_ok=True)
@@ -467,10 +467,8 @@ class _OperatordSocketServer(OperatorSocketServer):
     async def _handle(
         self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
     ) -> None:
-        from rosclaw.agentd.operator_socket import MAX_REQUEST_BYTES, _peer_credentials
-
         try:
-            principal, peer_pid = _peer_credentials(writer)
+            principal, peer_pid = peer_credentials(writer)
         except Exception as exc:  # noqa: BLE001
             writer.write(json.dumps({"ok": False, "error": str(exc)}).encode() + b"\n")
             await writer.drain()

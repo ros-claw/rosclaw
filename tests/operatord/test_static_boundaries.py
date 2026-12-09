@@ -62,3 +62,49 @@ def test_agentd_never_reads_operator_private_key() -> None:
             if marker in text:
                 offenders.append(f"{path.name}:{marker}")
     assert not offenders, f"agentd 不得接触 operator 私钥材料: {offenders}"
+
+
+def test_operator_and_mcp_can_load_without_native_agent() -> None:
+    import subprocess
+    import sys
+
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            """
+import sys
+import asyncio
+import tempfile
+from importlib.abc import MetaPathFinder
+from pathlib import Path
+
+class NoNativeAgent(MetaPathFinder):
+    def find_spec(self, fullname, path=None, target=None):
+        if fullname == 'rosclaw.agentd' or fullname.startswith('rosclaw.agentd.'):
+            raise ImportError(f'Native Agent unavailable: {fullname}')
+
+sys.meta_path.insert(0, NoNativeAgent())
+from rosclaw.operatord.server import OperatorDaemon
+from rosclaw.mcp.adapters.runtime_client import RuntimeClient
+from rosclaw.operatord.enrollment import enroll
+
+async def check():
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        daemon = OperatorDaemon(identity=enroll(root / 'identity'), socket_path=root / 'run/operatord.sock')
+        client = RuntimeClient(project_root=root, robot_id=None, runtime_profile={})
+        await daemon.start()
+        try:
+            from unittest.mock import patch
+            with patch.dict('os.environ', {'ROSCLAW_HOME': tmp}):
+                reply = await client._send_operator_confirmation({})
+            assert reply == {'ok': False, 'error': 'rosclawd is not connected'}
+        finally:
+            await daemon.stop()
+
+asyncio.run(check())
+""",
+        ],
+        check=True,
+    )
