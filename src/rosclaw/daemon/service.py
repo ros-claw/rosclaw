@@ -1644,7 +1644,9 @@ class DaemonControlPlane:
                     "message": "Action is already terminal.",
                 }
             future = job.future
-            if job.state == "QUEUED" and future is not None and future.cancel():
+            if job.state == "QUEUED" and future is not None:
+                # A worker can have claimed the future but still be waiting for this lock.
+                future.cancel()
                 receipt = self.runtime.action_gateway.reject(
                     job.action,
                     code="ACTION_CANCELLED_BEFORE_DISPATCH",
@@ -1828,6 +1830,8 @@ class DaemonControlPlane:
 
     def _run_action(self, job: _ActionJob) -> dict[str, Any]:
         with self._lock:
+            if job.state == "CANCELLED" and job.receipt is not None:
+                return job.receipt
             if job.terminal_override is not None:
                 return self._finish_overridden_job_locked(job)
             now = utc_now()

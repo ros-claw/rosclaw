@@ -130,6 +130,41 @@ def test_session_manager_enforces_uid_scope_and_monotonic_expiry() -> None:
     assert manager.status() == {"total": 1, "active": 0, "lost": 1, "closed": 0}
 
 
+def test_cancel_fences_worker_claimed_before_dispatch(monkeypatch) -> None:
+    runtime = _runtime()
+    service = DaemonControlPlane(runtime=runtime)
+    peer = PeerCredentials(pid=1, uid=os.geteuid(), gid=os.getegid())
+    action = _action("cancel-before-dispatch", ttl_ms=2000)
+    worker_claimed = threading.Event()
+    allow_dispatch = threading.Event()
+    dispatched = []
+    run = service._run_action
+
+    def wait_before_dispatch(job):
+        worker_claimed.set()
+        assert allow_dispatch.wait(3)
+        return run(job)
+
+    def execute(envelope):
+        dispatched.append(envelope.action_id)
+        return ActionExecutionResult(final_state=ActionState.COMPLETED)
+
+    monkeypatch.setattr(service, "_run_action", wait_before_dispatch)
+    runtime.action_gateway.register_executor(action.capability_id, ExecutionMode.SHADOW, execute)
+    service.start()
+    try:
+        service.request_action(action, peer)
+        assert worker_claimed.wait(2)
+        cancelled = service.cancel_action(action.action_id, peer)
+        assert cancelled["cancelled"] is True
+        allow_dispatch.set()
+        assert service._jobs[action.action_id].future.result(timeout=2)["final_state"] == "CANCELLED"
+        assert dispatched == []
+    finally:
+        allow_dispatch.set()
+        service.close()
+
+
 def test_action_lease_expiry_requests_stop_and_overrides_late_success() -> None:
     runtime = _runtime()
     started = threading.Event()
