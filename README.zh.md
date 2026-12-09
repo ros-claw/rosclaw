@@ -60,8 +60,8 @@ rosclaw explain latest
 ```
 
 需要 Python **3.11–3.13**、`venv` 和 Git。仿真回执应显示 `SIMULATION`
-和 `TASK_VERIFIED`。官网安装脚本固定到 Alpha 快照，[GitHub Releases](https://github.com/ros-claw/rosclaw/releases)
-列出带标签的源码版本，[安装指南](INSTALL.md)说明如何安装指定提交。
+和 `TASK_VERIFIED`。官网安装脚本固定到 Alpha 快照。[v1.3.0 Internal Alpha](https://github.com/ros-claw/rosclaw/releases/tag/v1.3.0)
+提供 wheel 和校验文件，[安装指南](INSTALL.md)说明如何安装 wheel 或指定源码提交。
 [公共 PyPI 同名条目](https://pypi.org/project/rosclaw/)目前是占位包，请使用官网脚本或官方 Git 仓库。
 
 **Codex 和 Claude Code** 的接入步骤见 [Agent 集成](QUICKSTART.md#path-b-agent-integration)。

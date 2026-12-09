@@ -20,10 +20,24 @@ rosclaw explain latest
 ```
 
 Read the version and commit printed by the installer to identify the snapshot.
-[GitHub Releases](https://github.com/ros-claw/rosclaw/releases) lists the tagged
-Alpha source releases. The [public PyPI entry](https://pypi.org/project/rosclaw/)
-is a placeholder. Use an official Git checkout or an explicitly downloaded
-ROSClaw release artifact.
+The [public PyPI entry](https://pypi.org/project/rosclaw/) is a placeholder.
+Use the official installer, a GitHub release wheel, or an official Git checkout.
+
+### Install the GitHub release wheel
+
+Download the wheel and `SHA256SUMS` from the [v1.3.0 Internal Alpha release](https://github.com/ros-claw/rosclaw/releases/tag/v1.3.0).
+Run these commands from the download directory in a fresh Python 3.11–3.13
+virtual environment.
+
+```bash
+sha256sum --ignore-missing -c SHA256SUMS
+python -m pip install ./rosclaw-1.3.0-py3-none-any.whl
+rosclaw --version
+```
+
+On macOS, use `shasum -a 256 rosclaw-1.3.0-py3-none-any.whl` and compare the
+digest with the wheel entry in `SHA256SUMS`. Run first boot and the demo above
+to verify the installed runtime.
 
 ### Install a specific source revision
 

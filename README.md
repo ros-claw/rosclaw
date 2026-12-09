@@ -63,9 +63,9 @@ rosclaw explain latest
 
 Use Python **3.11–3.13** with `venv` and Git. The expected demo receipt is
 `SIMULATION` with `TASK_VERIFIED`. The website installer pins an Alpha snapshot.
-The [GitHub releases](https://github.com/ros-claw/rosclaw/releases) list tagged
-source releases, and [INSTALL.md](INSTALL.md) explains how to install a specific
-revision. The [public PyPI entry](https://pypi.org/project/rosclaw/) currently
+The [v1.3.0 Internal Alpha release](https://github.com/ros-claw/rosclaw/releases/tag/v1.3.0)
+provides a wheel and checksums. [INSTALL.md](INSTALL.md) covers installing the
+wheel and pinning a source revision. The [public PyPI entry](https://pypi.org/project/rosclaw/) currently
 contains a placeholder. Use the installer or the official Git checkout.
 
 For **Codex and Claude Code**, follow [Agent Integration](QUICKSTART.md#path-b-agent-integration).
