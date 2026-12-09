@@ -10,14 +10,13 @@ import argparse
 import json
 
 #: 产品级入口（root help 默认只显示这些）。
-SLIM_HELP = """ROSClaw — Embodied Agent Runtime
+SLIM_HELP = """ROSClaw — Physical AI Harness
 
 Get started
-  chat        Start the Native Agent
-  continue    Continue the most recent session
-  resume      Resume a session (picker / id / title)
-  sessions    List and search sessions
-  setup       Configure model, body and integrations
+  agent       Configure Codex, Claude Code and other external hosts
+  mcp         Serve the ROSClaw MCP tools
+  daemon      Manage rosclawd and inspect action receipts
+  setup       Configure a robot body and integrations
   status      Show runtime and embodiment status
   doctor      Diagnose installation and safety readiness
 
@@ -62,18 +61,19 @@ DOMAIN_GROUPS: dict[str, list[str]] = {
 
 #: 机器可读注册表（name → (group, summary)）。dispatch 实现见 entrypoint.py。
 COMMAND_REGISTRY: dict[str, tuple[str, str]] = {
-    "chat": ("core", "Start the Native Agent"),
-    "sessions": ("core", "List and search sessions"),
-    "resume": ("core", "Resume a session (picker / id / title)"),
-    "continue": ("core", "Continue the most recent session"),
-    "setup": ("setup", "Configure model, body and integrations"),
+    "chat": ("compatibility", "Start the legacy Native Agent"),
+    "sessions": ("compatibility", "List and search Native Agent sessions"),
+    "resume": ("compatibility", "Resume a Native Agent session"),
+    "continue": ("compatibility", "Continue the most recent Native Agent session"),
+    "setup": ("setup", "Configure a robot body and integrations"),
     "status": ("core", "Show runtime and embodiment status"),
     "doctor": ("core", "Diagnose installation and safety readiness"),
     "start": ("runtime", "Start ROSClaw services"),
     "stop": ("runtime", "Stop ROSClaw services"),
     "restart": ("runtime", "Restart services"),
     "dashboard": ("runtime", "Open the dashboard"),
-    "agent": ("core", "Native Agent management (agentd)"),
+    "agent": ("core", "Configure external hosts"),
+    "mcp": ("core", "Serve the ROSClaw MCP tools"),
     "operatord": ("safety", "Independent operator authorization process"),
     "daemon": ("safety", "rosclawd control plane inspection"),
     "release verify": ("safety", "Verify a release bundle offline"),
@@ -112,11 +112,7 @@ def dispatch_root_cli(argv: list[str]) -> int | None:
             json.dumps(
                 {
                     "schema_version": "rosclaw.commands.v1",
-                    "product_entries": [
-                        line.strip().split()[0]
-                        for line in SLIM_HELP.splitlines()
-                        if line.startswith(("  chat", "  setup", "  status", "  doctor"))
-                    ],
+                    "product_entries": ["agent", "mcp", "daemon", "setup", "status", "doctor"],
                     "registry": {
                         name: {"group": group, "summary": summary}
                         for name, (group, summary) in COMMAND_REGISTRY.items()

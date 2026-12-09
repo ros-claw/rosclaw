@@ -8,10 +8,25 @@
 
 from __future__ import annotations
 
+import json
 import sys
 from pathlib import Path
 
 import pytest
+
+
+def test_default_help_and_product_registry_lead_with_external_hosts(capsys):
+    from rosclaw.root_cli import dispatch_root_cli
+
+    assert dispatch_root_cli(["--help"]) == 0
+    help_text = capsys.readouterr().out
+    assert "agent" in help_text and "MCP" in help_text
+    assert "Start the Native Agent" not in help_text
+
+    assert dispatch_root_cli(["commands", "--json"]) == 0
+    registry = json.loads(capsys.readouterr().out)
+    assert {"agent", "mcp", "daemon"} <= set(registry["product_entries"])
+    assert "chat" not in registry["product_entries"]
 
 
 class TestOpenShortcut:
