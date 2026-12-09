@@ -45,6 +45,19 @@ from importlib.util import find_spec
 for module in ("mujoco", "mujoco_menagerie", "imageio_ffmpeg", "OpenGL"):
     assert find_spec(module) is None, f"Default install unexpectedly includes {module}"
 PY
+if "${CLI}" demo run ur5e-reach --json >"${WORKSPACE}/missing-simulation.json"; then
+  echo "ERROR: the simulation succeeded before its dependencies were installed." >&2
+  exit 1
+fi
+"${WORKSPACE}/venv/bin/python" - "${WORKSPACE}/missing-simulation.json" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+receipt = json.loads(Path(sys.argv[1]).read_text())
+assert receipt["final_state"] == "FAILED"
+assert any(error["code"] == "PHYSICS_UNAVAILABLE" for error in receipt["errors"])
+PY
 for wheel in "${WORKSPACE}"/dist/*.whl; do
   uv pip install --python "${WORKSPACE}/venv/bin/python" "${wheel}[sim]"
 done

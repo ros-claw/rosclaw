@@ -196,6 +196,7 @@ include = [
     "/integrations/ros_probe",
     "/tests",
     "/docs",
+    "/plugins/rosclaw-harness",
     "/bin",
     "/benchmarks",
     "/e-urdf-zoo",
