@@ -184,3 +184,18 @@ def test_lerobot_mcap_exports(tmp_path: Path) -> None:
     everything = export_all(sync, tmp_path / "all")
     assert everything["stats"]["frames_total"] == 30
     assert everything["clock_sync"]["samples"] == 30
+
+
+def test_optional_mcap_keeps_other_exports_and_reports_missing_extra(tmp_path, monkeypatch):
+    import sys
+
+    session = _write_session(tmp_path)
+    sync = build_bundles(session, camera_id="d435i_test")
+    monkeypatch.setitem(sys.modules, "mcap.writer", None)
+
+    output = export_all(sync, tmp_path / "all")
+
+    assert output["mcap"]["skipped"] == "Install rosclaw[recording] to export MCAP."
+    assert Path(output["jsonl"]["path"]).is_file()
+    assert output["lerobot"]["frames"] == 30
+    assert not (tmp_path / "all" / "bundles.mcap").exists()

@@ -59,6 +59,10 @@ ROSClaw HTTP model provider. Existing Native Agent and ACP users can install
 `.[native]` during the transition. The legacy Node UIs require the legacy
 bundle build. The Codex and Claude Code plugins use the core install.
 
+Install `.[recording]` to write MCAP recordings, or `.[practice-export]` for
+MCAP and Parquet exports. A core install can still export JSONL and LeRobot
+datasets, and reports unavailable optional formats in the export result.
+
 First boot configures the local workspace. Your coding agent handles model
 login. To inspect an existing Native model setup, use `rosclaw setup status
 --native`.

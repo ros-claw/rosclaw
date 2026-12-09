@@ -47,7 +47,6 @@ dependencies = [
     "semver>=3.0.0",
     "filelock>=3.0.0",
     "cryptography>=42.0.0",
-    "mcap>=1.2.0",
     "jsonschema>=4.20.0",
     "referencing>=0.28.4",
 ]
@@ -80,7 +79,9 @@ ros2 = []
 # not published on PyPI yet, so keep this marker extra resolvable and install
 # the separately versioned rosclaw-practice checkout through deployment tooling.
 practice = []
+recording = ["mcap>=1.2.0"]
 practice-export = [
+    "rosclaw[recording]",
     "pandas>=2.0.0",
     "pyarrow>=15.0.0",
 ]
@@ -125,7 +126,7 @@ rl = [
     "torch>=2.7,<3",
 ]
 dev = [
-    "rosclaw[native,sim]",
+    "rosclaw[native,recording,sim]",
     "pytest>=7.0.0",
     "pytest-asyncio>=0.21.0",
     "pytest-cov>=4.0.0",

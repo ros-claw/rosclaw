@@ -339,7 +339,7 @@ class PracticeRecorder(RuntimeConsumer):
         self._catalog = PracticeCatalog(self.layout.catalog_db_path)
         self._artifact_store = ArtifactStore(self.layout.data_root, layout=self.layout)
 
-        if self._config.mcap_enabled and McapWriter.is_available():
+        if self._config.mcap_enabled:
             try:
                 self._mcap_path = self.layout.mcap_path(practice_id)
                 self._mcap_writer = McapWriter(

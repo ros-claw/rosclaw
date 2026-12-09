@@ -45,7 +45,8 @@ import importlib.metadata
 from importlib.util import find_spec
 
 for module in (
-    "mujoco", "mujoco_menagerie", "imageio_ffmpeg", "OpenGL", "acp", "openai", "aiohttp", "torch"
+    "mujoco", "mujoco_menagerie", "imageio_ffmpeg", "OpenGL", "acp", "openai", "aiohttp", "torch",
+    "mcap",
 ):
     assert find_spec(module) is None, f"Default install unexpectedly includes {module}"
 assert not any(

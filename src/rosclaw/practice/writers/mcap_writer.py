@@ -51,10 +51,7 @@ class McapWriter:
         chunk_size_bytes: int = 4 * 1024 * 1024,
     ):
         if McapWriterClass is None:
-            raise ImportError(
-                "mcap package is not installed; install it to use McapWriter "
-                "(e.g. pip install mcap)"
-            )
+            raise ImportError("Install rosclaw[recording] to record MCAP.")
 
         self._path = Path(path)
         self._path.parent.mkdir(parents=True, exist_ok=True)
