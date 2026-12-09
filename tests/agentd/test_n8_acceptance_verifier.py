@@ -126,7 +126,7 @@ class TestTrajectoryVerifier:
     """五角星深度验证——用真实 SimTrajectoryService 产物。"""
 
     def _run_pipeline(self, tmp_path: Path, shape: str = "star5") -> dict:
-        from rosclaw.agentd.sim_trajectory import SimTrajectoryService
+        from rosclaw.sim.trajectory import SimTrajectoryService
 
         sim = SimTrajectoryService(tmp_path)
         plan = sim.generate_planar_path(
@@ -180,7 +180,7 @@ class TestTrajectoryVerifier:
         other_home = tmp_path / "other"
         self._run_pipeline(other_home, shape="star5")
         # 另一 home 里跑一个不同尺度的 run 得不同 trace_id。
-        from rosclaw.agentd.sim_trajectory import SimTrajectoryService
+        from rosclaw.sim.trajectory import SimTrajectoryService
 
         sim2 = SimTrajectoryService(other_home)
         plan2 = sim2.generate_planar_path(

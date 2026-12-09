@@ -45,7 +45,7 @@ def plan_ref_conformance(home: Path | str) -> list[dict[str, Any]]:
         )
     # 探针：真实生产者 store 写入 → 真实消费者解析（不留探针文件）。
     import rosclaw.sim.ur5e_mcp as ur5e_mcp
-    from rosclaw.agentd.sim_trajectory import SimTrajectoryService
+    from rosclaw.sim.trajectory import SimTrajectoryService
 
     store = ur5e_mcp._plan_store()
     record = store.put(

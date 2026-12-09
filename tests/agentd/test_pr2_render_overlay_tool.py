@@ -27,7 +27,7 @@ import pytest
 
 
 def _make_trace(home: Path) -> dict:
-    from rosclaw.agentd.sim_trajectory import SimTrajectoryService
+    from rosclaw.sim.trajectory import SimTrajectoryService
 
     sim = SimTrajectoryService(home)
     plan = sim.generate_planar_path(
@@ -46,8 +46,8 @@ class TestSchemaExposesOverlays:
     def test_overlay_kinds_single_source(self) -> None:
         """模型面 schema 的 overlay kind 枚举必须等于 sim_render 的
         支持集（单一来源——防两处手工抄漂移）。"""
-        from rosclaw.agentd import sim_render
         from rosclaw.agentd.tools import _TOOL_SCHEMAS
+        from rosclaw.sim import render as sim_render
 
         schema = _TOOL_SCHEMAS["simulation_render_scene"]
         props = schema.parameters["properties"]
@@ -57,8 +57,8 @@ class TestSchemaExposesOverlays:
 
     def test_native_descriptor_same_source(self) -> None:
         """native_tools 的 ToolDescriptor 与 sim_render 同一来源。"""
-        from rosclaw.agentd import sim_render
         from rosclaw.agentd.tooling import native_tools
+        from rosclaw.sim import render as sim_render
 
         fragment = native_tools._scene_render_input_fragment()
         enum = set(fragment["overlays"]["items"]["properties"]["kind"]["enum"])
@@ -83,7 +83,7 @@ class TestDispatchConstructsSpec:
             }
 
         monkeypatch.setattr(
-            "rosclaw.agentd.sim_render.render_scene_trace", _fake_render
+            "rosclaw.sim.render.render_scene_trace", _fake_render
         )
         run = _make_trace(tmp_path)
         result = _registry(tmp_path)._execute_scene_render({
@@ -201,7 +201,7 @@ class TestAnimatedReveal:
     def test_reveal_cutoff_uses_original_sample_index(self) -> None:
         """animated 揭示按原始 sample index 截断——抽稀保持索引，
         禁止 linspace 重造时间关联（0914 审计 §4 时间条款）。"""
-        from rosclaw.agentd.sim_render import _reveal_prefix
+        from rosclaw.sim.render import _reveal_prefix
 
         # 100 个采样点（原始 index 0..99），抽稀到 10 个保留点。
         pts = [(float(i), 0.0, 0.0) for i in range(100)]

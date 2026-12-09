@@ -39,7 +39,7 @@ import pytest
 def _clear_probe_cache():
     """W04 探测缓存（成功才缓存）——故障注入测试按调用序列
     对齐行为表，每例前后清空避免跨例污染。"""
-    from rosclaw.agentd import sim_render
+    from rosclaw.sim import render as sim_render
 
     sim_render._probe_cache_clear()
     yield
@@ -47,7 +47,7 @@ def _clear_probe_cache():
 
 
 def _make_trace(home: Path) -> dict:
-    from rosclaw.agentd.sim_trajectory import SimTrajectoryService
+    from rosclaw.sim.trajectory import SimTrajectoryService
 
     sim = SimTrajectoryService(home)
     plan = sim.generate_planar_path(
@@ -132,7 +132,7 @@ class TestStructuredIPC:
     ) -> None:
         """rc=0 但 stdout 空（事故原型）→ RENDER_RESULT_MISSING
         稳定错误码，绝不泄漏裸 JSONDecodeError。"""
-        from rosclaw.agentd import sim_render
+        from rosclaw.sim import render as sim_render
 
         trace = _make_trace(tmp_path)
         fake, _calls = _fake_run_factory([
@@ -158,7 +158,7 @@ class TestStructuredIPC:
     ) -> None:
         """stdout 带库警告/噪声 → 结果仍从 result 文件读取（不
         解析 stdout）。"""
-        from rosclaw.agentd import sim_render
+        from rosclaw.sim import render as sim_render
 
         trace = _make_trace(tmp_path)
         payload = {
@@ -188,7 +188,7 @@ class TestStructuredIPC:
         assert result["artifact"]["frames"] == 60
 
     def test_corrupt_result_stable_error(self, tmp_path: Path) -> None:
-        from rosclaw.agentd import sim_render
+        from rosclaw.sim import render as sim_render
 
         trace = _make_trace(tmp_path)
         fake, _calls = _fake_run_factory([
@@ -208,7 +208,7 @@ class TestStructuredIPC:
             sim_render.subprocess.Popen = original_popen  # type: ignore[assignment]
 
     def test_incomplete_result_stable_error(self, tmp_path: Path) -> None:
-        from rosclaw.agentd import sim_render
+        from rosclaw.sim import render as sim_render
 
         trace = _make_trace(tmp_path)
         fake, _calls = _fake_run_factory([
@@ -230,7 +230,7 @@ class TestStructuredIPC:
             sim_render.subprocess.Popen = original_popen  # type: ignore[assignment]
 
     def test_rc_nonzero_render_failed(self, tmp_path: Path) -> None:
-        from rosclaw.agentd import sim_render
+        from rosclaw.sim import render as sim_render
 
         trace = _make_trace(tmp_path)
         fake, _calls = _fake_run_factory([
@@ -256,7 +256,7 @@ class TestBackendFallbackOnce:
     ) -> None:
         """首选后端渲染失败 → 内核内降级一次成功——调用方只看到
         一个成功结果（没有"模型试三次"）。"""
-        from rosclaw.agentd import sim_render
+        from rosclaw.sim import render as sim_render
 
         trace = _make_trace(tmp_path)
         payload = {
@@ -293,7 +293,7 @@ class TestBackendFallbackOnce:
     ) -> None:
         """全部后端失败 → 一条有语义错误（RENDER_FAILED/UNAVAILABLE）
         ——不是三次裸异常。"""
-        from rosclaw.agentd import sim_render
+        from rosclaw.sim import render as sim_render
 
         trace = _make_trace(tmp_path)
         fake, _calls = _fake_run_factory([
@@ -317,7 +317,7 @@ class TestSceneContentFromSpec:
     def test_tabletop_world_loaded(self, tmp_path: Path) -> None:
         """spec world_ref=world:tabletop → 场景渲染加载 tabletop
         （不是 empty 冒充桌面）。"""
-        from rosclaw.agentd import sim_render
+        from rosclaw.sim import render as sim_render
 
         created: list[str] = []
 
@@ -358,7 +358,7 @@ class TestSceneContentFromSpec:
     def test_tool_asset_missing_honest(self, tmp_path: Path) -> None:
         """spec tool_ref=tool:pen 但无笔资产 → TOOL_ASSET_MISSING
         （诚实失败，不假装持笔）。"""
-        from rosclaw.agentd import sim_render
+        from rosclaw.sim import render as sim_render
 
         trace = _make_trace(tmp_path)
         with pytest.raises(ValueError, match="TOOL_ASSET_MISSING"):

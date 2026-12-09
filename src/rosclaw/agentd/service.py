@@ -228,11 +228,6 @@ class AgentService:
 
         self._events = AgentEventStore(self._store.connection)
         self._turn_tasks: dict[str, asyncio.Task] = {}
-        # 十六审 P0-C：Runtime/Dependency Manager——托管运行时
-        # （~/.rosclaw/runtimes/），仿真渲染等依赖的确定性预置。
-        from rosclaw.agentd.runtime_manager import RuntimeManager
-
-        self._runtime_manager = RuntimeManager(self._home)
         # PR-H2（ADR-0012）：Task Kernel——root task/revision/binding
         # 的事务权威（一个目标一个 task 一个 workspace 一个主会话）。
         from rosclaw.task_kernel.service import TaskKernel

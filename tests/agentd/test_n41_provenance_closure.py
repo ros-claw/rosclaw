@@ -58,7 +58,7 @@ def _register_with_resource(kernel, task_id: str, tmp_path: Path,
 class TestProvenanceClosure:
     def test_sim_receipt_carries_resource_proof(self, tmp_path: Path) -> None:
         """执行 receipt/trace 携带完整资源证明——可反查 manifest。"""
-        from rosclaw.agentd.sim_trajectory import SimTrajectoryService
+        from rosclaw.sim.trajectory import SimTrajectoryService
 
         sim = SimTrajectoryService(tmp_path)
         plan = sim.generate_planar_path(shape="star5", center_m=[0.35, 0.25, 0.30], scale_m=0.05)

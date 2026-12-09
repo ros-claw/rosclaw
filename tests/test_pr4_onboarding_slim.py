@@ -25,7 +25,7 @@ class TestSetupStatusGoalAware:
         """REMOVED（有意删除）不是"未完成"——Worker V2 落地前用户
         不应被要求配置一个不存在的东西。"""
         monkeypatch.setenv("ROSCLAW_HOME", str(tmp_path))
-        args = type("A", (), {"json": False})()
+        args = type("A", (), {"json": False, "native": True})()
         setup_cli._cmd_status(args)
         out = capsys.readouterr().out
         if "未完成" in out:
@@ -42,7 +42,7 @@ class TestSetupStatusGoalAware:
         from rosclaw.agentd.onboarding import configure_model
 
         configure_model(tmp_path, "kimi-code")
-        args = type("A", (), {"json": False})()
+        args = type("A", (), {"json": False, "native": True})()
         rc = setup_cli._cmd_status(args)
         out = capsys.readouterr().out
         assert rc == 0
@@ -52,7 +52,7 @@ class TestSetupStatusGoalAware:
         """model 未配置 = 唯一未完成项（指向 setup model——不是一串
         无关区域）。"""
         monkeypatch.setenv("ROSCLAW_HOME", str(tmp_path))
-        args = type("A", (), {"json": False})()
+        args = type("A", (), {"json": False, "native": True})()
         setup_cli._cmd_status(args)
         out = capsys.readouterr().out
         assert "未完成" in out

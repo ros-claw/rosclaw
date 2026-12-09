@@ -19,7 +19,7 @@ from pathlib import Path
 
 import pytest
 
-from rosclaw.agentd import sim_render
+from rosclaw.sim import render as sim_render
 
 
 def _sleeper() -> subprocess.Popen:

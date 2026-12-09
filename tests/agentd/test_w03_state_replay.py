@@ -131,7 +131,7 @@ class TestReplayStateRestore:
         return sandbox
 
     def test_restore_accepts_full_nq(self) -> None:
-        from rosclaw.agentd.sim_render import restore_frame_state
+        from rosclaw.sim.render import restore_frame_state
 
         sandbox = self._model()
         try:
@@ -146,7 +146,7 @@ class TestReplayStateRestore:
 
     def test_restore_rejects_wrong_length_no_zero_pad(self) -> None:
         """维度不符 = 受信回放拒绝——绝不补零冒充完整状态。"""
-        from rosclaw.agentd.sim_render import restore_frame_state
+        from rosclaw.sim.render import restore_frame_state
 
         sandbox = self._model()
         try:
@@ -160,7 +160,7 @@ class TestReplayStateRestore:
 
     def test_restore_rejects_declared_dims_mismatch(self) -> None:
         """文件声明 dims 与模型不符（跨模型引用）→ 拒绝。"""
-        from rosclaw.agentd.sim_render import restore_frame_state
+        from rosclaw.sim.render import restore_frame_state
 
         sandbox = self._model()
         try:
@@ -181,7 +181,7 @@ class TestReplayStateRestore:
         = LEGACY_PARTIAL_STATE 诚实拒绝——不是补零继续。"""
         import mujoco
 
-        from rosclaw.agentd.sim_render import restore_frame_state
+        from rosclaw.sim.render import restore_frame_state
 
         model = mujoco.MjModel.from_xml_string(FREEJOINT_MJCF)
         data = mujoco.MjData(model)
@@ -199,7 +199,7 @@ class TestReplayStateRestore:
         """W00 R2 的行为锚点：回放恢复不再按 nu 截断。"""
         import inspect
 
-        from rosclaw.agentd import sim_render
+        from rosclaw.sim import render as sim_render
 
         src = inspect.getsource(sim_render)
         assert "data.qpos[: int(model.nu)]" not in src

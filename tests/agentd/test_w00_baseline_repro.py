@@ -75,7 +75,7 @@ class TestR2FullStateReplay:
     def test_replay_restores_full_nq_not_nu(self) -> None:
         import inspect
 
-        from rosclaw.agentd import sim_render
+        from rosclaw.sim import render as sim_render
 
         src = inspect.getsource(sim_render)
         assert "data.qpos[: int(model.nu)]" not in src, (
@@ -92,7 +92,7 @@ class TestR3BackendFallbackDepth:
     def test_fallback_tries_all_candidates(self) -> None:
         import inspect
 
-        from rosclaw.agentd import sim_render
+        from rosclaw.sim import render as sim_render
 
         src = inspect.getsource(sim_render)
         assert "candidates[:2]" not in src, "后端降级仍只试前两个候选"

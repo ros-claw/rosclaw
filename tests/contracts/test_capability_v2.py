@@ -60,7 +60,7 @@ def _capability_payload(**overrides) -> dict:
             "runtime_requirements": ["rosclaw-simulation"],
         },
         "execution": {
-            "executor_ref": "python:rosclaw.agentd.sim_trajectory:simulate",
+            "executor_ref": "python:rosclaw.sim.trajectory:simulate",
             "long_running": True,
             "cancellation": "cooperative",
             "concurrency": "exclusive",

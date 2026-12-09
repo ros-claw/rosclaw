@@ -96,7 +96,7 @@ class TestNoDefaultRobot:
         拒绝——绝不静默默认 UR5e。"""
         import inspect
 
-        from rosclaw.agentd import sim_render
+        from rosclaw.sim import render as sim_render
 
         src = inspect.getsource(sim_render)
         # 默认机器人必须是"从记录推导"——裸字面量默认不再存在。
@@ -141,7 +141,7 @@ class TestQuaternionContract:
         数组在边界自由流通。"""
         import json
 
-        from rosclaw.agentd.sim_trajectory import SimTrajectoryService
+        from rosclaw.sim.trajectory import SimTrajectoryService
 
         svc = SimTrajectoryService(tmp_path)
         plan = svc.generate_planar_path(

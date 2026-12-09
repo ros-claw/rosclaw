@@ -375,13 +375,10 @@ def _run_doctor_task(goal: str, *, json_output: bool = False) -> int:
     REAL 授权）。"""
     import importlib.util
 
-    from rosclaw.agentd.config import load_agent_config
-    from rosclaw.sim.robot_kit import kit_for_body, required_groups_for_goal
+    from rosclaw.sim.robot_kit import configured_sim_body, kit_for_body, required_groups_for_goal
 
     home = resolve_home()
-    config = load_agent_config(home / "config.yaml")
-    body_id = config.active_body_id
-    disabled = set(config.raw.get("kits", {}).get("disabled", []) or [])
+    body_id, disabled = configured_sim_body(home)
     kit = kit_for_body(body_id)
     required = required_groups_for_goal(goal)
     missing: list[str] = []
@@ -414,8 +411,7 @@ def _run_doctor_task(goal: str, *, json_output: bool = False) -> int:
         "missing": missing,
         "state": "READY" if not missing else "MISSING",
         "remediation": remediation,
-        "note": "static manifest check — live executor health is verified by "
-        "`/doctor task` inside rosclaw chat",
+        "note": "Static manifest check. Inspect live status and execution receipts through rosclawd.",
     }
     if json_output:
         print(json.dumps(report, indent=2, ensure_ascii=False))
@@ -6934,10 +6930,11 @@ def main() -> int:
     app_subparsers = app_parser.add_subparsers(dest="app_command")
     add_app_subparsers(app_subparsers)
 
-    # Native Agent (rosclaw-agentd) + chat
-    from rosclaw.agentd.cli import add_agent_subparsers, dispatch_agent_command
+    native_commands = {"agentd", "chat", "learning", "sessions", "resume", "continue"}
+    if len(sys.argv) > 1 and sys.argv[1] in native_commands:
+        from rosclaw.agentd.cli import add_agent_subparsers
 
-    add_agent_subparsers(subparsers)
+        add_agent_subparsers(subparsers)
 
     # run / start
     for name in ("run", "start"):
@@ -9045,12 +9042,8 @@ def main() -> int:
                 return dispatch_app_command(args)
             app_parser.print_help()
             return 1
-        elif args.command in (
-            "agentd", "chat", "worker", "eval", "learning",
-            # WP-P0-1：会话可发现性顶层命令。
-            "sessions", "resume", "continue",
-        ):
-            return dispatch_agent_command(args)
+        elif args.command in native_commands:
+            return args.func(args)
         elif args.command == "provider":
             if args.provider_command == "list":
                 return cmd_provider_list(args)

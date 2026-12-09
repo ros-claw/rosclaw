@@ -60,7 +60,7 @@ class TestAcceptanceFormula:
 
 
 def _star_trace(home: Path, scale: float = 0.10) -> dict:
-    from rosclaw.agentd.sim_trajectory import SimTrajectoryService
+    from rosclaw.sim.trajectory import SimTrajectoryService
 
     sim = SimTrajectoryService(home)
     plan = sim.generate_planar_path(
@@ -135,7 +135,7 @@ class TestToolAxis:
 class TestSceneMediaCheck:
     def _scene_mp4(self, tmp_path: Path) -> Path:
         ctx = _star_trace(tmp_path)
-        from rosclaw.agentd.sim_render import render_scene_trace
+        from rosclaw.sim.render import render_scene_trace
 
         result = render_scene_trace(
             tmp_path, ctx["rollout"]["trace_id"],

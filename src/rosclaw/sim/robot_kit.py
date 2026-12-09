@@ -108,6 +108,21 @@ def kit_for_body(body_id: str, kits: list[RobotKitV1] | None = None) -> RobotKit
     return None
 
 
+def configured_sim_body(home: Path) -> tuple[str, frozenset[str]]:
+    """Read simulation kit settings from the existing local config."""
+    import yaml
+
+    path = home / "config.yaml"
+    try:
+        config = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    except FileNotFoundError:
+        config = {}
+    legacy = config.get("agent") or {}
+    kits = config.get("kits") or {}
+    body_id = legacy.get("body_id") or legacy.get("sim_body_id", "sim/ur5e")
+    return str(body_id), frozenset(kits.get("disabled") or ())
+
+
 def kit_server_spec(kit: RobotKitV1) -> dict[str, Any]:
     """kit → mcp_servers 配置项（package-relative 模块入口——禁止
     引用仓库源码路径）。"""

@@ -198,9 +198,8 @@ class TestBrokenSceneRendererHonest:
         大道至简 R0-2b：无 recipe 链——场景渲染是通用原语能力，
         故障对调用方（Pi）可见，由 Pi 决定修复/报告。
         """
-        from rosclaw.agentd import sim_render
-        from rosclaw.agentd.runtime_manager import RuntimeManager
-        from rosclaw.agentd.sim_trajectory import SimTrajectoryService
+        from rosclaw.sim import render as sim_render
+        from rosclaw.sim.trajectory import SimTrajectoryService
 
         original = sim_render.render_scene_trace
 
@@ -209,9 +208,7 @@ class TestBrokenSceneRendererHonest:
 
         sim_render.render_scene_trace = broken  # type: ignore[assignment]
         try:
-            svc = SimTrajectoryService(
-                tmp_path, runtime_manager=RuntimeManager(tmp_path),
-            )
+            svc = SimTrajectoryService(tmp_path)
             plan = svc.generate_planar_path(
                 shape="star5", center_m=[0.35, 0.25, 0.30], scale_m=0.10,
             )

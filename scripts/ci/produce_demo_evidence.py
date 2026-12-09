@@ -16,12 +16,9 @@ from pathlib import Path
 
 
 async def _demo(home: Path) -> dict:
-    from rosclaw.agentd.runtime_manager import RuntimeManager
-    from rosclaw.agentd.sim_trajectory import SimTrajectoryService
+    from rosclaw.sim.trajectory import SimTrajectoryService
 
-    manager = RuntimeManager(home)
-    manager.ensure("rosclaw-simulation")
-    sim = SimTrajectoryService(home, runtime_manager=manager)
+    sim = SimTrajectoryService(home)
     plan = await asyncio.to_thread(
         sim.generate_planar_path,
         shape="star5", center_m=[0.35, 0.25, 0.30], scale_m=0.10,

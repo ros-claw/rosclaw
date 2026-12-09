@@ -36,7 +36,7 @@ class TestCapabilityArtifactRefs:
         await service._ensure_mcp_discovered()
         lease = await _issue_lease(service, mission)
         # 真实 trace（render capability 的输入）。
-        from rosclaw.agentd.sim_trajectory import SimTrajectoryService
+        from rosclaw.sim.trajectory import SimTrajectoryService
 
         sim = SimTrajectoryService(tmp_path)
         plan = sim.generate_planar_path(

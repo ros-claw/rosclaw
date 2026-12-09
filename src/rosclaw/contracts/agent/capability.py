@@ -63,7 +63,7 @@ class CapabilityCompatibilityV1(ContractModel):
 
 
 class CapabilityExecutionV1(ContractModel):
-    #: 如 python:rosclaw.agentd.sim_trajectory:simulate
+    #: 如 python:rosclaw.sim.trajectory:simulate
     executor_ref: str = ""
     long_running: bool = False
     cancellation: Literal["cooperative", "immediate", "none"] = "cooperative"

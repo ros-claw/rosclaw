@@ -22,7 +22,7 @@ import pytest
 
 def _make_trace(home: Path) -> dict:
     """真实 rollout 出一份轨迹（受信管线的既有能力）。"""
-    from rosclaw.agentd.sim_trajectory import SimTrajectoryService
+    from rosclaw.sim.trajectory import SimTrajectoryService
 
     sim = SimTrajectoryService(home)
     plan = sim.generate_planar_path(
@@ -33,7 +33,7 @@ def _make_trace(home: Path) -> dict:
 
 class TestSceneRender:
     def test_render_produces_real_gif_with_receipt(self, tmp_path: Path) -> None:
-        from rosclaw.agentd.sim_render import render_scene_trace
+        from rosclaw.sim.render import render_scene_trace
 
         run = _make_trace(tmp_path)
         result = render_scene_trace(tmp_path, run["trace_id"])
@@ -56,21 +56,21 @@ class TestSceneRender:
 
     def test_backend_probe_subprocess_isolated(self, tmp_path: Path) -> None:
         """探测不得崩宿主进程（本机实证 glfw 进程内递归初始化崩）。"""
-        from rosclaw.agentd.sim_render import probe_render_backend
+        from rosclaw.sim.render import probe_render_backend
 
         backend, detail = probe_render_backend()
         assert backend in ("egl", "osmesa", "xvfb"), detail
         assert isinstance(detail, dict) and detail, "探测明细缺失"
 
     def test_missing_input_honest_failure(self, tmp_path: Path) -> None:
-        from rosclaw.agentd.sim_render import render_scene_trace
+        from rosclaw.sim.render import render_scene_trace
 
         with pytest.raises((ValueError, FileNotFoundError), match="RENDER_INPUT"):
             render_scene_trace(tmp_path, "trace_nonexistent")
 
     def test_tampered_states_rejected(self, tmp_path: Path) -> None:
         """trajectory_states 被换（digest 不符 trace）→ 诚实失败。"""
-        from rosclaw.agentd.sim_render import render_scene_trace
+        from rosclaw.sim.render import render_scene_trace
 
         run = _make_trace(tmp_path)
         states_path = (

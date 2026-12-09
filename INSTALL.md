@@ -59,6 +59,10 @@ ROSClaw HTTP model provider. Existing Native Agent and ACP users can install
 `.[native]` during the transition. The legacy Node UIs require the legacy
 bundle build. The Codex and Claude Code plugins use the core install.
 
+First boot configures the local workspace. Your coding agent handles model
+login. To inspect an existing Native model setup, use `rosclaw setup status
+--native`.
+
 Existing task artifacts remain accessible with `rosclaw artifact list` and
 `rosclaw artifact export ID PATH`. These commands read the historical
 mission ledger without running the Native Agent.

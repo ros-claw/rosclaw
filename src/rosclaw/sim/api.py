@@ -122,7 +122,7 @@ def observe(
                 raise ValueError(f"SITE_NOT_FOUND: {site_name!r}")
             # site_xquat 在部分 mujoco 版本不存在——由 site_xmat
             # 旋转矩阵转显式命名的 xyzw 四元数（§6.2 命名契约）。
-            from rosclaw.agentd.sim_trajectory import _mat_to_quat_xyzw
+            from rosclaw.sim.trajectory import _mat_to_quat_xyzw
 
             mat = [
                 [float(data.site_xmat[site_id][i]) for i in range(0, 3)],
@@ -314,7 +314,7 @@ def render(
     states = payload.get("states") or []
     if not states:
         raise ValueError(f"RENDER_INPUT_MISSING: {trace_ref} 无 states")
-    from rosclaw.agentd.sim_render import render_operation
+    from rosclaw.sim.render import render_operation
 
     return render_operation(
         task_root, trace_ref, states,

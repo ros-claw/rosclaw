@@ -4,12 +4,12 @@
 状态页是上手第一步，每次看状态都烧一次模型 API 调用（还受
 限流/配额影响把"看状态"变成"报错"）。
 
-契约：
-- 默认本地：配置存在性（settings/models 单源）+ 凭据存在性
+兼容入口 `setup status --native` 的契约：
+- 本地读取配置存在性（settings/models 单源）+ 凭据存在性
   （env/auth.json——只看存在，不验证）→ READY/NEEDS_SETUP；
   detail 明示"本地检查——未联网验证"；
 - --probe 显式联网：走 doctor 全探测（状态格不变）；
-- 默认路径绝不调用 doctor/probe（联网只能用户显式发起）。
+- 本地检查不会调用 doctor/probe（联网只能用户显式发起）。
 """
 from __future__ import annotations
 
@@ -42,7 +42,7 @@ class TestStatusLocalOnly:
         monkeypatch.setenv("ROSCLAW_HOME", str(tmp_path))
         _configured_home(tmp_path, with_key=True, monkeypatch=monkeypatch)
         _no_doctor(monkeypatch)
-        args = type("A", (), {"json": False, "probe": False})()
+        args = type("A", (), {"json": False, "probe": False, "native": True})()
         rc = setup_cli._cmd_status(args)
         out = capsys.readouterr().out
         assert rc == 0
@@ -55,7 +55,7 @@ class TestStatusLocalOnly:
         monkeypatch.setenv("ROSCLAW_HOME", str(tmp_path))
         _configured_home(tmp_path, with_key=True, monkeypatch=monkeypatch)
         _no_doctor(monkeypatch)
-        args = type("A", (), {"json": True, "probe": False})()
+        args = type("A", (), {"json": True, "probe": False, "native": True})()
         setup_cli._cmd_status(args)
         import json
 
@@ -73,7 +73,7 @@ class TestStatusLocalOnly:
         for key in ("KIMI_API_KEY", "MOONSHOT_API_KEY", "ROSCLAW_KIMI_API_KEY"):
             monkeypatch.delenv(key, raising=False)
         _no_doctor(monkeypatch)
-        args = type("A", (), {"json": True, "probe": False})()
+        args = type("A", (), {"json": True, "probe": False, "native": True})()
         setup_cli._cmd_status(args)
         import json
 

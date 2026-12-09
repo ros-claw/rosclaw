@@ -91,8 +91,8 @@ class TestSharedPlanStore:
         """反向：native SimTrajectoryService 产出的 plan 被 kit 的
         PersistentPlanStore 正确读取（envelope/raw 互通）。"""
         with tempfile.TemporaryDirectory() as td:
-            from rosclaw.agentd.sim_trajectory import SimTrajectoryService
             from rosclaw.sim.plan_store import PersistentPlanStore
+            from rosclaw.sim.trajectory import SimTrajectoryService
 
             home = Path(td)
             sim = SimTrajectoryService(home)
@@ -106,7 +106,7 @@ class TestSharedPlanStore:
     def test_undecodable_ref_honest_error(self) -> None:
         """不可解码引用 → REF_FORMAT_UNKNOWN（不是 unknown plan）。"""
         with tempfile.TemporaryDirectory() as td:
-            from rosclaw.agentd.sim_trajectory import SimTrajectoryService
+            from rosclaw.sim.trajectory import SimTrajectoryService
 
             home = Path(td)
             plans = home / "sim" / "plans"
@@ -120,7 +120,7 @@ class TestSharedPlanStore:
 
     def test_missing_ref_honest_not_found(self) -> None:
         with tempfile.TemporaryDirectory() as td:
-            from rosclaw.agentd.sim_trajectory import SimTrajectoryService
+            from rosclaw.sim.trajectory import SimTrajectoryService
 
             sim = SimTrajectoryService(Path(td))
             with pytest.raises(ValueError, match="REF_NOT_FOUND"):

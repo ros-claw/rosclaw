@@ -21,7 +21,7 @@ import pytest
 
 
 def _make_trace(home: Path) -> dict:
-    from rosclaw.agentd.sim_trajectory import SimTrajectoryService
+    from rosclaw.sim.trajectory import SimTrajectoryService
 
     sim = SimTrajectoryService(home)
     plan = sim.generate_planar_path(
@@ -36,7 +36,7 @@ class TestXvfbProbe:
         MUJOCO_GL=xvfb 是无效值（0824 官方误判不可用的根因）。"""
         import shutil as _sh
 
-        from rosclaw.agentd import sim_render
+        from rosclaw.sim import render as sim_render
 
         calls: list[dict] = []
 
@@ -74,7 +74,7 @@ class TestXvfbProbe:
 
         if not shutil.which("xvfb-run"):
             _pt.skip("本机无 xvfb-run（CI 装 xvfb 后实证）")
-        from rosclaw.agentd.sim_render import probe_render_backend
+        from rosclaw.sim.render import probe_render_backend
 
         backend, detail = probe_render_backend()
         assert backend in ("egl", "osmesa", "xvfb"), detail
@@ -86,7 +86,7 @@ class TestOfflineRenderOutputs:
     ) -> None:
         """官方渲染自动产出 GIF + MP4 + receipt（同一 trace digest
         血缘）。"""
-        from rosclaw.agentd.sim_render import render_scene_trace
+        from rosclaw.sim.render import render_scene_trace
 
         run = _make_trace(tmp_path)
         result = render_scene_trace(tmp_path, run["trace_id"])
@@ -107,7 +107,7 @@ class TestOfflineRenderOutputs:
 
     def test_no_pip_install_during_render(self, tmp_path: Path) -> None:
         """任务期间绝不安装依赖：渲染路径零 pip/uv install 调用。"""
-        from rosclaw.agentd import sim_render
+        from rosclaw.sim import render as sim_render
 
         install_calls: list[list[str]] = []
         real_run = sim_render.subprocess.run
@@ -137,7 +137,7 @@ class TestOfflineRenderOutputs:
         （P0-F：Pillow 是主依赖——任务期间绝不安装）。"""
         import builtins
 
-        from rosclaw.agentd.sim_trajectory import SimTrajectoryService
+        from rosclaw.sim.trajectory import SimTrajectoryService
 
         real_import = builtins.__import__
 

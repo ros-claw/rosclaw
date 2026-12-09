@@ -33,7 +33,7 @@ class TestSharedPlanStoreResolution:
         import json as _json
 
         import rosclaw.sim.ur5e_mcp as ur5e_mcp
-        from rosclaw.agentd.sim_trajectory import SimTrajectoryService
+        from rosclaw.sim.trajectory import SimTrajectoryService
 
         monkeypatch.setenv("ROSCLAW_HOME", str(tmp_path))
         raw = ur5e_mcp.plan_cartesian_path(

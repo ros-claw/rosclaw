@@ -32,7 +32,7 @@ import pytest
 
 
 def _make_trace(home: Path) -> dict:
-    from rosclaw.agentd.sim_trajectory import SimTrajectoryService
+    from rosclaw.sim.trajectory import SimTrajectoryService
 
     sim = SimTrajectoryService(home)
     plan = sim.generate_planar_path(
@@ -52,8 +52,8 @@ def _spec(trace_id: str, **over) -> dict:
 
 
 def _render(home: Path, spec_dict: dict, trace_id: str) -> dict:
-    from rosclaw.agentd.sim_render import render_from_spec
     from rosclaw.contracts.agent.render_spec import RenderSpecV1
+    from rosclaw.sim.render import render_from_spec
 
     return render_from_spec(home, RenderSpecV1(**spec_dict), trace_id)
 
@@ -61,8 +61,8 @@ def _render(home: Path, spec_dict: dict, trace_id: str) -> dict:
 def _render_fast(home: Path, spec_dict: dict, trace_id: str) -> dict:
     """小帧数小分辨率（CI 软件光栅慢一个量级——像素证据不依赖
     帧数）。"""
-    from rosclaw.agentd.sim_render import render_from_spec
     from rosclaw.contracts.agent.render_spec import RenderSpecV1
+    from rosclaw.sim.render import render_from_spec
 
     return render_from_spec(
         home, RenderSpecV1(**spec_dict), trace_id,
@@ -77,7 +77,7 @@ class TestRenderProfileResolution:
             _render(tmp_path, _spec(run["trace_id"], body_ref="robot:sim/atlas"), run["trace_id"])
 
     def test_profile_registry_has_ur5e(self) -> None:
-        from rosclaw.agentd.render_profiles import resolve_render_profile
+        from rosclaw.sim.render_profiles import resolve_render_profile
 
         profile = resolve_render_profile("sim/ur5e")
         assert profile.eef_frame

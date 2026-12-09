@@ -12,8 +12,8 @@ import asyncio
 from typing import Any
 
 from rosclaw.agentd.models.gateway import StrictTool
-from rosclaw.agentd.sim_render import SCENE_RENDER_OVERLAY_INPUT_FRAGMENT
 from rosclaw.contracts.common import ValidationError
+from rosclaw.sim.render import SCENE_RENDER_OVERLAY_INPUT_FRAGMENT
 
 SIM_STATE_TOOL = "sim_get_state"
 SIM_BODY_TOOL = "sim_body_profile"
@@ -229,17 +229,11 @@ class BuiltinToolRegistry:
         渲染/验证，无物理副作用；证据 SIM_DYN_ROLLOUT=simulated）。"""
         from pathlib import Path as _Path
 
-        from rosclaw.agentd.sim_trajectory import SimTrajectoryService
+        from rosclaw.sim.trajectory import SimTrajectoryService
 
         if self._home is None:
             raise ValidationError("sim trajectory tools require rosclaw home")
-        # 十六审 P0-C：渲染依赖走托管 runtime（Pillow 缺失自动预置，
-        # 不再甩给 Worker/用户装包）。
-        from rosclaw.agentd.runtime_manager import RuntimeManager
-
-        svc = SimTrajectoryService(
-            _Path(self._home), runtime_manager=RuntimeManager(self._home)
-        )
+        svc = SimTrajectoryService(_Path(self._home))
         try:
             if name == TRAJ_PLAN_TOOL:
                 waypoints = arguments.get("waypoints")
@@ -307,7 +301,7 @@ class BuiltinToolRegistry:
         import json as _json
         from pathlib import Path as _Path
 
-        from rosclaw.agentd.sim_render import render_scene_trace
+        from rosclaw.sim.render import render_scene_trace
 
         if self._home is None:
             raise ValidationError("scene render requires rosclaw home")

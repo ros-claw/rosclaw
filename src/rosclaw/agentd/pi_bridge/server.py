@@ -691,7 +691,7 @@ class PiBridgeServer:
             # G-4b：同步渲染子进程也要停（渲染不是 operation——
             # 注册表是唯一追踪；G09 实证模型走同步 scene_render，
             # 只停 operation 时渲染孤儿跑完全程）。
-            from rosclaw.agentd.sim_render import kill_active_renders
+            from rosclaw.sim.render import kill_active_renders
 
             renders_killed = kill_active_renders()
             return {
@@ -1216,7 +1216,7 @@ class PiBridgeServer:
             # operation（任务描述里含"取消"二字的长文本不误伤）。
             stop_hit = _match_stop_intent(text)
             if stop_hit:
-                from rosclaw.agentd.sim_render import (
+                from rosclaw.sim.render import (
                     has_active_renders as _has_active_renders,
                 )
 
@@ -1241,7 +1241,7 @@ class PiBridgeServer:
                         kernel.transition(task_id, "CANCELLED", reason="user_nl_stop")
                     # G-4b：同步渲染子进程同停（注册表追踪——
                     # 不在 operation 账本的渲染不再是取消盲区）。
-                    from rosclaw.agentd.sim_render import kill_active_renders
+                    from rosclaw.sim.render import kill_active_renders
 
                     renders_killed = kill_active_renders()
                     out["turn_disposition"] = {

@@ -25,8 +25,8 @@ from pathlib import Path
 
 import pytest
 
-from rosclaw.agentd.sim_trajectory import SimTrajectoryService
 from rosclaw.contracts.agent.pose_trajectory import PoseTrajectorySpecV1
+from rosclaw.sim.trajectory import SimTrajectoryService
 from rosclaw.storage.migrations import MigrationRunner
 from rosclaw.task_kernel.service import TaskKernel
 

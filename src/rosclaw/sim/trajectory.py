@@ -347,13 +347,10 @@ def _ik_waypoints_6d(model, data, poses: list[dict], site_id: int) -> list[list[
 class SimTrajectoryService:
     """SIM 轨迹能力的确定性实现（文件落盘，重启可审计）。"""
 
-    def __init__(self, home: Path, *, runtime_manager=None) -> None:
+    def __init__(self, home: Path) -> None:
         self._home = Path(home)
         self._plans_dir = self._home / "sim" / "plans"
         self._traces_dir = self._home / "sim" / "traces"
-        # 十六审 P0-C：渲染依赖（Pillow）由托管 runtime 提供——不是
-        # agentd 环境碰运气，更不是 Worker 去装。
-        self._runtime_manager = runtime_manager
 
     def _import_pil(self):
         """PIL 导入（P0-F）：Pillow 是主包依赖（安装阶段闭包）——
@@ -783,7 +780,7 @@ class SimTrajectoryService:
             states = states_payload["states"]
             # W03 §7.2：FK 回放与视频回放同一恢复契约（完整状态
             # + 维度诚实拒绝，不按 nu 截断）。
-            from rosclaw.agentd.sim_render import restore_frame_state
+            from rosclaw.sim.render import restore_frame_state
 
             declared_dims = states_payload.get("dims")
             actual: list[dict] = []

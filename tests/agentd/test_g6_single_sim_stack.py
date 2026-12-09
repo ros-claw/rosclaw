@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import inspect
 
-from rosclaw.agentd import sim_render
+from rosclaw.sim import render as sim_render
 
 # ADR-0015 冻结清单（2026-09-16，main=cf9aeb3d）——收缩（删函数）
 # 是收敛方向，更新本清单必须同 PR 说明归宿；增长永远拒绝。

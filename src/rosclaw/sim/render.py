@@ -203,7 +203,7 @@ def render_from_spec(
     - 未实现 overlay 类型 RENDER_OVERLAY_UNSUPPORTED（不静默跳过
       宣称已画）。
     """
-    from rosclaw.agentd.render_profiles import resolve_render_profile
+    from rosclaw.sim.render_profiles import resolve_render_profile
 
     body_id = spec.body_ref.removeprefix("robot:")
     profile = resolve_render_profile(body_id)  # 未登记即抛
@@ -409,7 +409,7 @@ def _render_attempt(
     )
     result_path.unlink(missing_ok=True)
     argv = [
-        sys.executable, "-m", "rosclaw.agentd.sim_render",
+        sys.executable, "-m", "rosclaw.sim.render",
         str(home), trace_id, camera, str(max_frames),
         str(width), str(height),
         "--world", world_id, "--tool", tool_ref,
@@ -907,7 +907,7 @@ def _render_impl(
 
     robot_id = ""
     if spec_body_ref:
-        from rosclaw.agentd.render_profiles import sandbox_robot_id
+        from rosclaw.sim.render_profiles import sandbox_robot_id
 
         robot_id = sandbox_robot_id(spec_body_ref.removeprefix("robot:"))
     else:
@@ -1221,7 +1221,7 @@ def render_operation(
     child_code = (
         "import sys; sys.path.insert(0, "
         + repr(str(Path(__file__).resolve().parents[2]))
-        + "); from rosclaw.agentd.sim_render import _render_operation_child;"
+        + "); from rosclaw.sim.render import _render_operation_child;"
         + f"_render_operation_child({str(home)!r}, {str(spec_path)!r})"
     )
     import os as _os

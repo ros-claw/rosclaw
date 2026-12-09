@@ -46,7 +46,7 @@ _HI_WAYPOINTS = [
 
 class TestBuiltinWaypointPlanning:
     def test_arbitrary_waypoints_accepted(self, tmp_path: Path) -> None:
-        from rosclaw.agentd.sim_trajectory import SimTrajectoryService
+        from rosclaw.sim.trajectory import SimTrajectoryService
 
         svc = SimTrajectoryService(tmp_path)
         plan = svc.generate_planar_path(
@@ -59,7 +59,7 @@ class TestBuiltinWaypointPlanning:
         assert "自定义" in summary or "custom" in summary.lower(), summary
 
     def test_out_of_workspace_point_rejected(self, tmp_path: Path) -> None:
-        from rosclaw.agentd.sim_trajectory import SimTrajectoryService
+        from rosclaw.sim.trajectory import SimTrajectoryService
 
         svc = SimTrajectoryService(tmp_path)
         bad = [dict(p) for p in _HI_WAYPOINTS]
@@ -69,7 +69,7 @@ class TestBuiltinWaypointPlanning:
 
     def test_contact_flags_recorded(self, tmp_path: Path) -> None:
         """抬笔段随 plan 持久化（渲染/验收层需要区分绘制与移动）。"""
-        from rosclaw.agentd.sim_trajectory import SimTrajectoryService
+        from rosclaw.sim.trajectory import SimTrajectoryService
 
         svc = SimTrajectoryService(tmp_path)
         plan = svc.generate_planar_path(
@@ -82,7 +82,7 @@ class TestBuiltinWaypointPlanning:
 
     def test_custom_plan_is_executable(self, tmp_path: Path) -> None:
         """可规划必须可执行——自定义 plan_id 直接进动力学 rollout。"""
-        from rosclaw.agentd.sim_trajectory import SimTrajectoryService
+        from rosclaw.sim.trajectory import SimTrajectoryService
 
         svc = SimTrajectoryService(tmp_path)
         plan = svc.generate_planar_path(

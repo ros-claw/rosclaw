@@ -27,7 +27,7 @@ import pytest
 
 
 def _make_sim(home: Path):
-    from rosclaw.agentd.sim_trajectory import SimTrajectoryService
+    from rosclaw.sim.trajectory import SimTrajectoryService
 
     return SimTrajectoryService(home)
 

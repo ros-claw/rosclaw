@@ -24,7 +24,7 @@ from pathlib import Path
 
 
 def _run_pipeline(home: Path, shape: str = "star5") -> dict:
-    from rosclaw.agentd.sim_trajectory import SimTrajectoryService
+    from rosclaw.sim.trajectory import SimTrajectoryService
 
     sim = SimTrajectoryService(home)
     plan = sim.generate_planar_path(
@@ -114,7 +114,7 @@ class TestStatesIntegrityChecks:
 
 class TestRenderTrustChain:
     def _scene_gif(self, home: Path, trace_id: str) -> Path:
-        from rosclaw.agentd.sim_render import render_scene_trace
+        from rosclaw.sim.render import render_scene_trace
 
         result = render_scene_trace(home, trace_id)
         return Path(result["artifact"]["path"])

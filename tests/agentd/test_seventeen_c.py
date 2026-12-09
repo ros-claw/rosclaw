@@ -92,28 +92,19 @@ class TestSimRenderRuntime:
         pip install；Pillow 是主包依赖，安装阶段闭包）。"""
         import sys as _sys
 
-        from rosclaw.agentd import sim_trajectory
-
-        class _SpyManager:
-            def ensure(self, name, spec=None):  # noqa: ARG002
-                raise AssertionError("任务期仍尝试托管安装——P0-F 违约")
+        from rosclaw.sim import trajectory as sim_trajectory
 
         monkeypatch.setitem(_sys.modules, "PIL", None)
-        service = sim_trajectory.SimTrajectoryService(
-            tmp_path, runtime_manager=_SpyManager()
-        )
+        service = sim_trajectory.SimTrajectoryService(tmp_path)
         with pytest.raises(ValueError, match="RENDER_DEPS_MISSING"):
             service._import_pil()
 
-    def test_render_trace_real_gif_via_manager(self, tmp_path: Path) -> None:
-        """真实链路：managed runtime ensure → 渲染 GIF 成功（本机 .venv
-        有 Pillow——激活是幂等旁路，不断言绕过）。"""
+    def test_render_trace_real_gif_with_installed_dependencies(self, tmp_path: Path) -> None:
+        """The trajectory service uses the packages installed for this interpreter."""
         pytest.importorskip("PIL")
-        from rosclaw.agentd.runtime_manager import RuntimeManager
-        from rosclaw.agentd.sim_trajectory import SimTrajectoryService
+        from rosclaw.sim.trajectory import SimTrajectoryService
 
-        manager = RuntimeManager(tmp_path)
-        service = SimTrajectoryService(tmp_path / "sim", runtime_manager=manager)
+        service = SimTrajectoryService(tmp_path / "sim")
         plan = service.generate_planar_path(
             shape="star5", center_m=[0.35, 0.25, 0.30], scale_m=0.08
         )

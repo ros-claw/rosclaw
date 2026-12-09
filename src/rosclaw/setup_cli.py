@@ -8,7 +8,8 @@ integrations"，但 parser 里只有 `setup lerobot`——公开命令契约失�
 ```text
 rosclaw setup                          # 状态总览 + 引导（幂等、可重入）
 rosclaw setup status [--json]
-rosclaw setup model [--provider ...]   # 复用 agentd onboarding
+rosclaw setup status --native         # 旧 Native 模型配置
+rosclaw setup model [--provider ...]  # 旧 Native 脚本入口
 rosclaw setup body                     # 复用 body resolver/registry
 rosclaw setup operator                 # 复用 operatord enroll/status
 rosclaw setup worker [codex|claude-code|hermes]  # worker pack 探测
@@ -155,15 +156,14 @@ def _robot_kit_status(home: Path) -> dict:
     """七审 PR-SEVEN-1.4：robot kit 完整性——setup status/body 必须
     展示它（不再只有 identity linked）。"""
     try:
-        from rosclaw.agentd.config import load_agent_config
-        from rosclaw.sim.robot_kit import kit_for_body
+        from rosclaw.sim.robot_kit import configured_sim_body, kit_for_body
 
-        config = load_agent_config(home / "config.yaml")
-        kit = kit_for_body(config.active_body_id)
-        if kit is None:
+        body_id, disabled = configured_sim_body(home)
+        kit = kit_for_body(body_id)
+        if kit is None or kit.kit_id in disabled:
             return {
                 "state": "NEEDS_SETUP",
-                "detail": f"no first-party kit for body {config.active_body_id}",
+                "detail": f"no enabled first-party simulation kit for {body_id}",
             }
         # manifest 完整 + 模块可导入 = 可激活（服务期会原子装配）。
         import importlib.util
@@ -205,10 +205,19 @@ def _language_status(home: Path) -> dict:
         return {"state": "NEEDS_SETUP", "detail": str(exc)[:120]}
 
 
-def _collect_status(home: Path, *, probe: bool = False) -> dict:
+def _collect_status(home: Path, *, native: bool = False, probe: bool = False) -> dict:
+    model = (
+        _model_status(home, probe=probe)
+        if native or probe
+        else {
+            "state": "REMOVED",
+            "owner": "external_host",
+            "detail": "模型和凭据由外部宿主管理",
+        }
+    )
     return {
         "schema_version": "rosclaw.setup.status.v1",
-        "model": _model_status(home, probe=probe),
+        "model": model,
         "body": _body_status(home),
         "robot_kit": _robot_kit_status(home),
         "operator": _operator_status(home),
@@ -227,7 +236,8 @@ def _cmd_status(args: argparse.Namespace) -> int:
     # G-2（0916 三审 B-5）：默认本地-only（不发起联网探测——看
     # 状态不烧模型 API）；--probe 显式联网（doctor 分级探测）。
     probe = bool(getattr(args, "probe", False))
-    status = _collect_status(home, probe=probe)
+    native = bool(getattr(args, "native", False) or probe)
+    status = _collect_status(home, native=native, probe=probe)
     if args.json:
         print(json.dumps(status, ensure_ascii=False, indent=2))
         return 0
@@ -239,19 +249,11 @@ def _cmd_status(args: argparse.Namespace) -> int:
         detail = info.get("detail", "")
         marker = "✓" if state == "READY" else "○"
         print(f"  {marker} {area:12} {state:12} {detail}")
-    # 0914 PR-4（审计 §6）：未完成口径按当前目标——SIM 聊天的必需
-    # 项只有 model。REMOVED（有意删除，如 Worker H9）永远不是"未
-    # 完成"；可选项（integration/operator/robot_kit/safety/language）
-    # 归详细页（--json 全量），不逼用户配置当前目标用不到的东西。
-    required_for_sim_chat = ("model",)
-    needs = [
-        k for k in required_for_sim_chat
-        if status.get(k, {}).get("state") != "READY"
-    ]
-    if needs:
-        print(f"\n未完成：{', '.join(needs)}——运行 `rosclaw setup <area>` 配置。")
+    if native:
+        if status["model"]["state"] != "READY":
+            print("\n未完成：model。运行 `rosclaw setup model` 配置。")
     else:
-        print("\n当前目标（SIM 聊天）已就绪——可选配置见 `rosclaw setup status --json`。")
+        print("\n在项目目录运行 `rosclaw agent install --skip-secrets` 连接外部宿主。")
     return 0
 
 
@@ -354,7 +356,6 @@ _HELP = """rosclaw setup — 统一设置向导
 用法：
   rosclaw setup                    状态总览 + 下一步指引
   rosclaw setup status [--json]    机器可读状态
-  rosclaw setup model              配置模型提供方（Kimi/ChatGPT OAuth/OpenAI 兼容/本地）
   rosclaw setup body               查看/引导 Body 链接
   rosclaw setup operator           登记/启动独立授权进程
   rosclaw setup safety [POLICY]    SIM 审批策略（auto|ask-every-time）
@@ -434,54 +435,22 @@ def _cmd_language(args: argparse.Namespace) -> int:
 
 
 def _cmd_demo(args: argparse.Namespace) -> int:
-    """setup demo——第一个可验证仿真任务（PR-H9 重接：SimTrajectoryService
-    确定性闭环直跑 draw_shape，无需模型/无需旧内核）：验证安装能完成
-    '规划→ rollout → 渲染 → 跟踪验证'全链。"""
-    import asyncio
+    """Run the same evidence-bearing star demo as the product CLI."""
+    from rosclaw.product.demo import run_demo
 
-    home = _home()
-    from rosclaw.agentd.runtime_manager import RuntimeManager, RuntimeNotReadyError
-    from rosclaw.agentd.sim_trajectory import SimTrajectoryService
-
-    manager = RuntimeManager(home)
     try:
-        manager.ensure("rosclaw-simulation")
-    except RuntimeNotReadyError as exc:
-        print(f"demo RUNTIME_NOT_READY：{exc}")
+        receipt, path = run_demo("ur5e-star", home=_home())
+    except (ImportError, OSError, RuntimeError, ValueError) as exc:
+        print(f"demo draw_shape: FAILED ({exc})", file=sys.stderr)
         return 1
-
-    async def _run() -> dict:
-        sim = SimTrajectoryService(home, runtime_manager=manager)
-        plan = await asyncio.to_thread(
-            sim.generate_planar_path,
-            shape="star5", center_m=[0.35, 0.25, 0.30], scale_m=0.10,
-        )
-        result = await asyncio.to_thread(
-            sim.simulate_cartesian_trajectory, plan["plan_id"]
-        )
-        render = await asyncio.to_thread(
-            sim.render_trace, result["trace_id"], format="gif"
-        )
-        verify = await asyncio.to_thread(
-            sim.verify_tracking, result["trace_id"], max_tracking_error_m=0.05
-        )
-        return {
-            "gif": render["artifact"]["path"],
-            "frames": render["artifact"]["frames"],
-            "trace": result["artifacts"]["trace_json"],
-            "verdict": verify["verdict"],
-            "max_error_m": verify["metrics"]["max_error_m"],
-            "is_safe": result.get("is_safe"),
-        }
-
-    result = asyncio.run(_run())
-    ok = result["verdict"] == "PASS" and result["frames"] >= 30 and result["is_safe"]
-    print(f"demo draw_shape: {'VERIFIED' if ok else 'FAILED'}")
-    print(f"  动画：{result['gif']}（{result['frames']} 帧）")
-    print(f"  trace：{result['trace']}")
-    print(f"  跟踪验证：{result['verdict']}（最大误差 {result['max_error_m'] * 1000:.0f}mm）")
+    verification = receipt.verification_result or {}
+    print(f"demo draw_shape: {'VERIFIED' if receipt.verified else 'FAILED'}")
+    print(f"  跟踪验证：{verification.get('verdict', 'UNKNOWN')}")
+    print(f"  执行回执：{path}")
+    for artifact in receipt.artifacts:
+        print(f"  {artifact}")
     print("  证据等级：SIM_DYN_ROLLOUT（动力学 rollout，非真机证据）")
-    return 0 if ok else 1
+    return 0 if receipt.verified else 1
 
 
 def dispatch_setup_argv(argv: list[str]) -> int | None:
@@ -501,10 +470,11 @@ def dispatch_setup_argv(argv: list[str]) -> int | None:
     if sub == "status":
         parser = argparse.ArgumentParser(prog="rosclaw setup status")
         parser.add_argument("--json", action="store_true")
+        parser.add_argument("--native", action="store_true", help="查看旧 Native Agent 模型配置")
         # G-2：默认本地-only；--probe 显式发起联网模型探测。
         parser.add_argument(
             "--probe", action="store_true",
-            help="联网探测模型可用性（默认本地检查——不发起模型 API 调用）",
+            help="联网探测旧 Native Agent 模型",
         )
         return _cmd_status(parser.parse_args(rest))
     if sub == "model":

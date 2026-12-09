@@ -98,7 +98,7 @@ class TestTypedRefConsumption:
     def test_plan_to_simulate_to_render_same_ref(self, tmp_path: Path) -> None:
         """plan_id → simulate → trace_id → render/verify 全链同
         ref（任一 producer 输出可被下一能力直接消费）。"""
-        from rosclaw.agentd.sim_trajectory import SimTrajectoryService
+        from rosclaw.sim.trajectory import SimTrajectoryService
 
         sim = SimTrajectoryService(tmp_path)
         plan = sim.generate_planar_path(

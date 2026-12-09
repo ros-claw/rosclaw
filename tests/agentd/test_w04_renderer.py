@@ -17,7 +17,7 @@ class TestBackendFallbackDepth:
     def test_fallback_reaches_third_backend(self, monkeypatch) -> None:
         """EGL 首选+OSMesa 渲染失败+Xvfb 可用 → 必须真试到第三
         候选成功（基线 candidates[:2] 在 Xvfb 为第三时直接失败）。"""
-        from rosclaw.agentd import sim_render
+        from rosclaw.sim import render as sim_render
 
         attempts: list[str] = []
         probes: list[str] = []
@@ -53,7 +53,7 @@ class TestBackendFallbackDepth:
     def test_each_backend_at_most_one_attempt(self, monkeypatch) -> None:
         """每个候选最多一次真实尝试；全失败时结构化错误列出
         每个后端的原因（不只前两个）。"""
-        from rosclaw.agentd import sim_render
+        from rosclaw.sim import render as sim_render
 
         calls: list[str] = []
 
@@ -78,7 +78,7 @@ class TestBackendFallbackDepth:
     def test_source_no_two_candidate_cap(self) -> None:
         import inspect
 
-        from rosclaw.agentd import sim_render
+        from rosclaw.sim import render as sim_render
 
         src = inspect.getsource(sim_render)
         assert "candidates[:2]" not in src
@@ -86,7 +86,7 @@ class TestBackendFallbackDepth:
 
 class TestProbeCache:
     def test_success_cached_and_failure_reprobed(self, monkeypatch) -> None:
-        from rosclaw.agentd import sim_render
+        from rosclaw.sim import render as sim_render
 
         sim_render._probe_cache_clear()
         calls: list[str] = []
@@ -113,7 +113,7 @@ class TestProbeCache:
         sim_render._probe_cache_clear()
 
     def test_cache_key_includes_runtime_and_env(self, monkeypatch) -> None:
-        from rosclaw.agentd import sim_render
+        from rosclaw.sim import render as sim_render
 
         key1 = sim_render._probe_cache_key()
         monkeypatch.setenv("DISPLAY", ":99")
@@ -125,7 +125,7 @@ class TestTimestampFrameSelection:
     def test_frames_selected_by_time_with_fps(self) -> None:
         """时间驱动选帧：目标时刻 = first + i/fps，取最近状态；
         首尾必含。"""
-        from rosclaw.agentd.sim_render import select_frame_indices
+        from rosclaw.sim.render import select_frame_indices
 
         # 10 s 记录，100 Hz 采样（1001 状态）。
         states = [
@@ -142,7 +142,7 @@ class TestTimestampFrameSelection:
             assert abs(t - k * 0.1) < 0.011, (k, t)
 
     def test_playback_rate_scales_output_duration(self) -> None:
-        from rosclaw.agentd.sim_render import select_frame_indices
+        from rosclaw.sim.render import select_frame_indices
 
         states = [
             {"step": i, "time": i * 0.01, "qpos": [0.0]}
@@ -154,7 +154,7 @@ class TestTimestampFrameSelection:
         assert idx_2x[0] == 0 and idx_2x[-1] == len(states) - 1
 
     def test_short_record_keeps_first_and_last(self) -> None:
-        from rosclaw.agentd.sim_render import select_frame_indices
+        from rosclaw.sim.render import select_frame_indices
 
         states = [{"step": 0, "time": 0.0, "qpos": [0.0]},
                   {"step": 1, "time": 0.01, "qpos": [0.1]}]
@@ -168,7 +168,7 @@ class TestCameraBBoxFraming:
         拉近（固定距离只作无轨迹旧兼容）。"""
         import mujoco
 
-        from rosclaw.agentd.sim_render import apply_camera_framing
+        from rosclaw.sim.render import apply_camera_framing
 
         cam = mujoco.MjvCamera()
         apply_camera_framing(cam, "follow", center=(0.3, 0.2, 0.3), extent=1.0)
@@ -185,7 +185,7 @@ class TestRenderIdentity:
     def test_render_key_stable_and_param_sensitive(self, tmp_path) -> None:
         """渲染身份 = trace/model digest + spec + 渲染器版本：
         同参同键，改视角/尺寸不同键。"""
-        from rosclaw.agentd.sim_render import render_identity_key
+        from rosclaw.sim.render import render_identity_key
 
         base = {
             "states_digest": "sha256:" + "a" * 64, "camera": "follow",
@@ -209,7 +209,7 @@ class TestRenderLifecycleE2E:
     def test_retry_reuses_and_two_views_coexist(self, tmp_path) -> None:
         """同参重试复用已完成结果（reused=True 且不重渲染）；
         同 trace 两视角各自产出互不覆盖。"""
-        from rosclaw.agentd.sim_render import render_scene_trace
+        from rosclaw.sim.render import render_scene_trace
         from tests.agentd.test_wp3_scene_render import _make_trace
 
         run = _make_trace(tmp_path)
@@ -231,7 +231,7 @@ class TestRenderLifecycleE2E:
         """§8.4：输出 1× 时长与记录时长误差 ≤ 一个输出帧。"""
         import json
 
-        from rosclaw.agentd.sim_render import render_scene_trace
+        from rosclaw.sim.render import render_scene_trace
         from tests.agentd.test_wp3_scene_render import _make_trace
 
         run = _make_trace(tmp_path)

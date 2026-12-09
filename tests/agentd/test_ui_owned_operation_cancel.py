@@ -11,9 +11,9 @@ from http.server import ThreadingHTTPServer
 
 import pytest
 
-from rosclaw.agentd import sim_render
 from rosclaw.agentd.pi_bridge.server import PiBridgeServer
 from rosclaw.agentd.pi_entry import find_pi_agent_entry
+from rosclaw.sim import render as sim_render
 from tests.agentd.test_h1_native_work import _DirectWorkFake, _Handler, _prepare_home
 from tests.agentd.test_pi_tool_bridge import _request, _setup
 from tests.agentd.test_product_journey import (

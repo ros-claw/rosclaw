@@ -8,7 +8,6 @@ from __future__ import annotations
 
 from typing import Any
 
-from rosclaw.agentd.sim_render import SCENE_RENDER_OVERLAY_INPUT_FRAGMENT
 from rosclaw.agentd.tooling.catalog import ToolCatalog
 from rosclaw.agentd.tools import (
     SIM_BODY_TOOL,
@@ -21,6 +20,7 @@ from rosclaw.contracts.agent.tool import (
     ToolDescriptorV2,
     ToolEvidenceClass,
 )
+from rosclaw.sim.render import SCENE_RENDER_OVERLAY_INPUT_FRAGMENT
 
 NATIVE_SOURCE = "native:agentd"
 

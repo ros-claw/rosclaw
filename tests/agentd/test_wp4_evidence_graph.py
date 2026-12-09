@@ -43,8 +43,8 @@ def _star_task(kernel, tmp_path: Path) -> str:
 
 def _run_trusted_pipeline(home: Path) -> dict:
     """受信管道：plan → rollout → scene render（带血缘）。"""
-    from rosclaw.agentd.sim_render import render_scene_trace
-    from rosclaw.agentd.sim_trajectory import SimTrajectoryService
+    from rosclaw.sim.render import render_scene_trace
+    from rosclaw.sim.trajectory import SimTrajectoryService
 
     sim = SimTrajectoryService(home)
     plan = sim.generate_planar_path(

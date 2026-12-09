@@ -283,8 +283,6 @@ def run_firstboot_interactive(args: argparse.Namespace) -> int:
     robot = _interactive_robot() if not getattr(args, "robot", None) else args.robot
     safety = _interactive_safety() if not getattr(args, "safety", None) else args.safety
 
-    print("\nProvider setup: skipped by default. Set API keys via environment variables later.")
-
     enable_mcp = use_cases.get("mcp", True)
     if enable_mcp:
         enable_mcp = ask_yes_no("Generate MCP config sample", True)
@@ -328,25 +326,9 @@ def run_firstboot_interactive(args: argparse.Namespace) -> int:
         json_output=args.json,
         dev=args.dev,
     )
-    if exit_code == 0 and ask_yes_no("Configure the Native Agent model now (rosclaw chat)", True):
-        _run_agent_onboarding(home)
+    if exit_code == 0 and enable_mcp and not args.json:
+        print("Connect a coding agent in your project with `rosclaw agent install --skip-secrets`.")
     return exit_code
-
-
-def _run_agent_onboarding(home: Path) -> None:
-    """Interactive model onboarding hook (PR-NA-041).
-
-    Failures are non-fatal to firstboot: the agent is honestly marked
-    MODEL_NOT_READY by `rosclaw agent doctor` instead of faking success.
-    """
-    try:
-        from rosclaw.agentd.cli import main as agentd_main
-
-        agentd_main(["--home", str(home), "init"])
-    except SystemExit:
-        pass
-    except Exception as exc:  # noqa: BLE001 - onboarding must not break firstboot
-        print(f"Agent onboarding skipped ({exc}). Run `rosclaw agent init` later.")
 
 
 # ------------------------------------------------------------------

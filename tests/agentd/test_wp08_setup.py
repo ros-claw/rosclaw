@@ -91,6 +91,6 @@ class TestSetupStatusCoversAll:
     def test_help_lists_all_subcommands(self) -> None:
         from rosclaw.setup_cli import _HELP
 
-        for sub in ("model", "body", "safety", "language", "worker",
+        for sub in ("body", "safety", "language", "worker",
                     "integration", "demo", "status"):
             assert f"setup {sub}" in _HELP, f"help 缺 setup {sub}"
