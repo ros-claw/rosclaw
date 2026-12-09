@@ -88,6 +88,19 @@ sys.meta_path.insert(0, NoNativeAgent())
 from rosclaw.operatord.server import OperatorDaemon
 from rosclaw.mcp.adapters.runtime_client import RuntimeClient
 from rosclaw.operatord.enrollment import enroll
+from rosclaw.entrypoint import _dispatch
+
+for command in ('daemon', 'operatord', 'robot', 'app', 'mcp'):
+    argv = [command, '--help']
+    if command == 'robot':
+        argv = [command, 'install', '--help']
+    if command == 'mcp':
+        argv = [command, 'serve', '--help']
+    try:
+        result = _dispatch(argv)
+    except SystemExit as exc:
+        result = exc.code
+    assert result == 0, (argv, result)
 
 async def check():
     with tempfile.TemporaryDirectory() as tmp:
