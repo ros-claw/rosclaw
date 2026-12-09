@@ -107,7 +107,7 @@ roadmap disguised as completed work.
 <!-- product-status:start -->
 | Scope | Status | Evidence available today |
 |---|---|---|
-| UR5e tabletop reach | **Simulation verified** | Real MuJoCo execution and receipt verification are system-tested. Local Codex CLI black-box runs discovered all 22 MCP tools, completed the simulation workflow, and confirmed that rosclawd blocks unauthorized REAL actions without hardware dispatch; independent H5 acceptance remains pending. |
+| UR5e tabletop reach | **Simulation verified** | Real MuJoCo execution and receipt verification are system-tested. Local Codex CLI black-box runs discovered the installed project MCP catalog, completed the simulation workflow, and confirmed that rosclawd blocks unauthorized REAL actions without hardware dispatch; independent H5 acceptance remains pending. |
 | rosclawd Agent/physical boundary | **Component/system verified** | Cross-UID sockets, SO_PEERCRED identity, private state, exact permits, restart recovery, DISARMED generations, Agent Sessions, Action Leases, orphan handling, watchdogs, and isolated worker restart budgets are system-tested; site-specific device ACLs, controller deadman wiring, and hardware acceptance remain pending. |
 | Action contract and gateway | **Component/system verified** | Versioned action and receipt, finite deadline and lease, orphan policy, stop capability, strict acknowledgement stages, idempotency, exclusive body lease, and fail-closed executor lookup. |
 | Capability-only App runtime | **Component verified** | Local and bundled App manifests, digest-locked installation, low-code authoring, and daemon-only workflow execution are tested; remote App registry and independent Agent acceptance remain pending. |
@@ -421,8 +421,7 @@ the project server as pending until the user approves it; check it with
 
 Run the MCP probe from the same environment and `PATH` used to launch the
 Agent. The probe executes the configured `rosclaw` command and requires the
-exact 22-tool boundary, so an older global CLI cannot silently pass by using
-the source checkout's Python process.
+tool catalog supported by that snapshot.
 
 ---
 
