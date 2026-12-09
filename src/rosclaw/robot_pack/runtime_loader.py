@@ -1804,8 +1804,47 @@ def load_daemon_robot_pack(
         "registered_executors": registered,
         "safety": instance.safety,
     }
+    if manifest.observation is not None:
+        if limo_adapter_source is None:
+            raise RobotPackRuntimeError("Limo observation requires the locked Limo adapter")
+        status["observation"] = _configure_limo_observation(
+            runtime, instance, manifest, limo_adapter_source
+        )
     runtime.robot_pack_status = status
     return status
+
+
+def _configure_limo_observation(
+    runtime: Any,
+    instance: RobotInstanceConfig,
+    manifest: RobotPackManifest,
+    source: Path,
+) -> dict[str, str]:
+    from rosclaw.robot_pack.limo_observation import LimoPoseCollector, observation_master_uri
+
+    contract = manifest.observation
+    assert contract is not None
+    environment = LimoInitialPoseExecutor._worker_environment()
+    environment.pop("ROSCLAW_LIMO_PULSE_SERVER", None)
+    master = observation_master_uri(instance.device.stable_uri, environment.get("ROS_MASTER_URI"))
+    if master is None:
+        return {"protocol": contract.protocol, "status": "endpoint_unconfigured_or_mismatched"}
+    revision = manifest.component(manifest.adapter.component_id).version
+    if revision is None:
+        raise RobotPackRuntimeError("Limo observation has no locked adapter revision")
+    try:
+        collector = LimoPoseCollector(
+            instance.instance_id,
+            source,
+            revision,
+            max_age_ms=contract.max_age_ms,
+            python_executable="/usr/bin/python2",
+            environment=environment,
+        )
+        runtime.configure_read_only_sense(collector, max_age_ms=contract.max_age_ms)
+    except (ValueError, RuntimeError) as exc:
+        raise RobotPackRuntimeError(str(exc)) from exc
+    return {"protocol": contract.protocol, "status": "configured"}
 
 
 def _resolve_rgbd_artifacts(result: dict[str, Any], output_dir: Path) -> dict[str, Path]:

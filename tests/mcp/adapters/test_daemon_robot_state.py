@@ -110,6 +110,21 @@ async def test_disabled_daemon_sense_is_unknown_and_does_not_enable_mock(
     assert daemon_client[1].sense is None
 
 
+async def test_state_query_before_first_sample_does_not_read_collector(
+    daemon_client, tmp_path, monkeypatch
+):
+    observed = sense()
+    observed.get_latest_state = lambda: None
+    observed.get_readiness = Mock(side_effect=AssertionError("would sample the collector"))
+    client = mcp(daemon_client, tmp_path, monkeypatch, observed)
+
+    with pytest.raises(MCPError) as error:
+        await client.get_robot_state()
+
+    assert error.value.code == "STATE_PROVENANCE_UNAVAILABLE"
+    observed.get_readiness.assert_not_called()
+
+
 async def test_older_daemon_does_not_fall_back_to_local_runtime(tmp_path, monkeypatch):
     rpc = SimpleNamespace(
         get_robot_state=Mock(side_effect=DaemonRequestError("METHOD_NOT_ALLOWED", "old daemon"))

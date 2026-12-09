@@ -168,6 +168,11 @@ class AdapterContract(_StrictModel):
     direct_driver_access: Literal["forbidden", "operator_only"] = "forbidden"
 
 
+class LimoObservationContract(_StrictModel):
+    protocol: Literal["rosclaw.limo.robot-pose-worker.v2"]
+    max_age_ms: int = Field(strict=True, ge=500, le=5000)
+
+
 class CapabilityContract(_StrictModel):
     id: str = Field(pattern=r"^[a-z0-9][a-z0-9_.-]{1,127}$")
     title: str = Field(min_length=1)
@@ -244,6 +249,7 @@ class RobotPackManifest(_StrictModel):
     device: DeviceContract
     discovery: DiscoveryContract
     adapter: AdapterContract
+    observation: LimoObservationContract | None = None
     capabilities: list[CapabilityContract] = Field(min_length=1)
     safety: SafetyContract
     verification: list[VerificationStage] = Field(min_length=1)
@@ -266,6 +272,12 @@ class RobotPackManifest(_StrictModel):
         adapter_component = component_map.get(self.adapter.component_id)
         if adapter_component is None or adapter_component.kind != "hardware_adapter":
             raise ValueError("adapter.component_id must reference a hardware_adapter component")
+        if self.observation is not None and (
+            (self.pack.namespace, self.pack.name) != ("ros-claw", "limo-ros1")
+            or self.adapter.transport != "mcp_stdio"
+            or self.adapter.component_id != "limo-ros-mcp"
+        ):
+            raise ValueError("Limo observation requires the Limo ROS1 adapter contract")
         for capability in self.capabilities:
             component = component_map.get(capability.adapter_component_id)
             if component is None or component.kind != "hardware_adapter":
