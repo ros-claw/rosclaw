@@ -33,6 +33,7 @@ from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FutureTimeoutError
 from dataclasses import dataclass, field
 from pathlib import Path
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
 from rosclaw.core.event_bus import Event, EventBus, EventPriority
@@ -114,6 +115,8 @@ class RuntimeConfig:
     enable_darwin: bool = False
     darwin: Any = None  # rosclaw.config.DarwinConfig | dict | None (PR-DF-18)
     enable_provider: bool = True
+    enable_data_plane: bool = True
+    enable_sandbox: bool = True
     joint_dof: int = 6
     sampling_rate_hz: int = 1000
     safety_level: str = "MODERATE"  # STRICT | MODERATE | LENIENT
@@ -333,8 +336,12 @@ class Runtime(LifecycleMixin):
         # injection; the bare ``seekdb`` local below is kept ONLY so the
         # pre-DF-03 call sites in this method stay readable, and always
         # points at ``data_plane.structured_store``.
-        data_plane = self._create_data_plane(workspace_home)
-        self._data_plane = data_plane
+        if self.config.enable_data_plane:
+            self._data_plane = self._create_data_plane(workspace_home)
+        data_plane = self._data_plane or SimpleNamespace(
+            structured_store=None, memory_retrieval=None, memory_projection=None,
+            practice_sink=None,
+        )
 
         # Legacy store shared by Memory, Auto, SkillManager, and rollback-only
         # Know/How adapters. Know/How v2 never receives this object.
@@ -399,38 +406,8 @@ class Runtime(LifecycleMixin):
             except ImportError as e:
                 logger.info(f"FirewallValidator not available: {e}")
 
-        # Initialize Sandbox (Digital Twin + Physics Simulation)
-        try:
-            from rosclaw.sandbox.runtime_adapter import SandboxRuntimeAdapter
-
-            # Map short robot_id to canonical full name via e-URDF Zoo
-            canonical_robot_id = self.config.robot_id
-            try:
-                from rosclaw.runtime.eurdf_loader import RobotRegistry
-
-                reg = RobotRegistry()
-                profile = reg.get(canonical_robot_id)
-                if profile is not None:
-                    canonical_robot_id = profile.robot_id
-            except Exception:
-                pass
-            sandbox_config = {
-                "engine": self.config.sandbox_engine,
-                "world_id": self.config.sandbox_world_id,
-                "robot_id": canonical_robot_id,
-                "artifact_root": self.config.sandbox_artifact_root
-                or str(workspace_home / "artifacts" / "sandbox"),
-            }
-            self._sandbox = SandboxRuntimeAdapter(
-                config=sandbox_config,
-                event_bus=self.event_bus,
-                e_urdf_model=self._e_urdf,
-                runtime=self,
-            )
-            self._modules.append(self._sandbox)
-            logger.info("Sandbox (Digital Twin + Physics) initialized")
-        except ImportError as e:
-            logger.info(f"Sandbox not available: {e}")
+        if self.config.enable_sandbox:
+            self._setup_sandbox(workspace_home)
 
         # Initialize Body Sense (after e-URDF/Sandbox, before SkillManager)
         if self.config.enable_sense:
@@ -900,6 +877,34 @@ class Runtime(LifecycleMixin):
             )
 
         logger.info("Initialization complete")
+
+    def _setup_sandbox(self, workspace_home: Path) -> None:
+        try:
+            from rosclaw.sandbox.runtime_adapter import SandboxRuntimeAdapter
+
+            robot_id = self.config.robot_id
+            with contextlib.suppress(Exception):
+                from rosclaw.runtime.eurdf_loader import RobotRegistry
+
+                profile = RobotRegistry().get(robot_id)
+                if profile is not None:
+                    robot_id = profile.robot_id
+            self._sandbox = SandboxRuntimeAdapter(
+                config={
+                    "engine": self.config.sandbox_engine,
+                    "world_id": self.config.sandbox_world_id,
+                    "robot_id": robot_id,
+                    "artifact_root": self.config.sandbox_artifact_root
+                    or str(workspace_home / "artifacts" / "sandbox"),
+                },
+                event_bus=self.event_bus,
+                e_urdf_model=self._e_urdf,
+                runtime=self,
+            )
+            self._modules.append(self._sandbox)
+            logger.info("Sandbox (Digital Twin + Physics) initialized")
+        except ImportError as exc:
+            logger.info("Sandbox not available: %s", exc)
 
     def _create_data_plane(self, workspace_home: Any) -> Any:
         """Assemble the :class:`DataPlaneContext` exactly once (PR-DF-03).

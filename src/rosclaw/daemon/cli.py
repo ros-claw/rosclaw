@@ -37,6 +37,8 @@ def build_daemon_runtime(robot_id: str) -> Any:
             enable_auto=False,
             enable_provider=False,
             enable_sense=False,
+            enable_data_plane=False,
+            enable_sandbox=False,
         )
     )
     runtime.initialize()
