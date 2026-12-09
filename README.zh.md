@@ -44,15 +44,29 @@ ROS 2、MCP、仿真器、厂商 SDK 与机器人在下层接入。
 <a href="https://www.tongji.edu.cn/">同济大学</a> · <a href="https://srias.tongji.edu.cn/">上海自主智能无人系统科学中心</a>
 </div>
 
+## 快速开始
+
+ROSClaw 目前处于 **Alpha**。可以先在本地运行 MuJoCo 仿真，也可以通过 MCP
+让 Codex 或 Claude Code 读取能力和执行回执。动作授权、派发、取消和停止请求
+由 `rosclawd` 处理。真机就绪状态按具体设备和集成分别验收。
+
 ```bash
-python -m pip install rosclaw
-rosclaw doctor --level package
-rosclaw mcp serve --tool-profile harness
+curl -fsSL https://rosclaw.io/get -o rosclaw-install.sh
+bash rosclaw-install.sh
+export PATH="$HOME/.local/bin:$PATH"
+rosclaw firstboot --yes --profile offline --no-telemetry
+rosclaw demo run ur5e-reach
+rosclaw explain latest
 ```
 
-把 stdio 命令配置到 Codex 或 Claude Code，也可安装对应的宿主插件。动作授权、执行、停止与回执由本机 daemon 处理。[快速开始](QUICKSTART.md) · [宿主插件](plugins/rosclaw-harness/README.md)
+需要 Python **3.11–3.13**、`venv` 和 Git。仿真回执应显示 `SIMULATION`
+和 `TASK_VERIFIED`。官网安装脚本固定到 Alpha 快照。[v1.3.0 Internal Alpha](https://github.com/ros-claw/rosclaw/releases/tag/v1.3.0)
+提供 wheel 和校验文件，[安装指南](INSTALL.md)说明如何安装 wheel 或指定源码提交。
+[公共 PyPI 同名条目](https://pypi.org/project/rosclaw/)目前是占位包，请使用官网脚本或官方 Git 仓库。
 
-MuJoCo 仿真使用 `rosclaw[sim]`，完整的 Native Agent 工作流使用 `rosclaw[native]`。通过 wheel 使用 Native 需要 Node.js 22.19 或更新版本。完整离线安装包包含 Native 和 Node 运行时。
+**Codex 和 Claude Code** 可从当前 checkout 安装 [ROSClaw Harness 插件](plugins/rosclaw-harness/README.md)。项目级 MCP 配置和仿真工具见 [Agent 集成](QUICKSTART.md#path-b-agent-integration)。
+**Limo** 真机部署请结合 [Robot Pack 指南](docs/ROBOT_PACKS.md)和
+[Harness 候选的现场验收记录](https://github.com/ros-claw/rosclaw/pull/796)核对支持状态。
 
 ---
 
@@ -95,7 +109,7 @@ ROSClaw 当前是 Alpha 软件。下表描述真实能力边界，不用路线�
 核心包支持 Python 3.11 至 3.13。隔离的 LeRobot 0.6 运行时和内置 RH56
 参考 policy 插件需要 Python 3.12+。
 
-当前进程需要托管可选的
+默认安装保持首条仿真验证路径轻量。只有当当前进程还需要托管可选的
 Know/How 语义服务及其模型运行时时，才安装 `rosclaw[knowledge]`。
 
 ### 执行模式
@@ -172,33 +186,6 @@ rosclaw daemon acknowledge-recovery --reason "已复核中断动作证据" --jso
 [docs/ROSCLAWD.md](docs/ROSCLAWD.md)。本地 HMAC 密钥和签名 Head 能检测普通
 篡改及单侧回滚，但不是 TPM 或远程见证，不能抵御可替换全部 daemon 状态的
 同所有者级攻击者。
-
----
-
-## 首次具身 / 快速开始
-
-安装 CLI 并运行交互式首次启动向导：
-
-```bash
-curl -sSL https://rosclaw.io/get | bash
-rosclaw firstboot
-rosclaw doctor --level verified
-```
-
-无需硬件即可运行本地仿真演示：
-
-```bash
-rosclaw demo run ur5e-reach
-rosclaw explain latest
-```
-
-无头或 CI 环境：
-
-```bash
-rosclaw firstboot --yes --profile offline --no-telemetry
-```
-
-查看 [QUICKSTART.md](QUICKSTART.md) 获取四条路径的详细指南：本地仿真、Agent 集成、机器人本体设置和开发者设置。
 
 ---
 

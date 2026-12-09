@@ -45,20 +45,33 @@ Any Agent → ROSClaw → Any Body
 <a href="https://www.tongji.edu.cn/">Tongji University</a> · <a href="https://srias.tongji.edu.cn/">SRIAS</a>
 </div>
 
+## Get started
+
+ROSClaw is in **Alpha**. Start with a local MuJoCo simulation, or connect a local
+coding agent over MCP to inspect capabilities and execution receipts. The
+`rosclawd` service owns action authorization, dispatch, cancellation, and stop
+requests. Real robot readiness is tracked per integration.
+
 ```bash
-python -m pip install rosclaw
-rosclaw doctor --level package
-rosclaw mcp serve --tool-profile harness
+curl -fsSL https://rosclaw.io/get -o rosclaw-install.sh
+bash rosclaw-install.sh
+export PATH="$HOME/.local/bin:$PATH"
+rosclaw firstboot --yes --profile offline --no-telemetry
+rosclaw demo run ur5e-reach
+rosclaw explain latest
 ```
 
-Run the stdio command from a Codex or Claude Code MCP configuration, or use the
-host plugin packages. The robot harness uses the local daemon for authorization,
-dispatch, stop requests, and receipts. See the [Quick Start](QUICKSTART.md) and
-[host plugin instructions](plugins/rosclaw-harness/README.md).
+Use Python **3.11–3.13** with `venv` and Git. The expected demo receipt is
+`SIMULATION` with `TASK_VERIFIED`. The website installer pins an Alpha snapshot.
+The [v1.3.0 Internal Alpha release](https://github.com/ros-claw/rosclaw/releases/tag/v1.3.0)
+provides a wheel and checksums. [INSTALL.md](INSTALL.md) covers installing the
+wheel and pinning a source revision. The [public PyPI entry](https://pypi.org/project/rosclaw/) currently
+contains a placeholder. Use the installer or the official Git checkout.
 
-Install `rosclaw[sim]` for MuJoCo or `rosclaw[native]` for the full Native Agent
-workflow. Native on a wheel installation requires Node.js 22.19 or later. The
-full offline bundle includes Native and its Node runtime.
+For **Codex and Claude Code**, install the [ROSClaw Harness plugin](plugins/rosclaw-harness/README.md) from this checkout. Use [Agent Integration](QUICKSTART.md#path-b-agent-integration) for the project-scoped MCP catalog and simulation demos.
+For **Limo**, consult the [Robot Pack guide](docs/ROBOT_PACKS.md) and the
+[Harness candidate's field evidence](https://github.com/ros-claw/rosclaw/pull/796)
+before planning a hardware deployment.
 
 ---
 
@@ -114,6 +127,7 @@ ROS Expert Harness adds runtime system modeling, diagnostics, typed Body readine
 The core package supports Python 3.11 through 3.13. The isolated LeRobot 0.6 runtime and
 the bundled RH56 reference-policy plugin require Python 3.12+.
 
+The default install keeps the first verified simulation path lightweight.
 Install `rosclaw[knowledge]` when this process should also host the optional
 Know/How semantic services and their model runtime.
 
@@ -196,33 +210,6 @@ site-specific device ACLs, credential isolation, and SROS2/DDS access control in
 [docs/ROSCLAWD.md](docs/ROSCLAWD.md). The local HMAC key and signed head detect
 ordinary tampering and one-sided rollback; they are not a TPM or remote witness
 against an owner-level attacker who can replace all daemon state.
-
----
-
-## First Embodiment / Quick Start
-
-Install the CLI and run the interactive first-boot wizard:
-
-```bash
-curl -sSL https://rosclaw.io/get | bash
-rosclaw firstboot
-rosclaw doctor --level verified
-```
-
-Run a local simulation demo without any hardware:
-
-```bash
-rosclaw demo run ur5e-reach
-rosclaw explain latest
-```
-
-For headless or CI environments:
-
-```bash
-rosclaw firstboot --yes --profile offline --no-telemetry
-```
-
-See [QUICKSTART.md](QUICKSTART.md) for four guided paths: local simulation, agent integration, robot body setup, and developer setup.
 
 ---
 

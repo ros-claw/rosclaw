@@ -2,73 +2,66 @@
 
 For the fastest path, see [QUICKSTART.md](QUICKSTART.md).
 
-## Recommended User Install
+## Install the pinned Alpha
 
-The fastest way to get ROSClaw is the official bootstrapper. It installs the CLI, creates a minimal workspace, and runs a bootstrap health check. No robot is moved, no cloud account is created, and no telemetry is sent unless you explicitly opt in later.
-
-```bash
-curl -sSL https://rosclaw.io/get | bash
-rosclaw firstboot
-```
-
-After first boot, verify the installation:
+The website installer needs Bash, Git, and Python 3.11–3.13 with `venv`. It
+builds the pinned official source snapshot in a private virtual environment.
+The first boot command creates the workspace and leaves hardware disabled in
+the offline profile.
 
 ```bash
-rosclaw doctor
-rosclaw status
-```
-
-Run a local simulation demo:
-
-```bash
-rosclaw sandbox run --robot sim_ur5e --world tabletop --task reach
-```
-
-### Non-interactive / CI / Server install
-
-```bash
+curl -fsSL https://rosclaw.io/get -o rosclaw-install.sh
+bash rosclaw-install.sh
+export PATH="$HOME/.local/bin:$PATH"
+rosclaw --version
 rosclaw firstboot --yes --profile offline --no-telemetry
+rosclaw demo run ur5e-reach
+rosclaw explain latest
 ```
 
-You can also customize the workspace path:
+Read the version and commit printed by the installer to identify the snapshot.
+The [public PyPI entry](https://pypi.org/project/rosclaw/) is a placeholder.
+Use the official installer, a GitHub release wheel, or an official Git checkout.
+
+### Install the GitHub release wheel
+
+Download the wheel and `SHA256SUMS` from the [v1.3.0 Internal Alpha release](https://github.com/ros-claw/rosclaw/releases/tag/v1.3.0).
+Run these commands from the download directory in a fresh Python 3.11–3.13
+virtual environment.
 
 ```bash
-export ROSCLAW_HOME=/data/rosclaw
-rosclaw firstboot --yes --workspace /data/rosclaw
+sha256sum --ignore-missing -c SHA256SUMS
+python -m pip install ./rosclaw-1.3.0-py3-none-any.whl
+rosclaw --version
 ```
 
-### What gets installed?
+On macOS, use `shasum -a 256 rosclaw-1.3.0-py3-none-any.whl` and compare the
+digest with the wheel entry in `SHA256SUMS`. Run first boot and the demo above
+to verify the installed runtime.
 
-- `rosclaw` CLI command
-- Minimal workspace skeleton at `~/.rosclaw`
-- Full runtime profile after `rosclaw firstboot`
-- Local MCP config sample at `~/.rosclaw/config/mcp.json`
-- Telemetry config at `~/.rosclaw/config/telemetry.yaml` (default disabled)
+### Install a specific source revision
 
-### What does **not** happen by default?
-
-- No runtime is started automatically
-- No real robot is connected or commanded
-- No large models are downloaded
-- No data is uploaded to the cloud
-- No telemetry is sent
-- `sudo` is never required
-
-### Upgrade an existing Native installation
-
-For a pip-managed installation, activate the existing ROSClaw environment and run:
+Use a fresh checkout and virtual environment. Replace `COMMIT` with the full
+Git SHA for the release or candidate you intend to test.
 
 ```bash
-python -m pip install --upgrade 'rosclaw[native]'
-rosclaw version --diagnostic --json
-rosclaw chat
+git clone https://github.com/ros-claw/rosclaw.git
+cd rosclaw
+git checkout --detach COMMIT
+python3 -m venv .venv
+. .venv/bin/activate
+python -m pip install .
+rosclaw --version
 ```
 
-The Native extra installs the Python dependencies for `rosclaw chat`. The published wheel supplies the JavaScript, and chat uses Node 22.19 or later and npm to prepare the runtime from the wheel. The first chat after an upgrade may need the npm registry or a populated npm cache. Keep using the existing `ROSCLAW_HOME` to access your saved configuration and sessions.
+### Optional components in a Harness checkout
 
-For a ROSClaw release bundle, upgrade with the bundle installer. It supplies Node and the locked JavaScript dependencies for offline use.
-
----
+For MuJoCo and rendering, use `python -m pip install '.[sim]'` from the checkout.
+For the optional Native Agent, use `python -m pip install '.[native]'` in your
+ROSClaw virtual environment. Native also uses Node.js 22.19 or later and npm.
+A release bundle that includes Node and its locked dependencies supports offline
+setup. Keep your existing `ROSCLAW_HOME` when upgrading to retain configuration
+and sessions. Confirm the running Native build with `rosclaw version --diagnostic --json`.
 
 ## Developer Install from Source
 
@@ -99,78 +92,19 @@ PYTHONPATH=src pytest tests -q
 
 ---
 
-## System Requirements
+## Installer options and troubleshooting
 
-- Python 3.11+
-- Linux (x86_64 or ARM64/aarch64) or macOS
-- CUDA-capable GPU optional (for GPU-accelerated workloads)
+| Setting | Default or behavior |
+|---|---|
+| `ROSCLAW_INSTALL_ROOT` | `~/.local/share/rosclaw` for source and the virtual environment |
+| `ROSCLAW_BIN_DIR` | `~/.local/bin` for the CLI wrapper |
+| `ROSCLAW_HOME` | `~/.rosclaw` for first boot and runtime state |
+| `ROSCLAW_CHANNEL` | `stable` for the recommended Alpha snapshot, `main` for a pinned experimental snapshot |
 
----
+If `rosclaw` is missing from PATH, use the wrapper path printed by the installer.
+If Python is unsupported, put a Python 3.11, 3.12, or 3.13 interpreter with `venv`
+on PATH as `python3`. The installer preserves existing installs. Use a fresh
+virtual environment for a side-by-side source trial.
 
-## Bootstrapper Options
-
-The bootstrap script respects these environment variables:
-
-| Variable | Description |
-|----------|-------------|
-| `ROSCLAW_HOME` | Workspace path (default: `~/.rosclaw`) |
-| `ROSCLAW_CHANNEL` | `stable` or `dev` (default: `stable`) |
-| `ROSCLAW_PIP_SPEC` | PyPI package spec (default: `rosclaw`) |
-| `ROSCLAW_DRY_RUN` | Print actions without executing |
-| `NO_COLOR` | Disable colored output |
-
----
-
-## Platform-Specific Notes
-
-### Ubuntu 22.04 / 24.04
-
-If Python 3.11 is not installed:
-
-```bash
-sudo apt update
-sudo apt install -y python3.11 python3.11-venv python3.11-dev
-```
-
-The bootstrapper prefers `uv tool` or `pipx` when available, and falls back to a private venv at `~/.rosclaw/venv`. It never uses `--break-system-packages` by default.
-
-### macOS
-
-```bash
-brew install python@3.12
-```
-
-### NVIDIA Spark (ARM64)
-
-The system may have `python3` pointing to a uv-installed Python 3.11. Use the system Python 3.12 explicitly for source installs:
-
-```bash
-/usr/bin/python3 -m pip install -e . --break-system-packages
-/usr/bin/python3 -m pytest tests/
-```
-
-### Windows WSL
-
-WSL is supported. The bootstrapper detects WSL and warns if you try to install under `/mnt/c/` (slow + permission issues). Use the default `~/.rosclaw` path inside WSL.
-
----
-
-See [docs/FIRSTBOOT.md](docs/FIRSTBOOT.md) for the complete bootstrap and first boot reference.
-
-## Verify Installation
-
-```bash
-rosclaw --version
-rosclaw doctor --bootstrap
-rosclaw doctor --full --json
-```
-
-## Troubleshooting
-
-| Issue | Solution |
-|-------|----------|
-| `rosclaw: command not found` | Add `export PATH="$HOME/.rosclaw/bin:$PATH"` to your shell profile |
-| Python version error | Install Python 3.11+ or use `uv` |
-| PEP 668 externally-managed environment | The bootstrapper will use a private venv automatically |
-| `rosclaw doctor` reports missing modules | Run `pip install -e .` from the repo root |
-| MuJoCo rendering fails | `sudo apt install libglfw3 libglew2.2` |
+See [First Boot](docs/FIRSTBOOT.md) to configure the workspace and
+[Quick Start](QUICKSTART.md#path-b-agent-integration) to connect a coding agent.
