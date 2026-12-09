@@ -91,7 +91,7 @@ ROSClaw 当前是 Alpha 软件。下表描述真实能力边界，不用路线�
 <!-- product-status:start -->
 | 范围 | 状态 | 当前证据 |
 |---|---|---|
-| UR5e 桌面 Reach | **仿真已验证** | 真实 MuJoCo 执行与 Receipt 验证已通过系统测试；本地 Codex CLI 黑盒发现全部 22 个 MCP 工具、完成仿真工作流，并确认 rosclawd 会在无硬件派发的情况下阻止未授权 REAL 动作；独立 H5 验收仍待完成。 |
+| UR5e 桌面 Reach | **仿真已验证** | 真实 MuJoCo 执行与 Receipt 验证已通过系统测试；本地 Codex CLI 黑盒验证了所装版本的项目级 MCP 工具、完成仿真工作流，并确认 rosclawd 会在无硬件派发的情况下阻止未授权 REAL 动作；独立 H5 验收仍待完成。 |
 | rosclawd Agent/物理执行边界 | **组件与系统已验证** | 跨 UID socket、SO_PEERCRED 身份、私有状态、精确 Permit、重启恢复、每代 DISARMED、Agent Session、Action Lease、孤儿处理、Watchdog 和隔离 Worker 重启预算已通过系统测试；站点设备 ACL、Controller Deadman 接线与真机验收仍待完成。 |
 | Action Contract / Gateway | **组件与系统已验证** | 版本化 Action/Receipt、有限 Deadline/Lease、Orphan Policy、停止能力、严格 ACK 阶段、幂等、Body 独占租约和 Executor 缺失时失败关闭。 |
 | 仅 Capability 的 App Runtime | **组件已验证** | 本地及内置 App Manifest、摘要锁定安装、低代码编排与仅经 daemon 的工作流执行已测试；远程 App Registry 与独立 Agent 验收仍待完成。 |
@@ -360,8 +360,7 @@ ROSClaw 仍然是独立的 CLI、Python package、MCP server 和机器人基础�
 `claude mcp get rosclaw` 检查。
 
 请在启动 Agent 所使用的同一环境和 `PATH` 中运行 MCP probe。该检查会
-实际执行配置中的 `rosclaw` 命令并要求精确发现 22 个工具，不能用源码
-目录中的 Python 进程替旧版全局 CLI 蒙混过关。
+实际执行配置中的 `rosclaw` 命令，并核对该版本的工具目录。
 
 ---
 
