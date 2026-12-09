@@ -79,9 +79,7 @@ class OpenAICompatRuntime(RuntimeAdapter):
         try:
             import aiohttp
         except ImportError as err:
-            raise RuntimeError(
-                "aiohttp is required for OpenAICompatRuntime. pip install aiohttp"
-            ) from err
+            raise RuntimeError("OpenAICompatRuntime requires the ROSClaw provider extra.") from err
         # Respect the operator's standard HTTP(S)_PROXY / NO_PROXY settings for
         # cloud providers. Always keep loopback runtimes local, even when a host
         # forgot to include localhost in NO_PROXY.

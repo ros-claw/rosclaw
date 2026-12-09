@@ -42,9 +42,16 @@ SOCKET="${ROSCLAW_HOME}/run/rosclawd.sock"
 "${WORKSPACE}/venv/bin/python" - <<'PY'
 from importlib.util import find_spec
 
-for module in ("mujoco", "mujoco_menagerie", "imageio_ffmpeg", "OpenGL"):
+for module in (
+    "mujoco", "mujoco_menagerie", "imageio_ffmpeg", "OpenGL", "acp", "openai", "aiohttp"
+):
     assert find_spec(module) is None, f"Default install unexpectedly includes {module}"
 PY
+if "${CLI}" acp serve >"${WORKSPACE}/missing-acp.log" 2>&1; then
+  echo "ERROR: the legacy ACP adapter started without its dependencies." >&2
+  exit 1
+fi
+grep -Fq 'requires the ROSClaw native extra' "${WORKSPACE}/missing-acp.log"
 if "${CLI}" demo run ur5e-reach --json >"${WORKSPACE}/missing-simulation.json"; then
   echo "ERROR: the simulation succeeded before its dependencies were installed." >&2
   exit 1

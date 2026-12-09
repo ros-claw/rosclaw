@@ -54,6 +54,11 @@ python -m pip install .
 rosclaw --version
 ```
 
+Install `.[sim]` for the UR5e simulation, or `.[provider]` if you configure a
+ROSClaw HTTP model provider. Existing Native Agent and ACP users can install
+`.[native]` during the transition. The legacy Node UIs require the legacy
+bundle build. The Codex and Claude Code plugins use the core install.
+
 ## Developer Install from Source
 
 If you want to modify ROSClaw itself, clone the repository and use the developer bootstrap.

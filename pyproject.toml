@@ -31,12 +31,7 @@ dependencies = [
     # NumPy 2.5 type stubs require Python 3.12 syntax, while ROSClaw and its
     # CI still support Python 3.11 and run mypy with python_version=3.11.
     "numpy>=1.24.0,<2.5",
-    # OpenAI-compatible provider runtime + agentd model gateway use aiohttp
-    # for chat completions / SSE streaming (previously optional; required
-    # since the Native Agent model path became a first-class feature).
-    "aiohttp>=3.9.0",
     "mcp>=1.0.0,<2.0.0",
-    "agent-client-protocol>=0.12.0",
     "pyyaml>=6.0",
     "fastapi>=0.100.0",
     # FastAPI 0.165 calls the logging API with positional options. OTel 1.46
@@ -45,7 +40,6 @@ dependencies = [
     "uvicorn>=0.23.0",
     "websockets>=12.0",
     "websocket-client>=1.0.0",
-    "openai>=1.0.0",
     "packaging>=23.0",
     "pydantic>=2.0.0",
     "pymysql>=1.1.0",
@@ -59,6 +53,14 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+# Model API transport for explicitly configured provider integrations.
+provider = ["aiohttp>=3.9.0"]
+# Transitional dependencies for the retiring Native Agent and ACP adapter.
+native = [
+    "rosclaw[provider]",
+    "agent-client-protocol>=0.12.0",
+    "openai>=1.0.0",
+]
 # Keep the qualified MuJoCo 3.13 series and its pinned model library for
 # simulation, rendering and system identification workflows.
 sim = [
@@ -123,7 +125,7 @@ rl = [
     "torch>=2.7,<3",
 ]
 dev = [
-    "rosclaw[sim]",
+    "rosclaw[native,sim]",
     "pytest>=7.0.0",
     "pytest-asyncio>=0.21.0",
     "pytest-cov>=4.0.0",
@@ -181,12 +183,8 @@ allow-direct-references = true
 "benchmarks/memory" = "rosclaw/benchmarks/memory"
 "worker_plugins/lerobot_policy_rosclaw_rh56/src/lerobot_policy_rosclaw_rh56" = "lerobot_policy_rosclaw_rh56"
 
-# W11 §15.1：已构建 JS 经自定义钩子注入非 editable wheel（静态
-# force-include 会被 editable 构建同样强制执行——CI 实证；钩子
-# 按构建版本区分）。缺 staging = 硬错误（scripts/release/
-# build_js_staging.sh——tar/wheel 同一构建输入）。node_modules
-# 不进 wheel；运行期 Node 前置要求在 README/setup 明示（Alpha
-# 发布形式，规格 §15.2）。
+# Legacy Native bundle builds opt in to staged JavaScript. Core builds
+# produce the same package regardless of local Node build output.
 [tool.hatch.build.hooks.custom]
 path = "scripts/hatch_js_stage_hook.py"
 
@@ -202,17 +200,11 @@ include = [
     "/e-urdf-zoo",
     "/configs",
     "/worker_plugins/lerobot_policy_rosclaw_rh56",
-    # W11 §15.4：sdist 从自身内容可重建 wheel——JS 源码 + staging
-    # 构建脚本 + 预构建 js-stage（不依赖本地 git checkout）。
+    # Transitional Native build sources.
     "/packages",
     "/scripts",
     "/third_party",
 ]
-
-# js-stage 在 .gitignore（构建产物）——sdist 必须强制包含（W11
-# §15.4：sdist 从自身内容重建 wheel 的预构建输入）。
-[tool.hatch.build.targets.sdist.force-include]
-"dist/js-stage" = "dist/js-stage"
 
 [tool.ruff]
 target-version = "py311"

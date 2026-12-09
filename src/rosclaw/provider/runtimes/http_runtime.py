@@ -29,7 +29,7 @@ class HTTPRuntime(RuntimeAdapter):
         try:
             import aiohttp
         except ImportError as err:
-            raise RuntimeError("aiohttp is required for HTTPRuntime. pip install aiohttp") from err
+            raise RuntimeError("HTTPRuntime requires the ROSClaw provider extra.") from err
         self._session = aiohttp.ClientSession(headers=self.headers)
         self._started = True
 

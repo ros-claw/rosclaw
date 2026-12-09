@@ -1,14 +1,4 @@
-"""W11（规格 §15.1）hatchling 构建钩子：JS staging 注入。
-
-- dist/js-stage 存在 → 注入 wheel 的 rosclaw/js_stage/<pkg>/；
-- 缺失：默认跳过（editable/开发安装与 Python-only 构建合法——
-  源码布局经 packages/<pkg>/dist 解析）；设
-  ROSCLAW_REQUIRE_JS_STAGE=1（CI Build Package / 发布链）则
-  硬错误（规格 §15.4 缺资产硬错误落在发布门禁上）。
-
-静态 force-include 会被 editable 构建同样强制执行（CI 全灭
-实证 2026-09-09）——注入只能在钩子里按产物存在性区分。
-"""
+"""Include staged Node output only when building a legacy Native bundle."""
 
 from __future__ import annotations
 
@@ -24,10 +14,10 @@ _ITEMS = ("dist", "package.json", "package-lock.json", "patches")
 
 
 class JsStageHook(BuildHookInterface):
-    """Inject the common JS staging into wheels when available."""
+    """Reuse the same staging inputs for explicit Native builds."""
 
     def initialize(self, version: str, build_data: dict) -> None:
-        if self.target_name != "wheel":
+        if os.environ.get("ROSCLAW_REQUIRE_JS_STAGE") != "1" or version == "editable":
             return
         stage = Path(self.root) / "dist" / "js-stage"
         present = all(
@@ -35,12 +25,14 @@ class JsStageHook(BuildHookInterface):
             for pkg in _PACKAGES
         )
         if not present:
-            if os.environ.get("ROSCLAW_REQUIRE_JS_STAGE") == "1":
-                raise RuntimeError(
-                    "W11 §15.1/§15.4: wheel 构建缺 JS staging——先运行 "
-                    "scripts/release/build_js_staging.sh（tar/wheel 同一"
-                    "构建输入）"
-                )
+            raise RuntimeError(
+                "Native build requires a complete JS stage. "
+                "Run scripts/release/build_js_staging.sh."
+            )
+        if self.target_name == "sdist":
+            build_data["force_include"]["dist/js-stage"] = "dist/js-stage"
+            return
+        if self.target_name != "wheel":
             return
         for pkg in _PACKAGES:
             for item in _ITEMS:

@@ -113,12 +113,12 @@ mkdir -p "$STAGE/vendor/wheels" "$STAGE/vendor/node_modules_pack"
 # 需要它（R6/PNA-10：缺 wheel 已在安装侧硬失败，这里补齐来源）。
 # rosclaw 自身打成 wheel 进 vendor（force-include 数据随 wheel 走；
 # 安装侧离线不再从源码目录跑 hatch 构建）。
-"$PYBIN" -m pip wheel --no-deps --quiet \
+ROSCLAW_REQUIRE_JS_STAGE=1 "$PYBIN" -m pip wheel --no-deps --quiet \
   --wheel-dir "$STAGE/vendor/wheels" "$REPO_ROOT" || {
     echo "FAIL: rosclaw wheel 构建失败，拒绝产出。" >&2
     exit 1
   }
-"$PYBIN" -m pip download   --disable-pip-version-check --quiet --dest "$STAGE/vendor/wheels"   "$REPO_ROOT" hatchling setuptools wheel || {
+"$PYBIN" -m pip download   --disable-pip-version-check --quiet --dest "$STAGE/vendor/wheels"   "${REPO_ROOT}[native]" hatchling setuptools wheel || {
     echo "FAIL: pip download 不完整——离线包将缺 wheels，拒绝产出。" >&2
     exit 1
   }

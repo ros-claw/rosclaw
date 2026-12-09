@@ -3,16 +3,17 @@
 §15.1：共同 staging——离线 tar 与 PyPI wheel 消费同一组 JS
 产物；构建在专用工作目录（绝不 npm ci 开发 checkout 让其
 依赖被删）。
-§15.1：PyPI wheel 必须自包含已构建 JS（packages/rosclaw-agent
-dist）——wheel force-include 不能假定自动包含。
-§15.4：sdist 从自身内容可重建目标包（packages/scripts/js-stage
-随 sdist 走）。
+Core packages omit Node build output. Legacy bundle builds may still
+package staged JavaScript explicitly.
 """
 
 from __future__ import annotations
 
 import re
+import sys
 from pathlib import Path
+
+import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -80,13 +81,7 @@ class TestWheelSelfContainment:
     def test_hook_injects_for_wheel_skips_editable(
         self, tmp_path, monkeypatch
     ) -> None:
-        """钩子行为：staging 在场注入 js_stage 映射；缺失默认跳过
-        （editable/开发安装合法）；ROSCLAW_REQUIRE_JS_STAGE=1
-        （发布门禁）缺失即硬错误。"""
-        import sys
-
-        import pytest
-
+        """Legacy builds require staging and keep it out of core and editable builds."""
         pytest.importorskip(
             "hatchling",
             reason="NOT_RUN: 回归环境无 hatchling——钩子由 CI Build "
@@ -98,8 +93,6 @@ class TestWheelSelfContainment:
         hook = JsStageHook.__new__(JsStageHook)
         hook._BuildHookInterface__target_name = "wheel"
         hook._BuildHookInterface__root = str(tmp_path)
-        import pytest
-
         # 缺 staging：默认跳过（editable/开发安装不硬失败——CI 全灭
         # 实证：静态 force-include 会误伤开发安装）。
         monkeypatch.delenv("ROSCLAW_REQUIRE_JS_STAGE", raising=False)
@@ -111,11 +104,14 @@ class TestWheelSelfContainment:
         with pytest.raises(RuntimeError, match="build_js_staging"):
             hook.initialize("standard", {"force_include": {}})
         monkeypatch.delenv("ROSCLAW_REQUIRE_JS_STAGE")
-        # 有 staging → 注入映射（无 node_modules）。
         for pkg in ("rosclaw-agent", "rosclaw-tui"):
             entry = tmp_path / "dist" / "js-stage" / pkg / "dist" / "src"
             entry.mkdir(parents=True)
             (entry / "main.js").write_text("// built", encoding="utf-8")
+        core = {"force_include": {}}
+        hook.initialize("standard", core)
+        assert core["force_include"] == {}
+        monkeypatch.setenv("ROSCLAW_REQUIRE_JS_STAGE", "1")
         build_data = {"force_include": {}}
         hook.initialize("standard", build_data)
         assert any(
@@ -125,11 +121,20 @@ class TestWheelSelfContainment:
         assert not any(
             "node_modules" in k for k in build_data["force_include"]
         )
+        editable = {"force_include": {}}
+        hook.initialize("editable", editable)
+        assert editable["force_include"] == {}
+        hook._BuildHookInterface__target_name = "sdist"
+        source = {"force_include": {}}
+        hook.initialize("standard", source)
+        assert source["force_include"] == {"dist/js-stage": "dist/js-stage"}
+        monkeypatch.delenv("ROSCLAW_REQUIRE_JS_STAGE")
+        core_source = {"force_include": {}}
+        hook.initialize("standard", core_source)
+        assert core_source["force_include"] == {}
 
     def test_sdist_self_contained_for_rebuild(self) -> None:
-        """sdist 必须包含 packages/（JS 源码）与 scripts/release/
-        （staging 构建工具）与 js-stage（预构建产物）——从自身
-        内容可重建 wheel，不依赖本地 git checkout。"""
+        """The sdist keeps source and tooling for transitional Native builds."""
         text = (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
         sdist_section = _toml_section(
             text, "[tool.hatch.build.targets.sdist]"
@@ -138,12 +143,7 @@ class TestWheelSelfContainment:
             assert required in sdist_section, (
                 f"sdist 缺 {required}（无法从自身重建 wheel）"
             )
-        sdist_force = _toml_section(
-            text, "[tool.hatch.build.targets.sdist.force-include]"
-        )
-        assert "js-stage" in sdist_force, (
-            "js-stage 必须随 sdist（gitignore 产物须 force-include）"
-        )
+        assert "js-stage" not in sdist_section
 
 
 class TestWheelEmbeddedResolution:

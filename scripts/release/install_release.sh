@@ -130,9 +130,9 @@ if [ "$OFFLINE" = "1" ]; then
   ls "$NEXT"/vendor/wheels/rosclaw-*.whl >/dev/null 2>&1 || {
     echo "离线包缺 rosclaw 自身 wheel，拒绝继续。" >&2; exit 2; }
   "$NEXT/.venv/bin/pip" install --quiet --no-index \
-    --find-links "$NEXT/vendor/wheels" rosclaw
+    --find-links "$NEXT/vendor/wheels" 'rosclaw[native]'
 else
-  "$NEXT/.venv/bin/pip" install --quiet "$NEXT"
+  "$NEXT/.venv/bin/pip" install --quiet "${NEXT}[native]"
 fi
 
 # Node 组件：优先随包 bundled runtime（规格 §27.4，目标机免装 Node）；

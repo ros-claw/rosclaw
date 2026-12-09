@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import os
 import sys
+from importlib.util import find_spec
 from pathlib import Path
 
 
@@ -13,6 +14,12 @@ def dispatch_acp_argv(argv: list[str]) -> int | None:
         return None
     if len(argv) < 2 or argv[1] != "serve":
         print("用法: rosclaw acp serve [--home DIR]", file=sys.stderr)
+        return 2
+    if find_spec("acp") is None:
+        print(
+            "The legacy ACP adapter requires the ROSClaw native extra.",
+            file=sys.stderr,
+        )
         return 2
     home = Path(
         argv[argv.index("--home") + 1]
