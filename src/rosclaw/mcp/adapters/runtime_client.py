@@ -1475,6 +1475,31 @@ class RuntimeClient:
             self._raise_daemon_error("get_action_status", exc)
         return self._action_result_metadata(result, "UNKNOWN")
 
+    async def read_execution_receipt(self, reference: str) -> dict[str, Any]:
+        """Read an owned action receipt or a historical local demo receipt."""
+        if self._tool_profile == "harness":
+            try:
+                result = await asyncio.to_thread(
+                    self._daemon_client.get_execution_receipt, reference
+                )
+            except Exception as exc:  # noqa: BLE001 - preserve daemon error codes
+                self._raise_daemon_error("get_execution_receipt", exc)
+            return {
+                "receipt": result["receipt"],
+                "receipt_owner": "rosclawd",
+                "receipt_path": None,
+            }
+
+        from rosclaw.product.runs import ProductRunStore, RunNotFoundError, RunStoreError
+
+        try:
+            receipt, receipt_path = ProductRunStore().load(reference)
+        except RunNotFoundError as exc:
+            raise MCPError("RUN_NOT_FOUND", str(exc)) from exc
+        except RunStoreError as exc:
+            raise MCPError("RUN_INTEGRITY_ERROR", str(exc)) from exc
+        return {"receipt": receipt, "receipt_path": str(receipt_path)}
+
     async def get_approval_status(self, request_id: str) -> dict[str, Any]:
         """Read one owned Operator Broker proposal without decision secrets."""
 

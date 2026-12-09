@@ -135,6 +135,61 @@ async def _terminate_process(proc: asyncio.subprocess.Process) -> None:
         await proc.wait()
 
 
+async def test_harness_reads_original_daemon_receipt_after_restart(tmp_path):
+    daemon, socket = await _start_daemon(tmp_path)
+    params = StdioServerParameters(
+        command=sys.executable,
+        args=["-m", "rosclaw.entrypoint", "mcp", "serve", "--tool-profile", "harness"],
+        env={**_server_env(tmp_path), "ROSCLAW_DAEMON_SOCKET": str(socket)},
+    )
+    action_id = "harness-restart-receipt-fixture"
+    async with (
+        asyncio.timeout(25),
+        stdio_client(params) as (read, write),
+        ClientSession(read, write) as session,
+    ):
+        try:
+            await session.initialize()
+            result = await session.call_tool(
+                "request_action",
+                {
+                    "body_id": "sim_ur5e",
+                    "body_snapshot_hash": "fixture-body-digest",
+                    "capability_id": "fixture.missing_executor",
+                    "arguments": {},
+                    "action_id": action_id,
+                    "wait_timeout_sec": 5.0,
+                },
+            )
+            receipt = _envelope(
+                result.content[0].text, tool_name="request_action", expected_ok=True
+            )["data"]["receipt"]
+            assert receipt["final_state"] == "FAILED"
+            await _terminate_process(daemon)
+            daemon, _ = await _start_daemon(tmp_path)
+
+            result = await session.call_tool("get_execution_receipt", {"run_reference": action_id})
+            retrieved = _envelope(
+                result.content[0].text, tool_name="get_execution_receipt", expected_ok=True
+            )["data"]
+            assert retrieved["receipt"] == receipt
+            assert retrieved["receipt_owner"] == "rosclawd"
+            result = await session.call_tool("explain_execution", {"run_reference": action_id})
+            explanation = _envelope(
+                result.content[0].text, tool_name="explain_execution", expected_ok=True
+            )["data"]["explanation"]
+            assert explanation["run_id"] == action_id
+            assert explanation["execution"]["final_state"] == "FAILED"
+            assert explanation["verification"]["task_verified"] is False
+            assert explanation["errors"][0]["code"] == "EXECUTOR_UNAVAILABLE"
+            missing = await session.call_tool(
+                "get_execution_receipt", {"run_reference": "missing-action"}
+            )
+            assert json.loads(missing.content[0].text)["error"]["code"] == "ACTION_NOT_FOUND"
+        finally:
+            await _terminate_process(daemon)
+
+
 def _envelope(text: str, *, tool_name: str, expected_ok: bool) -> dict[str, Any]:
     payload = json.loads(text)
     assert payload["ok"] is expected_ok, {"tool": tool_name, "payload": payload}

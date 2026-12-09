@@ -613,40 +613,28 @@ async def _run_product_demo(
 
 
 async def _get_execution_receipt(run_reference: str = "latest") -> dict[str, Any]:
-    """Read and integrity-check a persisted ExecutionReceipt."""
-    from rosclaw.product.runs import ProductRunStore, RunNotFoundError, RunStoreError
-
-    try:
-        receipt, receipt_path = ProductRunStore().load(run_reference)
-    except RunNotFoundError as exc:
-        raise MCPError("RUN_NOT_FOUND", str(exc)) from exc
-    except RunStoreError as exc:
-        raise MCPError("RUN_INTEGRITY_ERROR", str(exc)) from exc
+    """Read a persisted receipt. In the harness, use the original daemon action ID."""
+    result = await _client().read_execution_receipt(run_reference)
+    receipt = result["receipt"]
     return {
         "execution_mode": receipt.get("execution_mode"),
         "trust_level": receipt.get("trust_level"),
         "usable_for_real_execution": False,
-        "receipt": receipt,
-        "receipt_path": str(receipt_path),
+        **result,
     }
 
 
 async def _explain_execution(run_reference: str = "latest") -> dict[str, Any]:
-    """Explain what ROSClaw requested, guarded, executed, and verified."""
+    """Explain the receipt. In the harness, use the original daemon action ID."""
     from rosclaw.product.explain import explain_receipt
-    from rosclaw.product.runs import ProductRunStore, RunNotFoundError, RunStoreError
 
-    try:
-        receipt, receipt_path = ProductRunStore().load(run_reference)
-    except RunNotFoundError as exc:
-        raise MCPError("RUN_NOT_FOUND", str(exc)) from exc
-    except RunStoreError as exc:
-        raise MCPError("RUN_INTEGRITY_ERROR", str(exc)) from exc
+    result = await _client().read_execution_receipt(run_reference)
+    receipt = result["receipt"]
     return {
         "execution_mode": receipt.get("execution_mode"),
         "trust_level": receipt.get("trust_level"),
         "usable_for_real_execution": False,
-        "explanation": explain_receipt(receipt, receipt_path),
+        "explanation": explain_receipt(receipt, result["receipt_path"]),
     }
 
 

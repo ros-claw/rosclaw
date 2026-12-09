@@ -5,7 +5,7 @@ description: Observe, request, cancel, and verify robot tasks through the ROSCla
 
 ## Start with observations
 
-Use `get_robot_state` and `list_body_capabilities` for the selected robot. Check frame, readiness, and the advertised action contract before preparing a target. A state error or unavailable capability is a reason to diagnose the connection before submitting motion.
+Use `get_robot_state` and `list_body_capabilities` for the selected robot. Check frame, readiness, and the advertised action contract before preparing a target. Use the catalog's `robot_id` and `body.body_snapshot_hash` for the action. A state error or unavailable capability is a reason to diagnose the connection before submitting motion.
 
 ## Request and supervise work
 
@@ -15,4 +15,4 @@ Use `get_robot_state` and `list_body_capabilities` for the selected robot. Check
 
 ## Verify the outcome
 
-Use `get_execution_receipt` and `explain_execution` for terminal results. Report the achieved pose or observed effect from those results. For cancellation, distinguish the request, the ROS goal acknowledgement, and the stop observation. Use `emergency_stop` when an immediate stop is requested. If stop evidence is unavailable, report the uncertainty to the operator and keep the original action ID.
+Pass the original action ID as `run_reference` to `get_execution_receipt` and `explain_execution` for terminal results. Report the achieved pose or observed effect from those results. For cancellation, distinguish the request, the ROS goal acknowledgement, and the stop observation. Use `emergency_stop` when an immediate stop is requested. If stop evidence is unavailable, report the uncertainty to the operator and keep the original action ID.

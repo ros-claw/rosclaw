@@ -218,6 +218,42 @@ fi
   --socket "${SOCKET}" \
   --json \
   >"${WORKSPACE}/daemon-restored-action.json"
+"${WORKSPACE}/venv/bin/python" - "${WORKSPACE}" <<'PY'
+import asyncio
+import json
+import sys
+from pathlib import Path
+
+from mcp import ClientSession
+from mcp.client.stdio import StdioServerParameters, stdio_client
+
+
+async def main():
+    root = Path(sys.argv[1])
+    status = json.loads((root / "daemon-restored-action.json").read_text())
+    params = StdioServerParameters(
+        command=str(root / "venv/bin/rosclaw"),
+        args=["mcp", "serve", "--tool-profile", "harness"],
+        env={"ROSCLAW_HOME": str(root / "home")},
+    )
+    async with asyncio.timeout(15), stdio_client(params) as (read, write):
+        async with ClientSession(read, write) as session:
+            await session.initialize()
+            reference = {"run_reference": status["action_id"]}
+            result = await session.call_tool("get_execution_receipt", reference)
+            receipt = json.loads(result.content[0].text)["data"]
+            result = await session.call_tool("explain_execution", reference)
+            outcome = json.loads(result.content[0].text)["data"]["explanation"]
+    assert receipt["receipt_owner"] == "rosclawd"
+    assert receipt["receipt"] == status["receipt"]
+    assert outcome["run_id"] == status["action_id"]
+    assert outcome["execution"]["final_state"] == "FAILED"
+    assert outcome["verification"]["task_verified"] is False
+    (root / "mcp-recovered-receipt.json").write_text(json.dumps(receipt, indent=2))
+
+
+asyncio.run(main())
+PY
 "${CLI}" daemon stop \
   --socket "${SOCKET}" \
   --json \

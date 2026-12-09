@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import Any, cast
 
 
-def explain_receipt(receipt: dict[str, Any], receipt_path: Path) -> dict[str, Any]:
+def explain_receipt(receipt: dict[str, Any], receipt_path: Path | str | None) -> dict[str, Any]:
     """Convert a receipt into the five questions a user or Agent needs answered."""
 
     policy = _mapping(receipt.get("policy_decision"))
@@ -41,7 +41,7 @@ def explain_receipt(receipt: dict[str, Any], receipt_path: Path) -> dict[str, An
         "schema_version": "rosclaw.run_explanation.v1",
         "run_id": receipt.get("action_id"),
         "trace_id": receipt.get("trace_id"),
-        "receipt_path": str(receipt_path),
+        "receipt_path": str(receipt_path) if receipt_path is not None else None,
         "requested": {
             "robot": receipt.get("body_id"),
             "body_snapshot_hash": body_hash,
@@ -61,6 +61,8 @@ def explain_receipt(receipt: dict[str, Any], receipt_path: Path) -> dict[str, An
             "world": simulation.get("world_id"),
             "steps": simulation.get("steps", 0),
             "resource_lease_id": lease.get("lease_id"),
+            "dispatch_result": receipt.get("dispatch_result", {}),
+            "driver_ack": receipt.get("driver_ack", {}),
         },
         "observation": {
             "collision_free": collision is None if physics_executed else None,
@@ -68,11 +70,13 @@ def explain_receipt(receipt: dict[str, Any], receipt_path: Path) -> dict[str, An
             "final_error_m": verification.get("final_error_m"),
             "target": verification.get("target"),
             "final_end_effector": verification.get("final_end_effector"),
+            "observations": receipt.get("observations", []),
         },
         "verification": {
             "task_verified": task_verified,
             "success": verification.get("success"),
             "condition": verification.get("condition"),
+            "predicate": verification.get("predicate"),
             "tolerance_m": verification.get("tolerance_m"),
             "evidence_level": receipt.get("evidence_level"),
             "trust_level": receipt.get("trust_level"),
