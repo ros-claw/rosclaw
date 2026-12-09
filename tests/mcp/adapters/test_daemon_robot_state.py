@@ -9,9 +9,10 @@ from unittest.mock import Mock
 import pytest
 
 from rosclaw.daemon.client import DaemonRequestError
+from rosclaw.kernel import ExecutionMode
 from rosclaw.mcp.adapters.runtime_client import RuntimeClient
 from rosclaw.mcp.schemas.common import MCPError
-from rosclaw.sense.schemas import BodyState
+from rosclaw.sense.schemas import BodyReadiness, BodySense, BodyState, ReadinessItem
 
 pytest_plugins = ("tests.daemon.test_server",)
 
@@ -44,6 +45,78 @@ def mcp(daemon_client, tmp_path, monkeypatch, observed):
         Mock(side_effect=AssertionError("No Runtime construction during read")),
     )
     return client
+
+
+async def test_harness_inventory_tracks_daemon_and_rejects_caller_configuration(
+    daemon_client, tmp_path, monkeypatch
+):
+    rpc, runtime, _, _ = daemon_client
+    observed = sense()
+    runtime._sense = observed
+    runtime.robot_pack_status = {
+        "loaded": True,
+        "instance_id": "rh56-test",
+        "pack_ref": "fixture-pack",
+        "manifest_digest": "fixture-digest",
+        "adapter_status": "installed",
+        "body_snapshot_hash": "fixture-body-hash",
+        "support_tier": "H1_CONTRACT_VERIFIED",
+        "safety": {"actuation": "forbidden"},
+    }
+    runtime.robot_pack_capabilities = {
+        "fixture.registered": {"supported_modes": ["REAL"], "safety_class": "read_only"},
+        "fixture.unregistered": {"supported_modes": ["REAL"], "safety_class": "read_only"},
+    }
+    executor = Mock(side_effect=AssertionError("inventory must not invoke the executor"))
+    runtime.action_gateway.register_executor("fixture.registered", ExecutionMode.REAL, executor)
+    client = RuntimeClient(
+        project_root=tmp_path,
+        robot_id="other-body",
+        runtime_profile={},
+        daemon_client=rpc,
+        tool_profile="harness",
+    )
+    monkeypatch.setattr(client, "_body_workspace", Mock(side_effect=AssertionError("host Body")))
+    first = await client.list_body_capabilities()
+    assert first == rpc.get_capability_inventory()
+    assert first["robot_id"] == "rh56-test" and first["inventory_owner"] == "rosclawd"
+    assert first["body"]["support_tier"] == "H1_CONTRACT_VERIFIED"
+    assert first["body"]["actuation"] == "forbidden"
+    assert first["observation"]["state"] == "live"
+    assert first["observation"]["timestamp"] == 123.0
+    assert first["usable_for_real_execution"] is False
+    assert first["capabilities"]["fixture.registered"]["registered_modes"] == ["REAL"]
+    assert first["capabilities"]["fixture.registered"]["readiness"]["reason"] == (
+        "CAPABILITY_READINESS_UNAVAILABLE"
+    )
+    assert first["capabilities"]["fixture.unregistered"]["registered_modes"] == []
+    observed.get_body_sense = lambda: BodySense(
+        "rh56-test",
+        123.0,
+        readiness=BodyReadiness(
+            "rh56-test",
+            123.0,
+            capabilities={"fixture.registered": ReadinessItem("fixture.registered", "not_ready")},
+        ),
+        source_state_id="state_123.0",
+    )
+    latest = await client.list_body_capabilities(status="disabled")
+    assert latest["capabilities"]["fixture.registered"]["readiness"]["status"] == "not_ready"
+    observed.get_latest_state().timestamp = 124.0
+    newer = await client.list_body_capabilities()
+    assert newer["capabilities"]["fixture.registered"]["readiness"]["status"] == "unknown"
+    observed.is_stale = True
+    later = await client.list_body_capabilities(status="enabled")
+    assert later["observation"]["state"] == "stale"
+    assert later["capabilities"]["fixture.registered"]["readiness"]["reason"] == "OBSERVATION_STALE"
+    assert "fixture.unregistered" not in later["capabilities"]
+    with pytest.raises(DaemonRequestError, match="only a status filter"):
+        rpc.call("capability.inventory", {"robot_id": "other-body"})
+    with pytest.raises(MCPError) as error:
+        await client.list_body_capabilities(status="unsupported")
+    assert error.value.code == "INVALID_PARAMS"
+    assert rpc.get_runtime_status()["queue"]["RUNNING"] == 0
+    executor.assert_not_called()
 
 
 @pytest.mark.parametrize(

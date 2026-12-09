@@ -20,6 +20,8 @@ from pathlib import Path
 from typing import Any, cast
 from urllib.parse import urlparse
 
+import yaml
+
 from rosclaw.body.resolver import BodyResolver
 from rosclaw.firstboot.workspace import resolve_home
 from rosclaw.kernel import (
@@ -2095,12 +2097,13 @@ def load_daemon_robot_pack(
     try:
         instance = RobotInstanceConfig.from_path(config_path)
         store = RobotPackStore(resolved_home)
-        record, manifest = store.resolve_installed(instance.pack.ref)
+        record, _ = store.resolve_installed(instance.pack.ref)
     except Exception as exc:  # noqa: BLE001 - configured state must fail daemon startup
         raise RobotPackRuntimeError(f"Configured Robot Pack cannot be loaded: {exc}") from exc
 
     verification = verify_robot_pack(record.path)
-    if not verification.ok or not verification.trusted:
+    manifest = verification.manifest
+    if not verification.ok or not verification.trusted or manifest is None:
         raise RobotPackRuntimeError(
             "Configured Robot Pack failed trusted integrity verification: "
             + "; ".join(verification.errors)
@@ -2152,6 +2155,7 @@ def load_daemon_robot_pack(
     loader_contract_ok, loader_contract_errors = validate_daemon_loader_contract(manifest)
     if not loader_contract_ok:
         raise RobotPackRuntimeError("; ".join(loader_contract_errors))
+    capabilities = _load_capability_descriptors(manifest, Path(record.path))
 
     registered: list[str] = []
     navigation_recovery: dict[str, Any] | None = None
@@ -2237,6 +2241,10 @@ def load_daemon_robot_pack(
         "manifest_digest": record.manifest_digest,
         "signature_status": verification.signature_status,
         "support_tier": record.support_tier,
+        "body_snapshot_hash": instance.body_snapshot_hash,
+        "frames": sorted(effective.frames),
+        "adapter_status": current_adapter.status,
+        "adapter_revision": manifest.component(manifest.adapter.component_id).version,
         "device": {
             "type": instance.device.type,
             "model": instance.device.model,
@@ -2253,8 +2261,52 @@ def load_daemon_robot_pack(
         status["observation"] = _configure_limo_observation(
             runtime, instance, manifest, limo_adapter_source
         )
+    runtime.robot_pack_capabilities = capabilities
     runtime.robot_pack_status = status
     return status
+
+
+def _load_capability_descriptors(
+    manifest: RobotPackManifest, root: Path
+) -> dict[str, dict[str, Any]]:
+    components = {
+        component.ref.removeprefix("rosclaw://capability/").split("@", 1)[0]: component
+        for component in manifest.components
+        if component.kind == "capability" and component.path is not None
+    }
+    descriptors = {}
+    for capability in manifest.capabilities:
+        component = components.get(capability.id)
+        if component is None or component.path is None:
+            raise RobotPackRuntimeError(f"Missing signed descriptor for {capability.id}")
+        try:
+            raw = (root / component.path).read_bytes()
+            if f"sha256:{hashlib.sha256(raw).hexdigest()}" != component.digest:
+                raise ValueError("descriptor digest mismatch")
+            descriptor = yaml.safe_load(raw)
+            if (
+                not isinstance(descriptor, dict)
+                or descriptor.get("schema_version") != "rosclaw.capability.v1"
+                or descriptor.get("id") != capability.id
+                or not isinstance(descriptor.get("input"), dict)
+            ):
+                raise ValueError("invalid capability input contract")
+            json.dumps(descriptor["input"], allow_nan=False)
+        except (OSError, ValueError, yaml.YAMLError) as exc:
+            raise RobotPackRuntimeError(
+                f"Invalid signed descriptor for {capability.id}: {exc}"
+            ) from exc
+        descriptors[capability.id] = {
+            "title": capability.title,
+            "safety_class": capability.safety_class,
+            "supported_modes": sorted(capability.execution_modes),
+            "input_schema": descriptor["input"],
+            "contract_ref": component.ref,
+            "contract_digest": component.digest,
+            "adapter_component_id": capability.adapter_component_id,
+            "required_evidence": capability.required_evidence,
+        }
+    return descriptors
 
 
 def _configure_limo_observation(

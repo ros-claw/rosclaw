@@ -29,6 +29,7 @@ _ALLOWED_METHODS = frozenset(
     {
         "runtime.status",
         "observation.robot_state",
+        "capability.inventory",
         "runtime.arm",
         "runtime.disarm",
         "runtime.recovery.acknowledge",
@@ -339,6 +340,10 @@ class RosclawDaemon:
                     "INVALID_PARAMS", "Robot state accepts no caller configuration"
                 )
             return self.service.get_robot_state(peer), False
+        if method == "capability.inventory":
+            if params.keys() - {"status"}:
+                raise ControlPlaneError("INVALID_PARAMS", "Inventory accepts only a status filter")
+            return self.service.get_capability_inventory(params.get("status", "all"), peer), False
         if method == "runtime.status":
             return self.service.get_runtime_status(peer), False
         if method == "runtime.arm":

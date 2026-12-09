@@ -331,7 +331,11 @@ class RobotPackManifest(_StrictModel):
     @classmethod
     def from_path(cls, path: str | Path) -> RobotPackManifest:
         source = Path(path)
-        raw = yaml.safe_load(source.read_text(encoding="utf-8"))
+        return cls.from_yaml(source.read_bytes(), source=str(source))
+
+    @classmethod
+    def from_yaml(cls, content: bytes, *, source: str) -> RobotPackManifest:
+        raw = yaml.safe_load(content)
         if not isinstance(raw, dict):
             raise ValueError(f"Robot Pack manifest must be a mapping: {source}")
         return cls.model_validate(raw)

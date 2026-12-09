@@ -197,12 +197,20 @@ daemon generation starts `DISARMED` and never resumes an old physical action.
 # Development/process-boundary smoke test only
 rosclawd --robot-id sim_ur5e
 rosclaw daemon status --json
+rosclaw daemon inventory --json
 rosclaw daemon session-create --session-id agent-1 --actor-id codex-1 \
   --agent-framework codex --body sim_ur5e --capability sandbox.reach --json
 rosclaw daemon security-check --json
 # Only when status reports recovery.required=true, run as the daemon UID:
 rosclaw daemon acknowledge-recovery --reason "reviewed interrupted action evidence" --json
 ```
+
+The Codex and Claude Code harnesses read the same capability inventory as
+`rosclaw daemon inventory`. It reports the configured Body, the signed Pack
+contracts and registered execution modes, and the latest cached observation.
+`enabled` means an executor is registered and the cached assessment has no
+known block. Check each capability's `readiness` for missing or stale evidence.
+REAL actions still require the daemon's per-action checks and operator approval.
 
 Same-UID development mode is not a hardware privilege boundary. The clean-wheel
 cross-UID and reference-systemd acceptance scripts verify the generic Linux

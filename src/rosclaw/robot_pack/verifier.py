@@ -99,7 +99,7 @@ def verify_robot_pack(
     try:
         manifest_bytes = manifest_path.read_bytes()
         manifest_digest = f"sha256:{hashlib.sha256(manifest_bytes).hexdigest()}"
-        manifest = RobotPackManifest.from_path(manifest_path)
+        manifest = RobotPackManifest.from_yaml(manifest_bytes, source=str(manifest_path))
     except Exception as exc:  # noqa: BLE001 - schema failures are reported as data
         errors.append(f"manifest invalid: {exc}")
         return PackVerificationResult(

@@ -186,6 +186,13 @@ def _build_client_parser() -> argparse.ArgumentParser:
     _add_client_arguments(status)
     status.set_defaults(daemon_handler=_cmd_status)
 
+    inventory = subparsers.add_parser("inventory", help="Read the daemon Body capability catalog")
+    inventory.add_argument(
+        "--status", choices=("all", "enabled", "degraded", "disabled", "forbidden"), default="all"
+    )
+    _add_client_arguments(inventory)
+    inventory.set_defaults(daemon_handler=_cmd_inventory)
+
     acknowledge = subparsers.add_parser(
         "acknowledge-recovery",
         help="Persist daemon-UID review of interrupted REAL action evidence",
@@ -387,6 +394,10 @@ def _cmd_serve(args: argparse.Namespace) -> int:
 def _cmd_status(args: argparse.Namespace) -> int:
     payload = _client(args).get_runtime_status()
     return _print_payload(args, payload)
+
+
+def _cmd_inventory(args: argparse.Namespace) -> int:
+    return _print_payload(args, _client(args).get_capability_inventory(args.status))
 
 
 def _cmd_acknowledge_recovery(args: argparse.Namespace) -> int:

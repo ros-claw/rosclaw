@@ -168,6 +168,9 @@ class DaemonClient:
         """Read the configured daemon Sense; unavailable is never synthesized."""
         return self.call("observation.robot_state")
 
+    def get_capability_inventory(self, status: str = "all") -> dict[str, Any]:
+        return self.call("capability.inventory", {"status": status})
+
     def get_runtime_status(self) -> dict[str, Any]:
         return self.call("runtime.status")
 

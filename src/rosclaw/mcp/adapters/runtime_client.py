@@ -63,11 +63,13 @@ class RuntimeClient:
         daemon_client: Any | None = None,
         operator_confirm: Any | None = None,
         supervise_actions: bool = True,
+        tool_profile: str = "compat",
     ):
         self.project_root = project_root
         self.robot_id = robot_id or "rosclaw_default"
         self.runtime_profile = runtime_profile or {}
         self.fixture_mode = fixture_mode
+        self._tool_profile = tool_profile
         if daemon_client is None:
             daemon_client = DaemonClient()
         self._daemon_client = daemon_client
@@ -667,6 +669,11 @@ class RuntimeClient:
 
     async def list_body_capabilities(self, *, status: str = "all") -> dict[str, Any]:
         """List capabilities grouped by status."""
+        if self._tool_profile == "harness" and not self.fixture_mode:
+            try:
+                return await asyncio.to_thread(self._daemon_client.get_capability_inventory, status)
+            except Exception as exc:  # noqa: BLE001 - preserve daemon unavailability
+                self._raise_daemon_error("list_body_capabilities", exc)
         try:
             from rosclaw.body.mcp_tools import BodyMcpTools
 

@@ -109,6 +109,41 @@ if [[ "${DAEMON_READY}" != "1" ]]; then
   exit 1
 fi
 
+"${CLI}" daemon inventory --socket "${SOCKET}" --json >"${WORKSPACE}/daemon-inventory.json"
+"${WORKSPACE}/venv/bin/python" - "${WORKSPACE}" <<'PY'
+import asyncio
+import json
+import sys
+from pathlib import Path
+
+from mcp import ClientSession
+from mcp.client.stdio import StdioServerParameters, stdio_client
+
+
+async def main():
+    root = Path(sys.argv[1])
+    inventory = json.loads((root / "daemon-inventory.json").read_text())
+    params = StdioServerParameters(
+        command=str(root / "venv/bin/rosclaw"),
+        args=["mcp", "serve", "--tool-profile", "harness"],
+        env={"ROSCLAW_HOME": str(root / "home")},
+    )
+    async with asyncio.timeout(15), stdio_client(params) as (read, write):
+        async with ClientSession(read, write) as session:
+            await session.initialize()
+            result = await session.call_tool("list_body_capabilities", {})
+            envelope = json.loads(result.content[0].text)
+    assert envelope["data"] == inventory, envelope
+    assert inventory["robot_id"] == "clean_install"
+    assert inventory["body"]["configured"] is False
+    assert inventory["observation"]["state"] == "unavailable"
+    assert inventory["capabilities"] == {}
+    assert inventory["usable_for_real_execution"] is False
+
+
+asyncio.run(main())
+PY
+
 "${WORKSPACE}/venv/bin/python" - "${SOCKET}" "${WORKSPACE}/daemon-action.json" <<'PY'
 import json
 import sys

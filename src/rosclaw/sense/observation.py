@@ -64,6 +64,9 @@ def project_robot_state(sense: Any, robot_id: str) -> dict[str, Any]:
             mode = "stale" if stale else "live"
             execution_mode = "UNKNOWN"
             trust_level = "STALE" if mode == "stale" else "OBSERVED"
+        body_sense = _safe_dict(sense.get_body_sense())
+        if body_sense.get("source_state_id") != f"state_{body_state.get('timestamp')}":
+            body_sense = {}
         return {
             "robot_id": robot_id,
             "mode": mode,
@@ -71,8 +74,8 @@ def project_robot_state(sense: Any, robot_id: str) -> dict[str, Any]:
             "trust_level": trust_level,
             "usable_for_real_execution": False,
             "body_state": body_state,
-            "body_sense": _safe_dict(sense.get_body_sense()),
-            "readiness": _safe_dict(sense.get_readiness()),
+            "body_sense": body_sense,
+            "readiness": _safe_dict(body_sense.get("readiness")),
             "is_stale": stale,
             "age_ms": age_ms,
         }

@@ -222,6 +222,91 @@ class DaemonControlPlane:
             raise ControlPlaneError(exc.code, str(exc)) from exc
         return {**state, "observation_owner": "rosclawd", "daemon_instance_id": self._instance_id}
 
+    def get_capability_inventory(self, status: str, peer: PeerCredentials) -> dict[str, Any]:
+        """List the verified Body contract, actual registrations, and cached observation."""
+        if not isinstance(status, str) or status.lower() not in {
+            "all",
+            "enabled",
+            "degraded",
+            "disabled",
+            "forbidden",
+        }:
+            raise ControlPlaneError("INVALID_PARAMS", "Unknown capability status filter")
+        status = status.lower()
+        self._require_running()
+        pack = getattr(self.runtime, "robot_pack_status", None) or {}
+        descriptors = getattr(self.runtime, "robot_pack_capabilities", {})
+        registered = set(self.runtime.action_gateway.registered_executors)
+        try:
+            state = self.get_robot_state(peer)
+        except ControlPlaneError as exc:
+            state = {}
+            observation = {"state": "unavailable", "reason": exc.code}
+            if pack.get("observation", {}).get("status") == "endpoint_unconfigured_or_mismatched":
+                observation["reason"] = "OBSERVATION_ENDPOINT_UNCONFIGURED_OR_MISMATCHED"
+        else:
+            sample = state["body_state"]
+            observation = {
+                "state": state["mode"],
+                "source": sample.get("source"),
+                "timestamp": sample.get("timestamp"),
+                "age_ms": state["age_ms"],
+            }
+        readiness = state.get("readiness", {}).get("capabilities", {})
+        capabilities = {}
+        for capability_id, descriptor in sorted(descriptors.items()):
+            modes = [
+                mode
+                for mode in descriptor["supported_modes"]
+                if f"{capability_id}:{mode}" in registered
+            ]
+            if not modes:
+                capability_status = "disabled"
+                evidence = {"status": "unknown", "reason": "EXECUTOR_UNAVAILABLE"}
+            elif observation["state"] != "live":
+                capability_status = "enabled"
+                observation_reason = observation.get("reason")
+                evidence = {
+                    "status": "unknown",
+                    "reason": observation_reason or f"OBSERVATION_{observation['state'].upper()}",
+                }
+            else:
+                evidence = readiness.get(capability_id) or {
+                    "status": "unknown",
+                    "reason": "CAPABILITY_READINESS_UNAVAILABLE",
+                }
+                capability_status = {"not_ready": "disabled", "degraded": "degraded"}.get(
+                    evidence.get("status"), "enabled"
+                )
+            if status in {"all", capability_status}:
+                capabilities[capability_id] = {
+                    **descriptor,
+                    "status": capability_status,
+                    "registered_modes": modes,
+                    "readiness": evidence,
+                }
+        return {
+            "schema_version": "rosclaw.capability_inventory.v1",
+            "inventory_owner": "rosclawd",
+            "daemon_instance_id": self._instance_id,
+            "robot_id": str(getattr(getattr(self.runtime, "config", None), "robot_id", "")),
+            "body": {
+                "configured": bool(pack),
+                "instance_id": pack.get("instance_id"),
+                "pack_ref": pack.get("pack_ref"),
+                "manifest_digest": pack.get("manifest_digest"),
+                "body_snapshot_hash": pack.get("body_snapshot_hash"),
+                "frames": pack.get("frames", []),
+                "adapter_status": pack.get("adapter_status", "unconfigured"),
+                "adapter_revision": pack.get("adapter_revision"),
+                "support_tier": pack.get("support_tier"),
+                "actuation": pack.get("safety", {}).get("actuation"),
+            },
+            "observation": observation,
+            "capabilities": capabilities,
+            "usable_for_real_execution": False,
+        }
+
     def get_runtime_status(self, peer: PeerCredentials) -> dict[str, Any]:
         with self._lock:
             counts = {"QUEUED": 0, "RUNNING": 0, "FINISHED": 0, "CANCELLED": 0}

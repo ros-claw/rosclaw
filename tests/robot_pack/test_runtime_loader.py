@@ -1361,6 +1361,14 @@ def test_daemon_loader_registers_only_real_read_only_executor(installed_pack) ->
     assert status is not None
     assert status["pack_ref"].endswith("realsense-d400@1.0.0")
     assert status["safety"]["actuation"] == "forbidden"
+    catalog = runtime.robot_pack_capabilities
+    assert list(catalog) == ["camera.capture_rgbd"]
+    camera = catalog["camera.capture_rgbd"]
+    assert camera["safety_class"] == "read_only"
+    assert camera["supported_modes"] == ["REAL"]
+    assert camera["input_schema"]["additionalProperties"] is False
+    assert status["body_snapshot_hash"] == instance.body_snapshot_hash
+    assert status["adapter_status"] == "installed"
     assert [(capability, mode) for capability, mode, _ in runtime.action_gateway.registrations] == [
         ("camera.capture_rgbd", ExecutionMode.REAL)
     ]
