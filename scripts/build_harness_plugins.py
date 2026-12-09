@@ -26,6 +26,7 @@ def build_harness_plugins(
     *,
     module: bool = False,
     daemon_socket: Path | None = None,
+    workspace: Path | None = None,
 ) -> tuple[Path, Path]:
     """Generate both hosts' packages without overwriting an existing package."""
     codex = output_dir / "codex" / "rosclaw-harness"
@@ -51,6 +52,8 @@ def build_harness_plugins(
         env = {"ROSCLAW_AGENT_CLIENT": client}
         if daemon_socket is not None:
             env["ROSCLAW_DAEMON_SOCKET"] = str(daemon_socket.expanduser().absolute())
+        if workspace is not None:
+            env["ROSCLAW_HOME"] = str(workspace.expanduser().absolute())
         server = {
             "type": "stdio",
             "command": executable,
@@ -97,6 +100,7 @@ def main() -> int:
     parser.add_argument(
         "--daemon-socket", type=Path, help="Use a non-default local rosclawd socket"
     )
+    parser.add_argument("--workspace", type=Path, help="Use a non-default ROSCLAW_HOME")
     args = parser.parse_args()
     with (ROOT / "pyproject.toml").open("rb") as stream:
         version = tomllib.load(stream)["project"]["version"]
@@ -106,6 +110,7 @@ def main() -> int:
         version,
         module=args.module,
         daemon_socket=args.daemon_socket,
+        workspace=args.workspace,
     ):
         print(plugin)
     return 0

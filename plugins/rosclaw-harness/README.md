@@ -30,6 +30,19 @@ is unavailable. `SENSE_NOT_CONFIGURED` indicates that the daemon is reachable
 and needs a Body observation source. With a non-default socket, pass
 `--daemon-socket /absolute/path/to/rosclawd.sock` to the generator.
 
+You can run a simulation in the same environment and use Codex to read its
+saved receipt. Install the simulation extra from the checkout and run the demo
+before asking Codex to call `get_execution_receipt` for `latest`.
+
+```sh
+.venv/bin/python -m pip install '.[sim]'
+.venv/bin/rosclaw firstboot --yes --profile offline --no-telemetry
+.venv/bin/rosclaw demo run ur5e-reach
+```
+
+The receipt should report `SIMULATION` and `TASK_VERIFIED`. If the demo uses a
+custom `ROSCLAW_HOME`, pass that directory as `--workspace` to the plugin generator.
+
 This package layout was verified with Codex CLI 0.174.0. If replacing an older
 ROSClaw candidate, reinstall it from the generated marketplace. A project or
 user-level MCP entry can also be configured with an absolute executable path

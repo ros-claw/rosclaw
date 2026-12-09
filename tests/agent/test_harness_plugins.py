@@ -45,9 +45,14 @@ def test_codex_marketplace_references_generated_plugin(tmp_path: Path) -> None:
     assert (codex.parent / plugin["source"]["path"]).resolve() == codex
 
 
-def test_packages_use_the_configured_daemon_socket(tmp_path: Path) -> None:
+def test_packages_use_the_configured_workspace_and_daemon_socket(tmp_path: Path) -> None:
     socket = tmp_path / "run" / "rosclawd.sock"
-    plugins = build_harness_plugins(tmp_path, sys.executable, "1.3.0", daemon_socket=socket)
+    workspace = tmp_path / "workspace"
+    plugins = build_harness_plugins(
+        tmp_path, sys.executable, "1.3.0", daemon_socket=socket, workspace=workspace
+    )
     for plugin in plugins:
         config = json.loads((plugin / ".mcp.json").read_text())
-        assert config["mcpServers"]["rosclaw"]["env"]["ROSCLAW_DAEMON_SOCKET"] == str(socket)
+        env = config["mcpServers"]["rosclaw"]["env"]
+        assert env["ROSCLAW_DAEMON_SOCKET"] == str(socket)
+        assert env["ROSCLAW_HOME"] == str(workspace)
