@@ -39,13 +39,19 @@ SOCKET="${ROSCLAW_HOME}/run/rosclawd.sock"
 "${CLI}" app install ros-claw/realsense-inspect --json >"${WORKSPACE}/app-install.json"
 "${CLI}" app validate realsense-inspect --json >"${WORKSPACE}/app-validate.json"
 "${CLI}" firstboot --yes --profile offline --no-telemetry >/dev/null
+"${CLI}" artifact list --json >"${WORKSPACE}/empty-artifact-list.json"
 "${WORKSPACE}/venv/bin/python" - <<'PY'
+import importlib.metadata
 from importlib.util import find_spec
 
 for module in (
-    "mujoco", "mujoco_menagerie", "imageio_ffmpeg", "OpenGL", "acp", "openai", "aiohttp"
+    "mujoco", "mujoco_menagerie", "imageio_ffmpeg", "OpenGL", "acp", "openai", "aiohttp", "torch"
 ):
     assert find_spec(module) is None, f"Default install unexpectedly includes {module}"
+assert not any(
+    file.parts[:2] == ("rosclaw", "js_stage")
+    for file in importlib.metadata.files("rosclaw") or ()
+)
 PY
 if "${CLI}" acp serve >"${WORKSPACE}/missing-acp.log" 2>&1; then
   echo "ERROR: the legacy ACP adapter started without its dependencies." >&2

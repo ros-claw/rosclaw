@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 import sqlite3
+import sys
 from pathlib import Path
 
 import pytest
@@ -60,6 +61,63 @@ def assert_payload(record, expected):
     assert record["sha256"] == hashlib.sha256(expected).hexdigest()
     assert record["size_bytes"] == len(expected)
     assert Path(record["path"]).read_bytes() == expected
+
+
+def test_core_artifact_export_keeps_legacy_database_read_only(store, tmp_path, monkeypatch):
+    from rosclaw.entrypoint import main
+
+    source = tmp_path / "captured.bin"
+    source.write_bytes(b"verified history")
+    record = register(store, source)
+    original_connect = sqlite3.connect
+
+    def read_only_connect(database, *args, **kwargs):
+        assert kwargs.get("uri") is True
+        assert database.endswith("?mode=ro")
+        return original_connect(database, *args, **kwargs)
+
+    monkeypatch.setenv("ROSCLAW_HOME", str(store[2]))
+    monkeypatch.setattr(sqlite3, "connect", read_only_connect)
+    monkeypatch.setitem(sys.modules, "rosclaw.agentd.cli", None)
+    destination = tmp_path / "export.bin"
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["rosclaw", "artifact", "export", record["artifact_id"], str(destination)],
+    )
+    assert main() == 0
+    assert destination.read_bytes() == b"verified history"
+
+
+def test_pre_revision_archive_is_readable_but_cannot_supply_typed_evidence(
+    store, tmp_path, capsys
+):
+    source = tmp_path / "old.json"
+    source.write_text('{"old":true}')
+    record = register(store, source)
+    connection = store[0]._conn
+    connection.execute("ALTER TABLE artifacts DROP COLUMN revision")
+    connection.execute("ALTER TABLE artifacts DROP COLUMN producer")
+    connection.commit()
+
+    destination = tmp_path / "copy.json"
+    assert export(store, record, destination) == 0
+    assert destination.read_bytes() == source.read_bytes()
+    schema = tmp_path / "schema.json"
+    schema.write_text('{"type":"object"}')
+    typed_target = tmp_path / "typed.json"
+    assert cmd_artifact_export(argparse.Namespace(
+        home=str(store[2]),
+        artifact_id=record["artifact_id"],
+        dest=str(typed_target),
+        schema=str(schema),
+        schema_sha256=hashlib.sha256(schema.read_bytes()).hexdigest(),
+        expect_task=store[1],
+        expect_revision=1,
+        expect_role="result",
+    )) == 3
+    assert "ARTIFACT_SCHEMA_SCOPE_MISMATCH" in capsys.readouterr().err
+    assert not typed_target.exists()
 
 
 @pytest.mark.parametrize("mutation", ["inplace", "replace", "delete", "detach"])

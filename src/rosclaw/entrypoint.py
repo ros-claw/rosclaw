@@ -66,7 +66,7 @@ def _dispatch(argv: list[str]) -> int:
     # TerminalPresenter 给的 `rosclaw artifact open <id>` 此前落到
     # legacy parser 打顶层帮助——dispatch 链缺失，不是版本漂移）。
     if argv[:1] == ["artifact"]:
-        from rosclaw.agentd.cli import dispatch_artifact_argv
+        from rosclaw.task_kernel.artifact_cli import dispatch_artifact_argv
 
         result = dispatch_artifact_argv(argv)
         if result is not None:

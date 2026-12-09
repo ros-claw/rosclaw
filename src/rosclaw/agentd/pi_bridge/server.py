@@ -20,8 +20,8 @@ import re
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from rosclaw.agentd.operator_socket import MAX_REQUEST_BYTES, _peer_credentials
 from rosclaw.agentd.pi_bridge.session_binding import BindingError, SessionBindingStore
+from rosclaw.operator.transport import MAX_REQUEST_BYTES, peer_credentials
 from rosclaw.task_kernel.service import TASK_ACTIVE
 
 if TYPE_CHECKING:
@@ -124,7 +124,7 @@ class PiBridgeServer:
         self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
     ) -> None:
         try:
-            principal, peer_pid = _peer_credentials(writer)
+            principal, peer_pid = peer_credentials(writer)
         except Exception as exc:  # noqa: BLE001
             writer.write(json.dumps({"ok": False, "error": str(exc)}).encode() + b"\n")
             await writer.drain()

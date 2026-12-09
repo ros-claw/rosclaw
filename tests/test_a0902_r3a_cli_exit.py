@@ -29,7 +29,7 @@ class TestOpenShortcut:
             return 0
 
         monkeypatch.setattr(
-            "rosclaw.agentd.cli.dispatch_artifact_argv", _spy
+            "rosclaw.task_kernel.artifact_cli.dispatch_artifact_argv", _spy
         )
         monkeypatch.setattr(sys, "argv", ["rosclaw", "open", "art_x"])
         assert entrypoint.main() == 0
