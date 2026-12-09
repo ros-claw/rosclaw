@@ -27,28 +27,10 @@ classifiers = [
 requires-python = ">=3.11,<3.14"
 dependencies = [
     "jieba",
-    # P0-F：渲染依赖闭包——官方渲染（2D 预览 GIF + 场景 GIF/MP4）
-    # 开箱离线可用；imageio-ffmpeg 自带静态 ffmpeg（无系统 ffmpeg/
-    # 网络依赖）。
     "Pillow>=10.0",
-    "imageio>=2.31",
-    "imageio-ffmpeg>=0.4",
     # NumPy 2.5 type stubs require Python 3.12 syntax, while ROSClaw and its
     # CI still support Python 3.11 and run mypy with python_version=3.11.
     "numpy>=1.24.0,<2.5",
-    # MuJoCo Simulation Harness v1 qualification（ADR-0014 §MuJoCo 版本策略）：
-    # Qualified Harness Runtime 为 3.13.x（2026-09-08 发布）；
-    # legacy minimum 不再接受未经资格认证的 3.0-3.12（0915 §九方案 A）。
-    "mujoco>=3.13.0,<3.14",
-    # MH17 SysID（0916 §二十五）：mujoco.sysid 官方工具箱闭包
-    # （colorama/tabulate 是其 parameter/report 依赖；scipy 是
-    # least_squares 优化器后端，之前仅是传递依赖，现显式声明）。
-    "colorama>=0.4.6",
-    "tabulate>=0.9.0",
-    "scipy>=1.10",
-    # MH16 Menagerie（0916 §二十四）：官方模型库，锁次版本——
-    # 绝不自动"最新版下载"（§24.2；provenance 记录精确版本）。
-    "mujoco-menagerie>=2026.9.0,<2026.10",
     # OpenAI-compatible provider runtime + agentd model gateway use aiohttp
     # for chat completions / SSE streaming (previously optional; required
     # since the Native Agent model path became a first-class feature).
@@ -77,6 +59,17 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+# Keep the qualified MuJoCo 3.13 series and its pinned model library for
+# simulation, rendering and system identification workflows.
+sim = [
+    "mujoco>=3.13.0,<3.14",
+    "mujoco-menagerie>=2026.9.0,<2026.10",
+    "imageio>=2.31",
+    "imageio-ffmpeg>=0.4",
+    "colorama>=0.4.6",
+    "tabulate>=0.9.0",
+    "scipy>=1.10",
+]
 # ROS 2 Python/message packages are supplied by the selected ROS distribution
 # (apt/rosdep), not PyPI. Keeping the marker extra allows install scripts to
 # express intent without making ``pip install rosclaw[all]`` unsatisfiable.
@@ -101,6 +94,7 @@ seekdb = [
     "pyseekdb==1.4.0.post1",
 ]
 gpu = [
+    "rosclaw[sim]",
     # MJX GPU live 候选产出（MH24 G41/G42，ADR-0014 #8：GPU 只做探索
     # 加速/候选产出，CPU strict replay 永远是权威验证面）。
     # 2026-09-23 GB10 aarch64（CUDA 13.0 驱动）实测：jax 0.10.2
@@ -129,6 +123,7 @@ rl = [
     "torch>=2.7,<3",
 ]
 dev = [
+    "rosclaw[sim]",
     "pytest>=7.0.0",
     "pytest-asyncio>=0.21.0",
     "pytest-cov>=4.0.0",

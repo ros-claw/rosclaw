@@ -64,9 +64,11 @@ rosclaw explain latest
 提供 wheel 和校验文件，[安装指南](INSTALL.md)说明如何安装 wheel 或指定源码提交。
 [公共 PyPI 同名条目](https://pypi.org/project/rosclaw/)目前是占位包，请使用官网脚本或官方 Git 仓库。
 
-**Codex 和 Claude Code** 的接入步骤见 [Agent 集成](QUICKSTART.md#path-b-agent-integration)。
-**Limo** 真机部署请结合 [Robot Pack 指南](docs/ROBOT_PACKS.md)和
-[Harness 候选的现场验收记录](https://github.com/ros-claw/rosclaw/pull/796)核对支持状态。
+从源码安装并运行 MuJoCo 示例时，请在虚拟环境中安装 `.[sim]`。
+
+**Codex 和 Claude Code** 可安装 [ROSClaw Harness 插件](plugins/rosclaw-harness/README.md)操作机器人，
+或通过[项目级集成](QUICKSTART.md#path-b-agent-integration)访问仿真示例。
+**Limo** 的配置与验收边界见 [Robot Pack 指南](docs/ROBOT_PACKS.md)。
 
 ---
 

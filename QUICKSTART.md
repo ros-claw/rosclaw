@@ -15,6 +15,10 @@ rosclaw demo run ur5e-reach
 rosclaw explain latest
 ```
 
+When installing from this checkout instead of using the pinned installer,
+install the simulator explicitly with `python -m pip install '.[sim]'` in
+your virtual environment.
+
 The receipt should show `Execution mode: SIMULATION`, `Final state: COMPLETED`,
 and `TASK_VERIFIED`. ROS is optional for this demo. To use a specific Git
 revision or diagnose an install, see [INSTALL.md](INSTALL.md).
@@ -40,8 +44,8 @@ available ROSClaw demos. The project catalog offers `list_product_demos`,
 
 If the host lists no ROSClaw tools, check project trust, the executable path in
 its config, and the MCP probe output. Run the probe from the environment used
-to start the host. The [Harness candidate](https://github.com/ros-claw/rosclaw/pull/796)
-provides a separate local plugin with a focused action catalog.
+to start the host. For robot operation, the [ROSClaw Harness plugin](plugins/rosclaw-harness/README.md)
+provides the action, approval, and receipt tools in Codex and Claude Code.
 
 ---
 

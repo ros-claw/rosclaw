@@ -445,6 +445,17 @@ class FirstbootDoctor:
             ]
 
     def _check_sandbox(self) -> list[CheckResult]:
+        if importlib.util.find_spec("mujoco") is None:
+            return [
+                CheckResult(
+                    "runtime.sandbox",
+                    "Sandbox physics",
+                    CheckStatus.SKIP,
+                    False,
+                    "Optional simulation dependencies are absent",
+                    "Install the simulation extra with pip install 'rosclaw[sim]'.",
+                )
+            ]
         sandbox = None
         try:
             from rosclaw.sandbox.sandbox_api import Sandbox
@@ -462,7 +473,7 @@ class FirstbootDoctor:
                     "runtime.sandbox",
                     "Sandbox physics",
                     CheckStatus.PASS,
-                    True,
+                    False,
                     f"MuJoCo model loaded: {sandbox.model_path}",
                 )
             ]
@@ -472,9 +483,9 @@ class FirstbootDoctor:
                     "runtime.sandbox",
                     "Sandbox physics",
                     CheckStatus.FAIL,
-                    True,
+                    False,
                     str(exc),
-                    "Install MuJoCo and verify the packaged sim_ur5e model.",
+                    "Install the simulation extra and verify the packaged sim_ur5e model.",
                 )
             ]
         finally:
@@ -645,6 +656,10 @@ class FirstbootDoctor:
         ]
 
     def _check_mujoco(self) -> list[CheckResult]:
+        if importlib.util.find_spec("mujoco") is None:
+            return [
+                CheckResult("optional.mujoco", "MuJoCo", CheckStatus.SKIP, False, "not installed")
+            ]
         try:
             import mujoco
 
@@ -653,19 +668,19 @@ class FirstbootDoctor:
                     "optional.mujoco",
                     "MuJoCo",
                     CheckStatus.PASS,
-                    True,
+                    False,
                     mujoco.__version__,
                 )
             ]
-        except ImportError:
+        except ImportError as exc:
             return [
                 CheckResult(
                     "optional.mujoco",
                     "MuJoCo",
                     CheckStatus.FAIL,
-                    True,
-                    "not installed",
-                    "pip install mujoco",
+                    False,
+                    str(exc),
+                    "Reinstall the simulation extra for this Python environment.",
                 )
             ]
 

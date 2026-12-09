@@ -39,6 +39,15 @@ SOCKET="${ROSCLAW_HOME}/run/rosclawd.sock"
 "${CLI}" app install ros-claw/realsense-inspect --json >"${WORKSPACE}/app-install.json"
 "${CLI}" app validate realsense-inspect --json >"${WORKSPACE}/app-validate.json"
 "${CLI}" firstboot --yes --profile offline --no-telemetry >/dev/null
+"${WORKSPACE}/venv/bin/python" - <<'PY'
+from importlib.util import find_spec
+
+for module in ("mujoco", "mujoco_menagerie", "imageio_ffmpeg", "OpenGL"):
+    assert find_spec(module) is None, f"Default install unexpectedly includes {module}"
+PY
+for wheel in "${WORKSPACE}"/dist/*.whl; do
+  uv pip install --python "${WORKSPACE}/venv/bin/python" "${wheel}[sim]"
+done
 "${CLI}" demo run ur5e-reach --json >"${WORKSPACE}/receipt.json"
 "${CLI}" explain latest --json >"${WORKSPACE}/explanation.json"
 

@@ -128,3 +128,16 @@ def test_invalid_demo_configuration_creates_no_run(tmp_path, parameters) -> None
         run_demo("ur5e-reach", home=tmp_path, **parameters)
 
     assert not (tmp_path / "runs").exists()
+
+
+def test_default_install_does_not_require_the_simulation_stack() -> None:
+    import tomllib
+    from pathlib import Path
+
+    from packaging.requirements import Requirement
+
+    path = Path(__file__).resolve().parents[2] / "pyproject.toml"
+    project = tomllib.loads(path.read_text(encoding="utf-8"))["project"]
+    simulation = {"mujoco", "mujoco-menagerie", "imageio", "imageio-ffmpeg", "scipy"}
+    assert not simulation.intersection(Requirement(req).name for req in project["dependencies"])
+    assert simulation <= {Requirement(req).name for req in project["optional-dependencies"]["sim"]}
