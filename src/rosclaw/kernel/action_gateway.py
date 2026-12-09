@@ -84,6 +84,15 @@ class ActionGateway:
         with self._lock:
             return self._receipts.get(action_id)
 
+    def request_executor_cancel(self, action: ActionEnvelope) -> bool:
+        """Request cancellation only from the executor currently handling this action."""
+        with self._lock:
+            if action.action_id not in self._inflight or action.action_id in self._receipts:
+                return False
+            executor = self._executors.get((action.capability_id, action.execution_mode))
+        cancel = getattr(executor, "request_cancel", None)
+        return callable(cancel) and cancel(action.action_id) is True
+
     def discard_receipt(self, action_id: str) -> bool:
         """Discard one terminal in-memory receipt after external retention."""
 

@@ -1346,6 +1346,57 @@ def test_queue_rejection_does_not_evict_retained_action_evidence(
         daemon.stop()
 
 
+def test_owner_cancel_reports_request_before_active_action_is_terminal(tmp_path: Path) -> None:
+    running = threading.Event()
+    release = threading.Event()
+    requested = []
+    action = _shadow_action(action_id="action-active-cancel")
+    owner = PeerCredentials(pid=101, uid=os.geteuid(), gid=os.getegid())
+    outsider = PeerCredentials(pid=102, uid=os.geteuid() + 1, gid=os.getegid())
+
+    class Executor:
+        def __call__(self, envelope: ActionEnvelope) -> ActionExecutionResult:
+            running.set()
+            assert release.wait(3.0)
+            return ActionExecutionResult(
+                final_state=ActionState.CANCELLED,
+                evidence_level=EvidenceLevel.REQUESTED,
+            )
+
+        def request_cancel(self, action_id: str) -> bool:
+            requested.append(action_id)
+            return action_id == action.action_id
+
+    runtime = _runtime()
+    runtime.action_gateway.register_executor(action.capability_id, ExecutionMode.SHADOW, Executor())
+    database = tmp_path / "ledger.sqlite3"
+    key = tmp_path / "ledger.key"
+    with DaemonLedger(database, key_path=key) as ledger:
+        service = DaemonControlPlane(runtime=runtime, ledger=ledger)
+        service.start()
+        try:
+            service.request_action(action, owner)
+            assert running.wait(2.0)
+            with pytest.raises(ControlPlaneError) as denied:
+                service.cancel_action(action.action_id, outsider)
+            assert denied.value.code == "ACTION_OWNERSHIP_MISMATCH"
+            pending = service.cancel_action(action.action_id, owner)
+            assert pending["cancel_requested"] is True
+            assert pending["cancelled"] is False
+            assert pending["state"] == "RUNNING"
+            assert service.cancel_action(action.action_id, owner) == pending
+            assert requested == [action.action_id]
+            assert service.get_action_status(action.action_id, owner)["cancel_requested"] is True
+        finally:
+            release.set()
+            service.close()
+        restored = service._load_persisted_job(action.action_id)
+
+    assert restored is not None
+    assert restored.to_dict()["cancel_requested"] is True
+    assert restored.to_dict()["final_state"] == "CANCELLED"
+
+
 def test_real_action_history_fails_closed_instead_of_reusing_action_ids(
     tmp_path: Path,
 ) -> None:

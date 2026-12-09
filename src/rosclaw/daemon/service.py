@@ -88,6 +88,7 @@ class _ActionJob:
     last_lease_renewed_at: datetime | None = None
     session_lost: bool = False
     terminal_override: tuple[ActionState, str, str] | None = None
+    cancel_requested: bool = False
     stop_requested: bool = False
     stop_receipt: dict[str, Any] | None = None
     stop_completed: threading.Event = field(default_factory=threading.Event)
@@ -108,6 +109,7 @@ class _ActionJob:
             "submitted_at": _iso(self.submitted_at),
             "started_at": _iso(self.started_at),
             "finished_at": _iso(self.finished_at),
+            "cancel_requested": self.cancel_requested,
             "session_id": self.action.session_id,
             "orphan_policy": self.action.orphan_policy.value,
             "action_lease": {
@@ -1626,7 +1628,7 @@ class DaemonControlPlane:
         action_id: str,
         peer: PeerCredentials | None = None,
     ) -> dict[str, Any]:
-        """Cancel only work that has not started; never claim an active robot stopped."""
+        """Cancel queued work or request a scoped cancellation from an active executor."""
 
         with self._lock:
             job = self._jobs.get(action_id) or self._load_persisted_job(action_id)
@@ -1673,6 +1675,34 @@ class DaemonControlPlane:
                     "state": job.state,
                     "receipt": job.receipt,
                 }
+            if job.state == "RUNNING" and job.terminal_override is None:
+                if not job.cancel_requested and self.runtime.action_gateway.request_executor_cancel(
+                    job.action
+                ):
+                    job.cancel_requested = True
+                    if self.ledger is not None:
+                        try:
+                            self.ledger.append(
+                                "ACTION_CANCEL_REQUESTED",
+                                entity_kind="ACTION",
+                                entity_id=action_id,
+                                payload={},
+                            )
+                        except Exception as exc:  # noqa: BLE001
+                            self._mark_ledger_failure_locked(exc)
+                            raise ControlPlaneError(
+                                "LEDGER_UNAVAILABLE",
+                                "rosclawd could not record the active cancellation request.",
+                            ) from exc
+                if job.cancel_requested:
+                    return {
+                        "action_id": action_id,
+                        "cancel_requested": True,
+                        "cancelled": False,
+                        "state": job.state,
+                        "physical_stop_observed": False,
+                        "message": "Cancellation requested. Read the terminal receipt for evidence.",
+                    }
             return {
                 "action_id": action_id,
                 "cancelled": False,
@@ -1928,12 +1958,26 @@ class DaemonControlPlane:
             receipt_payload = receipt.to_dict()
         with self._lock:
             overridden = job.terminal_override is not None
+            unverified_cancel = (
+                job.cancel_requested
+                and action.execution_mode is ExecutionMode.REAL
+                and receipt_payload.get("final_state") not in {"COMPLETED", "CANCELLED"}
+            )
         if overridden:
             self._stop_overridden_action(job)
+        elif unverified_cancel:
+            stop = self._request_safety_stop(
+                f"action {action.action_id} active cancellation could not be verified"
+            )
+            receipt_payload.setdefault("verification_result", {})["emergency_stop"] = stop
         with self._lock:
             if job.terminal_override is not None:
                 receipt_payload = self._apply_terminal_override(job, receipt_payload)
-            job.state = "FINISHED"
+            job.state = (
+                "CANCELLED"
+                if job.cancel_requested and receipt_payload.get("final_state") == "CANCELLED"
+                else "FINISHED"
+            )
             job.finished_at = utc_now()
             job.receipt = receipt_payload
             try:
@@ -2014,6 +2058,37 @@ class DaemonControlPlane:
             self._terminalize_queued_override(job)
         for job in running:
             self._stop_overridden_action(job)
+        self._report_worker_supervision()
+
+    def _report_worker_supervision(self) -> None:
+        get_driver = getattr(self.runtime, "get_driver", None)
+        if not callable(get_driver):
+            return
+        with self._lock:
+            if (
+                not self._running
+                or self._closed
+                or self._ledger_write_failed
+                or self._supervision_state is not SupervisionState.ARMED
+                or bool(getattr(self.runtime, "emergency_stop_latched", False))
+            ):
+                return
+            for job in self._jobs.values():
+                action = job.action
+                checked_at = time.monotonic()
+                if (
+                    action.execution_mode is not ExecutionMode.REAL
+                    or job.state != "RUNNING"
+                    or job.terminal_override is not None
+                    or job.cancel_requested
+                    or job.session_lost
+                    or checked_at >= job.lease_expires_monotonic
+                    or (action.deadline_at is not None and utc_now() >= action.deadline_at)
+                ):
+                    continue
+                report = getattr(get_driver(action.capability_id), "report_action_supervision", None)
+                if callable(report):
+                    report(action.action_id, checked_at)
 
     def _handle_lost_session(self, session: AgentSession) -> None:
         try:
@@ -2398,6 +2473,11 @@ class DaemonControlPlane:
                     event.payload.get("started_at"),
                     "started_at",
                 )
+                continue
+            if event.event_type == "ACTION_CANCEL_REQUESTED":
+                if job.state != "RUNNING" or job.cancel_requested:
+                    raise LedgerIntegrityError("persisted action has an invalid cancel request")
+                job.cancel_requested = True
                 continue
             if event.event_type == "ACTION_TERMINAL":
                 scheduler_state = event.payload.get("scheduler_state")

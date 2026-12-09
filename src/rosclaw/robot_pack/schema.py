@@ -180,6 +180,7 @@ class CapabilityContract(_StrictModel):
     adapter_component_id: str
     adapter_tools_any_of: list[str] = Field(min_length=1)
     execution_modes: list[Literal["REAL", "SHADOW", "SIMULATION", "FIXTURE"]] = Field(min_length=1)
+    active_cancel_protocol: Literal["limo.move_base.cancel.v1"] | None = None
     required_evidence: Literal[
         "REQUESTED",
         "DISPATCH_CONFIRMED",
