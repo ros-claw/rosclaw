@@ -559,6 +559,46 @@ async def test_stdio_owner_renews_confirmed_action_without_model_polls_and_close
             daemon.stop()
 
 
+def test_expiry_during_operator_admission_prevents_dispatch(tmp_path, monkeypatch):
+    from rosclaw.daemon import service as service_module
+
+    runtime = _runtime()
+    dispatched = []
+
+    def execute(action):
+        dispatched.append(action.action_id)
+        return _executor(action)
+
+    runtime.action_gateway.register_executor("rh56.finger.move", ExecutionMode.REAL, execute)
+    with DaemonLedger(tmp_path / "ledger.sqlite3", key_path=tmp_path / "ledger.key") as ledger:
+        service = DaemonControlPlane(runtime=runtime, ledger=ledger)
+        daemon = RosclawDaemon(service=service, socket_path=tmp_path / "d.sock")
+        daemon.start()
+        client = DaemonClient(socket_path=daemon.socket_path)
+        try:
+            identity = make_identity(tmp_path / "operator")
+            register_identity(client, identity)
+            action = _action("expired-during-operator-admission")
+            proposal = client.create_operator_proposal(action, display={}, ttl_sec=5)["proposal"]
+            expire_at = datetime.fromisoformat(proposal["expires_at"])
+            issue = service._issue_permit_after_operator_decision
+
+            def expire_before_issuing(*args, **kwargs):
+                monkeypatch.setattr(service_module, "utc_now", lambda: expire_at + timedelta(seconds=1))
+                return issue(*args, **kwargs)
+
+            monkeypatch.setattr(service, "_issue_permit_after_operator_decision", expire_before_issuing)
+            with pytest.raises(DaemonRequestError) as error:
+                decide_via_proof(client, proposal["request_id"], identity)
+            assert error.value.code == "PROPOSAL_EXPIRED"
+            with pytest.raises(DaemonRequestError) as missing:
+                client.get_action_status(action.action_id)
+            assert missing.value.code == "ACTION_NOT_FOUND"
+            assert dispatched == []
+        finally:
+            daemon.stop()
+
+
 def test_proposal_audit_failure_revokes_permit_and_prevents_dispatch(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
