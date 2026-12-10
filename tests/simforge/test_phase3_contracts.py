@@ -1,13 +1,19 @@
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import stat
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
+from rosclaw.contracts.operator.decision import sign_b64
 from rosclaw.simforge.attestation import create_simforge_signing_key_pair
+from rosclaw.simforge.champion_registry import SimulationChampionRegistry
 from rosclaw.simforge.contact_push_activation import activate_canary_and_rollback
 from rosclaw.simforge.contact_push_arena import evaluate_contact_push_arena
 from rosclaw.simforge.contact_push_evaluation import (
@@ -64,6 +70,7 @@ from rosclaw.simforge.proof import (
     ModuleProof,
     ProofBundle,
 )
+from rosclaw.simforge.release_approval import SimulationReleaseEvidence
 from rosclaw.simforge.seed_ledger import SeedLedger
 from rosclaw.simforge.tasks.contact_push_v3 import (
     CONTACT_PUSH_BODY_HASH,
@@ -611,6 +618,14 @@ def test_contact_push_arena_executes_failure_to_hidden_holdout(tmp_path: Path) -
         min_stress_worlds=20,
     )
     stress = _verified_stress(causal.candidate_learned.candidate_hash, worlds=20)
+    stress_signer = tmp_path / "qualification-stress-private.pem"
+    stress_key = tmp_path / "qualification-stress-public.pem"
+    create_simforge_signing_key_pair(
+        private_key_path=stress_signer, public_key_path=stress_key, source_checkout=_CHECKOUT
+    )
+    summary = _stress_summary(causal.candidate_learned.candidate_hash, shard_worlds=250)
+    summary["attestation"] = sign_contact_push_stress(summary, private_key_path=stress_signer)
+    stress_fixture = json.dumps(summary).encode()
     proof_bundle, statistical = build_contact_push_pre_activation_proofs(
         flywheel=flywheel,
         causal_loop=causal,
@@ -628,7 +643,7 @@ def test_contact_push_arena_executes_failure_to_hidden_holdout(tmp_path: Path) -
         holdout=evaluation.holdout,
         proof_bundle=proof_bundle,
         stress=stress,
-        stress_attestation_hash="sha256:" + "2" * 64,
+        stress_attestation_hash="sha256:" + hashlib.sha256(stress_fixture).hexdigest(),
         counterexample_regression=evaluation.counterexample,
         same_seed_retry_passed=causal.same_seed_retry_passed,
         memory_attempts_saved=causal.memory_attempts_saved,
@@ -649,8 +664,13 @@ def test_contact_push_arena_executes_failure_to_hidden_holdout(tmp_path: Path) -
         holdout_pairs=5,
         counterexample_pairs=2,
         root_seed=20260723,
+        holdout_signing_key_path=tmp_path / "evaluation" / "holdout-signing.key",
+        holdout_public_key=evaluation.holdout_public_key,
     )
     regression_stress = _verified_stress(regression.candidate_hash, worlds=20)
+    summary = _stress_summary(regression.candidate_hash, shard_worlds=250)
+    summary["attestation"] = sign_contact_push_stress(summary, private_key_path=stress_signer)
+    regression_stress_fixture = json.dumps(summary).encode()
     regression_proofs, _regression_statistical = build_contact_push_pre_activation_proofs(
         flywheel=flywheel,
         causal_loop=causal,
@@ -669,13 +689,169 @@ def test_contact_push_arena_executes_failure_to_hidden_holdout(tmp_path: Path) -
         holdout=regression_evaluation.holdout,
         proof_bundle=regression_proofs,
         stress=regression_stress,
-        stress_attestation_hash="sha256:" + "3" * 64,
+        stress_attestation_hash="sha256:" + hashlib.sha256(regression_stress_fixture).hexdigest(),
         counterexample_regression=regression_evaluation.counterexample,
         same_seed_retry_passed=causal.same_seed_retry_passed,
         memory_attempts_saved=causal.memory_attempts_saved,
         know_invalid_candidates_reduced=causal.know_ablation.invalid_candidates_reduced,
         know_safety_override_count=causal.know_ablation.safety_override_admitted,
     )
+
+    reviewer = Ed25519PrivateKey.generate()
+    reviewer_pem = reviewer.public_key().public_bytes(
+        serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo
+    ).decode()
+    release_root = tmp_path / "release-registry"
+    registry = SimulationChampionRegistry(
+        root=release_root, source_checkout=_CHECKOUT,
+        reviewer_public_key=reviewer_pem, holdout_public_key=evaluation.holdout_public_key,
+        stress_public_key_path=stress_key,
+    )
+    champion = causal.candidate_learned
+    champion_evidence = SimulationReleaseEvidence(
+        holdout=evaluation.signed_holdout,
+        validation=evaluation.validation.aggregate_dict(),
+        proof=proof_bundle.to_dict(),
+        stress=stress_fixture,
+    )
+    activate = {
+        "candidate": champion, "promotion": promotion,
+        "body_snapshot_hash": CONTACT_PUSH_BODY_HASH,
+        "evidence": champion_evidence,
+    }
+    request = registry.activation_request(candidate=champion, promotion=promotion)
+    approval = sign_b64(reviewer, request.signing_payload())
+    with pytest.raises(PermissionError, match="approval"):
+        registry.activate(**activate)
+    with pytest.raises(PermissionError, match="approval"):
+        registry.activate(
+            **activate, approval=sign_b64(
+                Ed25519PrivateKey.generate(), request.signing_payload()
+            )
+        )
+    with pytest.raises(PermissionError, match="complete"):
+        incomplete = replace(promotion, causal_gate=())
+        incomplete_request = registry.activation_request(candidate=champion, promotion=incomplete)
+        registry.activate(
+            **{**activate, "promotion": incomplete},
+            approval=sign_b64(reviewer, incomplete_request.signing_payload()),
+        )
+    with pytest.raises(PermissionError, match="holdout"):
+        mixed = replace(champion_evidence, holdout=regression_evaluation.signed_holdout)
+        registry.activate(**{**activate, "evidence": mixed}, approval=approval)
+    with pytest.raises(PermissionError, match="attachments"):
+        registry.activate(**{**activate, "evidence": None}, approval=approval)
+    with pytest.raises(PermissionError, match="attachments"):
+        missing_stress = replace(champion_evidence, stress=b"")
+        registry.activate(**{**activate, "evidence": missing_stress}, approval=approval)
+    with pytest.raises(PermissionError, match="signed stress"):
+        wrong_stress = replace(champion_evidence, stress=regression_stress_fixture)
+        wrong_promotion = replace(
+            promotion, stress_attestation_hash="sha256:" + hashlib.sha256(wrong_stress.stress).hexdigest()
+        )
+        wrong_request = registry.activation_request(candidate=champion, promotion=wrong_promotion)
+        registry.activate(
+            **{**activate, "evidence": wrong_stress, "promotion": wrong_promotion},
+            approval=sign_b64(reviewer, wrong_request.signing_payload()),
+        )
+    coordinates = {"task_id": CONTACT_PUSH_TASK_ID, "body_snapshot_hash": CONTACT_PUSH_BODY_HASH}
+    assert registry.status(**coordinates)["runtime_generation"] == 0
+
+    other_registry = SimulationChampionRegistry(
+        root=tmp_path / "other-release", source_checkout=_CHECKOUT,
+        reviewer_public_key=reviewer_pem, holdout_public_key=evaluation.holdout_public_key,
+        stress_public_key_path=stress_key,
+    )
+    with pytest.raises(PermissionError, match="approval"):
+        other_registry.activate(**activate, approval=approval)
+    with pytest.raises(PermissionError, match="holdout"):
+        incompatible = replace(evaluation.signed_holdout, environment_hash="sha256:" + "0" * 64)
+        invalid_evidence = replace(champion_evidence, holdout=incompatible)
+        registry.activate(**{**activate, "evidence": invalid_evidence}, approval=approval)
+
+    first = registry.activate(**activate, approval=approval)
+    assert first.release_approval is not None
+    assert first.release_approval["signature_b64"] == approval
+    with pytest.raises(PermissionError):
+        SimulationChampionRegistry(root=release_root, source_checkout=_CHECKOUT, rehearsal=True)
+    with pytest.raises(PermissionError, match="different"):
+        SimulationChampionRegistry(
+            root=tmp_path / "non-independent", source_checkout=_CHECKOUT,
+            reviewer_public_key=reviewer_pem,
+            holdout_public_key=base64.b64encode(reviewer.public_key().public_bytes_raw()).decode(),
+            stress_public_key_path=stress_key,
+        )
+
+    regression_evidence = SimulationReleaseEvidence(
+        holdout=regression_evaluation.signed_holdout,
+        validation=regression_evaluation.validation.aggregate_dict(),
+        proof=regression_proofs.to_dict(),
+        stress=regression_stress_fixture,
+    )
+    promote_regression = {
+        "candidate": regression, "promotion": regression_promotion,
+        "evidence": regression_evidence, "body_snapshot_hash": CONTACT_PUSH_BODY_HASH,
+    }
+    second_request = registry.activation_request(candidate=regression, promotion=regression_promotion)
+    with pytest.raises(PermissionError, match="approval"):
+        registry.activate(**promote_regression, approval=approval)
+    second = registry.activate(
+        **promote_regression, approval=sign_b64(reviewer, second_request.signing_payload())
+    )
+    scenario = generate_contact_push_scenarios(
+        ledger=SeedLedger(task_id=CONTACT_PUSH_TASK_ID, secret=bytes(range(32))),
+        partition=Partition.STRESS,
+        count=1,
+        root_seed=20260723,
+    )[0]
+    episode = registry.run_active_episode(**coordinates, scenario=scenario)
+    assert episode.candidate_hash == second.new_candidate_hash
+    assert episode.runtime_generation == second.runtime_generation
+    assert episode.physics_executed and episode.strict_replay
+
+    reason = "simulation release rollback rehearsal"
+    rollback_request = registry.rollback_request(reason=reason)
+    with pytest.raises(PermissionError, match="approval"):
+        registry.rollback(**coordinates, reason=reason)
+    rollback_approval = sign_b64(reviewer, rollback_request.signing_payload())
+    with pytest.raises(PermissionError, match="approval"):
+        registry.rollback(**coordinates, reason="different reason", approval=rollback_approval)
+    files = {
+        path: path.read_bytes()
+        for kind in ("receipts", "evidence")
+        for path in (release_root / kind).glob("*.json")
+    }
+    state_path = release_root / "registry.json"
+    initial_state = state_path.read_bytes()
+    damaged = json.loads(initial_state)
+    damaged["champions"][first.new_candidate_hash]["environment_hash"] = "sha256:" + "0" * 64
+    state_path.write_text(json.dumps(damaged), encoding="utf-8")
+    with pytest.raises(PermissionError, match="incompatible"):
+        registry.rollback(**coordinates, reason=reason, approval=rollback_approval)
+    state_path.write_bytes(initial_state)
+    assert registry.status(**coordinates)["runtime_generation"] == second.runtime_generation
+    rolled_back = registry.rollback(**coordinates, reason=reason, approval=rollback_approval)
+    assert rolled_back.from_candidate_hash == second.new_candidate_hash
+    assert rolled_back.to_candidate_hash == first.new_candidate_hash
+    reopened = SimulationChampionRegistry(
+        root=release_root, source_checkout=_CHECKOUT,
+        reviewer_public_key=reviewer_pem, holdout_public_key=evaluation.holdout_public_key,
+        stress_public_key_path=stress_key,
+        create=False,
+    )
+    assert reopened.resolve(**coordinates) == champion
+    assert reopened.verify_ledger()
+    after = reopened.run_active_episode(**coordinates, scenario=scenario)
+    assert after.candidate_hash == first.new_candidate_hash
+    assert after.runtime_generation == rolled_back.runtime_generation
+    assert after.physics_executed and after.strict_replay
+    assert reopened.receipt(episode.receipt_hash) == episode.to_dict()
+    assert all(path.read_bytes() == data for path, data in files.items())
+    with pytest.raises(PermissionError, match="approval"):
+        reopened.activate(
+            **promote_regression, approval=sign_b64(reviewer, second_request.signing_payload())
+        )
+
     activation = activate_canary_and_rollback(
         champion=causal.candidate_learned,
         champion_promotion=promotion,
@@ -720,15 +896,7 @@ def test_contact_push_arena_executes_failure_to_hidden_holdout(tmp_path: Path) -
     )
 
 
-def test_contact_push_stress_requires_pinned_signature(tmp_path: Path) -> None:
-    private_key = tmp_path / "stress-private.pem"
-    public_key = tmp_path / "stress-public.pem"
-    create_simforge_signing_key_pair(
-        private_key_path=private_key,
-        public_key_path=public_key,
-        source_checkout=_CHECKOUT,
-    )
-    candidate_hash = "sha256:" + "a" * 64
+def _stress_summary(candidate_hash: str, *, shard_worlds: int) -> dict:
     shards = [
         {
             "schema_version": "rosclaw.contact_push_mjwarp_shard.v1",
@@ -736,10 +904,10 @@ def test_contact_push_stress_requires_pinned_signature(tmp_path: Path) -> None:
             "candidate_hash": candidate_hash,
             "physical_gpu": str(index),
             "visible_devices": str(index),
-            "worlds": 5,
-            "unique_scenarios": 5,
+            "worlds": shard_worlds,
+            "unique_scenarios": shard_worlds,
             "steps_per_world": 1250,
-            "world_steps": 6250,
+            "world_steps": 1250 * shard_worlds,
             "finite_state": True,
             "critical_backend_disagreements": 0,
             "cpu_force_violations": 0,
@@ -754,9 +922,9 @@ def test_contact_push_stress_requires_pinned_signature(tmp_path: Path) -> None:
         "requested_gpus": ["0", "1", "2", "3"],
         "successful_gpus": ["0", "1", "2", "3"],
         "failures": [],
-        "worlds": 20,
-        "unique_scenarios": 20,
-        "world_steps": 25_000,
+        "worlds": 4 * shard_worlds,
+        "unique_scenarios": 4 * shard_worlds,
+        "world_steps": 5000 * shard_worlds,
         "critical_backend_disagreements": 0,
         "cpu_force_violations": 0,
         "minimum_exact_label_agreement_rate": 1.0,
@@ -764,6 +932,19 @@ def test_contact_push_stress_requires_pinned_signature(tmp_path: Path) -> None:
         "complete": True,
         "shards": shards,
     }
+    return summary
+
+
+def test_contact_push_stress_requires_pinned_signature(tmp_path: Path) -> None:
+    private_key = tmp_path / "stress-private.pem"
+    public_key = tmp_path / "stress-public.pem"
+    create_simforge_signing_key_pair(
+        private_key_path=private_key,
+        public_key_path=public_key,
+        source_checkout=_CHECKOUT,
+    )
+    candidate_hash = "sha256:" + "a" * 64
+    summary = _stress_summary(candidate_hash, shard_worlds=5)
     summary["attestation"] = sign_contact_push_stress(
         summary,
         private_key_path=private_key,

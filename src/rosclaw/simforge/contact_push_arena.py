@@ -105,6 +105,8 @@ def evaluate_contact_push_arena(
     holdout_pairs: int,
     counterexample_pairs: int,
     root_seed: int,
+    holdout_signing_key_path: Path | None = None,
+    holdout_public_key: str | None = None,
 ) -> ContactPushArenaEvaluation:
     """Evaluate Candidate B and reject unsafe Candidate A with actual physics."""
 
@@ -150,8 +152,15 @@ def evaluate_contact_push_arena(
         seed_ledger_manifest_hash=ledger.public_manifest()["manifest_hash"],
         bootstrap_seed=root_seed + 204,
     )
-    signing_key = root / "holdout-signing.key"
-    public_key = create_contact_push_signing_key(signing_key)
+    signing_key = holdout_signing_key_path
+    public_key = holdout_public_key
+    if signing_key is None:
+        if public_key is not None:
+            raise ValueError("an external scorer requires both a signing key and a trust key")
+        signing_key = root / "holdout-signing.key"
+        public_key = create_contact_push_signing_key(signing_key)
+    elif public_key is None:
+        raise ValueError("an external scorer requires a pinned holdout public key")
     signed_holdout = HiddenContactPushEvaluator(
         private_bundle_path=private_bundle,
         signing_key_path=signing_key,

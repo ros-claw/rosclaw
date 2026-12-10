@@ -19,7 +19,11 @@ from rosclaw.simforge.attestation import (
     verify_scale_curve_signature,
 )
 from rosclaw.simforge.evaluation import StressEvidence, _attest_stress_evidence
-from rosclaw.simforge.holdout import HiddenHoldoutService, create_holdout_signing_key
+from rosclaw.simforge.holdout import (
+    HiddenHoldoutService,
+    SignedHoldoutResult,
+    create_holdout_signing_key,
+)
 from rosclaw.simforge.models import Partition, ScenarioDistributionSpec, SimForgeTaskSpec
 from rosclaw.simforge.promotion_v3 import StatisticalGateV3
 from rosclaw.simforge.seed_ledger import SeedLedger
@@ -46,6 +50,8 @@ def dispatch_simforge_argv(argv: list[str]) -> int | None:
         return _generate_scenarios(args)
     if args.command == "key" and args.key_command == "create":
         return _create_key(args)
+    if args.command == "release":
+        return _simulation_release(args)
     if args.command == "evolve" and args.task == "shield-reach":
         return _evolve_shield_reach(args)
     parser.print_help()
@@ -84,7 +90,102 @@ def _parser() -> argparse.ArgumentParser:
     evolve.add_argument("--holdout-pairs", type=int, default=200)
     evolve.add_argument("--search-budget", type=int, default=60)
     evolve.add_argument("--root-seed", type=int, default=20260723)
+    release = commands.add_parser("release", help="Manage a ContactPush simulation release")
+    release.add_argument("--registry", type=Path, required=True)
+    release.add_argument("--reviewer-public-key", type=Path, required=True)
+    release.add_argument("--holdout-public-key", type=Path, required=True)
+    release.add_argument("--stress-public-key", type=Path, required=True)
+    operations = release.add_subparsers(dest="operation", required=True)
+    operations.add_parser("init")
+    operations.add_parser("status")
+    for name in ("prepare-activation", "activate"):
+        action = operations.add_parser(name)
+        action.add_argument("--candidate", type=Path, required=True)
+        action.add_argument("--promotion", type=Path, required=True)
+        action.add_argument("--holdout", type=Path, required=True)
+        action.add_argument("--validation", type=Path, required=True)
+        action.add_argument("--proof", type=Path, required=True)
+        action.add_argument("--stress", type=Path, required=True)
+        if name == "activate":
+            action.add_argument("--approval", type=Path, required=True)
+    for name in ("prepare-rollback", "rollback"):
+        action = operations.add_parser(name)
+        action.add_argument("--reason", required=True)
+        if name == "rollback":
+            action.add_argument("--approval", type=Path, required=True)
     return parser
+
+
+def _simulation_release(args: argparse.Namespace) -> int:
+    from rosclaw.simforge.champion_registry import SimulationChampionRegistry
+    from rosclaw.simforge.contact_push_learning import ContactPushCandidate
+    from rosclaw.simforge.phase3_gate import ContactPushPromotionRecord
+    from rosclaw.simforge.release_approval import SimulationReleaseEvidence
+    from rosclaw.simforge.tasks.contact_push_v3 import CONTACT_PUSH_BODY_HASH, CONTACT_PUSH_TASK_ID
+
+    coordinates = {"task_id": CONTACT_PUSH_TASK_ID, "body_snapshot_hash": CONTACT_PUSH_BODY_HASH}
+    try:
+        registry = SimulationChampionRegistry(
+            root=args.registry,
+            source_checkout=_source_checkout(),
+            reviewer_public_key=_read_release_text(args.reviewer_public_key),
+            holdout_public_key=_read_release_text(args.holdout_public_key),
+            stress_public_key_path=args.stress_public_key,
+            create=args.operation == "init",
+        )
+        if args.operation in {"init", "status"}:
+            value = {**registry.status(**coordinates), "ledger_verified": registry.verify_ledger()}
+        elif args.operation in {"prepare-activation", "activate"}:
+            candidate = ContactPushCandidate.from_dict(_read_json(args.candidate))
+            promotion = ContactPushPromotionRecord.from_dict(_read_json(args.promotion))
+            with args.stress.open("rb") as handle:
+                stress = handle.read(_MAX_CONFIG_BYTES + 1)
+            if len(stress) > _MAX_CONFIG_BYTES:
+                raise ValueError("stress evidence is larger than 32 MiB")
+            evidence = SimulationReleaseEvidence(
+                holdout=SignedHoldoutResult.from_dict(_read_json(args.holdout)),
+                validation=_read_json(args.validation),
+                proof=_read_json(args.proof),
+                stress=stress,
+            )
+            if args.operation == "activate":
+                value = registry.activate(
+                    candidate=candidate,
+                    promotion=promotion,
+                    body_snapshot_hash=CONTACT_PUSH_BODY_HASH,
+                    evidence=evidence,
+                    approval=_read_release_text(args.approval),
+                ).to_dict()
+            else:
+                request = registry.activation_request(
+                    candidate=candidate, promotion=promotion, evidence=evidence
+                )
+                value = _simulation_signing_request(request.to_dict(), request.signing_payload())
+        elif args.operation == "prepare-rollback":
+            request = registry.rollback_request(reason=args.reason)
+            value = _simulation_signing_request(request.to_dict(), request.signing_payload())
+        else:
+            value = registry.rollback(
+                **coordinates, reason=args.reason, approval=_read_release_text(args.approval)
+            ).to_dict()
+    except (OSError, KeyError, TypeError, ValueError, RuntimeError) as exc:
+        raise SystemExit(f"SimForge release error: {exc}") from exc
+    print(json.dumps(value, indent=2, sort_keys=True))
+    return 0
+
+
+def _read_release_text(path: Path) -> str:
+    with path.open("rb") as handle:
+        payload = handle.read(16_385)
+    if len(payload) > 16_384:
+        raise ValueError("simulation release key or signature file exceeds 16 KiB")
+    return payload.decode("ascii").strip()
+
+
+def _simulation_signing_request(request: dict[str, Any], payload: bytes) -> dict[str, Any]:
+    import base64
+
+    return {"request": request, "signing_payload_base64": base64.b64encode(payload).decode("ascii")}
 
 
 def _validate_suite(args: argparse.Namespace) -> int:

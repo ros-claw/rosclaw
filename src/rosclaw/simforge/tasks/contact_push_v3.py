@@ -31,6 +31,19 @@ CONTACT_PUSH_BODY_HASH = (
 )
 
 
+def contact_push_environment_hash() -> str:
+    """Measure the built-in simulation task, candidate interpreter and physics version."""
+    import mujoco
+
+    from rosclaw.simforge import contact_push_learning
+
+    return _hash_json({
+        "task_sha256": _hash_bytes(Path(__file__).read_bytes()),
+        "policy_sha256": _hash_bytes(Path(contact_push_learning.__file__).read_bytes()),
+        "mujoco_version": mujoco.__version__,
+    })
+
+
 class ContactPushStatus(StrEnum):
     SUCCESS = "SUCCESS"
     OVERSHOOT = "OBJECT_OVERSHOT"

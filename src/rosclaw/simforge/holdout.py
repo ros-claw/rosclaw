@@ -44,6 +44,7 @@ class SignedHoldoutResult:
     public_key: str
     signature: str
     schema_version: str = "rosclaw.simforge.holdout_result.v1"
+    environment_hash: str | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.task_id, str) or not 1 <= len(self.task_id) <= 128:
@@ -71,8 +72,14 @@ class SignedHoldoutResult:
             raise ValueError("holdout public key is malformed")
         if not isinstance(self.signature, str) or len(self.signature) > 128:
             raise ValueError("holdout signature is malformed")
-        if self.schema_version != "rosclaw.simforge.holdout_result.v1":
-            raise ValueError("unsupported holdout result schema")
+        if self.schema_version == "rosclaw.simforge.holdout_result.v1":
+            if self.environment_hash is not None:
+                raise ValueError("v1 holdout cannot carry an environment hash")
+        elif (
+            self.schema_version != "rosclaw.simforge.holdout_result.v2"
+            or not _is_sha256(self.environment_hash)
+        ):
+            raise ValueError("unsupported holdout result schema or environment hash")
 
     def signed_payload(self) -> bytes:
         value = {
@@ -87,6 +94,8 @@ class SignedHoldoutResult:
             "human_involvement": asdict(self.human_involvement),
             "public_key": self.public_key,
         }
+        if self.environment_hash is not None:
+            value["environment_hash"] = self.environment_hash
         return json.dumps(value, sort_keys=True, separators=(",", ":")).encode()
 
     def verify(self, *, expected_public_key: str | None = None) -> bool:
@@ -135,6 +144,7 @@ class SignedHoldoutResult:
             "human_involvement": asdict(self.human_involvement),
             "public_key": self.public_key,
             "signature": self.signature,
+            **({"environment_hash": self.environment_hash} if self.environment_hash else {}),
         }
 
     @classmethod
@@ -153,6 +163,7 @@ class SignedHoldoutResult:
             public_key=value["public_key"],
             signature=value["signature"],
             schema_version=value["schema_version"],
+            environment_hash=value.get("environment_hash"),
         )
 
 

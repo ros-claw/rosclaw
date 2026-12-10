@@ -33,6 +33,7 @@ from rosclaw.simforge.tasks.contact_push_v3 import (
     ContactPushResult,
     ContactPushScenario,
     ContactPushStatus,
+    contact_push_environment_hash,
 )
 
 
@@ -267,6 +268,8 @@ def _contact_push_holdout_worker(
             human_involvement=bundle.human_involvement,
             public_key=base64.b64encode(public).decode(),
             signature="",
+            schema_version="rosclaw.simforge.holdout_result.v2",
+            environment_hash=contact_push_environment_hash(),
         )
         signature = base64.b64encode(private_key.sign(unsigned.signed_payload())).decode()
         result = SignedHoldoutResult(**{**unsigned.__dict__, "signature": signature})

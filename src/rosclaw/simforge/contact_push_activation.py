@@ -75,6 +75,7 @@ def activate_canary_and_rollback(
     registry = SimulationChampionRegistry(
         root=registry_root,
         source_checkout=source_checkout,
+        rehearsal=True,
     )
     physics = ContactPushPhysics(trace_stride=50)
     champion_activation = registry.activate(

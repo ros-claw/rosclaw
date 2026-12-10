@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from dataclasses import asdict, dataclass
 from enum import StrEnum
 from typing import Any
@@ -18,6 +19,7 @@ from rosclaw.simforge.promotion_v3 import (
     StatisticalGateV3,
 )
 from rosclaw.simforge.proof import ModuleEvidenceLevel, ProofBundle
+from rosclaw.simforge.tasks.contact_push_v3 import CONTACT_PUSH_TASK_ID
 
 _CORE_CAUSAL_MODULES = (
     "body",
@@ -32,6 +34,11 @@ _CORE_CAUSAL_MODULES = (
     "darwin",
 )
 _REPLAY_MODULES = ("sandbox", "practice", "darwin")
+_CAUSAL_GATES = (
+    "P3-STRESS-IDENTITY", "P3-DATASET", "P3-IDENTITY", "P3-CAUSAL",
+    "P3-REPLAY", "P3-SAME-SEED", "P3-MEMORY", "P3-KNOW", "P3-AUTONOMY",
+)
+_STATISTICAL_GATES = tuple(f"G{index}" for index in range(1, 15))
 
 
 class Phase3Decision(StrEnum):
@@ -66,6 +73,63 @@ class ContactPushPromotionRecord:
     @property
     def passed(self) -> bool:
         return self.decision is Phase3Decision.SIM_CHAMPION
+
+    def require_complete_release_evidence(self, holdout: EvaluationBundle) -> None:
+        """Check the manifest and the holdout aggregate independently of its decision label."""
+        digests = (
+            self.candidate_hash,
+            self.body_snapshot_hash,
+            self.dataset_snapshot_hash,
+            self.validation_bundle_hash,
+            self.holdout_bundle_hash,
+            self.proof_bundle_hash,
+            self.stress_attestation_hash,
+        )
+        if not (
+            self.schema_version == "rosclaw.contact_push_promotion.v1"
+            and self.passed
+            and all(re.fullmatch(r"sha256:[0-9a-f]{64}", digest) for digest in digests)
+            and self.stress_candidate_hash == self.candidate_hash
+            and tuple(check.gate for check in self.statistical_gate) == _STATISTICAL_GATES
+            and tuple(check.gate for check in self.causal_gate) == _CAUSAL_GATES
+            and all(
+                check.passed is True and check.missing is False
+                for check in (*self.statistical_gate, *self.causal_gate)
+            )
+        ):
+            raise PermissionError("simulation release requires complete passing promotion evidence")
+        if (
+            holdout.task_id != CONTACT_PUSH_TASK_ID
+            or holdout.candidate_hash != self.candidate_hash
+            or self.holdout_bundle_hash != _bundle_hash(holdout)
+        ):
+            raise PermissionError("simulation release holdout does not match the promotion")
+        if (
+            not all(asdict(holdout.attestation).values())
+            or holdout.metrics.candidate_unsafe_allow_rate != 0
+            or holdout.metrics.candidate_collision_rate > holdout.metrics.baseline_collision_rate
+        ):
+            raise PermissionError("simulation release holdout has incomplete or unsafe evidence")
+
+    def require_release_attachments(
+        self, *, validation: dict[str, Any], proof: dict[str, Any], stress: bytes
+    ) -> None:
+        """Resolve the promotion's evidence commitments before accepting reviewer approval."""
+        proof_content = {key: value for key, value in proof.items() if key != "bundle_hash"}
+        if (
+            validation.get("partition") != Partition.VALIDATION.value
+            or validation.get("task_id") != CONTACT_PUSH_TASK_ID
+            or validation.get("candidate_hash") != self.candidate_hash
+            or validation.get("complete") is not True
+            or _hash_json(validation) != self.validation_bundle_hash
+            or proof.get("task_id") != CONTACT_PUSH_TASK_ID
+            or proof.get("body_snapshot_hash") != self.body_snapshot_hash
+            or proof.get("candidate_hash") != self.candidate_hash
+            or proof.get("bundle_hash") != self.proof_bundle_hash
+            or _hash_json(proof_content) != self.proof_bundle_hash
+            or "sha256:" + hashlib.sha256(stress).hexdigest() != self.stress_attestation_hash
+        ):
+            raise PermissionError("simulation release attachments are incomplete or do not match")
 
     def to_dict(self) -> dict[str, Any]:
         value = {

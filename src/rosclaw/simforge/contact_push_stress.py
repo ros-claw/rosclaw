@@ -42,7 +42,7 @@ class ContactPushStressAttestation:
     finite_state: bool
     shards_complete: bool
     source_hash: str
-    source_path: Path
+    source_path: Path | None
     public_key_fingerprint: str
     summary_commitment: str
     gate_evidence: StressEvidence = field(repr=False, compare=False)
@@ -58,7 +58,26 @@ class ContactPushStressAttestation:
         minimum_worlds: int = 1000,
     ) -> ContactPushStressAttestation:
         path = summary_path.expanduser().resolve()
-        payload, value = _read_stress_summary(path)
+        payload = _read_stress_summary(path)
+        return cls.from_bytes(
+            payload,
+            expected_candidate_hash=expected_candidate_hash,
+            expected_public_key_path=expected_public_key_path,
+            minimum_worlds=minimum_worlds,
+            source_path=path,
+        )
+
+    @classmethod
+    def from_bytes(
+        cls,
+        payload: bytes,
+        *,
+        expected_candidate_hash: str,
+        expected_public_key_path: Path,
+        minimum_worlds: int = 1000,
+        source_path: Path | None = None,
+    ) -> ContactPushStressAttestation:
+        value = _decode_stress_summary(payload)
         fingerprint = verify_contact_push_stress_signature(
             value,
             expected_public_key_path=expected_public_key_path,
@@ -138,7 +157,7 @@ class ContactPushStressAttestation:
             finite_state=finite,
             shards_complete=complete,
             source_hash=_hash_bytes(payload),
-            source_path=path,
+            source_path=source_path,
             public_key_fingerprint=fingerprint,
             summary_commitment=commitment,
             gate_evidence=gate_evidence,
@@ -158,7 +177,7 @@ class ContactPushStressAttestation:
             "finite_state": self.finite_state,
             "shards_complete": self.shards_complete,
             "source_hash": self.source_hash,
-            "source_path": str(self.source_path),
+            "source_path": str(self.source_path) if self.source_path is not None else None,
             "public_key_fingerprint": self.public_key_fingerprint,
             "summary_commitment": self.summary_commitment,
         }
@@ -275,13 +294,17 @@ def _valid_shard(value: dict[str, Any], *, gpu: str, candidate_hash: str) -> boo
     )
 
 
-def _read_stress_summary(path: Path) -> tuple[bytes, dict[str, Any]]:
+def _read_stress_summary(path: Path) -> bytes:
     if not path.is_file():
         raise FileNotFoundError(path)
     if not 1 <= path.stat().st_size <= _MAX_STRESS_SUMMARY_BYTES:
         raise ValueError("ContactPush stress summary has an invalid size")
     with path.open("rb") as handle:
         payload = handle.read(_MAX_STRESS_SUMMARY_BYTES + 1)
+    return payload
+
+
+def _decode_stress_summary(payload: bytes) -> dict[str, Any]:
     if not 1 <= len(payload) <= _MAX_STRESS_SUMMARY_BYTES:
         raise ValueError("ContactPush stress summary has an invalid size")
     try:
@@ -290,7 +313,7 @@ def _read_stress_summary(path: Path) -> tuple[bytes, dict[str, Any]]:
         raise ValueError("ContactPush stress summary is invalid JSON") from exc
     if not isinstance(value, dict):
         raise ValueError("ContactPush stress summary root must be a mapping")
-    return payload, value
+    return value
 
 
 def _read_bounded_key(path: Path) -> bytes:
@@ -323,6 +346,10 @@ def _load_public_key(payload: bytes) -> Ed25519PublicKey:
     if not isinstance(key, Ed25519PublicKey):
         raise ValueError("ContactPush stress trust key must be Ed25519")
     return key
+
+
+def stress_public_key_fingerprint(path: Path) -> str:
+    return _public_key_fingerprint(_load_public_key(_read_bounded_key(path.expanduser().resolve())))
 
 
 def _public_key_fingerprint(key: Ed25519PublicKey) -> str:

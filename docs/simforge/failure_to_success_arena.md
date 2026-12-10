@@ -31,7 +31,7 @@ A full run performs these steps without human candidate selection:
    valid Ed25519 signature bound to the run trust key.
 9. Require Statistical G1-G14 and the Phase 3 causal gates before producing
    `SIM_CHAMPION`.
-10. Activate the Champion in a body-scoped simulation slot, run an ordinary
+10. Rehearse activation in a body-scoped simulation slot, run an ordinary
     task through that active slot, detect a promoted but regressed Canary,
     freeze it, roll back, and retry successfully.
 
@@ -50,6 +50,59 @@ The level cannot be supplied by a caller. Promotion requires every core
 ContactPush module to reach E3; Sandbox, Practice, and Darwin must reach E5
 before activation. Registry E5 is added only after activation, ordinary use,
 Canary, and rollback have completed.
+
+## Approve a ContactPush simulation release
+
+Create a separate Registry under a trusted release account. Keep the Registry,
+reviewer private key, scorer private key, and hidden inputs outside the
+candidate workspace. Run the scorer on the trusted installation with the
+scorer key and pinned public identity. Keep the full evidence from the
+qualification run available for review.
+
+The release command takes the reviewer public key as Ed25519 PEM and the
+scorer public key as a text file containing its raw 32-byte Ed25519 key in
+base64. Supply the qualification stress runner's Ed25519 public key as PEM.
+Release requests bind the exact Registry, generation, candidate,
+promotion, body, and qualified ContactPush simulation environment.
+
+```bash
+release=(rosclaw simforge release --registry "$registry" \
+  --reviewer-public-key "$reviewer_public_pem" --holdout-public-key "$scorer_public_b64" \
+  --stress-public-key "$stress_public_pem")
+attachments=(--candidate "$candidate_json" --promotion "$promotion_json" \
+  --holdout "$signed_holdout_json" --validation "$validation_aggregate_json" \
+  --proof "$proof_bundle_json" --stress "$stress_summary_json")
+
+"${release[@]}" init
+"${release[@]}" prepare-activation "${attachments[@]}" > activation-request.json
+```
+
+The reviewer checks the request and its underlying evidence, including the
+stress attestation and sample policy. The release CLI verifies that all
+attachments match the reviewed promotion and directly verifies the signatures
+for the independent Holdout and four-GPU stress results. After approval, use
+OpenSSL 3 with the reviewer's private key.
+
+```bash
+jq -r .signing_payload_base64 activation-request.json | base64 -d > activation-request.bin
+openssl pkeyutl -sign -rawin -inkey "$reviewer_private_pem" \
+  -in activation-request.bin | base64 -w0 > approval.b64
+```
+
+Return the signature to the release account. A Registry change after
+preparation requires a new signature.
+
+```bash
+"${release[@]}" activate "${attachments[@]}" --approval approval.b64
+"${release[@]}" status
+"${release[@]}" prepare-rollback --reason "simulation regression" > rollback-request.json
+# Review and sign rollback-request.json through the same procedure.
+"${release[@]}" rollback --reason "simulation regression" --approval rollback-approval.b64
+```
+
+The release Registry keeps prior evidence and episode receipts after rollback.
+The old Arena Registry remains available for Canary rehearsals. Simulation
+release artifacts grant authority only inside the ContactPush simulator.
 
 ## Run the flagship workflow
 
