@@ -130,3 +130,103 @@ def test_memory_exact_receipt_checks_provenance_and_scope(tmp_path):
     assert facade.retrieve_action_receipt(History(), **query)["status"] == "FACT_INTEGRITY_ERROR"
     row["scope_id"] = "site-b"
     assert facade.retrieve_action_receipt(History(), **query)["status"] == "FACT_SCOPE_MISMATCH"
+
+
+@pytest.mark.parametrize(
+    "live_body, live_revision, historical_domain, expected",
+    [
+        ("limo-fixture", "body-old", "SHADOW", "MATCH"),
+        ("limo-fixture", "body-current", "SHADOW", "BODY_REVISION_MISMATCH"),
+        ("limo-fixture", "body-old", "SIMULATION", "DOMAIN_MISMATCH"),
+        ("other-limo", "body-old", "SHADOW", "BODY_MISMATCH"),
+        ("limo-fixture", "", "SHADOW", "REVISION_UNKNOWN"),
+    ],
+)
+def test_body_expert_compares_historical_receipt_to_fresh_state(
+    tmp_path, live_body, live_revision, historical_domain, expected
+):
+    from rosclaw.memory.runtime_retrieval.facade import build_retrieval_facade
+
+    database = tmp_path / "state" / "ledger.sqlite3"
+    with DaemonLedger(database) as ledger:
+        ledger.append(
+            "ACTION_TERMINAL",
+            entity_kind="ACTION",
+            entity_id="compare-action",
+            payload={"receipt": {
+                "action_id": "compare-action",
+                "body_id": "limo-fixture",
+                "body_snapshot_hash": "body-old",
+                "evidence_domain": historical_domain,
+                "usable_for_real_execution": True,
+            }},
+        )
+    outbox = CollectFacts()
+    stage_daemon_receipts(database, scope_id="scope-a", outbox=outbox)
+
+    class HistoricalStore:
+        def read_receipt_facts(self, filters):
+            return [
+                row for row in outbox.rows.values()
+                if all(row.get(key) == value for key, value in filters.items())
+            ]
+
+    report = build_retrieval_facade().compare_body_history(
+        HistoricalStore(),
+        trusted_scope_id="scope-a",
+        body_id="limo-fixture",
+        action_id="compare-action",
+        evidence_domain=historical_domain,
+        live_body_state={"body_id": live_body, "body_snapshot_hash": live_revision,
+                         "evidence_domain": "SHADOW"},
+    )
+    assert report["status"] == "FOUND"
+    assert report["compatibility"] == expected
+    assert report["current_body_state"]["body_snapshot_hash"] == live_revision
+    assert report["historical_body_state"]["body_snapshot_hash"] == "body-old"
+    assert report["historical_body_state"]["usable_for_real_execution"] is False
+
+
+def test_body_comparison_cli_leaves_live_ros_observation_domain_unknown(monkeypatch, capsys):
+    import json
+
+    from rosclaw.daemon.client import DaemonClient
+    from rosclaw.entrypoint import _dispatch
+    from rosclaw.memory.seekdb_client import SeekDBSQLStore
+    from rosclaw.storage.outbox import _canonical_sha256
+
+    monkeypatch.setenv("ROSCLAW_MEMORY_SCOPE", "site-a")
+    monkeypatch.setenv("ROSCLAW_MEMORY_SEEKDB_URL", "seekdb://fixture")
+    row = {
+        "scope_id": "site-a", "body_id": "limo-fixture", "action_id": "history-1",
+        "evidence_domain": "HARDWARE", "id": "fixture-id",
+        "source_sequence": 1, "recorded_at": "2026-12-10T00:00:00Z",
+        "receipt": {
+            "body_id": "limo-fixture", "action_id": "history-1",
+            "body_snapshot_hash": "revision-1", "evidence_domain": "HARDWARE",
+        },
+    }
+    row["content_hash"] = _canonical_sha256(row)
+    monkeypatch.setattr(SeekDBSQLStore, "read_receipt_facts", lambda *_: [row])
+    monkeypatch.setattr(
+        DaemonClient, "get_capability_inventory",
+        lambda _: {
+            "inventory_owner": "rosclawd",
+            "daemon_instance_id": "daemon_fixture",
+            "body": {"configured": True, "instance_id": "limo-fixture",
+                     "body_snapshot_hash": "revision-1"},
+            "observation": {"state": "live", "source": "ros:simulation"},
+        },
+    )
+    monkeypatch.setattr("sys.argv", [
+        "rosclaw", "memory", "action-receipt", "history-1", "--body", "limo-fixture",
+        "--domain", "HARDWARE", "--compare-current-body",
+    ])
+    assert _dispatch([
+        "memory", "action-receipt", "history-1", "--body", "limo-fixture",
+        "--domain", "HARDWARE", "--compare-current-body",
+    ]) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["compatibility"] == "DOMAIN_UNKNOWN"
+    assert report["current_body_state"]["evidence_domain"] is None
+    assert report["historical_body_state"]["evidence_domain"] == "HARDWARE"

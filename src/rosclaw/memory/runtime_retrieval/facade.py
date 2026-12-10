@@ -135,6 +135,67 @@ class MemoryRetrievalFacade:
             "value": receipt,
         }
 
+    def compare_body_history(
+        self,
+        store: ReceiptFactReader,
+        *,
+        trusted_scope_id: str,
+        body_id: str,
+        action_id: str,
+        evidence_domain: EvidenceDomain,
+        live_body_state: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Compare authenticated historical evidence with a separately read Body identity."""
+        history = self.retrieve_action_receipt(
+            store,
+            trusted_scope_id=trusted_scope_id,
+            body_id=body_id,
+            action_id=action_id,
+            evidence_domain=evidence_domain,
+        )
+        result = {
+            "schema_version": "rosclaw.memory-body-history.v1",
+            "expert": "body",
+            "status": history["status"],
+            "current_body_state": live_body_state,
+            "historical_body_state": None,
+            "compatibility": "HISTORY_UNAVAILABLE",
+        }
+        if history["status"] != "FOUND":
+            return result
+
+        receipt = history["value"]
+        revision = receipt.get("body_snapshot_hash")
+        active_revision = live_body_state.get("body_snapshot_hash")
+        active_domain = live_body_state.get("evidence_domain")
+        if not live_body_state.get("body_id"):
+            compatibility = "CURRENT_BODY_UNAVAILABLE"
+        elif live_body_state["body_id"] != body_id:
+            compatibility = "BODY_MISMATCH"
+        elif not isinstance(revision, str) or not revision or not active_revision:
+            compatibility = "REVISION_UNKNOWN"
+        elif revision != active_revision:
+            compatibility = "BODY_REVISION_MISMATCH"
+        elif not active_domain:
+            compatibility = "DOMAIN_UNKNOWN"
+        elif active_domain != history["evidence_domain"]:
+            compatibility = "DOMAIN_MISMATCH"
+        else:
+            compatibility = "MATCH"
+        return {
+            **result,
+            "compatibility": compatibility,
+            "historical_body_state": {
+                "body_id": body_id,
+                "body_snapshot_hash": revision if isinstance(revision, str) else None,
+                "action_id": action_id,
+                "evidence_domain": history["evidence_domain"],
+                "recorded_at": history["recorded_at"],
+                "evidence": history["evidence"],
+                "usable_for_real_execution": False,
+            },
+        }
+
     def retrieve(
         self,
         query: MemoryQuery,

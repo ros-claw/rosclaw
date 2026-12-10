@@ -454,6 +454,20 @@ tool catalog supported by that snapshot.
 
 ---
 
+## Compare historical actions with the current Body
+
+With the trusted SeekDB history connection configured, the same exact receipt
+lookup can compare a historical Body snapshot with the daemon's current
+inventory.
+
+```bash
+rosclaw memory action-receipt ACTION_ID --body ROBOT_INSTANCE --domain SHADOW --compare-current-body
+```
+
+The response retains both revisions and the historical evidence reference.
+An unknown live evidence domain is reported explicitly. Historical results
+remain available when the current Body cannot be read.
+
 ## Persist Practice to SeekDB
 
 Use SQLite for local development or a MySQL-compatible DSN for a real

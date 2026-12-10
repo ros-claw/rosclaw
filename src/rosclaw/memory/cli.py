@@ -714,6 +714,7 @@ def _add_backend_arguments(p: Any) -> None:
 def cmd_memory_action_receipt(args: argparse.Namespace) -> int:
     from pymysql import Error as SQLError
 
+    from rosclaw.daemon.client import DaemonClient, DaemonClientError
     from rosclaw.memory.seekdb_client import SeekDBSQLStore
 
     scope = os.environ.get("ROSCLAW_MEMORY_SCOPE")
@@ -725,13 +726,39 @@ def cmd_memory_action_receipt(args: argparse.Namespace) -> int:
     store = None
     try:
         store = SeekDBSQLStore(url, pool_size=1, connect_timeout=2, read_timeout=2)
-        result = build_retrieval_facade().retrieve_action_receipt(
-            store,
-            trusted_scope_id=scope,
-            body_id=args.body,
-            action_id=args.action_id,
-            evidence_domain=args.domain,
-        )
+        facade = build_retrieval_facade()
+        query = {
+            "trusted_scope_id": scope,
+            "body_id": args.body,
+            "action_id": args.action_id,
+            "evidence_domain": args.domain,
+        }
+        if getattr(args, "compare_current_body", False):
+            # The domain comes from the daemon's observation route. A historical
+            # query never supplies the identity or revision of the current Body.
+            live: dict[str, Any] = {}
+            try:
+                inventory = DaemonClient(timeout_sec=2).get_capability_inventory()
+                body = inventory["body"]
+                observation = inventory["observation"]
+                # Sense explicitly labels live observations as UNKNOWN execution
+                # mode, including simulated ROS sources. Only replay tags its domain.
+                domain = "REPLAY" if observation["state"] == "replay" else None
+                if inventory.get("inventory_owner") == "rosclawd" and body.get("configured"):
+                    live = {
+                        "body_id": body.get("instance_id"),
+                        "body_snapshot_hash": body.get("body_snapshot_hash"),
+                        "evidence_domain": domain,
+                        "observation_state": observation["state"],
+                        "age_ms": observation.get("age_ms"),
+                        "source": observation.get("source"),
+                        "daemon_instance_id": inventory.get("daemon_instance_id"),
+                    }
+            except (DaemonClientError, OSError, KeyError, TypeError):
+                live = {}
+            result = facade.compare_body_history(store, live_body_state=live, **query)
+        else:
+            result = facade.retrieve_action_receipt(store, **query)
     except ValueError:
         result = {"status": "HISTORY_QUERY_INVALID"}
     except (SQLError, OSError):
@@ -764,6 +791,10 @@ def register_memory_v2_commands(memory_subparsers: Any) -> None:
     p.add_argument("action_id")
     p.add_argument("--body", required=True)
     p.add_argument("--domain", choices=list(EvidenceDomain), required=True)
+    p.add_argument(
+        "--compare-current-body", action="store_true",
+        help="Compare the receipt's body revision with the current daemon inventory",
+    )
     p.set_defaults(v2_handler=cmd_memory_action_receipt)
 
     p = memory_subparsers.add_parser("verify", help="Verify all memories are traceable (v2)")
