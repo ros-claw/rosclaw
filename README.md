@@ -84,6 +84,14 @@ make historical SeekDB action receipts available to coding agents by exact actio
 
 ---
 
+### Upgrade with an existing Native installation
+
+Stop the legacy Native session writer, then export the transcripts before upgrading. The archive preserves the original JSONL and its SHA-256 manifest. Keep it private because transcripts may contain sensitive conversation data.
+
+```bash
+rosclaw migrate export-native-sessions --output ./rosclaw-native-transcripts.zip
+```
+
 ## What is ROSClaw?
 
 ROSClaw is the **Physical AI Runtime for Embodied Agents**: a bidirectional

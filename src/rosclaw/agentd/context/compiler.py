@@ -46,6 +46,12 @@ from rosclaw.contracts.agent.context import (
     TeamBinding,
     TruncationEvent,
 )
+from rosclaw.contracts.agent.context import (
+    CompilationError as CompilationError,
+)
+from rosclaw.contracts.agent.context import (
+    StaleSourceError as StaleSourceError,
+)
 from rosclaw.contracts.agent.mission import MissionSessionV1
 from rosclaw.contracts.agent.task_graph import TaskGraphV1
 from rosclaw.contracts.common import content_hash, new_id
@@ -64,14 +70,6 @@ _MEMORY_ADMITTED = frozenset(
     {EvidenceClass.MEASURED, EvidenceClass.VERIFIED_RECEIPT, EvidenceClass.CURATED}
 )
 _PERMISSION_RANK = {"granted": 3, "operator_only": 2, "unknown": 1, "denied": 0}
-
-
-class CompilationError(Exception):
-    """A trusted source is missing/invalid; the compile must not ship."""
-
-
-class StaleSourceError(CompilationError):
-    """A source exists but is older than the mission requires."""
 
 
 def wrap_untrusted(message: ConversationMessage) -> str:

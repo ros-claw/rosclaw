@@ -16,6 +16,8 @@ from datetime import datetime
 from enum import StrEnum
 from typing import Protocol
 
+from rosclaw.contracts.agent.context import CapabilityInfo as CapabilityInfo
+
 
 class EvidenceClass(StrEnum):
     MEASURED = "measured"
@@ -50,16 +52,6 @@ class SelfFacts:
     observed_at: datetime
     health: str = "OK"
     summary: str = ""
-
-
-@dataclass(frozen=True)
-class CapabilityInfo:
-    name: str
-    kind: str = "tool"  # tool | skill | provider
-    summary: str = ""
-    schema_ref: str | None = None
-    permission: str = "granted"  # granted | operator_only | denied | unknown
-    priority: int = 0  # deterministic context-selection priority, never a permission bypass
 
 
 @dataclass(frozen=True)

@@ -8,11 +8,30 @@ revision they were produced from.
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import Any, Literal
 
 from pydantic import Field
 
 from rosclaw.contracts.common import ContractModel
+
+
+class CompilationError(Exception):
+    """A trusted source is missing/invalid; the compile must not ship."""
+
+
+class StaleSourceError(CompilationError):
+    """A source exists but is older than the mission requires."""
+
+
+@dataclass(frozen=True)
+class CapabilityInfo:
+    name: str
+    kind: str = "tool"  # tool | skill | provider
+    summary: str = ""
+    schema_ref: str | None = None
+    permission: str = "granted"  # granted | operator_only | denied | unknown
+    priority: int = 0  # deterministic context-selection priority, never a permission bypass
 
 
 class LayerRef(ContractModel):

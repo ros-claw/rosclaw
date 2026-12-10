@@ -4,10 +4,10 @@ import json
 from dataclasses import replace
 from datetime import UTC, datetime
 
-from rosclaw.agentd.context.sources import CapabilityInfo
 from rosclaw.connectors.ros.diagnosis import diagnose
 from rosclaw.connectors.ros.intelligence import RosSystemModel
 from rosclaw.connectors.ros.resolver import resolve_capabilities
+from rosclaw.contracts.agent.context import CapabilityInfo
 from rosclaw.contracts.common import content_hash
 
 

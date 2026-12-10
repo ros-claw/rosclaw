@@ -8,8 +8,8 @@ import json
 from dataclasses import replace
 from datetime import datetime
 
-from rosclaw.agentd.context.compiler import CompilationError, StaleSourceError
 from rosclaw.connectors.ros.engineering import RosEngineeringCaseV1, summarize_case
+from rosclaw.contracts.agent.context import CompilationError, StaleSourceError
 from rosclaw.contracts.common import content_hash
 
 

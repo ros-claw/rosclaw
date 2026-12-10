@@ -36,6 +36,11 @@ def _dispatch(argv: list[str]) -> int:
     if root is not None:
         return root
 
+    if argv[:1] == ["migrate"]:
+        from rosclaw.native_archive import dispatch_migration_argv
+
+        return dispatch_migration_argv(argv)
+
     if argv[:2] == ["mcp", "serve"]:
         from rosclaw.mcp.server import main as serve_mcp
 

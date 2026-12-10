@@ -148,3 +148,23 @@ def test_ros_update_invalidates_cached_case_before_next_context_compile(change):
             model.seal()
     assert "engineering_case_ros_snapshot_changed" in compiler.staleness_reasons(bundle)
     assert sources.extra["ros_engineering_case"].case_hash == case.case_hash
+
+
+def test_ros_context_adapters_import_without_native_agent():
+    import subprocess
+    import sys
+
+    probe = """
+import importlib.abc
+import sys
+
+class BlockNativeAgent(importlib.abc.MetaPathFinder):
+    def find_spec(self, fullname, path, target=None):
+        if fullname == "rosclaw.agentd" or fullname.startswith("rosclaw.agentd."):
+            raise ImportError(f"Native Agent unavailable: {fullname}")
+
+sys.meta_path.insert(0, BlockNativeAgent())
+from rosclaw.connectors.ros.context.compiler import compile_agent_summary
+from rosclaw.connectors.ros.engineering.context import augment_engineering_sources
+"""
+    subprocess.run([sys.executable, "-c", probe], check=True)

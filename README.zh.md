@@ -72,6 +72,14 @@ rosclaw explain latest
 
 ---
 
+### 从旧版 Native 安装升级
+
+关闭旧版 Native 会话写入进程，再导出会话。归档保留原始 JSONL 和 SHA-256 清单。请妥善保存归档，其中可能包含对话中的私密信息。
+
+```bash
+rosclaw migrate export-native-sessions --output ./rosclaw-native-transcripts.zip
+```
+
 ## ROSClaw 是什么？
 
 ROSClaw 是**面向具身智能体的 Physical AI Runtime**：连接智能与物理世界的双向运行时。它向下把意图变成受控行动，向上把经过验证的实践变成可复用经验。它与 Agent Framework、ROS 2 协作；Native Agent 是一种可选的上层智能入口。

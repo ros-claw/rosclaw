@@ -53,6 +53,7 @@ DOMAIN_GROUPS: dict[str, list[str]] = {
     "hub": ["skill", "app", "hub", "provider", "lerobot"],
     "dev": [
         "logs", "events", "trace", "db", "sandbox", "runtime", "test", "demo",
+        "migrate",
         "feedback",
     ],
     "setup": ["init", "firstboot", "setup", "config", "profile"],
@@ -77,6 +78,7 @@ COMMAND_REGISTRY: dict[str, tuple[str, str]] = {
     "daemon": ("safety", "rosclawd control plane inspection"),
     "release verify": ("safety", "Verify a release bundle offline"),
     "evidence verify": ("safety", "Verify an acceptance evidence pack"),
+    "migrate export-native-sessions": ("compatibility", "Archive legacy Native transcripts"),
     "commands --json": ("core", "Machine-readable command registry"),
 }
 
