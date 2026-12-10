@@ -18,10 +18,9 @@ Claude Code, OpenClaw, and other agent frameworks that read project guidance.
 
 ## Tool policy
 
-The ROSClaw MCP server exposes 22 read-only, body-context,
-simulation, validation, guarded-action, and emergency tools. It exposes no raw
-hardware primitive and gives the Agent no authority to approve its own REAL
-request.
+The harness plugin exposes 11 tools. Use its live `tools/list` for the active
+catalog. The compatibility profile also exposes body context, simulation and
+validation tools. REAL actions require independent operator confirmation.
 
 | Tool | Safety level | Purpose |
 |------|--------------|---------|
@@ -39,9 +38,12 @@ request.
 | `validate_body_action` | S0 | Validate proposed body-level action |
 | `get_calibration_status` | S0 | Calibration status for body components |
 | `get_runtime_status` | S0 | rosclawd health and privilege-boundary status |
-| `request_action` | S3 | Submit a guarded SHADOW or REAL action to rosclawd |
+| `request_action` | S3 | Submit a SHADOW action to rosclawd |
+| `request_guarded_action` | S3 | Request exact REAL action and operator confirmation |
 | `get_action_status` | S0 | Read daemon queue state and terminal receipt |
-| `cancel_action` | S3 | Cancel queued work; active motion requires E-Stop |
+| `get_approval_status` | S0 | Read an owned approval request |
+| `cancel_approval` | S3 | Withdraw an owned pending approval |
+| `cancel_action` | S3 | Cancel queued work or request cancellation from a supported executor |
 | `get_product_status` | S0 | Canonical release and evidence boundary |
 | `list_product_demos` | S0 | Official evidence-bearing simulation demos |
 | `run_product_demo` | S1 | Run an official simulation and persist its receipt |
@@ -91,8 +93,8 @@ request.
   not make a shell/DDS/vendor command an approved execution path.
 - Prefer fixture, mock, simulation, read-only, dry-run, or temporary
   `ROSCLAW_HOME` workflows for validation.
-- Submit SHADOW or REAL work only through the MCP `request_action` tool backed
-  by `rosclawd`. REAL requires an immutable body snapshot, a daemon-issued
+- Submit SHADOW work with `request_action` and exact REAL work with
+  `request_guarded_action`. REAL requires an immutable body snapshot, a daemon-issued
   capability- and action-intent-bound permit, and a verified REAL executor. If
   any are unavailable, refuse the action and explain the missing prerequisite.
 - Never instantiate `Runtime`, register a driver/executor, or open ROS, DDS,
@@ -116,7 +118,7 @@ robot transport, executor, serial device, or vendor SDK directly.
 - Policy: `rosclaw_rh56_reference`
 - Bodies: `inspire_rh56_left`, `inspire_rh56_right`
 - Modes: proposal-only, SHADOW, single-step REAL
-- REAL is submitted only through MCP `request_action`.
+- Submit exact REAL requests through MCP `request_guarded_action`.
 
 ### Safety
 
@@ -146,5 +148,5 @@ Practice evidence, MCP, and agent-framework workflows.
 - Read-only engineering: `ros inspect-system`, `ros diagnose`, `ros resolve`, `ros context`, `ros mission plan` through the pinned CLI. Use a temporary ROSCLAW_HOME for smoke tests.
 - Optional canonical MCP extension: `ROSCLAW_ROS_EXPERT=1` adds four read-only composite tools; it grants no ROS write access.
 - Keep source/time/hash/completeness visible. Historical snapshots are not live state. Graph inference does not replace Body/e-URDF truth.
-- Physical actions still require rosclawd request_action. A synthetic coverage mask or successful action is not mission verification.
+- Physical actions require `request_guarded_action` through rosclawd. Verify mission results from observed evidence.
 - Native DDS fixture acceptance is not Nav2/Gazebo cleaning acceptance. Actual Native single-input Gazebo cleaning has SIMULATION acceptance. Same-model A/B and hardware gates remain unaccepted; see docs/reports/ros-expert-harness/FINAL_IMPLEMENTATION_REPORT.md.

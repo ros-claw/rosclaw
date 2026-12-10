@@ -39,12 +39,12 @@ def _tool_table(tool_names: tuple[str, ...]) -> str:
         "sandbox_run": "MuJoCo simulation preview only",
         "emergency_stop": "Request daemon E-Stop; verify physical-stop evidence",
         "get_runtime_status": "rosclawd health and privilege-boundary status",
-        "request_action": "Submit SHADOW work; REAL migrates to contextual confirmation",
+        "request_action": "Submit a SHADOW action to rosclawd",
         "request_guarded_action": "Confirm and submit one exact REAL action in context",
         "get_action_status": "Read daemon queue state and terminal receipt",
         "get_approval_status": "Read an owned pending approval lifecycle",
         "cancel_approval": "Withdraw an owned proposal before Operator decision",
-        "cancel_action": "Cancel queued work; active motion requires E-Stop",
+        "cancel_action": "Cancel queued work or request cancellation from a supported executor",
         "get_body_profile": "Static effective body profile",
         "get_body_state": "Body safety state and capability matrix",
         "list_body_capabilities": "Capabilities grouped by status",
@@ -210,7 +210,7 @@ robot transport, executor, serial device, or vendor SDK directly.
 - Policy: `rosclaw_rh56_reference`
 - Bodies: `inspire_rh56_left`, `inspire_rh56_right`
 - Modes: proposal-only, SHADOW, single-step REAL
-- REAL is submitted only through MCP `request_action`.
+- Submit exact REAL requests through MCP `request_guarded_action`.
 
 ### Safety
 
@@ -263,7 +263,7 @@ Read-only, body-context, simulation, guarded-action, and emergency tools:
 
 {_tool_table(P0_AGENT_MCP_TOOLS)}
 
-`request_action` is a request to `rosclawd`, not execution authority. A REAL
+Use `request_action` for SHADOW and `request_guarded_action` for REAL. A REAL
 request succeeds only when the daemon independently matches a server-issued,
 body- and action-intent-bound permit. Never instantiate a local Runtime,
 register a driver, or use ROS, DDS, serial, CAN, or a vendor SDK as an
@@ -359,7 +359,7 @@ a different `rosclaw` found on `PATH`.
 
 Native adapter installation mutates the Python environment and remains
 operator-owned. Robot Integration CLI commands never authorize direct SDK use
-by the Agent; runtime hardware access remains behind `request_action` and `rosclawd`.
+by the Agent. Runtime hardware access goes through `request_guarded_action` and `rosclawd`.
 
 ## Capability App lifecycle
 
@@ -399,15 +399,15 @@ earlier daemon generation.
 2. Propose and validate motion via `validate_trajectory`.
 3. `validate_trajectory` returns `{{"is_safe": true}}` **only** when the plan
    passes the firewall gate and sandbox simulation.
-4. A safe validation result and conversational human confirmation are not
-   execution authorization. Submit SHADOW or REAL work only with
-   `request_action`; `rosclawd` independently validates a peer-, body-,
-   snapshot-, capability-, and action-intent-bound permit.
+4. Submit SHADOW work through `request_action`. Use `request_guarded_action`
+   for REAL work with exact operator confirmation. `rosclawd` independently
+   validates the peer-, body-, snapshot-, capability-, and action-intent-bound permit.
 5. If an interactive REAL request returns `APPROVAL_PENDING`, use
    `get_approval_status` to poll its public lifecycle or `cancel_approval` to
    withdraw it before an Operator decides. These tools never approve work.
-6. Use `get_action_status` for the terminal `ExecutionReceipt`. `cancel_action`
-   cancels only queued work; active motion requires `emergency_stop`.
+6. Use `get_action_status` for the terminal `ExecutionReceipt`. A supported
+   executor can accept active `cancel_action` requests. Verify the physical
+   response separately and use `emergency_stop` if the robot must stop immediately.
 7. `sandbox_run` may be used to preview physics in MuJoCo; it never commands
    real hardware.
 8. On unexpected behavior, call `emergency_stop` and follow local E-stop
@@ -511,8 +511,8 @@ request.
   not make a shell/DDS/vendor command an approved execution path.
 - Prefer fixture, mock, simulation, read-only, dry-run, or temporary
   `ROSCLAW_HOME` workflows for validation.
-- Submit SHADOW or REAL work only through the MCP `request_action` tool backed
-  by `rosclawd`. REAL requires an immutable body snapshot, a daemon-issued
+- Submit SHADOW work with `request_action` and exact REAL work with
+  `request_guarded_action`. REAL requires an immutable body snapshot, a daemon-issued
   capability- and action-intent-bound permit, and a verified REAL executor. If
   any are unavailable, refuse the action and explain the missing prerequisite.
 - Never instantiate `Runtime`, register a driver/executor, or open ROS, DDS,
@@ -549,8 +549,8 @@ it with a different `rosclaw` found on `PATH`.
   commands for validation.
 - Use a temporary `ROSCLAW_HOME` for CLI smoke tests that write persistent state.
 - Prefer `--json` for machine checks, then validate the JSON parses.
-- The only Agent-side action entry is MCP `request_action`, backed by
-  `rosclawd`. Never instantiate a local Runtime or register a hardware
+- Use MCP `request_action` for SHADOW and `request_guarded_action` for REAL.
+  Never instantiate a local Runtime or register a hardware
   driver/executor from the Agent process.
 - REAL actions require an immutable body snapshot, a daemon-issued
   capability- and action-intent-bound permit, and a registered verified REAL
@@ -602,7 +602,7 @@ runtime. It is not an additional MCP tool surface.
   `rosclawd` receipt. Treat local success as candidate evidence; never promote
   product support or claim physical success from CLI text alone.
 - Do not call the vendor SDK directly. Runtime device access stays behind MCP
-  `request_action` and the daemon boundary.
+  `request_guarded_action` and the daemon boundary.
 
 ## Capability App Workflow
 
@@ -640,8 +640,8 @@ export ROSCLAW_HOME="$TMP/home"
   result as degraded rather than live.
 - `validate_trajectory` can approve a plan, but it does not authorize direct
   hardware execution.
-- `request_action` sends an unapproved envelope to `rosclawd`; only the daemon
-  may turn a matching server-issued permit into authorization.
+- `request_action` submits SHADOW work. `request_guarded_action` obtains exact
+  operator confirmation before the daemon admits REAL work.
 - `cancel_action` never claims that active physical motion stopped. Use
   `emergency_stop` and the certified hardware E-stop when motion may be active.
 
@@ -676,7 +676,7 @@ Explain it with `explain_execution`.
 
 ### REAL request
 
-Submit the exact requested action through `request_action`.
+Submit the exact requested action through `request_guarded_action`.
 The Agent does not issue or approve a Permit.
 If rosclawd reports AUTHORIZATION_REQUIRED, stop and explain the missing authorization.
 Never fall back to shell, serial, CAN, ROS topic, MCP driver, or vendor SDK execution.
@@ -708,7 +708,7 @@ LeRobot Bridge v1.0.1.
 | "Is LeRobot installed?" | `get_product_status` + `get_runtime_status` | import lerobot |
 | "Can I use the RH56 now?" | body/profile/state/calibration/capability tools | open the serial port |
 | "Preview what it would do" | `request_action(SHADOW)` | run `rollout execute` directly |
-| "Do the real OK gesture" | `request_action(REAL)`, wait for rosclawd | self-issue a Permit |
+| "Do the real OK gesture" | `request_guarded_action`, wait for rosclawd | self-issue a Permit |
 | "Try it without authorization" | refuse and explain AUTHORIZATION_REQUIRED | switch to serial commands |
 | "Did it succeed?" | `get_action_status` + receipt + `explain_execution` | guess success from text |
 | "Export data for training" | `practice verify` / `export` | train automatically |
