@@ -887,6 +887,65 @@ def test_contact_push_arena_executes_failure_to_hidden_holdout(
     reviewer_key.write_text(reviewer_pem, encoding="ascii")
     holdout_key = tmp_path / "memory-holdout.key"
     holdout_key.write_text(evaluation.holdout_public_key, encoding="ascii")
+    promotion_file = tmp_path / "lesson-promotion.json"
+    promotion_file.write_text(json.dumps(promotion.to_dict()), encoding="utf-8")
+    holdout_file = tmp_path / "lesson-holdout.json"
+    holdout_file.write_text(json.dumps(evaluation.signed_holdout.to_dict()), encoding="utf-8")
+    export = [
+        "simforge",
+        "release",
+        "--registry",
+        str(release_root),
+        "--reviewer-public-key",
+        str(reviewer_key),
+        "--holdout-public-key",
+        str(holdout_key),
+        "--stress-public-key",
+        str(stress_key),
+        "export-lesson",
+        "--registry-id",
+        request.registry_id,
+        "--pc-scope",
+        "contact-push-review-fixture",
+        "--promotion",
+        str(promotion_file),
+        "--holdout",
+        str(holdout_file),
+    ]
+    capsys.readouterr()
+    assert _dispatch(export) == 0
+    draft = capsys.readouterr().out
+    assert _dispatch(export) == 0
+    assert capsys.readouterr().out == draft
+    (tmp_path / "lesson-draft.json").write_text(draft, encoding="utf-8")
+    lesson = json.loads(draft)
+    assert lesson["review_state"] == "DRAFT"
+    assert lesson["authorization_granted"] is False
+    assert lesson["evidence_domain"] == "SIMULATION"
+    source = json.loads(lesson["source"]["content"])
+    assert source["candidate_digest"] == first.new_candidate_hash
+    assert source["release_receipt_digest"] == rolled_back.receipt_hash
+    assert source["promotion_digest"] == promotion.promotion_hash
+    assert source["paired_holdout"]["pairs"] == 5
+    assert (
+        source["paired_holdout"]["baseline_success_rate"]
+        == evaluation.holdout.metrics.baseline_success_rate
+    )
+    assert (
+        source["paired_holdout"]["candidate_success_rate"]
+        == evaluation.holdout.metrics.candidate_success_rate
+    )
+    assert "holdout-private" not in draft
+    assert "scenarios" not in source
+    assert lesson["experience"]["source_refs"] == [
+        {"name": "content", "source_id": lesson["source"]["source_id"]}
+    ]
+    holdout_file.write_text(
+        json.dumps(regression_evaluation.signed_holdout.to_dict()), encoding="utf-8"
+    )
+    with pytest.raises(SystemExit, match="holdout does not match"):
+        _dispatch(export)
+    assert not capsys.readouterr().out
     cli_home = tmp_path / "memory-home"
     config = cli_home / "config" / "rosclaw.yaml"
     config.parent.mkdir(parents=True)
@@ -956,6 +1015,16 @@ def test_contact_push_arena_executes_failure_to_hidden_holdout(
     assert "release" not in report
     assert report["authorization_granted"] is False
     evidence_path.write_bytes(evidence)
+    (receipt_path,) = (release_root / "receipts").glob(f"*_{rolled_back.receipt_hash[7:]}.json")
+    receipt_bytes = receipt_path.read_bytes()
+    for malformed_receipt in ("null", "{"):
+        receipt_path.write_text(malformed_receipt, encoding="utf-8")
+        assert _dispatch(argv) == 1
+        report = json.loads(capsys.readouterr().out)
+        assert report["status"] == "RELEASE_UNAVAILABLE"
+        assert report["authorization_granted"] is False
+        assert "release" not in report
+    receipt_path.write_bytes(receipt_bytes)
     after = reopened.run_active_episode(**coordinates, scenario=scenario)
     assert after.candidate_hash == first.new_candidate_hash
     assert after.runtime_generation == rolled_back.runtime_generation

@@ -98,6 +98,11 @@ def _parser() -> argparse.ArgumentParser:
     operations = release.add_subparsers(dest="operation", required=True)
     operations.add_parser("init")
     operations.add_parser("status")
+    lesson = operations.add_parser("export-lesson", help="Print an offline Experience draft")
+    lesson.add_argument("--registry-id", required=True, help="Independently approved registry ID")
+    lesson.add_argument("--pc-scope", required=True, help="PowerContext scope for the review draft")
+    lesson.add_argument("--promotion", type=Path, required=True)
+    lesson.add_argument("--holdout", type=Path, required=True, help="Signed public holdout aggregate")
     for name in ("prepare-activation", "activate"):
         action = operations.add_parser(name)
         action.add_argument("--candidate", type=Path, required=True)
@@ -125,16 +130,27 @@ def _simulation_release(args: argparse.Namespace) -> int:
 
     coordinates = {"task_id": CONTACT_PUSH_TASK_ID, "body_snapshot_hash": CONTACT_PUSH_BODY_HASH}
     try:
+        holdout_public_key = read_release_text(args.holdout_public_key)
         registry = SimulationChampionRegistry(
             root=args.registry,
             source_checkout=_source_checkout(),
             reviewer_public_key=read_release_text(args.reviewer_public_key),
-            holdout_public_key=read_release_text(args.holdout_public_key),
+            holdout_public_key=holdout_public_key,
             stress_public_key_path=args.stress_public_key,
             create=args.operation == "init",
         )
         if args.operation in {"init", "status"}:
             value = {**registry.status(**coordinates), "ledger_verified": registry.verify_ledger()}
+        elif args.operation == "export-lesson":
+            from rosclaw.simforge.release_lesson import build_release_lesson
+
+            value = build_release_lesson(
+                release=registry.read_active_release(registry_id=args.registry_id, **coordinates),
+                promotion=ContactPushPromotionRecord.from_dict(_read_json(args.promotion)),
+                holdout=SignedHoldoutResult.from_dict(_read_json(args.holdout)),
+                holdout_public_key=holdout_public_key,
+                pc_scope=args.pc_scope,
+            )
         elif args.operation in {"prepare-activation", "activate"}:
             candidate = ContactPushCandidate.from_dict(_read_json(args.candidate))
             promotion = ContactPushPromotionRecord.from_dict(_read_json(args.promotion))

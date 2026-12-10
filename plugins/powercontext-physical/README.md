@@ -34,3 +34,29 @@ action ID in `query`, optionally setting `filters.body_id` and
 Expand the original receipt through `rosclaw memory action-receipt` using the
 printed identity in a trusted operator environment. Dispatch and authority
 stay with `rosclawd`.
+
+## Review a ContactPush simulation lesson
+
+Export a local draft from the current signed SimForge release. Use the registry
+ID from the independently reviewed release request and the matching promotion
+and public holdout aggregate used for that release.
+
+```sh
+rosclaw simforge release \
+  --registry "$REGISTRY" --reviewer-public-key "$REVIEWER_PUBLIC_KEY" \
+  --holdout-public-key "$HOLDOUT_PUBLIC_KEY" --stress-public-key "$STRESS_PUBLIC_KEY" \
+  export-lesson --registry-id "$REGISTRY_ID" --pc-scope "$REVIEW_SCOPE" \
+  --promotion "$PROMOTION_JSON" --holdout "$SIGNED_HOLDOUT_JSON" > contact-push-lesson.json
+```
+
+The export contains the exact simulation body, signed release receipt,
+promotion and holdout digests, and paired outcome aggregates. It writes JSON
+to standard output and requires only local files. A reviewer can check the
+evidence and decide whether to submit it to a PowerContext Scope.
+
+For submission, send the `source` object to PowerContext 1.6.2's
+`POST /v1/sources/content` as an authorized contributor. Use the returned
+`source` reference in the draft's `experience.source_refs` and submit the
+`experience` object to `POST /v1/experience/propose`. This creates a pending
+Experience Candidate for PowerContext review. ROSClaw's independent simulation
+release approval remains the authority for the active ContactPush version.

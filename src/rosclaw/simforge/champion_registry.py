@@ -772,6 +772,8 @@ class SimulationChampionRegistry:
         # Older rehearsal stores use a shortened hash in their filenames.
         for path in (*root.glob(f"*_{digest}.json"), *root.glob(f"*_{digest[:24]}.json")):
             value = json.loads(path.read_text(encoding="utf-8"))
+            if not isinstance(value, dict):
+                raise RuntimeError("Registry receipt must contain a JSON object")
             claimed_hash = value.pop("receipt_hash", None)
             if claimed_hash == receipt_hash:
                 if _hash_json(value) != receipt_hash:
