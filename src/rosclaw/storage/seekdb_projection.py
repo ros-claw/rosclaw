@@ -9,7 +9,7 @@ Transition architecture::
         → SeekDB Projection  (native vector/BM25/hybrid retrieval index)
 
 The projection can be rebuilt from the local store. Each local mutation queues
-separately and updates the same remote memory record.
+a notification to reconcile the affected memory ID from the local store.
 """
 
 from __future__ import annotations
@@ -27,38 +27,81 @@ PROJECTION_TARGET = "seekdb_projection"
 
 
 class MemoryRetrievalProjectionCommitter:
-    """Outbox committer that upserts memory records into native SeekDB.
+    """Outbox committer for the rebuildable native SeekDB collection.
 
     Implements the ``save_to_seekdb`` / ``save_to_seekdb_batch`` protocol used
     by :class:`rosclaw.storage.outbox.OutboxWorker`.
     """
 
-    def __init__(self, store: Any):
+    def __init__(self, store: Any, *, source_store: Any | None = None):
         self._store = store
+        self._source_store = source_store
 
     def save_to_seekdb(self, payload: dict[str, Any]) -> None:
-        record = dict(payload)
-        record.pop("idempotency_key", None)
-        self._store.connect()
-        self._store.insert(PROJECTION_TABLE, record)
-        self._store.refresh_index(PROJECTION_TABLE)
+        if self._source_store is None:
+            record = {key: value for key, value in payload.items() if key != "idempotency_key"}
+            self._store.connect()
+            if record.get("status") == "deleted":
+                self._store.delete(PROJECTION_TABLE, str(record["id"]))
+            else:
+                self._store.insert(PROJECTION_TABLE, record)
+            self._store.refresh_index(PROJECTION_TABLE)
+            return
+        self.save_to_seekdb_batch([payload])
 
     def save_to_seekdb_batch(self, payloads: list[dict[str, Any]]) -> None:
-        records = []
+        records: dict[str, dict[str, Any]] = {}
         for payload in payloads:
             record = dict(payload)
             record.pop("idempotency_key", None)
-            records.append(record)
+            memory_id = record.get("id")
+            if not memory_id:
+                raise ValueError("memory projection notification has no ID")
+            records[str(memory_id)] = record
         self._store.connect()
-        self._store.insert_many(PROJECTION_TABLE, records)
+        if self._source_store is None:
+            self._write(records, list(records))
+            return
+
+        memory_ids = list(records)
+        for _ in range(3):
+            canonical = self._source_records(memory_ids)
+            self._write(canonical, memory_ids)
+            if canonical == self._source_records(memory_ids):
+                return
+        raise RuntimeError("canonical memory changed repeatedly during retrieval projection")
+
+    def _source_records(self, memory_ids: list[str]) -> dict[str, dict[str, Any]]:
+        assert self._source_store is not None
+        rows = {}
+        for memory_id in memory_ids:
+            records = self._source_store.query(PROJECTION_TABLE, filters={"id": memory_id}, limit=1)
+            if records:
+                rows[memory_id] = records[0]
+        return rows
+
+    def _write(self, records: dict[str, dict[str, Any]], memory_ids: list[str]) -> None:
+        upserts = {key: row for key, row in records.items() if row.get("status") != "deleted"}
+        for memory_id in memory_ids:
+            if memory_id not in upserts:
+                self._store.delete(PROJECTION_TABLE, memory_id)
+        if upserts:
+            self._store.insert_many(PROJECTION_TABLE, list(upserts.values()))
+        elif memory_ids:
+            self._store.refresh_index(PROJECTION_TABLE)
 
 
 class MemoryRetrievalProjection:
     """Maintains the native SeekDB retrieval projection of memory_items."""
 
-    def __init__(self, store: Any, outbox: Any | None = None):
+    def __init__(self, store: Any, outbox: Any | None = None, *, source_store: Any | None = None):
         self._store = store
         self._outbox = outbox
+        self._committer = (
+            MemoryRetrievalProjectionCommitter(store, source_store=source_store)
+            if source_store is not None
+            else None
+        )
 
     def project(self, item_record: dict[str, Any]) -> None:
         """Project one memory record (post local-commit).
@@ -80,13 +123,19 @@ class MemoryRetrievalProjection:
                 entity_id=str(memory_id),
             )
             return
-        self._store.connect()
-        self._store.insert(PROJECTION_TABLE, item_record)
+        if self._committer is not None:
+            self._committer.save_to_seekdb(item_record)
+        else:
+            self._store.connect()
+            self._store.insert(PROJECTION_TABLE, item_record)
 
     def project_delete(self, memory_id: str) -> None:
         """Remove a memory from the projection (delete sync)."""
-        self._store.connect()
-        self._store.delete(PROJECTION_TABLE, memory_id)
+        if self._outbox is not None or self._committer is not None:
+            self.project({"id": memory_id, "status": "deleted", "updated_at": time.time()})
+        else:
+            self._store.connect()
+            self._store.delete(PROJECTION_TABLE, memory_id)
 
     def status(self, repository: Any | None = None) -> dict[str, Any]:
         """Projection observability (PR-DF-07 §18): watermark + lag.

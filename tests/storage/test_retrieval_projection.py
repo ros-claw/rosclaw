@@ -6,6 +6,21 @@ import time
 import pytest
 
 
+@pytest.fixture()
+def native_projection_store():
+    from rosclaw.memory.seekdb_client import InMemoryStructuredStore
+
+    class NativeProjectionStore(InMemoryStructuredStore):
+        def refresh_index(self, table):
+            pass
+
+        def insert_many(self, table, records):
+            for record in records:
+                self.insert(table, record)
+
+    return NativeProjectionStore()
+
+
 def test_projection_status_reports_lag():
     from rosclaw.memory.repository import MemoryRepository
     from rosclaw.memory.seekdb_client import InMemoryStructuredStore
@@ -95,6 +110,133 @@ def test_target_filtered_worker_drains_only_its_target():
     assert native.count("memory_items") == 1
     # the practice record is untouched for its own worker
     assert outbox.stats()["pending"] == 1
+
+
+def test_legacy_projection_replays_the_latest_committed_state(native_projection_store):
+    from rosclaw.memory.seekdb_client import InMemoryStructuredStore
+    from rosclaw.storage.outbox import OutboxStore, OutboxWorker
+    from rosclaw.storage.seekdb_projection import (
+        PROJECTION_TABLE,
+        PROJECTION_TARGET,
+        MemoryRetrievalProjection,
+        MemoryRetrievalProjectionCommitter,
+    )
+
+    source = InMemoryStructuredStore()
+    native = native_projection_store
+    with_outbox = OutboxStore(":memory:")
+    projection = MemoryRetrievalProjection(native, outbox=with_outbox, source_store=source)
+    worker = OutboxWorker(
+        with_outbox,
+        MemoryRetrievalProjectionCommitter(native, source_store=source),
+        target=PROJECTION_TARGET,
+    )
+    active = {"id": "mem_a", "status": "active", "title": "before", "updated_at": 10}
+    superseded = {**active, "status": "superseded", "updated_at": 20}
+    try:
+        source.insert(PROJECTION_TABLE, superseded)
+        projection.project(superseded)
+        assert worker.flush() == 1
+        projection.project(active)
+        assert worker.flush() == 1
+        assert native.query(PROJECTION_TABLE) == [superseded]
+
+        source.delete(PROJECTION_TABLE, "mem_a")
+        projection.project_delete("mem_a")
+        assert worker.flush() == 1
+        assert native.count(PROJECTION_TABLE) == 0
+    finally:
+        with_outbox.close()
+
+
+def test_runtime_assembles_configured_projection_outbox_without_practice_http(
+    tmp_path, native_projection_store
+):
+    from unittest.mock import patch
+
+    from rosclaw.core.runtime import Runtime, RuntimeConfig
+    from rosclaw.memory.models import MemoryItem
+    from rosclaw.memory.repository import MemoryRepository
+
+    cfg = RuntimeConfig(
+        robot_id="sim_test",
+        seekdb_backend="sqlite",
+        seekdb_path=str(tmp_path / "knowledge.sqlite"),
+        seekdb_http_url=None,
+        storage={
+            "retrieval": {"enabled": True, "path": str(tmp_path / "seekdb")},
+            "outbox": {"enabled": True, "flush_interval_sec": 60},
+        },
+    )
+    rt = Runtime(cfg)
+    native = native_projection_store
+    with patch("rosclaw.storage.seekdb_native.SeekDBEmbeddedRetrievalStore", return_value=native):
+        context = rt._create_data_plane(tmp_path)
+    try:
+        assert context.outbox is not None
+        item = MemoryItem(
+            memory_id="mem_a",
+            memory_type="episodic",
+            robot_id="sim_test",
+            title="runtime projection",
+            document="runtime projection record",
+            evidence_refs=["demo"],
+        )
+        MemoryRepository(context.structured_store, projection=context.memory_projection).store(item)
+        rt._projection_worker.flush()
+        [row] = native.query("memory_items")
+        assert row["title"] == item.title
+        assert context.outbox.stats()["delivered"] == 1
+    finally:
+        if rt._projection_worker is not None:
+            rt._projection_worker.stop()
+        if context.outbox is not None:
+            context.outbox.close()
+        if context.structured_store is not None:
+            context.structured_store.disconnect()
+
+
+def test_unavailable_configured_outbox_preserves_the_canonical_commit(
+    tmp_path, native_projection_store
+):
+    from unittest.mock import patch
+
+    from rosclaw.core.runtime import Runtime, RuntimeConfig
+    from rosclaw.memory.models import MemoryItem
+    from rosclaw.memory.repository import MemoryRepository
+
+    cfg = RuntimeConfig(
+        seekdb_backend="sqlite",
+        seekdb_path=str(tmp_path / "knowledge.sqlite"),
+        seekdb_http_url=None,
+        storage={
+            "retrieval": {"enabled": True, "path": str(tmp_path / "seekdb")},
+            "outbox": {"enabled": True, "path": str(tmp_path)},
+        },
+    )
+    rt = Runtime(cfg)
+    with patch(
+        "rosclaw.storage.seekdb_native.SeekDBEmbeddedRetrievalStore",
+        return_value=native_projection_store,
+    ):
+        context = rt._create_data_plane(tmp_path)
+    try:
+        assert context.outbox is None
+        assert context.memory_projection is None
+        item = MemoryItem(
+            memory_id="mem_a",
+            memory_type="episodic",
+            robot_id="sim_test",
+            title="available canonical memory",
+            document="available canonical memory record",
+            evidence_refs=["demo"],
+        )
+        repo = MemoryRepository(context.structured_store, projection=context.memory_projection)
+        repo.store(item)
+        assert repo.get(item.memory_id).title == item.title
+        assert native_projection_store.count("memory_items") == 0
+    finally:
+        context.structured_store.disconnect()
 
 
 def test_runtime_builds_projection_when_retrieval_enabled(tmp_path):

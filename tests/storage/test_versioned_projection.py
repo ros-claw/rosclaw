@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import time
+from unittest.mock import patch
 
 import pytest
 
 from rosclaw.memory.models import MemoryItem
 from rosclaw.memory.repository import MemoryRepository
 from rosclaw.memory.runtime_retrieval import EmbeddingProviderResolver
+from rosclaw.storage.outbox import OutboxStore, OutboxWorker
 from rosclaw.storage.versioned_collections import VersionedCollectionManager
 from rosclaw.storage.versioned_projection import (
     ACTIVE_PROJECTION_TARGET,
@@ -127,6 +129,21 @@ def test_projection_without_active_records_watermark(store) -> None:
     assert "no_active" in (watermark.get("note") or "")
 
 
+def test_runtime_uses_the_active_projection_for_native_memory(store, tmp_path) -> None:
+    from rosclaw.core.runtime import Runtime, RuntimeConfig
+
+    physical = _build_and_activate(store, [_record("mem_a", "alpha")])
+    runtime = Runtime(RuntimeConfig())
+    with (
+        patch.object(runtime, "_create_seekdb_client", return_value=store),
+        patch("rosclaw.storage.versioned_projection.shared_projection_resolver", _resolver),
+    ):
+        context = runtime._create_data_plane(tmp_path)
+        assert isinstance(context.memory_projection, ActiveProjection)
+        MemoryRepository(store, projection=context.memory_projection).store(_item("mem_b", "bravo"))
+    assert {row["id"] for row in store.query(physical)} == {"mem_a", "mem_b"}
+
+
 def test_projection_outbox_enqueue_path(store) -> None:
     class FakeOutbox:
         def __init__(self) -> None:
@@ -233,15 +250,122 @@ def test_in_batch_supersede_never_resurrects(store) -> None:
     resurrected superseded memories)."""
     physical = _build_and_activate(store, [_record("mem_a", "alpha")])
     committer = ActiveProjectionCommitter(store, _resolver())
-    committer.save_to_seekdb_batch(
-        [
-            _record("mem_m1", "first version"),
-            {**_record("mem_m1", "first version"), "status": "superseded"},
-        ]
-    )
+    active = _record("mem_m1", "first version")
+    superseded = {**active, "status": "superseded"}
+    store.insert("memory_items", superseded)
+    committer.save_to_seekdb_batch([active, superseded])
     ids = {row["id"] for row in store.query(physical, limit=10)}
     assert "mem_m1" not in ids
     assert store.count(physical) == 1
+
+
+def test_outbox_late_active_replay_preserves_source_history_and_watermark(store) -> None:
+    old = {**_record("mem_a", "old action"), "event_time": 1, "updated_at": 10}
+    physical = _build_and_activate(store, [old])
+    superseded = {**old, "status": "superseded", "updated_at": 20}
+    newest = {**_record("mem_b", "latest action"), "event_time": 2, "updated_at": 30}
+    store.insert("memory_items", superseded)
+    store.insert("memory_items", newest)
+
+    with_outbox = OutboxStore(":memory:")
+    projection = ActiveProjection(store, outbox=with_outbox)
+    provider = FakeProvider(FAKE_PROFILE)
+    committer = ActiveProjectionCommitter(store, _resolver(provider))
+    worker = OutboxWorker(with_outbox, committer, target=ACTIVE_PROJECTION_TARGET)
+    try:
+        projection.project(superseded)
+        projection.project(newest)
+        assert worker.flush() == 2
+        watermark = read_watermark(store, "memory_items")
+        assert watermark["last_memory_id"] == "mem_b"
+        assert watermark["last_memory_event_time"] == 30
+        assert watermark["projected_count"] == 2
+
+        projection.project(old)
+        # Simulate a crash after the destination commit and before the ACK.
+        [record] = with_outbox.claim(1, owner="lost-ack", lease_sec=-1)
+        committer.save_to_seekdb({**record.payload, "idempotency_key": record.idempotency_key})
+        assert worker.flush() == 1
+
+        assert [row["id"] for row in store.query(physical)] == ["mem_b"]
+        [source] = store.query("memory_items", filters={"id": "mem_a"})
+        assert source["status"] == "superseded"
+        assert source["updated_at"] == 20
+        assert read_watermark(store, "memory_items") == watermark
+        assert provider.calls == [("document", [newest["document"]])]
+        assert with_outbox.stats()["delivered"] == 3
+    finally:
+        with_outbox.close()
+
+
+def test_reversed_update_and_delete_notifications_read_canonical_memory(store) -> None:
+    old = {**_record("mem_a", "original"), "updated_at": 10}
+    physical = _build_and_activate(store, [old])
+    newer = {**_record("mem_a", "revised"), "updated_at": 20}
+    store.insert("memory_items", newer)
+    provider = FakeProvider(FAKE_PROFILE)
+    committer = ActiveProjectionCommitter(store, _resolver(provider))
+
+    committer.save_to_seekdb_batch([newer, old, {"id": "mem_a", "status": "deleted"}])
+    [current] = store.query(physical)
+    assert current["title"] == "revised"
+    assert current["updated_at"] == 20
+    assert provider.calls == [("document", [newer["document"]])]
+
+    store.delete("memory_items", "mem_a")
+    committer.save_to_seekdb(old)
+    assert store.count(physical) == 0
+    assert len(provider.calls) == 1
+
+
+def test_concurrent_supersession_during_embedding_is_reconciled(store) -> None:
+    old = {**_record("mem_a", "original"), "updated_at": 10}
+    physical = _build_and_activate(store, [old])
+    newer = {**_record("mem_a", "revised"), "updated_at": 20}
+    store.insert("memory_items", newer)
+
+    class SupersedingProvider(FakeProvider):
+        def encode_documents(self, texts):
+            store.insert("memory_items", {**newer, "status": "superseded", "updated_at": 30})
+            return super().encode_documents(texts)
+
+    provider = SupersedingProvider(FAKE_PROFILE)
+    committer = ActiveProjectionCommitter(store, _resolver(provider))
+    committer.save_to_seekdb(newer)
+    assert store.count(physical) == 0
+    assert read_watermark(store, "memory_items")["last_memory_event_time"] == 30
+
+
+def test_projection_retries_refresh_after_a_partial_commit(store) -> None:
+    physical = _build_and_activate(store, [_record("mem_a", "original")])
+    newer = _record("mem_b", "revised")
+    store.insert("memory_items", newer)
+    provider = FakeProvider(FAKE_PROFILE)
+    committer = ActiveProjectionCommitter(store, _resolver(provider))
+    with (
+        patch.object(store, "refresh_index", side_effect=RuntimeError("refresh failed")),
+        pytest.raises(RuntimeError, match="refresh failed"),
+    ):
+        committer.save_to_seekdb(newer)
+    assert store.count(physical) == 2
+
+    with patch.object(store, "refresh_index", wraps=store.refresh_index) as refresh:
+        committer.save_to_seekdb(newer)
+        refresh.assert_called_once_with(physical)
+    assert len(provider.calls) == 1
+
+
+def test_active_projection_outbox_deduplicates_untimestamped_replay() -> None:
+    outbox = OutboxStore(":memory:")
+    projection = ActiveProjection(None, outbox=outbox)
+    try:
+        active = {"id": "mem_a", "status": "active", "title": "old"}
+        projection.project(active)
+        projection.project(active)
+        projection.project({**active, "status": "superseded"})
+        assert outbox.stats()["pending"] == 2
+    finally:
+        outbox.close()
 
 
 def test_shared_resolver_reused_across_projections(store) -> None:

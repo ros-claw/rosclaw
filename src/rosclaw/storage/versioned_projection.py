@@ -12,6 +12,9 @@ keeps the logical collection current, but the versioned ACTIVE collection is
 what runtime queries actually serve — without this module it silently goes
 stale the moment a new memory is written.
 
+Queued records are notifications about a memory ID. Delivery reads the current
+canonical record, so an older notification can never replay stale content.
+
 Semantics:
 
 * status ``active`` → embed with the ACTIVE profile's provider and upsert.
@@ -30,6 +33,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import math
 import threading
 import time
 from typing import Any
@@ -43,6 +47,7 @@ from rosclaw.memory.runtime_retrieval.provider_resolver import (
     EmbeddingProviderResolver,
     ProviderUnavailableError,
 )
+from rosclaw.storage.outbox import _canonical_sha256
 
 logger = logging.getLogger("rosclaw.storage.versioned_projection")
 
@@ -55,6 +60,7 @@ _REGISTRY_TABLE = "projection_registry"
 # by review).  Construction is lock-guarded against concurrent first-use.
 _SHARED_RESOLVER: EmbeddingProviderResolver | None = None
 _SHARED_RESOLVER_LOCK = threading.Lock()
+_WATERMARK_LOCK = threading.Lock()
 
 
 def shared_projection_resolver() -> EmbeddingProviderResolver:
@@ -81,6 +87,17 @@ def read_watermark(store: Any, logical_name: str) -> dict[str, Any] | None:
     return rows[0] if rows else None
 
 
+def _revision_time(record: dict[str, Any]) -> float | None:
+    for key in ("updated_at", "event_time"):
+        try:
+            value = float(record[key])
+        except (KeyError, TypeError, ValueError, OverflowError):
+            continue
+        if math.isfinite(value):
+            return value
+    return None
+
+
 def _write_watermark(
     store: Any,
     logical_name: str,
@@ -91,23 +108,46 @@ def _write_watermark(
     failed_delta: int,
     note: str | None = None,
 ) -> None:
-    previous = read_watermark(store, logical_name) or {}
-    row = {
-        "id": _watermark_id(logical_name),
-        "row_kind": WATERMARK_KIND,
-        "logical_name": logical_name,
-        "last_memory_id": last_memory_id or previous.get("last_memory_id"),
-        "last_memory_event_time": (
-            last_event_time
-            if last_event_time is not None
-            else previous.get("last_memory_event_time")
-        ),
-        "projected_count": int(previous.get("projected_count") or 0) + projected_delta,
-        "failed_count": int(previous.get("failed_count") or 0) + failed_delta,
-        "note": note,
-        "updated_at": time.time(),
+    with _WATERMARK_LOCK:
+        previous = read_watermark(store, logical_name) or {}
+        previous_time = previous.get("last_memory_event_time")
+        previous_id = previous.get("last_memory_id")
+        if previous_time is not None and (
+            last_event_time is None
+            or (last_event_time, last_memory_id or "") <= (float(previous_time), previous_id or "")
+        ):
+            last_event_time, last_memory_id = float(previous_time), previous_id
+        if (
+            previous
+            and not projected_delta
+            and not failed_delta
+            and note == previous.get("note")
+            and last_event_time == previous_time
+            and last_memory_id == previous_id
+        ):
+            return
+        store.insert(
+            _REGISTRY_TABLE,
+            {
+                "id": _watermark_id(logical_name),
+                "row_kind": WATERMARK_KIND,
+                "logical_name": logical_name,
+                "last_memory_id": last_memory_id or previous_id,
+                "last_memory_event_time": last_event_time,
+                "projected_count": int(previous.get("projected_count") or 0) + projected_delta,
+                "failed_count": int(previous.get("failed_count") or 0) + failed_delta,
+                "note": note,
+                "updated_at": time.time(),
+            },
+        )
+
+
+def _memory_ids(payloads: list[dict[str, Any]]) -> set[str]:
+    return {
+        str(memory_id)
+        for payload in payloads
+        if (memory_id := payload.get("id") or payload.get("memory_id"))
     }
-    store.insert(_REGISTRY_TABLE, row)
 
 
 class ActiveProjectionCommitter:
@@ -132,6 +172,8 @@ class ActiveProjectionCommitter:
         self.save_to_seekdb_batch([payload])
 
     def save_to_seekdb_batch(self, payloads: list[dict[str, Any]]) -> None:
+        memory_ids = _memory_ids(payloads)
+        invalid_count = sum(not (p.get("id") or p.get("memory_id")) for p in payloads)
         try:
             descriptor = ActiveCollectionResolver(self._store).resolve(self._logical_name)
         except ActiveIndexUnavailableError as exc:
@@ -151,71 +193,103 @@ class ActiveProjectionCommitter:
         if client is None:
             raise RuntimeError("native store is not connected")
         collection = client.get_collection(descriptor.physical_collection)
-
-        provider = None
-        provider_note: str | None = None
-        try:
-            provider = self._resolver.resolve(descriptor)
-        except ProviderUnavailableError as exc:
-            provider_note = f"provider_unavailable:{exc.reason}"
-
-        # In-order last-writer-wins: a supersede/delete erases any earlier
-        # PENDING upsert of the same id in this batch and removes it from
-        # ACTIVE — the earlier inline-delete-then-re-upsert order resurrected
-        # superseded memories (review finding, empirically verified).
-        projected = 0
-        failed = 0
-        last_id: str | None = None
-        last_time: float | None = None
-        pending: dict[str, dict[str, Any]] = {}
-        for payload in payloads:
-            record = dict(payload)
-            record.pop("idempotency_key", None)
-            memory_id = str(record.get("id") or record.get("memory_id") or "")
-            if not memory_id:
-                failed += 1
-                continue
-            last_id = memory_id
-            event_time = record.get("event_time")
-            if isinstance(event_time, (int, float)):
-                last_time = max(last_time or 0.0, float(event_time))
-            if str(record.get("status") or "active") != "active":
-                # Supersede / expire / quarantine / delete sync (v4 §3.8).
-                pending.pop(memory_id, None)
-                collection.delete(ids=[memory_id])
-                projected += 1
-                continue
-            if provider is None:
-                failed += 1
-                continue
-            pending[memory_id] = record
-
-        if pending:
-            upserts = list(pending.values())
-            documents = [
-                str(r.get("document") or r.get("title") or r.get("id") or r.get("memory_id"))
-                for r in upserts
-            ]
-            embeddings = provider.encode_documents(documents)
-            collection.upsert(
-                ids=[str(r.get("id") or r.get("memory_id")) for r in upserts],
-                documents=documents,
-                embeddings=embeddings,
-                metadatas=[self._store._metadata(r) for r in upserts],
+        source = self._store._collection(self._logical_name)
+        ids = sorted(memory_ids)
+        if not ids:
+            _write_watermark(
+                self._store,
+                self._logical_name,
+                last_memory_id=None,
+                last_event_time=None,
+                projected_delta=0,
+                failed_delta=invalid_count,
             )
-            projected += len(upserts)
-        with_refresh = getattr(self._store, "refresh_index", None)
-        if callable(with_refresh):
-            with_refresh(descriptor.physical_collection)
+            return
+
+        committed: set[str] = set()
+        for _ in range(3):
+            canonical = self._source_records(source, ids)
+            changed, deferred, note = self._apply(collection, descriptor, ids, canonical)
+            committed.update(changed)
+            # An earlier attempt can have changed rows before refresh failed.
+            # Verify visibility even when this delivery has no rows to rewrite.
+            self._store.refresh_index(descriptor.physical_collection)
+            if canonical == self._source_records(source, ids):
+                break
+        else:
+            raise RuntimeError("canonical memory changed repeatedly during ACTIVE projection")
+
+        cursor = max(
+            (
+                (revision, memory_id)
+                for memory_id, record in canonical.items()
+                if memory_id not in deferred and (revision := _revision_time(record)) is not None
+            ),
+            default=(None, None),
+        )
         _write_watermark(
             self._store,
             self._logical_name,
-            last_memory_id=last_id,
-            last_event_time=last_time,
-            projected_delta=projected,
-            failed_delta=failed,
-            note=provider_note,
+            last_memory_id=cursor[1],
+            last_event_time=cursor[0],
+            projected_delta=len(committed),
+            failed_delta=invalid_count + len(deferred),
+            note=note,
         )
+
+    @staticmethod
+    def _source_records(source: Any, ids: list[str]) -> dict[str, dict[str, Any]]:
+        result = source.get(ids=ids, include=["metadatas"])
+        return {
+            memory_id: {**(record or {}), "id": memory_id}
+            for memory_id, record in zip(result["ids"], result["metadatas"], strict=True)
+        }
+
+    def _apply(
+        self,
+        collection: Any,
+        descriptor: ActiveIndexDescriptor,
+        ids: list[str],
+        canonical: dict[str, dict[str, Any]],
+    ) -> tuple[set[str], set[str], str | None]:
+        result = collection.get(ids=ids, include=["documents", "metadatas"])
+        current = dict(
+            zip(
+                result["ids"],
+                zip(result["documents"], result["metadatas"], strict=True),
+                strict=True,
+            )
+        )
+        upserts = {}
+        for memory_id, record in canonical.items():
+            if str(record.get("status") or "active") == "active":
+                document = str(record.get("document") or record.get("title") or memory_id)
+                metadata = self._store._metadata(record)
+                upserts[memory_id] = (document, metadata)
+
+        deleted = set(current) - upserts.keys()
+        if deleted:
+            collection.delete(ids=sorted(deleted))
+        changed = {
+            memory_id: row for memory_id, row in upserts.items() if row != current.get(memory_id)
+        }
+        deferred: set[str] = set()
+        note = None
+        if changed:
+            try:
+                provider = self._resolver.resolve(descriptor)
+            except ProviderUnavailableError as exc:
+                note = f"provider_unavailable:{exc.reason}"
+                deferred = set(changed)
+            else:
+                documents, metadatas = zip(*changed.values(), strict=True)
+                collection.upsert(
+                    ids=list(changed),
+                    documents=list(documents),
+                    embeddings=provider.encode_documents(list(documents)),
+                    metadatas=list(metadatas),
+                )
+        return deleted | (changed.keys() - deferred), deferred, note
 
 
 class ActiveProjection:
@@ -248,7 +322,9 @@ class ActiveProjection:
             # The marker distinguishes mutations of the SAME memory: an
             # outbox dedup must only collapse redeliveries of one mutation,
             # never drop a later supersede (review finding).
-            marker = item_record.get("updated_at") or item_record.get("event_time") or time.time()
+            marker = _revision_time(item_record)
+            if marker is None:
+                marker = _canonical_sha256(item_record)
             self._outbox.enqueue(
                 ACTIVE_PROJECTION_TARGET,
                 item_record,

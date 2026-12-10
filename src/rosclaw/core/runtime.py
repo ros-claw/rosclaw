@@ -911,6 +911,21 @@ class Runtime(LifecycleMixin):
         except Exception as exc:  # noqa: BLE001
             logger.warning("Data plane: structured store unavailable: %s", exc)
         store = ctx.structured_store
+        retrieval_cfg = self.config.storage.retrieval
+        outbox_cfg = self.config.storage.outbox
+        http_url = self.config.seekdb_http_url
+        if outbox_cfg.enabled and (http_url or (store is not None and retrieval_cfg.enabled)):
+            from rosclaw.storage.outbox import OutboxStore
+
+            path = outbox_cfg.path or str(workspace_home / "storage" / "outbox.sqlite")
+            try:
+                ctx.outbox = OutboxStore(db_path=path, max_records=outbox_cfg.max_records)
+                ctx.outbox.connect()
+            except Exception as exc:  # noqa: BLE001
+                if ctx.outbox is not None:
+                    ctx.outbox.close()
+                    ctx.outbox = None
+                logger.warning("Data plane: configured outbox unavailable: %s", exc)
         if store is not None:
             try:
                 # PR-MEM-5: unified retrieval facade — the canonical ACTIVE
@@ -921,9 +936,11 @@ class Runtime(LifecycleMixin):
                 from rosclaw.memory.runtime_retrieval import build_retrieval_facade
                 from rosclaw.memory.seekdb_client import SQLiteStructuredStore
                 from rosclaw.storage.seekdb_native import SeekDBRetrievalStore
+                from rosclaw.storage.versioned_projection import ActiveProjection
 
                 if isinstance(store, SeekDBRetrievalStore):
                     ctx.retrieval_store = store
+                    ctx.memory_projection = ActiveProjection(store)
                 sqlite = store if isinstance(store, SQLiteStructuredStore) else None
                 if ctx.retrieval_store is not None or sqlite is not None:
                     ctx.memory_retrieval = build_retrieval_facade(
@@ -938,12 +955,12 @@ class Runtime(LifecycleMixin):
             # best-effort: a missing pyseekdb or a dead native store leaves
             # the fields None and changes nothing else.
             try:
-                retrieval_cfg = self.config.storage.retrieval
                 from rosclaw.memory.seekdb_client import SQLiteStructuredStore as _SQLite
 
                 if retrieval_cfg.enabled and isinstance(store, _SQLite):
                     from rosclaw.storage.seekdb_native import SeekDBEmbeddedRetrievalStore
                     from rosclaw.storage.seekdb_projection import (
+                        PROJECTION_TARGET,
                         MemoryRetrievalProjection,
                         MemoryRetrievalProjectionCommitter,
                     )
@@ -960,20 +977,27 @@ class Runtime(LifecycleMixin):
 
                         self._projection_worker = OutboxWorker(
                             projection_outbox,
-                            MemoryRetrievalProjectionCommitter(ctx.retrieval_store),
-                            target="seekdb_projection",
+                            MemoryRetrievalProjectionCommitter(
+                                ctx.retrieval_store, source_store=store
+                            ),
+                            target=PROJECTION_TARGET,
                             name="memory-projection-worker",
-                            interval_sec=float(self.config.storage.outbox.flush_interval_sec),
+                            interval_sec=outbox_cfg.flush_interval_sec,
+                            batch_size=outbox_cfg.batch_size,
                         )
                         self._projection_worker.start()
-                    ctx.memory_projection = MemoryRetrievalProjection(
-                        ctx.retrieval_store, outbox=projection_outbox
-                    )
-                    logger.info(
-                        "Memory retrieval projection: native SeekDB at %s (outbox=%s)",
-                        native_path,
-                        projection_outbox is not None,
-                    )
+                    # Preserve the durable delivery choice when an explicitly
+                    # configured outbox cannot open. The source still commits
+                    # canonical memory, which can be rebuilt into the index.
+                    if not outbox_cfg.enabled or projection_outbox is not None:
+                        ctx.memory_projection = MemoryRetrievalProjection(
+                            ctx.retrieval_store, outbox=projection_outbox, source_store=store
+                        )
+                        logger.info(
+                            "Memory retrieval projection: native SeekDB at %s (outbox=%s)",
+                            native_path,
+                            projection_outbox is not None,
+                        )
             except Exception as proj_exc:  # noqa: BLE001
                 logger.info("Memory retrieval projection not available: %s", proj_exc)
         # PR-DF-14 (flywheel §21/§36): receipt projection + lineage graph.
@@ -990,39 +1014,18 @@ class Runtime(LifecycleMixin):
                 self._receipt_projector.subscribe()
         except Exception as exc:  # noqa: BLE001
             logger.info("Receipt projection unavailable: %s", exc)
-        http_url = self.config.seekdb_http_url
-        if http_url:
+        if http_url and (not outbox_cfg.enabled or ctx.outbox is not None):
             try:
                 from rosclaw.practice.seekdb_bridge import SeekDBBridge
-                from rosclaw.storage.outbox import OutboxStore
 
-                outbox_cfg = self.config.storage.outbox
-                if outbox_cfg.enabled:
-                    outbox_path = outbox_cfg.path or str(
-                        workspace_home / "storage" / "outbox.sqlite"
-                    )
-                    ctx.outbox = OutboxStore(
-                        db_path=outbox_path,
-                        max_records=outbox_cfg.max_records,
-                    )
-                    ctx.outbox.connect()
-                    ctx.practice_sink = SeekDBBridge(
-                        seekdb_url=http_url,
-                        fallback_dir=self.config.seekdb_fallback_dir,
-                        outbox=ctx.outbox,
-                    )
-                    # Bridge owns the worker when only outbox is passed.
-                    logger.info(
-                        "SeekDBBridge initialized at %s with outbox (%s)",
-                        http_url,
-                        outbox_path,
-                    )
-                else:
-                    ctx.practice_sink = SeekDBBridge(
-                        seekdb_url=http_url,
-                        fallback_dir=self.config.seekdb_fallback_dir,
-                    )
-                    logger.info("SeekDBBridge initialized at %s", http_url)
+                ctx.practice_sink = SeekDBBridge(
+                    seekdb_url=http_url,
+                    fallback_dir=self.config.seekdb_fallback_dir,
+                    outbox=ctx.outbox,
+                    outbox_interval_sec=outbox_cfg.flush_interval_sec,
+                    outbox_batch_size=outbox_cfg.batch_size,
+                )
+                logger.info("SeekDBBridge initialized at %s", http_url)
             except ImportError as e:
                 logger.info(f"rosclaw_practice not installed, SeekDB integration disabled: {e}")
             except Exception as e:
@@ -1168,6 +1171,11 @@ class Runtime(LifecycleMixin):
             except Exception as exc:
                 logger.warning("SeekDBBridge close failed (non-fatal): %s", exc)
             self._seekdb_bridge = None
+        if self._data_plane is not None and self._data_plane.outbox is not None:
+            try:
+                self._data_plane.outbox.close()
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Data plane outbox close failed: %s", exc)
         if self._knowledge_v2_manager is not None:
             try:
                 self._knowledge_v2_manager.close()
