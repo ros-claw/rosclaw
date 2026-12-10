@@ -57,6 +57,32 @@ def test_dataset_worker_runner_inspect_api(
     assert response.op == "inspect_api"
 
 
+def test_dataset_worker_reports_jsonl_sidecar_fallbacks(
+    tmp_path: Path, monkeypatch, fake_dataset_worker_script: Path
+) -> None:
+    monkeypatch.setitem(sys.modules, "pandas", None)
+    runner = LeRobotDatasetWorkerRunner(timeout_sec=10)
+    _patch_runner(monkeypatch, runner, fake_dataset_worker_script)
+    normalized = tmp_path / "episode.json"
+    normalized.write_text('{"episode_id": "fixture", "frames": []}', encoding="utf-8")
+    output = tmp_path / "dataset"
+    output.mkdir()
+    request = DatasetWorkerRequest(
+        op="export_dataset",
+        normalized_episode_path=str(normalized),
+        output_dir=str(output),
+        repo_id="local/rosclaw_test",
+    )
+
+    response = runner.run(request)
+
+    assert response.ok
+    for sidecar in ("episodes", "events", "sync_stats"):
+        assert f"meta/rosclaw/{sidecar}.jsonl" in response.sidecar_files
+        assert f"meta/rosclaw/{sidecar}.parquet" not in response.sidecar_files
+    assert all((output / path).is_file() for path in response.sidecar_files)
+
+
 def test_dataset_worker_runner_missing_runtime(monkeypatch, tmp_path: Path) -> None:
     runner = LeRobotDatasetWorkerRunner(timeout_sec=10)
     monkeypatch.setattr(

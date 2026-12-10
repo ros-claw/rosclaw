@@ -272,32 +272,19 @@ class LeRobotDatasetWorkerRunner:
         except Exception as exc:  # noqa: BLE001
             response.warnings.append(f"Could not write vocab: {exc}")
 
-        try:
-            from rosclaw.integrations.lerobot.practice_normalizer import NormalizedPracticeEpisode
+        from rosclaw.integrations.lerobot.practice_normalizer import NormalizedPracticeEpisode
 
-            episode = NormalizedPracticeEpisode.from_dict(episode_data)
-            write_episodes_parquet([episode], output_root)
-            sidecar_files.append("meta/rosclaw/episodes.parquet")
-        except Exception as exc:  # noqa: BLE001
-            response.warnings.append(f"Could not write episodes sidecar: {exc}")
-
-        try:
-            from rosclaw.integrations.lerobot.practice_normalizer import NormalizedPracticeEpisode
-
-            episode = NormalizedPracticeEpisode.from_dict(episode_data)
-            write_events_parquet([episode], output_root)
-            sidecar_files.append("meta/rosclaw/events.parquet")
-        except Exception as exc:  # noqa: BLE001
-            response.warnings.append(f"Could not write events sidecar: {exc}")
-
-        try:
-            from rosclaw.integrations.lerobot.practice_normalizer import NormalizedPracticeEpisode
-
-            episode = NormalizedPracticeEpisode.from_dict(episode_data)
-            write_sync_stats_parquet([episode], output_root)
-            sidecar_files.append("meta/rosclaw/sync_stats.parquet")
-        except Exception as exc:  # noqa: BLE001
-            response.warnings.append(f"Could not write sync_stats sidecar: {exc}")
+        for name, writer in (
+            ("episodes", write_episodes_parquet),
+            ("events", write_events_parquet),
+            ("sync_stats", write_sync_stats_parquet),
+        ):
+            try:
+                episode = NormalizedPracticeEpisode.from_dict(episode_data)
+                path = writer([episode], output_root)
+                sidecar_files.append(path.relative_to(output_root).as_posix())
+            except Exception as exc:  # noqa: BLE001
+                response.warnings.append(f"Could not write {name} sidecar: {exc}")
 
         try:
             feature_keys = sorted(response.dataset.features.keys())
