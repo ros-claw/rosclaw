@@ -286,7 +286,22 @@ configuration. The result is evidence for planning.
 | `provider route` | Explain capability route selection | `rosclaw provider route --capability CAPABILITY [--json]` |
 | `provider benchmark` | Build a no-call benchmark plan | `rosclaw provider benchmark --dry-run [--json]` |
 | `provider invoke` | Invoke a provider capability | `rosclaw provider invoke provider_id [input] [--capability CAPABILITY] [--json]` |
+| `provider infer` | Evaluate a configured physical perception model | `rosclaw provider infer --type physical_model --manifest provider.yaml --input observation.json` |
 | `provider diagnose` | Diagnose interfaces against an active body | `rosclaw provider diagnose [--body BODY] [--workspace WORKSPACE] [--json]` |
+
+Install the `provider` extra for HTTP inference against an endpoint you trust
+with the input image. This preview supports the `perception.regions`
+capability. The provider manifest specifies `type: physical_model`, an HTTP
+runtime, `safety.executable: false`, and `safety.requires_guard: true`.
+Its `physical_model` section binds the model ID, version, artifact SHA-256,
+framework, device, body/calibration/world revisions, optical frame, and time and
+confidence limits. The `rosclaw.model-request.v1` input includes that scope, a
+UTC capture timestamp in nanoseconds, the base64 image and requested labels.
+
+The endpoint returns `rosclaw.model-response.v1` with the canonical request
+digest, the model identity, status and normalized image boxes. Successful
+results contain proposals and their validity horizon. Applying any physical
+action requires submitting it independently through the normal daemon flow.
 
 ## Events commands
 
