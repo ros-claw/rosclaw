@@ -108,6 +108,21 @@ class PracticeVerifier:
             report.add("error", "manifest", f"manifest missing: {manifest_path}")
         else:
             report.checked.append("manifest_exists")
+            manifest = self._layout.read_manifest(practice_id) or {}
+            recording = manifest.get("mcap_recording")
+            if isinstance(recording, dict) and recording.get("status") != "disabled":
+                artifact = catalog.get_artifact_v2(f"{practice_id}_events_mcap")
+                if not (
+                    recording.get("status") == "sealed"
+                    and artifact
+                    and recording.get("artifact_id") == artifact.get("artifact_id")
+                    and artifact.get("artifact_type") == "events_mcap"
+                    and artifact.get("session_id") == practice.get("session_id")
+                    and artifact.get("episode_id") == practice.get("episode_id")
+                    and artifact.get("sha256")
+                    and artifact.get("path") == str(self._layout.mcap_path(practice_id))
+                ):
+                    report.add("error", "mcap_recording", "MCAP recording lacks a valid seal")
 
         events_path = Path(practice.get("events_jsonl_path", ""))
         if not events_path.exists():

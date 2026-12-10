@@ -142,7 +142,7 @@ class PracticeLayout:
             "sources": sources or {},
             "artifacts": {
                 "events_jsonl": str(self.events_jsonl_path(session.practice_id)),
-                "mcap": str(self.mcap_path(session.practice_id)),
+                "mcap": None,
                 "timeline_jsonl": str(self.timeline_jsonl_path(session.practice_id)),
                 "episode_json": str(self.episode_json_path(session.practice_id)),
                 "frames": str(self.session_dir(session.practice_id) / "frames"),
@@ -224,7 +224,7 @@ class PracticeLayout:
             "failure_labels": summary.failure_labels if summary else [],
             "artifacts": {
                 "events_jsonl": str(self.events_jsonl_path(practice_id)),
-                "mcap": str(self.mcap_path(practice_id)),
+                "mcap": None,
                 "timeline_jsonl": str(self.timeline_jsonl_path(practice_id)),
                 "manifest": str(self.manifest_path(practice_id)),
                 "frames": str(self.session_dir(practice_id) / "frames"),

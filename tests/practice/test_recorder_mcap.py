@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import tempfile
 from pathlib import Path
@@ -10,7 +11,9 @@ import pytest
 
 from rosclaw.practice.config import RecorderConfig
 from rosclaw.practice.recorder import PracticeRecorder
+from rosclaw.practice.storage.catalog import PracticeCatalog
 from rosclaw.practice.storage.layout import PracticeLayout
+from rosclaw.practice.verifier import PracticeVerifier
 from rosclaw.practice.writers.mcap_writer import McapWriter
 from rosclaw.runtime import RuntimeBus
 from rosclaw.runtime.event import RuntimeEvent
@@ -94,6 +97,25 @@ def test_recorder_writes_mcap_when_enabled():
         manifest = layout.read_manifest("prac_mcap_001")
         assert manifest is not None
         assert Path(manifest["artifacts"]["mcap"]).resolve() == mcap_path.resolve()
+        assert manifest["mcap_recording"] == {
+            "status": "sealed",
+            "artifact_id": "prac_mcap_001_events_mcap",
+        }
+        catalog = PracticeCatalog(layout.catalog_db_path)
+        try:
+            asset = catalog.get_artifact_v2(manifest["mcap_recording"]["artifact_id"])
+            assert asset["sha256"] == hashlib.sha256(mcap_path.read_bytes()).hexdigest()
+            assert asset["size_bytes"] == mcap_path.stat().st_size
+            assert asset["episode_id"] == catalog.get_practice("prac_mcap_001")["episode_id"]
+        finally:
+            catalog.close()
+        assert PracticeVerifier(tmp).verify("prac_mcap_001", strict=True).passed
+
+        with mcap_path.open("ab") as handle:
+            handle.write(b"changed")
+        report = PracticeVerifier(tmp).verify("prac_mcap_001", strict=True)
+        assert not report.passed
+        assert any("events_mcap: sha256 mismatch" in issue.message for issue in report.issues)
 
 
 def test_recorder_skips_mcap_when_disabled():
@@ -133,6 +155,52 @@ def test_recorder_skips_mcap_when_disabled():
         layout = PracticeLayout(tmp)
         assert layout.events_jsonl_path("prac_no_mcap").exists()
         assert not layout.mcap_path("prac_no_mcap").exists()
+        manifest = layout.read_manifest("prac_no_mcap")
+        assert manifest["artifacts"]["mcap"] is None
+        assert manifest["mcap_recording"] == {"status": "disabled"}
+
+
+@pytest.mark.parametrize("failure", ["writer_unavailable", "incomplete", "close_failed", "index_failed"])
+def test_recorder_does_not_seal_failed_mcap(tmp_path, monkeypatch, failure):
+    def failed(*_args, **_kwargs):
+        raise OSError("recording error")
+
+    if failure == "writer_unavailable":
+        monkeypatch.setattr(McapWriter, "__init__", failed)
+    elif failure == "incomplete":
+        monkeypatch.setattr(McapWriter, "write", failed)
+    elif failure == "close_failed":
+        monkeypatch.setattr("rosclaw.practice.writers.mcap_writer.os.fsync", failed)
+    else:
+        insert_artifact = PracticeCatalog.insert_artifact_v2
+
+        def insert(catalog, record):
+            if record["artifact_type"] == "events_mcap":
+                failed()
+            insert_artifact(catalog, record)
+
+        monkeypatch.setattr(PracticeCatalog, "insert_artifact_v2", insert)
+
+    bus = RuntimeBus()
+    recorder = PracticeRecorder(bus, data_root=tmp_path, config=RecorderConfig(mcap_enabled=True))
+    recorder.initialize()
+    recorder.start()
+    try:
+        bus.publish(RuntimeEvent(type="practice.start", source="test", payload={"practice_id": "p"}))
+        bus.publish(RuntimeEvent(type="agent.action", source="agent"))
+        bus.publish(RuntimeEvent(type="practice.stop", source="test", payload={"outcome": "SUCCESS"}))
+        assert recorder.summary.mcap_path is None
+        assert recorder.summary.outcome == "SUCCESS"
+        assert not recorder.last_flush_barrier["ok"]
+    finally:
+        recorder.stop()
+    layout = PracticeLayout(tmp_path)
+    assert layout.events_jsonl_path("p").exists()
+    manifest = layout.read_manifest("p")
+    assert manifest["artifacts"]["mcap"] is None
+    assert manifest["mcap_recording"] == {"status": failure}
+    report = PracticeVerifier(tmp_path).verify("p", strict=True)
+    assert any(issue.scope == "mcap_recording" for issue in report.issues)
 
 
 def test_recorder_mcap_matches_jsonl_event_count():

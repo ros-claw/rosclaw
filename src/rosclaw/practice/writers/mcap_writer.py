@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import threading
 import time
 from pathlib import Path
@@ -58,12 +59,17 @@ class McapWriter:
         self._compression = self._parse_compression(compression)
         self._chunk_size = chunk_size_bytes
         self._lock = threading.RLock()
-        self._writer = McapWriterClass(
-            str(self._path),
-            compression=self._compression,
-            chunk_size=self._chunk_size,
-        )
-        self._writer.start(profile="", library="rosclaw-mcap/1.0.0")
+        self._stream = self._path.open("wb")
+        try:
+            self._writer = McapWriterClass(
+                self._stream,
+                compression=self._compression,
+                chunk_size=self._chunk_size,
+            )
+            self._writer.start(profile="", library="rosclaw-mcap/1.0.0")
+        except BaseException:
+            self._stream.close()
+            raise
 
         self._schema_id: int | None = None
         self._channel_id: int | None = None
@@ -158,9 +164,10 @@ class McapWriter:
             self._started = False
             try:
                 self._writer.finish()
-            except Exception as e:
-                logger.error("Failed to finish MCAP writer: %s", e)
-                raise
+                self._stream.flush()
+                os.fsync(self._stream.fileno())
+            finally:
+                self._stream.close()
 
     def __enter__(self) -> McapWriter:
         return self

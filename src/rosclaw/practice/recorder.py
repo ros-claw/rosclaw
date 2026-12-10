@@ -436,6 +436,10 @@ class PracticeRecorder(RuntimeConsumer):
         # not be blocked) but is logged CRITICAL so ``db reconcile`` and the
         # operator see the discrepancy.
         barrier = self.flush_barrier(event_count)
+        mcap_recording = self._seal_mcap(barrier, event_count)
+        barrier["mcap_recording"] = mcap_recording
+        if mcap_recording["status"] not in {"disabled", "sealed"}:
+            barrier["ok"] = False
         self._session.metadata["flush_barrier"] = barrier
         if not barrier["ok"]:
             logger.critical(
@@ -474,22 +478,17 @@ class PracticeRecorder(RuntimeConsumer):
             self._writer.close()
             self._writer = None
 
-        if self._mcap_writer is not None:
-            try:
-                self._mcap_writer.close()
-            except Exception as e:
-                logger.error("Failed to close MCAP writer: %s", e)
-                self._mcap_path = None
-            finally:
-                self._mcap_writer = None
-
         sources = self._session.metadata.get("sources", {}) if self._session.metadata else {}
         seekdb_enabled = (
             self._session.metadata.get("seekdb_enabled", False) if self._session.metadata else False
         )
 
         self.layout.write_manifest(
-            self._session, summary=self._summary, sources=sources, seekdb_enabled=seekdb_enabled
+            self._session,
+            summary=self._summary,
+            sources=sources,
+            seekdb_enabled=seekdb_enabled,
+            extra={"mcap_recording": mcap_recording},
         )
         self.layout.finalize_session(
             self._session.practice_id,
@@ -511,6 +510,45 @@ class PracticeRecorder(RuntimeConsumer):
         if self._catalog is not None:
             self._catalog.close()
             self._catalog = None
+
+    def _seal_mcap(self, barrier: dict[str, Any], event_count: int) -> dict[str, str]:
+        writer, self._mcap_writer = self._mcap_writer, None
+        path, self._mcap_path = self._mcap_path, None
+        if not self._config.mcap_enabled:
+            return {"status": "disabled"}
+        if writer is None or path is None:
+            return {"status": "writer_unavailable"}
+        try:
+            writer.close()
+        except Exception as exc:
+            logger.error("Failed to close MCAP writer: %s", exc)
+            return {"status": "close_failed"}
+        if barrier["mcap_watermark"] < event_count or "mcap" in barrier["failed_sequences"]:
+            return {"status": "incomplete"}
+
+        assert self._session is not None and self._catalog is not None
+        practice_id = self._session.practice_id
+        artifact_id = f"{practice_id}_events_mcap"
+        try:
+            self._catalog.insert_artifact_v2(
+                {
+                    "artifact_id": artifact_id,
+                    "session_id": self._session.session_id or practice_id,
+                    "episode_id": self._session.episode_id or self._session.session_id or practice_id,
+                    "artifact_type": "events_mcap",
+                    "path": str(path),
+                    "sha256": ArtifactStore._compute_sha256(path),
+                    "size_bytes": path.stat().st_size,
+                    "schema_name": "mcap.event.stream",
+                    "created_at": _utc_now_iso(),
+                    "metadata": {"practice_id": practice_id},
+                }
+            )
+        except Exception as exc:
+            logger.error("Failed to register MCAP artifact %s: %s", artifact_id, exc)
+            return {"status": "index_failed"}
+        self._mcap_path = path
+        return {"status": "sealed", "artifact_id": artifact_id}
 
     def _backfill_core_artifact_records(self) -> None:
         """Register hashes of the finalized core session files in catalog v2.
