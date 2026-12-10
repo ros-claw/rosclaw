@@ -36,6 +36,14 @@ def _dispatch(argv: list[str]) -> int:
     if root is not None:
         return root
 
+    if argv[:1] == ["acp"]:
+        print(
+            "The Native ACP server was retired. Run `rosclaw agent install --skip-secrets` "
+            "to connect an external host through MCP.",
+            file=sys.stderr,
+        )
+        return 2
+
     if argv[:1] == ["migrate"]:
         from rosclaw.native_archive import dispatch_migration_argv
 
@@ -93,12 +101,6 @@ def _dispatch(argv: list[str]) -> int:
     from rosclaw.daemon.cli import dispatch_daemon_argv
 
     result = dispatch_daemon_argv(argv)
-    if result is not None:
-        return result
-
-    from rosclaw.adapters.acp.cli import dispatch_acp_argv
-
-    result = dispatch_acp_argv(argv)
     if result is not None:
         return result
 

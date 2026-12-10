@@ -45,3 +45,10 @@ def test_export_requires_legacy_session_directory(tmp_path: Path, monkeypatch) -
     output = tmp_path / "archive.zip"
     assert _dispatch(["migrate", "export-native-sessions", "--output", str(output)]) == 1
     assert not output.exists()
+
+
+def test_acp_command_explains_external_host_migration(capsys) -> None:
+    assert _dispatch(["acp", "serve"]) == 2
+    message = capsys.readouterr().err
+    assert "Native ACP server was retired" in message
+    assert "rosclaw agent install" in message

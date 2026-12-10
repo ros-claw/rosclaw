@@ -14,7 +14,6 @@ ModelCredentialBroker 在 chat/doctor/init 前一次性注入进程 env）。
    chat gate 路径都不读值）；
 3. doctor 的 credential_sources 只报告 env / auth.json 来源；legacy
    文件只报"已停用"事实（env 名可列，值绝不出现）；
-4. ACP serve 同样不再 inject legacy store。
 """
 
 from __future__ import annotations
@@ -60,12 +59,6 @@ class TestLegacySurfaceRemoved:
             )
         assert excinfo.value.code == 2
         assert "invalid choice" in capsys.readouterr().err
-
-    def test_acp_serve_does_not_inject_legacy_store(self, tmp_path: Path) -> None:
-        from rosclaw.adapters.acp import cli as acp_cli
-
-        source = inspect.getsource(acp_cli)
-        assert "AgentCredentialStore" not in source
 
 
 class TestLegacyStoreNeverInjected:

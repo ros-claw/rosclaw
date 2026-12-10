@@ -57,10 +57,10 @@ files = importlib.metadata.files("rosclaw") or ()
 assert not any(file.parts[:2] == ("rosclaw", "eurdf_zoo_data") and file.suffix in {".xml", ".obj", ".stl"} for file in files)
 PY
 if "${CLI}" acp serve >"${WORKSPACE}/missing-acp.log" 2>&1; then
-  echo "ERROR: the legacy ACP adapter started without its dependencies." >&2
+  echo "ERROR: the retired Native ACP command unexpectedly started." >&2
   exit 1
 fi
-grep -Fq 'requires the ROSClaw native extra' "${WORKSPACE}/missing-acp.log"
+grep -Fq 'Native ACP server was retired' "${WORKSPACE}/missing-acp.log"
 if "${CLI}" demo run ur5e-reach --json >"${WORKSPACE}/missing-simulation.json"; then
   echo "ERROR: the simulation succeeded before its dependencies were installed." >&2
   exit 1
