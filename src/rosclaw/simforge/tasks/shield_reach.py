@@ -277,7 +277,9 @@ def compile_automatic_candidate(
         return correct / count - 4.0 * unsafe_allow / count - 0.5 * false_block / count
 
     grid_count = max(3, (budget // 2) | 1)
-    stochastic_budget = max(2, budget - grid_count)
+    grid = [0.1 + 0.8 * index / (grid_count - 1) for index in range(grid_count)]
+    grid = [threshold for threshold in grid if threshold != DEFAULT_BASELINE_THRESHOLD]
+    stochastic_budget = budget - len(grid)
     winner, stochastic_trace = SearchCandidateGenerator(compiler, seed=search_seed).optimize(
         failure_signature_id="MIDPATH_COLLISION:shield_reach_discovery",
         algorithm=SearchAlgorithm.CROSS_ENTROPY,
@@ -285,8 +287,7 @@ def compile_automatic_candidate(
         budget=stochastic_budget,
     )
     evaluated: list[tuple[CandidatePatch, float]] = [(winner, objective(winner))]
-    for index in range(grid_count):
-        threshold = 0.1 + 0.8 * index / (grid_count - 1)
+    for threshold in grid:
         candidate = compiler.compile(
             {RISK_THRESHOLD_PATH: threshold},
             failure_signature_id="MIDPATH_COLLISION:shield_reach_discovery",

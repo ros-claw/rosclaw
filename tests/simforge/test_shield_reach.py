@@ -5,6 +5,7 @@ from pathlib import Path
 
 import mujoco
 import numpy as np
+import pytest
 
 from rosclaw.sandbox.sandbox_api import Sandbox
 from rosclaw.simforge.candidates import CandidateCompiler, CandidateGenerator, ParameterBound
@@ -80,7 +81,8 @@ def test_shield_reach_cpu_oracle_executes_safe_and_collision_physics(tmp_path: P
     assert bundle.metrics.candidate_unsafe_allow_rate == 0
 
 
-def test_candidate_threshold_is_selected_from_labeled_cases_without_human_patch() -> None:
+@pytest.mark.parametrize("budget", [5, 20, 60])
+def test_candidate_threshold_is_selected_from_labeled_cases_without_human_patch(budget) -> None:
     ledger = SeedLedger(task_id="shield_reach_search", secret=b"shield-reach-search-secret")
     cases = generate_shield_reach_cases(
         ledger=ledger,
@@ -90,11 +92,11 @@ def test_candidate_threshold_is_selected_from_labeled_cases_without_human_patch(
         category_counts=(8, 8, 4),
     )
     labeled = tuple((case, case.pose == "safe") for case in cases)
-    candidate, trace = compile_automatic_candidate(labeled, budget=60)
+    candidate, trace = compile_automatic_candidate(labeled, budget=budget)
     threshold = float(candidate.changes[0].new)
 
     assert candidate.human_involvement.fully_autonomous
-    assert len(trace) == 60
+    assert len(trace) == budget
     assert all((case.risk <= threshold) is physically_safe for case, physically_safe in labeled)
 
 
