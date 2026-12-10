@@ -30,9 +30,8 @@ from rosclaw.memory.physical_receipt import (
     HistoricalReceipt,
     Identifier,
     ReceiptLocator,
+    read_confirmed_receipt,
 )
-from rosclaw.memory.runtime_retrieval import build_retrieval_facade
-from rosclaw.memory.seekdb_client import SeekDBSQLStore
 
 
 class SearchFilters(BaseModel):
@@ -59,36 +58,15 @@ class PhysicalMemory:
         self.receipt_scope = receipt_scope
         self.url = url
 
-    def _retrieve(self, locator: ReceiptLocator) -> HistoricalReceipt | None:
-        store = SeekDBSQLStore(self.url, pool_size=1, connect_timeout=2, read_timeout=2)
-        try:
-            report = build_retrieval_facade().retrieve_action_receipt(
-                store,
-                trusted_scope_id=self.receipt_scope,
-                body_id=locator.body_id,
-                action_id=locator.action_id,
-                evidence_domain=locator.evidence_domain,
-            )
-        finally:
-            store.disconnect()
-        if report["status"] != "FOUND":
-            self.ctx.logger.info("Receipt locate status %s", report["status"])
-            return None
-        if report["evidence"]["digest_sha256"] != locator.digest_sha256:
-            return None
-        try:
-            return HistoricalReceipt.from_history(report)
-        except (KeyError, ValidationError):
-            self.ctx.logger.warning("Receipt fields do not fit the physical memory projection")
-            return None
-
     async def generate(self, request: GenerateRequest, writer: ArtifactWriter) -> None:
         if request.scope_id != self.pc_scope:
             raise InvalidContent("Scope has no physical memory binding")
         checked = {}
         for source in request.sources:
             locator = ReceiptLocator.model_validate(source.projection)
-            receipt = await asyncio.to_thread(self._retrieve, locator)
+            receipt = await asyncio.to_thread(
+                read_confirmed_receipt, self.receipt_scope, self.url, locator
+            )
             if receipt is not None:
                 checked[receipt.evidence_id] = (receipt, source.ref)
         async with writer.transaction() as tx:

@@ -1,11 +1,17 @@
 """PowerContext capture of exact ROSClaw receipt references."""
 
+import asyncio
 import os
 
-from powercontext.plugins import SourcePlugin
+from powercontext.plugins import ApiError, InvalidContent, SourcePlugin
 from powercontext.sources import Source, SourceMaterialization
 
-from rosclaw.memory.physical_receipt import SOURCE_TYPE, ReceiptLocator
+from rosclaw.memory.physical_receipt import (
+    SOURCE_TYPE,
+    ReceiptLocator,
+    ReceiptStoreUnavailableError,
+    read_confirmed_receipt,
+)
 
 
 class ReceiptReference(Source):
@@ -31,6 +37,17 @@ class ReceiptDefinition:
     memory_evidence = None
 
     async def resolve(self, value: ReceiptLocator, /) -> ReceiptReference:
+        try:
+            receipt = await asyncio.to_thread(
+                read_confirmed_receipt,
+                os.environ.get("ROSCLAW_MEMORY_SCOPE", ""),
+                os.environ.get("ROSCLAW_MEMORY_SEEKDB_URL", ""),
+                value,
+            )
+        except ReceiptStoreUnavailableError as exc:
+            raise ApiError(424, "receipt_store_unavailable", str(exc)) from None
+        if receipt is None:
+            raise InvalidContent("No compatible committed receipt matches the supplied locator")
         return ReceiptReference(
             name=value.source_id,
             materialization=SourceMaterialization.CAPTURED,
@@ -46,5 +63,6 @@ class ReceiptDefinition:
 plugin = SourcePlugin(
     version="1.0.0",
     scopes=(os.environ.get("ROSCLAW_PC_SCOPE") or "rosclaw-unconfigured",),
+    change_timeout_seconds=10,
     definitions=(ReceiptDefinition(),),
 )

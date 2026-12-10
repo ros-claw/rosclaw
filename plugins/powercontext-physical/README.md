@@ -20,9 +20,12 @@ original Source and the digest of the underlying SeekDB receipt.
 Publish a receipt locator to `POST /v1/scopes/{scope_id}/sources` with
 `source_type` set to `rosclaw.physical-receipt`. Supply `body_id`, `action_id`,
 `evidence_domain` and the exact `digest_sha256` inside `content`. Get the
-digest from the trusted `rosclaw memory action-receipt` command. A contributor
-can submit a locator. The background worker verifies it against SeekDB before
-publishing a searchable revision.
+digest from the trusted `rosclaw memory action-receipt` command. PowerContext
+checks the contributor's scope. The Source verifies the locator before
+acknowledging it. A missing or incompatible receipt returns HTTP 422 and an
+unavailable receipt store returns HTTP 424. Once the receipt-store connection
+recovers, resubmit the same locator. The background worker checks the receipt
+again before publishing a searchable revision.
 
 Query `POST /v1/scopes/{scope_id}/artifacts/physical-memory/search` with the
 action ID in `query`, optionally setting `filters.body_id` and

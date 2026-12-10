@@ -6,6 +6,7 @@ import hashlib
 from typing import Annotated, Literal
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, StringConstraints
+from pymysql import Error as SQLError
 
 from rosclaw.kernel.contracts import AcknowledgementStage, ActionState, EvidenceDomain
 
@@ -75,3 +76,39 @@ class HistoricalReceipt(ReceiptLocator):
             f"SeekDB receipt {self.evidence_id}, source revision {self.revision}, "
             f"SHA-256 {self.digest_sha256}"
         )
+
+
+class ReceiptStoreUnavailableError(RuntimeError):
+    """The physical history connection failed or has yet to be configured."""
+
+
+def read_confirmed_receipt(
+    scope: str, url: str, locator: ReceiptLocator
+) -> HistoricalReceipt | None:
+    """Resolve a locator through the exact history facade with bounded SQL I/O."""
+    from rosclaw.memory.runtime_retrieval import build_retrieval_facade
+    from rosclaw.memory.seekdb_client import SeekDBSQLStore
+
+    if not scope or not url:
+        raise ReceiptStoreUnavailableError("The physical receipt store is unavailable")
+    store = None
+    try:
+        store = SeekDBSQLStore(url, pool_size=1, connect_timeout=2, read_timeout=2)
+        report = build_retrieval_facade().retrieve_action_receipt(
+            store,
+            trusted_scope_id=scope,
+            body_id=locator.body_id,
+            action_id=locator.action_id,
+            evidence_domain=locator.evidence_domain,
+        )
+    except (SQLError, OSError, ValueError):
+        raise ReceiptStoreUnavailableError("The physical receipt store is unavailable") from None
+    finally:
+        if store is not None:
+            store.disconnect()
+    if report["status"] != "FOUND" or report["evidence"]["digest_sha256"] != locator.digest_sha256:
+        return None
+    try:
+        return HistoricalReceipt.from_history(report)
+    except (KeyError, ValueError):
+        return None
