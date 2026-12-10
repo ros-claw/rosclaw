@@ -17,9 +17,9 @@ def test_bare_help_is_slim_and_product_level() -> None:
     result = _run()
     assert result.returncode == 0
     assert "Get started" in result.stdout
-    assert "Native Agent" in result.stdout
+    assert "Configure Codex, Claude Code and other external hosts" in result.stdout
     # 平铺的内部/科研命令不得出现在精简 help。
-    for hidden in ("simforge", "darwin", "lerobot", "muscle", "hat-trick"):
+    for hidden in ("Native Agent", "simforge", "darwin", "lerobot", "muscle", "hat-trick"):
         assert hidden not in result.stdout
 
 

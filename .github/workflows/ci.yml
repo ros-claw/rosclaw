@@ -559,8 +559,11 @@ jobs:
               json.dump({"commit": os.environ["GITHUB_SHA"]}, fh)
           PY
 
-      - name: Build package
-        run: hatch build
+      - name: Build distributions
+        run: |
+          hatch build
+          (cd packages/rosclaw-sandbox-mujoco && hatch build -d ../../dist)
+          (cd packages/rosclaw-sandbox-lean && hatch build -d ../../dist)
 
       - name: Verify wheel runtime resources
         run: |
@@ -568,7 +571,7 @@ jobs:
           import glob
           import zipfile
 
-          wheels = glob.glob("dist/*.whl")
+          wheels = glob.glob("dist/rosclaw-*.whl")
           assert len(wheels) == 1, wheels
           with zipfile.ZipFile(wheels[0]) as wheel:
               names = set(wheel.namelist())
@@ -577,7 +580,6 @@ jobs:
               "rosclaw/kernel/action_gateway.py",
               "rosclaw/runtime/doctor_levels.py",
               "rosclaw/sandbox/episode.py",
-              "rosclaw/eurdf_zoo_data/ur5e/robot.mjcf.xml",
               "rosclaw/rh56_data/configs/rh56_right_rs485_v1.yaml",
               "rosclaw/rh56_data/configs/rh56_right_01_calibration.yaml",
               "rosclaw/rh56_data/policies/rh56_reference_policy_v1/config.json",
@@ -598,13 +600,23 @@ jobs:
           missing = sorted(required - names)
           assert not missing, f"wheel missing runtime resources: {missing}"
           assert not any("js_stage/" in n or "node_modules/" in n for n in names)
+          assert not any(n.startswith("rosclaw/eurdf_zoo_data/") and n.endswith((".xml", ".obj", ".stl")) for n in names)
+          simulation = glob.glob("dist/rosclaw_sandbox_mujoco-*.whl")
+          assert len(simulation) == 1, simulation
+          with zipfile.ZipFile(simulation[0]) as wheel:
+              assets = set(wheel.namelist())
+          assert "rosclaw_sandbox_mujoco/e-urdf-zoo/ur5e/robot.mjcf.xml" in assets
           meshes = [
               name
-              for name in names
-              if name.startswith("rosclaw/eurdf_zoo_data/ur5e/assets/")
+              for name in assets
+              if name.startswith("rosclaw_sandbox_mujoco/e-urdf-zoo/ur5e/assets/")
               and name.endswith(".obj")
           ]
-          assert len(meshes) >= 20, f"wheel contains only {len(meshes)} UR5e meshes"
+          assert len(meshes) >= 20, f"MuJoCo wheel contains only {len(meshes)} UR5e meshes"
+          formal = glob.glob("dist/rosclaw_sandbox_lean-*.whl")
+          assert len(formal) == 1, formal
+          with zipfile.ZipFile(formal[0]) as wheel:
+              assert "rosclaw_sandbox_lean/__init__.py" in wheel.namelist()
           PY
 
       - name: Verify sdist self-containment
@@ -613,7 +625,7 @@ jobs:
           import glob
           import tarfile
 
-          sdists = glob.glob("dist/*.tar.gz")
+          sdists = glob.glob("dist/rosclaw-*.tar.gz")
           assert len(sdists) == 1, sdists
           with tarfile.open(sdists[0]) as sdist:
               names = set(sdist.getnames())
@@ -628,6 +640,14 @@ jobs:
           ]
           assert not missing, f"sdist missing source or build tools: {missing}"
           assert not any("/dist/js-stage/" in n for n in names)
+          for package, resource in (
+              ("mujoco", "/e-urdf-zoo/ur5e/robot.mjcf.xml"),
+              ("lean", "/src/rosclaw_sandbox_lean/__init__.py"),
+          ):
+              sdists = glob.glob(f"dist/rosclaw_sandbox_{package}-*.tar.gz")
+              assert len(sdists) == 1, sdists
+              with tarfile.open(sdists[0]) as sdist:
+                  assert any(n.endswith(resource) for n in sdist.getnames())
           PY
 
       - name: Upload artifacts
