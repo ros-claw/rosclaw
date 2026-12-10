@@ -89,6 +89,7 @@ async def test_harness_profile_advertises_only_robot_tools(tmp_path: Path) -> No
             "request_action",
             {"capability_id": "move", "arguments": {}, "execution_mode": "REAL"},
         )
+        assert denied.isError is True
         assert json.loads(denied.content[0].text)["error"]["code"] == "INTERACTION_REQUIRED"
 
 

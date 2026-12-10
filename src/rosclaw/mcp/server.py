@@ -13,6 +13,7 @@ Supports stdio and streamable-http transports.
 from __future__ import annotations
 
 import argparse
+import json
 import logging
 import os
 import sys
@@ -21,7 +22,7 @@ from pathlib import Path
 from typing import Any
 
 from mcp.server.fastmcp import FastMCP
-from mcp.types import ToolAnnotations
+from mcp.types import CallToolResult, TextContent, ToolAnnotations
 
 from rosclaw.agent.detectors import build_project_profile
 from rosclaw.agent.tool_catalog import MCP_TOOL_SAFETY_LEVELS
@@ -29,6 +30,17 @@ from rosclaw.mcp.adapters.runtime_client import RuntimeClient
 from rosclaw.mcp.tools import HARNESS_TOOLS, P0_TOOLS, set_client, set_context
 
 logger = logging.getLogger("rosclaw.mcp.server")
+
+
+class _HarnessMCP(FastMCP):
+    async def call_tool(self, name: str, arguments: dict[str, Any]) -> Any:
+        result = await super().call_tool(name, arguments)
+        # The existing action tools always emit one JSON envelope. Preserve it
+        # for older consumers while marking refusals as MCP tool errors.
+        text = result[0] if isinstance(result, list) and len(result) == 1 else None
+        if isinstance(text, TextContent) and json.loads(text.text).get("ok") is False:
+            return CallToolResult(content=result, isError=True)
+        return result
 
 
 def _setup_logging(level: str) -> None:
@@ -121,7 +133,8 @@ def serve(
             with CancelScope(shield=True):
                 await client.aclose()
 
-    mcp = FastMCP(
+    server_type = _HarnessMCP if tool_profile == "harness" else FastMCP
+    mcp = server_type(
         "rosclaw",
         instructions=instructions,
         lifespan=lifespan if transport == "stdio" else None,
@@ -132,7 +145,10 @@ def serve(
 
     for tool_func in HARNESS_TOOLS if tool_profile == "harness" else P0_TOOLS:
         annotations, meta = _tool_hints(tool_func.__name__)
-        mcp.add_tool(tool_func, annotations=annotations, meta=meta)
+        if tool_profile == "harness":
+            mcp.add_tool(tool_func, annotations=annotations, meta=meta, structured_output=False)
+        else:
+            mcp.add_tool(tool_func, annotations=annotations, meta=meta)
 
     if tool_profile == "compat" and os.environ.get("ROSCLAW_ROS_EXPERT", "").lower() in {
         "1",
