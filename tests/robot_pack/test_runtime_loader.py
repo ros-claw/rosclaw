@@ -54,6 +54,11 @@ def _now() -> str:
     return datetime.now(UTC).isoformat().replace("+00:00", "Z")
 
 
+@pytest.fixture(autouse=True)
+def fixture_ros_master(monkeypatch):
+    monkeypatch.setenv("ROS_MASTER_URI", "http://localhost:11311")
+
+
 def test_limo_worker_environment_passes_only_fixed_pulse_bridge(monkeypatch) -> None:
     monkeypatch.setenv("ROSCLAW_LIMO_PULSE_SERVER", "unix:/run/rosclaw/pulse/native")
     monkeypatch.setenv("UNTRUSTED_AUDIO_DEVICE", "/tmp/device")
@@ -136,6 +141,7 @@ def _limo_instance(tmp_path: Path):
     instance = SimpleNamespace(
         instance_id="limo",
         body_snapshot_hash="a" * 64,
+        device=SimpleNamespace(stable_uri="ros1://localhost/limo"),
         adapter=SimpleNamespace(component_id="limo-ros-mcp"),
     )
     return instance, source
@@ -403,6 +409,7 @@ def test_limo_executor_returns_task_verified_receipt(tmp_path, monkeypatch) -> N
 
     def fake_run(command, **kwargs):
         assert command[0] == "/usr/bin/python2"
+        assert kwargs["env"]["ROS_MASTER_URI"] == "http://localhost:11311"
         request = __import__("json").loads(kwargs["input"])
         assert request["operation"] == "SET_INITIAL_POSE"
         return SimpleNamespace(
@@ -451,6 +458,52 @@ def test_limo_shadow_executor_validates_without_worker_dispatch(tmp_path, monkey
     assert result.final_state is ActionState.COMPLETED
     assert result.dispatch_result["hardware_dispatched"] is False
     assert result.verification_result["success"] is True
+
+
+@pytest.mark.parametrize(
+    "master", [None, "http://other-fixture.invalid:11311", "http://localhost:12345"]
+)
+def test_limo_motion_never_launches_on_unbound_ros_master(tmp_path, monkeypatch, master) -> None:
+    instance, source = _limo_instance(tmp_path)
+    if master is None:
+        monkeypatch.delenv("ROS_MASTER_URI")
+    else:
+        monkeypatch.setenv("ROS_MASTER_URI", master)
+
+    def no_launch(*_args, **_kwargs):
+        pytest.fail("worker launch is forbidden without a matching ROS master")
+
+    monkeypatch.setattr(subprocess, "run", no_launch)
+    monkeypatch.setattr(subprocess, "Popen", no_launch)
+    for executor_type, action in (
+        (LimoInitialPoseExecutor, _limo_action(instance)),
+        (LimoNavigationExecutor, _limo_navigation_action(instance)),
+    ):
+        result = executor_type(instance, adapter_source=source)(action)
+        assert result.errors[0]["code"] == "LIMO_ROS_MASTER_MISMATCH"
+        assert result.dispatch_result["accepted"] is False
+
+
+def test_limo_recovery_keeps_goal_record_on_wrong_master(tmp_path, monkeypatch) -> None:
+    instance, source = _limo_instance(tmp_path)
+    record = tmp_path / "recovery" / "goal.json"
+    executor = LimoNavigationExecutor(
+        instance, adapter_source=source, active_cancel_supported=True, recovery_record=record
+    )
+    recorded = json.dumps({"action_id": "action-interrupted", "ros_goal_id": "goal:interrupted"})
+    record.write_text(recorded)
+    record.chmod(0o600)
+    monkeypatch.setenv("ROS_MASTER_URI", "http://other-fixture.invalid:11311")
+
+    def no_launch(*_args, **_kwargs):
+        pytest.fail("recovery must not launch a worker on another ROS master")
+
+    monkeypatch.setattr(subprocess, "run", no_launch)
+    result = executor.reconcile_interrupted_goal()
+
+    assert result is not None and result["physical_stop_observed"] is False
+    assert "Configure ROS_MASTER_URI" in result["error"]
+    assert record.read_text() == recorded
 
 
 def _navigation_fixture_worker(
@@ -799,6 +852,7 @@ from rosclaw.kernel import ActionEnvelope
 
 instance = SimpleNamespace(instance_id={instance.instance_id!r},
     body_snapshot_hash={instance.body_snapshot_hash!r},
+    device=SimpleNamespace(stable_uri={instance.device.stable_uri!r}),
     adapter=SimpleNamespace(component_id={instance.adapter.component_id!r}))
 executor = LimoNavigationExecutor(instance, adapter_source=Path({str(source)!r}),
     python_executable={sys.executable!r}, active_cancel_supported=True,

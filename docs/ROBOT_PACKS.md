@@ -162,6 +162,9 @@ The operator must configure `ROS_MASTER_URI` in the daemon's service environment
 with an explicit port that matches the instance's `ros1://` host and port. The
 ROS Melodic environment must expose `rospy` and `tf` to `/usr/bin/python2`.
 An absent or mismatched endpoint is reported in the daemon's Pack status.
+Navigation and initial-pose workers also require this match before launch.
+Recovery retains the recorded goal when the configured endpoint differs, so
+the operator can restore the correct binding and investigate the pending goal.
 
 `get_robot_state` reads the daemon's cached `map` → `base_link` pose and includes
 its original TF timestamp. If the collector has no valid sample, the call reports

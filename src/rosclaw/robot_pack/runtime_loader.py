@@ -84,6 +84,11 @@ class _ArtifactDirectoryError(RuntimeError):
         super().__init__(message)
 
 
+class _LimoRosMasterMismatchError(RuntimeError):
+    def __init__(self) -> None:
+        super().__init__("Configure ROS_MASTER_URI to match the LIMO instance's bound ROS master")
+
+
 class RealSenseCaptureExecutor:
     """Daemon-owned adapter from ActionEnvelope to the existing MCP-only skill runner."""
 
@@ -345,8 +350,10 @@ class LimoInitialPoseExecutor:
                 text=True,
                 check=False,
                 timeout=min(20.0, action.verification_policy.timeout_sec + 5.0),
-                env=self._worker_environment(),
+                env=self._worker_environment(self.instance.device.stable_uri),
             )
+        except _LimoRosMasterMismatchError as exc:
+            return _failed_result("LIMO_ROS_MASTER_MISMATCH", str(exc))
         except (OSError, subprocess.SubprocessError) as exc:
             return _failed_result("LIMO_WORKER_LAUNCH_FAILED", str(exc))
         if len(completed.stdout.encode("utf-8")) > 262_144:
@@ -476,7 +483,7 @@ class LimoInitialPoseExecutor:
         return self.worker_path.is_file() and os.access(self.worker_path, os.R_OK)
 
     @staticmethod
-    def _worker_environment() -> dict[str, str]:
+    def _worker_environment(stable_ros_uri: str | None = None) -> dict[str, str]:
         allowed = {
             "PATH",
             "PYTHONPATH",
@@ -490,6 +497,11 @@ class LimoInitialPoseExecutor:
             "ROSCLAW_LIMO_PULSE_SERVER",
         }
         environment = {key: value for key, value in os.environ.items() if key in allowed}
+        if stable_ros_uri is not None:
+            from rosclaw.robot_pack.limo_observation import observation_master_uri
+
+            if observation_master_uri(stable_ros_uri, environment.get("ROS_MASTER_URI")) is None:
+                raise _LimoRosMasterMismatchError()
         # Python 2 writes imported modules beside their source by default.  A
         # generated sibling .pyc would dirty the revision-locked MCP checkout
         # and make the next daemon start fail its adapter integrity check.
@@ -621,6 +633,8 @@ class _LimoFixedWorkerExecutor:
             )
         try:
             completed = self._run_worker(action)
+        except _LimoRosMasterMismatchError as exc:
+            return _failed_result("LIMO_ROS_MASTER_MISMATCH", str(exc))
         except _LimoNavigationStopError as exc:
             if not exc.worker_started:
                 return _failed_result(exc.code, str(exc))
@@ -943,7 +957,7 @@ class LimoNavigationExecutor(_LimoFixedWorkerExecutor):
     ) -> subprocess.CompletedProcess[str]:
         request: str | None = json.dumps(self._worker_request(action), separators=(",", ":"))
         command = [self.python_executable, str(self.worker_path)]
-        env = LimoInitialPoseExecutor._worker_environment()
+        env = LimoInitialPoseExecutor._worker_environment(self.instance.device.stable_uri)
         env["ROSCLAW_LIMO_WORKER_PARENT_PID"] = str(os.getpid())
         if goal_record is not None:
             env["ROSCLAW_LIMO_GOAL_RECORD"] = str(goal_record)
@@ -1137,7 +1151,7 @@ class LimoNavigationExecutor(_LimoFixedWorkerExecutor):
                 text=True,
                 check=True,
                 timeout=self._STOP_GRACE_SEC,
-                env=LimoInitialPoseExecutor._worker_environment(),
+                env=LimoInitialPoseExecutor._worker_environment(self.instance.device.stable_uri),
             )
             result = json.loads(completed.stdout[:262_144])
             evidence = result.get("recovered_stop") if isinstance(result, dict) else None
@@ -1155,7 +1169,12 @@ class LimoNavigationExecutor(_LimoFixedWorkerExecutor):
             ):
                 self._clear_recovery_record(goal_record)
             return {**evidence, "physical_stop_observed": False}
-        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        except (
+            _LimoRosMasterMismatchError,
+            OSError,
+            ValueError,
+            subprocess.SubprocessError,
+        ) as exc:
             return {"error": str(exc)[:256], "physical_stop_observed": False}
 
     @staticmethod
