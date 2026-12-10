@@ -5,6 +5,17 @@ All notable changes to ROSClaw will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.5.0a1] - Unreleased
+
+- The Core runtime exposes robot actions and observations through CLI, SDK and
+  MCP. Codex and Claude Code use the external harness plugin. Embedded Native
+  Agent and TUI entry points are retired. Legacy transcripts and mission data
+  can be exported for offline inspection.
+- MuJoCo and Lean ship as separate Sandbox plugins. MCAP recording is opt-in.
+  Closed MCAP recordings are indexed by episode with their SHA-256 and size.
+- The memory reader can compare exact historical action receipts against the
+  daemon's current Body and report incompatible or missing context.
+
 ## [1.3.0] - 2026-09-17
 
 Internal Alpha 发布节点：0914 审计修复轨道 + MuJoCo Harness 轨道 +

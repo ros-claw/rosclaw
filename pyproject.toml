@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "rosclaw"
-version = "1.3.0"
+version = "1.5.0a1"
 description = "Trustworthy Physical Execution Runtime and Control Plane for Embodied Agents"
 readme = "README.md"
 license = {text = "MIT"}
@@ -55,7 +55,7 @@ dependencies = [
 # Model API transport for explicitly configured provider integrations.
 provider = ["aiohttp>=3.9.0"]
 # The simulation wheel is built and installed alongside the Core wheel.
-sim = ["rosclaw-sandbox-mujoco[render]==1.3.0"]
+sim = ["rosclaw-sandbox-mujoco[render]==1.5.0a1"]
 # ROS 2 Python/message packages are supplied by the selected ROS distribution
 # (apt/rosdep), not PyPI. Keeping the marker extra allows install scripts to
 # express intent without making ``pip install rosclaw[all]`` unsatisfiable.
@@ -81,7 +81,7 @@ seekdb = [
     # Matrix source of truth: src/rosclaw/storage/seekdb_compat.py
     "pyseekdb==1.4.0.post1",
 ]
-gpu = ["rosclaw-sandbox-mujoco[render,train]==1.3.0"]
+gpu = ["rosclaw-sandbox-mujoco[render,train]==1.5.0a1"]
 embedding = [
     # Qwen3 CrossEncoder prompt support landed in sentence-transformers 5.4.
     "sentence-transformers>=5.4,<6",
