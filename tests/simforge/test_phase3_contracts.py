@@ -12,6 +12,8 @@ from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from rosclaw.contracts.operator.decision import sign_b64
+from rosclaw.entrypoint import _dispatch
+from rosclaw.memory.runtime_retrieval import build_retrieval_facade
 from rosclaw.simforge.attestation import create_simforge_signing_key_pair
 from rosclaw.simforge.champion_registry import SimulationChampionRegistry
 from rosclaw.simforge.contact_push_activation import activate_canary_and_rollback
@@ -74,6 +76,7 @@ from rosclaw.simforge.release_approval import SimulationReleaseEvidence
 from rosclaw.simforge.seed_ledger import SeedLedger
 from rosclaw.simforge.tasks.contact_push_v3 import (
     CONTACT_PUSH_BODY_HASH,
+    CONTACT_PUSH_BODY_ID,
     CONTACT_PUSH_TASK_ID,
     ContactPushPhysics,
     ContactPushPolicy,
@@ -580,7 +583,9 @@ def test_hidden_contact_push_returns_only_signed_aggregate(tmp_path: Path) -> No
     assert stat.S_IMODE(signing_key.stat().st_mode) == 0o600
 
 
-def test_contact_push_arena_executes_failure_to_hidden_holdout(tmp_path: Path) -> None:
+def test_contact_push_arena_executes_failure_to_hidden_holdout(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
     flywheel = build_contact_push_flywheel(
         output_root=tmp_path / "flywheel",
         source_checkout=_CHECKOUT,
@@ -769,9 +774,46 @@ def test_contact_push_arena_executes_failure_to_hidden_holdout(tmp_path: Path) -
         invalid_evidence = replace(champion_evidence, holdout=incompatible)
         registry.activate(**{**activate, "evidence": invalid_evidence}, approval=approval)
 
+    scope = f"simforge:{request.registry_id}"
+    query = {
+        "trusted_scope_id": scope,
+        "skill_id": CONTACT_PUSH_TASK_ID,
+        "body_id": CONTACT_PUSH_BODY_ID,
+        "body_snapshot_hash": CONTACT_PUSH_BODY_HASH,
+        "evidence_domain": "SIMULATION",
+    }
+    facade = build_retrieval_facade()
+    assert facade.retrieve_active_procedure(registry, **query)["status"] == "RELEASE_NOT_FOUND"
+
     first = registry.activate(**activate, approval=approval)
     assert first.release_approval is not None
     assert first.release_approval["signature_b64"] == approval
+    report = facade.retrieve_active_procedure(registry, **query)
+    assert report["status"] == "FOUND"
+    assert report["release"]["state"] == "ACTIVE"
+    assert report["release"]["operation"] == "activate"
+    assert report["release"]["candidate_digest"] == first.new_candidate_hash
+    assert report["evidence"]["evidence_id"] == first.receipt_hash
+    assert report["release"]["reviewer_key_fingerprint"] == first.release_approval[
+        "reviewer_key_fingerprint"
+    ]
+    assert report["scope_id"] == scope
+    assert report["authorization_granted"] is False
+    assert report["usable_for_real_execution"] is False
+    for changes, status in (
+        ({"trusted_scope_id": "simforge:" + "0" * 32}, "RELEASE_UNAVAILABLE"),
+        ({"trusted_scope_id": "wrong-scope"}, "RELEASE_SCOPE_UNBOUND"),
+        ({"body_id": "other-sim-pusher"}, "RELEASE_INCOMPATIBLE"),
+        ({"body_snapshot_hash": "sha256:" + "0" * 64}, "RELEASE_INCOMPATIBLE"),
+        ({"evidence_domain": "HARDWARE"}, "RELEASE_INCOMPATIBLE"),
+        ({"evidence_domain": "REPLAY"}, "RELEASE_INCOMPATIBLE"),
+        ({"skill_id": "unknown"}, "RELEASE_INCOMPATIBLE"),
+    ):
+        rejected = facade.retrieve_active_procedure(registry, **(query | changes))
+        assert rejected["status"] == status
+        assert "release" not in rejected
+        assert "evidence" not in rejected
+        assert rejected["authorization_granted"] is False
     with pytest.raises(PermissionError):
         SimulationChampionRegistry(root=release_root, source_checkout=_CHECKOUT, rehearsal=True)
     with pytest.raises(PermissionError, match="different"):
@@ -841,6 +883,79 @@ def test_contact_push_arena_executes_failure_to_hidden_holdout(tmp_path: Path) -
     )
     assert reopened.resolve(**coordinates) == champion
     assert reopened.verify_ledger()
+    reviewer_key = tmp_path / "memory-reviewer.pem"
+    reviewer_key.write_text(reviewer_pem, encoding="ascii")
+    holdout_key = tmp_path / "memory-holdout.key"
+    holdout_key.write_text(evaluation.holdout_public_key, encoding="ascii")
+    cli_home = tmp_path / "memory-home"
+    config = cli_home / "config" / "rosclaw.yaml"
+    config.parent.mkdir(parents=True)
+    config.write_text(
+        json.dumps({
+            "memory": {
+                "procedural_release": {
+                    "registry": str(release_root),
+                    "reviewer_public_key": str(reviewer_key),
+                    "holdout_public_key": str(holdout_key),
+                    "stress_public_key": str(stress_key),
+                },
+            },
+        }),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("ROSCLAW_HOME", str(cli_home))
+    monkeypatch.setenv("ROSCLAW_MEMORY_SCOPE", scope)
+    argv = [
+        "memory",
+        "procedure",
+        CONTACT_PUSH_TASK_ID,
+        "--body",
+        CONTACT_PUSH_BODY_ID,
+        "--body-snapshot-hash",
+        CONTACT_PUSH_BODY_HASH,
+        "--domain",
+        "SIMULATION",
+        "--json",
+    ]
+    monkeypatch.setattr("sys.argv", ["rosclaw", *argv])
+    capsys.readouterr()
+    assert _dispatch(argv) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["release"]["candidate_digest"] == first.new_candidate_hash
+    assert report["release"]["promotion_digest"] == promotion.promotion_hash
+    assert report["release"]["operation"] == "rollback"
+    assert report["evidence"]["evidence_id"] == rolled_back.receipt_hash
+    assert report["evidence"]["revision"] == str(rolled_back.runtime_generation)
+    assert report["evidence"]["ref"] == f"simforge:champion-release:{rolled_back.receipt_hash}"
+    assert report["authorization_granted"] is False
+    published_state = state_path.read_bytes()
+    history_only = json.loads(published_state)
+    history_only["active"].clear()
+    state_path.write_text(json.dumps(history_only), encoding="utf-8")
+    assert _dispatch(argv) == 1
+    report = json.loads(capsys.readouterr().out)
+    assert report["status"] == "RELEASE_NOT_FOUND"
+    assert "release" not in report
+    assert report["authorization_granted"] is False
+    forged_pointer = json.loads(published_state)
+    (active_slot,) = forged_pointer["active"]
+    forged_pointer["active"][active_slot] = second.new_candidate_hash
+    forged_pointer["champions"][second.new_candidate_hash]["status"] = "active"
+    state_path.write_text(json.dumps(forged_pointer), encoding="utf-8")
+    assert _dispatch(argv) == 1
+    report = json.loads(capsys.readouterr().out)
+    assert report["status"] == "RELEASE_UNAVAILABLE"
+    assert "release" not in report
+    state_path.write_bytes(published_state)
+    evidence_path = release_root / "evidence" / (promotion.promotion_hash[7:] + ".json")
+    evidence = evidence_path.read_bytes()
+    evidence_path.write_text("null", encoding="utf-8")
+    assert _dispatch(argv) == 1
+    report = json.loads(capsys.readouterr().out)
+    assert report["status"] == "RELEASE_UNAVAILABLE"
+    assert "release" not in report
+    assert report["authorization_granted"] is False
+    evidence_path.write_bytes(evidence)
     after = reopened.run_active_episode(**coordinates, scenario=scenario)
     assert after.candidate_hash == first.new_candidate_hash
     assert after.runtime_generation == rolled_back.runtime_generation
@@ -868,6 +983,17 @@ def test_contact_push_arena_executes_failure_to_hidden_holdout(tmp_path: Path) -
     assert not activation.canary.passed
     assert activation.rollback_retry.success
     assert activation.final_active_candidate_hash == causal.candidate_learned.candidate_hash
+    rehearsal = SimulationChampionRegistry(
+        root=tmp_path / "registry",
+        source_checkout=_CHECKOUT,
+        create=False,
+        rehearsal=True,
+    )
+    assert rehearsal.resolve(**coordinates) == champion
+    report = facade.retrieve_active_procedure(rehearsal, **query)
+    assert report["status"] == "RELEASE_UNAVAILABLE"
+    assert "release" not in report
+    assert report["authorization_granted"] is False
     final_proofs = build_contact_push_final_proof_bundle(
         pre_activation=proof_bundle,
         activation=activation,

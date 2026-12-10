@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 from dataclasses import asdict, dataclass
+from pathlib import Path
 from typing import Any
 
 from cryptography.hazmat.primitives import serialization
@@ -14,6 +15,14 @@ from rosclaw.simforge.attestation import public_key_fingerprint
 from rosclaw.simforge.holdout import SignedHoldoutResult
 
 _DOMAIN = b"ROSCLAW-SIMFORGE-RELEASE-DECISION-V1\x00"
+
+
+def read_release_text(path: Path) -> str:
+    with path.open("rb") as handle:
+        payload = handle.read(16_385)
+    if len(payload) > 16_384:
+        raise ValueError("simulation release key or signature file exceeds 16 KiB")
+    return payload.decode("ascii").strip()
 
 
 @dataclass(frozen=True)

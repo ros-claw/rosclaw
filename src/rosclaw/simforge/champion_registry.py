@@ -143,6 +143,18 @@ class ActiveChampionEpisodeReceipt:
         return str(self.to_dict()["receipt_hash"])
 
 
+@dataclass(frozen=True)
+class PublishedSimulationRelease:
+    candidate_digest: str
+    promotion_digest: str
+    dataset_snapshot_digest: str
+    environment_digest: str
+    operation: str
+    reviewer_key_fingerprint: str
+    receipt_hash: str
+    runtime_generation: int
+
+
 class SimulationChampionRegistry:
     """Persistent active slot; simulation artifacts can never authorize REAL."""
 
@@ -190,10 +202,12 @@ class SimulationChampionRegistry:
                 raise PermissionError("simulation release registry must be writable only by its owner")
         self._state_path = self.root / "registry.json"
         self._lock = FileLock(str(self.root / "registry.lock"))
+        if not create:
+            # Readers can load the atomically published snapshot without creating a lock file.
+            self._read_state()
+            return
         with self._lock:
             if not self._state_path.exists():
-                if not create:
-                    raise FileNotFoundError("simulation release registry is missing")
                 state = {
                     "schema_version": "rosclaw.simulation_champion_registry.v1",
                     "runtime_generation": 0,
@@ -411,29 +425,67 @@ class SimulationChampionRegistry:
     def _resolve(
         self, state: dict[str, Any], *, task_id: str, body_snapshot_hash: str
     ) -> ContactPushCandidate | None:
+        candidate, _ = self._resolve_active(
+            state, task_id=task_id, body_snapshot_hash=body_snapshot_hash
+        )
+        return candidate
+
+    def read_active_release(
+        self, *, registry_id: str, task_id: str, body_snapshot_hash: str
+    ) -> PublishedSimulationRelease | None:
+        """Read the current release and signed provenance from one registry snapshot."""
+        state = self._read_state()
+        if self._trust is None or state["release"]["registry_id"] != registry_id:
+            raise PermissionError("registry does not match the configured release scope")
+        candidate, tip = self._resolve_active(
+            state, task_id=task_id, body_snapshot_hash=body_snapshot_hash
+        )
+        if candidate is None:
+            return None
+        if tip is None:
+            raise PermissionError("active release is missing its approval")
+        approval = tip["release_approval"]
+        signed = approval["request"]
+        return PublishedSimulationRelease(
+            candidate_digest=candidate.candidate_hash,
+            promotion_digest=signed["promotion_hash"],
+            dataset_snapshot_digest=candidate.dataset_snapshot_hash,
+            environment_digest=signed["environment_hash"],
+            operation=signed["operation"],
+            reviewer_key_fingerprint=approval["reviewer_key_fingerprint"],
+            receipt_hash=tip["receipt_hash"],
+            runtime_generation=tip["runtime_generation"],
+        )
+
+    def _resolve_active(
+        self, state: dict[str, Any], *, task_id: str, body_snapshot_hash: str
+    ) -> tuple[ContactPushCandidate | None, dict[str, Any] | None]:
         candidate_hash = state["active"].get(_slot(task_id, body_snapshot_hash))
         if candidate_hash is None:
-            return None
+            return None, None
         record = state["champions"].get(candidate_hash)
         if not isinstance(record, dict) or record.get("status") != "active":
             raise RuntimeError("active Champion slot is corrupt or frozen")
         if record.get("body_snapshot_hash") != body_snapshot_hash:
             raise RuntimeError("active Champion body scope mismatch")
         candidate = self._load_candidate(record, candidate_hash)
+        tip = None
         if self._trust is not None:
             tip = self.receipt(state["last_receipt_hash"])
             self._verify_release_receipt(state, tip)
             signed = tip["release_approval"]["request"]
+            environment_hash = contact_push_environment_hash()
             if (
-                signed["target_candidate_hash"] != candidate_hash
+                signed["task_id"] != task_id
+                or signed["body_snapshot_hash"] != body_snapshot_hash
+                or signed["environment_hash"] != environment_hash
+                or signed["target_candidate_hash"] != candidate_hash
                 or signed["runtime_generation"] + 1 != state["runtime_generation"]
                 or signed["promotion_hash"] != record["promotion"]["promotion_hash"]
             ):
                 raise RuntimeError("simulation release pointer does not match the approval")
-            self._check_stored_release(
-                record, candidate, environment_hash=contact_push_environment_hash()
-            )
-        return candidate
+            self._check_stored_release(record, candidate, environment_hash=environment_hash)
+        return candidate, tip
 
     @staticmethod
     def _load_candidate(record: dict[str, Any], candidate_hash: str) -> ContactPushCandidate:
@@ -729,7 +781,9 @@ class SimulationChampionRegistry:
 
     def _read_state(self) -> dict[str, Any]:
         value = json.loads(self._state_path.read_text(encoding="utf-8"))
-        if value.get("schema_version") != "rosclaw.simulation_champion_registry.v1":
+        if not isinstance(value, dict) or value.get("schema_version") != (
+            "rosclaw.simulation_champion_registry.v1"
+        ):
             raise RuntimeError("invalid Simulation Champion Registry schema")
         release = value.get("release")
         if self._trust is None:
@@ -765,6 +819,7 @@ __all__ = [
     "ActiveChampionEpisodeReceipt",
     "CanaryReceipt",
     "ChampionActivationReceipt",
+    "PublishedSimulationRelease",
     "RollbackReceipt",
     "SimulationChampionRegistry",
 ]

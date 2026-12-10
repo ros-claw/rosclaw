@@ -13,7 +13,8 @@ build-time or legacy-compat paths only.
 from __future__ import annotations
 
 import logging
-from typing import Any, Protocol
+import re
+from typing import TYPE_CHECKING, Any, Protocol
 
 from rosclaw.embedding.errors import EmbeddingUnavailableError
 from rosclaw.kernel.contracts import EvidenceDomain
@@ -41,6 +42,9 @@ from .result import (
     RetrievalResponse,
     policy_for,
 )
+
+if TYPE_CHECKING:
+    from rosclaw.simforge.champion_registry import SimulationChampionRegistry
 
 logger = logging.getLogger("rosclaw.memory.v2.runtime_retrieval.facade")
 
@@ -193,6 +197,77 @@ class MemoryRetrievalFacade:
                 "recorded_at": history["recorded_at"],
                 "evidence": history["evidence"],
                 "usable_for_real_execution": False,
+            },
+        }
+
+    def retrieve_active_procedure(
+        self,
+        registry: SimulationChampionRegistry,
+        *,
+        trusted_scope_id: str,
+        skill_id: str,
+        body_id: str,
+        body_snapshot_hash: str,
+        evidence_domain: EvidenceDomain,
+    ) -> dict[str, Any]:
+        """Read procedural planning evidence from the configured simulation release registry."""
+        from rosclaw.simforge.tasks.contact_push_v3 import (
+            CONTACT_PUSH_BODY_HASH,
+            CONTACT_PUSH_BODY_ID,
+            CONTACT_PUSH_TASK_ID,
+        )
+
+        result = {
+            "schema_version": "rosclaw.memory-procedure.v1",
+            "expert": "procedural",
+            "purpose": "PLAN",
+            "skill_id": skill_id,
+            "body_id": body_id,
+            "body_snapshot_hash": body_snapshot_hash,
+            "evidence_domain": evidence_domain,
+            "authorization_granted": False,
+            "usable_for_real_execution": False,
+        }
+        if not re.fullmatch(r"simforge:[0-9a-f]{32}", trusted_scope_id):
+            return {**result, "status": "RELEASE_SCOPE_UNBOUND"}
+        result["scope_id"] = trusted_scope_id
+        if (skill_id, body_id, body_snapshot_hash, evidence_domain) != (
+            CONTACT_PUSH_TASK_ID,
+            CONTACT_PUSH_BODY_ID,
+            CONTACT_PUSH_BODY_HASH,
+            EvidenceDomain.SIMULATION,
+        ):
+            return {**result, "status": "RELEASE_INCOMPATIBLE"}
+        try:
+            release = registry.read_active_release(
+                registry_id=trusted_scope_id.removeprefix("simforge:"),
+                task_id=skill_id,
+                body_snapshot_hash=body_snapshot_hash,
+            )
+        except (ImportError, KeyError, OSError, RuntimeError, TypeError, ValueError):
+            return {**result, "status": "RELEASE_UNAVAILABLE"}
+        if release is None:
+            return {**result, "status": "RELEASE_NOT_FOUND"}
+        return {
+            **result,
+            "status": "FOUND",
+            "compatibility": "EXACT",
+            "release": {
+                "state": "ACTIVE",
+                "candidate_digest": release.candidate_digest,
+                "promotion_digest": release.promotion_digest,
+                "dataset_snapshot_digest": release.dataset_snapshot_digest,
+                "environment_digest": release.environment_digest,
+                "operation": release.operation,
+                "reviewer_key_fingerprint": release.reviewer_key_fingerprint,
+            },
+            "evidence": {
+                "scope_id": trusted_scope_id,
+                "evidence_id": release.receipt_hash,
+                "revision": str(release.runtime_generation),
+                "domain": evidence_domain,
+                "digest_sha256": release.receipt_hash.removeprefix("sha256:"),
+                "ref": f"simforge:champion-release:{release.receipt_hash}",
             },
         }
 

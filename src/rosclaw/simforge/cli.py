@@ -120,7 +120,7 @@ def _simulation_release(args: argparse.Namespace) -> int:
     from rosclaw.simforge.champion_registry import SimulationChampionRegistry
     from rosclaw.simforge.contact_push_learning import ContactPushCandidate
     from rosclaw.simforge.phase3_gate import ContactPushPromotionRecord
-    from rosclaw.simforge.release_approval import SimulationReleaseEvidence
+    from rosclaw.simforge.release_approval import SimulationReleaseEvidence, read_release_text
     from rosclaw.simforge.tasks.contact_push_v3 import CONTACT_PUSH_BODY_HASH, CONTACT_PUSH_TASK_ID
 
     coordinates = {"task_id": CONTACT_PUSH_TASK_ID, "body_snapshot_hash": CONTACT_PUSH_BODY_HASH}
@@ -128,8 +128,8 @@ def _simulation_release(args: argparse.Namespace) -> int:
         registry = SimulationChampionRegistry(
             root=args.registry,
             source_checkout=_source_checkout(),
-            reviewer_public_key=_read_release_text(args.reviewer_public_key),
-            holdout_public_key=_read_release_text(args.holdout_public_key),
+            reviewer_public_key=read_release_text(args.reviewer_public_key),
+            holdout_public_key=read_release_text(args.holdout_public_key),
             stress_public_key_path=args.stress_public_key,
             create=args.operation == "init",
         )
@@ -154,7 +154,7 @@ def _simulation_release(args: argparse.Namespace) -> int:
                     promotion=promotion,
                     body_snapshot_hash=CONTACT_PUSH_BODY_HASH,
                     evidence=evidence,
-                    approval=_read_release_text(args.approval),
+                    approval=read_release_text(args.approval),
                 ).to_dict()
             else:
                 request = registry.activation_request(
@@ -166,20 +166,12 @@ def _simulation_release(args: argparse.Namespace) -> int:
             value = _simulation_signing_request(request.to_dict(), request.signing_payload())
         else:
             value = registry.rollback(
-                **coordinates, reason=args.reason, approval=_read_release_text(args.approval)
+                **coordinates, reason=args.reason, approval=read_release_text(args.approval)
             ).to_dict()
     except (OSError, KeyError, TypeError, ValueError, RuntimeError) as exc:
         raise SystemExit(f"SimForge release error: {exc}") from exc
     print(json.dumps(value, indent=2, sort_keys=True))
     return 0
-
-
-def _read_release_text(path: Path) -> str:
-    with path.open("rb") as handle:
-        payload = handle.read(16_385)
-    if len(payload) > 16_384:
-        raise ValueError("simulation release key or signature file exceeds 16 KiB")
-    return payload.decode("ascii").strip()
 
 
 def _simulation_signing_request(request: dict[str, Any], payload: bytes) -> dict[str, Any]:

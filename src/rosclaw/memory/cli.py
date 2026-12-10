@@ -770,6 +770,52 @@ def cmd_memory_action_receipt(args: argparse.Namespace) -> int:
     return 0 if result["status"] == "FOUND" else 1
 
 
+def cmd_memory_procedure(args: argparse.Namespace) -> int:
+    scope = os.environ.get("ROSCLAW_MEMORY_SCOPE")
+    home = resolve_home()
+    config = load_rosclaw_yaml(home)
+    memory = config.get("memory") if isinstance(config, dict) else None
+    release_config = memory.get("procedural_release") if isinstance(memory, dict) else None
+    required = ("registry", "reviewer_public_key", "holdout_public_key", "stress_public_key")
+    unavailable = {"authorization_granted": False, "usable_for_real_execution": False}
+    if (
+        not scope
+        or not isinstance(release_config, dict)
+        or any(
+            not isinstance(release_config.get(key), str) or not release_config[key].strip()
+            for key in required
+        )
+    ):
+        _emit({**unavailable, "status": "RELEASE_CONNECTION_NOT_CONFIGURED"})
+        return 2
+
+    try:
+        from rosclaw.simforge.champion_registry import SimulationChampionRegistry
+        from rosclaw.simforge.release_approval import read_release_text
+
+        paths = {key: home / "config" / Path(release_config[key]).expanduser() for key in required}
+        registry = SimulationChampionRegistry(
+            root=paths["registry"],
+            source_checkout=Path(__file__).resolve().parents[3],
+            reviewer_public_key=read_release_text(paths["reviewer_public_key"]),
+            holdout_public_key=read_release_text(paths["holdout_public_key"]),
+            stress_public_key_path=paths["stress_public_key"],
+            create=False,
+        )
+        result = build_retrieval_facade().retrieve_active_procedure(
+            registry,
+            trusted_scope_id=scope,
+            skill_id=args.skill_id,
+            body_id=args.body,
+            body_snapshot_hash=args.body_snapshot_hash,
+            evidence_domain=args.domain,
+        )
+    except (ImportError, KeyError, OSError, RuntimeError, TypeError, ValueError):
+        result = {**unavailable, "status": "RELEASE_UNAVAILABLE"}
+    _emit(result, indent=2 if args.json else None)
+    return 0 if result["status"] == "FOUND" else 1
+
+
 def register_memory_v2_commands(memory_subparsers: Any) -> None:
     """Register Memory 2.0 subcommands into the existing memory group."""
     p = memory_subparsers.add_parser(
@@ -796,6 +842,23 @@ def register_memory_v2_commands(memory_subparsers: Any) -> None:
         help="Compare the receipt's body revision with the current daemon inventory",
     )
     p.set_defaults(v2_handler=cmd_memory_action_receipt)
+
+    p = memory_subparsers.add_parser(
+        "procedure",
+        help="Read a verified active procedure for an exact simulation body",
+        description="Read the active ContactPush simulation release and its signed provenance.",
+        epilog=(
+            "Set ROSCLAW_MEMORY_SCOPE to simforge:<approved registry ID>. Configure registry, "
+            "reviewer_public_key, holdout_public_key, and stress_public_key in "
+            "memory.procedural_release in the ROSClaw home config/rosclaw.yaml."
+        ),
+    )
+    p.add_argument("skill_id", help="Published skill identifier, currently contact_push_v3")
+    p.add_argument("--body", required=True, help="Exact simulation body identifier")
+    p.add_argument("--body-snapshot-hash", required=True, help="Exact simulation body digest")
+    p.add_argument("--domain", choices=list(EvidenceDomain), required=True)
+    p.add_argument("--json", action="store_true", help="Pretty-print the JSON result")
+    p.set_defaults(v2=True, v2_handler=cmd_memory_procedure)
 
     p = memory_subparsers.add_parser("verify", help="Verify all memories are traceable (v2)")
     p.add_argument("--v2-path", default=None, help="SQLite knowledge store path")
