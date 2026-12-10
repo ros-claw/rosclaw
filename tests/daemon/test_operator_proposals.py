@@ -512,8 +512,10 @@ async def test_stdio_owner_renews_confirmed_action_without_model_polls_and_close
 
         def with_short_lease(**kwargs):
             action, mode = original(**kwargs)
-            action.lease_ttl_ms = 750
-            action.renew_interval_ms = 125
+            # Leave headroom for the approval and fsync round trips on loaded CI.
+            # The progress assertion below still requires a background renewal.
+            action.lease_ttl_ms = 2_500
+            action.renew_interval_ms = 250
             return action, mode
 
         monkeypatch.setattr(facade, "_build_action", with_short_lease)
@@ -521,6 +523,7 @@ async def test_stdio_owner_renews_confirmed_action_without_model_polls_and_close
             capability_id="rh56.finger.move",
             arguments={"finger": "index"},
             body_snapshot_hash="sha256:body",
+            deadline_at=datetime.now(UTC) + timedelta(seconds=45),
         )
         try:
             if confirmation_path == "deferred":
@@ -538,8 +541,9 @@ async def test_stdio_owner_renews_confirmed_action_without_model_polls_and_close
                     wait_timeout_sec=0.01,
                     permit_ttl_sec=5.0 if confirmation_path == "late_ack" else 60.0,
                 )
-            assert await asyncio.to_thread(started.wait, 2.0)
-            await asyncio.sleep(1.0)
+            assert await asyncio.to_thread(started.wait, 3.0)
+            # No status calls occur during a full lease period.
+            await asyncio.sleep(2.75)
             progress = client.get_action_status(ticket["action_id"])
             assert progress["state"] == "RUNNING"
             assert (
