@@ -600,6 +600,25 @@ ROSCLAW_STRUCTURED_SCHEMAS: dict[str, Any] = {
         },
         "indices": ["scope_id", "action_id"],
     },
+    "practice_recording_facts": {
+        "columns": {
+            "id": "TEXT PRIMARY KEY",
+            "scope_id": "TEXT NOT NULL",
+            "practice_id": "TEXT NOT NULL",
+            "session_id": "TEXT NOT NULL",
+            "episode_id": "TEXT NOT NULL",
+            "robot_id": "TEXT NOT NULL",
+            "body_id": "TEXT",
+            "evidence_domain": "TEXT NOT NULL",
+            "recorded_at": "TEXT NOT NULL",
+            "outcome": "TEXT NOT NULL",
+            "event_count": "INTEGER NOT NULL",
+            "manifest_sha256": "TEXT NOT NULL",
+            "asset": "TEXT NOT NULL",
+            "content_hash": "TEXT NOT NULL",
+        },
+        "indices": ["scope_id", "episode_id"],
+    },
     # Lineage edges (PR-DF-14, flywheel §36-38): the typed ancestry graph
     # answering "why is this champion v1.7" down to the physical receipt.
     "lineage_edges": {
@@ -1805,6 +1824,8 @@ class SeekDBSQLStore(StructuredStore):
     def insert(self, table: str, record: dict) -> str:
         if table == "daemon_receipt_facts":
             return self._insert_receipt_fact(record)
+        if table == "practice_recording_facts":
+            return self.write_practice_recording_fact(record)
         schema = self._validate_table_and_columns(table, list(record))
         serialized = {key: self._serialize(value) for key, value in record.items()}
         serialized.setdefault("id", str(uuid.uuid4()))
@@ -1833,32 +1854,9 @@ class SeekDBSQLStore(StructuredStore):
 
     def _insert_receipt_fact(self, record: dict) -> str:
         """Record a daemon fact once and verify content on a repeated write."""
-        table = "daemon_receipt_facts"
-        schema = self._validate_table_and_columns(table, list(record))
-        if set(record) != set(schema["columns"]):
-            raise ValueError("incomplete daemon receipt fact")
-        expected_hash = record["content_hash"]
-        from rosclaw.storage.outbox import _canonical_sha256
-
-        if expected_hash != _canonical_sha256(
-            {key: val for key, val in record.items() if key != "content_hash"}
-        ):
-            raise ValueError("invalid daemon receipt fact digest")
-        columns = list(record)
-        values = [self._serialize(record[column]) for column in columns]
-        with self._connection as conn, conn.cursor() as cursor:
-            cursor.execute(
-                f"INSERT INTO {table} ({', '.join(self._quoted(column) for column in columns)}) "
-                f"VALUES ({', '.join('%s' for _ in values)}) ON DUPLICATE KEY UPDATE id = id",
-                values,
-            )
-            cursor.execute(
-                f"SELECT content_hash FROM {table} WHERE id = %s FOR UPDATE", (record["id"],)
-            )
-            if cursor.fetchone()["content_hash"] != expected_hash:
-                raise ValueError("IDEMPOTENCY_CONFLICT: daemon receipt fact has different content")
-            conn.commit()
-        return str(record["id"])
+        return self._insert_immutable_fact(
+            "daemon_receipt_facts", record, connection=lambda: self._connection
+        )
 
     def query(
         self,
@@ -1874,6 +1872,62 @@ class SeekDBSQLStore(StructuredStore):
         if set(filters) != {"scope_id", "body_id", "action_id", "evidence_domain"}:
             raise ValueError("exact receipt reads require scope, body, action and evidence domain")
         return self._query_rows(self._pool.acquire, "daemon_receipt_facts", filters, None, 2)
+
+    def write_practice_recording_fact(self, record: dict) -> str:
+        """Insert or reconcile a sealed fact using only INSERT and SELECT privileges."""
+        from rosclaw.storage.outbox import _canonical_sha256
+
+        identity = {key: record.get(key) for key in ("scope_id", "practice_id", "episode_id")}
+        if record.get("id") != _canonical_sha256(identity) or record.get("evidence_domain") != "UNKNOWN":
+            raise ValueError("invalid Practice recording fact identity or evidence domain")
+        return self._insert_immutable_fact(
+            "practice_recording_facts", record, connection=self._pool.acquire
+        )
+
+    def _insert_immutable_fact(
+        self, table: str, record: dict, *, connection: Callable[[], _PooledConnection]
+    ) -> str:
+        from pymysql.err import IntegrityError
+
+        from rosclaw.storage.outbox import _canonical_sha256
+
+        columns = self._validate_table_and_columns(table, list(record))["columns"]
+        if record.keys() != columns.keys():
+            raise ValueError(f"incomplete {table} fact")
+        expected_digest = record["content_hash"]
+        if expected_digest != _canonical_sha256({k: v for k, v in record.items() if k != "content_hash"}):
+            raise ValueError(f"invalid {table} fact digest")
+        values = [self._serialize(record[column]) for column in columns]
+        quoted_table = self._quoted(table)
+        with connection() as db, db.cursor() as cursor:
+            try:
+                cursor.execute(
+                    f"INSERT INTO {quoted_table} ({', '.join(self._quoted(column) for column in columns)}) "
+                    f"VALUES ({', '.join('%s' for _ in values)})",
+                    values,
+                )
+            except IntegrityError as exc:
+                if not exc.args or exc.args[0] != 1062:
+                    raise
+                cursor.execute(f"SELECT content_hash FROM {quoted_table} WHERE id = %s", (record["id"],))
+                row = cursor.fetchone()
+                if row is None or row["content_hash"] != expected_digest:
+                    raise ValueError(f"IDEMPOTENCY_CONFLICT: {table} has different content") from exc
+            db.commit()
+        return str(record["id"])
+
+    def read_practice_recording_fact(self, *, scope_id: str, fact_id: str) -> dict | None:
+        """Look up one indexed recording in the operator's trusted scope."""
+        from rosclaw.storage.outbox import _canonical_sha256
+
+        filters = {"scope_id": scope_id, "id": fact_id}
+        rows = self._query_rows(self._pool.acquire, "practice_recording_facts", filters, None, 1)
+        if not rows or any(rows[0].get(key) != value for key, value in filters.items()):
+            return None
+        (row,) = rows
+        if row["content_hash"] != _canonical_sha256({k: v for k, v in row.items() if k != "content_hash"}):
+            raise ValueError("Practice recording fact digest mismatch")
+        return row
 
     def _query_rows(
         self,
@@ -1911,8 +1965,8 @@ class SeekDBSQLStore(StructuredStore):
     def update(self, table: str, record_id: str, updates: dict) -> bool:
         if not updates:
             return False
-        if table == "daemon_receipt_facts":
-            raise ValueError("daemon receipt facts are immutable")
+        if table in {"daemon_receipt_facts", "practice_recording_facts"}:
+            raise ValueError(f"{table} are immutable")
         self._validate_table_and_columns(table, list(updates))
         serialized = {key: self._serialize(value) for key, value in updates.items()}
         set_clause = ", ".join(f"{self._quoted(key)} = %s" for key in serialized)
@@ -1947,8 +2001,8 @@ class SeekDBSQLStore(StructuredStore):
         return int(row[0])
 
     def delete(self, table: str, record_id: str) -> bool:
-        if table == "daemon_receipt_facts":
-            raise ValueError("daemon receipt facts are immutable")
+        if table in {"daemon_receipt_facts", "practice_recording_facts"}:
+            raise ValueError(f"{table} are immutable")
         self._validate_table_and_columns(table)
         with self._connection as conn:
             with conn.cursor() as cursor:
@@ -1963,8 +2017,8 @@ class SeekDBSQLStore(StructuredStore):
     def delete_where(self, table: str, filters: dict) -> int:
         if not filters:
             return 0
-        if table == "daemon_receipt_facts":
-            raise ValueError("daemon receipt facts are immutable")
+        if table in {"daemon_receipt_facts", "practice_recording_facts"}:
+            raise ValueError(f"{table} are immutable")
         self._validate_table_and_columns(table, list(filters))
         conditions = []
         params = []

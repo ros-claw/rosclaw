@@ -59,6 +59,11 @@ def _dispatch(argv: list[str]) -> int:
 
         return dispatch_validation_argv(argv[2:])
 
+    if argv[:2] in (["db", "practice-recordings"], ["db", "practice-recording"]):
+        from rosclaw.storage.practice_recording_facts import dispatch_practice_recordings_argv
+
+        return dispatch_practice_recordings_argv(argv[1:])
+
     # PR-N3：inspect self/robot/capability/asset（生态索引自检）。
     from rosclaw.cognition.inspect_cli import dispatch_inspect_argv
 

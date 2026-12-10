@@ -10,9 +10,9 @@ import sqlite3
 import sys
 from pathlib import Path
 from typing import Any, Protocol
-from urllib.parse import urlsplit
 
 from rosclaw.daemon.ledger import DaemonLedger, LedgerIntegrityError
+from rosclaw.storage.fact_delivery import bind_sql_destination, private_queue
 from rosclaw.storage.outbox import OutboxStore, OutboxWorker, _canonical_sha256
 
 TARGET = "daemon_receipt_facts"
@@ -161,34 +161,10 @@ def cmd_receipt_facts(args: argparse.Namespace) -> int:
                 Path(f"{source}.anchor").resolve(),
             }:
                 raise ValueError("receipt outbox must be separate from all source ledger files")
-        if outbox_path.is_symlink():
-            raise ValueError("receipt outbox must be a local file")
-        outbox_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        directory = outbox_path.parent.stat()
-        if directory.st_uid != os.geteuid() or directory.st_mode & 0o077:
-            raise ValueError("keep receipt outboxes in an owned private directory (mode 0700)")
-        if args.ledger is None and not outbox_path.is_file():
-            raise ValueError("receipt delivery requires an existing outbox")
-        dsn = os.environ.get("ROSCLAW_SEEKDB_URL")
-        if not args.stage_only and not dsn:
-            raise ValueError("ROSCLAW_SEEKDB_URL must name the destination SeekDB database")
-        target_path = outbox_path.with_suffix(outbox_path.suffix + ".destination")
+        private_queue(outbox_path, create=args.ledger is not None)
+        dsn = None
         if not args.stage_only:
-            assert dsn is not None
-            address = urlsplit(dsn)
-            if address.scheme not in {"seekdb", "mysql", "mysql+pymysql"} or not address.hostname:
-                raise ValueError("receipt delivery requires a SeekDB SQL URL")
-            destination = hashlib.sha256(
-                f"{address.hostname}\0{address.port or 2881}\0{address.path.lstrip('/') or 'rosclaw'}".encode()
-            ).hexdigest()
-            try:
-                with target_path.open("x", encoding="utf-8") as target:
-                    target.write(destination)
-            except FileExistsError:
-                if target_path.read_text(encoding="utf-8") != destination:
-                    raise ValueError(
-                        "receipt outbox is bound to another SeekDB destination"
-                    ) from None
+            dsn = bind_sql_destination(outbox_path, os.getenv("ROSCLAW_SEEKDB_URL"))
         result = (
             stage_daemon_receipts(
                 args.ledger.expanduser(),

@@ -99,6 +99,25 @@ The second command uses the SeekDB SQL DSN in `ROSCLAW_SEEKDB_URL`. It reports
 pending retries and dead letters. After a successful staging run, use the
 reported `last_sequence` with the same source and scope to resume scanning.
 
+Index sealed MCAP recordings from stopped Practice workspaces or private
+snapshots. Keep the outbox outside the source workspace. Run
+`rosclaw db practice-recordings --outbox ./queue/outbox.sqlite --provision`
+against the destination as its schema owner. For regular delivery, use
+`ROSCLAW_SEEKDB_URL` with `SELECT` and `INSERT` grants on
+`practice_recording_facts` and a dedicated outbox.
+
+```bash
+rosclaw db practice-recordings --outbox ./queue/outbox.sqlite \
+  --data-root ./practice-snapshot --practice-id PRACTICE_ID --scope site-a --stage-only
+rosclaw db practice-recordings --outbox ./queue/outbox.sqlite
+rosclaw db practice-recording FACT_ID --verify-data-root ./practice-snapshot
+```
+
+The read command uses `ROSCLAW_MEMORY_SCOPE` and a `ROSCLAW_MEMORY_SEEKDB_URL`
+credential with `SELECT` access. The index stores a workspace-relative file
+reference, its size and digest. The MCAP stays in the Practice workspace.
+Historical artifacts imported through this command retain `UNKNOWN` provenance.
+
 ## Developer Install from Source
 
 If you want to modify ROSClaw itself, clone the repository and use the developer bootstrap.
