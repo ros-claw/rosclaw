@@ -93,3 +93,40 @@ def test_genesis_distinguishes_independent_ledgers_using_one_installed_key(tmp_p
     b = stage_daemon_receipts(second, scope_id="site-a", key_path=shared, outbox=outbox)
     assert a["source_id"] != b["source_id"]
     assert len(outbox.rows) == 2
+
+
+def test_memory_exact_receipt_checks_provenance_and_scope(tmp_path):
+    from rosclaw.memory.runtime_retrieval.facade import build_retrieval_facade
+
+    database = tmp_path / "ledger" / "db"
+    _history(database)
+    outbox = CollectFacts()
+    stage_daemon_receipts(database, scope_id="site-a", outbox=outbox)
+    (row,) = outbox.rows.values()
+
+    class History:
+        def read_receipt_facts(self, filters):
+            assert filters == {
+                "scope_id": "site-a",
+                "body_id": "limo-fixture",
+                "action_id": "action-1",
+                "evidence_domain": "SHADOW",
+            }
+            return [row]
+
+    facade = build_retrieval_facade()
+    query = {
+        "trusted_scope_id": "site-a",
+        "body_id": "limo-fixture",
+        "action_id": "action-1",
+        "evidence_domain": "SHADOW",
+    }
+    result = facade.retrieve_action_receipt(History(), **query)
+    assert result["status"] == "FOUND"
+    assert result["evidence"]["digest_sha256"] == row["content_hash"]
+    assert result["value"]["mode"] == "SHADOW"
+
+    row["receipt"]["mode"] = "REAL"
+    assert facade.retrieve_action_receipt(History(), **query)["status"] == "FACT_INTEGRITY_ERROR"
+    row["scope_id"] = "site-b"
+    assert facade.retrieve_action_receipt(History(), **query)["status"] == "FACT_SCOPE_MISMATCH"

@@ -20,6 +20,7 @@ import sqlite3
 import threading
 import uuid
 from abc import ABC, abstractmethod
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 from urllib.parse import unquote, urlparse
@@ -1866,6 +1867,22 @@ class SeekDBSQLStore(StructuredStore):
         order_by: str | None = None,
         limit: int = 100,
     ) -> list[dict]:
+        return self._query_rows(lambda: self._connection, table, filters, order_by, limit)
+
+    def read_receipt_facts(self, filters: dict[str, str]) -> list[dict]:
+        """Read with a SELECT-only DB account, bypassing schema initialization."""
+        if set(filters) != {"scope_id", "body_id", "action_id", "evidence_domain"}:
+            raise ValueError("exact receipt reads require scope, body, action and evidence domain")
+        return self._query_rows(self._pool.acquire, "daemon_receipt_facts", filters, None, 2)
+
+    def _query_rows(
+        self,
+        connection: Callable[[], _PooledConnection],
+        table: str,
+        filters: dict | None,
+        order_by: str | None,
+        limit: int,
+    ) -> list[dict]:
         self._validate_table_and_columns(table, list(filters or {}))
         sql = f"SELECT * FROM {self._quoted(table)}"
         params: list[Any] = []
@@ -1886,7 +1903,7 @@ class SeekDBSQLStore(StructuredStore):
         sql += " LIMIT %s"
         params.append(max(0, int(limit)))
 
-        with self._connection as conn, conn.cursor() as cursor:
+        with connection() as conn, conn.cursor() as cursor:
             cursor.execute(sql, params)
             rows = cursor.fetchall()
         return [self._deserialize_record(dict(row)) for row in rows]

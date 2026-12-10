@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import json
+import os
 import sys
 from pathlib import Path
 from typing import Any
@@ -710,6 +711,38 @@ def _add_backend_arguments(p: Any) -> None:
     )
 
 
+def cmd_memory_action_receipt(args: argparse.Namespace) -> int:
+    from pymysql import Error as SQLError
+
+    from rosclaw.memory.seekdb_client import SeekDBSQLStore
+
+    scope = os.environ.get("ROSCLAW_MEMORY_SCOPE")
+    url = os.environ.get("ROSCLAW_MEMORY_SEEKDB_URL")
+    if not scope or not url:
+        print(json.dumps({"status": "HISTORY_CONNECTION_NOT_CONFIGURED"}))
+        return 2
+
+    store = None
+    try:
+        store = SeekDBSQLStore(url, pool_size=1, connect_timeout=2, read_timeout=2)
+        result = build_retrieval_facade().retrieve_action_receipt(
+            store,
+            trusted_scope_id=scope,
+            body_id=args.body,
+            action_id=args.action_id,
+            evidence_domain=args.domain,
+        )
+    except ValueError:
+        result = {"status": "HISTORY_QUERY_INVALID"}
+    except (SQLError, OSError):
+        result = {"status": "HISTORY_UNAVAILABLE"}
+    finally:
+        if store is not None:
+            store.disconnect()
+    print(json.dumps(result, indent=2))
+    return 0 if result["status"] == "FOUND" else 1
+
+
 def register_memory_v2_commands(memory_subparsers: Any) -> None:
     """Register Memory 2.0 subcommands into the existing memory group."""
     p = memory_subparsers.add_parser(
@@ -724,6 +757,14 @@ def register_memory_v2_commands(memory_subparsers: Any) -> None:
     p.add_argument("--v2-path", default=None)
     _add_backend_arguments(p)
     p.set_defaults(v2_handler=cmd_memory_v2_active)
+
+    from rosclaw.kernel.contracts import EvidenceDomain
+
+    p = memory_subparsers.add_parser("action-receipt", help="Read a scoped historical action receipt")
+    p.add_argument("action_id")
+    p.add_argument("--body", required=True)
+    p.add_argument("--domain", choices=list(EvidenceDomain), required=True)
+    p.set_defaults(v2_handler=cmd_memory_action_receipt)
 
     p = memory_subparsers.add_parser("verify", help="Verify all memories are traceable (v2)")
     p.add_argument("--v2-path", default=None, help="SQLite knowledge store path")

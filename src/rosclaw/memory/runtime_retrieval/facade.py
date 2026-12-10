@@ -13,11 +13,13 @@ build-time or legacy-compat paths only.
 from __future__ import annotations
 
 import logging
-from typing import Any
+from typing import Any, Protocol
 
 from rosclaw.embedding.errors import EmbeddingUnavailableError
+from rosclaw.kernel.contracts import EvidenceDomain
 from rosclaw.memory.repository import MemoryRepository
 from rosclaw.memory.retrieval import MemoryQuery, MemoryRetriever
+from rosclaw.storage.outbox import _canonical_sha256
 
 from .active_resolver import ActiveCollectionResolver, ActiveIndexUnavailableError
 from .fallback import (
@@ -45,6 +47,10 @@ logger = logging.getLogger("rosclaw.memory.v2.runtime_retrieval.facade")
 DEFAULT_LOGICAL_NAME = "memory_items"
 
 
+class ReceiptFactReader(Protocol):
+    def read_receipt_facts(self, filters: dict[str, str]) -> list[dict]: ...
+
+
 class MemoryRetrievalFacade:
     """Unified retrieval over the canonical ACTIVE index with declared fallback."""
 
@@ -66,6 +72,68 @@ class MemoryRetrievalFacade:
     @property
     def logical_name(self) -> str:
         return self._logical_name
+
+    def retrieve_action_receipt(
+        self,
+        store: ReceiptFactReader,
+        *,
+        trusted_scope_id: str,
+        body_id: str,
+        action_id: str,
+        evidence_domain: EvidenceDomain,
+    ) -> dict[str, Any]:
+        """Read one historical fact from a trusted, scoped data-plane connection."""
+        filters = {
+            "scope_id": trusted_scope_id,
+            "body_id": body_id,
+            "action_id": action_id,
+            "evidence_domain": EvidenceDomain(evidence_domain).value,
+        }
+        if any(
+            not value or len(value) > 160 or value != value.strip() for value in filters.values()
+        ):
+            raise ValueError(
+                "Exact receipt reads require bounded scope, body and action identifiers"
+            )
+        result = {
+            "schema_version": "rosclaw.memory-action-receipt.v1",
+            **filters,
+            "expert": "task-episodic",
+            "historical": True,
+        }
+        rows = store.read_receipt_facts(filters)
+        if not rows:
+            return {**result, "status": "FACT_NOT_FOUND"}
+        if any(row.get(key) != value for row in rows for key, value in filters.items()):
+            return {**result, "status": "FACT_SCOPE_MISMATCH"}
+        if len(rows) != 1:
+            return {**result, "status": "FACT_AMBIGUOUS"}
+        (row,) = rows
+        digest = row.get("content_hash")
+        receipt = row.get("receipt")
+        if (
+            digest != _canonical_sha256({k: v for k, v in row.items() if k != "content_hash"})
+            or not isinstance(receipt, dict)
+            or any(
+                receipt.get(key) != filters[key]
+                for key in ("body_id", "action_id", "evidence_domain")
+            )
+        ):
+            return {**result, "status": "FACT_INTEGRITY_ERROR"}
+        return {
+            **result,
+            "status": "FOUND",
+            "evidence": {
+                "scope_id": trusted_scope_id,
+                "evidence_id": row["id"],
+                "revision": str(row["source_sequence"]),
+                "domain": filters["evidence_domain"],
+                "digest_sha256": digest,
+                "ref": f"seekdb:daemon-receipt:{row['id']}",
+            },
+            "recorded_at": row["recorded_at"],
+            "value": receipt,
+        }
 
     def retrieve(
         self,

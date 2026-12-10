@@ -229,7 +229,14 @@ uses the same command to prove a fixed bound in an abstract numeric model.
 |---------|-------------|-------|
 | `memory status` | Show memory status | `rosclaw memory status [-h]` |
 | `memory query` | Query memory | `rosclaw memory query [-h] [--limit LIMIT] query` |
+| `memory action-receipt` | Read a historical fact from scoped SeekDB receipt storage | `rosclaw memory action-receipt ACTION_ID --body BODY --domain DOMAIN` |
 | `memory explain` | Explain last failure | `rosclaw memory explain [-h] [--task-id TASK_ID]` |
+
+Set `ROSCLAW_MEMORY_SCOPE` and `ROSCLAW_MEMORY_SEEKDB_URL` in the trusted
+operator environment for `memory action-receipt`. Use a SELECT-only SQL account
+restricted to the deployment's authorized receipt records. This command reads
+the historical receipt by exact identity and returns its digest and source
+revision. For live action status, use `rosclaw daemon action-status`.
 
 ## Know commands
 
