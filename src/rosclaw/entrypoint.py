@@ -59,6 +59,20 @@ def _dispatch(argv: list[str]) -> int:
 
         return dispatch_validation_argv(argv[2:])
 
+    if (
+        len(argv) > 1
+        and argv[0] == "memory"
+        and argv[1]
+        in {
+            "action-receipt",
+            "physical",
+            "procedure",
+        }
+    ):
+        from rosclaw.memory.physical_cli import dispatch_physical_memory_argv
+
+        return dispatch_physical_memory_argv(argv[1:])
+
     if argv[:2] in (["db", "practice-recordings"], ["db", "practice-recording"]):
         from rosclaw.storage.practice_recording_facts import dispatch_practice_recordings_argv
 
