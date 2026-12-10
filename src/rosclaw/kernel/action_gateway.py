@@ -9,7 +9,7 @@ import uuid
 from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from rosclaw.kernel.contracts import (
     AcknowledgementStage,
@@ -25,6 +25,9 @@ from rosclaw.kernel.contracts import (
     utc_now,
 )
 from rosclaw.kernel.resource_manager import ResourceManager
+
+if TYPE_CHECKING:
+    from rosclaw.kernel.preflight_evidence import PreflightEvidenceGuard
 
 ActionExecutor = Callable[[ActionEnvelope], ActionExecutionResult]
 
@@ -47,6 +50,7 @@ class ActionGateway:
         self._event_bus = event_bus
         self._resources = resource_manager or ResourceManager()
         self._executors: dict[tuple[str, ExecutionMode], ActionExecutor] = {}
+        self._preflight_guards: dict[str, PreflightEvidenceGuard] = {}
         self._receipts: dict[str, ExecutionReceipt] = {}
         self._inflight: dict[str, threading.Event] = {}
         self._lock = threading.RLock()
@@ -68,6 +72,11 @@ class ActionGateway:
             raise TypeError("executor must be callable")
         with self._lock:
             self._executors[(capability_id, ExecutionMode(mode))] = executor
+
+    def require_preflight_evidence(self, capability_id: str, guard: PreflightEvidenceGuard) -> None:
+        """Install the daemon-owned verification requirement for a REAL capability."""
+        with self._lock:
+            self._preflight_guards[capability_id] = guard
 
     @property
     def registered_executors(self) -> tuple[str, ...]:
@@ -347,6 +356,27 @@ class ActionGateway:
 
             with lease_handle:
                 transitions.append(StateTransition(ActionState.SCHEDULED, reason="lease_acquired"))
+                checked_evidence = {}
+                if action.execution_mode is ExecutionMode.REAL:
+                    preflight_guard = self._preflight_guards.get(action.capability_id)
+                    if preflight_guard is not None:
+                        check = preflight_guard.check(action)
+                        if isinstance(check, tuple):
+                            code, message = check
+                            receipt = self._failure_receipt(
+                                action,
+                                ActionState.BLOCKED,
+                                code,
+                                message,
+                                trace_id=trace_id,
+                                started_at=started_at,
+                                transitions=transitions,
+                                resource_lease=lease_handle.lease.to_dict(),
+                            )
+                            span.set_output(receipt.to_dict())
+                            span.set_status("BLOCKED", message)
+                            return receipt
+                        checked_evidence = check
                 # P0-5: explicit ROBOT_ACTION / ROBOT_STATE child spans under
                 # the SKILL span so a REAL trace proves physical actuation
                 # (command + ACK) and physical observation (positions, forces,
@@ -520,6 +550,9 @@ class ActionGateway:
                 authorization_decision = dict(result.authorization_decision)
                 if action.authorization.provenance:
                     authorization_decision["provenance"] = dict(action.authorization.provenance)
+                policy_decision = result.policy_decision
+                if checked_evidence:
+                    policy_decision = {**policy_decision, "preflight_evidence": checked_evidence}
                 receipt = ExecutionReceipt(
                     action_id=action.action_id,
                     trace_id=trace_id,
@@ -527,7 +560,7 @@ class ActionGateway:
                     body_id=action.body_id,
                     body_snapshot_hash=action.body_snapshot_hash,
                     capability_id=action.capability_id,
-                    policy_decision=result.policy_decision,
+                    policy_decision=policy_decision,
                     authorization_decision=authorization_decision,
                     resource_lease=lease_handle.lease.to_dict(),
                     simulation_result=result.simulation_result,

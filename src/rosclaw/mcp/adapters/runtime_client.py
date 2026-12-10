@@ -11,7 +11,7 @@ import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, NoReturn
+from typing import TYPE_CHECKING, Any, NoReturn
 
 from rosclaw.body.registry import BodyRegistryManager
 from rosclaw.body.resolver import BodyResolver
@@ -23,6 +23,9 @@ from rosclaw.mcp.adapters.safety_client import SafetyClient
 from rosclaw.mcp.adapters.sandbox_client import SandboxClient
 from rosclaw.mcp.adapters.skill_registry_client import SkillRegistryClient
 from rosclaw.mcp.schemas.common import MCPError
+
+if TYPE_CHECKING:
+    from rosclaw.contracts.verification import SignedVerificationEvidence
 
 logger = logging.getLogger("rosclaw.mcp.adapters.runtime_client")
 
@@ -1025,6 +1028,7 @@ class RuntimeClient:
         required_evidence: str = "TASK_VERIFIED",
         timeout_sec: float = 30.0,
         display: dict[str, Any] | None = None,
+        verification_evidence: list[SignedVerificationEvidence] | None = None,
     ) -> PreparedOperatorAction:
         """Prepare one exact REAL proposal without issuing a permit or dispatching it."""
 
@@ -1041,6 +1045,7 @@ class RuntimeClient:
             deadline_at=deadline_at,
             required_evidence=required_evidence,
             timeout_sec=timeout_sec,
+            verification_evidence=verification_evidence,
         )
         approval_request = {
             "schema_version": "rosclaw.operator_confirmation.v1",
@@ -1371,6 +1376,7 @@ class RuntimeClient:
         deadline_at: str | datetime | None = None,
         required_evidence: str = "TASK_VERIFIED",
         timeout_sec: float = 30.0,
+        verification_evidence: list[SignedVerificationEvidence] | None = None,
     ) -> tuple[Any, Any]:
         """Build the immutable action shared by normal and interactive submission paths."""
 
@@ -1436,6 +1442,7 @@ class RuntimeClient:
                 timeout_sec=timeout_sec,
                 fail_closed=True,
             ),
+            "verification_evidence": [] if verification_evidence is None else verification_evidence,
         }
         if deadline_at is not None:
             if isinstance(deadline_at, datetime):

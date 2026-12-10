@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import base64
 import json
 import os
+import shutil
 import signal
 import subprocess
 import sys
@@ -15,7 +17,9 @@ from typing import Any
 
 import pytest
 import yaml
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
+from rosclaw.contracts.verification import SignedVerificationEvidence, VerificationClaim
 from rosclaw.core.runtime import Runtime, RuntimeConfig
 from rosclaw.daemon.client import DaemonClient, DaemonRequestError
 from rosclaw.daemon.ledger import DaemonLedger
@@ -31,7 +35,9 @@ from rosclaw.kernel import (
     ExecutionMode,
     VerificationPolicy,
 )
+from rosclaw.kernel.preflight_evidence import verification_subject_digest
 from rosclaw.mcp.onboarding.installed import InstalledRecord, InstalledRegistry
+from rosclaw.robot_pack.catalog import RobotPackCatalog
 from rosclaw.robot_pack.instance import configure_robot_instance
 from rosclaw.robot_pack.runtime_loader import (
     LimoInitialPoseExecutor,
@@ -48,6 +54,7 @@ from rosclaw.robot_pack.runtime_loader import (
 )
 from rosclaw.robot_pack.store import RobotPackStore
 from rosclaw.robot_pack.verification import _validate_receipt
+from rosclaw.robot_pack.verifier import signature_payload, verify_robot_pack
 
 
 def _now() -> str:
@@ -1289,8 +1296,12 @@ time.sleep(5)
 
 @pytest.fixture
 def signed_limo_runtime(tmp_path):
+    return _load_signed_limo_fixture(tmp_path, "limo")
+
+
+def _load_signed_limo_fixture(tmp_path, source):
     home = tmp_path / "limo-home"
-    RobotPackStore(home).install("limo")
+    record = RobotPackStore(home).install(source)
     adapter_source = home / "mcp"
     workers = adapter_source / "worker"
     workers.mkdir(parents=True)
@@ -1314,7 +1325,7 @@ def signed_limo_runtime(tmp_path):
         )
     )
     instance = configure_robot_instance(
-        "limo",
+        record.ref,
         home=home,
         instance_id="limo",
         serial="LIMO-LAB-01",
@@ -1341,6 +1352,149 @@ def signed_limo_runtime(tmp_path):
     )
     assert load_daemon_robot_pack(runtime, robot_id=instance.instance_id, home=home) is not None
     return runtime, instance
+
+
+def test_signed_pack_requires_verification_before_worker_and_preserves_stop(tmp_path, monkeypatch):
+    source = tmp_path / "signed-source"
+    builtin = RobotPackCatalog().resolve("limo").root
+    shutil.copytree(builtin, source)
+    release_key = Ed25519PrivateKey.generate()
+    verifier_key = Ed25519PrivateKey.generate()
+    trust = {
+        "schema_version": "rosclaw.robot_pack.trust.v1",
+        "keys": {
+            "test-release": {
+                "algorithm": "ed25519",
+                "public_key_base64": base64.b64encode(
+                    release_key.public_key().public_bytes_raw()
+                ).decode(),
+                "scopes": ["ros-claw/limo-ros1@0.1.32"],
+                "status": "trusted",
+            }
+        },
+    }
+    trust_path = tmp_path / "trusted.json"
+    trust_path.write_text(json.dumps(trust))
+    monkeypatch.setattr("rosclaw.robot_pack.verifier.default_trust_store_path", lambda: trust_path)
+    manifest_path = source / "robot-pack.yaml"
+    manifest = yaml.safe_load(manifest_path.read_text())
+    manifest["integrity"]["signature"]["key_id"] = "test-release"
+    tone = next(item for item in manifest["capabilities"] if item["id"] == "limo.play_tone")
+    profile = {
+        "property_id": "speaker.volume_bound",
+        "evidence_kind": "STATIC_CHECK",
+        "backend_id": "test-independent-checker",
+        "backend_version": "1.0",
+        "toolchain_digest": "a" * 64,
+        "assumption_digest": "b" * 64,
+        "world_digest": "c" * 64,
+    }
+    tone["preflight_verification"] = [
+        {
+            **profile,
+            "verifier_public_key": verifier_key.public_key().public_bytes_raw().hex(),
+            "max_age_seconds": 60,
+        }
+    ]
+    manifest_path.write_text(yaml.safe_dump(manifest))
+    checksums = (source / "checksums.txt").read_bytes()
+    signature = release_key.sign(signature_payload(manifest_path.read_bytes(), checksums))
+    (source / manifest["integrity"]["signature"]["file"]).write_bytes(base64.b64encode(signature))
+    assert verify_robot_pack(source).trusted
+    runtime, instance = _load_signed_limo_fixture(tmp_path, source)
+    calls = []
+    stops = []
+
+    def fake_worker(executor, action):
+        calls.append(action.action_id)
+        return subprocess.CompletedProcess([], 1, '{"ok": false}', "")
+
+    def fake_stop():
+        stops.append(True)
+        return {"acknowledged": False, "physical_stop_observed": False}
+
+    monkeypatch.setattr(LimoToneExecutor, "_run_worker", fake_worker)
+    nav = runtime.get_driver("limo.navigate_to_pose")
+    monkeypatch.setattr(nav, "emergency_stop", fake_stop)
+    peer = PeerCredentials(pid=os.getpid(), uid=os.geteuid(), gid=os.getegid())
+    permits = PermitAuthority()
+    service = DaemonControlPlane(runtime=runtime, permits=permits)
+    service.start()
+    try:
+        service.arm_runtime("Device-free signed validation test", peer)
+        inventory = service.get_capability_inventory("all", peer)
+        assert (
+            inventory["capabilities"][tone["id"]]["preflight_verification"]
+            == tone["preflight_verification"]
+        )
+
+        def submit(action):
+            permit_id = "permit-" + action.action_id
+            action.authorization = AuthorizationContext(
+                principal_id="operator", approval_id=permit_id
+            )
+            permits.register(
+                ExecutionPermit(
+                    permit_id=permit_id,
+                    principal_id="operator",
+                    peer_uid=peer.uid,
+                    body_id=instance.instance_id,
+                    body_snapshot_hash=instance.body_snapshot_hash,
+                    capabilities=(tone["id"],),
+                    action_intent_hash=action_intent_hash(action),
+                    expires_at=datetime.now(UTC) + timedelta(minutes=1),
+                )
+            )
+            service.request_action(action, peer)
+            until = time.monotonic() + 3
+            while time.monotonic() < until:
+                status = service.get_action_status(action.action_id, peer)
+                if status["receipt"] is not None:
+                    return status["receipt"]
+                time.sleep(0.005)
+            pytest.fail("daemon failed to complete the device-free action")
+
+        action = _limo_tone_action(instance)
+        action.action_id = "missing-verification"
+        receipt = submit(action)
+        assert receipt["final_state"] == "BLOCKED"
+        assert receipt["errors"][0]["code"] == "PREFLIGHT_EVIDENCE_REQUIRED"
+        assert calls == []
+
+        action.action_id = "verified-then-worker-fails"
+        subject = verification_subject_digest(
+            action,
+            pack_manifest_digest=inventory["body"]["manifest_digest"],
+            calibration_digest=inventory["body"]["preflight_calibration_digest"],
+        )
+        now = int(datetime.now(UTC).timestamp())
+        claim = VerificationClaim(
+            **profile,
+            schema_version="rosclaw.preflight-verification.v1",
+            subject_digest=subject,
+            request_digest="d" * 64,
+            result_digest="e" * 64,
+            issued_at=now,
+            expires_at=now + 20,
+            verdict="PASS",
+        )
+        action.verification_evidence = [
+            SignedVerificationEvidence(
+                claim=claim, signature=verifier_key.sign(claim.signing_bytes()).hex()
+            )
+        ]
+        receipt = submit(action)
+        assert receipt["final_state"] == "FAILED"
+        assert receipt["policy_decision"]["preflight_evidence"] == {
+            profile["property_id"]: claim.result_digest
+        }
+        assert calls == [action.action_id]
+        stop = runtime.request_emergency_stop("Device-free stop after validation")
+        assert stop.request_dispatched is True
+        assert stop.physical_stop_observed is False
+        assert stops == [True]
+    finally:
+        service.close()
 
 
 def test_signed_limo_pack_runs_tone_through_daemon_permit_and_receipt(

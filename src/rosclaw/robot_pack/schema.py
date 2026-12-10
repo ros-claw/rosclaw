@@ -12,6 +12,8 @@ from packaging.specifiers import InvalidSpecifier, SpecifierSet
 from packaging.version import InvalidVersion, Version
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from rosclaw.contracts.verification import MAX_PREFLIGHT_CLAIMS, VerificationRequirement
+
 ROBOT_PACK_SCHEMA_VERSION = "rosclaw.robot_pack.v1"
 _SHA256_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 
@@ -188,6 +190,19 @@ class CapabilityContract(_StrictModel):
         "PHYSICALLY_OBSERVED",
         "TASK_VERIFIED",
     ]
+    preflight_verification: list[VerificationRequirement] = Field(
+        default_factory=list, max_length=MAX_PREFLIGHT_CLAIMS
+    )
+
+    @model_validator(mode="after")
+    def _preflight_applies_only_to_real_actuation(self) -> CapabilityContract:
+        if self.preflight_verification:
+            if self.safety_class == "read_only" or "REAL" not in self.execution_modes:
+                raise ValueError("preflight_verification requires an actuating REAL capability")
+            properties = {requirement.property_id for requirement in self.preflight_verification}
+            if len(properties) != len(self.preflight_verification):
+                raise ValueError("preflight_verification properties must be unique")
+        return self
 
 
 class SafetyContract(_StrictModel):

@@ -23,6 +23,8 @@ from mcp.client.streamable_http import streamable_http_client
 from rosclaw.agent.tool_catalog import P0_AGENT_MCP_TOOLS
 from rosclaw.body.service import BodyInstanceService
 from rosclaw.daemon.client import DaemonClient, DaemonUnavailableError
+from rosclaw.daemon.permits import action_intent_hash
+from rosclaw.kernel import ActionEnvelope
 
 # Ensure the subprocess server imports the branch code, not an installed copy.
 _PROJECT_SRC = str(Path(__file__).resolve().parents[2] / "src")
@@ -85,6 +87,10 @@ async def test_harness_profile_advertises_only_robot_tools(tmp_path: Path) -> No
             "get_approval_status",
             "cancel_approval",
         }
+        guarded = next(tool for tool in listed.tools if tool.name == "request_guarded_action")
+        evidence_schema = guarded.inputSchema["properties"]["verification_evidence"]
+        assert evidence_schema["anyOf"][0]["maxItems"] == 8
+        assert "verification_evidence" not in guarded.inputSchema["required"]
         denied = await session.call_tool(
             "request_action",
             {"capability_id": "move", "arguments": {}, "execution_mode": "REAL"},
@@ -342,7 +348,7 @@ def _prepare_server_workspace(tmp_path: Path) -> tuple[Path, Path]:
     return project_root, rosclaw_home
 
 
-async def _exercise_p0_tools(session: ClientSession) -> None:
+async def _exercise_p0_tools(session: ClientSession, daemon_socket: Path) -> None:
     """Call every advertised P0 tool, including the receipt-dependent workflow."""
     called: set[str] = set()
     for tool_name, arguments in P0_TOOL_CALLS:
@@ -384,6 +390,23 @@ async def _exercise_p0_tools(session: ClientSession) -> None:
     )
     assert action_payload["error"]["code"] == "INTERACTION_REQUIRED"
 
+    claim = {
+        "schema_version": "rosclaw.preflight-verification.v1",
+        "property_id": "kinematics.reach",
+        "evidence_kind": "PHYSICS_ROLLOUT",
+        "backend_id": "independent-checker",
+        "backend_version": "1.0",
+        "toolchain_digest": "1" * 64,
+        "assumption_digest": "2" * 64,
+        "world_digest": "3" * 64,
+        "subject_digest": "4" * 64,
+        "request_digest": "5" * 64,
+        "result_digest": "6" * 64,
+        "issued_at": 1,
+        "expires_at": 2,
+        "verdict": "PASS",
+    }
+    attachment = {"claim": claim, "signature": "7" * 128}
     guarded_result = await session.call_tool(
         "request_guarded_action",
         arguments={
@@ -392,10 +415,12 @@ async def _exercise_p0_tools(session: ClientSession) -> None:
             "body_snapshot_hash": "sha256:e2e-body",
             "body_id": "sim_ur5e",
             "action_id": "action-mcp-e2e-guarded",
+            "deadline_at": "2030-01-02T03:04:05Z",
             "title": "Move simulated robot",
             "summary": "Request one exact joint target.",
             "physical_effects": ["The configured body may move."],
             "wait_timeout_sec": 0.0,
+            "verification_evidence": [attachment],
         },
     )
     guarded_payload = _envelope(
@@ -408,7 +433,25 @@ async def _exercise_p0_tools(session: ClientSession) -> None:
     called.add("request_guarded_action")
 
     proposal = guarded_payload["data"]["proposal"]
+    expected = ActionEnvelope.from_dict(
+        {
+            "action_id": "action-mcp-e2e-guarded",
+            "actor_id": "expected",
+            "agent_framework": "expected",
+            "session_id": "expected",
+            "body_id": "sim_ur5e",
+            "body_snapshot_hash": "sha256:e2e-body",
+            "capability_id": "robot.move_joints",
+            "arguments": {"joint_positions": [0.0] * 6},
+            "execution_mode": "REAL",
+            "deadline_at": "2030-01-02T03:04:05Z",
+            "verification_evidence": [attachment],
+        }
+    )
     request_id = proposal["request_id"]
+    daemon = DaemonClient(socket_path=daemon_socket)
+    stored = await asyncio.to_thread(daemon.get_operator_proposal, request_id)
+    assert stored["proposal"]["action_intent_hash"] == action_intent_hash(expected)
     status_result = await session.call_tool(
         "get_approval_status",
         arguments={"request_id": request_id},
@@ -495,7 +538,7 @@ async def _exercise_p0_tools(session: ClientSession) -> None:
 async def test_stdio_smoke(tmp_path: Path) -> None:
     """Discover and exercise every P0 tool through the stdio transport."""
     project_root, rosclaw_home = _prepare_server_workspace(tmp_path)
-    daemon_proc, _socket_path = await _start_daemon(rosclaw_home)
+    daemon_proc, socket_path = await _start_daemon(rosclaw_home)
     try:
         params = StdioServerParameters(
             command=sys.executable,
@@ -523,7 +566,7 @@ async def test_stdio_smoke(tmp_path: Path) -> None:
             discovered = {t.name for t in tools.tools}
             assert discovered == EXPECTED_TOOLS
 
-            await _exercise_p0_tools(session)
+            await _exercise_p0_tools(session, socket_path)
     finally:
         await _terminate_process(daemon_proc)
 
@@ -540,7 +583,7 @@ async def test_http_smoke(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> No
     host = "127.0.0.1"
     port = _find_free_port(host)
     project_root, rosclaw_home = _prepare_server_workspace(tmp_path)
-    daemon_proc, _socket_path = await _start_daemon(rosclaw_home)
+    daemon_proc, socket_path = await _start_daemon(rosclaw_home)
     proc = await _start_server(
         "--transport",
         "http",
@@ -568,7 +611,7 @@ async def test_http_smoke(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> No
             discovered = {t.name for t in tools.tools}
             assert discovered == EXPECTED_TOOLS
 
-            await _exercise_p0_tools(session)
+            await _exercise_p0_tools(session, socket_path)
     finally:
         await _terminate_process(proc)
         await _terminate_process(daemon_proc)

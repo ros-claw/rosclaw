@@ -11,11 +11,13 @@ import time
 import uuid
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any
+from typing import Annotated, Any
 
 from mcp.server.fastmcp import Context
+from pydantic import Field
 
 from rosclaw.agent.tool_catalog import MCP_TOOL_SAFETY_LEVELS
+from rosclaw.contracts.verification import MAX_PREFLIGHT_CLAIMS, SignedVerificationEvidence
 from rosclaw.firstboot.workspace import get_rosclaw_home
 from rosclaw.interaction import ActionDisplay, InteractionClient, InteractionCoordinator
 from rosclaw.mcp.adapters.runtime_client import RuntimeClient
@@ -191,7 +193,7 @@ def _tool_wrapper(name: str, coro_factory: Callable[..., Any]) -> ToolFunc:
     # return annotation to ``str`` so FastMCP does not try to validate the JSON
     # envelope as structured output. Remove ``__wrapped__`` so introspection does
     # not follow the chain back to the original dict-returning signature.
-    original_sig = inspect.signature(coro_factory)
+    original_sig = inspect.signature(coro_factory, eval_str=True)
     wrapper_any: Any = wrapper
     wrapper_any.__signature__ = original_sig.replace(return_annotation=str)
     wrapper_any.__annotations__ = {**coro_factory.__annotations__, "return": str}
@@ -444,8 +446,12 @@ async def _request_guarded_action(
     verification: list[str] | None = None,
     abort: list[str] | None = None,
     risk_tier: str = "HIGH",
+    verification_evidence: Annotated[
+        list[SignedVerificationEvidence], Field(max_length=MAX_PREFLIGHT_CLAIMS)
+    ]
+    | None = None,
 ) -> dict[str, Any]:
-    """Confirm and submit one exact REAL action without exposing permits or sessions."""
+    """Confirm and submit one exact REAL action, including any Pack-required evidence."""
 
     display = ActionDisplay(
         title=title,
@@ -467,6 +473,7 @@ async def _request_guarded_action(
         required_evidence=required_evidence,
         timeout_sec=timeout_sec,
         display=display.model_dump(mode="json"),
+        verification_evidence=verification_evidence,
     )
     coordinator = InteractionCoordinator(InteractionClient(_client()))
     return await coordinator.complete_prepared(

@@ -31,6 +31,7 @@ from rosclaw.kernel import (
     EvidenceLevel,
     ExecutionMode,
 )
+from rosclaw.kernel.preflight_evidence import PreflightEvidenceGuard
 from rosclaw.mcp.onboarding.installed import InstalledRegistry
 from rosclaw.robot_pack.instance import RobotInstanceConfig, resolve_adapter_binding
 from rosclaw.robot_pack.schema import RobotPackManifest
@@ -2175,6 +2176,34 @@ def load_daemon_robot_pack(
     if not loader_contract_ok:
         raise RobotPackRuntimeError("; ".join(loader_contract_errors))
     capabilities = _load_capability_descriptors(manifest, Path(record.path))
+    preflight = {}
+    if any(capability.preflight_verification for capability in manifest.capabilities):
+        try:
+            calibration = json.dumps(
+                resolver.get_calibration().to_dict(),
+                sort_keys=True,
+                separators=(",", ":"),
+                ensure_ascii=False,
+                allow_nan=False,
+            ).encode("utf-8")
+        except (OSError, ValueError, TypeError, AttributeError, yaml.YAMLError) as exc:
+            raise RobotPackRuntimeError(
+                "Cannot bind verification to configured calibration"
+            ) from exc
+        calibration_digest = hashlib.sha256(calibration).hexdigest()
+        preflight = {
+            capability.id: PreflightEvidenceGuard(
+                tuple(capability.preflight_verification),
+                body_id=instance.instance_id,
+                body_snapshot_hash=instance.body_snapshot_hash,
+                pack_manifest_digest=instance.pack.manifest_digest,
+                calibration_digest=calibration_digest,
+            )
+            for capability in manifest.capabilities
+            if capability.preflight_verification
+        }
+        for capability_id, guard in preflight.items():
+            runtime.action_gateway.require_preflight_evidence(capability_id, guard)
 
     registered: list[str] = []
     navigation_recovery: dict[str, Any] | None = None
@@ -2274,6 +2303,8 @@ def load_daemon_robot_pack(
     }
     if navigation_recovery is not None:
         status["interrupted_navigation_recovery"] = navigation_recovery
+    if preflight:
+        status["preflight_calibration_digest"] = calibration_digest
     if manifest.observation is not None:
         if limo_adapter_source is None:
             raise RobotPackRuntimeError("Limo observation requires the locked Limo adapter")
@@ -2325,6 +2356,10 @@ def _load_capability_descriptors(
             "adapter_component_id": capability.adapter_component_id,
             "required_evidence": capability.required_evidence,
         }
+        if capability.preflight_verification:
+            descriptors[capability.id]["preflight_verification"] = [
+                requirement.model_dump() for requirement in capability.preflight_verification
+            ]
     return descriptors
 
 

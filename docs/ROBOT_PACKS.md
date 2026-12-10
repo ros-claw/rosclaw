@@ -153,6 +153,37 @@ daemon Permit issued by a human operator with `rosclaw daemon permit-issue`.
 The Agent-facing MCP surface cannot issue that Permit and does not expose raw
 `pyrealsense2`, arbitrary MCP invocation, or device paths.
 
+### Required preflight verification
+
+A Pack release can require independent validation before an actuating REAL
+capability dispatches. Add `preflight_verification` to that capability in the
+signed manifest. Each entry pins a unique property, evidence kind, backend and
+version, toolchain and assumption digests, a world digest, an Ed25519 verifier
+public key in lowercase hex, and a maximum age in seconds. Every entry must
+pass. Existing Packs opt in by including this policy in a newly signed release.
+
+An independent verifier checks the action-specific artifact and validation
+result before issuing a signed claim. Use `verification_subject_digest` from
+`rosclaw.kernel.preflight_evidence` to bind the exact action and
+`VerificationClaim.signing_bytes()` from `rosclaw.contracts.verification`
+to create the Ed25519 payload. The harness profile's `list_body_capabilities`
+response supplies the signed requirements, Pack manifest digest, Body snapshot
+and preflight calibration digest. For MCP, choose an explicit
+`action_id` and `deadline_at` before
+validation and reuse the prepared action exactly. Attach the signed
+`{"claim": ..., "signature": "..."}` objects using
+`request_guarded_action`'s `verification_evidence` argument or the SDK's
+`ActionEnvelope` field.
+
+The daemon checks each signature, action binding, scope and expiry just before
+executor dispatch. It records checked result digests in the execution receipt.
+The operator permit, executor preflight and emergency stop keep their own
+contracts. The world digest describes the scenario the verifier checked, and
+the Body and calibration describe the daemon's configured startup revisions.
+Apply calibration changes through the normal Body configuration and daemon
+restart. Live observations and stop evidence continue to come from the robot
+execution path.
+
 ### Limo ROS1 pose observations
 
 A signed Limo ROS1 Pack can declare `observation.protocol` as

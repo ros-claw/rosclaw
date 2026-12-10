@@ -474,22 +474,11 @@ class PermitAuthority:
 def action_intent_hash(action: ActionEnvelope) -> str:
     """Hash the physical intent and constraints, excluding caller approval claims."""
 
-    payload = action.to_dict()
-    intent = {
-        "body_id": payload["body_id"],
-        "body_snapshot_hash": payload["body_snapshot_hash"],
-        "capability_id": payload["capability_id"],
-        "arguments": payload["arguments"],
-        "execution_mode": payload["execution_mode"],
-        "risk_class": payload["risk_class"],
-        "deadline_at": payload["deadline_at"],
-        "expected_effect": payload["expected_effect"],
-        "verification_policy": payload["verification_policy"],
-        "lease_ttl_ms": payload["lease_ttl_ms"],
-        "renew_interval_ms": payload["renew_interval_ms"],
-        "orphan_policy": payload["orphan_policy"],
-        "stop_capability": payload["stop_capability"],
-    }
+    intent = action.physical_intent()
+    if action.verification_evidence:
+        intent["verification_evidence"] = [
+            proof.model_dump() for proof in action.verification_evidence
+        ]
     encoded = json.dumps(
         intent,
         sort_keys=True,

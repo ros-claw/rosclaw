@@ -14,6 +14,8 @@ from enum import StrEnum
 from math import isfinite
 from typing import Any
 
+from rosclaw.contracts.verification import MAX_PREFLIGHT_CLAIMS, SignedVerificationEvidence
+
 ACTION_SCHEMA_VERSION = "rosclaw.action.v1"
 RECEIPT_SCHEMA_VERSION = "rosclaw.receipt.v1"
 
@@ -235,6 +237,7 @@ class ActionEnvelope:
     parent_trace_id: str | None = None
     expected_effect: dict[str, Any] | None = None
     verification_policy: VerificationPolicy = field(default_factory=VerificationPolicy)
+    verification_evidence: list[SignedVerificationEvidence] = field(default_factory=list)
 
     def __post_init__(self) -> None:
         self.execution_mode = ExecutionMode(str(self.execution_mode).upper())
@@ -274,30 +277,50 @@ class ActionEnvelope:
             raise ValueError("ActionEnvelope.renew_interval_ms must be less than lease_ttl_ms")
         if not isinstance(self.stop_capability, str) or not self.stop_capability.strip():
             raise ValueError("ActionEnvelope.stop_capability must be a non-empty string")
+        if not isinstance(self.verification_evidence, list) or (
+            len(self.verification_evidence) > MAX_PREFLIGHT_CLAIMS
+        ):
+            raise ValueError("ActionEnvelope.verification_evidence must be a bounded list")
+        if self.verification_evidence:
+            self.verification_evidence = [
+                SignedVerificationEvidence.model_validate(proof)
+                for proof in self.verification_evidence
+            ]
 
-    def to_dict(self) -> dict[str, Any]:
+    def physical_intent(self) -> dict[str, Any]:
+        """Canonical physical parameters shared by permit and verification bindings."""
         return {
-            "schema_version": self.schema_version,
-            "action_id": self.action_id,
-            "actor_id": self.actor_id,
-            "agent_framework": self.agent_framework,
-            "session_id": self.session_id,
             "body_id": self.body_id,
             "body_snapshot_hash": self.body_snapshot_hash,
             "capability_id": self.capability_id,
             "arguments": dict(self.arguments),
             "execution_mode": self.execution_mode.value,
-            "authorization": self.authorization.to_dict(),
             "risk_class": self.risk_class,
             "deadline_at": _iso(self.deadline_at),
             "lease_ttl_ms": self.lease_ttl_ms,
             "renew_interval_ms": self.renew_interval_ms,
             "orphan_policy": self.orphan_policy.value,
             "stop_capability": self.stop_capability,
-            "parent_trace_id": self.parent_trace_id,
             "expected_effect": self.expected_effect,
             "verification_policy": self.verification_policy.to_dict(),
         }
+
+    def to_dict(self) -> dict[str, Any]:
+        result = {
+            "schema_version": self.schema_version,
+            "action_id": self.action_id,
+            "actor_id": self.actor_id,
+            "agent_framework": self.agent_framework,
+            "session_id": self.session_id,
+            **self.physical_intent(),
+            "authorization": self.authorization.to_dict(),
+            "parent_trace_id": self.parent_trace_id,
+        }
+        if self.verification_evidence:
+            result["verification_evidence"] = [
+                proof.model_dump() for proof in self.verification_evidence
+            ]
+        return result
 
     @classmethod
     def from_dict(cls, value: dict[str, Any]) -> ActionEnvelope:
@@ -329,6 +352,7 @@ class ActionEnvelope:
             parent_trace_id=value.get("parent_trace_id"),
             expected_effect=value.get("expected_effect"),
             verification_policy=VerificationPolicy.from_dict(value.get("verification_policy")),
+            verification_evidence=value.get("verification_evidence", []),
         )
 
 

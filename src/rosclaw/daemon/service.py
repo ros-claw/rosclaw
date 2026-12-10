@@ -289,23 +289,26 @@ class DaemonControlPlane:
                     "registered_modes": modes,
                     "readiness": evidence,
                 }
+        body = {
+            "configured": bool(pack),
+            "instance_id": pack.get("instance_id"),
+            "pack_ref": pack.get("pack_ref"),
+            "manifest_digest": pack.get("manifest_digest"),
+            "body_snapshot_hash": pack.get("body_snapshot_hash"),
+            "frames": pack.get("frames", []),
+            "adapter_status": pack.get("adapter_status", "unconfigured"),
+            "adapter_revision": pack.get("adapter_revision"),
+            "support_tier": pack.get("support_tier"),
+            "actuation": pack.get("safety", {}).get("actuation"),
+        }
+        if "preflight_calibration_digest" in pack:
+            body["preflight_calibration_digest"] = pack["preflight_calibration_digest"]
         return {
             "schema_version": "rosclaw.capability_inventory.v1",
             "inventory_owner": "rosclawd",
             "daemon_instance_id": self._instance_id,
             "robot_id": str(getattr(getattr(self.runtime, "config", None), "robot_id", "")),
-            "body": {
-                "configured": bool(pack),
-                "instance_id": pack.get("instance_id"),
-                "pack_ref": pack.get("pack_ref"),
-                "manifest_digest": pack.get("manifest_digest"),
-                "body_snapshot_hash": pack.get("body_snapshot_hash"),
-                "frames": pack.get("frames", []),
-                "adapter_status": pack.get("adapter_status", "unconfigured"),
-                "adapter_revision": pack.get("adapter_revision"),
-                "support_tier": pack.get("support_tier"),
-                "actuation": pack.get("safety", {}).get("actuation"),
-            },
+            "body": body,
             "observation": observation,
             "capabilities": capabilities,
             "usable_for_real_execution": False,
