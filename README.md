@@ -82,6 +82,20 @@ to access the simulation demos. For **Limo**, see the [Robot Pack guide](docs/RO
 The optional [PowerContext physical memory plugins](plugins/powercontext-physical/README.md)
 make historical SeekDB action receipts available to coding agents by exact action ID.
 
+### 1.5 preview
+
+The 1.5 source tree installs a Python Core for `rosclawd`, the CLI, SDK and
+external Agent integration. Install MuJoCo separately for physics simulation.
+The validation CLI also checks historical MCAP and a fixed Lean proof through
+the same evidence interface. The daemon applies its own physical guards.
+
+The data tools can index sealed MCAP recordings in SeekDB and verify the
+original files by hash. PowerContext can retrieve scoped historical receipts
+and send independently evaluated simulation lessons through human review.
+Historical evidence and simulation releases carry an explicit evidence domain.
+See the [installation and recovery guide](INSTALL.md) for the local wheel,
+optional dependencies, archive and rollback workflows.
+
 ---
 
 ### Upgrade with an existing Native installation

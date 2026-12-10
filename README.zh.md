@@ -74,6 +74,17 @@ python -m pip install . ./packages/rosclaw-sandbox-mujoco
 或通过[项目级集成](QUICKSTART.md#path-b-agent-integration)访问仿真示例。
 **Limo** 的配置与验收边界见 [Robot Pack 指南](docs/ROBOT_PACKS.md)。
 
+### 1.5 预览版
+
+1.5 源码的 Python Core 提供 `rosclawd`、CLI、SDK 和外部 Agent 接入。
+物理仿真需单独安装 MuJoCo。验证 CLI 通过同一证据接口检查历史 MCAP
+和一项固定的 Lean 命题。物理执行由 daemon 独立检查。
+
+数据工具可在 SeekDB 索引封存的 MCAP，并按摘要核验原始文件。
+PowerContext 支持按 Scope 召回历史回执，并对已有独立评估的仿真经验发起人工审核。
+历史证据和仿真版本均有明确的适用域。
+[安装与恢复指南](INSTALL.md)提供本地安装、可选依赖、归档和回滚命令。
+
 ---
 
 ### 从旧版 Native 安装升级
@@ -127,7 +138,7 @@ ROSClaw 当前是 Alpha 软件。下表描述真实能力边界，不用路线�
 核心包支持 Python 3.11 至 3.13。隔离的 LeRobot 0.6 运行时和内置 RH56
 参考 policy 插件需要 Python 3.12+。
 
-默认安装保持首条仿真验证路径轻量。只有当当前进程还需要托管可选的
+默认安装提供轻量执行层。安装 MuJoCo 插件后可运行物理仿真。只有当当前进程还需要托管可选的
 Know/How 语义服务及其模型运行时时，才安装 `rosclaw[knowledge]`。
 
 ### 执行模式
