@@ -118,6 +118,12 @@ credential with `SELECT` access. The index stores a workspace-relative file
 reference, its size and digest. The MCAP stays in the Practice workspace.
 Historical artifacts imported through this command retain `UNKNOWN` provenance.
 
+`scripts/build_release.sh` builds the signed Linux offline bundle from a clean
+Git checkout. Set `ROSCLAW_RELEASE_COMMIT` to the full Git commit when using an
+exported source tree. The bundle records the same commit as the installed Core
+wheel diagnostic. Verify releases with an out-of-band public key from the
+release owner.
+
 ## Developer Install from Source
 
 If you want to modify ROSClaw itself, clone the repository and use the developer bootstrap.

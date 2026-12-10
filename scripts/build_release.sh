@@ -21,7 +21,47 @@ STAGE="$BUILD_DIR/$BUNDLE"
 WHEELS="$STAGE/vendor/wheels"
 mkdir -p "$WHEELS"
 
-uv build --wheel --out-dir "$WHEELS" "$REPO_ROOT"
+git_root="$(git -C "$REPO_ROOT" rev-parse --show-toplevel 2>/dev/null || true)"
+commit=""
+if [[ "$git_root" == "$REPO_ROOT" ]]; then
+  commit="$(git -C "$REPO_ROOT" rev-parse --verify HEAD)"
+fi
+archive_commit="${ROSCLAW_RELEASE_COMMIT:-}"
+if [[ -n "$commit" && -n "$archive_commit" && "$commit" != "$archive_commit" ]]; then
+  echo "ROSCLAW_RELEASE_COMMIT differs from the Git checkout" >&2
+  exit 2
+fi
+commit="${commit:-$archive_commit}"
+if [[ ! "$commit" =~ ^[0-9a-f]{40}$ ]]; then
+  echo "Build from a Git checkout or supply ROSCLAW_RELEASE_COMMIT for an exported source tree" >&2
+  exit 2
+fi
+BUILD_SOURCE="$BUILD_DIR/source"
+mkdir "$BUILD_SOURCE"
+if [[ "$git_root" == "$REPO_ROOT" ]]; then
+  if [[ -n "$(git -C "$REPO_ROOT" status --porcelain --untracked-files=no)" ]]; then
+    echo "Commit tracked changes before building a signed release bundle" >&2
+    exit 2
+  fi
+  git -C "$REPO_ROOT" archive "$commit" -- src configs worker_plugins benchmarks \
+    pyproject.toml README.md LICENSE | tar -x -C "$BUILD_SOURCE"
+else
+  cp -a "$REPO_ROOT/src" "$REPO_ROOT/configs" "$REPO_ROOT/worker_plugins" \
+    "$REPO_ROOT/benchmarks" "$BUILD_SOURCE/"
+  cp "$REPO_ROOT/pyproject.toml" "$REPO_ROOT/README.md" "$REPO_ROOT/LICENSE" "$BUILD_SOURCE/"
+fi
+"$PYTHON" - "$BUILD_SOURCE/src/rosclaw/_build_stamp.json" "$commit" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+stamp, commit = Path(sys.argv[1]), sys.argv[2]
+if stamp.exists() and json.loads(stamp.read_text()).get("commit") != commit:
+    raise SystemExit("Existing source build stamp differs from the requested commit")
+stamp.write_text(json.dumps({"commit": commit}) + "\n")
+PY
+
+uv build --wheel --out-dir "$WHEELS" "$BUILD_SOURCE"
 if [ -n "${ROSCLAW_RELEASE_WHEELHOUSE:-}" ]; then
   for wheel in "${ROSCLAW_RELEASE_WHEELHOUSE%/}"/*.whl; do
     [ -f "$wheel" ] || continue
@@ -38,12 +78,11 @@ uv venv --python "$PYTHON" "$BUILD_DIR/check"
 uv pip install --offline --no-index --find-links "$WHEELS" \
   --python "$BUILD_DIR/check/bin/python" "$WHEELS"/rosclaw-*.whl
 uv pip check --python "$BUILD_DIR/check/bin/python"
-cp "$REPO_ROOT/LICENSE" "$STAGE/"
+cp "$BUILD_SOURCE/LICENSE" "$STAGE/"
 cp "$REPO_ROOT/scripts/release/install_release.sh" "$STAGE/install.sh"
 cp "$REPO_ROOT/scripts/release/rollback.sh" "$STAGE/"
 chmod +x "$STAGE/install.sh" "$STAGE/rollback.sh"
-COMMIT="$(git -C "$REPO_ROOT" rev-parse HEAD 2>/dev/null || true)"
-"$BUILD_DIR/check/bin/python" - "$STAGE" "$VERSION" "$ARCH" "$COMMIT" <<'PY'
+"$BUILD_DIR/check/bin/python" -I - "$STAGE" "$VERSION" "$ARCH" "$commit" <<'PY'
 import hashlib
 import json
 import platform
@@ -51,7 +90,11 @@ import sys
 from importlib.metadata import distributions
 from pathlib import Path
 
+from rosclaw.version_diag import wheel_commit
+
 stage, version, arch, commit = Path(sys.argv[1]), *sys.argv[2:]
+if wheel_commit() != commit:
+    raise SystemExit("Installed Core wheel does not match the release commit")
 components = sorted(
     (
         {"type": "library", "name": dist.metadata["Name"], "version": dist.version,

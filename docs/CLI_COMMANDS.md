@@ -201,6 +201,13 @@ recorded robot and Practice IDs, and inclusive nanosecond window.
 }
 ```
 
+Where capture metadata is available, `details.match` can require an exact
+`stream_id`, `clock_id`, `clock_epoch` and `frame_id`. Add `body_id`,
+`tf_revision` or `calibration_revision` when the query must match that
+identity. Reports include source sequence gaps and clock changes. Use
+`details.max_source_gap_ns` to report gaps above a selected source-clock
+interval. A presence result does not establish cross-device synchronization.
+
 This checker reports the count and timestamps of recorded observations. It
 accepts uncompressed and Zstandard MCAP chunks and bounds file, chunk and
 message sizes. The assumption digest binds caller context to the request. The
@@ -230,6 +237,7 @@ uses the same command to prove a fixed bound in an abstract numeric model.
 | `memory status` | Show memory status | `rosclaw memory status [-h]` |
 | `memory query` | Query memory | `rosclaw memory query [-h] [--limit LIMIT] query` |
 | `memory action-receipt` | Read a historical fact from scoped SeekDB receipt storage | `rosclaw memory action-receipt ACTION_ID --body BODY --domain DOMAIN` |
+| `memory procedure` | Find verified planning evidence for a published simulation procedure | `rosclaw memory procedure SKILL_ID --body BODY --body-snapshot-hash HASH --domain SIMULATION --json` |
 | `memory explain` | Explain last failure | `rosclaw memory explain [-h] [--task-id TASK_ID]` |
 
 Set `ROSCLAW_MEMORY_SCOPE` and `ROSCLAW_MEMORY_SEEKDB_URL` in the trusted
@@ -237,6 +245,11 @@ operator environment for `memory action-receipt`. Use a SELECT-only SQL account
 restricted to the deployment's authorized receipt records. This command reads
 the historical receipt by exact identity and returns its digest and source
 revision. For live action status, use `rosclaw daemon action-status`.
+
+`memory procedure` reads the active ContactPush simulation release with the
+deployment's pinned registry and role keys. It reports the exact release
+receipt and generation. Run `rosclaw memory procedure --help` for the registry
+configuration. The result is evidence for planning.
 
 ## Know commands
 
