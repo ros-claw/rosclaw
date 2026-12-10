@@ -471,19 +471,34 @@ tool catalog supported by that snapshot.
 
 ---
 
-## Compare historical actions with the current Body
+## Read physical memory
 
-With the trusted SeekDB history connection configured, the same exact receipt
-lookup can compare a historical Body snapshot with the daemon's current
-inventory.
+Set `ROSCLAW_MEMORY_SCOPE` and a scoped, SELECT-only `ROSCLAW_MEMORY_SEEKDB_URL`.
+The CLI can recover an exact action receipt and compare its Body revision with
+the daemon's current inventory.
 
 ```bash
-rosclaw memory action-receipt ACTION_ID --body ROBOT_INSTANCE --domain SHADOW --compare-current-body
+rosclaw memory physical --action-id ACTION_ID --body ROBOT_INSTANCE \
+  --domain SHADOW --compare-current-body
 ```
 
-The response retains both revisions and the historical evidence reference.
-An unknown live evidence domain is reported explicitly. Historical results
-remain available when the current Body cannot be read.
+Both revisions and the historical evidence reference are available in the
+response. `expert_status` and `omissions` identify unavailable sources, budget
+limits and timeouts. The same query can use `--recording-id` with `--domain UNKNOWN`
+to retrieve a sealed Practice recording reference. Set `ROSCLAW_PRACTICE_DATA_ROOT`
+to the trusted local asset root to query an exact MCAP window.
+
+```bash
+rosclaw memory physical --body ROBOT_INSTANCE --domain UNKNOWN \
+  --recording-id RECORDING_FACT_ID \
+  --recording-window '{"start_ns":100,"end_ns":200,"stream_id":"camera-a","clock_id":"capture-clock","clock_epoch":0,"frame_id":"camera_optical","tf_revision":"tf-v3","calibration_revision":"cal-v2"}'
+```
+
+The window uses MCAP log time. Matches require the recorded Body, stream, clock
+epoch, frame and revisions. Evidence retains the source's `UNKNOWN` provenance.
+Both reads work without a model or PowerContext connection and confer no action
+authority. Python callers use `MemoryRetrievalFacade.retrieve_physical` with
+`PhysicalMemoryQuery` and a trusted scope.
 
 ## Persist Practice to SeekDB
 

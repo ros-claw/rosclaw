@@ -393,6 +393,21 @@ ROSClaw 仍然是独立的 CLI、Python package、MCP server 和机器人基础�
 
 ---
 
+## 查询物理记忆
+
+配置受信的 `ROSCLAW_MEMORY_SCOPE` 和仅有 `SELECT` 权限的
+`ROSCLAW_MEMORY_SEEKDB_URL`。可按原动作 ID 读取回执，并核对 daemon 的当前本体版本。
+
+```bash
+rosclaw memory physical --body ROBOT_INSTANCE --domain SHADOW \
+  --action-id ACTION_ID --compare-current-body
+```
+
+封存录制使用 `--recording-id` 与 `--domain UNKNOWN`。设置受信的
+`ROSCLAW_PRACTICE_DATA_ROOT` 后，可用 `--recording-window` 核验并查询精确
+MCAP 时间窗。窗口匹配本体、数据流、时钟 epoch、坐标系、TF 和标定版本。
+结果保留录制来源的证据域；`expert_status` 和 `omissions` 标明缺失来源、超时和预算限制。
+
 ## 将 Practice 持久化到 SeekDB
 
 本地开发可使用 SQLite；真实 SeekDB/OceanBase server 使用 MySQL-compatible DSN：

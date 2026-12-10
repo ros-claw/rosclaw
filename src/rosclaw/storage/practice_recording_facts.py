@@ -52,6 +52,30 @@ def _file_fingerprint(root: Path, path: Path) -> tuple[str, int]:
     return digest, before.st_size
 
 
+def indexed_recording_path(root: Path, fact: dict[str, Any]) -> Path:
+    """Derive the local asset path from the trusted Practice layout."""
+    from rosclaw.practice.storage.layout import PracticeLayout
+
+    path = PracticeLayout(root).mcap_path(_token(fact["practice_id"], "practice ID"))
+    if path.relative_to(root).as_posix() != fact["asset"]["path"]:
+        raise ValueError("indexed asset path does not match the Practice layout")
+    return path
+
+
+def read_verified_recording(root: Path, fact: dict[str, Any], *, byte_limit: int) -> bytes:
+    """Verify the exact bytes returned for a scoped, indexed recording."""
+    root = root.expanduser().resolve(strict=True)
+    asset = fact["asset"]
+    size = asset["size_bytes"]
+    if type(size) is not int or not 0 < size <= byte_limit:
+        raise ValueError("indexed asset is outside the read budget")
+    with _file_at(root, indexed_recording_path(root, fact)) as stream:
+        content = stream.read(size + 1)
+    if len(content) != size or hashlib.sha256(content).hexdigest() != asset["sha256"]:
+        raise ValueError("practice recording digest or size mismatch")
+    return content
+
+
 def stage_practice_recording(
     data_root: Path, practice_id: str, *, scope_id: str, outbox: OutboxStore
 ) -> dict[str, Any]:
@@ -259,14 +283,9 @@ def cmd_practice_recording(args: argparse.Namespace) -> int:
             return 1
         verified = False
         if args.verify_data_root is not None:
-            from rosclaw.practice.storage.layout import PracticeLayout
-
             root = args.verify_data_root.expanduser().resolve(strict=True)
             asset = fact["asset"]
-            practice_id = _token(fact["practice_id"], "practice ID")
-            path = PracticeLayout(root).mcap_path(practice_id)
-            if path.relative_to(root).as_posix() != asset["path"]:
-                raise ValueError("indexed asset path does not match the Practice layout")
+            path = indexed_recording_path(root, fact)
             if _file_fingerprint(root, path) != (asset["sha256"], asset["size_bytes"]):
                 raise ValueError("practice recording digest or size mismatch")
             verified = True

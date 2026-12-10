@@ -14,6 +14,8 @@ from __future__ import annotations
 
 import logging
 import re
+from collections.abc import Callable
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol
 
 from rosclaw.embedding.errors import EmbeddingUnavailableError
@@ -34,6 +36,7 @@ from .fallback import (
     hybrid_mode_for,
 )
 from .native_retriever import VersionedNativeRetriever
+from .physical import PhysicalFactReader, PhysicalMemoryQuery, retrieve_physical
 from .provider_resolver import EmbeddingProviderResolver, ProviderUnavailableError
 from .result import (
     RetrievalAttempt,
@@ -76,6 +79,24 @@ class MemoryRetrievalFacade:
     @property
     def logical_name(self) -> str:
         return self._logical_name
+
+    def retrieve_physical(
+        self,
+        query: PhysicalMemoryQuery,
+        *,
+        trusted_scope_id: str,
+        store: PhysicalFactReader | None = None,
+        current_body: Callable[[], dict[str, Any]] | None = None,
+        recordings_root: Path | None = None,
+    ) -> dict[str, Any]:
+        return retrieve_physical(
+            self,
+            query,
+            trusted_scope_id=trusted_scope_id,
+            store=store,
+            current_body=current_body,
+            recordings_root=recordings_root,
+        )
 
     def retrieve_action_receipt(
         self,
@@ -168,27 +189,10 @@ class MemoryRetrievalFacade:
         if history["status"] != "FOUND":
             return result
 
-        receipt = history["value"]
-        revision = receipt.get("body_snapshot_hash")
-        active_revision = live_body_state.get("body_snapshot_hash")
-        active_domain = live_body_state.get("evidence_domain")
-        if not live_body_state.get("body_id"):
-            compatibility = "CURRENT_BODY_UNAVAILABLE"
-        elif live_body_state["body_id"] != body_id:
-            compatibility = "BODY_MISMATCH"
-        elif not isinstance(revision, str) or not revision or not active_revision:
-            compatibility = "REVISION_UNKNOWN"
-        elif revision != active_revision:
-            compatibility = "BODY_REVISION_MISMATCH"
-        elif not active_domain:
-            compatibility = "DOMAIN_UNKNOWN"
-        elif active_domain != history["evidence_domain"]:
-            compatibility = "DOMAIN_MISMATCH"
-        else:
-            compatibility = "MATCH"
+        revision = history["value"].get("body_snapshot_hash")
         return {
             **result,
-            "compatibility": compatibility,
+            "compatibility": self.body_history_compatibility(history, live_body_state),
             "historical_body_state": {
                 "body_id": body_id,
                 "body_snapshot_hash": revision if isinstance(revision, str) else None,
@@ -199,6 +203,27 @@ class MemoryRetrievalFacade:
                 "usable_for_real_execution": False,
             },
         }
+
+    @staticmethod
+    def body_history_compatibility(history: dict[str, Any], live: dict[str, Any]) -> str:
+        revision = history["value"].get("body_snapshot_hash")
+        active_revision = live.get("body_snapshot_hash")
+        active_domain = live.get("evidence_domain")
+        if not live.get("body_id"):
+            return "CURRENT_BODY_UNAVAILABLE"
+        if live["body_id"] != history["body_id"]:
+            return "BODY_MISMATCH"
+        if not isinstance(revision, str) or not revision or not active_revision:
+            return "REVISION_UNKNOWN"
+        if revision != active_revision:
+            return "BODY_REVISION_MISMATCH"
+        if not active_domain or active_domain == "UNKNOWN":
+            return "DOMAIN_UNKNOWN"
+        if active_domain != history["evidence_domain"]:
+            return "DOMAIN_MISMATCH"
+        if live.get("observation_comparable") is False:
+            return "CURRENT_OBSERVATION_UNAVAILABLE"
+        return "MATCH"
 
     def retrieve_active_procedure(
         self,

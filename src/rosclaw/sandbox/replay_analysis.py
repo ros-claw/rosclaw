@@ -217,7 +217,9 @@ class _AlignmentReport:
         }
 
 
-def check_recording(content: bytes, details: dict, _assumption_digest: str) -> CheckResult:
+def check_recording(
+    content: bytes, details: dict, _assumption_digest: str, *, summarize_matched_only: bool = False
+) -> CheckResult:
     try:
         from mcap.exceptions import McapError
         from zstandard import ZstdError
@@ -225,7 +227,9 @@ def check_recording(content: bytes, details: dict, _assumption_digest: str) -> C
         return CheckResult("UNSUPPORTED", "PLUGIN_MISSING")
     try:
         window = ReplayWindow.model_validate(details)
-        verdict, reason, observations = _scan_recording(io.BytesIO(content), window)
+        verdict, reason, observations = _scan_recording(
+            io.BytesIO(content), window, summarize_matched_only=summarize_matched_only
+        )
     except (
         McapError,
         ValueError,
@@ -253,7 +257,9 @@ def recording_toolchain_digest() -> str:
     ).hexdigest()
 
 
-def _scan_recording(stream: BinaryIO, window: ReplayWindow) -> tuple[Verdict, str, dict]:
+def _scan_recording(
+    stream: BinaryIO, window: ReplayWindow, *, summarize_matched_only: bool = False
+) -> tuple[Verdict, str, dict]:
     from mcap.records import Channel, Chunk, Message
     from mcap.stream_reader import StreamReader, breakup_chunk
 
@@ -267,6 +273,7 @@ def _scan_recording(stream: BinaryIO, window: ReplayWindow) -> tuple[Verdict, st
     previous_time = None
     event_ids: set[str] = set()
     alignment = _AlignmentReport(window.max_source_gap_ns)
+    observations_present = False
     match = window.match.model_dump(exclude_none=True) if window.match else {}
     for record in records:
         if isinstance(record, Chunk):
@@ -330,11 +337,16 @@ def _scan_recording(stream: BinaryIO, window: ReplayWindow) -> tuple[Verdict, st
                     return "FAIL", "RECORDED_EVENT_ID_INVALID", {}
                 event_ids.add(event_id)
                 observation = _RecordedObservation.model_validate(event, strict=True)
-                alignment.observe(observation)
-                if match and (
-                    not observation.capture_time_known
-                    or any(getattr(observation, key) != expected for key, expected in match.items())
-                ):
+                observations_present = True
+                matches = not match or (
+                    observation.capture_time_known
+                    and all(
+                        getattr(observation, key) == expected for key, expected in match.items()
+                    )
+                )
+                if matches or not summarize_matched_only:
+                    alignment.observe(observation)
+                if not matches:
                     continue
                 first = item.log_time if first is None else first
                 last = item.log_time
@@ -349,7 +361,7 @@ def _scan_recording(stream: BinaryIO, window: ReplayWindow) -> tuple[Verdict, st
     }
     if events:
         return "PASS", "RECORDED_OBSERVATIONS_FOUND", details
-    if match and alignment.observation_count:
+    if match and observations_present:
         return "FAIL", "RECORDED_OBSERVATION_MATCH_MISSING", details
     return "FAIL", "RECORDED_OBSERVATIONS_MISSING", details
 

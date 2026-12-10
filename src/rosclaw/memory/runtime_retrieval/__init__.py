@@ -19,6 +19,7 @@ from .fallback import (
     hybrid_mode_for,
 )
 from .health import RetrievalHealthProbe
+from .physical import PhysicalMemoryQuery, RecordingWindow
 from .provider_resolver import EmbeddingProviderResolver, ProviderUnavailableError
 from .result import (
     PurposePolicy,
@@ -39,7 +40,9 @@ __all__ = [
     "ActiveIndexUnavailableError",
     "EmbeddingProviderResolver",
     "MemoryRetrievalFacade",
+    "PhysicalMemoryQuery",
     "ProviderUnavailableError",
+    "RecordingWindow",
     "PurposePolicy",
     "RetrievalAttempt",
     "RetrievalCandidate",
