@@ -176,6 +176,7 @@ include = [
     "/tests",
     "/docs",
     "/plugins/rosclaw-harness",
+    "/plugins/powercontext-physical",
     "/bin",
     "/benchmarks",
     "/e-urdf-zoo",

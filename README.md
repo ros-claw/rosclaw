@@ -79,6 +79,9 @@ For **Codex and Claude Code**, install the [ROSClaw Harness plugin](plugins/rosc
 for robot operations, or use [project-scoped setup](QUICKSTART.md#path-b-agent-integration)
 to access the simulation demos. For **Limo**, see the [Robot Pack guide](docs/ROBOT_PACKS.md).
 
+The optional [PowerContext physical memory plugins](plugins/powercontext-physical/README.md)
+make historical SeekDB action receipts available to coding agents by exact action ID.
+
 ---
 
 ## What is ROSClaw?
