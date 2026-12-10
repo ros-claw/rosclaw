@@ -71,7 +71,7 @@ class TestHTTPRuntime:
 
         monkeypatch.setattr(builtins, "__import__", fake_import)
         rt = HTTPRuntime("http_test", "http://localhost")
-        with pytest.raises(RuntimeError, match="aiohttp is required"):
+        with pytest.raises(RuntimeError, match="requires the ROSClaw provider extra"):
             await rt.start()
 
     @pytest.mark.asyncio

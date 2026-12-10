@@ -35,7 +35,8 @@ def test_commands_json_schema_stable() -> None:
     assert result.returncode == 0
     data = json.loads(result.stdout)
     assert data["schema_version"] == "rosclaw.commands.v1"
-    assert "chat" in data["registry"]
+    assert "agent" in data["registry"]
+    assert "chat" not in data["registry"]
     assert "robot" in data["domain_groups"]
     assert "body" in data["domain_groups"]["robot"]
 

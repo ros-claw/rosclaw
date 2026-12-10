@@ -101,7 +101,7 @@ def _cmd_decide(args: argparse.Namespace) -> int:
         "DECISION_CHANNEL_MOVED",
         "proposal decisions belong to rosclaw-operatord (R1): "
         "`rosclaw operatord enroll && rosclaw operatord register-daemon && "
-        "rosclaw operatord start`, then decide from the TUI/operatord channel. "
+        "rosclaw operatord start`, then use the approval form from your MCP host. "
         "This admin CLI is read-only (pending/status).",
     )
 

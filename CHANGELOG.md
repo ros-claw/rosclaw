@@ -12,7 +12,7 @@ Internal Alpha 发布节点：0914 审计修复轨道 + MuJoCo Harness 轨道 +
 
 ### Added
 
-- **真实 Agent Gate**（`scripts/acceptance/agent_gate_runner.py`）：
+- **真实 Agent Gate**（1.3.0 的旧版 Native 验收脚本）：
   干净 wheel 安装、10 个未见任务 ×3 真实 K3 验收（29/30）；
   环境结局 oracle（per-render 证据绑定 / 相机差异像素级判定 /
   物理结论从原始序列重算——不信终端文字不信模型自报）。
@@ -53,7 +53,7 @@ Internal Alpha 发布节点：0914 审计修复轨道 + MuJoCo Harness 轨道 +
 ### Changed
 
 - **单一仿真栈**（ADR-0015）：SimulationRuntime 为唯一仿真内核；
-  `src/rosclaw/agentd/sim_render.py` 降级 deprecated 适配层（公开函数集合
+  旧版 Native 渲染入口降级为兼容适配层（公开函数集合
   机器冻结——防分叉门禁）。
 - setup status 默认本地-only——看状态不再烧模型 API 调用。
 

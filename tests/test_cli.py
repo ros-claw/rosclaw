@@ -31,7 +31,7 @@ class TestVersion:
         assert main() == 0
         captured = capsys.readouterr()
         assert "Get started" in captured.out
-        assert "Native Agent" in captured.out
+        assert "Configure Codex, Claude Code and other external hosts" in captured.out
 
         # 完整兼容清单在 help --all。
         with pytest.raises(SystemExit) as exc_all:

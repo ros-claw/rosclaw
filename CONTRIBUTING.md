@@ -144,9 +144,7 @@ def move_joints(self, positions: list[float], duration: float = 2.0) -> bool:
 - **Parallel local runs**: the suite is xdist-safe — `pytest tests/ -n auto --dist loadfile`
   cuts a full local run from hours to minutes. Keep collection order
   deterministic: never parametrize over `list(<set>)` (set iteration order
-  follows the per-process hash seed); use `sorted(...)` instead. PTY journey
-  tests (`tests/agentd/test_product_journey.py`) must still run exclusively
-  (they hide the source checkout), never under `-n`.
+  follows the per-process hash seed); use `sorted(...)` instead.
 - **Wall-clock SLO/benchmark tests**: mark them `perf_serial` — timing
   assertions are meaningless under parallel worker load (CI evidence: a
   10k-session catalog SLO measured 849ms under xdist vs ~350ms serial).
