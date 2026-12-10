@@ -152,6 +152,8 @@ artifacts = ["**/_build_stamp.json"]
 allow-direct-references = true
 
 [tool.hatch.build.targets.wheel.force-include]
+# Limo's directory contains only the Body profile and its capability/safety YAML.
+"e-urdf-zoo/limo" = "rosclaw/eurdf_zoo_data/limo"
 "configs" = "rosclaw/rh56_data/configs"
 "worker_plugins/lerobot_policy_rosclaw_rh56/policies/rh56_reference_policy_v1" = "rosclaw/rh56_data/policies/rh56_reference_policy_v1"
 "benchmarks/memory" = "rosclaw/benchmarks/memory"

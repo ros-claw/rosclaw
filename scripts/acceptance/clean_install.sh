@@ -56,6 +56,18 @@ assert not any(
 files = importlib.metadata.files("rosclaw") or ()
 assert not any(file.parts[:2] == ("rosclaw", "eurdf_zoo_data") and file.suffix in {".xml", ".obj", ".stl"} for file in files)
 PY
+"${CLI}" robot install limo --json >"${WORKSPACE}/limo-pack.json"
+"${CLI}" robot configure limo --instance fixture-limo --model LIMO --serial LOCAL-FIXTURE \
+  --stable-uri ros1://127.0.0.1:11311/fixture --allow-offline --json >"${WORKSPACE}/limo-instance.json"
+"${WORKSPACE}/venv/bin/python" - "${WORKSPACE}/limo-instance.json" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+configuration = json.loads(Path(sys.argv[1]).read_text())
+assert configuration["instance"]["body_profile"] == "limo"
+assert configuration["instance"]["device"]["offline_configured"] is True
+PY
 if "${CLI}" acp serve >"${WORKSPACE}/missing-acp.log" 2>&1; then
   echo "ERROR: the retired Native ACP command unexpectedly started." >&2
   exit 1
