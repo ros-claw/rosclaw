@@ -46,7 +46,7 @@ from importlib.util import find_spec
 
 for module in (
     "mujoco", "mujoco_menagerie", "imageio_ffmpeg", "OpenGL", "acp", "openai", "aiohttp", "torch",
-    "mcap", "rosclaw_sandbox_mujoco",
+    "mcap", "rosclaw_sandbox_mujoco", "rosclaw_sandbox_lean",
 ):
     assert find_spec(module) is None, f"Default install unexpectedly includes {module}"
 assert not any(

@@ -41,6 +41,11 @@ def _dispatch(argv: list[str]) -> int:
 
         return serve_mcp(argv[2:])
 
+    if argv[:2] == ["sandbox", "validate-evidence"]:
+        from rosclaw.sandbox.validation import dispatch_validation_argv
+
+        return dispatch_validation_argv(argv[2:])
+
     # PR-N3：inspect self/robot/capability/asset（生态索引自检）。
     from rosclaw.cognition.inspect_cli import dispatch_inspect_argv
 

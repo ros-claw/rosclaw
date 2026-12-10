@@ -174,7 +174,40 @@
 | `sandbox validate` | Validate robot in sandbox | `rosclaw sandbox validate [-h] robot_id` |
 | `sandbox run` | Run a sandbox episode | `rosclaw sandbox run [-h] --robot ROBOT [--world WORLD] --task TASK [--backend BACKEND] [--trace-id TRACE_ID]` |
 | `sandbox replay` | Strictly replay and verify simulation evidence, or inspect a legacy episode | `rosclaw sandbox replay [episode_id] [--receipt RECEIPT] [--robot ROBOT] [--world WORLD] [--json]` |
+| `sandbox validate-evidence` | Independently check a local MCAP recording or a fixed Lean proof | `rosclaw sandbox validate-evidence REQUEST.json ARTIFACT` |
 | `sandbox check` | Check action safety in sandbox | `rosclaw sandbox check [-h] --robot ROBOT --action ACTION [--trace-id TRACE_ID]` |
+
+`validate-evidence` prints one `rosclaw.validation-result.v1` report. Exit status
+is 0 for a verified property, 1 for any other verdict, or 2 for an invalid request.
+A report identifies its evidence kind, checked property, input digest and toolchain.
+Reports from this command carry `usable_for_real_execution: false`.
+
+Install `.[recording]` from a source checkout to validate a Practice MCAP file.
+Save a request with the following structure, using the actual file SHA-256,
+recorded robot and Practice IDs, and inclusive nanosecond window.
+
+```json
+{
+  "schema_version": "rosclaw.validation-request.v1",
+  "request_id": "review-observations-001",
+  "scope_id": "lab",
+  "backend_id": "mcap",
+  "backend_version": "1.0",
+  "evidence_kind": "REPLAY_ANALYSIS",
+  "subject_digest": "0000000000000000000000000000000000000000000000000000000000000000",
+  "assumption_digest": "0000000000000000000000000000000000000000000000000000000000000000",
+  "property_ids": ["practice.observations.present"],
+  "details": {"robot_id": "robot-a", "practice_id": "episode-a", "start_ns": 10, "end_ns": 30}
+}
+```
+
+This checker reports the count and timestamps of recorded observations. It
+accepts uncompressed and Zstandard MCAP chunks and bounds file, chunk and
+message sizes. The assumption digest binds caller context to the request. The
+recording property verifies presence and identity within the supplied bytes.
+
+The optional [`rosclaw-sandbox-lean` prototype](../packages/rosclaw-sandbox-lean/README.md)
+uses the same command to prove a fixed bound in an abstract numeric model.
 
 ## Practice commands
 

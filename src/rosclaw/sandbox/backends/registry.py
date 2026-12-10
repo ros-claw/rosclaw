@@ -34,35 +34,7 @@ class SandboxPluginError(RuntimeError):
 
 def load_mujoco_plugin() -> SandboxPlugin:
     """Load the packaged first-party backend only when validation requests it."""
-    entries = metadata.entry_points(group="rosclaw.sandbox_plugins", name="mujoco")
-    if not entries:
-        raise SandboxPluginError(
-            "PLUGIN_MISSING", "Install rosclaw-sandbox-mujoco for MuJoCo verification."
-        )
-    if len(entries) != 1:
-        raise SandboxPluginError(
-            "PLUGIN_DUPLICATE", "Multiple packages advertise the MuJoCo backend."
-        )
-    (entry,) = entries
-    distribution = entry.dist
-    if (
-        distribution is None
-        or canonicalize_name(distribution.metadata.get("Name") or "") != "rosclaw-sandbox-mujoco"
-        or entry.value != "rosclaw_sandbox_mujoco:PLUGIN"
-    ):
-        raise SandboxPluginError(
-            "PLUGIN_UNTRUSTED", "MuJoCo backend has an unexpected distribution or entry point."
-        )
-    if distribution.version != __version__:
-        raise SandboxPluginError(
-            "PLUGIN_INCOMPATIBLE", f"MuJoCo backend requires ROSClaw {distribution.version}."
-        )
-    try:
-        plugin = entry.load()
-    except Exception as exc:
-        raise SandboxPluginError(
-            "PLUGIN_LOAD_FAILED", f"MuJoCo backend could not load: {exc}"
-        ) from exc
+    plugin = load_packaged_plugin("mujoco", "rosclaw_sandbox_mujoco:PLUGIN")
     from rosclaw.sandbox.sandbox_api import Sandbox
 
     if not (
@@ -77,6 +49,39 @@ def load_mujoco_plugin() -> SandboxPlugin:
             "PLUGIN_INCOMPATIBLE", "MuJoCo backend does not implement the Sandbox contract."
         )
     return plugin
+
+
+def load_packaged_plugin(name: str, target: str) -> object:
+    distribution_name = f"rosclaw-sandbox-{name}"
+    entries = metadata.entry_points(group="rosclaw.sandbox_plugins", name=name)
+    if not entries:
+        raise SandboxPluginError(
+            "PLUGIN_MISSING", f"Install {distribution_name} for {name} verification."
+        )
+    if len(entries) != 1:
+        raise SandboxPluginError(
+            "PLUGIN_DUPLICATE", f"Multiple packages advertise the {name} backend."
+        )
+    (entry,) = entries
+    distribution = entry.dist
+    if (
+        distribution is None
+        or canonicalize_name(distribution.metadata.get("Name") or "") != distribution_name
+        or entry.value != target
+    ):
+        raise SandboxPluginError(
+            "PLUGIN_UNTRUSTED", f"{name} backend has an unexpected distribution or entry point."
+        )
+    if distribution.version != __version__:
+        raise SandboxPluginError(
+            "PLUGIN_INCOMPATIBLE", f"{name} backend requires ROSClaw {distribution.version}."
+        )
+    try:
+        return entry.load()
+    except Exception as exc:
+        raise SandboxPluginError(
+            "PLUGIN_LOAD_FAILED", f"{name} backend could not load: {exc}"
+        ) from exc
 
 
 class SandboxBackendRegistry:
