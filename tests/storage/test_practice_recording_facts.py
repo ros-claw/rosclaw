@@ -24,12 +24,27 @@ def _record(root, *, mcap=True, practice_id="practice-a"):
     recorder.initialize()
     recorder.start()
     try:
-        bus.publish(RuntimeEvent(type="practice.start", source="test", robot="robot",
-                                 body_id="body-a", payload={"practice_id": practice_id}))
-        bus.publish(RuntimeEvent(type="observation", source="runtime", robot="robot",
-                                 body_id="body-a", payload={"frame": 1}))
-        bus.publish(RuntimeEvent(type="practice.stop", source="test",
-                                 payload={"outcome": "SUCCESS"}))
+        bus.publish(
+            RuntimeEvent(
+                type="practice.start",
+                source="test",
+                robot="robot",
+                body_id="body-a",
+                payload={"practice_id": practice_id},
+            )
+        )
+        bus.publish(
+            RuntimeEvent(
+                type="observation",
+                source="runtime",
+                robot="robot",
+                body_id="body-a",
+                payload={"frame": 1},
+            )
+        )
+        bus.publish(
+            RuntimeEvent(type="practice.stop", source="test", payload={"outcome": "SUCCESS"})
+        )
     finally:
         recorder.stop()
     return PracticeLayout(root)
@@ -43,17 +58,29 @@ def test_records_are_idempotent_scoped_and_portable(tmp_path):
     outbox = OutboxStore(str(tmp_path / "outbox.sqlite"))
     sql_before = layout.catalog_db_path.read_bytes()
     try:
-        first = stage_practice_recording(layout.data_root, "practice-a", scope_id="site-a", outbox=outbox)
-        copy = stage_practice_recording(layout.data_root, "practice-a", scope_id="site-a", outbox=outbox)
-        another = stage_practice_recording(layout.data_root, "practice-a", scope_id="site-b", outbox=outbox)
+        first = stage_practice_recording(
+            layout.data_root, "practice-a", scope_id="site-a", outbox=outbox
+        )
+        copy = stage_practice_recording(
+            layout.data_root, "practice-a", scope_id="site-a", outbox=outbox
+        )
+        another = stage_practice_recording(
+            layout.data_root, "practice-a", scope_id="site-b", outbox=outbox
+        )
         assert first == copy and first["id"] != another["id"]
         assert first["evidence_domain"] == "UNKNOWN"
         assert first["body_id"] == "body-a"
         assert first["event_count"] == 1
-        assert first["asset"]["sha256"] == hashlib.sha256(layout.mcap_path("practice-a").read_bytes()).hexdigest()
+        assert (
+            first["asset"]["sha256"]
+            == hashlib.sha256(layout.mcap_path("practice-a").read_bytes()).hexdigest()
+        )
         assert first["asset"]["path"] == "sessions/practice-a/raw/events.mcap"
         assert Path(first["asset"]["path"]).is_absolute() is False
-        assert first["manifest_sha256"] == hashlib.sha256(layout.manifest_path("practice-a").read_bytes()).hexdigest()
+        assert (
+            first["manifest_sha256"]
+            == hashlib.sha256(layout.manifest_path("practice-a").read_bytes()).hexdigest()
+        )
         assert outbox.stats()["pending"] == 2
         assert layout.catalog_db_path.read_bytes() == sql_before
     finally:
@@ -83,7 +110,9 @@ def test_missing_binding_or_tampering_does_not_stage(tmp_path, file):
     outbox = OutboxStore(str(tmp_path / "outbox.sqlite"))
     try:
         with pytest.raises((ValueError, OSError)):
-            stage_practice_recording(layout.data_root, "practice-a", scope_id="site-a", outbox=outbox)
+            stage_practice_recording(
+                layout.data_root, "practice-a", scope_id="site-a", outbox=outbox
+            )
         assert outbox.stats()["total"] == 0
     finally:
         outbox.close()
@@ -94,20 +123,46 @@ def test_cli_stage_uses_no_database_and_reports_disabled_recording(tmp_path, mon
 
     layout = _record(tmp_path / "practice", mcap=False)
     monkeypatch.delenv("ROSCLAW_SEEKDB_URL", raising=False)
-    assert _dispatch([
-        "db", "practice-recordings", "--outbox", str(tmp_path / "queue" / "outbox.sqlite"),
-        "--data-root", str(layout.data_root), "--practice-id", "practice-a", "--scope", "site-a",
-        "--stage-only",
-    ]) == 1
+    assert (
+        _dispatch(
+            [
+                "db",
+                "practice-recordings",
+                "--outbox",
+                str(tmp_path / "queue" / "outbox.sqlite"),
+                "--data-root",
+                str(layout.data_root),
+                "--practice-id",
+                "practice-a",
+                "--scope",
+                "site-a",
+                "--stage-only",
+            ]
+        )
+        == 1
+    )
     assert "sealed MCAP" in capsys.readouterr().err
     if not McapWriter.is_available():
         return
     layout = _record(tmp_path / "second")
-    assert _dispatch([
-        "db", "practice-recordings", "--outbox", str(tmp_path / "another" / "outbox.sqlite"),
-        "--data-root", str(layout.data_root), "--practice-id", "practice-a", "--scope", "site-a",
-        "--stage-only",
-    ]) == 0
+    assert (
+        _dispatch(
+            [
+                "db",
+                "practice-recordings",
+                "--outbox",
+                str(tmp_path / "another" / "outbox.sqlite"),
+                "--data-root",
+                str(layout.data_root),
+                "--practice-id",
+                "practice-a",
+                "--scope",
+                "site-a",
+                "--stage-only",
+            ]
+        )
+        == 0
+    )
     result = json.loads(capsys.readouterr().out)
     assert result["outbox"]["pending"] == 1
     assert result["asset"]["path"].endswith("/events.mcap")

@@ -1878,7 +1878,10 @@ class SeekDBSQLStore(StructuredStore):
         from rosclaw.storage.outbox import _canonical_sha256
 
         identity = {key: record.get(key) for key in ("scope_id", "practice_id", "episode_id")}
-        if record.get("id") != _canonical_sha256(identity) or record.get("evidence_domain") != "UNKNOWN":
+        if (
+            record.get("id") != _canonical_sha256(identity)
+            or record.get("evidence_domain") != "UNKNOWN"
+        ):
             raise ValueError("invalid Practice recording fact identity or evidence domain")
         return self._insert_immutable_fact(
             "practice_recording_facts", record, connection=self._pool.acquire
@@ -1895,7 +1898,9 @@ class SeekDBSQLStore(StructuredStore):
         if record.keys() != columns.keys():
             raise ValueError(f"incomplete {table} fact")
         expected_digest = record["content_hash"]
-        if expected_digest != _canonical_sha256({k: v for k, v in record.items() if k != "content_hash"}):
+        if expected_digest != _canonical_sha256(
+            {k: v for k, v in record.items() if k != "content_hash"}
+        ):
             raise ValueError(f"invalid {table} fact digest")
         values = [self._serialize(record[column]) for column in columns]
         quoted_table = self._quoted(table)
@@ -1909,10 +1914,14 @@ class SeekDBSQLStore(StructuredStore):
             except IntegrityError as exc:
                 if not exc.args or exc.args[0] != 1062:
                     raise
-                cursor.execute(f"SELECT content_hash FROM {quoted_table} WHERE id = %s", (record["id"],))
+                cursor.execute(
+                    f"SELECT content_hash FROM {quoted_table} WHERE id = %s", (record["id"],)
+                )
                 row = cursor.fetchone()
                 if row is None or row["content_hash"] != expected_digest:
-                    raise ValueError(f"IDEMPOTENCY_CONFLICT: {table} has different content") from exc
+                    raise ValueError(
+                        f"IDEMPOTENCY_CONFLICT: {table} has different content"
+                    ) from exc
             db.commit()
         return str(record["id"])
 
@@ -1925,7 +1934,9 @@ class SeekDBSQLStore(StructuredStore):
         if not rows or any(rows[0].get(key) != value for key, value in filters.items()):
             return None
         (row,) = rows
-        if row["content_hash"] != _canonical_sha256({k: v for k, v in row.items() if k != "content_hash"}):
+        if row["content_hash"] != _canonical_sha256(
+            {k: v for k, v in row.items() if k != "content_hash"}
+        ):
             raise ValueError("Practice recording fact digest mismatch")
         return row
 

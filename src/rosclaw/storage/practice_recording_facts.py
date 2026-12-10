@@ -44,7 +44,9 @@ def _file_fingerprint(root: Path, path: Path) -> tuple[str, int]:
         digest = hashlib.file_digest(handle, "sha256").hexdigest()
         after = os.fstat(handle.fileno())
     if (before.st_size, before.st_mtime_ns, before.st_ctime_ns) != (
-        after.st_size, after.st_mtime_ns, after.st_ctime_ns
+        after.st_size,
+        after.st_mtime_ns,
+        after.st_ctime_ns,
     ):
         raise ValueError("recording evidence changed during verification")
     return digest, before.st_size
@@ -101,7 +103,7 @@ def stage_practice_recording(
         (row["manifest_path"], manifest_path),
     ):
         relative = expected.relative_to(root)
-        if not catalog_path or Path(catalog_path).parts[-len(relative.parts):] != relative.parts:
+        if not catalog_path or Path(catalog_path).parts[-len(relative.parts) :] != relative.parts:
             raise ValueError("catalog file reference does not match the sealed episode")
 
     if _file_fingerprint(root, manifest_path)[0] != row["manifest_sha256"]:
@@ -109,8 +111,11 @@ def stage_practice_recording(
     if _file_fingerprint(root, artifact_path) != (row["mcap_sha256"], row["mcap_bytes"]):
         raise ValueError("practice recording digest or size mismatch")
 
-    identity = {"scope_id": scope_id, "practice_id": practice_id,
-                "episode_id": _token(row["episode_id"], "episode ID")}
+    identity = {
+        "scope_id": scope_id,
+        "practice_id": practice_id,
+        "episode_id": _token(row["episode_id"], "episode ID"),
+    }
     fact = {
         **identity,
         "id": _canonical_sha256(identity),
@@ -131,8 +136,11 @@ def stage_practice_recording(
     }
     fact["content_hash"] = _canonical_sha256(fact)
     outbox.enqueue(
-        TARGET, fact, idempotency_key=fact["id"],
-        entity_type="practice_recording", entity_id=row["episode_id"],
+        TARGET,
+        fact,
+        idempotency_key=fact["id"],
+        entity_type="practice_recording",
+        entity_id=row["episode_id"],
     )
     return fact
 
@@ -150,18 +158,26 @@ def add_practice_recordings_parser(subparsers: Any) -> None:
     parser = subparsers.add_parser(
         "practice-recordings", help="Stage or deliver sealed Practice recording facts"
     )
-    parser.add_argument("--outbox", required=True, type=Path, help="Private recording delivery queue")
+    parser.add_argument(
+        "--outbox", required=True, type=Path, help="Private recording delivery queue"
+    )
     parser.add_argument("--data-root", type=Path, help="Stopped or saved Practice data root")
     parser.add_argument("--practice-id", help="Closed Practice ID")
     parser.add_argument("--scope", help="Operator-configured destination scope")
     mode = parser.add_mutually_exclusive_group()
-    mode.add_argument("--stage-only", action="store_true", help="Queue facts without connecting to SQL")
-    mode.add_argument("--provision", action="store_true", help="Initialize the SQL schema as its owner")
+    mode.add_argument(
+        "--stage-only", action="store_true", help="Queue facts without connecting to SQL"
+    )
+    mode.add_argument(
+        "--provision", action="store_true", help="Initialize the SQL schema as its owner"
+    )
     parser.set_defaults(func=cmd_practice_recordings)
 
     lookup = subparsers.add_parser("practice-recording", help="Read one Practice recording fact")
     lookup.add_argument("fact_id")
-    lookup.add_argument("--verify-data-root", type=Path, help="Verify the corresponding local recording")
+    lookup.add_argument(
+        "--verify-data-root", type=Path, help="Verify the corresponding local recording"
+    )
     lookup.set_defaults(func=cmd_practice_recording)
 
 
@@ -183,15 +199,23 @@ def cmd_practice_recordings(args: argparse.Namespace) -> int:
         return 2
 
     try:
-        if stage and args.outbox.expanduser().resolve().is_relative_to(args.data_root.expanduser().resolve()):
+        if stage and args.outbox.expanduser().resolve().is_relative_to(
+            args.data_root.expanduser().resolve()
+        ):
             raise ValueError("practice recording outbox must be outside the source data root")
         path = private_queue(args.outbox, create=stage or args.provision)
-        dsn = None if args.stage_only else bind_sql_destination(path, os.getenv("ROSCLAW_SEEKDB_URL"))
+        dsn = (
+            None if args.stage_only else bind_sql_destination(path, os.getenv("ROSCLAW_SEEKDB_URL"))
+        )
         outbox = OutboxStore(str(path))
         try:
-            fact = stage_practice_recording(
-                args.data_root, args.practice_id, scope_id=args.scope, outbox=outbox
-            ) if stage else {}
+            fact = (
+                stage_practice_recording(
+                    args.data_root, args.practice_id, scope_id=args.scope, outbox=outbox
+                )
+                if stage
+                else {}
+            )
             if dsn:
                 from rosclaw.memory.seekdb_client import SeekDBSQLStore
 
