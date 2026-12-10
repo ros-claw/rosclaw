@@ -1946,7 +1946,7 @@ def cmd_practice_export(args: argparse.Namespace) -> int:
             episode_dir=str(episode_dir),
             output=args.output,
             repo_id=repo_id,
-            fps=args.fps if args.fps is not None else 10.0,
+            fps=args.fps,
             task=args.task,
             robot_id=args.robot_id,
             body_profile=args.body_profile,
@@ -7519,7 +7519,7 @@ def main() -> int:
         "--repo-id", required=True, help="Dataset repo id (e.g., local/rosclaw_minimal)"
     )
     lerobot_export_dataset_parser.add_argument(
-        "--fps", type=float, default=10.0, help="Frames per second (default: 10)"
+        "--fps", type=float, default=None, help="Frames per second (source bundle FPS or 10 by default)"
     )
     lerobot_export_dataset_parser.add_argument(
         "--task", default=None, help="Override task text for the exported episode"

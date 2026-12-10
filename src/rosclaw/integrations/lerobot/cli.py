@@ -39,6 +39,7 @@ from rosclaw.integrations.lerobot.dataset_worker_runner import (
     run_dataset_dataloader_smoke,
     run_dataset_export,
 )
+from rosclaw.integrations.lerobot.dataset_worker_schema import DatasetWorkerError
 from rosclaw.integrations.lerobot.doctor import run_lerobot_doctor
 from rosclaw.integrations.lerobot.installer import install_lerobot
 from rosclaw.integrations.lerobot.policy_runtime.manager import PersistentRuntimeManager
@@ -672,7 +673,7 @@ def cmd_lerobot_export_dataset(args: argparse.Namespace) -> int:
 
     output_dir = Path(args.output)
     repo_id = args.repo_id
-    fps = float(getattr(args, "fps", 10.0))
+    fps = getattr(args, "fps", None)
     timeout_sec = int(getattr(args, "timeout_sec", 300))
     profile = getattr(args, "profile", "minimal")
     visual_storage_mode = getattr(args, "visual_storage_mode", "auto")
@@ -691,7 +692,8 @@ def cmd_lerobot_export_dataset(args: argparse.Namespace) -> int:
             task=getattr(args, "task", None),
             robot_id=getattr(args, "robot_id", None),
             body_profile=getattr(args, "body_profile", None),
-            fps=fps if getattr(args, "fps", None) is not None else None,
+            fps=fps,
+            missing_policy=missing_policy,
         )
     except NormalizationError as exc:
         print(
@@ -701,6 +703,7 @@ def cmd_lerobot_export_dataset(args: argparse.Namespace) -> int:
             print(f"[rosclaw-lerobot] Details: {exc.details}", file=sys.stderr)
         return 1
 
+    alignment = normalized.source_alignment
     if dry_run:
         try:
             prof = resolve_profile(
@@ -710,7 +713,9 @@ def cmd_lerobot_export_dataset(args: argparse.Namespace) -> int:
             )
             features = infer_features(normalized, feature_groups=sorted(prof.feature_groups))
             warnings: list[str] = []
-            if prof.feature_groups - {"safety", "failure", "intervention", "action", "outcome"}:
+            if alignment is None and prof.feature_groups - {
+                "safety", "failure", "intervention", "action", "outcome"
+            }:
                 warnings.append("Some requested feature groups are not implemented in Gate A.")
             payload = {
                 "status": "dry_run",
@@ -722,6 +727,11 @@ def cmd_lerobot_export_dataset(args: argparse.Namespace) -> int:
                 },
                 "warnings": warnings,
             }
+            if alignment is not None:
+                payload.update({
+                    "synchronization": alignment["synchronization"],
+                    "missingness": alignment["missingness"],
+                })
             if args.json:
                 print(json.dumps(payload, indent=2, ensure_ascii=False))
             else:
@@ -729,6 +739,9 @@ def cmd_lerobot_export_dataset(args: argparse.Namespace) -> int:
                 print(f"  Profile:       {profile}")
                 print(f"  Feature groups: {', '.join(sorted(prof.feature_groups)) or '(none)'}")
                 print(f"  Frames:        {len(normalized.frames)}")
+                if alignment is not None:
+                    print(f"  Synchronization: {alignment['synchronization']}")
+                    print(f"  Missingness:     {alignment['missingness']}")
                 print("  Features:")
                 for key, value in features.items():
                     print(f"    {key}: dtype={value['dtype']}, shape={value['shape']}")
@@ -744,6 +757,17 @@ def cmd_lerobot_export_dataset(args: argparse.Namespace) -> int:
             print(f"[rosclaw-lerobot] Dry-run inference failed: {exc}", file=sys.stderr)
             return 1
 
+    if alignment is not None and (output_dir.exists() or output_dir.is_symlink()):
+        error = {
+            "code": "source_export_output_exists",
+            "message": f"Source export requires a new output directory: {output_dir}",
+        }
+        if args.json:
+            print(json.dumps({"status": "error", "error": error}))
+        else:
+            print(f"[rosclaw-lerobot] {error['message']}", file=sys.stderr)
+        return 1
+
     temp_dir = Path(tempfile.mkdtemp(prefix="rosclaw_lerobot_export_"))
     normalized_path = temp_dir / "normalized_episode.json"
     try:
@@ -754,7 +778,7 @@ def cmd_lerobot_export_dataset(args: argparse.Namespace) -> int:
                 normalized_episode_path=str(normalized_path),
                 output_dir=str(output_dir),
                 repo_id=repo_id,
-                fps=fps,
+                fps=normalized.fps if alignment is not None else (10.0 if fps is None else fps),
                 use_videos=use_videos,
                 visual_storage_mode=visual_storage_mode,
                 profile=profile,
@@ -770,6 +794,21 @@ def cmd_lerobot_export_dataset(args: argparse.Namespace) -> int:
             print(f"[rosclaw-lerobot] {exc}", file=sys.stderr)
             return 1
 
+        if alignment is not None and response.ok:
+            alignment_file = Path("meta/rosclaw/source_alignment.json")
+            try:
+                destination = output_dir / alignment_file
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                destination.write_text(json.dumps(alignment, indent=2, allow_nan=False), encoding="utf-8")
+            except (OSError, ValueError) as exc:
+                response.status = "error"
+                response.error = DatasetWorkerError(
+                    code="source_alignment_write_failed",
+                    message=f"Could not persist source alignment: {exc}",
+                )
+            else:
+                response.sidecar_files.append(alignment_file.as_posix())
+                response.sidecar_files.sort()
         report = report_from_worker_response(
             episode_path=str(episode_path),
             episode_id=normalized.episode_id,
@@ -777,7 +816,15 @@ def cmd_lerobot_export_dataset(args: argparse.Namespace) -> int:
             repo_id=repo_id,
             response_dict=response.to_dict(),
         )
-        write_dataset_export_report(report, output_dir)
+        if alignment is not None:
+            report.source["type"] = "rosclaw_practice_source_bundle"
+            report.safety.update(contains_executed_actions=None, action_source="unverified_recording")
+            if response.ok:
+                report.source["alignment_sidecar"] = "meta/rosclaw/source_alignment.json"
+            report.synchronization = alignment["synchronization"]
+            report.missingness = alignment["missingness"]
+        if alignment is None or response.ok:
+            write_dataset_export_report(report, output_dir)
 
         if args.json:
             payload = {
@@ -791,6 +838,12 @@ def cmd_lerobot_export_dataset(args: argparse.Namespace) -> int:
                 "warnings": response.warnings,
                 "error": report.error,
             }
+            if alignment is not None:
+                payload.update({
+                    "synchronization": report.synchronization,
+                    "missingness": report.missingness,
+                    "profile": report.profile,
+                })
             print(json.dumps(payload, indent=2, ensure_ascii=False))
         else:
             print("[rosclaw-lerobot] Dataset export complete")
@@ -798,6 +851,9 @@ def cmd_lerobot_export_dataset(args: argparse.Namespace) -> int:
             print(f"  Output:      {output_dir}")
             print(f"  Repo ID:     {repo_id}")
             print(f"  Frames:      {report.dataset.get('num_frames', 0)}")
+            if alignment is not None:
+                print(f"  Synchronization: {report.synchronization}")
+                print(f"  Missingness:     {report.missingness}")
             print(f"  Episodes:    {report.dataset.get('num_episodes', 0)}")
             print(f"  Features:    {', '.join(report.dataset.get('features', {}).keys())}")
             visual = report.dataset.get("visual", {})

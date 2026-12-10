@@ -12,6 +12,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from rosclaw.integrations.lerobot.source_stream_schema import SOURCE_BUNDLE_SCHEMA_VERSION
+
 NORMALIZED_SCHEMA_VERSION = "rosclaw.practice.normalized.v2"
 LEGACY_NORMALIZED_SCHEMA_VERSION = "rosclaw.practice.normalized.v1"
 
@@ -375,6 +377,7 @@ class NormalizedPracticeEpisode:
     environment: str | None = None
     operator: str | None = None
     metadata: dict[str, Any] = field(default_factory=dict)
+    source_alignment: dict[str, Any] | None = field(default=None, repr=False)
 
     def to_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -414,12 +417,14 @@ def normalize_practice_episode(
     robot_id: str | None = None,
     body_profile: str | None = None,
     fps: float | None = None,
+    missing_policy: str = "nan",
 ) -> NormalizedPracticeEpisode:
     """Load and validate a Practice episode directory or single JSON file.
 
     Supported inputs:
       - ``<episode_dir>/episode.json`` plus relative image paths.
       - A single ``episode.json`` file with absolute or relative image paths.
+      - An explicit source bundle manifest with ``streams/*.jsonl``.
 
     v1 episodes are accepted and migrated to v2 with unknown/inactive defaults
     for safety, failure, intervention, and action context.
@@ -455,7 +460,11 @@ def normalize_practice_episode(
         )
 
     episode = NormalizedPracticeEpisode.from_dict(raw)
-    if not episode.frames:
+    if raw.get("schema_version") == SOURCE_BUNDLE_SCHEMA_VERSION:
+        from rosclaw.integrations.lerobot.source_episode import normalize_source_episode
+
+        normalize_source_episode(episode, episode_file, fps=fps, missing_policy=missing_policy)
+    elif not episode.frames:
         raise NormalizationError(
             "practice_episode_invalid",
             "Episode contains no frames.",
@@ -468,7 +477,7 @@ def normalize_practice_episode(
         episode.robot.robot_id = robot_id
     if body_profile:
         episode.robot.body_profile = body_profile
-    if fps is not None:
+    if fps is not None and episode.source_alignment is None:
         episode.fps = fps
 
     if not episode.task.text:
@@ -479,6 +488,9 @@ def normalize_practice_episode(
 
     episode.schema_version = NORMALIZED_SCHEMA_VERSION
     episode.metadata["source_dir"] = str(base_dir.resolve())
+    episode.metadata["input_timing_mode"] = (
+        "source_streams" if episode.source_alignment is not None else "aligned_frames"
+    )
 
     _validate_frames(episode, base_dir)
     return episode

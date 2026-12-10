@@ -288,7 +288,14 @@ class LeRobotDatasetWorkerRunner:
 
         try:
             feature_keys = sorted(response.dataset.features.keys())
-            write_units_json(feature_keys, output_root)
+            unit_overrides = None
+            if episode_data.get("metadata", {}).get("input_timing_mode") == "source_streams":
+                unit_overrides = {
+                    key: {"unit": None, "unit_status": "not_recorded"}
+                    for key in feature_keys
+                    if key.startswith("observation.") and key != "observation.contact"
+                }
+            write_units_json(feature_keys, output_root, overrides=unit_overrides)
             write_feature_names_json(feature_keys, output_root)
             sidecar_files.extend(["meta/rosclaw/units.json", "meta/rosclaw/feature_names.json"])
         except Exception as exc:  # noqa: BLE001

@@ -68,6 +68,7 @@ def build_canonical_timeline(
     *,
     start_sec: float | None = None,
     end_sec: float | None = None,
+    max_frames: int | None = None,
 ) -> CanonicalTimeline:
     """Build a fixed-FPS timeline from mapped source streams.
 
@@ -108,6 +109,11 @@ def build_canonical_timeline(
     # Use epsilon to avoid creating an extra frame when end is just past a grid point.
     raw_count = (end_sec - start_sec) * fps
     num_frames = int(raw_count + _EPSILON) + 1
+    if max_frames is not None and num_frames > max_frames:
+        raise NormalizationError(
+            "timeline_frame_limit",
+            f"Canonical timeline has {num_frames} frames, above the limit of {max_frames}.",
+        )
     if num_frames <= 0:
         raise NormalizationError(
             "timeline_zero_frames",

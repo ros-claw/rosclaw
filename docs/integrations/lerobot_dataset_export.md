@@ -1,7 +1,7 @@
 # LeRobot Dataset Export Guide
 
-This document describes how to export ROSClaw Practice episodes into real
-`LeRobotDataset` v3 format using the P2 / P2.1 Gate A dataset writer.
+This document describes how to export ROSClaw Practice episodes into local
+`LeRobotDataset` v3 datasets.
 
 ## Input Practice episode format
 
@@ -189,13 +189,51 @@ Every ROSClaw-rich export writes the following files under `meta/rosclaw/`:
 | `feature_names.json` | Human-readable names and axis semantics (Gate B). |
 | `body_snapshots/manifest.json` + `body.yaml` | Body snapshot manifest and sanitized body data. |
 
-## Timing metadata and basic synchronization diagnostics (Gate B)
+## Exporting asynchronous source streams
+
+Use a `rosclaw.practice.source_bundle.v1` episode manifest with no aligned
+frames, a `streams/` directory containing JSONL records, and an optional
+`clock_sync.json`. The bundled example uses synthetic historical data.
+
+```bash
+rosclaw lerobot export-dataset \
+  --episode examples/practice/async_physical_episode \
+  --output /tmp/rosclaw_async_dataset \
+  --repo-id local/rosclaw_async \
+  --profile physical --visual-storage-mode images --dataloader --json
+```
+
+The real Practice writer accepts the same folder. Both commands write locally
+and require a new output directory for source bundles. Use `--dry-run --json`
+to inspect the proposed alignment before writing. Export data you have
+permission to use.
+
+The source manifest supplies an integer FPS. `--fps` overrides it. The export
+aligns state, actions, named camera images and supported physical telemetry
+on a uniform timeline. The state and action overlap determines its bounds.
+Clock resets inside a stream, unknown clock labels and mixed clocks without
+explicit mappings are rejected. One shared domain label can be used as a
+clock assumption, and the report marks it as such. A recorded mapping's fit
+error, when supplied, travels with the mapping evidence.
+
+State, action and each declared camera need a valid resampled value at every
+retained timestamp. The default missing policy preserves missing optional
+telemetry as NaN for floats and `-1` for contact. The report counts these gaps
+by feature. `--missing-policy drop-frame` can trim incomplete leading or
+trailing frames. An interior gap would compress the LeRobot time axis and
+causes the export to fail.
+
+`meta/rosclaw/source_alignment.json` contains the canonical times, captured
+clock mappings, resampling policy, row-to-timeline mapping, value validity,
+per-feature provenance and source SHA-256 digests. It maps each written camera
+frame to its original image path. Track clock assumptions and unrecorded units
+when comparing episodes. The export leaves unverified action origin and
+outcomes unknown. Event streams and raw MCAP files require a separate conversion
+to the supported source format.
+
+## Timing metadata for aligned frames
 
 Frames may include the following optional timing fields:
-
-> This section covers the timing metadata recorded in Gate B.  Full multi-rate
-> canonical timeline construction, per-feature resampling, provenance, and
-> synchronization quality gates are implemented in Gate B.1.
 
 - `source_timestamp_ns`: sensor-source timestamp in nanoseconds.
 - `clock_domain`: clock domain label (e.g. `ros_time`, `realtime`).

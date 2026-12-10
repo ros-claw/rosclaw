@@ -385,8 +385,14 @@ def _op_export_dataset(request: dict[str, Any]) -> dict[str, Any]:
             "",
         )
 
+    source_aligned = episode.get("metadata", {}).get("input_timing_mode") == "source_streams"
     output_root = Path(output_dir)
     if output_root.exists():
+        if source_aligned:
+            return _error_response(
+                "export_dataset", "source_export_output_exists",
+                f"Source export requires a new output directory: {output_root}", "",
+            )
         try:
             shutil.rmtree(output_root)
         except Exception as exc:  # noqa: BLE001
@@ -430,6 +436,7 @@ def _op_export_dataset(request: dict[str, Any]) -> dict[str, Any]:
             frame = _build_lerobot_frame(
                 frame_data, base_dir, features, task_text, use_videos, feature_groups, vocab,
                 missing_policy=missing_policy,
+                source_aligned=source_aligned,
             )
             dataset.add_frame(frame)
     except Exception as exc:  # noqa: BLE001
@@ -714,6 +721,8 @@ def _build_lerobot_frame(
     feature_groups: list[str],
     vocab: dict[str, dict[str, int]],
     missing_policy: str = "nan",
+    *,
+    source_aligned: bool = False,
 ) -> dict[str, Any]:
     import numpy as np
 
@@ -812,7 +821,7 @@ def _build_lerobot_frame(
         "observation.motor_current": ("float32", float("nan")),
         "observation.joint_temperature": ("float32", float("nan")),
         "observation.force_torque": ("float32", float("nan")),
-        "observation.contact": ("int8", 0),
+        "observation.contact": ("int8", -1 if source_aligned else 0),
         "observation.joint_velocity": ("float32", float("nan")),
         "observation.joint_effort": ("float32", float("nan")),
     }
@@ -835,7 +844,7 @@ def _build_lerobot_frame(
         elif len(raw) > expected_dim:
             raw = list(raw)[:expected_dim]
         if dtype == "int8":
-            frame[key] = np.array([int(bool(v)) for v in raw], dtype=np.int8)
+            frame[key] = np.array(raw if source_aligned else [int(bool(v)) for v in raw], dtype=np.int8)
         else:
             frame[key] = np.array([float(v) for v in raw], dtype=np.float32)
 

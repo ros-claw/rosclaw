@@ -82,7 +82,11 @@ def _build_stream(key: str, stream_type: str, records: list[dict[str, Any]]) -> 
                 "source_timestamp_missing",
                 f"Missing source_timestamp_ns in stream '{key}' at index {idx}.",
             )
-        ts = int(ts)
+        if type(ts) is not int or not -(2**63) <= ts < 2**63:
+            raise NormalizationError(
+                "source_timestamp_invalid",
+                f"Expected a signed integer nanosecond timestamp in stream {key!r} at index {idx}.",
+            )
         if prev_ts is not None and ts < prev_ts:
             raise NormalizationError(
                 "source_timestamp_not_monotonic",
@@ -94,13 +98,20 @@ def _build_stream(key: str, stream_type: str, records: list[dict[str, Any]]) -> 
         value = record.get("value")
         image_path = record.get("path")
         event = record.get("event")
+        clock = record.get("clock_domain", "unknown")
+        valid = record.get("valid", True)
+        if not isinstance(clock, str) or not isinstance(valid, bool):
+            raise NormalizationError(
+                "source_stream_record_invalid",
+                f"Expected a clock string and boolean validity in stream {key!r} at index {idx}.",
+            )
 
         samples.append(
             SourceSample(
                 sequence=int(record.get("sequence", idx)),
                 source_timestamp_ns=ts,
-                clock_domain=record.get("clock_domain", "unknown"),
-                valid=bool(record.get("valid", True)),
+                clock_domain=clock,
+                valid=valid,
                 value=value,
                 image_path=image_path,
                 event=event,
@@ -144,8 +155,10 @@ def _build_stream(key: str, stream_type: str, records: list[dict[str, Any]]) -> 
 
 def read_clock_sync(base_dir: Path | str) -> ClockSyncBundle:
     """Load ``clock_sync.json`` if present, otherwise return an empty bundle."""
-    base_dir = Path(base_dir)
+    base_dir = Path(base_dir).resolve()
     path = base_dir / "clock_sync.json"
+    if path.is_symlink():
+        raise NormalizationError("source_asset_outside_episode", "Clock manifest must be unlinked.")
     if not path.exists():
         return ClockSyncBundle()
     try:
@@ -172,9 +185,11 @@ def read_source_bundle(
     Expects ``streams/*.jsonl`` plus an optional ``clock_sync.json``.
     If no ``streams`` directory exists, raises ``NormalizationError``.
     """
-    base_dir = Path(base_dir)
+    base_dir = Path(base_dir).resolve()
     streams_dir = base_dir / "streams"
-    if not streams_dir.exists():
+    if streams_dir.is_symlink():
+        raise NormalizationError("source_asset_outside_episode", "Streams directory must be unlinked.")
+    if not streams_dir.is_dir():
         raise NormalizationError(
             "source_streams_missing",
             f"No streams directory found in {base_dir}.",
@@ -182,7 +197,13 @@ def read_source_bundle(
 
     streams: dict[str, SourceStream] = {}
     for jsonl_path in sorted(streams_dir.glob("*.jsonl")):
+        if jsonl_path.is_symlink() or not jsonl_path.is_file():
+            raise NormalizationError(
+                "source_asset_outside_episode", f"Invalid source file {jsonl_path.name!r}."
+            )
         key, stream_type = _resolve_stream_key(jsonl_path.stem)
+        if key in streams:
+            raise NormalizationError("source_stream_duplicate", f"Duplicate source stream {key!r}.")
         records = _read_jsonl(jsonl_path)
         streams[key] = _build_stream(key, stream_type, records)
 
