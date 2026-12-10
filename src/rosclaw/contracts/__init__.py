@@ -1,7 +1,7 @@
 """ROSClaw versioned cross-process contracts.
 
 Maturity: **experimental** (ADR-0000). These schemas are the stable language
-between rosclaw-agentd, workers, team peers, and the operator broker. They
+between runtime clients, workers, team peers, and the operator broker. They
 carry no secrets — credentials are always references (``*_ref``).
 
 Subpackages:

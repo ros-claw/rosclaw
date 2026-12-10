@@ -264,8 +264,8 @@ async def test_provider_router_emits_real_nested_provider_trace(tmp_path):
 
 @pytest.mark.asyncio
 async def test_mcp_runtime_provider_chain_shares_one_trace_tree(tmp_path):
-    from rosclaw.agent_runtime.mcp_hub import MCPHub
     from rosclaw.core.runtime import Runtime, RuntimeConfig
+    from rosclaw.mcp.legacy_hub import MCPHub
 
     bus = EventBus()
     path = tmp_path / "live.jsonl"

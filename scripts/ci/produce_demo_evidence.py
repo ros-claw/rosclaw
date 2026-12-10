@@ -34,8 +34,8 @@ async def _demo(home: Path) -> dict:
 
 
 def main() -> int:
-    from rosclaw.agentd.bench.evidence_levels import EvidenceLevel
-    from rosclaw.agentd.bench.evidence_pack import EvidencePackWriter
+    from rosclaw.evidence.levels import EvidenceLevel
+    from rosclaw.evidence.pack import EvidencePackWriter
 
     evidence_root = Path(sys.argv[1] if len(sys.argv) > 1 else "/tmp/evidence-ci")
     with tempfile.TemporaryDirectory() as d:

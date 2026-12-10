@@ -7,7 +7,7 @@ oracle/expected patch/golden answer（§7.1 答案零泄漏）。
 两侧条件（§十）：
 - A = 原生 coding agent（pi CLI，mujoco+python+bash，无 ROSClaw
   sim 工具）；
-- B = ROSClaw Physical Harness（rosclaw chat + `rosclaw sim` CLI）。
+- B = 同一 Pi CLI，增加 ROSClaw 仿真 CLI。
 
 同模型/同 prompt/同任务/同 settle 判据。指标：task_success/
 verified_success/false_success + wall_time/tool_calls/glue_bytes/
@@ -20,12 +20,14 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import shutil
 import sys
 import time
 from pathlib import Path
 from typing import Any
 
 from benchmarks.harnessbench import oracle
+from benchmarks.harnessbench.pty_session import PtySession
 from benchmarks.harnessbench.tasks import TASKS
 
 REPO = Path(__file__).resolve().parents[2]
@@ -141,12 +143,10 @@ def _a_leg_python() -> str:
     return str(python)
 
 
-def _prepare_a_leg_env(workdir: Path, profile: dict[str, Any] | None = None) -> dict:
-    """A 组原生 pi：同一模型同一 key（apiKey 只写 $ENV 引用——key
-    绝不落盘）；PATH = 干净 python（无 rosclaw）+ node + 系统。
-    profile=None → kimi-k3（与 B 侧默认同参）；否则本地档案。"""
-    import shutil
-
+def _prepare_pi_env(
+    workdir: Path, profile: dict[str, Any] | None, *, with_harness: bool
+) -> dict[str, str]:
+    """Configure the same external Pi model and isolate project state per leg."""
     agent_dir = workdir / ".pi-agent"
     agent_dir.mkdir(parents=True, exist_ok=True)
     if profile is None:
@@ -189,12 +189,14 @@ def _prepare_a_leg_env(workdir: Path, profile: dict[str, Any] | None = None) -> 
         json.dumps({"providers": {default_provider: provider_block}}),
         encoding="utf-8",
     )
-    _a_leg_python()
+    python = sys.executable if with_harness else _a_leg_python()
     env = dict(os.environ)
+    env.pop("PYTHONPATH", None)
+    env["ROSCLAW_HOME"] = str(workdir / ".rosclaw")
     env["PI_CODING_AGENT_DIR"] = str(agent_dir)
     node_path = shutil.which("node")
     node_bin = str(Path(node_path).parent) if node_path else "/usr/local/bin"
-    env["PATH"] = f"{_A_LEG_VENV / 'bin'}:{node_bin}:/usr/local/bin:/usr/bin:/bin"
+    env["PATH"] = f"{Path(python).parent}:{node_bin}:/usr/local/bin:/usr/bin:/bin"
     return env
 
 
@@ -231,7 +233,7 @@ def _count_session_stats(session_dir: Path) -> tuple[int, int, int]:
 
 #: 模型档案（0916 §十一：资格认证至少两个模型，防 prompt
 #: overfit——Harness 只对一个模型有效就不是真价值）。
-#: None = 默认 kimi-k3（走 _prepare_home 既有路径）。
+#: None selects the shared kimi-k3 profile.
 MODEL_PROFILES: dict[str, dict[str, Any] | None] = {
     "kimi-k3": None,
     "deepseekv4": {
@@ -252,54 +254,6 @@ def has_model_key(model: str = "kimi-k3") -> bool:
     return any(
         os.environ.get(v) for v in ("ROSCLAW_KIMI_API_KEY", "KIMI_API_KEY", "MOONSHOT_API_KEY")
     )
-
-
-def _prepare_home_with_profile(home: Path, profile: dict[str, Any]) -> tuple[Path, dict[str, str]]:
-    """本地模型档案的 B 侧 HOME（与 _prepare_home 同构，provider
-    指向本地 OpenAI 兼容端点；无 key 要求）。"""
-    (home / "run").mkdir(parents=True, exist_ok=True)
-    (home / "config.yaml").write_text(
-        "agent:\n  enabled: true\n  default_profile: embodied_default\n"
-        "models:\n  backend: legacy\n  profiles:\n    embodied_default:\n"
-        f"      provider: local\n      model: {profile['model']}\n"
-        f"      base_url: {profile['base_url']}\n"
-        '      api_key_ref: ""\n'
-        "      capabilities: [llm.chat, llm.structured_decision, llm.tool_use]\n",
-        encoding="utf-8",
-    )
-    (home / "agent").mkdir(parents=True, exist_ok=True)
-    (home / "agent" / "settings.json").write_text(
-        json.dumps({"defaultProvider": profile["provider"], "defaultModel": profile["model"]}),
-        encoding="utf-8",
-    )
-    (home / "agent" / "models.json").write_text(
-        json.dumps(
-            {
-                "providers": {
-                    profile["provider"]: {
-                        "name": profile["provider"],
-                        "baseUrl": profile["base_url"],
-                        "api": "openai-completions",
-                        "apiKey": profile["api_key"],
-                        "models": [
-                            {
-                                "id": profile["model"],
-                                "name": profile["model"],
-                                "contextWindow": profile["context_window"],
-                                "maxTokens": profile["max_tokens"],
-                            }
-                        ],
-                    }
-                }
-            }
-        ),
-        encoding="utf-8",
-    )
-    env = dict(os.environ, ROSCLAW_HOME=str(home), TERM="xterm")
-    venv_bin = Path(sys.executable).parent
-    env["PATH"] = str(venv_bin) + ":" + env.get("PATH", "")
-    env["VIRTUAL_ENV"] = str(venv_bin.parent)
-    return home, env
 
 
 def _code_loc(workspace: Path) -> dict[str, int]:
@@ -447,11 +401,9 @@ def run_leg(
     settle_timeout: float = 1200.0,
     model: str = "kimi-k3",
 ) -> dict[str, Any]:
-    """跑一侧一次：A=pi CLI（无扩展）；B=rosclaw chat（sim CLI）。
-    model 取 MODEL_PROFILES 键（§十一 多模型资格认证）。"""
-    sys.path.insert(0, str(REPO))
-    from tests.agentd.test_product_journey import PtySession
-
+    """Run a single leg through the external Pi CLI and score the resulting artifacts."""
+    if leg not in {"A", "B"}:
+        raise ValueError(f"unsupported benchmark leg: {leg}")
     if model not in MODEL_PROFILES:
         raise ValueError(f"BENCH_MODEL_UNKNOWN: {model!r}（支持 {sorted(MODEL_PROFILES)}）")
     profile = MODEL_PROFILES[model]
@@ -478,43 +430,13 @@ def run_leg(
     session = None
     session_dir: Path | None = None
     try:
-        if leg == "A":
-            from scripts.ab_compare import _find_native_pi_cli
-
-            pi_entry = _find_native_pi_cli()
-            assert pi_entry is not None, "A 组需要原生 pi CLI"
-            session = PtySession(
-                [pi_entry],
-                _prepare_a_leg_env(work, profile),
-                cwd=work,
-                log_path=work / "pty.log",
-            )
-            session.expect(b"ctrl+o to show full startup help", timeout=120)
-            session_dir = work / ".pi-agent" / "sessions"
-        elif profile is not None:
-            home, home_env = _prepare_home_with_profile(work / "rh", profile)
-            session = PtySession(
-                [sys.executable, "-m", "rosclaw.entrypoint", "chat"],
-                home_env,
-                cwd=work,
-                log_path=work / "pty.log",
-            )
-            session.expect(b"ROSClaw Native Agent", timeout=120)
-            session_dir = home / "agent" / "sessions"
-        else:
-            from tests.eval.agent_tier import driver
-
-            run = driver.AgentRun(work, settle_timeout=settle_timeout)
-            home_env = run.env
-            session = PtySession(
-                [sys.executable, "-m", "rosclaw.entrypoint", "chat"],
-                home_env,
-                cwd=work,
-                log_path=work / "pty.log",
-            )
-            session.expect(b"ROSClaw Native Agent", timeout=120)
-            session_dir = run.home / "agent" / "sessions"
-
+        pi = os.environ.get("ROSCLAW_PI_CLI") or shutil.which("pi")
+        if not pi:
+            raise RuntimeError("external Pi CLI required for both benchmark legs")
+        home_env = _prepare_pi_env(work, profile, with_harness=leg == "B")
+        session = PtySession([pi], home_env, cwd=work, log_path=work / "pty.log")
+        session.expect(b"ctrl+o to show full startup help", timeout=120)
+        session_dir = work / ".pi-agent" / "sessions"
         session.send(prompt + "\r")
         record["infra_retries"] = _wait_settled(session, work, settle_timeout, prompt=prompt)
     except Exception as exc:

@@ -80,7 +80,7 @@ def mock_mcp():
                 "mcp.types": mcp.types,
             },
         ),
-        patch("rosclaw.agent_runtime.mcp_hub.MCPHub", FakeMCPHub),
+        patch("rosclaw.mcp.legacy_hub.MCPHub", FakeMCPHub),
     ):
         yield mcp
 

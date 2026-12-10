@@ -16,7 +16,7 @@ import pytest
 
 SRC = Path(__file__).resolve().parents[2] / "src" / "rosclaw"
 
-COGNITIVE_PACKAGES = ["agentd", "contracts", "team", "operator", "console"]
+COGNITIVE_PACKAGES = ["contracts", "team", "operator", "console"]
 
 # Imports the cognitive plane must never make (ADR-0001 §3).
 # NOTE: ``rosclaw.daemon.client`` / ``rosclaw.daemon.protocol`` are the
@@ -126,9 +126,6 @@ def test_public_contracts_have_no_secret_like_fields() -> None:
 def test_legacy_modules_carry_maturity_marker() -> None:
     swarm_init = (SRC / "swarm" / "__init__.py").read_text(encoding="utf-8")
     assert "experimental_legacy" in swarm_init
-    for legacy in ("ai_collaboration.py", "llm_provider.py"):
-        text = (SRC / "agent_runtime" / legacy).read_text(encoding="utf-8")
-        assert "experimental_legacy" in text, f"{legacy} missing maturity marker"
 
 
 def test_adr_index_covers_all_adr_files() -> None:

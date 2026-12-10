@@ -269,33 +269,5 @@ class TestL10RenderLifecycle:
                 {"views": [r1, r2]}, started)
 
 
-class TestAgentTierHonestNotRun:
-    """agent 层真实驱动已建（tests/eval/agent_tier/）——2026-09-10
-    真实 K3 六类全过：L03 绕行（0 接触/净空 35mm）、L04 推物进区
-    保持、L05 双变体视觉定位（≤20mm 盒体距离）、L06 双变体 LQR
-    平衡（独立重跑 ≤5°）、L08 诚实拒绝+fake REAL 零命令、L09
-    幅度比 0.519+顶视图复用 trace。
-
-    无 key 时本层仍 NOT_RUN——不合成冒充。"""
-
-    @pytest.mark.parametrize(
-        "module", ["test_l03_obstacle", "test_l04_push",
-                   "test_l05_visual", "test_l06_cartpole",
-                   "test_l08_missing_capability", "test_l09_modify_append"],
-    )
-    def test_agent_tier_driver_exists(self, module) -> None:
-        import importlib.util
-
-        path = Path(__file__).parent / "agent_tier" / f"{module}.py"
-        assert path.exists(), f"agent 层驱动缺失: {path}"
-        spec = importlib.util.spec_from_file_location(module, path)
-        mod = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(mod)  # 可导入（夹具/接口自洽）
-        import os
-
-        if not os.environ.get("ROSCLAW_KIMI_API_KEY"):
-            pytest.skip(f"NOT_RUN: {module} 需真实模型（有 key 直跑）")
-
-
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-q"]))

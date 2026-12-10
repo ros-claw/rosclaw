@@ -11,10 +11,14 @@ import re
 from collections import Counter
 
 from benchmarks.ros_expert_ablation.physical_aci import Empty, InspectCall
-from rosclaw.agentd.context.tokens import estimate_tokens
 from rosclaw.connectors.ros.engineering import RosEngineeringCaseV1
 from rosclaw.connectors.ros.engineering.mechanism import MechanismExperienceV1
 from rosclaw.contracts.common import content_hash
+
+
+def _estimate_tokens(text: str) -> int:
+    """Retain the historical four-characters-per-token measure."""
+    return (len(text) + 3) // 4
 
 
 def encoded(value):
@@ -189,7 +193,7 @@ class EngineeringEpisodeContext:
                 "state_revision": self.revision,
                 "characters": len(text),
                 "utf8_bytes": len(text.encode()),
-                "estimated_tokens": estimate_tokens(text),
+                "estimated_tokens": _estimate_tokens(text),
                 "token_measurement": "ESTIMATE_NOT_PROVIDER_USAGE",
             }
         )

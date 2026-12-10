@@ -230,54 +230,6 @@ def test_probe_has_only_diagnostic_publishers_and_read_rpcs():
     assert set(clients) <= {"GetState", "GetParameters", "ListParameters"}
 
 
-def test_context_compiler_integration_is_deterministic_and_fails_stale(healthy):
-    from rosclaw.agentd.context.compiler import ContextCompiler, StaleSourceError
-    from rosclaw.agentd.context.sources import SelfFacts, SourceBundle
-    from rosclaw.agentd.runtime_sources import (
-        ConfigConsentSource,
-        EmptyMemorySource,
-        NullOrgSource,
-        SimBodySource,
-        StaticCapabilitySource,
-    )
-    from rosclaw.contracts.agent.mission import BodyBinding, Goal, MissionSessionV1
-
-    class FixedSelf:
-        def get_self(self, body_id):
-            return SelfFacts(
-                self_snapshot_hash="fixed", sequence=1, observed_at=NOW, summary="fixture self"
-            )
-
-    body = SimBodySource("fixture_base")
-    sources = SourceBundle(
-        constitution_text="Guarded actions only",
-        body=body,
-        self_source=FixedSelf(),
-        capabilities=StaticCapabilitySource(["request_action"]),
-        memory=EmptyMemorySource(),
-        organization=NullOrgSource(),
-        consent=ConfigConsentSource(),
-        extra={"ros_system_model": healthy},
-    )
-    mission = MissionSessionV1(
-        mission_id="m1",
-        owner_principal="user:fixture",
-        goal=Goal(text="清扫"),
-        body_binding=BodyBinding(body_id="fixture_base", effective_body_hash=body.body_hash),
-        created_at=NOW.isoformat(),
-        updated_at=NOW.isoformat(),
-    )
-    graph = compile_mission(healthy, "清扫房间", mission_id="m1")
-    compiler = ContextCompiler(sources)
-    first = compiler.compile(mission, graph, [], context_revision=1, now=NOW, context_id="c1")
-    second = compiler.compile(mission, graph, [], context_revision=1, now=NOW, context_id="c1")
-    assert first.bundle_hash == second.bundle_hash
-    assert healthy.snapshot_hash in first.layers.dynamic_self.inline_summary
-    assert first.body_binding.effective_body_hash == body.body_hash
-    with pytest.raises(StaleSourceError, match="ROS observations"):
-        compiler.compile(mission, graph, [], context_revision=2, now=NOW + timedelta(seconds=10))
-
-
 def test_mcp_four_composite_tools_and_tamper_refusal(healthy):
     from rosclaw.connectors.ros.mcp import register_ros_tools
 

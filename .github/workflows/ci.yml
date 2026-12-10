@@ -43,42 +43,6 @@ jobs:
       - name: Run ruff check
         run: ruff check src tests
 
-  node-tui-unit:
-    name: Node TUI Unit
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7.0.0
-      - name: Set up Node
-        uses: actions/setup-node@v4
-        with:
-          node-version: '22.19.0'
-          cache: 'npm'
-          cache-dependency-path: packages/rosclaw-tui/package-lock.json
-      - run: timeout 600 npm ci --fetch-retries=5 || timeout 600 npm ci
-        working-directory: packages/rosclaw-tui
-      - run: npm test
-        working-directory: packages/rosclaw-tui
-
-  node-agent-unit:
-    name: Node Agent Unit
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7.0.0
-      - name: Set up Node
-        uses: actions/setup-node@v4
-        with:
-          node-version: '22.19.0'
-          cache: 'npm'
-          cache-dependency-path: packages/rosclaw-agent/package-lock.json
-      - run: timeout 600 npm ci --fetch-retries=5 || timeout 600 npm ci
-        working-directory: packages/rosclaw-agent
-      # P0-6：bubblewrap——OS 隔离实证测试（凭据遮蔽/无网络/越界
-      # 只读）需要真 bwrap；user namespace 在 ubuntu runner 可用。
-      - name: Install bubblewrap (OS isolation proof tests)
-        run: sudo apt-get update && sudo apt-get install -y bubblewrap
-      - run: npm test
-        working-directory: packages/rosclaw-agent
-
   evidence-pack-verify:
     name: Evidence Pack Verify
     runs-on: ubuntu-latest
@@ -97,7 +61,7 @@ jobs:
       - name: Install dependencies
         run: uv pip install -e ".[dev]" -e ./packages/rosclaw-sandbox-mujoco --system
       - name: Run acceptance + evidence pack tests
-        run: python -m pytest tests/agentd/test_evidence_pack.py -q
+        run: python -m pytest tests/product/test_evidence_pack.py -q
       - name: Produce acceptance evidence pack
         run: python scripts/ci/produce_demo_evidence.py /tmp/evidence-ci
       - name: Verify pack offline
@@ -161,7 +125,7 @@ jobs:
           src/rosclaw/mcp/onboarding
           src/rosclaw/robot_pack
           src/rosclaw/agent
-          src/rosclaw/agent_runtime/mcp_hub.py
+          src/rosclaw/mcp/legacy_hub.py
           src/rosclaw/integrations/lerobot/execution
           src/rosclaw/integrations/lerobot/rollout/rh56_execute.py
           src/rosclaw/integrations/lerobot/rollout/rh56_shadow.py
@@ -298,7 +262,6 @@ jobs:
     # 审计轮次累积的测试让套件超过预算。
     # R0-3/R0-5：真实 3D 场景渲染进入回归（recipe scene 节点 +
     # 场景媒体核验）——两次 30 分钟 timeout-cancel 实证；预算随
-    # 真实渲染覆盖提升到 45（与 native-agent-gate 最重档一致）。
     # 0902 复核批实证：R2 渲染器测试（overlay 像素证据）+ holdout
     # 套件把套件推过 45 分钟（run 33844510892 精确 45 分钟被
     # cancel）——预算 60。
@@ -599,7 +562,11 @@ jobs:
           }
           missing = sorted(required - names)
           assert not missing, f"wheel missing runtime resources: {missing}"
-          assert not any("js_stage/" in n or "node_modules/" in n for n in names)
+          assert not any(
+              n.startswith(("rosclaw/agentd/", "rosclaw/agent_runtime/"))
+              or "js_stage/" in n or "node_modules/" in n
+              for n in names
+          )
           assert not any(n.startswith("rosclaw/eurdf_zoo_data/") and n.endswith((".xml", ".obj", ".stl")) for n in names)
           simulation = glob.glob("dist/rosclaw_sandbox_mujoco-*.whl")
           assert len(simulation) == 1, simulation
@@ -630,16 +597,20 @@ jobs:
           with tarfile.open(sdists[0]) as sdist:
               names = set(sdist.getnames())
           required_fragments = (
-              "packages/rosclaw-agent/src/extension/index.ts",
-              "packages/rosclaw-agent/package-lock.json",
-              "scripts/release/build_js_staging.sh",
+              "src/rosclaw/daemon/cli.py",
+              "src/rosclaw/native_archive.py",
+              "plugins/rosclaw-harness/skills/rosclaw-robot/SKILL.md",
           )
           missing = [
               f for f in required_fragments
               if not any(n.endswith(f) for n in names)
           ]
           assert not missing, f"sdist missing source or build tools: {missing}"
-          assert not any("/dist/js-stage/" in n for n in names)
+          assert not any(
+              marker in n for n in names for marker in (
+                  "/dist/js-stage/", "/packages/rosclaw-agent/", "/packages/rosclaw-tui/",
+              )
+          )
           for package, resource in (
               ("mujoco", "/e-urdf-zoo/ur5e/robot.mjcf.xml"),
               ("lean", "/src/rosclaw_sandbox_lean/__init__.py"),

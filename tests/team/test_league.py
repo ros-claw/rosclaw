@@ -11,13 +11,13 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from rosclaw.agentd.mission import MissionStore
 from rosclaw.team.league import (
     LeagueMember,
     LeagueTask,
     run_group_e,
     run_group_f,
 )
+from tests.team.support import team_connection
 
 MEMBERS = [
     LeagueMember("r1", ("nav.local", "inspect.a"), speed=1.0),
@@ -34,7 +34,7 @@ TASKS = [
 
 
 def _conn(tmp_path: Path, name: str = "league.db"):
-    return MissionStore(tmp_path / name).connection
+    return team_connection(tmp_path / name)
 
 
 class TestLeague:

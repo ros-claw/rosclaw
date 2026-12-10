@@ -174,7 +174,7 @@ class TestFullPipeline:
         """MCPHub must route capabilities through EventBus."""
         import asyncio
 
-        from rosclaw.agent_runtime.mcp_hub import MCPHub
+        from rosclaw.mcp.legacy_hub import MCPHub
 
         hub = MCPHub(event_bus=runtime.event_bus, robot_id="ur5e", runtime=runtime)
         hub.initialize()

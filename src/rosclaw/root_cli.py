@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import json
+import sys
 
 #: 产品级入口（root help 默认只显示这些）。
 SLIM_HELP = """ROSClaw — Physical AI Harness
@@ -47,7 +48,7 @@ DOMAIN_GROUPS: dict[str, list[str]] = {
         "release",
     ],
     "evolve": [
-        "memory", "practice", "learning", "darwin", "dream", "simforge", "auto",
+        "memory", "practice", "darwin", "dream", "simforge", "auto",
         "eval", "bench", "forge",
     ],
     "hub": ["skill", "app", "hub", "provider", "lerobot"],
@@ -61,10 +62,6 @@ DOMAIN_GROUPS: dict[str, list[str]] = {
 
 #: 机器可读注册表（name → (group, summary)）。dispatch 实现见 entrypoint.py。
 COMMAND_REGISTRY: dict[str, tuple[str, str]] = {
-    "chat": ("compatibility", "Start the legacy Native Agent"),
-    "sessions": ("compatibility", "List and search Native Agent sessions"),
-    "resume": ("compatibility", "Resume a Native Agent session"),
-    "continue": ("compatibility", "Continue the most recent Native Agent session"),
     "setup": ("setup", "Configure a robot body and integrations"),
     "status": ("core", "Show runtime and embodiment status"),
     "doctor": ("core", "Diagnose installation and safety readiness"),
@@ -112,8 +109,15 @@ def print_simulation_diagnostic() -> int:
 
 def dispatch_root_cli(argv: list[str]) -> int | None:
     """精简 root help / commands --json / topic help。未命中返回 None。"""
-    if argv[:2] == ["doctor", "simulation"]:
+    if argv[:2] == ["doctor", "simulation"] or argv[:3] == ["agentd", "doctor", "simulation"]:
         return print_simulation_diagnostic()
+    if argv and argv[0] in {"chat", "sessions", "resume", "continue", "agentd", "learning"}:
+        print(
+            "Native Agent was retired. Run `rosclaw migrate export-native-sessions` to "
+            "archive transcripts and `rosclaw agent install --skip-secrets` to connect a host.",
+            file=sys.stderr,
+        )
+        return 2
     if not argv or argv == ["help"] or argv == ["-h"] or argv == ["--help"]:
         print(SLIM_HELP)
         return 0

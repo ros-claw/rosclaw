@@ -2,8 +2,7 @@
 
 - daemon 内部 arm/permit/disarm 方法（P0-4）不在 socket dispatch；
 - socket method allowlist 不含任何内部方法名；
-- agentd 投影 socket 不服务 decide/revoke/estop；
-- enrollment 私钥文件名只出现在 operatord 模块（agentd 不读私钥）。
+- 独立 Operator 与 MCP 能在没有 Native Agent 时处理调用。
 """
 
 from __future__ import annotations
@@ -40,28 +39,6 @@ def test_decide_requires_proof_param() -> None:
     # 旧的弱参数不得复活。
     for legacy in ("operator_proof", "challenge_nonce", "action_intent_hash_value"):
         assert legacy not in signature.parameters
-
-
-def test_agent_projection_refuses_decision_methods() -> None:
-    from rosclaw.agentd import operator_socket
-
-    source = inspect.getsource(operator_socket.OperatorSocketServer._dispatch)
-    assert "approvals.decide" in source  # 只作为拒绝分支出现
-    assert "is not served by agentd" in source
-    # 不得存在真正的 decide 调用路径。
-    assert "service.decide_approval(\n" not in source.split("approvals.apply_decision")[0]
-
-
-def test_agentd_never_reads_operator_private_key() -> None:
-    """agentd 源码不得引用 operator 私钥文件或加载函数。"""
-    agentd = SRC / "rosclaw" / "agentd"
-    offenders = []
-    for path in agentd.rglob("*.py"):
-        text = path.read_text(encoding="utf-8")
-        for marker in ("operator-identity.json", "load_identity", "private_key_pem"):
-            if marker in text:
-                offenders.append(f"{path.name}:{marker}")
-    assert not offenders, f"agentd 不得接触 operator 私钥材料: {offenders}"
 
 
 def test_operator_and_mcp_can_load_without_native_agent() -> None:

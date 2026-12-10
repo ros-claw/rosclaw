@@ -159,7 +159,6 @@ def test_fixture_staging_rejects_a_workspace_with_a_stale_answer(tmp_path):
 
 def test_fixture_runner_sends_the_exact_offline_prompt(tmp_path, monkeypatch):
     from benchmarks.harnessbench import runner
-    from tests.agentd import test_product_journey
 
     sent = []
 
@@ -180,8 +179,9 @@ def test_fixture_runner_sends_the_exact_offline_prompt(tmp_path, monkeypatch):
         def stop(self):
             pass
 
-    monkeypatch.setattr(test_product_journey, "PtySession", FixtureSession)
-    monkeypatch.setattr(runner, "_prepare_home_with_profile", lambda home, _profile: (home, {}))
+    monkeypatch.setattr(runner, "PtySession", FixtureSession)
+    monkeypatch.setenv("ROSCLAW_PI_CLI", "fixture-pi")
+    monkeypatch.setattr(runner, "_prepare_pi_env", lambda *_args, **_kwargs: {})
     monkeypatch.setattr(runner, "_wait_settled", lambda *_args, **_kwargs: 0)
     monkeypatch.setattr(runner, "_count_session_stats", reject_metrics)
     monkeypatch.setattr(runner, "_code_loc", reject_metrics)

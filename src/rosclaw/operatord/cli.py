@@ -17,7 +17,7 @@ def dispatch_operatord_argv(argv: list[str]) -> int | None:
             "用法: rosclaw operatord <enroll|register-daemon|list-daemon|revoke-daemon|start|status> "
             "[--home DIR]\n"
             "enroll: create an operator identity; register-daemon: register its public key; "
-            "start: run the independent operator service [--no-human-presence-check]."
+            "start: run the independent operator service."
         )
         return 0
     if len(argv) < 2:
@@ -148,7 +148,6 @@ def dispatch_operatord_argv(argv: list[str]) -> int | None:
             daemon = await run_operatord(
                 home=home,
                 daemon_socket=get_daemon_socket_path(),
-                require_human_presence="--no-human-presence-check" not in argv,
             )
             print(f"rosclaw-operatord listening on {daemon._path}")
             with contextlib.suppress(asyncio.CancelledError):

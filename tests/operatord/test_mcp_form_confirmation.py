@@ -109,3 +109,10 @@ async def test_mcp_form_confirmation_rejects_intent_mismatch(tmp_path) -> None:
 
     assert result == {"ok": False, "error": "action_intent_hash_mismatch"}
     assert daemon.decisions == []
+
+
+async def test_retired_projection_methods_cannot_route_to_native_socket(tmp_path):
+    broker = OperatorDaemon(identity=_Identity(), socket_path=tmp_path / "operatord.sock")
+    for method in ("approvals.get", "approvals.list", "approvals.decide", "grants.revoke"):
+        result = await broker.handle("user:fixture", method, {})
+        assert result == {"ok": False, "error": f"unknown method {method!r}"}

@@ -180,6 +180,8 @@ class TestFirstbootInteractive:
         assert "rosclaw demo run ur5e-reach" in output
         assert "rosclaw explain latest" in output
         assert "rosclaw status capabilities" in output
+        assert "rosclaw chat" not in output
+        assert "rosclaw agent install" in output
 
 
 class TestFirstbootDoctorIntegration:

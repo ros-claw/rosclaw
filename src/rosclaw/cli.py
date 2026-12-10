@@ -6934,12 +6934,6 @@ def main() -> int:
     app_subparsers = app_parser.add_subparsers(dest="app_command")
     add_app_subparsers(app_subparsers)
 
-    native_commands = {"agentd", "chat", "learning", "sessions", "resume", "continue"}
-    if len(sys.argv) > 1 and sys.argv[1] in native_commands:
-        from rosclaw.agentd.cli import add_agent_subparsers
-
-        add_agent_subparsers(subparsers)
-
     # run / start
     for name in ("run", "start"):
         run_parser = subparsers.add_parser(name, help="Start ROSClaw runtime")
@@ -8979,7 +8973,6 @@ def main() -> int:
 
             return cmd_version(
                 diagnostic=bool(args.diagnostic), as_json=bool(args.json),
-                home=get_rosclaw_home(),  # P0-8：home 给运行时身份
             )
         if args.command == "init":
             return cmd_init(args)
@@ -9046,8 +9039,6 @@ def main() -> int:
                 return dispatch_app_command(args)
             app_parser.print_help()
             return 1
-        elif args.command in native_commands:
-            return args.func(args)
         elif args.command == "provider":
             if args.provider_command == "list":
                 return cmd_provider_list(args)

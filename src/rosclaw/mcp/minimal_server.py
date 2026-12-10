@@ -26,12 +26,12 @@ from mcp.server.stdio import stdio_server
 from mcp.types import TextContent, Tool, ToolAnnotations
 
 from rosclaw import __version__
-from rosclaw.agent_runtime.mcp_hub import MCPHub
 from rosclaw.core.event_bus import EventBus
 from rosclaw.knowledge.agent_tools import KnowledgeAgentTools
 from rosclaw.knowledge.facade import KnowledgeFacade
 from rosclaw.knowledge.mcp_tools import KnowledgeMCPTools
 from rosclaw.knowledge.service_manager import KnowledgeServiceConfig, KnowledgeServiceManager
+from rosclaw.mcp.legacy_hub import MCPHub
 
 
 class ROSClawMinimalMCPServer:

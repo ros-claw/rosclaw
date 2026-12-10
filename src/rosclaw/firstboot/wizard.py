@@ -504,9 +504,7 @@ def _print_success(home: Path, profile: str, status: str, checks: list[Any]) -> 
     print("     rosclaw status capabilities")
     print("\n  4. Connect an Agent")
     print("     rosclaw agent install --project-root . --skip-secrets")
-    print("\n  5. Configure the Native Agent model and chat")
-    print("     rosclaw agent init && rosclaw chat")
-    print("\n  6. View the doctor report")
+    print("\n  5. View the doctor report")
     print("     rosclaw doctor --full")
     print("=" * 62)
 

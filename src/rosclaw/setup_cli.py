@@ -8,8 +8,6 @@ integrations"，但 parser 里只有 `setup lerobot`——公开命令契约失�
 ```text
 rosclaw setup                          # 状态总览 + 引导（幂等、可重入）
 rosclaw setup status [--json]
-rosclaw setup status --native         # 旧 Native 模型配置
-rosclaw setup model [--provider ...]  # 旧 Native 脚本入口
 rosclaw setup body                     # 复用 body resolver/registry
 rosclaw setup operator                 # 复用 operatord enroll/status
 rosclaw setup worker [codex|claude-code|hermes]  # worker pack 探测
@@ -38,73 +36,6 @@ def _home() -> Path:
 
 
 # ---------------------------------------------------------------- 状态探测
-
-
-def _model_status(home: Path, *, probe: bool = False) -> dict:
-    """模型配置状态。
-
-    G-2（0916 三审 B-5）：默认**本地-only**——配置存在性（单源）
-    + 凭据存在性（env/auth.json，只看存在不验证），绝不发起联网
-    探测（看状态不烧模型 API）。probe=True 才走 doctor 全探测。
-    """
-    if not probe:
-        try:
-            from rosclaw.agentd.onboarding import read_pi_model_config
-            from rosclaw.agentd.pi_config import codex_oauth_status, credential_source_report
-
-            model = read_pi_model_config(home)
-            if model is None:
-                return {
-                    "state": "NEEDS_SETUP",
-                    "detail": "未配置模型——`rosclaw setup model`",
-                }
-            if model.provider == "openai-codex":
-                return {
-                    "provider": model.provider,
-                    "model": model.model,
-                    **codex_oauth_status(home),
-                }
-            # 凭据按已配置 provider 判定（别家 key 不算数——
-            # kimi 配置 + 只有 anthropic key 仍是 NEEDS_SETUP；
-            # kimi-code/kimi-coding 是同一内置服务的两个名字）。
-            provider_aliases = {model.provider}
-            if model.provider in ("kimi-code", "kimi-coding"):
-                provider_aliases = {"kimi-code", "kimi-coding"}
-            cred = any(
-                e.get("source") in ("env", "pi-auth-file")
-                and e.get("provider") in provider_aliases
-                for e in credential_source_report(home)
-            )
-            if not cred:
-                return {
-                    "state": "NEEDS_SETUP",
-                    "provider": model.provider,
-                    "model": model.model,
-                    "detail": "已配置但无凭据——chat 内 /login 或设环境变量",
-                }
-            return {
-                "state": "READY",
-                "provider": model.provider,
-                "model": model.model,
-                "detail": "已配置+凭据在（本地检查——未联网验证；--probe 联网探测）",
-            }
-        except Exception as exc:  # noqa: BLE001 - 状态探测不崩向导
-            return {"state": "NEEDS_SETUP", "detail": f"local check failed: {exc}"[:120]}
-    try:
-        from rosclaw.agentd.onboarding import doctor
-
-        report = doctor(home)
-        model = report.get("model", {})
-        status = str(report.get("status", ""))
-        ready = status in {"TOOL_READY", "CHAT_READY", "DEGRADED"}
-        return {
-            "state": "READY" if ready else "NEEDS_SETUP",
-            "provider": model.get("provider", ""),
-            "model": model.get("model", ""),
-            "detail": status or "unknown",
-        }
-    except Exception as exc:  # noqa: BLE001 - 状态探测不崩向导
-        return {"state": "NEEDS_SETUP", "detail": f"probe failed: {exc}"}
 
 
 def _body_status(home: Path) -> dict:
@@ -205,19 +136,14 @@ def _language_status(home: Path) -> dict:
         return {"state": "NEEDS_SETUP", "detail": str(exc)[:120]}
 
 
-def _collect_status(home: Path, *, native: bool = False, probe: bool = False) -> dict:
-    model = (
-        _model_status(home, probe=probe)
-        if native or probe
-        else {
+def _collect_status(home: Path) -> dict:
+    return {
+        "schema_version": "rosclaw.setup.status.v1",
+        "model": {
             "state": "REMOVED",
             "owner": "external_host",
             "detail": "模型和凭据由外部宿主管理",
-        }
-    )
-    return {
-        "schema_version": "rosclaw.setup.status.v1",
-        "model": model,
+        },
         "body": _body_status(home),
         "robot_kit": _robot_kit_status(home),
         "operator": _operator_status(home),
@@ -233,11 +159,7 @@ def _collect_status(home: Path, *, native: bool = False, probe: bool = False) ->
 
 def _cmd_status(args: argparse.Namespace) -> int:
     home = _home()
-    # G-2（0916 三审 B-5）：默认本地-only（不发起联网探测——看
-    # 状态不烧模型 API）；--probe 显式联网（doctor 分级探测）。
-    probe = bool(getattr(args, "probe", False))
-    native = bool(getattr(args, "native", False) or probe)
-    status = _collect_status(home, native=native, probe=probe)
+    status = _collect_status(home)
     if args.json:
         print(json.dumps(status, ensure_ascii=False, indent=2))
         return 0
@@ -249,26 +171,8 @@ def _cmd_status(args: argparse.Namespace) -> int:
         detail = info.get("detail", "")
         marker = "✓" if state == "READY" else "○"
         print(f"  {marker} {area:12} {state:12} {detail}")
-    if native:
-        if status["model"]["state"] != "READY":
-            print("\n未完成：model。运行 `rosclaw setup model` 配置。")
-    else:
-        print("\n在项目目录运行 `rosclaw agent install --skip-secrets` 连接外部宿主。")
+    print("\n在项目目录运行 `rosclaw agent install --skip-secrets` 连接外部宿主。")
     return 0
-
-
-def _cmd_model(args: argparse.Namespace) -> int:
-    """复用 agentd onboarding.configure_model + doctor（不重造 provider 层）。"""
-    from rosclaw.agentd.cli import cmd_init
-
-    init_args = argparse.Namespace(
-        home=str(_home()),
-        provider=args.provider,
-        base_url=args.base_url,
-        model=args.model,
-        api_key_ref=args.api_key_ref,
-    )
-    return cmd_init(init_args)
 
 
 def _cmd_body(args: argparse.Namespace) -> int:
@@ -301,7 +205,7 @@ def _cmd_operator(args: argparse.Namespace) -> int:
 
         identity = enroll(home / "operatord")
         print(f"  已登记：{identity.enrollment_id}（fingerprint {identity.fingerprint}）")
-        print("启动：`rosclaw operatord start`（SIM 测试可加 --no-human-presence-check）")
+        print("启动：`rosclaw operatord start`")
         return 0
     print("Operator 已登记未运行。启动：`rosclaw operatord start`")
     return 1
@@ -467,23 +371,13 @@ def dispatch_setup_argv(argv: list[str]) -> int | None:
     if sub in ("-h", "--help", "help"):
         print(_HELP)
         return 0
+    if sub == "model" or (sub == "status" and {"--native", "--probe"}.intersection(rest)):
+        print("模型由外部宿主管理。运行 `rosclaw agent install --skip-secrets`。", file=sys.stderr)
+        return 2
     if sub == "status":
         parser = argparse.ArgumentParser(prog="rosclaw setup status")
         parser.add_argument("--json", action="store_true")
-        parser.add_argument("--native", action="store_true", help="查看旧 Native Agent 模型配置")
-        # G-2：默认本地-only；--probe 显式发起联网模型探测。
-        parser.add_argument(
-            "--probe", action="store_true",
-            help="联网探测旧 Native Agent 模型",
-        )
         return _cmd_status(parser.parse_args(rest))
-    if sub == "model":
-        parser = argparse.ArgumentParser(prog="rosclaw setup model")
-        parser.add_argument("--provider", default=None)
-        parser.add_argument("--base-url", default=None)
-        parser.add_argument("--model", default=None)
-        parser.add_argument("--api-key-ref", default=None)
-        return _cmd_model(parser.parse_args(rest))
     if sub == "body":
         parser = argparse.ArgumentParser(prog="rosclaw setup body")
         parser.add_argument("--json", action="store_true")

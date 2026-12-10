@@ -1,7 +1,7 @@
 """MissionSessionV1 — cognitive/dialogue session (ADR-0002, 总纲 §4.2).
 
 Distinct from the daemon's physical ``AgentSession``. Owned and persisted by
-rosclaw-agentd; recovered from the event journal, not from chat history.
+clients; recovered from the event journal, not from chat history.
 """
 
 from __future__ import annotations

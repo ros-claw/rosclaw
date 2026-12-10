@@ -296,7 +296,6 @@ class Runtime(LifecycleMixin):
         self._guard_pipeline: Any | None = None
 
         # Internal state
-        self._agent_runtime: Any | None = None
         self._modules: list[LifecycleMixin] = []
 
         # Module lifecycle lock

@@ -1,4 +1,4 @@
-# ROSClaw 1.0 Architecture
+# ROSClaw 1.5 Architecture
 
 ## Mission
 
@@ -7,73 +7,26 @@
 Ground Agent intent into a body, authorize and execute through a daemon-owned
 control plane, verify physical outcomes, and return auditable receipts.
 
-## Target Shape (Native Agent / Worker Fabric / Team Fabric)
+## Physical AI Harness
 
-ROSClaw is evolving from a pure execution runtime into an **embodied Agent OS**
-(实施总纲 v1.0, 2026-08-01; decisions frozen in [docs/adr/](docs/adr/README.md)):
+External hosts use MCP, SDK and CLI to discover robot capabilities, submit
+bounded actions and inspect evidence. They own model connections, conversation
+and general development tools.
 
-- `rosclaw-agentd` — ROSClaw-owned Native Agent process: identity, mission
-  sessions, task graphs, embodied context, cognitive workers, team client.
-  Runs as an unprivileged user process; holds **no** hardware authority
-  (ADR-0001, ADR-0002).
-- `rosclawd` — remains the **only** physical execution and authorization
-  boundary. Every real action is independently verified by the daemon
-  (ADR-0006).
-- Worker Fabric — Codex, Claude Code, PicoClaw, ZeroClaw, native/tool/human
-  workers are managed, auditable, replaceable contractors (ADR-0003).
-- Team Fabric — multi-robot membership, epochs, role leases, shared world
-  state, and partition-degraded operation (ADR-0004).
+- **Physical execution.** `rosclawd` owns the action lifecycle, resource leases,
+  durable receipts and stop state. `operatord` applies independent operator
+  decisions. Hardware adapters own device-specific I/O.
+- **Physical data and cognition.** The runtime emits execution facts. Recording,
+  SeekDB projections and optional PowerContext consumers provide provenance,
+  retrieval and reusable experience.
+- **Physical verification.** Optional Sandbox plugins produce scoped
+  evidence for simulation, replay or formal verification. Runtime Guard
+  applies mandatory action policy using current operating conditions.
 
-Non-goals for the first release: generic chat channels/plugin marketplaces,
-foundation models, SLAM/realtime controllers, LLM-in-the-servo-loop, and
-agent self-authorization.
-
-### Module maturity labels
-
-| Module | Maturity | Note |
-|---|---|---|
-| `rosclaw.swarm` | `experimental_legacy` | frozen; replaced by `rosclaw.team` (ADR-0004) |
-| `rosclaw.agent_runtime.ai_collaboration` / `llm_provider` | `experimental_legacy` | frozen; replaced by agentd ContextCompiler/ModelGateway (ADR-0005) |
-| `rosclaw.contracts.*` | `experimental` | versioned cross-process contracts (schema v1 freeze in PR-NA-010) |
-| `rosclaw.agentd.*` | `experimental` | Native Agent core |
-| `rosclaw.team.*` | `experimental` | Team Fabric control plane |
-| `rosclaw.operator.*` | `experimental` | Operator Broker / MissionGrant |
-
-## Engineering Identity
-
-```text
-ROSClaw 1.0 =
-  rosclawd Physical Control Plane
-  + Physical Runtime
-  + Capability Provider
-  + Sandbox Safety Gate
-  + Praxis Capture
-  + Spatiotemporal Memory
-  + Runtime Intervention
-  + Knowledge Compiler
-  + Self-Evolution Control Plane
-  + Skill Registry
-  + Darwin Evaluation
-```
-
-## Engineering Iron Rules
-
-1. **Runtime owns lifecycle.**
-2. **Event Bus owns module communication.**
-3. **SeekDB owns structured knowledge.**
-4. **Object Store owns heavy artifacts.**
-5. **e-URDF owns physical embodiment.**
-6. **Provider owns capabilities, not raw model calls.**
-7. **Sandbox owns safety validation.**
-8. **Practice owns factual execution records.**
-9. **Memory owns long-term embodied recall.**
-10. **Know owns compiled engineering priors.**
-11. **How owns minimal runtime intervention.**
-12. **Auto owns self-evolution orchestration.**
-13. **Darwin owns evaluation pressure.**
-14. **Skill Registry owns promoted capabilities.**
-
-> **Auto 可以提出改变，但不能独自批准改变。Sandbox、Darwin、Promotion Gate 和 Human Approval 共同决定改变是否进入真实世界。**
+The [ADRs](docs/adr/README.md) record historical architecture decisions. The
+Native Agent and its Node packages were retired in the 1.5 migration.
+See the [transcript export](README.md#upgrade-with-an-existing-native-installation)
+before retiring an existing installation.
 
 ## Module Boundaries
 
@@ -83,7 +36,7 @@ ROSClaw 1.0 =
 | Runtime | Lifecycle, config, plugin registration, dependency injection | Bypass sandbox, allow unapproved code patches |
 | EventBus | Module communication, topic routing, trace correlation | Hold business logic, mutate payloads |
 | Provider | Capability routing, schema, safety boundary | Direct robot control, raw model inference |
-| Sandbox | Safety validation, firewall, MuJoCo pre-play | Approve patches, promote skills |
+| Verification Sandbox | Optional backend jobs and typed evidence | Grant runtime authority or promote skills |
 | Practice | Timeline, MCAP, JSONL, PraxisEvent | Intervene in runtime, modify skills |
 | Memory | Experience graph, failure/success patterns, recall | Compile knowledge, generate patches |
 | Know | TaskCard, Pattern, EvidenceTrace, failure taxonomy | Direct intervention, real-time control |
@@ -102,7 +55,7 @@ ROSClaw 1.0 =
    permit to the Body Snapshot, explicit Capability, and exact Action Intent.
 4. rosclawd durably records action transitions and consumes the exact permit
    before REAL dispatch.
-5. Sandbox/Firewall decides ALLOW/BLOCK/MODIFY/REQUIRE_CONFIRMATION.
+5. Runtime Guard evaluates the policy, live state and required verification evidence.
 6. ActionGateway acquires the physical resource lease.
 7. A daemon-registered executor dispatches and obtains Driver ACK.
 8. Observation and task verification produce a durable ExecutionReceipt.

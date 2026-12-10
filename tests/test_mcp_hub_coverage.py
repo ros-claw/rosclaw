@@ -5,8 +5,8 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from rosclaw.agent_runtime.mcp_hub import AgentContext, MCPHub
 from rosclaw.core.event_bus import Event, EventBus
+from rosclaw.mcp.legacy_hub import AgentContext, MCPHub
 
 # ------------------------------------------------------------------
 # AgentContext
@@ -48,7 +48,7 @@ class TestMCPHubLifecycle:
         hub = MCPHub(event_bus=bus)
         with (
             patch("mcp.server.Server", side_effect=ImportError("no mcp")),
-            caplog.at_level(logging.WARNING, logger="rosclaw.agent_runtime.mcp_hub"),
+            caplog.at_level(logging.WARNING, logger="rosclaw.mcp.legacy_hub"),
         ):
             hub.initialize()
         assert "mock mode" in caplog.text
@@ -89,7 +89,7 @@ class TestMCPHubLifecycle:
         bus = EventBus()
         hub = MCPHub(event_bus=bus)
         hub.initialize()
-        with caplog.at_level(logging.INFO, logger="rosclaw.agent_runtime.mcp_hub"):
+        with caplog.at_level(logging.INFO, logger="rosclaw.mcp.legacy_hub"):
             hub.start()
         assert "MCP Hub started" in caplog.text
         hub.stop()

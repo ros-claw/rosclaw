@@ -180,8 +180,8 @@ class TestMCPKnowledgeTool:
     """Tests for MCP query_knowledge tool integration."""
 
     def test_mcp_query_capability(self):
-        from rosclaw.agent_runtime.mcp_hub import MCPHub
         from rosclaw.core.event_bus import EventBus
+        from rosclaw.mcp.legacy_hub import MCPHub
 
         event_bus = EventBus()
         hub = MCPHub(event_bus=event_bus, robot_id="ur5e")
@@ -199,8 +199,8 @@ class TestMCPKnowledgeTool:
     def test_mcp_handle_query_knowledge_capability(self):
         import asyncio
 
-        from rosclaw.agent_runtime.mcp_hub import MCPHub
         from rosclaw.core.event_bus import EventBus
+        from rosclaw.mcp.legacy_hub import MCPHub
 
         event_bus = EventBus()
         hub = MCPHub(event_bus=event_bus, robot_id="ur5e")
@@ -238,8 +238,8 @@ class TestMCPKnowledgeTool:
     def test_mcp_handle_query_knowledge_symptom(self):
         import asyncio
 
-        from rosclaw.agent_runtime.mcp_hub import MCPHub
         from rosclaw.core.event_bus import EventBus
+        from rosclaw.mcp.legacy_hub import MCPHub
 
         event_bus = EventBus()
         hub = MCPHub(event_bus=event_bus, robot_id="ur5e")
@@ -277,8 +277,8 @@ class TestMCPKnowledgeTool:
     def test_mcp_handle_get_safety_heuristic(self):
         import asyncio
 
-        from rosclaw.agent_runtime.mcp_hub import MCPHub
         from rosclaw.core.event_bus import EventBus
+        from rosclaw.mcp.legacy_hub import MCPHub
 
         event_bus = EventBus()
         hub = MCPHub(event_bus=event_bus, robot_id="ur5e")

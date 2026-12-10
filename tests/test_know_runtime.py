@@ -290,7 +290,7 @@ class TestMCPKnowledgeTools:
     """
 
     def _hub(self, *, with_provider: bool = False, with_runtime_knowledge: bool = False):
-        from rosclaw.agent_runtime.mcp_hub import MCPHub
+        from rosclaw.mcp.legacy_hub import MCPHub
 
         bus = EventBus()
         runtime: Any | None = None

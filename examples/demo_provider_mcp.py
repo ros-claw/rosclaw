@@ -11,9 +11,9 @@ Demonstrates the semantic capability layer:
 
 import asyncio
 
-from rosclaw.agent_runtime.mcp_hub import MCPHub
 from rosclaw.core.event_bus import EventBus
 from rosclaw.core.runtime import Runtime, RuntimeConfig
+from rosclaw.mcp.legacy_hub import MCPHub
 
 
 async def demo_semantic_tools():

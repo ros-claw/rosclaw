@@ -56,8 +56,8 @@ def test_mcp_hub_imports():
 
 async def _check_mcp_hub_tool_registration():
     """Helper that returns bool for script mode."""
-    from rosclaw.agent_runtime.mcp_hub import MCPHub
     from rosclaw.core.event_bus import EventBus
+    from rosclaw.mcp.legacy_hub import MCPHub
 
     bus = EventBus()
     hub = MCPHub(event_bus=bus, robot_id="test_bot")
@@ -99,8 +99,8 @@ async def test_mcp_hub_tool_registration():
 
 def _check_mcp_tools_schema_completeness():
     """Helper that returns bool for script mode."""
-    from rosclaw.agent_runtime.mcp_hub import MCPHub
     from rosclaw.core.event_bus import EventBus
+    from rosclaw.mcp.legacy_hub import MCPHub
 
     bus = EventBus()
     hub = MCPHub(event_bus=bus)
@@ -133,8 +133,8 @@ def test_mcp_tools_schema_completeness():
 
 async def _check_command_response_pattern():
     """Helper that returns bool for script mode."""
-    from rosclaw.agent_runtime.mcp_hub import MCPHub
     from rosclaw.core.event_bus import EventBus
+    from rosclaw.mcp.legacy_hub import MCPHub
 
     bus = EventBus()
     hub = MCPHub(event_bus=bus)

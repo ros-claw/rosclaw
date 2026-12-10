@@ -157,7 +157,7 @@ def build_index(index_dir: Path, product_root: Path) -> Path:
             conn, kind="cli", canonical_id="rosclaw",
             name="rosclaw CLI", source="product",
             quality="production",
-            payload={"text": "rosclaw chat setup status doctor inspect"},
+            payload={"text": "rosclaw agent install mcp serve setup status doctor inspect"},
         )
 
         conn.execute(

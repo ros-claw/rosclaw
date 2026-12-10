@@ -76,9 +76,8 @@ def test_run_leg_stall_raises_with_real_wall_time(tmp_path, monkeypatch) -> None
     def _stall(*args, **kwargs):  # noqa: ANN002, ANN003, ANN202
         raise AssertionError("回合 1200.0s 未收束（见 PTY 日志）")
 
-    monkeypatch.setattr(
-        "tests.agentd.test_product_journey.PtySession", _FakeSession, raising=True
-    )
+    monkeypatch.setattr(runner, "PtySession", _FakeSession)
+    monkeypatch.setenv("ROSCLAW_PI_CLI", "fixture-pi")
     monkeypatch.setattr(runner, "_wait_settled", _stall)
 
     with pytest.raises(RunInfraError) as excinfo:

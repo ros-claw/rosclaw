@@ -278,8 +278,8 @@ class TestMCPHeuristicTool:
 
     @pytest.mark.asyncio
     async def test_mcp_tool_registered(self):
-        from rosclaw.agent_runtime.mcp_hub import MCPHub
         from rosclaw.core.event_bus import EventBus
+        from rosclaw.mcp.legacy_hub import MCPHub
 
         event_bus = EventBus()
         hub = MCPHub(event_bus=event_bus, robot_id="ur5e")
@@ -292,8 +292,8 @@ class TestMCPHeuristicTool:
 
     @pytest.mark.asyncio
     async def test_mcp_handle_get_recovery_strategy(self):
-        from rosclaw.agent_runtime.mcp_hub import MCPHub
         from rosclaw.core.event_bus import EventBus
+        from rosclaw.mcp.legacy_hub import MCPHub
 
         event_bus = EventBus()
         hub = MCPHub(event_bus=event_bus, robot_id="ur5e")
@@ -318,8 +318,8 @@ class TestMCPHeuristicTool:
 
     @pytest.mark.asyncio
     async def test_mcp_handle_get_recovery_strategy_no_match(self):
-        from rosclaw.agent_runtime.mcp_hub import MCPHub
         from rosclaw.core.event_bus import EventBus
+        from rosclaw.mcp.legacy_hub import MCPHub
 
         event_bus = EventBus()
         hub = MCPHub(event_bus=event_bus, robot_id="ur5e")

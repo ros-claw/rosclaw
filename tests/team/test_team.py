@@ -16,7 +16,6 @@ from pathlib import Path
 
 import pytest
 
-from rosclaw.agentd.mission import MissionStore
 from rosclaw.contracts.common import ValidationError
 from rosclaw.contracts.team.member import MemberBody, TeamMemberCardV1
 from rosclaw.contracts.team.role import RoleLeaseV1, RoleScope
@@ -31,14 +30,11 @@ from rosclaw.team import (
 )
 from rosclaw.team.allocator import Bid, TaskAnnouncement
 from rosclaw.team.membership import TeamMembership
+from tests.team.support import team_connection
 
 NOW = datetime(2026, 8, 2, 12, 0, 0, tzinfo=UTC)
 TEAM = "blue_team"
 ACTOR = "coordinator:blue"
-
-
-def _store(tmp_path: Path) -> MissionStore:
-    return MissionStore(tmp_path / "team.db")
 
 
 def _member(member_id: str, caps: list[str] | None = None) -> TeamMemberCardV1:
@@ -53,8 +49,8 @@ def _member(member_id: str, caps: list[str] | None = None) -> TeamMemberCardV1:
 
 
 def _coordinator(tmp_path: Path) -> TeamCoordinator:
-    store = _store(tmp_path)
-    return TeamCoordinator(store.connection, team_id=TEAM, actor_id=ACTOR, policy_hash="team_pol_1")
+    connection = team_connection(tmp_path / "team.db")
+    return TeamCoordinator(connection, team_id=TEAM, actor_id=ACTOR, policy_hash="team_pol_1")
 
 
 class TestMembership:
@@ -73,18 +69,18 @@ class TestMembership:
         assert coord.epoch() == 2
 
     def test_ttl_sweep(self, tmp_path: Path) -> None:
-        store = _store(tmp_path)
-        membership = TeamMembership(store.connection, team_id=TEAM, actor_id=ACTOR)
+        connection = team_connection(tmp_path / "team.db")
+        membership = TeamMembership(connection, team_id=TEAM, actor_id=ACTOR)
         membership.add_candidate(_member("r1"))
         membership.join("r1", policy_hash="p")
         old = (datetime.now(UTC) - timedelta(seconds=5)).isoformat()
-        store.connection.execute(
+        connection.execute(
             "UPDATE team_members SET last_seen_at = ? WHERE member_id = 'r1'", (old,)
         )
         changed = membership.sweep_ttl(suspect_after_ms=1000, lost_after_ms=3000)
         assert changed == {"r1": "LOST"}
         # heartbeat recovery from SUSPECT but not after LOST → rejoin needed
-        store.connection.execute(
+        connection.execute(
             "UPDATE team_members SET state = 'SUSPECT', last_seen_at = ? WHERE member_id = 'r1'",
             (datetime.now(UTC).isoformat(),),
         )

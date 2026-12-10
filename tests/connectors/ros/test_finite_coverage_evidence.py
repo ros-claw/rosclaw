@@ -243,34 +243,15 @@ def test_durable_contract_requires_both_compiled_body_and_trusted_store(tmp_path
         )
 
 
-def test_native_channel_accepts_scoped_task_evidence_and_still_rejects_driver_confirmation(
-    tmp_path,
-):
-    from rosclaw.agentd.action_channel import DaemonActionChannel
-
+def test_receipt_records_scoped_task_evidence_without_real_authority(tmp_path):
     executor, _, action = fixture_run(tmp_path, simulation_contract=True)
     result = executor(action)
     assert result.final_state is ActionState.COMPLETED, result.errors
     canonical = receipt(action, result).to_dict()
-    channel = DaemonActionChannel(
-        None, actor_id="fixture", body_id=action.body_id, body_hash=action.body_snapshot_hash
-    )
-    outcome = channel._verify_outcome(
-        action.action_id, {"state": "FINISHED"}, {"receipt": canonical}, action
-    )
-    assert outcome.verified is True
+    assert canonical["verified"] is True
     assert canonical["verification_result"]["scope"] == "finite_observed_coverage_slice_only"
-    assert (
-        canonical["valid_for_promotion"] is False
-        and canonical["usable_for_real_execution"] is False
-    )
-    legacy = {**canonical, "evidence_level": "DRIVER_CONFIRMED", "verified": False}
-    assert (
-        channel._verify_outcome(
-            action.action_id, {"state": "FINISHED"}, {"receipt": legacy}, action
-        ).verified
-        is False
-    )
+    assert canonical["valid_for_promotion"] is False
+    assert canonical["usable_for_real_execution"] is False
 
 
 @pytest.mark.parametrize(

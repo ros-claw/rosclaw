@@ -54,11 +54,6 @@ dependencies = [
 [project.optional-dependencies]
 # Model API transport for explicitly configured provider integrations.
 provider = ["aiohttp>=3.9.0"]
-# Transitional dependencies for the retiring Native Agent.
-native = [
-    "rosclaw[provider]",
-    "openai>=1.0.0",
-]
 # The simulation wheel is built and installed alongside the Core wheel.
 sim = ["rosclaw-sandbox-mujoco[render]==1.3.0"]
 # ROS 2 Python/message packages are supplied by the selected ROS distribution
@@ -106,7 +101,7 @@ rl = [
     "torch>=2.7,<3",
 ]
 dev = [
-    "rosclaw[native,recording,sim]",
+    "rosclaw[provider,recording,sim]",
     "pytest>=7.0.0",
     "pytest-asyncio>=0.21.0",
     "pytest-cov>=4.0.0",
@@ -137,7 +132,6 @@ rosclaw-ur5-mcp = "rosclaw.mcp.ur5_server:main"
 rosclaw-mcp = "rosclaw.mcp.minimal_server:main"
 rosclaw-mcp-serve = "rosclaw.mcp.server:main"
 rosclawd = "rosclaw.daemon.cli:main"
-rosclaw-agentd = "rosclaw.agentd.cli:main"
 
 [project.entry-points."rosclaw.runtime_handlers"]
 rosclaw_builtin = "rosclaw.runtime.handlers"
@@ -163,11 +157,6 @@ allow-direct-references = true
 "benchmarks/memory" = "rosclaw/benchmarks/memory"
 "worker_plugins/lerobot_policy_rosclaw_rh56/src/lerobot_policy_rosclaw_rh56" = "lerobot_policy_rosclaw_rh56"
 
-# Legacy Native bundle builds opt in to staged JavaScript. Core builds
-# produce the same package regardless of local Node build output.
-[tool.hatch.build.hooks.custom]
-path = "scripts/hatch_js_stage_hook.py"
-
 [tool.hatch.build.targets.sdist]
 include = [
     "/src",
@@ -181,10 +170,9 @@ include = [
     "/e-urdf-zoo",
     "/configs",
     "/worker_plugins/lerobot_policy_rosclaw_rh56",
-    # Transitional Native build sources.
-    "/packages",
+    "/packages/rosclaw-sandbox-mujoco",
+    "/packages/rosclaw-sandbox-lean",
     "/scripts",
-    "/third_party",
 ]
 
 [tool.ruff]

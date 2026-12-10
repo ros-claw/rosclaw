@@ -24,8 +24,8 @@
 ROSClaw connects **AI agents and the physical world**. It turns agent intent
 into governed action, then makes verified physical experience available to
 memory, reusable skills, and evaluated improvement. Codex, Claude Code,
-Hermes, OpenClaw, VLAs, and ROSClaw's Native Agent can be clients above it; ROS 2,
-MCP, simulators, vendor SDKs, and robots connect below it.
+Hermes, OpenClaw, and VLAs can use the runtime through MCP or the SDK.
+ROS, simulators, and vendor SDKs connect through adapters.
 
 ```text
 Any Agent → ROSClaw → Any Body
@@ -97,8 +97,8 @@ rosclaw migrate export-native-sessions --output ./rosclaw-native-transcripts.zip
 ROSClaw is the **Physical AI Runtime for Embodied Agents**: a bidirectional
 runtime between intelligence and the physical world. It turns intent into
 governed physical action, and verified physical experience into reusable
-knowledge. It complements agent frameworks and ROS 2 rather than replacing
-either. The Native Agent is one optional northbound client.
+knowledge. The coding agent provides the model and conversation. ROSClaw
+provides robot capability discovery, execution, and evidence.
 
 Its canonical action path binds intent to a body and capability, applies policy
 and authorization, arbitrates physical resources, dispatches to a driver, and
@@ -139,7 +139,7 @@ roadmap disguised as completed work.
 | Repository-wide real robot execution | **Revalidation pending** | RH56 has developer-run physical evidence, but independent hardware and Agent black-box acceptance are still pending; no repository-wide real-ready claim is made. |
 <!-- product-status:end -->
 
-ROS Expert Harness adds runtime system modeling, diagnostics, typed Body readiness and independent mission verification. An isolated Jazzy/Gazebo/Nav2 cleaning mission passed **98.04% coverage with zero physics contacts**, with canonical SIM receipts and existing Memory/Practice persistence. Actual-model Native single-input cleaning also passed at **98.01%**, with a dynamic obstacle, canonical Memory receipt, Practice SUCCESS and TaskKernel SUCCEEDED. Controlled Agent A/B acceptance remains pending. See [implementation evidence](docs/reports/ros-expert-harness/FINAL_IMPLEMENTATION_REPORT.md).
+ROS Expert Harness adds runtime system modeling, diagnostics, typed Body readiness and independent mission verification. An isolated Jazzy/Gazebo/Nav2 cleaning mission passed **98.04% coverage with zero physics contacts**, with canonical SIM receipts and existing Memory/Practice persistence. The historical Native Agent study on single-input cleaning recorded at **98.01%**, with a dynamic obstacle, canonical Memory receipt, Practice SUCCESS and TaskKernel SUCCEEDED. Controlled Agent A/B acceptance remains pending. See [implementation evidence](docs/reports/ros-expert-harness/FINAL_IMPLEMENTATION_REPORT.md).
 
 The core package supports Python 3.11 through 3.13. The isolated LeRobot 0.6 runtime and
 the bundled RH56 reference-policy plugin require Python 3.12+.

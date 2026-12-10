@@ -60,7 +60,7 @@ def test_physical_mcp_adapter_names_daemon_not_runtime() -> None:
 
 
 def test_legacy_agent_runtime_mcp_physical_handlers_also_use_daemon() -> None:
-    source = (PROJECT_ROOT / "src" / "rosclaw" / "agent_runtime" / "mcp_hub.py").read_text(
+    source = (PROJECT_ROOT / "src" / "rosclaw" / "mcp" / "legacy_hub.py").read_text(
         encoding="utf-8"
     )
 

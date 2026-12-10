@@ -2,9 +2,9 @@
 
 from typing import Any
 
-from rosclaw.agent_runtime.mcp_hub import AgentContext, MCPHub
 from rosclaw.core.event_bus import Event, EventBus
 from rosclaw.kernel import ActionEnvelope, ExecutionMode
+from rosclaw.mcp.legacy_hub import AgentContext, MCPHub
 
 
 class _FakeDaemon:

@@ -13,7 +13,6 @@ from typing import Any
 
 import pytest
 
-from rosclaw.agentd.operator_socket import operator_call
 from rosclaw.contracts.operator.decision import compute_display_hash
 from rosclaw.core.runtime import Runtime, RuntimeConfig
 from rosclaw.daemon.client import DaemonClient, DaemonRequestError
@@ -31,6 +30,7 @@ from rosclaw.kernel import (
     VerificationPolicy,
 )
 from rosclaw.mcp.adapters.runtime_client import RuntimeClient
+from rosclaw.operator.transport import operator_call
 from rosclaw.operatord.server import OperatorDaemon
 from tests.operator_proof import (
     build_proof,

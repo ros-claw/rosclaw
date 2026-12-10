@@ -280,7 +280,6 @@ class TestRuntimeInit:
         assert rt._provider_registry is None
         assert rt._capability_router is None
         assert rt._guard_pipeline is None
-        assert rt._agent_runtime is None
         assert rt._modules == []
 
     def test_init_with_external_event_bus(self, mock_event_bus):

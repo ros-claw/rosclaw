@@ -5,9 +5,9 @@ import time
 
 import pytest
 
-from rosclaw.agent_runtime.mcp_hub import MCPHub
 from rosclaw.core.event_bus import Event
 from rosclaw.core.runtime import Runtime, RuntimeConfig
+from rosclaw.mcp.legacy_hub import MCPHub
 
 
 class TestKnowHowRuntimeE2E:

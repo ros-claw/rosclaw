@@ -23,7 +23,7 @@
 
 ROSClaw 连接 **AI 智能体与物理世界**：向下把意图转化为受控的物理行动，
 向上把经过验证的物理实践沉淀为可复用的知识，并为记忆、技能和能力改进提供依据。
-Codex、Claude Code、Hermes、OpenClaw、VLA 和 ROSClaw Native Agent 都可以作为上层入口；
+Codex、Claude Code、Hermes、OpenClaw 和 VLA 可通过 MCP 或 SDK 使用 ROSClaw。
 ROS 2、MCP、仿真器、厂商 SDK 与机器人在下层接入。
 
 ```text
@@ -82,7 +82,7 @@ rosclaw migrate export-native-sessions --output ./rosclaw-native-transcripts.zip
 
 ## ROSClaw 是什么？
 
-ROSClaw 是**面向具身智能体的 Physical AI Runtime**：连接智能与物理世界的双向运行时。它向下把意图变成受控行动，向上把经过验证的实践变成可复用经验。它与 Agent Framework、ROS 2 协作；Native Agent 是一种可选的上层智能入口。
+ROSClaw 是**面向具身智能体的 Physical AI Runtime**：连接智能与物理世界的双向运行时。它向下把意图变成受控行动，向上把经过验证的实践变成可复用经验。外部 Agent 管理模型与对话，ROSClaw 提供机器人能力发现、执行和证据。
 
 它的统一动作路径把意图绑定到 Body 和 Capability，执行策略与授权检查，仲裁物理资源，向 Driver 分发，并返回带证据等级的 `ExecutionReceipt`。Memory 与技能演化路径异步消费、评估这些证据，不能代替执行证据。
 

@@ -34,7 +34,6 @@ from rosclaw.kernel.contracts import (
     ExecutionMode,
     VerificationPolicy,
 )
-from tests.agentd.conftest import LOCAL_PRINCIPAL
 from tests.daemon.test_operator_proposals import _runtime
 from tests.operator_proof import (
     build_proof,
@@ -42,6 +41,8 @@ from tests.operator_proof import (
     make_identity,
     register_identity,
 )
+
+LOCAL_PRINCIPAL = f"user:local:{os.getuid()}"
 
 
 def _action(action_id: str, capability: str, arguments: dict, mode: ExecutionMode) -> ActionEnvelope:

@@ -52,3 +52,32 @@ def test_acp_command_explains_external_host_migration(capsys) -> None:
     message = capsys.readouterr().err
     assert "Native ACP server was retired" in message
     assert "rosclaw agent install" in message
+
+
+def test_old_chat_command_routes_to_migration(monkeypatch, capsys) -> None:
+    import sys
+
+    monkeypatch.setitem(sys.modules, "rosclaw.agentd", None)
+    assert _dispatch(["chat"]) == 2
+    message = capsys.readouterr().err
+    assert "rosclaw migrate export-native-sessions" in message
+    assert "rosclaw agent install" in message
+
+
+def test_setup_reports_host_owned_model_without_native_probe(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("ROSCLAW_HOME", str(tmp_path))
+    assert _dispatch(["setup", "status", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["model"]["owner"] == "external_host"
+    assert _dispatch(["setup", "model"]) == 2
+    assert "rosclaw agent install" in capsys.readouterr().err
+
+
+def test_core_metadata_has_no_native_distribution_paths() -> None:
+    import tomllib
+
+    root = Path(__file__).resolve().parents[2]
+    config = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))
+    assert "rosclaw-agentd" not in config["project"]["scripts"]
+    assert "native" not in config["project"]["optional-dependencies"]
+    assert "hooks" not in config["tool"]["hatch"]["build"]
+    assert not (root / "packages" / "rosclaw-agent").joinpath("package.json").exists()

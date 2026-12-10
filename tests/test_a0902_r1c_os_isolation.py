@@ -112,30 +112,3 @@ def test_smoke_can_run_dynamic_binary_with_its_system_libraries() -> None:
     if supported.returncode:
         pytest.skip("host does not run isolated /usr/bin/true")
     assert _bwrap_smoke(binary)[0] is True
-
-
-def test_native_launcher_refreshes_probe_before_agent_start(tmp_path, monkeypatch):
-    from types import SimpleNamespace
-
-    from rosclaw.agentd import cli
-
-    class ReachedAgentError(Exception):
-        pass
-
-    monkeypatch.setattr(cli, "_find_pi_agent_entry", lambda **_: ("node", "fixture.js"))
-
-    def check_probe_before_start(_config, home):
-        observation = json.loads((home / "agent" / "os-isolation.json").read_text())
-        assert observation["isolation_ready"] is False
-        assert observation["bwrap"]["detail"] == "injected namespace failure"
-        raise ReachedAgentError
-
-    monkeypatch.setattr(cli, "AgentService", check_probe_before_start)
-    monkeypatch.setattr(
-        "rosclaw.firstboot.os_isolation._bwrap_smoke",
-        lambda _path: (False, "injected namespace failure"),
-    )
-    monkeypatch.setattr(shutil, "which", lambda name: "/fixture/bwrap" if name == "bwrap" else None)
-
-    with pytest.raises(ReachedAgentError):
-        cli._chat_pi(tmp_path, SimpleNamespace())
