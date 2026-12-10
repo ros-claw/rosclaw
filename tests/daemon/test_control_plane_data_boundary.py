@@ -24,10 +24,16 @@ def test_daemon_starts_and_stops_with_data_and_memory_imports_blocked(tmp_path):
 
         sys.meta_path.insert(0, BlockDataPlane())
         from rosclaw.daemon.cli import build_daemon_runtime
+        from rosclaw.kernel import ActionEnvelope, ExecutionMode
         runtime = build_daemon_runtime("data-boundary-fixture")
         try:
-            assert runtime.firewall is not None
             assert runtime.sandbox is None
+            receipt = runtime.submit_action(ActionEnvelope(
+                actor_id="fixture", agent_framework="test", session_id="fixture-session",
+                body_id="data-boundary-fixture", body_snapshot_hash="sha256:fixture",
+                capability_id="fixture.no-permit", arguments={}, execution_mode=ExecutionMode.REAL,
+            ))
+            assert receipt.errors[0]["code"] == "AUTHORIZATION_REQUIRED"
             stop = runtime.request_emergency_stop(reason="fixture")
             assert stop.errors[0]["code"] == "NO_STOP_TARGETS"
         finally:
