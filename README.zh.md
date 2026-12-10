@@ -64,7 +64,11 @@ rosclaw explain latest
 提供 wheel 和校验文件，[安装指南](INSTALL.md)说明如何安装 wheel 或指定源码提交。
 [公共 PyPI 同名条目](https://pypi.org/project/rosclaw/)目前是占位包，请使用官网脚本或官方 Git 仓库。
 
-从源码安装并运行 MuJoCo 示例时，请在虚拟环境中安装 `.[sim]`。
+从源码安装并运行 MuJoCo 示例时，在同一虚拟环境安装 Core 和本地插件。
+
+```bash
+python -m pip install . ./packages/rosclaw-sandbox-mujoco
+```
 
 **Codex 和 Claude Code** 可安装 [ROSClaw Harness 插件](plugins/rosclaw-harness/README.md)操作机器人，
 或通过[项目级集成](QUICKSTART.md#path-b-agent-integration)访问仿真示例。
@@ -74,10 +78,12 @@ rosclaw explain latest
 
 ### 从旧版 Native 安装升级
 
-关闭旧版 Native 会话写入进程，再导出会话。归档保留原始 JSONL 和 SHA-256 清单。请妥善保存归档，其中可能包含对话中的私密信息。
+关闭旧版 Native 会话写入进程。在独立环境使用 1.5 CLI，并将 `ROSCLAW_HOME`
+指向旧工作区。归档保留原始 JSONL 和 SHA-256 清单。
 
 ```bash
-rosclaw migrate export-native-sessions --output ./rosclaw-native-transcripts.zip
+ROSCLAW_HOME=/path/to/old/workspace rosclaw migrate export-native-sessions \
+  --output ./rosclaw-native-transcripts.zip
 ```
 
 增加 `--include-missions` 可将旧 SQLite 任务库的已提交版本一并归档。归档可供查看和备份，旧审批不会恢复为有效授权。

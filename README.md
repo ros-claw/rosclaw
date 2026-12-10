@@ -86,10 +86,13 @@ make historical SeekDB action receipts available to coding agents by exact actio
 
 ### Upgrade with an existing Native installation
 
-Stop the legacy Native session writer, then export the transcripts before upgrading. The archive preserves the original JSONL and its SHA-256 manifest. Keep it private because transcripts may contain sensitive conversation data.
+Stop the legacy Native session writer. Run the migration command with the
+1.5 CLI in a separate environment and point `ROSCLAW_HOME` at the old workspace.
+The archive preserves the JSONL and its SHA-256 manifest.
 
 ```bash
-rosclaw migrate export-native-sessions --output ./rosclaw-native-transcripts.zip
+ROSCLAW_HOME=/path/to/old/workspace rosclaw migrate export-native-sessions \
+  --output ./rosclaw-native-transcripts.zip
 ```
 
 Add `--include-missions` to capture the committed legacy SQLite mission

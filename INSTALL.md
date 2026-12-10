@@ -64,17 +64,20 @@ with the optional plugin absent. MuJoCo validation reports `PLUGIN_MISSING`
 until the plugin is installed.
 
 Install `.[provider]` if you configure a ROSClaw HTTP model provider.
-Existing Native Agent and ACP users can install
-`.[native]` during the transition. The legacy Node UIs require the legacy
-bundle build. The Codex and Claude Code plugins use the core install.
+The Codex and Claude Code plugins use the Core install. Run
+`rosclaw agent install --project-root . --skip-secrets` for project-scoped
+configuration, or install the dedicated [Harness plugin](plugins/rosclaw-harness/README.md).
 
 Install `.[recording]` to write MCAP recordings, or `.[practice-export]` for
 MCAP and Parquet exports. A core install can still export JSONL and LeRobot
 datasets, and reports unavailable optional formats in the export result.
 
 First boot configures the local workspace. Your coding agent handles model
-login. To inspect an existing Native model setup, use `rosclaw setup status
---native`.
+login. For legacy data, use the 1.5 CLI in a separate virtual environment
+with `ROSCLAW_HOME` pointing to the old workspace. Run
+`rosclaw migrate export-native-sessions --output ./legacy.zip` and add
+`--include-missions` to archive the old mission database. Keep the original
+workspace and its archive for rollback or offline inspection.
 
 Existing task artifacts remain accessible with `rosclaw artifact list` and
 `rosclaw artifact export ID PATH`. These commands read the historical
