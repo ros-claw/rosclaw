@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import tempfile
 from pathlib import Path
 
@@ -170,7 +171,15 @@ def test_recorder_does_not_seal_failed_mcap(tmp_path, monkeypatch, failure):
     elif failure == "incomplete":
         monkeypatch.setattr(McapWriter, "write", failed)
     elif failure == "close_failed":
-        monkeypatch.setattr("rosclaw.practice.writers.mcap_writer.os.fsync", failed)
+        fsync = os.fsync
+        recording = PracticeLayout(tmp_path).mcap_path("p")
+
+        def sync_recording(fd):
+            if recording.exists() and os.path.samestat(os.fstat(fd), recording.stat()):
+                failed()
+            fsync(fd)
+
+        monkeypatch.setattr(os, "fsync", sync_recording)
     else:
         insert_artifact = PracticeCatalog.insert_artifact_v2
 
