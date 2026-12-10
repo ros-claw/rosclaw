@@ -64,9 +64,14 @@ def load_packaged_plugin(name: str, target: str) -> object:
         )
     (entry,) = entries
     distribution = entry.dist
+    try:
+        installed_name = distribution.metadata["Name"] if distribution is not None else None
+    except KeyError:
+        installed_name = None
     if (
         distribution is None
-        or canonicalize_name(distribution.metadata.get("Name") or "") != distribution_name
+        or not installed_name
+        or canonicalize_name(installed_name) != distribution_name
         or entry.value != target
     ):
         raise SandboxPluginError(

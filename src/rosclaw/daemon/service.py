@@ -275,9 +275,13 @@ class DaemonControlPlane:
                     "status": "unknown",
                     "reason": "CAPABILITY_READINESS_UNAVAILABLE",
                 }
-                capability_status = {"not_ready": "disabled", "degraded": "degraded"}.get(
-                    evidence.get("status"), "enabled"
-                )
+                match evidence.get("status"):
+                    case "not_ready":
+                        capability_status = "disabled"
+                    case "degraded":
+                        capability_status = "degraded"
+                    case _:
+                        capability_status = "enabled"
             if status in {"all", capability_status}:
                 capabilities[capability_id] = {
                     **descriptor,
