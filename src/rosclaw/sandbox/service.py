@@ -69,6 +69,7 @@ def run_sandbox_action(request: SandboxRunRequest) -> ExecutionReceipt:
             enable_auto=False,
             enable_provider=False,
             enable_sense=False,
+            enable_data_plane=False,
             sandbox_engine=backend,
             sandbox_world_id=request.world,
             sandbox_artifact_root=str(artifact_root) if artifact_root else None,

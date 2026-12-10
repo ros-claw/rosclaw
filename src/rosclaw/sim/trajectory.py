@@ -7,7 +7,7 @@
    PoseTrajectorySpecV1（位置+朝向+approach/contact/lift 语义段）；
 2. ur5e.simulate_cartesian_trajectory——真实 MuJoCo 动力学 rollout
    （SIM_DYN_ROLLOUT 证据，不是命令回放）：6-DOF DLS-IK 把位姿轨迹
-   转成关节轨迹，MujocoCpuBackend 物理推演，FK 还原实际 eef 位姿
+   转成关节轨迹，MuJoCo 物理推演，FK 还原实际 eef 位姿
    （位置+朝向）；
 3. simulation.render_trace——实际 eef 轨迹渲染 GIF（可打开的产物）；
 4. simulation.verify_tracking——跟踪误差阈值判定（位置+朝向，
@@ -702,9 +702,9 @@ class SimTrajectoryService:
         spec = self._spec_of(plan)
         waypoints = spec["waypoints"]
         from rosclaw.sandbox.backends import (
-            MujocoCpuBackend,
             RolloutRequest,
             ScenarioSpec,
+            create_trajectory_backend,
         )
         from rosclaw.sandbox.backends.fingerprints import file_hash
         from rosclaw.sandbox.sandbox_api import Sandbox
@@ -759,7 +759,7 @@ class SimTrajectoryService:
                 # N4.1：执行资源证明随 scenario/receipt 走。
                 metadata={"resource": resource_proof},
             )
-            backend = MujocoCpuBackend(sandbox)
+            backend = create_trajectory_backend(sandbox)
             # 慢速插值（0.0005 rad/控制步）——每个 IK 航点约 10 步，
             # 物理臂有时间真实跟踪（默认 0.005 = 每航点一步，2ms 过点
             # 等于命令回放，臂永远追不上）。

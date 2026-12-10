@@ -1,7 +1,6 @@
 """Fast static action checks.
 
-This module deliberately does not claim to execute physics.  Full trajectory
-validation lives in :mod:`rosclaw.sandbox.backends.mujoco_cpu`.
+Full trajectory validation is provided by the optional MuJoCo backend.
 """
 
 from __future__ import annotations

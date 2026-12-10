@@ -10,7 +10,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
-from rosclaw.sandbox.backends import MujocoCpuBackend, RolloutRequest, ScenarioSpec
+from rosclaw.sandbox.backends import RolloutRequest, ScenarioSpec, create_trajectory_backend
 from rosclaw.sandbox.backends.fingerprints import file_hash
 from rosclaw.sandbox.evidence import verify_promotion_receipt
 from rosclaw.sandbox.sandbox_api import Sandbox
@@ -337,7 +337,7 @@ def run_shield_reach_evaluation(
     sandbox = Sandbox.create("ur5e", "tabletop", "mujoco")
     if not sandbox.has_physics:
         raise RuntimeError(sandbox.load_error or "PHYSICS_UNAVAILABLE")
-    backend = MujocoCpuBackend(sandbox)
+    backend = create_trajectory_backend(sandbox)
     model_hash = file_hash(sandbox.model_path)
     pairs: list[PairedEpisode] = []
     receipts: list[dict[str, Any]] = []

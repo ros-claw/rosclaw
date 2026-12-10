@@ -17,6 +17,14 @@ class JsStageHook(BuildHookInterface):
     """Reuse the same staging inputs for explicit Native builds."""
 
     def initialize(self, version: str, build_data: dict) -> None:
+        if self.target_name == "wheel" and version != "editable":
+            zoo = Path(self.root) / "e-urdf-zoo"
+            for asset in zoo.rglob("*"):
+                if asset.is_file() and asset.suffix in {".yaml", ".urdf"}:
+                    relative = asset.relative_to(zoo).as_posix()
+                    build_data["force_include"][f"e-urdf-zoo/{relative}"] = (
+                        f"rosclaw/eurdf_zoo_data/{relative}"
+                    )
         if os.environ.get("ROSCLAW_REQUIRE_JS_STAGE") != "1" or version == "editable":
             return
         stage = Path(self.root) / "dist" / "js-stage"

@@ -68,8 +68,12 @@ provides a wheel and checksums. [INSTALL.md](INSTALL.md) covers installing the
 wheel and pinning a source revision. The [public PyPI entry](https://pypi.org/project/rosclaw/) currently
 contains a placeholder. Use the installer or the official Git checkout.
 
-With a source checkout, install `.[sim]` in your virtual environment to run
-the MuJoCo demo.
+In a source checkout, install the optional MuJoCo distribution to run the demo.
+Add `[render]` to the plugin path for video output.
+
+```bash
+python -m pip install . ./packages/rosclaw-sandbox-mujoco
+```
 
 For **Codex and Claude Code**, install the [ROSClaw Harness plugin](plugins/rosclaw-harness/README.md)
 for robot operations, or use [project-scoped setup](QUICKSTART.md#path-b-agent-integration)

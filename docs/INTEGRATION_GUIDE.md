@@ -258,7 +258,7 @@ t.join()
 
 **Solution**:
 ```bash
-pip install -e ".[dev]"
+pip install -e ".[dev]" -e ./packages/rosclaw-sandbox-mujoco
 python -c "from rosclaw.know import KnowledgeInterface; print('OK')"
 ```
 

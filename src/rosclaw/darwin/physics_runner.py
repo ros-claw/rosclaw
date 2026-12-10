@@ -9,7 +9,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
-from rosclaw.sandbox.backends import MujocoCpuBackend, RolloutRequest, ScenarioSpec
+from rosclaw.sandbox.backends import RolloutRequest, ScenarioSpec, create_trajectory_backend
 from rosclaw.sandbox.backends.fingerprints import file_hash
 from rosclaw.sandbox.sandbox_api import Sandbox
 
@@ -127,7 +127,7 @@ class PhysicsDarwinRunner:
                         body_snapshot_hash=resolved_model_hash,
                         model_hash=resolved_model_hash,
                     )
-                    backend = MujocoCpuBackend(sandbox)
+                    backend = create_trajectory_backend(sandbox)
                     receipt = backend.rollout(
                         RolloutRequest(
                             scenario=scenario,

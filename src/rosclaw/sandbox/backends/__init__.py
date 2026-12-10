@@ -9,8 +9,15 @@ from rosclaw.sandbox.backends.base import (
     TrajectorySimulationReceipt,
 )
 from rosclaw.sandbox.backends.fixture import FixtureBackend
-from rosclaw.sandbox.backends.mujoco_cpu import MujocoCpuBackend
-from rosclaw.sandbox.backends.registry import SandboxBackendRegistry
+from rosclaw.sandbox.backends.registry import SandboxBackendRegistry, create_trajectory_backend
+
+
+def __getattr__(name):
+    if name == "MujocoCpuBackend":
+        from rosclaw.sandbox.backends.registry import load_mujoco_plugin
+
+        return load_mujoco_plugin().trajectory_backend
+    raise AttributeError(name)
 
 __all__ = [
     "BackendCapabilities",
@@ -22,4 +29,5 @@ __all__ = [
     "SandboxBackendRegistry",
     "ScenarioSpec",
     "TrajectorySimulationReceipt",
+    "create_trajectory_backend",
 ]

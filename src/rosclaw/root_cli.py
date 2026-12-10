@@ -94,10 +94,14 @@ def _topics_help(topic: str) -> str:
 
 
 def print_simulation_diagnostic() -> int:
+    from rosclaw.sandbox.backends.registry import SandboxPluginError, load_mujoco_plugin
     from rosclaw.sim.capabilities import SimCapabilityError, probe_mujoco_capabilities
 
     try:
+        load_mujoco_plugin()
         report = {"ready": True, **probe_mujoco_capabilities().model_dump(mode="json")}
+    except SandboxPluginError as exc:
+        report = {"ready": False, "backend": "mujoco", "code": exc.code, "error": str(exc)}
     except (ImportError, OSError, SimCapabilityError) as exc:
         report = {"ready": False, "backend": "mujoco", "error": str(exc)}
     print(json.dumps(report, ensure_ascii=False, indent=2))

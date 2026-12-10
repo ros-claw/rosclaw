@@ -54,8 +54,17 @@ python -m pip install .
 rosclaw --version
 ```
 
-Install `.[sim]` for the UR5e simulation, or `.[provider]` if you configure a
-ROSClaw HTTP model provider. Existing Native Agent and ACP users can install
+Install the MuJoCo plugin for UR5e simulation from a checkout with
+`python -m pip install . ./packages/rosclaw-sandbox-mujoco`. For rendering and
+system identification, use `./packages/rosclaw-sandbox-mujoco[render]`.
+From local wheels, pass the Core and plugin wheels to `pip install` together.
+The headless workflow needs no window or video encoder. MuJoCo 3.13 still
+declares Python GL and GLFW bindings. Core can run diagnostics and fixtures
+with the optional plugin absent. MuJoCo validation reports `PLUGIN_MISSING`
+until the plugin is installed.
+
+Install `.[provider]` if you configure a ROSClaw HTTP model provider.
+Existing Native Agent and ACP users can install
 `.[native]` during the transition. The legacy Node UIs require the legacy
 bundle build. The Codex and Claude Code plugins use the core install.
 
@@ -103,7 +112,7 @@ make setup
 python3 -m venv .venv
 source .venv/bin/activate
 python3 -m pip install --upgrade pip wheel setuptools
-python3 -m pip install -e ".[dev]"
+python3 -m pip install -e ".[dev]" -e ./packages/rosclaw-sandbox-mujoco
 rosclaw firstboot --dev --workspace .rosclaw --profile offline --no-telemetry --yes
 rosclaw doctor --full
 ```

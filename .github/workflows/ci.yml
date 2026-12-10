@@ -38,7 +38,7 @@ jobs:
           checksum: '1468ebd5a5541121837c5a2817b9972ba6090fa6caa3d142620850a47fb75154'
 
       - name: Install dependencies
-        run: uv pip install -e ".[dev]" --system
+        run: uv pip install -e ".[dev]" -e ./packages/rosclaw-sandbox-mujoco --system
 
       - name: Run ruff check
         run: ruff check src tests
@@ -95,7 +95,7 @@ jobs:
           manifest-file: ${{ env.UV_INSTALL_MANIFEST }}
           checksum: '1468ebd5a5541121837c5a2817b9972ba6090fa6caa3d142620850a47fb75154'
       - name: Install dependencies
-        run: uv pip install -e ".[dev]" --system
+        run: uv pip install -e ".[dev]" -e ./packages/rosclaw-sandbox-mujoco --system
       - name: Run acceptance + evidence pack tests
         run: python -m pytest tests/agentd/test_evidence_pack.py -q
       - name: Produce acceptance evidence pack
@@ -146,7 +146,7 @@ jobs:
           checksum: '1468ebd5a5541121837c5a2817b9972ba6090fa6caa3d142620850a47fb75154'
 
       - name: Install dependencies
-        run: uv pip install -e ".[dev]" --system
+        run: uv pip install -e ".[dev]" -e ./packages/rosclaw-sandbox-mujoco --system
 
       - name: Run focused mypy
         run: >-
@@ -195,7 +195,7 @@ jobs:
           checksum: '1468ebd5a5541121837c5a2817b9972ba6090fa6caa3d142620850a47fb75154'
 
       - name: Install dependencies
-        run: uv pip install -e ".[dev]" --system
+        run: uv pip install -e ".[dev]" -e ./packages/rosclaw-sandbox-mujoco --system
 
       - name: Run action mapping regression contracts
         # The general matrix below does not collect tests/unit. Exercise these
@@ -271,7 +271,7 @@ jobs:
           checksum: ${{ runner.os == 'macOS' && runner.arch == 'ARM64' && 'a9c1b29002cf3c83f07fa9cd8a887a3be0107d90e23189721221e7257db8e3d6' || '1468ebd5a5541121837c5a2817b9972ba6090fa6caa3d142620850a47fb75154' }}
 
       - name: Install dependencies
-        run: uv pip install -e ".[dev]" --system
+        run: uv pip install -e ".[dev]" -e ./packages/rosclaw-sandbox-mujoco --system
 
       # 渲染探测需要 libosmesa6（与 full-regression 同款纪律：缺库
       # 渲染测试诚实失败，不跳过——ubuntu 装库拿真渲染证据）。
@@ -319,7 +319,7 @@ jobs:
           checksum: '1468ebd5a5541121837c5a2817b9972ba6090fa6caa3d142620850a47fb75154'
 
       - name: Install dependencies
-        run: uv pip install -e ".[dev]" --system
+        run: uv pip install -e ".[dev]" -e ./packages/rosclaw-sandbox-mujoco --system
 
       # WP-3：OSMesa 软渲染库——CI runner 无 GPU/EGL，MuJoCo 离屏渲染
       # 后端探测需要 libosmesa6（缺库时渲染测试诚实失败，不跳过）。
@@ -359,7 +359,7 @@ jobs:
           checksum: '1468ebd5a5541121837c5a2817b9972ba6090fa6caa3d142620850a47fb75154'
 
       - name: Install runtime and simulation for the receipt acceptance
-        run: uv pip install -e '.[sim]' --system
+        run: uv pip install -e '.[sim]' -e ./packages/rosclaw-sandbox-mujoco --system
 
       - name: Check canonical status
         run: python scripts/product/render_status.py --check
@@ -434,7 +434,7 @@ jobs:
           checksum: '1468ebd5a5541121837c5a2817b9972ba6090fa6caa3d142620850a47fb75154'
 
       - name: Install dependencies
-        run: uv pip install -e ".[dev]" --system
+        run: uv pip install -e ".[dev]" -e ./packages/rosclaw-sandbox-mujoco --system
 
       - name: Run Hub tests
         run: pytest tests/hub -v
@@ -459,7 +459,7 @@ jobs:
           checksum: '1468ebd5a5541121837c5a2817b9972ba6090fa6caa3d142620850a47fb75154'
 
       - name: Install dependencies
-        run: uv pip install -e ".[dev]" --system
+        run: uv pip install -e ".[dev]" -e ./packages/rosclaw-sandbox-mujoco --system
 
       - name: Run integration tests
         run: python scripts/integration_test.py
@@ -486,7 +486,7 @@ jobs:
           checksum: '1468ebd5a5541121837c5a2817b9972ba6090fa6caa3d142620850a47fb75154'
 
       - name: Install dependencies
-        run: uv pip install -e ".[dev]" --system
+        run: uv pip install -e ".[dev]" -e ./packages/rosclaw-sandbox-mujoco --system
 
       - name: Run ROS deployment smoke test
         run: pytest tests/connectors/ros/integration/test_ros2_container_smoke.py -v -m deployment

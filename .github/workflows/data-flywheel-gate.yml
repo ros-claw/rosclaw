@@ -28,7 +28,7 @@ jobs:
           python-version: "3.12"
 
       - name: Install full data-flywheel extras
-        run: uv pip install -e ".[dev,seekdb,embedding,knowledge]" --system
+        run: uv pip install -e ".[dev,seekdb,embedding,knowledge]" -e ./packages/rosclaw-sandbox-mujoco --system
 
       # WP-3：OSMesa 软渲染库——CI runner 无 GPU/EGL，MuJoCo 离屏渲染
       # 后端探测需要 libosmesa6（缺库时渲染测试诚实失败，不跳过）。

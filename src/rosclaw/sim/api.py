@@ -45,9 +45,9 @@ def load_model(
     path = Path(asset_ref)
     if not path.is_absolute():
         # zoo 内资产名（e-urdf-zoo/<name>/robot.mjcf.xml）或任务相对路径。
-        from rosclaw.runtime.eurdf_loader import _default_zoo_path
+        from rosclaw.sim.resolve import simulation_zoo_path
 
-        zoo_candidate = _default_zoo_path() / str(asset_ref) / "robot.mjcf.xml"
+        zoo_candidate = simulation_zoo_path() / str(asset_ref) / "robot.mjcf.xml"
         task_candidate = task_root / str(asset_ref)
         if zoo_candidate.exists():
             path = zoo_candidate

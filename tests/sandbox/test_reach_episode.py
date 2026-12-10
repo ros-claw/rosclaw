@@ -8,6 +8,7 @@ from urllib.parse import urlparse
 
 from rosclaw.core.runtime import Runtime, RuntimeConfig
 from rosclaw.kernel import ActionEnvelope, ActionState, EvidenceLevel, ExecutionMode
+from rosclaw.sandbox.service import SandboxRunRequest, run_sandbox_action
 
 
 def _runtime(tmp_path: Path, *, robot_id: str = "sim_ur5e") -> Runtime:
@@ -131,6 +132,20 @@ def test_missing_robot_model_fails_instead_of_using_stub(tmp_path: Path) -> None
     assert receipt.final_state is ActionState.FAILED
     assert receipt.verified is False
     assert receipt.errors[0]["code"] == "PHYSICS_UNAVAILABLE"
+
+
+def test_missing_plugin_cannot_run_even_with_mujoco_engine_installed(tmp_path, monkeypatch):
+    import importlib.metadata
+    import importlib.util
+
+    assert importlib.util.find_spec("mujoco") is not None
+    monkeypatch.setattr(importlib.metadata, "entry_points", lambda **kwargs: ())
+    receipt = run_sandbox_action(SandboxRunRequest(robot="ur5e", artifact_root=tmp_path))
+
+    assert receipt.final_state is ActionState.FAILED
+    assert receipt.errors[0]["code"] == "PLUGIN_MISSING"
+    assert receipt.dispatch_result == {"accepted": False, "physics_executed": False}
+    assert receipt.verified is False
 
 
 def test_reach_is_reproducible_and_not_a_fixed_result(tmp_path: Path) -> None:

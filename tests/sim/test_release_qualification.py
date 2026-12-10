@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import time
+from pathlib import Path
 
 import pytest
 
@@ -182,31 +183,35 @@ def test_clean_wheel_install_smoke(tmp_path) -> None:
     import json
     import subprocess
     import sys
-    import venv
 
     repo = subprocess.run(
         ["git", "rev-parse", "--show-toplevel"], capture_output=True, text=True, check=True
     ).stdout.strip()
     dist = tmp_path / "dist"
+    plugin = Path(repo) / "packages" / "rosclaw-sandbox-mujoco"
     subprocess.run(
-        [sys.executable, "-m", "pip", "wheel", "--no-deps", "-w", str(dist), repo],
+        ["uv", "build", "--wheel", "--out-dir", str(dist), repo],
+        check=True,
+        capture_output=True,
+        timeout=90,
+    )
+    subprocess.run(
+        ["uv", "build", "--wheel", "--out-dir", str(dist), str(plugin)],
         check=True,
         capture_output=True,
         timeout=600,
     )
-    wheels = list(dist.glob("rosclaw*.whl"))
-    assert wheels, "wheel 未产出"
+    (core_wheel,) = dist.glob("rosclaw-*.whl")
+    (plugin_wheel,) = dist.glob("rosclaw_sandbox_mujoco-*.whl")
 
     clean = tmp_path / "clean_venv"
-    venv.create(clean, with_pip=True)
+    subprocess.run(["uv", "venv", "--python", sys.executable, str(clean)], check=True)
     python = clean / "bin" / "python"
-    # 干净 venv 装 wheel + 最小运行依赖（mujoco/numpy——
-    # HarnessBench A 条件同款最小栈）。
     subprocess.run(
-        [str(python), "-m", "pip", "install", "-q", str(wheels[0]), "mujoco>=3.13,<3.14", "numpy"],
+        ["uv", "pip", "install", "--python", str(python), str(core_wheel), str(plugin_wheel)],
         check=True,
         capture_output=True,
-        timeout=900,
+        timeout=90,
     )
     work = tmp_path / "smoke"
     work.mkdir()

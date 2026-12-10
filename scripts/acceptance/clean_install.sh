@@ -46,13 +46,15 @@ from importlib.util import find_spec
 
 for module in (
     "mujoco", "mujoco_menagerie", "imageio_ffmpeg", "OpenGL", "acp", "openai", "aiohttp", "torch",
-    "mcap",
+    "mcap", "rosclaw_sandbox_mujoco",
 ):
     assert find_spec(module) is None, f"Default install unexpectedly includes {module}"
 assert not any(
     file.parts[:2] == ("rosclaw", "js_stage")
     for file in importlib.metadata.files("rosclaw") or ()
 )
+files = importlib.metadata.files("rosclaw") or ()
+assert not any(file.parts[:2] == ("rosclaw", "eurdf_zoo_data") and file.suffix in {".xml", ".obj", ".stl"} for file in files)
 PY
 if "${CLI}" acp serve >"${WORKSPACE}/missing-acp.log" 2>&1; then
   echo "ERROR: the legacy ACP adapter started without its dependencies." >&2
@@ -70,13 +72,35 @@ from pathlib import Path
 
 receipt = json.loads(Path(sys.argv[1]).read_text())
 assert receipt["final_state"] == "FAILED"
-assert any(error["code"] == "PHYSICS_UNAVAILABLE" for error in receipt["errors"])
+assert any(error["code"] == "PLUGIN_MISSING" for error in receipt["errors"])
+assert receipt["verified"] is False
 PY
-for wheel in "${WORKSPACE}"/dist/*.whl; do
-  uv pip install --python "${WORKSPACE}/venv/bin/python" "${wheel}[sim]"
-done
+uv build --wheel --out-dir "${WORKSPACE}/plugin-dist" "${ROOT}/packages/rosclaw-sandbox-mujoco"
+uv pip install --python "${WORKSPACE}/venv/bin/python" "${WORKSPACE}"/plugin-dist/*.whl
 "${CLI}" demo run ur5e-reach --json >"${WORKSPACE}/receipt.json"
 "${CLI}" explain latest --json >"${WORKSPACE}/explanation.json"
+uv pip check --python "${WORKSPACE}/venv/bin/python"
+uv pip uninstall --python "${WORKSPACE}/venv/bin/python" rosclaw-sandbox-mujoco
+if "${CLI}" demo run ur5e-reach --json >"${WORKSPACE}/removed-simulation.json"; then
+  echo "ERROR: MuJoCo verification succeeded after removal of the plugin." >&2
+  exit 1
+fi
+"${WORKSPACE}/venv/bin/python" - "${WORKSPACE}/removed-simulation.json" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+import mujoco
+
+receipt = json.loads(Path(sys.argv[1]).read_text())
+assert receipt["final_state"] == "FAILED"
+assert receipt["errors"][0]["code"] == "PLUGIN_MISSING"
+PY
+if "${CLI}" doctor simulation >"${WORKSPACE}/removed-simulation-doctor.json"; then
+  echo "ERROR: doctor reported simulation ready without the plugin." >&2
+  exit 1
+fi
+grep -Fq 'PLUGIN_MISSING' "${WORKSPACE}/removed-simulation-doctor.json"
 
 "${DAEMON}" \
   --socket "${SOCKET}" \

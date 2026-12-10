@@ -80,7 +80,8 @@ def test_menagerie_version_pinned() -> None:
     import mujoco_menagerie as mm
     from packaging.version import Version
 
-    pyproject = (Path(__file__).resolve().parents[2] / "pyproject.toml").read_text()
+    root = Path(__file__).resolve().parents[2]
+    pyproject = (root / "packages" / "rosclaw-sandbox-mujoco" / "pyproject.toml").read_text()
     match = re.search(r'mujoco-menagerie>=([0-9.]+),<([0-9.]+)', pyproject)
     assert match, "pyproject 缺 menagerie pin"
     # 日历版本必须语义比较（'2026.10' < '2026.9.0' 字典序是坑）。

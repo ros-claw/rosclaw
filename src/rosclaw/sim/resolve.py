@@ -12,6 +12,15 @@ from __future__ import annotations
 from pathlib import Path
 
 
+def simulation_zoo_path() -> Path:
+    from rosclaw.sandbox.backends.registry import SandboxPluginError, load_mujoco_plugin
+
+    try:
+        return load_mujoco_plugin().model_zoo()
+    except SandboxPluginError as exc:
+        raise ValueError(f"{exc.code}: {exc}") from exc
+
+
 def resolve_mjcf_source(asset_ref: str | Path, *, task_root: Path | str) -> Path:
     """解析 MJCF 来源为绝对路径（zoo 名 → zoo/<name>/robot.mjcf.xml）。"""
     raw = str(asset_ref)
@@ -19,15 +28,13 @@ def resolve_mjcf_source(asset_ref: str | Path, *, task_root: Path | str) -> Path
         # 外部 URI 禁止（规格 §11/§39）：不报 PATH_ESCAPE，按"找不到"拒绝。
         raise ValueError(f"MODEL_NOT_FOUND: external URI not allowed: {raw!r}")
 
-    from rosclaw.runtime.eurdf_loader import _default_zoo_path
-
-    zoo_root = _default_zoo_path().resolve()
+    zoo_root = simulation_zoo_path().resolve()
     root = Path(task_root).resolve()
 
     candidate = Path(raw)
     if not candidate.is_absolute():
-        zoo_file = zoo_root / raw / "robot.mjcf.xml"
-        if zoo_file.is_file():
+        zoo_file = (zoo_root / raw / "robot.mjcf.xml").resolve()
+        if zoo_file.is_relative_to(zoo_root) and zoo_file.is_file():
             return zoo_file
         resolved = (root / candidate).resolve()
     else:
@@ -44,9 +51,7 @@ def resolve_mjcf_source(asset_ref: str | Path, *, task_root: Path | str) -> Path
 
 def source_kind_for(path: Path, *, task_root: Path | str) -> str:
     """判断已解析路径的来源类别（eurdf | task）。"""
-    from rosclaw.runtime.eurdf_loader import _default_zoo_path
-
-    zoo_root = _default_zoo_path().resolve()
+    zoo_root = simulation_zoo_path().resolve()
     resolved = path.resolve()
     if resolved == zoo_root or zoo_root in resolved.parents:
         return "eurdf"

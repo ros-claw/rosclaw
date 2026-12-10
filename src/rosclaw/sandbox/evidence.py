@@ -122,13 +122,16 @@ def verify_simulation_receipt(receipt: dict[str, Any]) -> SimulationEvidenceVeri
         report = _failed_report("SIMULATION_RECEIPT_CONTRACT_INVALID")
         return SimulationEvidenceVerification(False, report, tuple(dict.fromkeys(errors)))
 
-    from rosclaw.sandbox.backends.mujoco_cpu import MujocoCpuBackend
+    from rosclaw.sandbox.backends import create_trajectory_backend
+    from rosclaw.sandbox.backends.registry import SandboxPluginError
     from rosclaw.sandbox.sandbox_api import Sandbox
 
     sandbox: Sandbox | None = None
     try:
         sandbox = Sandbox.create(robot_id, world_id, "mujoco")
-        report = MujocoCpuBackend(sandbox).replay(receipt, strict=True)
+        report = create_trajectory_backend(sandbox).replay(receipt, strict=True)
+    except SandboxPluginError as exc:
+        report = _failed_report(exc.code)
     except Exception as exc:  # noqa: BLE001
         report = _failed_report(f"SIMULATION_REPLAY_FAILED:{type(exc).__name__}")
     finally:

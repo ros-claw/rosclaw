@@ -44,7 +44,7 @@ jobs:
           python-version: "3.12"
 
       - name: Install rosclaw + deps
-        run: uv pip install -e ".[dev,seekdb]" --system
+        run: uv pip install -e ".[dev,seekdb]" -e ./packages/rosclaw-sandbox-mujoco --system
 
       - name: Install pinned SeekDB 1.4.0 deb (SHA256-verified)
         run: sudo -n true 2>/dev/null; scripts/seekdb/install_1_4.sh
@@ -120,7 +120,7 @@ jobs:
 
       - name: Install rosclaw + pinned local-runtime bindings
         run: |
-          uv pip install -e ".[dev,seekdb]" --system
+          uv pip install -e ".[dev,seekdb]" -e ./packages/rosclaw-sandbox-mujoco --system
           uv pip install "seekdb==1.4.0.dev2" --system
 
       - name: Local-runtime E2E (real engine process, real socket)

@@ -60,17 +60,8 @@ native = [
     "agent-client-protocol>=0.12.0",
     "openai>=1.0.0",
 ]
-# Keep the qualified MuJoCo 3.13 series and its pinned model library for
-# simulation, rendering and system identification workflows.
-sim = [
-    "mujoco>=3.13.0,<3.14",
-    "mujoco-menagerie>=2026.9.0,<2026.10",
-    "imageio>=2.31",
-    "imageio-ffmpeg>=0.4",
-    "colorama>=0.4.6",
-    "tabulate>=0.9.0",
-    "scipy>=1.10",
-]
+# The simulation wheel is built and installed alongside the Core wheel.
+sim = ["rosclaw-sandbox-mujoco[render]==1.3.0"]
 # ROS 2 Python/message packages are supplied by the selected ROS distribution
 # (apt/rosdep), not PyPI. Keeping the marker extra allows install scripts to
 # express intent without making ``pip install rosclaw[all]`` unsatisfiable.
@@ -96,17 +87,7 @@ seekdb = [
     # Matrix source of truth: src/rosclaw/storage/seekdb_compat.py
     "pyseekdb==1.4.0.post1",
 ]
-gpu = [
-    "rosclaw[sim]",
-    # MJX GPU live 候选产出（MH24 G41/G42，ADR-0014 #8：GPU 只做探索
-    # 加速/候选产出，CPU strict replay 永远是权威验证面）。
-    # 2026-09-23 GB10 aarch64（CUDA 13.0 驱动）实测：jax 0.10.2
-    # cuda12 plugin 有官方 aarch64 wheel，mujoco-mjx 3.13.0 与 harness
-    # 的 mujoco 3.13.x pin 一致；jax_enable_x64=True 下与 CPU 权威面
-    # 1e-6 容差 SEMANTIC_AGREEMENT。
-    "jax[cuda12]==0.10.2",
-    "mujoco-mjx>=3.13,<3.14",
-]
+gpu = ["rosclaw-sandbox-mujoco[render,train]==1.3.0"]
 embedding = [
     # Qwen3 CrossEncoder prompt support landed in sentence-transformers 5.4.
     "sentence-transformers>=5.4,<6",
@@ -178,7 +159,6 @@ artifacts = ["**/_build_stamp.json"]
 allow-direct-references = true
 
 [tool.hatch.build.targets.wheel.force-include]
-"e-urdf-zoo" = "rosclaw/eurdf_zoo_data"
 "configs" = "rosclaw/rh56_data/configs"
 "worker_plugins/lerobot_policy_rosclaw_rh56/policies/rh56_reference_policy_v1" = "rosclaw/rh56_data/policies/rh56_reference_policy_v1"
 "benchmarks/memory" = "rosclaw/benchmarks/memory"

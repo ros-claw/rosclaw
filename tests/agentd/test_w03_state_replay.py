@@ -115,9 +115,9 @@ class TestFullStateRecording:
         """回归守卫：记录路径不得再出现按 nu 截断的 qpos/qvel。"""
         import inspect
 
-        from rosclaw.sandbox.backends import mujoco_cpu
+        from rosclaw_sandbox_mujoco import rollout
 
-        src = inspect.getsource(mujoco_cpu)
+        src = inspect.getsource(rollout)
         assert "data.qpos[:nu].copy()" not in src
         assert "data.qvel[:nu].copy()" not in src
 

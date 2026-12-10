@@ -18,18 +18,18 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 WORKDIR /opt/rosclaw
 
-# Install Python dependencies first for layer caching
-COPY pyproject.toml README.md ./
-RUN pip install --no-cache-dir -e ".[dev]"
-
-# Copy source code
+# Copy the projects and their build inputs.
+COPY pyproject.toml README.md LICENSE ./
+COPY scripts/ ./scripts/
+COPY packages/rosclaw-sandbox-mujoco/ ./packages/rosclaw-sandbox-mujoco/
+COPY e-urdf-zoo/ ./e-urdf-zoo/
 COPY src/ ./src/
 COPY tests/ ./tests/
 COPY docs/ ./docs/
 COPY bin/ ./bin/
 
 # Re-install after source code is present
-RUN pip install --no-cache-dir -e ".[dev]"
+RUN pip install --no-cache-dir -e ".[dev]" -e ./packages/rosclaw-sandbox-mujoco
 
 # Create runtime directories
 RUN mkdir -p /opt/rosclaw/practice_data /opt/rosclaw/rosclaw_data /opt/rosclaw/models

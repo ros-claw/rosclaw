@@ -138,6 +138,16 @@ def test_default_install_does_not_require_the_simulation_stack() -> None:
 
     path = Path(__file__).resolve().parents[2] / "pyproject.toml"
     project = tomllib.loads(path.read_text(encoding="utf-8"))["project"]
+    plugin_path = path.parent / "packages" / "rosclaw-sandbox-mujoco" / "pyproject.toml"
+    plugin = tomllib.loads(plugin_path.read_text(encoding="utf-8"))["project"]
     simulation = {"mujoco", "mujoco-menagerie", "imageio", "imageio-ffmpeg", "scipy"}
-    assert not simulation.intersection(Requirement(req).name for req in project["dependencies"])
-    assert simulation <= {Requirement(req).name for req in project["optional-dependencies"]["sim"]}
+    core_deps = {Requirement(req).name for req in project["dependencies"]}
+    assert not (simulation | {plugin["name"]}) & core_deps
+    assert project["optional-dependencies"]["sim"] == [
+        f"{plugin['name']}[render]=={project['version']}"
+    ]
+    assert plugin["version"] == project["version"]
+    headless = {Requirement(req).name for req in plugin["dependencies"]}
+    render = {Requirement(req).name for req in plugin["optional-dependencies"]["render"]}
+    assert headless & simulation == {"mujoco"}
+    assert simulation <= headless | render

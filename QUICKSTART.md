@@ -16,8 +16,9 @@ rosclaw explain latest
 ```
 
 When installing from this checkout instead of using the pinned installer,
-install the simulator explicitly with `python -m pip install '.[sim]'` in
-your virtual environment.
+install the simulator explicitly with
+`python -m pip install . ./packages/rosclaw-sandbox-mujoco` in your virtual
+environment.
 
 The receipt should show `Execution mode: SIMULATION`, `Final state: COMPLETED`,
 and `TASK_VERIFIED`. ROS is optional for this demo. To use a specific Git
@@ -95,7 +96,7 @@ PYTHONPATH=src pytest tests -q
 python3 -m venv .venv
 source .venv/bin/activate
 python3 -m pip install --upgrade pip wheel setuptools
-python3 -m pip install -e ".[dev]"
+python3 -m pip install -e ".[dev]" -e ./packages/rosclaw-sandbox-mujoco
 rosclaw firstboot --dev --workspace .rosclaw --profile offline --no-telemetry --yes
 rosclaw doctor --full
 ```

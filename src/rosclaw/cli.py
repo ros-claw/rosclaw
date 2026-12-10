@@ -5815,12 +5815,16 @@ def cmd_sandbox_replay(args: argparse.Namespace) -> int:
                 raise ValueError("receipt scenario is missing")
             robot_id = str(getattr(args, "robot", None) or scenario["robot_id"])
             world_id = str(getattr(args, "world", None) or scenario["world_id"])
-            from rosclaw.sandbox.backends import MujocoCpuBackend
+            from rosclaw.sandbox.backends import create_trajectory_backend
+            from rosclaw.sandbox.backends.registry import SandboxPluginError
             from rosclaw.sandbox.sandbox_api import Sandbox
 
             sandbox = Sandbox.create(robot_id, world_id, "mujoco")
             try:
-                report = MujocoCpuBackend(sandbox).replay(receipt, strict=True)
+                report = create_trajectory_backend(sandbox).replay(receipt, strict=True)
+            except SandboxPluginError as exc:
+                print(f"[ROSClaw] {exc.code}: {exc}", file=sys.stderr)
+                return 2
             finally:
                 sandbox.close()
         except (KeyError, json.JSONDecodeError, OSError, TypeError, ValueError) as exc:

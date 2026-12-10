@@ -197,7 +197,11 @@ class SandboxRuntimeAdapter(LifecycleMixin):
                     "valid_for_promotion": False,
                 }
 
-            from rosclaw.sandbox.backends import MujocoCpuBackend, RolloutRequest, ScenarioSpec
+            from rosclaw.sandbox.backends import (
+                RolloutRequest,
+                ScenarioSpec,
+                create_trajectory_backend,
+            )
             from rosclaw.sandbox.backends.fingerprints import file_hash
 
             model_hash = file_hash(self.model_path)
@@ -230,7 +234,7 @@ class SandboxRuntimeAdapter(LifecycleMixin):
                 seed=int(self._config.get("trajectory_seed", 0)),
                 metadata=scenario_metadata,
             )
-            backend = MujocoCpuBackend(self._sandbox_service)
+            backend = create_trajectory_backend(self._sandbox_service)
             artifact_dir = self._artifact_root / scenario_id
             receipt = backend.rollout(
                 RolloutRequest(
