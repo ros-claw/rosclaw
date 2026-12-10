@@ -6,22 +6,43 @@ import argparse
 import hashlib
 import json
 import os
+import platform
+import select
+import signal
 import stat
+import subprocess
+import sys
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from importlib.metadata import PackageNotFoundError
 from pathlib import Path
-from typing import Annotated, Literal
+from tempfile import TemporaryDirectory, TemporaryFile
+from threading import Event
+from time import monotonic
+from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator
 
 from rosclaw import __version__
 from rosclaw.contracts.common import canonical_json
+from rosclaw.sandbox.validation_worker import (
+    MAX_REQUEST_BYTES,
+    MAX_RESULT_BYTES,
+    MAX_WORKER_SECONDS,
+)
 
 Identifier = Annotated[
     str, StringConstraints(min_length=1, max_length=160, pattern=r"^[A-Za-z0-9][A-Za-z0-9_.:@/-]*$")
 ]
 Digest = Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{64}$")]
 Verdict = Literal["PASS", "FAIL", "UNKNOWN", "UNSUPPORTED", "ERROR", "TIMEOUT", "CANCELLED"]
+
+# Acceptance pins for the fixed Lean 4.19.0 Nat clamp property on Linux x86_64.
+_CLAMP_THEOREM_DIGEST = "57f5437c6f80166cf38dad76b508c9f56c0122b94b106d14c3a6dca013759f52"
+_CLAMP_ASSUMPTION_DIGEST = "0de85cc2295811fae67fcdcb381fd0135179fafb4cdce01b7c7ffc71c17f57d4"
+_LEAN_TOOLCHAIN_DIGEST = "f27e16229abe1cbb6a0bac90d394ed725716e8aad0fd0ad5f810db422b9191c2"
 
 
 class ValidationRequest(BaseModel):
@@ -62,18 +83,40 @@ class CheckResult:
     applicability: str | None = None
 
 
-def validate(request: ValidationRequest, artifact: Path) -> dict:
+class _WorkerResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True, allow_inf_nan=False)
+
+    request_digest: Digest
+    subject_digest: Digest
+    verdict: Verdict
+    reason: str = Field(min_length=1, max_length=2048)
+    details: dict
+    toolchain_digest: Digest | None
+    applicability: str | None = Field(min_length=1, max_length=4096)
+
+
+def validate(
+    request: ValidationRequest,
+    artifact: Path,
+    *,
+    timeout_s: float = 20,
+    cancel: Event | None = None,
+) -> dict:
+    """Check a local evidence snapshot with a bounded, optionally cancellable worker."""
+    if not 0 < timeout_s <= MAX_WORKER_SECONDS:
+        raise ValueError(f"Worker timeout must be within (0, {MAX_WORKER_SECONDS}] seconds")
     started_at = datetime.now(UTC)
-    request_digest = hashlib.sha256(canonical_json(request.model_dump()).encode()).hexdigest()
-    scope_domain, result = _check(request, artifact)
+    request_bytes = canonical_json(request.model_dump()).encode()
+    request_digest = hashlib.sha256(request_bytes).hexdigest()
+    domain, result = _check(request, artifact, request_bytes, request_digest, timeout_s, cancel)
     evidence = []
-    if scope_domain is not None:
+    if domain is not None:
         evidence.append(
             {
                 "scope_id": request.scope_id,
                 "evidence_id": f"{request.backend_id}-{request.subject_digest[:16]}",
                 "revision": request.backend_version,
-                "domain": scope_domain,
+                "domain": domain,
                 "digest_sha256": request.subject_digest,
                 "ref": artifact.absolute().as_uri(),
             }
@@ -111,15 +154,20 @@ def validate(request: ValidationRequest, artifact: Path) -> dict:
     }
 
 
-def _check(request: ValidationRequest, artifact: Path) -> tuple[str | None, CheckResult]:
+def _check(
+    request: ValidationRequest,
+    artifact: Path,
+    request_bytes: bytes,
+    request_digest: str,
+    timeout_s: float,
+    cancel: Event | None,
+) -> tuple[str | None, CheckResult]:
     if request.evidence_kind == "REPLAY_ANALYSIS":
-        from rosclaw.sandbox.replay_analysis import MAX_RECORDING_BYTES, PROPERTY, check_recording
+        from rosclaw.sandbox.replay_analysis import MAX_RECORDING_BYTES, PROPERTY
 
         backend = ("mcap", "1.0", PROPERTY, "REPLAY", MAX_RECORDING_BYTES)
-        checker = check_recording
     elif request.evidence_kind == "FORMAL_PROOF":
         backend = ("lean", "4.19.0", "control.nat_clamp.upper_bound", "FORMAL", 4096)
-        checker = _check_lean
     else:
         return None, CheckResult("UNSUPPORTED", "VALIDATION_KIND_UNSUPPORTED")
     backend_id, version, property_id, domain, size_limit = backend
@@ -127,13 +175,191 @@ def _check(request: ValidationRequest, artifact: Path) -> tuple[str | None, Chec
         return None, CheckResult("UNSUPPORTED", "VALIDATION_BACKEND_UNSUPPORTED")
     if request.property_ids != [property_id]:
         return None, CheckResult("UNSUPPORTED", "VALIDATION_PROPERTY_UNSUPPORTED")
+    if len(request_bytes) > MAX_REQUEST_BYTES:
+        return None, CheckResult("FAIL", "VALIDATION_REQUEST_TOO_LARGE")
+    if cancel is not None and cancel.is_set():
+        return None, CheckResult("CANCELLED", "VALIDATION_WORKER_CANCELLED")
     try:
         content = _read_regular_file(artifact, size_limit)
     except (OSError, ValueError):
         return None, CheckResult("FAIL", "VALIDATION_ARTIFACT_INVALID")
     if hashlib.sha256(content).hexdigest() != request.subject_digest:
         return None, CheckResult("FAIL", "SUBJECT_DIGEST_MISMATCH")
-    return domain, checker(content, request.details, request.assumption_digest)
+    outcome = _run_worker(request_bytes, content, domain, timeout_s, cancel)
+    if isinstance(outcome, CheckResult):
+        return domain, outcome
+    try:
+        result = _WorkerResponse.model_validate_json(outcome)
+    except (ValueError, RecursionError):
+        return domain, CheckResult("ERROR", "VALIDATION_WORKER_OUTPUT_INVALID")
+    if (result.request_digest, result.subject_digest) != (request_digest, request.subject_digest):
+        return domain, CheckResult("ERROR", "VALIDATION_WORKER_BINDING_MISMATCH")
+    if result.verdict == "PASS" and not _valid_pass(request, result):
+        return domain, CheckResult("ERROR", "VALIDATION_WORKER_OUTPUT_INVALID")
+    return domain, CheckResult(
+        result.verdict, result.reason, result.details, result.toolchain_digest, result.applicability
+    )
+
+
+def _valid_pass(request: ValidationRequest, result: _WorkerResponse) -> bool:
+    if result.toolchain_digest is None or result.applicability is None:
+        return False
+    if request.evidence_kind == "FORMAL_PROOF":
+        return _valid_proof_pass(request, result)
+
+    from rosclaw.sandbox.replay_analysis import ReplayWindow, recording_toolchain_digest
+
+    try:
+        window = ReplayWindow.model_validate(request.details)
+        expected = recording_toolchain_digest()
+    except (OSError, ValueError, PackageNotFoundError):
+        return False
+    count = result.details.get("event_count")
+    first = result.details.get("first_timestamp_ns")
+    last = result.details.get("last_timestamp_ns")
+    return (
+        result.reason == "RECORDED_OBSERVATIONS_FOUND"
+        and result.toolchain_digest == expected
+        and type(count) is int
+        and count > 0
+        and type(first) is int
+        and type(last) is int
+        and window.start_ns <= first <= last <= window.end_ns
+    )
+
+
+def _valid_proof_pass(request: ValidationRequest, result: _WorkerResponse) -> bool:
+    axioms = result.details.get("axioms")
+    transcript = result.details.get("checker_output")
+    if (
+        sys.platform != "linux"
+        or platform.machine() != "x86_64"
+        or result.reason != "FORMAL_PROOF_CHECKED"
+        or result.toolchain_digest != _LEAN_TOOLCHAIN_DIGEST
+        or request.assumption_digest != _CLAMP_ASSUMPTION_DIGEST
+        or request.details.get("theorem_digest") != _CLAMP_THEOREM_DIGEST
+        or result.details.get("theorem_digest") != _CLAMP_THEOREM_DIGEST
+        or axioms not in ([], ["propext"])
+        or not isinstance(transcript, str)
+    ):
+        return False
+    try:
+        audit = json.loads(transcript)
+    except (ValueError, RecursionError):
+        return False
+    expected = (
+        "'rosclaw_clamp_bound' depends on axioms: [propext]"
+        if axioms
+        else "'rosclaw_clamp_bound' does not depend on any axioms"
+    )
+    return (
+        isinstance(audit, dict)
+        and audit.get("severity") == "information"
+        and audit.get("data") == expected
+    )
+
+
+def _worker_argv() -> list[str]:
+    worker = Path(__file__).resolve().with_name("validation_worker.py")
+    return [sys.executable, "-I", "-B", str(worker)]
+
+
+def _run_worker(
+    request_bytes: bytes, content: bytes, domain: str, timeout_s: float, cancel: Event | None
+) -> bytes | CheckResult:
+    if not hasattr(os, "killpg") or not (hasattr(os, "waitid") or hasattr(select, "kqueue")):
+        return CheckResult("UNSUPPORTED", "VALIDATION_WORKER_ISOLATION_UNAVAILABLE")
+    deadline = monotonic() + timeout_s
+    try:
+        with TemporaryDirectory(prefix="rosclaw-check-") as work, TemporaryFile(dir=work) as output:
+            snapshot = Path(work) / "input"
+            with snapshot.open("wb") as source:
+                source.write(request_bytes)
+                source.write(b"\n")
+                source.write(content)
+            # Keep local toolchain configuration out of the replay process. The
+            # Lean plugin applies the actual namespace sandbox to the binary.
+            env = {"LC_ALL": "C", "HOME": work, "TMPDIR": work, "PATH": os.defpath}
+            if domain == "FORMAL" and (lean_home := os.environ.get("ROSCLAW_LEAN_HOME")):
+                env["ROSCLAW_LEAN_HOME"] = os.path.abspath(lean_home)
+            with snapshot.open("rb") as source:
+                process = subprocess.Popen(
+                    _worker_argv(),
+                    stdin=source,
+                    stdout=output,
+                    stderr=subprocess.DEVNULL,
+                    cwd=work,
+                    env=env,
+                    start_new_session=True,
+                    close_fds=True,
+                )
+                lifecycle = _wait_worker(process, deadline, cancel)
+            if lifecycle is not None:
+                return lifecycle
+            if (
+                process.returncode == -signal.SIGXFSZ
+                or os.fstat(output.fileno()).st_size > MAX_RESULT_BYTES
+            ):
+                return CheckResult("ERROR", "VALIDATION_WORKER_OUTPUT_INVALID")
+            if process.returncode != 0:
+                return CheckResult("ERROR", "VALIDATION_WORKER_FAILED")
+            output.seek(0)
+            data = output.read(MAX_RESULT_BYTES + 1)
+    except KeyboardInterrupt:
+        return CheckResult("CANCELLED", "VALIDATION_WORKER_CANCELLED")
+    except OSError:
+        return CheckResult("ERROR", "VALIDATION_WORKER_FAILED")
+    if len(data) > MAX_RESULT_BYTES:
+        return CheckResult("ERROR", "VALIDATION_WORKER_OUTPUT_INVALID")
+    return data
+
+
+def _wait_worker(
+    process: subprocess.Popen[bytes], deadline: float, cancel: Event | None
+) -> CheckResult | None:
+    cancellation = cancel if cancel is not None else Event()
+    try:
+        with _watch_worker_exit(process.pid) as exited:
+            while True:
+                if cancellation.is_set():
+                    return CheckResult("CANCELLED", "VALIDATION_WORKER_CANCELLED")
+                remaining = deadline - monotonic()
+                if remaining <= 0:
+                    return CheckResult("TIMEOUT", "VALIDATION_WORKER_TIMEOUT")
+                if exited():
+                    return None
+                cancellation.wait(min(remaining, 0.025))
+    finally:
+        # Keep the leader unreaped until signalling its group, so its PID
+        # cannot be reused between observing exit and cleaning up descendants.
+        with suppress(ProcessLookupError):
+            os.killpg(process.pid, signal.SIGKILL)
+        process.wait()
+
+
+@contextmanager
+def _watch_worker_exit(pid: int) -> Iterator[Callable[[], bool]]:
+    if hasattr(os, "waitid"):
+        yield lambda: os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is not None
+        return
+    # macOS only exposes waitid in Python 3.13 and later. kqueue lets older
+    # interpreters observe termination without reaping the process leader.
+    kqueue_api: Any = select  # The fallback is capability-checked before worker launch.
+    with kqueue_api.kqueue() as watcher:
+        event = kqueue_api.kevent(
+            pid,
+            filter=kqueue_api.KQ_FILTER_PROC,
+            flags=kqueue_api.KQ_EV_ADD | kqueue_api.KQ_EV_ONESHOT,
+            fflags=kqueue_api.KQ_NOTE_EXIT,
+        )
+        try:
+            watcher.control([event], 0, 0)
+        except ProcessLookupError:
+            # A fast exit can win the race with registration. The caller
+            # still owns the unreaped child and will check its exit status.
+            yield lambda: True
+        else:
+            yield lambda: bool(watcher.control(None, 1, 0))
 
 
 def _check_lean(content: bytes, details: dict, assumption_digest: str) -> CheckResult:
@@ -169,7 +395,9 @@ def dispatch_validation_argv(argv: list[str]) -> int:
     parser.add_argument("artifact", type=Path)
     args = parser.parse_args(argv)
     try:
-        request = ValidationRequest.model_validate_json(_read_regular_file(args.request, 65536))
+        request = ValidationRequest.model_validate_json(
+            _read_regular_file(args.request, MAX_REQUEST_BYTES)
+        )
     except (OSError, ValueError) as exc:
         print(json.dumps({"error": "VALIDATION_REQUEST_INVALID", "message": str(exc)}))
         return 2

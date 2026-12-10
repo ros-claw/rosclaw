@@ -236,7 +236,12 @@ def check_recording(content: bytes, details: dict, _assumption_digest: str) -> C
         ZstdError,
     ):
         return CheckResult("FAIL", "RECORDING_INVALID")
-    toolchain_digest = hashlib.sha256(
+    return CheckResult(verdict, reason, observations, recording_toolchain_digest(), APPLICABILITY)
+
+
+def recording_toolchain_digest() -> str:
+    """Identify the exact local replay checker and its installed parser versions."""
+    return hashlib.sha256(
         canonical_json(
             {
                 "rosclaw": __version__,
@@ -246,7 +251,6 @@ def check_recording(content: bytes, details: dict, _assumption_digest: str) -> C
             }
         ).encode()
     ).hexdigest()
-    return CheckResult(verdict, reason, observations, toolchain_digest, APPLICABILITY)
 
 
 def _scan_recording(stream: BinaryIO, window: ReplayWindow) -> tuple[Verdict, str, dict]:
