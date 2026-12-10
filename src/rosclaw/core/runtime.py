@@ -57,24 +57,6 @@ def _seekdb_http_url_from_env() -> str | None:
     return None
 
 
-# Provider layer imports (lazy to avoid hard deps)
-ProviderRegistry: Any = None
-CapabilityRouter: Any = None
-ProviderRequest: Any = None
-GuardPipeline: Any = None
-SchemaGuard: Any = None
-ActionGuard: Any = None
-
-try:
-    from rosclaw.provider.core.registry import ProviderRegistry
-    from rosclaw.provider.core.router import CapabilityRouter
-    from rosclaw.provider.guard.action_guard import ActionGuard
-    from rosclaw.provider.guard.pipeline import GuardPipeline
-    from rosclaw.provider.guard.schema_guard import SchemaGuard
-except ImportError:
-    pass
-
-
 @dataclass
 class RuntimeConfig:
     """Configuration for ROSClaw Runtime."""
@@ -338,7 +320,9 @@ class Runtime(LifecycleMixin):
         if self.config.enable_data_plane:
             self._data_plane = self._create_data_plane(workspace_home)
         data_plane = self._data_plane or SimpleNamespace(
-            structured_store=None, memory_retrieval=None, memory_projection=None,
+            structured_store=None,
+            memory_retrieval=None,
+            memory_projection=None,
             practice_sink=None,
         )
 
@@ -828,8 +812,14 @@ class Runtime(LifecycleMixin):
                 logger.info(f"Darwin module not available: {e}")
 
         # Initialize Provider Layer (Capability Router + Guard)
-        if self.config.enable_provider and ProviderRegistry is not None:
+        if self.config.enable_provider:
             try:
+                from rosclaw.provider.core.registry import ProviderRegistry
+                from rosclaw.provider.core.router import CapabilityRouter
+                from rosclaw.provider.guard.action_guard import ActionGuard
+                from rosclaw.provider.guard.pipeline import GuardPipeline
+                from rosclaw.provider.guard.schema_guard import SchemaGuard
+
                 self._provider_registry = ProviderRegistry(event_bus=self.event_bus)
                 self._guard_pipeline = GuardPipeline()
                 self._guard_pipeline.add(SchemaGuard())
@@ -2602,13 +2592,11 @@ class Runtime(LifecycleMixin):
                 result["grounding_evidence_refs"] = evidence_refs
             return result
 
-        # Lazy init: if provider layer is importable but not initialized, set it up now
-        if (
-            self._capability_router is None
-            and ProviderRegistry is not None
-            and CapabilityRouter is not None
-        ):
+        if self.config.enable_provider and self._capability_router is None:
             try:
+                from rosclaw.provider.core.registry import ProviderRegistry
+                from rosclaw.provider.core.router import CapabilityRouter
+
                 self._provider_registry = ProviderRegistry(event_bus=self.event_bus)
                 self._capability_router = CapabilityRouter(
                     self._provider_registry, tracer=self._tracer

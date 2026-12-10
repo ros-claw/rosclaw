@@ -464,11 +464,9 @@ class TestRuntimeInitializeDisabledModules:
 
 
 class TestRuntimeInitializeImportErrors:
-    @patch("rosclaw.core.runtime.ProviderRegistry", None)
-    @patch("rosclaw.core.runtime.CapabilityRouter", None)
-    @patch("rosclaw.core.runtime.GuardPipeline", None)
-    def test_provider_import_error_at_module_level(self):
-        """ProviderRegistry etc. are None at module level when import fails."""
+    @patch.dict("sys.modules", {"rosclaw.provider.core.registry": None})
+    def test_provider_import_error(self):
+        """A missing optional provider layer leaves the other Runtime modules available."""
         cfg = RuntimeConfig(
             enable_firewall=False,
             enable_memory=False,
@@ -485,7 +483,7 @@ class TestRuntimeInitializeImportErrors:
         assert rt._capability_router is None
         assert rt._guard_pipeline is None
 
-    @patch("rosclaw.core.runtime.ProviderRegistry", side_effect=ImportError)
+    @patch("rosclaw.provider.core.registry.ProviderRegistry", side_effect=ImportError)
     def test_provider_registry_raises_on_instantiation(self, _mock_reg):
         """ProviderRegistry class exists but instantiation raises."""
         cfg = RuntimeConfig(
@@ -503,11 +501,11 @@ class TestRuntimeInitializeImportErrors:
         # Provider layer catches broad Exception, logs, continues
         assert rt._provider_registry is None
 
-    @patch("rosclaw.core.runtime.ProviderRegistry")
-    @patch("rosclaw.core.runtime.CapabilityRouter")
-    @patch("rosclaw.core.runtime.GuardPipeline")
-    @patch("rosclaw.core.runtime.SchemaGuard")
-    @patch("rosclaw.core.runtime.ActionGuard")
+    @patch("rosclaw.provider.core.registry.ProviderRegistry")
+    @patch("rosclaw.provider.core.router.CapabilityRouter")
+    @patch("rosclaw.provider.guard.pipeline.GuardPipeline")
+    @patch("rosclaw.provider.guard.schema_guard.SchemaGuard")
+    @patch("rosclaw.provider.guard.action_guard.ActionGuard")
     def test_provider_builtin_registration_raises(
         self, _mock_ag, _mock_sg, mock_gp, mock_cr, mock_pr
     ):
@@ -536,11 +534,11 @@ class TestRuntimeInitializeImportErrors:
         rt.initialize()
         rt._register_builtin_providers.assert_called_once()
 
-    @patch("rosclaw.core.runtime.ProviderRegistry")
-    @patch("rosclaw.core.runtime.CapabilityRouter")
-    @patch("rosclaw.core.runtime.GuardPipeline")
-    @patch("rosclaw.core.runtime.SchemaGuard")
-    @patch("rosclaw.core.runtime.ActionGuard")
+    @patch("rosclaw.provider.core.registry.ProviderRegistry")
+    @patch("rosclaw.provider.core.router.CapabilityRouter")
+    @patch("rosclaw.provider.guard.pipeline.GuardPipeline")
+    @patch("rosclaw.provider.guard.schema_guard.SchemaGuard")
+    @patch("rosclaw.provider.guard.action_guard.ActionGuard")
     def test_provider_robot_capability_registration_raises(
         self, _mock_ag, _mock_sg, mock_gp, mock_cr, mock_pr
     ):
@@ -568,11 +566,11 @@ class TestRuntimeInitializeImportErrors:
         rt.initialize()
         rt._register_robot_capabilities.assert_called_once()
 
-    @patch("rosclaw.core.runtime.ProviderRegistry")
-    @patch("rosclaw.core.runtime.CapabilityRouter")
-    @patch("rosclaw.core.runtime.GuardPipeline")
-    @patch("rosclaw.core.runtime.SchemaGuard")
-    @patch("rosclaw.core.runtime.ActionGuard")
+    @patch("rosclaw.provider.core.registry.ProviderRegistry")
+    @patch("rosclaw.provider.core.router.CapabilityRouter")
+    @patch("rosclaw.provider.guard.pipeline.GuardPipeline")
+    @patch("rosclaw.provider.guard.schema_guard.SchemaGuard")
+    @patch("rosclaw.provider.guard.action_guard.ActionGuard")
     def test_provider_external_loading_raises(self, _mock_ag, _mock_sg, mock_gp, mock_cr, mock_pr):
         cfg = RuntimeConfig(
             enable_firewall=False,
@@ -596,11 +594,11 @@ class TestRuntimeInitializeImportErrors:
         rt.initialize()
         rt._load_external_providers.assert_called_once()
 
-    @patch("rosclaw.core.runtime.ProviderRegistry")
-    @patch("rosclaw.core.runtime.CapabilityRouter")
-    @patch("rosclaw.core.runtime.GuardPipeline")
-    @patch("rosclaw.core.runtime.SchemaGuard")
-    @patch("rosclaw.core.runtime.ActionGuard")
+    @patch("rosclaw.provider.core.registry.ProviderRegistry")
+    @patch("rosclaw.provider.core.router.CapabilityRouter")
+    @patch("rosclaw.provider.guard.pipeline.GuardPipeline")
+    @patch("rosclaw.provider.guard.schema_guard.SchemaGuard")
+    @patch("rosclaw.provider.guard.action_guard.ActionGuard")
     def test_provider_layer_setup_success(self, _mock_ag, _mock_sg, mock_gp, mock_cr, mock_pr):
         cfg = RuntimeConfig(
             enable_firewall=False,
@@ -1532,8 +1530,6 @@ class TestMemoryProxy:
 
 
 class TestCapabilityInvoke:
-    @patch("rosclaw.core.runtime.ProviderRegistry", None)
-    @patch("rosclaw.core.runtime.CapabilityRouter", None)
     def test_capability_invoke_router_exception(self, fresh_runtime):
         rt = fresh_runtime
         rt.initialize()
@@ -1545,8 +1541,6 @@ class TestCapabilityInvoke:
         assert result["status"] == "error"
         assert "invoke fail" in result["error"]
 
-    @patch("rosclaw.core.runtime.ProviderRegistry", None)
-    @patch("rosclaw.core.runtime.CapabilityRouter", None)
     def test_capability_invoke_know_precheck(self, fresh_runtime):
         rt = fresh_runtime
         rt.initialize()
@@ -1563,8 +1557,6 @@ class TestCapabilityInvoke:
         # Still falls back since no router
         assert result["status"] == "ok"
 
-    @patch("rosclaw.core.runtime.ProviderRegistry", None)
-    @patch("rosclaw.core.runtime.CapabilityRouter", None)
     def test_capability_invoke_know_precheck_raises(self, fresh_runtime):
         rt = fresh_runtime
         rt.initialize()
@@ -2256,9 +2248,7 @@ class TestHowInitialization:
         # the data plane first) -> no store anywhere, How must skip.
         with (
             patch("rosclaw.memory.interface.MemoryInterface") as mock_mem_cls,
-            patch.object(
-                Runtime, "_create_data_plane", return_value=DataPlaneContext()
-            ),
+            patch.object(Runtime, "_create_data_plane", return_value=DataPlaneContext()),
         ):
             mock_mem = MagicMock()
             mock_mem.seekdb_client = None
@@ -2322,9 +2312,7 @@ class TestKnowledgeInitialization:
             patch("rosclaw.memory.interface.MemoryInterface") as mock_mem_cls,
             patch("rosclaw.knowledge.legacy.interface.KnowledgeInterface") as mock_know_cls,
             patch("rosclaw.knowledge.legacy.storage.seed_knowledge_graph") as mock_seed,
-            patch.object(
-                Runtime, "_create_data_plane", return_value=DataPlaneContext()
-            ),
+            patch.object(Runtime, "_create_data_plane", return_value=DataPlaneContext()),
         ):
             mock_mem = MagicMock()
             mock_mem.seekdb_client = None

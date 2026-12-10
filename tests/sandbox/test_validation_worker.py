@@ -5,12 +5,17 @@ import json
 import os
 import select
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from threading import Event, Thread
 from time import monotonic, sleep
 
 import pytest
 
+from rosclaw.daemon.cli import build_daemon_runtime
+from rosclaw.daemon.client import DaemonClient
+from rosclaw.daemon.server import RosclawDaemon
+from rosclaw.daemon.service import DaemonControlPlane
 from rosclaw.sandbox import validation
 from rosclaw.sandbox.replay_analysis import recording_toolchain_digest
 
@@ -101,6 +106,52 @@ def test_worker_cancellation_reaps_the_process(monkeypatch, replay_request, tmp_
         sleep(0.01)
     else:
         pytest.fail("Worker descendant was still running after cancellation")
+
+
+def test_daemon_stop_reaches_driver_during_validation(monkeypatch, replay_request, tmp_path):
+    monkeypatch.setenv("ROSCLAW_HOME", str(tmp_path / "home"))
+    runtime = build_daemon_runtime("verification-boundary-fixture")
+    touching_driver = Event()
+
+    class StopDriver:
+        def emergency_stop(self):
+            touching_driver.set()
+            return {"acknowledged": True, "physical_stop_observed": False}
+
+    runtime.register_driver("test-stop", StopDriver())
+    daemon = RosclawDaemon(
+        service=DaemonControlPlane(runtime=runtime), socket_path=tmp_path / "control.sock"
+    )
+    worker_ready = tmp_path / "worker-ready"
+    _command(
+        monkeypatch,
+        "import time; from pathlib import Path; "
+        f"Path({str(worker_ready)!r}).touch(); time.sleep(30)",
+    )
+    cancel = Event()
+    try:
+        daemon.start()
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            result = pool.submit(validation.validate, *replay_request, cancel=cancel, timeout_s=10)
+            try:
+                deadline = monotonic() + 4
+                while not worker_ready.is_file() and monotonic() < deadline:
+                    sleep(0.01)
+                assert worker_ready.is_file()
+                client = DaemonClient(socket_path=daemon.socket_path)
+                assert runtime.sandbox is None
+                receipt = client.emergency_stop("isolated validation fixture")
+                assert touching_driver.is_set()
+                assert receipt["driver_acknowledged"] is True
+                assert receipt["physical_stop_observed"] is False
+                assert not result.done()
+                assert client.get_runtime_status()["hardware_actions_executed"] == 0
+            finally:
+                cancel.set()
+            assert result.result(timeout=2)["verdict"] == "CANCELLED"
+    finally:
+        daemon.stop()
+        runtime.stop()
 
 
 def test_replay_worker_drops_ambient_configuration(monkeypatch, replay_request):
