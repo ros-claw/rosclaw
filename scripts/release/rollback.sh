@@ -1,9 +1,6 @@
 #!/usr/bin/env bash
 # PR-12 + 二次复核 R6：完整回滚——把 current 切回 previous。
-# R6：回滚目标必须重新通过签名 + 全量 hash 校验（被篡改的 previous
-# 不得成为回滚目标）。签名公钥：优先包外锚（与 install 同一查找
-# 顺序），找不到时退回目标包内公钥——previous 是当初用锚验证过
-# 才安装进来的，这里以 hash 完整性为主防线并如实标记。
+# Verify the previous bundle against the same external trust anchors as install.
 set -euo pipefail
 
 PREFIX="${ROSCLAW_PREFIX:-$HOME/.local/share/rosclaw}"
@@ -16,14 +13,10 @@ PREVIOUS="$PREFIX/previous"
 
 TRUSTED_KEY=""
 for candidate in "${ROSCLAW_RELEASE_KEY:-}" /etc/rosclaw/release-pub.pem \
-                 "$HOME/.rosclaw/release-keys/release-pub.pem" \
-                 "$PREVIOUS/bundle-signing-public.pem"; do
+                 "$HOME/.rosclaw/release-keys/release-pub.pem"; do
   [ -n "$candidate" ] && [ -f "$candidate" ] && { TRUSTED_KEY="$candidate"; break; }
 done
-[ -n "$TRUSTED_KEY" ] || { echo "无可用的验签公钥，拒绝回滚。" >&2; exit 2; }
-case "$TRUSTED_KEY" in
-  "$PREVIOUS"*) echo "WARN: 使用 previous 包内公钥验签（无包外锚）——以 hash 完整性为主防线。" >&2 ;;
-esac
+[ -n "$TRUSTED_KEY" ] || { echo "Rollback requires an external ROSClaw release key." >&2; exit 2; }
 
 openssl dgst -sha256 -verify "$TRUSTED_KEY" \
   -signature "$PREVIOUS/manifest.sig" "$PREVIOUS/manifest.json" \

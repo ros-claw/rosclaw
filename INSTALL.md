@@ -124,6 +124,26 @@ exported source tree. The bundle records the same commit as the installed Core
 wheel diagnostic. Verify releases with an out-of-band public key from the
 release owner.
 
+Before upgrading a configured robot, use the site's stop procedure and verify
+the stopped state. Stop the ROSClaw services and save the old installer or
+wheel, signed Pack and adapter, instance configuration, ledger with its key and
+anchor, and matching database and Practice snapshots. Preserve new receipts
+and recordings before restoring a previous data snapshot. Keep those facts in
+separate archives for read-only recovery. On restart, verify the daemon is
+disarmed and reconcile receipts by their original action IDs before an operator
+authorizes new work.
+
+For a signed bundle installation, run the rollback script with the installed
+prefix and the same external trust anchor used to install it. It switches the
+installed software to `previous`. Restore data and robot configuration
+separately using the snapshots that match that version.
+
+```bash
+export ROSCLAW_PREFIX=/path/to/install
+export ROSCLAW_RELEASE_KEY=/path/to/release-public.pem
+"$ROSCLAW_PREFIX/current/rollback.sh"
+```
+
 ## Developer Install from Source
 
 If you want to modify ROSClaw itself, clone the repository and use the developer bootstrap.
