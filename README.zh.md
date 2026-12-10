@@ -80,6 +80,8 @@ rosclaw explain latest
 rosclaw migrate export-native-sessions --output ./rosclaw-native-transcripts.zip
 ```
 
+增加 `--include-missions` 可将旧 SQLite 任务库的已提交版本一并归档。归档可供查看和备份，旧审批不会恢复为有效授权。
+
 ## ROSClaw 是什么？
 
 ROSClaw 是**面向具身智能体的 Physical AI Runtime**：连接智能与物理世界的双向运行时。它向下把意图变成受控行动，向上把经过验证的实践变成可复用经验。外部 Agent 管理模型与对话，ROSClaw 提供机器人能力发现、执行和证据。

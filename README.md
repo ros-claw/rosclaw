@@ -92,6 +92,10 @@ Stop the legacy Native session writer, then export the transcripts before upgrad
 rosclaw migrate export-native-sessions --output ./rosclaw-native-transcripts.zip
 ```
 
+Add `--include-missions` to capture the committed legacy SQLite mission
+database in the same private archive. The archive is for inspection or
+backup and carries no active authorization.
+
 ## What is ROSClaw?
 
 ROSClaw is the **Physical AI Runtime for Embodied Agents**: a bidirectional
