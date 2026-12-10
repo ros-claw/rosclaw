@@ -5,6 +5,7 @@ import os
 import signal
 import subprocess
 import sys
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
@@ -16,8 +17,11 @@ import pytest
 import yaml
 
 from rosclaw.core.runtime import Runtime, RuntimeConfig
+from rosclaw.daemon.client import DaemonClient, DaemonRequestError
+from rosclaw.daemon.ledger import DaemonLedger
 from rosclaw.daemon.permits import ExecutionPermit, PermitAuthority, action_intent_hash
 from rosclaw.daemon.protocol import PeerCredentials
+from rosclaw.daemon.server import RosclawDaemon
 from rosclaw.daemon.service import DaemonControlPlane
 from rosclaw.kernel import (
     ActionEnvelope,
@@ -1229,10 +1233,9 @@ time.sleep(5)
     assert result.errors[0]["code"] == "EMERGENCY_STOP_LATCHED"
 
 
-def test_signed_limo_pack_runs_tone_through_daemon_permit_and_receipt(
-    tmp_path, monkeypatch
-) -> None:
-    home = tmp_path / "limo-tone-home"
+@pytest.fixture
+def signed_limo_runtime(tmp_path):
+    home = tmp_path / "limo-home"
     RobotPackStore(home).install("limo")
     adapter_source = home / "mcp"
     workers = adapter_source / "worker"
@@ -1266,6 +1269,30 @@ def test_signed_limo_pack_runs_tone_through_daemon_permit_and_receipt(
         allow_offline=True,
         switch_active=True,
     )[0]
+    runtime = Runtime(
+        RuntimeConfig(
+            robot_id=instance.instance_id,
+            enable_firewall=False,
+            enable_memory=False,
+            enable_practice=False,
+            enable_skill_manager=False,
+            enable_knowledge=False,
+            enable_how=False,
+            enable_auto=False,
+            enable_provider=False,
+            enable_sense=False,
+            enable_event_persistence=False,
+            enable_tracing=False,
+        )
+    )
+    assert load_daemon_robot_pack(runtime, robot_id=instance.instance_id, home=home) is not None
+    return runtime, instance
+
+
+def test_signed_limo_pack_runs_tone_through_daemon_permit_and_receipt(
+    signed_limo_runtime, monkeypatch
+) -> None:
+    runtime, instance = signed_limo_runtime
     action = _limo_tone_action(instance)
     payload = {
         "protocol": "rosclaw.limo.worker.v1",
@@ -1296,23 +1323,6 @@ def test_signed_limo_pack_runs_tone_through_daemon_permit_and_receipt(
             returncode=0, stdout=__import__("json").dumps(payload), stderr=""
         ),
     )
-    runtime = Runtime(
-        RuntimeConfig(
-            robot_id=instance.instance_id,
-            enable_firewall=False,
-            enable_memory=False,
-            enable_practice=False,
-            enable_skill_manager=False,
-            enable_knowledge=False,
-            enable_how=False,
-            enable_auto=False,
-            enable_provider=False,
-            enable_sense=False,
-            enable_event_persistence=False,
-            enable_tracing=False,
-        )
-    )
-    assert load_daemon_robot_pack(runtime, robot_id=instance.instance_id, home=home) is not None
     peer = PeerCredentials(pid=os.getpid(), uid=os.geteuid(), gid=os.getegid())
     permits = PermitAuthority()
     permits.register(
@@ -1349,6 +1359,83 @@ def test_signed_limo_pack_runs_tone_through_daemon_permit_and_receipt(
     assert receipt["dispatch_result"]["operation"] == "PLAY_TONE"
     assert receipt["driver_ack"]["mixer_restored"] is True
     assert receipt["verification_result"]["acoustic_output_independently_observed"] is True
+
+
+def test_signed_limo_shadow_cancel_fences_claimed_action_and_same_id_retry(
+    signed_limo_runtime, tmp_path, monkeypatch
+) -> None:
+    runtime, instance = signed_limo_runtime
+    action = _limo_navigation_action(instance)
+    action.execution_mode = ExecutionMode.SHADOW
+    action.authorization = AuthorizationContext()
+    worker_claimed = threading.Event()
+    release_worker = threading.Event()
+    previewed = []
+    preview = LimoNavigationShadowExecutor.__call__
+
+    def record_preview(executor, envelope):
+        previewed.append(envelope.action_id)
+        return preview(executor, envelope)
+
+    monkeypatch.setattr(LimoNavigationShadowExecutor, "__call__", record_preview)
+    with DaemonLedger(tmp_path / "ledger.sqlite3", key_path=tmp_path / "ledger.key") as ledger:
+        service = DaemonControlPlane(runtime=runtime, ledger=ledger)
+        daemon = RosclawDaemon(service=service, socket_path=tmp_path / "limo.sock")
+        client = DaemonClient(socket_path=daemon.socket_path)
+        run_action = service._run_action
+
+        def pause_claimed_job(job):
+            if job.action.action_id == action.action_id:
+                worker_claimed.set()
+                assert release_worker.wait(10)
+            return run_action(job)
+
+        # Stall the scheduler after it claims the future and before _run_action
+        # starts. The release below lets that same scheduler attempt complete.
+        monkeypatch.setattr(service, "_run_action", pause_claimed_job)
+        daemon.start()
+        try:
+            pending = client.request_action(action)
+            assert pending["state"] == "QUEUED"
+            assert worker_claimed.wait(3)
+            future = service._jobs[action.action_id].future
+            assert future is not None and future.running()
+            cancelled = client.cancel_action(action.action_id)
+            assert cancelled["cancelled"] is True
+            receipt = cancelled["receipt"]
+            assert receipt["action_id"] == action.action_id
+            assert receipt["final_state"] == "CANCELLED"
+            assert receipt["errors"][0]["code"] == "ACTION_CANCELLED_BEFORE_DISPATCH"
+            assert receipt["dispatch_result"] == {}
+
+            assert client.request_action(action)["receipt"] == receipt
+            changed_payload = action.to_dict()
+            changed_payload["arguments"]["target_pose"] = {
+                **action.arguments["target_pose"],
+                "x": 0.5,
+            }
+            with pytest.raises(DaemonRequestError) as conflict:
+                client.request_action(changed_payload)
+            assert conflict.value.code == "ACTION_ID_CONFLICT"
+
+            release_worker.set()
+            assert future.result(timeout=3) == receipt
+            assert client.get_execution_receipt(action.action_id)["receipt"] == receipt
+            assert previewed == []
+            events = ledger.events(entity_kind="ACTION", entity_id=action.action_id)
+            assert [event.event_type for event in events] == ["ACTION_SUBMITTED", "ACTION_TERMINAL"]
+
+            control_id = "action-limo-shadow-control"
+            client.request_action(action.to_dict() | {"action_id": control_id})
+            control = client.wait_for_action(control_id, timeout_sec=3)["receipt"]
+            assert control["final_state"] == "COMPLETED"
+            assert control["dispatch_result"]["operation"] == "VALIDATE_NAVIGATION"
+            assert control["dispatch_result"]["hardware_dispatched"] is False
+            assert previewed == [control_id]
+            assert client.get_runtime_status()["hardware_actions_executed"] == 0
+        finally:
+            release_worker.set()
+            daemon.stop()
 
 
 def test_daemon_loader_registers_only_real_read_only_executor(installed_pack) -> None:
