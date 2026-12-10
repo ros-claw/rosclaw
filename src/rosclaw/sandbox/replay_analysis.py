@@ -7,6 +7,8 @@ import io
 import json
 import struct
 import zlib
+from collections import Counter
+from dataclasses import dataclass, field
 from importlib.metadata import version
 from pathlib import Path
 from typing import BinaryIO
@@ -15,6 +17,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from rosclaw import __version__
 from rosclaw.contracts.common import canonical_json
+from rosclaw.practice.schemas import CaptureId, CaptureInteger, PracticeCaptureMetadata
 from rosclaw.sandbox.validation import CheckResult, Verdict
 
 PROPERTY = "practice.observations.present"
@@ -22,22 +25,196 @@ APPLICABILITY = "Historical ROSClaw Practice observations in the requested time 
 MAX_RECORDING_BYTES = 64 * 1024 * 1024
 _MAX_CHUNK_BYTES = 16 * 1024 * 1024
 _MAX_EVENTS = 250_000
-_OBSERVATION_EVENTS = frozenset({"observation", "dds.joint_state", "dds.imu", "dds.foot_contact"})
+_REPORT_ROW_LIMIT = 32
+_REPORT_ROW_BYTES = 1024
+_OBSERVATION_EVENTS = frozenset(
+    {"observation", "dds.joint_state", "dds.imu", "dds.foot_contact", "camera.rgbd_frame"}
+)
+_CONTEXT_FIELDS = {
+    "source",
+    "body_id",
+    "stream_id",
+    "clock_id",
+    "clock_epoch",
+    "frame_id",
+    "tf_revision",
+    "calibration_revision",
+}
+
+
+class ReplayObservationMatch(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    stream_id: CaptureId
+    clock_id: CaptureId
+    clock_epoch: CaptureInteger
+    frame_id: CaptureId
+    body_id: CaptureId | None = None
+    tf_revision: CaptureId | None = None
+    calibration_revision: CaptureId | None = None
 
 
 class ReplayWindow(BaseModel):
+    """MCAP log-time window with optional exact observation context."""
+
     model_config = ConfigDict(extra="forbid", strict=True)
 
     robot_id: str = Field(min_length=1, max_length=160)
     practice_id: str = Field(min_length=1, max_length=160)
     start_ns: int = Field(ge=0, lt=2**64)
     end_ns: int = Field(ge=0, lt=2**64)
+    max_source_gap_ns: int | None = Field(default=None, gt=0, lt=2**64)
+    match: ReplayObservationMatch | None = None
 
     @model_validator(mode="after")
     def ordered(self) -> ReplayWindow:
         if self.end_ns < self.start_ns:
             raise ValueError("Replay time window is inverted")
         return self
+
+
+class _RecordedObservation(PracticeCaptureMetadata):
+    event_id: str
+    source: str | None = None
+    body_id: str | None = None
+
+    @property
+    def capture_clock_known(self) -> bool:
+        return self.clock_id is not None and self.clock_epoch is not None
+
+    @property
+    def capture_time_known(self) -> bool:
+        return self.capture_clock_known and self.source_timestamp_ns is not None
+
+
+@dataclass
+class _AlignmentReport:
+    """Report recorded context and discontinuities in file order."""
+
+    max_source_gap_ns: int | None
+    contexts: dict[tuple, dict] = field(default_factory=dict)
+    contexts_truncated: bool = False
+    diagnostics: list[dict] = field(default_factory=list)
+    diagnostic_counts: Counter[str] = field(default_factory=Counter)
+    previous: dict[tuple[str | None, str | None, str], _RecordedObservation] = field(
+        default_factory=dict
+    )
+    observation_count: int = 0
+    unknown_capture_time_count: int = 0
+    unknown_frame_count: int = 0
+    unknown_source_sequence_count: int = 0
+    unknown_sync_error_count: int = 0
+    max_recorded_sync_error_ns: int | None = None
+
+    def observe(self, current: _RecordedObservation) -> None:
+        self.observation_count += 1
+        self.unknown_capture_time_count += not current.capture_time_known
+        self.unknown_frame_count += not current.frame_id
+        self.unknown_source_sequence_count += current.source_sequence is None
+        if current.sync_error_ns is None:
+            self.unknown_sync_error_count += 1
+        else:
+            self.max_recorded_sync_error_ns = max(
+                self.max_recorded_sync_error_ns or 0, current.sync_error_ns
+            )
+
+        self._record_context(current)
+        if current.stream_id is not None:
+            stream = (current.body_id, current.source, current.stream_id)
+            previous = self.previous.get(stream)
+            self.previous[stream] = current
+            if previous is not None:
+                self._compare(previous, current)
+
+    def _record_context(self, current: _RecordedObservation) -> None:
+        context = current.model_dump(include=_CONTEXT_FIELDS)
+        key = tuple(context.values())
+        row = self.contexts.get(key)
+        if row is None:
+            if (
+                len(self.contexts) >= _REPORT_ROW_LIMIT
+                or len(json.dumps(context)) > _REPORT_ROW_BYTES
+            ):
+                self.contexts_truncated = True
+                return
+            row = {
+                **context,
+                "event_count": 0,
+                "first_source_timestamp_ns": None,
+                "last_source_timestamp_ns": None,
+            }
+            self.contexts[key] = row
+        row["event_count"] += 1
+        if current.capture_time_known:
+            if row["first_source_timestamp_ns"] is None:
+                row["first_source_timestamp_ns"] = current.source_timestamp_ns
+            row["last_source_timestamp_ns"] = current.source_timestamp_ns
+
+    def _compare(self, previous: _RecordedObservation, current: _RecordedObservation) -> None:
+        if not previous.capture_clock_known or not current.capture_clock_known:
+            return
+        if previous.clock_id != current.clock_id:
+            self._note("clock_id_changed", previous, current, previous_clock_id=previous.clock_id)
+            return
+        if previous.clock_epoch != current.clock_epoch:
+            self._note(
+                "clock_epoch_changed", previous, current, previous_clock_epoch=previous.clock_epoch
+            )
+            return
+        before_ns = previous.source_timestamp_ns
+        after_ns = current.source_timestamp_ns
+        if before_ns is not None and after_ns is not None:
+            duration = after_ns - before_ns
+            if duration < 0:
+                self._note("source_clock_regression", previous, current, duration_ns=duration)
+                return
+            if self.max_source_gap_ns is not None and duration > self.max_source_gap_ns:
+                self._note("source_time_gap", previous, current, duration_ns=duration)
+
+        before_seq = previous.source_sequence
+        after_seq = current.source_sequence
+        if before_seq is not None and after_seq is not None and after_seq > before_seq + 1:
+            self._note(
+                "source_sequence_gap",
+                previous,
+                current,
+                missing_sequence_count=after_seq - before_seq - 1,
+            )
+
+    def _note(
+        self, kind: str, previous: _RecordedObservation, current: _RecordedObservation, **details
+    ) -> None:
+        self.diagnostic_counts[kind] += 1
+        if len(self.diagnostics) >= _REPORT_ROW_LIMIT:
+            return
+        row = {
+            "kind": kind,
+            "stream_id": current.stream_id,
+            "clock_id": current.clock_id,
+            "clock_epoch": current.clock_epoch,
+            "before_event_id": previous.event_id,
+            "after_event_id": current.event_id,
+            **details,
+        }
+        if len(json.dumps(row)) <= _REPORT_ROW_BYTES:
+            self.diagnostics.append(row)
+
+    def report(self) -> dict:
+        return {
+            "status": "UNKNOWN",
+            "observation_count": self.observation_count,
+            "capture_contexts": list(self.contexts.values()),
+            "capture_contexts_truncated": self.contexts_truncated,
+            "max_source_gap_ns": self.max_source_gap_ns,
+            "unknown_capture_time_count": self.unknown_capture_time_count,
+            "unknown_frame_count": self.unknown_frame_count,
+            "unknown_source_sequence_count": self.unknown_source_sequence_count,
+            "unknown_sync_error_count": self.unknown_sync_error_count,
+            "max_recorded_sync_error_ns": self.max_recorded_sync_error_ns,
+            "diagnostics": self.diagnostics,
+            "diagnostic_counts": dict(self.diagnostic_counts),
+            "diagnostics_truncated": sum(self.diagnostic_counts.values()) > len(self.diagnostics),
+        }
 
 
 def check_recording(content: bytes, details: dict, _assumption_digest: str) -> CheckResult:
@@ -85,6 +262,8 @@ def _scan_recording(stream: BinaryIO, window: ReplayWindow) -> tuple[Verdict, st
     first = last = None
     previous_time = None
     event_ids: set[str] = set()
+    alignment = _AlignmentReport(window.max_source_gap_ns)
+    match = window.match.model_dump(exclude_none=True) if window.match else {}
     for record in records:
         if isinstance(record, Chunk):
             if record.uncompressed_size > _MAX_CHUNK_BYTES:
@@ -146,16 +325,29 @@ def _scan_recording(stream: BinaryIO, window: ReplayWindow) -> tuple[Verdict, st
                 if not isinstance(event_id, str) or not event_id or event_id in event_ids:
                     return "FAIL", "RECORDED_EVENT_ID_INVALID", {}
                 event_ids.add(event_id)
+                observation = _RecordedObservation.model_validate(event, strict=True)
+                alignment.observe(observation)
+                if match and (
+                    not observation.capture_time_known
+                    or any(getattr(observation, key) != expected for key, expected in match.items())
+                ):
+                    continue
                 first = item.log_time if first is None else first
                 last = item.log_time
                 events += 1
     if not any(_is_practice_channel(channel) for channel in channels.values()):
         return "UNSUPPORTED", "PRACTICE_EVENT_CHANNEL_MISSING", {}
-    return (
-        "PASS" if events else "FAIL",
-        "RECORDED_OBSERVATIONS_FOUND" if events else "RECORDED_OBSERVATIONS_MISSING",
-        {"event_count": events, "first_timestamp_ns": first, "last_timestamp_ns": last},
-    )
+    details = {
+        "event_count": events,
+        "first_timestamp_ns": first,
+        "last_timestamp_ns": last,
+        "alignment": alignment.report(),
+    }
+    if events:
+        return "PASS", "RECORDED_OBSERVATIONS_FOUND", details
+    if match and alignment.observation_count:
+        return "FAIL", "RECORDED_OBSERVATION_MATCH_MISSING", details
+    return "FAIL", "RECORDED_OBSERVATIONS_MISSING", details
 
 
 def _is_practice_channel(channel) -> bool:

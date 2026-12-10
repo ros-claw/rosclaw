@@ -63,13 +63,26 @@ def test_recorder_writes_events_jsonl_and_catalog(tmp_path):
             metadata={"trace_id": "prac_test_002"},
         )
     )
+    capture = {
+        "source_timestamp_ns": 0,
+        "received_timestamp_ns": 1710000000000000010,
+        "persisted_timestamp_ns": 1710000000000000011,
+        "source_sequence": 42,
+        "stream_id": "d405-color",
+        "clock_id": "d405-device",
+        "clock_epoch": 0,
+        "sync_error_ns": 5,
+        "frame_id": "d405_color_optical",
+        "tf_revision": "tf-v3",
+        "calibration_revision": "calibration-v2",
+    }
     bus.publish(
         RuntimeEvent(
             type="camera.rgbd_frame",
             source="realsense_camera",
             robot="realsense-d405",
             payload={"camera_id": "d405", "width": 640, "height": 480},
-            metadata={"trace_id": "prac_test_002"},
+            metadata={"trace_id": "prac_test_002", **capture},
         )
     )
     bus.publish(
@@ -106,6 +119,9 @@ def test_recorder_writes_events_jsonl_and_catalog(tmp_path):
     event_types = [json.loads(line)["event_type"] for line in lines]
     assert "camera.rgbd_frame" in event_types
     assert "provider.result" in event_types
+    camera_event = next(json.loads(line) for line in lines if "camera.rgbd_frame" in line)
+    assert {name: camera_event[name] for name in capture} == capture
+    assert camera_event["sequence_id"] != camera_event["source_sequence"]
 
     timeline_path = session_dir / "timeline.jsonl"
     # timeline.jsonl is deprecated; the canonical event stream is events.jsonl.

@@ -9,13 +9,15 @@ source-specific parsing.
 from __future__ import annotations
 
 from datetime import UTC, datetime
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, Field
 
 from rosclaw.practice.ids import generate_event_id
 
 SCHEMA_VERSION = "practice.event.v1"
+CaptureId = Annotated[str, Field(min_length=1, max_length=160)]
+CaptureInteger = Annotated[int, Field(strict=True, ge=0, lt=2**64)]
 
 
 def _utc_now_iso() -> str:
@@ -26,7 +28,28 @@ def _now_ns() -> int:
     return int(datetime.now(UTC).timestamp() * 1_000_000_000)
 
 
-class PracticeEventEnvelope(BaseModel):
+class PracticeCaptureMetadata(BaseModel):
+    """Optional producer evidence. Null fields have no recorded value.
+
+    Source time and sequence belong to a stream in a named clock and epoch.
+    The envelope timestamp and its recorder-assigned sequence are separate.
+    Receive and persist timestamps are UTC nanoseconds when explicitly recorded.
+    """
+
+    source_timestamp_ns: int | None = Field(default=None, ge=-(2**63), lt=2**64)
+    received_timestamp_ns: CaptureInteger | None = None
+    persisted_timestamp_ns: CaptureInteger | None = None
+    source_sequence: CaptureInteger | None = None
+    stream_id: CaptureId | None = None
+    clock_id: CaptureId | None = None
+    clock_epoch: CaptureInteger | None = None
+    sync_error_ns: CaptureInteger | None = None
+    frame_id: str | None = None
+    tf_revision: CaptureId | None = None
+    calibration_revision: CaptureId | None = None
+
+
+class PracticeEventEnvelope(PracticeCaptureMetadata):
     """Unified envelope for every event captured by rosclaw-practice.
 
     Large or binary payloads should be written to files and referenced via
@@ -61,14 +84,12 @@ class PracticeEventEnvelope(BaseModel):
 
     timestamp_ns: int = Field(default_factory=_now_ns)
     timestamp_utc: str = Field(default_factory=_utc_now_iso)
-    source_timestamp_ns: int | None = None
     sequence_id: int | None = None
 
     trace_id: str | None = None
     parent_event_id: str | None = None
     event_id: str = Field(default_factory=generate_event_id)
 
-    frame_id: str | None = None
     task_id: str | None = None
     skill_id: str | None = None
     action_id: str | None = None

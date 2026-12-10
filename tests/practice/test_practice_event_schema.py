@@ -32,6 +32,32 @@ def test_envelope_has_canonical_event_id():
     assert is_id_of_kind(env.event_id, "event")
 
 
+def test_legacy_envelope_leaves_capture_metadata_unknown():
+    env = PracticeEventEnvelope(
+        practice_id="prac_001",
+        robot_id="r1",
+        source="camera",
+        event_type="camera.rgbd_frame",
+        timestamp_ns=123,
+        sequence_id=4,
+    )
+    data = env.model_dump(mode="json")
+    for key in (
+        "source_timestamp_ns",
+        "received_timestamp_ns",
+        "persisted_timestamp_ns",
+        "source_sequence",
+        "stream_id",
+        "clock_id",
+        "clock_epoch",
+        "sync_error_ns",
+        "frame_id",
+        "tf_revision",
+        "calibration_revision",
+    ):
+        assert data[key] is None
+
+
 def test_envelope_optional_body_episode_policy_ids():
     env = PracticeEventEnvelope(
         practice_id="prac_001",

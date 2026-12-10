@@ -32,7 +32,12 @@ from rosclaw.practice.config import (
     resolve_data_root,
 )
 from rosclaw.practice.ids import generate_episode_id
-from rosclaw.practice.schemas import SCHEMA_VERSION, EpisodeSummaryPayload, PracticeEventEnvelope
+from rosclaw.practice.schemas import (
+    SCHEMA_VERSION,
+    EpisodeSummaryPayload,
+    PracticeCaptureMetadata,
+    PracticeEventEnvelope,
+)
 from rosclaw.practice.storage.catalog import PracticeCatalog
 from rosclaw.practice.storage.layout import PracticeLayout, generate_practice_id
 from rosclaw.practice.writers.jsonl_writer import JsonlWriter
@@ -871,10 +876,8 @@ class PracticeRecorder(RuntimeConsumer):
             event_type=event.type,
             timestamp_ns=ts_ns,
             timestamp_utc=ts_utc,
-            source_timestamp_ns=md.get("source_timestamp_ns"),
             trace_id=md.get("trace_id") or self._session.practice_id,
             parent_event_id=md.get("parent_event_id"),
-            frame_id=md.get("frame_id"),
             task_id=md.get("task_id") or self._session.task_id,
             skill_id=md.get("skill_id") or self._session.skill_id,
             action_id=md.get("action_id"),
@@ -882,6 +885,7 @@ class PracticeRecorder(RuntimeConsumer):
             payload_ref=md.get("payload_ref", {}),
             quality=md.get("quality", {}),
             tags=list(md.get("tags", [])),
+            **{field: md[field] for field in PracticeCaptureMetadata.model_fields if field in md},
         )
 
     @property
