@@ -7342,7 +7342,7 @@ def main() -> int:
         "infer", help="Infer from a provider manifest"
     )
     provider_infer_parser.add_argument(
-        "--type", required=True, help="Provider type (e.g., lerobot_policy)"
+        "--type", required=True, help="Provider type (lerobot_policy or physical_model)"
     )
     provider_infer_parser.add_argument(
         "--manifest", required=True, help="Path to provider.yaml manifest"
@@ -9065,6 +9065,10 @@ def main() -> int:
             elif args.provider_command == "infer":
                 if args.type == "lerobot_policy":
                     return _dispatch_lerobot_cli("cmd_provider_infer_lerobot", args)
+                if args.type == "physical_model":
+                    from rosclaw.provider.physical_model import cmd_provider_infer_physical_model
+
+                    return cmd_provider_infer_physical_model(args)
                 print(f"[ROSClaw] Unknown provider type for infer: {args.type}", file=sys.stderr)
                 return 1
             elif args.provider_command == "diagnose":
