@@ -668,12 +668,15 @@ jobs:
         run: |
           python - <<'PY'
           import glob
+          import json
+          import os
           import zipfile
 
           wheels = glob.glob("dist/rosclaw-*.whl")
           assert len(wheels) == 1, wheels
           with zipfile.ZipFile(wheels[0]) as wheel:
               names = set(wheel.namelist())
+              assert json.loads(wheel.read("rosclaw/_build_stamp.json")) == {"commit": os.environ["GITHUB_SHA"]}
           required = {
               "rosclaw/_build_stamp.json",
               "rosclaw/kernel/action_gateway.py",
@@ -729,12 +732,16 @@ jobs:
         run: |
           python - <<'PY'
           import glob
+          import json
+          import os
           import tarfile
 
           sdists = glob.glob("dist/rosclaw-*.tar.gz")
           assert len(sdists) == 1, sdists
           with tarfile.open(sdists[0]) as sdist:
               names = set(sdist.getnames())
+              (stamp,) = [n for n in names if n.endswith("/src/rosclaw/_build_stamp.json")]
+              assert json.load(sdist.extractfile(stamp)) == {"commit": os.environ["GITHUB_SHA"]}
           required_fragments = (
               "src/rosclaw/daemon/cli.py",
               "src/rosclaw/native_archive.py",

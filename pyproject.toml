@@ -159,6 +159,8 @@ allow-direct-references = true
 "worker_plugins/lerobot_policy_rosclaw_rh56/src/lerobot_policy_rosclaw_rh56" = "lerobot_policy_rosclaw_rh56"
 
 [tool.hatch.build.targets.sdist]
+# uv rebuilds the wheel from this archive, so it needs the same stamp.
+artifacts = ["**/_build_stamp.json"]
 include = [
     "/src",
     "/integrations/ros_probe",
