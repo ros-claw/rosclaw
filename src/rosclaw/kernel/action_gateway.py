@@ -30,6 +30,7 @@ if TYPE_CHECKING:
     from rosclaw.kernel.preflight_evidence import PreflightEvidenceGuard
 
 ActionExecutor = Callable[[ActionEnvelope], ActionExecutionResult]
+DispatchAdmission = Callable[[], tuple[ActionState, str, str] | None]
 
 
 class ActionGateway:
@@ -110,7 +111,12 @@ class ActionGateway:
                 return False
             return self._receipts.pop(action_id, None) is not None
 
-    def submit(self, action: ActionEnvelope) -> ExecutionReceipt:
+    def submit(
+        self,
+        action: ActionEnvelope,
+        *,
+        admit_dispatch: DispatchAdmission | None = None,
+    ) -> ExecutionReceipt:
         """Submit one action and return an idempotent evidence receipt."""
 
         owner = False
@@ -146,7 +152,7 @@ class ActionGateway:
 
         try:
             try:
-                receipt = self._execute(action)
+                receipt = self._execute(action, admit_dispatch)
             except Exception as exc:  # noqa: BLE001
                 receipt = self._failure_receipt(
                     action,
@@ -183,7 +189,11 @@ class ActionGateway:
         self._publish_receipt(receipt)
         return receipt
 
-    def _execute(self, action: ActionEnvelope) -> ExecutionReceipt:
+    def _execute(
+        self,
+        action: ActionEnvelope,
+        admit_dispatch: DispatchAdmission | None,
+    ) -> ExecutionReceipt:
         started_at = utc_now()
         trace_id = action.parent_trace_id or f"trace_{uuid.uuid4().hex[:24]}"
         transitions = [
@@ -396,6 +406,27 @@ class ActionGateway:
                     session_id=action.session_id,
                 ) as action_span:
                     action_span.set_input(self._action_command_summary(action))
+                    # Commit executor ownership after all potentially blocking
+                    # preflight and tracing setup. The daemon arbitrates this
+                    # handoff against cancellation under its scheduler lock.
+                    rejection = admit_dispatch() if admit_dispatch is not None else None
+                    if rejection is not None:
+                        state, code, message = rejection
+                        receipt = self._failure_receipt(
+                            action,
+                            state,
+                            code,
+                            message,
+                            trace_id=trace_id,
+                            started_at=started_at,
+                            transitions=transitions,
+                            resource_lease=lease_handle.lease.to_dict(),
+                        )
+                        action_span.set_output({"code": code, "command_sent": False})
+                        action_span.set_status("BLOCKED", message)
+                        span.set_output(receipt.to_dict())
+                        span.set_status("BLOCKED", message)
+                        return receipt
                     try:
                         result = executor(action)
                     except Exception as exc:  # noqa: BLE001

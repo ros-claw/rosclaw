@@ -925,7 +925,7 @@ def test_unexpected_executor_failure_produces_terminal_failure_receipt(
 ) -> None:
     client, runtime, _permits, _daemon = daemon_client
 
-    def fail(_action: ActionEnvelope) -> None:
+    def fail(_action: ActionEnvelope, *, admit_dispatch: Any = None) -> None:
         raise RuntimeError("executor implementation crashed")
 
     monkeypatch.setattr(runtime, "submit_action", fail)
@@ -1395,6 +1395,73 @@ def test_owner_cancel_reports_request_before_active_action_is_terminal(tmp_path:
     assert restored is not None
     assert restored.to_dict()["cancel_requested"] is True
     assert restored.to_dict()["final_state"] == "CANCELLED"
+
+
+def test_owner_cancel_during_real_preflight_never_dispatches(tmp_path: Path) -> None:
+    entered = threading.Event()
+    release = threading.Event()
+    dispatches = []
+    action = _real_action(action_id="action-cancel-preflight", approval_id="permit-preflight")
+    owner = PeerCredentials(pid=101, uid=os.geteuid(), gid=os.getegid())
+    outsider = PeerCredentials(pid=102, uid=owner.uid + 1, gid=owner.gid)
+    runtime = _runtime()
+
+    def execute(envelope: ActionEnvelope) -> ActionExecutionResult:
+        dispatches.append(envelope.action_id)
+        return ActionExecutionResult(
+            final_state=ActionState.COMPLETED,
+            evidence_level=EvidenceLevel.DRIVER_CONFIRMED,
+            dispatch_result={"accepted": True},
+        )
+
+    class HeldPreflight:
+        def check(self, envelope: ActionEnvelope) -> dict:
+            assert envelope.action_id == action.action_id
+            entered.set()
+            assert release.wait(3)
+            return {}
+
+    runtime.action_gateway.register_executor(action.capability_id, ExecutionMode.REAL, execute)
+    runtime.action_gateway.require_preflight_evidence(action.capability_id, HeldPreflight())
+    with DaemonLedger(tmp_path / "ledger.sqlite3", key_path=tmp_path / "ledger.key") as ledger:
+        permits = PermitAuthority(ledger=ledger)
+        permits.register(
+            ExecutionPermit(
+                permit_id="permit-preflight",
+                principal_id="operator-1",
+                peer_uid=owner.uid,
+                body_id=action.body_id,
+                body_snapshot_hash=action.body_snapshot_hash,
+                capabilities=(action.capability_id,),
+                action_intent_hash=action_intent_hash(action),
+                expires_at=datetime.now(UTC) + timedelta(minutes=1),
+            )
+        )
+        service = DaemonControlPlane(runtime=runtime, permits=permits, ledger=ledger)
+        service.start()
+        try:
+            service.arm_runtime("test preflight", owner)
+            service.request_action(action, owner)
+            assert entered.wait(2)
+            with pytest.raises(ControlPlaneError) as denied:
+                service.cancel_action(action.action_id, outsider)
+            assert denied.value.code == "ACTION_OWNERSHIP_MISMATCH"
+            pending = service.cancel_action(action.action_id, owner)
+            assert pending.get("cancel_requested") is True
+            assert pending["physical_stop_observed"] is False
+            assert service.cancel_action(action.action_id, owner) == pending
+            release.set()
+            receipt = service._jobs[action.action_id].future.result(timeout=3)
+            assert receipt["final_state"] == "CANCELLED"
+            assert receipt["errors"][0]["code"] == "ACTION_CANCELLED_BEFORE_DISPATCH"
+            assert receipt["dispatch_result"] == {}
+            assert dispatches == []
+            assert service.request_action(action, owner)["receipt"] == receipt
+            assert service._load_persisted_job(action.action_id).receipt == receipt
+            assert service.get_runtime_status(owner)["emergency_stop_latched"] is False
+        finally:
+            release.set()
+            service.close()
 
 
 def test_real_action_history_fails_closed_instead_of_reusing_action_ids(

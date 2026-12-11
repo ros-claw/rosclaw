@@ -9,6 +9,13 @@ import pytest
 from rosclaw.daemon.client import DaemonClient, DaemonRequestError, DaemonUnavailableError
 from rosclaw.daemon.server import RosclawDaemon
 from rosclaw.daemon.service import ControlPlaneError, DaemonControlPlane
+from rosclaw.kernel import (
+    ActionExecutionResult,
+    ActionGateway,
+    ActionState,
+    EvidenceLevel,
+    ExecutionMode,
+)
 from rosclaw.mcp.adapters.runtime_client import RuntimeClient
 from rosclaw.mcp.schemas.common import MCPError
 
@@ -18,11 +25,18 @@ def boundary(tmp_path, monkeypatch):
     monkeypatch.delenv("ROSCLAW_AGENT_SESSION", raising=False)
     dispatched = []
 
-    def submit(action):
+    def execute(action):
         dispatched.append(action.action_id)
-        return {"action_id": action.action_id, "final_state": "COMPLETED"}
+        return ActionExecutionResult(
+            final_state=ActionState.COMPLETED,
+            evidence_level=EvidenceLevel.TASK_VERIFIED,
+        )
 
-    runtime = SimpleNamespace(submit_action=submit, stop=lambda: None)
+    gateway = ActionGateway()
+    gateway.register_executor(_ACTION["capability_id"], ExecutionMode.SHADOW, execute)
+    runtime = SimpleNamespace(
+        submit_action=gateway.submit, action_gateway=gateway, stop=lambda: None
+    )
     service = DaemonControlPlane(runtime=runtime)
     socket_path = tmp_path / "d.sock"
     daemon = RosclawDaemon(service=service, socket_path=socket_path)
@@ -95,7 +109,9 @@ async def test_terminal_action_preserves_existing_same_scope_session(boundary):
     assert client.get_session(action_id)["session"]["state"] == "ACTIVE"
 
 
-async def test_legacy_daemon_rejects_owned_admission_before_creating_a_session(boundary, monkeypatch):
+async def test_legacy_daemon_rejects_owned_admission_before_creating_a_session(
+    boundary, monkeypatch
+):
     facade, client, _service, dispatched = boundary
     original = client.call
     attempted = []

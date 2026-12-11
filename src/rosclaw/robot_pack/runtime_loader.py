@@ -637,6 +637,15 @@ class _LimoFixedWorkerExecutor:
         except _LimoRosMasterMismatchError as exc:
             return _failed_result("LIMO_ROS_MASTER_MISMATCH", str(exc))
         except _LimoNavigationStopError as exc:
+            if exc.code == "ACTION_CANCELLED_BEFORE_DISPATCH":
+                return ActionExecutionResult(
+                    final_state=ActionState.CANCELLED,
+                    evidence_level=EvidenceLevel.REQUESTED,
+                    policy_decision={"allowed": True},
+                    dispatch_result={"accepted": False},
+                    verification_result={"success": False, "physical_stop_observed": False},
+                    errors=[{"code": exc.code, "message": str(exc)}],
+                )
             if not exc.worker_started:
                 return _failed_result(exc.code, str(exc))
             if exc.result is not None:
@@ -1032,6 +1041,7 @@ class LimoNavigationExecutor(_LimoFixedWorkerExecutor):
                     continue
                 with self._worker_lock:
                     stop_requested = worker.stop_requested_at is not None
+                    scoped_cancel = worker.scoped_cancel
                 result: Any = None
                 if len(stdout.encode("utf-8")) <= 262_144:
                     try:
@@ -1065,18 +1075,30 @@ class LimoNavigationExecutor(_LimoFixedWorkerExecutor):
                         else None,
                         recovery_stop=recovery_stop,
                     )
-                if not stop_requested or (
-                    worker.scoped_cancel and process.returncode == 0 and terminal
-                ):
+                if not stop_requested or (scoped_cancel and process.returncode == 0 and terminal):
                     assert process.returncode is not None
                     return subprocess.CompletedProcess(command, process.returncode, stdout, stderr)
+                if (
+                    scoped_cancel
+                    and goal_record is not None
+                    and process.returncode == 1
+                    and not goal_record.exists()
+                    and not goal_record.is_symlink()
+                    and self._reports_preflight_cancellation(result)
+                ):
+                    # An exact preflight interruption from the owned worker,
+                    # together with its absent write-ahead goal journal.
+                    raise _LimoNavigationStopError(
+                        "ACTION_CANCELLED_BEFORE_DISPATCH",
+                        "Navigation was cancelled before recording a ROS goal.",
+                    )
                 if isinstance(result, dict) and self._is_dispatched_failure(action, result):
                     raise _LimoNavigationStopError(
                         "LIMO_NAVIGATION_STOP_UNVERIFIED",
                         "LIMO navigation worker was interrupted.",
                         worker_started=True,
                         result=result,
-                        scoped_cancel=worker.scoped_cancel,
+                        scoped_cancel=scoped_cancel,
                     )
                 break
             raise _LimoNavigationStopError(
@@ -1131,6 +1153,22 @@ class LimoNavigationExecutor(_LimoFixedWorkerExecutor):
         evidence = result.get("stop_evidence")
         state = evidence.get("ros_goal_terminal_state") if isinstance(evidence, dict) else None
         return type(state) is int and state in cls._GOAL_TERMINAL_STATES
+
+    @staticmethod
+    def _reports_preflight_cancellation(result: object) -> bool:
+        # v1's preflight error has no action_id. These bytes come from the
+        # single managed child bound to the action, never from a shared RPC.
+        return (
+            isinstance(result, dict)
+            and result.get("ok") is False
+            and result
+            == {
+                "protocol": "rosclaw.limo.worker.v1",
+                "ok": False,
+                "error_code": "LIMO_NAVIGATION_WORKER_FAILED",
+                "error": "navigation worker interrupted before move_base dispatch",
+            }
+        )
 
     def _recover_owned_goal(self, action: ActionEnvelope, goal_record: Path) -> dict[str, Any]:
         with self._worker_lock:
@@ -2233,26 +2271,33 @@ def load_daemon_robot_pack(
             registered.append(f"{capability.id}:SHADOW")
         elif capability.id == "limo.navigate_to_pose" and capability.safety_class == "actuation":
             assert limo_adapter_source is not None
-            supports_cancel = capability.active_cancel_protocol == "limo.move_base.cancel.v1"
-            recovery_record = None
-            if supports_cancel:
-                identity = f"{instance.instance_id}\x00{instance.device.stable_uri}".encode()
-                device_key = hashlib.sha256(identity).hexdigest()
-                recovery_record = resolved_home / "robots" / "limo-goal-recovery" / f"{device_key}.json"
-            executor = LimoNavigationExecutor(
-                instance,
-                adapter_source=limo_adapter_source,
-                active_cancel_supported=supports_cancel,
-                recovery_record=recovery_record,
-            )
-            runtime.register_driver(capability.id, executor)
-            navigation_recovery = executor.reconcile_interrupted_goal()
             runtime.action_gateway.register_executor(
                 capability.id,
                 ExecutionMode.SHADOW,
                 LimoNavigationShadowExecutor(instance, adapter_source=limo_adapter_source),
             )
             registered.append(f"{capability.id}:SHADOW")
+            if capability.active_cancel_protocol != "limo.move_base.cancel.v1":
+                descriptor = capabilities[capability.id]
+                descriptor["supported_modes"] = ["SHADOW"]
+                descriptor["unavailable_modes"] = {
+                    "REAL": {
+                        "code": "LIMO_NAVIGATION_CANCEL_PROTOCOL_REQUIRED",
+                        "message": "Install a trusted Limo Pack with active navigation cancellation.",
+                    }
+                }
+                continue
+            identity = f"{instance.instance_id}\x00{instance.device.stable_uri}".encode()
+            device_key = hashlib.sha256(identity).hexdigest()
+            recovery_record = resolved_home / "robots" / "limo-goal-recovery" / f"{device_key}.json"
+            executor = LimoNavigationExecutor(
+                instance,
+                adapter_source=limo_adapter_source,
+                active_cancel_supported=True,
+                recovery_record=recovery_record,
+            )
+            runtime.register_driver(capability.id, executor)
+            navigation_recovery = executor.reconcile_interrupted_goal()
         elif capability.id == "limo.play_tone" and capability.safety_class == "actuation":
             assert limo_adapter_source is not None
             executor = LimoToneExecutor(instance, adapter_source=limo_adapter_source)

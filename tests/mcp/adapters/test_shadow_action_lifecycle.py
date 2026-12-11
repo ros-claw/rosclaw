@@ -14,6 +14,13 @@ import pytest
 from rosclaw.daemon.client import DaemonClient, DaemonRequestError
 from rosclaw.daemon.server import RosclawDaemon
 from rosclaw.daemon.service import DaemonControlPlane
+from rosclaw.kernel import (
+    ActionExecutionResult,
+    ActionGateway,
+    ActionState,
+    EvidenceLevel,
+    ExecutionMode,
+)
 from rosclaw.mcp.adapters.runtime_client import RuntimeClient
 
 
@@ -23,17 +30,19 @@ def shadow_boundary(tmp_path, monkeypatch):
     released = threading.Event()
     dispatched = []
 
-    def submit(action):
+    def execute(action):
         dispatched.append(action.action_id)
         released.wait(timeout=150)
-        return {"action_id": action.action_id, "final_state": "COMPLETED"}
+        return ActionExecutionResult(
+            final_state=ActionState.COMPLETED,
+            evidence_level=EvidenceLevel.TASK_VERIFIED,
+        )
 
-    def reject(action, *, state, **_kwargs):
-        return SimpleNamespace(to_dict=lambda: {"final_state": state.value})
-
+    gateway = ActionGateway()
+    gateway.register_executor("fixture.shadow", ExecutionMode.SHADOW, execute)
     runtime = SimpleNamespace(
-        submit_action=submit,
-        action_gateway=SimpleNamespace(reject=reject),
+        submit_action=gateway.submit,
+        action_gateway=gateway,
         request_emergency_stop=lambda *_args, **_kwargs: released.set(),
         stop=released.set,
     )

@@ -88,6 +88,7 @@ class _ActionJob:
     last_lease_renewed_at: datetime | None = None
     session_lost: bool = False
     terminal_override: tuple[ActionState, str, str] | None = None
+    executor_dispatch_started: bool = False
     cancel_requested: bool = False
     stop_requested: bool = False
     stop_receipt: dict[str, Any] | None = None
@@ -1768,8 +1769,9 @@ class DaemonControlPlane:
                     "receipt": job.receipt,
                 }
             if job.state == "RUNNING" and job.terminal_override is None:
-                if not job.cancel_requested and self.runtime.action_gateway.request_executor_cancel(
-                    job.action
+                if not job.cancel_requested and (
+                    not job.executor_dispatch_started
+                    or self.runtime.action_gateway.request_executor_cancel(job.action)
                 ):
                     job.cancel_requested = True
                     if self.ledger is not None:
@@ -2029,9 +2031,14 @@ class DaemonControlPlane:
                     else:
                         payload = action.to_dict()
                         payload["authorization"] = decision.authorization.to_dict()
-                        receipt = self.runtime.submit_action(ActionEnvelope.from_dict(payload))
+                        receipt = self.runtime.submit_action(
+                            ActionEnvelope.from_dict(payload),
+                            admit_dispatch=lambda: self._admit_executor_dispatch(job),
+                        )
             else:
-                receipt = self.runtime.submit_action(action)
+                receipt = self.runtime.submit_action(
+                    action, admit_dispatch=lambda: self._admit_executor_dispatch(job)
+                )
             receipt_payload = receipt if isinstance(receipt, dict) else receipt.to_dict()
         except Exception:  # noqa: BLE001
             logger.exception(
@@ -2052,6 +2059,7 @@ class DaemonControlPlane:
             overridden = job.terminal_override is not None
             unverified_cancel = (
                 job.cancel_requested
+                and job.executor_dispatch_started
                 and action.execution_mode is ExecutionMode.REAL
                 and receipt_payload.get("final_state") not in {"COMPLETED", "CANCELLED"}
             )
@@ -2110,6 +2118,49 @@ class DaemonControlPlane:
             ):
                 self._hardware_actions_executed += 1
         return receipt_payload
+
+    def _admit_executor_dispatch(self, job: _ActionJob) -> tuple[ActionState, str, str] | None:
+        with self._lock:
+            if job.terminal_override is not None:
+                return job.terminal_override
+            if job.cancel_requested:
+                return (
+                    ActionState.CANCELLED,
+                    "ACTION_CANCELLED_BEFORE_DISPATCH",
+                    "Action was cancelled during preflight; no executor was dispatched.",
+                )
+            if job.action.deadline_at is not None and utc_now() >= job.action.deadline_at:
+                return (
+                    ActionState.TIMED_OUT,
+                    "ACTION_DEADLINE_EXPIRED",
+                    "Action deadline expired during preflight; no executor was dispatched.",
+                )
+            if time.monotonic() >= job.lease_expires_monotonic and not (
+                job.session_lost and job.action.orphan_policy is OrphanPolicy.CONTINUE_UNTIL_DEADLINE
+            ):
+                return (
+                    ActionState.TIMED_OUT,
+                    "ACTION_LEASE_EXPIRED",
+                    "Action lease expired during preflight; no executor was dispatched.",
+                )
+            if job.action.execution_mode is ExecutionMode.REAL:
+                if self._ledger_write_failed:
+                    return (
+                        ActionState.BLOCKED,
+                        "LEDGER_UNAVAILABLE",
+                        "Ledger is unavailable; no REAL executor was dispatched.",
+                    )
+                if (
+                    self._supervision_state is not SupervisionState.ARMED
+                    or bool(getattr(self.runtime, "emergency_stop_latched", False))
+                ):
+                    return (
+                        ActionState.BLOCKED,
+                        "RUNTIME_DISARMED",
+                        "Runtime is no longer armed; no REAL executor was dispatched.",
+                    )
+            job.executor_dispatch_started = True
+            return None
 
     def _watchdog_tick(self) -> None:
         expired_sessions = self.sessions.expire_sessions()

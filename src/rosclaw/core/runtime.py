@@ -41,6 +41,7 @@ from rosclaw.core.lifecycle import LifecycleMixin, LifecycleState
 from rosclaw.firstboot.workspace import get_rosclaw_home
 
 if TYPE_CHECKING:
+    from rosclaw.kernel.action_gateway import DispatchAdmission
     from rosclaw.sense.collectors.base import BodyStateCollector
 
 logger = logging.getLogger("rosclaw.core.runtime")
@@ -1807,7 +1808,9 @@ class Runtime(LifecycleMixin):
         """Increment before each distinct stop fanout; never a resume token."""
         return self._emergency_stop_generation
 
-    def submit_action(self, action: Any) -> Any:
+    def submit_action(
+        self, action: Any, *, admit_dispatch: "DispatchAdmission | None" = None
+    ) -> Any:
         """Submit one canonical ActionEnvelope through the action gateway."""
         from rosclaw.kernel import ExecutionMode
 
@@ -1823,7 +1826,7 @@ class Runtime(LifecycleMixin):
                     "an authorized operator must reinitialize the runtime."
                 ),
             )
-        return self._action_gateway.submit(action)
+        return self._action_gateway.submit(action, admit_dispatch=admit_dispatch)
 
     @property
     def action_gateway(self) -> Any:
