@@ -88,6 +88,7 @@ class MemoryRetrievalFacade:
         store: PhysicalFactReader | None = None,
         current_body: Callable[[], dict[str, Any]] | None = None,
         recordings_root: Path | None = None,
+        procedure_registry: Callable[[], SimulationChampionRegistry | None] | None = None,
     ) -> dict[str, Any]:
         return retrieve_physical(
             self,
@@ -96,6 +97,7 @@ class MemoryRetrievalFacade:
             store=store,
             current_body=current_body,
             recordings_root=recordings_root,
+            procedure_registry=procedure_registry,
         )
 
     def retrieve_action_receipt(

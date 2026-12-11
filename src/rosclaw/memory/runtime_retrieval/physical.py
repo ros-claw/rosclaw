@@ -19,7 +19,11 @@ from rosclaw.kernel.contracts import EvidenceDomain
 from rosclaw.practice.schemas import CaptureInteger
 from rosclaw.storage.outbox import _canonical_sha256
 
+from .recorded_observations import RecordingMatches, RecordingSearch
+
 if TYPE_CHECKING:
+    from rosclaw.simforge.champion_registry import SimulationChampionRegistry
+
     from .facade import MemoryRetrievalFacade, ReceiptFactReader
 
 logger = logging.getLogger(__name__)
@@ -50,12 +54,20 @@ class RecordingWindow(BaseModel):
     frame_id: Identifier
     tf_revision: Identifier
     calibration_revision: Identifier
+    map_revision: Identifier | None = None
 
     @model_validator(mode="after")
     def check_window(self) -> RecordingWindow:
         if self.start_ns > self.end_ns:
             raise ValueError("recording window is inverted")
         return self
+
+
+class ProcedureSelector(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid")
+
+    skill_id: Identifier
+    body_snapshot_hash: Annotated[str, StringConstraints(pattern=r"^sha256:[0-9a-f]{64}$")]
 
 
 class PhysicalMemoryQuery(BaseModel):
@@ -70,6 +82,8 @@ class PhysicalMemoryQuery(BaseModel):
     compare_current_body: bool = False
     recording_id: Digest | None = None
     recording_window: RecordingWindow | None = None
+    recording_search: RecordingSearch | None = None
+    procedure: ProcedureSelector | None = None
     max_experts: int = Field(default=3, ge=1, le=3)
     top_k: int = Field(default=5, ge=1, le=100)
     max_bytes: int = Field(default=16000, ge=1024, le=262144)
@@ -81,10 +95,22 @@ class PhysicalMemoryQuery(BaseModel):
             raise ValueError("evidence domains must be unique")
         if self.action_id is not None and len(set(self.allowed_domains) - {"UNKNOWN"}) != 1:
             raise ValueError("an exact action requires one execution evidence domain")
-        if self.action_id is None and self.recording_id is None and not self.compare_current_body:
+        if self.procedure is not None and (
+            self.purpose != "PLAN" or "SIMULATION" not in self.allowed_domains
+        ):
+            raise ValueError("procedural release requires the PLAN purpose and SIMULATION domain")
+        if not (self.action_id or self.recording_id or self.compare_current_body or self.procedure):
             raise ValueError("at least one exact physical selector is required")
         if self.recording_window is not None and self.recording_id is None:
             raise ValueError("a recording window requires an indexed recording")
+        if self.recording_search is not None:
+            if self.recording_window is None:
+                raise ValueError("modality search requires an exact recording window")
+            if (
+                self.recording_search.modality == "spatial"
+                and self.recording_window.map_revision is None
+            ):
+                raise ValueError("spatial search requires a map revision")
         return self
 
 
@@ -175,14 +201,16 @@ def _load_recording(
         },
     }
     if query.recording_window is not None:
-        window = _load_window(query.recording_window, fact, root)
+        window = _load_window(query, fact, root)
         if window["status"] != "FOUND":
             return window
         result["value"]["window"] = window["value"]
     return result
 
 
-def _load_window(query: RecordingWindow, fact: dict[str, Any], root: Path | None) -> dict[str, Any]:
+def _load_window(
+    query: PhysicalMemoryQuery, fact: dict[str, Any], root: Path | None
+) -> dict[str, Any]:
     from rosclaw.sandbox.replay_analysis import MAX_RECORDING_BYTES, check_recording
     from rosclaw.storage.practice_recording_facts import read_verified_recording
 
@@ -194,23 +222,38 @@ def _load_window(query: RecordingWindow, fact: dict[str, Any], root: Path | None
         content = read_verified_recording(root, fact, byte_limit=MAX_RECORDING_BYTES)
     except (OSError, ValueError, KeyError):
         return {"status": "RECORDING_INTEGRITY_ERROR"}
+    window = query.recording_window
+    assert window is not None
     details = {
         "robot_id": fact.get("robot_id"),
         "practice_id": fact["practice_id"],
-        "start_ns": query.start_ns,
-        "end_ns": query.end_ns,
+        "start_ns": window.start_ns,
+        "end_ns": window.end_ns,
         "match": {
-            **query.model_dump(exclude={"start_ns", "end_ns"}),
+            **window.model_dump(exclude={"start_ns", "end_ns"}, exclude_none=True),
             "body_id": fact["body_id"],
         },
     }
-    checked = check_recording(content, details, fact["content_hash"], summarize_matched_only=True)
+    matches = None
+    if query.recording_search is not None:
+        matches = RecordingMatches(query.recording_search, fact["asset"]["sha256"], query.top_k)
+    checked = check_recording(
+        content,
+        details,
+        fact["content_hash"],
+        summarize_matched_only=True,
+        on_match=matches.add if matches is not None else None,
+    )
     if checked.verdict != "PASS":
         return {"status": checked.reason}
-    return {
-        "status": "FOUND",
-        "value": {**checked.details, "selector": details["match"], "time_basis": "MCAP_LOG_TIME"},
-    }
+    value = {**checked.details, "selector": details["match"], "time_basis": "MCAP_LOG_TIME"}
+    if matches is not None:
+        if not matches.count:
+            return {"status": "RECORDING_MODALITY_MATCH_MISSING"}
+        if matches.query.event_id is not None and matches.count != 1:
+            return {"status": "RECORDING_EVENT_AMBIGUOUS"}
+        value.update(matches.summary())
+    return {"status": "FOUND", "value": value}
 
 
 def _load_current_body(
@@ -247,6 +290,37 @@ def _read_receipt(
     )
 
 
+def _read_procedure(
+    facade: MemoryRetrievalFacade,
+    registry_factory: Callable[[], SimulationChampionRegistry | None] | None,
+    query: PhysicalMemoryQuery,
+    scope: str,
+) -> dict[str, Any]:
+    selector = query.procedure
+    assert selector is not None
+    try:
+        registry = registry_factory() if registry_factory is not None else None
+    except (ImportError, KeyError, OSError, RuntimeError, TypeError, ValueError):
+        return {"status": "RELEASE_UNAVAILABLE"}
+    if registry is None:
+        return {"status": "RELEASE_CONNECTION_NOT_CONFIGURED"}
+    release = facade.retrieve_active_procedure(
+        registry,
+        trusted_scope_id=scope,
+        body_id=query.body_id,
+        skill_id=selector.skill_id,
+        body_snapshot_hash=selector.body_snapshot_hash,
+        evidence_domain=EvidenceDomain.SIMULATION,
+    )
+    if release["status"] != "FOUND":
+        return {"status": release["status"]}
+    return {
+        "status": "FOUND",
+        "evidence": release["evidence"],
+        "value": release["release"],
+    }
+
+
 def retrieve_physical(
     facade: MemoryRetrievalFacade,
     query: PhysicalMemoryQuery,
@@ -255,6 +329,7 @@ def retrieve_physical(
     store: PhysicalFactReader | None = None,
     current_body: Callable[[], dict[str, Any]] | None = None,
     recordings_root: Path | None = None,
+    procedure_registry: Callable[[], SimulationChampionRegistry | None] | None = None,
 ) -> dict[str, Any]:
     if not re.fullmatch(r"\S{1,160}", trusted_scope_id):
         raise ValueError("a bounded trusted scope is required")
@@ -277,12 +352,21 @@ def retrieve_physical(
     if query.recording_id is not None:
         reads.append(
             _Read(
-                "recording",
+                query.recording_search.modality
+                if query.recording_search is not None
+                else "recording",
                 lambda: (
                     _load_recording(store, query, trusted_scope_id, recordings_root)
                     if store is not None
                     else unavailable
                 ),
+            )
+        )
+    if query.procedure is not None:
+        reads.append(
+            _Read(
+                "procedural",
+                lambda: _read_procedure(facade, procedure_registry, query, trusted_scope_id),
             )
         )
     selected = reads[: query.max_experts]
@@ -321,7 +405,7 @@ def retrieve_physical(
             "evidence": result["evidence"],
             "historical": True,
             "usable_for_real_execution": False,
-            "recorded_at": result["recorded_at"],
+            "recorded_at": result.get("recorded_at"),
             "value": result["value"],
         }
         if expert == "task-episodic" and report["current_body"] is not None:

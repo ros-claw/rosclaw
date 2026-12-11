@@ -47,6 +47,7 @@ class PracticeCaptureMetadata(BaseModel):
     frame_id: str | None = None
     tf_revision: CaptureId | None = None
     calibration_revision: CaptureId | None = None
+    map_revision: CaptureId | None = None
 
 
 class PracticeEventEnvelope(PracticeCaptureMetadata):

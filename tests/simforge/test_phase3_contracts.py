@@ -14,6 +14,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from rosclaw.contracts.operator.decision import sign_b64
 from rosclaw.entrypoint import _dispatch
 from rosclaw.memory.runtime_retrieval import build_retrieval_facade
+from rosclaw.memory.runtime_retrieval.physical import PhysicalMemoryQuery
 from rosclaw.simforge.attestation import create_simforge_signing_key_pair
 from rosclaw.simforge.champion_registry import SimulationChampionRegistry
 from rosclaw.simforge.contact_push_activation import activate_canary_and_rollback
@@ -800,6 +801,31 @@ def test_contact_push_arena_executes_failure_to_hidden_holdout(
     assert report["scope_id"] == scope
     assert report["authorization_granted"] is False
     assert report["usable_for_real_execution"] is False
+    physical_query = PhysicalMemoryQuery.model_validate({
+        "body_id": query["body_id"],
+        "purpose": "PLAN",
+        "allowed_domains": ["SIMULATION"],
+        "procedure": {key: query[key] for key in ("skill_id", "body_snapshot_hash")},
+    })
+    physical = facade.retrieve_physical(
+        physical_query, trusted_scope_id=scope, procedure_registry=lambda: registry
+    )
+    assert physical["status"] == "FOUND"
+    assert physical["selected_experts"] == ["procedural"]
+    (hit,) = physical["hits"]
+    assert hit["evidence"] == report["evidence"]
+    assert hit["value"] == report["release"]
+    assert hit["usable_for_real_execution"] is False
+    assert physical["authorization_granted"] is False
+    unavailable = facade.retrieve_physical(physical_query, trusted_scope_id=scope)
+    assert unavailable["omissions"] == {"procedural": "RELEASE_CONNECTION_NOT_CONFIGURED"}
+    foreign = facade.retrieve_physical(
+        physical_query,
+        trusted_scope_id="simforge:" + "0" * 32,
+        procedure_registry=lambda: registry,
+    )
+    assert foreign["hits"] == []
+    assert foreign["omissions"] == {"procedural": "RELEASE_UNAVAILABLE"}
     for changes, status in (
         ({"trusted_scope_id": "simforge:" + "0" * 32}, "RELEASE_UNAVAILABLE"),
         ({"trusted_scope_id": "wrong-scope"}, "RELEASE_SCOPE_UNBOUND"),

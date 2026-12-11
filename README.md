@@ -496,7 +496,16 @@ rosclaw memory physical --body ROBOT_INSTANCE --domain UNKNOWN \
 
 The window uses MCAP log time. Matches require the recorded Body, stream, clock
 epoch, frame and revisions. Evidence retains the source's `UNKNOWN` provenance.
-Both reads work without a model or PowerContext connection and confer no action
+For historical odometry, include `map_revision` in the window and pass
+`--recording-search '{"modality":"spatial","near_xyz_m":[1,2,0],"radius_m":0.5}'`.
+Matches are ordered by distance within the same map and calibration. The
+`visual` and `motion-contact` selectors return time-ordered event references
+for RGB-D, IMU and foot contact. Each reference carries the MCAP digest, event
+ID and timestamps so the source can be located with authorized recording access.
+For planning, use `--purpose PLAN --domain SIMULATION --skill-id SKILL_ID`
+with `--body-snapshot-hash sha256:DIGEST` and a configured signed release registry.
+The procedural expert returns the active release and its signed provenance.
+These reads work without a model or PowerContext connection and confer no action
 authority. Python callers use `MemoryRetrievalFacade.retrieve_physical` with
 `PhysicalMemoryQuery` and a trusted scope.
 

@@ -406,7 +406,13 @@ rosclaw memory physical --body ROBOT_INSTANCE --domain SHADOW \
 封存录制使用 `--recording-id` 与 `--domain UNKNOWN`。设置受信的
 `ROSCLAW_PRACTICE_DATA_ROOT` 后，可用 `--recording-window` 核验并查询精确
 MCAP 时间窗。窗口匹配本体、数据流、时钟 epoch、坐标系、TF 和标定版本。
-结果保留录制来源的证据域；`expert_status` 和 `omissions` 标明缺失来源、超时和预算限制。
+结果保留录制来源的证据域。`expert_status` 和 `omissions` 标明缺失来源、超时和预算限制。
+查找历史里程计时，在窗口指定 `map_revision`，再用
+`--recording-search '{"modality":"spatial","near_xyz_m":[1,2,0],"radius_m":0.5}'`
+按同一地图与标定版本中的距离排序。`visual` 和 `motion-contact` 返回按时间排序的
+RGB-D、IMU 与足部接触事件引用，包括 MCAP 摘要、事件 ID 和时间戳。
+签名发布库配置完成后，规划可用 `--purpose PLAN --domain SIMULATION --skill-id SKILL_ID`
+与 `--body-snapshot-hash sha256:DIGEST` 查询当前生效的仿真技能及其签名来源。
 
 ## 将 Practice 持久化到 SeekDB
 

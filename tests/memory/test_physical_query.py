@@ -323,3 +323,229 @@ def test_verified_recording_window_filters_context_and_keeps_unknown_provenance(
         invalid = _retrieve(query, facts, recordings_root=tmp_path)
         assert invalid["hits"] == []
         assert invalid["expert_status"]["recording"] == "RECORDING_INTEGRITY_ERROR"
+
+
+@pytest.fixture
+def mixed_recording(tmp_path):
+    import hashlib
+
+    from rosclaw.practice.storage.layout import PracticeLayout
+    from rosclaw.practice.writers.mcap_writer import McapWriter
+
+    pytest.importorskip("mcap")
+    facts = Facts()
+    path = PracticeLayout(tmp_path).mcap_path("recorded")
+    path.parent.mkdir(parents=True)
+    context = {
+        "robot_id": "robot-a",
+        "practice_id": "recorded",
+        "body_id": "limo-a",
+        "clock_id": "robot-clock",
+        "clock_epoch": 3,
+        "tf_revision": "tf-2",
+        "calibration_revision": "cal-2",
+        "map_revision": "map-2",
+        "frame_id": "map",
+    }
+    with McapWriter(path) as writer:
+
+        def add(time, event_type, stream_id, payload, **override):
+            writer.write(
+                {
+                    **context,
+                    **override,
+                    "timestamp_ns": time,
+                    "source_timestamp_ns": time,
+                    "event_id": f"event-{time}",
+                    "source": "runtime",
+                    "stream_id": stream_id,
+                    "event_type": event_type,
+                    "payload": payload,
+                }
+            )
+
+        def odometry(x):
+            return {
+                "frame_id": "map",
+                "child_frame_id": "base",
+                "position_xyz": [x, 0, 0],
+                "orientation_xyzw": [0, 0, 0, 1],
+            }
+
+        add(10, "dds.odometry", "navigation", odometry(1.0))
+        add(15, "dds.odometry", "navigation", odometry(0.0), calibration_revision="cal-1")
+        add(20, "dds.odometry", "navigation", odometry(0.1), map_revision="map-1")
+        add(25, "dds.odometry", "navigation", odometry(0.2), body_id="foreign-body")
+        add(30, "dds.odometry", "navigation", odometry(0.3))
+        add(35, "dds.odometry", "navigation", odometry(0.0) | {"frame_id": "odom"})
+        add(40, "dds.odometry", "navigation", odometry(0.4), clock_epoch=2)
+        add(
+            50,
+            "camera.rgbd_frame",
+            "camera",
+            {
+                "camera_id": "front",
+                "width": 640,
+                "height": 480,
+                "rgb_ref": "/private/should-not-leak.png",
+                "rgb_encoding": "rgb8",
+            },
+            frame_id="camera_optical",
+        )
+        add(
+            55,
+            "camera.rgbd_frame",
+            "camera",
+            {"camera_id": "front", "width": 640, "height": 480},
+            frame_id="camera_optical",
+            clock_epoch=2,
+        )
+        add(
+            60,
+            "dds.foot_contact",
+            "contacts",
+            {"left_contact": True, "right_contact": False, "left_force_n": 7.5},
+            frame_id="base",
+        )
+        add(
+            65,
+            "dds.foot_contact",
+            "contacts",
+            {"left_contact": "false", "right_contact": True},
+            frame_id="base",
+        )
+    facts.recording["robot_id"] = "robot-a"
+    facts.recording["asset"] |= {
+        "path": path.relative_to(tmp_path).as_posix(),
+        "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+        "size_bytes": path.stat().st_size,
+    }
+    facts.recording["content_hash"] = _canonical_sha256(
+        {k: v for k, v in facts.recording.items() if k != "content_hash"}
+    )
+    base = {
+        "action_id": None,
+        "recording_id": facts.recording["id"],
+        "allowed_domains": ["UNKNOWN"],
+    }
+    window = {
+        **{
+            k: context[k]
+            for k in (
+                "clock_id",
+                "clock_epoch",
+                "tf_revision",
+                "calibration_revision",
+                "map_revision",
+                "frame_id",
+            )
+        },
+        "start_ns": 0,
+        "end_ns": 70,
+        "stream_id": "navigation",
+    }
+    return facts, base, window
+
+
+def test_spatial_query_orders_same_revision_observations_by_exact_distance(
+    tmp_path, mixed_recording
+):
+    facts, base, window = mixed_recording
+    query = _query(
+        **base,
+        recording_window=window,
+        recording_search={
+            "modality": "spatial",
+            "near_xyz_m": [0.0, 0.0, 0.0],
+            "radius_m": 2.0,
+        },
+    )
+    report = _retrieve(query, facts, recordings_root=tmp_path)
+    (hit,) = report["hits"]
+    assert hit["experts"] == ["spatial"]
+    assert hit["historical"] and not hit["usable_for_real_execution"]
+    matches = hit["value"]["window"]["matches"]
+    assert [item["event_id"] for item in matches] == ["event-30", "event-10"]
+    assert [item["distance_m"] for item in matches] == [0.3, 1.0]
+    assert all(item["recording_sha256"] == hit["value"]["asset"]["sha256"] for item in matches)
+    assert "foreign-body" not in json.dumps(report)
+
+    narrower = query.model_copy(update={"top_k": 1})
+    report = _retrieve(narrower, facts, recordings_root=tmp_path)
+    window_result = report["hits"][0]["value"]["window"]
+    assert [item["event_id"] for item in window_result["matches"]] == ["event-30"]
+    assert window_result["matches_truncated"] is True
+
+    for revision, expected in (
+        ({"map_revision": "map-1"}, "event-20"),
+        ({"calibration_revision": "cal-1"}, "event-15"),
+    ):
+        previous = PhysicalMemoryQuery.model_validate(
+            query.model_dump() | {"recording_window": window | revision}
+        )
+        recovered = _retrieve(previous, facts, recordings_root=tmp_path)
+        (history,) = recovered["hits"]
+        assert history["historical"] and not history["usable_for_real_execution"]
+        selection = history["value"]["window"]["selector"]
+        assert selection == {
+            key: value
+            for key, value in (window | revision | {"body_id": "limo-a"}).items()
+            if key not in {"start_ns", "end_ns"}
+        }
+        (geometry,) = history["value"]["window"]["matches"]
+        assert geometry["event_id"] == expected
+
+
+@pytest.mark.parametrize(
+    ("modality", "stream", "frame", "identified"),
+    [
+        ("visual", "camera", "camera_optical", "event-50"),
+        ("motion-contact", "contacts", "base", "event-60"),
+    ],
+)
+def test_modalities_supply_only_bound_event_references(
+    tmp_path, mixed_recording, modality, stream, frame, identified
+):
+    facts, base, window = mixed_recording
+    query = _query(
+        **base,
+        recording_window=window | {"stream_id": stream, "frame_id": frame},
+        recording_search={"modality": modality},
+    )
+    report = _retrieve(query, facts, recordings_root=tmp_path)
+    (hit,) = report["hits"]
+    assert hit["experts"] == [modality]
+    (sample,) = hit["value"]["window"]["matches"]
+    assert sample["event_id"] == identified
+    assert sample["log_time_ns"] == int(identified.split("-")[1])
+    assert sample["recording_sha256"] == hit["value"]["asset"]["sha256"]
+    assert "/private/" not in json.dumps(report)
+    exact = {"modality": modality, "event_id": sample["event_id"]}
+    request = query.model_dump() | {"recording_search": exact}
+    found = _retrieve(PhysicalMemoryQuery.model_validate(request), facts, recordings_root=tmp_path)
+    assert found["hits"][0]["value"]["window"]["matches"] == [sample]
+    missing = PhysicalMemoryQuery.model_validate(
+        request | {"recording_search": exact | {"event_id": "event-55"}}
+    )
+    result = _retrieve(missing, facts, recordings_root=tmp_path)
+    assert result["hits"] == []
+    assert result["expert_status"][modality] == "RECORDING_MODALITY_MATCH_MISSING"
+
+
+def test_spatial_query_refuses_unversioned_map_before_read(mixed_recording):
+    facts, base, window = mixed_recording
+    window.pop("map_revision")
+    with pytest.raises(ValueError, match="map revision"):
+        _query(
+            **base,
+            recording_window=window,
+            recording_search={"modality": "spatial", "near_xyz_m": [0, 0, 0], "radius_m": 2},
+        )
+    assert facts.reads == []
+
+
+def test_procedure_requires_planning_and_simulation():
+    procedure = {"skill_id": "contact_push_v3", "body_snapshot_hash": "sha256:" + "a" * 64}
+    for purpose, domains in (("PLAN", ["HARDWARE"]), ("DIAGNOSIS", ["SIMULATION"])):
+        with pytest.raises(ValueError, match="procedural release requires"):
+            _query(action_id=None, procedure=procedure, purpose=purpose, allowed_domains=domains)

@@ -8,6 +8,7 @@ import json
 import struct
 import zlib
 from collections import Counter
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from importlib.metadata import version
 from pathlib import Path
@@ -28,7 +29,14 @@ _MAX_EVENTS = 250_000
 _REPORT_ROW_LIMIT = 32
 _REPORT_ROW_BYTES = 1024
 _OBSERVATION_EVENTS = frozenset(
-    {"observation", "dds.joint_state", "dds.imu", "dds.foot_contact", "camera.rgbd_frame"}
+    {
+        "observation",
+        "dds.joint_state",
+        "dds.imu",
+        "dds.foot_contact",
+        "dds.odometry",
+        "camera.rgbd_frame",
+    }
 )
 _CONTEXT_FIELDS = {
     "source",
@@ -39,6 +47,7 @@ _CONTEXT_FIELDS = {
     "frame_id",
     "tf_revision",
     "calibration_revision",
+    "map_revision",
 }
 
 
@@ -52,6 +61,7 @@ class ReplayObservationMatch(BaseModel):
     body_id: CaptureId | None = None
     tf_revision: CaptureId | None = None
     calibration_revision: CaptureId | None = None
+    map_revision: CaptureId | None = None
 
 
 class ReplayWindow(BaseModel):
@@ -218,7 +228,12 @@ class _AlignmentReport:
 
 
 def check_recording(
-    content: bytes, details: dict, _assumption_digest: str, *, summarize_matched_only: bool = False
+    content: bytes,
+    details: dict,
+    _assumption_digest: str,
+    *,
+    summarize_matched_only: bool = False,
+    on_match: Callable[[dict], None] | None = None,
 ) -> CheckResult:
     try:
         from mcap.exceptions import McapError
@@ -228,7 +243,10 @@ def check_recording(
     try:
         window = ReplayWindow.model_validate(details)
         verdict, reason, observations = _scan_recording(
-            io.BytesIO(content), window, summarize_matched_only=summarize_matched_only
+            io.BytesIO(content),
+            window,
+            summarize_matched_only=summarize_matched_only,
+            on_match=on_match,
         )
     except (
         McapError,
@@ -258,7 +276,11 @@ def recording_toolchain_digest() -> str:
 
 
 def _scan_recording(
-    stream: BinaryIO, window: ReplayWindow, *, summarize_matched_only: bool = False
+    stream: BinaryIO,
+    window: ReplayWindow,
+    *,
+    summarize_matched_only: bool = False,
+    on_match: Callable[[dict], None] | None = None,
 ) -> tuple[Verdict, str, dict]:
     from mcap.records import Channel, Chunk, Message
     from mcap.stream_reader import StreamReader, breakup_chunk
@@ -348,6 +370,8 @@ def _scan_recording(
                     alignment.observe(observation)
                 if not matches:
                     continue
+                if on_match is not None:
+                    on_match(event)
                 first = item.log_time if first is None else first
                 last = item.log_time
                 events += 1

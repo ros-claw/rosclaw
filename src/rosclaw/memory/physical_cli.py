@@ -7,11 +7,14 @@ import contextlib
 import json
 import os
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from rosclaw.firstboot.config import load_rosclaw_yaml
 from rosclaw.firstboot.workspace import resolve_home
 from rosclaw.memory.runtime_retrieval import build_retrieval_facade
+
+if TYPE_CHECKING:
+    from rosclaw.simforge.champion_registry import SimulationChampionRegistry
 
 
 def _emit(payload: Any, **options: Any) -> None:
@@ -83,6 +86,7 @@ def cmd_memory_physical(args: argparse.Namespace) -> int:
     from math import ceil
 
     from rosclaw.memory.runtime_retrieval.physical import PhysicalMemoryQuery, RecordingWindow
+    from rosclaw.memory.runtime_retrieval.recorded_observations import RecordingSearch
     from rosclaw.memory.seekdb_client import SeekDBSQLStore
 
     scope = os.environ.get("ROSCLAW_MEMORY_SCOPE")
@@ -104,6 +108,17 @@ def cmd_memory_physical(args: argparse.Namespace) -> int:
                 if args.recording_window is not None
                 else None
             ),
+            recording_search=(
+                RecordingSearch.model_validate_json(args.recording_search)
+                if args.recording_search is not None
+                else None
+            ),
+            procedure={
+                "skill_id": args.skill_id,
+                "body_snapshot_hash": args.body_snapshot_hash,
+            }
+            if args.skill_id is not None or args.body_snapshot_hash is not None
+            else None,
             compare_current_body=args.compare_current_body,
             max_experts=args.max_experts,
             max_bytes=args.max_bytes,
@@ -142,6 +157,7 @@ def cmd_memory_physical(args: argparse.Namespace) -> int:
             store=ReadOnlySQL() if url is not None else None,
             current_body=lambda: _read_current_body(timeout_sec=query.timeout_ms / 1000),
             recordings_root=Path(recordings_root) if recordings_root else None,
+            procedure_registry=_configured_release_registry,
         )
     except ValueError:
         _emit({"status": "PHYSICAL_MEMORY_QUERY_INVALID"})
@@ -150,38 +166,40 @@ def cmd_memory_physical(args: argparse.Namespace) -> int:
     return 0 if result["status"] in {"FOUND", "PARTIAL"} else 1
 
 
-def cmd_memory_procedure(args: argparse.Namespace) -> int:
-    scope = os.environ.get("ROSCLAW_MEMORY_SCOPE")
+def _configured_release_registry() -> SimulationChampionRegistry | None:
     home = resolve_home()
     config = load_rosclaw_yaml(home)
     memory = config.get("memory") if isinstance(config, dict) else None
     release_config = memory.get("procedural_release") if isinstance(memory, dict) else None
     required = ("registry", "reviewer_public_key", "holdout_public_key", "stress_public_key")
-    unavailable = {"authorization_granted": False, "usable_for_real_execution": False}
-    if (
-        not scope
-        or not isinstance(release_config, dict)
-        or any(
-            not isinstance(release_config.get(key), str) or not release_config[key].strip()
-            for key in required
-        )
+    if not isinstance(release_config, dict) or any(
+        not isinstance(release_config.get(key), str) or not release_config[key].strip()
+        for key in required
     ):
-        _emit({**unavailable, "status": "RELEASE_CONNECTION_NOT_CONFIGURED"})
-        return 2
+        return None
 
+    from rosclaw.simforge.champion_registry import SimulationChampionRegistry
+    from rosclaw.simforge.release_approval import read_release_text
+
+    paths = {key: home / "config" / Path(release_config[key]).expanduser() for key in required}
+    return SimulationChampionRegistry(
+        root=paths["registry"],
+        source_checkout=Path(__file__).resolve().parents[3],
+        reviewer_public_key=read_release_text(paths["reviewer_public_key"]),
+        holdout_public_key=read_release_text(paths["holdout_public_key"]),
+        stress_public_key_path=paths["stress_public_key"],
+        create=False,
+    )
+
+
+def cmd_memory_procedure(args: argparse.Namespace) -> int:
+    scope = os.environ.get("ROSCLAW_MEMORY_SCOPE")
+    unavailable = {"authorization_granted": False, "usable_for_real_execution": False}
     try:
-        from rosclaw.simforge.champion_registry import SimulationChampionRegistry
-        from rosclaw.simforge.release_approval import read_release_text
-
-        paths = {key: home / "config" / Path(release_config[key]).expanduser() for key in required}
-        registry = SimulationChampionRegistry(
-            root=paths["registry"],
-            source_checkout=Path(__file__).resolve().parents[3],
-            reviewer_public_key=read_release_text(paths["reviewer_public_key"]),
-            holdout_public_key=read_release_text(paths["holdout_public_key"]),
-            stress_public_key_path=paths["stress_public_key"],
-            create=False,
-        )
+        registry = _configured_release_registry() if scope else None
+        if not scope or registry is None:
+            _emit({**unavailable, "status": "RELEASE_CONNECTION_NOT_CONFIGURED"})
+            return 2
         result = build_retrieval_facade().retrieve_active_procedure(
             registry,
             trusted_scope_id=scope,
@@ -219,6 +237,11 @@ def add_physical_memory_parsers(memory_subparsers: Any) -> None:
     p.add_argument("--action-id")
     p.add_argument("--recording-id", help="Sealed Practice fact ID, requiring --domain UNKNOWN")
     p.add_argument("--recording-window", help="JSON selector for an exact MCAP window")
+    p.add_argument(
+        "--recording-search", help="JSON selector for spatial, visual or motion-contact events"
+    )
+    p.add_argument("--skill-id", help="Exact signed simulation procedure, requiring --purpose PLAN")
+    p.add_argument("--body-snapshot-hash", help="Body digest of the signed simulation procedure")
     p.add_argument("--compare-current-body", action="store_true")
     p.add_argument("--max-experts", type=int, default=3)
     p.add_argument("--top-k", type=int, default=5)
