@@ -1,7 +1,11 @@
 """Tests for Practice module."""
 
+import pytest
+
 from rosclaw.data.flywheel import EventType
 from rosclaw.practice.recorder import PracticeRecorder
+
+pytestmark = pytest.mark.usefixtures("practice_storage")
 
 
 def test_practice_lifecycle():

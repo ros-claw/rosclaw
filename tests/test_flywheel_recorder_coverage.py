@@ -11,6 +11,8 @@ from rosclaw.core.event_bus import Event, EventBus
 from rosclaw.data.flywheel import DataEvent, DataFlywheel, EventType, RobotState
 from rosclaw.practice.recorder import PracticeRecorder
 
+pytestmark = pytest.mark.usefixtures("practice_storage")
+
 
 class TestRobotState:
     def test_validate_correct_dimensions(self):
@@ -70,10 +72,11 @@ class TestDataFlywheelLifecycle:
         DataFlywheel("bot", storage_path=tmp_path / "data")
         assert (tmp_path / "data").exists()
 
-    def test_init_default_storage(self):
+    def test_init_default_storage(self, tmp_path, monkeypatch):
+        monkeypatch.chdir(tmp_path)
         fw = DataFlywheel("bot")
-        assert fw._storage_path.exists()
-        fw._storage_path = None  # cleanup not needed
+        assert fw._storage_path == Path("rosclaw_data")
+        assert (tmp_path / fw._storage_path).is_dir()
 
 
 class TestDataFlywheelControlCycle:
