@@ -214,15 +214,16 @@ def backup_physical_facts(
 
 
 def restore_physical_facts(
-    store: PhysicalFactStore, bundle: Path, data_root: Path, *, manifest_sha256: str | None = None
+    store: PhysicalFactStore, bundle: Path, data_root: Path, *, manifest_sha256: str
 ) -> dict[str, Any]:
+    expected_digest = _digest(manifest_sha256)
     root = bundle.expanduser().absolute()
     target = _new_root(data_root)
     if target.is_relative_to(root) or root.is_relative_to(target):
         raise ValueError("bundle and Practice destination must be separate paths")
     manifest_bytes = _read(root, "manifest.json")
     digest = hashlib.sha256(manifest_bytes).hexdigest()
-    if manifest_sha256 is not None and _digest(manifest_sha256) != digest:
+    if expected_digest != digest:
         raise ValueError("backup manifest digest mismatch")
     manifest = json.loads(manifest_bytes)
     if (
@@ -295,6 +296,7 @@ def add_physical_backup_parsers(subparsers: Any) -> None:
         if name == "physical-restore":
             parser.add_argument(
                 "--manifest-sha256",
+                required=True,
                 help="Verify the bundle against the digest from a separately trusted backup log",
             )
         parser.set_defaults(func=_command, operation=name)

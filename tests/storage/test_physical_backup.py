@@ -1,6 +1,7 @@
 """A portable restore must verify linked bytes and survive a failed commit."""
 
 import hashlib
+import json
 import stat
 
 import pytest
@@ -85,11 +86,11 @@ def test_retry_restores_same_scoped_rows_and_assets(source, tmp_path):
     destination = FactStore({})
     destination.fail_commit = True
     with pytest.raises(RuntimeError, match="lost DB connection"):
-        restore_physical_facts(destination, bundle, target_data)
+        restore_physical_facts(destination, bundle, target_data, manifest_sha256=backup["manifest_sha256"])
     assert destination.rows == {}
 
     destination.fail_commit = False
-    assert restore_physical_facts(destination, bundle, target_data) == backup
+    assert restore_physical_facts(destination, bundle, target_data, manifest_sha256=backup["manifest_sha256"]) == backup
     assert destination.rows == store.rows
     assert stat.S_IMODE(target_data.stat().st_mode) == 0o700
     (recording,) = destination.rows["practice_recording_facts"]
@@ -105,10 +106,10 @@ def test_corrupt_bundle_leaves_no_facts_or_assets(source, tmp_path, filename):
     bundle = tmp_path / "bundle"
     destination = FactStore({})
     target_data = tmp_path / "restored"
-    backup_physical_facts(store, source_data, bundle)
+    backup = backup_physical_facts(store, source_data, bundle)
     (bundle / filename).write_bytes(b"modified")
     with pytest.raises(ValueError, match="digest or size mismatch"):
-        restore_physical_facts(destination, bundle, target_data)
+        restore_physical_facts(destination, bundle, target_data, manifest_sha256=backup["manifest_sha256"])
     assert destination.rows == {}
     assert not target_data.exists()
 
@@ -120,8 +121,9 @@ def test_restore_rejects_links_created_during_restore(source, tmp_path):
     bundle = tmp_path / "bundle"
     linked_target = tmp_path / "would-be-restored"
     actual_target = tmp_path / "actual"
-    backup_physical_facts(store, source_data, bundle)
-    restore_physical_facts(FactStore({}), bundle, actual_target)
+    backup = backup_physical_facts(store, source_data, bundle)
+    digest = backup["manifest_sha256"]
+    restore_physical_facts(FactStore({}), bundle, actual_target, manifest_sha256=digest)
 
     class LateLinkStore(FactStore):
         def restore_physical_facts(self, rows, prepare_assets):
@@ -130,7 +132,7 @@ def test_restore_rejects_links_created_during_restore(source, tmp_path):
 
     destination = LateLinkStore({})
     with pytest.raises(ValueError, match="outside the private restore"):
-        restore_physical_facts(destination, bundle, linked_target)
+        restore_physical_facts(destination, bundle, linked_target, manifest_sha256=digest)
     assert destination.rows == {}
     assert linked_target.is_symlink()
 
@@ -147,3 +149,38 @@ def test_restore_rejects_bundle_with_untrusted_manifest_digest(source, tmp_path)
         restore_physical_facts(destination, bundle, target_data, manifest_sha256="0" * 64)
     assert destination.rows == {}
     assert not target_data.exists()
+
+
+def test_cli_restore_requires_an_external_manifest_digest(tmp_path, capsys):
+    from rosclaw.storage.physical_backup import dispatch_physical_backup_argv
+
+    with pytest.raises(SystemExit) as error:
+        dispatch_physical_backup_argv(
+            ["physical-restore", "--bundle", str(tmp_path / "bundle"),
+             "--data-root", str(tmp_path / "restore")]
+        )
+    assert error.value.code == 2
+    assert "--manifest-sha256" in capsys.readouterr().err
+
+
+def test_resealed_bundle_cannot_replace_the_trusted_manifest(source, tmp_path):
+    from rosclaw.storage.physical_backup import backup_physical_facts, restore_physical_facts
+
+    source_data, store = source
+    bundle = tmp_path / "bundle"
+    target = tmp_path / "restore"
+    expected = backup_physical_facts(store, source_data, bundle)["manifest_sha256"]
+    facts_file = bundle / "facts.json"
+    facts = json.loads(facts_file.read_bytes())
+    facts["daemon_receipt_facts"].clear()
+    facts_file.write_text(json.dumps(facts))
+    manifest_file = bundle / "manifest.json"
+    updated = json.loads(manifest_file.read_bytes())
+    updated["facts_sha256"] = hashlib.sha256(facts_file.read_bytes()).hexdigest()
+    manifest_file.write_text(json.dumps(updated))
+
+    destination = FactStore({})
+    with pytest.raises(ValueError, match="backup manifest digest mismatch"):
+        restore_physical_facts(destination, bundle, target, manifest_sha256=expected)
+    assert destination.rows == {}
+    assert not target.exists()
