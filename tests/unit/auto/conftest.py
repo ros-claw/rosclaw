@@ -1,4 +1,4 @@
-"""Isolated subprocess runner for the integrated auto CLI."""
+"""Isolated workspaces for the orchestrator and integrated auto CLI."""
 
 import os
 import subprocess
@@ -10,6 +10,12 @@ from pathlib import Path
 import pytest
 
 from rosclaw.evolution.orchestrator.core import Champion
+
+
+@pytest.fixture(autouse=True)
+def isolate_auto_store(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Give relative LocalStore paths a private, writable project directory."""
+    monkeypatch.chdir(tmp_path)
 
 
 def _subprocess_env() -> dict[str, str]:

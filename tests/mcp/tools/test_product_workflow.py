@@ -7,6 +7,8 @@ from pathlib import Path
 
 import pytest
 
+from rosclaw.mcp import tools
+from rosclaw.mcp.adapters.runtime_client import RuntimeClient
 from rosclaw.mcp.tools import (
     explain_execution,
     get_execution_receipt,
@@ -41,6 +43,13 @@ async def test_agent_can_run_demo_and_inspect_receipt(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setenv("ROSCLAW_HOME", str(tmp_path))
+    client = RuntimeClient(
+        project_root=tmp_path,
+        robot_id="ur5e",
+        runtime_profile={},
+        tool_profile="compat",
+    )
+    monkeypatch.setattr(tools, "_CLIENT", client)
 
     result = _payload(await run_product_demo())
     assert result["ok"] is True
@@ -58,6 +67,15 @@ async def test_agent_can_run_demo_and_inspect_receipt(
     assert explanation["ok"] is True
     assert explanation["data"]["explanation"]["verification"]["task_verified"] is True
     assert explanation["data"]["explanation"]["run_id"] == receipt["action_id"]
+
+
+async def test_receipt_requires_server_client(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(tools, "_CLIENT", None)
+
+    result = _payload(await get_execution_receipt())
+
+    assert result["ok"] is False
+    assert result["error"]["code"] == "CLIENT_NOT_INITIALIZED"
 
 
 async def test_product_demo_rejects_unbounded_arguments(

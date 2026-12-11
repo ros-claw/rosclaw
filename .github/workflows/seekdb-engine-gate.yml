@@ -23,7 +23,7 @@ on:
       - "validation/seekdb/**"
       - ".github/workflows/seekdb-engine-gate.yml"
   push:
-    branches: [main]
+    branches: [main, 'refactor/1.5', 'refactor/1.5-second-pass']
 
 jobs:
   # ------------------------------------------------------------------ H1
