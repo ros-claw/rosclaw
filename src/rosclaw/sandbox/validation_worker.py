@@ -7,8 +7,14 @@ import json
 import signal
 import sys
 from collections.abc import Callable
-from dataclasses import asdict
+from dataclasses import asdict, replace
+from importlib.metadata import PackageNotFoundError
 from pathlib import Path
+from tempfile import TemporaryDirectory
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from rosclaw.sandbox.validation import CheckResult
 
 MAX_REQUEST_BYTES = 64 * 1024
 MAX_RESULT_BYTES = 128 * 1024
@@ -35,12 +41,79 @@ def _limit_resources() -> None:
         resource.setrlimit(name, (limit, limit))
 
 
+def _check_physics(content: bytes, details: dict, assumption_digest: str) -> CheckResult:
+    from rosclaw.sandbox.backends.fingerprints import canonical_hash
+    from rosclaw.sandbox.backends.registry import create_trajectory_backend
+    from rosclaw.sandbox.physics_validation import APPLICABILITY, PhysicsScenario, toolchain_digest
+    from rosclaw.sandbox.sandbox_api import Sandbox
+    from rosclaw.sandbox.validation import CheckResult
+
+    if details:
+        return CheckResult("FAIL", "PHYSICS_OPTIONS_INVALID")
+    try:
+        scenario = PhysicsScenario.model_validate_json(content)
+    except ValueError:
+        return CheckResult("FAIL", "PHYSICS_SCENARIO_INVALID")
+    if reason := scenario.check_assumptions(assumption_digest):
+        return CheckResult("FAIL", reason)
+
+    sandbox = Sandbox.create(scenario.robot_id, scenario.world_id)
+    try:
+        if not sandbox.has_physics:
+            code = sandbox.load_error_code
+            if code == "PHYSICS_UNAVAILABLE":
+                return CheckResult("FAIL", "MODEL_UNAVAILABLE")
+            if code == "PLUGIN_MISSING":
+                return CheckResult("UNSUPPORTED", code, {"install": "rosclaw-sandbox-mujoco"})
+            return CheckResult("UNSUPPORTED", code)
+        manifest = sandbox.resource_manifest()
+        if manifest["model_digest"] != f"sha256:{scenario.model_digest}":
+            return CheckResult("FAIL", "MODEL_DIGEST_MISMATCH")
+        if manifest["mesh_digests"].get("assets") != f"sha256:{scenario.mesh_digest}":
+            return CheckResult("FAIL", "MESH_DIGEST_MISMATCH")
+        if canonical_hash(sandbox.world_metadata) != f"sha256:{scenario.world_digest}":
+            return CheckResult("FAIL", "WORLD_DIGEST_MISMATCH")
+        request = scenario.rollout_request()
+        backend = create_trajectory_backend(sandbox)
+        compiled = backend.compile(request.scenario)
+        try:
+            digest = toolchain_digest(compiled.backend_fingerprint, scenario.mesh_digest)
+        except (PackageNotFoundError, ValueError):
+            return CheckResult("UNSUPPORTED", "PHYSICS_TOOLCHAIN_VERSION_MISMATCH")
+        with TemporaryDirectory(prefix="rosclaw-rollout-") as work:
+            receipt = backend.rollout(replace(request, artifact_dir=Path(work)))
+            if not receipt.physics_executed:
+                return CheckResult("FAIL", receipt.reason, {"rollout": receipt.to_dict()})
+            checker = Sandbox.create(scenario.robot_id, scenario.world_id)
+            try:
+                report = create_trajectory_backend(checker).replay(receipt, strict=True)
+            finally:
+                checker.close()
+            payload = receipt.to_dict()
+            # Include the checked hashes while keeping worker-private paths out of public evidence.
+            payload["artifacts"] = []
+            evidence = {"rollout": payload, "mesh_digest": scenario.mesh_digest}
+            if not report.verified:
+                return CheckResult(
+                    "ERROR", "PHYSICS_REPLAY_MISMATCH", evidence, digest, APPLICABILITY
+                )
+            return CheckResult(
+                "PASS" if receipt.is_safe else "FAIL",
+                receipt.reason,
+                evidence,
+                digest,
+                APPLICABILITY,
+            )
+    finally:
+        sandbox.close()
+
+
 def main() -> int:
     _limit_resources()
     # Isolated Python ignores the parent environment and cannot import from
     # the staging directory. Include the exact Core that started this file.
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-    from rosclaw.sandbox.validation import CheckResult, ValidationRequest, _check_lean
+    from rosclaw.sandbox.validation import ValidationRequest, _check_lean
 
     header = sys.stdin.buffer.readline(MAX_REQUEST_BYTES + 1)
     if not header.endswith(b"\n"):
@@ -54,6 +127,10 @@ def main() -> int:
         limit, checker = MAX_RECORDING_BYTES, check_recording
     elif request.evidence_kind == "FORMAL_PROOF":
         limit, checker = 4096, _check_lean
+    elif request.evidence_kind == "PHYSICS_ROLLOUT":
+        from rosclaw.sandbox.physics_validation import MAX_SCENARIO_BYTES
+
+        limit, checker = MAX_SCENARIO_BYTES, _check_physics
     else:
         return 1
     content = sys.stdin.buffer.read(limit + 1)

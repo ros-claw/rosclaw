@@ -8,10 +8,12 @@ import json
 import os
 import platform
 import select
+import shutil
 import signal
 import stat
 import subprocess
 import sys
+import sysconfig
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
@@ -27,6 +29,7 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_vali
 
 from rosclaw import __version__
 from rosclaw.contracts.common import canonical_json
+from rosclaw.sandbox import physics_validation
 from rosclaw.sandbox.validation_worker import (
     MAX_REQUEST_BYTES,
     MAX_RESULT_BYTES,
@@ -168,6 +171,14 @@ def _check(
         backend = ("mcap", "1.0", PROPERTY, "REPLAY", MAX_RECORDING_BYTES)
     elif request.evidence_kind == "FORMAL_PROOF":
         backend = ("lean", "4.19.0", "control.nat_clamp.upper_bound", "FORMAL", 4096)
+    elif request.evidence_kind == "PHYSICS_ROLLOUT" and request.backend_id == "mujoco":
+        backend = (
+            "mujoco",
+            physics_validation.BACKEND_VERSION,
+            physics_validation.PROPERTY,
+            "SIMULATION",
+            physics_validation.MAX_SCENARIO_BYTES,
+        )
     else:
         return None, CheckResult("UNSUPPORTED", "VALIDATION_KIND_UNSUPPORTED")
     backend_id, version, property_id, domain, size_limit = backend
@@ -185,6 +196,27 @@ def _check(
         return None, CheckResult("FAIL", "VALIDATION_ARTIFACT_INVALID")
     if hashlib.sha256(content).hexdigest() != request.subject_digest:
         return None, CheckResult("FAIL", "SUBJECT_DIGEST_MISMATCH")
+    scenario = None
+    if domain == "SIMULATION":
+        from rosclaw.sandbox.backends.registry import (
+            MUJOCO_ENTRY_POINT,
+            SandboxPluginError,
+            find_packaged_plugin,
+        )
+
+        if request.details:
+            return None, CheckResult("FAIL", "PHYSICS_OPTIONS_INVALID")
+        try:
+            scenario = physics_validation.PhysicsScenario.model_validate_json(content)
+        except ValueError:
+            return None, CheckResult("FAIL", "PHYSICS_SCENARIO_INVALID")
+        if reason := scenario.check_assumptions(request.assumption_digest):
+            return None, CheckResult("FAIL", reason)
+        try:
+            find_packaged_plugin(backend_id, MUJOCO_ENTRY_POINT)
+        except SandboxPluginError as exc:
+            details = {"install": "rosclaw-sandbox-mujoco"} if exc.code == "PLUGIN_MISSING" else {}
+            return None, CheckResult("UNSUPPORTED", exc.code, details)
     outcome = _run_worker(request_bytes, content, domain, timeout_s, cancel)
     if isinstance(outcome, CheckResult):
         return domain, outcome
@@ -194,18 +226,24 @@ def _check(
         return domain, CheckResult("ERROR", "VALIDATION_WORKER_OUTPUT_INVALID")
     if (result.request_digest, result.subject_digest) != (request_digest, request.subject_digest):
         return domain, CheckResult("ERROR", "VALIDATION_WORKER_BINDING_MISMATCH")
-    if result.verdict == "PASS" and not _valid_pass(request, result):
+    if result.verdict == "PASS" and not _valid_pass(request, result, scenario):
         return domain, CheckResult("ERROR", "VALIDATION_WORKER_OUTPUT_INVALID")
     return domain, CheckResult(
         result.verdict, result.reason, result.details, result.toolchain_digest, result.applicability
     )
 
 
-def _valid_pass(request: ValidationRequest, result: _WorkerResponse) -> bool:
+def _valid_pass(
+    request: ValidationRequest,
+    result: _WorkerResponse,
+    scenario: physics_validation.PhysicsScenario | None = None,
+) -> bool:
     if result.toolchain_digest is None or result.applicability is None:
         return False
     if request.evidence_kind == "FORMAL_PROOF":
         return _valid_proof_pass(request, result)
+    if request.evidence_kind == "PHYSICS_ROLLOUT":
+        return scenario is not None and physics_validation.valid_physics_pass(scenario, result)
 
     from rosclaw.sandbox.replay_analysis import ReplayWindow, recording_toolchain_digest
 
@@ -264,11 +302,81 @@ def _worker_argv() -> list[str]:
     return [sys.executable, "-I", "-B", str(worker)]
 
 
+def _physics_worker_argv(worker_argv: list[str]) -> list[str] | None:
+    bwrap = shutil.which("bwrap", path=os.defpath)
+    if sys.platform != "linux" or bwrap is None:
+        return None
+    # Only the interpreter, its dependency libraries, and the installed code
+    # are visible. The job receives the hashed scenario through stdin.
+    interpreter = Path(sys.executable)
+    base_interpreter = Path(getattr(sys, "_base_executable", sys.executable))
+    stdlib_dir = Path(sysconfig.get_path("stdlib")).parent
+    runtime_paths = {
+        Path(__file__).resolve().parents[1],
+        interpreter,
+        interpreter.resolve(),
+        base_interpreter,
+        Path(sys.prefix) / "pyvenv.cfg",
+        stdlib_dir,
+        Path(sysconfig.get_path("purelib")),
+        Path(sysconfig.get_path("platlib")),
+        Path("/usr/lib"),
+        Path("/usr/lib64"),
+        Path("/lib"),
+        Path("/lib64"),
+        Path("/etc/ld.so.cache"),
+    }
+    if stdlib_dir.is_relative_to(sys.base_prefix):
+        runtime_paths.add(base_interpreter.parent.parent / stdlib_dir.relative_to(sys.base_prefix))
+    command = [
+        bwrap,
+        "--unshare-all",
+        "--die-with-parent",
+        "--cap-drop",
+        "ALL",
+        "--proc",
+        "/proc",
+        "--tmpfs",
+        "/tmp",
+        "--chdir",
+        "/tmp",
+        "--clearenv",
+        "--setenv",
+        "HOME",
+        "/tmp",
+        "--setenv",
+        "TMPDIR",
+        "/tmp",
+        "--setenv",
+        "LC_ALL",
+        "C",
+        "--setenv",
+        "OPENBLAS_NUM_THREADS",
+        "1",
+        "--dev-bind",
+        "/dev/null",
+        "/dev/null",
+        "--dev-bind",
+        "/dev/urandom",
+        "/dev/urandom",
+    ]
+    for path in sorted(runtime_paths):
+        if path.exists():
+            command.extend(["--ro-bind", str(path.resolve()), str(path)])
+    return command + ["--", *worker_argv]
+
+
 def _run_worker(
     request_bytes: bytes, content: bytes, domain: str, timeout_s: float, cancel: Event | None
 ) -> bytes | CheckResult:
     if not hasattr(os, "killpg") or not (hasattr(os, "waitid") or hasattr(select, "kqueue")):
         return CheckResult("UNSUPPORTED", "VALIDATION_WORKER_ISOLATION_UNAVAILABLE")
+    argv = _worker_argv()
+    if domain == "SIMULATION":
+        isolated = _physics_worker_argv(argv)
+        if isolated is None:
+            return CheckResult("UNSUPPORTED", "VALIDATION_WORKER_ISOLATION_UNAVAILABLE")
+        argv = isolated
     deadline = monotonic() + timeout_s
     try:
         with TemporaryDirectory(prefix="rosclaw-check-") as work, TemporaryFile(dir=work) as output:
@@ -284,7 +392,7 @@ def _run_worker(
                 env["ROSCLAW_LEAN_HOME"] = os.path.abspath(lean_home)
             with snapshot.open("rb") as source:
                 process = subprocess.Popen(
-                    _worker_argv(),
+                    argv,
                     stdin=source,
                     stdout=output,
                     stderr=subprocess.DEVNULL,

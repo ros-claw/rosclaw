@@ -41,3 +41,38 @@ sim_load_model → sim_inspect_model          # 先理解身体，不要猜
   kp/kv/ctrlrange/pos/quat/timestep/integrator）；add/remove/attach 显式拒绝。
 - rollout 强制预算（steps/duration/wall_time/trace_bytes），超限
   `SIM_BUDGET_EXCEEDED`。
+
+## 隔离运行固定 UR5e 轨迹验证
+
+在安装 `rosclaw-sandbox-mujoco` 的 Linux 环境中，使用支持用户命名空间的
+Bubblewrap 运行验证。
+
+```sh
+rosclaw sandbox validate-evidence REQUEST.json SCENARIO.json
+```
+
+在 `ValidationRequest` 中设置 `evidence_kind` 为 `PHYSICS_ROLLOUT`、
+`backend_id` 为 `mujoco`、`backend_version` 为 `3.13.0`、
+`property_ids` 为 `['ur5e.trajectory.collision_free_tracking']`、`details` 为 `{}`。
+`subject_digest` 是场景文件原始字节的 SHA-256。`assumption_digest` 是从场景对象移除
+`seed` 和 `trajectory` 后按键排序并用紧凑 JSON 编码的 SHA-256。两者均使用小写十六进制。
+
+```json
+{
+  "schema_version": "rosclaw.mujoco-trajectory.v1",
+  "robot_id": "ur5e",
+  "world_id": "empty",
+  "model_digest": "ffd0a7b336d3c2d27c35a15cc0d4aaa95196769aca190ac8d6522d3318c345a0",
+  "mesh_digest": "defa0be728412857c566ba40f3853d63483b6aee7d3fd979daa2ff6279a2ac53",
+  "world_digest": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
+  "body_snapshot_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "seed": 42,
+  "trajectory": [[-1.5708, -1.5708, 1.5708, -1.5708, -1.5708, 0.0]]
+}
+```
+
+示例的 `body_snapshot_digest` 表示测试用快照标识。每个路点以弧度表示六个关节位置。
+可选的 `tabletop` 场景使用 `dc7406467a88cdd40eca139b2d8179ba619396ca741feabe2183170b8f955219`
+作为 `world_digest`。worker 在私有命名空间中加载固定模型，执行有界 CPU rollout，
+再用新会话严格回放。结果的 `details.rollout` 包含物理步数、碰撞、跟踪状态以及回放报告，
+其中的轨迹文件散列在 worker 内核对。轨迹验证结果的适用域为 `SIMULATION`。

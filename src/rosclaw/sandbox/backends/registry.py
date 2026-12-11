@@ -32,9 +32,12 @@ class SandboxPluginError(RuntimeError):
         self.code = code
 
 
+MUJOCO_ENTRY_POINT = "rosclaw_sandbox_mujoco:PLUGIN"
+
+
 def load_mujoco_plugin() -> SandboxPlugin:
     """Load the packaged first-party backend only when validation requests it."""
-    plugin = load_packaged_plugin("mujoco", "rosclaw_sandbox_mujoco:PLUGIN")
+    plugin = load_packaged_plugin("mujoco", MUJOCO_ENTRY_POINT)
     from rosclaw.sandbox.sandbox_api import Sandbox
 
     if not (
@@ -51,7 +54,8 @@ def load_mujoco_plugin() -> SandboxPlugin:
     return plugin
 
 
-def load_packaged_plugin(name: str, target: str) -> object:
+def find_packaged_plugin(name: str, target: str) -> metadata.EntryPoint:
+    """Validate the installed metadata without importing the plugin."""
     distribution_name = f"rosclaw-sandbox-{name}"
     entries = metadata.entry_points(group="rosclaw.sandbox_plugins", name=name)
     if not entries:
@@ -81,6 +85,11 @@ def load_packaged_plugin(name: str, target: str) -> object:
         raise SandboxPluginError(
             "PLUGIN_INCOMPATIBLE", f"{name} backend requires ROSClaw {distribution.version}."
         )
+    return entry
+
+
+def load_packaged_plugin(name: str, target: str) -> object:
+    entry = find_packaged_plugin(name, target)
     try:
         return entry.load()
     except Exception as exc:
