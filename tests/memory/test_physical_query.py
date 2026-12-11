@@ -589,3 +589,34 @@ async def test_harness_physical_query_uses_operator_scope(monkeypatch, tmp_path)
     assert unconfigured["ok"] is False
     assert unconfigured["error"]["code"] == "MEMORY_SCOPE_NOT_CONFIGURED"
     assert facts.reads == ["receipt", "receipt"]
+
+
+def test_episode_discovery_requires_no_action_id_and_preserves_scope():
+    facts = Facts()
+    facts.receipt["receipt"].update(capability_id="limo.navigate_to_pose", final_state="TIMED_OUT")
+    facts.receipt["content_hash"] = _canonical_sha256(
+        {key: value for key, value in facts.receipt.items() if key != "content_hash"}
+    )
+
+    def search(filters, *, not_before, limit):
+        assert filters == {"scope_id": "site-a", "body_id": "limo-a", "evidence_domain": "FIXTURE"}
+        assert not_before is None and limit == 4
+        return [facts.receipt]
+
+    facts.search_receipt_facts = search
+    query = _query(
+        action_id=None,
+        episode_search={"capability_id": "limo.navigate_to_pose", "final_state": "TIMED_OUT", "candidate_limit": 4},
+    )
+
+    found = _retrieve(query, facts)
+    assert found["status"] == "FOUND"
+    assert found["hits"][0]["value"]["action_id"] == "navigation-1"
+    assert found["hits"][0]["historical"] is True
+    assert found["hits"][0]["usable_for_real_execution"] is False
+
+    facts.receipt["scope_id"] = "another-site"
+    refused = _retrieve(query, facts)
+    assert refused["status"] == "ABSTAIN"
+    assert refused["hits"] == []
+    assert refused["expert_status"]["task-episodic"] == "FACT_SCOPE_MISMATCH"

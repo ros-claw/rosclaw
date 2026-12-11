@@ -84,7 +84,11 @@ def cmd_memory_action_receipt(args: argparse.Namespace) -> int:
 
 
 def cmd_memory_physical(args: argparse.Namespace) -> int:
-    from rosclaw.memory.runtime_retrieval.physical import PhysicalMemoryQuery, RecordingWindow
+    from rosclaw.memory.runtime_retrieval.physical import (
+        EpisodeSearch,
+        PhysicalMemoryQuery,
+        RecordingWindow,
+    )
     from rosclaw.memory.runtime_retrieval.recorded_observations import RecordingSearch
 
     try:
@@ -93,6 +97,11 @@ def cmd_memory_physical(args: argparse.Namespace) -> int:
             allowed_domains=args.domain,
             purpose=args.purpose,
             action_id=args.action_id,
+            episode_search=(
+                EpisodeSearch.model_validate_json(args.episode_search)
+                if getattr(args, "episode_search", None) is not None
+                else None
+            ),
             recording_id=args.recording_id,
             recording_window=(
                 RecordingWindow.model_validate_json(args.recording_window)
@@ -166,6 +175,12 @@ def query_configured_physical_memory(query: PhysicalMemoryQuery) -> dict[str, An
         def read_practice_recording_fact(self, *, scope_id: str, fact_id: str) -> dict | None:
             with self._connection() as store:
                 return store.read_practice_recording_fact(scope_id=scope_id, fact_id=fact_id)
+
+        def search_receipt_facts(
+            self, filters: dict[str, str], *, not_before: str | None, limit: int
+        ) -> list[dict]:
+            with self._connection() as store:
+                return store.search_receipt_facts(filters, not_before=not_before, limit=limit)
 
     result = build_retrieval_facade().retrieve_physical(
         query,
@@ -243,11 +258,12 @@ def add_physical_memory_parsers(memory_subparsers: Any) -> None:
     )
     p.set_defaults(v2_handler=cmd_memory_action_receipt)
 
-    p = memory_subparsers.add_parser("physical", help="Read exact physical evidence within a scope")
+    p = memory_subparsers.add_parser("physical", help="Find physical evidence within a scope")
     p.add_argument("--body", required=True)
     p.add_argument("--domain", action="append", choices=[*EvidenceDomain, "UNKNOWN"], required=True)
     p.add_argument("--purpose", choices=["DIAGNOSIS", "HISTORY", "PLAN"], default="DIAGNOSIS")
     p.add_argument("--action-id")
+    p.add_argument("--episode-search", help="Bounded JSON search by capability, outcome, and time")
     p.add_argument("--recording-id", help="Sealed Practice fact ID, requiring --domain UNKNOWN")
     p.add_argument("--recording-window", help="JSON selector for an exact MCAP window")
     p.add_argument(

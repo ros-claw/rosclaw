@@ -8,6 +8,7 @@ import re
 from collections.abc import Callable
 from concurrent.futures import Future, wait
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 from threading import BoundedSemaphore, Thread
 from time import monotonic
@@ -70,8 +71,27 @@ class ProcedureSelector(BaseModel):
     body_snapshot_hash: Annotated[str, StringConstraints(pattern=r"^sha256:[0-9a-f]{64}$")]
 
 
+class EpisodeSearch(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid")
+
+    capability_id: Identifier | None = None
+    final_state: Literal[
+        "COMPLETED", "BLOCKED", "FAILED", "CANCELLED", "TIMED_OUT", "ORPHANED", "DEGRADED"
+    ] | None = None
+    not_before: str | None = None
+    candidate_limit: int = Field(default=20, ge=1, le=100)
+
+    @model_validator(mode="after")
+    def check_timestamp(self) -> EpisodeSearch:
+        if self.not_before is not None:
+            timestamp = datetime.fromisoformat(self.not_before)
+            if timestamp.utcoffset() is None:
+                raise ValueError("episode search requires a timestamp with a UTC offset")
+        return self
+
+
 class PhysicalMemoryQuery(BaseModel):
-    """Only exact selectors belong here. Scope is supplied by the trusted caller."""
+    """Bounded physical selectors. Scope is supplied by the trusted caller."""
 
     model_config = ConfigDict(strict=True, extra="forbid")
 
@@ -79,6 +99,7 @@ class PhysicalMemoryQuery(BaseModel):
     allowed_domains: list[Domain] = Field(min_length=1, max_length=len(EvidenceDomain) + 1)
     purpose: Literal["DIAGNOSIS", "HISTORY", "PLAN"] = "DIAGNOSIS"
     action_id: Identifier | None = None
+    episode_search: EpisodeSearch | None = None
     compare_current_body: bool = False
     recording_id: Digest | None = None
     recording_window: RecordingWindow | None = None
@@ -93,14 +114,16 @@ class PhysicalMemoryQuery(BaseModel):
     def check_selectors(self) -> PhysicalMemoryQuery:
         if len(set(self.allowed_domains)) != len(self.allowed_domains):
             raise ValueError("evidence domains must be unique")
-        if self.action_id is not None and len(set(self.allowed_domains) - {"UNKNOWN"}) != 1:
-            raise ValueError("an exact action requires one execution evidence domain")
+        if self.action_id is not None and self.episode_search is not None:
+            raise ValueError("select an exact action or an episode search")
+        if (self.action_id or self.episode_search) and len(set(self.allowed_domains) - {"UNKNOWN"}) != 1:
+            raise ValueError("an action or episode search requires one execution evidence domain")
         if self.procedure is not None and (
             self.purpose != "PLAN" or "SIMULATION" not in self.allowed_domains
         ):
             raise ValueError("procedural release requires the PLAN purpose and SIMULATION domain")
-        if not (self.action_id or self.recording_id or self.compare_current_body or self.procedure):
-            raise ValueError("at least one exact physical selector is required")
+        if not (self.action_id or self.episode_search or self.recording_id or self.compare_current_body or self.procedure):
+            raise ValueError("at least one physical selector is required")
         if self.recording_window is not None and self.recording_id is None:
             raise ValueError("a recording window requires an indexed recording")
         if self.recording_search is not None:
@@ -118,6 +141,10 @@ class PhysicalFactReader(Protocol):
     def read_receipt_facts(self, filters: dict[str, str]) -> list[dict]: ...
 
     def read_practice_recording_fact(self, *, scope_id: str, fact_id: str) -> dict | None: ...
+
+    def search_receipt_facts(
+        self, filters: dict[str, str], *, not_before: str | None, limit: int
+    ) -> list[dict]: ...
 
 
 @dataclass(frozen=True)
@@ -290,6 +317,66 @@ def _read_receipt(
     )
 
 
+def _search_episodes(store: PhysicalFactReader, query: PhysicalMemoryQuery, scope: str) -> dict[str, Any]:
+    search = query.episode_search
+    assert search is not None
+    domain = next(domain for domain in query.allowed_domains if domain != "UNKNOWN")
+    filters = {"scope_id": scope, "body_id": query.body_id, "evidence_domain": domain}
+    cutoff = datetime.fromisoformat(search.not_before).astimezone(UTC) if search.not_before else None
+    # Ledger times are UTC ISO strings. Include the start of the cutoff second
+    # in the SQL bound, then compare the exact timestamp of each sealed row.
+    coarse_bound = cutoff.isoformat(timespec="seconds").split("+", 1)[0] if cutoff else None
+    candidates = store.search_receipt_facts(
+        filters, not_before=coarse_bound, limit=search.candidate_limit
+    )
+    if any(row.get(key) != value for row in candidates for key, value in filters.items()):
+        return {"status": "FACT_SCOPE_MISMATCH"}
+    matches = []
+    for row in candidates[: search.candidate_limit]:
+        receipt = row.get("receipt")
+        digest = row.get("content_hash")
+        if (
+            not isinstance(receipt, dict)
+            or any(receipt.get(key) != row.get(key) for key in ("action_id", "body_id", "evidence_domain"))
+            or digest != _canonical_sha256({key: value for key, value in row.items() if key != "content_hash"})
+        ):
+            return {"status": "FACT_INTEGRITY_ERROR"}
+        if search.capability_id is not None and receipt.get("capability_id") != search.capability_id:
+            continue
+        if search.final_state is not None and receipt.get("final_state") != search.final_state:
+            continue
+        try:
+            recorded_at = datetime.fromisoformat(row["recorded_at"])
+            if recorded_at.utcoffset() is None:
+                return {"status": "FACT_INTEGRITY_ERROR"}
+        except (ValueError, TypeError, KeyError):
+            return {"status": "FACT_INTEGRITY_ERROR"}
+        if cutoff is not None and recorded_at < cutoff:
+            continue
+        matches.append({
+            **filters,
+            "evidence": {
+                "scope_id": scope,
+                "evidence_id": row["id"],
+                "revision": str(row["source_sequence"]),
+                "domain": domain,
+                "digest_sha256": digest,
+                "ref": f"seekdb:daemon-receipt:{row['id']}",
+            },
+            "recorded_at": row["recorded_at"],
+            "value": {
+                key: receipt.get(key)
+                for key in ("action_id", "body_id", "body_snapshot_hash", "capability_id",
+                            "evidence_domain", "final_state")
+            },
+        })
+    return {
+        "status": "FOUND" if matches else "FACT_NOT_FOUND",
+        "matches": matches,
+        "candidate_window_full": len(candidates) >= search.candidate_limit,
+    }
+
+
 def _read_procedure(
     facade: MemoryRetrievalFacade,
     registry_factory: Callable[[], SimulationChampionRegistry | None] | None,
@@ -347,6 +434,11 @@ def retrieve_physical(
                 ),
             )
         )
+    elif query.episode_search is not None:
+        reads.append(_Read(
+            "task-episodic",
+            lambda: _search_episodes(store, query, trusted_scope_id) if store is not None else unavailable,
+        ))
     if query.compare_current_body:
         reads.append(_Read("body", lambda: _load_current_body(query, current_body)))
     if query.recording_id is not None:
@@ -373,7 +465,7 @@ def retrieve_physical(
     omissions = {read.expert: "EXPERT_BUDGET" for read in reads[query.max_experts :]}
     futures = {read.expert: _bounded_read(read) for read in selected if monotonic() < deadline}
     finished, _ = wait(futures.values(), timeout=max(0.0, deadline - monotonic()))
-    results = {
+    results: dict[str, dict[str, Any]] = {
         read.expert: futures[read.expert].result()
         if futures.get(read.expert) in finished
         else {"status": "TIMEOUT"}
@@ -399,25 +491,30 @@ def retrieve_physical(
         omissions["body"] = "CONTEXT_BUDGET_INSUFFICIENT"
     for expert, result in results.items():
         if expert == "body" or result["status"] != "FOUND":
+            if result.get("candidate_window_full"):
+                omissions[expert] = "CANDIDATE_WINDOW_LIMIT"
             continue
-        hit = {
-            "experts": [expert],
-            "evidence": result["evidence"],
-            "historical": True,
-            "usable_for_real_execution": False,
-            "recorded_at": result.get("recorded_at"),
-            "value": result["value"],
-        }
-        if expert == "task-episodic" and report["current_body"] is not None:
-            hit["experts"].append("body")
-            hit["compatibility"] = facade.body_history_compatibility(result, report["current_body"])
-        if len(report["hits"]) >= query.top_k:
-            omissions[expert] = "TOP_K_BUDGET"
-            continue
-        report["hits"].append(hit)
-        if _size(report) > query.max_bytes:
-            report["hits"].pop()
-            omissions[expert] = "CONTEXT_BUDGET_INSUFFICIENT"
+        if result.get("candidate_window_full"):
+            omissions[expert] = "CANDIDATE_WINDOW_LIMIT"
+        for match in result.get("matches", [result]):
+            hit = {
+                "experts": [expert],
+                "evidence": match["evidence"],
+                "historical": True,
+                "usable_for_real_execution": False,
+                "recorded_at": match.get("recorded_at"),
+                "value": match["value"],
+            }
+            if expert == "task-episodic" and report["current_body"] is not None:
+                hit["experts"].append("body")
+                hit["compatibility"] = facade.body_history_compatibility(match, report["current_body"])
+            if len(report["hits"]) >= query.top_k:
+                omissions[expert] = "TOP_K_BUDGET"
+                break
+            report["hits"].append(hit)
+            if _size(report) > query.max_bytes:
+                report["hits"].pop()
+                omissions[expert] = "CONTEXT_BUDGET_INSUFFICIENT"
     if _size(report) > query.max_bytes:
         return {
             "schema_version": report["schema_version"],

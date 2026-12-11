@@ -1823,7 +1823,9 @@ class SeekDBSQLStore(StructuredStore):
 
     def insert(self, table: str, record: dict) -> str:
         if table == "daemon_receipt_facts":
-            return self._insert_receipt_fact(record)
+            return self._insert_immutable_fact(
+                table, record, connection=lambda: self._connection
+            )
         if table == "practice_recording_facts":
             return self.write_practice_recording_fact(record)
         schema = self._validate_table_and_columns(table, list(record))
@@ -1852,10 +1854,10 @@ class SeekDBSQLStore(StructuredStore):
         assert "id" in schema["columns"]
         return str(serialized["id"])
 
-    def _insert_receipt_fact(self, record: dict) -> str:
-        """Record a daemon fact once and verify content on a repeated write."""
+    def write_receipt_fact(self, record: dict) -> str:
+        """Insert or reconcile a daemon fact in a preprovisioned database."""
         return self._insert_immutable_fact(
-            "daemon_receipt_facts", record, connection=lambda: self._connection
+            "daemon_receipt_facts", record, connection=self._pool.acquire
         )
 
     def query(
@@ -1872,6 +1874,26 @@ class SeekDBSQLStore(StructuredStore):
         if set(filters) != {"scope_id", "body_id", "action_id", "evidence_domain"}:
             raise ValueError("exact receipt reads require scope, body, action and evidence domain")
         return self._query_rows(self._pool.acquire, "daemon_receipt_facts", filters, None, 2)
+
+    def search_receipt_facts(
+        self, filters: dict[str, str], *, not_before: str | None, limit: int
+    ) -> list[dict]:
+        """Read a bounded candidate window with no schema initialization."""
+        if set(filters) != {"scope_id", "body_id", "evidence_domain"} or not 1 <= limit <= 100:
+            raise ValueError("receipt discovery requires scope, body, evidence domain, and a limit")
+        sql = (
+            "SELECT * FROM daemon_receipt_facts "
+            "WHERE scope_id = %s AND body_id = %s AND evidence_domain = %s"
+        )
+        params: list[Any] = [filters[key] for key in ("scope_id", "body_id", "evidence_domain")]
+        if not_before is not None:
+            sql += " AND recorded_at >= %s"
+            params.append(not_before)
+        sql += " ORDER BY recorded_at DESC, id LIMIT %s"
+        params.append(limit)
+        with self._pool.acquire() as connection, connection.cursor() as cursor:
+            cursor.execute(sql, params)
+            return [self._deserialize_record(dict(row)) for row in cursor.fetchall()]
 
     def write_practice_recording_fact(self, record: dict) -> str:
         """Insert or reconcile a sealed fact using only INSERT and SELECT privileges."""

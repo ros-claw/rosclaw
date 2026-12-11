@@ -225,7 +225,7 @@ async def _query_memory(
 
 
 async def _query_physical_memory(query: dict[str, Any]) -> dict[str, Any]:
-    """Query scoped physical history using exact action, recording, or procedure selectors."""
+    """Query scoped physical history by action, episode search, recording, or procedure."""
     from rosclaw.memory.physical_cli import query_configured_physical_memory
     from rosclaw.memory.runtime_retrieval.physical import PhysicalMemoryQuery
 

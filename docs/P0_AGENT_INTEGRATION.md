@@ -70,7 +70,7 @@ Run `rosclaw mcp serve` on local stdio to use the harness tool catalog.
 | `get_robot_state` | S0 read-only | Current body state, body sense, and readiness |
 | `list_body_capabilities` | S0 read-only | Capabilities grouped by status |
 | `describe_capability` | S0 read-only | Describe one daemon-reported capability and its contract |
-| `query_memory` | S0 read-only | Find physical evidence using an exact action ID, recording ID, or procedure selector |
+| `query_memory` | S0 read-only | Find physical evidence by action ID, bounded episode search, recording ID, or procedure selector |
 | `request_action` | S3 guarded action | Submit a SHADOW action to rosclawd |
 | `request_guarded_action` | S3 guarded action | Request one exact REAL action with operator confirmation |
 | `get_approval_status` | S0 read-only | Read the status of an owned approval request |
@@ -162,7 +162,10 @@ private receipts.
 Local `query_memory` uses the same retrieval service as the physical memory CLI.
 The deployment sets `ROSCLAW_MEMORY_SCOPE` and an optional read-only
 `ROSCLAW_MEMORY_SEEKDB_URL` for the MCP process. Supply the body and evidence
-domain with each query.
+domain with each query. For example, to find timed-out navigation without
+a known action ID, set `episode_search` to
+`{"capability_id":"limo.navigate_to_pose","final_state":"TIMED_OUT"}`.
+The result identifies historical candidate receipts within the selected window.
 
 ### Migrate a legacy launcher
 
