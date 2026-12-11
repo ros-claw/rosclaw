@@ -59,7 +59,10 @@ def validate_daemon_loader_contract(
 
     errors: list[str] = []
     for capability in manifest.capabilities:
-        if capability.active_cancel_protocol is not None and capability.id != "limo.navigate_to_pose":
+        if (
+            capability.active_cancel_protocol is not None
+            and capability.id != "limo.navigate_to_pose"
+        ):
             errors.append(f"active cancel protocol is unsupported for {capability.id}")
         expected = _DAEMON_EXECUTOR_CONTRACTS.get(capability.id)
         if expected is None:
@@ -2277,27 +2280,31 @@ def load_daemon_robot_pack(
                 LimoNavigationShadowExecutor(instance, adapter_source=limo_adapter_source),
             )
             registered.append(f"{capability.id}:SHADOW")
-            if capability.active_cancel_protocol != "limo.move_base.cancel.v1":
-                descriptor = capabilities[capability.id]
-                descriptor["supported_modes"] = ["SHADOW"]
-                descriptor["unavailable_modes"] = {
-                    "REAL": {
-                        "code": "LIMO_NAVIGATION_CANCEL_PROTOCOL_REQUIRED",
-                        "message": "Install a trusted Limo Pack with active navigation cancellation.",
-                    }
+            descriptor = capabilities[capability.id]
+            descriptor["supported_modes"] = ["SHADOW"]
+            descriptor["unavailable_modes"] = {
+                "REAL": {
+                    "code": "LIMO_NAVIGATION_CANCEL_PROTOCOL_REQUIRED",
+                    "message": "REAL navigation requires a qualified atomic goal-publish protocol.",
                 }
-                continue
-            identity = f"{instance.instance_id}\x00{instance.device.stable_uri}".encode()
-            device_key = hashlib.sha256(identity).hexdigest()
-            recovery_record = resolved_home / "robots" / "limo-goal-recovery" / f"{device_key}.json"
-            executor = LimoNavigationExecutor(
-                instance,
-                adapter_source=limo_adapter_source,
-                active_cancel_supported=True,
-                recovery_record=recovery_record,
-            )
-            runtime.register_driver(capability.id, executor)
-            navigation_recovery = executor.reconcile_interrupted_goal()
+            }
+            if capability.active_cancel_protocol == "limo.move_base.cancel.v1":
+                # Preserve stop and exact-goal recovery on upgrades from v1.
+                # Its signal can race the worker's final check before publish.
+                identity = f"{instance.instance_id}\x00{instance.device.stable_uri}".encode()
+                device_key = hashlib.sha256(identity).hexdigest()
+                recovery_record = (
+                    resolved_home / "robots" / "limo-goal-recovery" / f"{device_key}.json"
+                )
+                driver = LimoNavigationExecutor(
+                    instance,
+                    adapter_source=limo_adapter_source,
+                    active_cancel_supported=True,
+                    recovery_record=recovery_record,
+                )
+                runtime.register_driver(capability.id, driver)
+                navigation_recovery = driver.reconcile_interrupted_goal()
+            continue
         elif capability.id == "limo.play_tone" and capability.safety_class == "actuation":
             assert limo_adapter_source is not None
             executor = LimoToneExecutor(instance, adapter_source=limo_adapter_source)

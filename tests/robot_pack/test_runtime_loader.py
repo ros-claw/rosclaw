@@ -10,6 +10,7 @@ import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -571,8 +572,7 @@ def test_daemon_supervision_reaches_only_the_exact_managed_limo_worker(tmp_path)
         "fd = int(os.environ['ROSCLAW_LIMO_SUPERVISION_FD'])\n"
         "assert select.select([fd], [], [], 2)[0], 'no daemon supervision'\n"
         "checked_at = struct.unpack('!d', os.read(fd, 8))[0]\n"
-        "assert 0 <= time.monotonic() - checked_at < 0.25\n"
-        + fixture,
+        "assert 0 <= time.monotonic() - checked_at < 0.25\n" + fixture,
         encoding="utf-8",
     )
     runtime = Runtime(RuntimeConfig(robot_id=instance.instance_id))
@@ -1249,7 +1249,8 @@ def test_limo_fixed_worker_shadows_never_dispatch(
     assert result.dispatch_result["hardware_dispatched"] is False
 
 
-def test_daemon_loader_blocks_legacy_limo_navigation(tmp_path) -> None:
+@pytest.mark.parametrize("protocol_v1", [False, True])
+def test_daemon_loader_blocks_legacy_limo_navigation(tmp_path, monkeypatch, protocol_v1) -> None:
     home = tmp_path / "limo-home"
     RobotPackStore(home).install("limo")
     InstalledRegistry(home=home).add(
@@ -1279,6 +1280,28 @@ def test_daemon_loader_blocks_legacy_limo_navigation(tmp_path) -> None:
     loader_runtime = SimpleNamespace(
         action_gateway=gateway, register_driver=runtime.register_driver
     )
+    if protocol_v1:
+
+        def verified_v1(path):
+            verified = verify_robot_pack(path)
+            manifest = verified.manifest
+            assert verified.ok and verified.trusted and manifest is not None
+            capabilities = [
+                item.model_copy(update={"active_cancel_protocol": "limo.move_base.cancel.v1"})
+                if item.id == "limo.navigate_to_pose"
+                else item
+                for item in manifest.capabilities
+            ]
+            return replace(
+                verified, manifest=manifest.model_copy(update={"capabilities": capabilities})
+            )
+
+        monkeypatch.setattr("rosclaw.robot_pack.runtime_loader.verify_robot_pack", verified_v1)
+        monkeypatch.setattr(
+            LimoNavigationExecutor,
+            "reconcile_interrupted_goal",
+            lambda self: {"status": "STOP_ONLY_RECOVERY"},
+        )
 
     status = load_daemon_robot_pack(loader_runtime, robot_id="limo", home=home)
 
@@ -1306,7 +1329,11 @@ def test_daemon_loader_blocks_legacy_limo_navigation(tmp_path) -> None:
         navigation["unavailable_modes"]["REAL"]["code"]
         == "LIMO_NAVIGATION_CANCEL_PROTOCOL_REQUIRED"
     )
-    assert runtime.get_driver("limo.navigate_to_pose") is None
+    if protocol_v1:
+        assert isinstance(runtime.get_driver("limo.navigate_to_pose"), LimoNavigationExecutor)
+        assert status["interrupted_navigation_recovery"] == {"status": "STOP_ONLY_RECOVERY"}
+    else:
+        assert runtime.get_driver("limo.navigate_to_pose") is None
 
 
 def test_runtime_routes_stop_to_active_limo_navigation(tmp_path) -> None:
