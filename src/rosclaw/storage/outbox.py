@@ -38,6 +38,7 @@ import sqlite3
 import threading
 import time
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -740,7 +741,7 @@ class OutboxWorker:
     def __init__(
         self,
         outbox: OutboxStore,
-        committer: Any,
+        committer: Any = None,
         *,
         interval_sec: float = 5.0,
         batch_size: int = 100,
@@ -749,9 +750,13 @@ class OutboxWorker:
         owner_id: str | None = None,
         lease_sec: float = 30.0,
         target: str | None = None,
+        deliver: Callable[[dict[str, Any]], str] | None = None,
     ):
         self._outbox = outbox
         self._committer = committer
+        if (committer is None) == (deliver is None):
+            raise ValueError("Configure one outbox committer or delivery callback")
+        self._deliver = deliver
         self._interval_sec = interval_sec
         self._batch_size = batch_size
         self._max_retries = max_retries
@@ -852,8 +857,15 @@ class OutboxWorker:
 
         for record in records:
             try:
-                self._committer.save_to_seekdb(self._payload_for_commit(record))
-                self._outbox.mark_delivered(record.id, owner=self._owner_id)
+                payload = self._payload_for_commit(record)
+                if self._deliver is None:
+                    self._committer.save_to_seekdb(payload)
+                    revision = None
+                else:
+                    revision = self._deliver(payload)
+                self._outbox.mark_delivered(
+                    record.id, owner=self._owner_id, remote_revision=revision
+                )
             except Exception as exc:  # noqa: BLE001
                 logger.warning(
                     "Failed to commit outbox record %s to %s: %s",

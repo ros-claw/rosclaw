@@ -12,12 +12,13 @@ import sys
 import tempfile
 import time
 from collections.abc import Callable
+from contextlib import ExitStack
 from pathlib import Path
 from typing import Any, Protocol
 
 from rosclaw.daemon.ledger import DaemonLedger, LedgerIntegrityError
 from rosclaw.daemon.receipt_feed import ReceiptFeedPage, open_feed, validate_scope
-from rosclaw.storage.fact_delivery import bind_sql_destination, private_queue
+from rosclaw.storage.fact_delivery import bind_sql_destination, destination_binding, private_queue
 from rosclaw.storage.outbox import OutboxStore, OutboxWorker, _canonical_sha256
 
 TARGET = "daemon_receipt_facts"
@@ -233,17 +234,50 @@ def stage_live_receipt_feed(
 
 
 class _ReceiptFactWriter:
-    def __init__(self, store: Any):
+    def __init__(self, store: Any, powercontext: tuple[OutboxStore, str] | None):
         self._store = store
+        self._powercontext = powercontext
 
     def save_to_seekdb(self, payload: dict[str, Any]) -> None:
         payload.pop("idempotency_key", None)
+        if self._powercontext is not None and payload["scope_id"] != self._powercontext[1]:
+            raise ValueError("Receipt is outside the configured PowerContext delivery scope")
         self._store.write_receipt_fact(payload)
+        if self._powercontext is None:
+            return
+        from rosclaw.memory.physical_receipt import ReceiptLocator
+        from rosclaw.storage.pc_receipt_delivery import TARGET as PC_TARGET
+
+        queue, _ = self._powercontext
+        locator = ReceiptLocator(
+            body_id=payload["body_id"],
+            action_id=payload["action_id"],
+            evidence_domain=payload["evidence_domain"],
+            digest_sha256=payload["content_hash"],
+        )
+        queue.enqueue(
+            PC_TARGET,
+            locator.model_dump(mode="json"),
+            idempotency_key=locator.source_id,
+            entity_type="powercontext_receipt_source",
+            entity_id=locator.action_id,
+        )
 
 
-def flush_daemon_receipts(outbox: OutboxStore, store: Any) -> dict[str, Any]:
+def flush_daemon_receipts(
+    outbox: OutboxStore,
+    store: Any,
+    *,
+    powercontext: tuple[OutboxStore, str] | None = None,
+    timeout: float | None = None,
+) -> dict[str, Any]:
     """Retry pending receipt deliveries independently of the source ledger."""
-    OutboxWorker(outbox, _ReceiptFactWriter(store), target=TARGET).flush()
+    OutboxWorker(
+        outbox,
+        _ReceiptFactWriter(store, powercontext),
+        target=TARGET,
+        batch_size=1,
+    ).flush(timeout=timeout)
     return outbox.stats()
 
 
@@ -253,6 +287,7 @@ def _drain_receipts(
     dsn: str | None,
     stage: Callable[[], dict[str, Any]],
     follow: bool,
+    powercontext: tuple[OutboxStore, str] | None = None,
 ) -> int:
     store = None
     if dsn is not None:
@@ -269,8 +304,17 @@ def _drain_receipts(
                 # Part of the page may already be enqueued. Flush space and
                 # retry the same immutable IDs without advancing its cursor.
                 result = {"staging": "BACKPRESSURE"}
-            stats = flush_daemon_receipts(outbox, store) if store is not None else outbox.stats()
-            print(json.dumps({**result, "outbox": stats}), flush=True)
+            stats = (
+                flush_daemon_receipts(
+                    outbox, store, powercontext=powercontext, timeout=1.0 if follow else None
+                )
+                if store is not None
+                else outbox.stats()
+            )
+            status = {**result, "outbox": stats}
+            if powercontext is not None:
+                status["powercontext_outbox"] = powercontext[0].stats()
+            print(json.dumps(status), flush=True)
             if not follow:
                 return 1 if store is not None and (stats["total"] or stats["dead_letters"]) else 0
             time.sleep(0.5)
@@ -303,7 +347,39 @@ def add_receipt_facts_parser(subparsers: Any) -> None:
     parser.add_argument(
         "--stage-only", action="store_true", help="Queue facts without connecting to SQL"
     )
+    parser.add_argument("--powercontext-socket", type=Path, help="Local PowerContext Unix socket")
+    parser.add_argument("--powercontext-scope", help="PowerContext scope for this receipt feed")
     parser.set_defaults(func=cmd_receipt_facts)
+
+
+def _start_powercontext(args: argparse.Namespace, outbox: Path, resources: ExitStack):
+    from rosclaw.storage.pc_receipt_delivery import TARGET, bind_powercontext, open_powercontext
+
+    token = os.getenv("ROSCLAW_POWERCONTEXT_TOKEN", "")
+    if (
+        not token
+        or len(token) > 4096
+        or not token.isascii()
+        or not token.isprintable()
+        or " " in token
+    ):
+        raise ValueError("Set ROSCLAW_POWERCONTEXT_TOKEN to an authorized service credential")
+    socket = args.powercontext_socket.expanduser().absolute()
+    target = private_queue(_powercontext_queue(outbox), create=True)
+    bind_powercontext(target, socket, args.powercontext_scope, args.scope)
+    delivery = resources.enter_context(open_powercontext(socket, args.powercontext_scope, token))
+    queue = OutboxStore(str(target))
+    resources.callback(queue.close)
+    worker = OutboxWorker(
+        queue, deliver=delivery.deliver, target=TARGET, batch_size=1, interval_sec=0.5
+    )
+    worker.start()
+    resources.callback(worker.stop, timeout=15)
+    return queue, args.scope
+
+
+def _powercontext_queue(outbox: Path) -> Path:
+    return outbox.with_suffix(outbox.suffix + ".powercontext")
 
 
 def cmd_receipt_facts(args: argparse.Namespace) -> int:
@@ -325,9 +401,17 @@ def cmd_receipt_facts(args: argparse.Namespace) -> int:
     if args.follow and args.feed is None:
         print("--follow requires --feed", file=sys.stderr)
         return 2
+    pc_enabled = args.powercontext_socket is not None or args.powercontext_scope is not None
+    if pc_enabled and not (
+        args.powercontext_socket is not None
+        and args.powercontext_scope
+        and args.follow
+        and not args.stage_only
+    ):
+        print("PowerContext delivery requires both options and --follow with SQL", file=sys.stderr)
+        return 2
 
     outbox_path = args.outbox.expanduser().absolute()
-    outbox = OutboxStore(str(outbox_path))
     try:
         if args.ledger is not None:
             source = args.ledger.expanduser().absolute()
@@ -347,34 +431,57 @@ def cmd_receipt_facts(args: argparse.Namespace) -> int:
         ):
             raise ValueError("keep the receipt outbox outside the feed directory")
         private_queue(outbox_path, create=staging)
-        dsn = None
-        if not args.stage_only:
-            dsn = bind_sql_destination(outbox_path, os.getenv("ROSCLAW_SEEKDB_URL"))
-
-        def stage() -> dict[str, Any]:
-            if args.feed is not None:
-                return stage_live_receipt_feed(
-                    args.feed.expanduser(),
-                    owner_uid=args.feed_owner_uid,
-                    scope_id=args.scope,
-                    outbox=outbox,
-                    checkpoint=outbox_path.with_suffix(outbox_path.suffix + ".receipt-cursor"),
-                )
-            if args.ledger is not None:
-                return stage_daemon_receipts(
-                    args.ledger.expanduser(),
-                    scope_id=args.scope,
-                    outbox=outbox,
-                    key_path=args.ledger_key.expanduser() if args.ledger_key else None,
-                    after_sequence=args.after_sequence,
-                )
-            return {}
-
-        return _drain_receipts(outbox, dsn=dsn, stage=stage, follow=args.follow)
+        with ExitStack() as resources:
+            lock_fd = os.open(
+                outbox_path.with_suffix(outbox_path.suffix + ".delivery.lock"),
+                os.O_CREAT | os.O_RDONLY | os.O_NOFOLLOW,
+                0o600,
+            )
+            resources.callback(os.close, lock_fd)
+            try:
+                fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise ValueError(
+                    "The receipt outbox already has an active delivery process"
+                ) from None
+            return _use_receipt_outbox(args, outbox_path, pc_enabled, resources)
     except (OSError, ValueError, RuntimeError, OverflowError, sqlite3.Error) as exc:
         print(f"receipt facts import failed: {exc}", file=sys.stderr)
         return 1
     except KeyboardInterrupt:
         return 0
-    finally:
-        outbox.close()
+
+
+def _use_receipt_outbox(
+    args: argparse.Namespace, outbox_path: Path, pc_enabled: bool, resources: ExitStack
+) -> int:
+    pc_binding = destination_binding(_powercontext_queue(outbox_path))
+    if not pc_enabled and not args.stage_only and (pc_binding.exists() or pc_binding.is_symlink()):
+        raise ValueError("This receipt outbox requires its configured PowerContext delivery")
+    dsn = None
+    if not args.stage_only:
+        dsn = bind_sql_destination(outbox_path, os.getenv("ROSCLAW_SEEKDB_URL"))
+    outbox = OutboxStore(str(outbox_path))
+    resources.callback(outbox.close)
+
+    def stage() -> dict[str, Any]:
+        if args.feed is not None:
+            return stage_live_receipt_feed(
+                args.feed.expanduser(),
+                owner_uid=args.feed_owner_uid,
+                scope_id=args.scope,
+                outbox=outbox,
+                checkpoint=outbox_path.with_suffix(outbox_path.suffix + ".receipt-cursor"),
+            )
+        if args.ledger is not None:
+            return stage_daemon_receipts(
+                args.ledger.expanduser(),
+                scope_id=args.scope,
+                outbox=outbox,
+                key_path=args.ledger_key.expanduser() if args.ledger_key else None,
+                after_sequence=args.after_sequence,
+            )
+        return {}
+
+    delivery = _start_powercontext(args, outbox_path, resources) if pc_enabled else None
+    return _drain_receipts(outbox, dsn=dsn, stage=stage, follow=args.follow, powercontext=delivery)

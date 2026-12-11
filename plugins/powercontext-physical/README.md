@@ -16,8 +16,40 @@ original Source and the digest of the underlying SeekDB receipt.
    connector a SELECT-only account on the authorized receipt collection.
 4. Check both plugins in `GET /v1/plugins`. Deploy a new Scope if the
    authorized audience or mapped receipt collection changes.
+   Give PowerContext's background processing principal contribution access to
+   the mapped Scope so it can create the searchable artifact revision.
 
-Publish a receipt locator to `POST /v1/scopes/{scope_id}/sources` with
+## Follow the daemon receipt feed
+
+Install `rosclaw[powercontext]` in the history service environment. Configure a
+daemon receipt feed for the same `ROSCLAW_MEMORY_SCOPE` as the Source plugin.
+Run the following command as the history service. Its Unix group needs read
+access to the receipt feed. Give it a SeekDB `SELECT` and `INSERT` role for
+receipt facts through `ROSCLAW_SEEKDB_URL`. Set `ROSCLAW_POWERCONTEXT_TOKEN`
+through the service's protected environment to a credential with
+`scope.contributor` on the mapped PowerContext scope.
+
+```sh
+rosclaw db receipt-facts --follow \
+  --feed "$RECEIPT_FEED" --feed-owner-uid "$DAEMON_UID" \
+  --scope "$ROSCLAW_MEMORY_SCOPE" --outbox "$RECEIPT_OUTBOX" \
+  --powercontext-socket "$PC_SOCKET" --powercontext-scope "$ROSCLAW_PC_SCOPE"
+```
+
+Use a new private outbox when enabling PowerContext for a feed that was
+already drained. Its checkpoint starts at the beginning of the available
+feed. SeekDB reconciles duplicates using their immutable identity. The
+outbox retains the configured scope and socket binding across restarts.
+The PowerContext worker queues only exact locators from committed SQL facts.
+It checks for an existing Source before retrying a lost acknowledgement and
+records its returned position on delivery. The `powercontext_outbox` counters
+include retries and dead letters alongside the SQL outbox counters. The
+resulting Source and the artifact revision are separate observations. Query
+the artifact search or Prepared Context to confirm indexing.
+
+## Publish a receipt locator explicitly
+
+Send a receipt locator to `POST /v1/scopes/{scope_id}/sources` with
 `source_type` set to `rosclaw.physical-receipt`. Supply `body_id`, `action_id`,
 `evidence_domain` and the exact `digest_sha256` inside `content`. Get the
 digest from the trusted `rosclaw memory action-receipt` command. PowerContext

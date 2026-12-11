@@ -30,10 +30,16 @@ def bind_sql_destination(outbox_path: Path, dsn: str | None) -> str:
     address = urlsplit(dsn)
     if address.scheme not in {"seekdb", "mysql", "mysql+pymysql"} or not address.hostname:
         raise ValueError("fact delivery requires a SeekDB SQL URL")
-    destination = hashlib.sha256(
-        f"{address.hostname}\0{address.port or 2881}\0{address.path.lstrip('/') or 'rosclaw'}".encode()
-    ).hexdigest()
-    target_path = outbox_path.with_suffix(outbox_path.suffix + ".destination")
+    identity = (
+        f"{address.hostname}\0{address.port or 2881}\0{address.path.lstrip('/') or 'rosclaw'}"
+    )
+    bind_destination(outbox_path, identity, "SeekDB")
+    return dsn
+
+
+def bind_destination(outbox_path: Path, identity: str, name: str) -> None:
+    destination = hashlib.sha256(identity.encode()).hexdigest()
+    target_path = destination_binding(outbox_path)
     if target_path.is_symlink():
         raise ValueError("destination binding must be a local file")
     if not target_path.exists():
@@ -43,6 +49,14 @@ def bind_sql_destination(outbox_path: Path, dsn: str | None) -> str:
             os.fsync(target.fileno())
             with suppress(FileExistsError):
                 os.link(target.name, target_path)
+            directory = os.open(target_path.parent, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(directory)
+            finally:
+                os.close(directory)
     if target_path.is_symlink() or target_path.read_text(encoding="utf-8") != destination:
-        raise ValueError("fact outbox is bound to another SeekDB destination")
-    return dsn
+        raise ValueError(f"fact outbox is bound to another {name} destination")
+
+
+def destination_binding(outbox_path: Path) -> Path:
+    return outbox_path.with_suffix(outbox_path.suffix + ".destination")

@@ -65,6 +65,7 @@ ros2 = []
 # the separately versioned rosclaw-practice checkout through deployment tooling.
 practice = []
 recording = ["mcap>=1.2.0"]
+powercontext = ["httpx2>=2.0.0"]
 practice-export = [
     "rosclaw[recording]",
     "pandas>=2.0.0",

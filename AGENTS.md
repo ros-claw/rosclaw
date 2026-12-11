@@ -18,7 +18,7 @@ Claude Code, OpenClaw, and other agent frameworks that read project guidance.
 
 ## Tool policy
 
-The harness plugin exposes 11 tools. Use its live `tools/list` for the active
+The harness plugin exposes 13 tools over stdio. Use its live `tools/list` for the active
 catalog. The compatibility profile also exposes body context, simulation and
 validation tools. REAL actions require independent operator confirmation.
 
