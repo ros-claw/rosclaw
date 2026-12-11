@@ -58,6 +58,8 @@ def run_daemon(
     log_level: str,
     ledger_path: str | Path | None = None,
     ledger_key_path: str | Path | None = None,
+    receipt_feed_dir: Path | None = None,
+    receipt_feed_scope: str | None = None,
 ) -> int:
     """Run rosclawd in the foreground for systemd or an operator terminal."""
 
@@ -66,6 +68,7 @@ def run_daemon(
         get_daemon_ledger_key_path,
         get_daemon_ledger_path,
     )
+    from rosclaw.daemon.receipt_feed import ReceiptFeedPublisher
     from rosclaw.daemon.server import RosclawDaemon
     from rosclaw.daemon.service import DaemonControlPlane
 
@@ -74,10 +77,22 @@ def run_daemon(
         format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
         stream=sys.stderr,
     )
-    with DaemonLedger(
-        get_daemon_ledger_path(ledger_path),
-        key_path=get_daemon_ledger_key_path(ledger_key_path),
-    ) as ledger:
+    if (receipt_feed_dir is None) != (receipt_feed_scope is None):
+        raise ValueError("receipt feed directory and scope must be supplied together")
+    with (
+        DaemonLedger(
+            get_daemon_ledger_path(ledger_path),
+            key_path=get_daemon_ledger_key_path(ledger_key_path),
+        ) as ledger,
+        contextlib.ExitStack() as stack,
+    ):
+        publisher = (
+            stack.enter_context(
+                ReceiptFeedPublisher(ledger, receipt_feed_dir, scope_id=receipt_feed_scope)
+            )
+            if receipt_feed_dir is not None and receipt_feed_scope is not None
+            else None
+        )
         runtime = build_daemon_runtime(robot_id)
         service: DaemonControlPlane | None = None
         try:
@@ -98,6 +113,8 @@ def run_daemon(
                 previous_handlers[signum] = signal.getsignal(signum)
                 signal.signal(signum, _request_shutdown)
             try:
+                if publisher is not None:
+                    publisher.start()
                 daemon.serve_forever()
             finally:
                 for signum, handler in previous_handlers.items():
@@ -135,6 +152,8 @@ def main(argv: list[str] | None = None) -> int:
             log_level=args.log_level,
             ledger_path=args.ledger,
             ledger_key_path=args.ledger_key,
+            receipt_feed_dir=args.receipt_feed_dir,
+            receipt_feed_scope=args.receipt_feed_scope,
         )
     except Exception as exc:  # noqa: BLE001
         print(f"[rosclawd] startup failed: {exc}", file=sys.stderr)
@@ -363,6 +382,12 @@ def _add_serve_arguments(parser: argparse.ArgumentParser) -> None:
         default=os.environ.get("ROSCLAW_DAEMON_LEDGER_KEY"),
         help="Daemon-private ledger HMAC key path",
     )
+    parser.add_argument(
+        "--receipt-feed-dir",
+        type=Path,
+        help="Optional daemon-owned 0750 receipt export directory",
+    )
+    parser.add_argument("--receipt-feed-scope", help="Scope required for the receipt export")
 
 
 def _add_client_arguments(parser: argparse.ArgumentParser) -> None:
@@ -388,6 +413,8 @@ def _cmd_serve(args: argparse.Namespace) -> int:
         log_level=args.log_level,
         ledger_path=args.ledger,
         ledger_key_path=args.ledger_key,
+        receipt_feed_dir=args.receipt_feed_dir,
+        receipt_feed_scope=args.receipt_feed_scope,
     )
 
 

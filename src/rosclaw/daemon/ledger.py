@@ -147,7 +147,9 @@ class DaemonLedger:
         *,
         entity_kind: str | None = None,
         entity_id: str | None = None,
+        event_type: str | None = None,
         after_sequence: int = 0,
+        through_sequence: int | None = None,
         limit: int | None = None,
     ) -> list[LedgerEvent]:
         """Read verified events, optionally scoped to one durable entity."""
@@ -164,12 +166,18 @@ class DaemonLedger:
                 "payload_json, previous_mac, event_mac FROM ledger_events WHERE sequence > ?"
             )
             parameters: list[str | int] = [after_sequence]
+            if through_sequence is not None:
+                query += " AND sequence <= ?"
+                parameters.append(through_sequence)
             if entity_kind is not None:
                 query += " AND entity_kind = ?"
                 parameters.append(entity_kind)
             if entity_id is not None:
                 query += " AND entity_id = ?"
                 parameters.append(entity_id)
+            if event_type is not None:
+                query += " AND event_type = ?"
+                parameters.append(event_type)
             query += " ORDER BY sequence"
             if limit is not None:
                 query += " LIMIT ?"

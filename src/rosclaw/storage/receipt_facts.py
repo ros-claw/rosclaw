@@ -1,17 +1,22 @@
-"""Recover immutable receipt facts from an offline daemon ledger."""
+"""Stage immutable receipt facts from live feed pages or offline ledgers."""
 
 from __future__ import annotations
 
 import argparse
+import fcntl
 import hashlib
 import json
 import os
 import sqlite3
 import sys
+import tempfile
+import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any, Protocol
 
 from rosclaw.daemon.ledger import DaemonLedger, LedgerIntegrityError
+from rosclaw.daemon.receipt_feed import ReceiptFeedPage, open_feed, validate_scope
 from rosclaw.storage.fact_delivery import bind_sql_destination, private_queue
 from rosclaw.storage.outbox import OutboxStore, OutboxWorker, _canonical_sha256
 
@@ -67,27 +72,13 @@ def stage_daemon_receipts(
                     raise LedgerIntegrityError(
                         "terminal receipt does not match its ledger identity"
                     )
-                identity = {
-                    "scope_id": scope_id,
-                    "source_id": source_id,
-                    "source_sequence": event.sequence,
-                }
-                fact = {
-                    **identity,
-                    "id": _canonical_sha256(identity),
-                    "action_id": event.entity_id,
-                    "body_id": receipt.get("body_id"),
-                    "evidence_domain": receipt.get("evidence_domain"),
-                    "recorded_at": event.created_at,
-                    "receipt": receipt,
-                }
-                fact["content_hash"] = _canonical_sha256(fact)
-                outbox.enqueue(
-                    TARGET,
-                    fact,
-                    idempotency_key=fact["id"],
-                    entity_type="daemon_execution_receipt",
-                    entity_id=event.entity_id,
+                _enqueue_receipt(
+                    outbox,
+                    scope_id,
+                    source_id,
+                    event.sequence,
+                    event.created_at,
+                    receipt,
                 )
                 staged += 1
             cursor = page[-1].sequence
@@ -98,13 +89,156 @@ def stage_daemon_receipts(
     }
 
 
+def _enqueue_receipt(
+    outbox: ReceiptQueue,
+    scope: str,
+    source: str,
+    sequence: int,
+    recorded_at: str,
+    receipt: dict[str, Any],
+) -> None:
+    identity = {"scope_id": scope, "source_id": source, "source_sequence": sequence}
+    fact = {
+        **identity,
+        "id": _canonical_sha256(identity),
+        "action_id": receipt["action_id"],
+        "body_id": receipt.get("body_id"),
+        "evidence_domain": receipt.get("evidence_domain"),
+        "recorded_at": recorded_at,
+        "receipt": receipt,
+    }
+    fact["content_hash"] = _canonical_sha256(fact)
+    outbox.enqueue(
+        TARGET,
+        fact,
+        idempotency_key=fact["id"],
+        entity_type="daemon_execution_receipt",
+        entity_id=receipt["action_id"],
+    )
+
+
+def _save_cursor(path: Path, data: dict[str, Any]) -> None:
+    with tempfile.NamedTemporaryFile(
+        dir=path.parent, prefix=".receipt-cursor-", delete=False
+    ) as file:
+        temporary = Path(file.name)
+        try:
+            file.write(json.dumps(data, sort_keys=True).encode())
+            file.flush()
+            os.fsync(file.fileno())
+            temporary.replace(path)
+            parent = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(parent)
+            finally:
+                os.close(parent)
+        finally:
+            temporary.unlink(missing_ok=True)
+
+
+def stage_live_receipt_feed(
+    directory: Path,
+    *,
+    owner_uid: int,
+    scope_id: str,
+    outbox: ReceiptQueue,
+    checkpoint: Path,
+    max_pages: int = 64,
+) -> dict[str, Any]:
+    """Stage a bounded batch and advance only after each page is durably enqueued."""
+    if not 1 <= max_pages <= 1000:
+        raise ValueError("max pages must be between 1 and 1000")
+    validate_scope(scope_id)
+    directory = directory.expanduser().absolute()
+    if checkpoint.expanduser().resolve().is_relative_to(directory.resolve()):
+        raise ValueError("keep the receipt checkpoint outside the feed directory")
+    checkpoint = private_queue(checkpoint, create=True)
+    directory_fd = open_feed(directory, owner_uid)
+    staged = 0
+    try:
+        lock_fd = os.open(
+            checkpoint.with_suffix(checkpoint.suffix + ".lock"),
+            os.O_CREAT | os.O_RDONLY | os.O_NOFOLLOW,
+            0o600,
+        )
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            first = ReceiptFeedPage.open(directory_fd, owner_uid, 0)
+            if first is None:
+                if checkpoint.exists():
+                    raise ValueError("receipt feed first page is missing for the saved checkpoint")
+                return {"source_id": None, "last_sequence": 0, "staged": 0}
+            if first.scope_id != scope_id:
+                raise ValueError("receipt feed scope does not match the configured scope")
+            stored = {
+                "source_id": first.source_id,
+                "scope_id": scope_id,
+                "last_sequence": 0,
+                "previous_cursor": None,
+                "page_digest": None,
+            }
+            if checkpoint.exists():
+                if checkpoint.stat().st_size > 2048:
+                    raise ValueError("receipt checkpoint exceeded byte limit")
+                data = json.loads(checkpoint.read_text())
+                if (
+                    not isinstance(data, dict)
+                    or data.keys() != stored.keys()
+                    or data["source_id"] != first.source_id
+                    or data["scope_id"] != scope_id
+                    or type(data["last_sequence"]) is not int
+                    or type(data["previous_cursor"]) is not int
+                    or not 0 <= data["previous_cursor"] < data["last_sequence"]
+                ):
+                    raise ValueError("invalid receipt checkpoint or different source or scope")
+                previous = ReceiptFeedPage.open(directory_fd, owner_uid, data["previous_cursor"])
+                if (
+                    previous is None
+                    or previous.digest != data["page_digest"]
+                    or previous.through_sequence != data["last_sequence"]
+                ):
+                    raise ValueError("checkpoint receipt page is missing or changed")
+                stored = data
+            cursor = stored["last_sequence"]
+            for _ in range(max_pages):
+                page = (
+                    first if cursor == 0 else ReceiptFeedPage.open(directory_fd, owner_uid, cursor)
+                )
+                if page is None:
+                    break
+                if page.source_id != first.source_id or page.scope_id != scope_id:
+                    raise ValueError("receipt feed changed source or scope")
+                for entry in page.receipts:
+                    _enqueue_receipt(
+                        outbox,
+                        scope_id,
+                        first.source_id,
+                        entry["sequence"],
+                        entry["recorded_at"],
+                        entry["receipt"],
+                    )
+                    staged += 1
+                stored.update(
+                    previous_cursor=cursor,
+                    last_sequence=page.through_sequence,
+                    page_digest=page.digest,
+                )
+                cursor = page.through_sequence
+                _save_cursor(checkpoint, stored)
+            return {"source_id": first.source_id, "last_sequence": cursor, "staged": staged}
+        finally:
+            os.close(lock_fd)
+    finally:
+        os.close(directory_fd)
+
+
 class _ReceiptFactWriter:
     def __init__(self, store: Any):
         self._store = store
 
     def save_to_seekdb(self, payload: dict[str, Any]) -> None:
         payload.pop("idempotency_key", None)
-        self._store.insert(TARGET, payload)
+        self._store.write_receipt_fact(payload)
 
 
 def flush_daemon_receipts(outbox: OutboxStore, store: Any) -> dict[str, Any]:
@@ -113,14 +247,52 @@ def flush_daemon_receipts(outbox: OutboxStore, store: Any) -> dict[str, Any]:
     return outbox.stats()
 
 
+def _drain_receipts(
+    outbox: OutboxStore,
+    *,
+    dsn: str | None,
+    stage: Callable[[], dict[str, Any]],
+    follow: bool,
+) -> int:
+    store = None
+    if dsn is not None:
+        from rosclaw.memory.seekdb_client import SeekDBSQLStore
+
+        store = SeekDBSQLStore(dsn)
+    try:
+        while True:
+            try:
+                result = stage()
+            except OverflowError:
+                if not follow or store is None:
+                    raise
+                # Part of the page may already be enqueued. Flush space and
+                # retry the same immutable IDs without advancing its cursor.
+                result = {"staging": "BACKPRESSURE"}
+            stats = flush_daemon_receipts(outbox, store) if store is not None else outbox.stats()
+            print(json.dumps({**result, "outbox": stats}), flush=True)
+            if not follow:
+                return 1 if store is not None and (stats["total"] or stats["dead_letters"]) else 0
+            time.sleep(0.5)
+    finally:
+        if store is not None:
+            store.disconnect()
+
+
 def add_receipt_facts_parser(subparsers: Any) -> None:
     parser = subparsers.add_parser(
-        "receipt-facts", help="Import committed receipts from an offline ledger"
+        "receipt-facts", help="Import committed receipts from a live feed or offline ledger"
     )
     parser.add_argument(
         "--outbox", required=True, type=Path, help="Dedicated receipt delivery queue"
     )
-    parser.add_argument("--ledger", type=Path, help="Stopped or consistently saved daemon ledger")
+    source = parser.add_mutually_exclusive_group()
+    source.add_argument("--ledger", type=Path, help="Stopped or consistently saved daemon ledger")
+    source.add_argument("--feed", type=Path, help="Read-only committed receipt export directory")
+    parser.add_argument("--feed-owner-uid", type=int, help="Expected UID owning the receipt feed")
+    parser.add_argument(
+        "--follow", action="store_true", help="Continuously stage and deliver live feed pages"
+    )
     parser.add_argument(
         "--ledger-key", type=Path, help="Original HMAC key if stored outside the ledger"
     )
@@ -135,18 +307,27 @@ def add_receipt_facts_parser(subparsers: Any) -> None:
 
 
 def cmd_receipt_facts(args: argparse.Namespace) -> int:
-    if args.ledger is not None and not args.scope:
-        print("--scope is required when staging a ledger", file=sys.stderr)
+    staging = args.ledger is not None or args.feed is not None
+    if staging and not args.scope:
+        print("--scope is required when staging receipts", file=sys.stderr)
         return 2
-    if args.ledger is None and (
-        args.stage_only or args.ledger_key or args.scope or args.after_sequence
-    ):
+    if args.ledger is None and (args.ledger_key or args.after_sequence):
         print("ledger options require --ledger", file=sys.stderr)
+        return 2
+    if args.feed is not None and (args.feed_owner_uid is None or args.feed_owner_uid < 0):
+        print("--feed-owner-uid is required with --feed", file=sys.stderr)
+        return 2
+    if (args.feed is None and args.feed_owner_uid is not None) or (
+        not staging and (args.stage_only or args.scope)
+    ):
+        print("staging options require a matching receipt source", file=sys.stderr)
+        return 2
+    if args.follow and args.feed is None:
+        print("--follow requires --feed", file=sys.stderr)
         return 2
 
     outbox_path = args.outbox.expanduser().absolute()
     outbox = OutboxStore(str(outbox_path))
-    store = None
     try:
         if args.ledger is not None:
             source = args.ledger.expanduser().absolute()
@@ -161,35 +342,39 @@ def cmd_receipt_facts(args: argparse.Namespace) -> int:
                 Path(f"{source}.anchor").resolve(),
             }:
                 raise ValueError("receipt outbox must be separate from all source ledger files")
-        private_queue(outbox_path, create=args.ledger is not None)
+        if args.feed is not None and outbox_path.resolve().is_relative_to(
+            args.feed.expanduser().resolve()
+        ):
+            raise ValueError("keep the receipt outbox outside the feed directory")
+        private_queue(outbox_path, create=staging)
         dsn = None
         if not args.stage_only:
             dsn = bind_sql_destination(outbox_path, os.getenv("ROSCLAW_SEEKDB_URL"))
-        result = (
-            stage_daemon_receipts(
-                args.ledger.expanduser(),
-                scope_id=args.scope,
-                outbox=outbox,
-                key_path=args.ledger_key.expanduser() if args.ledger_key else None,
-                after_sequence=args.after_sequence,
-            )
-            if args.ledger is not None
-            else {}
-        )
-        if args.stage_only:
-            stats = outbox.stats()
-        else:
-            from rosclaw.memory.seekdb_client import SeekDBSQLStore
 
-            assert dsn is not None
-            store = SeekDBSQLStore(dsn)
-            stats = flush_daemon_receipts(outbox, store)
-        print(json.dumps({**result, "outbox": stats}))
-        return 1 if not args.stage_only and (stats["total"] or stats["dead_letters"]) else 0
-    except (OSError, ValueError, RuntimeError, sqlite3.Error) as exc:
+        def stage() -> dict[str, Any]:
+            if args.feed is not None:
+                return stage_live_receipt_feed(
+                    args.feed.expanduser(),
+                    owner_uid=args.feed_owner_uid,
+                    scope_id=args.scope,
+                    outbox=outbox,
+                    checkpoint=outbox_path.with_suffix(outbox_path.suffix + ".receipt-cursor"),
+                )
+            if args.ledger is not None:
+                return stage_daemon_receipts(
+                    args.ledger.expanduser(),
+                    scope_id=args.scope,
+                    outbox=outbox,
+                    key_path=args.ledger_key.expanduser() if args.ledger_key else None,
+                    after_sequence=args.after_sequence,
+                )
+            return {}
+
+        return _drain_receipts(outbox, dsn=dsn, stage=stage, follow=args.follow)
+    except (OSError, ValueError, RuntimeError, OverflowError, sqlite3.Error) as exc:
         print(f"receipt facts import failed: {exc}", file=sys.stderr)
         return 1
+    except KeyboardInterrupt:
+        return 0
     finally:
         outbox.close()
-        if store is not None:
-            store.disconnect()
