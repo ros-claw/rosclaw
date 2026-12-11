@@ -78,6 +78,11 @@ def _dispatch(argv: list[str]) -> int:
 
         return dispatch_practice_recordings_argv(argv[1:])
 
+    if argv[:2] in (["db", "physical-backup"], ["db", "physical-restore"]):
+        from rosclaw.storage.physical_backup import dispatch_physical_backup_argv
+
+        return dispatch_physical_backup_argv(argv[1:])
+
     # PR-N3：inspect self/robot/capability/asset（生态索引自检）。
     from rosclaw.cognition.inspect_cli import dispatch_inspect_argv
 

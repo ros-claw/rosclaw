@@ -1940,6 +1940,84 @@ class SeekDBSQLStore(StructuredStore):
             raise ValueError("Practice recording fact digest mismatch")
         return row
 
+    @classmethod
+    def _physical_fact_rows(cls, cursor: Any) -> dict[str, list[dict[str, Any]]]:
+        from rosclaw.storage.physical_backup import FACT_TABLES
+
+        rows = {}
+        for table, json_field in zip(FACT_TABLES, ("receipt", "asset"), strict=True):
+            columns = ROSCLAW_STRUCTURED_SCHEMAS[table]["columns"]
+            cursor.execute(
+                f"SELECT {', '.join(cls._quoted(column) for column in columns)} "
+                f"FROM {cls._quoted(table)} ORDER BY id"
+            )
+            rows[table] = [
+                {**row, json_field: json.loads(row[json_field])} for row in cursor.fetchall()
+            ]
+        return rows
+
+    def snapshot_physical_facts(self) -> dict[str, list[dict[str, Any]]]:
+        """Read both immutable tables in one snapshot using a SELECT-only role."""
+        with (
+            contextlib.closing(self._create_raw_connection()) as connection,
+            connection.cursor() as cursor,
+        ):
+            cursor.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+            cursor.execute("START TRANSACTION READ ONLY")
+            return self._physical_fact_rows(cursor)
+
+    @contextlib.contextmanager
+    def _physical_restore_connection(self):
+        import hashlib
+
+        from pymysql.err import MySQLError
+
+        lock_name = hashlib.sha256(f"rosclaw-restore:{self._database}".encode()).hexdigest()
+        with (
+            contextlib.closing(self._create_raw_connection()) as connection,
+            connection.cursor() as cursor,
+        ):
+            cursor.execute("SELECT GET_LOCK(%s, 5) AS locked", (lock_name,))
+            if cursor.fetchone()["locked"] != 1:
+                raise ValueError("another physical restore holds the destination database lock")
+            try:
+                yield connection, cursor
+            finally:
+                with contextlib.suppress(MySQLError):
+                    connection.rollback()
+                    cursor.execute("SELECT RELEASE_LOCK(%s)", (lock_name,))
+
+    def restore_physical_facts(
+        self, rows: dict[str, list[dict[str, Any]]], prepare_assets: Callable[[], None]
+    ) -> None:
+        """Install the snapshot in an offline, preprovisioned target atomically."""
+        from rosclaw.storage.physical_backup import _validate_rows
+
+        _validate_rows(rows)
+        with self._physical_restore_connection() as (connection, cursor):
+            cursor.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+            connection.begin()
+            current = self._physical_fact_rows(cursor)
+            if any(current.values()) and current != rows:
+                raise ValueError("destination physical fact tables contain different data")
+            if current != rows:
+                for table, facts in rows.items():
+                    columns = ROSCLAW_STRUCTURED_SCHEMAS[table]["columns"]
+                    if facts:
+                        cursor.executemany(
+                            f"INSERT INTO {self._quoted(table)} "
+                            f"({', '.join(self._quoted(column) for column in columns)}) "
+                            f"VALUES ({', '.join('%s' for _ in columns)})",
+                            [
+                                tuple(self._serialize(fact[column]) for column in columns)
+                                for fact in facts
+                            ],
+                        )
+                if self._physical_fact_rows(cursor) != rows:
+                    raise ValueError("restored physical fact rows did not match the backup")
+            prepare_assets()
+            connection.commit()
+
     def _query_rows(
         self,
         connection: Callable[[], _PooledConnection],
