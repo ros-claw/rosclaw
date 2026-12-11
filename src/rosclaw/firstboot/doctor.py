@@ -17,7 +17,7 @@ from rosclaw import __version__
 from rosclaw.firstboot.workspace import get_rosclaw_home
 
 from .config import FirstbootConfig, generate_rosclaw_yaml, load_rosclaw_yaml
-from .mcp import generate_mcp_config
+from .mcp import MCP_COMMAND, generate_mcp_config
 from .telemetry import generate_telemetry_yaml
 from .workspace import ensure_minimal_workspace
 
@@ -778,7 +778,7 @@ class FirstbootDoctor:
         ]
 
     def _check_mcp_server(self) -> list[CheckResult]:
-        rosclaw_mcp_path = shutil.which("rosclaw-mcp")
+        rosclaw_mcp_path = shutil.which(MCP_COMMAND)
         if rosclaw_mcp_path:
             return [
                 CheckResult(
@@ -795,7 +795,7 @@ class FirstbootDoctor:
                 "MCP server",
                 CheckStatus.WARN,
                 False,
-                "rosclaw-mcp not in PATH",
+                f"{MCP_COMMAND} not in PATH",
                 "Install the rosclaw package with console scripts",
             )
         ]

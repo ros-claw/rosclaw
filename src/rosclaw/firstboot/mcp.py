@@ -7,6 +7,8 @@ from pathlib import Path
 
 from .workspace import backup_file
 
+MCP_COMMAND = "rosclaw"
+
 
 def generate_mcp_config(home: Path) -> Path:
     """Generate the MCP client config sample at ~/.rosclaw/config/mcp.json."""
@@ -15,8 +17,8 @@ def generate_mcp_config(home: Path) -> Path:
     config = {
         "mcpServers": {
             "rosclaw": {
-                "command": "rosclaw-mcp",
-                "args": [],
+                "command": MCP_COMMAND,
+                "args": ["mcp", "serve", "--transport", "stdio", "--tool-profile", "harness"],
                 "env": {
                     "ROSCLAW_HOME": str(home),
                     "ROSCLAW_CONFIG": str(home / "config" / "rosclaw.yaml"),

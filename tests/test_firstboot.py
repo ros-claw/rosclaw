@@ -74,8 +74,12 @@ class TestFirstbootNonInteractive:
         mcp_path = home / "config" / "mcp.json"
         assert mcp_path.exists()
         mcp = json.loads(mcp_path.read_text(encoding="utf-8"))
-        assert mcp["mcpServers"]["rosclaw"]["command"] == "rosclaw-mcp"
-        assert "ROSCLAW_HOME" in mcp["mcpServers"]["rosclaw"]["env"]
+        server = mcp["mcpServers"]["rosclaw"]
+        assert server["command"] == "rosclaw"
+        assert server["args"] == ["mcp", "serve", "--transport", "stdio", "--tool-profile", "harness"]
+        assert server["env"]["ROSCLAW_HOME"] == str(home)
+        config = yaml.safe_load((home / "config" / "rosclaw.yaml").read_text(encoding="utf-8"))
+        assert config["mcp"]["server_command"] == server["command"]
 
     def test_firstboot_custom_workspace_path(self, tmp_path, monkeypatch):
         home = tmp_path / "custom-rc"

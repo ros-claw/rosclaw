@@ -10,6 +10,7 @@ from typing import Any
 
 import yaml
 
+from .mcp import MCP_COMMAND
 from .workspace import backup_file
 
 logger = logging.getLogger("rosclaw.firstboot.config")
@@ -274,7 +275,7 @@ class FirstbootConfig:
             {
                 "enabled": True,
                 "config_path": str(Path(home).expanduser() / "config" / "mcp.json"),
-                "server_command": "rosclaw-mcp",
+                "server_command": MCP_COMMAND,
             },
         )
 
