@@ -155,19 +155,21 @@ from pathlib import Path
 
 from mcp import ClientSession
 from mcp.client.stdio import StdioServerParameters, stdio_client
+from rosclaw.mcp.tools import HARNESS_TOOLS
 
 
 async def main():
     root = Path(sys.argv[1])
     inventory = json.loads((root / "daemon-inventory.json").read_text())
-    params = StdioServerParameters(
-        command=str(root / "venv/bin/rosclaw"),
-        args=["mcp", "serve", "--tool-profile", "harness"],
-        env={"ROSCLAW_HOME": str(root / "home")},
-    )
+    generated = json.loads((root / "home/config/mcp.json").read_text())["mcpServers"]["rosclaw"]
+    assert generated["command"] == "rosclaw"
+    generated["command"] = str(root / "venv/bin" / generated["command"])
+    params = StdioServerParameters(**generated)
     async with asyncio.timeout(15), stdio_client(params) as (read, write):
         async with ClientSession(read, write) as session:
             await session.initialize()
+            tools = await session.list_tools()
+            assert {tool.name for tool in tools.tools} == {tool.__name__ for tool in HARNESS_TOOLS}
             result = await session.call_tool("list_body_capabilities", {})
             envelope = json.loads(result.content[0].text)
     assert envelope["data"] == inventory, envelope

@@ -174,13 +174,16 @@
 | `sandbox validate` | Validate robot in sandbox | `rosclaw sandbox validate [-h] robot_id` |
 | `sandbox run` | Run a sandbox episode | `rosclaw sandbox run [-h] --robot ROBOT [--world WORLD] --task TASK [--backend BACKEND] [--trace-id TRACE_ID]` |
 | `sandbox replay` | Strictly replay and verify simulation evidence, or inspect a legacy episode | `rosclaw sandbox replay [episode_id] [--receipt RECEIPT] [--robot ROBOT] [--world WORLD] [--json]` |
-| `sandbox validate-evidence` | Independently check a local MCAP recording or a fixed Lean proof | `rosclaw sandbox validate-evidence REQUEST.json ARTIFACT` |
+| `sandbox validate-evidence` | Check a local MCAP recording, a fixed Lean proof, or a pinned MuJoCo trajectory | `rosclaw sandbox validate-evidence REQUEST.json ARTIFACT` |
 | `sandbox check` | Check action safety in sandbox | `rosclaw sandbox check [-h] --robot ROBOT --action ACTION [--trace-id TRACE_ID]` |
 
 `validate-evidence` prints one `rosclaw.validation-result.v1` report. Exit status
 is 0 for a verified property, 1 for any other verdict, or 2 for an invalid request.
 A report identifies its evidence kind, checked property, input digest and toolchain.
 Reports from this command carry `usable_for_real_execution: false`.
+
+See [headless MuJoCo trajectory validation](mujoco-harness.md) for the
+optional plugin, Linux worker isolation requirements, and scenario contract.
 
 Install `.[recording]` from a source checkout to validate a Practice MCAP file.
 Save a request with the following structure, using the actual file SHA-256,
@@ -302,6 +305,30 @@ The endpoint returns `rosclaw.model-response.v1` with the canonical request
 digest, the model identity, status and normalized image boxes. Successful
 results contain proposals and their validity horizon. Applying any physical
 action requires submitting it independently through the normal daemon flow.
+
+For a Pack-bound proposal, pass `--robot-pack` with the exact installed
+reference, such as `rosclaw://robot_pack/vendor/model-pack@1.0.0`. ROSClaw
+verifies the Pack against its installation lock and active signing key before
+contacting the endpoint. The signed `physical_model_policy` pins the SHA-256
+of the exact provider manifest bytes, which include the endpoint, model
+identity and observation scope.
+
+```yaml
+physical_model_policy:
+  provider_manifest_sha256: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+  timeout_ms: 1500
+  max_age_ms: 4000
+  min_confidence: 0.75
+```
+
+ROSClaw applies the lower timeout and capture-age limits and the higher
+confidence threshold. The CLI timeout can reduce the bound further. A Pack
+or provider mismatch stops inference before the image is
+sent. Stale captures, incompatible replies and out-of-distribution status
+produce a blocked result without a proposal. The result records the verified
+Pack reference and digest, the provider manifest digest, the effective
+limits, and the canonical request digest when the input can be parsed.
+Standalone evaluations report `robot_pack: null`.
 
 ## Events commands
 
