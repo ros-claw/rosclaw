@@ -212,6 +212,15 @@ class SafetyContract(_StrictModel):
     agent_southbound_access: Literal["daemon_only"] = "daemon_only"
 
 
+class PhysicalModelPolicy(_StrictModel):
+    """Signed limits for evaluating observations through an exact provider manifest."""
+
+    provider_manifest_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    timeout_ms: int = Field(strict=True, ge=1, le=30000)
+    max_age_ms: int = Field(strict=True, ge=1, le=60000)
+    min_confidence: float = Field(strict=True, ge=0, le=1)
+
+
 class VerificationStage(_StrictModel):
     id: Literal["contract", "simulation", "read-only", "shadow", "actuation", "agent-blackbox"]
     target_tier: SupportTier
@@ -268,6 +277,7 @@ class RobotPackManifest(_StrictModel):
     observation: LimoObservationContract | None = None
     capabilities: list[CapabilityContract] = Field(min_length=1)
     safety: SafetyContract
+    physical_model_policy: PhysicalModelPolicy | None = None
     verification: list[VerificationStage] = Field(min_length=1)
     support: SupportContract
     integrity: IntegrityContract
@@ -321,9 +331,7 @@ class RobotPackManifest(_StrictModel):
             and (not stage.requires_hardware or not stage.requires_independent_observer)
             for stage in self.verification
         ):
-            raise ValueError(
-                "H3/H4 verification requires hardware and independent observation"
-            )
+            raise ValueError("H3/H4 verification requires hardware and independent observation")
 
         if self.safety.actuation == "forbidden" and any(
             capability.safety_class != "read_only" for capability in self.capabilities

@@ -12,15 +12,17 @@ from typing import Annotated, Literal
 from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator
-from yaml import YAMLError
+from yaml import YAMLError, safe_load
 
 from rosclaw.contracts.common import canonical_json
 from rosclaw.core.async_utils import run_sync
 from rosclaw.provider.core.errors import ManifestValidationError, RuntimeAdapterError
 from rosclaw.provider.core.manifest import ProviderManifest
 from rosclaw.provider.runtimes.http_runtime import HTTPRuntime
+from rosclaw.robot_pack.store import RobotPackStore, RobotPackStoreError
 
 _CAPABILITY = "perception.regions"
+_MAX_MANIFEST_BYTES = 64 * 1024
 _MAX_IMAGE_CHARS = 4 * 1024 * 1024
 _MAX_REQUEST_BYTES = _MAX_IMAGE_CHARS + 16 * 1024
 _MAX_RESPONSE_BYTES = 64 * 1024
@@ -95,7 +97,11 @@ class _ModelReply(_Contract):
 
 
 async def _evaluate(
-    endpoint: str, descriptor: _ModelDescriptor, request: _ModelRequest, timeout_ms: int
+    endpoint: str,
+    descriptor: _ModelDescriptor,
+    request: _ModelRequest,
+    request_digest: str,
+    timeout_ms: int,
 ) -> tuple[str | None, dict | None, dict | None]:
     expires_ns = request.captured_at_ns + descriptor.max_age_ms * 1_000_000
     if request.scope != descriptor.scope:
@@ -106,8 +112,6 @@ async def _evaluate(
         return "MODEL_OBSERVATION_STALE", None, None
     freshness_deadline_ns = started_ns + (expires_ns - now_ns)
 
-    payload = request.model_dump()
-    digest = hashlib.sha256(canonical_json(payload).encode()).hexdigest()
     runtime = HTTPRuntime(
         name=descriptor.model.id,
         endpoint=endpoint,
@@ -118,7 +122,7 @@ async def _evaluate(
     )
     try:
         await runtime.start()
-        raw = await runtime.invoke(payload)
+        raw = await runtime.invoke(request.model_dump())
     except RuntimeAdapterError as exc:
         code = {
             RuntimeAdapterError.KIND_TIMEOUT: "MODEL_TIMEOUT",
@@ -136,11 +140,11 @@ async def _evaluate(
         bound = (
             raw.keys() == _ModelReply.model_fields.keys()
             and raw.get("schema_version") == "rosclaw.model-response.v1"
-            and raw.get("request_digest") == digest
+            and raw.get("request_digest") == request_digest
             and raw.get("model") == descriptor.model.model_dump()
         )
         return "MODEL_OUTPUT_INVALID", raw if bound else None, None
-    if reply.request_digest != digest:
+    if reply.request_digest != request_digest:
         return "MODEL_REQUEST_MISMATCH", None, None
     if reply.model != descriptor.model:
         return "MODEL_IDENTITY_MISMATCH", None, None
@@ -165,6 +169,7 @@ async def _evaluate(
         raw,
         {
             "units": "normalized_xyxy",
+            "request_digest": request_digest,
             "scope": request.scope.model_dump(),
             "capture_timestamp_ns": request.captured_at_ns,
             "valid_until_ns": expires_ns,
@@ -173,12 +178,43 @@ async def _evaluate(
     )
 
 
-def cmd_provider_infer_physical_model(args: argparse.Namespace) -> int:
-    """Run the configured HTTP perception model with the manifest's proposal policy."""
-    started = monotonic_ns()
-    result: dict = {"capability": _CAPABILITY, "executable": False, "requires_guard": True}
+def _read_bounded_file(path: str, limit: int) -> bytes:
+    source = Path(path)
+    if not source.is_file():
+        raise ValueError("Expected a regular file")
+    with source.open("rb") as stream:
+        content = stream.read(limit + 1)
+    if len(content) > limit:
+        raise ValueError("File exceeds byte budget")
+    return content
+
+
+def _infer_physical_model(
+    args: argparse.Namespace, result: dict
+) -> tuple[str | None, dict | None, dict | None]:
+    policy = None
+    if args.robot_pack is not None:
+        try:
+            pack, pack_manifest = RobotPackStore().resolve_installed(args.robot_pack)
+        except (OSError, RobotPackStoreError, ValueError):
+            return "MODEL_PACK_INVALID", None, None
+        if pack.ref != args.robot_pack:
+            return "MODEL_PACK_INVALID", None, None
+        result["robot_pack"] = {"ref": pack.ref, "manifest_digest": pack.manifest_digest}
+        policy = pack_manifest.physical_model_policy
+        if policy is None:
+            return "MODEL_PACK_POLICY_MISSING", None, None
+
     try:
-        manifest = ProviderManifest.from_yaml(args.manifest)
+        manifest_bytes = _read_bounded_file(args.manifest, _MAX_MANIFEST_BYTES)
+        manifest_sha256 = hashlib.sha256(manifest_bytes).hexdigest()
+        result["provider_manifest_sha256"] = manifest_sha256
+        if policy is not None and policy.provider_manifest_sha256 != manifest_sha256:
+            return "MODEL_PACK_PROVIDER_MISMATCH", None, None
+        manifest_data = safe_load(manifest_bytes.decode("utf-8"))
+        if not isinstance(manifest_data, dict):
+            raise ValueError("Expected a provider manifest mapping")
+        manifest = ProviderManifest.from_dict(manifest_data)
         endpoint = urlsplit(manifest.runtime.endpoint)
         if (
             manifest.type != "physical_model"
@@ -197,31 +233,48 @@ def cmd_provider_infer_physical_model(args: argparse.Namespace) -> int:
         if manifest.runtime.device != descriptor.model.device:
             raise ValueError("Model device must match the declared runtime device")
     except (AttributeError, OSError, TypeError, ValueError, YAMLError, ManifestValidationError):
-        code, raw, proposal = "MODEL_DESCRIPTOR_INVALID", None, None
-    else:
-        timeout_ms = min(descriptor.timeout_ms, args.timeout_sec * 1000)
-        result.update(
-            provider=manifest.name, model=descriptor.model.model_dump(), timeout_ms=timeout_ms
+        return "MODEL_DESCRIPTOR_INVALID", None, None
+
+    if policy is not None:
+        descriptor = descriptor.model_copy(
+            update={
+                "timeout_ms": min(descriptor.timeout_ms, policy.timeout_ms),
+                "max_age_ms": min(descriptor.max_age_ms, policy.max_age_ms),
+                "min_confidence": max(descriptor.min_confidence, policy.min_confidence),
+            }
         )
-        source = Path(args.input)
-        try:
-            if not source.is_file():
-                raise ValueError("Expected a regular file")
-            with source.open("rb") as stream:
-                content = stream.read(_MAX_REQUEST_BYTES + 1)
-            if len(content) > _MAX_REQUEST_BYTES:
-                raise ValueError("Model input exceeds byte budget")
-            request = _ModelRequest.model_validate_json(content)
-        except (OSError, ValueError):
-            code, raw, proposal = "MODEL_INPUT_INVALID", None, None
-        else:
-            result["request_id"] = request.request_id
-            if args.dry_run:
-                code, raw, proposal = "MODEL_DRY_RUN", None, None
-            else:
-                code, raw, proposal = run_sync(
-                    _evaluate(manifest.runtime.endpoint, descriptor, request, timeout_ms)
-                )
+    timeout_ms = min(descriptor.timeout_ms, args.timeout_sec * 1000)
+    result.update(
+        provider=manifest.name,
+        model=descriptor.model.model_dump(),
+        timeout_ms=timeout_ms,
+        max_age_ms=descriptor.max_age_ms,
+        min_confidence=descriptor.min_confidence,
+    )
+    try:
+        content = _read_bounded_file(args.input, _MAX_REQUEST_BYTES)
+        request = _ModelRequest.model_validate_json(content)
+    except (OSError, ValueError):
+        return "MODEL_INPUT_INVALID", None, None
+    request_digest = hashlib.sha256(canonical_json(request.model_dump()).encode()).hexdigest()
+    result.update(request_id=request.request_id, request_digest=request_digest)
+    if args.dry_run:
+        return "MODEL_DRY_RUN", None, None
+    return run_sync(
+        _evaluate(manifest.runtime.endpoint, descriptor, request, request_digest, timeout_ms)
+    )
+
+
+def cmd_provider_infer_physical_model(args: argparse.Namespace) -> int:
+    """Run the configured HTTP perception model under its proposal policy."""
+    started = monotonic_ns()
+    result: dict = {
+        "capability": _CAPABILITY,
+        "executable": False,
+        "requires_guard": True,
+        "robot_pack": None,
+    }
+    code, raw, proposal = _infer_physical_model(args, result)
     result.update(
         status="blocked" if code else "ok",
         error_code=code,

@@ -7347,6 +7347,10 @@ def main() -> int:
     provider_infer_parser.add_argument(
         "--manifest", required=True, help="Path to provider.yaml manifest"
     )
+    provider_infer_parser.add_argument(
+        "--robot-pack",
+        help="Exact installed Robot Pack reference for a signed physical model policy",
+    )
     provider_infer_parser.add_argument("--input", required=True, help="Path to input JSON file")
     provider_infer_parser.add_argument(
         "--policy.path", dest="policy_path", default=None, help="Policy directory or HF repo id"
@@ -9064,6 +9068,8 @@ def main() -> int:
                 return 1
             elif args.provider_command == "infer":
                 if args.type == "lerobot_policy":
+                    if args.robot_pack is not None:
+                        provider_infer_parser.error("--robot-pack requires --type physical_model")
                     return _dispatch_lerobot_cli("cmd_provider_infer_lerobot", args)
                 if args.type == "physical_model":
                     from rosclaw.provider.physical_model import cmd_provider_infer_physical_model

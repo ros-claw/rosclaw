@@ -271,6 +271,8 @@ class RobotPackStore:
             raise RobotPackStoreError(
                 f"Robot Pack lock is unreadable: {self.index_path}: {exc}"
             ) from exc
+        if not isinstance(raw, dict):
+            raise RobotPackStoreError("Robot Pack lock must be a mapping")
         if raw.get("schema_version") != _STORE_SCHEMA_VERSION:
             raise RobotPackStoreError("Unsupported Robot Pack lock schema")
         packs = raw.get("packs")
