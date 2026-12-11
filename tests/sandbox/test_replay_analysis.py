@@ -1,5 +1,7 @@
 import hashlib
 import json
+import os
+import shutil
 import subprocess
 import sys
 
@@ -11,6 +13,10 @@ from rosclaw.sandbox.replay_analysis import check_recording
 pytest.importorskip("mcap")
 
 
+@pytest.mark.skipif(
+    sys.platform != "linux" or shutil.which("bwrap", path=os.defpath) is None,
+    reason="Linux Bubblewrap is required for the replay isolation integration",
+)
 def test_mcap_validation_preserves_history_and_rejects_mismatches(tmp_path):
     recording = tmp_path / "events.mcap"
     with McapWriter(recording) as writer:

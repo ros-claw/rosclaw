@@ -20,8 +20,8 @@ from concurrent.futures import Executor, Future
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from importlib.metadata import PackageNotFoundError
-from pathlib import Path
+from importlib.metadata import PackageNotFoundError, distribution
+from pathlib import Path, PurePosixPath
 from tempfile import TemporaryDirectory, TemporaryFile
 from threading import Event
 from time import monotonic
@@ -290,10 +290,12 @@ def _check(
         except SandboxPluginError as exc:
             details = {"install": "rosclaw-sandbox-mujoco"} if exc.code == "PLUGIN_MISSING" else {}
             return None, CheckResult("UNSUPPORTED", exc.code, details)
-    outcome = (
-        _run_worker(request_bytes, content, domain, timeout_s, cancel)
-        if numeric is None else _run_numeric_worker(numeric, request_bytes, content, timeout_s, cancel)
-    )
+    if numeric is not None:
+        outcome = _run_numeric_worker(numeric, request_bytes, content, timeout_s, cancel)
+    elif domain == "REPLAY":
+        outcome = _run_replay_worker(request_bytes, content, timeout_s, cancel)
+    else:
+        outcome = _run_worker(request_bytes, content, domain, timeout_s, cancel)
     if isinstance(outcome, CheckResult):
         return domain, outcome
     try:
@@ -386,7 +388,9 @@ def _valid_proof_pass(request: ValidationRequest, result: _WorkerResponse) -> bo
     )
 
 
-def _worker_argv() -> list[str]:
+def _worker_argv(domain: str = "") -> list[str]:
+    if domain == "REPLAY":
+        return ["/verification/lib/rosclaw/sandbox/validation_worker.py"]
     worker = Path(__file__).resolve().with_name("validation_worker.py")
     return [sys.executable, "-I", "-B", str(worker)]
 
@@ -410,32 +414,90 @@ def _run_numeric_worker(
             source = Path(workspace) / "plugin.py"
             source.write_bytes(plugin.source)
             _, target = plugin.manifest.entry_point.split(":")
-            isolated = _numeric_worker_argv(source)
-            unavailable = CheckResult("UNSUPPORTED", "VALIDATION_WORKER_ISOLATION_UNAVAILABLE")
-            if isolated is None:
-                return unavailable
-            # A fixed probe distinguishes unavailable namespaces from plugin errors.
-            deadline = monotonic() + timeout_s
-            probe = _run_worker(b"", b"", "NUMERIC", timeout_s, cancel, argv=[*isolated, "--probe"])
-            if isinstance(probe, CheckResult) and probe.verdict in {"CANCELLED", "TIMEOUT"}:
-                return probe
-            if probe != b"isolated-worker-ready\n":
-                return unavailable
-            remaining = deadline - monotonic()
-            if remaining <= 0:
-                return CheckResult("TIMEOUT", "VALIDATION_WORKER_TIMEOUT")
-            return _run_worker(
-                request_bytes, content, "NUMERIC", remaining, cancel,
-                argv=[*isolated, target, plugin.manifest.source_sha256],
+            worker = Path(__file__).with_name("numeric_worker.py").resolve()
+            return _run_namespaced_worker(
+                [(worker, "/verification/worker.py"), (source, "/verification/plugin.py")],
+                ["/verification/worker.py", target, plugin.manifest.source_sha256],
+                request_bytes, content, timeout_s, cancel,
             )
     except OSError:
         return CheckResult("ERROR", "VALIDATION_WORKER_FAILED")
 
 
-def _numeric_worker_argv(source: Path) -> list[str] | None:
+_REPLAY_DEPENDENCIES = (
+    "pydantic", "pydantic-core", "annotated-types", "typing-extensions",
+    "typing-inspection", "packaging", "pyyaml", "mcap", "zstandard",
+)
+
+
+def _distribution_mounts(dependency: str) -> list[tuple[Path, str]]:
+    installed = distribution(dependency)
+    if installed.files is None:
+        raise ValueError("Missing wheel inventory")
+    roots = {path.parts[0] for path in installed.files if path.parts}
+    mounts = []
+    for name in sorted(roots):
+        if not (name.isidentifier() or name.endswith((".py", ".libs", ".dist-info"))):
+            continue
+        source = Path(str(installed.locate_file(PurePosixPath(name)))).resolve()
+        if not source.exists() or source.name != name:
+            raise ValueError("Invalid installed wheel entry")
+        mounts.append((source, f"/verification/lib/{name}"))
+    if not mounts:
+        raise ValueError("Empty installed wheel payload")
+    return mounts
+
+
+def _run_replay_worker(
+    request_bytes: bytes, content: bytes, timeout_s: float, cancel: Event | None,
+) -> bytes | CheckResult:
+    if sys.platform != "linux" or shutil.which("bwrap", path=os.defpath) is None:
+        return CheckResult("UNSUPPORTED", "VALIDATION_WORKER_ISOLATION_UNAVAILABLE")
+    # Bind dependencies from wheel manifests, with no ambient site hooks or
+    # unrelated packages. Source checkouts bind the same Core package.
+    mounts = [(Path(__file__).resolve().parents[1], "/verification/lib/rosclaw")]
+    try:
+        for dependency in _REPLAY_DEPENDENCIES:
+            mounts.extend(_distribution_mounts(dependency))
+    except PackageNotFoundError as exc:
+        return CheckResult("UNSUPPORTED", "PLUGIN_MISSING", {"dependency": exc.name})
+    except (OSError, ValueError):
+        return CheckResult("UNSUPPORTED", "PLUGIN_INSTALLATION_INVALID")
+    return _run_namespaced_worker(
+        mounts, _worker_argv("REPLAY"), request_bytes, content, timeout_s, cancel,
+    )
+
+
+def _run_namespaced_worker(
+    mounts: list[tuple[Path, str]], worker_argv: list[str],
+    request_bytes: bytes, content: bytes, timeout_s: float, cancel: Event | None,
+) -> bytes | CheckResult:
+    unavailable = CheckResult("UNSUPPORTED", "VALIDATION_WORKER_ISOLATION_UNAVAILABLE")
     bwrap = shutil.which("bwrap", path=os.defpath)
     if sys.platform != "linux" or bwrap is None:
-        return None
+        return unavailable
+    try:
+        isolated = _stdlib_namespace_argv(bwrap, mounts)
+    except OSError:
+        return unavailable
+    deadline = monotonic() + timeout_s
+    probe = _run_worker(
+        b"", b"", "NAMESPACE_PROBE", timeout_s, cancel,
+        argv=[*isolated, "-c", "print('isolated-worker-ready')"],
+    )
+    if isinstance(probe, CheckResult) and probe.verdict in {"CANCELLED", "TIMEOUT"}:
+        return probe
+    if probe != b"isolated-worker-ready\n":
+        return unavailable
+    remaining = deadline - monotonic()
+    if remaining <= 0:
+        return CheckResult("TIMEOUT", "VALIDATION_WORKER_TIMEOUT")
+    return _run_worker(
+        request_bytes, content, "ISOLATED", remaining, cancel, argv=[*isolated, *worker_argv],
+    )
+
+
+def _stdlib_namespace_argv(bwrap: str, mounts: list[tuple[Path, str]]) -> list[str]:
     interpreter = Path(getattr(sys, "_base_executable", sys.executable)).resolve()
     stdlib = Path(sysconfig.get_path("stdlib")).resolve()
     multiarch = sysconfig.get_config_var("MULTIARCH")
@@ -466,11 +528,9 @@ def _numeric_worker_argv(source: Path) -> list[str] | None:
         if not path.exists():
             continue
         command.extend(["--ro-bind", str(path.resolve()), str(path)])
-    command.extend([
-        "--ro-bind", str(Path(__file__).with_name("numeric_worker.py").resolve()), "/verification/worker.py",
-        "--ro-bind", str(source), "/verification/plugin.py",
-        "--", str(interpreter), "-I", "-S", "-B", "/verification/worker.py",
-    ])
+    for source, destination in mounts:
+        command.extend(["--ro-bind", str(source), destination])
+    command.extend(["--", str(interpreter), "-I", "-S", "-B"])
     return command
 
 

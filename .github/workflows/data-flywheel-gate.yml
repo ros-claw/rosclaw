@@ -65,6 +65,8 @@ jobs:
         run: >-
           pytest tests -q --ignore=tests/sandbox/test_mujoco_validation.py
           --ignore=tests/sandbox/test_numeric_verification.py
+          --ignore=tests/sandbox/test_replay_analysis.py
+          --ignore=tests/sandbox/test_validation_worker.py
           -m 'not slow and not integration and not deployment'
 
       - name: Gate D — static

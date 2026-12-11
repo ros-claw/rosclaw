@@ -4,8 +4,11 @@ import hashlib
 import json
 import os
 import select
+import shutil
+import socket
 import sys
 from concurrent.futures import ThreadPoolExecutor
+from importlib import metadata
 from pathlib import Path
 from threading import Event, Thread
 from time import monotonic, sleep
@@ -39,32 +42,47 @@ def replay_request(tmp_path):
     return request, artifact
 
 
-def _command(monkeypatch, code):
-    monkeypatch.setattr(validation, "_worker_argv", lambda: [sys.executable, "-I", "-c", code])
+def _command(code):
+    return [sys.executable, "-I", "-c", code]
+
+
+def _replay_command(monkeypatch, code):
+    monkeypatch.setattr(validation, "_worker_argv", lambda domain: ["-c", code])
+
+
+requires_replay_isolation = pytest.mark.skipif(
+    sys.platform != "linux" or shutil.which("bwrap", path=os.defpath) is None,
+    reason="Linux Bubblewrap is required for the replay isolation integration",
+)
 
 
 @pytest.mark.parametrize(
     ("code", "verdict", "reason"),
     [
         ("import os; os._exit(37)", "ERROR", "VALIDATION_WORKER_FAILED"),
-        ("print('{}')", "ERROR", "VALIDATION_WORKER_OUTPUT_INVALID"),
         ("print('x' * 200000)", "ERROR", "VALIDATION_WORKER_OUTPUT_INVALID"),
         ("import time; time.sleep(30)", "TIMEOUT", "VALIDATION_WORKER_TIMEOUT"),
     ],
 )
-def test_worker_failure_has_a_terminal_verdict(monkeypatch, replay_request, code, verdict, reason):
-    _command(monkeypatch, code)
-    result = validation.validate(*replay_request, timeout_s=0.5)
-    assert result["verdict"] == verdict, result
-    assert result["properties"][0]["reason"] == reason
+def test_worker_failure_has_a_terminal_verdict(code, verdict, reason):
+    result = validation._run_worker(b"", b"", "TEST", 0.5, None, argv=_command(code))
+    assert isinstance(result, validation.CheckResult)
+    assert (result.verdict, result.reason) == (verdict, reason)
+
+
+@requires_replay_isolation
+def test_malformed_replay_worker_result_fails_closed(monkeypatch, replay_request):
+    _replay_command(monkeypatch, "print('{}')")
+    result = validation.validate(*replay_request)
+    assert result["verdict"] == "ERROR", result
+    assert result["properties"][0]["reason"] == "VALIDATION_WORKER_OUTPUT_INVALID"
     assert result["provenance"]["trust_state"] == "untrusted-candidate"
     assert result["usable_for_real_execution"] is False
 
 
-def test_worker_cancellation_reaps_the_process(monkeypatch, replay_request, tmp_path):
+def test_worker_cancellation_reaps_the_process(tmp_path):
     pid_file = tmp_path / "worker.pid"
-    _command(
-        monkeypatch,
+    argv = _command(
         "import os, subprocess, sys, time; from pathlib import Path; "
         "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)']); "
         f"pid_file = Path({str(pid_file)!r}); staged = pid_file.with_suffix('.tmp'); "
@@ -81,12 +99,12 @@ def test_worker_cancellation_reaps_the_process(monkeypatch, replay_request, tmp_
     waiter = Thread(target=cancel_once_started)
     waiter.start()
     try:
-        result = validation.validate(*replay_request, cancel=cancel, timeout_s=5)
+        result = validation._run_worker(b"", b"", "TEST", 5, cancel, argv=argv)
     finally:
         waiter.join()
 
-    assert result["verdict"] == "CANCELLED", result
-    assert result["properties"][0]["reason"] == "VALIDATION_WORKER_CANCELLED"
+    assert isinstance(result, validation.CheckResult)
+    assert (result.verdict, result.reason) == ("CANCELLED", "VALIDATION_WORKER_CANCELLED")
     worker, child = map(int, pid_file.read_text().split())
     with pytest.raises(ProcessLookupError):
         os.kill(worker, 0)
@@ -108,7 +126,7 @@ def test_worker_cancellation_reaps_the_process(monkeypatch, replay_request, tmp_
         pytest.fail("Worker descendant was still running after cancellation")
 
 
-def test_daemon_stop_reaches_driver_during_validation(monkeypatch, replay_request, tmp_path):
+def test_daemon_stop_reaches_driver_during_validation(monkeypatch, tmp_path):
     monkeypatch.setenv("ROSCLAW_HOME", str(tmp_path / "home"))
     runtime = build_daemon_runtime("verification-boundary-fixture")
     touching_driver = Event()
@@ -123,8 +141,7 @@ def test_daemon_stop_reaches_driver_during_validation(monkeypatch, replay_reques
         service=DaemonControlPlane(runtime=runtime), socket_path=tmp_path / "control.sock"
     )
     worker_ready = tmp_path / "worker-ready"
-    _command(
-        monkeypatch,
+    argv = _command(
         "import time; from pathlib import Path; "
         f"Path({str(worker_ready)!r}).touch(); time.sleep(30)",
     )
@@ -132,7 +149,7 @@ def test_daemon_stop_reaches_driver_during_validation(monkeypatch, replay_reques
     try:
         daemon.start()
         with ThreadPoolExecutor(max_workers=1) as pool:
-            result = pool.submit(validation.validate, *replay_request, cancel=cancel, timeout_s=10)
+            result = pool.submit(validation._run_worker, b"", b"", "TEST", 10, cancel, argv=argv)
             try:
                 deadline = monotonic() + 4
                 while not worker_ready.is_file() and monotonic() < deadline:
@@ -148,16 +165,18 @@ def test_daemon_stop_reaches_driver_during_validation(monkeypatch, replay_reques
                 assert client.get_runtime_status()["hardware_actions_executed"] == 0
             finally:
                 cancel.set()
-            assert result.result(timeout=2)["verdict"] == "CANCELLED"
+            outcome = result.result(timeout=2)
+            assert isinstance(outcome, validation.CheckResult) and outcome.verdict == "CANCELLED"
     finally:
         daemon.stop()
         runtime.stop()
 
 
+@requires_replay_isolation
 def test_replay_worker_drops_ambient_configuration(monkeypatch, replay_request):
     monkeypatch.setenv("ROSCLAW_WORKER_CREDENTIAL_FIXTURE", "credential")
     monkeypatch.setenv("ROSCLAW_LEAN_HOME", "/unneeded/toolchain")
-    _command(
+    _replay_command(
         monkeypatch,
         "import hashlib, json, os, sys\n"
         "request = sys.stdin.buffer.readline().rstrip(b'\\n')\n"
@@ -175,7 +194,7 @@ def test_replay_worker_drops_ambient_configuration(monkeypatch, replay_request):
 
 @pytest.mark.skipif(not hasattr(os, "waitid"), reason="emulates kqueue using waitid")
 @pytest.mark.parametrize("already_exited", [False, True])
-def test_worker_uses_kqueue_if_waitid_is_unavailable(monkeypatch, replay_request, already_exited):
+def test_worker_uses_kqueue_if_waitid_is_unavailable(monkeypatch, already_exited):
     waitid = os.waitid
 
     class Kqueue:
@@ -200,11 +219,10 @@ def test_worker_uses_kqueue_if_waitid_is_unavailable(monkeypatch, replay_request
     monkeypatch.setattr(select, "kevent", lambda pid, **_: pid, raising=False)
     for constant in ("KQ_FILTER_PROC", "KQ_EV_ADD", "KQ_EV_ONESHOT", "KQ_NOTE_EXIT"):
         monkeypatch.setattr(select, constant, 1, raising=False)
-    _command(monkeypatch, "import os; os._exit(37)")
-
-    result = validation.validate(*replay_request, timeout_s=2)
-    assert result["verdict"] == "ERROR"
-    assert result["properties"][0]["reason"] == "VALIDATION_WORKER_FAILED"
+    argv = _command("import os; os._exit(37)")
+    result = validation._run_worker(b"", b"", "TEST", 2, None, argv=argv)
+    assert isinstance(result, validation.CheckResult)
+    assert (result.verdict, result.reason) == ("ERROR", "VALIDATION_WORKER_FAILED")
 
 
 @pytest.mark.parametrize(
@@ -220,11 +238,12 @@ def test_worker_uses_kqueue_if_waitid_is_unavailable(monkeypatch, replay_request
         ),
     ],
 )
+@requires_replay_isolation
 def test_worker_pass_must_bind_request_and_evidence(monkeypatch, replay_request, changes, reason):
     pytest.importorskip("mcap")
     pytest.importorskip("zstandard")
     toolchain = recording_toolchain_digest()
-    _command(
+    _replay_command(
         monkeypatch,
         "import hashlib, json, sys\n"
         "request = sys.stdin.buffer.readline().rstrip(b'\\n')\n"
@@ -241,3 +260,102 @@ def test_worker_pass_must_bind_request_and_evidence(monkeypatch, replay_request,
     assert result["verdict"] == "ERROR", result
     assert result["properties"][0]["reason"] == reason
     assert result["provenance"]["execution_observed"] is False
+
+
+@requires_replay_isolation
+def test_replay_worker_cannot_view_host_credentials_socket_or_device(monkeypatch, replay_request, tmp_path):
+    credential = tmp_path / "credential"
+    credential.write_text("only-a-fixture")
+    fake_device = tmp_path / "fake-device"
+    os.mkfifo(fake_device)
+    socket_path = tmp_path / "fixture.sock"
+    unrelated_package = str(metadata.distribution("pytest").locate_file("pytest"))
+    monkeypatch.setenv("ROSCLAW_TEST_CREDENTIAL", "only-a-fixture")
+    netns = os.readlink("/proc/self/ns/net")
+    _replay_command(monkeypatch, f"""
+import hashlib, json, os, socket, sys
+request = sys.stdin.buffer.readline().rstrip(b'\\n')
+subject = sys.stdin.buffer.read()
+with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
+    try:
+        connection.connect({str(socket_path)!r})
+    except OSError:
+        reached_socket = False
+    else:
+        reached_socket = True
+print(json.dumps({{
+    'request_digest': hashlib.sha256(request).hexdigest(),
+    'subject_digest': hashlib.sha256(subject).hexdigest(),
+    'verdict': 'UNKNOWN',
+    'reason': 'ISOLATION_PROBE',
+    'details': {{
+        'credential_visible': os.path.exists({str(credential)!r}),
+        'credentials_environment': 'ROSCLAW_TEST_CREDENTIAL' in os.environ,
+        'device_visible': os.path.exists({str(fake_device)!r}) or os.path.exists('/dev/tty'),
+        'socket_reachable': reached_socket,
+        'host_network_namespace': os.readlink('/proc/self/ns/net') == {netns!r},
+        'unrelated_package_visible': os.path.exists({str(unrelated_package)!r}),
+        'startup_hooks_enabled': not bool(sys.flags.no_site),
+    }},
+    'toolchain_digest': None,
+    'applicability': None,
+}}))
+""")
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
+        listener.bind(str(socket_path))
+        listener.listen(1)
+        result = validation.validate(*replay_request)
+
+    assert result["properties"][0]["reason"] == "ISOLATION_PROBE", result
+    assert result["details"] == {
+        "credential_visible": False,
+        "credentials_environment": False,
+        "device_visible": False,
+        "socket_reachable": False,
+        "host_network_namespace": False,
+        "unrelated_package_visible": False,
+        "startup_hooks_enabled": False,
+    }
+
+
+@requires_replay_isolation
+def test_running_replay_worker_can_be_cancelled(monkeypatch, replay_request):
+    marker = f"replay-cancel-{os.getpid()}"
+    monkeypatch.setattr(
+        validation,
+        "_worker_argv",
+        lambda domain: ["-c", "import time; time.sleep(10)", marker],
+    )
+    cancel = Event()
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        outcome = executor.submit(validation.validate, *replay_request, timeout_s=10, cancel=cancel)
+        try:
+            deadline = monotonic() + 4
+            worker_pid = None
+            while worker_pid is None and monotonic() < deadline:
+                for process in Path("/proc").glob("[0-9]*/cmdline"):
+                    try:
+                        if (
+                            marker.encode() in process.read_bytes().split(b"\x00")
+                            and not Path(os.readlink(process.parent / "exe")).name.startswith("bwrap")
+                        ):
+                            worker_pid = int(process.parent.name)
+                            break
+                    except (PermissionError, ProcessLookupError, FileNotFoundError):
+                        continue
+                if worker_pid is None:
+                    sleep(0.025)
+            assert worker_pid is not None
+        finally:
+            cancel.set()
+        result = outcome.result(timeout=3)
+    assert result["verdict"] == "CANCELLED", result
+    assert result["properties"][0]["reason"] == "VALIDATION_WORKER_CANCELLED"
+
+
+def test_replay_fails_closed_without_namespace_provider(monkeypatch, replay_request):
+    monkeypatch.setattr(validation.shutil, "which", lambda *_args, **_kwargs: None)
+    result = validation.validate(*replay_request)
+    assert result["verdict"] == "UNSUPPORTED"
+    assert result["properties"][0]["reason"] == "VALIDATION_WORKER_ISOLATION_UNAVAILABLE"
+    assert not result["provenance"]["execution_observed"]

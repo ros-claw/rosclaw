@@ -10,12 +10,7 @@ import sys
 from pathlib import Path
 
 
-# A successful preflight confirms that the child started inside Bubblewrap.
-# The host has already selected the interpreter and bounded the invocation.
 def main() -> None:
-    if sys.argv[1:] == ["--probe"]:
-        print("isolated-worker-ready")
-        return
     signal.alarm(30)
     for kind, cap in (
         (resource.RLIMIT_AS, 2 * 1024**3),
