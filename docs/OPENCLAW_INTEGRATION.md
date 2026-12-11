@@ -70,7 +70,7 @@ openclaw mcp add rosclaw \
   --env ROSCLAW_MCP_AUDIT=1 \
   --timeout 300 \
   --include \
-  'get_robot_state,list_body_capabilities,describe_capability,request_action,request_guarded_action,get_action_status,cancel_action,emergency_stop,get_execution_receipt,explain_execution,get_approval_status,cancel_approval'
+  'get_robot_state,list_body_capabilities,describe_capability,query_memory,request_action,request_guarded_action,get_action_status,cancel_action,emergency_stop,get_execution_receipt,explain_execution,get_approval_status,cancel_approval'
 openclaw mcp doctor rosclaw --probe
 ```
 
@@ -106,6 +106,7 @@ to judge the result.
 | Emergency | `emergency_stop` | Request daemon E-Stop and inspect physical-stop evidence |
 | Guarded control | `request_action`, `request_guarded_action`, `get_action_status`, `cancel_action` | Use rosclawd with operator authorization for REAL |
 | Approval status | `get_approval_status`, `cancel_approval` | Read or withdraw owned pending approvals |
+| Physical history | `query_memory` | Read physical memory by exact evidence reference in the configured scope |
 | Execution evidence | `get_execution_receipt`, `explain_execution` | Read the outcome of an owned action |
 
 OpenClaw's MCP registry and skill behavior can change between releases. Check

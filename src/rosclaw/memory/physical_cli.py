@@ -14,6 +14,7 @@ from rosclaw.firstboot.workspace import resolve_home
 from rosclaw.memory.runtime_retrieval import build_retrieval_facade
 
 if TYPE_CHECKING:
+    from rosclaw.memory.runtime_retrieval.physical import PhysicalMemoryQuery
     from rosclaw.simforge.champion_registry import SimulationChampionRegistry
 
 
@@ -83,18 +84,8 @@ def cmd_memory_action_receipt(args: argparse.Namespace) -> int:
 
 
 def cmd_memory_physical(args: argparse.Namespace) -> int:
-    from math import ceil
-
     from rosclaw.memory.runtime_retrieval.physical import PhysicalMemoryQuery, RecordingWindow
     from rosclaw.memory.runtime_retrieval.recorded_observations import RecordingSearch
-    from rosclaw.memory.seekdb_client import SeekDBSQLStore
-
-    scope = os.environ.get("ROSCLAW_MEMORY_SCOPE")
-    url = os.environ.get("ROSCLAW_MEMORY_SEEKDB_URL")
-    recordings_root = os.environ.get("ROSCLAW_PRACTICE_DATA_ROOT")
-    if not scope:
-        _emit({"status": "MEMORY_SCOPE_NOT_CONFIGURED"})
-        return 2
 
     try:
         query = PhysicalMemoryQuery(
@@ -125,45 +116,67 @@ def cmd_memory_physical(args: argparse.Namespace) -> int:
             top_k=args.top_k,
             timeout_ms=args.timeout_ms,
         )
-        timeout_sec = ceil(query.timeout_ms / 1000)
-
-        class ReadOnlySQL:
-            # Each bounded reader closes its own connection even when the response deadline passed.
-            @contextlib.contextmanager
-            def _connection(self):
-                store = SeekDBSQLStore(
-                    url,
-                    pool_size=1,
-                    connect_timeout=timeout_sec,
-                    read_timeout=timeout_sec,
-                    write_timeout=timeout_sec,
-                )
-                try:
-                    yield store
-                finally:
-                    store.disconnect()
-
-            def read_receipt_facts(self, filters: dict[str, str]) -> list[dict]:
-                with self._connection() as store:
-                    return store.read_receipt_facts(filters)
-
-            def read_practice_recording_fact(self, *, scope_id: str, fact_id: str) -> dict | None:
-                with self._connection() as store:
-                    return store.read_practice_recording_fact(scope_id=scope_id, fact_id=fact_id)
-
-        result = build_retrieval_facade().retrieve_physical(
-            query,
-            trusted_scope_id=scope,
-            store=ReadOnlySQL() if url is not None else None,
-            current_body=lambda: _read_current_body(timeout_sec=query.timeout_ms / 1000),
-            recordings_root=Path(recordings_root) if recordings_root else None,
-            procedure_registry=_configured_release_registry,
-        )
+        result = query_configured_physical_memory(query)
     except ValueError:
         _emit({"status": "PHYSICAL_MEMORY_QUERY_INVALID"})
         return 2
     _emit(result, ensure_ascii=False)
+    if result["status"] == "MEMORY_SCOPE_NOT_CONFIGURED":
+        return 2
     return 0 if result["status"] in {"FOUND", "PARTIAL"} else 1
+
+
+def query_configured_physical_memory(query: PhysicalMemoryQuery) -> dict[str, Any]:
+    """Use operator-bound scope and read-only sources for CLI and local MCP."""
+    from math import ceil
+
+    from rosclaw.memory.seekdb_client import SeekDBSQLStore
+
+    scope = os.environ.get("ROSCLAW_MEMORY_SCOPE")
+    if not scope:
+        return {"status": "MEMORY_SCOPE_NOT_CONFIGURED"}
+    url = os.environ.get("ROSCLAW_MEMORY_SEEKDB_URL")
+    recordings_root = os.environ.get("ROSCLAW_PRACTICE_DATA_ROOT")
+
+    timeout_sec = ceil(query.timeout_ms / 1000)
+
+    class ReadOnlySQL:
+        def __init__(self, url: str) -> None:
+            self.url = url
+
+        # Each bounded reader closes its own connection even when the response deadline passed.
+        @contextlib.contextmanager
+        def _connection(self):
+            store = SeekDBSQLStore(
+                self.url,
+                pool_size=1,
+                connect_timeout=timeout_sec,
+                read_timeout=timeout_sec,
+                write_timeout=timeout_sec,
+            )
+            try:
+                yield store
+            finally:
+                store.disconnect()
+
+        def read_receipt_facts(self, filters: dict[str, str]) -> list[dict]:
+            with self._connection() as store:
+                return store.read_receipt_facts(filters)
+
+        def read_practice_recording_fact(self, *, scope_id: str, fact_id: str) -> dict | None:
+            with self._connection() as store:
+                return store.read_practice_recording_fact(scope_id=scope_id, fact_id=fact_id)
+
+    result = build_retrieval_facade().retrieve_physical(
+        query,
+        trusted_scope_id=scope,
+        store=ReadOnlySQL(url) if url else None,
+        current_body=lambda: _read_current_body(timeout_sec=query.timeout_ms / 1000),
+        recordings_root=Path(recordings_root) if recordings_root else None,
+        procedure_registry=_configured_release_registry,
+    )
+
+    return result
 
 
 def _configured_release_registry() -> SimulationChampionRegistry | None:

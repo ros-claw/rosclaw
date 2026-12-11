@@ -27,6 +27,7 @@ def _tool_table(tool_names: tuple[str, ...]) -> str:
         "get_robot_state": "Current body state and readiness",
         "list_body_capabilities": "List the daemon capability inventory",
         "describe_capability": "Read one capability contract and its readiness",
+        "query_memory": "Read scoped physical history and its evidence references",
         "request_action": "Submit a SHADOW action to rosclawd",
         "request_guarded_action": "Confirm and submit one exact REAL action",
         "get_action_status": "Read daemon queue state and terminal receipt",

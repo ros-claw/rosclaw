@@ -79,6 +79,7 @@ HARNESS_TOOL_NAMES = (
     "get_robot_state",
     "list_body_capabilities",
     "describe_capability",
+    "query_memory",
     "request_action",
     "request_guarded_action",
     "get_action_status",

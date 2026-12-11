@@ -224,6 +224,25 @@ async def _query_memory(
     return await _client().query_memory(instruction, limit=limit, outcome_filter=outcome_filter)
 
 
+async def _query_physical_memory(query: dict[str, Any]) -> dict[str, Any]:
+    """Query scoped physical history using exact action, recording, or procedure selectors."""
+    from rosclaw.memory.physical_cli import query_configured_physical_memory
+    from rosclaw.memory.runtime_retrieval.physical import PhysicalMemoryQuery
+
+    try:
+        request = PhysicalMemoryQuery.model_validate(query)
+        result = await asyncio.to_thread(query_configured_physical_memory, request)
+    except ValueError:
+        raise MCPError(
+            "PHYSICAL_MEMORY_QUERY_INVALID", "Provide a valid body, evidence domain, and selector."
+        ) from None
+    if result["status"] == "MEMORY_SCOPE_NOT_CONFIGURED":
+        raise MCPError(
+            "MEMORY_SCOPE_NOT_CONFIGURED", "The local operator has not configured a memory scope."
+        )
+    return {**result, "usable_for_real_execution": False}
+
+
 async def _validate_trajectory(
     trajectory: list[list[float]], safety_level: str = "MODERATE"
 ) -> dict[str, Any]:
@@ -909,7 +928,8 @@ P0_TOOLS: list[ToolFunc] = [
 
 _TOOLS_BY_NAME = {tool.__name__: tool for tool in P0_TOOLS}
 _TOOLS_BY_NAME["describe_capability"] = _tool_wrapper("describe_capability", _describe_capability)
-HARNESS_TOOLS = tuple(_TOOLS_BY_NAME[name] for name in HARNESS_TOOL_NAMES)
+_HARNESS_TOOLS_BY_NAME = {**_TOOLS_BY_NAME, "query_memory": _tool_wrapper("query_memory", _query_physical_memory)}
+HARNESS_TOOLS = tuple(_HARNESS_TOOLS_BY_NAME[name] for name in HARNESS_TOOL_NAMES)
 PUBLIC_TOOLS = tuple(_TOOLS_BY_NAME[name] for name in PUBLIC_TOOL_NAMES)
 
 BODY_TOOLS: list[ToolFunc] = [

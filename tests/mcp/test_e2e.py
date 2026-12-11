@@ -79,6 +79,7 @@ async def test_harness_profile_advertises_only_robot_tools(tmp_path: Path) -> No
             "get_robot_state",
             "list_body_capabilities",
             "describe_capability",
+            "query_memory",
             "request_action",
             "request_guarded_action",
             "get_action_status",
@@ -611,6 +612,7 @@ async def test_network_transports_expose_only_public_metadata(
                 ("emergency_stop", {"reason": "network fixture"}),
                 ("get_execution_receipt", {"run_reference": "latest"}),
                 ("get_approval_status", {"request_id": "approval-network-fixture"}),
+                ("query_memory", {"query": {"body_id": "other-body"}}),
             ):
                 result = await session.call_tool(name, arguments)
                 assert result.isError is True

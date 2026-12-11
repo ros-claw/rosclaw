@@ -549,3 +549,43 @@ def test_procedure_requires_planning_and_simulation():
     for purpose, domains in (("PLAN", ["HARDWARE"]), ("DIAGNOSIS", ["SIMULATION"])):
         with pytest.raises(ValueError, match="procedural release requires"):
             _query(action_id=None, procedure=procedure, purpose=purpose, allowed_domains=domains)
+
+
+async def test_harness_physical_query_uses_operator_scope(monkeypatch, tmp_path):
+    from rosclaw.mcp.adapters.runtime_client import RuntimeClient
+    from rosclaw.mcp.tools import HARNESS_TOOLS, set_client, set_context
+    from rosclaw.memory.seekdb_client import SeekDBSQLStore
+
+    facts = Facts()
+    monkeypatch.setenv("ROSCLAW_HOME", str(tmp_path))
+    monkeypatch.setenv("ROSCLAW_MEMORY_SCOPE", "site-a")
+    monkeypatch.setenv("ROSCLAW_MEMORY_SEEKDB_URL", "mysql://reader@127.0.0.1:1/history")
+    from rosclaw.mcp import tools
+
+    monkeypatch.setattr(tools, "_CLIENT", None)
+    monkeypatch.setattr(tools, "_PROJECT_ROOT", None)
+    set_client(RuntimeClient(project_root=tmp_path, robot_id="limo-a", runtime_profile={}, tool_profile="harness"))
+    set_context(project_root=str(tmp_path))
+    monkeypatch.setattr(SeekDBSQLStore, "read_receipt_facts", lambda _, filters: facts.read_receipt_facts(filters))
+    query_memory = next(tool for tool in HARNESS_TOOLS if tool.__name__ == "query_memory")
+
+    found = json.loads(await query_memory(query=_query().model_dump(mode="json")))
+    assert found["ok"] is True
+    assert found["data"]["status"] == "FOUND"
+    assert found["data"]["hits"][0]["usable_for_real_execution"] is False
+
+    forged = {**_query().model_dump(mode="json"), "scope_id": "site-b"}
+    rejected = json.loads(await query_memory(query=forged))
+    assert rejected["ok"] is False
+    assert rejected["error"]["code"] == "PHYSICAL_MEMORY_QUERY_INVALID"
+
+    monkeypatch.setenv("ROSCLAW_MEMORY_SCOPE", "site-b")
+    denied = json.loads(await query_memory(query=_query().model_dump(mode="json")))
+    assert denied["data"]["status"] == "ABSTAIN"
+    assert denied["data"]["hits"] == []
+
+    monkeypatch.delenv("ROSCLAW_MEMORY_SCOPE")
+    unconfigured = json.loads(await query_memory(query=_query().model_dump(mode="json")))
+    assert unconfigured["ok"] is False
+    assert unconfigured["error"]["code"] == "MEMORY_SCOPE_NOT_CONFIGURED"
+    assert facts.reads == ["receipt", "receipt"]

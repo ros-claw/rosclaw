@@ -70,6 +70,7 @@ Run `rosclaw mcp serve` on local stdio to use the harness tool catalog.
 | `get_robot_state` | S0 read-only | Current body state, body sense, and readiness |
 | `list_body_capabilities` | S0 read-only | Capabilities grouped by status |
 | `describe_capability` | S0 read-only | Describe one daemon-reported capability and its contract |
+| `query_memory` | S0 read-only | Find physical evidence using an exact action ID, recording ID, or procedure selector |
 | `request_action` | S3 guarded action | Submit a SHADOW action to rosclawd |
 | `request_guarded_action` | S3 guarded action | Request one exact REAL action with operator confirmation |
 | `get_approval_status` | S0 read-only | Read the status of an owned approval request |
@@ -158,6 +159,11 @@ HTTP and SSE expose `get_product_status` and `list_product_demos`. Use local
 stdio for action submission, approvals, cancellation, stop requests, and
 private receipts.
 
+Local `query_memory` uses the same retrieval service as the physical memory CLI.
+The deployment sets `ROSCLAW_MEMORY_SCOPE` and an optional read-only
+`ROSCLAW_MEMORY_SEEKDB_URL` for the MCP process. Supply the body and evidence
+domain with each query.
+
 ### Migrate a legacy launcher
 
 The `rosclaw-mcp` and `rosclaw-mcp-serve` commands point to the same canonical
@@ -173,7 +179,7 @@ configuration in the operator-owned setup.
 | Request joint motion or grip | Discover the Pack capability, then use SHADOW or guarded REAL through rosclawd |
 | Stop motion | `emergency_stop` on local stdio; verify stop evidence |
 | Run `system.run_sandbox_task` or validate a trajectory | `rosclaw demo run ur5e-reach` or `rosclaw sandbox validate-evidence` with the applicable optional plugin |
-| Read old task history | Use the scoped `rosclaw memory physical` query and original receipt IDs |
+| Read old task history | Use `query_memory` or `rosclaw memory physical` with the original receipt ID and domain |
 | Compile an asset bundle | `rosclaw forge sdk-to-mcp` |
 
 Environment variables: `ROSCLAW_MCP_TRANSPORT`, `ROSCLAW_MCP_HOST`,
