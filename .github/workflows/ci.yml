@@ -322,10 +322,11 @@ jobs:
         # bdcb115 实证 849ms>600ms 误红）——并行段排除、串行段补跑。
         # Embedded session fixtures are per worker; independent engines must
         # run in the serial phase even when their tests live in separate files.
-        # The installed physics job runs the complete MuJoCo validation file.
+        # The installed validation job runs both suites with kernel isolation.
         run: >-
           pytest -q -n 4 --dist loadfile
           --ignore=tests/sandbox/test_mujoco_validation.py
+          --ignore=tests/sandbox/test_numeric_verification.py
           -m 'not slow and not integration and not deployment and not perf_serial and not embedded_seekdb'
           --junitxml=ci-evidence/parallel.xml
 
@@ -379,7 +380,7 @@ jobs:
           uv build --wheel --out-dir "$RUNNER_TEMP/physics-dist" .
           uv build --wheel --out-dir "$RUNNER_TEMP/physics-dist" packages/rosclaw-sandbox-mujoco
           (cd "$RUNNER_TEMP/physics-dist" && sha256sum -- *.whl) > ci-evidence/wheels.sha256
-          cp tests/sandbox/test_mujoco_validation.py "$RUNNER_TEMP/physics-tests/"
+          cp tests/sandbox/{test_mujoco_validation,test_numeric_verification}.py "$RUNNER_TEMP/physics-tests/"
           uv venv --python "$(command -v python)" "$RUNNER_TEMP/physics-venv"
           uv pip install --python "$RUNNER_TEMP/physics-venv/bin/python" "$RUNNER_TEMP"/physics-dist/*.whl 'pytest>=7'
           bash scripts/ci/record_test_environment.sh ci-evidence "$RUNNER_TEMP/physics-venv/bin/python"
@@ -388,7 +389,8 @@ jobs:
         run: |
           report="$GITHUB_WORKSPACE/ci-evidence/mujoco-validation.xml"
           cd "$RUNNER_TEMP/physics-tests"
-          "$RUNNER_TEMP/physics-venv/bin/python" -m pytest -q -c /dev/null --junitxml="$report" test_mujoco_validation.py
+          "$RUNNER_TEMP/physics-venv/bin/python" -m pytest -q -c /dev/null --junitxml="$report" \
+            test_mujoco_validation.py test_numeric_verification.py
           python - "$report" <<'PY'
           import sys
           from xml.etree import ElementTree

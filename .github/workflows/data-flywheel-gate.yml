@@ -61,9 +61,10 @@ jobs:
         # Mirror ci.yml's regression selector: deployment tests drive
         # scripts/build_release.sh, which requires a repo-local .venv that
         # a --system CI install deliberately does not create.
-        # The Core CI validates the same physics cases from installed wheels.
+        # Core CI runs the worker isolation cases from installed wheels.
         run: >-
           pytest tests -q --ignore=tests/sandbox/test_mujoco_validation.py
+          --ignore=tests/sandbox/test_numeric_verification.py
           -m 'not slow and not integration and not deployment'
 
       - name: Gate D — static

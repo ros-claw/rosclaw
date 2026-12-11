@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import os
 import platform
 import select
@@ -15,6 +16,7 @@ import subprocess
 import sys
 import sysconfig
 from collections.abc import Callable, Iterator
+from concurrent.futures import Executor, Future
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -23,7 +25,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory, TemporaryFile
 from threading import Event
 from time import monotonic
-from typing import Annotated, Any, Literal
+from typing import TYPE_CHECKING, Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator
 
@@ -35,6 +37,9 @@ from rosclaw.sandbox.validation_worker import (
     MAX_RESULT_BYTES,
     MAX_WORKER_SECONDS,
 )
+
+if TYPE_CHECKING:
+    from rosclaw.sandbox.verification_plugins import VerificationPlugin, VerificationPluginRegistry
 
 Identifier = Annotated[
     str, StringConstraints(min_length=1, max_length=160, pattern=r"^[A-Za-z0-9][A-Za-z0-9_.:@/-]*$")
@@ -98,20 +103,66 @@ class _WorkerResponse(BaseModel):
     applicability: str | None = Field(min_length=1, max_length=4096)
 
 
+@dataclass(frozen=True)
+class ValidationJob:
+    """Handle for a single request using the caller's existing executor."""
+
+    _future: Future[dict]
+    _cancel: Event
+
+    def status(self) -> str:
+        if self._future.done():
+            if self._future.cancelled():
+                return "CANCELLED"
+            return "ERROR" if self._future.exception() else str(self._future.result()["verdict"])
+        return "RUNNING" if self._future.running() else "QUEUED"
+
+    def cancel(self) -> None:
+        self._cancel.set()
+
+    def result(self, timeout: float | None = None) -> dict:
+        return self._future.result(timeout=timeout)
+
+
+def submit_validation(
+    executor: Executor,
+    request: ValidationRequest,
+    artifact: Path,
+    *,
+    timeout_s: float = 20,
+    plugins: VerificationPluginRegistry | None = None,
+) -> ValidationJob:
+    cancellation = Event()
+    future = executor.submit(
+        validate, request.model_copy(deep=True), artifact.absolute(),
+        timeout_s=timeout_s, cancel=cancellation, plugins=plugins,
+    )
+    return ValidationJob(future, cancellation)
+
+
 def validate(
     request: ValidationRequest,
     artifact: Path,
     *,
     timeout_s: float = 20,
     cancel: Event | None = None,
+    plugins: VerificationPluginRegistry | None = None,
 ) -> dict:
     """Check a local evidence snapshot with a bounded, optionally cancellable worker."""
     if not 0 < timeout_s <= MAX_WORKER_SECONDS:
         raise ValueError(f"Worker timeout must be within (0, {MAX_WORKER_SECONDS}] seconds")
     started_at = datetime.now(UTC)
-    request_bytes = canonical_json(request.model_dump()).encode()
-    request_digest = hashlib.sha256(request_bytes).hexdigest()
-    domain, result = _check(request, artifact, request_bytes, request_digest, timeout_s, cancel)
+    request_digest = hashlib.sha256(request.request_id.encode()).hexdigest()
+    try:
+        payload = request.model_dump()
+        request_bytes = canonical_json(payload).encode()
+        request_digest = hashlib.sha256(request_bytes).hexdigest()
+        if request.evidence_kind == "NUMERIC_CHECK" and not _bounded_numeric_details(payload):
+            raise ValueError("Invalid verification parameters")
+    except (TypeError, ValueError, RecursionError):
+        domain, result = None, CheckResult("FAIL", "VALIDATION_REQUEST_INVALID")
+    else:
+        domain, result = _check(request, artifact, request_bytes, request_digest, timeout_s, cancel, plugins)
     evidence = []
     if domain is not None:
         evidence.append(
@@ -147,9 +198,11 @@ def validate(
             "producer_id": f"rosclaw-{__version__}",
             # Execution here means the checker ran on the named evidence kind.
             "execution_observed": result.toolchain_digest is not None,
-            "trust_state": "verified-by-independent-checker"
-            if result.verdict == "PASS"
-            else "untrusted-candidate",
+            "trust_state": (
+                "untrusted-candidate" if result.verdict != "PASS"
+                else "signed-plugin-result" if request.evidence_kind == "NUMERIC_CHECK"
+                else "verified-by-independent-checker"
+            ),
         },
         "evidence": evidence,
         "details": result.details,
@@ -164,8 +217,32 @@ def _check(
     request_digest: str,
     timeout_s: float,
     cancel: Event | None,
+    plugins: VerificationPluginRegistry | None,
 ) -> tuple[str | None, CheckResult]:
-    if request.evidence_kind == "REPLAY_ANALYSIS":
+    numeric = None
+    if len(request_bytes) > MAX_REQUEST_BYTES:
+        return None, CheckResult("FAIL", "VALIDATION_REQUEST_TOO_LARGE")
+    if cancel is not None and cancel.is_set():
+        return None, CheckResult("CANCELLED", "VALIDATION_WORKER_CANCELLED")
+    if request.evidence_kind == "NUMERIC_CHECK":
+        from rosclaw.sandbox.verification_plugins import VerificationPluginError
+
+        if plugins is None:
+            return None, CheckResult("UNSUPPORTED", "PLUGIN_TRUST_NOT_CONFIGURED")
+        try:
+            numeric = plugins.resolve(request.backend_id)
+        except VerificationPluginError as exc:
+            return None, CheckResult("UNSUPPORTED", exc.code)
+        digest = hashlib.sha256(canonical_json(request.details).encode()).hexdigest()
+        if digest != request.assumption_digest:
+            return None, CheckResult("FAIL", "ASSUMPTION_DIGEST_MISMATCH")
+        if len(request.property_ids) != 1 or request.property_ids[0] not in numeric.manifest.property_ids:
+            return None, CheckResult("UNSUPPORTED", "VALIDATION_PROPERTY_UNSUPPORTED")
+        backend = (
+            numeric.manifest.plugin_id, numeric.manifest.backend_version,
+            request.property_ids[0], "NUMERIC", numeric.manifest.max_artifact_bytes,
+        )
+    elif request.evidence_kind == "REPLAY_ANALYSIS":
         from rosclaw.sandbox.replay_analysis import MAX_RECORDING_BYTES, PROPERTY
 
         backend = ("mcap", "1.0", PROPERTY, "REPLAY", MAX_RECORDING_BYTES)
@@ -186,10 +263,6 @@ def _check(
         return None, CheckResult("UNSUPPORTED", "VALIDATION_BACKEND_UNSUPPORTED")
     if request.property_ids != [property_id]:
         return None, CheckResult("UNSUPPORTED", "VALIDATION_PROPERTY_UNSUPPORTED")
-    if len(request_bytes) > MAX_REQUEST_BYTES:
-        return None, CheckResult("FAIL", "VALIDATION_REQUEST_TOO_LARGE")
-    if cancel is not None and cancel.is_set():
-        return None, CheckResult("CANCELLED", "VALIDATION_WORKER_CANCELLED")
     try:
         content = _read_regular_file(artifact, size_limit)
     except (OSError, ValueError):
@@ -217,15 +290,31 @@ def _check(
         except SandboxPluginError as exc:
             details = {"install": "rosclaw-sandbox-mujoco"} if exc.code == "PLUGIN_MISSING" else {}
             return None, CheckResult("UNSUPPORTED", exc.code, details)
-    outcome = _run_worker(request_bytes, content, domain, timeout_s, cancel)
+    outcome = (
+        _run_worker(request_bytes, content, domain, timeout_s, cancel)
+        if numeric is None else _run_numeric_worker(numeric, request_bytes, content, timeout_s, cancel)
+    )
     if isinstance(outcome, CheckResult):
         return domain, outcome
     try:
         result = _WorkerResponse.model_validate_json(outcome)
+        if domain == "NUMERIC" and not _bounded_numeric_details(result.details):
+            raise ValueError("Invalid numeric measurements")
     except (ValueError, RecursionError):
         return domain, CheckResult("ERROR", "VALIDATION_WORKER_OUTPUT_INVALID")
     if (result.request_digest, result.subject_digest) != (request_digest, request.subject_digest):
         return domain, CheckResult("ERROR", "VALIDATION_WORKER_BINDING_MISMATCH")
+    if numeric is not None:
+        if (
+            result.verdict not in {"PASS", "FAIL", "UNKNOWN", "UNSUPPORTED", "ERROR"}
+            or result.toolchain_digest is not None or result.applicability is not None
+        ):
+            return domain, CheckResult("ERROR", "VALIDATION_WORKER_OUTPUT_INVALID")
+        return domain, CheckResult(
+            result.verdict, result.reason, result.details,
+            numeric.manifest_sha256,
+            "Signed numeric verifier for the specified inputs and assumptions",
+        )
     if result.verdict == "PASS" and not _valid_pass(request, result, scenario):
         return domain, CheckResult("ERROR", "VALIDATION_WORKER_OUTPUT_INVALID")
     return domain, CheckResult(
@@ -302,6 +391,89 @@ def _worker_argv() -> list[str]:
     return [sys.executable, "-I", "-B", str(worker)]
 
 
+def _bounded_numeric_details(value: Any, depth: int = 0) -> bool:
+    if depth > 8:
+        return False
+    if isinstance(value, dict):
+        return len(value) <= 128 and all(_bounded_numeric_details(v, depth + 1) for v in value.values())
+    if isinstance(value, list):
+        return len(value) <= 1024 and all(_bounded_numeric_details(v, depth + 1) for v in value)
+    return not isinstance(value, float) or math.isfinite(value)
+
+
+def _run_numeric_worker(
+    plugin: VerificationPlugin, request_bytes: bytes, content: bytes,
+    timeout_s: float, cancel: Event | None,
+) -> bytes | CheckResult:
+    try:
+        with TemporaryDirectory(prefix="rosclaw-numeric-") as workspace:
+            source = Path(workspace) / "plugin.py"
+            source.write_bytes(plugin.source)
+            _, target = plugin.manifest.entry_point.split(":")
+            isolated = _numeric_worker_argv(source)
+            unavailable = CheckResult("UNSUPPORTED", "VALIDATION_WORKER_ISOLATION_UNAVAILABLE")
+            if isolated is None:
+                return unavailable
+            # A fixed probe distinguishes unavailable namespaces from plugin errors.
+            deadline = monotonic() + timeout_s
+            probe = _run_worker(b"", b"", "NUMERIC", timeout_s, cancel, argv=[*isolated, "--probe"])
+            if isinstance(probe, CheckResult) and probe.verdict in {"CANCELLED", "TIMEOUT"}:
+                return probe
+            if probe != b"isolated-worker-ready\n":
+                return unavailable
+            remaining = deadline - monotonic()
+            if remaining <= 0:
+                return CheckResult("TIMEOUT", "VALIDATION_WORKER_TIMEOUT")
+            return _run_worker(
+                request_bytes, content, "NUMERIC", remaining, cancel,
+                argv=[*isolated, target, plugin.manifest.source_sha256],
+            )
+    except OSError:
+        return CheckResult("ERROR", "VALIDATION_WORKER_FAILED")
+
+
+def _numeric_worker_argv(source: Path) -> list[str] | None:
+    bwrap = shutil.which("bwrap", path=os.defpath)
+    if sys.platform != "linux" or bwrap is None:
+        return None
+    interpreter = Path(getattr(sys, "_base_executable", sys.executable)).resolve()
+    stdlib = Path(sysconfig.get_path("stdlib")).resolve()
+    multiarch = sysconfig.get_config_var("MULTIARCH")
+    native_libraries = {Path("/lib64"), Path("/usr/lib64")}
+    if multiarch:
+        native_libraries.add(Path("/lib") / multiarch)
+    # No installed application packages, Python startup hooks, inherited
+    # descriptors or current directory. Bind only the stdlib's own entries.
+    libraries = {
+        path for path in stdlib.iterdir()
+        if not path.is_symlink() and path.name not in {"site-packages", "dist-packages"}
+    }
+    python_lib = sysconfig.get_config_var("LDLIBRARY")
+    if python_lib and ".so" in python_lib:
+        candidate = Path(sysconfig.get_config_var("LIBDIR")) / python_lib
+        if candidate.exists():
+            libraries.add(candidate)
+            libraries.add(candidate.resolve())
+    command = [
+        bwrap, "--unshare-all", "--unshare-net", "--unshare-user",
+        "--die-with-parent", "--cap-drop", "ALL",
+        "--proc", "/proc", "--tmpfs", "/tmp", "--chdir", "/tmp", "--clearenv",
+        "--setenv", "HOME", "/tmp",
+        "--dev-bind", "/dev/null", "/dev/null",
+        "--dev-bind", "/dev/urandom", "/dev/urandom",
+    ]
+    for path in sorted({interpreter, *native_libraries, *libraries}):
+        if not path.exists():
+            continue
+        command.extend(["--ro-bind", str(path.resolve()), str(path)])
+    command.extend([
+        "--ro-bind", str(Path(__file__).with_name("numeric_worker.py").resolve()), "/verification/worker.py",
+        "--ro-bind", str(source), "/verification/plugin.py",
+        "--", str(interpreter), "-I", "-S", "-B", "/verification/worker.py",
+    ])
+    return command
+
+
 def _physics_worker_argv(worker_argv: list[str]) -> list[str] | None:
     bwrap = shutil.which("bwrap", path=os.defpath)
     if sys.platform != "linux" or bwrap is None:
@@ -367,11 +539,12 @@ def _physics_worker_argv(worker_argv: list[str]) -> list[str] | None:
 
 
 def _run_worker(
-    request_bytes: bytes, content: bytes, domain: str, timeout_s: float, cancel: Event | None
+    request_bytes: bytes, content: bytes, domain: str, timeout_s: float, cancel: Event | None,
+    *, argv: list[str] | None = None,
 ) -> bytes | CheckResult:
     if not hasattr(os, "killpg") or not (hasattr(os, "waitid") or hasattr(select, "kqueue")):
         return CheckResult("UNSUPPORTED", "VALIDATION_WORKER_ISOLATION_UNAVAILABLE")
-    argv = _worker_argv()
+    argv = _worker_argv() if argv is None else argv
     if domain == "SIMULATION":
         isolated = _physics_worker_argv(argv)
         if isolated is None:
@@ -499,9 +672,26 @@ def _read_regular_file(path: Path, limit: int) -> bytes:
 
 def dispatch_validation_argv(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(prog="rosclaw sandbox validate-evidence")
-    parser.add_argument("request", type=Path)
-    parser.add_argument("artifact", type=Path)
+    parser.add_argument("request", nargs="?", type=Path)
+    parser.add_argument("artifact", nargs="?", type=Path)
+    parser.add_argument("--plugin-dir", type=Path, help="Isolated wheel installation directory")
+    parser.add_argument("--plugin-trust", type=Path, help="Operator-managed verifier pins and keys")
+    parser.add_argument("--list-backends", action="store_true", help="Discover verification plugins")
     args = parser.parse_args(argv)
+    plugins = None
+    if args.plugin_dir is not None or args.plugin_trust is not None:
+        if args.plugin_dir is None or args.plugin_trust is None:
+            parser.error("Configure both --plugin-dir and --plugin-trust")
+        from rosclaw.sandbox.verification_plugins import VerificationPluginRegistry
+
+        plugins = VerificationPluginRegistry(args.plugin_dir, args.plugin_trust)
+    if args.list_backends:
+        if args.request is not None or args.artifact is not None:
+            parser.error("--list-backends takes no request or artifact")
+        print(json.dumps({"plugins": plugins.discover() if plugins else []}, indent=2))
+        return 0
+    if args.request is None or args.artifact is None:
+        parser.error("A request and artifact are required")
     try:
         request = ValidationRequest.model_validate_json(
             _read_regular_file(args.request, MAX_REQUEST_BYTES)
@@ -509,6 +699,6 @@ def dispatch_validation_argv(argv: list[str]) -> int:
     except (OSError, ValueError) as exc:
         print(json.dumps({"error": "VALIDATION_REQUEST_INVALID", "message": str(exc)}))
         return 2
-    result = validate(request, args.artifact)
+    result = validate(request, args.artifact, plugins=plugins)
     print(json.dumps(result, indent=2))
     return 0 if result["verdict"] == "PASS" else 1
