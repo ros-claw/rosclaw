@@ -54,8 +54,10 @@ class _ObservationScope(_Contract):
 class _ModelDescriptor(_Contract):
     model: _ModelIdentity
     scope: _ObservationScope
+    worker_revision: _Identifier | None = None
     timeout_ms: int = Field(ge=1, le=30000)
     max_age_ms: int = Field(ge=1, le=60000)
+    output_validity_ms: int | None = Field(default=None, ge=1, le=60000)
     min_confidence: _Fraction
 
 
@@ -92,6 +94,7 @@ class _ModelReply(_Contract):
     schema_version: Literal["rosclaw.model-response.v1"]
     request_digest: _Digest
     model: _ModelIdentity
+    worker_revision: _Identifier | None = None
     status: Literal["ok", "ood"]
     regions: list[_Region] = Field(max_length=64)
 
@@ -137,20 +140,25 @@ async def _evaluate(
     try:
         reply = _ModelReply.model_validate(raw)
     except ValueError:
+        required = {name for name, field in _ModelReply.model_fields.items() if field.is_required()}
         bound = (
-            raw.keys() == _ModelReply.model_fields.keys()
+            required <= raw.keys() <= _ModelReply.model_fields.keys()
             and raw.get("schema_version") == "rosclaw.model-response.v1"
             and raw.get("request_digest") == request_digest
             and raw.get("model") == descriptor.model.model_dump()
+            and (descriptor.worker_revision is None or raw.get("worker_revision") == descriptor.worker_revision)
         )
         return "MODEL_OUTPUT_INVALID", raw if bound else None, None
     if reply.request_digest != request_digest:
         return "MODEL_REQUEST_MISMATCH", None, None
     if reply.model != descriptor.model:
         return "MODEL_IDENTITY_MISMATCH", None, None
+    if descriptor.worker_revision is not None and reply.worker_revision != descriptor.worker_revision:
+        return "MODEL_WORKER_MISMATCH", None, None
+    issued_at_ns = time_ns()
     if (
         monotonic_ns() >= freshness_deadline_ns
-        or not request.captured_at_ns <= time_ns() < expires_ns
+        or not now_ns <= issued_at_ns < expires_ns
     ):
         return "MODEL_OBSERVATION_STALE", raw, None
     if reply.status == "ood":
@@ -164,6 +172,9 @@ async def _evaluate(
     ]
     if not regions:
         return "MODEL_CONFIDENCE_TOO_LOW", raw, None
+    valid_until_ns = expires_ns
+    if descriptor.output_validity_ms is not None:
+        valid_until_ns = min(expires_ns, issued_at_ns + descriptor.output_validity_ms * 1_000_000)
     return (
         None,
         raw,
@@ -172,7 +183,8 @@ async def _evaluate(
             "request_digest": request_digest,
             "scope": request.scope.model_dump(),
             "capture_timestamp_ns": request.captured_at_ns,
-            "valid_until_ns": expires_ns,
+            "issued_at_ns": issued_at_ns,
+            "valid_until_ns": valid_until_ns,
             "regions": regions,
         },
     )
@@ -260,9 +272,19 @@ def _infer_physical_model(
     result.update(request_id=request.request_id, request_digest=request_digest)
     if args.dry_run:
         return "MODEL_DRY_RUN", None, None
-    return run_sync(
+    code, raw, proposal = run_sync(
         _evaluate(manifest.runtime.endpoint, descriptor, request, request_digest, timeout_ms)
     )
+    if proposal is not None and raw is not None:
+        proposal["provenance"] = {
+            "provider_manifest_sha256": manifest_sha256,
+            "robot_pack": result["robot_pack"],
+            "model": result["model"],
+            "worker_revision": descriptor.worker_revision,
+            "response_sha256": hashlib.sha256(canonical_json(raw).encode()).hexdigest(),
+            "ood_status": "unknown",
+        }
+    return code, raw, proposal
 
 
 def cmd_provider_infer_physical_model(args: argparse.Namespace) -> int:

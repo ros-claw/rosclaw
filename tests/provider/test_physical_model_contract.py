@@ -27,6 +27,8 @@ SCOPE = {
 }
 PACK_REF = "rosclaw://robot_pack/model-tests/regions@1.0.0"
 SIGNED_LIMITS = {"timeout_ms": 1000, "max_age_ms": 5000, "min_confidence": 0.75}
+WORKER_REVISION = "fixture-worker-r42"
+HORIZON_CASES = {"result_horizon", "clipped_horizon", "wrong_worker", "missing_worker"}
 
 
 def _install_fixture_pack(monkeypatch, tmp_path, provider_manifest, *, with_policy=True):
@@ -137,14 +139,21 @@ STANDALONE_CASES = [
     (None, None, 1),
     ("stale", "MODEL_OBSERVATION_STALE", 0),
     ("clock_reset", "MODEL_OBSERVATION_STALE", 1),
+    ("clock_rewind_while_fresh", "MODEL_OBSERVATION_STALE", 1),
+    ("response_at_expiry", "MODEL_OBSERVATION_STALE", 1),
     ("malformed_manifest", "MODEL_DESCRIPTOR_INVALID", 0),
     ("malformed_capabilities", "MODEL_DESCRIPTOR_INVALID", 0),
     ("wrong_frame", "MODEL_SCOPE_MISMATCH", 0),
     ("wrong_version", "MODEL_IDENTITY_MISMATCH", 1),
+    ("wrong_worker", "MODEL_WORKER_MISMATCH", 1),
+    ("missing_worker", "MODEL_WORKER_MISMATCH", 1),
     ("wrong_binding", "MODEL_REQUEST_MISMATCH", 1),
     ("malformed", "MODEL_OUTPUT_INVALID", 1),
     ("executable", "MODEL_OUTPUT_INVALID", 1),
     ("ood", "MODEL_OUT_OF_DISTRIBUTION", 1),
+    ("missing_ood_status", "MODEL_OUTPUT_INVALID", 1),
+    ("result_horizon", None, 1),
+    ("clipped_horizon", None, 1),
     ("low_confidence", "MODEL_CONFIDENCE_TOO_LOW", 1),
     ("timeout", "MODEL_TIMEOUT", 1),
     ("redirect", "MODEL_ENDPOINT_FAILED", 1),
@@ -207,8 +216,12 @@ def test_provider_cli_physical_model_contract(
                 "status": "ok",
                 "regions": regions,
             }
+            if fault in HORIZON_CASES and fault != "missing_worker":
+                body["worker_revision"] = WORKER_REVISION
             if fault == "wrong_version":
                 body["model"]["version"] = "r2"
+            elif fault == "wrong_worker":
+                body["worker_revision"] = "different-worker"
             elif fault == "wrong_binding":
                 body["request_digest"] = "b" * 64
             elif fault == "malformed":
@@ -217,6 +230,8 @@ def test_provider_cli_physical_model_contract(
                 body["executable"] = True
             elif fault == "ood":
                 body.update(status="ood", regions=[])
+            elif fault == "missing_ood_status":
+                del body["status"]
             elif fault == "low_confidence":
                 regions[0]["confidence"] = 0.7 if pack_bound else 0.1
             output = json.dumps(body).encode()
@@ -262,6 +277,11 @@ def test_provider_cli_physical_model_contract(
         manifest_data["runtime"] = []
     elif fault == "malformed_capabilities":
         manifest_data["capabilities"] = 42
+    if fault in HORIZON_CASES:
+        manifest_data["physical_model"].update(
+            worker_revision=WORKER_REVISION,
+            output_validity_ms=1000 if fault == "result_horizon" else 20000,
+        )
     manifest.write_text(json.dumps(manifest_data))
     pack_record = None
     if pack_bound:
@@ -294,6 +314,13 @@ def test_provider_cli_physical_model_contract(
         monkeypatch.setattr(
             physical_model, "monotonic_ns", lambda: started + (2_000_000_000 if requests else 0)
         )
+    elif fault in HORIZON_CASES or fault == "response_at_expiry":
+        elapsed_ms = max_age if fault == "response_at_expiry" else 250
+        monkeypatch.setattr(
+            physical_model, "time_ns", lambda: now + (elapsed_ms * 1_000_000 if requests else 0)
+        )
+    elif fault == "clock_rewind_while_fresh":
+        monkeypatch.setattr(physical_model, "time_ns", lambda: now + (0 if requests else 250_000_000))
     source.write_text(
         json.dumps(
             {
@@ -364,7 +391,11 @@ def test_provider_cli_physical_model_contract(
         assert output["proposal"]["regions"][0]["confidence"] == 0.8
         assert output["proposal"]["units"] == "normalized_xyxy"
         assert output["request_id"] == "fixture-frame"
-        assert output["proposal"]["valid_until_ns"] == now + max_age * 1_000_000
+        expected_expiry_ms = 1250 if fault == "result_horizon" else max_age
+        assert output["proposal"]["valid_until_ns"] == now + expected_expiry_ms * 1_000_000
+        assert output["proposal"]["capture_timestamp_ns"] == now
+        if fault in HORIZON_CASES:
+            assert output["proposal"]["issued_at_ns"] == now + 250_000_000
         assert (
             output["proposal"]["request_digest"]
             == hashlib.sha256(
@@ -372,3 +403,15 @@ def test_provider_cli_physical_model_contract(
             ).hexdigest()
         )
         assert output["request_digest"] == output["proposal"]["request_digest"]
+        provenance = output["proposal"]["provenance"]
+        assert (
+            provenance["provider_manifest_sha256"] == hashlib.sha256(manifest.read_bytes()).hexdigest()
+        )
+        assert provenance["robot_pack"] == output["robot_pack"]
+        assert provenance["model"] == MODEL
+        assert provenance["worker_revision"] == (WORKER_REVISION if fault in HORIZON_CASES else None)
+        canonical_reply = json.dumps(
+            output["raw"], ensure_ascii=False, sort_keys=True, separators=(",", ":")
+        ).encode()
+        assert provenance["response_sha256"] == hashlib.sha256(canonical_reply).hexdigest()
+        assert provenance["ood_status"] == "unknown"

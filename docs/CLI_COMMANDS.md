@@ -303,8 +303,17 @@ UTC capture timestamp in nanoseconds, the base64 image and requested labels.
 
 The endpoint returns `rosclaw.model-response.v1` with the canonical request
 digest, the model identity, status and normalized image boxes. Successful
-results contain proposals and their validity horizon. Applying any physical
-action requires submitting it independently through the normal daemon flow.
+results contain proposals with a capture timestamp, a host issue timestamp and
+a validity horizon. Set `physical_model.output_validity_ms` to cap validity
+from the issue timestamp. Capture expiry always sets the latest possible
+deadline. If the manifest declares `physical_model.worker_revision`, the
+endpoint must return that revision in its reply.
+
+Proposal provenance records the bound model and worker revision, provider
+manifest digest, verified Pack binding when present, and canonical reply
+digest. A worker can report `ood` to block a proposal. A successful reply
+has OOD status `unknown`. Applying any physical action requires submitting
+it independently through the normal daemon flow.
 
 For a Pack-bound proposal, pass `--robot-pack` with the exact installed
 reference, such as `rosclaw://robot_pack/vendor/model-pack@1.0.0`. ROSClaw
