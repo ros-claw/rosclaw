@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import sys
+from importlib import import_module
 
 
 def main() -> int:
@@ -83,146 +84,61 @@ def _dispatch(argv: list[str]) -> int:
 
         return dispatch_physical_backup_argv(argv[1:])
 
-    # PR-N3：inspect self/robot/capability/asset（生态索引自检）。
-    from rosclaw.cognition.inspect_cli import dispatch_inspect_argv
-
-    inspected = dispatch_inspect_argv(argv)
-    if inspected is not None:
-        return inspected
-
-    # MH11：`rosclaw sim`——SimulationRuntime 的 JSON CLI 投影
-    # （Agent/脚本/operator 的仿真触达面，与 MCP sim_* 同一权威）。
-    from rosclaw.sim.cli import dispatch_sim_argv
-
-    sim_result = dispatch_sim_argv(argv)
-    if sim_result is not None:
-        return sim_result
-
-    from rosclaw.operator.cli import dispatch_operator_argv
-
-    result = dispatch_operator_argv(argv)
-    if result is not None:
-        return result
-
-    # 0901 P0-1：artifact 交付面挂进 `rosclaw` 入口（实证事故：
-    # TerminalPresenter 给的 `rosclaw artifact open <id>` 此前落到
-    # legacy parser 打顶层帮助——dispatch 链缺失，不是版本漂移）。
-    if argv[:1] == ["artifact"]:
-        from rosclaw.task_kernel.artifact_cli import dispatch_artifact_argv
-
-        result = dispatch_artifact_argv(argv)
+    for module_name, handler_name in _routes(argv):
+        result = getattr(import_module(module_name), handler_name)(argv)
         if result is not None:
-            return result
-
-    # P0-CLI-01：统一 setup 向导（model/body/operator/worker/integration）
-    # 先于 legacy parser——legacy 的 setup 只有 lerobot，契约失真。
-    from rosclaw.setup_cli import dispatch_setup_argv
-
-    result = dispatch_setup_argv(argv)
-    if result is not None:
-        return result
-
-    from rosclaw.daemon.cli import dispatch_daemon_argv
-
-    result = dispatch_daemon_argv(argv)
-    if result is not None:
-        return result
-
-    from rosclaw.operatord.cli import dispatch_operatord_argv
-
-    result = dispatch_operatord_argv(argv)
-    if result is not None:
-        return result
-
-    from rosclaw.release_verify import dispatch_release_argv
-
-    result = dispatch_release_argv(argv)
-    if result is not None:
-        return result
-
-    from rosclaw.knowledge.cli import dispatch_knowledge_argv
-
-    result = dispatch_knowledge_argv(argv)
-    if result is not None:
-        return result
-
-    from rosclaw.evidence_verify import dispatch_evidence_argv
-
-    result = dispatch_evidence_argv(argv)
-    if result is not None:
-        return result
-
-    from rosclaw.robot_pack.cli import dispatch_robot_pack_argv
-
-    result = dispatch_robot_pack_argv(argv)
-    if result is not None:
-        return result
-
-    from rosclaw.app.cli import dispatch_app_argv
-
-    result = dispatch_app_argv(argv)
-    if result is not None:
-        return result
-
-    from rosclaw.collective.cli import dispatch_collective_argv
-
-    result = dispatch_collective_argv(argv)
-    if result is not None:
-        return result
-
-    from rosclaw.dream.cli import dispatch_dream_argv
-
-    result = dispatch_dream_argv(argv)
-    if result is not None:
-        return result
-
-    from rosclaw.continual.cli import dispatch_continual_argv
-
-    result = dispatch_continual_argv(argv)
-    if result is not None:
-        return result
-
-    from rosclaw.simforge.g1_muscle_memory_cli import dispatch_muscle_memory_argv
-
-    result = dispatch_muscle_memory_argv(argv)
-    if result is not None:
-        return result
-
-    from rosclaw.simforge.g1_hat_trick_cli import dispatch_hat_trick_argv
-
-    result = dispatch_hat_trick_argv(argv)
-    if result is not None:
-        return result
-
-    from rosclaw.simforge.phase4_cli import dispatch_phase4_argv
-
-    result = dispatch_phase4_argv(argv)
-    if result is not None:
-        return result
-
-    from rosclaw.simforge.phase3_cli import dispatch_phase3_argv
-
-    result = dispatch_phase3_argv(argv)
-    if result is not None:
-        return result
-
-    from rosclaw.product.cli import dispatch_product_argv
-
-    result = dispatch_product_argv(argv)
-    if result is not None:
-        return result
-
-    from rosclaw.simforge.cli import dispatch_simforge_argv
-
-    result = dispatch_simforge_argv(argv)
-    if result is not None:
-        return result
+            return int(result)
 
     if _help_all:
         sys.argv = [sys.argv[0], "--help"]
     from rosclaw.cli import main as legacy_main
 
     return legacy_main()
+
+
+_PRODUCT = ("rosclaw.product.cli", "dispatch_product_argv")
+_GOALFORGE = ("rosclaw.simforge.phase4_cli", "dispatch_phase4_argv")
+_SIMFORGE_RESEARCH = ("rosclaw.simforge.phase3_cli", "dispatch_phase3_argv")
+_DOMAIN_HANDLERS = {
+    "inspect": (("rosclaw.cognition.inspect_cli", "dispatch_inspect_argv"),),
+    "sim": (("rosclaw.sim.cli", "dispatch_sim_argv"),),
+    "operator": (("rosclaw.operator.cli", "dispatch_operator_argv"),),
+    "artifact": (("rosclaw.task_kernel.artifact_cli", "dispatch_artifact_argv"),),
+    "setup": (("rosclaw.setup_cli", "dispatch_setup_argv"),),
+    "daemon": (("rosclaw.daemon.cli", "dispatch_daemon_argv"),),
+    "operatord": (("rosclaw.operatord.cli", "dispatch_operatord_argv"),),
+    "release": (("rosclaw.release_verify", "dispatch_release_argv"),),
+    "know": (("rosclaw.knowledge.cli", "dispatch_knowledge_argv"),),
+    "how": (("rosclaw.knowledge.cli", "dispatch_knowledge_argv"),),
+    "evidence": (("rosclaw.evidence_verify", "dispatch_evidence_argv"),),
+    "robot": (("rosclaw.robot_pack.cli", "dispatch_robot_pack_argv"),),
+    "app": (("rosclaw.app.cli", "dispatch_app_argv"),),
+    "collective": (("rosclaw.collective.cli", "dispatch_collective_argv"),),
+    "dream": (("rosclaw.dream.cli", "dispatch_dream_argv"),),
+    "continual": (("rosclaw.continual.cli", "dispatch_continual_argv"),),
+    "demo": (_PRODUCT,),
+    "status": (_PRODUCT,),
+    "explain": (_PRODUCT,),
+    "goalforge": (
+        ("rosclaw.simforge.g1_muscle_memory_cli", "dispatch_muscle_memory_argv"),
+        ("rosclaw.simforge.g1_hat_trick_cli", "dispatch_hat_trick_argv"),
+    ),
+    "simforge": (_GOALFORGE, ("rosclaw.simforge.cli", "dispatch_simforge_argv")),
+    "proof": (_GOALFORGE, _SIMFORGE_RESEARCH),
+    "evolution": (_GOALFORGE, _SIMFORGE_RESEARCH),
+    "chaos": (_GOALFORGE, _SIMFORGE_RESEARCH),
+    "promotion": (_GOALFORGE,),
+    "practice": (_GOALFORGE,),
+    "twin": (_GOALFORGE,),
+}
+
+
+def _routes(argv: list[str]) -> tuple[tuple[str, str], ...]:
+    if argv[:3] == ["demo", "run", "failure-to-success"]:
+        return (_SIMFORGE_RESEARCH,)
+    if argv[:3] == ["demo", "run", "g1-goalforge"]:
+        return (_GOALFORGE,)
+    return _DOMAIN_HANDLERS.get(argv[0], ()) if argv else ()
 
 
 __all__ = ["main"]

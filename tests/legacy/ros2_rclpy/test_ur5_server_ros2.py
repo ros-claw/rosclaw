@@ -664,40 +664,10 @@ class TestUR5MCPServerHandleExecuteTrajectory:
 
 class TestMain:
     @patch("rosclaw.mcp.ur5_server.UR5MCPServer")
-    @patch("rosclaw.mcp.ur5_server.asyncio.run")
-    def test_main_default_args(self, mock_run, mock_server_cls):
-        with patch.object(sys, "argv", ["ur5_server"]):
-            main()
-
-        mock_server_cls.assert_called_once()
-        args = mock_server_cls.call_args
-        assert args.kwargs["robot_ip"] == "192.168.1.100"
-
-    @patch("rosclaw.mcp.ur5_server.UR5MCPServer")
-    @patch("rosclaw.mcp.ur5_server.asyncio.run")
-    def test_main_custom_ip(self, mock_run, mock_server_cls):
-        with patch.object(sys, "argv", ["ur5_server", "--robot-ip", "10.0.0.1"]):
-            main()
-
-        args = mock_server_cls.call_args
-        assert args.kwargs["robot_ip"] == "10.0.0.1"
-
-    @patch("rosclaw.mcp.ur5_server.UR5MCPServer")
-    @patch("rosclaw.mcp.ur5_server.asyncio.run")
-    def test_main_custom_model(self, mock_run, mock_server_cls):
-        with patch.object(
-            sys,
-            "argv",
-            [
-                "ur5_server",
-                "--firewall-model",
-                "/path/to/model.xml",
-            ],
-        ):
-            main()
-
-        args = mock_server_cls.call_args
-        assert args.kwargs["firewall_model_path"] == "/path/to/model.xml"
+    def test_main_retires_without_constructing_ros_server(self, mock_server_cls, capsys):
+        assert main() == 2
+        mock_server_cls.assert_not_called()
+        assert "rosclaw mcp serve" in capsys.readouterr().err
 
 
 # ------------------------------------------------------------------

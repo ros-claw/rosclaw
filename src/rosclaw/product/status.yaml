@@ -81,8 +81,8 @@ golden_paths:
         independent: false
         receipt_schema: rosclaw.receipt.v1
     evidence_summary:
-      en: Real MuJoCo execution and receipt verification are system-tested. Local Codex CLI black-box runs discovered all 22 MCP tools, completed the simulation workflow, and confirmed that rosclawd blocks unauthorized REAL actions without hardware dispatch; independent H5 acceptance remains pending.
-      zh: 真实 MuJoCo 执行与 Receipt 验证已通过系统测试；本地 Codex CLI 黑盒发现全部 22 个 MCP 工具、完成仿真工作流，并确认 rosclawd 会在无硬件派发的情况下阻止未授权 REAL 动作；独立 H5 验收仍待完成。
+      en: Real MuJoCo execution and receipt verification are system-tested. Historical Codex CLI runs completed the simulation workflow and confirmed that rosclawd blocks unauthorized REAL actions. Independent H5 acceptance remains pending.
+      zh: 真实 MuJoCo 执行与回执验证已通过系统测试。此前的 Codex CLI 运行完成了仿真工作流，并确认 rosclawd 能阻止未授权 REAL 动作。独立 H5 验收仍待完成。
 
   ur5e_shield_evolution:
     display:

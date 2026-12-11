@@ -15,7 +15,7 @@ from rosclaw.agent.test_claude_code import (
     _stdio_command,
     cmd_agent_test_claude_code,
 )
-from rosclaw.agent.tool_catalog import P0_AGENT_MCP_TOOLS
+from rosclaw.agent.tool_catalog import HARNESS_TOOL_NAMES
 
 
 def _make_init_args(tmp_path: Path) -> argparse.Namespace:
@@ -77,7 +77,7 @@ async def test_test_command_quick_passes_after_init(
     assert cmd_agent_test_claude_code(_make_test_args(tmp_path)) == 0
     captured = capsys.readouterr()
     assert ".mcp.json: OK" in captured.out
-    assert f"Tools advertised: {len(P0_AGENT_MCP_TOOLS)}" in captured.out
+    assert f"Tools advertised: {len(HARNESS_TOOL_NAMES)}" in captured.out
 
 
 async def test_test_command_accepts_cross_agent_targets(
@@ -172,11 +172,10 @@ async def test_test_command_mcp_probe_runs(
         "_run_mcp_probe",
         lambda _server_config, *, project_root: test_module.McpProbeResult(
             True,
-            tools=["get_robot_state", "sandbox_run"],
+            tools=["get_robot_state", "list_body_capabilities"],
             readiness_limits=[
                 "get_robot_state: unavailable as expected (SYNTHETIC_SOURCE_NOT_ALLOWED)"
             ],
-            verified_run_id="run-test-123",
         ),
     )
 
@@ -184,7 +183,6 @@ async def test_test_command_mcp_probe_runs(
     captured = capsys.readouterr()
     assert "MCP stdio probe: OK" in captured.out
     assert "MCP tools discovered: 2" in captured.out
-    assert "MCP verified simulation run: run-test-123" in captured.out
     assert "Readiness: get_robot_state: unavailable as expected" in captured.out
 
 

@@ -71,7 +71,8 @@ python -m pip install . ./packages/rosclaw-sandbox-mujoco
 ```
 
 **Codex 和 Claude Code** 可安装 [ROSClaw Harness 插件](plugins/rosclaw-harness/README.md)操作机器人，
-或通过[项目级集成](QUICKSTART.md#path-b-agent-integration)访问仿真示例。
+也可使用[项目级集成](QUICKSTART.md#path-b-agent-integration)。
+独立仿真示例使用 `rosclaw demo run ur5e-reach`。
 **Limo** 的配置与验收边界见 [Robot Pack 指南](docs/ROBOT_PACKS.md)。
 
 ### 1.5 预览版
@@ -84,6 +85,14 @@ python -m pip install . ./packages/rosclaw-sandbox-mujoco
 PowerContext 支持按 Scope 召回历史回执，并对已有独立评估的仿真经验发起人工审核。
 历史证据和仿真版本均有明确的适用域。
 [安装与恢复指南](INSTALL.md)提供本地安装、可选依赖、归档和回滚命令。
+
+### 升级已有的 MCP 配置
+
+使用 `rosclaw mcp serve` 通过本机 stdio 启动。安装后的 `rosclaw-mcp`
+和 `rosclaw-mcp-serve` 指向同一个服务。使用旧版 `rosclaw-ur5-mcp` 的项目
+需确认 daemon 和 Robot Pack 已正确配置，再让宿主连接统一入口。
+旧版工具目录可通过本机 stdio 的 `--tool-profile compat` 过渡。
+HTTP 和 SSE 仅提供公开的产品元数据。旧工具的迁移方式见 [Agent 集成指南](docs/P0_AGENT_INTEGRATION.md)。
 
 ---
 
@@ -120,7 +129,7 @@ ROSClaw 当前是 Alpha 软件。下表描述真实能力边界，不用路线�
 <!-- product-status:start -->
 | 范围 | 状态 | 当前证据 |
 |---|---|---|
-| UR5e 桌面 Reach | **仿真已验证** | 真实 MuJoCo 执行与 Receipt 验证已通过系统测试；本地 Codex CLI 黑盒发现全部 22 个 MCP 工具、完成仿真工作流，并确认 rosclawd 会在无硬件派发的情况下阻止未授权 REAL 动作；独立 H5 验收仍待完成。 |
+| UR5e 桌面 Reach | **仿真已验证** | 真实 MuJoCo 执行与回执验证已通过系统测试。此前的 Codex CLI 运行完成了仿真工作流，并确认 rosclawd 能阻止未授权 REAL 动作。独立 H5 验收仍待完成。 |
 | rosclawd Agent/物理执行边界 | **组件与系统已验证** | 跨 UID socket、SO_PEERCRED 身份、私有状态、精确 Permit、重启恢复、每代 DISARMED、Agent Session、Action Lease、孤儿处理、Watchdog 和隔离 Worker 重启预算已通过系统测试；站点设备 ACL、Controller Deadman 接线与真机验收仍待完成。 |
 | Action Contract / Gateway | **组件与系统已验证** | 版本化 Action/Receipt、有限 Deadline/Lease、Orphan Policy、停止能力、严格 ACK 阶段、幂等、Body 独占租约和 Executor 缺失时失败关闭。 |
 | 仅 Capability 的 App Runtime | **组件已验证** | 本地及内置 App Manifest、摘要锁定安装、低代码编排与仅经 daemon 的工作流执行已测试；远程 App Registry 与独立 Agent 验收仍待完成。 |
@@ -360,11 +369,10 @@ ROSCLAW_MCP_HUB=https://my-hub.example.com ./rosclaw mcp install ros-claw/g1-mcp
 > `.agents/skills/rosclaw/SKILL.md`。再用
 > `rosclaw agent test universal --project-root . --quick --mcp-probe` 验证配置。
 > Codex 需要重新打开这个精确仓库并确认 workspace trust；Claude Code
-> 需要批准项目级 `rosclaw` MCP server。之后通过 ROSClaw 的 CLI 和 MCP
-> tools 使用机器人状态、技能、记忆、
-> sandbox 仿真、practice 记录和安全检查能力。物理任务只能使用 daemon
-> 支持的 `request_action`、动作状态、取消和急停工具；不得直接打开设备
-> 或发布命令 Topic。
+> 需要批准项目级 `rosclaw` MCP server。通过 ROSClaw CLI 和 MCP
+> 查询机器人状态、能力与历史证据。SHADOW 使用 `request_action`，
+> REAL 使用 `request_guarded_action` 发起准确的动作请求，交由操作员确认。
+> 保留 daemon 返回的动作 ID，用于查看状态、取消和读取回执。
 
 如果你自己手动操作，核心安装命令是：
 

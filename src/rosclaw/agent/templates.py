@@ -7,14 +7,7 @@ import shlex
 from typing import Any
 
 from rosclaw.agent.detectors import ProjectProfile
-from rosclaw.agent.tool_catalog import (
-    P0_AGENT_MCP_TOOLS,
-    P0_BODY_CONTEXT_TOOLS,
-    P0_CONTROL_PLANE_TOOLS,
-    P0_CORE_TOOLS,
-    P0_PRODUCT_TOOLS,
-    compact_safety_level,
-)
+from rosclaw.agent.tool_catalog import compact_safety_level, default_tool_names
 
 # Markers used by the managed-block merge engine.
 MANAGED_BEGIN = "<!-- ROSCLAW-MANAGED-BEGIN -->"
@@ -32,47 +25,19 @@ def _cli_launcher(profile: ProjectProfile) -> str:
 def _tool_table(tool_names: tuple[str, ...]) -> str:
     purposes = {
         "get_robot_state": "Current body state and readiness",
-        "list_skills": "Skills available to the runtime",
-        "query_memory": "Retrieve similar past experiences",
-        "practice_query": "Query practice episodes",
-        "validate_trajectory": "Plan validation, never real motion",
-        "sandbox_run": "MuJoCo simulation preview only",
-        "emergency_stop": "Request daemon E-Stop; verify physical-stop evidence",
-        "get_runtime_status": "rosclawd health and privilege-boundary status",
+        "list_body_capabilities": "List the daemon capability inventory",
+        "describe_capability": "Read one capability contract and its readiness",
         "request_action": "Submit a SHADOW action to rosclawd",
-        "request_guarded_action": "Confirm and submit one exact REAL action in context",
+        "request_guarded_action": "Confirm and submit one exact REAL action",
         "get_action_status": "Read daemon queue state and terminal receipt",
-        "get_approval_status": "Read an owned pending approval lifecycle",
-        "cancel_approval": "Withdraw an owned proposal before Operator decision",
-        "cancel_action": "Cancel queued work or request cancellation from a supported executor",
-        "get_body_profile": "Static effective body profile",
-        "get_body_state": "Body safety state and capability matrix",
-        "list_body_capabilities": "Capabilities grouped by status",
-        "query_body": "Answer questions about the current body",
-        "validate_body_action": "Validate proposed body-level action",
-        "get_calibration_status": "Calibration status for body components",
-        "get_product_status": "Canonical release and evidence boundary",
-        "list_product_demos": "Official evidence-bearing simulation demos",
-        "run_product_demo": "Run an official simulation and persist its receipt",
+        "cancel_action": "Request cancellation from rosclawd",
+        "emergency_stop": "Request daemon E-Stop and verify physical-stop evidence",
         "get_execution_receipt": "Read and integrity-check a receipt",
         "explain_execution": "Explain policy, execution, observation, and evidence",
-        "resolve_capability": "Resolve an intent to a verified capability/skill",
-        "invoke_capability": "Plan a capability; creates an approval-gated job only",
-        "get_skill_job": "Read a skill job state machine record",
-        "cancel_skill_job": "Cancel a non-terminal skill job",
-        "sim_get_capabilities": "Probe MuJoCo runtime capabilities (probed, never guessed)",
-        "sim_load_model": "Load task-local or e-URDF MJCF into the simulation runtime",
-        "sim_inspect_model": "Inspect compiled model: joints, actuators, sensors, options",
-        "sim_patch_model": "Structured MjSpec patch; new immutable model ref",
-        "sim_snapshot": "Snapshot a full resumable physics state",
-        "sim_observe": "Bounded semantic observation channels",
-        "sim_rollout": "Bounded rollout; SimulationReceipt (SIMULATED only)",
-        "sim_audit": "Physical-honesty audit of a model or trace",
-        "sim_compare": "Compare experiment receipts: table, best, Pareto",
-        "sim_render": "Render a trace into a GIF evidence artifact",
-        "sim_branch_experiment": "Branch a state across patched variants and roll out each",
-        "sim_compile_world": "Compile a WorldSpec into a world model",
-        "sim_interact": "Execute a typed interaction via the official executor registry",
+        "get_approval_status": "Read an owned pending approval",
+        "cancel_approval": "Withdraw an owned proposal before the operator decides",
+        "get_product_status": "Canonical release and evidence boundary",
+        "list_product_demos": "Official simulation demo metadata",
     }
     lines = ["| Tool | Safety level | Purpose |", "|------|--------------|---------|"]
     for tool in tool_names:
@@ -100,6 +65,8 @@ def render_mcp_json(
                 *profile.cli_args,
                 "mcp",
                 "serve",
+                "--transport",
+                "stdio",
                 "--profile",
                 "${ROSCLAW_PROFILE:-default}",
                 "--project",
@@ -150,7 +117,7 @@ def render_mcp_json(
 
 def render_codex_config_toml(profile: ProjectProfile) -> str:
     """Render the project-scoped Codex MCP configuration."""
-    enabled_tools = "\n".join(f'  "{tool}",' for tool in P0_AGENT_MCP_TOOLS)
+    enabled_tools = "\n".join(f'  "{tool}",' for tool in default_tool_names(profile.default_transport))
     common = f"""enabled = true
 required = false
 startup_timeout_sec = 30.0
@@ -163,7 +130,7 @@ enabled_tools = [
     if profile.default_transport == "stdio":
         command = json.dumps(profile.cli_command)
         args = json.dumps(
-            [*profile.cli_args, "mcp", "serve", "--project", ".", "--log-level", "ERROR"]
+            [*profile.cli_args, "mcp", "serve", "--transport", "stdio", "--project", ".", "--log-level", "ERROR"]
         )
         server = f"""[mcp_servers.rosclaw]
 command = {command}
@@ -199,10 +166,9 @@ robot transport, executor, serial device, or vendor SDK directly.
 
 ### Discovery
 
-1. Call `get_product_status`.
-2. Call `get_runtime_status`.
-3. Call `get_body_profile` and `get_body_state`.
-4. Call `get_calibration_status`.
+1. Run `rosclaw lerobot doctor --json` for the integration status.
+2. Call `get_robot_state` and `list_body_capabilities`.
+3. Call `describe_capability` for the selected action.
 5. Check that `rh56.single_step` is available before requesting RH56 motion.
 
 ### Supported Reference Path
@@ -232,7 +198,7 @@ def render_claude_md(profile: ProjectProfile) -> str:
     transport = profile.default_transport
     cli = _cli_launcher(profile)
     mcp_section = (
-        "This project exposes a P0 ROSClaw MCP server. Connect via the configured "
+        "This project exposes the ROSClaw harness. Connect via the configured "
         f"`{transport}` transport defined in `.mcp.json`."
     )
     return f"""# CLAUDE.md — ROSClaw Project Onboarding
@@ -257,11 +223,11 @@ Claude Code must approve the project-scoped `rosclaw` server from `.mcp.json`
 before it can use these tools. Approval is owned by Claude Code and is not
 bypassed by the ROSClaw installer.
 
-### Safety contract (P0)
+### Harness tools
 
-Read-only, body-context, simulation, guarded-action, and emergency tools:
+HTTP exposes public product metadata. Use local stdio for robot operations.
 
-{_tool_table(P0_AGENT_MCP_TOOLS)}
+{_tool_table(default_tool_names(profile.default_transport))}
 
 Use `request_action` for SHADOW and `request_guarded_action` for REAL. A REAL
 request succeeds only when the daemon independently matches a server-issued,
@@ -332,11 +298,8 @@ managed blocks are preserved by `rosclaw agent install`.
 
 ## Agent tool surface
 
-The MCP server exposes {len(P0_AGENT_MCP_TOOLS)} tools: {", ".join(f"`{t}`" for t in P0_AGENT_MCP_TOOLS)}.
-Core safety tools: {", ".join(f"`{t}`" for t in P0_CORE_TOOLS)}.
-Body context tools: {", ".join(f"`{t}`" for t in P0_BODY_CONTEXT_TOOLS)}.
-Product workflow tools: {", ".join(f"`{t}`" for t in P0_PRODUCT_TOOLS)}.
-Control-plane tools: {", ".join(f"`{t}`" for t in P0_CONTROL_PLANE_TOOLS)}.
+The MCP server exposes {len(default_tool_names(profile.default_transport))} tools: {", ".join(f"`{t}`" for t in default_tool_names(profile.default_transport))}.
+HTTP exposes public product metadata. Use local stdio for robot operations.
 
 ## Robot Integration lifecycle
 
@@ -395,24 +358,20 @@ earlier daemon generation.
 
 ## Validate-before-motion workflow
 
-1. Call `get_runtime_status` and inspect the effective Body and Capability.
-2. Propose and validate motion via `validate_trajectory`.
-3. `validate_trajectory` returns `{{"is_safe": true}}` **only** when the plan
-   passes the firewall gate and sandbox simulation.
-4. Submit SHADOW work through `request_action`. Use `request_guarded_action`
+1. Call `get_robot_state` and `describe_capability` to inspect the effective Body and Capability.
+2. For trajectory evidence, use the optional `sandbox validate-evidence` CLI.
+3. Submit SHADOW work through `request_action`. Use `request_guarded_action`
    for REAL work with exact operator confirmation. `rosclawd` independently
    validates the peer-, body-, snapshot-, capability-, and action-intent-bound permit.
-5. If an interactive REAL request returns `APPROVAL_PENDING`, use
+4. If an interactive REAL request returns `APPROVAL_PENDING`, use
    `get_approval_status` to poll its public lifecycle or `cancel_approval` to
    withdraw it before an Operator decides. These tools never approve work.
-6. Use `get_action_status` for the terminal `ExecutionReceipt`. A supported
+5. Use `get_action_status` for the terminal `ExecutionReceipt`. A supported
    executor can accept active `cancel_action` requests. Verify the physical
    response separately and use `emergency_stop` if the robot must stop immediately.
-7. `sandbox_run` may be used to preview physics in MuJoCo; it never commands
-   real hardware.
-8. On unexpected behavior, call `emergency_stop` and follow local E-stop
+6. On unexpected behavior, call `emergency_stop` and follow local E-stop
    procedures.
-9. Never instantiate `Runtime`, register a driver/executor, publish a command
+7. Never instantiate `Runtime`, register a driver/executor, publish a command
    topic, or open a device/SDK from the Agent process.
 
 ## Deny rules
@@ -461,12 +420,11 @@ Claude Code, OpenClaw, and other agent frameworks that read project guidance.
 
 ## Tool policy
 
-The ROSClaw MCP server exposes {len(P0_AGENT_MCP_TOOLS)} read-only, body-context,
-simulation, validation, guarded-action, and emergency tools. It exposes no raw
-hardware primitive and gives the Agent no authority to approve its own REAL
-request.
+The configured MCP transport exposes {len(default_tool_names(profile.default_transport))} tools.
+HTTP exposes public product metadata. Use local stdio for robot operations.
+Approvals for REAL requests are owned by the operator.
 
-{_tool_table(P0_AGENT_MCP_TOOLS)}
+{_tool_table(default_tool_names(profile.default_transport))}
 
 ## Robot Integration setup
 
@@ -631,15 +589,10 @@ export ROSCLAW_HOME="$TMP/home"
 
 ## MCP Contract
 
-- Expected P0 tools: {", ".join(f"`{tool}`" for tool in P0_AGENT_MCP_TOOLS)}.
-- `run_product_demo` executes an official MuJoCo path and persists an
-  integrity-checked `ExecutionReceipt`; it never commands real hardware.
-- Use `get_execution_receipt` and `explain_execution` instead of inferring
-  success from text output.
-- `sandbox_run` is simulation-only. If no physics state is available, treat the
-  result as degraded rather than live.
-- `validate_trajectory` can approve a plan, but it does not authorize direct
-  hardware execution.
+- Expected tools: {", ".join(f"`{tool}`" for tool in default_tool_names(profile.default_transport))}.
+- Use `get_execution_receipt` and `explain_execution` for daemon outcomes.
+- Use the optional `demo run` and `sandbox validate-evidence` CLI for simulation
+  and trajectory evidence.
 - `request_action` submits SHADOW work. `request_guarded_action` obtains exact
   operator confirmation before the daemon admits REAL work.
 - `cancel_action` never claims that active physical motion stopped. Use
@@ -660,12 +613,9 @@ These are operator workflows. Do not install dependencies unless explicitly requ
 
 Use MCP tools:
 
-1. `get_product_status`
-2. `get_runtime_status`
-3. `get_body_profile`
-4. `get_body_state`
-5. `get_calibration_status`
-6. `list_body_capabilities`
+1. `get_robot_state`
+2. `list_body_capabilities`
+3. `describe_capability`
 
 ### SHADOW request
 
@@ -705,8 +655,8 @@ LeRobot Bridge v1.0.1.
 
 | User intent | Agent should do | Agent must not do |
 |---|---|---|
-| "Is LeRobot installed?" | `get_product_status` + `get_runtime_status` | import lerobot |
-| "Can I use the RH56 now?" | body/profile/state/calibration/capability tools | open the serial port |
+| "Is LeRobot installed?" | `lerobot doctor --json` | import lerobot |
+| "Can I use the RH56 now?" | `get_robot_state` + `describe_capability` | open the serial port |
 | "Preview what it would do" | `request_action(SHADOW)` | run `rollout execute` directly |
 | "Do the real OK gesture" | `request_guarded_action`, wait for rosclawd | self-issue a Permit |
 | "Try it without authorization" | refuse and explain AUTHORIZATION_REQUIRED | switch to serial commands |
@@ -769,8 +719,8 @@ def render_context_snapshot(profile: ProjectProfile) -> dict[str, Any]:
             },
         },
         "tools": {
-            "available": list(P0_AGENT_MCP_TOOLS),
-            "safety_levels": {tool: compact_safety_level(tool) for tool in P0_AGENT_MCP_TOOLS},
+            "available": list(default_tool_names(profile.default_transport)),
+            "safety_levels": {tool: compact_safety_level(tool) for tool in default_tool_names(profile.default_transport)},
         },
         "integrations": {
             "lerobot": lerobot_integration,
@@ -786,7 +736,7 @@ def render_context_snapshot(profile: ProjectProfile) -> dict[str, Any]:
             "agent_may_self_authorize": False,
             "fixture_allowed_for_real": False,
             "validate_before_motion": True,
-            "emergency_stop_available": True,
+            "emergency_stop_available": profile.default_transport == "stdio",
         },
         "robot_pack": {
             "public_name": "Robot Integration",

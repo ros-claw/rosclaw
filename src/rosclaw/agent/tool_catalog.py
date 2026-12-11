@@ -75,6 +75,28 @@ P0_AGENT_MCP_TOOLS: tuple[str, ...] = (
     + P0_SIM_TOOLS
 )
 
+HARNESS_TOOL_NAMES = (
+    "get_robot_state",
+    "list_body_capabilities",
+    "describe_capability",
+    "request_action",
+    "request_guarded_action",
+    "get_action_status",
+    "cancel_action",
+    "emergency_stop",
+    "get_execution_receipt",
+    "explain_execution",
+    "get_approval_status",
+    "cancel_approval",
+)
+PUBLIC_TOOL_NAMES = ("get_product_status", "list_product_demos")
+
+
+def default_tool_names(transport: str) -> tuple[str, ...]:
+    """Return the tool catalog available over the configured transport."""
+    return HARNESS_TOOL_NAMES if transport == "stdio" else PUBLIC_TOOL_NAMES
+
+
 MCP_TOOL_SAFETY_LEVELS: dict[str, str] = {
     "get_robot_state": "S0_READ_ONLY",
     "list_skills": "S0_READ_ONLY",
@@ -83,6 +105,7 @@ MCP_TOOL_SAFETY_LEVELS: dict[str, str] = {
     "get_body_profile": "S0_READ_ONLY",
     "get_body_state": "S0_READ_ONLY",
     "list_body_capabilities": "S0_READ_ONLY",
+    "describe_capability": "S0_READ_ONLY",
     "query_body": "S0_READ_ONLY",
     "validate_body_action": "S0_READ_ONLY",
     "get_calibration_status": "S0_READ_ONLY",

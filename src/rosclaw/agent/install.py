@@ -91,8 +91,8 @@ def cmd_agent_install(args: argparse.Namespace) -> int:
     print()
     print("Validate the framework-resolved CLI and MCP server:")
     print("  `rosclaw agent test universal --project-root . --quick --mcp-probe`")
-    print("  Generated configs pin the exact Python environment used above; the")
-    print("  probe must discover the exact 22-tool boundary.")
+    print("  Generated configs pin the exact Python environment used above.")
+    print("  The stdio probe checks the live harness catalog and robot readiness.")
 
     if validation.warnings:
         print("Warnings:")

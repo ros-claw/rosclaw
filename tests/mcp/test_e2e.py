@@ -17,6 +17,7 @@ from typing import Any
 
 import pytest
 from mcp import ClientSession
+from mcp.client.sse import sse_client
 from mcp.client.stdio import StdioServerParameters, stdio_client
 from mcp.client.streamable_http import streamable_http_client
 
@@ -64,7 +65,7 @@ async def _start_server(*args: str, rosclaw_home: Path) -> asyncio.subprocess.Pr
 async def test_harness_profile_advertises_only_robot_tools(tmp_path: Path) -> None:
     params = StdioServerParameters(
         command=sys.executable,
-        args=["-m", "rosclaw.entrypoint", "mcp", "serve", "--tool-profile", "harness", "--fixture"],
+        args=["-m", "rosclaw.entrypoint", "mcp", "serve", "--fixture"],
         env={**_server_env(tmp_path), "ROSCLAW_ROS_EXPERT": "1"},
     )
     async with (
@@ -77,6 +78,7 @@ async def test_harness_profile_advertises_only_robot_tools(tmp_path: Path) -> No
         assert {tool.name for tool in listed.tools} == {
             "get_robot_state",
             "list_body_capabilities",
+            "describe_capability",
             "request_action",
             "request_guarded_action",
             "get_action_status",
@@ -96,6 +98,7 @@ async def test_harness_profile_advertises_only_robot_tools(tmp_path: Path) -> No
             {"capability_id": "move", "arguments": {}, "execution_mode": "REAL"},
         )
         assert denied.isError is True
+        assert denied.structuredContent == json.loads(denied.content[0].text)
         assert json.loads(denied.content[0].text)["error"]["code"] == "INTERACTION_REQUIRED"
 
 
@@ -547,6 +550,8 @@ async def test_stdio_smoke(tmp_path: Path) -> None:
                 "rosclaw.mcp.server",
                 "--transport",
                 "stdio",
+                "--tool-profile",
+                "compat",
                 "--log-level",
                 "WARNING",
                 "--project-root",
@@ -571,50 +576,46 @@ async def test_stdio_smoke(tmp_path: Path) -> None:
         await _terminate_process(daemon_proc)
 
 
-@pytest.mark.asyncio
-async def test_http_smoke(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Discover and exercise every P0 tool through the streamable HTTP transport."""
-    # The MCP SDK delegates proxy handling to httpx.  Some developer machines
-    # intentionally configure a loopback HTTP proxy, so make the local smoke
-    # server an explicit direct-connection target for both conventional spellings.
-    loopback_hosts = "127.0.0.1,localhost,::1"
-    monkeypatch.setenv("NO_PROXY", loopback_hosts)
-    monkeypatch.setenv("no_proxy", loopback_hosts)
+@pytest.mark.parametrize("transport", ["http", "sse"])
+async def test_network_transports_expose_only_public_metadata(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, transport: str
+) -> None:
+    """HTTP/SSE cannot assume the daemon identity of the server process."""
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1,localhost,::1")
+    monkeypatch.setenv("no_proxy", "127.0.0.1,localhost,::1")
+    monkeypatch.setenv("ROSCLAW_ROS_EXPERT", "1")
     host = "127.0.0.1"
     port = _find_free_port(host)
-    project_root, rosclaw_home = _prepare_server_workspace(tmp_path)
-    daemon_proc, socket_path = await _start_daemon(rosclaw_home)
     proc = await _start_server(
-        "--transport",
-        "http",
-        "--host",
-        host,
-        "--port",
-        str(port),
-        "--log-level",
-        "WARNING",
-        "--project-root",
-        str(project_root),
-        "--robot-id",
-        "sim_ur5e",
-        rosclaw_home=rosclaw_home,
+        "--transport", transport, "--host", host, "--port", str(port),
+        "--tool-profile", "compat", "--project-root", str(tmp_path),
+        rosclaw_home=tmp_path,
     )
     try:
         await _wait_for_port(host, port)
-        url = f"http://{host}:{port}/mcp"
-        async with (
-            streamable_http_client(url) as (read, write, _get_sid),
-            ClientSession(read, write) as session,
-        ):
+        url = f"http://{host}:{port}"
+        connection = (
+            streamable_http_client(f"{url}/mcp")
+            if transport == "http" else sse_client(f"{url}/sse")
+        )
+        async with connection as streams, ClientSession(streams[0], streams[1]) as session:
             await session.initialize()
-            tools = await session.list_tools()
-            discovered = {t.name for t in tools.tools}
-            assert discovered == EXPECTED_TOOLS
-
-            await _exercise_p0_tools(session, socket_path)
+            discovered = await session.list_tools()
+            assert {tool.name for tool in discovered.tools} == {"get_product_status", "list_product_demos"}
+            release = await session.call_tool("get_product_status", {})
+            assert release.isError is False
+            assert release.structuredContent == json.loads(release.content[0].text)
+            for name, arguments in (
+                ("request_action", {"capability_id": "move", "arguments": {}}),
+                ("request_guarded_action", {"capability_id": "move", "arguments": {}}),
+                ("emergency_stop", {"reason": "network fixture"}),
+                ("get_execution_receipt", {"run_reference": "latest"}),
+                ("get_approval_status", {"request_id": "approval-network-fixture"}),
+            ):
+                result = await session.call_tool(name, arguments)
+                assert result.isError is True
     finally:
         await _terminate_process(proc)
-        await _terminate_process(daemon_proc)
 
 
 def _find_free_port(host: str = "127.0.0.1") -> int:

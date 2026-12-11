@@ -12,7 +12,7 @@ from pathlib import Path
 import pytest
 
 from rosclaw.agent.install import cmd_agent_install
-from rosclaw.agent.tool_catalog import P0_AGENT_MCP_TOOLS
+from rosclaw.agent.tool_catalog import HARNESS_TOOL_NAMES
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[2]
 
@@ -70,7 +70,7 @@ async def test_install_generates_cross_agent_files(
     ]
     assert codex_server["env"]["ROSCLAW_AGENT_CLIENT"] == "codex"
     assert codex_server["default_tools_approval_mode"] == "approve"
-    assert codex_server["enabled_tools"] == list(P0_AGENT_MCP_TOOLS)
+    assert codex_server["enabled_tools"] == list(HARNESS_TOOL_NAMES)
 
     agents_guide = (tmp_path / "AGENTS.md").read_text(encoding="utf-8")
     runtime_guide = (tmp_path / "ROSCLAW.md").read_text(encoding="utf-8")
@@ -90,7 +90,7 @@ async def test_install_generates_cross_agent_files(
     assert "Never instantiate" in agents_guide
     assert "Never instantiate a local Runtime" in skill_guide
     assert "direct ROS, DDS, serial, CAN, SDK, or motor commands" in skill_guide
-    assert "Request daemon E-Stop; verify physical-stop evidence" in agents_guide
+    assert "Request daemon E-Stop and verify physical-stop evidence" in agents_guide
     assert "Halt all motion immediately" not in agents_guide
     for guide in (agents_guide, runtime_guide, skill_guide):
         assert "daemon status --json" in guide
@@ -104,7 +104,7 @@ async def test_install_generates_cross_agent_files(
 
     snapshot = json.loads((tmp_path / ".rosclaw/agent/context.snapshot.json").read_text())
     assert snapshot["schema_version"] == "rosclaw.agent.context.v2"
-    assert snapshot["tools"]["available"] == list(P0_AGENT_MCP_TOOLS)
+    assert snapshot["tools"]["available"] == list(HARNESS_TOOL_NAMES)
     assert snapshot["policies"]["direct_hardware_access"] is False
     assert snapshot["policies"]["real_execution_requires_rosclawd_permit"] is True
     assert snapshot["policies"]["production_real_requires_privilege_separation"] is True

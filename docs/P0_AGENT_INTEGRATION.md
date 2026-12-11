@@ -1,12 +1,14 @@
 # ROSClaw P0 Agent Integration
 
-This document describes the P0 integration between agent frameworks and the ROSClaw physical-AI runtime. It covers the generated project files, the MCP tool surface, the adapter architecture, and how to validate an installation.
+ROSClaw connects local agent frameworks to the daemon over MCP stdio. The
+project installer and the [host plugins](../plugins/rosclaw-harness/README.md)
+use the default harness profile.
 
 ## Goals
 
 - An agent that opens a ROSClaw project should immediately understand the runtime boundary.
-- The agent has **read-only**, **simulation-only**, **validated-plan**,
-  **guarded-action**, and **emergency** tools available.
+- The default profile provides robot observation, capability discovery,
+  guarded actions, cancellation, emergency stop, and execution evidence.
 - The Agent has no raw execution primitive and cannot approve its own action.
   SHADOW/REAL requests go only to `rosclawd`; REAL requires a daemon-issued
   permit plus a daemon-registered executor.
@@ -27,7 +29,7 @@ Running `rosclaw agent install` produces or updates the following files in the p
 | File | Purpose |
 |------|---------|
 | `.mcp.json` | MCP server configuration (stdio or HTTP transport) |
-| `.codex/config.toml` | Project-scoped Codex MCP configuration with the exact P0 tool allowlist |
+| `.codex/config.toml` | Project-scoped Codex MCP configuration with the harness tool allowlist |
 | `AGENTS.md` | Cross-agent safety and operating guidance for Codex and other readers |
 | `.agents/skills/rosclaw/SKILL.md` | Repo-local ROSClaw skill for agent workflows |
 | `.claude/settings.json` | Workspace deny/allow rules and model context settings |
@@ -61,41 +63,32 @@ Framework activation remains framework-owned:
 
 ## MCP tool surface
 
-The P0 server exposes 22 tools via `src/rosclaw/mcp/server.py`:
+Run `rosclaw mcp serve` on local stdio to use the harness tool catalog.
 
 | Tool | Safety level | Purpose |
 |------|--------------|---------|
 | `get_robot_state` | S0 read-only | Current body state, body sense, and readiness |
-| `list_skills` | S0 read-only | Skills available to the runtime |
-| `query_memory` | S0 read-only | Retrieve similar past experiences from `MemoryInterface` |
-| `practice_query` | S0 read-only | Query practice episodes from `EpisodeRecorder` |
-| `get_body_profile` | S0 read-only | Static effective body profile |
-| `get_body_state` | S0 read-only | Body safety state and capability matrix |
 | `list_body_capabilities` | S0 read-only | Capabilities grouped by status |
-| `query_body` | S0 read-only | Answer questions about the current body |
-| `validate_body_action` | S0 read-only | Validate a proposed body-level action |
-| `get_calibration_status` | S0 read-only | Calibration status for body components |
-| `get_runtime_status` | S0 read-only | Read rosclawd identity, queue, drivers, permits, and E-Stop latch |
-| `request_action` | S3 guarded action | Submit SHADOW/REAL intent; rosclawd independently authorizes REAL |
+| `describe_capability` | S0 read-only | Describe one daemon-reported capability and its contract |
+| `request_action` | S3 guarded action | Submit a SHADOW action to rosclawd |
+| `request_guarded_action` | S3 guarded action | Request one exact REAL action with operator confirmation |
+| `get_approval_status` | S0 read-only | Read the status of an owned approval request |
+| `cancel_approval` | S0 configuration | Withdraw an owned pending approval request |
 | `get_action_status` | S0 read-only | Read daemon queue state and terminal action receipt |
-| `cancel_action` | S3 guarded action | Cancel queued work; never claims active motion stopped |
-| `validate_trajectory` | S2 validated-plan | Validate a trajectory through the sandbox/firewall; never executes real motion |
-| `sandbox_run` | S1 simulation-only | Run one real MuJoCo step; fails if physics/model loading is unavailable |
+| `cancel_action` | S3 guarded action | Cancel queued work or request active cancellation where supported |
 | `emergency_stop` | S4 emergency | Fan out a stop request and return dispatch, driver ACK, timeout, and physical-observation evidence |
-| `get_product_status` | S0 read-only | Read the canonical release, support tiers, and evidence boundary |
-| `list_product_demos` | S0 read-only | Discover official evidence-bearing product demos |
-| `run_product_demo` | S1 simulation-only | Run the official MuJoCo demo and persist its receipt |
-| `get_execution_receipt` | S0 read-only | Read and integrity-check a persisted execution receipt |
-| `explain_execution` | S0 read-only | Explain request, policy, execution, observation, and verification for a run |
+| `get_execution_receipt` | S0 read-only | Read the owned receipt by daemon action ID |
+| `explain_execution` | S0 read-only | Explain request, policy, execution, observation, and verification by action ID |
 
-All tool responses share a common envelope defined in `src/rosclaw/mcp/schemas/common.py` with `ok`, `timestamp`, `trace_id`, and an optional structured `error` field.
+Tool responses use a common envelope with `ok`, `timestamp`, `trace_id`,
+and a structured `error` field on refusal. Use the receipt state and
+observed evidence to decide whether an action completed.
 
 ## Adapter architecture
 
-`src/rosclaw/mcp/adapters/runtime_client.py` is the single facade used by the
-MCP tool layer. It may lazy-initialize a local Runtime only for read,
-simulation, memory, and product workflows. Every physical action and emergency
-path uses `DaemonClient` and never registers a local hardware driver.
+`RuntimeClient` connects the harness surface to the daemon. Every physical
+action and emergency request uses `DaemonClient`. The explicit stdio
+compatibility profile still includes older simulation and data adapters.
 
 - `MemoryClient` — `src/rosclaw/mcp/adapters/memory_client.py`
 - `PracticeClient` — `src/rosclaw/mcp/adapters/practice_client.py`
@@ -140,26 +133,48 @@ rosclaw explain latest
 - `doctor` checks file presence, HTTP transport reachability when applicable,
   harness activation, and safety-contract completeness. For stdio it validates
   configuration only; use `test --mcp-probe` for a live process check.
-- `test --mcp-probe` starts the configured stdio server, requires the exact
-  22-tool P0 boundary, runs the official MuJoCo demo, reloads its
-  integrity-checked receipt, and verifies its explanation. Run it from the
-  same environment and `PATH` as the Agent; it deliberately executes the
-  configured command so stale global installations fail visibly.
-- `demo run` and `explain` expose the same receipt-bearing workflow directly to
-  operators.
+- `test --mcp-probe` starts the configured stdio server and checks tool discovery
+  and readiness. Run it from the same environment and `PATH` as the agent.
+- `demo run` and `explain` exercise the installed optional simulator and
+  integrity-checked simulation receipts.
 
 ### Start the MCP server manually
 
 ```bash
-# stdio (default, used by Claude Code)
-rosclaw-mcp-serve --transport stdio --log-level INFO
+# Local stdio for agent hosts
+rosclaw mcp serve
 
-# HTTP transport
-rosclaw-mcp-serve --transport http --host 127.0.0.1 --port 9090
+# HTTP for public product metadata
+rosclaw mcp serve --transport http --host 127.0.0.1 --port 9090
 
-# Explicit synthetic mode for demos/tests only
-rosclaw-mcp-serve --transport stdio --fixture
+# Older canonical tools on local stdio
+rosclaw mcp serve --transport stdio --tool-profile compat
+
+# Explicit synthetic mode for tests
+rosclaw mcp serve --fixture
 ```
+
+HTTP and SSE expose `get_product_status` and `list_product_demos`. Use local
+stdio for action submission, approvals, cancellation, stop requests, and
+private receipts.
+
+### Migrate a legacy launcher
+
+The `rosclaw-mcp` and `rosclaw-mcp-serve` commands point to the same canonical
+server. `python -m rosclaw.mcp.minimal_server` delegates there too.
+`rosclaw-ur5-mcp` and the UR5 MCP module launcher are retired. Bring up the
+approved daemon and Robot Pack for the intended body, then use the canonical
+server. Keep the previously approved equipment address and model
+configuration in the operator-owned setup.
+
+| Legacy use | Replacement |
+|---|---|
+| Read UR5 joints or old hub readiness | `get_robot_state`, `list_body_capabilities`, `describe_capability` |
+| Request joint motion or grip | Discover the Pack capability, then use SHADOW or guarded REAL through rosclawd |
+| Stop motion | `emergency_stop` on local stdio; verify stop evidence |
+| Run `system.run_sandbox_task` or validate a trajectory | `rosclaw demo run ur5e-reach` or `rosclaw sandbox validate-evidence` with the applicable optional plugin |
+| Read old task history | Use the scoped `rosclaw memory physical` query and original receipt IDs |
+| Compile an asset bundle | `rosclaw forge sdk-to-mcp` |
 
 Environment variables: `ROSCLAW_MCP_TRANSPORT`, `ROSCLAW_MCP_HOST`,
 `ROSCLAW_MCP_PORT`, `ROSCLAW_ROBOT_ID`, `ROSCLAW_PROJECT_ROOT`,
@@ -168,9 +183,9 @@ Environment variables: `ROSCLAW_MCP_TRANSPORT`, `ROSCLAW_MCP_HOST`,
 ## Safety boundaries
 
 - `validate_trajectory` and `sandbox_run` are restricted to planning and simulation. They do not command hardware.
-- `request_action` is the only action submission tool. Caller approval flags
-  are discarded; REAL authorization is reconstructed only from daemon-owned
-  permit state.
+- `request_action` submits SHADOW work. `request_guarded_action` submits an
+  exact REAL request only after independent operator confirmation and
+  daemon-owned permit validation.
 - `emergency_stop` is gated at S4 and bypasses the normal action queue. It does
   not replace a certified physical E-Stop.
 - The audit logger recursively redacts permit IDs, authorization fields, and
@@ -178,7 +193,7 @@ Environment variables: `ROSCLAW_MCP_TRANSPORT`, `ROSCLAW_MCP_HOST`,
   `~/.rosclaw/logs/mcp/audit.jsonl` file.
 - All state tools include `is_stale` and `age_ms` so the agent can judge freshness.
 
-## Verification
+## Historical verification
 
 On 2026-07-20, a separate local Codex CLI 0.144.4 process opened a trusted
 project generated by `rosclaw agent install`, discovered the exact 22-tool P0
@@ -205,18 +220,16 @@ ruff check src tests
 mypy --config-file .github/mypy-ci.ini \
   src/rosclaw/daemon src/rosclaw/kernel src/rosclaw/sandbox src/rosclaw/provider/core \
   src/rosclaw/mcp_drivers src/rosclaw/mcp/adapters src/rosclaw/agent \
-  src/rosclaw/agent_runtime/mcp_hub.py src/rosclaw/connectors/ros/mcp/tools.py \
+  src/rosclaw/mcp/legacy_hub.py src/rosclaw/connectors/ros/mcp/tools.py \
   src/rosclaw/core/runtime.py src/rosclaw/cli.py
 pytest -q
 rosclaw doctor --level verified --json
 rosclaw agent test universal --project-root . --quick --mcp-probe
 ```
 
-The transport tests exercise stdio and streamable HTTP. They expect synthetic
-Body Sense to fail closed in normal mode and verify that MuJoCo simulation is
-reported as `SIMULATION`, not `live`. Release validation also builds the wheel,
-installs it outside the repository, and confirms the packaged UR5e MJCF and mesh
-assets can execute a MuJoCo step without resolving files from the source tree.
+The transport tests exercise local stdio and read-only streamable HTTP.
+Release validation builds the wheel and uses a clean external workspace
+for packaged simulation and agent configuration checks.
 
 ## Remaining gaps
 
@@ -231,8 +244,7 @@ assets can execute a MuJoCo step without resolving files from the source tree.
    acceptance.
 3. ROS2 and DDS Body Sense collectors are still stubs and therefore return
    unavailable rather than live state.
-4. Agent-facing MCPHub, UR5 MCP, and ROS connector emergency paths now use
-   rosclawd or fail closed. Operator-only hardware adapters, including the
+4. Operator-only hardware adapters, including the
    current LeRobot/RH56 executor, still require daemon-side pack migration.
 5. Hardware E-Stop requires device-specific ACK and feedback acceptance tests.
 

@@ -104,8 +104,8 @@ def test_snapshot_tools_include_action_tools(profile) -> None:
     snapshot = render_context_snapshot(profile)
     tools = snapshot["tools"]["available"]
     for name in (
-        "get_product_status",
-        "get_runtime_status",
+        "get_robot_state",
+        "describe_capability",
         "request_action",
         "get_action_status",
         "get_execution_receipt",

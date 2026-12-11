@@ -76,8 +76,9 @@ python -m pip install . ./packages/rosclaw-sandbox-mujoco
 ```
 
 For **Codex and Claude Code**, install the [ROSClaw Harness plugin](plugins/rosclaw-harness/README.md)
-for robot operations, or use [project-scoped setup](QUICKSTART.md#path-b-agent-integration)
-to access the simulation demos. For **Limo**, see the [Robot Pack guide](docs/ROBOT_PACKS.md).
+for robot operations, or use [project-scoped setup](QUICKSTART.md#path-b-agent-integration).
+Run the independent simulation demo with `rosclaw demo run ur5e-reach`.
+For **Limo**, see the [Robot Pack guide](docs/ROBOT_PACKS.md).
 
 The optional [PowerContext physical memory plugins](plugins/powercontext-physical/README.md)
 make historical SeekDB action receipts available to coding agents by exact action ID.
@@ -95,6 +96,16 @@ and send independently evaluated simulation lessons through human review.
 Historical evidence and simulation releases carry an explicit evidence domain.
 See the [installation and recovery guide](INSTALL.md) for the local wheel,
 optional dependencies, archive and rollback workflows.
+
+### Upgrade an existing MCP configuration
+
+Use `rosclaw mcp serve` on local stdio. The installed `rosclaw-mcp` and
+`rosclaw-mcp-serve` aliases start the same server. To migrate a legacy
+`rosclaw-ur5-mcp` configuration, select the correct daemon and configured
+Robot Pack, then point the host at the canonical server. Use
+`--tool-profile compat` for an existing stdio integration that still needs
+the older canonical tool catalog. HTTP and SSE offer public product metadata
+only. The [Agent integration guide](docs/P0_AGENT_INTEGRATION.md) maps the legacy tools.
 
 ---
 
@@ -145,7 +156,7 @@ roadmap disguised as completed work.
 <!-- product-status:start -->
 | Scope | Status | Evidence available today |
 |---|---|---|
-| UR5e tabletop reach | **Simulation verified** | Real MuJoCo execution and receipt verification are system-tested. Local Codex CLI black-box runs discovered all 22 MCP tools, completed the simulation workflow, and confirmed that rosclawd blocks unauthorized REAL actions without hardware dispatch; independent H5 acceptance remains pending. |
+| UR5e tabletop reach | **Simulation verified** | Real MuJoCo execution and receipt verification are system-tested. Historical Codex CLI runs completed the simulation workflow and confirmed that rosclawd blocks unauthorized REAL actions. Independent H5 acceptance remains pending. |
 | rosclawd Agent/physical boundary | **Component/system verified** | Cross-UID sockets, SO_PEERCRED identity, private state, exact permits, restart recovery, DISARMED generations, Agent Sessions, Action Leases, orphan handling, watchdogs, and isolated worker restart budgets are system-tested; site-specific device ACLs, controller deadman wiring, and hardware acceptance remain pending. |
 | Action contract and gateway | **Component/system verified** | Versioned action and receipt, finite deadline and lease, orphan policy, stop capability, strict acknowledgement stages, idempotency, exclusive body lease, and fail-closed executor lookup. |
 | Capability-only App runtime | **Component verified** | Local and bundled App manifests, digest-locked installation, low-code authoring, and daemon-only workflow execution are tested; remote App registry and independent Agent acceptance remain pending. |
@@ -437,9 +448,9 @@ MCP-aware agent:
 > trust; for Claude Code, approve the project-scoped `rosclaw` MCP server.
 > After that, use ROSClaw through its CLI and MCP tools for robot
 > state, skills, memory, sandbox simulation, practice records, and safety
-> checks. For physical work, use only the daemon-backed `request_action`,
-> action-status, cancellation, and emergency tools; never open a device or
-> publish a command topic directly.
+> checks. Use `request_action` for SHADOW or `request_guarded_action` for an
+> exact REAL request with operator confirmation. Use the daemon's action ID
+> to check status, cancel eligible work, and read its receipt.
 
 If you are doing the setup yourself, the core install command is:
 

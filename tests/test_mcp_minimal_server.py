@@ -1,6 +1,5 @@
 """Tests for mcp.minimal_server — ROSClawMinimalMCPServer."""
 
-import contextlib
 import sys
 from unittest.mock import MagicMock, patch
 
@@ -496,21 +495,14 @@ class TestCallTool:
             assert result["state"] == "ok"
 
 
-class TestMainShutdown:
-    def test_main_keyboard_interrupt(self, mock_mcp):
-        from rosclaw.mcp.minimal_server import main
+def test_module_launcher_delegates_to_canonical_server() -> None:
+    from rosclaw.mcp.minimal_server import main
 
-        with (
-            patch.object(sys, "stderr", MagicMock()),
-            patch("rosclaw.mcp.minimal_server.ROSClawMinimalMCPServer") as mock_cls,
-            patch(
-                "asyncio.run", side_effect=lambda coro: (_ for _ in ()).throw(KeyboardInterrupt())
-            ),
-        ):
-            mock_server = MagicMock()
-            mock_cls.return_value = mock_server
-            mock_server.hub = MagicMock()
-            mock_server.hub.stop = MagicMock()
-            mock_server.run.side_effect = KeyboardInterrupt()
-            with contextlib.suppress(KeyboardInterrupt):
-                main()
+    with (
+        patch("rosclaw.mcp.minimal_server.ROSClawMinimalMCPServer") as legacy_server,
+        patch("rosclaw.mcp.server.main", return_value=2) as canonical_main,
+    ):
+        assert main() == 2
+
+    canonical_main.assert_called_once_with()
+    legacy_server.assert_not_called()

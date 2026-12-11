@@ -16,7 +16,7 @@ from typing import Annotated, Any
 from mcp.server.fastmcp import Context
 from pydantic import Field
 
-from rosclaw.agent.tool_catalog import MCP_TOOL_SAFETY_LEVELS
+from rosclaw.agent.tool_catalog import HARNESS_TOOL_NAMES, MCP_TOOL_SAFETY_LEVELS, PUBLIC_TOOL_NAMES
 from rosclaw.contracts.verification import MAX_PREFLIGHT_CLAIMS, SignedVerificationEvidence
 from rosclaw.firstboot.workspace import get_rosclaw_home
 from rosclaw.interaction import ActionDisplay, InteractionClient, InteractionCoordinator
@@ -524,6 +524,22 @@ async def _list_body_capabilities(status: str = "all") -> dict[str, Any]:
     return await _client().list_body_capabilities(status=status)
 
 
+async def _describe_capability(capability_id: str) -> dict[str, Any]:
+    """Read the available modes, constraints, and readiness for one daemon capability."""
+    inventory = await _client().list_body_capabilities()
+    capability = inventory["capabilities"].get(capability_id)
+    if capability is None:
+        raise MCPError("CAPABILITY_NOT_FOUND", f"Capability {capability_id!r} is absent from inventory.")
+    return {
+        "robot_id": inventory.get("robot_id"),
+        "body": inventory.get("body"),
+        "capability_id": capability_id,
+        "capability": capability,
+        "inventory_owner": inventory.get("inventory_owner"),
+        "usable_for_real_execution": False,
+    }
+
+
 async def _query_body(question: str) -> dict[str, Any]:
     """Answer a natural-language question about the current body."""
     return await _client().query_body(question)
@@ -891,19 +907,10 @@ P0_TOOLS: list[ToolFunc] = [
     sim_interact,
 ]
 
-HARNESS_TOOLS: tuple[ToolFunc, ...] = (
-    get_robot_state,
-    list_body_capabilities,
-    request_action,
-    request_guarded_action,
-    get_action_status,
-    cancel_action,
-    emergency_stop,
-    get_execution_receipt,
-    explain_execution,
-    get_approval_status,
-    cancel_approval,
-)
+_TOOLS_BY_NAME = {tool.__name__: tool for tool in P0_TOOLS}
+_TOOLS_BY_NAME["describe_capability"] = _tool_wrapper("describe_capability", _describe_capability)
+HARNESS_TOOLS = tuple(_TOOLS_BY_NAME[name] for name in HARNESS_TOOL_NAMES)
+PUBLIC_TOOLS = tuple(_TOOLS_BY_NAME[name] for name in PUBLIC_TOOL_NAMES)
 
 BODY_TOOLS: list[ToolFunc] = [
     list_bodies,

@@ -41,12 +41,14 @@ PY
   --quick \
   --mcp-probe | tee "${WORKSPACE}/probe.txt"
 
+"${PYTHON}" -m rosclaw.entrypoint demo run ur5e-reach --json >"${WORKSPACE}/receipt.json"
+
 "${PYTHON}" - "${WORKSPACE}" "${PROJECT}" <<'PY'
 import json
 import sys
 from pathlib import Path
 
-from rosclaw.agent.tool_catalog import P0_AGENT_MCP_TOOLS
+from rosclaw.agent.tool_catalog import HARNESS_TOOL_NAMES
 
 workspace = Path(sys.argv[1])
 project = Path(sys.argv[2])
@@ -65,8 +67,7 @@ for relative in (
 
 probe = (workspace / "probe.txt").read_text(encoding="utf-8")
 assert "MCP stdio probe: OK" in probe
-assert f"MCP tools discovered: {len(P0_AGENT_MCP_TOOLS)}" in probe
-assert "MCP verified simulation run:" in probe
+assert f"MCP tools discovered: {len(HARNESS_TOOL_NAMES)}" in probe
 assert "Codex project trust: yes" in probe
 
 latest = json.loads((home / "runs" / "latest.json").read_text(encoding="utf-8"))
@@ -87,14 +88,11 @@ entries = [
 ]
 tools = {entry["tool"] for entry in entries}
 assert {
-    "get_product_status",
-    "list_product_demos",
-    "run_product_demo",
-    "get_execution_receipt",
-    "explain_execution",
+    "get_robot_state",
+    "list_body_capabilities",
 }.issubset(tools)
 assert all(entry["agent_client"] == "codex" for entry in entries)
 assert all(entry["tool"] not in {"serial_write", "execute_raw", "move_robot"} for entry in entries)
 
-print(f"PASS Agent/MCP protocol black-box {run_id} (simulation only)")
+print(f"PASS local harness MCP protocol and CLI simulation receipt {run_id}")
 PY

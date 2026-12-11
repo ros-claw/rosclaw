@@ -39,9 +39,9 @@ rosclaw agent test universal --project-root . --quick --mcp-probe
 Open the same repository in Codex, accept workspace trust, and run
 `rosclaw agent doctor codex --project-root .` to check the generated config.
 In Claude Code, approve the project MCP server and check it with
-`claude mcp get rosclaw`. Start a new agent session and ask it to list the
-available ROSClaw demos. The project catalog offers `list_product_demos`,
-`run_product_demo`, and `explain_execution` for the simulation workflow.
+`claude mcp get rosclaw`. Start a new agent session and ask it to call
+`get_robot_state` and `list_body_capabilities`. Use the local demo in Path A
+to verify the optional simulator and its receipt.
 
 If the host lists no ROSClaw tools, check project trust, the executable path in
 its config, and the MCP probe output. Run the probe from the environment used

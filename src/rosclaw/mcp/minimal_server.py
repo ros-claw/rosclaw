@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-ROSClaw Minimal MCP Server — stdio transport for Claude Code integration.
+Legacy Minimal MCP server compatibility API.
 
 This server provides MCP tools for ROSClaw system operations without
 dependency on ROS2 or real hardware. It wraps MCPHub and exposes:
@@ -9,14 +9,11 @@ dependency on ROS2 or real hardware. It wraps MCPHub and exposes:
 - Practice/Memory queries
 - Forge asset compilation
 
-Usage:
-    PYTHONPATH=src python3 -m rosclaw.mcp.minimal_server
+The module launcher delegates to the canonical ROSClaw MCP server.
 """
 
 from __future__ import annotations
 
-import asyncio
-import contextlib
 import json
 import sys
 
@@ -494,17 +491,11 @@ class ROSClawMinimalMCPServer:
             await self.server.run(read, write, init_options)
 
 
-def main() -> None:
-    server = ROSClawMinimalMCPServer()
-    try:
-        asyncio.run(server.run())
-    except KeyboardInterrupt:
-        print("\n[ROSClaw MCP] Shutdown complete", file=sys.stderr)
-    finally:
-        server._knowledge_manager.close()
-        with contextlib.suppress(ValueError):
-            server.hub.stop()
+def main() -> int:
+    from rosclaw.mcp.server import main as serve_mcp
+
+    return serve_mcp()
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

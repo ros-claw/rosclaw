@@ -11,17 +11,14 @@ edit the user's global OpenClaw configuration.
 
 ## Safety Boundary
 
-The current P0 Agent surface is read-only, validation, simulation, product
-evidence, daemon-backed guarded action, and emergency control. It contains no
-raw hardware primitive, and the Agent cannot authorize its own REAL request.
+The local harness exposes robot state, capability contracts, guarded action,
+and execution evidence. Submit SHADOW work with `request_action`. Use
+`request_guarded_action` to request one exact REAL action with independent
+operator confirmation. The daemon checks the body snapshot, capability,
+permit, safety policy, and executor before dispatch.
 
-The legacy `rosclaw-ur5-mcp` entry point remains available for compatibility,
-but its ROS node is observation-only, motion handlers fail closed, and its
-emergency tool calls `rosclawd`. Do not use it as a direct hardware integration
-path. Agent actions must enter through MCP `request_action` and `rosclawd`, with
-an immutable body snapshot, daemon-issued capability/action-intent permit,
-safety policy, registered verified executor, feedback, and an execution
-receipt.
+Migrate existing `rosclaw-ur5-mcp` configurations to `rosclaw mcp serve`
+with an operator-configured `rosclawd` and Robot Pack.
 
 ## 1. Install ROSClaw Into an OpenClaw Workspace
 
@@ -50,8 +47,9 @@ rosclaw agent doctor openclaw --project-root .
 rosclaw agent test openclaw --project-root . --quick --mcp-probe
 ```
 
-The second command runs a protocol-level probe and a real MuJoCo
-`ur5e-reach` evidence workflow. It never contacts physical hardware.
+The second command checks the configured MCP catalog and readiness. Run
+`rosclaw demo run ur5e-reach` separately to verify the optional simulation
+installation.
 
 ## 2. Register the Native MCP Server
 
@@ -72,12 +70,12 @@ openclaw mcp add rosclaw \
   --env ROSCLAW_MCP_AUDIT=1 \
   --timeout 300 \
   --include \
-  'get_robot_state,list_skills,query_memory,validate_trajectory,sandbox_run,practice_query,emergency_stop,get_body_profile,get_body_state,list_body_capabilities,query_body,validate_body_action,get_calibration_status,get_runtime_status,request_action,get_action_status,cancel_action,get_product_status,list_product_demos,run_product_demo,get_execution_receipt,explain_execution'
+  'get_robot_state,list_body_capabilities,describe_capability,request_action,request_guarded_action,get_action_status,cancel_action,emergency_stop,get_execution_receipt,explain_execution,get_approval_status,cancel_approval'
 openclaw mcp doctor rosclaw --probe
 ```
 
 `openclaw mcp doctor rosclaw --probe` must report a live server with exactly
-the 22 tools listed above. If it reports more tools, remove the server and
+the harness tools listed above. If it reports more tools, remove the server and
 investigate before giving it to an Agent:
 
 ```bash
@@ -89,37 +87,26 @@ know which OpenClaw agent, workspace, or security policy should own the server.
 
 ## 3. Agent Evidence Workflow
 
-Ask the OpenClaw Agent to use the ROSClaw tools, not shell commands or direct
-device APIs:
+Ask the OpenClaw agent to use the local daemon-backed MCP tools.
 
-1. call `get_product_status`;
-2. call `list_product_demos`;
-3. call `run_product_demo` with `demo_id="ur5e-reach"`;
-4. call `get_execution_receipt` with the returned run ID;
-5. call `explain_execution` with the same run ID.
+1. Call `get_robot_state` and `list_body_capabilities`.
+2. Use `describe_capability` to inspect the exact action contract.
+3. Submit SHADOW work with `request_action`.
+4. Keep the action ID and use `get_action_status` until a terminal result is recorded.
+5. Use `get_execution_receipt` and `explain_execution` with that ID.
 
-A valid result reports:
-
-- execution mode `SIMULATION`;
-- policy decision `ALLOW`;
-- MuJoCo physics steps greater than zero;
-- a verified task result;
-- an integrity-checked receipt;
-- `usable_for_real_execution: false`.
-
-Do not infer success from conversational text. The receipt and its integrity
-check are the product evidence.
+Use the receipt's execution mode, terminal state, and verification fields
+to judge the result.
 
 ## Tool Boundary
 
 | Category | Tools | Meaning |
 |---|---|---|
-| Read-only | `get_robot_state`, `list_skills`, `query_memory`, `practice_query` | Inspect runtime state and evidence |
-| Validation/simulation | `validate_trajectory`, `sandbox_run` | Validate or simulate; never authorize real motion |
+| Body context | `get_robot_state`, `list_body_capabilities`, `describe_capability` | Inspect current state and action contracts |
 | Emergency | `emergency_stop` | Request daemon E-Stop and inspect physical-stop evidence |
-| Body context | `get_body_profile`, `get_body_state`, `list_body_capabilities`, `query_body`, `validate_body_action`, `get_calibration_status` | Inspect and validate the effective body |
-| Guarded control | `get_runtime_status`, `request_action`, `get_action_status`, `cancel_action` | Use rosclawd; REAL requires a daemon-issued permit |
-| Product evidence | `get_product_status`, `list_product_demos`, `run_product_demo`, `get_execution_receipt`, `explain_execution` | Run and explain official evidence workflows |
+| Guarded control | `request_action`, `request_guarded_action`, `get_action_status`, `cancel_action` | Use rosclawd with operator authorization for REAL |
+| Approval status | `get_approval_status`, `cancel_approval` | Read or withdraw owned pending approvals |
+| Execution evidence | `get_execution_receipt`, `explain_execution` | Read the outcome of an owned action |
 
 OpenClaw's MCP registry and skill behavior can change between releases. Check
 the current OpenClaw MCP and Skills documentation before automating global
@@ -134,6 +121,4 @@ installation.
 - OpenClaw native registry configuration is documented but has not been
   independently verified in this repository's CI because OpenClaw is not a
   test dependency.
-- Agent-controlled real actuation is not verified. `request_action` remains
-  fail-closed unless a trusted daemon-side hardware integration and permit are
-  present.
+- Real actuation through OpenClaw remains unverified.

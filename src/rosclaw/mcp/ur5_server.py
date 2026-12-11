@@ -7,14 +7,28 @@ requests use the independent rosclawd boundary.
 
 import asyncio
 import json
-import os
 import signal
 import sys
 import threading
 from dataclasses import dataclass
 from pathlib import Path
 
-import numpy as np
+
+def main() -> int:
+    print(
+        "The legacy UR5 MCP server was retired. Use `rosclaw mcp serve` with a "
+        "configured rosclawd and Robot Pack.",
+        file=sys.stderr,
+    )
+    return 2
+
+
+# Keep module execution independent of the legacy observation implementation.
+if __name__ == "__main__":
+    raise SystemExit(main())
+
+
+import numpy as np  # noqa: E402
 
 try:
     import rclpy
@@ -43,10 +57,10 @@ except ImportError:
 
 
 # MCP imports
-from mcp.server import Server
-from mcp.server.models import InitializationOptions
-from mcp.server.stdio import stdio_server
-from mcp.types import (
+from mcp.server import Server  # noqa: E402
+from mcp.server.models import InitializationOptions  # noqa: E402
+from mcp.server.stdio import stdio_server  # noqa: E402
+from mcp.types import (  # noqa: E402
     ImageContent,
     TextContent,
     Tool,
@@ -54,8 +68,8 @@ from mcp.types import (
 )
 
 # ROSClaw imports
-from rosclaw.daemon.client import DaemonClient, DaemonClientError
-from rosclaw.firewall.decorator import (
+from rosclaw.daemon.client import DaemonClient, DaemonClientError  # noqa: E402
+from rosclaw.firewall.decorator import (  # noqa: E402
     DigitalTwinFirewall,
     SafetyLevel,
 )
@@ -619,43 +633,3 @@ class UR5MCPServer:
                 capabilities=self.server.get_capabilities(),
             )
             await self.server.run(read, write, init_options)
-
-
-def main():
-    """Main entry point."""
-    import argparse
-
-    parser = argparse.ArgumentParser(description="ROSClaw UR5 MCP Server")
-    parser.add_argument(
-        "--robot-ip",
-        default=os.getenv("UR5_ROBOT_IP", "192.168.1.100"),
-        help="UR5 robot IP address",
-    )
-    parser.add_argument(
-        "--firewall-model",
-        default=os.getenv("UR5_FIREWALL_MODEL"),
-        help="Path to MuJoCo model for Digital Twin",
-    )
-    args = parser.parse_args()
-
-    # banner 必须走 stderr——stdout 属于 JSON-RPC 通道。
-    print("[UR5MCP] Starting ROSClaw UR5 MCP Server", file=sys.stderr)
-    print(f"[UR5MCP] Robot IP: {args.robot_ip}", file=sys.stderr)
-    print(f"[UR5MCP] Firewall Model: {args.firewall_model}", file=sys.stderr)
-
-    server = UR5MCPServer(
-        robot_ip=args.robot_ip,
-        firewall_model_path=args.firewall_model,
-    )
-
-    try:
-        asyncio.run(server.run())
-    except KeyboardInterrupt:
-        print("\n[UR5MCP] Shutdown complete")
-    finally:
-        if RCLPY_AVAILABLE and rclpy.ok():
-            rclpy.shutdown()
-
-
-if __name__ == "__main__":
-    main()

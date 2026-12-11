@@ -11,7 +11,7 @@ from typing import Any
 
 from rosclaw.agent.merge import MergeConflictError, json_merge_with_conflict_detection
 from rosclaw.agent.templates import MANAGED_BEGIN, MANAGED_END
-from rosclaw.agent.tool_catalog import P0_AGENT_MCP_TOOLS
+from rosclaw.agent.tool_catalog import default_tool_names
 
 
 @dataclass
@@ -141,8 +141,9 @@ def validate_codex_config(path: Path) -> list[str]:
     if not _has_rosclaw_stdio_command(server) and not isinstance(server.get("url"), str):
         errors.append(f"{path} has no ROSClaw command or URL")
     enabled_tools = server.get("enabled_tools")
-    if enabled_tools != list(P0_AGENT_MCP_TOOLS):
-        errors.append(f"{path} does not enforce the canonical P0 tool allowlist")
+    transport = "http" if "url" in server else "stdio"
+    if enabled_tools != list(default_tool_names(transport)):
+        errors.append(f"{path} does not enforce the canonical tool allowlist")
     return errors
 
 
@@ -203,9 +204,10 @@ def validate_context_snapshot(path: Path) -> list[str]:
         errors.append(f"{path} has unexpected schema_version")
     tool_section = data.get("tools")
     tools = tool_section.get("available", []) if isinstance(tool_section, dict) else []
-    missing = [t for t in P0_AGENT_MCP_TOOLS if t not in tools]
-    if missing:
-        errors.append(f"{path} is missing tools: {missing}")
+    runtime = data.get("runtime")
+    transport = runtime.get("transport", "stdio") if isinstance(runtime, dict) else "stdio"
+    if tools != list(default_tool_names(transport)):
+        errors.append(f"{path} has an outdated MCP tool catalog. Run rosclaw agent install again.")
     return errors
 
 

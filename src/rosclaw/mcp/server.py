@@ -1,14 +1,4 @@
-"""P0 ROSClaw MCP server.
-
-Exposes the P0 safety-gated tool surface:
-  S0 read-only/body-context: robot state, skills, memory, practice, body context
-  S1 simulation-only       : sandbox_run, official product demos
-  S2 validated-plan        : validate_trajectory
-  S3 guarded action        : rosclawd request, status, and cancellation
-  S4 emergency             : emergency_stop
-
-Supports stdio and streamable-http transports.
-"""
+"""ROSClaw harness over local stdio, with public metadata over HTTP and SSE."""
 
 from __future__ import annotations
 
@@ -24,22 +14,29 @@ from typing import Any
 from mcp.server.fastmcp import FastMCP
 from mcp.types import CallToolResult, TextContent, ToolAnnotations
 
-from rosclaw.agent.detectors import build_project_profile
 from rosclaw.agent.tool_catalog import MCP_TOOL_SAFETY_LEVELS
-from rosclaw.mcp.adapters.runtime_client import RuntimeClient
-from rosclaw.mcp.tools import HARNESS_TOOLS, P0_TOOLS, set_client, set_context
+from rosclaw.mcp.schemas.common import SCHEMA_VERSION
 
 logger = logging.getLogger("rosclaw.mcp.server")
 
 
-class _HarnessMCP(FastMCP):
+class _RosclawMCP(FastMCP):
     async def call_tool(self, name: str, arguments: dict[str, Any]) -> Any:
         result = await super().call_tool(name, arguments)
-        # The existing action tools always emit one JSON envelope. Preserve it
-        # for older consumers while marking refusals as MCP tool errors.
+        # Keep the text envelope for older clients. The MCP result also
+        # exposes the same payload directly for clients using structuredContent.
         text = result[0] if isinstance(result, list) and len(result) == 1 else None
-        if isinstance(text, TextContent) and json.loads(text.text).get("ok") is False:
-            return CallToolResult(content=result, isError=True)
+        if isinstance(text, TextContent):
+            try:
+                envelope = json.loads(text.text)
+            except ValueError:
+                return result
+            if isinstance(envelope, dict) and envelope.get("schema_version") == SCHEMA_VERSION:
+                return CallToolResult(
+                    content=result,
+                    structuredContent=envelope,
+                    isError=envelope.get("ok") is False,
+                )
         return result
 
 
@@ -86,41 +83,39 @@ def serve(
     project_root: str | None,
     log_level: str,
     fixture_mode: bool = False,
-    tool_profile: str = "compat",
+    tool_profile: str = "harness",
 ) -> None:
-    """Start the P0 MCP server."""
+    """Start a local harness session or serve public product metadata."""
     _setup_logging(log_level)
     if tool_profile not in {"compat", "harness"}:
         raise ValueError(f"Unknown MCP tool profile {tool_profile!r}")
+    if transport not in {"stdio", "http", "sse"}:
+        raise ValueError(f"Unknown MCP transport {transport!r}")
 
-    root = Path(project_root) if project_root else Path.cwd()
-    project_profile = build_project_profile(project_root=root, profile=profile, robot=robot_id)
+    from rosclaw.mcp.tools import HARNESS_TOOLS, P0_TOOLS, PUBLIC_TOOLS, set_client, set_context
 
-    client = RuntimeClient(
-        project_root=root,
-        robot_id=robot_id or project_profile.robot_id,
-        runtime_profile=project_profile.runtime_profile,
-        fixture_mode=fixture_mode,
-        supervise_actions=transport == "stdio",
-        tool_profile=tool_profile,
-    )
-    set_client(client)
-    set_context(
-        project_root=str(root),
-        runtime_profile=_profile_name(project_profile),
-        agent_client=os.environ.get("ROSCLAW_AGENT_CLIENT", "claude-code"),
-    )
+    client = None
+    tools = PUBLIC_TOOLS
+    if transport == "stdio":
+        from rosclaw.agent.detectors import build_project_profile
+        from rosclaw.mcp.adapters.runtime_client import RuntimeClient
 
-    instructions = (
-        "ROSClaw physical-AI control plane. Discover canonical status, run official "
-        "simulation demos, inspect receipts, and use bounded rosclawd action tools. "
-        "REAL requests use in-context operator confirmation; permits, sessions, and "
-        "daemon arming remain internal. No raw ROS, serial, or vendor operation is exposed."
-    )
-    if tool_profile == "harness":
-        instructions = (
-            "Read robot state and list capabilities before acting. Use request_guarded_action "
-            "for REAL requests. Keep the original action or approval ID and read its outcome."
+        tools = HARNESS_TOOLS if tool_profile == "harness" else P0_TOOLS
+        root = Path(project_root) if project_root else Path.cwd()
+        project_profile = build_project_profile(project_root=root, profile=profile, robot=robot_id)
+        client = RuntimeClient(
+            project_root=root,
+            robot_id=robot_id or project_profile.robot_id,
+            runtime_profile=project_profile.runtime_profile,
+            fixture_mode=fixture_mode,
+            supervise_actions=True,
+            tool_profile=tool_profile,
+        )
+        set_client(client)
+        set_context(
+            project_root=str(root),
+            runtime_profile=_profile_name(project_profile),
+            agent_client=os.environ.get("ROSCLAW_AGENT_CLIENT", "claude-code"),
         )
 
     @asynccontextmanager
@@ -130,37 +125,35 @@ def serve(
         try:
             yield {}
         finally:
-            with CancelScope(shield=True):
-                await client.aclose()
+            if client is not None:
+                with CancelScope(shield=True):
+                    await client.aclose()
 
-    server_type = _HarnessMCP if tool_profile == "harness" else FastMCP
-    mcp = server_type(
+    mcp = _RosclawMCP(
         "rosclaw",
-        instructions=instructions,
-        lifespan=lifespan if transport == "stdio" else None,
+        instructions=(
+            "Read robot state and list capabilities before acting. Use request_guarded_action "
+            "for REAL requests. Keep the original action or approval ID and read its outcome."
+            if client is not None
+            else "Public ROSClaw release and demo metadata. Robot access uses local stdio."
+        ),
+        lifespan=lifespan if client is not None else None,
         host=host,
         port=port,
         log_level=log_level.upper(),  # type: ignore[arg-type]
     )
 
-    for tool_func in HARNESS_TOOLS if tool_profile == "harness" else P0_TOOLS:
+    for tool_func in tools:
         annotations, meta = _tool_hints(tool_func.__name__)
-        if tool_profile == "harness":
-            mcp.add_tool(tool_func, annotations=annotations, meta=meta, structured_output=False)
-        else:
-            mcp.add_tool(tool_func, annotations=annotations, meta=meta)
+        mcp.add_tool(tool_func, annotations=annotations, meta=meta, structured_output=False)
 
-    if tool_profile == "compat" and os.environ.get("ROSCLAW_ROS_EXPERT", "").lower() in {
-        "1",
-        "true",
-        "yes",
-        "on",
-    }:
+    ros_expert = os.environ.get("ROSCLAW_ROS_EXPERT", "").lower() in {"1", "true", "yes", "on"}
+    if client is not None and tool_profile == "compat" and ros_expert:
         from rosclaw.connectors.ros.mcp.tools import register_ros_expert_tools
 
         register_ros_expert_tools(mcp)
 
-    logger.info("Starting ROSClaw P0 MCP server (%s:%s via %s)", host, port, transport)
+    logger.info("Starting ROSClaw MCP server (%s:%s via %s)", host, port, transport)
     # FastMCP.run accepts "stdio", "sse", or "streamable-http"; map the CLI
     # convenience name "http" to the official streamable HTTP transport.
     mcp_transport = {"http": "streamable-http"}.get(transport, transport)
@@ -169,8 +162,8 @@ def serve(
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        prog="rosclaw-mcp-serve",
-        description="ROSClaw P0 MCP server",
+        prog="rosclaw mcp serve",
+        description="ROSClaw robot harness over stdio. HTTP and SSE expose public metadata.",
     )
     parser.add_argument(
         "--transport",
@@ -222,7 +215,7 @@ def main(argv: list[str] | None = None) -> int:
         default=os.environ.get("ROSCLAW_MCP_FIXTURE", "").lower() in {"1", "true", "yes", "on"},
         help="Explicitly enable synthetic fixture responses; never valid for real execution",
     )
-    parser.add_argument("--tool-profile", choices=("compat", "harness"), default="compat")
+    parser.add_argument("--tool-profile", choices=("compat", "harness"), default="harness")
     args = parser.parse_args(argv)
 
     try:

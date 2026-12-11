@@ -75,7 +75,7 @@ cat > .mcp.json <<EOF
     "rosclaw": {
       "type": "stdio",
       "command": "${PYTHON}",
-      "args": ["-m", "rosclaw.mcp.server", "--transport", "stdio", "--project-root", "${WORK}", "--log-level", "WARNING"],
+      "args": ["-m", "rosclaw.mcp.server", "--transport", "stdio", "--tool-profile", "compat", "--project-root", "${WORK}", "--log-level", "WARNING"],
       "env": {
         "PYTHONPATH": "${REPO_ROOT}/src",
         "ROSCLAW_HOME": "${ROSCLAW_HOME}"${DAEMON_SOCKET_ENV}
