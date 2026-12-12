@@ -46,8 +46,8 @@ def cmd_status(args: argparse.Namespace) -> int:
             print(data["error"]["code"], data["error"]["message"])
         else:
             print("Daemon", data["daemon_instance_id"], data["supervision_state"])
-            for key in data["daemon_blockers"]:
-                print("Blocked", key)
+            for key, value in data["daemon_blocker_values"].items():
+                print("Blocked", key, "=", json.dumps(value, ensure_ascii=False))
             print(data["scope"])
     return 0 if overall == "RUNNING" else 1
 

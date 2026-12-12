@@ -30,8 +30,11 @@ codex plugin add rosclaw-harness@rosclaw-local
 ```
 
 Open a trusted project and check `/mcp`. Ask the agent to read
-`rosclaw://daemon/status` and report the supervision state and blockers.
-If the daemon is unavailable, check the socket and stop there.
+`rosclaw://daemon/status` once. For a status-only request, finish with
+`daemon_instance_id`, `supervision_state` and the entries in
+`daemon_blocker_values`. A null value means the observation is missing or
+invalid. If the read fails, quote `error.code` and report the state as
+unknown. An operator can run `rosclaw status` locally for socket diagnostics.
 Readiness information grants no execution permissions.
 Continue with `get_robot_state` and
 `list_body_capabilities`. A REAL action requires an exact approval through the

@@ -99,6 +99,9 @@ diagnostic, use `rosclaw status modules --json`.
 Start a local stdio session with `rosclaw mcp serve`. Check `get_runtime_status`
 or read `rosclaw://daemon/status` before asking for an action. A running daemon
 can be disarmed. Check the selected capability and current observation as well.
+Ask the agent to quote `daemon_instance_id`, `supervision_state` and
+`daemon_blocker_values`. A null value means unknown. A failed read should
+return `error.code`. Use `rosclaw status` locally for connection diagnostics.
 The optional built-in dashboard requires `python -m pip install '.[dashboard-lite]'`.
 
 The data tools can index sealed MCAP recordings in SeekDB and verify the

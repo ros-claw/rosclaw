@@ -90,6 +90,9 @@ python -m pip install . ./packages/rosclaw-sandbox-mujoco
 通过 `rosclaw mcp serve` 启动本机 stdio 服务。发起任务前调用
 `get_runtime_status` 或读取 `rosclaw://daemon/status`。即使 daemon 在运行，
 也可能处于 `DISARMED` 状态。还需检查目标能力和当前观测。
+查询状态时，让智能体返回 `daemon_instance_id`、`supervision_state` 和
+`daemon_blocker_values` 中的原始观测值。`null` 表示未知。读取失败时应报告
+`error.code`，可在本机运行 `rosclaw status` 检查连接。
 如需内置看板，可在源码目录运行 `python -m pip install '.[dashboard-lite]'`。
 
 数据工具可在 SeekDB 索引封存的 MCAP，并按摘要核验原始文件。

@@ -230,3 +230,36 @@ async def test_status_reports_missing_daemon_prerequisites_without_claiming_auth
         "recovery.required",
         "emergency_stop_latched",
     }
+
+
+def test_status_pairs_each_blocker_with_safe_observed_value():
+    from rosclaw.daemon.client import project_daemon_status
+
+    raw = {
+        "southbound_owner": "rosclawd",
+        "daemon_instance_id": "  ",
+        "supervision_state": "DISARMED",
+        "privilege_separated": False,
+        "process_separated": True,
+        "emergency_stop_latched": True,
+        "ledger": {"integrity_verified": 1, "write_failed": True},
+        "recovery": {"required": {"private": "not a boolean"}},
+        "running": True,
+        "robot_id": {"private": "not an identifier"},
+        "hardware_actions_executed": True,
+        "daemon_blocker_values": {"forged": True},
+    }
+    result = project_daemon_status(raw)
+    assert result["daemon_blocker_values"] == {
+        "daemon_instance_id": None,
+        "supervision_state": "DISARMED",
+        "privilege_separated": False,
+        "emergency_stop_latched": True,
+        "ledger.integrity_verified": None,
+        "ledger.write_failed": True,
+        "recovery.required": None,
+    }
+    assert list(result["daemon_blocker_values"]) == result["daemon_blockers"]
+    assert result["hardware_actions_executed"] is None
+    assert "private" not in str(result)
+    assert result["usable_for_real_execution"] is False

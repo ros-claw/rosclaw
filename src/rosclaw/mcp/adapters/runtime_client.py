@@ -727,6 +727,14 @@ class RuntimeClient:
         try:
             result = await asyncio.to_thread(self._daemon_client.get_runtime_status)
         except Exception as exc:  # noqa: BLE001
+            if self._tool_profile == "harness":
+                # Preserve the error code without publishing socket paths or peer details.
+                code = exc.code if isinstance(exc, DaemonClientError) else "ROSCLAWD_UNAVAILABLE"
+                self._unavailable(
+                    "get_runtime_status",
+                    "Daemon state unknown. Check rosclaw status locally.",
+                    code=code,
+                )
             self._raise_daemon_error("get_runtime_status", exc)
         if not isinstance(result, dict) or result.get("southbound_owner") != "rosclawd":
             self._unavailable("get_runtime_status", "Missing daemon provenance.")

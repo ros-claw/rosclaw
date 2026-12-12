@@ -83,6 +83,8 @@ def test_installed_command_pins_environment_and_only_writes_requested_guide(tmp_
         assert list(project.iterdir()) == [notes]
         assert notes.read_text().startswith("Keep this.\n")
         assert notes.read_text().count("rosclaw://daemon/status") == 1
+        for field in ("daemon_instance_id", "supervision_state", "daemon_blockers", "error.code"):
+            assert field in notes.read_text()
 
 
 def test_plugin_conflicts_preserve_project_and_other_hosts(tmp_path):

@@ -696,3 +696,27 @@ def _find_free_port(host: str = "127.0.0.1") -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
         sock.bind((host, 0))
         return int(sock.getsockname()[1])
+
+
+async def test_unavailable_daemon_returns_same_public_reason_via_resource_and_tool(tmp_path):
+    socket_path = tmp_path / "private-workspace" / "daemon.sock"
+    params = StdioServerParameters(
+        command=sys.executable,
+        args=["-m", "rosclaw.entrypoint", "mcp", "serve"],
+        env={**_server_env(tmp_path), "ROSCLAW_DAEMON_SOCKET": str(socket_path)},
+    )
+    async with (
+        asyncio.timeout(20),
+        stdio_client(params) as (read, write),
+        ClientSession(read, write) as session,
+    ):
+        await session.initialize()
+        tool = await session.call_tool("get_runtime_status", {})
+        status = await session.read_resource((await session.list_resources()).resources[0].uri)
+        assert tool.isError and tool.structuredContent == json.loads(tool.content[0].text)
+        resource = json.loads(status.contents[0].text)
+        assert resource["error"] == tool.structuredContent["error"]
+        assert resource["error"]["code"] == "DAEMON_UNAVAILABLE"
+        assert resource["usable_for_real_execution"] is False
+        assert "private-workspace" not in json.dumps(resource)
+        assert "data" not in resource

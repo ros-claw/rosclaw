@@ -219,6 +219,14 @@ def test_status_reports_daemon_blockers_and_never_grants_authority(capsys, monke
         "privilege_separated",
     }
     assert "private" not in str(result)
+    assert result["daemon_blocker_values"] == {
+        "supervision_state": "DISARMED",
+        "privilege_separated": False,
+    }
+    assert dispatch_product_argv(["status"]) == 1
+    output = capsys.readouterr().out
+    assert 'Blocked supervision_state = "DISARMED"' in output
+    assert "Blocked privilege_separated = false" in output
     state.update(supervision_state="ARMED", privilege_separated=True)
     assert dispatch_product_argv(["status", "--json"]) == 0
     result = json.loads(capsys.readouterr().out)

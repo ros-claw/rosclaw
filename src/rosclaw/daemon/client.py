@@ -78,42 +78,55 @@ def project_daemon_status(result: dict[str, Any]) -> dict[str, Any]:
     """Public, read-only daemon prerequisites shared by CLI and local MCP."""
     if not isinstance(result, dict) or result.get("southbound_owner") != "rosclawd":
         raise DaemonClientError("RUNTIME_UNAVAILABLE", "Missing daemon provenance.")
-    # Exclude filesystem paths, peer identity, job IDs and internal diagnostics.
-    fields = (
-        "southbound_owner",
-        "daemon_instance_id",
-        "robot_id",
-        "running",
-        "supervision_state",
-        "privilege_separated",
-        "process_separated",
-        "emergency_stop_latched",
-        "hardware_actions_executed",
-    )
-    ledger = result.get("ledger") or {}
-    if not isinstance(ledger, dict):
-        ledger = {}
-    recovery = result.get("recovery") or {}
-    if not isinstance(recovery, dict):
-        recovery = {}
-    # Report unmet prerequisites only. A complete observation never grants permission.
-    checks = {
-        "daemon_instance_id": isinstance(result.get("daemon_instance_id"), str)
-        and bool(result.get("daemon_instance_id")),
-        "running": result.get("running") is True,
-        "supervision_state": result.get("supervision_state") == "ARMED",
-        "process_separated": result.get("process_separated") is True,
-        "privilege_separated": result.get("privilege_separated") is True,
-        "emergency_stop_latched": result.get("emergency_stop_latched") is False,
-        "ledger.integrity_verified": ledger.get("integrity_verified") is True,
-        "ledger.write_failed": ledger.get("write_failed") is False,
-        "recovery.required": recovery.get("required") is False,
+
+    # Only return the scalar observations used by the checks. Missing or
+    # malformed values remain unknown, including integers pretending to be bools.
+    def text(field: str) -> str | None:
+        value = result.get(field)
+        return value if isinstance(value, str) and value.strip() and value.isprintable() else None
+
+    def flag(field: str, group: str = "") -> bool | None:
+        source = result.get(group) if group else result
+        value = source.get(field) if isinstance(source, dict) else None
+        return value if isinstance(value, bool) else None
+
+    instance = text("daemon_instance_id")
+    state = text("supervision_state")
+    count = result.get("hardware_actions_executed")
+    ledger = {key: flag(key, "ledger") for key in ("integrity_verified", "write_failed")}
+    recovery = {"required": flag("required", "recovery")}
+    flags = {
+        key: flag(key)
+        for key in ("running", "process_separated", "privilege_separated", "emergency_stop_latched")
     }
+    blockers: dict[str, Any] = {}
+    if instance is None:
+        blockers["daemon_instance_id"] = None
+    if flags["running"] is not True:
+        blockers["running"] = flags["running"]
+    if state != "ARMED":
+        blockers["supervision_state"] = state
+    for name, value, expected in (
+        ("process_separated", flags["process_separated"], True),
+        ("privilege_separated", flags["privilege_separated"], True),
+        ("emergency_stop_latched", flags["emergency_stop_latched"], False),
+        ("ledger.integrity_verified", ledger["integrity_verified"], True),
+        ("ledger.write_failed", ledger["write_failed"], False),
+        ("recovery.required", recovery["required"], False),
+    ):
+        if value is not expected:
+            blockers[name] = value
     return {
-        **{key: result.get(key) for key in fields},
-        "ledger": {key: ledger.get(key) for key in ("integrity_verified", "write_failed")},
-        "recovery": {"required": recovery.get("required")},
-        "daemon_blockers": [field for field, satisfied in checks.items() if not satisfied],
+        "southbound_owner": "rosclawd",
+        "daemon_instance_id": instance,
+        "robot_id": text("robot_id"),
+        **flags,
+        "supervision_state": state,
+        "hardware_actions_executed": count if type(count) is int and count >= 0 else None,
+        "ledger": ledger,
+        "recovery": recovery,
+        "daemon_blockers": list(blockers),
+        "daemon_blocker_values": blockers,
         "execution_mode": "NONE",
         "trust_level": "DAEMON_REPORTED",
         "usable_for_real_execution": False,
