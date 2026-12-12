@@ -52,7 +52,7 @@ class TestSystemDiscovery:
 
     def test_a1_runtime_startup(self):
         """A1: 从零启动，核心模块全部 healthy。"""
-        rc, out, err = _rosclaw_cli("status")
+        rc, out, err = _rosclaw_cli("status", "modules")
         assert rc == 0, f"status failed: {err}"
         assert "HEALTHY" in out, f"Expected HEALTHY modules, got: {out}"
 
