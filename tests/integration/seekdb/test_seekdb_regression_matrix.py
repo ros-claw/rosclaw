@@ -78,6 +78,8 @@ def coll(matrix_path):
         embedding_function=None,
     )
     collection.upsert(ids=["a", "b", "c"], embeddings=VEC, documents=DOCS, metadatas=META)
+    # Separate index readiness from the correctness assertions below.
+    collection.refresh_index()
     yield collection
 
 
