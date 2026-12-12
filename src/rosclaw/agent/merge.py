@@ -6,6 +6,7 @@ import json
 import shutil
 from datetime import UTC, datetime
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from typing import Any
 
 
@@ -17,32 +18,40 @@ class MergeConflictError(Exception):
         super().__init__(f"Merge conflicts detected: {conflicts}")
 
 
+class AgentConfigConflictError(RuntimeError):
+    """An existing project file cannot be safely merged."""
+
+
+def project_text(path: Path) -> str:
+    if path.is_symlink():
+        raise AgentConfigConflictError(f"Refusing to replace symlink {path}")
+    return path.read_bytes().decode("utf-8") if path.exists() else ""
+
+
 def managed_block_merge(
     existing_content: str,
     new_content: str,
     begin_marker: str,
     end_marker: str,
 ) -> str:
-    """Replace the managed block in existing_content with the one from new_content.
-
-    If existing_content does not contain the markers, the new content is returned
-    verbatim. Content outside the managed block is preserved.
-    """
-    if begin_marker not in existing_content or end_marker not in existing_content:
+    """Keep all unmanaged bytes and reject ambiguous or incomplete sections."""
+    if not existing_content:
         return new_content
-
-    begin_idx = existing_content.index(begin_marker)
-    end_idx = existing_content.index(end_marker) + len(end_marker)
-
-    if begin_marker not in new_content or end_marker not in new_content:
-        # New content has no managed block; preserve existing by returning as-is.
-        return existing_content
-
-    new_begin_idx = new_content.index(begin_marker)
-    new_end_idx = new_content.index(end_marker) + len(end_marker)
-    new_block = new_content[new_begin_idx:new_end_idx]
-
-    return existing_content[:begin_idx] + new_block + existing_content[end_idx:]
+    begin, end = existing_content.find(begin_marker), existing_content.find(end_marker)
+    i = new_content.index(begin_marker)
+    block = new_content[i : new_content.index(end_marker, i) + len(end_marker)]
+    if begin == end == -1:
+        return existing_content + "\n\n" + block + "\n"
+    if (
+        begin < 0
+        or end <= begin
+        or existing_content.count(begin_marker) != 1
+        or existing_content.count(end_marker) != 1
+    ):
+        raise AgentConfigConflictError(
+            f"Expected one ordered pair of {begin_marker} and {end_marker}"
+        )
+    return existing_content[:begin] + block + existing_content[end + len(end_marker) :]
 
 
 def _json_merge(
@@ -98,7 +107,7 @@ def backup_file(path: Path, backups_dir: Path | None = None) -> Path:
     if not path.exists():
         return path
 
-    timestamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S")
+    timestamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S%f")
     backup_name = f"{path.name}.{timestamp}.bak"
     backup_dir = path.parent / ".backups" if backups_dir is None else backups_dir
     backup_dir.mkdir(parents=True, exist_ok=True)
@@ -120,29 +129,21 @@ def read_json_if_exists(path: Path) -> dict[str, Any]:
 
 
 def atomic_write_json(path: Path, data: dict[str, Any], indent: int = 2) -> None:
-    """Write JSON atomically using a temporary file and rename."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    try:
-        with tmp.open("w", encoding="utf-8") as f:
-            json.dump(data, f, indent=indent, ensure_ascii=False, sort_keys=True)
-            f.write("\n")
-        tmp.replace(path)
-    except Exception:
-        if tmp.exists():
-            tmp.unlink()
-        raise
+    atomic_write_text(
+        path, json.dumps(data, indent=indent, ensure_ascii=False, sort_keys=True) + "\n"
+    )
 
 
 def atomic_write_text(path: Path, content: str) -> None:
-    """Write text atomically using a temporary file and rename."""
+    """Keep temporary files private and unique even for simultaneous installs."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    try:
-        with tmp.open("w", encoding="utf-8") as f:
-            f.write(content)
-        tmp.replace(path)
-    except Exception:
-        if tmp.exists():
-            tmp.unlink()
-        raise
+    with NamedTemporaryFile(dir=path.parent, delete=False) as stream:
+        tmp = Path(stream.name)
+        try:
+            stream.write(content.encode("utf-8"))
+            stream.close()
+            if path.exists():
+                shutil.copymode(path, tmp)
+            tmp.replace(path)
+        finally:
+            tmp.unlink(missing_ok=True)

@@ -9,7 +9,8 @@ from typing import Any
 
 from rosclaw.agent.detectors import build_project_profile
 from rosclaw.agent.harness_readiness import inspect_codex_project_trust
-from rosclaw.agent.init_claude_code import AgentConfigConflictError, _generate_files
+from rosclaw.agent.init_claude_code import _generate_files
+from rosclaw.agent.merge import AgentConfigConflictError
 from rosclaw.agent.validate import validate_project
 
 AGENT_TARGETS = ("universal", "all", "claude-code", "codex", "openclaw")
@@ -35,7 +36,7 @@ def cmd_agent_install(args: argparse.Namespace) -> int:
             dry_run=args.dry_run,
             include_universal=True,
         )
-    except AgentConfigConflictError as exc:
+    except (OSError, AgentConfigConflictError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1
 

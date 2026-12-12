@@ -3,23 +3,27 @@
 from __future__ import annotations
 
 import argparse
+import json
 import sys
 import tomllib
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any
 
 from rosclaw.agent.detectors import ProjectProfile, build_project_profile
 from rosclaw.agent.merge import (
-    atomic_write_json,
+    AgentConfigConflictError,
     atomic_write_text,
     backup_file,
     json_merge_with_conflict_detection,
     managed_block_merge,
-    read_json_if_exists,
+    project_text,
 )
 from rosclaw.agent.templates import (
     CODEX_MANAGED_BEGIN,
     CODEX_MANAGED_END,
+    MANAGED_BEGIN,
+    MANAGED_END,
     render_agents_md,
     render_claude_md,
     render_claude_settings_json,
@@ -29,73 +33,7 @@ from rosclaw.agent.templates import (
     render_rosclaw_md,
     render_rosclaw_skill_md,
 )
-from rosclaw.agent.validate import validate_project
-
-_AGENT_DIR = Path(".rosclaw") / "agent"
-
-
-class AgentConfigConflictError(RuntimeError):
-    """Raised when ROSClaw cannot safely merge an agent configuration."""
-
-
-def _write_markdown(
-    path: Path,
-    content: str,
-    *,
-    backup: bool = True,
-    preserve_unmanaged: bool = False,
-) -> None:
-    if path.exists() and backup:
-        backup_file(path)
-    if path.exists():
-        existing = path.read_text(encoding="utf-8")
-        if (
-            preserve_unmanaged
-            and "<!-- ROSCLAW-MANAGED-BEGIN -->" not in existing
-            and "<!-- ROSCLAW-MANAGED-END -->" not in existing
-        ):
-            begin_marker = "<!-- ROSCLAW-MANAGED-BEGIN -->"
-            end_marker = "<!-- ROSCLAW-MANAGED-END -->"
-            begin_idx = content.index(begin_marker)
-            end_idx = content.index(end_marker) + len(end_marker)
-            managed_block = content[begin_idx:end_idx]
-            merged = existing.rstrip() + "\n\n" + managed_block + "\n"
-        else:
-            merged = managed_block_merge(
-                existing,
-                content,
-                "<!-- ROSCLAW-MANAGED-BEGIN -->",
-                "<!-- ROSCLAW-MANAGED-END -->",
-            )
-    else:
-        merged = content
-    atomic_write_text(path, merged)
-
-
-def _write_json_file(
-    path: Path,
-    new_data: dict[str, Any],
-    *,
-    backup: bool = True,
-    check_mode: bool = False,
-) -> list[str]:
-    conflicts: list[str] = []
-    if path.exists() and backup:
-        backup_file(path)
-
-    existing = read_json_if_exists(path)
-    if existing and new_data:
-        merged, conflicts = json_merge_with_conflict_detection(existing, new_data)
-    else:
-        merged = new_data
-
-    if conflicts and not check_mode:
-        # In normal mode we still write the merged result but warn. The doctor
-        # command can be used to inspect conflicts afterward.
-        pass
-
-    atomic_write_json(path, merged)
-    return conflicts
+from rosclaw.agent.validate import agent_target_paths, validate_project
 
 
 def _is_rosclaw_managed_mcp_config(data: dict[str, Any]) -> bool:
@@ -116,88 +54,45 @@ def _is_rosclaw_managed_mcp_config(data: dict[str, Any]) -> bool:
     )
 
 
-def _write_mcp_json(path: Path, new_data: dict[str, Any]) -> list[str]:
-    """Upgrade ROSClaw-owned MCP entries while preserving unrelated servers."""
-    existing = read_json_if_exists(path)
-    if not existing or not _is_rosclaw_managed_mcp_config(existing):
-        return _write_json_file(path, new_data)
+def _merge_config(path: Path, existing: str, content: str | dict[str, Any]) -> str:
+    if isinstance(content, dict):
+        data = json.loads(existing) if path.exists() else {}
+        if not isinstance(data, dict):
+            raise AgentConfigConflictError(f"{path} must be a JSON object")
+        if path.name == ".mcp.json":
+            servers = data.setdefault("mcpServers", {})
+            if not isinstance(servers, dict):
+                raise AgentConfigConflictError(f"{path} requires an mcpServers object")
+            if "rosclaw" in servers and not _is_rosclaw_managed_mcp_config(data):
+                raise AgentConfigConflictError(
+                    f"{path} already defines an unmanaged server or has no ROSClaw command or URL"
+                )
+            servers["rosclaw"] = content["mcpServers"]["rosclaw"]
+            data.update({k: v for k, v in content.items() if k != "mcpServers"})
+        else:
+            data, _ = json_merge_with_conflict_detection(data, content)
+        return json.dumps(data, indent=2, ensure_ascii=False, sort_keys=True) + "\n"
 
-    backup_file(path)
-    existing_servers = existing.get("mcpServers")
-    new_servers = new_data.get("mcpServers")
-    merged_servers = dict(existing_servers) if isinstance(existing_servers, dict) else {}
-    if isinstance(new_servers, dict):
-        merged_servers["rosclaw"] = new_servers["rosclaw"]
-
-    merged = dict(existing)
-    merged["mcpServers"] = merged_servers
-    merged["rosclaw"] = new_data["rosclaw"]
-    atomic_write_json(path, merged)
-    return []
-
-
-def _write_claude_settings(
-    project_root: Path,
-    profile: ProjectProfile,
-    *,
-    backup: bool = True,
-) -> list[str]:
-    settings_dir = project_root / ".claude"
-    settings_path = settings_dir / "settings.json"
-    new_settings = render_claude_settings_json(profile)
-    return _write_json_file(settings_path, new_settings, backup=backup)
-
-
-def _write_codex_config(path: Path, content: str) -> None:
-    """Merge the managed ROSClaw table into a project Codex config."""
-    if not path.exists():
+    if path.name == "config.toml":
+        if CODEX_MANAGED_BEGIN not in existing:
+            servers = tomllib.loads(existing).get("mcp_servers", {})
+            if isinstance(servers, dict) and "rosclaw" in servers:
+                raise AgentConfigConflictError(
+                    f"{path} already defines mcp_servers.rosclaw outside the managed block."
+                )
+        merged = managed_block_merge(existing, content, CODEX_MANAGED_BEGIN, CODEX_MANAGED_END)
         try:
-            tomllib.loads(content)
+            tomllib.loads(merged)
         except tomllib.TOMLDecodeError as exc:
             raise AgentConfigConflictError(
-                f"Generated ROSClaw configuration for {path} is invalid TOML: {exc}"
+                f"Merging into {path} would produce invalid TOML: {exc}"
             ) from exc
-        atomic_write_text(path, content)
-        return
-
-    existing = path.read_text(encoding="utf-8")
-    begin_count = existing.count(CODEX_MANAGED_BEGIN)
-    end_count = existing.count(CODEX_MANAGED_END)
-    if begin_count != end_count or begin_count > 1:
-        raise AgentConfigConflictError(
-            f"{path} must contain at most one complete ROSClaw managed block; "
-            "repair it before installing."
-        )
-
-    if begin_count == 1:
-        merged = managed_block_merge(
-            existing,
-            content,
-            CODEX_MANAGED_BEGIN,
-            CODEX_MANAGED_END,
-        )
-    else:
-        try:
-            parsed = tomllib.loads(existing)
-        except tomllib.TOMLDecodeError as exc:
-            raise AgentConfigConflictError(f"{path} is invalid TOML: {exc}") from exc
-        servers = parsed.get("mcp_servers", {})
-        if isinstance(servers, dict) and "rosclaw" in servers:
-            raise AgentConfigConflictError(
-                f"{path} already defines mcp_servers.rosclaw outside the managed block."
-            )
-        merged = existing.rstrip() + "\n\n" + content
-
-    try:
-        tomllib.loads(merged)
-    except tomllib.TOMLDecodeError as exc:
-        raise AgentConfigConflictError(
-            f"Merging ROSClaw into {path} would produce invalid TOML: {exc}"
-        ) from exc
-    if merged == existing:
-        return
-    backup_file(path)
-    atomic_write_text(path, merged)
+        return merged
+    if path.name == "SKILL.md":
+        if existing and "# ROSClaw Agent Skill" not in existing:
+            raise AgentConfigConflictError("Existing project skill has no ROSClaw header")
+        return content
+    return managed_block_merge(existing, content, MANAGED_BEGIN, MANAGED_END)
 
 
 def _generate_files(
@@ -214,86 +109,57 @@ def _generate_files(
     agent_client = (
         "${ROSCLAW_AGENT_CLIENT:-universal-agent}" if include_universal else "claude-code"
     )
-    mcp_json = render_mcp_json(profile, check=check_mode, agent_client=agent_client)
-    claude_md = render_claude_md(profile)
-    rosclaw_md = render_rosclaw_md(profile)
-    snapshot = render_context_snapshot(profile)
-    agents_md = render_agents_md(profile) if include_universal else ""
-    skill_md = render_rosclaw_skill_md(profile) if include_universal else ""
-    codex_config = render_codex_config_toml(profile) if include_universal else ""
-
-    generated: dict[str, Path] = {}
-
-    paths = {
-        ".mcp.json": project_root / ".mcp.json",
-        "AGENTS.md": project_root / "AGENTS.md",
-        "CLAUDE.md": project_root / "CLAUDE.md",
-        "ROSCLAW.md": project_root / "ROSCLAW.md",
-        ".agents/skills/rosclaw/SKILL.md": project_root
-        / ".agents"
-        / "skills"
-        / "rosclaw"
-        / "SKILL.md",
-        ".claude/settings.json": project_root / ".claude" / "settings.json",
-        ".codex/config.toml": project_root / ".codex" / "config.toml",
-        "context.snapshot.json": project_root / ".rosclaw" / "agent" / "context.snapshot.json",
-    }
-
+    target = "universal" if include_universal else "claude-code"
+    paths = agent_target_paths(project_root, target)
     if dry_run:
-        selected = {
-            key: paths[key]
-            for key in (
-                ".mcp.json",
-                "CLAUDE.md",
-                "ROSCLAW.md",
-                ".claude/settings.json",
-                "context.snapshot.json",
-            )
-        }
-        if include_universal:
-            for key in (
-                "AGENTS.md",
-                ".agents/skills/rosclaw/SKILL.md",
-                ".codex/config.toml",
-            ):
-                selected[key] = paths[key]
-        return selected
+        return paths
 
-    # .mcp.json
-    _write_mcp_json(paths[".mcp.json"], mcp_json)
-    generated[".mcp.json"] = paths[".mcp.json"]
-
+    files: dict[str, str | dict[str, Any]] = {
+        ".mcp.json": render_mcp_json(profile, check=check_mode, agent_client=agent_client),
+        "CLAUDE.md": render_claude_md(profile),
+        "ROSCLAW.md": render_rosclaw_md(profile),
+        ".claude/settings.json": render_claude_settings_json(profile),
+    }
     if include_universal:
-        _write_markdown(paths["AGENTS.md"], agents_md, preserve_unmanaged=True)
-        generated["AGENTS.md"] = paths["AGENTS.md"]
+        files["AGENTS.md"] = render_agents_md(profile)
+        files[".agents/skills/rosclaw/SKILL.md"] = render_rosclaw_skill_md(profile)
+        files[".codex/config.toml"] = render_codex_config_toml(profile)
 
-        skill_path = paths[".agents/skills/rosclaw/SKILL.md"]
-        skill_path.parent.mkdir(parents=True, exist_ok=True)
-        _write_markdown(skill_path, skill_md)
-        generated[".agents/skills/rosclaw/SKILL.md"] = skill_path
-
-        _write_codex_config(paths[".codex/config.toml"], codex_config)
-        generated[".codex/config.toml"] = paths[".codex/config.toml"]
-
-    # CLAUDE.md
-    _write_markdown(paths["CLAUDE.md"], claude_md)
-    generated["CLAUDE.md"] = paths["CLAUDE.md"]
-
-    # ROSCLAW.md
-    _write_markdown(paths["ROSCLAW.md"], rosclaw_md)
-    generated["ROSCLAW.md"] = paths["ROSCLAW.md"]
-
-    # .claude/settings.json
-    _write_claude_settings(project_root, profile)
-    generated[".claude/settings.json"] = paths[".claude/settings.json"]
-
-    # context.snapshot.json
-    snapshot_dir = paths["context.snapshot.json"].parent
-    snapshot_dir.mkdir(parents=True, exist_ok=True)
-    atomic_write_json(paths["context.snapshot.json"], snapshot)
-    generated["context.snapshot.json"] = paths["context.snapshot.json"]
-
-    return generated
+    # Check the complete proposed configuration before changing any project file.
+    changes = {}
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        staged = agent_target_paths(root, target)
+        for name, path in paths.items():
+            try:
+                original = project_text(path)
+                if name == "context.snapshot.json":
+                    merged = (
+                        json.dumps(
+                            render_context_snapshot(profile),
+                            indent=2,
+                            ensure_ascii=False,
+                            sort_keys=True,
+                        )
+                        + "\n"
+                    )
+                else:
+                    merged = _merge_config(path, original, files[name])
+            except (ValueError, AgentConfigConflictError) as exc:
+                raise AgentConfigConflictError(f"{path}: {exc}") from exc
+            atomic_write_text(staged[name], merged)
+            if merged != original:
+                changes[path] = merged
+        result = validate_project(root, staged, skip_secrets=True)
+        if not result.ok:
+            raise AgentConfigConflictError(
+                "\n".join(result.errors).replace(str(root), str(project_root))
+            )
+    for path, merged in changes.items():
+        if path.exists() and path != paths["context.snapshot.json"]:
+            backup_file(path)
+        atomic_write_text(path, merged)
+    return paths
 
 
 def cmd_agent_init_claude_code(args: argparse.Namespace) -> int:
@@ -308,12 +174,16 @@ def cmd_agent_init_claude_code(args: argparse.Namespace) -> int:
         port=args.port,
     )
 
-    generated = _generate_files(
-        profile.project_root,
-        profile,
-        check_mode=args.check,
-        dry_run=args.dry_run,
-    )
+    try:
+        generated = _generate_files(
+            profile.project_root,
+            profile,
+            check_mode=args.check,
+            dry_run=args.dry_run,
+        )
+    except (OSError, AgentConfigConflictError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
 
     if args.dry_run:
         print("Would generate the following files:")
@@ -367,7 +237,7 @@ def add_init_parser(subparsers: Any) -> None:
     parser.add_argument(
         "--check",
         action="store_true",
-        help="Generate files in check/audit mode without making permanent changes.",
+        help="Mark generated MCP metadata as check/audit mode.",
     )
     parser.add_argument(
         "--dry-run",

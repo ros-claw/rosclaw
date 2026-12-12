@@ -4,10 +4,20 @@ from __future__ import annotations
 
 import json
 import shlex
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from rosclaw.agent.detectors import ProjectProfile
 from rosclaw.agent.tool_catalog import compact_safety_level, default_tool_names
+
+if TYPE_CHECKING:
+    from rosclaw.agent.detectors import ProjectProfile
+
+READINESS_GUIDE = (
+    "For ROSClaw readiness questions, use MCP resource discovery. The server is named rosclaw. "
+    "Its status resource is rosclaw://daemon/status. Use the host's list_mcp_resources and "
+    "read_mcp_resource functions for discovery and reading. Report the returned error or "
+    "supervision state and blockers. A server name is never an executable. "
+    "Never submit a task to test readiness."
+)
 
 # Markers used by the managed-block merge engine.
 MANAGED_BEGIN = "<!-- ROSCLAW-MANAGED-BEGIN -->"
@@ -119,7 +129,9 @@ def render_mcp_json(
 
 def render_codex_config_toml(profile: ProjectProfile) -> str:
     """Render the project-scoped Codex MCP configuration."""
-    enabled_tools = "\n".join(f'  "{tool}",' for tool in default_tool_names(profile.default_transport))
+    enabled_tools = "\n".join(
+        f'  "{tool}",' for tool in default_tool_names(profile.default_transport)
+    )
     common = f"""enabled = true
 required = false
 startup_timeout_sec = 30.0
@@ -132,7 +144,17 @@ enabled_tools = [
     if profile.default_transport == "stdio":
         command = json.dumps(profile.cli_command)
         args = json.dumps(
-            [*profile.cli_args, "mcp", "serve", "--transport", "stdio", "--project", ".", "--log-level", "ERROR"]
+            [
+                *profile.cli_args,
+                "mcp",
+                "serve",
+                "--transport",
+                "stdio",
+                "--project",
+                ".",
+                "--log-level",
+                "ERROR",
+            ]
         )
         server = f"""[mcp_servers.rosclaw]
 command = {command}
@@ -410,6 +432,8 @@ motor, and hardware commands as safety-sensitive. This file is safe for Codex,
 Claude Code, OpenClaw, and other agent frameworks that read project guidance.
 
 {MANAGED_BEGIN}
+{READINESS_GUIDE if profile.default_transport == "stdio" else ""}
+
 ## Runtime boundary
 
 - Project root: `.`
@@ -724,7 +748,10 @@ def render_context_snapshot(profile: ProjectProfile) -> dict[str, Any]:
         },
         "tools": {
             "available": list(default_tool_names(profile.default_transport)),
-            "safety_levels": {tool: compact_safety_level(tool) for tool in default_tool_names(profile.default_transport)},
+            "safety_levels": {
+                tool: compact_safety_level(tool)
+                for tool in default_tool_names(profile.default_transport)
+            },
         },
         "integrations": {
             "lerobot": lerobot_integration,

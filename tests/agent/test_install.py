@@ -308,3 +308,36 @@ def test_checked_in_codex_and_agent_guides_match_the_harness():
         guide = (REPOSITORY_ROOT / name).read_text()
         assert all(f"`{tool}`" in guide for tool in HARNESS_TOOL_NAMES), name
         assert "request_action(REAL)" not in guide
+
+
+@pytest.mark.parametrize(
+    "name,content",
+    [
+        ("AGENTS.md", "<!-- ROSCLAW-MANAGED-BEGIN -->\nkeep"),
+        ("CLAUDE.md", "<!-- ROSCLAW-MANAGED-END -->\nkeep\n<!-- ROSCLAW-MANAGED-BEGIN -->"),
+        (".codex/config.toml", "[mcp_servers.rosclaw]\ncommand = 'custom'\n"),
+        (".mcp.json", '{"mcpServers":'),
+        (".claude/settings.json", '["keep"]'),
+    ],
+)
+def test_conflict_does_not_partially_install(tmp_path, name, content):
+    _bootstrap_project(tmp_path)
+    path = tmp_path / name
+    path.parent.mkdir(exist_ok=True)
+    path.write_text(content)
+    before = {p: p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()}
+    assert cmd_agent_install(_make_args(tmp_path)) == 1
+    assert {p: p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()} == before
+
+
+def test_unmanaged_notes_survive_reinstall(tmp_path):
+    _bootstrap_project(tmp_path)
+    paths = [tmp_path / name for name in ("AGENTS.md", "CLAUDE.md", "ROSCLAW.md")]
+    for path in paths:
+        path.write_bytes(b"# Project policy\r\nKeep this.  \r\n")
+    assert cmd_agent_install(_make_args(tmp_path)) == 0
+    first = [p.read_bytes() for p in paths]
+    assert all(text.startswith(b"# Project policy\r\nKeep this.  \r\n") for text in first)
+    assert b"rosclaw://daemon/status" in first[0]
+    assert cmd_agent_install(_make_args(tmp_path)) == 0
+    assert [p.read_bytes() for p in paths] == first
