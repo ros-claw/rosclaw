@@ -49,7 +49,7 @@ from rosclaw.kernel import (
     ExecutionMode,
     OrphanPolicy,
 )
-from rosclaw.kernel.contracts import utc_now
+from rosclaw.kernel.contracts import TERMINAL_ACTION_STATES, utc_now
 from rosclaw.operator import (
     OperatorDecision,
     OperatorProposal,
@@ -2900,14 +2900,7 @@ def _validate_persisted_receipt(
         finished_at = _parse_persisted_time(receipt.get("finished_at"), "receipt.finished_at")
     except (TypeError, ValueError) as exc:
         raise LedgerIntegrityError("persisted receipt has invalid typed fields") from exc
-    if final_state not in {
-        ActionState.COMPLETED,
-        ActionState.BLOCKED,
-        ActionState.FAILED,
-        ActionState.CANCELLED,
-        ActionState.TIMED_OUT,
-        ActionState.DEGRADED,
-    }:
+    if final_state not in TERMINAL_ACTION_STATES:
         raise LedgerIntegrityError("persisted receipt is not terminal")
     if scheduler_state == "CANCELLED" and final_state is not ActionState.CANCELLED:
         raise LedgerIntegrityError("persisted cancellation receipt is inconsistent")

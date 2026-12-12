@@ -100,6 +100,26 @@ class ActionState(StrEnum):
     DEGRADED = "DEGRADED"
 
 
+TERMINAL_ACTION_STATES = frozenset(
+    {
+        ActionState.COMPLETED,
+        ActionState.BLOCKED,
+        ActionState.FAILED,
+        ActionState.CANCELLED,
+        ActionState.TIMED_OUT,
+        ActionState.ORPHANED,
+        ActionState.DEGRADED,
+    }
+)
+
+
+def dispatch_acceptance(receipt: dict[str, Any]) -> str:
+    """Only the executor's explicit verdict describes dispatch in this evidence domain."""
+    result = receipt.get("dispatch_result")
+    accepted = result.get("accepted") if isinstance(result, dict) else None
+    return "ACCEPTED" if accepted is True else "REJECTED" if accepted is False else "UNKNOWN"
+
+
 class EvidenceLevel(StrEnum):
     """Strongest evidence obtained for an action."""
 

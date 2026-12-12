@@ -24,7 +24,7 @@ from rosclaw.kernel import (
     EvidenceLevel,
     ExecutionMode,
 )
-from rosclaw.kernel.contracts import evidence_domain_for_mode
+from rosclaw.kernel.contracts import TERMINAL_ACTION_STATES, evidence_domain_for_mode
 
 if TYPE_CHECKING:
     from rosclaw.daemon.ledger import DaemonLedger
@@ -36,19 +36,6 @@ PAGE_SIZE = 32
 MAX_PAGE_BYTES = 128 * 1024
 _HEX = re.compile(r"[0-9a-f]{64}")
 _IDENTIFIER = re.compile(r"[A-Za-z0-9_.:@+-]{1,256}")
-
-_TERMINAL = frozenset(
-    {
-        ActionState.COMPLETED,
-        ActionState.BLOCKED,
-        ActionState.FAILED,
-        ActionState.CANCELLED,
-        ActionState.TIMED_OUT,
-        ActionState.ORPHANED,
-        ActionState.DEGRADED,
-    }
-)
-
 
 def _encode(value: dict[str, Any]) -> bytes:
     return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
@@ -88,7 +75,7 @@ def project_receipt(receipt: dict[str, Any], action_id: object) -> dict[str, Any
     mode = ExecutionMode(_identifier(receipt.get("mode"), "mode"))
     evidence_domain = EvidenceDomain(_identifier(receipt.get("evidence_domain"), "evidence_domain"))
     state = ActionState(_identifier(receipt.get("final_state"), "final_state"))
-    if evidence_domain is not evidence_domain_for_mode(mode) or state not in _TERMINAL:
+    if evidence_domain is not evidence_domain_for_mode(mode) or state not in TERMINAL_ACTION_STATES:
         raise ValueError("invalid receipt mode, domain or terminal state")
     projected = {
         "schema_version": RECEIPT_SCHEMA_VERSION,

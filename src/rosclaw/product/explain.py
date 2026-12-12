@@ -5,6 +5,8 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any, cast
 
+from rosclaw.kernel.contracts import dispatch_acceptance
+
 
 def explain_receipt(receipt: dict[str, Any], receipt_path: Path | str | None) -> dict[str, Any]:
     """Convert a receipt into the five questions a user or Agent needs answered."""
@@ -17,8 +19,11 @@ def explain_receipt(receipt: dict[str, Any], receipt_path: Path | str | None) ->
     error_list = errors if isinstance(errors, list) else []
     collision = simulation.get("collision")
     physics_executed = simulation.get("has_physics") is True
-    task_verified = receipt.get("evidence_level") == "TASK_VERIFIED" and bool(
-        verification.get("success")
+    task_verified = (
+        receipt.get("final_state") == "COMPLETED"
+        and receipt.get("evidence_level") == "TASK_VERIFIED"
+        and receipt.get("verified") is True
+        and verification.get("success") is True
     )
 
     contributions: list[str] = []
@@ -55,6 +60,9 @@ def explain_receipt(receipt: dict[str, Any], receipt_path: Path | str | None) ->
         },
         "execution": {
             "final_state": receipt.get("final_state"),
+            "evidence_domain": receipt.get("evidence_domain"),
+            "acknowledgement_stage": receipt.get("acknowledgement_stage"),
+            "dispatch_acceptance": dispatch_acceptance(receipt),
             "physics_executed": physics_executed,
             "engine": simulation.get("engine"),
             "engine_version": simulation.get("engine_version"),
@@ -111,6 +119,9 @@ def format_explanation(explanation: dict[str, Any]) -> str:
         "ROSClaw Run Explanation",
         f"Run:              {explanation.get('run_id')}",
         f"Execution mode:   {requested.get('mode')}",
+        f"Evidence domain:  {execution.get('evidence_domain') or 'UNKNOWN'}",
+        f"Acknowledgement:  {execution.get('acknowledgement_stage') or 'UNKNOWN'}",
+        f"Dispatch accepted: {execution.get('dispatch_acceptance', 'UNKNOWN')}",
         f"Robot:            {requested.get('robot')}",
         f"Capability:       {requested.get('capability')}",
         f"Body snapshot:    {requested.get('body_snapshot_hash') or 'not recorded'}",

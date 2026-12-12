@@ -499,3 +499,42 @@ def test_daemon_generation_starts_disarmed_and_requires_service_uid_to_arm() -> 
 
     assert rejected.value.code == "PERMISSION_DENIED"
     assert armed["supervision_state"] == "ARMED"
+
+
+def test_closed_session_receipt_survives_restart_without_replaying(tmp_path):
+    from rosclaw.daemon.ledger import DaemonLedger
+
+    database = tmp_path / "state" / "ledger"
+    peer = PeerCredentials(pid=11, uid=os.geteuid(), gid=os.getegid())
+    action = _action("durable-orphan", ttl_ms=5000)
+    started = threading.Event()
+    release = threading.Event()
+    runtime = _runtime()
+    runtime.action_gateway.register_executor(
+        action.capability_id, action.execution_mode, _blocking_executor(started, release)
+    )
+    with DaemonLedger(database) as ledger:
+        service = DaemonControlPlane(runtime=runtime, ledger=ledger)
+        service.start()
+        try:
+            service.request_action(action, peer)
+            assert started.wait(timeout=2)
+            service.close_session(action.session_id, peer, reason="host_exit")
+            release.set()
+            receipt = _wait_state(service, action.action_id, peer, "FINISHED")["receipt"]
+            assert receipt["final_state"] == "ORPHANED"
+            assert receipt["usable_for_real_execution"] is False
+        finally:
+            release.set()
+            service.close()
+
+    with DaemonLedger(database) as ledger:
+        restored = DaemonControlPlane(runtime=_runtime(), ledger=ledger)
+        restored.start()
+        try:
+            assert restored.get_execution_receipt(action.action_id, peer)["receipt"] == receipt
+            assert restored.request_action(action, peer)["receipt"] == receipt
+            events = ledger.events(entity_kind="ACTION", entity_id=action.action_id)
+            assert [event.event_type for event in events].count("ACTION_STARTED") == 1
+        finally:
+            restored.close()
