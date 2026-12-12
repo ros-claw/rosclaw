@@ -184,3 +184,75 @@ def test_resealed_bundle_cannot_replace_the_trusted_manifest(source, tmp_path):
         restore_physical_facts(destination, bundle, target, manifest_sha256=expected)
     assert destination.rows == {}
     assert not target.exists()
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("phase", ["before_commit", "after_commit"])
+def test_seekdb_restore_lock_dies_with_transaction(source, tmp_path, phase):
+    """Stop the restorer before SQL commit or after commit with a lost reply."""
+    import os
+    import selectors
+    import signal
+    import subprocess
+    import sys
+    import uuid
+
+    from rosclaw.memory.seekdb_client import SeekDBSQLStore
+    from rosclaw.storage.physical_backup import backup_physical_facts, restore_physical_facts
+
+    port = os.environ.get("ROSCLAW_TEST_SEEKDB_RESTORE_PORT")
+    if not port:
+        pytest.skip("requires a disposable local SeekDB server")
+    dsn = f"seekdb://root@127.0.0.1:{int(port)}/restore_{uuid.uuid4().hex}"
+    data, original = source
+    bundle, target = tmp_path / "bundle", tmp_path / "target"
+    digest = backup_physical_facts(original, data, bundle)["manifest_sha256"]
+    destination = SeekDBSQLStore(dsn)
+    destination.connect()
+    child = """
+import sys
+from pathlib import Path
+from rosclaw.memory.seekdb_client import SeekDBSQLStore
+from rosclaw.storage.physical_backup import restore_physical_facts
+store = SeekDBSQLStore(sys.argv[1])
+connect = store._create_raw_connection
+def pause():
+    connection = connect()
+    commit = connection.commit
+    def interrupt():
+        if sys.argv[5] == "after_commit":
+            commit()
+        print("published", flush=True)
+        sys.stdin.readline()
+        raise AssertionError("unexpected resume")
+    connection.commit = interrupt
+    return connection
+store._create_raw_connection = pause
+restore_physical_facts(store, Path(sys.argv[2]), Path(sys.argv[3]), manifest_sha256=sys.argv[4])
+"""
+    try:
+        with subprocess.Popen(
+            [sys.executable, "-c", child, dsn, str(bundle), str(target), digest, phase],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        ) as process:
+            try:
+                with selectors.DefaultSelector() as ready:
+                    ready.register(process.stdout, selectors.EVENT_READ)
+                    assert ready.select(30)
+                    assert process.stdout.readline() == b"published\n"
+                assert target.is_dir()
+                visible = destination.snapshot_physical_facts()
+                if phase == "before_commit":
+                    assert not any(visible.values())
+                    with pytest.raises(ValueError, match="destination database lock"):
+                        restore_physical_facts(destination, bundle, target, manifest_sha256=digest)
+                else:
+                    assert visible == original.rows
+            finally:
+                process.kill()
+                process.wait(timeout=10)
+            assert process.returncode == -signal.SIGKILL
+        restore_physical_facts(destination, bundle, target, manifest_sha256=digest)
+        assert destination.snapshot_physical_facts() == original.rows
+    finally:
+        destination.disconnect()

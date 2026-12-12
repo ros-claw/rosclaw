@@ -1997,24 +1997,25 @@ class SeekDBSQLStore(StructuredStore):
 
     @contextlib.contextmanager
     def _physical_restore_connection(self):
-        import hashlib
-
+        # A session-level GET_LOCK can outlive a killed client on SeekDB.
+        # Keep exclusion, verification and publication in the same transaction.
         from pymysql.err import MySQLError
 
-        lock_name = hashlib.sha256(f"rosclaw-restore:{self._database}".encode()).hexdigest()
         with (
             contextlib.closing(self._create_raw_connection()) as connection,
             connection.cursor() as cursor,
         ):
-            cursor.execute("SELECT GET_LOCK(%s, 5) AS locked", (lock_name,))
-            if cursor.fetchone()["locked"] != 1:
-                raise ValueError("another physical restore holds the destination database lock")
+            cursor.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+            connection.begin()
             try:
-                yield connection, cursor
-            finally:
-                with contextlib.suppress(MySQLError):
-                    connection.rollback()
-                    cursor.execute("SELECT RELEASE_LOCK(%s)", (lock_name,))
+                cursor.execute("SELECT id FROM physical_restore_guard WHERE id = 1 FOR UPDATE NOWAIT")
+            except MySQLError as exc:
+                if exc.args and exc.args[0] in (1205, 3572):
+                    raise ValueError("another physical restore holds the destination database lock") from exc
+                raise
+            if cursor.fetchone() != {"id": 1}:
+                raise ValueError("destination is missing the physical restore guard")
+            yield connection, cursor
 
     def restore_physical_facts(
         self, rows: dict[str, list[dict[str, Any]]], prepare_assets: Callable[[], None]
@@ -2024,8 +2025,6 @@ class SeekDBSQLStore(StructuredStore):
 
         _validate_rows(rows)
         with self._physical_restore_connection() as (connection, cursor):
-            cursor.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
-            connection.begin()
             current = self._physical_fact_rows(cursor)
             if any(current.values()) and current != rows:
                 raise ValueError("destination physical fact tables contain different data")

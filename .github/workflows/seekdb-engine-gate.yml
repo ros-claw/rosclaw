@@ -70,6 +70,11 @@ jobs:
       - name: Lifecycle adversarial tests L1-L10 (real engines, scratch homes)
         run: pytest tests/integration/seekdb/test_lifecycle_identity.py -q -m integration
 
+      - name: Recover a physical restore after process death
+        env:
+          ROSCLAW_TEST_SEEKDB_RESTORE_PORT: "2881"
+        run: pytest tests/storage/test_physical_backup.py -q -m integration
+
       - name: W2R smoke + small benchmark on the real server
         run: |
           python validation/seekdb/benchmarks/seekdb_benchmark.py \

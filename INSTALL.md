@@ -115,6 +115,37 @@ The second command uses the SeekDB SQL DSN in `ROSCLAW_SEEKDB_URL`. It reports
 pending retries and dead letters. After a successful staging run, use the
 reported `last_sequence` with the same source and scope to resume scanning.
 
+### Back up and recover physical facts
+
+Stop writers and keep the destination offline until recovery finishes.
+Use a read-only source DSN in `ROSCLAW_SEEKDB_URL` with access to both
+physical fact tables. Save the returned manifest digest separately.
+
+```bash
+rosclaw db physical-backup --bundle ./backup/facts --data-root ./practice-snapshot
+```
+
+Switch the DSN to a dedicated empty target. Run the provisioning command
+below as its schema owner, including on previously initialized targets.
+Migration 041 installs the transaction guard. For restore, use a dedicated
+account with SELECT and INSERT on both fact tables and SELECT and UPDATE on
+`physical_restore_guard`. Keep the asset destination private.
+
+```bash
+rosclaw db practice-recordings --outbox ./recovery/provision.sqlite --provision
+rosclaw db physical-restore --bundle ./backup/facts --data-root ./recovered \
+  --manifest-sha256 "$TRUSTED_DIGEST"
+```
+
+If the process exits after publishing files or the commit response is lost,
+repeat the same restore with the same digest and paths. The transaction
+serializes restores and the retry checks existing rows and asset bytes.
+Keep old restore clients offline during the upgrade because they use a
+different locking protocol. Back up the daemon ledger and PowerContext
+sources, revisions and access bindings separately.
+
+### Index recordings
+
 Index sealed MCAP recordings from stopped Practice workspaces or private
 snapshots. Keep the outbox outside the source workspace. Run
 `rosclaw db practice-recordings --outbox ./queue/outbox.sqlite --provision`
