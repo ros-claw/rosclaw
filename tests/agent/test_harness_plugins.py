@@ -113,3 +113,25 @@ def test_published_memory_example_matches_physical_contract(tmp_path):
     query = PhysicalMemoryQuery.model_validate(json.loads(example)["query"])
     assert query.episode_search is not None
     assert query.allowed_domains == ["SHADOW"]
+
+
+def test_codex_forwards_memory_configuration_by_name_only(tmp_path, monkeypatch):
+    import tomllib
+
+    from rosclaw.agent.detectors import build_project_profile
+    from rosclaw.agent.templates import render_codex_config_toml
+
+    names = {"ROSCLAW_MEMORY_SCOPE", "ROSCLAW_MEMORY_SEEKDB_URL", "ROSCLAW_PRACTICE_DATA_ROOT"}
+    for name in names:
+        monkeypatch.setenv(name, "fixture-do-not-persist")
+    codex, claude = build_harness_plugins(tmp_path, sys.executable, "1.5.0a1", module=True)
+    profile = build_project_profile(project_root=tmp_path, transport="stdio")
+    config = render_codex_config_toml(profile)
+    project = tomllib.loads(config)["mcp_servers"]["rosclaw"]
+    plugin = json.loads((codex / ".mcp.json").read_text())["mcpServers"]["rosclaw"]
+    assert names <= set(project["env_vars"])
+    assert set(plugin["env_vars"]) == names
+    assert "env_vars" not in json.loads((claude / ".mcp.json").read_text())["mcpServers"]["rosclaw"]
+    assert "fixture-do-not-persist" not in config
+    for path in tmp_path.rglob("*.json"):
+        assert "fixture-do-not-persist" not in path.read_text()

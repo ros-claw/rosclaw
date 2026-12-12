@@ -574,6 +574,7 @@ async def test_harness_physical_query_uses_operator_scope(monkeypatch, tmp_path)
     rejected = json.loads(await query_memory(query=forged))
     assert rejected["ok"] is False
     assert rejected["error"]["code"] == "PHYSICAL_MEMORY_QUERY_INVALID"
+    assert rejected["usable_for_real_execution"] is False
 
     monkeypatch.setenv("ROSCLAW_MEMORY_SCOPE", "site-b")
     denied = json.loads(await query_memory(query=_query().model_dump(mode="json")))
@@ -584,6 +585,7 @@ async def test_harness_physical_query_uses_operator_scope(monkeypatch, tmp_path)
     unconfigured = json.loads(await query_memory(query=_query().model_dump(mode="json")))
     assert unconfigured["ok"] is False
     assert unconfigured["error"]["code"] == "MEMORY_SCOPE_NOT_CONFIGURED"
+    assert unconfigured["usable_for_real_execution"] is False
     assert facts.reads == ["receipt", "receipt"]
 
 

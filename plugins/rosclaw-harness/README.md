@@ -37,6 +37,15 @@ Continue with `get_robot_state` and
 `list_body_capabilities`. A REAL action requires an exact approval through the
 Operator Broker. Use the returned action ID to read the terminal receipt.
 
+### Optional physical memory
+
+Start Codex in an operator-configured environment with `ROSCLAW_MEMORY_SCOPE`
+and a scoped, read-only `ROSCLAW_MEMORY_SEEKDB_URL`. Set
+`ROSCLAW_PRACTICE_DATA_ROOT` when reading local recordings. Codex forwards
+these variables by name to the stdio process. Keep their values out of
+manifests and prompts. Restart the host after changing its environment.
+An unconfigured scope returns `MEMORY_SCOPE_NOT_CONFIGURED`.
+
 ## Claude Code
 
 ```sh

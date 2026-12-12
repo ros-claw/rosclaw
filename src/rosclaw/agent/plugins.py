@@ -11,6 +11,13 @@ from typing import Any
 
 from rosclaw import __version__
 
+# Forward operator configuration at launch without persisting database values.
+MEMORY_ENV_VARS = (
+    "ROSCLAW_MEMORY_SCOPE",
+    "ROSCLAW_MEMORY_SEEKDB_URL",
+    "ROSCLAW_PRACTICE_DATA_ROOT",
+)
+
 _CORE = Path(__file__).resolve().parents[1]
 PLUGIN_SOURCE = _CORE / "harness_data"
 _LICENSE = PLUGIN_SOURCE / "LICENSE"
@@ -75,6 +82,8 @@ def build_harness_plugins(
             "args": args,
             "env": env,
         }
+        if client == "codex":
+            server["env_vars"] = MEMORY_ENV_VARS
         configuration = {"mcpServers": {"rosclaw": server}}
         _write_json(plugin, ".mcp.json", configuration)
         if client == "codex":

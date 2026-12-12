@@ -266,11 +266,15 @@ async def _query_physical_memory(query: SkipValidation[PhysicalMemoryQuery]) -> 
         result = await asyncio.to_thread(query_configured_physical_memory, request)
     except ValueError:
         raise MCPError(
-            "PHYSICAL_MEMORY_QUERY_INVALID", "Provide a valid body, evidence domain, and selector."
+            "PHYSICAL_MEMORY_QUERY_INVALID",
+            "Provide a valid body, evidence domain, and selector.",
+            details={"usable_for_real_execution": False},
         ) from None
     if result["status"] == "MEMORY_SCOPE_NOT_CONFIGURED":
         raise MCPError(
-            "MEMORY_SCOPE_NOT_CONFIGURED", "The local operator has not configured a memory scope."
+            "MEMORY_SCOPE_NOT_CONFIGURED",
+            "The local operator has not configured a memory scope.",
+            details={"usable_for_real_execution": False},
         )
     return {**result, "usable_for_real_execution": False}
 
