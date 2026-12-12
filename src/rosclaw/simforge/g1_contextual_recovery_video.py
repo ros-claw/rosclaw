@@ -8,15 +8,13 @@ while preserving the rejection state in both the frame labels and manifest.
 
 from __future__ import annotations
 
-import hashlib
 import json
-import os
 import shutil
 import subprocess
 import tempfile
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
-from typing import Any, BinaryIO, cast
+from typing import Any, BinaryIO
 
 import numpy as np
 
@@ -38,8 +36,8 @@ from rosclaw.simforge.g1_hat_trick_video import (
 from rosclaw.simforge.g1_muscle_memory_training import _case_score
 from rosclaw.simforge.g1_recovery_quality import measure_g1_recovery_quality
 from rosclaw.simforge.g1_temporal_muscle_memory_training import _moving_reductions
-
-_SCENE_REL = Path("g1_description/scene_with_ball.xml")
+from rosclaw.simforge.g1_video import _encode_frames, _mujoco_gl, _render_scene, _video_command
+from rosclaw.simforge.reproducibility import file_sha256
 
 
 @dataclass(frozen=True)
@@ -216,19 +214,12 @@ def render_g1_contextual_recovery_video(
     end = min(float(learned.trajectory["time"][-1]), contact + 7.0)
     frame_count = max(1, int(np.ceil((end - start) * fps)))
     timeline = np.linspace(start, end, frame_count, endpoint=False)
-    previous_gl = os.environ.get("MUJOCO_GL")
-    os.environ.setdefault("MUJOCO_GL", "egl")
-    try:
-        import mujoco
-
-        scene = asset_root.expanduser().resolve() / _SCENE_REL
-        model = mujoco.MjModel.from_xml_path(str(scene))
+    with _mujoco_gl() as mujoco, _render_scene(mujoco, asset_root) as (model, renderer):
         left_data = mujoco.MjData(model)
         right_data = mujoco.MjData(model)
-        renderer = mujoco.Renderer(model, height=360, width=640)
         camera = mujoco.MjvCamera()
         camera.type = mujoco.mjtCamera.mjCAMERA_FREE
-        process = subprocess.Popen(
+        with _encode_frames(
             _ffmpeg_command(
                 ffmpeg=ffmpeg,
                 output=output,
@@ -236,13 +227,7 @@ def render_g1_contextual_recovery_video(
                 reductions=reductions,
                 composite=composite,
             ),
-            stdin=subprocess.PIPE,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE,
-        )
-        if process.stdin is None:
-            raise RuntimeError("contextual recovery ffmpeg pipe is unavailable")
-        try:
+        ) as stream:
             _write_frames(
                 mujoco=mujoco,
                 model=model,
@@ -255,36 +240,19 @@ def render_g1_contextual_recovery_video(
                 scenario=case.scenario.to_private_dict(),
                 contact_time=contact,
                 timeline=timeline,
-                stream=cast(BinaryIO, process.stdin),
+                stream=stream,
             )
-        except BaseException:
-            process.stdin.close()
-            process.kill()
-            process.wait()
-            raise
-        finally:
-            renderer.close()
-        process.stdin.close()
-        stderr = process.stderr.read().decode(errors="replace") if process.stderr else ""
-        code = process.wait()
-        if code:
-            raise RuntimeError(f"contextual recovery ffmpeg failed ({code}): {stderr[-2000:]}")
-    finally:
-        if previous_gl is None:
-            os.environ.pop("MUJOCO_GL", None)
-        else:
-            os.environ["MUJOCO_GL"] = previous_gl
 
     manifest = output.with_suffix(".json")
     result = G1ContextualRecoveryVideoResult(
         output_path=str(output),
         manifest_path=str(manifest),
-        video_hash=_hash_file(output),
+        video_hash=file_sha256(output),
         artifact_hash=artifact.artifact_hash,
-        training_report_hash=_hash_file(report_file),
+        training_report_hash=file_sha256(report_file),
         case_name=case_name,
-        fixed_trajectory_hash=_hash_file(fixed_path),
-        learned_trajectory_hash=_hash_file(learned_path),
+        fixed_trajectory_hash=file_sha256(fixed_path),
+        learned_trajectory_hash=file_sha256(learned_path),
         strict_replay=strict,
         backward_reduction=reductions[0],
         tail_wobble_reduction=reductions[1],
@@ -374,21 +342,17 @@ def render_g1_contextual_recovery_suite_video(
     }
 
     clips: list[G1ContextualRecoverySuiteClip] = []
-    temporary_root = Path(tempfile.mkdtemp(prefix="rosclaw-g1-suite-"))
-    previous_gl = os.environ.get("MUJOCO_GL")
-    os.environ.setdefault("MUJOCO_GL", "egl")
-    try:
-        import mujoco
-
-        scene = asset_root.expanduser().resolve() / _SCENE_REL
-        model = mujoco.MjModel.from_xml_path(str(scene))
-        left_data = mujoco.MjData(model)
-        right_data = mujoco.MjData(model)
-        renderer = mujoco.Renderer(model, height=440, width=640)
-        camera = mujoco.MjvCamera()
-        camera.type = mujoco.mjtCamera.mjCAMERA_FREE
+    with tempfile.TemporaryDirectory(prefix="rosclaw-g1-suite-") as directory:
+        temporary_root = Path(directory)
         temporary_clips: list[Path] = []
-        try:
+        with (
+            _mujoco_gl() as mujoco,
+            _render_scene(mujoco, asset_root, height=440) as (model, renderer),
+        ):
+            left_data = mujoco.MjData(model)
+            right_data = mujoco.MjData(model)
+            camera = mujoco.MjvCamera()
+            camera.type = mujoco.mjtCamera.mjCAMERA_FREE
             for clip_index, case_name in enumerate(case_names, start=1):
                 case = available[case_name]
                 candidate = trainer._run_contextual(case, artifact)
@@ -453,7 +417,7 @@ def render_g1_contextual_recovery_suite_video(
                 frame_count = max(1, int(np.ceil((end - start) * fps)))
                 timeline = np.linspace(start, end, frame_count, endpoint=False)
                 temporary_clip = temporary_root / f"clip-{clip_index:02d}.mp4"
-                process = subprocess.Popen(
+                with _encode_frames(
                     _suite_ffmpeg_command(
                         ffmpeg=ffmpeg,
                         output=temporary_clip,
@@ -464,13 +428,7 @@ def render_g1_contextual_recovery_suite_video(
                         reductions=reductions,
                         exact_fallback=exact_fallback,
                     ),
-                    stdin=subprocess.PIPE,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.PIPE,
-                )
-                if process.stdin is None:
-                    raise RuntimeError("contextual recovery suite ffmpeg pipe is unavailable")
-                try:
+                ) as stream:
                     _write_frames(
                         mujoco=mujoco,
                         model=model,
@@ -483,20 +441,8 @@ def render_g1_contextual_recovery_suite_video(
                         scenario=case.scenario.to_private_dict(),
                         contact_time=contact,
                         timeline=timeline,
-                        stream=cast(BinaryIO, process.stdin),
+                        stream=stream,
                         panel_top=140,
-                    )
-                except BaseException:
-                    process.stdin.close()
-                    process.kill()
-                    process.wait()
-                    raise
-                process.stdin.close()
-                stderr = process.stderr.read().decode(errors="replace") if process.stderr else ""
-                code = process.wait()
-                if code:
-                    raise RuntimeError(
-                        f"contextual recovery suite ffmpeg failed ({code}): {stderr[-2000:]}"
                     )
                 temporary_clips.append(temporary_clip)
                 clips.append(
@@ -506,8 +452,8 @@ def render_g1_contextual_recovery_suite_video(
                         selected_primitive_index=route,
                         exact_fallback_replay=exact_fallback,
                         strict_replay=strict,
-                        baseline_trajectory_hash=_hash_file(baseline_path),
-                        candidate_trajectory_hash=_hash_file(candidate_path),
+                        baseline_trajectory_hash=file_sha256(baseline_path),
+                        candidate_trajectory_hash=file_sha256(candidate_path),
                         backward_reduction=reductions[0],
                         tail_wobble_reduction=reductions[1],
                         tail_joint_jerk_reduction=reductions[2],
@@ -532,8 +478,6 @@ def render_g1_contextual_recovery_suite_video(
                         naturalness_preserved=natural,
                     )
                 )
-        finally:
-            renderer.close()
         concat_file = temporary_root / "clips.txt"
         concat_file.write_text(
             "".join(f"file '{path}'\n" for path in temporary_clips),
@@ -565,21 +509,15 @@ def render_g1_contextual_recovery_suite_video(
                 "contextual recovery suite concatenation failed: "
                 + completed.stderr.decode(errors="replace")[-2000:]
             )
-    finally:
-        shutil.rmtree(temporary_root, ignore_errors=True)
-        if previous_gl is None:
-            os.environ.pop("MUJOCO_GL", None)
-        else:
-            os.environ["MUJOCO_GL"] = previous_gl
 
     total_frames = sum(clip.frame_count for clip in clips)
     manifest = output.with_suffix(".json")
     result = G1ContextualRecoverySuiteVideoResult(
         output_path=str(output),
         manifest_path=str(manifest),
-        video_hash=_hash_file(output),
+        video_hash=file_sha256(output),
         artifact_hash=artifact.artifact_hash,
-        training_report_hash=_hash_file(report_file),
+        training_report_hash=file_sha256(report_file),
         clips=tuple(clips),
         width=1280,
         height=720,
@@ -689,36 +627,7 @@ def _ffmpeg_command(
         f"expansion=none:x={x}:y={y}:fontsize={size}:fontcolor={color}"
         for text, x, y, size, color in labels
     )
-    return [
-        ffmpeg,
-        "-hide_banner",
-        "-loglevel",
-        "error",
-        "-f",
-        "rawvideo",
-        "-pixel_format",
-        "rgb24",
-        "-video_size",
-        "1280x720",
-        "-framerate",
-        str(fps),
-        "-i",
-        "pipe:0",
-        "-vf",
-        ",".join(filters),
-        "-an",
-        "-c:v",
-        "libx264",
-        "-preset",
-        "medium",
-        "-crf",
-        "18",
-        "-pix_fmt",
-        "yuv420p",
-        "-movflags",
-        "+faststart",
-        str(output),
-    ]
+    return _video_command(ffmpeg, output, fps, filters)
 
 
 def _suite_ffmpeg_command(
@@ -778,38 +687,7 @@ def _suite_ffmpeg_command(
         f"expansion=none:x={x}:y={y}:fontsize={size}:fontcolor={color}"
         for text, x, y, size, color in labels
     )
-    return [
-        ffmpeg,
-        "-hide_banner",
-        "-loglevel",
-        "error",
-        "-f",
-        "rawvideo",
-        "-pixel_format",
-        "rgb24",
-        "-video_size",
-        "1280x720",
-        "-framerate",
-        str(fps),
-        "-i",
-        "pipe:0",
-        "-vf",
-        ",".join(filters),
-        "-an",
-        "-c:v",
-        "libx264",
-        "-preset",
-        "medium",
-        "-crf",
-        "18",
-        "-pix_fmt",
-        "yuv420p",
-        str(output),
-    ]
-
-
-def _hash_file(path: Path) -> str:
-    return "sha256:" + hashlib.sha256(path.read_bytes()).hexdigest()
+    return _video_command(ffmpeg, output, fps, filters, faststart=False)
 
 
 __all__ = [

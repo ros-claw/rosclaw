@@ -11,13 +11,16 @@ import math
 import os
 import shutil
 import subprocess
+import tempfile
+from collections.abc import Iterator
+from contextlib import closing, contextmanager, suppress
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, BinaryIO, cast
 
 import numpy as np
 
-from rosclaw.simforge.tasks.g1_goalforge.concepts import hash_bytes
+from rosclaw.simforge.reproducibility import file_sha256
 
 _SCENE_REL = Path("g1_description/scene_with_ball.xml")
 _BASE_VIDEO_SPECS = (
@@ -34,8 +37,6 @@ _EDGE_VIDEO_SPEC = (
     "SHOT 4  OPTIMIZED EDGE ANGLE  SUCCESS",
     "0xFBBF24",
 )
-_RENDER_WIDTH = 640
-_RENDER_HEIGHT = 360
 
 
 @dataclass(frozen=True)
@@ -192,11 +193,7 @@ def render_goalforge_video(
     if manifest.exists():
         raise FileExistsError(f"GoalForge video manifest already exists: {manifest}")
 
-    previous_gl = os.environ.get("MUJOCO_GL")
-    os.environ.setdefault("MUJOCO_GL", "egl")
-    try:
-        import mujoco
-
+    with _mujoco_gl() as mujoco:
         from rosclaw.simforge.backends.unitree_mujoco_backend import qualify_g1_assets
 
         qualification = qualify_g1_assets(asset_root)
@@ -207,14 +204,7 @@ def render_goalforge_video(
             expected_body_hash=qualification.body_hash,
             expected_kick_prior_hash=qualification.kick_prior_hash,
         )
-        model = mujoco.MjModel.from_xml_path(str(scene_path))
-        data = mujoco.MjData(model)
-        renderer = mujoco.Renderer(
-            model,
-            height=_RENDER_HEIGHT,
-            width=_RENDER_WIDTH,
-        )
-        try:
+        with _render_scene(mujoco, asset_root) as (model, renderer):
             timelines = tuple(
                 build_playback_timeline(
                     float(clip.trajectory["time"][-1]),
@@ -232,41 +222,16 @@ def render_goalforge_video(
                 clips=clips,
                 clip_durations=clip_durations,
             )
-            process = subprocess.Popen(
-                command,
-                stdin=subprocess.PIPE,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.PIPE,
-            )
-            if process.stdin is None:
-                raise RuntimeError("ffmpeg raw-video input pipe is unavailable")
-            try:
+            with _encode_frames(command) as stream:
                 _write_video_frames(
                     mujoco=mujoco,
                     model=model,
-                    data=data,
+                    data=mujoco.MjData(model),
                     renderer=renderer,
                     clips=clips,
                     timelines=timelines,
-                    stream=cast(BinaryIO, process.stdin),
+                    stream=stream,
                 )
-            except BaseException:
-                process.stdin.close()
-                process.kill()
-                process.wait()
-                raise
-            process.stdin.close()
-            stderr = process.stderr.read().decode(errors="replace") if process.stderr else ""
-            return_code = process.wait()
-            if return_code != 0:
-                raise RuntimeError(f"ffmpeg video export failed ({return_code}): {stderr[-2000:]}")
-        finally:
-            renderer.close()
-    finally:
-        if previous_gl is None:
-            os.environ.pop("MUJOCO_GL", None)
-        else:
-            os.environ["MUJOCO_GL"] = previous_gl
 
     clip_results: list[GoalForgeVideoClip] = []
     offset = 0.0
@@ -295,8 +260,8 @@ def render_goalforge_video(
     result = GoalForgeVideoResult(
         output_path=output,
         manifest_path=manifest,
-        video_hash=hash_bytes(output.read_bytes()),
-        demo_hash=hash_bytes(demo_file.read_bytes()),
+        video_hash=file_sha256(output),
+        demo_hash=file_sha256(demo_file),
         width=width,
         height=height,
         fps=fps,
@@ -361,18 +326,16 @@ def _load_clips(
         ):
             raise ValueError(f"GoalForge video kick-prior hash mismatch: {key}")
         expected_hashes = {
-            "request_hash": hash_bytes(request_path.read_bytes()),
-            "trajectory_hash": hash_bytes(trajectory_path.read_bytes()),
-            "result_hash": hash_bytes(result_path.read_bytes()),
+            "request_hash": file_sha256(request_path),
+            "trajectory_hash": file_sha256(trajectory_path),
+            "result_hash": file_sha256(result_path),
         }
         for receipt_key, observed_hash in expected_hashes.items():
             if receipt.get(receipt_key) != observed_hash:
                 raise ValueError(f"GoalForge video {receipt_key} mismatch: {key}")
         if recorded_result != result:
             raise ValueError(f"GoalForge video result metadata mismatch: {key}")
-        with np.load(trajectory_path, allow_pickle=False) as trajectory_archive:
-            trajectory = {name: trajectory_archive[name] for name in trajectory_archive.files}
-        _validate_trajectory(trajectory)
+        trajectory = _load_trajectory(trajectory_path)
         clips.append(
             _ClipSource(
                 key=key,
@@ -395,30 +358,128 @@ def _load_clips(
     return tuple(clips)
 
 
+@contextmanager
+def _mujoco_gl() -> Iterator[Any]:
+    """Select the headless default only for this export, including asset qualification."""
+    previous = os.environ.get("MUJOCO_GL")
+    os.environ.setdefault("MUJOCO_GL", "egl")
+    try:
+        import mujoco
+
+        yield mujoco
+    finally:
+        if previous is None:
+            os.environ.pop("MUJOCO_GL", None)
+        else:
+            os.environ["MUJOCO_GL"] = previous
+
+
+@contextmanager
+def _render_scene(mujoco: Any, root: Path, *, height: int = 360) -> Iterator[tuple[Any, Any]]:
+    scene = root.expanduser().resolve() / _SCENE_REL
+    model = mujoco.MjModel.from_xml_path(str(scene))
+    with closing(mujoco.Renderer(model, height=height, width=640)) as renderer:
+        yield model, renderer
+
+
+def _video_command(
+    ffmpeg: str,
+    output: Path,
+    fps: int,
+    filters: list[str],
+    *,
+    size: str = "1280x720",
+    crf: int = 18,
+    faststart: bool = True,
+) -> list[str]:
+    command = [
+        ffmpeg,
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-f",
+        "rawvideo",
+        "-pixel_format",
+        "rgb24",
+        "-video_size",
+        size,
+        "-framerate",
+        str(fps),
+        "-i",
+        "pipe:0",
+        "-vf",
+        ",".join(filters),
+        "-an",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "medium",
+        "-crf",
+        str(crf),
+        "-pix_fmt",
+        "yuv420p",
+    ]
+    if faststart:
+        command.extend(["-movflags", "+faststart"])
+    return [*command, str(output)]
+
+
+@contextmanager
+def _encode_frames(command: list[str]) -> Iterator[BinaryIO]:
+    """Keep stderr draining even when FFmpeg stops consuming RGB frames."""
+    with (
+        tempfile.TemporaryFile() as errors,
+        subprocess.Popen(
+            command,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.DEVNULL,
+            stderr=errors,
+        ) as process,
+    ):
+        try:
+            if process.stdin is None:
+                raise RuntimeError("ffmpeg raw-video input pipe is unavailable")
+            yield cast(BinaryIO, process.stdin)
+            process.stdin.close()
+        except BaseException:
+            process.kill()
+            if process.stdin is not None:
+                with suppress(BrokenPipeError):
+                    process.stdin.close()
+            raise
+        if code := process.wait():
+            errors.seek(max(0, errors.tell() - 2000))
+            detail = errors.read().decode(errors="replace")
+            raise RuntimeError(f"ffmpeg video export failed ({code}): {detail}")
+
+
+def _load_trajectory(path: Path) -> dict[str, np.ndarray]:
+    with np.load(path, allow_pickle=False) as archive:
+        trajectory = {name: archive[name] for name in archive.files}
+    _validate_trajectory(trajectory)
+    return trajectory
+
+
 def _validate_trajectory(trajectory: dict[str, np.ndarray]) -> None:
-    required_shapes = {
-        "time": (1,),
+    times = np.asarray(trajectory.get("time"))
+    for name, shape in {
+        "time": (),
         "pelvis_pose": (7,),
         "joint_position": (29,),
         "ball_pose": (7,),
-    }
-    lengths = set()
-    for name, trailing_shape in required_shapes.items():
+    }.items():
         value = np.asarray(trajectory.get(name))
-        if value.ndim != len(trailing_shape) + 1 and name != "time":
-            raise ValueError(f"GoalForge trajectory {name} has invalid rank")
-        if name == "time":
-            if value.ndim != 1:
-                raise ValueError("GoalForge trajectory time has invalid rank")
-        elif value.shape[1:] != trailing_shape:
+        if value.ndim != len(shape) + 1 or value.shape[1:] != shape:
             raise ValueError(f"GoalForge trajectory {name} has invalid shape")
-        if not np.all(np.isfinite(value)):
-            raise ValueError(f"GoalForge trajectory {name} contains non-finite values")
-        lengths.add(int(value.shape[0]))
-    if len(lengths) != 1 or next(iter(lengths)) < 2:
-        raise ValueError("GoalForge trajectory channels are not aligned")
-    times = np.asarray(trajectory["time"])
-    if np.any(np.diff(times) <= 0.0):
+        if len(value) != len(times):
+            raise ValueError("GoalForge trajectory channels are not aligned")
+        if value.dtype.kind not in "fiu" or not np.all(np.isfinite(value)):
+            raise ValueError(f"GoalForge trajectory {name} must contain finite real numbers")
+        if name in ("pelvis_pose", "ball_pose"):
+            norms = np.linalg.norm(value[:, 3:].astype(np.float64), axis=1)
+            if np.any(norms <= 1e-12) or not np.all(np.isfinite(norms)):
+                raise ValueError(f"GoalForge trajectory {name} contains an invalid quaternion")
+    if len(times) < 2 or not np.all(times[1:] > times[:-1]):
         raise ValueError("GoalForge trajectory time must be strictly increasing")
 
 
@@ -512,7 +573,6 @@ def _add_target_and_trail(
 
 
 def _append_visual_sphere(
-    *,
     mujoco: Any,
     scene: Any,
     position: np.ndarray,
@@ -569,36 +629,7 @@ def _ffmpeg_command(
             f"enable='between(t,{offset:.6f},{end:.6f})'"
         )
         offset = end
-    return [
-        ffmpeg,
-        "-hide_banner",
-        "-loglevel",
-        "error",
-        "-f",
-        "rawvideo",
-        "-pixel_format",
-        "rgb24",
-        "-video_size",
-        f"{_RENDER_WIDTH}x{_RENDER_HEIGHT}",
-        "-framerate",
-        str(fps),
-        "-i",
-        "pipe:0",
-        "-vf",
-        ",".join(filters),
-        "-an",
-        "-c:v",
-        "libx264",
-        "-preset",
-        "medium",
-        "-crf",
-        "20",
-        "-pix_fmt",
-        "yuv420p",
-        "-movflags",
-        "+faststart",
-        str(output),
-    ]
+    return _video_command(ffmpeg, output, fps, filters, size="640x360", crf=20)
 
 
 def _read_object(path: Path) -> dict[str, Any]:

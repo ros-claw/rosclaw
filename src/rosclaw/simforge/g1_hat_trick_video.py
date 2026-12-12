@@ -2,21 +2,28 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
-import os
 import shutil
-import subprocess
 import tempfile
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any, BinaryIO, cast
+from typing import Any, BinaryIO
 
 import numpy as np
 
-_SCENE_REL = Path("g1_description/scene_with_ball.xml")
-_RENDER_WIDTH = 640
-_RENDER_HEIGHT = 360
+from rosclaw.simforge.g1_video import (
+    _append_visual_sphere as _append_sphere,
+)
+from rosclaw.simforge.g1_video import (
+    _encode_frames,
+    _mujoco_gl,
+    _render_scene,
+    _video_command,
+)
+from rosclaw.simforge.g1_video import (
+    _load_trajectory as _load_trajectory,
+)
+from rosclaw.simforge.reproducibility import file_sha256
 
 
 @dataclass(frozen=True)
@@ -109,71 +116,40 @@ def render_goalforge_hat_trick_video(
         raise ValueError("Hat Trick video requires a passing evidence report")
     sources = _load_sources(report, checkout)
     output.parent.mkdir(parents=True, exist_ok=True)
-    previous_gl = os.environ.get("MUJOCO_GL")
-    os.environ.setdefault("MUJOCO_GL", "egl")
     timelines = tuple(_timeline(source, fps=fps) for source in sources)
     durations = tuple(len(timeline) / fps for timeline in timelines)
-    try:
-        import mujoco
-
+    with _mujoco_gl() as mujoco:
         from rosclaw.simforge.backends.unitree_mujoco_backend import qualify_g1_assets
 
         qualification = qualify_g1_assets(asset_root)
         qualification.require_eligible()
         if qualification.body_hash != report["body_hash"]:
             raise ValueError("Hat Trick video Body hash does not match evidence")
-        scene = asset_root.expanduser().resolve() / _SCENE_REL
-        model = mujoco.MjModel.from_xml_path(str(scene))
-        data = mujoco.MjData(model)
-        comparison_data = mujoco.MjData(model)
-        renderer = mujoco.Renderer(model, height=_RENDER_HEIGHT, width=_RENDER_WIDTH)
-        try:
-            with tempfile.TemporaryDirectory(prefix="rosclaw-hat-trick-drawtext-") as text_root:
-                metric_files = _write_metric_text_files(Path(text_root), sources)
-                process = subprocess.Popen(
-                    _ffmpeg_command(
-                        ffmpeg=ffmpeg,
-                        output=output,
-                        fps=fps,
-                        sources=sources,
-                        durations=durations,
-                        metric_files=metric_files,
-                    ),
-                    stdin=subprocess.PIPE,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.PIPE,
+        with (
+            _render_scene(mujoco, asset_root) as (model, renderer),
+            tempfile.TemporaryDirectory(prefix="rosclaw-hat-trick-drawtext-") as text_root,
+        ):
+            metric_files = _write_metric_text_files(Path(text_root), sources)
+            with _encode_frames(
+                _ffmpeg_command(
+                    ffmpeg=ffmpeg,
+                    output=output,
+                    fps=fps,
+                    sources=sources,
+                    durations=durations,
+                    metric_files=metric_files,
+                ),
+            ) as stream:
+                _write_frames(
+                    mujoco=mujoco,
+                    model=model,
+                    data=mujoco.MjData(model),
+                    comparison_data=mujoco.MjData(model),
+                    renderer=renderer,
+                    sources=sources,
+                    timelines=timelines,
+                    stream=stream,
                 )
-                if process.stdin is None:
-                    raise RuntimeError("ffmpeg raw-video pipe is unavailable")
-                try:
-                    _write_frames(
-                        mujoco=mujoco,
-                        model=model,
-                        data=data,
-                        comparison_data=comparison_data,
-                        renderer=renderer,
-                        sources=sources,
-                        timelines=timelines,
-                        stream=cast(BinaryIO, process.stdin),
-                    )
-                except BaseException:
-                    process.stdin.close()
-                    process.kill()
-                    process.wait()
-                    raise
-                process.stdin.close()
-                stderr = process.stderr.read().decode(errors="replace") if process.stderr else ""
-                code = process.wait()
-                if code:
-                    raise RuntimeError(f"Hat Trick ffmpeg failed ({code}): {stderr[-2000:]}")
-        finally:
-            renderer.close()
-    finally:
-        if previous_gl is None:
-            os.environ.pop("MUJOCO_GL", None)
-        else:
-            os.environ["MUJOCO_GL"] = previous_gl
-
     clips = []
     offset = 0.0
     for source, timeline, duration in zip(sources, timelines, durations, strict=True):
@@ -229,8 +205,8 @@ def render_goalforge_hat_trick_video(
     result = HatTrickVideoResult(
         output_path=str(output),
         manifest_path=str(manifest),
-        video_hash=_hash_file(output),
-        evidence_report_hash=_hash_file(evidence_file),
+        video_hash=file_sha256(output),
+        evidence_report_hash=file_sha256(evidence_file),
         width=1280,
         height=720,
         fps=fps,
@@ -253,7 +229,7 @@ def _load_sources(report: dict[str, Any], checkout: Path) -> tuple[_Source, ...]
         path = Path(str(shot["trajectory_path"])).expanduser().resolve()
         if checkout == path or checkout in path.parents:
             raise ValueError("Hat Trick source trajectory must be outside the checkout")
-        if _hash_file(path) != shot["trajectory_hash"]:
+        if file_sha256(path) != shot["trajectory_hash"]:
             raise ValueError("Hat Trick trajectory hash mismatch")
         trajectory = _load_trajectory(path)
         comparison = None
@@ -271,7 +247,7 @@ def _load_sources(report: dict[str, Any], checkout: Path) -> tuple[_Source, ...]
             resolved = Path(str(comparison_path)).expanduser().resolve()
             if checkout == resolved or checkout in resolved.parents:
                 raise ValueError("Hat Trick comparison trajectory must be outside the checkout")
-            if _hash_file(resolved) != comparison_hash:
+            if file_sha256(resolved) != comparison_hash:
                 raise ValueError("Hat Trick comparison trajectory hash mismatch")
             comparison = _load_trajectory(resolved)
         result.append(
@@ -291,30 +267,6 @@ def _load_sources(report: dict[str, Any], checkout: Path) -> tuple[_Source, ...]
             )
         )
     return tuple(result)
-
-
-def _load_trajectory(path: Path) -> dict[str, np.ndarray]:
-    with np.load(path, allow_pickle=False) as archive:
-        value = {name: archive[name] for name in archive.files}
-    for name, shape in {
-        "time": (),
-        "pelvis_pose": (7,),
-        "joint_position": (29,),
-        "ball_pose": (7,),
-    }.items():
-        array = np.asarray(value.get(name))
-        if array.ndim != len(shape) + 1 or array.shape[1:] != shape:
-            raise ValueError(f"Hat Trick trajectory {name} has invalid shape")
-        if not np.all(np.isfinite(array)):
-            raise ValueError(f"Hat Trick trajectory {name} is non-finite")
-    time = np.asarray(value["time"], dtype=np.float64)
-    if len(time) < 2 or not np.all(np.diff(time) > 0.0):
-        raise ValueError("Hat Trick trajectory time must be strictly increasing")
-    for name in ("pelvis_pose", "ball_pose"):
-        quaternion_norm = np.linalg.norm(np.asarray(value[name])[:, 3:], axis=1)
-        if np.any(quaternion_norm <= 1e-12):
-            raise ValueError(f"Hat Trick trajectory {name} contains a zero quaternion")
-    return value
 
 
 def _timeline(source: _Source, *, fps: int) -> tuple[float, ...]:
@@ -584,26 +536,6 @@ def _add_targets_and_trail(
         )
 
 
-def _append_sphere(
-    mujoco: Any,
-    scene: Any,
-    position: np.ndarray,
-    radius: float,
-    rgba: tuple[float, float, float, float],
-) -> None:
-    if scene.ngeom >= scene.maxgeom:
-        return
-    mujoco.mjv_initGeom(
-        scene.geoms[scene.ngeom],
-        mujoco.mjtGeom.mjGEOM_SPHERE,
-        np.asarray((radius,) * 3, dtype=np.float64),
-        position,
-        np.eye(3, dtype=np.float64).reshape(-1),
-        np.asarray(rgba, dtype=np.float32),
-    )
-    scene.ngeom += 1
-
-
 def _ffmpeg_command(
     *,
     ffmpeg: str,
@@ -653,36 +585,7 @@ def _ffmpeg_command(
                 )
             )
         offset = end
-    return [
-        ffmpeg,
-        "-hide_banner",
-        "-loglevel",
-        "error",
-        "-f",
-        "rawvideo",
-        "-pixel_format",
-        "rgb24",
-        "-video_size",
-        "1280x720",
-        "-framerate",
-        str(fps),
-        "-i",
-        "pipe:0",
-        "-vf",
-        ",".join(filters),
-        "-an",
-        "-c:v",
-        "libx264",
-        "-preset",
-        "medium",
-        "-crf",
-        "18",
-        "-pix_fmt",
-        "yuv420p",
-        "-movflags",
-        "+faststart",
-        str(output),
-    ]
+    return _video_command(ffmpeg, output, fps, filters)
 
 
 def _write_metric_text_files(root: Path, sources: tuple[_Source, ...]) -> tuple[Path, ...]:
@@ -734,10 +637,6 @@ def _escape_filtergraph_option(value: str) -> str:
         return "".join(("\\" + char) if char in special else char for char in text)
 
     return escape_level(escape_level(value, "\\':"), "\\'[],;")
-
-
-def _hash_file(path: Path) -> str:
-    return "sha256:" + hashlib.sha256(path.read_bytes()).hexdigest()
 
 
 __all__ = [
