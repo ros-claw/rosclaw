@@ -445,6 +445,8 @@ class RobotRegistry:
     def _profile_aliases() -> dict[str, str]:
         """User-facing aliases -> canonical registry IDs."""
         return {
+            "sim_ur5e": "ur5e",
+            "universal_robots_ur5e": "ur5e",
             "unitree-g1": "g1",
             "unitree-go2": "unitree_go2",
             "franka-panda": "franka_panda",
@@ -481,6 +483,11 @@ class RobotRegistry:
                 # Also register under the module-level alias name for convenience.
                 builtins[attr_name[:-8].lower()] = profile
         return builtins
+
+    def zoo_id(self, robot_id: str) -> str | None:
+        """Resolve only known directory names. Pack instance IDs need not be zoo IDs."""
+        canonical = self._canonical_id(robot_id)
+        return canonical if canonical in self.loader.list_robots() else None
 
     def install(self, robot_id: str) -> RobotCompleteProfile:
         """Load and register a robot profile."""

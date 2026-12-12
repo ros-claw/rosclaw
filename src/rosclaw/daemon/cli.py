@@ -24,10 +24,12 @@ def build_daemon_runtime(robot_id: str) -> Any:
     """Build the control-plane Runtime without asynchronous knowledge services."""
 
     from rosclaw.core.runtime import Runtime, RuntimeConfig
+    from rosclaw.runtime.eurdf_loader import RobotRegistry
 
     runtime = Runtime(
         RuntimeConfig(
             robot_id=robot_id,
+            default_eurdf_robot=RobotRegistry().zoo_id(robot_id),
             enable_memory=False,
             enable_practice=False,
             enable_swarm=False,

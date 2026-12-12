@@ -66,7 +66,7 @@ class RuntimeConfig:
     robot_id: str = "rosclaw_default"
     robot_model_path: str | None = None
     robot_zoo_path: str | None = None
-    default_eurdf_robot: str = "ur5e"
+    default_eurdf_robot: str | None = "ur5e"
     enable_firewall: bool = True
     enable_memory: bool = True
     enable_practice: bool = True
@@ -2190,17 +2190,18 @@ class Runtime(LifecycleMixin):
 
             loader = EURDFLoader(self.config.robot_zoo_path)
             robot_id = self.config.default_eurdf_robot
+            if robot_id is None:
+                return
             self._robot_profile = loader.load(robot_id)
             robot_dir = loader.zoo_path / robot_id
             # EURDFParser expects XML (URDF/MJCF), not YAML
             xml_path = robot_dir / "robot.urdf"
             mjcf_path = robot_dir / "robot.mjcf.xml"
-            from rosclaw.e_urdf.parser import EURDFParser
+            model_path = xml_path if xml_path.exists() else mjcf_path
+            if model_path.exists():
+                from rosclaw.e_urdf.parser import EURDFParser
 
-            if xml_path.exists():
-                self._e_urdf = EURDFParser(str(xml_path))
-            elif mjcf_path.exists():
-                self._e_urdf = EURDFParser(str(mjcf_path))
+                self._e_urdf = EURDFParser(str(model_path))
             self.event_bus.publish(
                 Event(
                     topic="rosclaw.runtime.robot_loaded",

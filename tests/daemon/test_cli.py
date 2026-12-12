@@ -424,3 +424,43 @@ def test_daemon_startup_failure_stops_an_already_initialized_runtime(
         )
 
     assert calls == ["emergency_stop", "stop"]
+
+
+@pytest.mark.parametrize(
+    ("robot_id", "expected_profile"),
+    [
+        ("limo", "limo"),
+        ("sim_ur5e", "universal_robots_ur5e"),
+        ("unitree-go2", "unitree_go2"),
+        ("isolated-fixture", None),
+    ],
+)
+def test_daemon_grounds_only_the_selected_body(tmp_path, monkeypatch, robot_id, expected_profile):
+    monkeypatch.setenv("ROSCLAW_HOME", str(tmp_path))
+    runtime = daemon_cli.build_daemon_runtime(robot_id)
+    try:
+        assert runtime.config.robot_id == robot_id
+        assert getattr(runtime._robot_profile, "robot_id", None) == expected_profile
+        if expected_profile in (None, "limo"):
+            assert runtime._e_urdf is None
+    finally:
+        runtime.stop()
+
+
+def test_yaml_only_daemon_does_not_import_geometry_parser(tmp_path):
+    script = """
+import sys
+from rosclaw.daemon.cli import build_daemon_runtime
+runtime = build_daemon_runtime("limo")
+try:
+    assert "rosclaw.e_urdf.parser" not in sys.modules
+    assert runtime._robot_profile.robot_id == "limo"
+finally:
+    runtime.stop()
+"""
+    subprocess.run(
+        [sys.executable, "-c", script],
+        check=True,
+        env={**os.environ, "ROSCLAW_HOME": str(tmp_path)},
+        timeout=20,
+    )
