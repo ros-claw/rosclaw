@@ -1,107 +1,46 @@
-#!/usr/bin/env python3
-"""
-Legacy Minimal MCP server compatibility API.
-
-This server provides MCP tools for ROSClaw system operations without
-dependency on ROS2 or real hardware. It wraps MCPHub and exposes:
-- Robot discovery and state
-- Sandbox task execution
-- Practice/Memory queries
-- Forge asset compilation
-
-The module launcher delegates to the canonical ROSClaw MCP server.
-"""
+"""Python compatibility helpers. Every stdio launcher uses the harness server."""
 
 from __future__ import annotations
 
-import json
-import sys
+import os
+from functools import cached_property
 
-from mcp.server import NotificationOptions, Server
-from mcp.server.models import InitializationOptions
-from mcp.server.stdio import stdio_server
-from mcp.types import TextContent, Tool, ToolAnnotations
+from mcp.types import Tool, ToolAnnotations
 
 from rosclaw import __version__
-from rosclaw.core.event_bus import EventBus
-from rosclaw.knowledge.agent_tools import KnowledgeAgentTools
-from rosclaw.knowledge.facade import KnowledgeFacade
-from rosclaw.knowledge.mcp_tools import KnowledgeMCPTools
-from rosclaw.knowledge.service_manager import KnowledgeServiceConfig, KnowledgeServiceManager
-from rosclaw.mcp.legacy_hub import MCPHub
 
 
 class ROSClawMinimalMCPServer:
-    """Lightweight MCP server for ROSClaw system integration."""
+    """Retain legacy in-process diagnostics without registering a second transport."""
 
-    def __init__(self):
-        self.server = Server("rosclaw-minimal")
-        self.event_bus = EventBus()
-        self.hub = MCPHub(event_bus=self.event_bus, robot_id="rosclaw_default")
-        # Redirect hub init prints to stderr so they don't interfere with stdio JSON-RPC
-        old_stdout = sys.stdout
-        sys.stdout = sys.stderr
-        try:
-            self.hub.initialize()
-        finally:
-            sys.stdout = old_stdout
+    @cached_property
+    def server(self):
+        from rosclaw.mcp.server import build_server
 
-        # Construction is non-blocking: service reachability is checked only
-        # by an explicit status/tool call, never while starting the safety MCP.
-        self._knowledge_manager = KnowledgeServiceManager(KnowledgeServiceConfig.from_env())
-        self._knowledge_tools = KnowledgeMCPTools(
-            KnowledgeAgentTools(KnowledgeFacade(self._knowledge_manager, event_bus=self.event_bus))
+        return build_server(
+            transport="stdio",
+            host="127.0.0.1",
+            port=9090,
+            robot_id=os.getenv("ROSCLAW_ROBOT_ID"),
+            profile=os.getenv("ROSCLAW_PROFILE", "default"),
+            project_root=os.getenv("ROSCLAW_PROJECT_ROOT", "."),
+            log_level="INFO",
+            fixture_mode=os.getenv("ROSCLAW_MCP_FIXTURE", "").lower() in {"1", "true", "yes", "on"},
         )
 
-        self._register_handlers()
+    @cached_property
+    def event_bus(self):
+        from rosclaw.core.event_bus import EventBus
 
-    def _register_handlers(self) -> None:
-        @self.server.list_tools()
-        async def list_tools() -> list[Tool]:
-            from rosclaw.agent.tool_catalog import MCP_TOOL_SAFETY_LEVELS
+        return EventBus()
 
-            tools = []
-            for _name, spec in self.hub._tools.items():
-                level = MCP_TOOL_SAFETY_LEVELS.get(spec["name"], "")
-                tools.append(
-                    Tool(
-                        name=spec["name"],
-                        description=spec["description"],
-                        inputSchema=spec["inputSchema"],
-                        annotations=ToolAnnotations(
-                            readOnlyHint=level.startswith(("S0", "S2"))
-                        ),
-                    )
-                )
-            # Add system-level tools
-            tools.extend(self._system_tools())
-            for spec in self._knowledge_tools.specs():
-                tools.append(
-                    Tool(
-                        name=spec["name"],
-                        description=spec["description"],
-                        inputSchema=spec["inputSchema"],
-                        annotations=ToolAnnotations(readOnlyHint=True),
-                    )
-                )
-            return tools
+    @cached_property
+    def hub(self):
+        from rosclaw.mcp.legacy_hub import MCPHub
 
-        @self.server.call_tool()
-        async def call_tool(name: str, arguments: dict) -> list[TextContent]:
-            try:
-                if name.startswith("system."):
-                    result = await self._handle_system_tool(name, arguments)
-                elif name.startswith(("rosclaw_know_", "rosclaw_how_")):
-                    result = await self._knowledge_tools.call(name, arguments)
-                else:
-                    result = await self.hub.handle_tool_call(name, arguments)
-                return [
-                    TextContent(type="text", text=json.dumps(result, ensure_ascii=False, indent=2))
-                ]
-            except Exception as e:
-                return [
-                    TextContent(type="text", text=json.dumps({"error": str(e)}, ensure_ascii=False))
-                ]
+        hub = MCPHub(event_bus=self.event_bus, robot_id="rosclaw_default")
+        hub.initialize()
+        return hub
 
     def _system_tools(self) -> list[Tool]:
         read_only = ToolAnnotations(readOnlyHint=True)
@@ -247,7 +186,7 @@ class ROSClawMinimalMCPServer:
                 "version": __version__,
                 "status": "ready",
                 "modules": {
-                    "mcp_hub": self.hub._server is not None,
+                    "mcp_hub": "hub" in self.__dict__ and self.hub._server is not None,
                     "event_bus": True,
                 },
             }
@@ -479,16 +418,7 @@ class ROSClawMinimalMCPServer:
             return {"status": "error", "error": str(e)}
 
     async def run(self) -> None:
-        async with stdio_server() as (read, write):
-            init_options = InitializationOptions(
-                server_name="rosclaw-minimal",
-                server_version=__version__,
-                capabilities=self.server.get_capabilities(
-                    notification_options=NotificationOptions(),
-                    experimental_capabilities={},
-                ),
-            )
-            await self.server.run(read, write, init_options)
+        await self.server.run_stdio_async()
 
 
 def main() -> int:

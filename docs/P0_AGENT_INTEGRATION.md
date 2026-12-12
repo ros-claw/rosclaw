@@ -170,7 +170,10 @@ The result identifies historical candidate receipts within the selected window.
 ### Migrate a legacy launcher
 
 The `rosclaw-mcp` and `rosclaw-mcp-serve` commands point to the same canonical
-server. `python -m rosclaw.mcp.minimal_server` delegates there too.
+server. Both `python -m rosclaw.mcp.minimal_server` and the Python
+`ROSClawMinimalMCPServer.run()` method use the same stdio harness. Legacy
+Python helper methods remain local. The alternate `system.*` and knowledge
+tool registrations have been retired from this transport.
 `rosclaw-ur5-mcp` and the UR5 MCP module launcher are retired. Bring up the
 approved daemon and Robot Pack for the intended body, then use the canonical
 server. Keep the previously approved equipment address and model

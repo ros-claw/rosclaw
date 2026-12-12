@@ -68,3 +68,35 @@ async def test_audit_log_written(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     assert entry["ok"] is True
     assert stat.S_IMODE(log_dir.stat().st_mode) == 0o700
     assert stat.S_IMODE(audit_file.stat().st_mode) == 0o600
+
+
+async def test_stdio_lifespan_isolates_clients_and_audit_context(tmp_path, monkeypatch):
+    import asyncio
+
+    from rosclaw.mcp.server import build_server
+
+    monkeypatch.setenv("ROSCLAW_HOME", str(tmp_path))
+    barrier = asyncio.Barrier(2)
+
+    async def probe(robot):
+        server = build_server(
+            transport="stdio",
+            host="localhost",
+            port=0,
+            robot_id=robot,
+            profile=None,
+            project_root=str(tmp_path / robot),
+            log_level="ERROR",
+            fixture_mode=True,
+        )
+        low = server._mcp_server
+        async with low.lifespan(low):
+            await barrier.wait()
+            result = await server.call_tool("get_robot_state", {})
+            assert result.structuredContent["data"]["robot_id"] == robot
+            return result.structuredContent["trace_id"], str(tmp_path / robot)
+
+    expected = dict(await asyncio.gather(probe("sim_ur5e"), probe("limo")))
+    audit = tmp_path / "logs/mcp/audit.jsonl"
+    actual = [json.loads(line) for line in audit.read_text().splitlines()]
+    assert {entry["trace_id"]: entry["project_root"] for entry in actual} == expected

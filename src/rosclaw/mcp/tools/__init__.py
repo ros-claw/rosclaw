@@ -10,6 +10,8 @@ import os
 import time
 import uuid
 from collections.abc import Callable
+from contextvars import ContextVar
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Annotated, Any
 
@@ -32,19 +34,23 @@ from rosclaw.mcp.schemas.common import MCPError, make_error, make_response
 
 ToolFunc = Callable[..., Any]
 
-# Populated by the server after building the RuntimeClient.
-_CLIENT: RuntimeClient | None = None
 
-# Populated by the server so audit logs can include project/runtime context.
-_PROJECT_ROOT: str | None = None
-_RUNTIME_PROFILE: str = "default"
-_AGENT_CLIENT: str = "claude-code"
+@dataclass(frozen=True)
+class ToolSession:
+    client: RuntimeClient | None = None
+    project_root: str = ""
+    runtime_profile: str = "default"
+    agent_client: str = "claude-code"
 
 
-def set_client(client: RuntimeClient) -> None:
-    """Inject the shared RuntimeClient before serving requests."""
-    global _CLIENT
-    _CLIENT = client
+# Child tasks inherit only the serving transport's client and audit labels.
+_EMPTY_SESSION = ToolSession()
+tool_session: ContextVar[ToolSession] = ContextVar("tool_session", default=_EMPTY_SESSION)
+
+
+def set_client(client: RuntimeClient | None) -> None:
+    """Inject a client for direct Python callers in this context."""
+    tool_session.set(replace(tool_session.get(), client=client))
 
 
 def set_context(
@@ -53,20 +59,22 @@ def set_context(
     runtime_profile: str | None = None,
     agent_client: str | None = None,
 ) -> None:
-    """Inject server-level context used for audit logging."""
-    global _PROJECT_ROOT, _RUNTIME_PROFILE, _AGENT_CLIENT
-    if project_root is not None:
-        _PROJECT_ROOT = project_root
-    if runtime_profile is not None:
-        _RUNTIME_PROFILE = runtime_profile
-    if agent_client is not None:
-        _AGENT_CLIENT = agent_client
+    current = tool_session.get()
+    tool_session.set(
+        ToolSession(
+            current.client,
+            current.project_root if project_root is None else project_root,
+            current.runtime_profile if runtime_profile is None else runtime_profile,
+            current.agent_client if agent_client is None else agent_client,
+        )
+    )
 
 
 def _client() -> RuntimeClient:
-    if _CLIENT is None:
+    client = tool_session.get().client
+    if client is None:
         raise MCPError("CLIENT_NOT_INITIALIZED", "RuntimeClient has not been set for MCP tools.")
-    return _CLIENT
+    return client
 
 
 def _redact_for_audit(arguments: dict[str, Any]) -> dict[str, Any]:
@@ -137,9 +145,9 @@ def _audit(
             {
                 "trace_id": trace_id,
                 "timestamp": make_response({})["timestamp"],
-                "agent_client": _AGENT_CLIENT,
-                "project_root": _PROJECT_ROOT or "",
-                "runtime_profile": _RUNTIME_PROFILE,
+                "agent_client": tool_session.get().agent_client,
+                "project_root": tool_session.get().project_root,
+                "runtime_profile": tool_session.get().runtime_profile,
                 "tool": tool,
                 "input_redacted": _redact_for_audit(arguments),
                 "ok": response.get("ok", False),
@@ -186,15 +194,19 @@ def _tool_wrapper(name: str, coro_factory: Callable[..., Any]) -> ToolFunc:
         started = time.perf_counter()
         try:
             data = await coro_factory(*args, **kwargs)
-            envelope = make_response(data, trace_id=trace_id, runtime_profile=_RUNTIME_PROFILE)
+            envelope = make_response(
+                data, trace_id=trace_id, runtime_profile=tool_session.get().runtime_profile
+            )
         except MCPError as exc:
-            envelope = exc.to_envelope(trace_id=trace_id, runtime_profile=_RUNTIME_PROFILE)
+            envelope = exc.to_envelope(
+                trace_id=trace_id, runtime_profile=tool_session.get().runtime_profile
+            )
         except Exception as exc:  # noqa: BLE001
             envelope = make_error(
                 "RUNTIME_ERROR",
                 f"{name} failed: {exc}",
                 trace_id=trace_id,
-                runtime_profile=_RUNTIME_PROFILE,
+                runtime_profile=tool_session.get().runtime_profile,
             )
         latency_ms = (time.perf_counter() - started) * 1000
         _audit(trace_id, name, kwargs, envelope, latency_ms)
@@ -556,7 +568,7 @@ async def run_product_demo(
             tolerance_m=tolerance_m,
             seed=seed,
             actor_id="rosclaw-mcp",
-            agent_framework=_AGENT_CLIENT,
+            agent_framework=tool_session.get().agent_client,
         )
     except DemoNotFoundError as exc:
         raise MCPError("DEMO_NOT_FOUND", str(exc)) from exc

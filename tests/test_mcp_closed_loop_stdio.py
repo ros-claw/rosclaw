@@ -63,3 +63,21 @@ async def test_mcp_launchers_serve_the_same_robot_tools(tmp_path):
             assert payload["usable_for_real_execution"] is False
 
     assert observed[0] == observed[1]
+
+
+async def test_minimal_python_run_is_a_canonical_stdio_alias(tmp_path, monkeypatch):
+    from unittest.mock import AsyncMock, Mock
+
+    from rosclaw.agent.tool_catalog import HARNESS_TOOL_NAMES
+    from rosclaw.mcp.minimal_server import ROSClawMinimalMCPServer
+
+    monkeypatch.setenv("ROSCLAW_HOME", str(tmp_path))
+    monkeypatch.setattr(
+        "rosclaw.mcp.legacy_hub.MCPHub.initialize", Mock(side_effect=AssertionError)
+    )
+    legacy = ROSClawMinimalMCPServer()
+    assert tuple(tool.name for tool in await legacy.server.list_tools()) == HARNESS_TOOL_NAMES
+    run = AsyncMock()
+    monkeypatch.setattr(legacy.server, "run_stdio_async", run)
+    await legacy.run()
+    run.assert_awaited_once()

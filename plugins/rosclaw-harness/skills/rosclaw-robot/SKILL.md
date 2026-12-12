@@ -1,11 +1,11 @@
 ---
 name: rosclaw-robot
-description: Observe, request, cancel, and verify robot tasks through the ROSClaw MCP harness. Use when the user asks to operate a ROSClaw-managed robot or to recover the result of an earlier action.
+description: Check ROSClaw runtime readiness by reading the MCP resource rosclaw://daemon/status on server rosclaw. Observe robots, request and cancel tasks, and verify or recover action results.
 ---
 
 ## Start with observations
 
-For runtime readiness, use `get_runtime_status` or read `rosclaw://daemon/status`. Report the daemon instance and any blockers. REAL work requires an ARMED daemon, privilege separation, an intact writable ledger, no recovery requirement and no latched stop. These checks alone grant no permission. If the daemon is unavailable, report its error and stop.
+For runtime readiness, use `get_runtime_status` or read `rosclaw://daemon/status`. Report the daemon instance, supervision state and the observed values of fields named in `daemon_blockers`. An empty list still requires fresh capability and operator checks. The observation always has `usable_for_real_execution=false` because it cannot authorize motion. REAL work requires an ARMED daemon, privilege separation, an intact writable ledger, no recovery requirement and no latched stop. These checks alone grant no permission. If the daemon is unavailable, report its error and stop.
 
 Use `get_robot_state` and `list_body_capabilities` for the selected robot. Check frame, readiness, and the advertised action contract before preparing a target. Use the catalog's `robot_id` and `body.body_snapshot_hash` for the action. A state error or unavailable capability is a reason to diagnose the connection before submitting motion.
 

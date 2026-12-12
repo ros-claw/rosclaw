@@ -180,3 +180,47 @@ async def test_fixture_never_claims_successful_compilation_or_audit(client):
     client.fixture_mode = True
     assert (await client.sim_load_model("fixture"))["compiled"] is False
     assert (await client.sim_audit("fixture"))["status"] == "UNSUPPORTED"
+
+
+async def test_status_reports_missing_daemon_prerequisites_without_claiming_authority(tmp_path):
+    daemon = Mock()
+    client = RuntimeClient(
+        project_root=tmp_path,
+        robot_id="sim_ur5e",
+        runtime_profile={},
+        daemon_client=daemon,
+        tool_profile="harness",
+    )
+    status = {
+        "southbound_owner": "rosclawd",
+        "daemon_instance_id": "daemon1",
+        "running": True,
+        "privilege_separated": True,
+        "process_separated": True,
+        "supervision_state": "ARMED",
+        "emergency_stop_latched": False,
+        "ledger": {"integrity_verified": True, "write_failed": False},
+        "recovery": {"required": False},
+    }
+    daemon.get_runtime_status.return_value = status
+    result = await client.get_runtime_status()
+    assert result["daemon_blockers"] == []
+    assert result["usable_for_real_execution"] is False
+    status.update(
+        ledger=None,
+        recovery={},
+        running=1,
+        privilege_separated=False,
+        supervision_state="DISARMED",
+        emergency_stop_latched=True,
+    )
+    blocked = await client.get_runtime_status()
+    assert set(blocked["daemon_blockers"]) == {
+        "running",
+        "privilege_separated",
+        "supervision_state",
+        "ledger.integrity_verified",
+        "ledger.write_failed",
+        "recovery.required",
+        "emergency_stop_latched",
+    }

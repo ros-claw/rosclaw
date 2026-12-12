@@ -744,10 +744,24 @@ class RuntimeClient:
                 "hardware_actions_executed",
             )
             ledger = result.get("ledger") or {}
+            recovery = result.get("recovery") or {}
+            # Report unmet prerequisites only. A complete observation never grants permission.
+            checks = {
+                "running": result.get("running") is True,
+                "supervision_state": result.get("supervision_state") == "ARMED",
+                "process_separated": result.get("process_separated") is True,
+                "privilege_separated": result.get("privilege_separated") is True,
+                "emergency_stop_latched": result.get("emergency_stop_latched") is False,
+                "ledger.integrity_verified": ledger.get("integrity_verified") is True,
+                "ledger.write_failed": ledger.get("write_failed") is False,
+                "recovery.required": recovery.get("required") is False,
+            }
             result = {
                 **{key: result.get(key) for key in fields},
                 "ledger": {key: ledger.get(key) for key in ("integrity_verified", "write_failed")},
-                "recovery": {"required": (result.get("recovery") or {}).get("required")},
+                "recovery": {"required": recovery.get("required")},
+                "daemon_blockers": [field for field, satisfied in checks.items() if not satisfied],
+                "scope": "Daemon prerequisites only. This observation never authorizes an action.",
             }
         return {
             **result,

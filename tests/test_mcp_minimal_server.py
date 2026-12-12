@@ -1,91 +1,12 @@
 """Tests for mcp.minimal_server — ROSClawMinimalMCPServer."""
 
-import sys
 from unittest.mock import MagicMock, patch
 
 import pytest
 
 
-class FakeMCPHub:
-    """Fake MCPHub for testing without real MCP library."""
-
-    def __init__(self, *args, **kwargs):
-        self._tools = {}
-        self._server = None
-
-    def initialize(self):
-        self._tools = {
-            "get_robot_state": {
-                "name": "get_robot_state",
-                "description": "Get robot state",
-                "inputSchema": {"type": "object", "properties": {}},
-            },
-            "move_joints": {
-                "name": "move_joints",
-                "description": "Move joints",
-                "inputSchema": {
-                    "type": "object",
-                    "properties": {"joint_positions": {"type": "array"}},
-                    "required": ["joint_positions"],
-                },
-            },
-        }
-
-    def stop(self):
-        pass
-
-    async def handle_tool_call(self, name, arguments):
-        return {"status": "ok", "tool": name}
-
-
-class FakeTool:
-    def __init__(self, **kwargs):
-        for k, v in kwargs.items():
-            setattr(self, k, v)
-
-
-class FakeTextContent:
-    def __init__(self, text):
-        self.type = "text"
-        self.text = text
-
-
-def _mock_mcp_modules():
-    """Create mock MCP module hierarchy."""
-    mcp = MagicMock()
-    mcp.server = MagicMock()
-    mcp.server.Server = MagicMock()
-    mcp.server.models = MagicMock()
-    mcp.server.stdio = MagicMock()
-    mcp.server.stdio.stdio_server = MagicMock()
-    mcp.types = MagicMock()
-    mcp.types.TextContent = FakeTextContent
-    mcp.types.Tool = FakeTool
-    return mcp
-
-
-@pytest.fixture
-def mock_mcp():
-    """Mock MCP library imports."""
-    mcp = _mock_mcp_modules()
-    with (
-        patch.dict(
-            sys.modules,
-            {
-                "mcp": mcp,
-                "mcp.server": mcp.server,
-                "mcp.server.models": mcp.server.models,
-                "mcp.server.stdio": mcp.server.stdio,
-                "mcp.types": mcp.types,
-            },
-        ),
-        patch("rosclaw.mcp.legacy_hub.MCPHub", FakeMCPHub),
-    ):
-        yield mcp
-
-
 class TestMinimalServerInit:
-    def test_init(self, mock_mcp):
+    def test_init(self):
         from rosclaw.mcp.minimal_server import ROSClawMinimalMCPServer
 
         server = ROSClawMinimalMCPServer()
@@ -93,7 +14,7 @@ class TestMinimalServerInit:
         assert server.event_bus is not None
         assert server.hub is not None
 
-    def test_system_tools(self, mock_mcp):
+    def test_system_tools(self):
         from rosclaw.mcp.minimal_server import ROSClawMinimalMCPServer
 
         server = ROSClawMinimalMCPServer()
@@ -111,7 +32,7 @@ class TestMinimalServerInit:
 
 class TestSystemToolHandlers:
     @pytest.mark.asyncio
-    async def test_get_version(self, mock_mcp):
+    async def test_get_version(self):
         from rosclaw.mcp.minimal_server import ROSClawMinimalMCPServer
 
         server = ROSClawMinimalMCPServer()
@@ -123,7 +44,7 @@ class TestSystemToolHandlers:
         assert result["status"] == "ready"
 
     @pytest.mark.asyncio
-    async def test_list_robots(self, mock_mcp):
+    async def test_list_robots(self):
         from rosclaw.mcp.minimal_server import ROSClawMinimalMCPServer
 
         server = ROSClawMinimalMCPServer()
@@ -134,7 +55,7 @@ class TestSystemToolHandlers:
             assert result["count"] == 2
 
     @pytest.mark.asyncio
-    async def test_list_robots_error(self, mock_mcp):
+    async def test_list_robots_error(self):
         from rosclaw.mcp.minimal_server import ROSClawMinimalMCPServer
 
         server = ROSClawMinimalMCPServer()
@@ -144,7 +65,7 @@ class TestSystemToolHandlers:
             assert "error" in result
 
     @pytest.mark.asyncio
-    async def test_list_providers(self, mock_mcp):
+    async def test_list_providers(self):
         from rosclaw.mcp.minimal_server import ROSClawMinimalMCPServer
 
         server = ROSClawMinimalMCPServer()
@@ -154,7 +75,7 @@ class TestSystemToolHandlers:
             assert result["count"] == 1
 
     @pytest.mark.asyncio
-    async def test_list_providers_error(self, mock_mcp):
+    async def test_list_providers_error(self):
         from rosclaw.mcp.minimal_server import ROSClawMinimalMCPServer
 
         server = ROSClawMinimalMCPServer()
@@ -166,7 +87,7 @@ class TestSystemToolHandlers:
             assert "error" in result
 
     @pytest.mark.asyncio
-    async def test_unknown_system_tool(self, mock_mcp):
+    async def test_unknown_system_tool(self):
         from rosclaw.mcp.minimal_server import ROSClawMinimalMCPServer
 
         server = ROSClawMinimalMCPServer()
@@ -176,7 +97,7 @@ class TestSystemToolHandlers:
 
 class TestRunSandboxTask:
     @pytest.mark.asyncio
-    async def test_sandbox_blocked(self, mock_mcp):
+    async def test_sandbox_blocked(self):
         from rosclaw.mcp.minimal_server import ROSClawMinimalMCPServer
 
         server = ROSClawMinimalMCPServer()
@@ -199,7 +120,7 @@ class TestRunSandboxTask:
             assert result["risk_score"] == 0.8
 
     @pytest.mark.asyncio
-    async def test_sandbox_pid_move(self, mock_mcp):
+    async def test_sandbox_pid_move(self):
         from rosclaw.mcp.minimal_server import ROSClawMinimalMCPServer
 
         server = ROSClawMinimalMCPServer()
@@ -225,7 +146,7 @@ class TestRunSandboxTask:
                 assert result["result"]["final_position"] == 0.5
 
     @pytest.mark.asyncio
-    async def test_sandbox_reach(self, mock_mcp):
+    async def test_sandbox_reach(self):
         from rosclaw.mcp.minimal_server import ROSClawMinimalMCPServer
 
         server = ROSClawMinimalMCPServer()
@@ -248,7 +169,7 @@ class TestRunSandboxTask:
                 assert result["result"]["fixture_condition_met"] is True
 
     @pytest.mark.asyncio
-    async def test_sandbox_g1_walk(self, mock_mcp):
+    async def test_sandbox_g1_walk(self):
         from rosclaw.mcp.minimal_server import ROSClawMinimalMCPServer
 
         server = ROSClawMinimalMCPServer()
@@ -271,7 +192,7 @@ class TestRunSandboxTask:
                 assert result["result"]["distance"] == 5.0
 
     @pytest.mark.asyncio
-    async def test_sandbox_unknown_task(self, mock_mcp):
+    async def test_sandbox_unknown_task(self):
         from rosclaw.mcp.minimal_server import ROSClawMinimalMCPServer
 
         server = ROSClawMinimalMCPServer()
@@ -293,7 +214,7 @@ class TestRunSandboxTask:
                 assert "Deterministic fixture" in result["result"]["message"]
 
     @pytest.mark.asyncio
-    async def test_legacy_sandbox_rejects_non_fixture_world(self, mock_mcp):
+    async def test_legacy_sandbox_rejects_non_fixture_world(self):
         from rosclaw.mcp.minimal_server import ROSClawMinimalMCPServer
 
         server = ROSClawMinimalMCPServer()
@@ -310,7 +231,7 @@ class TestRunSandboxTask:
         assert result["physics_executed"] is False
 
     @pytest.mark.asyncio
-    async def test_sandbox_firewall_error(self, mock_mcp):
+    async def test_sandbox_firewall_error(self):
         from rosclaw.mcp.minimal_server import ROSClawMinimalMCPServer
 
         server = ROSClawMinimalMCPServer()
@@ -331,7 +252,7 @@ class TestRunSandboxTask:
 
 class TestQueryMemory:
     @pytest.mark.asyncio
-    async def test_query_similar(self, mock_mcp):
+    async def test_query_similar(self):
         from rosclaw.mcp.minimal_server import ROSClawMinimalMCPServer
 
         server = ROSClawMinimalMCPServer()
@@ -350,7 +271,7 @@ class TestQueryMemory:
             assert result["count"] == 1
 
     @pytest.mark.asyncio
-    async def test_query_failure(self, mock_mcp):
+    async def test_query_failure(self):
         from rosclaw.mcp.minimal_server import ROSClawMinimalMCPServer
 
         server = ROSClawMinimalMCPServer()
@@ -366,7 +287,7 @@ class TestQueryMemory:
             assert "result" in result
 
     @pytest.mark.asyncio
-    async def test_query_other(self, mock_mcp):
+    async def test_query_other(self):
         from rosclaw.mcp.minimal_server import ROSClawMinimalMCPServer
 
         server = ROSClawMinimalMCPServer()
@@ -382,7 +303,7 @@ class TestQueryMemory:
             assert "statistics" in result
 
     @pytest.mark.asyncio
-    async def test_query_memory_error(self, mock_mcp):
+    async def test_query_memory_error(self):
         from rosclaw.mcp.minimal_server import ROSClawMinimalMCPServer
 
         server = ROSClawMinimalMCPServer()
@@ -393,7 +314,7 @@ class TestQueryMemory:
 
 class TestExplainFailure:
     @pytest.mark.asyncio
-    async def test_explain_found(self, mock_mcp):
+    async def test_explain_found(self):
         from rosclaw.mcp.minimal_server import ROSClawMinimalMCPServer
 
         server = ROSClawMinimalMCPServer()
@@ -409,7 +330,7 @@ class TestExplainFailure:
             assert result["failure_type"] == "collision"
 
     @pytest.mark.asyncio
-    async def test_explain_not_found(self, mock_mcp):
+    async def test_explain_not_found(self):
         from rosclaw.mcp.minimal_server import ROSClawMinimalMCPServer
 
         server = ROSClawMinimalMCPServer()
@@ -419,7 +340,7 @@ class TestExplainFailure:
             assert result["status"] == "not_found"
 
     @pytest.mark.asyncio
-    async def test_explain_error(self, mock_mcp):
+    async def test_explain_error(self):
         from rosclaw.mcp.minimal_server import ROSClawMinimalMCPServer
 
         server = ROSClawMinimalMCPServer()
@@ -430,7 +351,7 @@ class TestExplainFailure:
 
 class TestCompileAssetBundle:
     @pytest.mark.asyncio
-    async def test_compile_success(self, mock_mcp):
+    async def test_compile_success(self):
         from rosclaw.mcp.minimal_server import ROSClawMinimalMCPServer
 
         server = ROSClawMinimalMCPServer()
@@ -454,7 +375,7 @@ class TestCompileAssetBundle:
             assert result["staging_ready"] is True
 
     @pytest.mark.asyncio
-    async def test_compile_error(self, mock_mcp):
+    async def test_compile_error(self):
         from rosclaw.mcp.minimal_server import ROSClawMinimalMCPServer
 
         server = ROSClawMinimalMCPServer()
@@ -472,7 +393,7 @@ class TestCompileAssetBundle:
 
 class TestCallTool:
     @pytest.mark.asyncio
-    async def test_call_system_tool(self, mock_mcp):
+    async def test_call_system_tool(self):
         from rosclaw.mcp.minimal_server import ROSClawMinimalMCPServer
 
         server = ROSClawMinimalMCPServer()
@@ -485,7 +406,7 @@ class TestCallTool:
             assert result["version"] == "1.0.0"
 
     @pytest.mark.asyncio
-    async def test_call_hub_tool(self, mock_mcp):
+    async def test_call_hub_tool(self):
         from rosclaw.mcp.minimal_server import ROSClawMinimalMCPServer
 
         server = ROSClawMinimalMCPServer()

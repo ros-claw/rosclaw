@@ -560,10 +560,6 @@ async def test_harness_physical_query_uses_operator_scope(monkeypatch, tmp_path)
     monkeypatch.setenv("ROSCLAW_HOME", str(tmp_path))
     monkeypatch.setenv("ROSCLAW_MEMORY_SCOPE", "site-a")
     monkeypatch.setenv("ROSCLAW_MEMORY_SEEKDB_URL", "mysql://reader@127.0.0.1:1/history")
-    from rosclaw.mcp import tools
-
-    monkeypatch.setattr(tools, "_CLIENT", None)
-    monkeypatch.setattr(tools, "_PROJECT_ROOT", None)
     set_client(RuntimeClient(project_root=tmp_path, robot_id="limo-a", runtime_profile={}, tool_profile="harness"))
     set_context(project_root=str(tmp_path))
     monkeypatch.setattr(SeekDBSQLStore, "read_receipt_facts", lambda _, filters: facts.read_receipt_facts(filters))

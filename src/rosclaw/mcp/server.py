@@ -73,7 +73,7 @@ def _tool_hints(tool_name: str) -> tuple[ToolAnnotations, dict[str, Any]]:
     )
 
 
-def serve(
+def build_server(
     *,
     transport: str,
     host: str,
@@ -84,17 +84,18 @@ def serve(
     log_level: str,
     fixture_mode: bool = False,
     tool_profile: str = "harness",
-) -> None:
-    """Start a local harness session or serve public product metadata."""
+) -> _RosclawMCP:
+    """Build one transport with its own supervision and audit context."""
     _setup_logging(log_level)
     if tool_profile not in {"compat", "harness"}:
         raise ValueError(f"Unknown MCP tool profile {tool_profile!r}")
     if transport not in {"stdio", "http", "sse"}:
         raise ValueError(f"Unknown MCP transport {transport!r}")
 
-    from rosclaw.mcp.tools import HARNESS_TOOLS, P0_TOOLS, PUBLIC_TOOLS, set_client, set_context
+    from rosclaw.mcp.tools import HARNESS_TOOLS, P0_TOOLS, PUBLIC_TOOLS, ToolSession, tool_session
 
     client = None
+    session = ToolSession(agent_client="public")
     tools = PUBLIC_TOOLS
     if transport == "stdio":
         from rosclaw.agent.detectors import build_project_profile
@@ -111,8 +112,8 @@ def serve(
             supervise_actions=True,
             tool_profile=tool_profile,
         )
-        set_client(client)
-        set_context(
+        session = ToolSession(
+            client=client,
             project_root=str(root),
             runtime_profile=_profile_name(project_profile),
             agent_client=os.environ.get("ROSCLAW_AGENT_CLIENT", "claude-code"),
@@ -122,12 +123,16 @@ def serve(
     async def lifespan(_server: FastMCP):
         from anyio import CancelScope
 
+        token = tool_session.set(session)
         try:
             yield {}
         finally:
-            if client is not None:
-                with CancelScope(shield=True):
-                    await client.aclose()
+            try:
+                if client is not None:
+                    with CancelScope(shield=True):
+                        await client.aclose()
+            finally:
+                tool_session.reset(token)
 
     mcp = _RosclawMCP(
         "rosclaw",
@@ -138,7 +143,7 @@ def serve(
             if client is not None
             else "Public ROSClaw release and demo metadata. Robot access uses local stdio."
         ),
-        lifespan=lifespan if client is not None else None,
+        lifespan=lifespan,
         host=host,
         port=port,
         log_level=log_level.upper(),  # type: ignore[arg-type]
@@ -162,6 +167,32 @@ def serve(
 
         register_ros_expert_tools(mcp)
 
+    return mcp
+
+
+def serve(
+    *,
+    transport: str,
+    host: str,
+    port: int,
+    robot_id: str | None,
+    profile: str | None,
+    project_root: str | None,
+    log_level: str,
+    fixture_mode: bool = False,
+    tool_profile: str = "harness",
+) -> None:
+    mcp = build_server(
+        transport=transport,
+        host=host,
+        port=port,
+        robot_id=robot_id,
+        profile=profile,
+        project_root=project_root,
+        log_level=log_level,
+        fixture_mode=fixture_mode,
+        tool_profile=tool_profile,
+    )
     logger.info("Starting ROSClaw MCP server (%s:%s via %s)", host, port, transport)
     # FastMCP.run accepts "stdio", "sse", or "streamable-http"; map the CLI
     # convenience name "http" to the official streamable HTTP transport.

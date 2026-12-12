@@ -49,7 +49,7 @@ async def test_agent_can_run_demo_and_inspect_receipt(
         runtime_profile={},
         tool_profile="compat",
     )
-    monkeypatch.setattr(tools, "_CLIENT", client)
+    tools.set_client(client)
 
     result = _payload(await run_product_demo())
     assert result["ok"] is True
@@ -70,7 +70,7 @@ async def test_agent_can_run_demo_and_inspect_receipt(
 
 
 async def test_receipt_requires_server_client(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(tools, "_CLIENT", None)
+    tools.set_client(None)
 
     result = _payload(await get_execution_receipt())
 
