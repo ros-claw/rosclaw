@@ -846,7 +846,8 @@ def cmd_lerobot_export_dataset(args: argparse.Namespace) -> int:
                 })
             print(json.dumps(payload, indent=2, ensure_ascii=False))
         else:
-            print("[rosclaw-lerobot] Dataset export complete")
+            outcome = "complete" if report.status == "ok" else "failed"
+            print(f"[rosclaw-lerobot] Dataset export {outcome}")
             print(f"  Status:      {report.status}")
             print(f"  Output:      {output_dir}")
             print(f"  Repo ID:     {repo_id}")
@@ -961,7 +962,7 @@ def cmd_lerobot_smoke_dataloader(args: argparse.Namespace) -> int:
                 print(f"    {key}: {shape}")
         if result.error:
             print(f"  Error:         {result.error.get('message', '')}", file=sys.stderr)
-    return 0 if result.dataloader_ok else 1
+    return 0 if response.ok and result.dataloader_ok is True and not result.error else 1
 
 
 _DATASET_COMPATIBILITY_MATRIX = [

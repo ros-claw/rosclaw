@@ -165,6 +165,26 @@ class LeRobotDatasetWorkerRunner:
                             message=f"Worker process exited with code {result.returncode}.",
                             details=result.stderr.strip() or result.stdout.strip(),
                         )
+                validation = response.validation
+                if response.ok and request.op != "inspect_api":
+                    batch = request.op == "smoke_dataloader" or request.validation.dataloader
+                    needs_readback = (
+                        batch or request.validation.load_after_write or request.op == "validate_dataset"
+                    )
+                    if validation.error:
+                        response.error = DatasetWorkerError.from_dict(validation.error)
+                    elif needs_readback and not (validation.load_ok and validation.index_ok):
+                        response.error = DatasetWorkerError(
+                            "dataset_validate_failed", "Missing dataset readback."
+                        )
+                    elif validation.dataloader_ok is not True and (batch or validation.dataloader_ok is not None):
+                        response.error = DatasetWorkerError(
+                            "dataloader_smoke_failed", "Missing DataLoader batch."
+                        )
+                    if response.error:
+                        response.status = "error"
+                if not response.ok and response.error and not validation.error:
+                    validation.error = response.error.to_dict()
                 if response.ok and request.op == "export_dataset":
                     response = self._enforce_profile_completeness(request, response)
                     if not response.ok:
@@ -367,6 +387,9 @@ class LeRobotDatasetWorkerRunner:
         env = os.environ.copy()
         # Dataset writing is always offline in P2.
         env["HF_HUB_OFFLINE"] = "1"
+        # Local Parquet readback takes a cache lock, even offline and with a read-only home.
+        if self._temp_dir is not None:
+            env.setdefault("HF_DATASETS_CACHE", str(self._temp_dir / "datasets"))
         if hf_endpoint:
             env["HF_ENDPOINT"] = hf_endpoint
         # Keep PYTHONPATH minimal to avoid ROS pytest plugins leaking in.

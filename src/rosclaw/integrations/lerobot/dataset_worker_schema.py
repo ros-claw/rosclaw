@@ -296,8 +296,8 @@ class DatasetValidationResult:
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> DatasetValidationResult:
         return cls(
-            load_ok=bool(data.get("load_ok", False)),
-            index_ok=bool(data.get("index_ok", False)),
+            load_ok=data.get("load_ok") is True,
+            index_ok=data.get("index_ok") is True,
             dataloader_ok=data.get("dataloader_ok"),
             num_frames=data.get("num_frames"),
             num_episodes=data.get("num_episodes"),
@@ -460,7 +460,7 @@ class DatasetWorkerResponse:
         error_data = data.get("error")
         return cls(
             schema_version=data.get("schema_version", DATASET_WORKER_SCHEMA_VERSION),
-            status=data.get("status", "ok"),  # type: ignore[arg-type]
+            status=data.get("status", "error"),  # type: ignore[arg-type]
             op=data.get("op", "export_dataset"),  # type: ignore[arg-type]
             output_dir=data.get("output_dir", ""),
             repo_id=data.get("repo_id", ""),

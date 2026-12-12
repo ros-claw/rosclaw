@@ -292,6 +292,15 @@ def get_dataset_export_validation_status(
             "stale_reasons": stale_reasons,
         }
 
+    checks = report.validation
+    if (
+        checks.get("load_ok") is not True
+        or checks.get("index_ok") is not True
+        or (checks.get("dataloader_ok") is not None and checks["dataloader_ok"] is not True)
+        or checks.get("error")
+    ):
+        return {"state": "failed", "message": "Dataset readback was incomplete or failed."}
+
     return {
         "state": "validated",
         "last_output_dir": last_output_dir,

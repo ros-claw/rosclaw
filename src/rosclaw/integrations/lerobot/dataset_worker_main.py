@@ -124,10 +124,8 @@ def main(argv: list[str] | None = None) -> int:
             response = _op_inspect_api(request)
         elif op == "export_dataset":
             response = _op_export_dataset(request)
-        elif op == "validate_dataset":
+        elif op in ("validate_dataset", "smoke_dataloader"):
             response = _op_validate_dataset(request)
-        elif op == "smoke_dataloader":
-            response = _op_smoke_dataloader(request)
         else:
             response = _error_response(
                 op,
@@ -190,7 +188,7 @@ def _error_response(
     }
 
 
-def _ok_response(
+def _dataset_response(
     op: str,
     output_dir: str,
     repo_id: str,
@@ -231,6 +229,8 @@ def _ok_response(
         "missing_feature_groups": missing,
         "profile_satisfied": profile_satisfied and not missing,
     }
+    if validation and validation.get("error"):
+        response.update(status="error", error=validation["error"])
     if api_info is not None:
         response["api_info"] = api_info
     return response
@@ -290,7 +290,7 @@ def _op_inspect_api(request: dict[str, Any]) -> dict[str, Any]:  # noqa: ARG001
     except Exception:  # noqa: BLE001
         pass
 
-    return _ok_response(
+    return _dataset_response(
         "inspect_api",
         output_dir="",
         repo_id="",
@@ -495,7 +495,7 @@ def _op_export_dataset(request: dict[str, Any]) -> dict[str, Any]:
 
     api_info = _api_info_from_dataset_class(LeRobotDataset)
 
-    ok_response = _ok_response(
+    response = _dataset_response(
         "export_dataset",
         output_dir=str(output_root),
         repo_id=repo_id,
@@ -512,8 +512,8 @@ def _op_export_dataset(request: dict[str, Any]) -> dict[str, Any]:
         requested_feature_groups=list(feature_groups),
         warnings=warnings,
     )
-    ok_response["profile"] = profile
-    return ok_response
+    response["profile"] = profile
+    return response
 
 
 def _api_info_from_dataset_class(cls: Any) -> dict[str, Any]:
@@ -875,9 +875,7 @@ def _validate_dataset(
         "batch_shapes": {},
     }
 
-    if not validation_cfg.get("load_after_write", True):
-        result["load_ok"] = True
-        result["index_ok"] = True
+    if validation_cfg.get("load_after_write") is False and not validation_cfg.get("dataloader"):
         result["num_frames"] = expected_frames
         result["num_episodes"] = expected_episodes
         return result
@@ -888,9 +886,9 @@ def _validate_dataset(
         # Force offline load so local-only datasets never try the Hub.
         os.environ["HF_HUB_OFFLINE"] = "1"
         dataset = LeRobotDataset(repo_id, root=str(output_root))
-        result["load_ok"] = True
         result["num_frames"] = len(dataset)
         result["num_episodes"] = int(getattr(dataset, "num_episodes", expected_episodes))
+        result["load_ok"] = True
     except Exception as exc:  # noqa: BLE001
         result["error"] = {
             "code": "dataset_load_failed",
@@ -899,14 +897,20 @@ def _validate_dataset(
         }
         return result
 
-    sample_indices = validation_cfg.get("sample_indices", [0])
-    if not isinstance(sample_indices, list):
-        sample_indices = [0]
+    if (expected_frames and len(dataset) != expected_frames) or (
+        expected_episodes and result["num_episodes"] != expected_episodes
+    ):
+        result["error"] = {
+            "code": "dataset_count_mismatch",
+            "message": f"Expected {expected_frames} frames in {expected_episodes} episodes, "
+            f"read {len(dataset)} frames in {result['num_episodes']} episodes.",
+        }
+        return result
 
     try:
-        for idx in sample_indices:
-            if idx < 0 or idx >= len(dataset):
-                continue
+        for idx in validation_cfg.get("sample_indices") or [0]:
+            if type(idx) is not int or not 0 <= idx < len(dataset):
+                raise IndexError(f"Invalid sample index {idx!r} for {len(dataset)} frames")
             sample = dataset[idx]
             if not result["sample_keys"]:
                 result["sample_keys"] = sorted(str(k) for k in sample)
@@ -924,6 +928,11 @@ def _validate_dataset(
 
     if validation_cfg.get("dataloader"):
         result.update(_run_dataloader_smoke(dataset, validation_cfg))
+        if result["dataloader_ok"] is not True:
+            result["error"] = result.pop("dataloader_error", None) or {
+                "code": "dataloader_smoke_failed",
+                "message": "DataLoader produced no batch.",
+            }
 
     return result
 
@@ -975,23 +984,15 @@ def _collect_file_list(output_root: Path) -> dict[str, Any]:
 # validate_dataset
 # ------------------------------------------------------------------
 def _op_validate_dataset(request: dict[str, Any]) -> dict[str, Any]:
+    op = request["op"]
     output_dir = request.get("output_dir", "")
     repo_id = request.get("repo_id", "")
-    validation_cfg = request.get("validation", {})
-
-    if not output_dir:
-        return _error_response("validate_dataset", "dataset_validate_failed", "output_dir is empty", "")
-    if not repo_id:
-        return _error_response("validate_dataset", "dataset_validate_failed", "repo_id is empty", "")
-
+    validation_cfg = dict(request.get("validation", {}), load_after_write=True)
+    if op == "smoke_dataloader":
+        validation_cfg["dataloader"] = True
     output_root = Path(output_dir)
-    if not output_root.exists():
-        return _error_response(
-            "validate_dataset",
-            "dataset_validate_failed",
-            f"Dataset directory not found: {output_dir}",
-            "",
-        )
+    if not output_dir or not repo_id or not output_root.is_dir():
+        return _error_response(op, "dataset_validate_failed", "Expected a dataset directory and repo ID.")
 
     validate_start = time.perf_counter()
     validation = _validate_dataset(
@@ -1005,73 +1006,13 @@ def _op_validate_dataset(request: dict[str, Any]) -> dict[str, Any]:
 
     files = _collect_file_list(output_root)
 
-    return _ok_response(
-        "validate_dataset",
+    return _dataset_response(
+        op,
         output_dir=str(output_root),
         repo_id=repo_id,
         files=files,
         validation=validation,
         timing={"validate_time_sec": validate_time},
-    )
-
-
-# ------------------------------------------------------------------
-# smoke_dataloader
-# ------------------------------------------------------------------
-def _op_smoke_dataloader(request: dict[str, Any]) -> dict[str, Any]:
-    output_dir = request.get("output_dir", "")
-    repo_id = request.get("repo_id", "")
-    validation_cfg = request.get("validation", {})
-
-    if not output_dir:
-        return _error_response("smoke_dataloader", "dataset_validate_failed", "output_dir is empty", "")
-    if not repo_id:
-        return _error_response("smoke_dataloader", "dataset_validate_failed", "repo_id is empty", "")
-
-    output_root = Path(output_dir)
-    if not output_root.exists():
-        return _error_response(
-            "smoke_dataloader",
-            "dataset_validate_failed",
-            f"Dataset directory not found: {output_dir}",
-            "",
-        )
-
-    try:
-        import os
-
-        from lerobot.datasets.lerobot_dataset import LeRobotDataset
-
-        os.environ["HF_HUB_OFFLINE"] = "1"
-        dataset = LeRobotDataset(repo_id, root=str(output_root))
-    except Exception as exc:  # noqa: BLE001
-        return _error_response(
-            "smoke_dataloader",
-            "dataset_load_failed",
-            f"Failed to load dataset: {exc}",
-            traceback.format_exc(),
-        )
-
-    result = _run_dataloader_smoke(dataset, validation_cfg)
-    validation: dict[str, Any] = {
-        "load_ok": True,
-        "index_ok": True,
-        "dataloader_ok": result.get("dataloader_ok", False),
-        "num_frames": len(dataset),
-        "num_episodes": int(getattr(dataset, "num_episodes", 0)),
-        "sample_keys": [],
-        "sample_image_keys": [],
-        "batch_keys": result.get("batch_keys", []),
-        "batch_shapes": result.get("batch_shapes", {}),
-    }
-    if result.get("dataloader_error"):
-        validation["error"] = result["dataloader_error"]
-
-    return _ok_response(
-        "smoke_dataloader",
-        output_dir=str(output_root),
-        repo_id=repo_id,
-        validation=validation,
     )
 
 
