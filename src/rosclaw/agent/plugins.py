@@ -120,7 +120,7 @@ def configure_plugins_parser(parser: argparse.ArgumentParser, *, checkout: bool 
     else:
         parser.set_defaults(executable=sys.executable, module=True)
     parser.add_argument(
-        "--project-root", type=Path, help="Add readiness instructions to this project's AGENTS.md"
+        "--project-root", type=Path, help="Add readiness and history instructions to this project's AGENTS.md"
     )
     parser.add_argument(
         "--daemon-socket", type=Path, help="Use a non-default local rosclawd socket"

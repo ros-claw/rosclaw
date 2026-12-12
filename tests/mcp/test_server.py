@@ -185,7 +185,12 @@ async def test_history_resource_resolves_only_scoped_verified_hits(tmp_path, mon
         assert invalid["error"]["code"] == "PHYSICAL_MEMORY_QUERY_INVALID"
         assert not queries
         empty = await read()
-        assert empty["data"]["status"] == "ABSTAIN" and not reads
+        assert not empty["ok"] and not reads
+        assert empty["error"]["code"] == "RECEIPT_FACT_UNAVAILABLE"
+        assert empty["error"]["details"]["status"] == "ABSTAIN"
+        assert empty["error"]["details"]["omissions"] == history["omissions"]
+        assert empty["usable_for_real_execution"] is False and "data" not in empty
+        assert "FAILED" not in str(empty["error"])
         assert queries[0].body_id == "limo-a" and queries[0].allowed_domains == ["SHADOW"]
         assert queries[0].episode_search.final_state == "FAILED" and queries[0].top_k == 1
         history.update(status="PARTIAL", hits=[hit])

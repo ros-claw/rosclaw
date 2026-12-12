@@ -56,6 +56,9 @@ for that body and domain in the configured scope. The resource runs the
 same audited query and receipt tools. It reports one match, including
 `data.receipt` only after the owner and fact digest checks. Review
 `data.status` and `data.omissions` for bounded or incomplete results.
+If the query has no bound reference, the resource returns
+`RECEIPT_FACT_UNAVAILABLE` with the query status and omissions in
+`error.details`. The terminal state in the URI is only a filter.
 Use `query_memory` directly for other filters or complex body identifiers.
 
 Each episode hit supplies the arguments for `get_execution_receipt`. Use

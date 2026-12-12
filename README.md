@@ -104,7 +104,8 @@ Ask the agent to quote `daemon_instance_id`, `supervision_state` and
 return `error.code`. Use `rosclaw status` locally for connection diagnostics.
 For scoped history on local stdio, read `rosclaw://history/{body_id}/{domain}/{final_state}`.
 This checks the newest matching episode among 20 indexed records against the daemon
-ledger. Check `status` and `omissions` before interpreting a missing result.
+ledger. When no receipt is available, check `error.code` and `error.details`.
+The state in the URI is a search filter. Only a returned receipt can establish the outcome.
 The optional built-in dashboard requires `python -m pip install '.[dashboard-lite]'`.
 
 The data tools can index sealed MCAP recordings in SeekDB and verify the

@@ -95,7 +95,8 @@ python -m pip install . ./packages/rosclaw-sandbox-mujoco
 `error.code`，可在本机运行 `rosclaw status` 检查连接。
 已配置历史查询范围时，本机 stdio 可读取 `rosclaw://history/{body_id}/{domain}/{final_state}`。
 服务在指定身体和证据域最近 20 条已索引记录中找出最新匹配项，再向 daemon 对账。
-请检查 `status` 和 `omissions`，窗口内没有匹配项不能证明动作从未发生。
+没有回执时请检查 `error.code` 和 `error.details`。URI 中的状态仅用于筛选，
+不能证明动作已完成或失败。窗口内没有匹配项也不能证明动作从未发生。
 如需内置看板，可在源码目录运行 `python -m pip install '.[dashboard-lite]'`。
 
 数据工具可在 SeekDB 索引封存的 MCAP，并按摘要核验原始文件。

@@ -172,18 +172,24 @@ def build_server(
                 }
             )
             memory = json.loads(discovery)
-            hits = memory.get("data", {}).get("hits")
-            if not memory["ok"] or not hits:
+            if not memory["ok"]:
                 return discovery
-            ref = hits[0].get("get_execution_receipt") or {}
+            data = memory["data"]
+            hits = data.get("hits")
+            ref = hits[0].get("get_execution_receipt", {}) if hits else {}
             if not ref.get("expected_fact_sha256") or not ref.get("run_reference"):
                 return json.dumps(
                     make_error(
                         "RECEIPT_FACT_UNAVAILABLE",
-                        "History has no bound receipt reference.",
+                        "No receipt was retrieved. The action ID, outcome and cause are unknown. "
+                        "This search provides no evidence about current readiness.",
                         trace_id=memory["trace_id"],
                         runtime_profile=memory["runtime_profile"],
-                        details={"usable_for_real_execution": False},
+                        details={
+                            "status": data.get("status"),
+                            "omissions": data.get("omissions", {}),
+                            "usable_for_real_execution": False,
+                        },
                     )
                 )
             receipt = await local["get_execution_receipt"](
@@ -192,7 +198,7 @@ def build_server(
             verified = json.loads(receipt)
             if not verified["ok"]:
                 return receipt
-            memory["data"].update(
+            data.update(
                 receipt=verified["data"]["receipt"],
                 receipt_fact_sha256=verified["data"]["receipt_fact_sha256"],
                 receipt_trace_id=verified["trace_id"],

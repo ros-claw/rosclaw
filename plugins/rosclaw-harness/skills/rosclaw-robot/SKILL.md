@@ -15,7 +15,9 @@ For the newest indexed match, read `rosclaw://history/{body_id}/{domain}/{final_
 on local stdio. Substitute the body ID, uppercase domain and terminal state.
 Report the historical action ID, final state, original error codes and any
 omissions. The search covers the newest 20 entries for that body and domain.
-An empty window cannot establish that no such event occurred.
+If the receipt is unavailable, quote the error code and report the outcome
+as unknown. A state in a query is only a filter. An empty window cannot
+establish that no such event occurred.
 
 Use `query_memory` to find past actions for a known body. For example, to inspect
 SHADOW results, replace the example body ID with the one from the inventory.
