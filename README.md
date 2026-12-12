@@ -514,6 +514,10 @@ rosclaw memory physical --body ROBOT_INSTANCE --domain UNKNOWN \
   --recording-window '{"start_ns":100,"end_ns":200,"stream_id":"camera-a","clock_id":"capture-clock","clock_epoch":0,"frame_id":"camera_optical","tf_revision":"tf-v3","calibration_revision":"cal-v2"}'
 ```
 
+For large recordings, include `--index-chunks` when [first staging the sealed
+recording](INSTALL.md). The reader verifies selected chunks within a 64 MiB
+budget. Unindexed recordings must fit entirely in that budget.
+
 The window uses MCAP log time. Matches require the recorded Body, stream, clock
 epoch, frame and revisions. Evidence retains the source's `UNKNOWN` provenance.
 For historical odometry, include `map_revision` in the window and pass

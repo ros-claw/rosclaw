@@ -243,14 +243,18 @@ def _load_window(
 
     if root is None:
         return {"status": "RECORDINGS_ROOT_NOT_CONFIGURED"}
-    if fact["asset"]["size_bytes"] > MAX_RECORDING_BYTES:
-        return {"status": "RECORDING_SIZE_LIMIT"}
-    try:
-        content = read_verified_recording(root, fact, byte_limit=MAX_RECORDING_BYTES)
-    except (OSError, ValueError, KeyError):
-        return {"status": "RECORDING_INTEGRITY_ERROR"}
     window = query.recording_window
     assert window is not None
+    if "chunks_v1" not in fact["asset"] and fact["asset"]["size_bytes"] > MAX_RECORDING_BYTES:
+        return {"status": "RECORDING_SIZE_LIMIT"}
+    try:
+        content = read_verified_recording(
+            root, fact, byte_limit=MAX_RECORDING_BYTES, window=(window.start_ns, window.end_ns)
+        )
+    except OverflowError:
+        return {"status": "RECORDING_SIZE_LIMIT"}
+    except (OSError, ValueError, KeyError):
+        return {"status": "RECORDING_INTEGRITY_ERROR"}
     details = {
         "robot_id": fact.get("robot_id"),
         "practice_id": fact["practice_id"],

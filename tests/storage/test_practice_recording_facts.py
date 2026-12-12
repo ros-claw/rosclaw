@@ -166,3 +166,90 @@ def test_cli_stage_uses_no_database_and_reports_disabled_recording(tmp_path, mon
     result = json.loads(capsys.readouterr().out)
     assert result["outbox"]["pending"] == 1
     assert result["asset"]["path"].endswith("/events.mcap")
+
+
+@pytest.mark.skipif(not McapWriter.is_available(), reason="MCAP is optional")
+@pytest.mark.parametrize("compression", ["zstd", "none"])
+def test_indexed_windows_check_selected_chunks_and_budget(tmp_path, compression):
+    from rosclaw.memory.runtime_retrieval.facade import build_retrieval_facade
+    from rosclaw.memory.runtime_retrieval.physical import PhysicalMemoryQuery
+    from rosclaw.storage.outbox import _canonical_sha256
+    from rosclaw.storage.practice_recording_facts import stage_practice_recording
+
+    layout = _record(tmp_path / "practice")
+    path = layout.mcap_path("practice-a")
+    capture = {
+        "stream_id": "imu",
+        "clock_id": "boot",
+        "clock_epoch": 3,
+        "frame_id": "base",
+        "tf_revision": "t1",
+        "calibration_revision": "c1",
+    }
+    with McapWriter(path, compression=compression, chunk_size_bytes=1) as writer:
+        for i in range(1, 10):
+            writer.write(
+                dict(
+                    capture,
+                    robot_id="robot",
+                    practice_id="practice-a",
+                    body_id="body-a",
+                    event_id=f"event-{i}",
+                    event_type="dds.imu",
+                    timestamp_ns=i,
+                    source_timestamp_ns=i,
+                )
+            )
+    with sqlite3.connect(layout.catalog_db_path) as db:
+        db.execute(
+            "UPDATE practice_artifacts SET sha256=?, size_bytes=? WHERE artifact_type='events_mcap'",
+            (hashlib.sha256(path.read_bytes()).hexdigest(), path.stat().st_size),
+        )
+    queue = OutboxStore(str(tmp_path / "index.db"))
+    try:
+        fact = stage_practice_recording(
+            layout.data_root, "practice-a", scope_id="site-a", outbox=queue, index_chunks=True
+        )
+    finally:
+        queue.close()
+    chunks = fact["asset"]["chunks_v1"]
+    assert len(chunks) == 9
+    from rosclaw.storage.physical_backup import _recording_links
+    from rosclaw.storage.practice_recording_facts import read_verified_recording
+
+    assert _recording_links(layout.data_root, {"practice_recording_facts": [fact]})
+    with pytest.raises(OverflowError):
+        read_verified_recording(layout.data_root, fact, byte_limit=1, window=(1, 9))
+    assert (
+        read_verified_recording(layout.data_root, fact, byte_limit=path.stat().st_size)
+        == path.read_bytes()
+    )
+
+    class Reader:
+        def read_practice_recording_fact(self, *, scope_id, fact_id):
+            assert scope_id == "site-a" and fact_id == fact["id"]
+            return fact
+
+    def get(start, end, epoch=3):
+        query = PhysicalMemoryQuery.model_validate(
+            {
+                "body_id": "body-a",
+                "allowed_domains": ["UNKNOWN"],
+                "recording_id": fact["id"],
+                "recording_window": dict(capture, start_ns=start, end_ns=end, clock_epoch=epoch),
+            }
+        )
+        return build_retrieval_facade().retrieve_physical(
+            query, trusted_scope_id="site-a", store=Reader(), recordings_root=layout.data_root
+        )
+
+    assert get(4, 6)["hits"][0]["value"]["window"]["event_count"] == 3
+    assert not get(4, 6, epoch=4)["hits"]
+    with path.open("r+b") as f:
+        f.seek(chunks[4][2] + 12)
+        f.write(b"\xff")
+    assert get(6, 6)["hits"][0]["value"]["window"]["event_count"] == 1
+    assert get(5, 5)["expert_status"]["recording"] == "RECORDING_INTEGRITY_ERROR"
+    chunks[4][2] = -1
+    fact["content_hash"] = _canonical_sha256({k: v for k, v in fact.items() if k != "content_hash"})
+    assert not get(5, 5)["hits"]

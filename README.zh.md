@@ -412,6 +412,10 @@ ROSClaw 仍然是独立的 CLI、Python package、MCP server 和机器人基础�
 
 ## 查询物理记忆
 
+大录制请在[首次入库](INSTALL.md)时为 `rosclaw db practice-recordings` 加上
+`--index-chunks`。窗口读取在 64 MiB 预算内校验首块与命中块的摘要。
+旧录制仍需整份文件符合预算。完整核验使用 `--verify-data-root`。
+
 配置受信的 `ROSCLAW_MEMORY_SCOPE` 和仅有 `SELECT` 权限的
 `ROSCLAW_MEMORY_SEEKDB_URL`。可按原动作 ID 读取回执，并核对 daemon 的当前本体版本。
 

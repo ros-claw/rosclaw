@@ -62,11 +62,18 @@ def indexed_recording_path(root: Path, fact: dict[str, Any]) -> Path:
     return path
 
 
-def read_verified_recording(root: Path, fact: dict[str, Any], *, byte_limit: int) -> bytes:
+def read_verified_recording(
+    root: Path, fact: dict[str, Any], *, byte_limit: int, window: tuple[int, int] | None = None
+) -> bytes | list[bytes]:
     """Verify the exact bytes returned for a scoped, indexed recording."""
     root = root.expanduser().resolve(strict=True)
     asset = fact["asset"]
     size = asset["size_bytes"]
+    if window is not None and "chunks_v1" in asset:
+        from rosclaw.storage.recording_index import read_chunks
+
+        with _file_at(root, indexed_recording_path(root, fact)) as stream:
+            return read_chunks(stream, asset, *window, byte_limit)
     if type(size) is not int or not 0 < size <= byte_limit:
         raise ValueError("indexed asset is outside the read budget")
     with _file_at(root, indexed_recording_path(root, fact)) as stream:
@@ -77,7 +84,12 @@ def read_verified_recording(root: Path, fact: dict[str, Any], *, byte_limit: int
 
 
 def stage_practice_recording(
-    data_root: Path, practice_id: str, *, scope_id: str, outbox: OutboxStore
+    data_root: Path,
+    practice_id: str,
+    *,
+    scope_id: str,
+    outbox: OutboxStore,
+    index_chunks: bool = False,
 ) -> dict[str, Any]:
     """Index one finalized snapshot. The caller supplies the operator's scope."""
     from rosclaw.practice.storage.layout import PracticeLayout
@@ -158,6 +170,11 @@ def stage_practice_recording(
             "media_type": "application/mcap",
         },
     }
+    if index_chunks:
+        from rosclaw.storage.recording_index import build_chunk_index
+
+        with _file_at(root, artifact_path) as handle:
+            fact["asset"]["chunks_v1"] = build_chunk_index(handle, row["mcap_sha256"])
     fact["content_hash"] = _canonical_sha256(fact)
     outbox.enqueue(
         TARGET,
@@ -188,6 +205,11 @@ def add_practice_recordings_parser(subparsers: Any) -> None:
     parser.add_argument("--data-root", type=Path, help="Stopped or saved Practice data root")
     parser.add_argument("--practice-id", help="Closed Practice ID")
     parser.add_argument("--scope", help="Operator-configured destination scope")
+    parser.add_argument(
+        "--index-chunks",
+        action="store_true",
+        help="Seal per-chunk digests when first importing a Practice MCAP",
+    )
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument(
         "--stage-only", action="store_true", help="Queue facts without connecting to SQL"
@@ -215,7 +237,7 @@ def dispatch_practice_recordings_argv(argv: list[str]) -> int:
 def cmd_practice_recordings(args: argparse.Namespace) -> int:
     source = (args.data_root, args.practice_id, args.scope)
     stage = all(source)
-    if (any(source) or args.stage_only) and not stage:
+    if (any(source) or args.stage_only or args.index_chunks) and not stage:
         print("--data-root, --practice-id and --scope are required together", file=sys.stderr)
         return 2
     if args.provision and stage:
@@ -235,7 +257,11 @@ def cmd_practice_recordings(args: argparse.Namespace) -> int:
         try:
             fact = (
                 stage_practice_recording(
-                    args.data_root, args.practice_id, scope_id=args.scope, outbox=outbox
+                    args.data_root,
+                    args.practice_id,
+                    scope_id=args.scope,
+                    outbox=outbox,
+                    index_chunks=args.index_chunks,
                 )
                 if stage
                 else {}

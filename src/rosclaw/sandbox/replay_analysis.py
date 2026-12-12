@@ -12,7 +12,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from importlib.metadata import version
 from pathlib import Path
-from typing import BinaryIO
+from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
@@ -227,8 +227,35 @@ class _AlignmentReport:
         }
 
 
+class _UnsupportedChunkError(ValueError):
+    pass
+
+
+def _chunk_items(record: Any) -> list[Any]:
+    from mcap.stream_reader import breakup_chunk
+
+    if record.uncompressed_size > _MAX_CHUNK_BYTES:
+        raise _UnsupportedChunkError
+    if record.compression == "zstd":
+        from zstandard import ZstdDecompressor
+
+        with ZstdDecompressor().stream_reader(io.BytesIO(record.data)) as decompressor:
+            buffer = decompressor.read(_MAX_CHUNK_BYTES + 1)
+        if len(buffer) != record.uncompressed_size:
+            raise ValueError("MCAP chunk size or CRC mismatch")
+        record.compression = ""
+        record.data = buffer
+    if record.compression:
+        raise _UnsupportedChunkError
+    if len(record.data) != record.uncompressed_size or (
+        record.uncompressed_crc and zlib.crc32(record.data) != record.uncompressed_crc
+    ):
+        raise ValueError("MCAP chunk size or CRC mismatch")
+    return breakup_chunk(record)
+
+
 def check_recording(
-    content: bytes,
+    content: bytes | list[bytes],
     details: dict,
     _assumption_digest: str,
     *,
@@ -243,11 +270,13 @@ def check_recording(
     try:
         window = ReplayWindow.model_validate(details)
         verdict, reason, observations = _scan_recording(
-            io.BytesIO(content),
+            content,
             window,
             summarize_matched_only=summarize_matched_only,
             on_match=on_match,
         )
+    except _UnsupportedChunkError:
+        return CheckResult("UNSUPPORTED", "RECORDING_CHUNK_UNSUPPORTED")
     except (
         McapError,
         ValueError,
@@ -276,18 +305,27 @@ def recording_toolchain_digest() -> str:
 
 
 def _scan_recording(
-    stream: BinaryIO,
+    content: bytes | list[bytes],
     window: ReplayWindow,
     *,
     summarize_matched_only: bool = False,
     on_match: Callable[[dict], None] | None = None,
 ) -> tuple[Verdict, str, dict]:
     from mcap.records import Channel, Chunk, Message
-    from mcap.stream_reader import StreamReader, breakup_chunk
+    from mcap.stream_reader import StreamReader
 
-    records = StreamReader(
-        stream, emit_chunks=True, validate_crcs=True, record_size_limit=_MAX_CHUNK_BYTES
-    ).records
+    if isinstance(content, bytes):
+        records = StreamReader(
+            io.BytesIO(content),
+            emit_chunks=True,
+            validate_crcs=True,
+            record_size_limit=_MAX_CHUNK_BYTES,
+        ).records
+    else:
+        # Only the physical reader supplies sealed, hash-checked chunk records.
+        from mcap.data_stream import ReadDataStream
+
+        records = (Chunk.read(ReadDataStream(io.BytesIO(raw[9:]))) for raw in content)
     channels: dict[int, Channel] = {}
     events = 0
     decoded = 0
@@ -298,27 +336,7 @@ def _scan_recording(
     observations_present = False
     match = window.match.model_dump(exclude_none=True) if window.match else {}
     for record in records:
-        if isinstance(record, Chunk):
-            if record.uncompressed_size > _MAX_CHUNK_BYTES:
-                return "UNSUPPORTED", "RECORDING_CHUNK_UNSUPPORTED", {}
-            if record.compression == "zstd":
-                from zstandard import ZstdDecompressor
-
-                with ZstdDecompressor().stream_reader(io.BytesIO(record.data)) as decompressor:
-                    buffer = decompressor.read(_MAX_CHUNK_BYTES + 1)
-                if len(buffer) != record.uncompressed_size:
-                    return "FAIL", "RECORDING_INVALID", {}
-                record.compression = ""
-                record.data = buffer
-            if record.compression:
-                return "UNSUPPORTED", "RECORDING_CHUNK_UNSUPPORTED", {}
-            if len(record.data) != record.uncompressed_size or (
-                record.uncompressed_crc and zlib.crc32(record.data) != record.uncompressed_crc
-            ):
-                return "FAIL", "RECORDING_INVALID", {}
-            items = breakup_chunk(record)
-        else:
-            items = (record,)
+        items = _chunk_items(record) if isinstance(record, Chunk) else (record,)
         for item in items:
             if isinstance(item, Channel):
                 if item.id in channels and item != channels[item.id]:

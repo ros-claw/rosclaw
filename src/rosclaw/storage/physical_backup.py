@@ -86,12 +86,16 @@ def _recording_links(root: Path, rows: dict) -> dict[str, tuple[str, int | None]
         asset = fact["asset"]
         if (
             not isinstance(asset, dict)
-            or asset.keys() != {"path", "sha256", "size_bytes", "media_type"}
+            or asset.keys() - {"chunks_v1"} != {"path", "sha256", "size_bytes", "media_type"}
             or type(asset["size_bytes"]) is not int
             or asset["size_bytes"] <= 0
             or asset["media_type"] != "application/mcap"
         ):
             raise ValueError("invalid physical recording asset reference")
+        if "chunks_v1" in asset:
+            from rosclaw.storage.recording_index import validate_chunk_index
+
+            validate_chunk_index(asset)
         recording = indexed_recording_path(root, fact)
         manifest = layout.manifest_path(fact["practice_id"])
         for path, digest, size in (
