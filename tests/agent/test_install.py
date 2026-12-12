@@ -296,3 +296,15 @@ async def test_install_rejects_duplicate_codex_table_without_rewriting(
 
     assert "would produce invalid TOML" in capsys.readouterr().err
     assert config.read_text(encoding="utf-8") == conflicting
+
+
+def test_checked_in_codex_and_agent_guides_match_the_harness():
+    config = tomllib.loads((REPOSITORY_ROOT / ".codex/config.toml").read_text())
+    server = config["mcp_servers"]["rosclaw"]
+    assert server["enabled_tools"] == list(HARNESS_TOOL_NAMES)
+    assert "ROSCLAW_DAEMON_SOCKET" in server["env_vars"]
+    assert server["args"][server["args"].index("--transport") + 1] == "stdio"
+    for name in ("AGENTS.md", "CLAUDE.md", "ROSCLAW.md", ".agents/skills/rosclaw/SKILL.md"):
+        guide = (REPOSITORY_ROOT / name).read_text()
+        assert all(f"`{tool}`" in guide for tool in HARNESS_TOOL_NAMES), name
+        assert "request_action(REAL)" not in guide

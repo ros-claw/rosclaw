@@ -7,48 +7,40 @@ It is safe to edit the human sections below. Managed blocks are updated by
 <!-- ROSCLAW-MANAGED-BEGIN -->
 ## ROSClaw Runtime Boundary (managed)
 
-- Project: `rosclaw-v1.0`
+- Project: `rosclaw-15-convergence`
 - Project root: `.`
 - Default robot: (none detected)
 - MCP transport: `stdio`
 - Pinned ROSClaw CLI: `.venv/bin/python -m rosclaw.entrypoint`
 
-This project exposes a P0 ROSClaw MCP server. Connect via the configured `stdio` transport defined in `.mcp.json`.
+This project exposes the ROSClaw harness. Connect via the configured `stdio` transport defined in `.mcp.json`.
 
 Claude Code must approve the project-scoped `rosclaw` server from `.mcp.json`
 before it can use these tools. Approval is owned by Claude Code and is not
 bypassed by the ROSClaw installer.
 
-### Safety contract (P0)
+### Harness tools
 
-Read-only, body-context, simulation, guarded-action, and emergency tools:
+HTTP exposes public product metadata. Use local stdio for robot operations.
 
 | Tool | Safety level | Purpose |
 |------|--------------|---------|
+| `get_runtime_status` | S0 | Check daemon health, ledger, supervision and recovery |
 | `get_robot_state` | S0 | Current body state and readiness |
-| `list_skills` | S0 | Skills available to the runtime |
-| `query_memory` | S0 | Retrieve similar past experiences |
-| `validate_trajectory` | S2 | Plan validation, never real motion |
-| `sandbox_run` | S1 | MuJoCo simulation preview only |
-| `practice_query` | S0 | Query practice episodes |
-| `emergency_stop` | S4 | Request daemon E-Stop; verify physical-stop evidence |
-| `get_body_profile` | S0 | Static effective body profile |
-| `get_body_state` | S0 | Body safety state and capability matrix |
-| `list_body_capabilities` | S0 | Capabilities grouped by status |
-| `query_body` | S0 | Answer questions about the current body |
-| `validate_body_action` | S0 | Validate proposed body-level action |
-| `get_calibration_status` | S0 | Calibration status for body components |
-| `get_runtime_status` | S0 | rosclawd health and privilege-boundary status |
-| `request_action` | S3 | Submit a guarded SHADOW or REAL action to rosclawd |
+| `list_body_capabilities` | S0 | List the daemon capability inventory |
+| `describe_capability` | S0 | Read one capability contract and its readiness |
+| `query_memory` | S0 | Read scoped physical history and its evidence references |
+| `request_action` | S3 | Submit a SHADOW action to rosclawd |
+| `request_guarded_action` | S3 | Confirm and submit one exact REAL action |
 | `get_action_status` | S0 | Read daemon queue state and terminal receipt |
-| `cancel_action` | S3 | Cancel queued work; active motion requires E-Stop |
-| `get_product_status` | S0 | Canonical release and evidence boundary |
-| `list_product_demos` | S0 | Official evidence-bearing simulation demos |
-| `run_product_demo` | S1 | Run an official simulation and persist its receipt |
+| `cancel_action` | S3 | Request cancellation from rosclawd |
+| `emergency_stop` | S4 | Request daemon E-Stop and verify physical-stop evidence |
 | `get_execution_receipt` | S0 | Read and integrity-check a receipt |
 | `explain_execution` | S0 | Explain policy, execution, observation, and evidence |
+| `get_approval_status` | S0 | Read an owned pending approval |
+| `cancel_approval` | S3 | Withdraw an owned proposal before the operator decides |
 
-`request_action` is a request to `rosclawd`, not execution authority. A REAL
+Use `request_action` for SHADOW and `request_guarded_action` for REAL. A REAL
 request succeeds only when the daemon independently matches a server-issued,
 body- and action-intent-bound permit. Never instantiate a local Runtime,
 register a driver, or use ROS, DDS, serial, CAN, or a vendor SDK as an
@@ -79,10 +71,10 @@ robot transport, executor, serial device, or vendor SDK directly.
 
 ### Discovery
 
-1. Call `get_product_status`.
-2. Call `get_runtime_status`.
-3. Call `get_body_profile` and `get_body_state`.
-4. Call `get_calibration_status`.
+1. Run `rosclaw lerobot doctor --json` for the integration status.
+2. Check `get_runtime_status` for supervision, privilege separation and recovery.
+3. Call `get_robot_state` and `list_body_capabilities`.
+4. Call `describe_capability` for the selected action.
 5. Check that `rh56.single_step` is available before requesting RH56 motion.
 
 ### Supported Reference Path
@@ -90,7 +82,7 @@ robot transport, executor, serial device, or vendor SDK directly.
 - Policy: `rosclaw_rh56_reference`
 - Bodies: `inspire_rh56_left`, `inspire_rh56_right`
 - Modes: proposal-only, SHADOW, single-step REAL
-- REAL is submitted only through MCP `request_action`.
+- Submit exact REAL requests through MCP `request_guarded_action`.
 
 ### Safety
 

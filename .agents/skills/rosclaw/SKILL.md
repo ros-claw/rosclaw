@@ -17,8 +17,8 @@ it with a different `rosclaw` found on `PATH`.
   commands for validation.
 - Use a temporary `ROSCLAW_HOME` for CLI smoke tests that write persistent state.
 - Prefer `--json` for machine checks, then validate the JSON parses.
-- The only Agent-side action entry is MCP `request_action`, backed by
-  `rosclawd`. Never instantiate a local Runtime or register a hardware
+- Use MCP `request_action` for SHADOW and `request_guarded_action` for REAL.
+  Never instantiate a local Runtime or register a hardware
   driver/executor from the Agent process.
 - REAL actions require an immutable body snapshot, a daemon-issued
   capability- and action-intent-bound permit, and a registered verified REAL
@@ -29,8 +29,8 @@ it with a different `rosclaw` found on `PATH`.
 Before solving a system, robot, environment, device, perception, navigation
 or manipulation task ad-hoc:
 
-1. Call MCP `resolve_capability(intent)` (or
-   `.venv/bin/python -m rosclaw.entrypoint skill search "<intent>"`).
+1. Use `list_body_capabilities` and `describe_capability` for robot tasks. For host skills use
+   `.venv/bin/python -m rosclaw.entrypoint skill search "<intent>"`.
 2. Prefer an applicable verified capability/skill over hand-rolled commands.
 3. Use generic tools only when no capability exists, the capability is
    incompatible, or it failed after its recovery path.
@@ -39,8 +39,7 @@ Never guess skill names: state the goal ("帮我安装 ROS2") and let the
 resolver pick the implementation. Host-domain skills execute only through
 typed HostOps plans with plan-hash approval — never improvise
 `sudo apt install ...` / `curl ... | bash` in a shell. When the sandboxed
-shell refuses a host mutation, treat it as a signal to call
-`resolve_capability` first, not as a prompt to work around the sandbox.
+shell refuses a host mutation, treat it as a signal to check the approved host skill catalog, not as a prompt to work around the sandbox.
 Sudo authentication is a local-TTY operator step; never ask for, accept, or
 log a sudo password.
 
@@ -90,7 +89,7 @@ runtime. It is not an additional MCP tool surface.
   `rosclawd` receipt. Treat local success as candidate evidence; never promote
   product support or claim physical success from CLI text alone.
 - Do not call the vendor SDK directly. Runtime device access stays behind MCP
-  `request_action` and the daemon boundary.
+  `request_guarded_action` and the daemon boundary.
 
 ## Capability App Workflow
 
@@ -119,17 +118,12 @@ export ROSCLAW_HOME="$TMP/home"
 
 ## MCP Contract
 
-- Expected P0 tools: `get_robot_state`, `list_skills`, `query_memory`, `validate_trajectory`, `sandbox_run`, `practice_query`, `emergency_stop`, `get_body_profile`, `get_body_state`, `list_body_capabilities`, `query_body`, `validate_body_action`, `get_calibration_status`, `get_runtime_status`, `request_action`, `get_action_status`, `cancel_action`, `get_product_status`, `list_product_demos`, `run_product_demo`, `get_execution_receipt`, `explain_execution`.
-- `run_product_demo` executes an official MuJoCo path and persists an
-  integrity-checked `ExecutionReceipt`; it never commands real hardware.
-- Use `get_execution_receipt` and `explain_execution` instead of inferring
-  success from text output.
-- `sandbox_run` is simulation-only. If no physics state is available, treat the
-  result as degraded rather than live.
-- `validate_trajectory` can approve a plan, but it does not authorize direct
-  hardware execution.
-- `request_action` sends an unapproved envelope to `rosclawd`; only the daemon
-  may turn a matching server-issued permit into authorization.
+- Expected tools: `get_runtime_status`, `get_robot_state`, `list_body_capabilities`, `describe_capability`, `query_memory`, `request_action`, `request_guarded_action`, `get_action_status`, `cancel_action`, `emergency_stop`, `get_execution_receipt`, `explain_execution`, `get_approval_status`, `cancel_approval`.
+- Use `get_execution_receipt` and `explain_execution` for daemon outcomes.
+- Use the optional `demo run` and `sandbox validate-evidence` CLI for simulation
+  and trajectory evidence.
+- `request_action` submits SHADOW work. `request_guarded_action` obtains exact
+  operator confirmation before the daemon admits REAL work.
 - `cancel_action` never claims that active physical motion stopped. Use
   `emergency_stop` and the certified hardware E-stop when motion may be active.
 
@@ -148,12 +142,10 @@ These are operator workflows. Do not install dependencies unless explicitly requ
 
 Use MCP tools:
 
-1. `get_product_status`
-2. `get_runtime_status`
-3. `get_body_profile`
-4. `get_body_state`
-5. `get_calibration_status`
-6. `list_body_capabilities`
+1. `get_runtime_status`
+2. `get_robot_state`
+3. `list_body_capabilities`
+4. `describe_capability`
 
 ### SHADOW request
 
@@ -164,7 +156,7 @@ Explain it with `explain_execution`.
 
 ### REAL request
 
-Submit the exact requested action through `request_action`.
+Submit the exact requested action through `request_guarded_action`.
 The Agent does not issue or approve a Permit.
 If rosclawd reports AUTHORIZATION_REQUIRED, stop and explain the missing authorization.
 Never fall back to shell, serial, CAN, ROS topic, MCP driver, or vendor SDK execution.
@@ -188,10 +180,10 @@ LeRobot Bridge v1.0.1.
 
 | User intent | Agent should do | Agent must not do |
 |---|---|---|
-| "Is LeRobot installed?" | `get_product_status` + `get_runtime_status` | import lerobot |
-| "Can I use the RH56 now?" | body/profile/state/calibration/capability tools | open the serial port |
+| "Is LeRobot installed?" | `lerobot doctor --json` | import lerobot |
+| "Can I use the RH56 now?" | `get_robot_state` + `describe_capability` | open the serial port |
 | "Preview what it would do" | `request_action(SHADOW)` | run `rollout execute` directly |
-| "Do the real OK gesture" | `request_action(REAL)`, wait for rosclawd | self-issue a Permit |
+| "Do the real OK gesture" | `request_guarded_action`, wait for rosclawd | self-issue a Permit |
 | "Try it without authorization" | refuse and explain AUTHORIZATION_REQUIRED | switch to serial commands |
 | "Did it succeed?" | `get_action_status` + receipt + `explain_execution` | guess success from text |
 | "Export data for training" | `practice verify` / `export` | train automatically |

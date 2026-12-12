@@ -57,7 +57,7 @@ def _profile_name(profile: Any) -> str:
 
 def _tool_hints(tool_name: str) -> tuple[ToolAnnotations, dict[str, Any]]:
     level = MCP_TOOL_SAFETY_LEVELS.get(tool_name, "UNKNOWN")
-    read_only = level.startswith("S0_")
+    read_only = level == "S0_READ_ONLY"
     physical_execution = tool_name in {"request_guarded_action", "emergency_stop"}
     return (
         ToolAnnotations(
@@ -132,7 +132,8 @@ def serve(
     mcp = _RosclawMCP(
         "rosclaw",
         instructions=(
-            "Read robot state and list capabilities before acting. Use request_guarded_action "
+            "Check get_runtime_status for daemon readiness, then get_robot_state and "
+            "list_body_capabilities for the robot. Use request_guarded_action "
             "for REAL requests. Keep the original action or approval ID and read its outcome."
             if client is not None
             else "Public ROSClaw release and demo metadata. Robot access uses local stdio."
@@ -142,6 +143,14 @@ def serve(
         port=port,
         log_level=log_level.upper(),  # type: ignore[arg-type]
     )
+
+    if client is not None and tool_profile == "harness":
+        from rosclaw.mcp.tools import get_runtime_status
+
+        @mcp.resource("rosclaw://daemon/status", mime_type="application/json")
+        async def daemon_status() -> str:
+            """Read current ROSClaw daemon readiness and blockers. Grants no action authority."""
+            return await get_runtime_status()
 
     for tool_func in tools:
         annotations, meta = _tool_hints(tool_func.__name__)

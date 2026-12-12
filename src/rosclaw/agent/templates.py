@@ -24,6 +24,7 @@ def _cli_launcher(profile: ProjectProfile) -> str:
 
 def _tool_table(tool_names: tuple[str, ...]) -> str:
     purposes = {
+        "get_runtime_status": "Check daemon health, ledger, supervision and recovery",
         "get_robot_state": "Current body state and readiness",
         "list_body_capabilities": "List the daemon capability inventory",
         "describe_capability": "Read one capability contract and its readiness",
@@ -136,7 +137,7 @@ enabled_tools = [
         server = f"""[mcp_servers.rosclaw]
 command = {command}
 args = {args}
-env_vars = ["ROSCLAW_HOME", "ROSCLAW_PROFILE", "ROSCLAW_LOG_LEVEL"]
+env_vars = ["ROSCLAW_DAEMON_SOCKET", "ROSCLAW_HOME", "ROSCLAW_PROFILE", "ROSCLAW_LOG_LEVEL"]
 {common}
 
 [mcp_servers.rosclaw.env]
@@ -168,8 +169,9 @@ robot transport, executor, serial device, or vendor SDK directly.
 ### Discovery
 
 1. Run `rosclaw lerobot doctor --json` for the integration status.
-2. Call `get_robot_state` and `list_body_capabilities`.
-3. Call `describe_capability` for the selected action.
+2. Check `get_runtime_status` for supervision, privilege separation and recovery.
+3. Call `get_robot_state` and `list_body_capabilities`.
+4. Call `describe_capability` for the selected action.
 5. Check that `rh56.single_step` is available before requesting RH56 motion.
 
 ### Supported Reference Path
@@ -614,9 +616,10 @@ These are operator workflows. Do not install dependencies unless explicitly requ
 
 Use MCP tools:
 
-1. `get_robot_state`
-2. `list_body_capabilities`
-3. `describe_capability`
+1. `get_runtime_status`
+2. `get_robot_state`
+3. `list_body_capabilities`
+4. `describe_capability`
 
 ### SHADOW request
 

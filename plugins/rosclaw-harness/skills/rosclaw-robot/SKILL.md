@@ -5,6 +5,8 @@ description: Observe, request, cancel, and verify robot tasks through the ROSCla
 
 ## Start with observations
 
+For runtime readiness, use `get_runtime_status` or read `rosclaw://daemon/status`. Report the daemon instance and any blockers. REAL work requires an ARMED daemon, privilege separation, an intact writable ledger, no recovery requirement and no latched stop. These checks alone grant no permission. If the daemon is unavailable, report its error and stop.
+
 Use `get_robot_state` and `list_body_capabilities` for the selected robot. Check frame, readiness, and the advertised action contract before preparing a target. Use the catalog's `robot_id` and `body.body_snapshot_hash` for the action. A state error or unavailable capability is a reason to diagnose the connection before submitting motion.
 
 ## Request and supervise work

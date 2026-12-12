@@ -76,6 +76,7 @@ async def test_harness_profile_advertises_only_robot_tools(tmp_path: Path) -> No
         await session.initialize()
         listed = await session.list_tools()
         assert {tool.name for tool in listed.tools} == {
+            "get_runtime_status",
             "get_robot_state",
             "list_body_capabilities",
             "describe_capability",
@@ -90,6 +91,14 @@ async def test_harness_profile_advertises_only_robot_tools(tmp_path: Path) -> No
             "get_approval_status",
             "cancel_approval",
         }
+        assert len(listed.tools) == len({tool.name for tool in listed.tools})
+        tools = {t.name: t for t in listed.tools}
+        assert tools["cancel_approval"].annotations.readOnlyHint is False
+        assert tools["cancel_approval"].annotations.idempotentHint is False
+        assert tools["get_runtime_status"].annotations.readOnlyHint is True
+        state = await session.call_tool("get_runtime_status", {})
+        assert state.structuredContent["trust_level"] == "SYNTHETIC"
+        assert state.structuredContent["usable_for_real_execution"] is False
         guarded = next(tool for tool in listed.tools if tool.name == "request_guarded_action")
         evidence_schema = guarded.inputSchema["properties"]["verification_evidence"]
         assert evidence_schema["anyOf"][0]["maxItems"] == 8
@@ -161,6 +170,19 @@ async def test_harness_reads_original_daemon_receipt_after_restart(tmp_path):
     ):
         try:
             await session.initialize()
+            resources = await session.list_resources()
+            assert [str(item.uri) for item in resources.resources] == ["rosclaw://daemon/status"]
+            status = await session.call_tool("get_runtime_status", {})
+            assert status.isError is False
+            reported = status.structuredContent["data"]
+            assert reported["running"] is True and reported["supervision_state"] == "DISARMED"
+            assert reported["privilege_separated"] is False
+            assert reported["ledger"]["integrity_verified"] is True
+            assert reported["hardware_actions_executed"] == 0
+            assert reported["usable_for_real_execution"] is False
+            assert "key_path" not in str(reported)
+            read = await session.read_resource(resources.resources[0].uri)
+            assert json.loads(read.contents[0].text)["data"] == reported
             result = await session.call_tool(
                 "request_action",
                 {
@@ -179,6 +201,8 @@ async def test_harness_reads_original_daemon_receipt_after_restart(tmp_path):
             await _terminate_process(daemon)
             daemon, _ = await _start_daemon(tmp_path)
 
+            after = await session.read_resource(resources.resources[0].uri)
+            assert json.loads(after.contents[0].text)["data"]["daemon_instance_id"] != reported["daemon_instance_id"]
             result = await session.call_tool("get_execution_receipt", {"run_reference": action_id})
             retrieved = _envelope(
                 result.content[0].text, tool_name="get_execution_receipt", expected_ok=True
@@ -603,10 +627,12 @@ async def test_network_transports_expose_only_public_metadata(
             await session.initialize()
             discovered = await session.list_tools()
             assert {tool.name for tool in discovered.tools} == {"get_product_status", "list_product_demos"}
+            assert (await session.list_resources()).resources == []
             release = await session.call_tool("get_product_status", {})
             assert release.isError is False
             assert release.structuredContent == json.loads(release.content[0].text)
             for name, arguments in (
+                ("get_runtime_status", {}),
                 ("request_action", {"capability_id": "move", "arguments": {}}),
                 ("request_guarded_action", {"capability_id": "move", "arguments": {}}),
                 ("emergency_stop", {"reason": "network fixture"}),

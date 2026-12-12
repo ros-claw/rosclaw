@@ -62,8 +62,10 @@ def _assess_probe_payload(
         and (
             code in _EXPECTED_READINESS_CODES
             or (
-                tool_name in {"get_robot_state", "list_body_capabilities"}
-                and code in {"DAEMON_UNAVAILABLE", "SENSE_NOT_CONFIGURED"}
+                tool_name in {"get_runtime_status", "get_robot_state", "list_body_capabilities"}
+                and (code == "DAEMON_UNAVAILABLE" or (
+                    tool_name != "get_runtime_status" and code == "SENSE_NOT_CONFIGURED"
+                ))
                 and details.get("operation") == tool_name
                 and details.get("execution_mode") == "UNKNOWN"
                 and details.get("trust_level") == "UNAVAILABLE"
@@ -129,7 +131,7 @@ async def _probe_stdio_mcp(
                 errors.append(f"Unexpected MCP tools outside the harness catalog: {unexpected}")
             readiness_limits: list[str] = []
 
-            for tool_name in ("get_robot_state", "list_body_capabilities"):
+            for tool_name in ("get_runtime_status", "get_robot_state", "list_body_capabilities"):
                 if tool_name not in discovered:
                     continue
                 result = await session.call_tool(tool_name, arguments={})

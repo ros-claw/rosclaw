@@ -16,7 +16,13 @@ from typing import Annotated, Any
 from mcp.server.fastmcp import Context
 from pydantic import Field
 
-from rosclaw.agent.tool_catalog import HARNESS_TOOL_NAMES, MCP_TOOL_SAFETY_LEVELS, PUBLIC_TOOL_NAMES
+from rosclaw.agent.tool_catalog import (
+    HARNESS_TOOL_NAMES,
+    MCP_TOOL_SAFETY_LEVELS,
+    P0_AGENT_MCP_TOOLS,
+    P0_CAPABILITY_TOOLS,
+    PUBLIC_TOOL_NAMES,
+)
 from rosclaw.contracts.verification import MAX_PREFLIGHT_CLAIMS, SignedVerificationEvidence
 from rosclaw.firstboot.workspace import get_rosclaw_home
 from rosclaw.interaction import ActionDisplay, InteractionClient, InteractionCoordinator
@@ -158,6 +164,10 @@ def _audit(
         pass
 
 
+def _tool(coro_factory: Callable[..., Any]) -> ToolFunc:
+    return _tool_wrapper(coro_factory.__name__, coro_factory)
+
+
 def _tool_wrapper(name: str, coro_factory: Callable[..., Any]) -> ToolFunc:
     """Wrap a tool coroutine so it returns a JSON envelope and catches errors.
 
@@ -207,17 +217,20 @@ def _tool_wrapper(name: str, coro_factory: Callable[..., Any]) -> ToolFunc:
 # ---------------------------------------------------------------------------
 
 
-async def _get_robot_state() -> dict[str, Any]:
+@_tool
+async def get_robot_state() -> dict[str, Any]:
     """Return current body state, readiness, and risk summary."""
     return await _client().get_robot_state()
 
 
-async def _list_skills(skill_type: str | None = None, full_ids: bool = False) -> dict[str, Any]:
+@_tool
+async def list_skills(skill_type: str | None = None, full_ids: bool = False) -> dict[str, Any]:
     """List skills registered in the runtime."""
     return await _client().list_skills(skill_type=skill_type, full_ids=full_ids)
 
 
-async def _query_memory(
+@_tool
+async def query_memory(
     instruction: str, limit: int = 5, outcome_filter: str | None = None
 ) -> dict[str, Any]:
     """Query past experiences similar to the given instruction."""
@@ -243,14 +256,16 @@ async def _query_physical_memory(query: dict[str, Any]) -> dict[str, Any]:
     return {**result, "usable_for_real_execution": False}
 
 
-async def _validate_trajectory(
+@_tool
+async def validate_trajectory(
     trajectory: list[list[float]], safety_level: str = "MODERATE"
 ) -> dict[str, Any]:
     """Validate a trajectory through the firewall gate and sandbox simulation."""
     return await _client().validate_trajectory(trajectory, safety_level=safety_level)
 
 
-async def _sandbox_run(joint_positions: list[float]) -> dict[str, Any]:
+@_tool
+async def sandbox_run(joint_positions: list[float]) -> dict[str, Any]:
     """Run one MuJoCo simulation step with the given joint positions."""
     return await _client().sandbox_run(joint_positions)
 
@@ -263,37 +278,44 @@ async def _sandbox_run(joint_positions: list[float]) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 
-async def _sim_get_capabilities() -> dict[str, Any]:
+@_tool
+async def sim_get_capabilities() -> dict[str, Any]:
     """Probe the MuJoCo simulation runtime capabilities (probed, never guessed)."""
     return await _client().sim_get_capabilities()
 
 
-async def _sim_load_model(asset_ref: str) -> dict[str, Any]:
+@_tool
+async def sim_load_model(asset_ref: str) -> dict[str, Any]:
     """Load a task-local or e-URDF zoo MJCF into the simulation runtime."""
     return await _client().sim_load_model(asset_ref)
 
 
-async def _sim_inspect_model(model_ref: str) -> dict[str, Any]:
+@_tool
+async def sim_inspect_model(model_ref: str) -> dict[str, Any]:
     """Inspect a compiled model: bodies, joints, actuators, sensors, options."""
     return await _client().sim_inspect_model(model_ref)
 
 
-async def _sim_patch_model(model_ref: str, patches: list[dict[str, Any]]) -> dict[str, Any]:
+@_tool
+async def sim_patch_model(model_ref: str, patches: list[dict[str, Any]]) -> dict[str, Any]:
     """Apply structured MjSpec patches; produces a new immutable model ref."""
     return await _client().sim_patch_model(model_ref, patches)
 
 
-async def _sim_snapshot(model_ref: str, state_ref: str | None = None) -> dict[str, Any]:
+@_tool
+async def sim_snapshot(model_ref: str, state_ref: str | None = None) -> dict[str, Any]:
     """Snapshot a full resumable physics state bound to the model digest."""
     return await _client().sim_snapshot(model_ref, state_ref)
 
 
-async def _sim_observe(model_ref: str, state_ref: str, channels: list[str]) -> dict[str, Any]:
+@_tool
+async def sim_observe(model_ref: str, state_ref: str, channels: list[str]) -> dict[str, Any]:
     """Observe semantic bounded channels (joints, bodies, sites, sensors, contacts)."""
     return await _client().sim_observe(model_ref, state_ref, channels)
 
 
-async def _sim_rollout(
+@_tool
+async def sim_rollout(
     model_ref: str,
     controller: dict[str, Any],
     duration_s: float | None = None,
@@ -318,7 +340,8 @@ async def _sim_rollout(
     )
 
 
-async def _sim_audit(
+@_tool
+async def sim_audit(
     model_ref: str,
     checks: list[str] | None = None,
     trace_ref: str | None = None,
@@ -327,12 +350,14 @@ async def _sim_audit(
     return await _client().sim_audit(model_ref, checks=checks, trace_ref=trace_ref)
 
 
-async def _sim_compare(receipt_refs: list[str]) -> dict[str, Any]:
+@_tool
+async def sim_compare(receipt_refs: list[str]) -> dict[str, Any]:
     """Compare experiment receipts: metric table, best branch, Pareto candidates."""
     return await _client().sim_compare(receipt_refs)
 
 
-async def _sim_render(
+@_tool
+async def sim_render(
     trace_ref: str,
     camera: str | None = None,
     width: int = 640,
@@ -345,7 +370,8 @@ async def _sim_render(
     )
 
 
-async def _sim_branch_experiment(
+@_tool
+async def sim_branch_experiment(
     model_ref: str,
     branches: list[dict[str, Any]],
     controller: dict[str, Any],
@@ -372,12 +398,14 @@ async def _sim_branch_experiment(
     )
 
 
-async def _sim_compile_world(worldspec: dict[str, Any], name: str = "world") -> dict[str, Any]:
+@_tool
+async def sim_compile_world(worldspec: dict[str, Any], name: str = "world") -> dict[str, Any]:
     """Compile a WorldSpec into a world model (validation + capability proof)."""
     return await _client().sim_compile_world(worldspec, name=name)
 
 
-async def _sim_interact(
+@_tool
+async def sim_interact(
     model_ref: str,
     state_ref: str,
     interaction: dict[str, Any],
@@ -391,12 +419,14 @@ async def _sim_interact(
     return await _client().sim_interact(model_ref, state_ref, interaction, payload)
 
 
-async def _practice_query(episode_id: str | None = None, limit: int = 10) -> dict[str, Any]:
+@_tool
+async def practice_query(episode_id: str | None = None, limit: int = 10) -> dict[str, Any]:
     """List practice episodes or fetch one by ID."""
     return await _client().practice_query(episode_id=episode_id, limit=limit)
 
 
-async def _emergency_stop(reason: str) -> dict[str, Any]:
+@_tool
+async def emergency_stop(reason: str) -> dict[str, Any]:
     """Request daemon E-Stop and return its physical-stop evidence."""
     return await _client().emergency_stop(reason)
 
@@ -406,12 +436,14 @@ async def _emergency_stop(reason: str) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 
-async def _get_runtime_status() -> dict[str, Any]:
-    """Return rosclawd health, queue, driver, permit, and boundary status."""
+@_tool
+async def get_runtime_status() -> dict[str, Any]:
+    """Check daemon readiness for robot tasks. Report supervision, ledger, recovery and stop state. A running daemon alone cannot authorize REAL work."""
     return await _client().get_runtime_status()
 
 
-async def _request_action(
+@_tool
+async def request_action(
     capability_id: str,
     arguments: dict[str, Any],
     execution_mode: str = "SHADOW",
@@ -447,7 +479,8 @@ async def _request_action(
     )
 
 
-async def _request_guarded_action(
+@_tool
+async def request_guarded_action(
     ctx: Context[Any, Any, Any],
     capability_id: str,
     arguments: dict[str, Any],
@@ -503,23 +536,27 @@ async def _request_guarded_action(
     )
 
 
-async def _get_action_status(action_id: str) -> dict[str, Any]:
+@_tool
+async def get_action_status(action_id: str) -> dict[str, Any]:
     """Read daemon queue state and any terminal ExecutionReceipt."""
     return await _client().get_action_status(action_id)
 
 
-async def _get_approval_status(request_id: str) -> dict[str, Any]:
+@_tool
+async def get_approval_status(request_id: str) -> dict[str, Any]:
     """Read an owned Operator Broker proposal without exposing decision secrets."""
     return await _client().get_approval_status(request_id)
 
 
-async def _cancel_approval(request_id: str) -> dict[str, Any]:
+@_tool
+async def cancel_approval(request_id: str) -> dict[str, Any]:
     """Cancel an owned pending proposal before an Operator decides it."""
     return await _client().cancel_approval(request_id)
 
 
-async def _cancel_action(action_id: str) -> dict[str, Any]:
-    """Cancel queued work without claiming that active hardware stopped."""
+@_tool
+async def cancel_action(action_id: str) -> dict[str, Any]:
+    """Cancel queued work or request active cancellation. Check physical stop evidence separately."""
     return await _client().cancel_action(action_id)
 
 
@@ -528,22 +565,26 @@ async def _cancel_action(action_id: str) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 
-async def _get_body_profile() -> dict[str, Any]:
+@_tool
+async def get_body_profile() -> dict[str, Any]:
     """Return a static profile summary of the current body."""
     return await _client().get_body_profile()
 
 
-async def _get_body_state(include_runtime: bool = True) -> dict[str, Any]:
+@_tool
+async def get_body_state(include_runtime: bool = True) -> dict[str, Any]:
     """Return current body safety state and capability matrix."""
     return await _client().get_body_state(include_runtime=include_runtime)
 
 
-async def _list_body_capabilities(status: str = "all") -> dict[str, Any]:
+@_tool
+async def list_body_capabilities(status: str = "all") -> dict[str, Any]:
     """List capabilities grouped by status."""
     return await _client().list_body_capabilities(status=status)
 
 
-async def _describe_capability(capability_id: str) -> dict[str, Any]:
+@_tool
+async def describe_capability(capability_id: str) -> dict[str, Any]:
     """Read the available modes, constraints, and readiness for one daemon capability."""
     inventory = await _client().list_body_capabilities()
     capability = inventory["capabilities"].get(capability_id)
@@ -559,12 +600,14 @@ async def _describe_capability(capability_id: str) -> dict[str, Any]:
     }
 
 
-async def _query_body(question: str) -> dict[str, Any]:
+@_tool
+async def query_body(question: str) -> dict[str, Any]:
     """Answer a natural-language question about the current body."""
     return await _client().query_body(question)
 
 
-async def _validate_body_action(
+@_tool
+async def validate_body_action(
     action: str,
     capability_id: str,
     risk: str = "medium",
@@ -573,7 +616,8 @@ async def _validate_body_action(
     return await _client().validate_body_action(action, capability_id, risk=risk)
 
 
-async def _get_calibration_status(component: str | None = None) -> dict[str, Any]:
+@_tool
+async def get_calibration_status(component: str | None = None) -> dict[str, Any]:
     """Return calibration status for the body or a named component."""
     return await _client().get_calibration_status(component=component)
 
@@ -583,7 +627,8 @@ async def _get_calibration_status(component: str | None = None) -> dict[str, Any
 # ---------------------------------------------------------------------------
 
 
-async def _get_product_status() -> dict[str, Any]:
+@_tool
+async def get_product_status() -> dict[str, Any]:
     """Return the canonical release, support tiers, and evidence boundary."""
     from rosclaw.product.status import load_product_status
 
@@ -595,7 +640,8 @@ async def _get_product_status() -> dict[str, Any]:
     }
 
 
-async def _list_product_demos() -> dict[str, Any]:
+@_tool
+async def list_product_demos() -> dict[str, Any]:
     """List official evidence-bearing product demos."""
     from rosclaw.product.demo import list_demos
 
@@ -607,7 +653,8 @@ async def _list_product_demos() -> dict[str, Any]:
     }
 
 
-async def _run_product_demo(
+@_tool
+async def run_product_demo(
     demo_id: str = "ur5e-reach",
     target: list[float] | None = None,
     max_steps: int = 1200,
@@ -654,7 +701,8 @@ async def _run_product_demo(
     }
 
 
-async def _get_execution_receipt(run_reference: str = "latest") -> dict[str, Any]:
+@_tool
+async def get_execution_receipt(run_reference: str = "latest") -> dict[str, Any]:
     """Read a persisted receipt. In the harness, use the original daemon action ID."""
     result = await _client().read_execution_receipt(run_reference)
     receipt = result["receipt"]
@@ -666,7 +714,8 @@ async def _get_execution_receipt(run_reference: str = "latest") -> dict[str, Any
     }
 
 
-async def _explain_execution(run_reference: str = "latest") -> dict[str, Any]:
+@_tool
+async def explain_execution(run_reference: str = "latest") -> dict[str, Any]:
     """Explain the receipt. In the harness, use the original daemon action ID."""
     from rosclaw.product.explain import explain_receipt
 
@@ -685,32 +734,38 @@ async def _explain_execution(run_reference: str = "latest") -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 
-async def _list_bodies() -> dict[str, Any]:
+@_tool
+async def list_bodies() -> dict[str, Any]:
     """List all registered bodies in the workspace."""
     return await _client().list_bodies()
 
 
-async def _get_body(body_id: str) -> dict[str, Any]:
+@_tool
+async def get_body(body_id: str) -> dict[str, Any]:
     """Get registry entry and effective body snapshot for a specific body."""
     return await _client().get_body(body_id)
 
 
-async def _switch_body(body_id: str) -> dict[str, Any]:
+@_tool
+async def switch_body(body_id: str) -> dict[str, Any]:
     """Switch the active body pointer (registry-only config change)."""
     return await _client().switch_body(body_id)
 
 
-async def _list_body_history(body_id: str) -> dict[str, Any]:
+@_tool
+async def list_body_history(body_id: str) -> dict[str, Any]:
     """List snapshot history for a specific body."""
     return await _client().list_body_history(body_id)
 
 
-async def _check_skill_compatibility() -> dict[str, Any]:
+@_tool
+async def check_skill_compatibility() -> dict[str, Any]:
     """Check skill compatibility for the current body."""
     return await _client().check_skill_compatibility()
 
 
-async def _fleet_skill_compatibility() -> dict[str, Any]:
+@_tool
+async def fleet_skill_compatibility() -> dict[str, Any]:
     """Aggregate skill compatibility across all bodies in the workspace."""
     return await _client().fleet_skill_compatibility()
 
@@ -732,7 +787,8 @@ def _capability_error(code: str, message: str) -> MCPError:
     )
 
 
-async def _resolve_capability(intent: str) -> dict[str, Any]:
+@_tool
+async def resolve_capability(intent: str) -> dict[str, Any]:
     """Resolve a natural-language intent to a capability + skill implementation.
 
     The agent never guesses skill names (doc §27): it states the goal and
@@ -745,7 +801,8 @@ async def _resolve_capability(intent: str) -> dict[str, Any]:
     return resolution.to_dict()
 
 
-async def _invoke_capability(capability_id: str, args: dict | None = None) -> dict[str, Any]:
+@_tool
+async def invoke_capability(capability_id: str, args: dict | None = None) -> dict[str, Any]:
     """Invoke a capability: resolve → auto-acquire (official only) → plan
     → AWAITING_APPROVAL job (doc §28/§29).
 
@@ -808,7 +865,8 @@ def _invoke_capability_sync(capability_id: str, args: dict | None) -> dict[str, 
     }
 
 
-async def _get_skill_job(job_id: str) -> dict[str, Any]:
+@_tool
+async def get_skill_job(job_id: str) -> dict[str, Any]:
     """Read a skill job record (doc §24 stable /job semantics)."""
     from rosclaw.skill.jobs import SkillJobStore
 
@@ -818,7 +876,8 @@ async def _get_skill_job(job_id: str) -> dict[str, Any]:
     return job
 
 
-async def _cancel_skill_job(job_id: str) -> dict[str, Any]:
+@_tool
+async def cancel_skill_job(job_id: str) -> dict[str, Any]:
     """Cancel a non-terminal skill job (doc §24/§26)."""
     from rosclaw.skill.jobs import SkillJobStore
 
@@ -828,111 +887,21 @@ async def _cancel_skill_job(job_id: str) -> dict[str, Any]:
         raise _capability_error("JOB_NOT_FOUND", str(exc)) from exc
 
 
-# Expose wrapped tool functions for FastMCP registration.
-get_robot_state = _tool_wrapper("get_robot_state", _get_robot_state)
-list_skills = _tool_wrapper("list_skills", _list_skills)
-query_memory = _tool_wrapper("query_memory", _query_memory)
-validate_trajectory = _tool_wrapper("validate_trajectory", _validate_trajectory)
-sandbox_run = _tool_wrapper("sandbox_run", _sandbox_run)
-sim_get_capabilities = _tool_wrapper("sim_get_capabilities", _sim_get_capabilities)
-sim_load_model = _tool_wrapper("sim_load_model", _sim_load_model)
-sim_inspect_model = _tool_wrapper("sim_inspect_model", _sim_inspect_model)
-sim_patch_model = _tool_wrapper("sim_patch_model", _sim_patch_model)
-sim_snapshot = _tool_wrapper("sim_snapshot", _sim_snapshot)
-sim_observe = _tool_wrapper("sim_observe", _sim_observe)
-sim_rollout = _tool_wrapper("sim_rollout", _sim_rollout)
-sim_audit = _tool_wrapper("sim_audit", _sim_audit)
-sim_compare = _tool_wrapper("sim_compare", _sim_compare)
-sim_render = _tool_wrapper("sim_render", _sim_render)
-sim_branch_experiment = _tool_wrapper("sim_branch_experiment", _sim_branch_experiment)
-sim_compile_world = _tool_wrapper("sim_compile_world", _sim_compile_world)
-sim_interact = _tool_wrapper("sim_interact", _sim_interact)
-practice_query = _tool_wrapper("practice_query", _practice_query)
-emergency_stop = _tool_wrapper("emergency_stop", _emergency_stop)
-get_runtime_status = _tool_wrapper("get_runtime_status", _get_runtime_status)
-request_action = _tool_wrapper("request_action", _request_action)
-request_guarded_action = _tool_wrapper("request_guarded_action", _request_guarded_action)
-get_action_status = _tool_wrapper("get_action_status", _get_action_status)
-get_approval_status = _tool_wrapper("get_approval_status", _get_approval_status)
-cancel_approval = _tool_wrapper("cancel_approval", _cancel_approval)
-cancel_action = _tool_wrapper("cancel_action", _cancel_action)
-get_body_profile = _tool_wrapper("get_body_profile", _get_body_profile)
-get_body_state = _tool_wrapper("get_body_state", _get_body_state)
-list_body_capabilities = _tool_wrapper("list_body_capabilities", _list_body_capabilities)
-query_body = _tool_wrapper("query_body", _query_body)
-validate_body_action = _tool_wrapper("validate_body_action", _validate_body_action)
-get_calibration_status = _tool_wrapper("get_calibration_status", _get_calibration_status)
-get_product_status = _tool_wrapper("get_product_status", _get_product_status)
-list_product_demos = _tool_wrapper("list_product_demos", _list_product_demos)
-run_product_demo = _tool_wrapper("run_product_demo", _run_product_demo)
-get_execution_receipt = _tool_wrapper("get_execution_receipt", _get_execution_receipt)
-explain_execution = _tool_wrapper("explain_execution", _explain_execution)
-list_bodies = _tool_wrapper("list_bodies", _list_bodies)
-get_body = _tool_wrapper("get_body", _get_body)
-switch_body = _tool_wrapper("switch_body", _switch_body)
-list_body_history = _tool_wrapper("list_body_history", _list_body_history)
-check_skill_compatibility = _tool_wrapper("check_skill_compatibility", _check_skill_compatibility)
-fleet_skill_compatibility = _tool_wrapper("fleet_skill_compatibility", _fleet_skill_compatibility)
-resolve_capability = _tool_wrapper("resolve_capability", _resolve_capability)
-invoke_capability = _tool_wrapper("invoke_capability", _invoke_capability)
-get_skill_job = _tool_wrapper("get_skill_job", _get_skill_job)
-cancel_skill_job = _tool_wrapper("cancel_skill_job", _cancel_skill_job)
 
-P0_TOOLS: list[ToolFunc] = [
-    get_robot_state,
-    list_skills,
-    query_memory,
-    validate_trajectory,
-    sandbox_run,
-    practice_query,
-    emergency_stop,
-    get_body_profile,
-    get_body_state,
-    list_body_capabilities,
-    query_body,
-    validate_body_action,
-    get_calibration_status,
-    get_runtime_status,
-    request_action,
-    request_guarded_action,
-    get_action_status,
-    get_approval_status,
-    cancel_approval,
-    cancel_action,
-    get_product_status,
-    list_product_demos,
-    run_product_demo,
-    get_execution_receipt,
-    explain_execution,
-    # Skill Runtime 2.0 capability tools (doc §26).
-    resolve_capability,
-    invoke_capability,
-    get_skill_job,
-    cancel_skill_job,
-    # MuJoCo Simulation Harness tools (PR-MH6, ADR-0014; 顺序与
-    # tool_catalog.P0_SIM_TOOLS 保持一致——test_p0_tools_contains_expected_set 锁定）。
-    sim_get_capabilities,
-    sim_load_model,
-    sim_inspect_model,
-    sim_patch_model,
-    sim_snapshot,
-    sim_observe,
-    sim_rollout,
-    sim_audit,
-    sim_compare,
-    sim_render,
-    sim_branch_experiment,
-    sim_compile_world,
-    sim_interact,
-]
+def _catalog(names: tuple[str, ...]) -> list[ToolFunc]:
+    """Resolve the ordered, trusted onboarding catalog against the tool implementations."""
+    if len(names) != len(set(names)):
+        raise ValueError("Duplicate MCP tool name")
+    return [globals()[name] for name in names]
 
-_TOOLS_BY_NAME = {tool.__name__: tool for tool in P0_TOOLS}
-_TOOLS_BY_NAME["describe_capability"] = _tool_wrapper("describe_capability", _describe_capability)
-_HARNESS_TOOLS_BY_NAME = {**_TOOLS_BY_NAME, "query_memory": _tool_wrapper("query_memory", _query_physical_memory)}
-HARNESS_TOOLS = tuple(_HARNESS_TOOLS_BY_NAME[name] for name in HARNESS_TOOL_NAMES)
-PUBLIC_TOOLS = tuple(_TOOLS_BY_NAME[name] for name in PUBLIC_TOOL_NAMES)
 
-BODY_TOOLS: list[ToolFunc] = [
+P0_TOOLS = _catalog(P0_AGENT_MCP_TOOLS)
+PUBLIC_TOOLS = tuple(_catalog(PUBLIC_TOOL_NAMES))
+HARNESS_TOOLS = tuple(
+    _tool_wrapper("query_memory", _query_physical_memory) if tool is query_memory else tool
+    for tool in _catalog(HARNESS_TOOL_NAMES)
+)
+BODY_TOOLS = [
     list_bodies,
     get_body,
     switch_body,
@@ -940,14 +909,7 @@ BODY_TOOLS: list[ToolFunc] = [
     check_skill_compatibility,
     fleet_skill_compatibility,
 ]
-
-# Capability tools (Skill Runtime 2.0, doc §26), wrapped like all P0 tools.
-CAPABILITY_TOOLS: list[ToolFunc] = [
-    resolve_capability,
-    invoke_capability,
-    get_skill_job,
-    cancel_skill_job,
-]
+CAPABILITY_TOOLS = _catalog(P0_CAPABILITY_TOOLS)
 
 __all__ = [
     "P0_TOOLS",
@@ -957,41 +919,6 @@ __all__ = [
     "set_client",
     "set_context",
     "ToolFunc",
-    # Capability tools (Skill Runtime 2.0, doc §26).
-    "resolve_capability",
-    "invoke_capability",
-    "get_skill_job",
-    "cancel_skill_job",
-    # Expose individual wrapped tools for tests and P2 registration.
-    "get_robot_state",
-    "list_skills",
-    "query_memory",
-    "validate_trajectory",
-    "sandbox_run",
-    "practice_query",
-    "emergency_stop",
-    "get_runtime_status",
-    "request_action",
-    "request_guarded_action",
-    "get_action_status",
-    "get_approval_status",
-    "cancel_approval",
-    "cancel_action",
-    "get_body_profile",
-    "get_body_state",
-    "list_body_capabilities",
-    "query_body",
-    "validate_body_action",
-    "get_calibration_status",
-    "get_product_status",
-    "list_product_demos",
-    "run_product_demo",
-    "get_execution_receipt",
-    "explain_execution",
-    "list_bodies",
-    "get_body",
-    "switch_body",
-    "list_body_history",
-    "check_skill_compatibility",
-    "fleet_skill_compatibility",
+    *P0_AGENT_MCP_TOOLS,
+    *(tool.__name__ for tool in BODY_TOOLS),
 ]

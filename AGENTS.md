@@ -18,37 +18,26 @@ Claude Code, OpenClaw, and other agent frameworks that read project guidance.
 
 ## Tool policy
 
-The harness plugin exposes 13 tools over stdio. Use its live `tools/list` for the active
-catalog. The compatibility profile also exposes body context, simulation and
-validation tools. REAL actions require independent operator confirmation.
+The configured MCP transport exposes 14 tools.
+HTTP exposes public product metadata. Use local stdio for robot operations.
+Approvals for REAL requests are owned by the operator.
 
 | Tool | Safety level | Purpose |
 |------|--------------|---------|
+| `get_runtime_status` | S0 | Check daemon health, ledger, supervision and recovery |
 | `get_robot_state` | S0 | Current body state and readiness |
-| `list_skills` | S0 | Skills available to the runtime |
-| `query_memory` | S0 | Retrieve similar past experiences |
-| `validate_trajectory` | S2 | Plan validation, never real motion |
-| `sandbox_run` | S1 | MuJoCo simulation preview only |
-| `practice_query` | S0 | Query practice episodes |
-| `emergency_stop` | S4 | Request daemon E-Stop; verify physical-stop evidence |
-| `get_body_profile` | S0 | Static effective body profile |
-| `get_body_state` | S0 | Body safety state and capability matrix |
-| `list_body_capabilities` | S0 | Capabilities grouped by status |
-| `query_body` | S0 | Answer questions about the current body |
-| `validate_body_action` | S0 | Validate proposed body-level action |
-| `get_calibration_status` | S0 | Calibration status for body components |
-| `get_runtime_status` | S0 | rosclawd health and privilege-boundary status |
+| `list_body_capabilities` | S0 | List the daemon capability inventory |
+| `describe_capability` | S0 | Read one capability contract and its readiness |
+| `query_memory` | S0 | Read scoped physical history and its evidence references |
 | `request_action` | S3 | Submit a SHADOW action to rosclawd |
-| `request_guarded_action` | S3 | Request exact REAL action and operator confirmation |
+| `request_guarded_action` | S3 | Confirm and submit one exact REAL action |
 | `get_action_status` | S0 | Read daemon queue state and terminal receipt |
-| `get_approval_status` | S0 | Read an owned approval request |
-| `cancel_approval` | S3 | Withdraw an owned pending approval |
-| `cancel_action` | S3 | Cancel queued work or request cancellation from a supported executor |
-| `get_product_status` | S0 | Canonical release and evidence boundary |
-| `list_product_demos` | S0 | Official evidence-bearing simulation demos |
-| `run_product_demo` | S1 | Run an official simulation and persist its receipt |
+| `cancel_action` | S3 | Request cancellation from rosclawd |
+| `emergency_stop` | S4 | Request daemon E-Stop and verify physical-stop evidence |
 | `get_execution_receipt` | S0 | Read and integrity-check a receipt |
 | `explain_execution` | S0 | Explain policy, execution, observation, and evidence |
+| `get_approval_status` | S0 | Read an owned pending approval |
+| `cancel_approval` | S3 | Withdraw an owned proposal before the operator decides |
 
 ## Robot Integration setup
 
@@ -107,10 +96,10 @@ robot transport, executor, serial device, or vendor SDK directly.
 
 ### Discovery
 
-1. Call `get_product_status`.
-2. Call `get_runtime_status`.
-3. Call `get_body_profile` and `get_body_state`.
-4. Call `get_calibration_status`.
+1. Run `rosclaw lerobot doctor --json` for the integration status.
+2. Check `get_runtime_status` for supervision, privilege separation and recovery.
+3. Call `get_robot_state` and `list_body_capabilities`.
+4. Call `describe_capability` for the selected action.
 5. Check that `rh56.single_step` is available before requesting RH56 motion.
 
 ### Supported Reference Path

@@ -750,10 +750,27 @@ class RuntimeClient:
     async def get_runtime_status(self) -> dict[str, Any]:
         """Return daemon status without initializing an in-process Runtime."""
 
+        if self.fixture_mode:
+            return self._fixture_payload({"running": False, "supervision_state": "UNKNOWN"})
         try:
             result = await asyncio.to_thread(self._daemon_client.get_runtime_status)
         except Exception as exc:  # noqa: BLE001
             self._raise_daemon_error("get_runtime_status", exc)
+        if not isinstance(result, dict) or result.get("southbound_owner") != "rosclawd":
+            self._unavailable("get_runtime_status", "Missing daemon provenance.")
+        if self._tool_profile == "harness":
+            # Exclude filesystem paths, peer identity, job IDs and internal diagnostics.
+            fields = (
+                "southbound_owner", "daemon_instance_id", "robot_id", "running",
+                "supervision_state", "privilege_separated", "process_separated",
+                "emergency_stop_latched", "hardware_actions_executed",
+            )
+            ledger = result.get("ledger") or {}
+            result = {
+                **{key: result.get(key) for key in fields},
+                "ledger": {key: ledger.get(key) for key in ("integrity_verified", "write_failed")},
+                "recovery": {"required": (result.get("recovery") or {}).get("required")},
+            }
         return {
             **result,
             "execution_mode": "NONE",

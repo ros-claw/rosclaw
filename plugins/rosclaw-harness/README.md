@@ -22,7 +22,7 @@ codex plugin marketplace add "$PWD/dist/host-plugins/codex"
 codex plugin add rosclaw-harness@rosclaw-local
 ```
 
-Open a trusted project and check `/mcp`. Begin with `get_robot_state` and
+Open a trusted project and check `/mcp`. Begin with `get_runtime_status`, `get_robot_state` and
 `list_body_capabilities`. A REAL action requires an exact approval through the
 Operator Broker. Use the returned action ID to read the terminal receipt.
 

@@ -74,7 +74,7 @@ Run `rosclaw mcp serve` on local stdio to use the harness tool catalog.
 | `request_action` | S3 guarded action | Submit a SHADOW action to rosclawd |
 | `request_guarded_action` | S3 guarded action | Request one exact REAL action with operator confirmation |
 | `get_approval_status` | S0 read-only | Read the status of an owned approval request |
-| `cancel_approval` | S0 configuration | Withdraw an owned pending approval request |
+| `cancel_approval` | S3 guarded action | Withdraw an owned pending approval request |
 | `get_action_status` | S0 read-only | Read daemon queue state and terminal action receipt |
 | `cancel_action` | S3 guarded action | Cancel queued work or request active cancellation where supported |
 | `emergency_stop` | S4 emergency | Fan out a stop request and return dispatch, driver ACK, timeout, and physical-observation evidence |

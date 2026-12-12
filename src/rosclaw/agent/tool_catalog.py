@@ -76,6 +76,7 @@ P0_AGENT_MCP_TOOLS: tuple[str, ...] = (
 )
 
 HARNESS_TOOL_NAMES = (
+    "get_runtime_status",
     "get_robot_state",
     "list_body_capabilities",
     "describe_capability",
@@ -133,7 +134,7 @@ MCP_TOOL_SAFETY_LEVELS: dict[str, str] = {
     "request_guarded_action": "S3_GUARDED_ACTION",
     "get_action_status": "S0_READ_ONLY",
     "get_approval_status": "S0_READ_ONLY",
-    "cancel_approval": "S0_CONFIG",
+    "cancel_approval": "S3_GUARDED_ACTION",
     "cancel_action": "S3_GUARDED_ACTION",
     "get_product_status": "S0_READ_ONLY",
     "list_product_demos": "S0_READ_ONLY",
