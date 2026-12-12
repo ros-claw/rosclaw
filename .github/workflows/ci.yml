@@ -383,8 +383,9 @@ jobs:
           uv build --wheel --out-dir "$RUNNER_TEMP/physics-dist" packages/rosclaw-sandbox-mujoco
           (cd "$RUNNER_TEMP/physics-dist" && sha256sum -- *.whl) > ci-evidence/wheels.sha256
           cp tests/sandbox/{test_mujoco_validation,test_numeric_verification,test_replay_analysis,test_validation_worker}.py "$RUNNER_TEMP/physics-tests/"
+          cp tests/mcp/test_e2e.py "$RUNNER_TEMP/physics-tests/"
           uv venv --python "$(command -v python)" "$RUNNER_TEMP/physics-venv"
-          uv pip install --python "$RUNNER_TEMP/physics-venv/bin/python" "$RUNNER_TEMP"/physics-dist/*.whl 'pytest>=7' 'mcap>=1.2.0'
+          uv pip install --python "$RUNNER_TEMP/physics-venv/bin/python" "$RUNNER_TEMP"/physics-dist/*.whl 'pytest>=7' 'pytest-asyncio>=0.21' 'mcap>=1.2.0'
           bash scripts/ci/record_test_environment.sh ci-evidence "$RUNNER_TEMP/physics-venv/bin/python"
 
       - name: Run installed-worker checks
@@ -400,6 +401,12 @@ jobs:
           cases = list(ElementTree.parse(sys.argv[1]).iter("testcase"))
           assert cases and all(case.find("skipped") is None for case in cases)
           PY
+
+      - name: Exercise installed MCP profiles outside the checkout
+        run: |
+          report="$GITHUB_WORKSPACE/ci-evidence/installed-mcp.xml"
+          cd "$RUNNER_TEMP/physics-tests"
+          "$RUNNER_TEMP/physics-venv/bin/python" -I -m pytest -q -c /dev/null --asyncio-mode=auto --junitxml="$report" test_e2e.py
 
       - name: Upload isolated-worker evidence
         if: always()
@@ -682,6 +689,7 @@ jobs:
               "rosclaw/kernel/action_gateway.py",
               "rosclaw/runtime/doctor_levels.py",
               "rosclaw/sandbox/episode.py",
+              "rosclaw/eurdf_zoo_data/ur5e/robot.eurdf.yaml",
               "rosclaw/eurdf_zoo_data/limo/robot.eurdf.yaml",
               "rosclaw/eurdf_zoo_data/limo/capabilities.yaml",
               "rosclaw/eurdf_zoo_data/limo/safety.yaml",
@@ -709,7 +717,11 @@ jobs:
               or "js_stage/" in n or "node_modules/" in n
               for n in names
           )
-          assert not any(n.startswith("rosclaw/eurdf_zoo_data/") and n.endswith((".xml", ".obj", ".stl")) for n in names)
+          profiles = {n for n in names if n.startswith("rosclaw/eurdf_zoo_data/")}
+          assert profiles == {
+              path.replace("e-urdf-zoo/", "rosclaw/eurdf_zoo_data/", 1)
+              for path in glob.glob("e-urdf-zoo/*/*.yaml")
+          }
           simulation = glob.glob("dist/rosclaw_sandbox_mujoco-*.whl")
           assert len(simulation) == 1, simulation
           with zipfile.ZipFile(simulation[0]) as wheel:
