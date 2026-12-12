@@ -259,7 +259,7 @@ jobs:
       # 渲染测试诚实失败，不跳过——ubuntu 装库拿真渲染证据）。
       - name: Install headless GL (ubuntu)
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y libosmesa6 xvfb
+        run: bash scripts/ci/install_ubuntu_packages.sh libosmesa6 xvfb
 
       - name: Run simulation harness with real offscreen rendering
         env:
@@ -309,7 +309,7 @@ jobs:
       # WP-3：OSMesa 软渲染库——CI runner 无 GPU/EGL，MuJoCo 离屏渲染
       # 后端探测需要 libosmesa6（缺库时渲染测试诚实失败，不跳过）。
       - name: Install OSMesa (MuJoCo offscreen rendering)
-        run: sudo apt-get update && sudo apt-get install -y libosmesa6 xvfb
+        run: bash scripts/ci/install_ubuntu_packages.sh libosmesa6 xvfb
 
       - name: Record the test environment
         run: bash scripts/ci/record_test_environment.sh ci-evidence
@@ -367,8 +367,7 @@ jobs:
 
       - name: Provision kernel-backed worker isolation
         run: |
-          sudo apt-get update
-          sudo apt-get install -y bubblewrap apparmor-profiles
+          bash scripts/ci/install_ubuntu_packages.sh bubblewrap apparmor-profiles
           if [[ "$(sysctl -n kernel.apparmor_restrict_unprivileged_userns 2>/dev/null || true)" == 1 ]]; then
             sudo apparmor_parser -r /usr/share/apparmor/extra-profiles/bwrap-userns-restrict
           fi
