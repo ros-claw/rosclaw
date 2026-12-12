@@ -20,7 +20,7 @@ from typing import Any, BinaryIO, cast
 
 import numpy as np
 
-from rosclaw.simforge.reproducibility import file_sha256
+from rosclaw.simforge.reproducibility import file_sha256, write_evidence_json
 
 _SCENE_REL = Path("g1_description/scene_with_ball.xml")
 _BASE_VIDEO_SPECS = (
@@ -269,10 +269,7 @@ def render_goalforge_video(
         frame_count=sum(len(timeline) for timeline in timelines),
         clips=tuple(clip_results),
     )
-    manifest.write_text(
-        json.dumps(result.to_dict(), indent=2, sort_keys=True) + "\n",
-        encoding="utf-8",
-    )
+    write_evidence_json(manifest, result.to_dict())
     return result
 
 

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import random
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
@@ -10,6 +9,7 @@ from typing import Any
 
 from rosclaw.simforge.backends.unitree_mujoco_backend import G1MuJoCoBackend
 from rosclaw.simforge.models import Partition
+from rosclaw.simforge.reproducibility import write_evidence_json
 from rosclaw.simforge.tasks.g1_goalforge.concepts import ShotParameters, hash_json
 from rosclaw.simforge.tasks.g1_goalforge.failure_signature import (
     GoalForgeFailureRouter,
@@ -261,10 +261,7 @@ def run_physical_recovery_validation(
         unrecoverable_stop_rate=sum(unrecoverable_stops) / len(unrecoverable_stops),
         physics_executions=physics_executions,
     )
-    output_path.write_text(
-        json.dumps(result.to_dict(), indent=2, sort_keys=True) + "\n",
-        encoding="utf-8",
-    )
+    write_evidence_json(output_path, result.to_dict())
     return result
 
 

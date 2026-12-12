@@ -15,6 +15,7 @@ from rosclaw.simforge.attestation import (
     sign_scale_curve,
     verify_scale_curve_signature,
 )
+from rosclaw.simforge.reproducibility import write_evidence_json
 from rosclaw.simforge.tasks.g1_goalforge.concepts import hash_json
 
 
@@ -145,10 +146,7 @@ def run_goalforge_four_gpu(
             continue
         value = json.loads(manifest.read_text(encoding="utf-8"))
         value["attestation"] = sign_scale_curve(value, private_key_path=private_key)
-        manifest.write_text(
-            json.dumps(value, indent=2, sort_keys=True) + "\n",
-            encoding="utf-8",
-        )
+        write_evidence_json(manifest, value)
         verified = False
         try:
             verify_scale_curve_signature(value, expected_public_key_path=public_key)
@@ -188,10 +186,7 @@ def run_goalforge_four_gpu(
         ),
         missing_shards=(*missing, *failures),
     )
-    (root / "four-gpu-summary.json").write_text(
-        json.dumps(result.to_dict(), indent=2, sort_keys=True) + "\n",
-        encoding="utf-8",
-    )
+    write_evidence_json(root / "four-gpu-summary.json", result.to_dict())
     return result
 
 

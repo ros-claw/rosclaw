@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import hashlib
-import json
 import math
 import os
 import re
@@ -30,6 +29,7 @@ from rosclaw.simforge.backends.unitree_mujoco_backend import (
     trajectory_digest,
 )
 from rosclaw.simforge.models import Partition
+from rosclaw.simforge.reproducibility import write_nested_report as _atomic_json
 from rosclaw.simforge.seed_ledger import SeedLedger
 from rosclaw.simforge.tasks.g1_goalforge.concepts import G1_DDS_JOINT_NAMES, ShotParameters
 from rosclaw.simforge.tasks.g1_goalforge.scenario import generate_goalforge_scenarios
@@ -503,25 +503,6 @@ def _probe(
         feedforward_hash=episode.feedforward_hash,
         eligible=eligible,
     )
-
-
-def _atomic_json(path: Path, value: dict[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    descriptor, temporary = tempfile.mkstemp(
-        prefix=path.name + ".",
-        suffix=".tmp",
-        dir=path.parent,
-    )
-    try:
-        with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
-            json.dump(value, handle, sort_keys=True, indent=2, allow_nan=False)
-            handle.write("\n")
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(temporary, path)
-    except BaseException:
-        Path(temporary).unlink(missing_ok=True)
-        raise
 
 
 def _atomic_npz(path: Path, **arrays: np.ndarray) -> None:

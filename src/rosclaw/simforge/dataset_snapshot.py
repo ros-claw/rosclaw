@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from rosclaw.simforge.models import Partition
+from rosclaw.simforge.reproducibility import write_episode_json as _atomic_json
 
 _SHA256_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 
@@ -423,15 +424,6 @@ def _write_private(path: Path, payload: bytes) -> None:
         os.fsync(descriptor)
     finally:
         os.close(descriptor)
-
-
-def _atomic_json(path: Path, value: dict[str, Any]) -> None:
-    temporary = path.with_suffix(path.suffix + ".tmp")
-    temporary.write_text(
-        json.dumps(value, indent=2, sort_keys=True, ensure_ascii=False),
-        encoding="utf-8",
-    )
-    temporary.replace(path)
 
 
 def _rate(values: Any) -> float:

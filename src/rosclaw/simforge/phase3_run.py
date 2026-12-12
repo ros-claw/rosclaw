@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import hashlib
-import json
 import subprocess
 import time
 from dataclasses import dataclass
@@ -42,6 +41,7 @@ from rosclaw.simforge.phase3_gate import (
 )
 from rosclaw.simforge.promotion_v3 import GateV3Policy
 from rosclaw.simforge.proof import ProofBundle
+from rosclaw.simforge.reproducibility import write_episode_json as _atomic_json
 from rosclaw.simforge.tasks.contact_push_v3 import CONTACT_PUSH_BODY_HASH
 
 
@@ -485,15 +485,6 @@ def _run_four_gpu(
         expected_public_key_path=public_key_path,
         minimum_worlds=profile.stress_worlds,
     )
-
-
-def _atomic_json(path: Path, value: dict[str, Any]) -> None:
-    temporary = path.with_suffix(path.suffix + ".tmp")
-    temporary.write_text(
-        json.dumps(value, indent=2, sort_keys=True, ensure_ascii=False),
-        encoding="utf-8",
-    )
-    temporary.replace(path)
 
 
 def seal_phase3_evidence(*, output_root: Path, source_checkout: Path) -> Path:

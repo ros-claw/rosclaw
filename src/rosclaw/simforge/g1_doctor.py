@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import importlib.util
-import json
 import subprocess
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -11,6 +10,7 @@ from typing import Any
 
 from rosclaw.simforge.backends.unitree_mjlab_backend import qualify_unitree_mjlab
 from rosclaw.simforge.backends.unitree_mujoco_backend import qualify_g1_assets
+from rosclaw.simforge.reproducibility import write_evidence_json
 from rosclaw.simforge.tasks.g1_goalforge.concepts import hash_bytes, hash_json
 
 
@@ -184,10 +184,7 @@ def _git_commit(root: Path) -> str:
 
 
 def write_doctor_report(report: GoalForgeDoctorReport, path: Path) -> None:
-    path.write_text(
-        json.dumps(report.to_dict(), indent=2, sort_keys=True) + "\n",
-        encoding="utf-8",
-    )
+    write_evidence_json(path, report.to_dict())
 
 
 __all__ = [

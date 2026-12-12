@@ -2,9 +2,6 @@
 
 from __future__ import annotations
 
-import json
-import os
-import tempfile
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
@@ -35,6 +32,7 @@ from rosclaw.simforge.g1_neural_torque_validation import (
     _pilot_scenarios,
     _write_candidate,
 )
+from rosclaw.simforge.reproducibility import write_evidence_json as _atomic_json
 from rosclaw.simforge.tasks.g1_goalforge.concepts import ShotParameters
 
 
@@ -209,8 +207,7 @@ def run_g1_motion_prior_transfer_validation(
             candidate=development,
         )
         teacher_improved = (
-            float(run["final_validation_loss"])
-            <= float(baseline["final_validation_loss"]) * 0.98
+            float(run["final_validation_loss"]) <= float(baseline["final_validation_loss"]) * 0.98
         )
         run["development_rollouts"] = [item.to_dict() for item in development]
         run["development_aggregate"] = _aggregate(development)
@@ -304,7 +301,7 @@ def run_g1_motion_prior_transfer_validation(
             backend,
             scenario,
             parameters,
-        Path(str(selected_trust["artifact_path"])),
+            Path(str(selected_trust["artifact_path"])),
             stage="motion_prior_transfer_validation",
         )
         for scenario in physics_scenarios
@@ -312,17 +309,9 @@ def run_g1_motion_prior_transfer_validation(
     baseline_aggregate = _aggregate(baseline_rollouts)
     transfer_aggregate = _aggregate(transfer_rollouts)
     new_critical = any(
-        (
-            after.fall
-            or after.joint_violation
-            or after.torque_violation
-            or not after.finite
-        )
+        (after.fall or after.joint_violation or after.torque_violation or not after.finite)
         and not (
-            before.fall
-            or before.joint_violation
-            or before.torque_violation
-            or not before.finite
+            before.fall or before.joint_violation or before.torque_violation or not before.finite
         )
         for before, after in zip(baseline_rollouts, transfer_rollouts, strict=True)
     )
@@ -433,12 +422,13 @@ def _artifact_behavior_loss(
             )
             hidden = np.zeros(artifact.hidden_dim, dtype=np.float32)
             for observation in normalized:
-                input_gates = tensors["actor.gru.weight_ih_l0"] @ observation + tensors[
-                    "actor.gru.bias_ih_l0"
-                ]
-                hidden_gates = tensors["actor.gru.weight_hh_l0"] @ hidden + tensors[
-                    "actor.gru.bias_hh_l0"
-                ]
+                input_gates = (
+                    tensors["actor.gru.weight_ih_l0"] @ observation
+                    + tensors["actor.gru.bias_ih_l0"]
+                )
+                hidden_gates = (
+                    tensors["actor.gru.weight_hh_l0"] @ hidden + tensors["actor.gru.bias_hh_l0"]
+                )
                 reset_i, update_i, new_i = np.split(input_gates, 3)
                 reset_h, update_h, new_h = np.split(hidden_gates, 3)
                 reset = 1.0 / (1.0 + np.exp(-(reset_i + reset_h)))
@@ -460,20 +450,6 @@ def _external_root(path: Path, source_checkout: Path) -> Path:
     if root == checkout or checkout in root.parents:
         raise ValueError("motion-prior transfer evidence must be outside the source checkout")
     return root
-
-
-def _atomic_json(path: Path, value: dict[str, Any]) -> None:
-    payload = json.dumps(value, indent=2, sort_keys=True, allow_nan=False) + "\n"
-    descriptor, temporary = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
-    try:
-        with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
-            handle.write(payload)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(temporary, path)
-    finally:
-        if os.path.exists(temporary):
-            os.unlink(temporary)
 
 
 __all__ = ["G1MotionPriorTransferReport", "run_g1_motion_prior_transfer_validation"]

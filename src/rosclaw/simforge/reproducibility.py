@@ -16,6 +16,7 @@ import os
 import platform
 import re
 import sys
+import tempfile
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -47,6 +48,42 @@ def canonical_json_hash(value: Any) -> str:
     except (TypeError, ValueError) as error:
         raise ValueError("reproducibility value must be finite canonical JSON") from error
     return "sha256:" + hashlib.sha256(payload).hexdigest()
+
+
+def write_evidence_json(
+    path: Path, value: Any, *, ensure_ascii: bool = True, newline: bool = True
+) -> None:
+    """Publish one finite report. Preserve the bytes bound to existing receipts."""
+    descriptor, name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+            json.dump(
+                value, handle, indent=2, sort_keys=True, ensure_ascii=ensure_ascii, allow_nan=False
+            )
+            if newline:
+                handle.write("\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(name, path)
+    finally:
+        Path(name).unlink(missing_ok=True)
+
+
+def write_nested_report(path: Path, value: Mapping[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    write_evidence_json(path, value)
+
+
+def write_episode_json(path: Path, value: Mapping[str, Any]) -> None:
+    write_evidence_json(path, value, ensure_ascii=False, newline=False)
+
+
+def write_demo_json(path: Path, value: Mapping[str, Any]) -> None:
+    write_evidence_json(path, value, ensure_ascii=False)
+
+
+def write_manifest_json(path: Path, value: Mapping[str, Any]) -> None:
+    write_evidence_json(path, value, newline=False)
 
 
 def file_sha256(path: Path) -> str:

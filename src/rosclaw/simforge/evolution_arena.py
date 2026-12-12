@@ -11,6 +11,8 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
+from rosclaw.simforge.reproducibility import write_episode_json as _atomic_json
+
 
 def export_evolution_showcase(
     *,
@@ -315,15 +317,6 @@ def _hash_tree(root: Path) -> dict[str, str]:
 
 def _hash_bytes(value: bytes) -> str:
     return "sha256:" + hashlib.sha256(value).hexdigest()
-
-
-def _atomic_json(path: Path, value: dict[str, Any]) -> None:
-    temporary = path.with_suffix(path.suffix + ".tmp")
-    temporary.write_text(
-        json.dumps(value, indent=2, sort_keys=True, ensure_ascii=False),
-        encoding="utf-8",
-    )
-    temporary.replace(path)
 
 
 _ARENA_HTML = r"""<!doctype html>

@@ -3,10 +3,8 @@
 from __future__ import annotations
 
 import hashlib
-import json
 from dataclasses import replace
 from pathlib import Path
-from typing import Any
 
 from rosclaw.simforge.candidates import CandidateGenerator
 from rosclaw.simforge.contact_push_activation import ContactPushActivationResult
@@ -36,6 +34,7 @@ from rosclaw.simforge.proof import (
     ModuleProof,
     ProofBundle,
 )
+from rosclaw.simforge.reproducibility import write_episode_json as _atomic_json
 from rosclaw.simforge.tasks.contact_push_v3 import (
     CONTACT_PUSH_BODY_HASH,
     CONTACT_PUSH_TASK_ID,
@@ -558,15 +557,6 @@ def _hash_path(path: Path) -> str:
 
 def _hash_bytes(value: bytes) -> str:
     return "sha256:" + hashlib.sha256(value).hexdigest()
-
-
-def _atomic_json(path: Path, value: dict[str, Any]) -> None:
-    temporary = path.with_suffix(path.suffix + ".tmp")
-    temporary.write_text(
-        json.dumps(value, indent=2, sort_keys=True, ensure_ascii=False),
-        encoding="utf-8",
-    )
-    temporary.replace(path)
 
 
 __all__ = [

@@ -9,6 +9,7 @@ from typing import Any
 
 from rosclaw.simforge.backends.unitree_mujoco_backend import G1MuJoCoBackend
 from rosclaw.simforge.models import Partition
+from rosclaw.simforge.reproducibility import write_evidence_json
 from rosclaw.simforge.tasks.g1_goalforge.concepts import ShotParameters, hash_json
 from rosclaw.simforge.tasks.g1_goalforge.scenario import GoalForgeScenario
 
@@ -154,10 +155,7 @@ def run_cpu_gpu_label_agreement(
         calibration_rows_excluded=24,
         validation_split_disjoint=True,
     )
-    output_path.write_text(
-        json.dumps(result.to_dict(), indent=2, sort_keys=True) + "\n",
-        encoding="utf-8",
-    )
+    write_evidence_json(output_path, result.to_dict())
     return result
 
 

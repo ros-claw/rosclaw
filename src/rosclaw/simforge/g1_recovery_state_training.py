@@ -9,9 +9,6 @@ only physics authority; exported artifacts remain SIM_ONLY.
 
 from __future__ import annotations
 
-import json
-import os
-import tempfile
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Any
@@ -50,6 +47,7 @@ from rosclaw.simforge.g1_temporal_muscle_memory_training import (
     _moving_reductions,
     build_g1_temporal_muscle_memory_cases,
 )
+from rosclaw.simforge.reproducibility import write_evidence_json as _atomic_json
 from rosclaw.simforge.tasks.g1_goalforge.concepts import hash_json
 
 _WINDOW_FRAMES = 5
@@ -841,20 +839,6 @@ def write_g1_recovery_state_report(
     _atomic_json(artifact_path, report.artifact.to_dict())
     _atomic_json(report_path, report.to_dict())
     return artifact_path, report_path
-
-
-def _atomic_json(path: Path, value: dict[str, Any]) -> None:
-    payload = json.dumps(value, sort_keys=True, indent=2, allow_nan=False) + "\n"
-    descriptor, temporary = tempfile.mkstemp(prefix=path.name + ".", dir=path.parent)
-    temp_path = Path(temporary)
-    try:
-        with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
-            handle.write(payload)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(temp_path, path)
-    finally:
-        temp_path.unlink(missing_ok=True)
 
 
 __all__ = [

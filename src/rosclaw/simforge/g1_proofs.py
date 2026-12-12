@@ -15,6 +15,7 @@ from rosclaw.simforge.proof import (
     ModuleProof,
     ProofBundle,
 )
+from rosclaw.simforge.reproducibility import write_evidence_json
 from rosclaw.simforge.tasks.g1_goalforge.concepts import (
     GOALFORGE_TASK_ID,
     hash_bytes,
@@ -297,10 +298,7 @@ def build_goalforge_e5_proof_bundle(
         minimum=ModuleEvidenceLevel.REPLAY_VERIFIED,
         modules=GOALFORGE_E5_MODULES,
     )
-    (root / "proof-bundle-final.json").write_text(
-        json.dumps(bundle.to_dict(), indent=2, sort_keys=True) + "\n",
-        encoding="utf-8",
-    )
+    write_evidence_json(root / "proof-bundle-final.json", bundle.to_dict())
     return bundle
 
 

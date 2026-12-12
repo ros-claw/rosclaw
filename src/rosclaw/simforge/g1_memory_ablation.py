@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import math
 import random
 from dataclasses import asdict, dataclass
@@ -14,6 +13,7 @@ from rosclaw.memory.g1_goalforge import (
     GoalForgeMemoryEntry,
     memory_context,
 )
+from rosclaw.simforge.reproducibility import write_evidence_json
 from rosclaw.simforge.tasks.g1_goalforge.concepts import ShotParameters, hash_json
 
 
@@ -166,10 +166,7 @@ def run_memory_ablation(
         / len(pairs),
         wrong_body_reuse_count=wrong_body_reuse,
     )
-    output_path.write_text(
-        json.dumps(result.to_dict(), indent=2, sort_keys=True) + "\n",
-        encoding="utf-8",
-    )
+    write_evidence_json(output_path, result.to_dict())
     return result
 
 

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import math
 import time
 from dataclasses import asdict, dataclass, replace
@@ -48,6 +47,7 @@ from rosclaw.simforge.dataset_snapshot import (
     load_public_partition,
 )
 from rosclaw.simforge.models import Partition
+from rosclaw.simforge.reproducibility import write_demo_json as _write_json
 from rosclaw.simforge.tasks.g1_goalforge.concepts import (
     ShotParameters,
     hash_json,
@@ -902,20 +902,6 @@ def _new_external_root(output_dir: Path, source_checkout: Path) -> Path:
         raise ValueError("GoalForge evidence output must stay outside source checkout")
     root.mkdir(parents=True, exist_ok=False)
     return root
-
-
-def _write_json(path: Path, value: dict[str, Any]) -> None:
-    path.write_text(
-        json.dumps(
-            value,
-            indent=2,
-            sort_keys=True,
-            ensure_ascii=False,
-            allow_nan=False,
-        )
-        + "\n",
-        encoding="utf-8",
-    )
 
 
 def _rate(values: Any) -> float:

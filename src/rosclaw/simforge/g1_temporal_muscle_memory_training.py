@@ -9,10 +9,7 @@ No CUDA result is accepted as physics evidence.
 from __future__ import annotations
 
 import hashlib
-import json
 import math
-import os
-import tempfile
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Any
@@ -43,6 +40,7 @@ from rosclaw.simforge.g1_recovery_quality import (
     measure_g1_recovery_quality,
 )
 from rosclaw.simforge.models import Partition
+from rosclaw.simforge.reproducibility import write_evidence_json as _atomic_json
 from rosclaw.simforge.seed_ledger import SeedLedger
 from rosclaw.simforge.tasks.g1_goalforge.concepts import ShotParameters, hash_json
 from rosclaw.simforge.tasks.g1_goalforge.scenario import generate_goalforge_scenarios
@@ -1591,20 +1589,6 @@ def write_g1_temporal_muscle_memory_report(
     _atomic_json(artifact_path, report.artifact.to_dict())
     _atomic_json(report_path, report.to_dict())
     return artifact_path, report_path
-
-
-def _atomic_json(path: Path, value: dict[str, Any]) -> None:
-    payload = json.dumps(value, sort_keys=True, indent=2, allow_nan=False) + "\n"
-    descriptor, temporary = tempfile.mkstemp(prefix=path.name + ".", dir=path.parent)
-    temporary_path = Path(temporary)
-    try:
-        with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
-            handle.write(payload)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(temporary_path, path)
-    finally:
-        temporary_path.unlink(missing_ok=True)
 
 
 __all__ = [

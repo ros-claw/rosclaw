@@ -7,7 +7,6 @@ import math
 import os
 import subprocess
 import sys
-import tempfile
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Any
@@ -39,6 +38,7 @@ from rosclaw.simforge.g1_neural_torque_learning import (
     teacher_replay,
 )
 from rosclaw.simforge.models import Partition
+from rosclaw.simforge.reproducibility import write_evidence_json as _atomic_json
 from rosclaw.simforge.seed_ledger import SeedLedger
 from rosclaw.simforge.tasks.g1_goalforge.concepts import (
     GoalForgeResult,
@@ -402,7 +402,7 @@ def run_g1_neural_torque_pilot(
                             parameters,
                             attempt_path,
                         )
-                            for scenario in online_scenarios
+                        for scenario in online_scenarios
                     )
                 )
                 accepted, reasons = _online_update_gate(
@@ -960,24 +960,6 @@ def _new_external_root(output: Path, checkout: Path) -> Path:
         raise ValueError("neural torque evidence must be outside the source checkout")
     root.mkdir(parents=True, exist_ok=False)
     return root
-
-
-def _atomic_json(path: Path, value: dict[str, Any]) -> None:
-    descriptor, temporary = tempfile.mkstemp(
-        prefix=path.name + ".",
-        suffix=".tmp",
-        dir=path.parent,
-    )
-    try:
-        with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
-            json.dump(value, handle, indent=2, sort_keys=True, allow_nan=False)
-            handle.write("\n")
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(temporary, path)
-    except BaseException:
-        Path(temporary).unlink(missing_ok=True)
-        raise
 
 
 __all__ = [

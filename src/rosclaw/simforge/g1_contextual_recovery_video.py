@@ -37,7 +37,7 @@ from rosclaw.simforge.g1_muscle_memory_training import _case_score
 from rosclaw.simforge.g1_recovery_quality import measure_g1_recovery_quality
 from rosclaw.simforge.g1_temporal_muscle_memory_training import _moving_reductions
 from rosclaw.simforge.g1_video import _encode_frames, _mujoco_gl, _render_scene, _video_command
-from rosclaw.simforge.reproducibility import file_sha256
+from rosclaw.simforge.reproducibility import file_sha256, write_evidence_json
 
 
 @dataclass(frozen=True)
@@ -264,10 +264,7 @@ def render_g1_contextual_recovery_video(
         frame_count=frame_count,
         duration_sec=frame_count / fps,
     )
-    manifest.write_text(
-        json.dumps(result.to_dict(), indent=2, sort_keys=True) + "\n",
-        encoding="utf-8",
-    )
+    write_evidence_json(manifest, result.to_dict())
     return result
 
 
@@ -527,10 +524,7 @@ def render_g1_contextual_recovery_suite_video(
         strict_replay_count=sum(clip.strict_replay for clip in clips),
         exact_fallback_replay_count=sum(clip.exact_fallback_replay for clip in clips),
     )
-    manifest.write_text(
-        json.dumps(result.to_dict(), indent=2, sort_keys=True) + "\n",
-        encoding="utf-8",
-    )
+    write_evidence_json(manifest, result.to_dict())
     return result
 
 

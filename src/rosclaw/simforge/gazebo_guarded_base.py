@@ -40,6 +40,7 @@ from rosclaw.simforge.proof import (
     ModuleProof,
     ProofBundle,
 )
+from rosclaw.simforge.reproducibility import write_evidence_json as _write_json
 from rosclaw.simforge.tasks.guarded_base import (
     GenericMobileBaseSimulationExecutor,
     RosbridgeMobileBaseSink,
@@ -1078,13 +1079,6 @@ def _docker(
     if check and result.returncode != 0:
         raise RuntimeError(f"docker {' '.join(arguments[:3])} failed: {result.stderr.strip()}")
     return result
-
-
-def _write_json(path: Path, value: Any) -> None:
-    path.write_text(
-        json.dumps(value, indent=2, sort_keys=True) + "\n",
-        encoding="utf-8",
-    )
 
 
 def _hash_file(path: Path) -> str:

@@ -42,6 +42,7 @@ from rosclaw.simforge.phase4_run import (
     run_goalforge_demo,
     run_goalforge_practice_flywheel,
 )
+from rosclaw.simforge.reproducibility import write_evidence_json
 from rosclaw.simforge.tasks.g1_goalforge.showcase import render_showcase_html
 
 
@@ -363,10 +364,7 @@ def _evolution(argv: list[str]) -> int:
         "cpu_gpu_label_agreement": agreement.to_dict(),
         "passed": (result.passed and memory.passed and continual.passed and agreement.passed),
     }
-    (root / "goalforge-evolution.json").write_text(
-        json.dumps(summary, indent=2, sort_keys=True) + "\n",
-        encoding="utf-8",
-    )
+    write_evidence_json(root / "goalforge-evolution.json", summary)
     print(json.dumps(summary, indent=2, sort_keys=True))
     return 0 if summary["passed"] else 2
 
@@ -407,10 +405,7 @@ def _chaos(argv: list[str]) -> int:
         "executor": chaos.to_dict(),
         "passed": dds.passed and chaos.passed,
     }
-    (root / "goalforge-chaos.json").write_text(
-        json.dumps(value, indent=2, sort_keys=True) + "\n",
-        encoding="utf-8",
-    )
+    write_evidence_json(root / "goalforge-chaos.json", value)
     print(json.dumps(value, indent=2, sort_keys=True))
     return 0 if value["passed"] else 2
 

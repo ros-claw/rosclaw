@@ -13,6 +13,7 @@ from typing import Any
 
 from rosclaw.simforge.dataset_snapshot import PracticeEpisodeRecord
 from rosclaw.simforge.models import Partition
+from rosclaw.simforge.reproducibility import write_episode_json as _write_json
 from rosclaw.simforge.seed_ledger import SeedLedger
 
 CONTACT_PUSH_TASK_ID = "contact_push_v3"
@@ -37,11 +38,13 @@ def contact_push_environment_hash() -> str:
 
     from rosclaw.simforge import contact_push_learning
 
-    return _hash_json({
-        "task_sha256": _hash_bytes(Path(__file__).read_bytes()),
-        "policy_sha256": _hash_bytes(Path(contact_push_learning.__file__).read_bytes()),
-        "mujoco_version": mujoco.__version__,
-    })
+    return _hash_json(
+        {
+            "task_sha256": _hash_bytes(Path(__file__).read_bytes()),
+            "policy_sha256": _hash_bytes(Path(contact_push_learning.__file__).read_bytes()),
+            "mujoco_version": mujoco.__version__,
+        }
+    )
 
 
 class ContactPushStatus(StrEnum):
@@ -667,15 +670,6 @@ def _results_equal(left: ContactPushResult, right: ContactPushResult) -> bool:
 def _episode_id(scenario: ContactPushScenario, policy: ContactPushPolicy) -> str:
     identity = f"{scenario.scenario_commitment}\0{scenario.seed_commitment}\0{policy.policy_hash}"
     return "episode_" + hashlib.sha256(identity.encode()).hexdigest()[:24]
-
-
-def _write_json(path: Path, value: dict[str, Any]) -> None:
-    temporary = path.with_suffix(path.suffix + ".tmp")
-    temporary.write_text(
-        json.dumps(value, indent=2, sort_keys=True, ensure_ascii=False),
-        encoding="utf-8",
-    )
-    temporary.replace(path)
 
 
 def _hash_json(value: dict[str, Any]) -> str:

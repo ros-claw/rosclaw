@@ -5,8 +5,6 @@ from __future__ import annotations
 import hashlib
 import json
 import math
-import os
-import tempfile
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
@@ -27,6 +25,7 @@ from rosclaw.feedback.replay import RecordedLatencyClock
 from rosclaw.feedback.runtime import FeedbackRuntime
 from rosclaw.simforge.backends.unitree_mujoco_backend import G1MuJoCoBackend, GoalForgeEpisode
 from rosclaw.simforge.models import Partition
+from rosclaw.simforge.reproducibility import write_evidence_json as _atomic_json
 from rosclaw.simforge.seed_ledger import SeedLedger
 from rosclaw.simforge.tasks.g1_goalforge.concepts import ShotParameters
 from rosclaw.simforge.tasks.g1_goalforge.scenario import (
@@ -784,20 +783,6 @@ def _mean(values: Iterable[float]) -> float:
     if not resolved:
         raise ValueError("mean requires at least one value")
     return float(sum(resolved) / len(resolved))
-
-
-def _atomic_json(path: Path, value: Mapping[str, Any]) -> None:
-    descriptor, temporary = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=path.parent)
-    try:
-        with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
-            json.dump(value, handle, indent=2, sort_keys=True, allow_nan=False)
-            handle.write("\n")
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(temporary, path)
-    except BaseException:
-        Path(temporary).unlink(missing_ok=True)
-        raise
 
 
 def _load_checkpoint(

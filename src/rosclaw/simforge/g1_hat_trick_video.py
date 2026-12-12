@@ -23,7 +23,7 @@ from rosclaw.simforge.g1_video import (
 from rosclaw.simforge.g1_video import (
     _load_trajectory as _load_trajectory,
 )
-from rosclaw.simforge.reproducibility import file_sha256
+from rosclaw.simforge.reproducibility import file_sha256, write_evidence_json
 
 
 @dataclass(frozen=True)
@@ -214,9 +214,7 @@ def render_goalforge_hat_trick_video(
         duration_sec=offset,
         clips=tuple(clips),
     )
-    manifest.write_text(
-        json.dumps(result.to_dict(), indent=2, sort_keys=True) + "\n", encoding="utf-8"
-    )
+    write_evidence_json(manifest, result.to_dict())
     return result
 
 

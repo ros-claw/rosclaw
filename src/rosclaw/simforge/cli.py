@@ -26,6 +26,7 @@ from rosclaw.simforge.holdout import (
 )
 from rosclaw.simforge.models import Partition, ScenarioDistributionSpec, SimForgeTaskSpec
 from rosclaw.simforge.promotion_v3 import StatisticalGateV3
+from rosclaw.simforge.reproducibility import write_manifest_json as _atomic_json
 from rosclaw.simforge.seed_ledger import SeedLedger
 from rosclaw.simforge.tasks.shield_reach import (
     RISK_THRESHOLD_PATH,
@@ -102,7 +103,9 @@ def _parser() -> argparse.ArgumentParser:
     lesson.add_argument("--registry-id", required=True, help="Independently approved registry ID")
     lesson.add_argument("--pc-scope", required=True, help="PowerContext scope for the review draft")
     lesson.add_argument("--promotion", type=Path, required=True)
-    lesson.add_argument("--holdout", type=Path, required=True, help="Signed public holdout aggregate")
+    lesson.add_argument(
+        "--holdout", type=Path, required=True, help="Signed public holdout aggregate"
+    )
     for name in ("prepare-activation", "activate"):
         action = operations.add_parser(name)
         action.add_argument("--candidate", type=Path, required=True)
@@ -796,29 +799,6 @@ def _write_private(path: Path, payload: bytes) -> None:
         os.fsync(descriptor)
     finally:
         os.close(descriptor)
-
-
-def _atomic_json(path: Path, value: dict[str, Any]) -> None:
-    temporary = path.with_suffix(f"{path.suffix}.{os.getpid()}.tmp")
-    payload = json.dumps(value, indent=2, sort_keys=True, allow_nan=False).encode()
-    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
-    if hasattr(os, "O_NOFOLLOW"):
-        flags |= os.O_NOFOLLOW
-    descriptor = os.open(temporary, flags, 0o600)
-    try:
-        view = memoryview(payload)
-        while view:
-            written = os.write(descriptor, view)
-            if written <= 0:
-                raise OSError("short write while creating SimForge JSON")
-            view = view[written:]
-        os.fsync(descriptor)
-    except Exception:
-        temporary.unlink(missing_ok=True)
-        raise
-    finally:
-        os.close(descriptor)
-    temporary.replace(path)
 
 
 def _read_json(path: Path) -> Any:

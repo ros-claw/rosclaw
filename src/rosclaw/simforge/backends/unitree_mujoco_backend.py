@@ -11,7 +11,6 @@ import contextlib
 import hashlib
 import importlib
 import io
-import json
 import math
 import subprocess
 import sys
@@ -47,6 +46,7 @@ from rosclaw.simforge.g1_recovery_state_memory import (
     G1_RECOVERY_STATE_OBSERVATIONS,
     G1RecoveryStateArtifact,
 )
+from rosclaw.simforge.reproducibility import write_episode_json as _atomic_json
 from rosclaw.simforge.tasks.g1_goalforge.concepts import (
     G1_DDS_JOINT_NAMES,
     G1_HARD_TORQUE_LIMITS,
@@ -1770,15 +1770,6 @@ def _external_root(output_root: Path, source_checkout: Path) -> Path:
         raise ValueError("raw GoalForge evidence must stay outside the source checkout")
     root.mkdir(parents=True, exist_ok=True)
     return root
-
-
-def _atomic_json(path: Path, value: dict[str, Any]) -> None:
-    temporary = path.with_suffix(path.suffix + ".tmp")
-    temporary.write_text(
-        json.dumps(value, indent=2, sort_keys=True, ensure_ascii=False, allow_nan=False),
-        encoding="utf-8",
-    )
-    temporary.replace(path)
 
 
 def _bounded_hash(path: Path) -> str:

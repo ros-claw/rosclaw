@@ -6,10 +6,11 @@ import json
 import os
 import subprocess
 import sys
-import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+
+from rosclaw.simforge.reproducibility import write_evidence_json as _atomic_json
 
 
 @dataclass(frozen=True)
@@ -146,20 +147,6 @@ def run_g1_continual_four_gpu_smoke(
     )
     _atomic_json(root / "four-gpu-continual-summary.json", result.to_dict())
     return result
-
-
-def _atomic_json(path: Path, value: dict[str, Any]) -> None:
-    descriptor, temporary = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=path.parent)
-    try:
-        with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
-            json.dump(value, handle, indent=2, sort_keys=True, allow_nan=False)
-            handle.write("\n")
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(temporary, path)
-    except BaseException:
-        Path(temporary).unlink(missing_ok=True)
-        raise
 
 
 __all__ = [

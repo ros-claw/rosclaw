@@ -2,9 +2,6 @@
 
 from __future__ import annotations
 
-import json
-import os
-import tempfile
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Any
@@ -18,6 +15,7 @@ from rosclaw.simforge.backends.unitree_mujoco_backend import (
 )
 from rosclaw.simforge.models import Partition
 from rosclaw.simforge.phase4_run import historical_goalforge_scenarios
+from rosclaw.simforge.reproducibility import write_nested_report as _atomic_json
 from rosclaw.simforge.seed_ledger import SeedLedger
 from rosclaw.simforge.tasks.g1_goalforge.concepts import ShotParameters
 from rosclaw.simforge.tasks.g1_goalforge.scenario import generate_goalforge_scenarios
@@ -296,25 +294,6 @@ def _physical_digest(episode: GoalForgeEpisode) -> str:
         and not name.startswith("combined_")
     }
     return trajectory_digest(physical)
-
-
-def _atomic_json(path: Path, value: dict[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    descriptor, temporary = tempfile.mkstemp(
-        prefix=path.name + ".",
-        suffix=".tmp",
-        dir=path.parent,
-    )
-    try:
-        with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
-            json.dump(value, handle, sort_keys=True, indent=2, allow_nan=False)
-            handle.write("\n")
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(temporary, path)
-    except BaseException:
-        Path(temporary).unlink(missing_ok=True)
-        raise
 
 
 __all__ = [

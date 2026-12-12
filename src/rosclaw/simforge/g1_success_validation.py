@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import math
 from concurrent.futures import ProcessPoolExecutor
 from dataclasses import asdict, dataclass
@@ -16,6 +15,7 @@ from rosclaw.simforge.backends.unitree_mujoco_backend import (
     trajectory_digest,
 )
 from rosclaw.simforge.models import Partition
+from rosclaw.simforge.reproducibility import write_evidence_json
 from rosclaw.simforge.tasks.g1_goalforge.concepts import ShotParameters, hash_json
 from rosclaw.simforge.tasks.g1_goalforge.robustness import score_goalforge_result
 from rosclaw.simforge.tasks.g1_goalforge.scenario import GoalForgeScenario
@@ -148,10 +148,7 @@ def run_nominal_success_validation(
         optimized_mean_target_error_m=_mean(case.optimized_target_error_m for case in cases),
     )
     output.parent.mkdir(parents=True, exist_ok=True)
-    output.write_text(
-        json.dumps(result.to_dict(), indent=2, sort_keys=True) + "\n",
-        encoding="utf-8",
-    )
+    write_evidence_json(output, result.to_dict())
     return result
 
 

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import hashlib
-import json
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -26,6 +25,7 @@ from rosclaw.simforge.contact_push_safety import (
 from rosclaw.simforge.evaluation import EvaluationBundle
 from rosclaw.simforge.holdout import SignedHoldoutResult
 from rosclaw.simforge.models import Partition
+from rosclaw.simforge.reproducibility import write_episode_json as _atomic_json
 from rosclaw.simforge.seed_ledger import SeedLedger
 from rosclaw.simforge.tasks.contact_push_v3 import (
     CONTACT_PUSH_TASK_ID,
@@ -268,15 +268,6 @@ def _external_root(output_root: Path, source_checkout: Path) -> Path:
 
 def _secret(root_seed: int, purpose: str) -> bytes:
     return hashlib.sha256(f"rosclaw.contact_push.phase3\0{root_seed}\0{purpose}".encode()).digest()
-
-
-def _atomic_json(path: Path, value: dict[str, Any]) -> None:
-    temporary = path.with_suffix(path.suffix + ".tmp")
-    temporary.write_text(
-        json.dumps(value, indent=2, sort_keys=True, ensure_ascii=False),
-        encoding="utf-8",
-    )
-    temporary.replace(path)
 
 
 __all__ = [

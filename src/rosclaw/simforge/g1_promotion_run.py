@@ -16,6 +16,7 @@ from rosclaw.simforge.promotion_v4 import (
     PromotionGateV4,
     PromotionResultV4,
 )
+from rosclaw.simforge.reproducibility import write_evidence_json
 from rosclaw.simforge.tasks.g1_goalforge.concepts import hash_json
 
 
@@ -127,10 +128,7 @@ def evaluate_goalforge_promotion(
         },
         "result": result.to_dict(),
     }
-    output_path.write_text(
-        json.dumps(output, indent=2, sort_keys=True) + "\n",
-        encoding="utf-8",
-    )
+    write_evidence_json(output_path, output)
     return result
 
 

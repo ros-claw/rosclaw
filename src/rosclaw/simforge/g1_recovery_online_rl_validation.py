@@ -2,9 +2,6 @@
 
 from __future__ import annotations
 
-import json
-import os
-import tempfile
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any
@@ -47,6 +44,7 @@ from rosclaw.simforge.g1_stability_plasticity_policy import (
     G1StabilityPlasticityGateConfig,
     G1StabilityPlasticityTorquePolicy,
 )
+from rosclaw.simforge.reproducibility import write_evidence_json as _atomic_json
 from rosclaw.simforge.tasks.g1_goalforge.concepts import GoalForgeResult, ShotParameters
 
 
@@ -230,9 +228,7 @@ def run_g1_recovery_online_rl_validation(
                 {"online_dataset_hash": online_hash, "actor_trust_fraction": fraction}
             ),
         )
-        artifact = load_g1_neural_torque_artifact(
-            path, expected_body_hash=qualification.body_hash
-        )
+        artifact = load_g1_neural_torque_artifact(path, expected_body_hash=qualification.body_hash)
         values = tuple(
             _context_evidence(
                 backend,
@@ -248,9 +244,7 @@ def run_g1_recovery_online_rl_validation(
         )
         accepted, reasons = _online_update_gate(parent=parent_development, candidate=values)
         aggregate = _aggregate(values)
-        meaningful = _meaningful_recovery_improvement(
-            _aggregate(parent_development), aggregate
-        )
+        meaningful = _meaningful_recovery_improvement(_aggregate(parent_development), aggregate)
         if accepted and not meaningful:
             reasons = (*reasons, "no_measurable_recovery_improvement")
             accepted = False
@@ -457,8 +451,7 @@ def _meaningful_recovery_improvement(
         candidate["critical_failure_rate"] < parent["critical_failure_rate"]
         or candidate["mean_score"] >= parent["mean_score"] + 0.05
         or candidate["mean_support_slip_m"] <= parent["mean_support_slip_m"] * 0.98
-        or candidate["mean_torso_roll_peak_rad"]
-        <= parent["mean_torso_roll_peak_rad"] * 0.98
+        or candidate["mean_torso_roll_peak_rad"] <= parent["mean_torso_roll_peak_rad"] * 0.98
     )
 
 
@@ -468,20 +461,6 @@ def _external_root(path: Path, source_checkout: Path) -> Path:
     if root == checkout or checkout in root.parents:
         raise ValueError("recovery online-RL evidence must be outside the source checkout")
     return root
-
-
-def _atomic_json(path: Path, value: dict[str, Any]) -> None:
-    payload = json.dumps(value, indent=2, sort_keys=True, allow_nan=False) + "\n"
-    descriptor, temporary = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
-    try:
-        with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
-            handle.write(payload)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(temporary, path)
-    finally:
-        if os.path.exists(temporary):
-            os.unlink(temporary)
 
 
 __all__ = ["run_g1_recovery_online_rl_validation"]
