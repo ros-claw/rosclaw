@@ -195,3 +195,27 @@ def test_background_publisher_stop_does_not_wait_for_export_filesystem(tmp_path,
         finally:
             unblock.set()
         assert returned.wait(2)
+
+
+def test_offline_recovery_reuses_the_live_identity_and_public_projection(tmp_path, feed):
+    from rosclaw.storage.receipt_facts import stage_daemon_receipts
+
+    database = tmp_path / "private" / "ledger"
+    with DaemonLedger(database) as ledger:
+        append_receipt(ledger, "same-action")
+        with ReceiptFeedPublisher(ledger, feed, scope_id="site-a") as publisher:
+            assert publisher.publish_page()
+
+    work = tmp_path / "queue"
+    work.mkdir(mode=0o700)
+    queue = OutboxStore(str(work / "events.db"))
+    try:
+        live = stage(feed, queue, work / "cursor")
+        offline = stage_daemon_receipts(database, scope_id="site-a", outbox=queue)
+        assert offline["source_id"] == live["source_id"]
+        (row,) = queue.claim(owner="observer")
+        assert row.payload["action_id"] == "same-action"
+        assert "private-" not in json.dumps(row.payload)
+        assert row.payload["receipt"]["usable_for_real_execution"] is False
+    finally:
+        queue.close()

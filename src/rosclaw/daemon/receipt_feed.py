@@ -27,7 +27,7 @@ from rosclaw.kernel import (
 from rosclaw.kernel.contracts import TERMINAL_ACTION_STATES, evidence_domain_for_mode
 
 if TYPE_CHECKING:
-    from rosclaw.daemon.ledger import DaemonLedger
+    from rosclaw.daemon.ledger import DaemonLedger, LedgerEvent
 
 logger = logging.getLogger(__name__)
 
@@ -37,12 +37,36 @@ MAX_PAGE_BYTES = 128 * 1024
 _HEX = re.compile(r"[0-9a-f]{64}")
 _IDENTIFIER = re.compile(r"[A-Za-z0-9_.:@+-]{1,256}")
 
+
 def _encode(value: dict[str, Any]) -> bytes:
     return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
 
 
 def _sha(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
+
+
+def receipt_source_id(ledger: DaemonLedger) -> str:
+    (genesis,) = ledger.events(limit=1)
+    return _sha(f"{SCHEMA}\0{genesis.event_mac}".encode())
+
+
+def receipt_fact(
+    scope: str, source: str, sequence: int, recorded_at: str, projection: dict[str, Any]
+) -> dict[str, Any]:
+    """Stable identity shared by feed import, offline recovery and receipt reconciliation."""
+    identity = {"scope_id": scope, "source_id": source, "source_sequence": sequence}
+    fact = {
+        **identity,
+        "id": _sha(_encode(identity)),
+        "action_id": projection["action_id"],
+        "body_id": projection["body_id"],
+        "evidence_domain": projection["evidence_domain"],
+        "recorded_at": recorded_at,
+        "receipt": projection,
+    }
+    fact["content_hash"] = _sha(_encode(fact))
+    return fact
 
 
 def validate_scope(scope: str) -> None:
@@ -72,7 +96,11 @@ def project_receipt(receipt: dict[str, Any], action_id: object) -> dict[str, Any
     """Keep typed verdicts and provenance, removing private operational details."""
     if receipt.get("action_id") != action_id:
         raise ValueError("terminal receipt does not match its ledger identity")
+    if receipt.get("schema_version", RECEIPT_SCHEMA_VERSION) != RECEIPT_SCHEMA_VERSION:
+        raise ValueError("unsupported receipt schema")
     mode = ExecutionMode(_identifier(receipt.get("mode"), "mode"))
+    if receipt.get("execution_mode", mode.value) != mode.value:
+        raise ValueError("inconsistent receipt modes")
     evidence_domain = EvidenceDomain(_identifier(receipt.get("evidence_domain"), "evidence_domain"))
     state = ActionState(_identifier(receipt.get("final_state"), "final_state"))
     if evidence_domain is not evidence_domain_for_mode(mode) or state not in TERMINAL_ACTION_STATES:
@@ -103,6 +131,17 @@ def project_receipt(receipt: dict[str, Any], action_id: object) -> dict[str, Any
         "usable_for_real_execution": False,
     }
     return projected
+
+
+def project_event(event: LedgerEvent) -> dict[str, Any]:
+    receipt = event.payload.get("receipt")
+    if not isinstance(receipt, dict):
+        raise ValueError("terminal ledger event is missing its receipt")
+    return {
+        "sequence": event.sequence,
+        "receipt": project_receipt(receipt, event.entity_id),
+        "recorded_at": event.created_at,
+    }
 
 
 def _filename(after_sequence: int) -> str:
@@ -292,8 +331,7 @@ class ReceiptFeedPublisher:
         if fd is None:
             raise RuntimeError("receipt publisher is closed")
         if not self._source_id:
-            (genesis,) = self.ledger.events(limit=1)
-            self._source_id = _sha(f"{SCHEMA}\0{genesis.event_mac}".encode())
+            self._source_id = receipt_source_id(self.ledger)
         head = self.ledger.status()["head_sequence"]
         # The filename is the previous cursor. Resuming requires neither a
         # mutable checkpoint on the writer side nor a directory listing.
@@ -313,25 +351,13 @@ class ReceiptFeedPublisher:
             after_sequence=self._cursor,
             through_sequence=through,
         )
-        receipts = []
-        for event in events:
-            receipt = event.payload.get("receipt")
-            if not isinstance(receipt, dict):
-                raise ValueError("terminal ledger event is missing its receipt")
-            receipts.append(
-                {
-                    "sequence": event.sequence,
-                    "receipt": project_receipt(receipt, event.entity_id),
-                    "recorded_at": event.created_at,
-                }
-            )
         body = {
             "source_id": self._source_id,
             "scope_id": self.scope_id,
             "schema": SCHEMA,
             "after_sequence": self._cursor,
             "through_sequence": through,
-            "receipts": receipts,
+            "receipts": [project_event(event) for event in events],
         }
         output = _encode({**body, "sha256": _sha(_encode(body))})
         if len(output) > MAX_PAGE_BYTES:

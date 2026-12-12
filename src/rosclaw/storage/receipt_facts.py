@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import argparse
 import fcntl
-import hashlib
 import json
 import os
 import sqlite3
@@ -17,9 +16,16 @@ from pathlib import Path
 from typing import Any, Protocol
 
 from rosclaw.daemon.ledger import DaemonLedger, LedgerIntegrityError
-from rosclaw.daemon.receipt_feed import ReceiptFeedPage, open_feed, validate_scope
+from rosclaw.daemon.receipt_feed import (
+    ReceiptFeedPage,
+    open_feed,
+    project_event,
+    receipt_fact,
+    receipt_source_id,
+    validate_scope,
+)
 from rosclaw.storage.fact_delivery import bind_sql_destination, destination_binding, private_queue
-from rosclaw.storage.outbox import OutboxStore, OutboxWorker, _canonical_sha256
+from rosclaw.storage.outbox import OutboxStore, OutboxWorker
 
 TARGET = "daemon_receipt_facts"
 
@@ -60,8 +66,7 @@ def stage_daemon_receipts(
     cursor = after_sequence
     with DaemonLedger(database, key_path=key_path, read_only=True) as ledger:
         status = ledger.status()
-        (genesis,) = ledger.events(limit=1)
-        source_id = hashlib.sha256(genesis.event_mac.encode()).hexdigest()
+        source_id = receipt_source_id(ledger)
         if not 0 <= cursor <= status["head_sequence"]:
             raise ValueError("receipt cursor is outside the verified ledger")
         while page := ledger.events(entity_kind="ACTION", after_sequence=cursor, limit=page_size):
@@ -73,6 +78,11 @@ def stage_daemon_receipts(
                     raise LedgerIntegrityError(
                         "terminal receipt does not match its ledger identity"
                     )
+                if "schema_version" in receipt or "final_state" in receipt:
+                    receipt = project_event(event)["receipt"]
+                else:
+                    # Pre-version snapshots carry identity only. Never export arbitrary payloads.
+                    receipt = _legacy_identity(receipt)
                 _enqueue_receipt(
                     outbox,
                     scope_id,
@@ -90,6 +100,19 @@ def stage_daemon_receipts(
     }
 
 
+def _legacy_identity(receipt: dict[str, Any]) -> dict[str, str]:
+    from rosclaw.kernel.contracts import EvidenceDomain, ExecutionMode, evidence_domain_for_mode
+
+    domain = EvidenceDomain(receipt.get("evidence_domain"))
+    if "mode" in receipt and evidence_domain_for_mode(ExecutionMode(receipt["mode"])) != domain:
+        raise ValueError("inconsistent legacy receipt mode")
+    fields = ("action_id", "body_id", "body_snapshot_hash", "mode", "evidence_domain")
+    values = {key: receipt[key] for key in fields if key in receipt}
+    if not values.get("body_id") or not all(isinstance(v, str) for v in values.values()):
+        raise ValueError("invalid legacy receipt identity")
+    return values
+
+
 def _enqueue_receipt(
     outbox: ReceiptQueue,
     scope: str,
@@ -98,17 +121,7 @@ def _enqueue_receipt(
     recorded_at: str,
     receipt: dict[str, Any],
 ) -> None:
-    identity = {"scope_id": scope, "source_id": source, "source_sequence": sequence}
-    fact = {
-        **identity,
-        "id": _canonical_sha256(identity),
-        "action_id": receipt["action_id"],
-        "body_id": receipt.get("body_id"),
-        "evidence_domain": receipt.get("evidence_domain"),
-        "recorded_at": recorded_at,
-        "receipt": receipt,
-    }
-    fact["content_hash"] = _canonical_sha256(fact)
+    fact = receipt_fact(scope, source, sequence, recorded_at, receipt)
     outbox.enqueue(
         TARGET,
         fact,

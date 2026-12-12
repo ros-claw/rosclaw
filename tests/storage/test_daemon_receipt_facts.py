@@ -230,3 +230,41 @@ def test_body_comparison_cli_leaves_live_ros_observation_domain_unknown(monkeypa
     assert report["compatibility"] == "DOMAIN_UNKNOWN"
     assert report["current_body_state"]["evidence_domain"] is None
     assert report["historical_body_state"]["evidence_domain"] == "HARDWARE"
+
+
+def test_offline_import_does_not_copy_private_fields_from_older_receipts(tmp_path):
+    database = tmp_path / "private" / "ledger"
+    with DaemonLedger(database) as ledger:
+        ledger.append(
+            "ACTION_TERMINAL",
+            entity_kind="ACTION",
+            entity_id="legacy",
+            payload={"receipt": {
+                "action_id": "legacy", "body_id": "a", "evidence_domain": "SHADOW",
+                "errors": [{"message": "private-message"}],
+                "authorization_decision": {"permit": "private-approval"},
+                "usable_for_real_execution": True,
+            }},
+        )
+    queue = CollectFacts()
+    stage_daemon_receipts(database, scope_id="site-a", outbox=queue)
+    (fact,) = queue.rows.values()
+    assert fact["receipt"] == {"action_id": "legacy", "body_id": "a", "evidence_domain": "SHADOW"}
+
+
+def test_offline_import_never_downgrades_a_malformed_versioned_receipt(tmp_path):
+    database = tmp_path / "private" / "ledger"
+    with DaemonLedger(database) as ledger:
+        ledger.append(
+            "ACTION_TERMINAL",
+            entity_kind="ACTION",
+            entity_id="bad",
+            payload={"receipt": {
+                "schema_version": "rosclaw.receipt.v1", "action_id": "bad",
+                "body_id": "a", "mode": "SHADOW", "evidence_domain": "HARDWARE",
+            }},
+        )
+    queue = CollectFacts()
+    with pytest.raises(ValueError):
+        stage_daemon_receipts(database, scope_id="site-a", outbox=queue)
+    assert not queue.rows
