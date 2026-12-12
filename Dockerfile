@@ -20,6 +20,10 @@ WORKDIR /opt/rosclaw
 
 # Copy the projects and their build inputs.
 COPY pyproject.toml README.md LICENSE ./
+COPY plugins/rosclaw-harness ./plugins/rosclaw-harness
+COPY configs ./configs
+COPY benchmarks/memory ./benchmarks/memory
+COPY worker_plugins/lerobot_policy_rosclaw_rh56 ./worker_plugins/lerobot_policy_rosclaw_rh56
 COPY scripts/ ./scripts/
 COPY packages/rosclaw-sandbox-mujoco/ ./packages/rosclaw-sandbox-mujoco/
 COPY e-urdf-zoo/ ./e-urdf-zoo/

@@ -5,7 +5,8 @@ FROM ${ROSCLAW_E2E_BASE_IMAGE}
 WORKDIR /repo
 # hatch force-include 引用 e-urdf-zoo/configs/worker_plugins/benchmarks 等
 # 多个路径——按 pyproject 全量拷贝（.dockerignore 排除重型产物）。
-COPY pyproject.toml README.md ./
+COPY pyproject.toml README.md LICENSE ./
+COPY plugins/rosclaw-harness ./plugins/rosclaw-harness
 COPY src ./src
 COPY scripts ./scripts
 COPY e-urdf-zoo ./e-urdf-zoo

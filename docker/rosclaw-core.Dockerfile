@@ -22,7 +22,12 @@ WORKDIR /workspace/rosclaw
 
 # Install the package in editable mode.
 # The docker compose volume mount brings the live source code at runtime.
-COPY pyproject.toml ./
+COPY pyproject.toml README.md LICENSE ./
+COPY plugins/rosclaw-harness ./plugins/rosclaw-harness
+COPY configs ./configs
+COPY benchmarks/memory ./benchmarks/memory
+COPY worker_plugins/lerobot_policy_rosclaw_rh56 ./worker_plugins/lerobot_policy_rosclaw_rh56
+COPY e-urdf-zoo ./e-urdf-zoo
 COPY src ./src
 RUN pip install --no-cache-dir -e ".[dev]"
 
