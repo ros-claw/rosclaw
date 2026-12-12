@@ -201,10 +201,10 @@ async def test_emergency_stop_never_initializes_local_runtime(
 ) -> None:
     runtime_client, daemon = client
 
-    def forbidden_runtime() -> None:
+    def forbidden_runtime(*args, **kwargs) -> None:
         raise AssertionError("physical MCP path attempted to initialize local Runtime")
 
-    monkeypatch.setattr(runtime_client, "_ensure_runtime", forbidden_runtime)
+    monkeypatch.setattr("rosclaw.core.runtime.Runtime.__init__", forbidden_runtime)
 
     result = await runtime_client.emergency_stop("operator halt")
 

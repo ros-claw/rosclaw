@@ -573,9 +573,9 @@ class MemoryInterface(LifecycleMixin):
         texts: list[str] = []
         corpus: list[list[str]] = []
         for exp in experiences:
-            instruction = exp.get("instruction", "")
-            tags = " ".join(exp.get("tags", []))
-            error = exp.get("error_details", "")
+            instruction = exp.get("instruction") or ""
+            tags = " ".join(exp.get("tags") or [])
+            error = str(exp.get("error_details") or "")
             text = " ".join(p for p in [instruction, tags, error] if p)
             texts.append(text)
             corpus.append(self._tokenize(text))
@@ -789,81 +789,6 @@ class MemoryInterface(LifecycleMixin):
         self._query_result_cache[cache_key] = (results, now)
         return results
 
-    def _semantic_search(
-        self,
-        experiences: list[dict],
-        query: str,
-        limit: int,
-    ) -> list[dict]:
-        """Rank experiences using TF-IDF + cosine similarity.
-
-        This provides semantic-level matching (e.g. "grasp cup" will match
-        "pick up the red mug") without requiring heavy embeddings.
-        """
-        texts: list[str] = []
-        for exp in experiences:
-            parts = [
-                exp.get("instruction", ""),
-                " ".join(exp.get("tags", [])),
-                exp.get("error_details", ""),
-            ]
-            texts.append(" ".join(p for p in parts if p))
-
-        if not any(texts):
-            return []
-
-        try:
-            vectorizer = TfidfVectorizer(
-                tokenizer=self._tokenize,
-                lowercase=True,
-                stop_words="english",
-                min_df=1,
-                max_df=1.0,
-            )
-            tfidf_matrix = vectorizer.fit_transform(texts + [query])
-            similarities = cosine_similarity(tfidf_matrix[-1:], tfidf_matrix[:-1])[0]
-        except Exception:
-            # TF-IDF can fail on very small corpora — fall back to keywords
-            return self._keyword_search(experiences, self._tokenize(query), limit)
-
-        scored = [
-            (sim, exp) for sim, exp in zip(similarities, experiences, strict=False) if sim > 0
-        ]
-        if not scored:
-            return self._keyword_search(experiences, self._tokenize(query), limit)
-
-        scored.sort(key=lambda x: x[0], reverse=True)
-        return [exp for _, exp in scored[:limit]]
-
-    def _bm25_search(
-        self,
-        experiences: list[dict],
-        query_tokens: list[str],
-        limit: int,
-    ) -> list[dict]:
-        """Rank experiences using BM25Okapi.
-
-        Falls back to keyword matching when BM25 produces no positive
-        scores (common with small corpora where IDF can go negative).
-        """
-        corpus = []
-        for exp in experiences:
-            text = exp.get("instruction", "") + " " + " ".join(exp.get("tags", []))
-            corpus.append(self._tokenize(text))
-
-        bm25 = BM25Okapi(corpus)
-        scores = bm25.get_scores(query_tokens)
-
-        scored = [
-            (score, exp) for score, exp in zip(scores, experiences, strict=False) if score > 0
-        ]
-
-        if not scored:
-            return self._keyword_search(experiences, query_tokens, limit)
-
-        scored.sort(key=lambda x: x[0], reverse=True)
-        return [exp for _, exp in scored[:limit]]
-
     def _keyword_search(
         self,
         experiences: list[dict],
@@ -874,7 +799,7 @@ class MemoryInterface(LifecycleMixin):
         keywords = set(query_tokens)
         scored = []
         for exp in experiences:
-            text = exp.get("instruction", "") + " " + " ".join(exp.get("tags", []))
+            text = (exp.get("instruction") or "") + " " + " ".join(exp.get("tags") or [])
             exp_words = set(self._tokenize(text))
             overlap = len(keywords & exp_words)
             if overlap > 0:
@@ -946,8 +871,8 @@ class MemoryInterface(LifecycleMixin):
         keywords = set(query_tokens)
         scored = []
         for exp in all_failures:
-            error_text = exp.get("error_details", "")
-            tags_text = " ".join(exp.get("tags", []))
+            error_text = str(exp.get("error_details") or "")
+            tags_text = " ".join(exp.get("tags") or [])
             text = error_text + " " + tags_text
             exp_tokens = set(self._tokenize(text))
             overlap = len(keywords & exp_tokens)

@@ -8,7 +8,6 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from rosclaw.core.event_bus import EventBus
 from rosclaw.mcp.adapters.runtime_client import RuntimeClient
 from rosclaw.mcp.schemas.common import MCPError
 
@@ -28,46 +27,8 @@ class _FakeSense:
         return {"overall": "READY"}
 
 
-class _FakeRuntime:
-    """Minimal runtime double for RuntimeClient wiring tests."""
-
-    def __init__(self) -> None:
-        self.event_bus = EventBus()
-        self.sense = _FakeSense()
-        self.memory = MagicMock()
-        self.memory.find_similar_experiences.return_value = []
-        self.skill_manager = MagicMock()
-        self.skill_manager.registry = None
-        self.skill_manager.list_skills.return_value = []
-        self.sandbox = MagicMock()
-        self.sandbox.validate_trajectory.return_value = {
-            "is_safe": True,
-            "risk_score": 0.0,
-            "reason": "ok",
-            "violations": [],
-            "replay_id": "replay-1",
-        }
-        self.sandbox.simulate_step.return_value = {"qpos": [0.2] * 6}
-        self.episode_recorder = MagicMock()
-        self.episode_recorder.list_episodes.return_value = []
-
-    def request_emergency_stop(self, reason: str, *, source: str) -> dict[str, Any]:
-        return {
-            "request_id": "stop-fake",
-            "reason": reason,
-            "source": source,
-            "targets": ["fake_driver"],
-            "request_dispatched": True,
-            "driver_acknowledged": True,
-            "physical_stop_observed": False,
-            "stopped": False,
-            "final_status": "ACKNOWLEDGED",
-            "mode": "runtime",
-        }
-
-
 @pytest.fixture
-def client_with_runtime() -> RuntimeClient:
+async def client_with_runtime():
     daemon = MagicMock()
     daemon.emergency_stop.return_value = {
         "request_id": "stop-fake",
@@ -87,16 +48,24 @@ def client_with_runtime() -> RuntimeClient:
         runtime_profile={},
         daemon_client=daemon,
     )
-    client._runtime = _FakeRuntime()
-    client._adapter_cache = None
+    client._sandbox = MagicMock()
+    client._sandbox.validate_trajectory.return_value = {
+        "is_safe": True,
+        "risk_score": 0.0,
+        "reason": "ok",
+        "violations": [],
+        "replay_id": "replay-1",
+    }
+    client._sandbox.simulate_step.return_value = {"qpos": [0.2] * 6}
     from rosclaw.sense.observation import project_robot_state
 
     daemon.get_robot_state.side_effect = lambda: {
-        **project_robot_state(client._runtime.sense, "test_bot"),
+        **project_robot_state(_FakeSense(), "test_bot"),
         "observation_owner": "rosclawd",
         "daemon_instance_id": "daemon-fixture",
     }
-    return client
+    yield client
+    await client.aclose()
 
 
 async def test_get_robot_state_returns_live(client_with_runtime: RuntimeClient) -> None:
@@ -119,8 +88,13 @@ async def test_get_robot_state_fixture_when_sense_missing() -> None:
     assert response["robot_id"] == "fixture_bot"
 
 
-async def test_list_skills_delegates_to_adapter(client_with_runtime: RuntimeClient) -> None:
-    client_with_runtime._runtime.skill_manager.list_skills.return_value = [
+async def test_list_skills_delegates_to_adapter(
+    client_with_runtime: RuntimeClient, monkeypatch
+) -> None:
+    service = MagicMock()
+    monkeypatch.setattr("rosclaw.skill.service.SkillService", service)
+    service.return_value.runtime_registry.registry = None
+    service.return_value.runtime_registry.list_skills.return_value = [
         MagicMock(to_dict=lambda: {"name": "pick"}),
     ]
     response = await client_with_runtime.list_skills(skill_type="manipulation")
@@ -128,12 +102,16 @@ async def test_list_skills_delegates_to_adapter(client_with_runtime: RuntimeClie
     assert response["skills"][0]["name"] == "pick"
 
 
-async def test_query_memory_delegates_to_adapter(client_with_runtime: RuntimeClient) -> None:
-    client_with_runtime._runtime.memory.find_similar_experiences.return_value = [
-        {"instruction": "pick", "outcome": "success"},
-    ]
+async def test_query_memory_delegates_to_adapter(
+    client_with_runtime: RuntimeClient, monkeypatch
+) -> None:
+    archive = MagicMock(
+        return_value={"count": 1, "experiences": [{"instruction": "pick", "outcome": "success"}]}
+    )
+    monkeypatch.setattr("rosclaw.mcp.adapters.memory_client.MemoryClient.read_archive", archive)
     response = await client_with_runtime.query_memory("pick", limit=1)
     assert response["count"] == 1
+    assert archive.call_args.kwargs == {"instruction": "pick", "limit": 1, "outcome_filter": None}
     assert response["experiences"][0]["outcome"] == "success"
 
 
@@ -149,8 +127,12 @@ async def test_sandbox_run_delegates_to_sandbox(client_with_runtime: RuntimeClie
     assert response["physics_state"]["qpos"] == [0.2] * 6
 
 
-async def test_practice_query_delegates_to_recorder(client_with_runtime: RuntimeClient) -> None:
-    client_with_runtime._runtime.episode_recorder.list_episodes.return_value = [
+async def test_practice_query_delegates_to_recorder(
+    client_with_runtime: RuntimeClient, monkeypatch
+) -> None:
+    recorder = MagicMock()
+    monkeypatch.setattr("rosclaw.practice.episode_recorder.EpisodeRecorder", recorder)
+    recorder.return_value.list_episodes.return_value = [
         {"episode_id": "ep-1"},
     ]
     response = await client_with_runtime.practice_query(limit=5)

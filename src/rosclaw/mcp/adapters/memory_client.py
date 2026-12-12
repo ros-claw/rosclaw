@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any
 
 
@@ -29,3 +30,31 @@ class MemoryClient:
             "count": len(results),
             "mode": "live",
         }
+
+    @classmethod
+    def read_archive(cls, home: Path, robot_id: str, **query: Any) -> dict[str, Any]:
+        """Only explicit compat sessions read the old workspace experience archive."""
+        path = home / "data/memory/knowledge.sqlite"
+        source = {"mode": "archive", "historical": True, "usable_for_real_execution": False}
+        if not path.exists():
+            return {**source, "status": "ARCHIVE_ABSENT", "experiences": [], "count": 0}
+
+        from rosclaw.memory.interface import MemoryInterface
+        from rosclaw.memory.runtime_retrieval import build_retrieval_facade
+        from rosclaw.memory.seekdb_client import SQLiteStructuredStore
+
+        store = SQLiteStructuredStore(str(path), read_only=True)
+        try:
+            store.connect()
+            memory = MemoryInterface(
+                robot_id,
+                seekdb_client=store,
+                retrieval_facade=build_retrieval_facade(sqlite_store=store),
+            )
+            return {
+                **cls(memory).find_similar_experiences(**query),
+                **source,
+                "status": "ARCHIVE_READ",
+            }
+        finally:
+            store.disconnect()

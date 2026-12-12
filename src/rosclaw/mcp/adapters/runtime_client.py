@@ -8,9 +8,11 @@ import json
 import logging
 import os
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
+from threading import BoundedSemaphore
 from typing import TYPE_CHECKING, Any, NoReturn
 
 from rosclaw.body.registry import BodyRegistryManager
@@ -46,15 +48,7 @@ class _ActionSupervision:
 
 
 class RuntimeClient:
-    """Lazy-initializing client over the existing ROSClaw Runtime components.
-
-    Fixture responses are available only when ``fixture_mode=True``.  Runtime
-    initialization and subsystem failures otherwise become structured errors;
-    synthetic data never leaks into a live path.
-
-    Thin subsystem adapters (MemoryClient, SandboxClient, etc.) are used to keep
-    the Runtime surface small and to make the MCP layer easy to unit-test.
-    """
+    """Daemon client with optional read-only archive and simulation adapters."""
 
     def __init__(
         self,
@@ -81,69 +75,66 @@ class RuntimeClient:
         self._action_supervisors: dict[str, _ActionSupervision] = {}
         self._pending_admissions: set[asyncio.Task[tuple[dict[str, Any], bool]]] = set()
         self._closing = False
-        self._runtime: Any | None = None
-        self._runtime_error: str | None = None
-        self._adapter_cache: dict[str, Any] | None = None
         self._sim_runtime: Any | None = None
+        self._sandbox: Any | None = None
+        self._simulation_slot = BoundedSemaphore(1)
+        self._simulation_worker: ThreadPoolExecutor | None = None
 
-    # ------------------------------------------------------------------
-    # Runtime lifecycle
-    # ------------------------------------------------------------------
-
-    def _ensure_runtime(self) -> Any | None:
-        if self.fixture_mode:
-            return None
-        if self._runtime is not None:
-            return self._runtime
-        if self._runtime_error is not None:
-            return None
+    async def _simulate(self, operation: str, *args: Any, **kwargs: Any) -> dict[str, Any]:
+        # Mutable simulation sessions require serialization. Cancellation of the
+        # awaiter cannot release ownership while the underlying work still runs.
+        if self._closing or not self._simulation_slot.acquire(blocking=False):
+            self._unavailable(operation, "Simulation session is busy or closing.", code="SIM_BUSY")
         try:
-            from rosclaw.core.event_bus import EventBus
-            from rosclaw.core.runtime import Runtime, RuntimeConfig
-
-            cfg = RuntimeConfig(
-                robot_id=self.robot_id,
-                event_bus=EventBus(),
-                sense_collector=self.runtime_profile.get("sense", {}).get("collector", "mock"),
-                sense_update_hz=self.runtime_profile.get("sense", {}).get("update_hz", 1.0),
+            if self._simulation_worker is None:
+                self._simulation_worker = ThreadPoolExecutor(
+                    max_workers=1, thread_name_prefix="mcp-sim"
+                )
+            job = self._simulation_worker.submit(self._run_sim, operation, *args, **kwargs)
+        except BaseException:
+            self._simulation_slot.release()
+            raise
+        job.add_done_callback(lambda _: self._simulation_slot.release())
+        try:
+            return await asyncio.wrap_future(job)
+        except MCPError:
+            raise
+        except ImportError:
+            self._unavailable(
+                operation, "Install the simulation plugin.", code="PHYSICS_UNAVAILABLE"
             )
-            rt = Runtime(cfg)
-            rt.initialize()
-            self._runtime = rt
-            self._adapter_cache = None
-            return rt
-        except Exception as exc:  # noqa: BLE001
-            self._runtime_error = str(exc)
-            logger.debug("RuntimeClient could not initialize Runtime: %s", exc)
-            return None
+        except ValueError as exc:
+            message = str(exc)
+            code = message.split(":", 1)[0] if ":" in message else "SIMULATION_FAILED"
+            self._unavailable(operation, message, code=code)
+        except Exception as exc:
+            self._unavailable(operation, str(exc), code="SIMULATION_FAILED")
 
-    def _adapters(self) -> dict[str, Any]:
-        """Return a dict of thin adapters for the current runtime.
+    def _sandbox_call(self, operation: str, *args: Any, **kwargs: Any) -> dict[str, Any]:
+        if self._sandbox is None:
+            from rosclaw.core.event_bus import EventBus
+            from rosclaw.runtime.eurdf_loader import RobotRegistry
+            from rosclaw.sandbox.runtime_adapter import SandboxRuntimeAdapter
 
-        Adapters are rebuilt whenever the runtime instance changes so that tests
-        can reinitialize the client with different fixture or live runtimes.
-        """
-        rt = self._ensure_runtime()
-        if rt is None:
-            return {}
-        if self._adapter_cache is not None and self._adapter_cache.get("_runtime") is rt:
-            return self._adapter_cache
-        self._adapter_cache = {
-            "_runtime": rt,
-            "memory": MemoryClient(rt.memory) if rt.memory is not None else None,
-            "practice": PracticeClient(rt.episode_recorder)
-            if rt.episode_recorder is not None
-            else None,
-            "sandbox": SandboxClient(rt.sandbox) if rt.sandbox is not None else None,
-            "skill": SkillRegistryClient(rt.skill_manager)
-            if rt.skill_manager is not None
-            else None,
-        }
-        return self._adapter_cache
-
-    # ------------------------------------------------------------------
-    # Helpers
-    # ------------------------------------------------------------------
+            profile = RobotRegistry().get(self.robot_id)
+            sandbox = SandboxRuntimeAdapter(
+                config={
+                    "robot_id": profile.robot_id if profile else self.robot_id,
+                    "artifact_root": get_rosclaw_home() / "artifacts/sandbox",
+                },
+                event_bus=EventBus(),
+            )
+            sandbox.initialize()
+            if not sandbox.has_physics:
+                sandbox.stop()
+                self._unavailable(
+                    operation, "Install the MuJoCo plugin and model.", code="PHYSICS_UNAVAILABLE"
+                )
+            self._sandbox = sandbox
+        adapter = SandboxClient(self._sandbox)
+        if operation == "validate_trajectory":
+            return adapter.validate_trajectory(*args, **kwargs)
+        return adapter.simulate_step(*args, **kwargs)
 
     def _fixture_state(self) -> dict[str, Any]:
         return {
@@ -184,30 +175,17 @@ class RuntimeClient:
         *,
         code: str = "RUNTIME_UNAVAILABLE",
     ) -> NoReturn:
-        reason = message or self._runtime_error or "ROSClaw runtime is unavailable."
+        reason = message or "ROSClaw runtime is unavailable."
         raise MCPError(
             code,
             f"{operation} unavailable: {reason}",
             details={
                 "operation": operation,
-                "runtime_error": self._runtime_error,
                 "execution_mode": "UNKNOWN",
                 "trust_level": "UNAVAILABLE",
                 "usable_for_real_execution": False,
             },
         )
-
-    @staticmethod
-    def _safe_dict(value: Any) -> dict[str, Any]:
-        if isinstance(value, dict):
-            return value
-        if value is not None and hasattr(value, "to_dict"):
-            return value.to_dict()
-        return {}
-
-    # ------------------------------------------------------------------
-    # S0 read-only tools
-    # ------------------------------------------------------------------
 
     async def get_robot_state(self) -> dict[str, Any]:
         """Read the daemon-owned Sense projection; never initialize local Runtime."""
@@ -244,13 +222,17 @@ class RuntimeClient:
     ) -> dict[str, Any]:
         if self.fixture_mode:
             return self._fixture_payload({"skills": [], "count": 0})
-        adapter = self._adapters().get("skill")
-        if adapter is None:
-            self._unavailable("list_skills", "Skill registry is not initialized.")
+
+        def read() -> dict[str, Any]:
+            from rosclaw.skill.service import SkillService
+
+            return SkillRegistryClient(SkillService().runtime_registry).list_skills(
+                skill_type=skill_type, full_ids=full_ids
+            )
+
         try:
-            return adapter.list_skills(skill_type=skill_type, full_ids=full_ids)
-        except Exception as exc:  # noqa: BLE001
-            logger.debug("list_skills failed: %s", exc)
+            return await asyncio.to_thread(read)
+        except Exception as exc:
             self._unavailable("list_skills", str(exc), code="SKILL_QUERY_FAILED")
 
     async def query_memory(
@@ -262,22 +244,21 @@ class RuntimeClient:
     ) -> dict[str, Any]:
         if self.fixture_mode:
             return self._fixture_payload({"experiences": [], "count": 0})
-        adapter = self._adapters().get("memory")
-        if adapter is None:
-            self._unavailable("query_memory", "Memory subsystem is not initialized.")
+        if self._tool_profile != "compat":
+            self._unavailable(
+                "query_memory", "Use the scoped physical query.", code="ARCHIVE_DISABLED"
+            )
         try:
-            return adapter.find_similar_experiences(
+            return await asyncio.to_thread(
+                MemoryClient.read_archive,
+                get_rosclaw_home(),
+                self.robot_id,
                 instruction=instruction,
                 limit=limit,
                 outcome_filter=outcome_filter,
             )
-        except Exception as exc:  # noqa: BLE001
-            logger.debug("query_memory failed: %s", exc)
+        except Exception as exc:
             self._unavailable("query_memory", str(exc), code="MEMORY_QUERY_FAILED")
-
-    # ------------------------------------------------------------------
-    # S2 validated-plan tool
-    # ------------------------------------------------------------------
 
     async def validate_trajectory(
         self,
@@ -297,18 +278,11 @@ class RuntimeClient:
                     "simulation_executed": False,
                 }
             )
-        adapter = self._adapters().get("sandbox")
-        if adapter is None:
-            self._unavailable("validate_trajectory", "Sandbox is not initialized.")
-        try:
-            return adapter.validate_trajectory(trajectory=trajectory, safety_level=safety_level)
-        except Exception as exc:  # noqa: BLE001
-            logger.debug("validate_trajectory failed: %s", exc)
-            self._unavailable("validate_trajectory", str(exc), code="VALIDATION_FAILED")
-
-    # ------------------------------------------------------------------
-    # S1 simulation-only tool
-    # ------------------------------------------------------------------
+        return await self._simulate(
+            "validate_trajectory",
+            trajectory=trajectory,
+            safety_level=safety_level,
+        )
 
     async def sandbox_run(self, joint_positions: list[float]) -> dict[str, Any]:
         if self.fixture_mode:
@@ -319,77 +293,61 @@ class RuntimeClient:
                     "note": "Explicit fixture mode; no physics was executed.",
                 }
             )
-        adapter = self._adapters().get("sandbox")
-        if adapter is None:
-            self._unavailable("sandbox_run", "Sandbox is not initialized.")
-        try:
-            result = adapter.simulate_step(joint_positions)
-            if not result.get("has_physics", False):
-                self._unavailable("sandbox_run", result.get("note", "Physics unavailable."))
-            return result
-        except Exception as exc:  # noqa: BLE001
-            logger.debug("sandbox_run failed: %s", exc)
-            if isinstance(exc, MCPError):
-                raise
-            self._unavailable("sandbox_run", str(exc), code="SIMULATION_FAILED")
+        result = await self._simulate("sandbox_run", joint_positions)
+        if not result.get("has_physics", False):
+            self._unavailable("sandbox_run", result.get("note", "Physics unavailable."))
+        return result
 
-    # ------------------------------------------------------------------
-    # SimulationRuntime tools (PR-MH6, ADR-0014)
-    #
-    # 这些工具调用 SimulationRuntime（Native Runtime 进程内能力），不经
-    # rosclawd；全部 <= S1，usable_for_real_execution=false，零 REAL permit。
-    # ------------------------------------------------------------------
-
-    def _sim(self) -> Any:
+    def _run_sim(self, method: str, *args: Any, **kwargs: Any) -> dict[str, Any]:
+        if method in {"validate_trajectory", "sandbox_run"}:
+            return self._sandbox_call(method, *args, **kwargs)
         if self._sim_runtime is None:
             from rosclaw.sim.runtime import SimulationRuntime
 
             self._sim_runtime = SimulationRuntime()
-        return self._sim_runtime
-
-    def _sim_call(self, operation: str, fn: Any, *args: Any, **kwargs: Any) -> dict[str, Any]:
-        try:
-            return fn(*args, **kwargs)
-        except ValueError as exc:
-            message = str(exc)
-            code = message.split(":", 1)[0] if ":" in message else "SIMULATION_FAILED"
-            self._unavailable(operation, message, code=code)
+        return getattr(self._sim_runtime, method.removeprefix("sim_"))(*args, **kwargs)
 
     async def sim_get_capabilities(self) -> dict[str, Any]:
+        """Probe the MuJoCo simulation runtime capabilities (probed, never guessed)."""
         if self.fixture_mode:
             return self._fixture_payload(
                 {"backend": "mujoco", "capabilities": {}, "usable_for_real_execution": False}
             )
-        return self._sim_call("sim_get_capabilities", self._sim().get_capabilities)
+        return await self._simulate("sim_get_capabilities")
 
     async def sim_load_model(self, asset_ref: str) -> dict[str, Any]:
+        """Load a task-local or e-URDF zoo MJCF into the simulation runtime."""
         if self.fixture_mode:
-            return self._fixture_payload({"model_ref": "simmdl_fixture000000", "compiled": True})
-        return self._sim_call("sim_load_model", self._sim().load_model, asset_ref)
+            return self._fixture_payload({"model_ref": "simmdl_fixture000000", "compiled": False})
+        return await self._simulate("sim_load_model", asset_ref)
 
     async def sim_inspect_model(self, model_ref: str) -> dict[str, Any]:
+        """Inspect a compiled model: bodies, joints, actuators, sensors, options."""
         if self.fixture_mode:
             return self._fixture_payload({"model_ref": model_ref, "nq": 0, "nv": 0, "nu": 0})
-        return self._sim_call("sim_inspect_model", self._sim().inspect_model, model_ref)
+        return await self._simulate("sim_inspect_model", model_ref)
 
     async def sim_patch_model(
         self, model_ref: str, patches: list[dict[str, Any]]
     ) -> dict[str, Any]:
+        """Apply structured MjSpec patches; produces a new immutable model ref."""
         if self.fixture_mode:
             return self._fixture_payload({"ok": False, "note": "fixture mode; no patch applied"})
-        return self._sim_call("sim_patch_model", self._sim().patch_model, model_ref, patches)
+        return await self._simulate("sim_patch_model", model_ref, patches)
 
     async def sim_snapshot(self, model_ref: str, state_ref: str | None = None) -> dict[str, Any]:
+        """Snapshot a full resumable physics state bound to the model digest."""
         if self.fixture_mode:
             return self._fixture_payload({"state_ref": "simsta_fixture000000"})
-        return self._sim_call("sim_snapshot", self._sim().snapshot, model_ref, state_ref)
+        return await self._simulate("sim_snapshot", model_ref, state_ref)
 
     async def sim_observe(
         self, model_ref: str, state_ref: str, channels: list[str]
     ) -> dict[str, Any]:
+        """Observe semantic bounded channels (joints, bodies, sites, sensors, contacts)."""
         if self.fixture_mode:
             return self._fixture_payload({"values": {}, "channels": channels})
-        return self._sim_call("sim_observe", self._sim().observe, model_ref, state_ref, channels)
+        return await self._simulate("sim_observe", model_ref, state_ref, channels)
 
     async def sim_rollout(
         self,
@@ -401,6 +359,10 @@ class RuntimeClient:
         seed: int = 0,
         task_predicates: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
+        """Run a bounded physics rollout; returns a SimulationReceipt (SIMULATED only).
+
+        task_predicates: optional machine predicates (inside/near) evaluated on
+        the final state — task_success is decided by them, never by agent text."""
         if self.fixture_mode:
             return self._fixture_payload(
                 {
@@ -409,9 +371,8 @@ class RuntimeClient:
                     "note": "fixture mode; no physics was executed.",
                 }
             )
-        return self._sim_call(
+        return await self._simulate(
             "sim_rollout",
-            self._sim().rollout,
             model_ref,
             controller=controller,
             duration_s=duration_s,
@@ -427,16 +388,18 @@ class RuntimeClient:
         checks: list[str] | None = None,
         trace_ref: str | None = None,
     ) -> dict[str, Any]:
+        """Run the physical-honesty audit (collision, mass, servo hold, penetration...)."""
         if self.fixture_mode:
-            return self._fixture_payload({"status": "PASS", "note": "fixture mode; no audit ran"})
-        return self._sim_call(
-            "sim_audit", self._sim().audit, model_ref, checks=checks, trace_ref=trace_ref
-        )
+            return self._fixture_payload(
+                {"status": "UNSUPPORTED", "note": "fixture mode; no audit ran"}
+            )
+        return await self._simulate("sim_audit", model_ref, checks=checks, trace_ref=trace_ref)
 
     async def sim_compare(self, receipt_refs: list[str]) -> dict[str, Any]:
+        """Compare experiment receipts: metric table, best branch, Pareto candidates."""
         if self.fixture_mode:
             return self._fixture_payload({"metric_table": [], "best_ref": ""})
-        return self._sim_call("sim_compare", self._sim().compare, receipt_refs)
+        return await self._simulate("sim_compare", receipt_refs)
 
     async def sim_render(
         self,
@@ -446,11 +409,11 @@ class RuntimeClient:
         height: int = 480,
         max_frames: int = 16,
     ) -> dict[str, Any]:
+        """Render a trace into a GIF evidence artifact (render is not proof of truth)."""
         if self.fixture_mode:
             return self._fixture_payload({"artifact_ref": "simrnd_fixture000000", "frames": 0})
-        return self._sim_call(
+        return await self._simulate(
             "sim_render",
-            self._sim().render,
             trace_ref,
             camera=camera,
             width=width,
@@ -469,11 +432,14 @@ class RuntimeClient:
         seed: int = 0,
         task_predicates: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
+        """Branch a base state across patched model variants and roll out each.
+
+        High-level primitive: fork + explicit state transplant + per-branch
+        SimulationReceipt in one structured call (no low-level state surgery)."""
         if self.fixture_mode:
             return self._fixture_payload({"receipts": [], "count": 0})
-        return self._sim_call(
+        return await self._simulate(
             "sim_branch_experiment",
-            self._sim().branch_experiment,
             model_ref,
             branches=branches,
             controller=controller,
@@ -487,9 +453,10 @@ class RuntimeClient:
     async def sim_compile_world(
         self, worldspec: dict[str, Any], name: str = "world"
     ) -> dict[str, Any]:
+        """Compile a WorldSpec into a world model (validation + capability proof)."""
         if self.fixture_mode:
             return self._fixture_payload({"model_ref": "simmdl_fixture000000"})
-        return self._sim_call("sim_compile_world", self._sim().compile_world, worldspec, name=name)
+        return await self._simulate("sim_compile_world", worldspec, name=name)
 
     async def sim_interact(
         self,
@@ -498,11 +465,13 @@ class RuntimeClient:
         interaction: dict[str, Any],
         payload: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
+        """Execute a typed interaction via the official executor registry.
+
+        Grasp flows are physically honest: contact evidence + measured relpose
+        + constraint_assisted_grasp marker, never qpos teleport or hidden weld."""
         if self.fixture_mode:
             return self._fixture_payload({"ok": False, "note": "fixture mode; no interaction"})
-        return self._sim_call(
-            "sim_interact", self._sim().interact, model_ref, state_ref, interaction, payload
-        )
+        return await self._simulate("sim_interact", model_ref, state_ref, interaction, payload)
 
     # ------------------------------------------------------------------
     # S0 practice-query tool
@@ -516,18 +485,21 @@ class RuntimeClient:
     ) -> dict[str, Any]:
         if self.fixture_mode:
             return self._fixture_payload({"episodes": [], "count": 0})
-        adapter = self._adapters().get("practice")
-        if adapter is None:
-            self._unavailable("practice_query", "Practice recorder is not initialized.")
-        try:
-            return adapter.query(episode_id=episode_id, limit=limit)
-        except Exception as exc:  # noqa: BLE001
-            logger.debug("practice_query failed: %s", exc)
-            self._unavailable("practice_query", str(exc), code="PRACTICE_QUERY_FAILED")
 
-    # ------------------------------------------------------------------
-    # Body registry tools (P2)
-    # ------------------------------------------------------------------
+        def read() -> dict[str, Any]:
+            from rosclaw.practice.episode_recorder import EpisodeRecorder
+
+            recorder = EpisodeRecorder(
+                self.robot_id,
+                event_bus=None,
+                artifact_base_dir=str(get_rosclaw_home() / "artifacts"),
+            )
+            return PracticeClient(recorder).query(episode_id=episode_id, limit=limit)
+
+        try:
+            return await asyncio.to_thread(read)
+        except Exception as exc:
+            self._unavailable("practice_query", str(exc), code="PRACTICE_QUERY_FAILED")
 
     def _body_workspace(self) -> Path:
         """Return the ROSClaw workspace used by the body registry."""
@@ -761,9 +733,15 @@ class RuntimeClient:
         if self._tool_profile == "harness":
             # Exclude filesystem paths, peer identity, job IDs and internal diagnostics.
             fields = (
-                "southbound_owner", "daemon_instance_id", "robot_id", "running",
-                "supervision_state", "privilege_separated", "process_separated",
-                "emergency_stop_latched", "hardware_actions_executed",
+                "southbound_owner",
+                "daemon_instance_id",
+                "robot_id",
+                "running",
+                "supervision_state",
+                "privilege_separated",
+                "process_separated",
+                "emergency_stop_latched",
+                "hardware_actions_executed",
             )
             ledger = result.get("ledger") or {}
             result = {
@@ -987,9 +965,19 @@ class RuntimeClient:
             await asyncio.sleep(max(0.0, min(interval, 0.25, deadline - loop.time())))
         return False
 
+    def _close_sandbox(self) -> None:
+        if self._sandbox is not None:
+            self._sandbox.stop()
+            self._sandbox = None
+
     async def aclose(self) -> None:
         """End transport-owned action supervision when the host exits."""
-        self._closing = True
+        if not self._closing:
+            self._closing = True
+            # Close on the owner thread, after any cancelled but still running step.
+            if self._simulation_worker is not None:
+                self._simulation_worker.submit(self._close_sandbox)
+                self._simulation_worker.shutdown(wait=False)
         # The in-flight admission may already be executing in a socket thread.
         await asyncio.gather(*self._pending_admissions, return_exceptions=True)
         pending = tuple(self._action_supervisors.values())
@@ -1549,7 +1537,7 @@ class RuntimeClient:
         return self._action_result_metadata(result, "REAL")
 
     async def cancel_action(self, action_id: str) -> dict[str, Any]:
-        """Cancel only before dispatch; active motion requires emergency_stop."""
+        """Request cancellation without inferring physical stop from its acknowledgement."""
 
         try:
             result = await asyncio.to_thread(

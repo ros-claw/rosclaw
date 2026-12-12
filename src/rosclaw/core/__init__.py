@@ -1,15 +1,20 @@
-"""
-ROSClaw Core - OS Kernel Layer
+"""Public imports. Leave control-plane implementations unloaded in client processes."""
 
-The core module provides the foundational runtime infrastructure:
-- EventBus: Publish/subscribe message bus for all module communication
-- Runtime: Central orchestrator managing all grounding engines
-- Lifecycle: Module initialization, startup, and shutdown coordination
-"""
+from importlib import import_module
+from typing import TYPE_CHECKING, Any
 
 from rosclaw.core.event_bus import Event, EventBus, EventPriority
 from rosclaw.core.lifecycle import LifecycleMixin, LifecycleState
-from rosclaw.core.runtime import Runtime, RuntimeConfig
+
+if TYPE_CHECKING:
+    from rosclaw.core.runtime import Runtime, RuntimeConfig
+
+
+def __getattr__(name: str) -> Any:
+    if name in ("Runtime", "RuntimeConfig"):
+        return getattr(import_module(".runtime", __name__), name)
+    raise AttributeError(name)
+
 
 __all__ = [
     "EventBus",

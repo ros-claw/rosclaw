@@ -946,10 +946,12 @@ class SQLiteStructuredStore(StructuredStore):
         self,
         db_path: str = "~/.rosclaw/memory/knowledge.sqlite",
         *,
+        read_only: bool = False,
         vector_enabled: bool = False,
         embedder: Any | None = None,
     ):
         self._db_path = db_path
+        self._read_only = read_only
         self._conn: sqlite3.Connection | None = None
         self._lock = threading.RLock()
         self._vector_enabled = vector_enabled
@@ -1205,6 +1207,11 @@ class SQLiteStructuredStore(StructuredStore):
         if self._conn is not None:
             return
         path = Path(self._db_path).expanduser()
+        if self._read_only:
+            # Existing archives only. Never run DDL or migrations on a compatibility read.
+            self._conn = sqlite3.connect(path.absolute().as_uri() + "?mode=ro", uri=True)
+            self._conn.row_factory = sqlite3.Row
+            return
         path.parent.mkdir(parents=True, exist_ok=True)
         self._conn = sqlite3.connect(str(path), check_same_thread=False)
         self._conn.row_factory = sqlite3.Row

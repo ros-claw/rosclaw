@@ -135,7 +135,7 @@ class EpisodeRecorder(LifecycleMixin):
     def __init__(
         self,
         robot_id: str,
-        event_bus: EventBus,
+        event_bus: EventBus | None,
         artifact_base_dir: str = "~/.rosclaw/artifacts",
         seekdb_bridge: Any | None = None,
         sense_runtime: Any | None = None,

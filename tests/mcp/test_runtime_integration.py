@@ -1,9 +1,4 @@
-"""Live Runtime integration tests for all seven P0 MCP tools.
-
-These tests instantiate a real ``Runtime`` with mock/empty dependencies and
-inject it into ``RuntimeClient`` so that every P0 tool exercises the actual
-subsystem adapters rather than fixture fallbacks.
-"""
+"""Exercise daemon-owned Runtime and standalone compatibility adapters."""
 
 from __future__ import annotations
 
@@ -21,8 +16,14 @@ from rosclaw.mcp.schemas.common import MCPError
 
 
 @pytest.fixture
-def live_runtime_client(tmp_path: Path) -> RuntimeClient:
+def received() -> list[Any]:
+    return []
+
+
+@pytest.fixture
+async def live_runtime_client(tmp_path: Path, monkeypatch, received):
     """Build a RuntimeClient backed by a fully initialized Runtime."""
+    monkeypatch.setenv("ROSCLAW_HOME", str(tmp_path))
     config = RuntimeConfig(
         robot_id="sim_ur5e",
         enable_firewall=False,
@@ -39,6 +40,7 @@ def live_runtime_client(tmp_path: Path) -> RuntimeClient:
     )
     rt = Runtime(config)
     rt.initialize()
+    rt.event_bus.subscribe("robot.emergency_stop", received.append)
     socket_path = tmp_path / "run" / "rosclawd.sock"
     daemon = RosclawDaemon(
         service=DaemonControlPlane(runtime=rt),
@@ -52,12 +54,11 @@ def live_runtime_client(tmp_path: Path) -> RuntimeClient:
         runtime_profile={},
         daemon_client=DaemonClient(socket_path=socket_path),
     )
-    client._runtime = rt
-    client._adapter_cache = None
-
-    yield client
-
-    daemon.stop()
+    try:
+        yield client
+    finally:
+        await client.aclose()
+        daemon.stop()
 
 
 async def test_mock_sense_is_rejected_without_explicit_fixture_mode(
@@ -77,14 +78,29 @@ async def test_list_skills_live(live_runtime_client: RuntimeClient) -> None:
     assert response["count"] == len(response["skills"])
 
 
-async def test_query_memory_live(live_runtime_client: RuntimeClient) -> None:
+async def test_query_memory_archive(live_runtime_client: RuntimeClient, tmp_path) -> None:
+    from rosclaw.memory.seekdb_client import SQLiteStructuredStore
+
+    store = SQLiteStructuredStore(str(tmp_path / "data/memory/knowledge.sqlite"))
+    store.connect()
+    store.insert(
+        "experience_graph",
+        {
+            "event_type": "task",
+            "timestamp": 1,
+            "robot_id": "sim_ur5e",
+            "instruction": "pick an object",
+            "outcome": "success",
+        },
+    )
+    store.disconnect()
     response = await live_runtime_client.query_memory(
         "pick an object",
         limit=3,
         outcome_filter=None,
     )
-    assert response["mode"] == "live"
-    assert isinstance(response["experiences"], list)
+    assert response["mode"] == "archive"
+    assert response["experiences"][0]["instruction"] == "pick an object"
     assert response["count"] == len(response["experiences"])
 
 
@@ -115,10 +131,7 @@ async def test_sandbox_run_live(live_runtime_client: RuntimeClient) -> None:
     assert response["has_physics"] is True
 
 
-async def test_emergency_stop_live(live_runtime_client: RuntimeClient) -> None:
-    rt = live_runtime_client._runtime
-    received: list[Any] = []
-    rt.event_bus.subscribe("robot.emergency_stop", received.append)
+async def test_emergency_stop_live(live_runtime_client: RuntimeClient, received) -> None:
 
     response = await live_runtime_client.emergency_stop("integration test halt")
     assert response["stopped"] is False

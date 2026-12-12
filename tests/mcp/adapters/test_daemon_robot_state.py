@@ -38,9 +38,6 @@ def mcp(daemon_client, tmp_path, monkeypatch, observed):
         project_root=tmp_path, robot_id="rh56-test", runtime_profile={}, daemon_client=rpc
     )
     monkeypatch.setattr(
-        client, "_ensure_runtime", Mock(side_effect=AssertionError("Agent Runtime forbidden"))
-    )
-    monkeypatch.setattr(
         "rosclaw.core.runtime.Runtime.__init__",
         Mock(side_effect=AssertionError("No Runtime construction during read")),
     )
@@ -142,7 +139,7 @@ async def test_original_state_and_provenance_over_authenticated_socket(
     assert result["execution_mode"] == ("REPLAY" if mode == "replay" else "UNKNOWN")
     assert result["observation_owner"] == "rosclawd" and result["daemon_instance_id"]
     assert result["daemon_peer"]["uid"] >= 0
-    assert client._runtime is None
+    assert not hasattr(client, "_runtime")
     observed.get_latest_state().energy.battery_percent = None
     assert (await client.get_robot_state())["body_state"]["energy"]["battery_percent"] is None
     assert daemon_client[0].get_runtime_status()["queue"]["RUNNING"] == 0
@@ -170,7 +167,7 @@ async def test_unavailable_sources_stay_unavailable_without_local_fallback(
     assert error.value.code == code
     assert error.value.details["trust_level"] == "UNAVAILABLE"
     assert error.value.details["usable_for_real_execution"] is False
-    assert client._runtime is None
+    assert not hasattr(client, "_runtime")
 
 
 async def test_disabled_daemon_sense_is_unknown_and_does_not_enable_mock(
@@ -206,11 +203,12 @@ async def test_older_daemon_does_not_fall_back_to_local_runtime(tmp_path, monkey
         project_root=tmp_path, robot_id="fixture", runtime_profile={}, daemon_client=rpc
     )
     monkeypatch.setattr(
-        client, "_ensure_runtime", Mock(side_effect=AssertionError("No local fallback"))
+        "rosclaw.core.runtime.Runtime.__init__",
+        Mock(side_effect=AssertionError("No local fallback")),
     )
     with pytest.raises(MCPError) as error:
         await client.get_robot_state()
-    assert error.value.code == "METHOD_NOT_ALLOWED" and client._runtime is None
+    assert error.value.code == "METHOD_NOT_ALLOWED" and not hasattr(client, "_runtime")
 
 
 def test_read_endpoint_rejects_caller_collector_or_body_configuration(daemon_client):

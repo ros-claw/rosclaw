@@ -21,6 +21,7 @@ from rosclaw.agent.tool_catalog import (
     MCP_TOOL_SAFETY_LEVELS,
     P0_AGENT_MCP_TOOLS,
     P0_CAPABILITY_TOOLS,
+    P0_SIM_TOOLS,
     PUBLIC_TOOL_NAMES,
 )
 from rosclaw.contracts.verification import MAX_PREFLIGHT_CLAIMS, SignedVerificationEvidence
@@ -271,152 +272,21 @@ async def sandbox_run(joint_positions: list[float]) -> dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
-# MuJoCo Simulation Harness tools (PR-MH6, ADR-0014, 规格 §25)
-#
-# Agent 原生物理实验面：inspect → patch → snapshot → rollout → observe →
-# audit → compare → render。全部 <= S1，usable_for_real_execution=false。
-# ---------------------------------------------------------------------------
+# Preserve each simulation method's signature and documentation in tools/list.
+def _simulation_tool(name: str) -> ToolFunc:
+    method = getattr(RuntimeClient, name)
+
+    @functools.wraps(method)
+    async def invoke(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        return await method(_client(), *args, **kwargs)
+
+    signature = inspect.signature(method, eval_str=True)
+    invoke.__signature__ = signature.replace(parameters=list(signature.parameters.values())[1:])
+    return _tool_wrapper(name, invoke)
 
 
-@_tool
-async def sim_get_capabilities() -> dict[str, Any]:
-    """Probe the MuJoCo simulation runtime capabilities (probed, never guessed)."""
-    return await _client().sim_get_capabilities()
-
-
-@_tool
-async def sim_load_model(asset_ref: str) -> dict[str, Any]:
-    """Load a task-local or e-URDF zoo MJCF into the simulation runtime."""
-    return await _client().sim_load_model(asset_ref)
-
-
-@_tool
-async def sim_inspect_model(model_ref: str) -> dict[str, Any]:
-    """Inspect a compiled model: bodies, joints, actuators, sensors, options."""
-    return await _client().sim_inspect_model(model_ref)
-
-
-@_tool
-async def sim_patch_model(model_ref: str, patches: list[dict[str, Any]]) -> dict[str, Any]:
-    """Apply structured MjSpec patches; produces a new immutable model ref."""
-    return await _client().sim_patch_model(model_ref, patches)
-
-
-@_tool
-async def sim_snapshot(model_ref: str, state_ref: str | None = None) -> dict[str, Any]:
-    """Snapshot a full resumable physics state bound to the model digest."""
-    return await _client().sim_snapshot(model_ref, state_ref)
-
-
-@_tool
-async def sim_observe(model_ref: str, state_ref: str, channels: list[str]) -> dict[str, Any]:
-    """Observe semantic bounded channels (joints, bodies, sites, sensors, contacts)."""
-    return await _client().sim_observe(model_ref, state_ref, channels)
-
-
-@_tool
-async def sim_rollout(
-    model_ref: str,
-    controller: dict[str, Any],
-    duration_s: float | None = None,
-    steps: int | None = None,
-    state_ref: str | None = None,
-    seed: int = 0,
-    task_predicates: list[dict[str, Any]] | None = None,
-) -> dict[str, Any]:
-    """Run a bounded physics rollout; returns a SimulationReceipt (SIMULATED only).
-
-    task_predicates: optional machine predicates (inside/near) evaluated on
-    the final state — task_success is decided by them, never by agent text.
-    """
-    return await _client().sim_rollout(
-        model_ref,
-        controller,
-        duration_s=duration_s,
-        steps=steps,
-        state_ref=state_ref,
-        seed=seed,
-        task_predicates=task_predicates,
-    )
-
-
-@_tool
-async def sim_audit(
-    model_ref: str,
-    checks: list[str] | None = None,
-    trace_ref: str | None = None,
-) -> dict[str, Any]:
-    """Run the physical-honesty audit (collision, mass, servo hold, penetration...)."""
-    return await _client().sim_audit(model_ref, checks=checks, trace_ref=trace_ref)
-
-
-@_tool
-async def sim_compare(receipt_refs: list[str]) -> dict[str, Any]:
-    """Compare experiment receipts: metric table, best branch, Pareto candidates."""
-    return await _client().sim_compare(receipt_refs)
-
-
-@_tool
-async def sim_render(
-    trace_ref: str,
-    camera: str | None = None,
-    width: int = 640,
-    height: int = 480,
-    max_frames: int = 16,
-) -> dict[str, Any]:
-    """Render a trace into a GIF evidence artifact (render is not proof of truth)."""
-    return await _client().sim_render(
-        trace_ref, camera=camera, width=width, height=height, max_frames=max_frames
-    )
-
-
-@_tool
-async def sim_branch_experiment(
-    model_ref: str,
-    branches: list[dict[str, Any]],
-    controller: dict[str, Any],
-    state_ref: str | None = None,
-    duration_s: float | None = None,
-    steps: int | None = None,
-    seed: int = 0,
-    task_predicates: list[dict[str, Any]] | None = None,
-) -> dict[str, Any]:
-    """Branch a base state across patched model variants and roll out each.
-
-    High-level primitive: fork + explicit state transplant + per-branch
-    SimulationReceipt in one structured call (no low-level state surgery).
-    """
-    return await _client().sim_branch_experiment(
-        model_ref,
-        branches,
-        controller,
-        state_ref=state_ref,
-        duration_s=duration_s,
-        steps=steps,
-        seed=seed,
-        task_predicates=task_predicates,
-    )
-
-
-@_tool
-async def sim_compile_world(worldspec: dict[str, Any], name: str = "world") -> dict[str, Any]:
-    """Compile a WorldSpec into a world model (validation + capability proof)."""
-    return await _client().sim_compile_world(worldspec, name=name)
-
-
-@_tool
-async def sim_interact(
-    model_ref: str,
-    state_ref: str,
-    interaction: dict[str, Any],
-    payload: dict[str, Any] | None = None,
-) -> dict[str, Any]:
-    """Execute a typed interaction via the official executor registry.
-
-    Grasp flows are physically honest: contact evidence + measured relpose
-    + constraint_assisted_grasp marker, never qpos teleport or hidden weld.
-    """
-    return await _client().sim_interact(model_ref, state_ref, interaction, payload)
+for _name in P0_SIM_TOOLS:
+    globals()[_name] = _simulation_tool(_name)
 
 
 @_tool
@@ -589,7 +459,9 @@ async def describe_capability(capability_id: str) -> dict[str, Any]:
     inventory = await _client().list_body_capabilities()
     capability = inventory["capabilities"].get(capability_id)
     if capability is None:
-        raise MCPError("CAPABILITY_NOT_FOUND", f"Capability {capability_id!r} is absent from inventory.")
+        raise MCPError(
+            "CAPABILITY_NOT_FOUND", f"Capability {capability_id!r} is absent from inventory."
+        )
     return {
         "robot_id": inventory.get("robot_id"),
         "body": inventory.get("body"),
@@ -885,7 +757,6 @@ async def cancel_skill_job(job_id: str) -> dict[str, Any]:
         return await asyncio.to_thread(SkillJobStore().cancel, job_id)
     except KeyError as exc:
         raise _capability_error("JOB_NOT_FOUND", str(exc)) from exc
-
 
 
 def _catalog(names: tuple[str, ...]) -> list[ToolFunc]:
