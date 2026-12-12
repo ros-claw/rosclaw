@@ -91,7 +91,7 @@ async def test_compat_memory_archive_is_read_only_and_robot_filtered(client, tmp
 
 
 @pytest.mark.parametrize("operation", ["sim_rollout", "sandbox_run"])
-async def test_blocked_simulation_allows_stop_before_completion(client, operation, monkeypatch):
+async def test_blocked_simulation_allows_stop_before_completion(client, operation):
     entered, release = threading.Event(), threading.Event()
     daemon = Mock()
     daemon.emergency_stop.return_value = {"physical_stop_observed": False}
@@ -107,7 +107,9 @@ async def test_blocked_simulation_allows_stop_before_completion(client, operatio
         client._sim_runtime = Mock(rollout=slow)
         task = asyncio.create_task(client.sim_rollout("model", {}))
     else:
-        monkeypatch.setattr("rosclaw.mcp.adapters.sandbox_client.SandboxClient.simulate_step", slow)
+        # Supply the slow backend before plugin discovery. The real adapter
+        # and executor still run even when Core is installed without MuJoCo.
+        client._sandbox = Mock(has_physics=True, simulate_step=slow)
         task = asyncio.create_task(client.sandbox_run([0.0] * 6))
     try:
         assert await asyncio.to_thread(entered.wait, 8)
@@ -132,6 +134,10 @@ async def test_missing_physics_fails_explicitly(client, monkeypatch):
         await client.validate_trajectory([[0.0] * 6])
     assert err.value.code == "PHYSICS_UNAVAILABLE"
     assert err.value.details["usable_for_real_execution"] is False
+    with pytest.raises(MCPError) as step:
+        await client.sandbox_run([0.0] * 6)
+    assert step.value.code == "PHYSICS_UNAVAILABLE"
+    assert step.value.details["usable_for_real_execution"] is False
     await client.aclose()
 
 
