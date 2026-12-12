@@ -53,7 +53,7 @@ from rosclaw.hub.cli import add_hub_subparser, dispatch_hub_command
 from rosclaw.integrations import GLOBAL_INTEGRATION_REGISTRY
 from rosclaw.integrations.lerobot.constants import DEFAULT_SMOKE_POLICY
 from rosclaw.mcp.onboarding.cli import add_mcp_subparser
-from rosclaw.mcp.server import serve as _mcp_serve
+from rosclaw.mcp.server import configure_serve_parser
 from rosclaw.practice.config import (
     PracticeConfig,
     SourceConfig,
@@ -104,21 +104,6 @@ def _register_lerobot_cli_capabilities() -> None:
     from rosclaw.integrations.lerobot.capabilities import register_lerobot_capabilities
 
     register_lerobot_capabilities(GLOBAL_INTEGRATION_REGISTRY)
-
-
-def _cmd_mcp_serve(args: argparse.Namespace) -> int:
-    """Dispatch wrapper for `rosclaw mcp serve`."""
-    with contextlib.suppress(KeyboardInterrupt):
-        _mcp_serve(
-            transport=args.transport,
-            host=args.host,
-            port=args.port,
-            robot_id=args.robot_id,
-            profile=args.profile,
-            project_root=args.project_root,
-            log_level=args.log_level,
-        )
-    return 0
 
 
 def _version() -> str:
@@ -1311,31 +1296,6 @@ def cmd_robot_list(_args: argparse.Namespace) -> int:
     print("  rosclaw robot inspect <robot_id>")
     print("  rosclaw robot validate <robot_id>")
     return 0
-
-
-def cmd_robot_install(args: argparse.Namespace) -> int:
-    """Install/register a robot from the e-URDF-Zoo."""
-    from rosclaw.runtime import RobotRegistry
-
-    registry = RobotRegistry()
-    robot_id = args.robot_id
-
-    print(f"[ROSClaw] Installing robot: {robot_id} ...")
-    try:
-        profile = registry.install(robot_id)
-        print(f"[ROSClaw] ✅ Installed: {profile.name} ({profile.robot_id})")
-        print(f"[ROSClaw]    Vendor:  {profile.vendor}")
-        print(f"[ROSClaw]    DOF:     {profile.embodiment.dof}")
-        print(f"[ROSClaw]    Links:   {len(profile.embodiment.links)}")
-        print(f"[ROSClaw]    Joints:  {len(profile.embodiment.joints)}")
-        print(f"[ROSClaw]    Sensors: {len(profile.embodiment.sensors)}")
-        return 0
-    except FileNotFoundError as exc:
-        print(f"[ROSClaw] ❌ Installation failed: {exc}")
-        available = registry.list_available()
-        if available:
-            print(f"[ROSClaw] Available robots: {', '.join(available)}")
-        return 1
 
 
 def cmd_robot_inspect(args: argparse.Namespace) -> int:
@@ -3673,62 +3633,6 @@ def _register_gpu_providers(registry: ProviderRegistry) -> None:
             registry.register(manifest, lambda m: GenericProvider(m), auto_load=False)
         except Exception:
             pass
-
-
-def _resolve_provider_endpoint(provider_id: str) -> str | None:
-    """Resolve a direct HTTP endpoint for known providers from environment."""
-    import os
-
-    env_map = {
-        "gpu_cosmos": "COSMOS_ENDPOINT",
-        "cosmos": "COSMOS_ENDPOINT",
-        "cosmos-reason2-lan": "COSMOS_ENDPOINT",
-        "gpu_minicpm": "MINICPM_ENDPOINT",
-        "minicpm": "MINICPM_ENDPOINT",
-        "gpu_vggt": "VGGT_ENDPOINT",
-        "vggt": "VGGT_ENDPOINT",
-    }
-    env_var = env_map.get(provider_id.lower())
-    if env_var:
-        return os.environ.get(env_var)
-    return None
-
-
-def _call_provider_http(
-    endpoint: str,
-    provider_id: str,
-    capability: str | None,
-    input_payload: dict[str, Any],
-    image_b64: str | None,
-    image_mime: str,
-) -> str:
-    """Call a provider HTTP endpoint and return the response text."""
-    import json
-    import urllib.error
-    import urllib.request
-
-    inputs = dict(input_payload)
-    payload = {
-        "provider": provider_id,
-        "capability": capability,
-        "inputs": inputs,
-    }
-    if image_b64:
-        inputs["image"] = f"data:{image_mime};base64,{image_b64}"
-
-    data = json.dumps(payload).encode("utf-8")
-    req = urllib.request.Request(
-        f"{endpoint.rstrip('/')}/infer",
-        data=data,
-        headers={"Content-Type": "application/json"},
-        method="POST",
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=30) as resp:
-            return resp.read().decode("utf-8", errors="ignore")
-    except urllib.error.HTTPError as exc:
-        body = exc.read().decode("utf-8", errors="ignore")
-        raise RuntimeError(f"Provider HTTP error {exc.code}: {body}") from exc
 
 
 def cmd_provider_diagnose(args: argparse.Namespace) -> int:
@@ -8837,30 +8741,7 @@ def main() -> int:
     # mcp (P0 MCP server)
     mcp_parser = subparsers.add_parser("mcp", help="MCP server commands")
     mcp_subparsers = mcp_parser.add_subparsers(dest="mcp_command")
-    mcp_serve_parser = mcp_subparsers.add_parser("serve", help="Start the P0 MCP server")
-    mcp_serve_parser.add_argument(
-        "--transport",
-        choices=["stdio", "http", "sse"],
-        default="stdio",
-        help="MCP transport",
-    )
-    mcp_serve_parser.add_argument("--host", default="127.0.0.1", help="HTTP/SSE host")
-    mcp_serve_parser.add_argument("--port", type=int, default=9090, help="HTTP/SSE port")
-    mcp_serve_parser.add_argument("--robot-id", default=None, help="Robot identifier")
-    mcp_serve_parser.add_argument(
-        "--profile", default="default", help="ROSClaw runtime profile name"
-    )
-    mcp_serve_parser.add_argument("--project-root", default=".", help="Project root path")
-    mcp_serve_parser.add_argument(
-        "--project", default=None, dest="project_root", help="Alias for --project-root"
-    )
-    mcp_serve_parser.add_argument(
-        "--log-level",
-        choices=["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"],
-        default="INFO",
-        help="Logging level",
-    )
-    mcp_serve_parser.set_defaults(func=_cmd_mcp_serve)
+    configure_serve_parser(mcp_subparsers.add_parser("serve", help="Start the MCP server"))
 
     # Hardware MCP onboarding subcommands (install/list/health)
     add_mcp_subparser(mcp_subparsers)

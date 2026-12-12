@@ -205,6 +205,12 @@ def main(argv: list[str] | None = None) -> int:
         prog="rosclaw mcp serve",
         description="ROSClaw robot harness over stdio. HTTP and SSE expose public metadata.",
     )
+    configure_serve_parser(parser)
+    return _run_serve(parser.parse_args(argv))
+
+
+def configure_serve_parser(parser: argparse.ArgumentParser) -> None:
+    parser.set_defaults(func=_run_serve)
     parser.add_argument(
         "--transport",
         choices=["stdio", "http", "sse"],
@@ -219,7 +225,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--port",
         type=int,
-        default=int(os.environ.get("ROSCLAW_MCP_PORT", "9090")),
+        default=os.environ.get("ROSCLAW_MCP_PORT", "9090"),
         help="HTTP/SSE port",
     )
     parser.add_argument(
@@ -256,8 +262,9 @@ def main(argv: list[str] | None = None) -> int:
         help="Explicitly enable synthetic fixture responses; never valid for real execution",
     )
     parser.add_argument("--tool-profile", choices=("compat", "harness"), default="harness")
-    args = parser.parse_args(argv)
 
+
+def _run_serve(args: argparse.Namespace) -> int:
     try:
         serve(
             transport=args.transport,

@@ -60,3 +60,22 @@ def test_no_new_dependencies_on_shim_inside_src():
         and "rosclaw_know" not in line
     ]
     assert not offenders, f"shim imports survived in src: {offenders}"
+
+
+def test_evidence_ingestor_preserves_both_experiment_topics(tmp_path):
+    import json
+
+    from rosclaw.core.event_bus import Event, EventBus
+    from rosclaw.core.event_topics import EventTopics
+    from rosclaw.know import evidence_ingest
+    from rosclaw.knowledge.legacy import evidence_ingest as canonical
+
+    assert evidence_ingest is canonical
+    bus = EventBus()
+    canonical.EvidenceIngestor(str(tmp_path), bus)
+    for topic in (EventTopics.AUTO_EXPERIMENT_COMPLETED, "rosclaw.auto.experiment.completed"):
+        bus.publish(Event(topic, {"patch_id": topic, "decision": "promote"}))
+    bus.publish(Event(EventTopics.HOW_EVIDENCE_GENERATED, {"pattern_id": "how"}))
+    metrics = json.loads((tmp_path / "pattern_metrics.json").read_text())
+    assert len(metrics) == 3
+    assert all(item["uses"] == 1 for item in metrics.values())

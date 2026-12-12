@@ -11,6 +11,7 @@ import logging
 from pathlib import Path
 from typing import Any
 
+from rosclaw.core.event_topics import EventTopics
 from rosclaw.schemas import EvidenceTrace
 
 logger = logging.getLogger("rosclaw.know.evidence_ingest")
@@ -32,8 +33,9 @@ class EvidenceIngestor:
         self._pattern_metrics: dict[str, Any] = {}
         self._load_pattern_metrics()
         if self._bus is not None:
-            self._bus.subscribe("rosclaw.how.evidence.generated", self._on_how_evidence)
-            self._bus.subscribe("rosclaw.auto.experiment.completed", self._on_auto_experiment)
+            self._bus.subscribe(EventTopics.HOW_EVIDENCE_GENERATED, self._on_how_evidence)
+            for topic in (EventTopics.AUTO_EXPERIMENT_COMPLETED, "rosclaw.auto.experiment.completed"):
+                self._bus.subscribe(topic, self._on_auto_experiment)
 
     def _load_pattern_metrics(self) -> None:
         if self._pattern_metrics_path.exists():
@@ -58,7 +60,7 @@ class EvidenceIngestor:
         self.ingest(trace)
 
     def _on_auto_experiment(self, event: Any) -> None:
-        """Handle rosclaw.auto.experiment.completed event."""
+        """Handle current and legacy experiment completions."""
         payload = event.payload if isinstance(event.payload, dict) else {}
         # Convert auto experiment result into EvidenceTrace shape
         trace = EvidenceTrace(

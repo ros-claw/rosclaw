@@ -100,3 +100,30 @@ async def test_stdio_lifespan_isolates_clients_and_audit_context(tmp_path, monke
     audit = tmp_path / "logs/mcp/audit.jsonl"
     actual = [json.loads(line) for line in audit.read_text().splitlines()]
     assert {entry["trace_id"]: entry["project_root"] for entry in actual} == expected
+
+
+def test_console_and_legacy_cli_use_the_same_serve_contract(monkeypatch, tmp_path):
+    import sys
+
+    from rosclaw import cli, entrypoint
+
+    calls = []
+    monkeypatch.setattr("rosclaw.mcp.server.serve", lambda **opts: calls.append(opts))
+    monkeypatch.setenv("ROSCLAW_MCP_HOST", "localhost")
+    argv = [
+        "rosclaw",
+        "mcp",
+        "serve",
+        "--project",
+        str(tmp_path),
+        "--fixture",
+        "--tool-profile",
+        "compat",
+    ]
+    monkeypatch.setattr(sys, "argv", argv)
+    assert entrypoint.main() == 0
+    assert cli.main() == 0
+    assert len(calls) == 2 and calls[0] == calls[1]
+    assert calls[0]["host"] == "localhost"
+    assert calls[0]["fixture_mode"] and calls[0]["tool_profile"] == "compat"
+    assert calls[0]["project_root"] == str(tmp_path)
