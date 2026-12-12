@@ -13,16 +13,19 @@ if TYPE_CHECKING:
     from rosclaw.agent.detectors import ProjectProfile
 
 READINESS_GUIDE = (
-    "For these read-only ROSClaw questions use read_mcp_resource once on server rosclaw. "
-    "Never call the mcp__rosclaw namespace itself, run a shell or submit actions.\n"
-    "History for a known body, domain and terminal state: "
-    "rosclaw://history/{body_id}/{domain}/{final_state} (uppercase domain and state). "
-    "Quote data.receipt.action_id, final_state and errors[].code as historical only. "
-    "On error quote error.code and stop. Never infer an outcome from search terms.\n"
-    'Runtime readiness: use {"server":"rosclaw","uri":"rosclaw://daemon/status"}. '
-    "On error quote error.code exactly and say state unknown. On success always copy "
-    "daemon_instance_id, supervision_state, daemon_blockers and all daemon_blocker_values. "
-    "Any blocker prevents REAL work. Status alone never authorizes motion."
+    "For ROSClaw runtime readiness, call the host MCP function read_mcp_resource with "
+    'arguments {"server":"rosclaw","uri":"rosclaw://daemon/status"}. Use only MCP. '
+    "Never run shell commands, call the namespace mcp__rosclaw itself, or submit an action.\n"
+    "After one read, end the turn with the evidence. For an error, quote error.code exactly "
+    "and say the current state is unknown. For success, copy daemon_instance_id, "
+    "supervision_state and each daemon_blockers field with its actual value. "
+    "Any blocker prevents REAL work. An empty list still requires capability checks and "
+    "operator approval. Status never grants permission to move.\n"
+    "For the latest historical episode with a specified body, domain and terminal state, "
+    'call read_mcp_resource with {"server":"rosclaw","uri":"rosclaw://history/{body_id}/{domain}/{final_state}"}. '
+    "Substitute the exact body ID, uppercase domain and state. Read once and report receipt.action_id, "
+    "final_state and errors[].code as history only. On error quote error.code and say outcome unknown. "
+    "Never infer a result from the search filters."
 )
 
 # Markers used by the managed-block merge engine.

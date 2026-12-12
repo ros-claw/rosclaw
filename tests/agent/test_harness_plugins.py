@@ -84,6 +84,9 @@ def test_installed_command_pins_environment_and_only_writes_requested_guide(tmp_
         assert notes.read_text().startswith("Keep this.\n")
         assert notes.read_text().count("rosclaw://daemon/status") == 1
         assert notes.read_text().count("rosclaw://history/{body_id}/{domain}/{final_state}") == 1
+        for uri in ("daemon/status", "history/{body_id}/{domain}/{final_state}"):
+            arguments = json.dumps({"server": "rosclaw", "uri": f"rosclaw://{uri}"}, separators=(",", ":"))
+            assert arguments in notes.read_text()
         for field in ("daemon_instance_id", "supervision_state", "daemon_blockers", "error.code"):
             assert field in notes.read_text()
 

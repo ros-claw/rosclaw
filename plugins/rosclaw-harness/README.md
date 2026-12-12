@@ -13,7 +13,7 @@ rosclaw agent plugins dist/host-plugins --project-root .
 
 Both packages pin the Python interpreter used by this command. Keep the
 environment available. Regenerate the packages if you move the environment.
-The optional `--project-root .` adds a short read-only status guide to
+The optional `--project-root .` adds read-only status and history guidance to
 `AGENTS.md` and preserves the surrounding text. Omit it to leave the project's
 instructions untouched. This command leaves host trust and MCP registration
 to the host. Choose either the plugin or `rosclaw agent install` per project
