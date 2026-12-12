@@ -211,3 +211,150 @@ def test_force_required_for_existing_body_overwrite(tmp_workspace: Path, monkeyp
             ],
         )
         assert rosclaw_main() == 0
+
+
+def test_registry_creation_writes_one_init_and_keeps_explicit_selection(tmp_workspace):
+    from rosclaw.body.resolver import BodyResolver
+
+    service = BodyInstanceService(tmp_workspace)
+    for name in ("first", "second"):
+        service.create_or_init("unitree-g1", name=name, mode="registry", update_registry=True)
+        resolver = BodyResolver(tmp_workspace, name)
+        events = [e for e in resolver.get_maintenance_events() if "init" in e.tags]
+        assert len(events) == 1
+        assert events[0].body_instance_id == name
+    assert service.registry_manager.get_current_body_id() == "first"
+
+
+def test_direct_registration_preserves_policy_alias_tags_and_one_model_ref(tmp_workspace):
+    from rosclaw.body.resolver import BodyResolver
+
+    manager = BodyRegistryManager(tmp_workspace)
+    entry = manager.create_body("G1", "unitree-g1", tags=["lab"], source="fixture")
+    resolver = BodyResolver(tmp_workspace, entry.body_id)
+    body = resolver.get_current_body_yaml()
+    assert body.agent_policy["human_approval_required_for_high_risk"] is True
+    assert resolver.get_calibration().model_ref == body.model_ref["eurdf_uri"]
+    assert entry.source == "fixture" and entry.tags == ["lab"]
+    assert manager.create_body("sensor", "d405").body_id == "sensor"
+    assert manager.get_current_body_id() == "sensor"
+
+
+def test_failed_setup_never_changes_active_body_or_discards_calibration(tmp_workspace, monkeypatch):
+    from rosclaw.body.notes import MaintenanceLog
+
+    service = BodyInstanceService(tmp_workspace)
+    m = service.registry_manager
+    m.create_body("first", "unitree-g1")
+    saved = tmp_workspace / "bodies/first/calibration.yaml"
+    saved.write_text("operator calibration\n")
+    before = m.registry_path.read_bytes()
+
+    def fail(*args, **kwargs):
+        raise OSError("journal offline")
+
+    monkeypatch.setattr(MaintenanceLog, "write_init_event", fail)
+    for name in ("first", "new"):
+        with pytest.raises(OSError, match="journal offline"):
+            service.create_or_init(
+                "unitree-g1",
+                name=name,
+                mode="registry",
+                force=True,
+                switch_active=True,
+                update_registry=True,
+            )
+        assert m.registry_path.read_bytes() == before
+        assert saved.read_text() == "operator calibration\n"
+        assert not (tmp_workspace / "bodies/new").exists()
+        assert m.get_current_body_id() == "first"
+
+
+def test_unsupported_source_checked_before_registering(tmp_workspace):
+    service = BodyInstanceService(tmp_workspace)
+    with pytest.raises(NotImplementedError):
+        service.create_or_init(
+            "unitree-g1",
+            name="invalid",
+            mode="registry",
+            update_registry=True,
+            from_eurdf=tmp_workspace / "not-supported",
+        )
+    assert not service.registry_manager.registry_path.exists()
+    assert not (tmp_workspace / "bodies/invalid").exists()
+
+
+def test_summary_compatibility_writer_retains_skill_results(tmp_workspace):
+    import json
+
+    from rosclaw.body.resolver import BodyResolver
+
+    BodyInstanceService(tmp_workspace).create_or_init("unitree-g1", name="demo")
+    resolver = BodyResolver(tmp_workspace)
+    path = resolver.generated_dir / "embodiment.agent.json"
+    expected = json.loads(path.read_text())["compatibility_summary"]
+    resolver.write_generated_summaries(
+        resolver.get_effective_body(),
+        resolver.get_current_body_yaml(),
+        resolver.get_calibration(),
+        resolver.get_skill_compatibility(),
+        resolver.get_maintenance_events(),
+    )
+    assert json.loads(path.read_text())["compatibility_summary"] == expected
+
+
+def test_registry_commit_failure_restores_directory_and_cached_entry(tmp_workspace, monkeypatch):
+    service = BodyInstanceService(tmp_workspace)
+    manager = service.registry_manager
+    original = manager.create_body("arm", "unitree-g1", tags=["existing"])
+    marker = tmp_workspace / original.path / "marker"
+    marker.write_text("retained")
+
+    def fail(*args):
+        raise OSError("cannot publish registry")
+
+    monkeypatch.setattr(manager, "save", fail)
+    with pytest.raises(OSError, match="cannot publish registry"):
+        manager.create_body("arm", "ur5e", force=True)
+    assert marker.read_text() == "retained"
+    assert manager.get_body("arm") == original
+
+
+def test_force_preserves_previous_instance_and_refuses_unregistered_replacement(tmp_workspace):
+    from rosclaw.body.registry import BodyRegistryError
+
+    service = BodyInstanceService(tmp_workspace)
+    m = service.registry_manager
+    original = m.create_body("arm", "unitree-g1")
+    marker = tmp_workspace / original.path / "operator-note"
+    marker.write_text("retained")
+    with pytest.raises(BodyRegistryError):
+        service.create_or_init("ur5e", name="arm", mode="registry", force=True)
+    m.create_body("arm", "ur5e", force=True)
+    assert not marker.exists()
+    (archived,) = m.archive_root.glob("arm-*/operator-note")
+    assert archived.read_text() == "retained"
+
+
+def test_parallel_registry_creations_preserve_both_entries(tmp_workspace, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    from rosclaw.body.notes import MaintenanceLog
+
+    ready = Barrier(2)
+    write = MaintenanceLog.write_init_event
+
+    def synchronize(self, *args, **kwargs):
+        ready.wait(timeout=5)
+        return write(self, *args, **kwargs)
+
+    monkeypatch.setattr(MaintenanceLog, "write_init_event", synchronize)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futures = [
+            pool.submit(BodyRegistryManager(tmp_workspace).create_body, name, "unitree-g1")
+            for name in ("left", "right")
+        ]
+        for future in futures:
+            future.result()
+    assert set(BodyRegistryManager(tmp_workspace).load().bodies) == {"left", "right"}

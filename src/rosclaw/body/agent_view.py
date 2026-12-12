@@ -56,8 +56,14 @@ class BodyAgentViewRenderer:
         "21. Regeneration Commands",
     ]
 
-    def __init__(self, workspace: Path | None = None, body_id: str | None = None):
-        self.resolver = BodyResolver(workspace=workspace, body_id=body_id)
+    def __init__(
+        self,
+        workspace: Path | None = None,
+        body_id: str | None = None,
+        *,
+        resolver: BodyResolver | None = None,
+    ):
+        self.resolver = resolver or BodyResolver(workspace=workspace, body_id=body_id)
         self._renderer = EmbodimentRenderer()
 
     def render_all(
@@ -88,9 +94,7 @@ class BodyAgentViewRenderer:
         self.resolver.embodiment_md_path.write_text(md, encoding="utf-8")
         alias_path = self._refresh_body_md_alias()
 
-        generator = BodySummaryGenerator(
-            workspace=self.resolver.workspace, body_id=self.resolver.body_id
-        )
+        generator = BodySummaryGenerator(resolver=self.resolver)
         summaries = generator.generate_all(
             effective, body, calibration, report, maintenance, write=True
         )

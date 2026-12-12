@@ -51,8 +51,8 @@
 
 | Command | Description | Usage |
 |---------|-------------|-------|
-| `body init` | Initialize a new body instance from an e-URDF profile | `rosclaw body init [-h] --robot ROBOT [--profile PROFILE] [--name NAME] [--workspace WORKSPACE] [--force] [--no-alias] [--render] [--validate] [--body BODY]` |
-| `body create` | Create a new body instance from an e-URDF profile | `rosclaw body create [-h] --robot ROBOT --name NAME [--nickname NICKNAME] [--workspace WORKSPACE] [--force] [--no-alias]` |
+| `body init` | Initialize the legacy body or register an instance in an existing registry. Forced replacement archives the previous directory under `bodies/_archive/` | `rosclaw body init [-h] --robot ROBOT [--profile PROFILE] [--name NAME] [--workspace WORKSPACE] [--force] [--no-alias] [--render] [--validate] [--body BODY]` |
+| `body create` | Create and select a registered body. Use `--force` to archive and replace an existing instance | `rosclaw body create [-h] --robot ROBOT --name NAME [--nickname NICKNAME] [--workspace WORKSPACE] [--force] [--no-alias]` |
 | `body switch` | Switch the active body | `rosclaw body switch [-h] [--workspace WORKSPACE] body_id` |
 | `body remove` | Remove a body instance | `rosclaw body remove [-h] [--workspace WORKSPACE] [--archive] body_id` |
 | `body list` | List registered bodies | `rosclaw body list [-h] [--workspace WORKSPACE] [--json]` |

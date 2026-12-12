@@ -8,7 +8,6 @@ import json
 import shutil
 import tarfile
 import uuid
-from datetime import UTC
 from pathlib import Path
 from typing import Any
 from zipfile import ZipFile
@@ -32,6 +31,7 @@ from rosclaw.body.schema import (
     EffectiveBody,
     MaintenanceEvent,
     SkillCompatibilityReport,
+    _utc_now,
 )
 from rosclaw.body.service import BodyInstanceService
 from rosclaw.body.workspace_validator import BodyValidator
@@ -430,20 +430,6 @@ def dispatch_body_command(args: argparse.Namespace) -> int:
         "[ROSClaw] body: no subcommand given. Use: init, create, switch, remove, list, validate, render, show, state, query, link-eurdf, inspect, diff, update-state, note, history, export, fleet-compat, fault, maintenance, calibration, retrofit, capability"
     )
     return 1
-
-
-def _resolve_profile_alias(profile_id: str) -> str:
-    """Map common user-facing profile IDs to registry names."""
-    aliases = {
-        "unitree-g1": "g1",
-        "unitree-go2": "unitree_go2",
-        "franka-panda": "franka_panda",
-        "fetch": "fetch_robot",
-        "realsense-d405": "realsense_d405",
-        "realsense-d435i": "realsense_d435i",
-        "realsense-dual": "realsense_dual",
-    }
-    return aliases.get(profile_id, profile_id)
 
 
 def cmd_body_init(args: argparse.Namespace) -> int:
@@ -1056,26 +1042,6 @@ def cmd_body_link_eurdf(args: argparse.Namespace) -> int:
     return 0
 
 
-def _default_installed_components(eurdf: Any) -> dict[str, Any]:
-    """Build default installed_components from e-URDF sensors/actuators."""
-    sensors = {}
-    for sensor in eurdf.sensors:
-        name = sensor.get("name")
-        if name:
-            sensors[name] = {
-                "installed": True,
-                "status": "available",
-                "provider_ref": None,
-                "notes": [],
-            }
-    actuators = {}
-    for actuator in eurdf.actuators:
-        name = actuator.get("name")
-        if name:
-            actuators[name] = {"installed": True, "status": "available", "notes": []}
-    return {"sensors": sensors, "actuators": actuators}
-
-
 def cmd_body_inspect(args: argparse.Namespace) -> int:
     """Show current effective body state."""
     try:
@@ -1665,9 +1631,3 @@ def cmd_body_fleet_compat(args: argparse.Namespace) -> int:
         for status, count in body_report.summary.items():
             print(f"  {status}: {count}")
     return 0
-
-
-def _utc_now() -> str:
-    from datetime import datetime
-
-    return datetime.now(UTC).isoformat()

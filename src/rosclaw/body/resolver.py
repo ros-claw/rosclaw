@@ -26,6 +26,7 @@ from rosclaw.body.schema import (
     MaintenanceEvent,
     SkillCompatibilityReport,
     SkillManifest,
+    _utc_now,
 )
 from rosclaw.eurdf.registry import RobotRegistry
 from rosclaw.firstboot.workspace import get_rosclaw_home
@@ -34,10 +35,23 @@ from rosclaw.firstboot.workspace import get_rosclaw_home
 class BodyResolver:
     """Resolve rosclaw://body/... URIs and load effective body state."""
 
-    def __init__(self, workspace: Path | None = None, body_id: str | None = None):
+    def __init__(
+        self,
+        workspace: Path | None = None,
+        body_id: str | None = None,
+        *,
+        _staging_dir: Path | None = None,
+    ):
         self.workspace = workspace or get_rosclaw_home()
         self.registry_manager = BodyRegistryManager(self.workspace)
-        self.body_id, self.body_dir, self.is_legacy_single_body = self._resolve_body(body_id)
+        if _staging_dir is None:
+            self.body_id, self.body_dir, self.is_legacy_single_body = self._resolve_body(body_id)
+        else:
+            self.body_id, self.body_dir, self.is_legacy_single_body = (
+                body_id or "default",
+                _staging_dir,
+                False,
+            )
         self.compiler = EffectiveBodyCompiler()
         self.differ = BodyDiffer()
         self.renderer = EmbodimentRenderer()
@@ -318,7 +332,7 @@ class BodyResolver:
         # Render agent view artifacts through the dedicated Agent View layer.
         from rosclaw.body.agent_view import BodyAgentViewRenderer
 
-        agent_renderer = BodyAgentViewRenderer(workspace=self.workspace, body_id=self.body_id)
+        agent_renderer = BodyAgentViewRenderer(resolver=self)
         agent_renderer.render_all(
             effective=effective,
             body=body,
@@ -330,17 +344,6 @@ class BodyResolver:
 
         return effective, report
 
-    def _refresh_body_md_alias(self) -> None:
-        """Create or refresh BODY.md as a pointer to EMBODIMENT.md."""
-        self.generated_dir.mkdir(parents=True, exist_ok=True)
-        body_md_content = (
-            "# BODY.md\n\n"
-            "This file is an **alias** for `EMBODIMENT.md`.\n\n"
-            "To read the canonical body context, open `EMBODIMENT.md` instead.\n\n"
-            f"See: [{self.embodiment_md_path.name}]({self.embodiment_md_path.name})\n"
-        )
-        self.body_md_path.write_text(body_md_content, encoding="utf-8")
-
     def write_generated_summaries(
         self,
         effective: EffectiveBody,
@@ -350,69 +353,10 @@ class BodyResolver:
         maintenance: list[MaintenanceEvent],
     ) -> None:
         """Write machine-readable summary files to generated/."""
-        self.generated_dir.mkdir(parents=True, exist_ok=True)
+        from rosclaw.body.summaries import BodySummaryGenerator
 
-        identity = body.get_identity()
-        forbidden = [
-            item.get("id", item.get("capability", "unknown"))
-            for item in (effective.forbidden_capabilities or body.forbidden_capabilities or [])
-        ]
-        open_faults = [
-            f.get("id", "unknown") for f in effective.known_faults if f.get("status") == "open"
-        ]
-
-        body_summary = {
-            "schema": "rosclaw.generated.body_summary.v1",
-            "generated_at": _utc_now(),
-            "robot_instance_id": effective.body_instance_id,
-            "robot_model": identity.get("robot_model")
-            or body.body_instance.get("robot_model", "unknown"),
-            "eurdf_profile": body.model_ref.get("profile_id", "unknown"),
-            "safety_status": body.get_safety_status(),
-            "calibration_status": calibration.overall_status(),
-            "capabilities": effective.capabilities,
-            "forbidden": forbidden,
-            "known_faults_open": open_faults,
-            "effective_body_hash": effective.effective_body_hash,
-            "generation": effective.generation,
-        }
-        (self.generated_dir / "body.summary.json").write_text(
-            json.dumps(body_summary, indent=2, default=str), encoding="utf-8"
-        )
-
-        agent_summary = {
-            "schema": "rosclaw.generated.embodiment_agent.v1",
-            "generated_at": _utc_now(),
-            "identity": identity,
-            "capabilities": effective.capabilities,
-            "forbidden": forbidden,
-            "open_faults": open_faults,
-            "agent_policy": {
-                "physical_execution_requires_sandbox": True,
-                "direct_real_robot_execution_allowed": False,
-                "human_approval_required_for_high_risk": True,
-            },
-        }
-        (self.generated_dir / "embodiment.agent.json").write_text(
-            json.dumps(agent_summary, indent=2, default=str), encoding="utf-8"
-        )
-
-        safety_summary = {
-            "schema": "rosclaw.generated.safety_summary.v1",
-            "generated_at": _utc_now(),
-            "safety_status": body.get_safety_status(),
-            "global_limits": effective.safety.get("safety_limits")
-            or effective.safety.get("global_limits")
-            or {},
-            "workspace_limits": effective.safety.get("workspace_boundaries")
-            or effective.safety.get("workspace_limits")
-            or [],
-            "contact_limits": effective.safety.get("contact_limits") or [],
-            "open_faults": open_faults,
-            "calibration_status": calibration.overall_status(),
-        }
-        (self.generated_dir / "safety.summary.json").write_text(
-            json.dumps(safety_summary, indent=2, default=str), encoding="utf-8"
+        BodySummaryGenerator(resolver=self).generate_all(
+            effective, body, calibration, report, maintenance
         )
 
     def _discover_skill_manifests(self) -> list[SkillManifest]:
@@ -457,9 +401,3 @@ class BodyResolver:
 
 class BodyNotLinkedError(RuntimeError):
     """Raised when body operations are requested before link-eurdf."""
-
-
-def _utc_now() -> str:
-    from datetime import datetime
-
-    return datetime.now(UTC).isoformat()

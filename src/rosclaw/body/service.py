@@ -16,8 +16,9 @@ All CLI commands should delegate file generation here instead of reimplementing 
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any, Literal
 
 import yaml
@@ -27,9 +28,11 @@ from rosclaw.body.notes import MaintenanceLog
 from rosclaw.body.registry import BodyRegistryError, BodyRegistryManager
 from rosclaw.body.resolver import BodyResolver
 from rosclaw.body.schema import (
+    BodyRegistryEntry,
     BodyYaml,
     CalibrationYaml,
     EurdfProfile,
+    _utc_now,
 )
 from rosclaw.eurdf.registry import RobotRegistry
 from rosclaw.eurdf.zoo_client import EurdfZooClient, EurdfZooClientError
@@ -71,13 +74,6 @@ def _resolve_profile_alias(profile_id: str) -> str:
     return aliases.get(profile_id, profile_id)
 
 
-def _utc_now() -> str:
-    """Return an ISO-8601 UTC timestamp string."""
-    from datetime import UTC, datetime
-
-    return datetime.now(UTC).isoformat()
-
-
 def _default_installed_components(eurdf: EurdfProfile) -> dict[str, Any]:
     """Build default installed_components from e-URDF sensors/actuators."""
     sensors = {}
@@ -101,9 +97,13 @@ def _default_installed_components(eurdf: EurdfProfile) -> dict[str, Any]:
 class BodyInstanceService:
     """Unified service for creating or re-initializing a body instance."""
 
-    def __init__(self, workspace: Path | None = None):
-        self.workspace = workspace or get_rosclaw_home()
-        self.registry_manager = BodyRegistryManager(self.workspace)
+    def __init__(
+        self, workspace: Path | None = None, *, registry_manager: BodyRegistryManager | None = None
+    ):
+        if registry_manager and workspace and registry_manager.workspace != workspace:
+            raise BodyRegistryError("Registry belongs to another workspace")
+        self.registry_manager = registry_manager or BodyRegistryManager(workspace or get_rosclaw_home())
+        self.workspace = self.registry_manager.workspace
 
     def create_or_init(
         self,
@@ -120,6 +120,8 @@ class BodyInstanceService:
         update_registry: bool = False,
         switch_active: bool = False,
         render_agent_view: bool = True,
+        tags: list[str] | None = None,
+        source: str = "builtin",
     ) -> BodyCreateResult:
         """Create or re-initialize a body instance from an e-URDF profile.
 
@@ -140,6 +142,8 @@ class BodyInstanceService:
             update_registry: Write the body into ``body_registry.yaml``.
             switch_active: Set the new body as the active body pointer.
             render_agent_view: Render EMBODIMENT.md and generated summaries.
+            tags: Labels recorded on the registry entry.
+            source: Provenance of the built-in profile. Zoo profiles record their origin.
 
         Returns:
             ``BodyCreateResult`` with paths and hashes.
@@ -148,25 +152,18 @@ class BodyInstanceService:
             BodyRegistryError: If the body already exists and ``force`` is False,
                 or if the profile cannot be found.
         """
-        profile_id = _resolve_profile_alias(robot or profile or "unknown")
+        robot = (robot or profile or "unknown").strip()
+        profile_id = _resolve_profile_alias(robot if "/" in robot else robot.lower())
         profile_version = version if version != "latest" else "1.0.0"
 
-        if mode == "registry":
-            body_id = (name or f"{profile_id.replace('/', '-')}-001").strip().lower()
-            body_dir = self.workspace / "bodies" / body_id
-            if update_registry:
-                self.registry_manager.create_body(
-                    body_id=body_id,
-                    profile_id=robot,
-                    nickname=nickname or body_id,
-                    profile_version=profile_version,
-                    force=force,
-                )
-            if switch_active:
-                self.registry_manager.set_current_body_id(body_id)
-        else:
-            body_id = (name or f"body-{profile_id.replace('/', '-')}-001").strip().lower()
-            body_dir = self.workspace / "body"
+        manager = self.registry_manager
+        prefix = "" if mode == "registry" else "body-"
+        body_id = manager._normalize_id(
+            name if name is not None else f"{prefix}{profile_id.replace('/', '-')}-001"
+        )
+        manager._validate_id(body_id)
+        if mode not in ("registry", "single"):
+            raise BodyRegistryError(f"Invalid body mode: {mode}")
 
         # Load e-URDF profile.
         if from_eurdf is not None:
@@ -181,44 +178,69 @@ class BodyInstanceService:
                 raise BodyRegistryError(str(exc)) from exc
             profile_source = "zoo"
         else:
-            registry = RobotRegistry()
-            profile_obj = registry.get(profile_id)
+            profile_obj = RobotRegistry().get(profile_id)
             if profile_obj is None:
                 raise BodyRegistryError(f"e-URDF profile not found: {robot}")
             normalized = EurdfProfile.from_robot_complete_profile(profile_obj)
-            profile_source = "builtin"
+            profile_source = source
 
         now = _utc_now()
-
-        body_dir.mkdir(parents=True, exist_ok=True)
-
-        if mode == "single":
-            # For single mode we must also manage the registry if it exists.
-            if update_registry and self.registry_manager.registry_path.exists():
-                try:
-                    self.registry_manager.create_body(
-                        body_id=body_id,
-                        profile_id=robot,
-                        nickname=nickname or body_id,
-                        profile_version=profile_version,
-                        force=force,
-                    )
-                except BodyRegistryError:
-                    if not force:
-                        raise
-            if switch_active and self.registry_manager.registry_path.exists():
-                self.registry_manager.set_current_body_id(body_id)
-
-        resolver = BodyResolver(
-            workspace=self.workspace, body_id=body_id if mode == "registry" else None
-        )
-        resolver.ensure_body_dir()
-
-        if mode == "single" and resolver.is_linked() and not force:
-            raise BodyRegistryError(
-                f"Body already linked at {resolver.body_dir}. Use force=True to overwrite."
+        self.workspace.mkdir(parents=True, exist_ok=True)
+        with TemporaryDirectory(dir=self.workspace, prefix=".init-") as temp:
+            stage = Path(temp) / "body"
+            resolver = BodyResolver(self.workspace, body_id, _staging_dir=stage)
+            resolver.ensure_body_dir()
+            result = self._write_instance(
+                resolver,
+                normalized,
+                robot,
+                profile_id,
+                profile_version,
+                profile_source,
+                nickname or body_id,
+                now,
+                zoo_path,
+                render_agent_view,
+            )
+            entry = BodyRegistryEntry(
+                body_id=body_id,
+                nickname=nickname or body_id,
+                profile_id=robot,
+                profile_version=profile_version,
+                created_at=now,
+                updated_at=now,
+                path=f"bodies/{body_id}",
+                source=profile_source,
+                tags=list(tags or []),
+            )
+            body_dir = manager.publish_instance(
+                stage,
+                entry,
+                multi=mode == "registry",
+                update_registry=update_registry,
+                switch_active=switch_active,
+                force=force,
+            )
+            return replace(
+                result,
+                body_dir=body_dir,
+                created_files=[body_dir / path.relative_to(stage) for path in result.created_files],
             )
 
+    def _write_instance(
+        self,
+        resolver: BodyResolver,
+        normalized: EurdfProfile,
+        robot: str,
+        profile_id: str,
+        profile_version: str,
+        profile_source: str,
+        nickname: str,
+        now: str,
+        zoo_path: Path | None,
+        render_agent_view: bool,
+    ) -> BodyCreateResult:
+        body_id = resolver.body_id
         # Write normalized profile reference.
         with open(resolver.eurdf_profile_path, "w", encoding="utf-8") as f:
             yaml.safe_dump(normalized.to_dict(), f, sort_keys=False, allow_unicode=True)
@@ -344,9 +366,7 @@ class BodyInstanceService:
 
                 effective = resolver.recompile_effective_body()
                 effective_body_hash = effective.effective_body_hash
-                agent_renderer = BodyAgentViewRenderer(
-                    workspace=self.workspace, body_id=body_id if mode == "registry" else None
-                )
+                agent_renderer = BodyAgentViewRenderer(resolver=resolver)
                 agent_renderer.render_all(
                     effective=effective,
                     reason=f"create_or_init fallback after {exc}",
@@ -369,7 +389,7 @@ class BodyInstanceService:
             profile_id=profile_id,
             profile_version=profile_version,
             workspace=self.workspace,
-            body_dir=body_dir,
+            body_dir=resolver.body_dir,
             eurdf_uri=eurdf_uri,
             checksum=checksum,
             effective_body_hash=effective_body_hash,

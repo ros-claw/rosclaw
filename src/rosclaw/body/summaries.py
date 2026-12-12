@@ -8,9 +8,11 @@ Effective Body Model and must not become a second source of truth.
 from __future__ import annotations
 
 import json
-from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from rosclaw.body.resolver import BodyResolver
 
 from rosclaw.body.schema import (
     BodyYaml,
@@ -18,20 +20,23 @@ from rosclaw.body.schema import (
     EffectiveBody,
     MaintenanceEvent,
     SkillCompatibilityReport,
+    _utc_now,
 )
-
-
-def _utc_now() -> str:
-    return datetime.now(UTC).isoformat()
 
 
 class BodySummaryGenerator:
     """Generate compact JSON summaries from an Effective Body."""
 
-    def __init__(self, workspace: Path | None = None, body_id: str | None = None):
+    def __init__(
+        self,
+        workspace: Path | None = None,
+        body_id: str | None = None,
+        *,
+        resolver: BodyResolver | None = None,
+    ):
         from rosclaw.body.resolver import BodyResolver
 
-        self.resolver = BodyResolver(workspace=workspace, body_id=body_id)
+        self.resolver = resolver or BodyResolver(workspace=workspace, body_id=body_id)
 
     def generate_all(
         self,
