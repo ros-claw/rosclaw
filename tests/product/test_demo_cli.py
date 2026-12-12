@@ -143,6 +143,11 @@ def test_default_install_does_not_require_the_simulation_stack() -> None:
     simulation = {"mujoco", "mujoco-menagerie", "imageio", "imageio-ffmpeg", "scipy"}
     core_deps = {Requirement(req).name for req in project["dependencies"]}
     assert not (simulation | {plugin["name"]}) & core_deps
+    extras = project["optional-dependencies"]
+    dashboard = {"fastapi", "websockets", "opentelemetry-api"}
+    assert not (dashboard | {"jieba"}) & core_deps
+    assert dashboard <= {Requirement(req).name for req in extras["dashboard-lite"]}
+    assert "jieba" in extras["knowledge"]
     assert project["optional-dependencies"]["sim"] == [
         f"{plugin['name']}[render]=={project['version']}"
     ]

@@ -1087,7 +1087,7 @@ def cmd_dashboard(args: argparse.Namespace) -> int:
         serve_dashboard(host=host, port=port)
     except ImportError as exc:
         print(f"[ROSClaw] ❌ Dashboard dependencies missing: {exc}")
-        print("[ROSClaw] Run: pip install 'rosclaw[dashboard]'")
+        print("[ROSClaw] Run: pip install 'rosclaw[dashboard-lite]'")
         return 1
     except SystemExit as exc:
         # uvicorn calls sys.exit on error (e.g., port in use)

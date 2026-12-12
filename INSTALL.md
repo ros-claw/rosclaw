@@ -63,6 +63,13 @@ declares Python GL and GLFW bindings. Core can run diagnostics and fixtures
 with the optional plugin absent. MuJoCo validation reports `PLUGIN_MISSING`
 until the plugin is installed.
 
+Install `.[dashboard-lite]` for the built-in web dashboard or `.[dashboard]`
+for the separate dashboard package. Core uses Chinese bigrams for legacy
+memory searches. Install `jieba` for word segmentation, also included with
+`.[knowledge]`. Local stdio `--tool-profile compat` can read an existing
+`$ROSCLAW_HOME/data/memory/knowledge.sqlite` archive. An empty workspace
+returns `ARCHIVE_ABSENT`. The default harness reads scoped physical history.
+
 Install `.[provider]` if you configure a ROSClaw HTTP model provider.
 The Codex and Claude Code plugins use the Core install. Run
 `rosclaw agent install --project-root . --skip-secrets` for project-scoped

@@ -14,7 +14,7 @@ name: Data Flywheel Gate
 on:
   pull_request:
   push:
-    branches: [main, 'refactor/1.5', 'refactor/1.5-second-pass']
+    branches: [main, 'refactor/1.5', 'refactor/1.5-second-pass', 'refactor/1.5-convergence']
 
 jobs:
   gate:

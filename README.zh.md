@@ -81,6 +81,11 @@ python -m pip install . ./packages/rosclaw-sandbox-mujoco
 物理仿真需单独安装 MuJoCo。验证 CLI 通过同一证据接口检查历史 MCAP
 和一项固定的 Lean 命题。物理执行由 daemon 独立检查。
 
+通过 `rosclaw mcp serve` 启动本机 stdio 服务。发起任务前调用
+`get_runtime_status` 或读取 `rosclaw://daemon/status`。即使 daemon 在运行，
+也可能处于 `DISARMED` 状态。还需检查目标能力和当前观测。
+如需内置看板，可在源码目录运行 `python -m pip install '.[dashboard-lite]'`。
+
 数据工具可在 SeekDB 索引封存的 MCAP，并按摘要核验原始文件。
 PowerContext 支持按 Scope 召回历史回执，并对已有独立评估的仿真经验发起人工审核。
 历史证据和仿真版本均有明确的适用域。

@@ -2,7 +2,7 @@ name: First Boot Acceptance
 
 on:
   push:
-    branches: [main, develop, 'refactor/1.5', 'refactor/1.5-second-pass']
+    branches: [main, develop, 'refactor/1.5', 'refactor/1.5-second-pass', 'refactor/1.5-convergence']
   pull_request:
     branches: [main, develop]
   workflow_dispatch:

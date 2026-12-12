@@ -90,6 +90,11 @@ external Agent integration. Install MuJoCo separately for physics simulation.
 The validation CLI also checks historical MCAP and a fixed Lean proof through
 the same evidence interface. The daemon applies its own physical guards.
 
+Start a local stdio session with `rosclaw mcp serve`. Check `get_runtime_status`
+or read `rosclaw://daemon/status` before asking for an action. A running daemon
+can be disarmed. Check the selected capability and current observation as well.
+The optional built-in dashboard requires `python -m pip install '.[dashboard-lite]'`.
+
 The data tools can index sealed MCAP recordings in SeekDB and verify the
 original files by hash. PowerContext can retrieve scoped historical receipts
 and send independently evaluated simulation lessons through human review.
