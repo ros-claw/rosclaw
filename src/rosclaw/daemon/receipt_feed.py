@@ -106,7 +106,7 @@ def _boolean_values(value: Any, *keys: str) -> dict[str, bool | None]:
 
 def project_legacy_identity(receipt: dict[str, Any]) -> dict[str, str]:
     """Unversioned imports may carry private details. Keep only typed identity fields."""
-    domain = EvidenceDomain(receipt.get("evidence_domain"))
+    domain = EvidenceDomain(_identifier(receipt.get("evidence_domain"), "evidence_domain"))
     if "mode" in receipt and evidence_domain_for_mode(ExecutionMode(receipt["mode"])) != domain:
         raise ValueError("inconsistent legacy receipt mode")
     fields = ("action_id", "body_id", "body_snapshot_hash", "mode", "evidence_domain",

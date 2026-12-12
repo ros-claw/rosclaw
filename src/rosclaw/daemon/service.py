@@ -1716,7 +1716,7 @@ class DaemonControlPlane:
                 "ACTION_NOT_FINISHED",
                 f"Action {action_id!r} has not produced an ExecutionReceipt",
             )
-        result = {"action_id": action_id, "receipt": receipt}
+        result: dict[str, Any] = {"action_id": action_id, "receipt": receipt}
         if self.ledger is not None and self._receipt_feed_scope is not None:
             from rosclaw.daemon.receipt_feed import committed_fact_digest
 
