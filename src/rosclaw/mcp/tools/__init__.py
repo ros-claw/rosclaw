@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Annotated, Any
 
 from mcp.server.fastmcp import Context
-from pydantic import Field
+from pydantic import Field, SkipValidation
 
 from rosclaw.agent.tool_catalog import (
     HARNESS_TOOL_NAMES,
@@ -26,6 +26,7 @@ from rosclaw.agent.tool_catalog import (
     P0_SIM_TOOLS,
     PUBLIC_TOOL_NAMES,
 )
+from rosclaw.contracts.physical_memory import PhysicalMemoryQuery
 from rosclaw.contracts.verification import MAX_PREFLIGHT_CLAIMS, SignedVerificationEvidence
 from rosclaw.firstboot.workspace import get_rosclaw_home
 from rosclaw.interaction import ActionDisplay, InteractionClient, InteractionCoordinator
@@ -250,10 +251,15 @@ async def query_memory(
     return await _client().query_memory(instruction, limit=limit, outcome_filter=outcome_filter)
 
 
-async def _query_physical_memory(query: dict[str, Any]) -> dict[str, Any]:
-    """Query scoped physical history by action, episode search, recording, or procedure."""
+# Publish the full selector schema. Validate once inside the tool so rejected
+# requests retain the normal trace, audit record and structured MCP error.
+async def _query_physical_memory(query: SkipValidation[PhysicalMemoryQuery]) -> dict[str, Any]:
+    """Find historical evidence with body_id, allowed_domains and a selector.
+
+    Use episode_search to discover prior action IDs, then action_id to inspect one.
+    Historical evidence grants no permission. The operator supplies the scope.
+    """
     from rosclaw.memory.physical_cli import query_configured_physical_memory
-    from rosclaw.memory.runtime_retrieval.physical import PhysicalMemoryQuery
 
     try:
         request = PhysicalMemoryQuery.model_validate(query)

@@ -1,0 +1,142 @@
+"""Wire contract for scoped physical evidence queries, independent of storage."""
+
+from __future__ import annotations
+
+from datetime import datetime
+from typing import Annotated, Literal, get_args
+
+from pydantic import BaseModel, ConfigDict, Field, FiniteFloat, StringConstraints, model_validator
+
+from rosclaw.practice.schemas import CaptureInteger
+
+Identifier = Annotated[str, StringConstraints(min_length=1, max_length=160, pattern=r"^\S+$")]
+Digest = Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{64}$")]
+Domain = Literal["FIXTURE", "SIMULATION", "REPLAY", "SHADOW", "HARDWARE", "UNKNOWN"]
+Point = Annotated[list[FiniteFloat], Field(min_length=3, max_length=3)]
+
+
+class RecordingSearch(BaseModel):
+    """Select one observation expert within an exact recording context."""
+
+    model_config = ConfigDict(strict=True, extra="forbid")
+
+    modality: Literal["spatial", "visual", "motion-contact"]
+    near_xyz_m: Point | None = None
+    radius_m: Annotated[FiniteFloat, Field(gt=0)] | None = None
+    event_id: (
+        Annotated[str, StringConstraints(min_length=1, max_length=160, pattern=r"^\S+$")] | None
+    ) = None
+
+    @model_validator(mode="after")
+    def check_spatial_selector(self) -> RecordingSearch:
+        spatial = self.modality == "spatial"
+        if any((value is not None) != spatial for value in (self.near_xyz_m, self.radius_m)):
+            raise ValueError("spatial search requires a center and radius together")
+        return self
+
+
+class RecordingWindow(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid")
+
+    start_ns: CaptureInteger
+    end_ns: CaptureInteger
+    stream_id: Identifier
+    clock_id: Identifier
+    clock_epoch: CaptureInteger
+    frame_id: Identifier
+    tf_revision: Identifier
+    calibration_revision: Identifier
+    map_revision: Identifier | None = None
+
+    @model_validator(mode="after")
+    def check_window(self) -> RecordingWindow:
+        if self.start_ns > self.end_ns:
+            raise ValueError("recording window is inverted")
+        return self
+
+
+class ProcedureSelector(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid")
+
+    skill_id: Identifier
+    body_snapshot_hash: Annotated[str, StringConstraints(pattern=r"^sha256:[0-9a-f]{64}$")]
+
+
+class EpisodeSearch(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid")
+
+    capability_id: Identifier | None = None
+    final_state: (
+        Literal["COMPLETED", "BLOCKED", "FAILED", "CANCELLED", "TIMED_OUT", "ORPHANED", "DEGRADED"]
+        | None
+    ) = None
+    not_before: str | None = None
+    candidate_limit: int = Field(default=20, ge=1, le=100)
+
+    @model_validator(mode="after")
+    def check_timestamp(self) -> EpisodeSearch:
+        if self.not_before is not None:
+            timestamp = datetime.fromisoformat(self.not_before)
+            if timestamp.utcoffset() is None:
+                raise ValueError("episode search requires a timestamp with a UTC offset")
+        return self
+
+
+class PhysicalMemoryQuery(BaseModel):
+    """Supply a body, evidence domains and at least one selector.
+
+    Use episode_search with one execution domain to find past actions.
+    Expand a hit with action_id in a separate query. Scope comes from the operator.
+    A recording_search needs a recording_id and recording_window.
+    Historical evidence cannot authorize action."""
+
+    model_config = ConfigDict(strict=True, extra="forbid")
+
+    body_id: Identifier
+    allowed_domains: list[Domain] = Field(min_length=1, max_length=len(get_args(Domain)))
+    purpose: Literal["DIAGNOSIS", "HISTORY", "PLAN"] = "DIAGNOSIS"
+    action_id: Identifier | None = None
+    episode_search: EpisodeSearch | None = None
+    compare_current_body: bool = False
+    recording_id: Digest | None = None
+    recording_window: RecordingWindow | None = None
+    recording_search: RecordingSearch | None = None
+    procedure: ProcedureSelector | None = None
+    max_experts: int = Field(default=3, ge=1, le=3)
+    top_k: int = Field(default=5, ge=1, le=100)
+    max_bytes: int = Field(default=16000, ge=1024, le=262144)
+    timeout_ms: int = Field(default=1500, ge=1, le=5000)
+
+    @model_validator(mode="after")
+    def check_selectors(self) -> PhysicalMemoryQuery:
+        if len(set(self.allowed_domains)) != len(self.allowed_domains):
+            raise ValueError("evidence domains must be unique")
+        if self.action_id is not None and self.episode_search is not None:
+            raise ValueError("select an exact action or an episode search")
+        if (self.action_id or self.episode_search) and len(
+            set(self.allowed_domains) - {"UNKNOWN"}
+        ) != 1:
+            raise ValueError("an action or episode search requires one execution evidence domain")
+        if self.procedure is not None and (
+            self.purpose != "PLAN" or "SIMULATION" not in self.allowed_domains
+        ):
+            raise ValueError("procedural release requires the PLAN purpose and SIMULATION domain")
+        if not (
+            self.action_id
+            or self.episode_search
+            or self.recording_id
+            or self.compare_current_body
+            or self.procedure
+        ):
+            raise ValueError("at least one physical selector is required")
+        if self.recording_window is not None and self.recording_id is None:
+            raise ValueError("a recording window requires an indexed recording")
+        if self.recording_search is not None:
+            if self.recording_window is None:
+                raise ValueError("modality search requires an exact recording window")
+            if (
+                self.recording_search.modality == "spatial"
+                and self.recording_window.map_revision is None
+            ):
+                raise ValueError("spatial search requires a map revision")
+        return self

@@ -9,6 +9,20 @@ For runtime readiness, use `get_runtime_status` or read `rosclaw://daemon/status
 
 Use `get_robot_state` and `list_body_capabilities` for the selected robot. Check frame, readiness, and the advertised action contract before preparing a target. Use the catalog's `robot_id` and `body.body_snapshot_hash` for the action. A state error or unavailable capability is a reason to diagnose the connection before submitting motion.
 
+## Inspect historical evidence
+
+Use `query_memory` to find past actions for a known body. For example, to inspect
+SHADOW results, replace the example body ID with the one from the inventory.
+
+```json
+{"query":{"body_id":"example-body","allowed_domains":["SHADOW"],"episode_search":{},"top_k":3}}
+```
+
+To inspect a receipt, replace `episode_search` with `action_id` from a returned hit.
+Keep the body and domain fixed. The operator configures the scope. Report an
+unavailable source, partial result or abstention explicitly. Historical evidence
+cannot establish current readiness or authorize execution.
+
 ## Request and supervise work
 
 - Use `request_action` for SHADOW validation. Submit REAL work through `request_guarded_action` with the exact target, constraints, and expected effect visible to the operator. When confirmation is pending, keep the original proposal ID for `get_approval_status` or `cancel_approval`.

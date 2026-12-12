@@ -102,3 +102,14 @@ def test_plugin_conflicts_preserve_project_and_other_hosts(tmp_path):
     assert entrypoint._dispatch(["agent", "plugins", str(tmp_path / "new"), *args[-2:]]) == 1
     assert not (tmp_path / "new").exists()
     assert path.is_symlink()
+
+
+def test_published_memory_example_matches_physical_contract(tmp_path):
+    from rosclaw.contracts.physical_memory import PhysicalMemoryQuery
+
+    codex, _ = build_harness_plugins(tmp_path, sys.executable, "1.5.0a1", module=True)
+    skill = (codex / "skills/rosclaw-robot/SKILL.md").read_text()
+    example = skill.split("```json\n", 1)[1].split("\n```", 1)[0]
+    query = PhysicalMemoryQuery.model_validate(json.loads(example)["query"])
+    assert query.episode_search is not None
+    assert query.allowed_domains == ["SHADOW"]

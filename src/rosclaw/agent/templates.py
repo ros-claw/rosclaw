@@ -12,11 +12,13 @@ if TYPE_CHECKING:
     from rosclaw.agent.detectors import ProjectProfile
 
 READINESS_GUIDE = (
-    "For ROSClaw readiness questions, use MCP resource discovery. The server is named rosclaw. "
-    "Its status resource is rosclaw://daemon/status. Use the host's list_mcp_resources and "
-    "read_mcp_resource functions for discovery and reading. Report the returned error or "
-    "supervision state and blockers. A server name is never an executable. "
-    "Never submit a task to test readiness."
+    "For ROSClaw readiness, call the host MCP function read_mcp_resource with "
+    'arguments {"server":"rosclaw","uri":"rosclaw://daemon/status"}. '
+    "If discovery is necessary, call list_mcp_resources. Use only MCP for this check. "
+    "Never run shell commands, call the namespace mcp__rosclaw itself, or submit a task. "
+    "Quote the returned error code or supervision_state and daemon_blockers. "
+    "If the resource is unavailable, report that limitation and stop. "
+    "Status does not grant permission to move."
 )
 
 # Markers used by the managed-block merge engine.

@@ -4,31 +4,9 @@ from __future__ import annotations
 
 import math
 from bisect import insort
-from typing import Annotated, Any, Literal
+from typing import Any
 
-from pydantic import BaseModel, ConfigDict, Field, FiniteFloat, StringConstraints, model_validator
-
-Point = Annotated[list[FiniteFloat], Field(min_length=3, max_length=3)]
-
-
-class RecordingSearch(BaseModel):
-    """Select one observation expert within an exact recording context."""
-
-    model_config = ConfigDict(strict=True, extra="forbid")
-
-    modality: Literal["spatial", "visual", "motion-contact"]
-    near_xyz_m: Point | None = None
-    radius_m: Annotated[FiniteFloat, Field(gt=0)] | None = None
-    event_id: (
-        Annotated[str, StringConstraints(min_length=1, max_length=160, pattern=r"^\S+$")] | None
-    ) = None
-
-    @model_validator(mode="after")
-    def check_spatial_selector(self) -> RecordingSearch:
-        spatial = self.modality == "spatial"
-        if any((value is not None) != spatial for value in (self.near_xyz_m, self.radius_m)):
-            raise ValueError("spatial search requires a center and radius together")
-        return self
+from rosclaw.contracts.physical_memory import RecordingSearch as RecordingSearch
 
 
 class RecordingMatches:

@@ -96,6 +96,31 @@ async def test_harness_profile_advertises_only_robot_tools(tmp_path: Path) -> No
         assert tools["cancel_approval"].annotations.readOnlyHint is False
         assert tools["cancel_approval"].annotations.idempotentHint is False
         assert tools["get_runtime_status"].annotations.readOnlyHint is True
+        schema = tools["query_memory"].inputSchema
+        query = schema["properties"]["query"]
+        if "$ref" in query:
+            query = schema["$defs"][query["$ref"].split("/")[-1]]
+        assert set(query["required"]) == {"allowed_domains", "body_id"}
+        assert query["additionalProperties"] is False
+        selectors = query["properties"]
+        assert "scope_id" not in selectors
+        assert {"action_id", "episode_search", "recording_window", "procedure"} <= selectors.keys()
+        assert "SHADOW" in selectors["allowed_domains"]["items"]["enum"]
+        assert schema["$defs"]["EpisodeSearch"]["properties"]["candidate_limit"]["maximum"] == 100
+        invalid = await session.call_tool(
+            "query_memory",
+            {
+                "query": {
+                    "body_id": "demo",
+                    "allowed_domains": ["SHADOW"],
+                    "action_id": "id",
+                    "scope_id": "outside",
+                }
+            },
+        )
+        assert invalid.isError
+        assert invalid.structuredContent["error"]["code"] == "PHYSICAL_MEMORY_QUERY_INVALID"
+        assert invalid.structuredContent == json.loads(invalid.content[0].text)
         state = await session.call_tool("get_runtime_status", {})
         assert state.structuredContent["trust_level"] == "SYNTHETIC"
         assert state.structuredContent["usable_for_real_execution"] is False

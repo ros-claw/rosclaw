@@ -14,7 +14,7 @@ from rosclaw.firstboot.workspace import resolve_home
 from rosclaw.memory.runtime_retrieval import build_retrieval_facade
 
 if TYPE_CHECKING:
-    from rosclaw.memory.runtime_retrieval.physical import PhysicalMemoryQuery
+    from rosclaw.contracts.physical_memory import PhysicalMemoryQuery
     from rosclaw.simforge.champion_registry import SimulationChampionRegistry
 
 
@@ -84,12 +84,12 @@ def cmd_memory_action_receipt(args: argparse.Namespace) -> int:
 
 
 def cmd_memory_physical(args: argparse.Namespace) -> int:
-    from rosclaw.memory.runtime_retrieval.physical import (
+    from rosclaw.contracts.physical_memory import (
         EpisodeSearch,
         PhysicalMemoryQuery,
+        RecordingSearch,
         RecordingWindow,
     )
-    from rosclaw.memory.runtime_retrieval.recorded_observations import RecordingSearch
 
     try:
         query = PhysicalMemoryQuery(

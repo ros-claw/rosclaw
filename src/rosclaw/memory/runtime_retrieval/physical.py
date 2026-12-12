@@ -12,15 +12,24 @@ from datetime import UTC, datetime
 from pathlib import Path
 from threading import BoundedSemaphore, Thread
 from time import monotonic
-from typing import TYPE_CHECKING, Annotated, Any, Literal, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
 
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
-
+from rosclaw.contracts.physical_memory import (
+    EpisodeSearch as EpisodeSearch,
+)
+from rosclaw.contracts.physical_memory import (
+    PhysicalMemoryQuery as PhysicalMemoryQuery,
+)
+from rosclaw.contracts.physical_memory import (
+    ProcedureSelector as ProcedureSelector,
+)
+from rosclaw.contracts.physical_memory import (
+    RecordingWindow as RecordingWindow,
+)
 from rosclaw.kernel.contracts import EvidenceDomain
-from rosclaw.practice.schemas import CaptureInteger
 from rosclaw.storage.outbox import _canonical_sha256
 
-from .recorded_observations import RecordingMatches, RecordingSearch
+from .recorded_observations import RecordingMatches
 
 if TYPE_CHECKING:
     from rosclaw.simforge.champion_registry import SimulationChampionRegistry
@@ -29,9 +38,6 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-Identifier = Annotated[str, StringConstraints(min_length=1, max_length=160, pattern=r"^\S+$")]
-Digest = Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{64}$")]
-Domain = Literal["FIXTURE", "SIMULATION", "REPLAY", "SHADOW", "HARDWARE", "UNKNOWN"]
 _READ_SLOTS = BoundedSemaphore(8)
 _LIVE_FIELDS = {
     "body_id",
@@ -42,99 +48,6 @@ _LIVE_FIELDS = {
     "source",
     "daemon_instance_id",
 }
-
-
-class RecordingWindow(BaseModel):
-    model_config = ConfigDict(strict=True, extra="forbid")
-
-    start_ns: CaptureInteger
-    end_ns: CaptureInteger
-    stream_id: Identifier
-    clock_id: Identifier
-    clock_epoch: CaptureInteger
-    frame_id: Identifier
-    tf_revision: Identifier
-    calibration_revision: Identifier
-    map_revision: Identifier | None = None
-
-    @model_validator(mode="after")
-    def check_window(self) -> RecordingWindow:
-        if self.start_ns > self.end_ns:
-            raise ValueError("recording window is inverted")
-        return self
-
-
-class ProcedureSelector(BaseModel):
-    model_config = ConfigDict(strict=True, extra="forbid")
-
-    skill_id: Identifier
-    body_snapshot_hash: Annotated[str, StringConstraints(pattern=r"^sha256:[0-9a-f]{64}$")]
-
-
-class EpisodeSearch(BaseModel):
-    model_config = ConfigDict(strict=True, extra="forbid")
-
-    capability_id: Identifier | None = None
-    final_state: Literal[
-        "COMPLETED", "BLOCKED", "FAILED", "CANCELLED", "TIMED_OUT", "ORPHANED", "DEGRADED"
-    ] | None = None
-    not_before: str | None = None
-    candidate_limit: int = Field(default=20, ge=1, le=100)
-
-    @model_validator(mode="after")
-    def check_timestamp(self) -> EpisodeSearch:
-        if self.not_before is not None:
-            timestamp = datetime.fromisoformat(self.not_before)
-            if timestamp.utcoffset() is None:
-                raise ValueError("episode search requires a timestamp with a UTC offset")
-        return self
-
-
-class PhysicalMemoryQuery(BaseModel):
-    """Bounded physical selectors. Scope is supplied by the trusted caller."""
-
-    model_config = ConfigDict(strict=True, extra="forbid")
-
-    body_id: Identifier
-    allowed_domains: list[Domain] = Field(min_length=1, max_length=len(EvidenceDomain) + 1)
-    purpose: Literal["DIAGNOSIS", "HISTORY", "PLAN"] = "DIAGNOSIS"
-    action_id: Identifier | None = None
-    episode_search: EpisodeSearch | None = None
-    compare_current_body: bool = False
-    recording_id: Digest | None = None
-    recording_window: RecordingWindow | None = None
-    recording_search: RecordingSearch | None = None
-    procedure: ProcedureSelector | None = None
-    max_experts: int = Field(default=3, ge=1, le=3)
-    top_k: int = Field(default=5, ge=1, le=100)
-    max_bytes: int = Field(default=16000, ge=1024, le=262144)
-    timeout_ms: int = Field(default=1500, ge=1, le=5000)
-
-    @model_validator(mode="after")
-    def check_selectors(self) -> PhysicalMemoryQuery:
-        if len(set(self.allowed_domains)) != len(self.allowed_domains):
-            raise ValueError("evidence domains must be unique")
-        if self.action_id is not None and self.episode_search is not None:
-            raise ValueError("select an exact action or an episode search")
-        if (self.action_id or self.episode_search) and len(set(self.allowed_domains) - {"UNKNOWN"}) != 1:
-            raise ValueError("an action or episode search requires one execution evidence domain")
-        if self.procedure is not None and (
-            self.purpose != "PLAN" or "SIMULATION" not in self.allowed_domains
-        ):
-            raise ValueError("procedural release requires the PLAN purpose and SIMULATION domain")
-        if not (self.action_id or self.episode_search or self.recording_id or self.compare_current_body or self.procedure):
-            raise ValueError("at least one physical selector is required")
-        if self.recording_window is not None and self.recording_id is None:
-            raise ValueError("a recording window requires an indexed recording")
-        if self.recording_search is not None:
-            if self.recording_window is None:
-                raise ValueError("modality search requires an exact recording window")
-            if (
-                self.recording_search.modality == "spatial"
-                and self.recording_window.map_revision is None
-            ):
-                raise ValueError("spatial search requires a map revision")
-        return self
 
 
 class PhysicalFactReader(Protocol):
