@@ -143,7 +143,7 @@
 | `daemon session-close` | Close a Session and apply orphan policy | `rosclaw daemon session-close SESSION_ID [--reason REASON] [--json]` |
 | `daemon request-action` | Submit canonical ActionEnvelope JSON and optionally wait for terminal status | `rosclaw daemon request-action ACTION_JSON [--wait SEC] [--json]` |
 | `daemon action-status` | Read queued or terminal Action status | `rosclaw daemon action-status ACTION_ID [--json]` |
-| `daemon receipt` | Read one daemon ExecutionReceipt | `rosclaw daemon receipt ACTION_ID [--json]` |
+| `daemon receipt` | Read an owned ExecutionReceipt and optionally check its historical fact digest | `rosclaw daemon receipt ACTION_ID [--expected-fact-sha256 HEX] [--json]` |
 | `daemon cancel` | Cancel an Action before dispatch | `rosclaw daemon cancel ACTION_ID [--json]` |
 | `daemon renew-action` | Renew Action Lease and Session heartbeat | `rosclaw daemon renew-action ACTION_ID SESSION_ID [--json]` |
 | `daemon worker-status` | Show Adapter Worker health | `rosclaw daemon worker-status [WORKER_ID] [--json]` |

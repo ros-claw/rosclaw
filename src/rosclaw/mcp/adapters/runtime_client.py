@@ -1472,21 +1472,27 @@ class RuntimeClient:
             self._raise_daemon_error("get_action_status", exc)
         return self._action_result_metadata(result, "UNKNOWN")
 
-    async def read_execution_receipt(self, reference: str) -> dict[str, Any]:
+    async def read_execution_receipt(
+        self, reference: str, *, expected_fact_sha256: str | None = None
+    ) -> dict[str, Any]:
         """Read an owned action receipt or a historical local demo receipt."""
         if self._tool_profile == "harness":
             try:
                 result = await asyncio.to_thread(
-                    self._daemon_client.get_execution_receipt, reference
+                    self._daemon_client.get_execution_receipt, reference,
+                    expected_fact_sha256=expected_fact_sha256,
                 )
             except Exception as exc:  # noqa: BLE001 - preserve daemon error codes
                 self._raise_daemon_error("get_execution_receipt", exc)
             return {
                 "receipt": result["receipt"],
                 "receipt_owner": "rosclawd",
+                "receipt_fact_sha256": result.get("receipt_fact_sha256"),
                 "receipt_path": None,
             }
 
+        if expected_fact_sha256 is not None:
+            raise MCPError("RECEIPT_FACT_UNAVAILABLE", "Local demo runs have no daemon projection.")
         from rosclaw.product.runs import ProductRunStore, RunNotFoundError, RunStoreError
 
         try:

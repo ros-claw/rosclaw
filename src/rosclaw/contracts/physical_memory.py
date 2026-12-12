@@ -86,7 +86,8 @@ class PhysicalMemoryQuery(BaseModel):
     """Supply a body, evidence domains and at least one selector.
 
     Use episode_search with one execution domain to find past actions.
-    Expand a hit with action_id in a separate query. Scope comes from the operator.
+    For full errors call get_execution_receipt with the hit's get_execution_receipt fields.
+    action_id retrieves a stored fact only. Scope comes from the operator.
     A recording_search needs a recording_id and recording_window.
     Historical evidence cannot authorize action."""
 

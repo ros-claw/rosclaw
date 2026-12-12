@@ -256,7 +256,8 @@ async def query_memory(
 async def _query_physical_memory(query: SkipValidation[PhysicalMemoryQuery]) -> dict[str, Any]:
     """Find historical evidence with body_id, allowed_domains and a selector.
 
-    Use episode_search to discover prior action IDs, then action_id to inspect one.
+    Use episode_search to find prior actions. For original errors, call get_execution_receipt
+    with the hit's get_execution_receipt arguments. An action_id query reads stored history only.
     Historical evidence grants no permission. The operator supplies the scope.
     """
     from rosclaw.memory.physical_cli import query_configured_physical_memory
@@ -595,32 +596,47 @@ async def run_product_demo(
     }
 
 
+async def _receipt_result(
+    reference: str, *, explain: bool, digest: str | None = None
+) -> dict[str, Any]:
+    from rosclaw.kernel.contracts import dispatch_acceptance
+
+    result = await _client().read_execution_receipt(reference, expected_fact_sha256=digest)
+    receipt = result["receipt"]
+    if explain:
+        from rosclaw.product.explain import explain_receipt
+
+        result = result.copy()
+        result["explanation"] = explain_receipt(result.pop("receipt"), result["receipt_path"])
+    return {
+        **result,
+        "execution_mode": receipt.get("execution_mode"),
+        "trust_level": receipt.get("trust_level"),
+        "dispatch_acceptance": dispatch_acceptance(receipt),
+        "usable_for_real_execution": False,
+    }
+
+
 @_tool
 async def get_execution_receipt(run_reference: str = "latest") -> dict[str, Any]:
     """Read a persisted receipt. In the harness, use the original daemon action ID."""
-    result = await _client().read_execution_receipt(run_reference)
-    receipt = result["receipt"]
-    return {
-        "execution_mode": receipt.get("execution_mode"),
-        "trust_level": receipt.get("trust_level"),
-        "usable_for_real_execution": False,
-        **result,
-    }
+    return await _receipt_result(run_reference, explain=False)
 
 
 @_tool
 async def explain_execution(run_reference: str = "latest") -> dict[str, Any]:
     """Explain the receipt. In the harness, use the original daemon action ID."""
-    from rosclaw.product.explain import explain_receipt
+    return await _receipt_result(run_reference, explain=True)
 
-    result = await _client().read_execution_receipt(run_reference)
-    receipt = result["receipt"]
-    return {
-        "execution_mode": receipt.get("execution_mode"),
-        "trust_level": receipt.get("trust_level"),
-        "usable_for_real_execution": False,
-        "explanation": explain_receipt(receipt, result["receipt_path"]),
-    }
+
+async def _daemon_receipt(run_reference: str, expected_fact_sha256: str | None = None) -> dict[str, Any]:
+    """Read original errors by action ID. For history pass both fields from hit.get_execution_receipt."""
+    return await _receipt_result(run_reference, explain=False, digest=expected_fact_sha256)
+
+
+async def _daemon_explanation(run_reference: str, expected_fact_sha256: str | None = None) -> dict[str, Any]:
+    """Explain an action by ID. For history pass both fields from hit.get_execution_receipt."""
+    return await _receipt_result(run_reference, explain=True, digest=expected_fact_sha256)
 
 
 # ---------------------------------------------------------------------------
@@ -781,19 +797,24 @@ async def cancel_skill_job(job_id: str) -> dict[str, Any]:
         raise _capability_error("JOB_NOT_FOUND", str(exc)) from exc
 
 
-def _catalog(names: tuple[str, ...]) -> list[ToolFunc]:
+def _catalog(names: tuple[str, ...], overrides: dict[str, ToolFunc] | None = None) -> list[ToolFunc]:
     """Resolve the ordered, trusted onboarding catalog against the tool implementations."""
     if len(names) != len(set(names)):
         raise ValueError("Duplicate MCP tool name")
-    return [globals()[name] for name in names]
+    return [
+        _tool_wrapper(name, overrides[name]) if overrides and name in overrides else globals()[name]
+        for name in names
+    ]
 
 
 P0_TOOLS = _catalog(P0_AGENT_MCP_TOOLS)
 PUBLIC_TOOLS = tuple(_catalog(PUBLIC_TOOL_NAMES))
-HARNESS_TOOLS = tuple(
-    _tool_wrapper("query_memory", _query_physical_memory) if tool is query_memory else tool
-    for tool in _catalog(HARNESS_TOOL_NAMES)
-)
+_HARNESS_OVERRIDES = {
+    "query_memory": _query_physical_memory,
+    "get_execution_receipt": _daemon_receipt,
+    "explain_execution": _daemon_explanation,
+}
+HARNESS_TOOLS = tuple(_catalog(HARNESS_TOOL_NAMES, _HARNESS_OVERRIDES))
 BODY_TOOLS = [
     list_bodies,
     get_body,

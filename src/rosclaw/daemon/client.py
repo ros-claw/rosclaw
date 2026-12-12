@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 import socket
 import stat
 import time
@@ -307,8 +308,29 @@ class DaemonClient:
         """Transfer renewal from the synchronous waiter to a transport owner."""
         self._action_leases.pop(action_id, None)
 
-    def get_execution_receipt(self, action_id: str) -> dict[str, Any]:
-        return self.call("action.receipt", {"action_id": action_id})
+    def get_execution_receipt(
+        self, action_id: str, *, expected_fact_sha256: str | None = None
+    ) -> dict[str, Any]:
+        """Optionally reconcile the selected historical fact, even across daemon restarts."""
+        if expected_fact_sha256 is not None and not (
+            isinstance(expected_fact_sha256, str) and re.fullmatch("[0-9a-f]{64}", expected_fact_sha256)
+        ):
+            raise DaemonRequestError("INVALID_FACT_DIGEST", "Expected a lowercase SHA-256 digest.")
+        result = self.call("action.receipt", {"action_id": action_id})
+        receipt = result.get("receipt")
+        if (
+            result.get("action_id") != action_id
+            or not isinstance(receipt, dict)
+            or receipt.get("action_id") != action_id
+        ):
+            raise DaemonRequestError("RECEIPT_ID_MISMATCH", "Receipt identity does not match the request.")
+        if expected_fact_sha256 is not None:
+            digest = result.get("receipt_fact_sha256")
+            if not digest:
+                raise DaemonRequestError("RECEIPT_FACT_UNAVAILABLE", "No comparable ledger projection.")
+            if expected_fact_sha256 != digest:
+                raise DaemonRequestError("RECEIPT_FACT_MISMATCH", "This ledger does not match the selected history.")
+        return result
 
     def cancel_action(self, action_id: str) -> dict[str, Any]:
         return self.call("action.cancel", {"action_id": action_id})

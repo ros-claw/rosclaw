@@ -22,7 +22,6 @@ from rosclaw.embedding.errors import EmbeddingUnavailableError
 from rosclaw.kernel.contracts import EvidenceDomain
 from rosclaw.memory.repository import MemoryRepository
 from rosclaw.memory.retrieval import MemoryQuery, MemoryRetriever
-from rosclaw.storage.outbox import _canonical_sha256
 
 from .active_resolver import ActiveCollectionResolver, ActiveIndexUnavailableError
 from .fallback import (
@@ -36,7 +35,7 @@ from .fallback import (
     hybrid_mode_for,
 )
 from .native_retriever import VersionedNativeRetriever
-from .physical import PhysicalFactReader, PhysicalMemoryQuery, retrieve_physical
+from .physical import PhysicalFactReader, PhysicalMemoryQuery, receipt_match, retrieve_physical
 from .provider_resolver import EmbeddingProviderResolver, ProviderUnavailableError
 from .result import (
     RetrievalAttempt,
@@ -108,6 +107,7 @@ class MemoryRetrievalFacade:
         body_id: str,
         action_id: str,
         evidence_domain: EvidenceDomain,
+        max_bytes: int | None = None,
     ) -> dict[str, Any]:
         """Read one historical fact from a trusted, scoped data-plane connection."""
         filters = {
@@ -135,32 +135,7 @@ class MemoryRetrievalFacade:
             return {**result, "status": "FACT_SCOPE_MISMATCH"}
         if len(rows) != 1:
             return {**result, "status": "FACT_AMBIGUOUS"}
-        (row,) = rows
-        digest = row.get("content_hash")
-        receipt = row.get("receipt")
-        if (
-            digest != _canonical_sha256({k: v for k, v in row.items() if k != "content_hash"})
-            or not isinstance(receipt, dict)
-            or any(
-                receipt.get(key) != filters[key]
-                for key in ("body_id", "action_id", "evidence_domain")
-            )
-        ):
-            return {**result, "status": "FACT_INTEGRITY_ERROR"}
-        return {
-            **result,
-            "status": "FOUND",
-            "evidence": {
-                "scope_id": trusted_scope_id,
-                "evidence_id": row["id"],
-                "revision": str(row["source_sequence"]),
-                "domain": filters["evidence_domain"],
-                "digest_sha256": digest,
-                "ref": f"seekdb:daemon-receipt:{row['id']}",
-            },
-            "recorded_at": row["recorded_at"],
-            "value": receipt,
-        }
+        return {**result, **receipt_match(rows[0], max_bytes=max_bytes)}
 
     def compare_body_history(
         self,

@@ -69,6 +69,18 @@ def receipt_fact(
     return fact
 
 
+def committed_fact_digest(ledger: DaemonLedger, scope: str, action_id: str, receipt: dict[str, Any]) -> str:
+    """Recreate the exported digest only for the exact recorded terminal event."""
+    (event,) = ledger.events(
+        entity_kind="ACTION", entity_id=action_id, event_type="ACTION_TERMINAL", limit=2
+    )
+    if event.payload.get("receipt") != receipt:
+        raise ValueError("receipt differs from committed event")
+    return str(receipt_fact(
+        scope, receipt_source_id(ledger), event.sequence, event.created_at, project_receipt(receipt, action_id)
+    )["content_hash"])
+
+
 def validate_scope(scope: str) -> None:
     if not isinstance(scope, str) or len(scope) > 128 or not _IDENTIFIER.fullmatch(scope):
         raise ValueError("receipt feed scope must be a bounded identifier")
@@ -89,6 +101,19 @@ def _boolean_values(value: Any, *keys: str) -> dict[str, bool | None]:
         key: value[key]
         for key in keys
         if key in value and (value[key] is None or isinstance(value[key], bool))
+    }
+
+
+def project_legacy_identity(receipt: dict[str, Any]) -> dict[str, str]:
+    """Unversioned imports may carry private details. Keep only typed identity fields."""
+    domain = EvidenceDomain(receipt.get("evidence_domain"))
+    if "mode" in receipt and evidence_domain_for_mode(ExecutionMode(receipt["mode"])) != domain:
+        raise ValueError("inconsistent legacy receipt mode")
+    fields = ("action_id", "body_id", "body_snapshot_hash", "mode", "evidence_domain",
+              "capability_id", "final_state")
+    return {
+        key: _identifier(receipt.get(key), key, allow_empty=key == "body_snapshot_hash")
+        for key in fields if key in receipt or key in ("action_id", "body_id")
     }
 
 

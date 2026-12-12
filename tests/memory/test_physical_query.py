@@ -618,3 +618,73 @@ def test_episode_discovery_requires_no_action_id_and_preserves_scope():
     assert refused["status"] == "ABSTAIN"
     assert refused["hits"] == []
     assert refused["expert_status"]["task-episodic"] == "FACT_SCOPE_MISMATCH"
+
+
+@pytest.mark.parametrize("discover", [True, False])
+def test_memory_marks_summaries_and_points_to_the_same_daemon_fact(discover):
+    facts = Facts()
+    facts.receipt["receipt"].update(
+        acknowledgement_stage="REQUEST_ACCEPTED", dispatch_result={}, final_state="FAILED"
+    )
+    facts.receipt["content_hash"] = _canonical_sha256(
+        {k: v for k, v in facts.receipt.items() if k != "content_hash"}
+    )
+    facts.search_receipt_facts = lambda *args, **kwargs: [facts.receipt]
+    query = _query(action_id=None, episode_search={}) if discover else _query()
+    (hit,) = _retrieve(query, facts)["hits"]
+    assert hit["dispatch_acceptance"] == "UNKNOWN"
+    assert hit["receipt_kind"] == ("EPISODE_SUMMARY" if discover else "HISTORICAL_FACT")
+    assert hit["get_execution_receipt"] == {
+        "run_reference": "navigation-1",
+        "expected_fact_sha256": facts.receipt["content_hash"],
+    }
+    assert not hit["usable_for_real_execution"]
+
+
+@pytest.mark.parametrize("discover", [True, False])
+@pytest.mark.parametrize("corrupt", ["recorded_at", "mode", "source_sequence"])
+def test_discovery_and_exact_reads_refuse_same_inconsistent_fact(discover, corrupt):
+    facts = Facts()
+    if corrupt == "mode":
+        facts.receipt["receipt"]["mode"] = "REAL"
+    else:
+        facts.receipt[corrupt] = "2026-01-01" if corrupt == "recorded_at" else -1
+    facts.receipt["content_hash"] = _canonical_sha256(
+        {k: v for k, v in facts.receipt.items() if k != "content_hash"}
+    )
+    facts.search_receipt_facts = lambda *args, **kwargs: [facts.receipt]
+    query = _query(action_id=None, episode_search={}) if discover else _query()
+    report = _retrieve(query, facts)
+    assert report["expert_status"] == {"task-episodic": "FACT_INTEGRITY_ERROR"}
+    assert report["hits"] == []
+
+
+def test_exact_lookup_filters_old_raw_snapshot_before_returning_it():
+    facts = Facts()
+    facts.receipt["receipt"].update(
+        schema_version="rosclaw.receipt.v1", capability_id="fixture.test", mode="FIXTURE",
+        final_state="FAILED", evidence_level="REQUESTED", usable_for_real_execution=True,
+        errors=[{"message": "private-detail"}], authorization_decision={"key": "private-value"},
+    )
+    facts.receipt["content_hash"] = _canonical_sha256(
+        {k: v for k, v in facts.receipt.items() if k != "content_hash"}
+    )
+    report = _retrieve(_query(), facts)
+    assert "private-" not in json.dumps(report)
+    (hit,) = report["hits"]
+    assert hit["value"]["usable_for_real_execution"] is False
+    assert hit["evidence"]["digest_sha256"] == facts.receipt["content_hash"]
+
+
+def test_legacy_receipt_cannot_expose_unknown_fields_even_with_a_matching_hash():
+    facts = Facts()
+    facts.receipt["receipt"].update(
+        description="private notes", errors=["private trace"], dispatch_result={"token": "private token"}
+    )
+    facts.receipt["content_hash"] = _canonical_sha256(
+        {k: v for k, v in facts.receipt.items() if k != "content_hash"}
+    )
+    report = _retrieve(_query(), facts)
+    assert report["status"] == "FOUND"
+    assert "private" not in json.dumps(report)
+    assert report["hits"][0]["dispatch_acceptance"] == "UNKNOWN"

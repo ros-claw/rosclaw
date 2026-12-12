@@ -468,3 +468,29 @@ async def test_runtime_status_and_cancel_are_daemon_calls(
 
     assert status["southbound_owner"] == "rosclawd"
     assert cancelled["cancelled"] is True
+
+
+@pytest.mark.parametrize("received", [None, "a" * 64])
+def test_receipt_digest_cannot_silently_fall_back_to_same_id(monkeypatch, received):
+    from rosclaw.daemon.client import DaemonClient, DaemonRequestError
+
+    client = DaemonClient()
+    reply = {"action_id": "one", "receipt": {"action_id": "one"}}
+    if received:
+        reply["receipt_fact_sha256"] = received
+    monkeypatch.setattr(client, "call", lambda *args: reply)
+    with pytest.raises(DaemonRequestError) as error:
+        client.get_execution_receipt("one", expected_fact_sha256="b" * 64)
+    assert error.value.code == ("RECEIPT_FACT_MISMATCH" if received else "RECEIPT_FACT_UNAVAILABLE")
+    assert "receipt" not in error.value.details
+
+
+def test_invalid_fact_digest_rejected_before_lookup(monkeypatch):
+    from rosclaw.daemon.client import DaemonClient, DaemonRequestError
+
+    client = DaemonClient()
+    monkeypatch.setattr(client, "call", lambda *args: pytest.fail("unexpected lookup"))
+    for digest in (123, "", "b" * 63, "G" * 64):
+        with pytest.raises(DaemonRequestError) as error:
+            client.get_execution_receipt("one", expected_fact_sha256=digest)
+        assert error.value.code == "INVALID_FACT_DIGEST"

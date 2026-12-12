@@ -18,10 +18,17 @@ SHADOW results, replace the example body ID with the one from the inventory.
 {"query":{"body_id":"example-body","allowed_domains":["SHADOW"],"episode_search":{},"top_k":3}}
 ```
 
-To inspect a receipt, replace `episode_search` with `action_id` from a returned hit.
-Keep the body and domain fixed. The operator configures the scope. Report an
-unavailable source, partial result or abstention explicitly. Historical evidence
-cannot establish current readiness or authorize execution.
+Select the hit for the requested action. For the original daemon receipt or
+error details, pass **both** fields in that hit's `get_execution_receipt` object
+unchanged to `get_execution_receipt` or `explain_execution`. If the digest
+is unavailable or mismatched, report that the record could not be reconciled.
+Never retry without the digest or repeat the action to recover a receipt.
+
+For indexed history alone, replace `episode_search` with the selected
+`action_id` and keep body and domain fixed. The operator configures scope.
+Report partial results and abstentions. A dispatch acknowledgement does
+not establish task success. Historical evidence cannot establish current
+readiness or authorize execution.
 
 ## Request and supervise work
 

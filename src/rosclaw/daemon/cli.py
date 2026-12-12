@@ -98,7 +98,9 @@ def run_daemon(
         runtime = build_daemon_runtime(robot_id)
         service: DaemonControlPlane | None = None
         try:
-            service = DaemonControlPlane(runtime=runtime, ledger=ledger)
+            service = DaemonControlPlane(
+                runtime=runtime, ledger=ledger, receipt_feed_scope=receipt_feed_scope
+            )
             daemon = RosclawDaemon(
                 service=service,
                 socket_path=socket_path,
@@ -292,6 +294,7 @@ def _build_client_parser() -> argparse.ArgumentParser:
 
     receipt = subparsers.add_parser("receipt", help="Read a daemon ExecutionReceipt")
     receipt.add_argument("action_id")
+    receipt.add_argument("--expected-fact-sha256", help="Require this exact historical fact digest")
     _add_client_arguments(receipt)
     receipt.set_defaults(daemon_handler=_cmd_receipt)
 
@@ -521,7 +524,10 @@ def _cmd_action_status(args: argparse.Namespace) -> int:
 
 
 def _cmd_receipt(args: argparse.Namespace) -> int:
-    return _print_payload(args, _client(args).get_execution_receipt(args.action_id))
+    result = _client(args).get_execution_receipt(
+        args.action_id, expected_fact_sha256=args.expected_fact_sha256
+    )
+    return _print_payload(args, result)
 
 
 def _cmd_cancel(args: argparse.Namespace) -> int:

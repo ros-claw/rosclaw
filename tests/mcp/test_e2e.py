@@ -138,11 +138,16 @@ async def test_harness_profile_advertises_only_robot_tools(tmp_path: Path) -> No
 
 
 async def _start_daemon(rosclaw_home: Path) -> tuple[asyncio.subprocess.Process, Path]:
+    feed = rosclaw_home / "feed"
+    feed.mkdir(mode=0o750, exist_ok=True)
+    feed.chmod(0o750)
     socket_path = rosclaw_home / "run" / "rosclawd.sock"
     proc = await asyncio.create_subprocess_exec(
         sys.executable,
         "-m",
         "rosclaw.daemon.cli",
+        "--receipt-feed-dir", str(feed),
+        "--receipt-feed-scope", "test-site",
         "--socket",
         str(socket_path),
         "--robot-id",
@@ -234,6 +239,21 @@ async def test_harness_reads_original_daemon_receipt_after_restart(tmp_path):
             )["data"]
             assert retrieved["receipt"] == receipt
             assert retrieved["receipt_owner"] == "rosclawd"
+            assert retrieved["dispatch_acceptance"] == "UNKNOWN"
+            digest = retrieved["receipt_fact_sha256"]
+            assert len(digest) == 64
+            for tool in ("get_execution_receipt", "explain_execution"):
+                for expected in (digest, "0" * 64):
+                    checked = await session.call_tool(
+                        tool, {"run_reference": action_id, "expected_fact_sha256": expected}
+                    )
+                    if expected == digest:
+                        assert not checked.isError
+                        assert checked.structuredContent["data"]["receipt_fact_sha256"] == digest
+                    else:
+                        assert checked.isError
+                        assert checked.structuredContent["error"]["code"] == "RECEIPT_FACT_MISMATCH"
+                        assert "EXECUTOR_UNAVAILABLE" not in checked.content[0].text
             result = await session.call_tool("explain_execution", {"run_reference": action_id})
             explanation = _envelope(
                 result.content[0].text, tool_name="explain_execution", expected_ok=True

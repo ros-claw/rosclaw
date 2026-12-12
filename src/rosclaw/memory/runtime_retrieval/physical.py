@@ -26,7 +26,13 @@ from rosclaw.contracts.physical_memory import (
 from rosclaw.contracts.physical_memory import (
     RecordingWindow as RecordingWindow,
 )
-from rosclaw.kernel.contracts import EvidenceDomain
+from rosclaw.daemon.receipt_feed import project_legacy_identity, project_receipt
+from rosclaw.kernel.contracts import (
+    EvidenceDomain,
+    ExecutionMode,
+    dispatch_acceptance,
+    evidence_domain_for_mode,
+)
 from rosclaw.storage.outbox import _canonical_sha256
 
 from .recorded_observations import RecordingMatches
@@ -220,6 +226,64 @@ def _load_current_body(
     return {"status": "FOUND", "value": body}
 
 
+def receipt_match(
+    row: dict[str, Any], *, summary: bool = False, max_bytes: int | None = None
+) -> dict[str, Any]:
+    """Validate the sealed row before reducing its fields or deriving a readback request."""
+    try:
+        receipt = row["receipt"]
+        recorded = datetime.fromisoformat(row["recorded_at"])
+        if (
+            not isinstance(receipt, dict)
+            or recorded.utcoffset() is None
+            or type(row["source_sequence"]) is not int
+            or row["source_sequence"] < 1
+            or not isinstance(row["action_id"], str)
+            or not row["action_id"].strip()
+            or any(receipt.get(k) != row[k] for k in ("action_id", "body_id", "evidence_domain"))
+            or row["content_hash"] != _canonical_sha256(
+                {key: value for key, value in row.items() if key != "content_hash"}
+            )
+        ):
+            return {"status": "FACT_INTEGRITY_ERROR"}
+        for field in ("mode", "execution_mode"):
+            if field in receipt and evidence_domain_for_mode(ExecutionMode(receipt[field])) != row["evidence_domain"]:
+                return {"status": "FACT_INTEGRITY_ERROR"}
+        # Older offline imports may contain an entire private ledger receipt.
+        if "schema_version" in receipt:
+            receipt = project_receipt(receipt, row["action_id"])
+        else:
+            if max_bytes is not None and _size(receipt) > max_bytes:
+                return {"status": "CONTEXT_BUDGET_INSUFFICIENT"}
+            receipt = project_legacy_identity(receipt)
+    except (KeyError, ValueError, TypeError):
+        return {"status": "FACT_INTEGRITY_ERROR"}
+
+    return {
+        "status": "FOUND",
+        "receipt_kind": "EPISODE_SUMMARY" if summary else "HISTORICAL_FACT",
+        "dispatch_acceptance": dispatch_acceptance(receipt),
+        "get_execution_receipt": {
+            "run_reference": row["action_id"],
+            "expected_fact_sha256": row["content_hash"],
+        },
+        "evidence": {
+            "scope_id": row["scope_id"],
+            "evidence_id": row["id"],
+            "revision": str(row["source_sequence"]),
+            "domain": row["evidence_domain"],
+            "digest_sha256": row["content_hash"],
+            "ref": f"seekdb:daemon-receipt:{row['id']}",
+        },
+        "recorded_at": row["recorded_at"],
+        "value": {
+            key: receipt.get(key)
+            for key in ("action_id", "body_id", "body_snapshot_hash", "capability_id",
+                        "evidence_domain", "final_state")
+        } if summary else receipt,
+    }
+
+
 def _read_receipt(
     facade: MemoryRetrievalFacade, store: ReceiptFactReader, query: PhysicalMemoryQuery, scope: str
 ) -> dict[str, Any]:
@@ -231,6 +295,7 @@ def _read_receipt(
         body_id=query.body_id,
         action_id=query.action_id,
         evidence_domain=EvidenceDomain(domain),
+        max_bytes=query.max_bytes,
     )
 
 
@@ -250,43 +315,17 @@ def _search_episodes(store: PhysicalFactReader, query: PhysicalMemoryQuery, scop
         return {"status": "FACT_SCOPE_MISMATCH"}
     matches = []
     for row in candidates[: search.candidate_limit]:
-        receipt = row.get("receipt")
-        digest = row.get("content_hash")
-        if (
-            not isinstance(receipt, dict)
-            or any(receipt.get(key) != row.get(key) for key in ("action_id", "body_id", "evidence_domain"))
-            or digest != _canonical_sha256({key: value for key, value in row.items() if key != "content_hash"})
-        ):
-            return {"status": "FACT_INTEGRITY_ERROR"}
-        if search.capability_id is not None and receipt.get("capability_id") != search.capability_id:
+        match = receipt_match(row, summary=True)
+        if match["status"] != "FOUND":
+            return match
+        receipt = match["value"]
+        if search.capability_id is not None and receipt["capability_id"] != search.capability_id:
             continue
-        if search.final_state is not None and receipt.get("final_state") != search.final_state:
+        if search.final_state is not None and receipt["final_state"] != search.final_state:
             continue
-        try:
-            recorded_at = datetime.fromisoformat(row["recorded_at"])
-            if recorded_at.utcoffset() is None:
-                return {"status": "FACT_INTEGRITY_ERROR"}
-        except (ValueError, TypeError, KeyError):
-            return {"status": "FACT_INTEGRITY_ERROR"}
-        if cutoff is not None and recorded_at < cutoff:
+        if cutoff is not None and datetime.fromisoformat(match["recorded_at"]) < cutoff:
             continue
-        matches.append({
-            **filters,
-            "evidence": {
-                "scope_id": scope,
-                "evidence_id": row["id"],
-                "revision": str(row["source_sequence"]),
-                "domain": domain,
-                "digest_sha256": digest,
-                "ref": f"seekdb:daemon-receipt:{row['id']}",
-            },
-            "recorded_at": row["recorded_at"],
-            "value": {
-                key: receipt.get(key)
-                for key in ("action_id", "body_id", "body_snapshot_hash", "capability_id",
-                            "evidence_domain", "final_state")
-            },
-        })
+        matches.append({**filters, **match})
     return {
         "status": "FOUND" if matches else "FACT_NOT_FOUND",
         "matches": matches,
@@ -422,9 +461,12 @@ def retrieve_physical(
                 "recorded_at": match.get("recorded_at"),
                 "value": match["value"],
             }
-            if expert == "task-episodic" and report["current_body"] is not None:
-                hit["experts"].append("body")
-                hit["compatibility"] = facade.body_history_compatibility(match, report["current_body"])
+            if expert == "task-episodic":
+                for key in ("receipt_kind", "dispatch_acceptance", "get_execution_receipt"):
+                    hit[key] = match[key]
+                if report["current_body"] is not None:
+                    hit["experts"].append("body")
+                    hit["compatibility"] = facade.body_history_compatibility(match, report["current_body"])
             if len(report["hits"]) >= query.top_k:
                 omissions[expert] = "TOP_K_BUDGET"
                 break

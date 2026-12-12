@@ -46,6 +46,13 @@ these variables by name to the stdio process. Keep their values out of
 manifests and prompts. Restart the host after changing its environment.
 An unconfigured scope returns `MEMORY_SCOPE_NOT_CONFIGURED`.
 
+Each episode hit supplies the arguments for `get_execution_receipt`. Use
+both the action ID and the fact digest to reconcile a historical result with
+the daemon ledger. The daemon must have the corresponding receipt feed scope,
+ledger and ownership information. A different ledger or an older offline
+import may have no matching projection. Report that gap and keep the
+historical result separate. No historical query grants permission to act.
+
 ## Claude Code
 
 ```sh

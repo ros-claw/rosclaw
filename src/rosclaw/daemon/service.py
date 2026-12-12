@@ -133,6 +133,7 @@ class DaemonControlPlane:
         runtime: Any,
         permits: PermitAuthority | None = None,
         ledger: DaemonLedger | None = None,
+        receipt_feed_scope: str | None = None,
         sessions: SessionManager | None = None,
         worker_manager: WorkerManager | None = None,
         operator_proposals: OperatorProposalStore | None = None,
@@ -143,6 +144,7 @@ class DaemonControlPlane:
     ):
         self.runtime = runtime
         self.ledger = ledger
+        self._receipt_feed_scope = receipt_feed_scope
         if permits is None:
             permits = PermitAuthority(ledger=ledger)
         elif ledger is not None and permits.ledger is not ledger:
@@ -1714,7 +1716,19 @@ class DaemonControlPlane:
                 "ACTION_NOT_FINISHED",
                 f"Action {action_id!r} has not produced an ExecutionReceipt",
             )
-        return {"action_id": action_id, "receipt": receipt}
+        result = {"action_id": action_id, "receipt": receipt}
+        if self.ledger is not None and self._receipt_feed_scope is not None:
+            from rosclaw.daemon.receipt_feed import committed_fact_digest
+
+            # Reconcile on read, after owner checks, outside the scheduler lock.
+            try:
+                result["receipt_fact_sha256"] = committed_fact_digest(
+                    self.ledger, self._receipt_feed_scope, action_id, receipt
+                )
+            except ValueError:
+                # An unprojectable receipt is still useful for local failure diagnosis.
+                result["receipt_fact_sha256"] = None
+        return result
 
     def cancel_action(
         self,

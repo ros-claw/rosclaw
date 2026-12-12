@@ -20,6 +20,7 @@ from rosclaw.daemon.receipt_feed import (
     ReceiptFeedPage,
     open_feed,
     project_event,
+    project_legacy_identity,
     receipt_fact,
     receipt_source_id,
     validate_scope,
@@ -82,7 +83,7 @@ def stage_daemon_receipts(
                     receipt = project_event(event)["receipt"]
                 else:
                     # Pre-version snapshots carry identity only. Never export arbitrary payloads.
-                    receipt = _legacy_identity(receipt)
+                    receipt = project_legacy_identity(receipt)
                 _enqueue_receipt(
                     outbox,
                     scope_id,
@@ -98,19 +99,6 @@ def stage_daemon_receipts(
         "last_sequence": status["head_sequence"],
         "staged": staged,
     }
-
-
-def _legacy_identity(receipt: dict[str, Any]) -> dict[str, str]:
-    from rosclaw.kernel.contracts import EvidenceDomain, ExecutionMode, evidence_domain_for_mode
-
-    domain = EvidenceDomain(receipt.get("evidence_domain"))
-    if "mode" in receipt and evidence_domain_for_mode(ExecutionMode(receipt["mode"])) != domain:
-        raise ValueError("inconsistent legacy receipt mode")
-    fields = ("action_id", "body_id", "body_snapshot_hash", "mode", "evidence_domain")
-    values = {key: receipt[key] for key in fields if key in receipt}
-    if not values.get("body_id") or not all(isinstance(v, str) for v in values.values()):
-        raise ValueError("invalid legacy receipt identity")
-    return values
 
 
 def _enqueue_receipt(
