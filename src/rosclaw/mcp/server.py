@@ -15,7 +15,7 @@ from mcp.server.fastmcp import FastMCP
 from mcp.types import CallToolResult, TextContent, ToolAnnotations
 
 from rosclaw.agent.tool_catalog import MCP_TOOL_SAFETY_LEVELS
-from rosclaw.mcp.schemas.common import SCHEMA_VERSION
+from rosclaw.mcp.schemas.common import SCHEMA_VERSION, make_error
 
 logger = logging.getLogger("rosclaw.mcp.server")
 
@@ -150,12 +150,54 @@ def build_server(
     )
 
     if client is not None and tool_profile == "harness":
-        from rosclaw.mcp.tools import get_runtime_status
+        local = {tool.__name__: tool for tool in tools}
 
         @mcp.resource("rosclaw://daemon/status", mime_type="application/json")
         async def daemon_status() -> str:
             """Read current ROSClaw daemon readiness and blockers. Grants no action authority."""
-            return await get_runtime_status()
+            return await local["get_runtime_status"]()
+
+        @mcp.resource(
+            "rosclaw://history/{body_id}/{domain}/{final_state}", mime_type="application/json"
+        )
+        async def history(body_id: str, domain: str, final_state: str) -> str:
+            """Newest matching episode in the index window and digest-matched receipt. History only."""
+            # Use both audited harness tools. Never fall back to an unbound or latest receipt.
+            discovery = await local["query_memory"](
+                query={
+                    "body_id": body_id,
+                    "allowed_domains": [domain],
+                    "episode_search": {"final_state": final_state},
+                    "top_k": 1,
+                }
+            )
+            memory = json.loads(discovery)
+            hits = memory.get("data", {}).get("hits")
+            if not memory["ok"] or not hits:
+                return discovery
+            ref = hits[0].get("get_execution_receipt") or {}
+            if not ref.get("expected_fact_sha256") or not ref.get("run_reference"):
+                return json.dumps(
+                    make_error(
+                        "RECEIPT_FACT_UNAVAILABLE",
+                        "History has no bound receipt reference.",
+                        trace_id=memory["trace_id"],
+                        runtime_profile=memory["runtime_profile"],
+                        details={"usable_for_real_execution": False},
+                    )
+                )
+            receipt = await local["get_execution_receipt"](
+                run_reference=ref["run_reference"], expected_fact_sha256=ref["expected_fact_sha256"]
+            )
+            verified = json.loads(receipt)
+            if not verified["ok"]:
+                return receipt
+            memory["data"].update(
+                receipt=verified["data"]["receipt"],
+                receipt_fact_sha256=verified["data"]["receipt_fact_sha256"],
+                receipt_trace_id=verified["trace_id"],
+            )
+            return json.dumps(memory, ensure_ascii=False)
 
     for tool_func in tools:
         annotations, meta = _tool_hints(tool_func.__name__)

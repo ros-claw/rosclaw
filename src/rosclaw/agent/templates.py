@@ -20,7 +20,12 @@ READINESS_GUIDE = (
     "and say the current state is unknown. For success, copy daemon_instance_id, "
     "supervision_state and each daemon_blockers field with its actual value. "
     "Any blocker prevents REAL work. An empty list still requires capability checks and "
-    "operator approval. Status never grants permission to move."
+    "operator approval. Status never grants permission to move.\n"
+    "For the latest historical episode with a specified body, domain and terminal state, "
+    'call read_mcp_resource with {"server":"rosclaw","uri":"rosclaw://history/{body_id}/{domain}/{final_state}"}. '
+    "Substitute the exact body ID, uppercase domain and state. Read once and report receipt.action_id, "
+    "final_state and errors[].code as history only. If absent, report the error or omissions. "
+    "Do not use daemon status for history."
 )
 
 # Markers used by the managed-block merge engine.

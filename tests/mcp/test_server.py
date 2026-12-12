@@ -127,3 +127,96 @@ def test_console_and_legacy_cli_use_the_same_serve_contract(monkeypatch, tmp_pat
     assert calls[0]["host"] == "localhost"
     assert calls[0]["fixture_mode"] and calls[0]["tool_profile"] == "compat"
     assert calls[0]["project_root"] == str(tmp_path)
+
+
+async def test_history_resource_resolves_only_scoped_verified_hits(tmp_path, monkeypatch):
+    from pydantic import AnyUrl
+
+    from rosclaw.daemon.client import DaemonClient, DaemonRequestError
+    from rosclaw.mcp.server import build_server
+    from rosclaw.memory import physical_cli
+
+    monkeypatch.setenv("ROSCLAW_HOME", str(tmp_path))
+    queries, reads = [], []
+    digest = "e" * 64
+    hit = {
+        "value": {"action_id": "original"},
+        "get_execution_receipt": {"run_reference": "original", "expected_fact_sha256": digest},
+    }
+    history = {
+        "status": "ABSTAIN",
+        "hits": [],
+        "omissions": {"task-episodic": "CANDIDATE_WINDOW_LIMIT"},
+    }
+
+    def query(request):
+        queries.append(request)
+        return history
+
+    def fetch(self, action_id, *, expected_fact_sha256):
+        reads.append((action_id, expected_fact_sha256))
+        if expected_fact_sha256 == "1" * 64:
+            raise DaemonRequestError("ACTION_OWNERSHIP_MISMATCH", "private local details")
+        if expected_fact_sha256 != digest:
+            raise DaemonRequestError("RECEIPT_FACT_MISMATCH", "Different fact")
+        return {
+            "receipt": {"action_id": action_id, "errors": [{"code": "EXECUTOR_UNAVAILABLE"}]},
+            "receipt_fact_sha256": digest,
+        }
+
+    monkeypatch.setattr(physical_cli, "query_configured_physical_memory", query)
+    monkeypatch.setattr(DaemonClient, "get_execution_receipt", fetch)
+    server = build_server(
+        transport="stdio",
+        host="localhost",
+        port=0,
+        robot_id=None,
+        profile=None,
+        project_root=str(tmp_path),
+        log_level="ERROR",
+    )
+
+    async def read(state="FAILED"):
+        uri = AnyUrl(f"rosclaw://history/limo-a/SHADOW/{state}")
+        return json.loads(next(iter(await server.read_resource(uri))).content)
+
+    async with server._mcp_server.lifespan(server._mcp_server):
+        invalid = await read("invalid")
+        assert invalid["error"]["code"] == "PHYSICAL_MEMORY_QUERY_INVALID"
+        assert not queries
+        empty = await read()
+        assert empty["data"]["status"] == "ABSTAIN" and not reads
+        assert queries[0].body_id == "limo-a" and queries[0].allowed_domains == ["SHADOW"]
+        assert queries[0].episode_search.final_state == "FAILED" and queries[0].top_k == 1
+        history.update(status="PARTIAL", hits=[hit])
+        result = await read()
+        assert reads == [("original", digest)]
+        assert result["usable_for_real_execution"] is False
+        assert result["data"]["status"] == "PARTIAL"
+        assert result["data"]["omissions"] == history["omissions"]
+        assert result["data"]["receipt"]["errors"][0]["code"] == "EXECUTOR_UNAVAILABLE"
+        hit["get_execution_receipt"]["expected_fact_sha256"] = "0" * 64
+        rejected = await read()
+        assert rejected["error"]["code"] == "RECEIPT_FACT_MISMATCH"
+        assert "data" not in rejected and rejected["usable_for_real_execution"] is False
+        hit["get_execution_receipt"]["expected_fact_sha256"] = "1" * 64
+        denied = await read()
+        assert denied["error"]["code"] == "ACTION_OWNERSHIP_MISMATCH"
+        assert "private local details" not in str(denied) and "data" not in denied
+        hit["get_execution_receipt"]["expected_fact_sha256"] = None
+        missing = await read()
+        assert missing["error"]["code"] == "RECEIPT_FACT_UNAVAILABLE"
+        assert len(reads) == 3 and "data" not in missing
+
+    audit = (tmp_path / "logs/mcp/audit.jsonl").read_text().splitlines()
+    assert [json.loads(line)["tool"] for line in audit] == [
+        "query_memory",
+        "query_memory",
+        "query_memory",
+        "get_execution_receipt",
+        "query_memory",
+        "get_execution_receipt",
+        "query_memory",
+        "get_execution_receipt",
+        "query_memory",
+    ]

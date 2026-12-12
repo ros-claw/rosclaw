@@ -1491,7 +1491,11 @@ class RuntimeClient:
                     expected_fact_sha256=expected_fact_sha256,
                 )
             except Exception as exc:  # noqa: BLE001 - preserve daemon error codes
-                self._raise_daemon_error("get_execution_receipt", exc)
+                self._unavailable(
+                    "get_execution_receipt",
+                    "Cannot read the bound receipt. Check the local daemon and action owner.",
+                    code=exc.code if isinstance(exc, DaemonClientError) else "ROSCLAWD_UNAVAILABLE",
+                )
             return {
                 "receipt": result["receipt"],
                 "receipt_owner": "rosclawd",

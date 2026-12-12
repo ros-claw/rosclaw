@@ -102,6 +102,9 @@ can be disarmed. Check the selected capability and current observation as well.
 Ask the agent to quote `daemon_instance_id`, `supervision_state` and
 `daemon_blocker_values`. A null value means unknown. A failed read should
 return `error.code`. Use `rosclaw status` locally for connection diagnostics.
+For scoped history on local stdio, read `rosclaw://history/{body_id}/{domain}/{final_state}`.
+This checks the newest matching episode among 20 indexed records against the daemon
+ledger. Check `status` and `omissions` before interpreting a missing result.
 The optional built-in dashboard requires `python -m pip install '.[dashboard-lite]'`.
 
 The data tools can index sealed MCAP recordings in SeekDB and verify the

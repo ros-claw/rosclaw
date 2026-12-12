@@ -49,6 +49,15 @@ these variables by name to the stdio process. Keep their values out of
 manifests and prompts. Restart the host after changing its environment.
 An unconfigured scope returns `MEMORY_SCOPE_NOT_CONFIGURED`.
 
+For the newest indexed match, a local stdio client can read the resource
+`rosclaw://history/{body_id}/{domain}/{final_state}`. For example,
+`rosclaw://history/example-body/SHADOW/FAILED` checks the 20 newest records
+for that body and domain in the configured scope. The resource runs the
+same audited query and receipt tools. It reports one match, including
+`data.receipt` only after the owner and fact digest checks. Review
+`data.status` and `data.omissions` for bounded or incomplete results.
+Use `query_memory` directly for other filters or complex body identifiers.
+
 Each episode hit supplies the arguments for `get_execution_receipt`. Use
 both the action ID and the fact digest to reconcile a historical result with
 the daemon ledger. The daemon must have the corresponding receipt feed scope,

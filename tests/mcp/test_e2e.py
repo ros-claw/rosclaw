@@ -74,6 +74,16 @@ async def test_harness_profile_advertises_only_robot_tools(tmp_path: Path) -> No
         ClientSession(read, write) as session,
     ):
         await session.initialize()
+        templates = await session.list_resource_templates()
+        assert [t.uriTemplate for t in templates.resourceTemplates] == [
+            "rosclaw://history/{body_id}/{domain}/{final_state}"
+        ]
+        from pydantic import AnyUrl
+
+        readback = await session.read_resource(AnyUrl("rosclaw://history/demo/UNKNOWN/FAILED"))
+        denied_history = json.loads(readback.contents[0].text)
+        assert denied_history["error"]["code"] == "PHYSICAL_MEMORY_QUERY_INVALID"
+        assert denied_history["usable_for_real_execution"] is False
         listed = await session.list_tools()
         assert {tool.name for tool in listed.tools} == {
             "get_runtime_status",
@@ -640,6 +650,7 @@ async def test_stdio_smoke(tmp_path: Path) -> None:
             tools = await session.list_tools()
             discovered = {t.name for t in tools.tools}
             assert discovered == EXPECTED_TOOLS
+            assert (await session.list_resource_templates()).resourceTemplates == []
 
             await _exercise_p0_tools(session, socket_path)
     finally:
@@ -673,6 +684,7 @@ async def test_network_transports_expose_only_public_metadata(
             discovered = await session.list_tools()
             assert {tool.name for tool in discovered.tools} == {"get_product_status", "list_product_demos"}
             assert (await session.list_resources()).resources == []
+            assert (await session.list_resource_templates()).resourceTemplates == []
             release = await session.call_tool("get_product_status", {})
             assert release.isError is False
             assert release.structuredContent == json.loads(release.content[0].text)
