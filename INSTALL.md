@@ -78,9 +78,11 @@ memory searches. Install `jieba` for word segmentation, also included with
 returns `ARCHIVE_ABSENT`. The default harness reads scoped physical history.
 
 Install `.[provider]` if you configure a ROSClaw HTTP model provider.
-The Codex and Claude Code plugins use the Core install. Run
-`rosclaw agent install --project-root . --skip-secrets` for project-scoped
-configuration, or install the dedicated [Harness plugin](plugins/rosclaw-harness/README.md).
+Run `rosclaw agent plugins dist/host-plugins` from your project with Core 1.5
+installed to build the Codex and Claude Code plugins. See the
+[host installation guide](plugins/rosclaw-harness/README.md) for activation.
+For project-scoped configuration without a plugin, run
+`rosclaw agent install --project-root . --skip-secrets`.
 
 Install `.[recording]` to write MCAP recordings, or `.[practice-export]` for
 MCAP and Parquet exports. A core install can still export JSONL and LeRobot

@@ -4,13 +4,20 @@ Use a local coding agent to observe a robot and request, supervise, and verify i
 actions through `rosclawd`. The plugin starts a stdio MCP server with the
 `harness` tool profile. The server connects to the daemon's Unix socket.
 
-Build the host packages from the same checkout as the installed ROSClaw wheel.
-Use an absolute path to the installed executable.
+Install ROSClaw Core 1.5 in a virtual environment. From your project directory,
+generate both packages with the installed CLI. Use a fresh output directory.
 
 ```sh
-python scripts/build_harness_plugins.py dist/host-plugins \
-  --executable /absolute/path/to/venv/bin/rosclaw
+rosclaw agent plugins dist/host-plugins --project-root .
 ```
+
+Both packages pin the Python interpreter used by this command. Keep the
+environment available. Regenerate the packages if you move the environment.
+The optional `--project-root .` adds a short read-only status guide to
+`AGENTS.md` and preserves the surrounding text. Omit it to leave the project's
+instructions untouched. This command leaves host trust and MCP registration
+to the host. Choose either the plugin or `rosclaw agent install` per project
+to avoid registering the same server twice.
 
 Pass `--daemon-socket` for a non-default daemon socket and `--workspace` for a
 non-default `ROSCLAW_HOME`.
@@ -22,7 +29,11 @@ codex plugin marketplace add "$PWD/dist/host-plugins/codex"
 codex plugin add rosclaw-harness@rosclaw-local
 ```
 
-Open a trusted project and check `/mcp`. Begin with `get_runtime_status`, `get_robot_state` and
+Open a trusted project and check `/mcp`. Ask the agent to read
+`rosclaw://daemon/status` and report the supervision state and blockers.
+If the daemon is unavailable, check the socket and stop there.
+Readiness information grants no execution permissions.
+Continue with `get_robot_state` and
 `list_body_capabilities`. A REAL action requires an exact approval through the
 Operator Broker. Use the returned action ID to read the terminal receipt.
 

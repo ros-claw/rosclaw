@@ -56,3 +56,49 @@ def test_packages_use_the_configured_workspace_and_daemon_socket(tmp_path: Path)
         env = config["mcpServers"]["rosclaw"]["env"]
         assert env["ROSCLAW_DAEMON_SOCKET"] == str(socket)
         assert env["ROSCLAW_HOME"] == str(workspace)
+
+
+def test_installed_command_pins_environment_and_only_writes_requested_guide(tmp_path):
+    from rosclaw import __version__, entrypoint
+
+    project = tmp_path / "project"
+    project.mkdir()
+    notes = project / "AGENTS.md"
+    notes.write_text("Keep this.\n")
+    for name in ("first", "second"):
+        output = tmp_path / name
+        assert (
+            entrypoint._dispatch(["agent", "plugins", str(output), "--project-root", str(project)])
+            == 0
+        )
+        plugin = output / "codex/rosclaw-harness"
+        manifest = json.loads((plugin / ".codex-plugin/plugin.json").read_text())
+        assert manifest["version"] == __version__
+        assert (plugin / "LICENSE").read_text() == (
+            Path(__file__).parents[2] / "LICENSE"
+        ).read_text()
+        server = json.loads((plugin / ".mcp.json").read_text())["mcpServers"]["rosclaw"]
+        assert server["command"] == sys.executable
+        assert server["args"][:2] == ["-m", "rosclaw.entrypoint"]
+        assert list(project.iterdir()) == [notes]
+        assert notes.read_text().startswith("Keep this.\n")
+        assert notes.read_text().count("rosclaw://daemon/status") == 1
+
+
+def test_plugin_conflicts_preserve_project_and_other_hosts(tmp_path):
+    from rosclaw import entrypoint
+
+    path = tmp_path / "AGENTS.md"
+    path.write_text("Original\n")
+    output = tmp_path / "plugins"
+    args = ["agent", "plugins", str(output), "--project-root", str(tmp_path)]
+    (output / "claude").mkdir(parents=True)
+    (output / "claude/rosclaw-harness").symlink_to(tmp_path / "missing")
+    assert entrypoint._dispatch(args) == 1
+    assert not (output / "codex").exists()
+    assert path.read_text() == "Original\n"
+    path.unlink()
+    path.symlink_to(tmp_path / "missing")
+    assert entrypoint._dispatch(["agent", "plugins", str(tmp_path / "new"), *args[-2:]]) == 1
+    assert not (tmp_path / "new").exists()
+    assert path.is_symlink()

@@ -159,6 +159,8 @@ artifacts = ["**/_build_stamp.json"]
 allow-direct-references = true
 
 [tool.hatch.build.targets.wheel.force-include]
+"plugins/rosclaw-harness" = "rosclaw/harness_data"
+"LICENSE" = "rosclaw/harness_data/LICENSE"
 "configs" = "rosclaw/rh56_data/configs"
 "worker_plugins/lerobot_policy_rosclaw_rh56/policies/rh56_reference_policy_v1" = "rosclaw/rh56_data/policies/rh56_reference_policy_v1"
 "benchmarks/memory" = "rosclaw/benchmarks/memory"

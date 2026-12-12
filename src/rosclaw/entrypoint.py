@@ -100,6 +100,7 @@ _PRODUCT = ("rosclaw.product.cli", "dispatch_product_argv")
 _GOALFORGE = ("rosclaw.simforge.phase4_cli", "dispatch_phase4_argv")
 _SIMFORGE_RESEARCH = ("rosclaw.simforge.phase3_cli", "dispatch_phase3_argv")
 _DOMAIN_HANDLERS = {
+    "agent": (("rosclaw.agent.cli", "dispatch_agent_argv"),),
     "inspect": (("rosclaw.cognition.inspect_cli", "dispatch_inspect_argv"),),
     "sim": (("rosclaw.sim.cli", "dispatch_sim_argv"),),
     "operator": (("rosclaw.operator.cli", "dispatch_operator_argv"),),

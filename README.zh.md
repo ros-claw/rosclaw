@@ -70,8 +70,10 @@ rosclaw explain latest
 python -m pip install . ./packages/rosclaw-sandbox-mujoco
 ```
 
-**Codex 和 Claude Code** 可安装 [ROSClaw Harness 插件](plugins/rosclaw-harness/README.md)操作机器人，
-也可使用[项目级集成](QUICKSTART.md#path-b-agent-integration)。
+安装 Core 1.5 后，在自己的项目中运行 `rosclaw agent plugins dist/host-plugins --project-root .`，
+即可生成 [Codex 和 Claude Code 插件](plugins/rosclaw-harness/README.md)，并向 `AGENTS.md`
+加入只读状态查询指引。省略 `--project-root .` 可保持项目说明原样。每个项目选择一种接入方式，
+避免重复注册 MCP 服务。其他宿主可参考[项目级集成](QUICKSTART.md#path-b-agent-integration)。
 独立仿真示例使用 `rosclaw demo run ur5e-reach`。
 **Limo** 的配置与验收边界见 [Robot Pack 指南](docs/ROBOT_PACKS.md)。
 

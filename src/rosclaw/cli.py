@@ -32,10 +32,7 @@ from datetime import UTC
 from pathlib import Path
 from typing import Any
 
-from rosclaw.agent.doctor import add_doctor_parser as _add_agent_doctor_parser
-from rosclaw.agent.init_claude_code import add_init_parser as _add_agent_init_parser
-from rosclaw.agent.install import add_install_parser as _add_agent_install_parser
-from rosclaw.agent.test_claude_code import add_test_parser as _add_agent_test_parser
+from rosclaw.agent.cli import configure_agent_parser
 from rosclaw.app.cli import add_app_subparsers, dispatch_app_command
 from rosclaw.body.cli import add_body_subparser, dispatch_body_command
 from rosclaw.body.registry import BodyRegistryManager
@@ -8732,11 +8729,7 @@ def main() -> int:
 
     # agent (P0 onboarding)
     agent_parser = subparsers.add_parser("agent", help="Agent onboarding and diagnostics")
-    agent_subparsers = agent_parser.add_subparsers(dest="agent_command")
-    _add_agent_install_parser(agent_subparsers)
-    _add_agent_init_parser(agent_subparsers)
-    _add_agent_doctor_parser(agent_subparsers)
-    _add_agent_test_parser(agent_subparsers)
+    configure_agent_parser(agent_parser)
 
     # mcp (P0 MCP server)
     mcp_parser = subparsers.add_parser("mcp", help="MCP server commands")

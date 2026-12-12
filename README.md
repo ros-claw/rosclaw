@@ -75,8 +75,10 @@ Add `[render]` to the plugin path for video output.
 python -m pip install . ./packages/rosclaw-sandbox-mujoco
 ```
 
-For **Codex and Claude Code**, install the [ROSClaw Harness plugin](plugins/rosclaw-harness/README.md)
-for robot operations, or use [project-scoped setup](QUICKSTART.md#path-b-agent-integration).
+For **Codex and Claude Code**, run `rosclaw agent plugins dist/host-plugins --project-root .`
+from your project with Core 1.5 installed. This builds both [host plugins](plugins/rosclaw-harness/README.md)
+and adds read-only status guidance to `AGENTS.md`. Omit `--project-root .` to skip editing it.
+Use one integration per project. [Project-scoped setup](QUICKSTART.md#path-b-agent-integration) also supports other hosts.
 Run the independent simulation demo with `rosclaw demo run ur5e-reach`.
 For **Limo**, see the [Robot Pack guide](docs/ROBOT_PACKS.md).
 

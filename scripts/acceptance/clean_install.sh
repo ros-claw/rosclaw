@@ -33,6 +33,26 @@ DAEMON="${WORKSPACE}/venv/bin/rosclawd"
 SOCKET="${ROSCLAW_HOME}/run/rosclawd.sock"
 
 "${CLI}" --version
+(
+  cd "${WORKSPACE}"
+  mkdir project
+  "${CLI}" agent plugins host-plugins --project-root project --workspace "${ROSCLAW_HOME}" --daemon-socket "${SOCKET}"
+  "${WORKSPACE}/venv/bin/python" -I - <<'PY_PLUGINS'
+import json
+import sys
+from pathlib import Path
+
+assert "rosclaw://daemon/status" in Path("project/AGENTS.md").read_text()
+for host in ("codex", "claude"):
+    plugin = Path("host-plugins") / host / "rosclaw-harness"
+    assert (plugin / "skills/rosclaw-robot/SKILL.md").is_file()
+    assert (plugin / "LICENSE").is_file()
+    assert (plugin / f".{host}-plugin/plugin.json").is_file()
+    server = json.loads((plugin / ".mcp.json").read_text())["mcpServers"]["rosclaw"]
+    assert server["command"] == sys.executable
+    assert server["args"] == ["-m", "rosclaw.entrypoint", "mcp", "serve", "--tool-profile", "harness"]
+PY_PLUGINS
+)
 "${CLI}" daemon --help >/dev/null
 "${CLI}" app --help >/dev/null
 "${DAEMON}" --help >/dev/null

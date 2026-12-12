@@ -1,19 +1,18 @@
-"""ROSClaw agent onboarding package.
+"""Project onboarding for external hosts. Keep the plugin builder stdlib-only."""
 
-Provides project-level file generation, validation, and diagnostics for
-integrating Claude Code (and future agents) with a ROSClaw runtime.
-"""
+from importlib import import_module
+from typing import Any
 
-from __future__ import annotations
+_HANDLERS = {
+    "cmd_agent_init_claude_code": "init_claude_code",
+    "cmd_agent_install": "install",
+    "cmd_agent_doctor_claude_code": "doctor",
+    "cmd_agent_test_claude_code": "test_claude_code",
+}
+__all__ = list(_HANDLERS)
 
-from rosclaw.agent.doctor import cmd_agent_doctor_claude_code
-from rosclaw.agent.init_claude_code import cmd_agent_init_claude_code
-from rosclaw.agent.install import cmd_agent_install
-from rosclaw.agent.test_claude_code import cmd_agent_test_claude_code
 
-__all__ = [
-    "cmd_agent_init_claude_code",
-    "cmd_agent_install",
-    "cmd_agent_doctor_claude_code",
-    "cmd_agent_test_claude_code",
-]
+def __getattr__(name: str) -> Any:
+    if name not in _HANDLERS:
+        raise AttributeError(name)
+    return getattr(import_module(f"{__name__}.{_HANDLERS[name]}"), name)
