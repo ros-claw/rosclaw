@@ -180,7 +180,7 @@ class TestStatusEdgeCases:
     def test_status_all_degraded(self, mock_import, capsys):
         from rosclaw.cli import main
 
-        sys.argv = ["rosclaw", "status"]
+        sys.argv = ["rosclaw", "status", "modules"]
         code = main()
         captured = capsys.readouterr()
         assert "DEGRADED" in captured.out

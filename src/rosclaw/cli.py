@@ -1239,33 +1239,10 @@ def cmd_trace(args: argparse.Namespace) -> int:
 
 def _print_dashboard_status() -> int:
     """Print the text-only dashboard status summary."""
-    import importlib
+    from rosclaw.product.cli import _module_health
 
-    config_path = Path("rosclaw.yaml")
-    has_config = config_path.exists()
-
-    # Auto-register builtins so provider/skill counts are accurate
-    _auto_register_builtins()
-
-    # Module health
-    modules = {
-        "core.runtime": "Runtime",
-        "core.event_bus": "EventBus",
-        "firewall.validator": "FirewallValidator",
-        "memory.interface": "MemoryInterface",
-        "practice.recorder": "PracticeRecorder",
-        "sandbox.runtime_adapter": "SandboxRuntimeAdapter",
-        "how.engine": "HeuristicEngine",
-    }
-
-    health = []
-    for mod_name, cls_name in modules.items():
-        try:
-            mod = importlib.import_module(f"rosclaw.{mod_name}")
-            getattr(mod, cls_name)
-            health.append((mod_name, "HEALTHY"))
-        except (ImportError, AttributeError):
-            health.append((mod_name, "DEGRADED"))
+    has_config=Path("rosclaw.yaml").exists()
+    health=_module_health()
 
     # Provider/Skill registration status
     registered_providers, registered_skills = _auto_register_builtins()
@@ -1300,79 +1277,6 @@ def _print_dashboard_status() -> int:
         print(f"  {icon} {mod_name:<30} {status}")
     print("=" * 60)
     return 0
-
-
-def cmd_status(args: argparse.Namespace) -> int:
-    """Show ROSClaw runtime status."""
-    if getattr(args, "status_command", None) == "capabilities":
-        return cmd_status_capabilities(args)
-
-    import importlib
-
-    config_path = Path("rosclaw.yaml")
-    has_config = config_path.exists()
-
-    # Module health checks
-    modules = {
-        "core.runtime": "Runtime",
-        "core.event_bus": "EventBus",
-        "firewall.validator": "FirewallValidator",
-        "memory.interface": "MemoryInterface",
-        "practice.recorder": "PracticeRecorder",
-        "sandbox.runtime_adapter": "SandboxRuntimeAdapter",
-        "how.engine": "HeuristicEngine",
-    }
-
-    health = []
-    for mod_name, cls_name in modules.items():
-        try:
-            mod = importlib.import_module(f"rosclaw.{mod_name}")
-            getattr(mod, cls_name)
-            health.append((mod_name, "HEALTHY"))
-        except (ImportError, AttributeError):
-            health.append((mod_name, "DEGRADED"))
-
-    # Overall status
-    degraded = [m for m, s in health if s == "DEGRADED"]
-    overall = "HEALTHY" if not degraded else "DEGRADED"
-
-    if getattr(args, "json", False):
-        # JSON output mode
-        result = {
-            "version": _version(),
-            "config_file": str(config_path),
-            "config_found": has_config,
-            "overall": overall,
-            "modules": dict(health),
-            "degraded_count": len(degraded),
-        }
-        print(json.dumps(result, indent=2))
-        return 1 if degraded else 0
-
-    # Human-readable output
-    print("=" * 50)
-    print("ROSClaw v1.0 Status")
-    print("=" * 50)
-    print(f"Config file:  {'found' if has_config else 'missing'} ({config_path})")
-    print(f"Overall:      {overall}")
-    print("-" * 50)
-    print("Modules:")
-    for mod_name, status in health:
-        icon = "OK" if status == "HEALTHY" else "DEGRADED"
-        print(f"  [{icon}] {mod_name:<30} {status}")
-    print("=" * 50)
-
-    if degraded:
-        print(f"\nDegraded modules ({len(degraded)}): {', '.join(degraded)}")
-        return 1
-    return 0
-
-
-def cmd_status_capabilities(args: argparse.Namespace) -> int:
-    """Show the canonical product capability boundary."""
-    from rosclaw.product.cli import cmd_status_capabilities as product_handler
-
-    return product_handler(args)
 
 
 def cmd_robot_list(_args: argparse.Namespace) -> int:
@@ -6952,15 +6856,9 @@ def main() -> int:
             "--swarm", action="store_true", default=False, help="Enable Swarm coordination"
         )
 
-    status_parser = subparsers.add_parser("status", help="Show runtime status")
-    status_parser.add_argument("--json", action="store_true", help="Output as JSON")
-    status_subparsers = status_parser.add_subparsers(dest="status_command")
-    status_capabilities_parser = status_subparsers.add_parser(
-        "capabilities", help="Show evidence-backed product capability status"
-    )
-    status_capabilities_parser.add_argument(
-        "--json", action="store_true", help="Output canonical status YAML as JSON"
-    )
+    from rosclaw.product.cli import add_status_parser
+
+    add_status_parser(subparsers)
     subparsers.add_parser("stop", help="Stop ROSClaw runtime")
 
     explain_parser = subparsers.add_parser("explain", help="Explain an evidence-bearing run")
@@ -8983,7 +8881,7 @@ def main() -> int:
         elif args.command in ("run", "start"):
             return cmd_run(args)
         elif args.command == "status":
-            return cmd_status(args)
+            return args.product_handler(args)
         elif args.command == "explain":
             return cmd_explain_run(args)
         elif args.command == "dashboard":

@@ -63,6 +63,13 @@ declares Python GL and GLFW bindings. Core can run diagnostics and fixtures
 with the optional plugin absent. MuJoCo validation reports `PLUGIN_MISSING`
 until the plugin is installed.
 
+Use `rosclaw status --json` for daemon prerequisites. Exit 1 means
+`UNAVAILABLE` or `BLOCKED`. Exit 0 reports a running daemon whose reported
+prerequisites are met. It grants no action authority. Scripts checking Python
+imports should migrate to `rosclaw status modules --json` for the previous
+module health fields and exit codes. Use `rosclaw status capabilities --json`
+for the versioned product claims.
+
 Install `.[dashboard-lite]` for the built-in web dashboard or `.[dashboard]`
 for the separate dashboard package. Core uses Chinese bigrams for legacy
 memory searches. Install `jieba` for word segmentation, also included with

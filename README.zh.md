@@ -81,6 +81,10 @@ python -m pip install . ./packages/rosclaw-sandbox-mujoco
 物理仿真需单独安装 MuJoCo。验证 CLI 通过同一证据接口检查历史 MCAP
 和一项固定的 Lean 命题。物理执行由 daemon 独立检查。
 
+运行 `rosclaw status --json` 检查 daemon 前提。离线时返回 `UNAVAILABLE`，
+存在阻塞项时返回 `BLOCKED`，两者退出码均为 1。原来的 Python 模块检查
+保留在 `rosclaw status modules --json`。
+
 通过 `rosclaw mcp serve` 启动本机 stdio 服务。发起任务前调用
 `get_runtime_status` 或读取 `rosclaw://daemon/status`。即使 daemon 在运行，
 也可能处于 `DISARMED` 状态。还需检查目标能力和当前观测。

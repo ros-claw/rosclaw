@@ -6,6 +6,114 @@ import argparse
 import json
 import sys
 from pathlib import Path
+from typing import Any
+
+from rosclaw import __version__
+
+
+def add_status_parser(subparsers: Any) -> None:
+    status = subparsers.add_parser("status", help="Show daemon prerequisites for REAL work")
+    status.add_argument("--json", action="store_true")
+    status.set_defaults(product_handler=cmd_status)
+    commands = status.add_subparsers(dest="status_command")
+    for name, handler, summary in (
+        ("modules", cmd_modules, "Check local Python imports only"),
+        ("capabilities", cmd_status_capabilities, "Show evidence-backed product capability status"),
+    ):
+        parser = commands.add_parser(name, help=summary)
+        parser.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+        parser.set_defaults(product_handler=handler)
+
+
+def cmd_status(args: argparse.Namespace) -> int:
+    """Report daemon observations without loading device or simulation code."""
+    from rosclaw.daemon.client import DaemonClient, DaemonClientError, project_daemon_status
+
+    try:
+        data = project_daemon_status(DaemonClient(timeout_sec=1).get_runtime_status())
+        overall = "BLOCKED" if data["daemon_blockers"] else "RUNNING"
+    except (DaemonClientError, ValueError) as exc:
+        overall = "UNAVAILABLE"
+        data = {
+            "usable_for_real_execution": False,
+            "error": {"code": getattr(exc, "code", "INVALID_CONFIGURATION"), "message": str(exc)},
+        }
+    if args.json:
+        print(json.dumps({"version": __version__, "overall": overall, **data}, indent=2))
+    else:
+        print(f"ROSClaw {__version__} Status — {overall}")
+        if "error" in data:
+            print(data["error"]["code"], data["error"]["message"])
+        else:
+            print("Daemon", data["daemon_instance_id"], data["supervision_state"])
+            for key in data["daemon_blockers"]:
+                print("Blocked", key)
+            print(data["scope"])
+    return 0 if overall == "RUNNING" else 1
+
+
+def _module_health() -> list[tuple[str, str]]:
+    import importlib
+
+    modules = {
+        "core.runtime": "Runtime",
+        "core.event_bus": "EventBus",
+        "firewall.validator": "FirewallValidator",
+        "memory.interface": "MemoryInterface",
+        "practice.recorder": "PracticeRecorder",
+        "sandbox.runtime_adapter": "SandboxRuntimeAdapter",
+        "how.engine": "HeuristicEngine",
+    }
+
+    health = []
+    for mod_name, cls_name in modules.items():
+        try:
+            mod = importlib.import_module(f"rosclaw.{mod_name}")
+            getattr(mod, cls_name)
+            health.append((mod_name, "HEALTHY"))
+        except (ImportError, AttributeError):
+            health.append((mod_name, "DEGRADED"))
+
+    return health
+
+
+def cmd_modules(args: argparse.Namespace) -> int:
+    config_path = Path("rosclaw.yaml")
+    has_config = config_path.exists()
+    health = _module_health()
+    degraded = [m for m, s in health if s == "DEGRADED"]
+    overall = "HEALTHY" if not degraded else "DEGRADED"
+
+    if getattr(args, "json", False):
+        # JSON output mode
+        result = {
+            "version": __version__,
+            "config_file": str(config_path),
+            "config_found": has_config,
+            "overall": overall,
+            "modules": dict(health),
+            "degraded_count": len(degraded),
+        }
+        print(json.dumps(result, indent=2))
+        return 1 if degraded else 0
+
+    # Human-readable output
+    print("=" * 50)
+    print(f"ROSClaw {__version__} Module Status")
+    print("=" * 50)
+    print(f"Config file:  {'found' if has_config else 'missing'} ({config_path})")
+    print(f"Overall:      {overall}")
+    print("-" * 50)
+    print("Modules:")
+    for mod_name, status in health:
+        icon = "OK" if status == "HEALTHY" else "DEGRADED"
+        print(f"  [{icon}] {mod_name:<30} {status}")
+    print("=" * 50)
+
+    if degraded:
+        print(f"\nDegraded modules ({len(degraded)}): {', '.join(degraded)}")
+        return 1
+    return 0
 
 
 def cmd_status_capabilities(args: argparse.Namespace) -> int:
@@ -138,18 +246,12 @@ def dispatch_product_argv(argv: list[str]) -> int | None:
     """Fast-path product commands; return ``None`` for the legacy CLI."""
 
     if argv in (["--version"], ["-V"]):
-        from rosclaw import __version__
-
         print(f"rosclaw {__version__}")
         return 0
 
     is_product_command = (
-        len(argv) >= 2
-        and (
-            (argv[0] == "demo" and argv[1] in {"list", "run"})
-            or (argv[0] == "status" and argv[1] == "capabilities")
-        )
-    ) or (bool(argv) and argv[0] == "explain")
+        len(argv) >= 2 and (argv[0] == "demo" and argv[1] in {"list", "run"})
+    ) or (bool(argv) and argv[0] in {"explain", "status"})
     if not is_product_command:
         return None
 
@@ -166,11 +268,7 @@ def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="rosclaw")
     subparsers = parser.add_subparsers(dest="command")
 
-    status_parser = subparsers.add_parser("status")
-    status_subparsers = status_parser.add_subparsers(dest="status_command")
-    status_capabilities_parser = status_subparsers.add_parser("capabilities")
-    status_capabilities_parser.add_argument("--json", action="store_true")
-    status_capabilities_parser.set_defaults(product_handler=cmd_status_capabilities)
+    add_status_parser(subparsers)
 
     demo_parser = subparsers.add_parser("demo")
     demo_subparsers = demo_parser.add_subparsers(dest="demo_command")

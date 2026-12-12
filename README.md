@@ -90,6 +90,10 @@ external Agent integration. Install MuJoCo separately for physics simulation.
 The validation CLI also checks historical MCAP and a fixed Lean proof through
 the same evidence interface. The daemon applies its own physical guards.
 
+Run `rosclaw status --json` to check daemon prerequisites. It exits with
+code 1 for `UNAVAILABLE` or `BLOCKED`. For the previous Python module
+diagnostic, use `rosclaw status modules --json`.
+
 Start a local stdio session with `rosclaw mcp serve`. Check `get_runtime_status`
 or read `rosclaw://daemon/status` before asking for an action. A running daemon
 can be disarmed. Check the selected capability and current observation as well.

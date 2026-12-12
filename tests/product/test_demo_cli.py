@@ -156,3 +156,73 @@ def test_default_install_does_not_require_the_simulation_stack() -> None:
     render = {Requirement(req).name for req in plugin["optional-dependencies"]["render"]}
     assert headless & simulation == {"mujoco"}
     assert simulation <= headless | render
+
+
+def test_status_without_daemon_is_unavailable_and_does_not_load_runtime(tmp_path):
+    import os
+    import subprocess
+    import sys
+
+    env = {
+        **os.environ,
+        "ROSCLAW_HOME": str(tmp_path),
+        "ROSCLAW_DAEMON_SOCKET": str(tmp_path / "missing.sock"),
+        "PYTHONPATH": str(Path(__file__).resolve().parents[2] / "src"),
+    }
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            """
+import sys
+from rosclaw.entrypoint import main
+code = main()
+for name in ("rosclaw.core.runtime","rosclaw.sandbox","rosclaw.cli","mcp","numpy"):
+    assert name not in sys.modules, name
+raise SystemExit(code)
+""",
+            "status",
+            "--json",
+        ],
+        capture_output=True,
+        text=True,
+        cwd=tmp_path,
+        env=env,
+        timeout=12,
+    )
+    assert result.returncode == 1, result.stderr
+    status = json.loads(result.stdout)
+    assert status["overall"] == "UNAVAILABLE" and status["error"]["code"] == "DAEMON_UNAVAILABLE"
+    assert status["usable_for_real_execution"] is False
+    assert "HEALTHY" not in result.stdout
+
+
+def test_status_reports_daemon_blockers_and_never_grants_authority(capsys, monkeypatch):
+    from rosclaw.daemon.client import DaemonClient
+
+    state = {
+        "southbound_owner": "rosclawd",
+        "daemon_instance_id": "d1",
+        "running": True,
+        "supervision_state": "DISARMED",
+        "process_separated": True,
+        "privilege_separated": False,
+        "emergency_stop_latched": False,
+        "ledger": {"integrity_verified": True, "write_failed": False, "key_path": "private"},
+        "recovery": {"required": False},
+    }
+    monkeypatch.setattr(DaemonClient, "get_runtime_status", lambda _: state)
+    assert dispatch_product_argv(["status", "--json"]) == 1
+    result = json.loads(capsys.readouterr().out)
+    assert result["overall"] == "BLOCKED" and set(result["daemon_blockers"]) == {
+        "supervision_state",
+        "privilege_separated",
+    }
+    assert "private" not in str(result)
+    state.update(supervision_state="ARMED", privilege_separated=True)
+    assert dispatch_product_argv(["status", "--json"]) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["overall"] == "RUNNING" and result["usable_for_real_execution"] is False
+    state["ledger"] = None
+    assert dispatch_product_argv(["status", "--json"]) == 1
+    assert "ledger.integrity_verified" in json.loads(capsys.readouterr().out)["daemon_blockers"]

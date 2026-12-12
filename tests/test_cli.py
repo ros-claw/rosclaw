@@ -113,17 +113,18 @@ class TestStatus:
     def test_status(self, capsys):
         from rosclaw.cli import main
 
-        sys.argv = ["rosclaw", "status"]
+        sys.argv = ["rosclaw", "status", "modules"]
         assert main() == 0
         captured = capsys.readouterr()
-        assert "ROSClaw v1.0 Status" in captured.out
+        from rosclaw import __version__
+        assert f"ROSClaw {__version__} Module Status" in captured.out
         assert "Overall:" in captured.out
         assert "HEALTHY" in captured.out
 
     def test_status_shows_modules(self, capsys):
         from rosclaw.cli import main
 
-        sys.argv = ["rosclaw", "status"]
+        sys.argv = ["rosclaw", "status", "modules"]
         main()
         captured = capsys.readouterr()
         assert "core.runtime" in captured.out

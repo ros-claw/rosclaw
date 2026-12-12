@@ -73,6 +73,53 @@ def get_daemon_socket_path(path: str | Path | None = None) -> Path:
     return get_rosclaw_home() / "run" / "rosclawd.sock"
 
 
+def project_daemon_status(result: dict[str, Any]) -> dict[str, Any]:
+    """Public, read-only daemon prerequisites shared by CLI and local MCP."""
+    if not isinstance(result, dict) or result.get("southbound_owner") != "rosclawd":
+        raise DaemonClientError("RUNTIME_UNAVAILABLE", "Missing daemon provenance.")
+    # Exclude filesystem paths, peer identity, job IDs and internal diagnostics.
+    fields = (
+        "southbound_owner",
+        "daemon_instance_id",
+        "robot_id",
+        "running",
+        "supervision_state",
+        "privilege_separated",
+        "process_separated",
+        "emergency_stop_latched",
+        "hardware_actions_executed",
+    )
+    ledger = result.get("ledger") or {}
+    if not isinstance(ledger, dict):
+        ledger = {}
+    recovery = result.get("recovery") or {}
+    if not isinstance(recovery, dict):
+        recovery = {}
+    # Report unmet prerequisites only. A complete observation never grants permission.
+    checks = {
+        "daemon_instance_id": isinstance(result.get("daemon_instance_id"), str)
+        and bool(result.get("daemon_instance_id")),
+        "running": result.get("running") is True,
+        "supervision_state": result.get("supervision_state") == "ARMED",
+        "process_separated": result.get("process_separated") is True,
+        "privilege_separated": result.get("privilege_separated") is True,
+        "emergency_stop_latched": result.get("emergency_stop_latched") is False,
+        "ledger.integrity_verified": ledger.get("integrity_verified") is True,
+        "ledger.write_failed": ledger.get("write_failed") is False,
+        "recovery.required": recovery.get("required") is False,
+    }
+    return {
+        **{key: result.get(key) for key in fields},
+        "ledger": {key: ledger.get(key) for key in ("integrity_verified", "write_failed")},
+        "recovery": {"required": recovery.get("required")},
+        "daemon_blockers": [field for field, satisfied in checks.items() if not satisfied],
+        "execution_mode": "NONE",
+        "trust_level": "DAEMON_REPORTED",
+        "usable_for_real_execution": False,
+        "scope": "Daemon prerequisites only. This observation never authorizes an action.",
+    }
+
+
 class DaemonClient:
     """Bounded request/response client; every call uses a fresh Unix socket."""
 
