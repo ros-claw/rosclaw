@@ -96,6 +96,10 @@ Run `rosclaw status --json` to check daemon prerequisites. It exits with
 code 1 for `UNAVAILABLE` or `BLOCKED`. For the previous Python module
 diagnostic, use `rosclaw status modules --json`.
 
+The default local harness includes status and history examples in the MCP
+initialization response. Hosts that forward server instructions can show these
+examples without a project `AGENTS.md`.
+
 Start a local stdio session with `rosclaw mcp serve`. Check `get_runtime_status`
 or read `rosclaw://daemon/status` before asking for an action. A running daemon
 can be disarmed. Check the selected capability and current observation as well.

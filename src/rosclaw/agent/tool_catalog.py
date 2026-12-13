@@ -2,6 +2,24 @@
 
 from __future__ import annotations
 
+READINESS_GUIDE = (
+    "For a ROSClaw readiness check only, call the host function read_mcp_resource with "
+    'arguments {"server":"rosclaw","uri":"rosclaw://daemon/status"}. '
+    "Use get_runtime_status on tool-only hosts. "
+    "Never run shell commands, call the namespace mcp__rosclaw itself, or submit an action.\n"
+    "After one read, end the turn with the evidence. For an error, quote error.code exactly "
+    "and say the current state is unknown. For success, copy daemon_instance_id, "
+    "supervision_state and each daemon_blockers entry with its exact value from daemon_blocker_values. Null means unknown. "
+    "Any blocker prevents REAL work. An empty list still requires capability checks and "
+    "operator approval. Status never grants permission to move.\n"
+    "For the latest indexed historical episode with a specified body, domain and terminal state, "
+    'call read_mcp_resource with {"server":"rosclaw","uri":"rosclaw://history/{body_id}/{domain}/{final_state}"}. '
+    "Substitute the exact body ID, uppercase domain and state. Read once and report receipt.action_id, "
+    "final_state and errors[].code as history only. On error quote error.code and say outcome unknown. "
+    "On tool-only hosts use query_memory then get_execution_receipt with the returned "
+    "run_reference and expected_fact_sha256. Never infer a result from the search filters."
+)
+
 P0_CORE_TOOLS: tuple[str, ...] = (
     "get_robot_state",
     "list_skills",

@@ -14,7 +14,7 @@ from typing import Any
 from mcp.server.fastmcp import FastMCP
 from mcp.types import CallToolResult, TextContent, ToolAnnotations
 
-from rosclaw.agent.tool_catalog import MCP_TOOL_SAFETY_LEVELS
+from rosclaw.agent.tool_catalog import MCP_TOOL_SAFETY_LEVELS, READINESS_GUIDE
 from rosclaw.mcp.schemas.common import SCHEMA_VERSION, make_error
 
 logger = logging.getLogger("rosclaw.mcp.server")
@@ -97,11 +97,18 @@ def build_server(
     client = None
     session = ToolSession(agent_client="public")
     tools = PUBLIC_TOOLS
+    instructions = "Public ROSClaw release and demo metadata. Robot access uses local stdio."
     if transport == "stdio":
         from rosclaw.agent.detectors import build_project_profile
         from rosclaw.mcp.adapters.runtime_client import RuntimeClient
 
         tools = HARNESS_TOOLS if tool_profile == "harness" else P0_TOOLS
+        guidance = f"{READINESS_GUIDE}\nFor action requests, check" if tool_profile == "harness" else "Check"
+        instructions = (
+            f"{guidance} get_runtime_status for daemon readiness, then get_robot_state and "
+            "list_body_capabilities for the robot. Use request_guarded_action "
+            "for REAL requests. Keep the original action or approval ID and read its outcome."
+        )
         root = Path(project_root) if project_root else Path.cwd()
         project_profile = build_project_profile(project_root=root, profile=profile, robot=robot_id)
         client = RuntimeClient(
@@ -136,13 +143,7 @@ def build_server(
 
     mcp = _RosclawMCP(
         "rosclaw",
-        instructions=(
-            "Check get_runtime_status for daemon readiness, then get_robot_state and "
-            "list_body_capabilities for the robot. Use request_guarded_action "
-            "for REAL requests. Keep the original action or approval ID and read its outcome."
-            if client is not None
-            else "Public ROSClaw release and demo metadata. Robot access uses local stdio."
-        ),
+        instructions=instructions,
         lifespan=lifespan,
         host=host,
         port=port,

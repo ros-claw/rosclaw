@@ -140,7 +140,7 @@ def run_plugins(args: argparse.Namespace) -> int:
     try:
         guide = args.project_root / "AGENTS.md" if args.project_root else None
         if guide:
-            from rosclaw.agent.templates import READINESS_GUIDE
+            from rosclaw.agent.tool_catalog import READINESS_GUIDE
 
             if not guide.parent.is_dir():
                 raise NotADirectoryError(guide.parent)

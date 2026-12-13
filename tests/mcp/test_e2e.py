@@ -73,8 +73,16 @@ async def test_harness_profile_advertises_only_robot_tools(tmp_path: Path) -> No
         stdio_client(params) as (read, write),
         ClientSession(read, write) as session,
     ):
-        await session.initialize()
+        instructions = (await session.initialize()).instructions
+        assert instructions and "read_mcp_resource" in instructions
+        resources = await session.list_resources()
         templates = await session.list_resource_templates()
+        assert len(resources.resources) == 1
+        for uri in (str(resources.resources[0].uri), templates.resourceTemplates[0].uriTemplate):
+            example = json.dumps({"server": "rosclaw", "uri": uri}, separators=(",", ":"))
+            assert example in instructions
+        assert "daemon_blocker_values" in instructions and "error.code" in instructions
+        assert "request_guarded_action" in instructions
         assert [t.uriTemplate for t in templates.resourceTemplates] == [
             "rosclaw://history/{body_id}/{domain}/{final_state}"
         ]
@@ -646,7 +654,8 @@ async def test_stdio_smoke(tmp_path: Path) -> None:
             stdio_client(params) as (read, write),
             ClientSession(read, write) as session,
         ):
-            await session.initialize()
+            instructions = (await session.initialize()).instructions
+            assert instructions and "rosclaw://" not in instructions
             tools = await session.list_tools()
             discovered = {t.name for t in tools.tools}
             assert discovered == EXPECTED_TOOLS
@@ -680,7 +689,9 @@ async def test_network_transports_expose_only_public_metadata(
             if transport == "http" else sse_client(f"{url}/sse")
         )
         async with connection as streams, ClientSession(streams[0], streams[1]) as session:
-            await session.initialize()
+            instructions = (await session.initialize()).instructions
+            assert instructions and "rosclaw://" not in instructions
+            assert "request_guarded_action" not in instructions
             discovered = await session.list_tools()
             assert {tool.name for tool in discovered.tools} == {"get_product_status", "list_product_demos"}
             assert (await session.list_resources()).resources == []
