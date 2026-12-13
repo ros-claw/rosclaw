@@ -22,6 +22,7 @@ from urllib.parse import urlparse
 
 import yaml
 
+from rosclaw.adapter_registry import InstalledRegistry
 from rosclaw.body.resolver import BodyResolver
 from rosclaw.firstboot.workspace import resolve_home
 from rosclaw.kernel import (
@@ -32,7 +33,6 @@ from rosclaw.kernel import (
     ExecutionMode,
 )
 from rosclaw.kernel.preflight_evidence import PreflightEvidenceGuard
-from rosclaw.mcp.onboarding.installed import InstalledRegistry
 from rosclaw.robot_pack.instance import RobotInstanceConfig, resolve_adapter_binding
 from rosclaw.robot_pack.schema import RobotPackManifest
 from rosclaw.robot_pack.store import RobotPackStore

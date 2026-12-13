@@ -10,7 +10,17 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 
-from rosclaw.feedback.directories import ensure_feedback_dirs
+FEEDBACK_PATHS = (
+    "telemetry/events",
+    "telemetry/heartbeat",
+    "telemetry/uploads",
+    "feedback/events",
+    "feedback/crashes",
+    "feedback/bundles",
+    "feedback/redacted",
+    "feedback/media/local_only",
+    "feedback/consent",
+)
 
 DEFAULT_DIRS = [
     "config/profiles",
@@ -36,15 +46,7 @@ DEFAULT_DIRS = [
     "robots/instances",
     "robots/evidence",
     "state/locks",
-    "telemetry/events",
-    "telemetry/heartbeat",
-    "telemetry/uploads",
-    "feedback/events",
-    "feedback/crashes",
-    "feedback/bundles",
-    "feedback/redacted",
-    "feedback/media/local_only",
-    "feedback/consent",
+    *FEEDBACK_PATHS,
     "tmp",
 ]
 
@@ -108,8 +110,6 @@ def init_workspace(home: Path, force: bool = False) -> dict:
     for rel in DEFAULT_DIRS:
         (home / rel).mkdir(parents=True, exist_ok=True)
 
-    ensure_feedback_dirs(home)
-
     install_id_path = home / "state" / "install_id"
     if not install_id_path.exists() or force:
         install_id_path.write_text(str(uuid.uuid4()), encoding="utf-8")
@@ -172,14 +172,13 @@ def save_install_state(home: Path, state: dict) -> Path:
 def ensure_minimal_workspace(home: Path, platform: PlatformInfo | None = None) -> dict:
     """Create the minimal workspace skeleton used by the bootstrapper.
 
-    This only creates config/, logs/, cache/, state/ and writes install.json
-    without generating the full runtime config. It is used by scripts/get.sh.
+    This creates config/, logs/, cache/, state/, feedback and telemetry directories
+    and writes install.json without generating the full runtime config.
+    It is used by scripts/get.sh.
     """
     home.mkdir(parents=True, exist_ok=True)
-    for rel in ("config", "logs", "cache", "state"):
+    for rel in ("config", "logs", "cache", "state", *FEEDBACK_PATHS):
         (home / rel).mkdir(parents=True, exist_ok=True)
-
-    ensure_feedback_dirs(home)
 
     install_id_path = home / "state" / "install_id"
     if not install_id_path.exists():

@@ -200,3 +200,20 @@ class TestFirstbootDoctorIntegration:
         sys.argv = ["rosclaw", "doctor", "--bootstrap"]
         code = main()
         assert code in (0, 2)
+
+
+def test_workspace_layout_matches_feedback_and_preserves_wizard_api(tmp_path):
+    from rosclaw.feedback.directories import ensure_feedback_dirs
+    from rosclaw.firstboot import run_firstboot, wizard
+    from rosclaw.firstboot.workspace import ensure_minimal_workspace, init_workspace
+
+    assert run_firstboot is wizard.run_firstboot
+    paths = {
+        "telemetry/events", "telemetry/heartbeat", "telemetry/uploads",
+        "feedback/events", "feedback/crashes", "feedback/bundles",
+        "feedback/redacted", "feedback/media/local_only", "feedback/consent",
+    }
+    for create in (ensure_feedback_dirs, ensure_minimal_workspace, init_workspace):
+        home = tmp_path / create.__name__
+        create(home)
+        assert all((home / rel).is_dir() for rel in paths)

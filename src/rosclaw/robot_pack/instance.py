@@ -13,10 +13,10 @@ from urllib.parse import urlparse
 import yaml
 from pydantic import BaseModel, ConfigDict, Field
 
+from rosclaw.adapter_registry import InstalledRegistry
 from rosclaw.body.registry import BodyRegistryError
 from rosclaw.body.resolver import BodyResolver
 from rosclaw.body.service import BodyInstanceService
-from rosclaw.mcp.onboarding.installed import InstalledRegistry
 from rosclaw.robot_pack.discovery import (
     DiscoveredDevice,
     DiscoveryReport,

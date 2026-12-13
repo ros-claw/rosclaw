@@ -359,3 +359,10 @@ def test_git_adapter_lock_detects_tracked_source_drift(tmp_path: Path) -> None:
         revision,
         home,
     )
+
+
+def test_installer_and_robot_pack_share_one_adapter_registry():
+    from rosclaw import adapter_registry
+
+    assert InstalledRegistry is adapter_registry.InstalledRegistry
+    assert InstalledRecord is adapter_registry.InstalledRecord

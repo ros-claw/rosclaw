@@ -9,7 +9,6 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from rosclaw.feedback.directories import ensure_feedback_dirs
 from rosclaw.feedback.installation import InstallationManager
 from rosclaw.feedback.telemetry_client import TelemetryClient
 
@@ -402,7 +401,6 @@ def _write_firstboot(
     _ = dev  # reserved for future dev-mode path handling
 
     init_workspace(home, force=force)
-    ensure_feedback_dirs(home)
 
     config = FirstbootConfig(
         workspace={"home": str(home), "profile": profile},

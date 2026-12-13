@@ -4,25 +4,13 @@ from __future__ import annotations
 
 from pathlib import Path
 
-TELEMETRY_DIRS = [
-    "events",
-    "heartbeat",
-    "uploads",
-]
+from rosclaw.firstboot.workspace import FEEDBACK_PATHS
 
-FEEDBACK_DIRS = [
-    "events",
-    "crashes",
-    "bundles",
-    "redacted",
-    "media/local_only",
-    "consent",
-]
+TELEMETRY_DIRS = [p.removeprefix("telemetry/") for p in FEEDBACK_PATHS if p.startswith("telemetry/")]
+FEEDBACK_DIRS = [p.removeprefix("feedback/") for p in FEEDBACK_PATHS if p.startswith("feedback/")]
 
 
 def ensure_feedback_dirs(home: Path) -> None:
-    """Create the telemetry and feedback directory trees under `home`."""
-    for rel in TELEMETRY_DIRS:
-        (home / "telemetry" / rel).mkdir(parents=True, exist_ok=True)
-    for rel in FEEDBACK_DIRS:
-        (home / "feedback" / rel).mkdir(parents=True, exist_ok=True)
+    """Create the telemetry and feedback directory trees under ``home``."""
+    for rel in FEEDBACK_PATHS:
+        (home / rel).mkdir(parents=True, exist_ok=True)
