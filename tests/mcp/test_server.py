@@ -176,14 +176,19 @@ async def test_history_resource_resolves_only_scoped_verified_hits(tmp_path, mon
         log_level="ERROR",
     )
 
-    async def read(state="FAILED"):
-        uri = AnyUrl(f"rosclaw://history/limo-a/SHADOW/{state}")
+    async def read(state="FAILED", domain="SHADOW", body="limo-a"):
+        uri = AnyUrl(f"rosclaw://history/{body}/{domain}/{state}")
         return json.loads(next(iter(await server.read_resource(uri))).content)
 
     async with server._mcp_server.lifespan(server._mcp_server):
         invalid = await read("invalid")
         assert invalid["error"]["code"] == "PHYSICAL_MEMORY_QUERY_INVALID"
         assert not queries
+        lower = await read("failed", "shadow", "My-Rover")
+        assert lower["error"]["code"] == "RECEIPT_FACT_UNAVAILABLE"
+        assert queries[-1].body_id == "My-Rover" and queries[-1].allowed_domains == ["SHADOW"]
+        assert queries[-1].episode_search.final_state == "FAILED"
+        queries.clear()
         empty = await read()
         assert not empty["ok"] and not reads
         assert empty["error"]["code"] == "RECEIPT_FACT_UNAVAILABLE"
@@ -198,6 +203,9 @@ async def test_history_resource_resolves_only_scoped_verified_hits(tmp_path, mon
         assert reads == [("original", digest)]
         assert result["usable_for_real_execution"] is False
         assert result["data"]["status"] == "PARTIAL"
+        assert result["data"]["current_readiness"] == "UNKNOWN"
+        assert result["data"]["current_authorization"] == "UNKNOWN"
+        assert "current_readiness" not in result["data"]["receipt"]
         assert result["data"]["omissions"] == history["omissions"]
         assert result["data"]["receipt"]["errors"][0]["code"] == "EXECUTOR_UNAVAILABLE"
         hit["get_execution_receipt"]["expected_fact_sha256"] = "0" * 64
@@ -216,6 +224,7 @@ async def test_history_resource_resolves_only_scoped_verified_hits(tmp_path, mon
     audit = (tmp_path / "logs/mcp/audit.jsonl").read_text().splitlines()
     assert [json.loads(line)["tool"] for line in audit] == [
         "query_memory",
+        "query_memory",  # Lowercase URI still runs the audited physical query.
         "query_memory",
         "query_memory",
         "get_execution_receipt",

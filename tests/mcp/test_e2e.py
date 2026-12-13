@@ -78,6 +78,10 @@ async def test_harness_profile_advertises_only_robot_tools(tmp_path: Path) -> No
         resources = await session.list_resources()
         templates = await session.list_resource_templates()
         assert len(resources.resources) == 1
+        status_hint = resources.resources[0].description
+        assert status_hint and "daemon_instance_id" in status_hint and "daemon_blocker_values" in status_hint
+        history_hint = templates.resourceTemplates[0].description
+        assert history_hint and "receipt.action_id" in history_hint and "error.code" in history_hint
         for uri in (str(resources.resources[0].uri), templates.resourceTemplates[0].uriTemplate):
             example = json.dumps({"server": "rosclaw", "uri": uri}, separators=(",", ":"))
             assert example in instructions

@@ -15,7 +15,8 @@ READINESS_GUIDE = (
     "For the latest indexed historical episode with a specified body, domain and terminal state, "
     'call read_mcp_resource with {"server":"rosclaw","uri":"rosclaw://history/{body_id}/{domain}/{final_state}"}. '
     "Substitute the exact body ID, uppercase domain and state. Read once and report receipt.action_id, "
-    "final_state and errors[].code as history only. On error quote error.code and say outcome unknown. "
+    "final_state and errors[].code as history only. Current readiness and permissions remain unknown. "
+    "On error quote error.code and say outcome unknown. "
     "On tool-only hosts use query_memory then get_execution_receipt with the returned "
     "run_reference and expected_fact_sha256. Never infer a result from the search filters."
 )

@@ -155,14 +155,27 @@ def build_server(
 
         @mcp.resource("rosclaw://daemon/status", mime_type="application/json")
         async def daemon_status() -> str:
-            """Read current ROSClaw daemon readiness and blockers. Grants no action authority."""
+            """Read once for daemon readiness.
+
+            Report daemon_instance_id, supervision_state
+            and every daemon_blocker_values key and value verbatim. On error report
+            error.code and unknown state. This read grants no action authority.
+            """
             return await local["get_runtime_status"]()
 
         @mcp.resource(
             "rosclaw://history/{body_id}/{domain}/{final_state}", mime_type="application/json"
         )
         async def history(body_id: str, domain: str, final_state: str) -> str:
-            """Newest matching episode in the index window and digest-matched receipt. History only."""
+            """Newest indexed match with digest-verified historical receipt only.
+
+            Report receipt.action_id, final_state and errors[].code
+            or quote error.code on failure. Present readiness and permissions are unknown.
+            """
+            # Only ASCII enum spellings are case-insensitive at the URI boundary.
+            # Body identity and typed tool inputs retain their exact semantics.
+            if domain.isascii() and final_state.isascii():
+                domain, final_state = domain.upper(), final_state.upper()
             # Use both audited harness tools. Never fall back to an unbound or latest receipt.
             discovery = await local["query_memory"](
                 query={
@@ -203,6 +216,8 @@ def build_server(
                 receipt=verified["data"]["receipt"],
                 receipt_fact_sha256=verified["data"]["receipt_fact_sha256"],
                 receipt_trace_id=verified["trace_id"],
+                current_readiness="UNKNOWN",
+                current_authorization="UNKNOWN",
             )
             return json.dumps(memory, ensure_ascii=False)
 
