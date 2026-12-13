@@ -154,6 +154,12 @@ def test_default_install_does_not_require_the_simulation_stack() -> None:
     assert plugin["version"] == project["version"]
     headless = {Requirement(req).name for req in plugin["dependencies"]}
     render = {Requirement(req).name for req in plugin["optional-dependencies"]["render"]}
+    assert "pyopengl" not in {name.lower() for name in core_deps}
+    # macOS native diagnostics check hashes of these exact upstream sources.
+    deps = [Requirement(req) for req in plugin["dependencies"]]
+    mac = {r.name.lower(): r.specifier for r in deps if not r.marker or r.marker.evaluate({"sys_platform": "darwin"})}
+    assert "3.13.0" in mac["mujoco"] and "3.13.1" not in mac["mujoco"]
+    assert "3.1.10" in mac["pyopengl"] and "4.0.0" not in mac["pyopengl"]
     assert headless & simulation == {"mujoco"}
     assert simulation <= headless | render
 

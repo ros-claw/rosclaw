@@ -1,6 +1,10 @@
 # Diagnose macOS OpenGL pixel formats
 
 Run the diagnostic with the Python environment used by the simulation suite.
+On macOS the optional `rosclaw-sandbox-mujoco` package selects MuJoCo 3.13.0
+and PyOpenGL 3.1.10. The probe checks the source hashes before native use.
+An incompatible installation can produce `BOUNDARY_ERROR` with no attempts.
+Reinstall the plugin in a fresh environment before diagnosing GPU availability.
 
 ```bash
 python tools/diagnostics/macos_cgl_probe_native.py
