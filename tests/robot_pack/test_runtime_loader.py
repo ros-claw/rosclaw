@@ -1303,8 +1303,19 @@ def test_daemon_loader_blocks_legacy_limo_navigation(tmp_path, monkeypatch, prot
             lambda self: {"status": "STOP_ONLY_RECOVERY"},
         )
 
+    # Registration must use the same record that was checked against the pack.
+    registry_reads = []
+    load_records = InstalledRegistry.load
+
+    def record_load(registry):
+        registry_reads.append(registry.path)
+        return load_records(registry)
+
+    monkeypatch.setattr(InstalledRegistry, "load", record_load)
     status = load_daemon_robot_pack(loader_runtime, robot_id="limo", home=home)
 
+    assert registry_reads == [home / "mcp" / "installed.yaml"]
+    assert gateway.registrations[1][2].adapter_source == (home / "mcp").resolve()
     assert status is not None
     assert status["pack_ref"].endswith("limo-ros1@0.1.32")
     assert status["registered_executors"] == [

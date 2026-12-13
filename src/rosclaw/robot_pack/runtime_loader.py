@@ -22,7 +22,6 @@ from urllib.parse import urlparse
 
 import yaml
 
-from rosclaw.adapter_registry import InstalledRegistry
 from rosclaw.body.resolver import BodyResolver
 from rosclaw.firstboot.workspace import resolve_home
 from rosclaw.kernel import (
@@ -33,7 +32,7 @@ from rosclaw.kernel import (
     ExecutionMode,
 )
 from rosclaw.kernel.preflight_evidence import PreflightEvidenceGuard
-from rosclaw.robot_pack.instance import RobotInstanceConfig, resolve_adapter_binding
+from rosclaw.robot_pack.instance import RobotInstanceConfig, resolve_adapter_source
 from rosclaw.robot_pack.schema import RobotPackManifest
 from rosclaw.robot_pack.store import RobotPackStore
 from rosclaw.robot_pack.verifier import verify_robot_pack
@@ -2202,10 +2201,11 @@ def load_daemon_robot_pack(
             "Configured Robot Pack Body snapshot or device binding no longer matches the instance"
         )
 
-    current_adapter = resolve_adapter_binding(manifest, resolved_home)
+    current_adapter, adapter_source = resolve_adapter_source(manifest, resolved_home)
     if (
         instance.adapter.status != "installed"
         or current_adapter.status != "installed"
+        or adapter_source is None
         or not current_adapter.server_name
         or current_adapter.server_name != instance.adapter.server_name
     ):
@@ -2248,36 +2248,28 @@ def load_daemon_robot_pack(
 
     registered: list[str] = []
     navigation_recovery: dict[str, Any] | None = None
-    limo_adapter_source: Path | None = None
-    if any(capability.id.startswith("limo.") for capability in manifest.capabilities):
-        record_entry = InstalledRegistry(home=resolved_home).get(current_adapter.server_name)
-        if record_entry is None:
-            raise RobotPackRuntimeError("LIMO adapter installation record is missing")
-        limo_adapter_source = Path(record_entry.server_dir)
     for capability in manifest.capabilities:
         if capability.id == "camera.capture_rgbd" and capability.safety_class == "read_only":
             executor: Any = RealSenseCaptureExecutor(instance, home=resolved_home)
         elif capability.id == "limo.set_initial_pose" and capability.safety_class == "actuation":
-            assert limo_adapter_source is not None
             executor = LimoInitialPoseExecutor(
                 instance,
-                adapter_source=limo_adapter_source,
+                adapter_source=adapter_source,
             )
             runtime.action_gateway.register_executor(
                 capability.id,
                 ExecutionMode.SHADOW,
                 LimoInitialPoseShadowExecutor(
                     instance,
-                    adapter_source=limo_adapter_source,
+                    adapter_source=adapter_source,
                 ),
             )
             registered.append(f"{capability.id}:SHADOW")
         elif capability.id == "limo.navigate_to_pose" and capability.safety_class == "actuation":
-            assert limo_adapter_source is not None
             runtime.action_gateway.register_executor(
                 capability.id,
                 ExecutionMode.SHADOW,
-                LimoNavigationShadowExecutor(instance, adapter_source=limo_adapter_source),
+                LimoNavigationShadowExecutor(instance, adapter_source=adapter_source),
             )
             registered.append(f"{capability.id}:SHADOW")
             descriptor = capabilities[capability.id]
@@ -2298,7 +2290,7 @@ def load_daemon_robot_pack(
                 )
                 driver = LimoNavigationExecutor(
                     instance,
-                    adapter_source=limo_adapter_source,
+                    adapter_source=adapter_source,
                     active_cancel_supported=True,
                     recovery_record=recovery_record,
                 )
@@ -2306,21 +2298,19 @@ def load_daemon_robot_pack(
                 navigation_recovery = driver.reconcile_interrupted_goal()
             continue
         elif capability.id == "limo.play_tone" and capability.safety_class == "actuation":
-            assert limo_adapter_source is not None
-            executor = LimoToneExecutor(instance, adapter_source=limo_adapter_source)
+            executor = LimoToneExecutor(instance, adapter_source=adapter_source)
             runtime.action_gateway.register_executor(
                 capability.id,
                 ExecutionMode.SHADOW,
-                LimoToneShadowExecutor(instance, adapter_source=limo_adapter_source),
+                LimoToneShadowExecutor(instance, adapter_source=adapter_source),
             )
             registered.append(f"{capability.id}:SHADOW")
         elif capability.id == "limo.speak_text" and capability.safety_class == "actuation":
-            assert limo_adapter_source is not None
-            executor = LimoSpeechExecutor(instance, adapter_source=limo_adapter_source)
+            executor = LimoSpeechExecutor(instance, adapter_source=adapter_source)
             runtime.action_gateway.register_executor(
                 capability.id,
                 ExecutionMode.SHADOW,
-                LimoSpeechShadowExecutor(instance, adapter_source=limo_adapter_source),
+                LimoSpeechShadowExecutor(instance, adapter_source=adapter_source),
             )
             registered.append(f"{capability.id}:SHADOW")
         else:
@@ -2358,10 +2348,10 @@ def load_daemon_robot_pack(
     if preflight:
         status["preflight_calibration_digest"] = calibration_digest
     if manifest.observation is not None:
-        if limo_adapter_source is None:
+        if not any(capability.id.startswith("limo.") for capability in manifest.capabilities):
             raise RobotPackRuntimeError("Limo observation requires the locked Limo adapter")
         status["observation"] = _configure_limo_observation(
-            runtime, instance, manifest, limo_adapter_source
+            runtime, instance, manifest, adapter_source
         )
     runtime.robot_pack_capabilities = capabilities
     runtime.robot_pack_status = status

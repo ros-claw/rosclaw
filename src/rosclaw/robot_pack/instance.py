@@ -316,45 +316,40 @@ def _select_device(
 
 
 def resolve_adapter_binding(manifest: RobotPackManifest, home: Path) -> AdapterBinding:
-    patterns = [pattern.casefold() for pattern in manifest.adapter.server_name_patterns]
+    return resolve_adapter_source(manifest, home)[0]
+
+
+def resolve_adapter_source(
+    manifest: RobotPackManifest, home: Path
+) -> tuple[AdapterBinding, Path | None]:
+    """Return the binding and the worker root from the same checked record."""
+    component_id = manifest.adapter.component_id
+    unknown = AdapterBinding(component_id=component_id, status="unknown")
     try:
         records = InstalledRegistry(home=home).list()
     except Exception:
+        return unknown, None
+    candidates = [r for r in records if r.server_name == component_id]
+    if not candidates:
+        aliases = {pattern.casefold() for pattern in manifest.adapter.server_name_patterns}
+        candidates = [r for r in records if r.server_name.casefold() in aliases]
+    if not candidates:
+        return AdapterBinding(component_id=component_id, status="not_installed"), None
+    if len(candidates) != 1:
+        return unknown, None
+    record = candidates[0]
+    component = manifest.component(component_id)
+    if not _adapter_source_matches_lock(record, component.ref, component.version, home):
         return AdapterBinding(
-            component_id=manifest.adapter.component_id,
-            status="unknown",
-        )
-    candidates = [
-        record
-        for record in records
-        if record.server_name == manifest.adapter.component_id
-        or record.server_name.casefold() in patterns
-    ]
-    exact = [record for record in candidates if record.server_name == manifest.adapter.component_id]
-    if exact:
-        candidates = exact
-    if len(candidates) > 1:
-        return AdapterBinding(
-            component_id=manifest.adapter.component_id,
-            status="unknown",
-        )
-    for record in candidates:
-        component = manifest.component(manifest.adapter.component_id)
-        if not _adapter_source_matches_lock(record, component.ref, component.version, home):
-            return AdapterBinding(
-                component_id=manifest.adapter.component_id,
-                server_name=record.server_name,
-                status="version_mismatch",
-            )
-        return AdapterBinding(
-            component_id=manifest.adapter.component_id,
-            server_name=record.server_name,
-            status="installed" if record.status == "installed" else "unknown",
-        )
-    return AdapterBinding(
-        component_id=manifest.adapter.component_id,
-        status="not_installed",
+            component_id=component_id, server_name=record.server_name, status="version_mismatch"
+        ), None
+    installed = record.status == "installed"
+    binding = AdapterBinding(
+        component_id=component_id,
+        server_name=record.server_name,
+        status="installed" if installed else "unknown",
     )
+    return binding, Path(record.server_dir).expanduser() if installed else None
 
 
 def _adapter_source_matches_lock(
@@ -569,4 +564,5 @@ __all__ = [
     "configure_robot_instance",
     "load_robot_instance",
     "resolve_adapter_binding",
+    "resolve_adapter_source",
 ]
