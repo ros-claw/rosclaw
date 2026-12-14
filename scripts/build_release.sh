@@ -38,19 +38,18 @@ if [[ ! "$commit" =~ ^[0-9a-f]{40}$ ]]; then
 fi
 BUILD_SOURCE="$BUILD_DIR/source"
 mkdir "$BUILD_SOURCE"
+# Keep the Git and exported-source inputs aligned with Hatch's Core wheel.
+inputs=(src configs worker_plugins benchmarks plugins/rosclaw-harness pyproject.toml README.md LICENSE)
 if [[ "$git_root" == "$REPO_ROOT" ]]; then
   if [[ -n "$(git -C "$REPO_ROOT" status --porcelain --untracked-files=no)" ]]; then
     echo "Commit tracked changes before building a signed release bundle" >&2
     exit 2
   fi
-  git -C "$REPO_ROOT" archive "$commit" -- src configs worker_plugins benchmarks e-urdf-zoo/limo \
-    pyproject.toml README.md LICENSE | tar -x -C "$BUILD_SOURCE"
+  git -C "$REPO_ROOT" archive "$commit" -- "${inputs[@]}" ':(glob)e-urdf-zoo/*/*.yaml' |
+    tar -x -C "$BUILD_SOURCE"
 else
-  cp -a "$REPO_ROOT/src" "$REPO_ROOT/configs" "$REPO_ROOT/worker_plugins" \
-    "$REPO_ROOT/benchmarks" "$BUILD_SOURCE/"
-  mkdir "$BUILD_SOURCE/e-urdf-zoo"
-  cp -a "$REPO_ROOT/e-urdf-zoo/limo" "$BUILD_SOURCE/e-urdf-zoo/"
-  cp "$REPO_ROOT/pyproject.toml" "$REPO_ROOT/README.md" "$REPO_ROOT/LICENSE" "$BUILD_SOURCE/"
+  (cd "$REPO_ROOT" && tar -cf - "${inputs[@]}" e-urdf-zoo/*/*.yaml) |
+    tar -x -C "$BUILD_SOURCE"
 fi
 "$PYTHON" - "$BUILD_SOURCE/src/rosclaw/_build_stamp.json" "$commit" <<'PY'
 import json
@@ -92,11 +91,20 @@ import sys
 from importlib.metadata import distributions
 from pathlib import Path
 
+import rosclaw
 from rosclaw.version_diag import wheel_commit
 
 stage, version, arch, commit = Path(sys.argv[1]), *sys.argv[2:]
 if wheel_commit() != commit:
     raise SystemExit("Installed Core wheel does not match the release commit")
+package = Path(rosclaw.__file__).parent
+if not (package / "harness_data/skills/rosclaw-robot/SKILL.md").is_file():
+    raise SystemExit("Installed Core wheel is missing the robot skill")
+profiles = Path(stage).parent / "source/e-urdf-zoo"
+expected = {path.relative_to(profiles) for path in profiles.glob("*/*.yaml")}
+installed = package / "eurdf_zoo_data"
+if not expected or expected != {path.relative_to(installed) for path in installed.glob("*/*.yaml")}:
+    raise SystemExit("Installed Core wheel does not match the packaged Body profiles")
 components = sorted(
     (
         {"type": "library", "name": dist.metadata["Name"], "version": dist.version,
