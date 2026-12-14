@@ -25,7 +25,7 @@ from rosclaw.agent.tool_catalog import P0_AGENT_MCP_TOOLS
 from rosclaw.body.service import BodyInstanceService
 from rosclaw.daemon.client import DaemonClient, DaemonUnavailableError
 from rosclaw.daemon.permits import action_intent_hash
-from rosclaw.kernel import ActionEnvelope
+from rosclaw.kernel import ActionEnvelope, EvidenceLevel
 
 # Ensure the subprocess server imports the branch code, not an installed copy.
 _PROJECT_SRC = str(Path(__file__).resolve().parents[2] / "src")
@@ -126,6 +126,14 @@ async def test_harness_profile_advertises_only_robot_tools(tmp_path: Path) -> No
         assert memory_hint and "episode_search.final_state" in memory_hint and "ABSTAIN" in memory_hint
         action_hint = tools["request_action"].description
         assert action_hint and "SHADOW" in action_hint and "get_execution_receipt" in action_hint
+        for name in ("request_action", "request_guarded_action"):
+            inputs = tools[name].inputSchema["properties"]
+            assert inputs["required_evidence"]["enum"] == [level.value for level in EvidenceLevel]
+            assert inputs["required_evidence"]["default"] == "TASK_VERIFIED"
+            assert inputs["timeout_sec"]["exclusiveMinimum"] == 0
+            assert inputs["timeout_sec"]["maximum"] == 3600
+            assert inputs["wait_timeout_sec"]["minimum"] == 0
+            assert "receipt" in inputs["wait_timeout_sec"]["description"]
         schema = tools["query_memory"].inputSchema
         query = schema["properties"]["query"]
         if "$ref" in query:

@@ -30,6 +30,7 @@ from rosclaw.contracts.physical_memory import PhysicalMemoryQuery
 from rosclaw.contracts.verification import MAX_PREFLIGHT_CLAIMS, SignedVerificationEvidence
 from rosclaw.firstboot.workspace import get_rosclaw_home
 from rosclaw.interaction import ActionDisplay, InteractionClient, InteractionCoordinator
+from rosclaw.kernel.contracts import EvidenceLevel
 from rosclaw.mcp.adapters.runtime_client import RuntimeClient
 from rosclaw.mcp.schemas.common import MCPError, make_error, make_response
 
@@ -341,6 +342,31 @@ async def get_runtime_status() -> dict[str, Any]:
     return await _client().get_runtime_status()
 
 
+# Advertise the kernel contract without changing how existing callers receive
+# structured admission errors or how the runtime normalizes evidence levels.
+_RequiredEvidence = Annotated[
+    str,
+    Field(
+        description="Keep the default unless the task requires another evidence level.",
+        json_schema_extra={"enum": [level.value for level in EvidenceLevel]},
+    ),
+]
+_ActionTimeout = Annotated[
+    float,
+    Field(
+        description="Action verification budget in seconds. Independent of the response wait.",
+        json_schema_extra={"exclusiveMinimum": 0, "maximum": 3600},
+    ),
+]
+_ResponseWait = Annotated[
+    float,
+    Field(
+        description="Seconds to wait for a receipt. Zero returns a ticket without waiting.",
+        json_schema_extra={"minimum": 0},
+    ),
+]
+
+
 @_tool
 async def request_action(
     capability_id: str,
@@ -349,9 +375,9 @@ async def request_action(
     body_snapshot_hash: str = "",
     body_id: str | None = None,
     action_id: str | None = None,
-    required_evidence: str = "TASK_VERIFIED",
-    timeout_sec: float = 30.0,
-    wait_timeout_sec: float = 2.0,
+    required_evidence: _RequiredEvidence = "TASK_VERIFIED",
+    timeout_sec: _ActionTimeout = 30.0,
+    wait_timeout_sec: _ResponseWait = 2.0,
 ) -> dict[str, Any]:
     """Submit SHADOW work once. Use request_guarded_action for REAL execution.
 
@@ -394,9 +420,9 @@ async def request_guarded_action(
     body_id: str | None = None,
     action_id: str | None = None,
     deadline_at: str | None = None,
-    required_evidence: str = "TASK_VERIFIED",
-    timeout_sec: float = 30.0,
-    wait_timeout_sec: float = 2.0,
+    required_evidence: _RequiredEvidence = "TASK_VERIFIED",
+    timeout_sec: _ActionTimeout = 30.0,
+    wait_timeout_sec: _ResponseWait = 2.0,
     constraints: list[str] | None = None,
     verification: list[str] | None = None,
     abort: list[str] | None = None,
