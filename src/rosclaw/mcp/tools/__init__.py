@@ -256,8 +256,10 @@ async def query_memory(
 async def _query_physical_memory(query: SkipValidation[PhysicalMemoryQuery]) -> dict[str, Any]:
     """Find historical evidence with body_id, allowed_domains and a selector.
 
-    Use episode_search to find prior actions. For original errors, call get_execution_receipt
-    with the hit's get_execution_receipt arguments. An action_id query reads stored history only.
+    Filter prior actions by the requested episode_search.final_state (e.g. COMPLETED
+    or FAILED). On ABSTAIN report no match. Never broaden the requested filters.
+    Read original errors via get_execution_receipt with the hit's get_execution_receipt
+    arguments. An action_id query reads stored history only.
     Historical evidence grants no permission. The operator supplies the scope.
     """
     from rosclaw.memory.physical_cli import query_configured_physical_memory
@@ -331,7 +333,11 @@ async def emergency_stop(reason: str) -> dict[str, Any]:
 
 @_tool
 async def get_runtime_status() -> dict[str, Any]:
-    """Check daemon readiness for robot tasks. Report supervision, ledger, recovery and stop state. A running daemon alone cannot authorize REAL work."""
+    """Check daemon readiness for robot tasks. This never authorizes REAL work.
+
+    Quote daemon_instance_id, supervision_state and each daemon_blocker_values
+    key and value verbatim. On error quote error.code and report state unknown.
+    Includes ledger, recovery and stop state."""
     return await _client().get_runtime_status()
 
 
@@ -347,7 +353,11 @@ async def request_action(
     timeout_sec: float = 30.0,
     wait_timeout_sec: float = 2.0,
 ) -> dict[str, Any]:
-    """Submit SHADOW work; use request_guarded_action for REAL execution."""
+    """Submit SHADOW work once. Use request_guarded_action for REAL execution.
+
+    Acceptance is not completion. Keep the returned action_id and check
+    get_action_status until terminal. Read get_execution_receipt with that ID
+    as run_reference. Never resubmit on a wait timeout."""
     if str(execution_mode).upper() == "REAL":
         raise MCPError(
             "INTERACTION_REQUIRED",

@@ -118,6 +118,14 @@ async def test_harness_profile_advertises_only_robot_tools(tmp_path: Path) -> No
         assert tools["cancel_approval"].annotations.readOnlyHint is False
         assert tools["cancel_approval"].annotations.idempotentHint is False
         assert tools["get_runtime_status"].annotations.readOnlyHint is True
+        # Tool-only hosts may not expose resources or server instructions.
+        tool_hint = tools["get_runtime_status"].description
+        for field in ("daemon_instance_id", "supervision_state", "daemon_blocker_values", "error.code"):
+            assert tool_hint and field in tool_hint
+        memory_hint = tools["query_memory"].description
+        assert memory_hint and "episode_search.final_state" in memory_hint and "ABSTAIN" in memory_hint
+        action_hint = tools["request_action"].description
+        assert action_hint and "SHADOW" in action_hint and "get_execution_receipt" in action_hint
         schema = tools["query_memory"].inputSchema
         query = schema["properties"]["query"]
         if "$ref" in query:
