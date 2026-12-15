@@ -18,6 +18,7 @@ from rosclaw.daemon.client import (
     DaemonClientError,
     get_daemon_socket_path,
 )
+from rosclaw.daemon.protocol import CAPABILITY_STATUS_FILTERS
 
 
 def build_daemon_runtime(robot_id: str) -> Any:
@@ -211,7 +212,7 @@ def _build_client_parser() -> argparse.ArgumentParser:
 
     inventory = subparsers.add_parser("inventory", help="Read the daemon Body capability catalog")
     inventory.add_argument(
-        "--status", choices=("all", "enabled", "degraded", "disabled", "forbidden"), default="all"
+        "--status", choices=CAPABILITY_STATUS_FILTERS, default="all"
     )
     _add_client_arguments(inventory)
     inventory.set_defaults(daemon_handler=_cmd_inventory)

@@ -32,7 +32,11 @@ from rosclaw.daemon.ledger import (
 )
 from rosclaw.daemon.operator_registry import OperatorRegistry, RegistryError
 from rosclaw.daemon.permits import ExecutionPermit, PermitAuthority, action_intent_hash
-from rosclaw.daemon.protocol import DAEMON_PROTOCOL_VERSION, PeerCredentials
+from rosclaw.daemon.protocol import (
+    CAPABILITY_STATUS_FILTERS,
+    DAEMON_PROTOCOL_VERSION,
+    PeerCredentials,
+)
 from rosclaw.daemon.session_manager import (
     AgentSession,
     SessionError,
@@ -227,14 +231,11 @@ class DaemonControlPlane:
 
     def get_capability_inventory(self, status: str, peer: PeerCredentials) -> dict[str, Any]:
         """List the verified Body contract, actual registrations, and cached observation."""
-        if not isinstance(status, str) or status.lower() not in {
-            "all",
-            "enabled",
-            "degraded",
-            "disabled",
-            "forbidden",
-        }:
-            raise ControlPlaneError("INVALID_PARAMS", "Unknown capability status filter")
+        if not isinstance(status, str) or status.lower() not in CAPABILITY_STATUS_FILTERS:
+            raise ControlPlaneError(
+                "INVALID_PARAMS",
+                f"Unknown capability status filter. Choose one of {', '.join(CAPABILITY_STATUS_FILTERS)}",
+            )
         status = status.lower()
         self._require_running()
         pack = getattr(self.runtime, "robot_pack_status", None) or {}

@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from typing import Any
 
 DAEMON_PROTOCOL_VERSION = "rosclaw.daemon.v1"
+CAPABILITY_STATUS_FILTERS = ("all", "enabled", "degraded", "disabled", "forbidden")
 MAX_FRAME_BYTES = 1024 * 1024
 MAX_REQUEST_ID_LENGTH = 128
 MAX_METHOD_LENGTH = 96

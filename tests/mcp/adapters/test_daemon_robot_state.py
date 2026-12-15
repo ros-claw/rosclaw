@@ -112,6 +112,7 @@ async def test_harness_inventory_tracks_daemon_and_rejects_caller_configuration(
     with pytest.raises(MCPError) as error:
         await client.list_body_capabilities(status="unsupported")
     assert error.value.code == "INVALID_PARAMS"
+    assert "enabled" in str(error.value) and "forbidden" in str(error.value)
     assert rpc.get_runtime_status()["queue"]["RUNNING"] == 0
     executor.assert_not_called()
 

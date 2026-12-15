@@ -28,6 +28,7 @@ from rosclaw.agent.tool_catalog import (
 )
 from rosclaw.contracts.physical_memory import PhysicalMemoryQuery
 from rosclaw.contracts.verification import MAX_PREFLIGHT_CLAIMS, SignedVerificationEvidence
+from rosclaw.daemon.protocol import CAPABILITY_STATUS_FILTERS
 from rosclaw.firstboot.workspace import get_rosclaw_home
 from rosclaw.interaction import ActionDisplay, InteractionClient, InteractionCoordinator
 from rosclaw.kernel.contracts import EvidenceLevel
@@ -520,8 +521,10 @@ async def get_body_state(include_runtime: bool = True) -> dict[str, Any]:
 
 
 @_tool
-async def list_body_capabilities(status: str = "all") -> dict[str, Any]:
-    """List capabilities grouped by status."""
+async def list_body_capabilities(
+    status: Annotated[str, Field(json_schema_extra={"enum": list(CAPABILITY_STATUS_FILTERS)})] = "all",
+) -> dict[str, Any]:
+    """List capabilities. Omit status for discovery. An enabled capability still needs a readiness check."""
     return await _client().list_body_capabilities(status=status)
 
 
