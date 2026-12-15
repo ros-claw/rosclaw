@@ -18,6 +18,7 @@ from rosclaw.mcp.tools import (
     get_approval_status,
     get_runtime_status,
     request_action,
+    request_guarded_action,
     set_client,
 )
 
@@ -173,3 +174,25 @@ async def test_approval_status_and_cancel_never_expose_operator_material() -> No
     assert cancelled["proposal"]["state"] == "CANCELLED"
     assert cancelled["command_dispatched"] is False
     assert cancelled["permit_exposed"] is False
+
+
+@pytest.mark.parametrize("guarded", [False, True])
+@pytest.mark.parametrize(
+    "field,value",
+    [("timeout_sec", 0), ("timeout_sec", 3601), ("wait_timeout_sec", -1),
+     ("wait_timeout_sec", float("nan")), ("wait_timeout_sec", float("inf"))],
+)
+async def test_invalid_time_budgets_fail_before_admission(_daemon_client, guarded, field, value):
+    args = {"capability_id": "fixture.check", "arguments": {}, "body_snapshot_hash": "fixture"}
+    args[field] = value
+    if guarded:
+        raw = await request_guarded_action(
+            ctx=None, title="Fixture", summary="Fixture", physical_effects=["none"], **args
+        )
+    else:
+        raw = await request_action(**args)
+    error = json.loads(raw)["error"]
+    assert error["code"] == "INVALID_ARGUMENT"
+    assert field in error["message"]
+    assert _daemon_client.created_sessions == []
+    assert _daemon_client.action is None

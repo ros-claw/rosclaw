@@ -32,7 +32,7 @@ from rosclaw.daemon.protocol import CAPABILITY_STATUS_FILTERS
 from rosclaw.firstboot.workspace import get_rosclaw_home
 from rosclaw.interaction import ActionDisplay, InteractionClient, InteractionCoordinator
 from rosclaw.kernel.contracts import EvidenceLevel
-from rosclaw.mcp.adapters.runtime_client import RuntimeClient
+from rosclaw.mcp.adapters.runtime_client import RuntimeClient, validate_response_wait
 from rosclaw.mcp.schemas.common import MCPError, make_error, make_response
 
 ToolFunc = Callable[..., Any]
@@ -364,14 +364,14 @@ _RequiredEvidence = Annotated[
 _ActionTimeout = Annotated[
     float,
     Field(
-        description="Action verification budget in seconds. Independent of the response wait.",
+        description="Positive verification budget. Omit for the 30 second default, even when wait_timeout_sec is zero.",
         json_schema_extra={"exclusiveMinimum": 0, "maximum": 3600},
     ),
 ]
 _ResponseWait = Annotated[
     float,
     Field(
-        description="Seconds to wait for a receipt. Zero returns a ticket without waiting.",
+        description="Seconds to wait for a receipt. Use zero here alone for a ticket. Never copy zero to timeout_sec.",
         json_schema_extra={"minimum": 0},
     ),
 ]
@@ -446,6 +446,7 @@ async def request_guarded_action(
 ) -> dict[str, Any]:
     """Confirm and submit one exact REAL action, including any Pack-required evidence."""
 
+    validate_response_wait(wait_timeout_sec)
     display = ActionDisplay(
         title=title,
         summary=summary,

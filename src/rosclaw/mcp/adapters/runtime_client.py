@@ -11,6 +11,7 @@ import uuid
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from math import isfinite
 from pathlib import Path
 from threading import BoundedSemaphore
 from typing import TYPE_CHECKING, Any, NoReturn
@@ -45,6 +46,20 @@ class _ActionSupervision:
     task: asyncio.Task[None]
     session_id: str
     creation_id: str | None
+
+
+def validate_response_wait(seconds: float) -> None:
+    """Reject invalid waits before opening a session or requesting approval."""
+    if (
+        isinstance(seconds, bool)
+        or not isinstance(seconds, (int, float))
+        or seconds < 0
+        or (isinstance(seconds, float) and not isfinite(seconds))
+    ):
+        raise MCPError(
+            "INVALID_ARGUMENT",
+            "wait_timeout_sec must be finite and nonnegative. Use zero for an immediate ticket.",
+        )
 
 
 class RuntimeClient:
@@ -767,6 +782,7 @@ class RuntimeClient:
     ) -> dict[str, Any]:
         """Submit a structured action request; only rosclawd can authorize REAL."""
 
+        validate_response_wait(wait_timeout_sec)
         action, mode = self._build_action(
             capability_id=capability_id,
             arguments=arguments,
@@ -1081,6 +1097,7 @@ class RuntimeClient:
         internally and atomically.
         """
 
+        validate_response_wait(wait_timeout_sec)
         action = prepared.action
         expected_hash = prepared.approval_request.get("action_intent_hash")
         supplied_hash = confirmation.get("action_intent_hash")
@@ -1417,6 +1434,17 @@ class RuntimeClient:
                 f"Unsupported evidence level {required_evidence!r}.",
             ) from exc
 
+        try:
+            policy = VerificationPolicy(
+                required_evidence=evidence, timeout_sec=timeout_sec, fail_closed=True
+            )
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise MCPError(
+                "INVALID_ARGUMENT",
+                "timeout_sec must be finite, greater than 0 and at most 3600. "
+                "For an immediate ticket set only wait_timeout_sec to 0.",
+            ) from exc
+
         resolved_action_id = action_id or f"action_{uuid.uuid4().hex}"
         default_session_id = resolved_action_id
         action_kwargs: dict[str, Any] = {
@@ -1435,11 +1463,7 @@ class RuntimeClient:
                 approval_id=approval_id,
                 scopes=[],
             ),
-            "verification_policy": VerificationPolicy(
-                required_evidence=evidence,
-                timeout_sec=timeout_sec,
-                fail_closed=True,
-            ),
+            "verification_policy": policy,
             "verification_evidence": [] if verification_evidence is None else verification_evidence,
         }
         if deadline_at is not None:
