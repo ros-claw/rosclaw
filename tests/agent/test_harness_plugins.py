@@ -82,6 +82,8 @@ def test_installed_command_pins_environment_and_only_writes_requested_guide(tmp_
         assert server["args"][:2] == ["-m", "rosclaw.entrypoint"]
         assert list(project.iterdir()) == [notes]
         assert notes.read_text().startswith("Keep this.\n")
+        for field in ("request_action", "TASK_VERIFIED", "get_action_status", "request_guarded_action"):
+            assert field in notes.read_text()
         assert notes.read_text().count("rosclaw://daemon/status") == 1
         assert notes.read_text().count("rosclaw://history/{body_id}/{domain}/{final_state}") == 1
         for uri in ("daemon/status", "history/{body_id}/{domain}/{final_state}"):
@@ -141,3 +143,21 @@ def test_codex_forwards_memory_configuration_by_name_only(tmp_path, monkeypatch)
     assert "fixture-do-not-persist" not in config
     for path in tmp_path.rglob("*.json"):
         assert "fixture-do-not-persist" not in path.read_text()
+
+
+def test_codex_startup_barrier_is_explicit_and_codex_only(tmp_path):
+    from rosclaw import entrypoint
+
+    for required in (False, True):
+        output = tmp_path / str(required)
+        args = ["agent", "plugins", str(output)]
+        if required:
+            args.append("--require-codex-mcp")
+        assert entrypoint._dispatch(args) == 0
+        for host in ("codex", "claude"):
+            path = output / host / "rosclaw-harness" / ".mcp.json"
+            server = json.loads(path.read_text())["mcpServers"]["rosclaw"]
+            if required and host == "codex":
+                assert server["required"] is True
+            else:
+                assert "required" not in server

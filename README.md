@@ -77,7 +77,9 @@ python -m pip install . ./packages/rosclaw-sandbox-mujoco
 
 For **Codex and Claude Code**, run `rosclaw agent plugins dist/host-plugins --project-root .`
 from your project with Core 1.5 installed. This builds both [host plugins](plugins/rosclaw-harness/README.md)
-and adds read-only status and history guidance to `AGENTS.md`. Omit `--project-root .` to skip editing it.
+and adds status, history and action guidance to `AGENTS.md`. Omit `--project-root .` to skip editing it.
+For a dedicated Codex environment, add `--require-codex-mcp` to wait for tools on the first turn.
+With this option, a failed MCP startup blocks the Codex session.
 Use one integration per project. [Project-scoped setup](QUICKSTART.md#path-b-agent-integration) also supports other hosts.
 Run the independent simulation demo with `rosclaw demo run ur5e-reach`.
 For **Limo**, see the [Robot Pack guide](docs/ROBOT_PACKS.md).

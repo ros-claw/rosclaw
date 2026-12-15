@@ -381,9 +381,11 @@ async def request_action(
 ) -> dict[str, Any]:
     """Submit SHADOW work once. Use request_guarded_action for REAL execution.
 
-    Acceptance is not completion. Keep the returned action_id and check
-    get_action_status until terminal. Read get_execution_receipt with that ID
-    as run_reference. Never resubmit on a wait timeout."""
+    Keep TASK_VERIFIED unless explicitly instructed otherwise. Never invent a body hash.
+    Acceptance is not completion. Use get_action_status with the returned action_id.
+    At FINISHED or CANCELLED stop polling and read receipt.final_state and errors[].code.
+    If needed, call get_execution_receipt with that ID as run_reference.
+    Never resubmit on a wait timeout."""
     if str(execution_mode).upper() == "REAL":
         raise MCPError(
             "INTERACTION_REQUIRED",
@@ -467,7 +469,9 @@ async def request_guarded_action(
 
 @_tool
 async def get_action_status(action_id: str) -> dict[str, Any]:
-    """Read daemon queue state and any terminal ExecutionReceipt."""
+    """Read daemon queue state and any terminal ExecutionReceipt.
+
+    FINISHED or CANCELLED ends polling. Use receipt.final_state for the outcome, including failures."""
     return await _client().get_action_status(action_id)
 
 

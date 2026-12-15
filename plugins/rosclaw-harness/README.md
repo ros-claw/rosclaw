@@ -13,7 +13,7 @@ rosclaw agent plugins dist/host-plugins --project-root .
 
 Both packages pin the Python interpreter used by this command. Keep the
 environment available. Regenerate the packages if you move the environment.
-The optional `--project-root .` adds read-only status and history guidance to
+The optional `--project-root .` adds status, history and action guidance to
 `AGENTS.md` and preserves the surrounding text. Omit it to leave the project's
 instructions untouched. This command leaves host trust and MCP registration
 to the host. Choose either the plugin or `rosclaw agent install` per project
@@ -23,6 +23,13 @@ Pass `--daemon-socket` for a non-default daemon socket and `--workspace` for a
 non-default `ROSCLAW_HOME`.
 
 ## Codex CLI
+
+For a dedicated robot workspace, add `--require-codex-mcp` to the generation
+command above. Codex then waits for ROSClaw tools before the first turn, even
+on a cold Python installation. If the interpreter disappears or the MCP
+server fails to initialize, Codex cannot start a session with that plugin
+enabled. Keep the default optional startup on shared hosts. A disconnected
+robot daemon still allows MCP startup and read-only diagnostics.
 
 ```sh
 codex plugin marketplace add "$PWD/dist/host-plugins/codex"

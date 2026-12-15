@@ -126,6 +126,7 @@ async def test_harness_profile_advertises_only_robot_tools(tmp_path: Path) -> No
         assert memory_hint and "episode_search.final_state" in memory_hint and "ABSTAIN" in memory_hint
         action_hint = tools["request_action"].description
         assert action_hint and "SHADOW" in action_hint and "get_execution_receipt" in action_hint
+        assert "TASK_VERIFIED" in action_hint and "FINISHED" in action_hint and "CANCELLED" in action_hint
         for name in ("request_action", "request_guarded_action"):
             inputs = tools[name].inputSchema["properties"]
             assert inputs["required_evidence"]["enum"] == [level.value for level in EvidenceLevel]

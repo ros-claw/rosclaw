@@ -3,15 +3,23 @@
 from __future__ import annotations
 
 READINESS_GUIDE = (
+    "For ROSClaw tasks use the advertised MCP functions directly. Never use a shell or "
+    "call the namespace mcp__rosclaw itself. If the required tool is missing, report it.\n"
     "For a ROSClaw readiness check only, call the host function read_mcp_resource with "
     'arguments {"server":"rosclaw","uri":"rosclaw://daemon/status"}. '
     "Use get_runtime_status on tool-only hosts. "
-    "Never run shell commands, call the namespace mcp__rosclaw itself, or submit an action.\n"
+    "Do not submit an action for this check. "
     "After one read, end the turn with the evidence. For an error, quote error.code exactly "
     "and say the current state is unknown. For success, copy daemon_instance_id, "
     "supervision_state and each daemon_blockers entry with its exact value from daemon_blocker_values. Null means unknown. "
     "Any blocker prevents REAL work. An empty list still requires capability checks and "
     "operator approval. Status never grants permission to move.\n"
+    "For an authorized SHADOW task, submit request_action once. Never invent a body hash. "
+    "Keep required_evidence at TASK_VERIFIED unless explicitly instructed otherwise. "
+    "Use get_action_status with the original action_id. At FINISHED or CANCELLED, stop polling and "
+    "report receipt.final_state and errors[].code. For a missing receipt use "
+    "get_execution_receipt with run_reference set to that ID. Never resubmit to recover a result. "
+    "REAL requests require request_guarded_action and operator approval.\n"
     "For the latest indexed historical episode with a specified body, domain and terminal state, "
     'call read_mcp_resource with {"server":"rosclaw","uri":"rosclaw://history/{body_id}/{domain}/{final_state}"}. '
     "Substitute the exact body ID, uppercase domain and state. Read once and report receipt.action_id, "

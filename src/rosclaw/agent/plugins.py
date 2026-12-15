@@ -38,6 +38,7 @@ def build_harness_plugins(
     version: str,
     *,
     module: bool = False,
+    require_codex_mcp: bool = False,
     daemon_socket: Path | None = None,
     workspace: Path | None = None,
 ) -> tuple[Path, Path]:
@@ -84,6 +85,8 @@ def build_harness_plugins(
         }
         if client == "codex":
             server["env_vars"] = MEMORY_ENV_VARS
+            if require_codex_mcp:
+                server["required"] = True
         configuration = {"mcpServers": {"rosclaw": server}}
         _write_json(plugin, ".mcp.json", configuration)
         if client == "codex":
@@ -120,7 +123,12 @@ def configure_plugins_parser(parser: argparse.ArgumentParser, *, checkout: bool 
     else:
         parser.set_defaults(executable=sys.executable, module=True)
     parser.add_argument(
-        "--project-root", type=Path, help="Add readiness and history instructions to this project's AGENTS.md"
+        "--require-codex-mcp",
+        action="store_true",
+        help="Make Codex wait for ROSClaw tools and fail startup if MCP cannot initialize",
+    )
+    parser.add_argument(
+        "--project-root", type=Path, help="Add ROSClaw task instructions to this project's AGENTS.md"
     )
     parser.add_argument(
         "--daemon-socket", type=Path, help="Use a non-default local rosclawd socket"
@@ -153,6 +161,7 @@ def run_plugins(args: argparse.Namespace) -> int:
             args.executable,
             __version__,
             module=args.module,
+            require_codex_mcp=args.require_codex_mcp,
             daemon_socket=args.daemon_socket,
             workspace=args.workspace,
         )

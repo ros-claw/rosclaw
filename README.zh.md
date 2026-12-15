@@ -72,7 +72,9 @@ python -m pip install . ./packages/rosclaw-sandbox-mujoco
 
 安装 Core 1.5 后，在自己的项目中运行 `rosclaw agent plugins dist/host-plugins --project-root .`，
 即可生成 [Codex 和 Claude Code 插件](plugins/rosclaw-harness/README.md)，并向 `AGENTS.md`
-加入只读状态和历史回执查询指引。省略 `--project-root .` 可保持项目说明原样。每个项目选择一种接入方式，
+加入状态、历史回执和动作操作指引。省略 `--project-root .` 可保持项目说明原样。
+在机器人专用的 Codex 环境中，可加 `--require-codex-mcp` 让首轮等待工具就绪。
+启用后，MCP 启动失败会阻止 Codex 会话启动。每个项目选择一种接入方式，
 避免重复注册 MCP 服务。其他宿主可参考[项目级集成](QUICKSTART.md#path-b-agent-integration)。
 独立仿真示例使用 `rosclaw demo run ur5e-reach`。
 **Limo** 的配置与验收边界见 [Robot Pack 指南](docs/ROBOT_PACKS.md)。

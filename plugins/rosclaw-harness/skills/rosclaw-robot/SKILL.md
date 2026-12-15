@@ -1,6 +1,6 @@
 ---
 name: rosclaw-robot
-description: Check ROSClaw runtime readiness by reading the MCP resource rosclaw://daemon/status on server rosclaw. Observe robots, request and cancel tasks, and verify or recover action results.
+description: Check ROSClaw runtime readiness by reading the MCP resource rosclaw://daemon/status on server rosclaw. Use MCP tools directly. For authorized SHADOW work call request_action once, then get_action_status with the same ID. For REAL use request_guarded_action. Cancel tasks or verify results.
 ---
 
 ## Start with observations
