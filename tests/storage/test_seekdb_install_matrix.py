@@ -142,3 +142,16 @@ def test_full_regression_prepares_pinned_model_before_embedded_tests():
     steps = workflow["jobs"]["full-regression"]["steps"]
     serial = next(i for i, step in enumerate(steps) if step.get("id") == "serial")
     assert any(".github/fixtures/prepare-minilm.sh" in s.get("run", "") for s in steps[:serial])
+
+
+def test_flywheel_and_core_use_ubuntu_archives_for_osmesa():
+    import yaml
+
+    for name in ("ci.yml", "data-flywheel-gate.yml"):
+        jobs = yaml.safe_load((REPO_ROOT / ".github/workflows" / name).read_text())["jobs"]
+        installs = [
+            step["run"] for job in jobs.values() for step in job.get("steps", [])
+            if "libosmesa6" in step.get("run", "")
+        ]
+        assert installs
+        assert all("scripts/ci/install_ubuntu_packages.sh libosmesa6 xvfb" in s for s in installs)
