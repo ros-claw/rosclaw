@@ -20,6 +20,7 @@ from rosclaw.body.registry import BodyRegistryManager
 from rosclaw.body.resolver import BodyResolver
 from rosclaw.daemon.client import DaemonClient, DaemonClientError, DaemonRequestError
 from rosclaw.firstboot.workspace import get_rosclaw_home
+from rosclaw.kernel.contracts import action_intent_hash, pack_action_blocker
 from rosclaw.mcp.adapters.memory_client import MemoryClient
 from rosclaw.mcp.adapters.practice_client import PracticeClient
 from rosclaw.mcp.adapters.safety_client import SafetyClient
@@ -1046,8 +1047,6 @@ class RuntimeClient:
     ) -> PreparedOperatorAction:
         """Prepare one exact REAL proposal without issuing a permit or dispatching it."""
 
-        from rosclaw.daemon.permits import action_intent_hash
-
         action, _mode = self._build_action(
             capability_id=capability_id,
             arguments=arguments,
@@ -1084,7 +1083,6 @@ class RuntimeClient:
         """Avoid asking for approval when the configured Pack already excludes the action."""
         if self._tool_profile != "harness":
             return
-        from rosclaw.daemon.permits import pack_action_blocker
 
         inventory = await self.list_body_capabilities()
         body = inventory["body"]
@@ -1361,8 +1359,6 @@ class RuntimeClient:
         ttl_sec: float = 60.0,
     ) -> dict[str, Any]:
         """Create a pending exact action for a separate trusted Operator Broker."""
-
-        from rosclaw.daemon.permits import action_intent_hash
 
         expected_hash = prepared.approval_request.get("action_intent_hash")
         if action_intent_hash(prepared.action) != expected_hash:

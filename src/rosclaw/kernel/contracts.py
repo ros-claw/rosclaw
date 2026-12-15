@@ -7,6 +7,8 @@ CLI, MCP, ROS, and vendor adapters can share the same semantics.
 
 from __future__ import annotations
 
+import hashlib
+import json
 import uuid
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
@@ -607,7 +609,47 @@ class EmergencyStopReceipt:
         }
 
 
+def pack_action_blocker(
+    action: ActionEnvelope,
+    body: dict[str, Any],
+    capabilities: dict[str, Any],
+) -> tuple[str, str] | None:
+    """Use the same static Pack exclusions before display and daemon admission."""
+    if action.body_id != body.get("instance_id"):
+        return "ROBOT_PACK_BODY_MISMATCH", "Action Body does not match the configured instance"
+    if action.body_snapshot_hash != body.get("body_snapshot_hash"):
+        return "ROBOT_PACK_BODY_SNAPSHOT_MISMATCH", "Action Body snapshot is stale"
+    descriptor = capabilities.get(action.capability_id, {})
+    mode = action.execution_mode.value
+    reason = descriptor.get("unavailable_modes", {}).get(mode)
+    if reason:
+        return reason["code"], reason["message"]
+    if mode not in descriptor.get("supported_modes", ()):
+        return "ROBOT_PACK_CAPABILITY_MISMATCH", "Pack does not support this capability and mode"
+    return None
+
+
+def action_intent_hash(action: ActionEnvelope) -> str:
+    """Hash the physical intent and constraints, excluding caller approval claims."""
+
+    intent = action.physical_intent()
+    if action.verification_evidence:
+        intent["verification_evidence"] = [
+            proof.model_dump() for proof in action.verification_evidence
+        ]
+    encoded = json.dumps(
+        intent,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+        allow_nan=False,
+    ).encode("utf-8")
+    return f"sha256:{hashlib.sha256(encoded).hexdigest()}"
+
+
 __all__ = [
+    "action_intent_hash",
+    "pack_action_blocker",
     "ACTION_SCHEMA_VERSION",
     "RECEIPT_SCHEMA_VERSION",
     "ActionEnvelope",

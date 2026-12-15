@@ -13,6 +13,7 @@ from math import isfinite
 from typing import TYPE_CHECKING, Any
 
 from rosclaw.kernel import ActionEnvelope, AuthorizationContext, ExecutionMode
+from rosclaw.kernel.contracts import action_intent_hash
 from rosclaw.operator.protocol import OperatorProposal, ProposalState
 
 if TYPE_CHECKING:
@@ -85,7 +86,7 @@ class OperatorProposalStore:
             existing_request = self._action_requests.get(normalized_action.action_id)
             if existing_request is not None:
                 existing = self._proposals[existing_request]
-                if existing.action_intent_hash != _action_intent_hash(normalized_action):
+                if existing.action_intent_hash != action_intent_hash(normalized_action):
                     raise OperatorProposalError(
                         "PROPOSAL_ACTION_ID_CONFLICT",
                         "action_id is already bound to a different operator proposal",
@@ -107,7 +108,7 @@ class OperatorProposalStore:
             proposal = OperatorProposal(
                 request_id=request_id,
                 action=normalized_action,
-                action_intent_hash=_action_intent_hash(normalized_action),
+                action_intent_hash=action_intent_hash(normalized_action),
                 display=normalized_display,
                 origin_peer=origin_peer,
                 created_at=current,
@@ -298,14 +299,6 @@ class OperatorProposalStore:
 
 def _iso(value: datetime) -> str:
     return value.astimezone(UTC).isoformat().replace("+00:00", "Z")
-
-
-def _action_intent_hash(action: ActionEnvelope) -> str:
-    # Lazy import keeps the transport-neutral operator contracts independent
-    # from rosclaw.daemon's eager package exports during CLI startup.
-    from rosclaw.daemon.permits import action_intent_hash
-
-    return action_intent_hash(action)
 
 
 __all__ = [

@@ -34,8 +34,6 @@ from rosclaw.daemon.operator_registry import OperatorRegistry, RegistryError
 from rosclaw.daemon.permits import (
     ExecutionPermit,
     PermitAuthority,
-    action_intent_hash,
-    pack_action_blocker,
 )
 from rosclaw.daemon.protocol import (
     CAPABILITY_STATUS_FILTERS,
@@ -58,7 +56,12 @@ from rosclaw.kernel import (
     ExecutionMode,
     OrphanPolicy,
 )
-from rosclaw.kernel.contracts import TERMINAL_ACTION_STATES, utc_now
+from rosclaw.kernel.contracts import (
+    TERMINAL_ACTION_STATES,
+    action_intent_hash,
+    pack_action_blocker,
+    utc_now,
+)
 from rosclaw.operator import (
     OperatorDecision,
     OperatorProposal,

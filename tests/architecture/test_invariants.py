@@ -16,7 +16,7 @@ import pytest
 
 SRC = Path(__file__).resolve().parents[2] / "src" / "rosclaw"
 
-COGNITIVE_PACKAGES = ["contracts", "team", "operator", "console"]
+COGNITIVE_PACKAGES = ["contracts", "team", "operator", "console", "mcp/adapters"]
 
 # Imports the cognitive plane must never make (ADR-0001 §3).
 # NOTE: ``rosclaw.daemon.client`` / ``rosclaw.daemon.protocol`` are the
