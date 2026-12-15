@@ -23,8 +23,8 @@ from typing import Any
 
 from rosclaw.embedding.errors import EmbeddingUnavailableError
 from rosclaw.embedding.protocol import EmbeddingProfile, EmbeddingProvider
+from rosclaw.storage.seekdb_native import REGISTRY_TABLE
 
-REGISTRY_TABLE = "projection_registry"
 _REGISTRY_LIMIT = 10_000
 _POINTER_KIND = "active_pointer"
 logger = logging.getLogger("rosclaw.storage.versioned_collections")

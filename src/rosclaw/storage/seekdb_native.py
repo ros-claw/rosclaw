@@ -40,6 +40,8 @@ SeekDBClient = StructuredStore
 
 logger = logging.getLogger("rosclaw.storage.seekdb_native")
 
+# Build records, active pointers and watermarks are metadata, never search documents.
+REGISTRY_TABLE = "projection_registry"
 _EMBEDDED_PATH_LOCK = Lock()
 _EMBEDDED_PROCESS_TARGET: tuple[str, str] | None = None
 
@@ -420,39 +422,27 @@ class SeekDBRetrievalStore(StructuredStore):
     # CRUD
     # ------------------------------------------------------------------
 
-    def insert(self, table: str, record: dict) -> str:
-        collection = self._collection(table)
-        record_id = str(record.get("id") or record.get("memory_id") or "")
-        if not record_id:
-            import uuid
-
-            record_id = str(uuid.uuid4())
-            record = {**record, "id": record_id}
-        collection.upsert(
-            ids=[record_id],
-            documents=[self._document_text(record)],
-            metadatas=[self._metadata(record)],
-        )
-        return record_id
-
-    def insert_many(self, table: str, records: list[dict]) -> int:
-        """Batch upsert, then one index refresh (vector visibility is
-        eventually consistent; refreshing per record is prohibitively slow)."""
-        if not records:
-            return 0
-        collection = self._collection(table)
-        ids = []
-        documents = []
-        metadatas = []
+    def _upsert(self, table: str, records: list[dict]) -> list[str]:
         import uuid
 
-        for record in records:
-            record_id = str(record.get("id") or record.get("memory_id") or uuid.uuid4())
-            ids.append(record_id)
-            documents.append(self._document_text(record))
-            metadatas.append(self._metadata(record))
-        collection.upsert(ids=ids, documents=documents, metadatas=metadatas)
-        self.refresh_index(table)
+        ids = [str(row.get("id") or row.get("memory_id") or uuid.uuid4()) for row in records]
+        metadata = [self._metadata(row) for row in records]
+        # pyseekdb automatically embeds any supplied documents. The registry
+        # must work offline, including during a missing-provider fallback.
+        documents = None if table == REGISTRY_TABLE else [self._document_text(r) for r in records]
+        self._collection(table).upsert(ids=ids, metadatas=metadata, documents=documents)
+        return ids
+
+    def insert(self, table: str, record: dict) -> str:
+        return self._upsert(table, [record])[0]
+
+    def insert_many(self, table: str, records: list[dict]) -> int:
+        """Batch upsert and refresh only searchable collections."""
+        if not records:
+            return 0
+        ids = self._upsert(table, records)
+        if table != REGISTRY_TABLE:
+            self.refresh_index(table)
         return len(ids)
 
     def refresh_index(self, table: str, *, strict: bool = True) -> None:
@@ -523,7 +513,7 @@ class SeekDBRetrievalStore(StructuredStore):
             return False
         metadata = dict((existing.get("metadatas") or [{}])[0] or {})
         metadata.update(self._metadata(updates))
-        document = updates and self._document_text({**metadata, **updates})
+        document = table != REGISTRY_TABLE and updates and self._document_text({**metadata, **updates})
         collection.update(
             ids=[record_id],
             documents=[document] if document else None,

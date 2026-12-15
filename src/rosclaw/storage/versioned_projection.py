@@ -43,12 +43,12 @@ from rosclaw.memory.runtime_retrieval.provider_resolver import (
     ProviderUnavailableError,
 )
 from rosclaw.storage.outbox import _canonical_sha256
+from rosclaw.storage.seekdb_native import REGISTRY_TABLE
 
 logger = logging.getLogger("rosclaw.storage.versioned_projection")
 
 WATERMARK_KIND = "projection_watermark"
 ACTIVE_PROJECTION_TARGET = "active_projection"
-_REGISTRY_TABLE = "projection_registry"
 
 # One process-level resolver for all default projections: without it every
 # memory write rebuilt the provider (full model load per write — verified
@@ -75,7 +75,7 @@ def _watermark_id(logical_name: str) -> str:
 def read_watermark(store: Any, logical_name: str) -> dict[str, Any] | None:
     """Last projection watermark for the logical collection, if any."""
     rows = store.query(
-        _REGISTRY_TABLE,
+        REGISTRY_TABLE,
         filters={"id": _watermark_id(logical_name)},
         limit=1,
     )
@@ -122,7 +122,7 @@ def _write_watermark(
         ):
             return
         store.insert(
-            _REGISTRY_TABLE,
+            REGISTRY_TABLE,
             {
                 "id": _watermark_id(logical_name),
                 "row_kind": WATERMARK_KIND,

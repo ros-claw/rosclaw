@@ -23,7 +23,7 @@ DRY_RUN=0
 [ "${1:-}" = "--dry-run" ] && DRY_RUN=1
 
 read -r OS_ID ARCH <<<"$(seekdb_detect_platform)"
-LEVEL="$(seekdb_support_level "$OS_ID" "$ARCH")"
+LEVEL="$(seekdb_support_level "$OS_ID" "$ARCH")" || LEVEL=unsupported
 if [ "$LEVEL" = "unsupported" ]; then
     echo "unsupported platform: $OS_ID/$ARCH" >&2
     echo "  supported:    $SEEKDB_SUPPORTED_PLATFORMS" >&2

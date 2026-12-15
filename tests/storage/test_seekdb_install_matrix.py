@@ -101,3 +101,44 @@ def test_supported_assets_exist_upstream():
     upstream = set(out.stdout.split())
     for os_id, arch in _supported_pairs():
         assert _asset_name(os_id, arch) in upstream
+
+
+def test_server_workflows_use_qualified_runner():
+    import yaml
+
+    for name in ("data-flywheel-gate.yml", "seekdb-engine-gate.yml"):
+        jobs = yaml.safe_load((REPO_ROOT / ".github/workflows" / name).read_text())["jobs"]
+        installers = [
+            job for job in jobs.values()
+            if any("scripts/seekdb/install_1_4.sh" in step.get("run", "") for step in job["steps"])
+        ]
+        assert installers
+        for job in installers:
+            assert job["runs-on"] in {
+                os_id.replace("ubuntu", "ubuntu-") for os_id, arch in _supported_pairs()
+                if arch == "amd64"
+            }
+
+
+def test_installer_explains_unsupported_platform(tmp_path):
+    import subprocess
+
+    # Override detection only in a disposable copy, exercising real set -e handling.
+    (tmp_path / COMMON.name).write_text(
+        COMMON.read_text() + '\nseekdb_detect_platform() { echo "ubuntu26.04 x86_64"; }\n'
+    )
+    script = tmp_path / INSTALL.name
+    script.write_text(INSTALL.read_text())
+    result = subprocess.run(["bash", str(script), "--dry-run"], capture_output=True, text=True)
+    assert result.returncode != 0
+    assert "unsupported platform: ubuntu26.04/x86_64" in result.stderr
+    assert "ubuntu24.04/amd64" in result.stderr
+
+
+def test_full_regression_prepares_pinned_model_before_embedded_tests():
+    import yaml
+
+    workflow = yaml.safe_load((REPO_ROOT / ".github/workflows/ci.yml").read_text())
+    steps = workflow["jobs"]["full-regression"]["steps"]
+    serial = next(i for i, step in enumerate(steps) if step.get("id") == "serial")
+    assert any(".github/fixtures/prepare-minilm.sh" in s.get("run", "") for s in steps[:serial])

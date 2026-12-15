@@ -332,6 +332,14 @@ jobs:
           -m 'not slow and not integration and not deployment and not perf_serial and not embedded_seekdb'
           --junitxml=ci-evidence/parallel.xml
 
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/pyseekdb/onnx_models/all-MiniLM-L6-v2/onnx
+          key: pyseekdb-minilm-${{ hashFiles('src/rosclaw/embedding/minilm.sha256') }}
+
+      - name: Verify pinned SeekDB embedding model
+        run: bash .github/fixtures/prepare-minilm.sh
+
       - name: Run resource-sensitive suite (serial — wall-clock and embedded engine)
         id: serial
         if: success() || failure()

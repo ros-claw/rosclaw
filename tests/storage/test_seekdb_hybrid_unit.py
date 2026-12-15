@@ -58,3 +58,26 @@ def test_fulltext_degradation_keeps_engine_side_filter() -> None:
 
     assert rows
     assert collection.calls[0]["query"]["where"] == {"robot_id": "robot-a"}
+
+
+def test_projection_control_records_never_request_embeddings():
+    from unittest.mock import Mock
+
+    store = SeekDBNativeStore(path="/tmp/not-opened")
+    registry = Mock()
+    store._collections["projection_registry"] = registry
+    registry.get.return_value = {"ids": ["build"], "metadatas": [{"id": "build"}]}
+    store.insert("projection_registry", {"id": "build", "status": "READY"})
+    store.insert_many("projection_registry", [{"id": "pointer"}, {"id": "watermark"}])
+    assert store.update("projection_registry", "build", {"status": "ACTIVE"})
+    assert registry.upsert.call_count == 2
+    for call in [*registry.upsert.call_args_list, registry.update.call_args]:
+        assert call.kwargs["metadatas"]
+        assert not call.kwargs.get("documents")
+        assert not call.kwargs.get("embeddings")
+    registry.refresh_index.assert_not_called()
+
+    data = Mock()
+    store._collections["memory_items"] = data
+    store.insert("memory_items", {"id": "example", "document": "payload"})
+    assert data.upsert.call_args.kwargs["documents"] == ["payload"]
