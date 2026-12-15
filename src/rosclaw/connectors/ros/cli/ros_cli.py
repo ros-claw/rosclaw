@@ -1262,7 +1262,12 @@ def cmd_ros_counterfactual(args: argparse.Namespace) -> int:
 def cmd_ros_expert(args: argparse.Namespace) -> int:
     from rosclaw.connectors.ros.context import compile_agent_summary
     from rosclaw.connectors.ros.diagnosis import diagnose
-    from rosclaw.connectors.ros.expert import inspect_system, load_system
+    from rosclaw.connectors.ros.expert import (
+        DISCOVERY_ERRORS,
+        discovery_unavailable,
+        inspect_system,
+        load_system,
+    )
     from rosclaw.connectors.ros.intelligence import build_system_model
     from rosclaw.connectors.ros.mission import compile_mission
     from rosclaw.connectors.ros.resolver import resolve_capabilities, resolve_task
@@ -1363,7 +1368,9 @@ def cmd_ros_expert(args: argparse.Namespace) -> int:
                 "output_path": args.output,
             }
         return _maybe_json(args, {"ok": True, "action": command, **result})
-    except (ValueError, OSError, ConnectionError, TimeoutError) as exc:
+    except DISCOVERY_ERRORS:
+        return _maybe_json(args, {"action": args.ros_command, **discovery_unavailable()})
+    except (ValueError, OSError) as exc:
         return _maybe_json(args, {"ok": False, "action": args.ros_command, "error": str(exc)})
 
 

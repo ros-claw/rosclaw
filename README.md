@@ -82,7 +82,9 @@ For a dedicated Codex environment, add `--require-codex-mcp` to wait for tools o
 With this option, a failed MCP startup blocks the Codex session.
 Use one integration per project. [Project-scoped setup](QUICKSTART.md#path-b-agent-integration) also supports other hosts.
 Run the independent simulation demo with `rosclaw demo run ur5e-reach`.
-For **Limo**, see the [Robot Pack guide](docs/ROBOT_PACKS.md).
+For **Limo**, the bundled 0.1.32 Pack supports SHADOW navigation validation only.
+Check [daemon compatibility and Limo readiness](docs/ROBOT_PACKS.md#limo-navigation-checks)
+before planning a field run.
 
 The optional [PowerContext physical memory plugins](plugins/powercontext-physical/README.md)
 make historical SeekDB action receipts available to coding agents by exact action ID.

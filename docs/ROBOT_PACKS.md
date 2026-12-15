@@ -184,6 +184,32 @@ Apply calibration changes through the normal Body configuration and daemon
 restart. Live observations and stop evidence continue to come from the robot
 execution path.
 
+### Limo navigation checks
+
+Start with `get_runtime_status`, `list_body_capabilities` and `get_robot_state`
+through the harness. A responding socket alone only establishes connectivity.
+Use the daemon's active Body, Pack digest and Adapter revision when comparing
+installations. A developer's local checkout can differ from the service binding.
+
+Run `rosclaw daemon security-check --json` from the intended agent account with
+the trusted service UID pinned. A nonempty `boundary_blockers` list explains
+exit code 3. For example, `accessible_serial_devices` means that the client has
+direct access to at least one serial path. Aliases can name the same device.
+Keep REAL work disabled until the deployment passes the boundary check.
+
+| Result | What to check |
+|---|---|
+| `DAEMON_UPGRADE_REQUIRED` | Match the running rosclawd release to the client. Upgrading the host plugin alone leaves the service unchanged. |
+| `SENSE_NOT_CONFIGURED` | Check for a trusted Pack with the pose observation declaration below. The bundled 0.1.32 Pack has no pose collector. |
+| `ROS_DISCOVERY_UNAVAILABLE` | The optional `rosclaw ros inspect-system --robot-id limo --json` probe could not resolve the graph. Check the configured rosbridge endpoint and rosapi. The pose worker uses its own ROS1 connection. |
+| `LIMO_NAVIGATION_CANCEL_PROTOCOL_REQUIRED` | Check `limo.navigate_to_pose.registered_modes`. REAL requires a qualified atomic goal publication and cancellation protocol. The bundled Pack exposes SHADOW only. |
+
+For SHADOW validation, submit `request_action` once with the active snapshot,
+then use the returned action ID for status and receipt reads. A completed
+`VALIDATE_NAVIGATION` receipt with `shadow=true` and `hardware_dispatched=false`
+checks the contract. Physical goal completion and stopping require separate
+controller and observation evidence.
+
 ### Limo ROS1 pose observations
 
 A signed Limo ROS1 Pack can declare `observation.protocol` as

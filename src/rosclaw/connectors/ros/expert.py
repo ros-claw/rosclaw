@@ -1,8 +1,24 @@
 """Shared CLI/MCP read-only entrypoints with transport cleanup."""
 
+from rosclaw.connectors.ros.discovery import RosApiDetectionError
 from rosclaw.connectors.ros.intelligence import RosSystemModel
 from rosclaw.connectors.ros.probe import RosbridgeProbe
-from rosclaw.connectors.ros.transport import RosbridgeEndpoint, RosbridgeTransport
+from rosclaw.connectors.ros.transport import (
+    RosbridgeEndpoint,
+    RosbridgeTransport,
+    RosTransportError,
+)
+
+DISCOVERY_ERRORS = (RosApiDetectionError, RosTransportError)
+
+
+def discovery_unavailable() -> dict[str, object]:
+    return {
+        "ok": False,
+        "error_code": "ROS_DISCOVERY_UNAVAILABLE",
+        "error": "ROS discovery failed. Check the rosbridge endpoint and rosapi service.",
+        "usable_for_real_execution": False,
+    }
 
 
 def inspect_system(

@@ -77,7 +77,8 @@ python -m pip install . ./packages/rosclaw-sandbox-mujoco
 启用后，MCP 启动失败会阻止 Codex 会话启动。每个项目选择一种接入方式，
 避免重复注册 MCP 服务。其他宿主可参考[项目级集成](QUICKSTART.md#path-b-agent-integration)。
 独立仿真示例使用 `rosclaw demo run ur5e-reach`。
-**Limo** 的配置与验收边界见 [Robot Pack 指南](docs/ROBOT_PACKS.md)。
+**Limo** 内置 0.1.32 包的导航仅支持 SHADOW 契约校验。
+现场测试前请先核对[守护进程版本与导航条件](docs/ROBOT_PACKS.md#limo-navigation-checks)。
 
 ### 1.5 预览版
 

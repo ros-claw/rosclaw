@@ -393,3 +393,50 @@ def test_know_and_how_keep_readiness_and_diagnostic_evidence(healthy):
     assert not intervention["runtime_mutation_required"]
     with pytest.raises(ValueError, match="evidence"):
         diagnostic_intervention({"issue_code": "ROS_LIFECYCLE_001"})
+
+
+@pytest.mark.parametrize("kind", ["rosapi", "transport"])
+def test_live_probe_failure_has_one_cli_and_mcp_result(kind, tmp_path, monkeypatch, capsys):
+    from argparse import Namespace
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from rosclaw.connectors.ros import expert
+    from rosclaw.connectors.ros.cli.ros_cli import cmd_ros_expert
+    from rosclaw.connectors.ros.discovery import RosApiDetectionError
+    from rosclaw.connectors.ros.mcp.tools import register_ros_expert_tools
+    from rosclaw.connectors.ros.transport.base import RosConnectionError
+
+    error = RosApiDetectionError if kind == "rosapi" else RosConnectionError
+    inspect = Mock(side_effect=error("private transport detail"))
+    monkeypatch.setattr(expert.RosbridgeProbe, "inspect", inspect)
+    close = Mock()
+    monkeypatch.setattr(expert.RosbridgeTransport, "close", close)
+    target = tmp_path / "system.json"
+    args = Namespace(
+        ros_command="inspect-system",
+        json=True,
+        graph=None,
+        snapshot=None,
+        native=None,
+        endpoint="ws://127.0.0.1:9090",
+        body=None,
+        robot_id="limo",
+        deep=False,
+        output=target,
+    )
+    assert cmd_ros_expert(args) == 1
+    result = json.loads(capsys.readouterr().out)
+    assert result.pop("action") == "inspect-system" and not result["ok"]
+    assert result["error_code"] == "ROS_DISCOVERY_UNAVAILABLE"
+    assert "rosbridge" in result["error"] and "rosapi" in result["error"]
+    assert "private" not in str(result) and "system" not in result
+    assert result["usable_for_real_execution"] is False and not target.exists()
+    tools = {}
+    register_ros_expert_tools(
+        SimpleNamespace(add_tool=lambda function, **kw: tools.update({function.__name__: function}))
+    )
+    assert tools["ros_inspect_system"]() == result
+    assert tools["ros_diagnose_system"]() == result
+    assert tools["ros_resolve_task"]("Inspect") == result
+    assert close.call_count == inspect.call_count == 4

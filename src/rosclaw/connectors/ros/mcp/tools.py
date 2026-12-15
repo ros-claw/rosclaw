@@ -31,6 +31,8 @@ def register_ros_tools(
     The ``mcp`` object must support ``@mcp.tool()`` decorator semantics.
     """
 
+    from rosclaw.connectors.ros.expert import DISCOVERY_ERRORS, discovery_unavailable
+
     daemon = daemon_client or DaemonClient()
     event_bus = getattr(runtime, "event_bus", None)
 
@@ -66,6 +68,8 @@ def register_ros_tools(
                 "capabilities": resolve_capabilities(model),
                 "source": "supplied_snapshot" if snapshot else "live_probe",
             }
+        except DISCOVERY_ERRORS:
+            return discovery_unavailable()
         except Exception as exc:
             return {"ok": False, "error": str(exc)}
 
@@ -90,6 +94,8 @@ def register_ros_tools(
                     event_bus=event_bus,
                 ),
             }
+        except DISCOVERY_ERRORS:
+            return discovery_unavailable()
         except Exception as exc:
             return {"ok": False, "error": str(exc)}
 
@@ -110,6 +116,8 @@ def register_ros_tools(
                 "ok": True,
                 **resolve_task(expert_model(snapshot, endpoint, robot_id, deep), task),
             }
+        except DISCOVERY_ERRORS:
+            return discovery_unavailable()
         except Exception as exc:
             return {"ok": False, "error": str(exc)}
 
