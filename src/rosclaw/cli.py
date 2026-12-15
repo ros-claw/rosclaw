@@ -1597,7 +1597,7 @@ def cmd_practice_replay(args: argparse.Namespace) -> int:
 
     source_counts: Counter[str] = Counter()
     type_counts: Counter[str] = Counter()
-    sample = []
+    sample: list[dict[str, Any]] = []
     try:
         for ev in iter_recording_events(layout.recorded_events_path(practice_id)):
             if len(sample) < 5:
