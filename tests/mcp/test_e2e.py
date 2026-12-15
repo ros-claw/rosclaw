@@ -138,6 +138,9 @@ async def test_harness_profile_advertises_only_robot_tools(tmp_path: Path) -> No
         assert "TASK_VERIFIED" in action_hint and "FINISHED" in action_hint and "CANCELLED" in action_hint
         for name in ("request_action", "request_guarded_action"):
             inputs = tools[name].inputSchema["properties"]
+            payload = inputs["arguments"]
+            assert payload["type"] == "object" and payload["additionalProperties"] is True
+            assert "body_id" in payload["description"] and "{}" in payload["description"]
             assert inputs["required_evidence"]["enum"] == [level.value for level in EvidenceLevel]
             assert inputs["required_evidence"]["default"] == "TASK_VERIFIED"
             assert inputs["timeout_sec"]["exclusiveMinimum"] == 0

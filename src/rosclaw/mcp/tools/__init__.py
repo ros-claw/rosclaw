@@ -344,6 +344,15 @@ async def get_runtime_status() -> dict[str, Any]:
 
 # Advertise the kernel contract without changing how existing callers receive
 # structured admission errors or how the runtime normalizes evidence levels.
+_CapabilityArguments = Annotated[
+    dict[str, Any],
+    Field(
+        description=(
+            "Only capability inputs. Copy the supplied object exactly, including {}. "
+            "Keep envelope fields such as body_id and body_snapshot_hash at the top level."
+        ),
+    ),
+]
 _RequiredEvidence = Annotated[
     str,
     Field(
@@ -370,7 +379,7 @@ _ResponseWait = Annotated[
 @_tool
 async def request_action(
     capability_id: str,
-    arguments: dict[str, Any],
+    arguments: _CapabilityArguments,
     execution_mode: str = "SHADOW",
     body_snapshot_hash: str = "",
     body_id: str | None = None,
@@ -414,7 +423,7 @@ async def request_action(
 async def request_guarded_action(
     ctx: Context[Any, Any, Any],
     capability_id: str,
-    arguments: dict[str, Any],
+    arguments: _CapabilityArguments,
     body_snapshot_hash: str,
     title: str,
     summary: str,
