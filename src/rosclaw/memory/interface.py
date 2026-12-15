@@ -21,7 +21,7 @@ from typing import Any, Final
 
 from rosclaw.core.event_bus import Event, EventBus
 from rosclaw.core.lifecycle import LifecycleMixin
-from rosclaw.memory.seekdb_client import InMemoryStructuredStore, StructuredStore
+from rosclaw.memory.seekdb_client import InMemoryStructuredStore, SeekDBSQLStore, StructuredStore
 from rosclaw.memory.types import ArtifactRef, FailureMemory, PraxisEvent
 
 # ADR-0010 compat (PR-DF-01): keep the pre-rename module attribute
@@ -144,6 +144,7 @@ class MemoryInterface(LifecycleMixin):
         super().__init__()
         self._robot_id = robot_id
         self.event_bus = event_bus
+        self._uses_workspace = seekdb_client is None
         if seekdb_client is None:
             from rosclaw.storage.factory import workspace_store
 
@@ -163,9 +164,6 @@ class MemoryInterface(LifecycleMixin):
         # Background preloader: rebuilds index during idle time
         self._preload_thread: threading.Thread | None = None
         self._preload_stop = threading.Event()
-        # Query-result cache: same query within 5s returns cached results
-        self._query_result_cache: dict[str, tuple[list[dict], float]] = {}
-        self._query_cache_ttl_sec = 5.0
 
     @property
     def retrieval_facade(self) -> Any | None:
@@ -260,6 +258,15 @@ class MemoryInterface(LifecycleMixin):
 
     def _do_initialize(self) -> None:
         self._client.connect()
+        if self._retrieval_facade is None and isinstance(self._client, SeekDBSQLStore):
+            from rosclaw.memory.runtime_retrieval import build_retrieval_facade
+            from rosclaw.storage.factory import open_query_index
+
+            if self._uses_workspace:
+                open_query_index(self._client)
+            self._retrieval_facade = build_retrieval_facade(
+                native_store=self._client.retrieval, source_store=self._client
+            )
 
         if self._embodied is not None and hasattr(self._embodied, "db_conn"):
             logger.info("EmbodiedMemory attached: %s", type(self._embodied).__name__)
@@ -489,7 +496,6 @@ class MemoryInterface(LifecycleMixin):
 
         record_id = self._client.insert("experience_graph", record)
         self._invalidate_search_cache()
-        self._maybe_index_experience_vector(record_id, record)
 
         if self.event_bus is not None:
             self.event_bus.publish(
@@ -518,50 +524,6 @@ class MemoryInterface(LifecycleMixin):
 
         return record_id
 
-    def _vector_search_available(self) -> bool:
-        """Return True if the configured backend supports vector/hybrid search."""
-        return hasattr(self._client, "similar") and getattr(self._client, "_vector_enabled", False)
-
-    def _resolve_vector_results(self, vector_results: list[dict[str, Any]]) -> list[dict]:
-        """Map vector search result ids back to full experience records."""
-        results: list[dict] = []
-        for vr in vector_results:
-            record_id = vr.get("id")
-            if not record_id:
-                continue
-            rows = self._client.query("experience_graph", filters={"id": record_id}, limit=1)
-            if rows:
-                record = dict(rows[0])
-                record["vector_score"] = vr.get("score")
-                results.append(record)
-        return results
-
-    def _maybe_index_experience_vector(self, record_id: str, record: dict[str, Any]) -> None:
-        """Upsert experience text into the vector side table when vector is enabled."""
-        if not getattr(self._client, "_vector_enabled", False):
-            return
-        ensure_vector_store = getattr(self._client, "_ensure_vector_store", None)
-        if not callable(ensure_vector_store):
-            return
-        ensure_vector_store()
-        vector_store = getattr(self._client, "_vector_store", None)
-        embedder = getattr(self._client, "_embedder", None)
-        if vector_store is None or embedder is None:
-            return
-        parts = [
-            record.get("instruction", ""),
-            " ".join(record.get("tags", [])),
-            record.get("error_details") or "",
-        ]
-        text = " ".join(p for p in parts if p)
-        if not text:
-            return
-        try:
-            embedding = embedder.encode(text)
-            vector_store.upsert("experience_graph", record_id, text, embedding)
-        except Exception as exc:  # noqa: BLE001
-            logger.warning("Failed to index experience %s to vector store: %s", record_id, exc)
-
     @staticmethod
     def _tokenize(text: str) -> list[str]:
         """Preserve legacy terms and add existing bilingual search expansion."""
@@ -577,7 +539,6 @@ class MemoryInterface(LifecycleMixin):
         with self._search_cache_lock:
             self._cache_version += 1
             self._search_cache.clear()
-            self._query_result_cache.clear()
 
     def _build_search_cache(
         self,
@@ -693,11 +654,9 @@ class MemoryInterface(LifecycleMixin):
         """
         Find past experiences similar to the given instruction.
 
-        Search priority (best available wins):
-          1. Query-result cache (same query within 5s)
-          2. TF-IDF + cosine similarity (semantic, via sklearn) — cached
-          3. BM25Okapi ranking (statistical, via rank_bm25) — cached
-          4. Keyword set intersection (fallback, always works)
+        Recheck ACTIVE candidates against the source on every request.
+        For historical experiences reuse TF-IDF or BM25 only while the
+        source rows match, with keyword scoring as a fallback.
 
         Tiered retrieval: if the first 200 experiences don't yield enough
         matches, automatically expands to 400 then 600 records.
@@ -705,15 +664,6 @@ class MemoryInterface(LifecycleMixin):
         filters = {"robot_id": self._robot_id}
         if outcome_filter:
             filters["outcome"] = outcome_filter
-
-        # 1) Check query-result cache
-        cache_key = f"{instruction}|{outcome_filter}|{limit}"
-        now = time.time()
-        cached_result = self._query_result_cache.get(cache_key)
-        if cached_result is not None:
-            results, ts = cached_result
-            if now - ts < self._query_cache_ttl_sec:
-                return list(results)
 
         query_tokens = self._tokenize(instruction)
         if not query_tokens:
@@ -734,28 +684,9 @@ class MemoryInterface(LifecycleMixin):
                 self._candidate_to_experience(candidate, response)
                 for candidate in response.candidates
             ]
-            self._query_result_cache[cache_key] = (results, now)
             return results
 
         # 2) Tiered retrieval: fast path 200, expand to 600 only if needed
-        # If the backend supports vector/hybrid search, prefer it.
-        vector_results: list[dict[str, Any]] = []
-        if self._vector_search_available():
-            try:
-                similar = getattr(self._client, "similar", None)
-                if callable(similar):
-                    vector_results = similar(
-                        "experience_graph", instruction, filters=filters, limit=limit
-                    )
-            except Exception as exc:  # noqa: BLE001
-                logger.debug("Vector search failed for %r: %s", instruction, exc)
-
-        if vector_results:
-            results = self._resolve_vector_results(vector_results)
-            if results:
-                self._query_result_cache[cache_key] = (results, now)
-                return results
-
         all_experiences = self._client.query(
             "experience_graph",
             filters=filters,
@@ -772,7 +703,7 @@ class MemoryInterface(LifecycleMixin):
             if (
                 cache.get("version") != self._cache_version
                 or cache.get("filters") != filters
-                or len(cache.get("experiences", [])) < 200
+                or cache.get("experiences") != all_experiences
             ):
                 cache = self._build_search_cache(all_experiences, filters)
                 self._search_cache = cache
@@ -786,7 +717,6 @@ class MemoryInterface(LifecycleMixin):
             results = self._keyword_search(all_experiences, query_tokens, limit)
 
         if len(results) >= limit:
-            self._query_result_cache[cache_key] = (results, now)
             return results
 
         # Expand to 600 if first 200 didn't yield enough matches
@@ -808,7 +738,6 @@ class MemoryInterface(LifecycleMixin):
             else:
                 results = self._keyword_search(all_experiences, query_tokens, limit)
 
-        self._query_result_cache[cache_key] = (results, now)
         return results
 
     def _keyword_search(
@@ -854,7 +783,7 @@ class MemoryInterface(LifecycleMixin):
             limit=max(limit, 3),
         )
         # The HOW analogy path is high-risk: a degraded retrieval (BM25 /
-        # sqlite lexical / abstain) must not serve it — fall through to the
+        # source lexical / abstain) must not serve it — fall through to the
         # legacy keyword path instead of acting on weakened evidence.
         if response is not None and not response.fallback:
             for candidate in response.candidates:

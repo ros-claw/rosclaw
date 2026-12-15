@@ -79,7 +79,7 @@ class PracticeVerifier:
             return report
 
         report.checked.append("catalog_exists")
-        catalog = PracticeCatalog(catalog_path)
+        catalog = PracticeCatalog(catalog_path, read_only=True)
         try:
             self._verify_practice(catalog, practice_id, report)
             self._verify_session(catalog, practice_id, report)

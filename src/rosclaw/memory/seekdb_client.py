@@ -1,27 +1,14 @@
-"""Knowledge Plane storage backends for ROSClaw.
-
-Provides abstract StructuredStore and concrete implementations:
-- InMemoryStructuredStore: In-memory backend for testing
-- SQLiteStructuredStore: SQLite backend for single-machine deployment
-- SeekDBSQLStore: MySQL-compatible SeekDB/OceanBase server deployment
-
-Legacy aliases SeekDBMemoryClient and SeekDBSQLiteClient are kept for
-backward compatibility but emit DeprecationWarning on instantiation.
-
-Sprint 5 of DESIGN_SPRINT3_5.
-"""
+"""SeekDB SQL domain store and ephemeral test double."""
 
 import contextlib
 import json
 import logging
 import queue
 import re
-import sqlite3
 import threading
 import uuid
 from abc import ABC, abstractmethod
 from collections.abc import Callable
-from pathlib import Path
 from typing import Any
 from urllib.parse import unquote, urlparse
 
@@ -44,6 +31,7 @@ ROSCLAW_STRUCTURED_SCHEMAS: dict[str, Any] = {
             "metadata": "TEXT",
         },
         "indices": ["robot_id", "event_type", "outcome", "timestamp"],
+        "compound_indices": [("robot_id", "timestamp"), ("robot_id", "outcome")],
     },
     "skill_metadata": {
         "columns": {
@@ -947,533 +935,6 @@ class InMemoryStructuredStore(StructuredStore):
             return len(to_delete)
 
 
-class SQLiteStructuredStore(StructuredStore):
-    """SQLite-backed knowledge store for single-machine deployment.
-
-    Thread-safe: the connection is opened with ``check_same_thread=False`` and
-    all operations are protected by a recursive lock so that callers from
-    background threads (preloader, event bus handlers, etc.) can safely share
-    one store instance.
-    """
-
-    def __init__(
-        self,
-        db_path: str = "~/.rosclaw/memory/knowledge.sqlite",
-        *,
-        read_only: bool = False,
-        vector_enabled: bool = False,
-        embedder: Any | None = None,
-    ):
-        self._db_path = db_path
-        self._read_only = read_only
-        self._conn: sqlite3.Connection | None = None
-        self._lock = threading.RLock()
-        self._vector_enabled = vector_enabled
-        self._embedder = embedder
-        self._vector_store: Any | None = None
-        self._embedder_warmed = False
-        self._warmed_tables: set[str] = set()
-
-    def _has_table(self, table: str) -> bool:
-        """Return True if *table* exists in the SQLite database."""
-        with self._lock:
-            row = self._connection.execute(
-                "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
-                (table,),
-            ).fetchone()
-        return row is not None
-
-    _TABLE_TEXT_FIELDS: dict[str, list[str]] = {
-        "knowledge_graph": ["subject", "predicate", "object"],
-        "experience_graph": ["instruction", "tags", "error_details"],
-        "heuristic_rules": ["condition", "action"],
-        "failures": ["failure_type", "root_cause", "recovery_hint"],
-        "praxis_events": ["event_type", "payload"],
-        "episodes": ["task_id", "outcome"],
-        "success_patterns": ["skill_id"],
-        "artifacts": ["artifact_type", "uri", "metadata"],
-    }
-
-    # Columns that are persisted as JSON strings and should be re-hydrated on read.
-    _JSON_COLUMN_NAMES: frozenset[str] = frozenset(
-        {
-            "body_sense_evidence",
-            "changes",
-            "cot_trace",
-            "data",
-            "delta",
-            "dofs",
-            "error_details",
-            "evidence_refs",
-            "failures",
-            "improvement",
-            "metrics",
-            "metadata",
-            "original_outcome",
-            "parameter_patch",
-            "payload",
-            "policy_params",
-            "prerequisites",
-            "real_value",
-            "retry_outcome",
-            "search_space",
-            "sim_value",
-            "tags",
-            "trajectory",
-        }
-    )
-
-    def _json_columns(self, table: str) -> list[str]:
-        """Return the columns of *table* that should be JSON-deserialized."""
-        schema = ROSCLAW_STRUCTURED_SCHEMAS.get(table, {})
-        return [col for col in schema.get("columns", {}) if col in self._JSON_COLUMN_NAMES]
-
-    def _extract_warmup_text(self, table: str, row: dict[str, Any]) -> str:
-        """Build a single searchable text blob for *row* in *table*."""
-        fields = self._TABLE_TEXT_FIELDS.get(table, [])
-        if not fields:
-            # Fallback: concatenate all string-ish values.
-            fields = [k for k in row if k != "id"]
-        parts: list[str] = []
-        for field in fields:
-            value = row.get(field)
-            if value is None or value == "":
-                continue
-            if isinstance(value, (list, dict)):
-                with contextlib.suppress(Exception):
-                    parts.append(json.dumps(value, ensure_ascii=False))
-            elif isinstance(value, str):
-                parts.append(value)
-        return " ".join(parts)
-
-    def warmup_embedder(self, tables: list[str] | None = None) -> dict[str, int]:
-        """Fit the embedder on existing rows and index them into the vector store.
-
-        This eliminates cold-start latency for the first vector query and makes
-        historical knowledge/experience/failure records searchable through the
-        hybrid retrieval path.
-
-        Returns a dict mapping table name to the number of rows indexed.
-        """
-        if not self._vector_enabled:
-            return {}
-        self._ensure_vector_store()
-        if self._vector_store is None or self._embedder is None:
-            self._embedder_warmed = True
-            return {}
-
-        tables = tables or list(self._TABLE_TEXT_FIELDS.keys())
-        # Only warm tables that have not been warmed yet.
-        tables = [t for t in tables if t not in self._warmed_tables]
-        if not tables:
-            self._embedder_warmed = True
-            return {}
-
-        counts: dict[str, int] = {}
-        all_texts: list[str] = []
-        rows_by_table: dict[str, list[tuple[str, str]]] = {}
-
-        for table in tables:
-            if not self._has_table(table):
-                continue
-            try:
-                rows = self.query(table, limit=10_000)
-            except Exception as exc:  # noqa: BLE001
-                logger.debug("Warmup query failed for %s: %s", table, exc)
-                continue
-            table_rows: list[tuple[str, str]] = []
-            for row in rows:
-                record_id = row.get("id")
-                if not record_id:
-                    continue
-                text = self._extract_warmup_text(table, row)
-                if not text:
-                    continue
-                all_texts.append(text)
-                table_rows.append((str(record_id), text))
-            rows_by_table[table] = table_rows
-
-        # For the TF-IDF embedder, fit once on the entire corpus so that
-        # subsequent encodings share a stable vocabulary.
-        try:
-            from rosclaw.storage.vector import TfidfEmbedder
-
-            if (
-                isinstance(self._embedder, TfidfEmbedder)
-                and self._embedder._vocab is None
-                and all_texts
-            ):
-                self._embedder.fit(all_texts)
-        except Exception as exc:  # noqa: BLE001
-            logger.warning("Embedder warmup fit failed: %s", exc)
-
-        for table, table_rows in rows_by_table.items():
-            if not table_rows:
-                self._warmed_tables.add(table)
-                continue
-            try:
-                texts = [text for _, text in table_rows]
-                if hasattr(self._embedder, "encode_batch"):
-                    embeddings = self._embedder.encode_batch(texts)
-                else:
-                    embeddings = [self._embedder.encode(text) for text in texts]
-                self._vector_store.upsert_many(
-                    table,
-                    [
-                        (record_id, text, embedding)
-                        for (record_id, text), embedding in zip(table_rows, embeddings, strict=True)
-                    ],
-                )
-                counts[table] = len(table_rows)
-            except Exception as exc:  # noqa: BLE001
-                logger.warning("Warmup embedding failed for %s: %s", table, exc)
-            self._warmed_tables.add(table)
-
-        self._embedder_warmed = True
-        logger.info("Embedder warmup complete: %s", counts)
-        return counts
-
-    def _ensure_vector_store(self) -> None:
-        """Create the embedder and vector store if vector support is enabled."""
-        if not self._vector_enabled:
-            return
-        from rosclaw.storage.vector import SQLiteVectorStore, TfidfEmbedder
-
-        if self._embedder is None:
-            self._embedder = TfidfEmbedder()
-        if self._vector_store is None:
-            self._vector_store = SQLiteVectorStore(self)
-
-    def similar(
-        self,
-        table: str,
-        query_text: str,
-        filters: dict[str, Any] | None = None,
-        limit: int = 10,
-    ) -> list[dict[str, Any]]:
-        """Hybrid keyword + vector search on *table*.
-
-        Requires ``vector_enabled=True`` and an embedder.  If vector support is
-        not configured, falls back to a simple keyword search over text fields.
-        """
-        self._ensure_vector_store()
-        if self._vector_store is not None and self._embedder is not None:
-            if table not in self._warmed_tables:
-                self.warmup_embedder([table])
-            if table in self._warmed_tables:
-                return self._vector_store.hybrid_search(
-                    table, query_text, self._embedder, filters=filters, limit=limit
-                )
-        # Fallback: keyword search against string columns of the table.
-        return self._keyword_fallback(table, query_text, filters, limit)
-
-    def _index_vector(
-        self,
-        table: str,
-        record_id: str,
-        record: dict[str, Any],
-    ) -> None:
-        """Keep the vector index in sync with a freshly written record.
-
-        Only indexes tables that have already been warmed, so inserts into
-        unqueried tables do not pay the embedding cost.
-        """
-        if not self._vector_enabled:
-            return
-        if table not in self._warmed_tables:
-            return
-        self._ensure_vector_store()
-        if self._vector_store is None or self._embedder is None:
-            return
-        text = self._extract_warmup_text(table, record)
-        if not text:
-            return
-        try:
-            embedding = self._embedder.encode(text)
-            self._vector_store.upsert(table, record_id, text, embedding)
-        except Exception as exc:  # noqa: BLE001
-            logger.debug("Vector index update failed for %s %s: %s", table, record_id, exc)
-
-    def _keyword_fallback(
-        self,
-        table: str,
-        query_text: str,
-        filters: dict[str, Any] | None,
-        limit: int,
-    ) -> list[dict[str, Any]]:
-        from rosclaw.storage.vector import _tokenize
-
-        query_tokens = set(_tokenize(query_text))
-        results = []
-        rows = self.query(table, filters=filters, limit=limit * 10)
-        for row in rows:
-            row_text = self._extract_warmup_text(table, row)
-            if not row_text:
-                continue
-            tokens = set(_tokenize(row_text))
-            overlap = len(query_tokens & tokens)
-            if overlap:
-                results.append({**row, "score": overlap / max(len(query_tokens), 1)})
-        results.sort(key=lambda r: -r["score"])
-        return results[:limit]
-
-    def connect(self) -> None:
-        if self._conn is not None:
-            return
-        path = Path(self._db_path).expanduser()
-        if self._read_only:
-            # Existing archives only. Never run DDL or migrations on a compatibility read.
-            self._conn = sqlite3.connect(path.absolute().as_uri() + "?mode=ro", uri=True)
-            self._conn.row_factory = sqlite3.Row
-            return
-        path.parent.mkdir(parents=True, exist_ok=True)
-        self._conn = sqlite3.connect(str(path), check_same_thread=False)
-        self._conn.row_factory = sqlite3.Row
-        with self._lock:
-            self._connection.executescript(
-                """
-                PRAGMA journal_mode=WAL;
-                PRAGMA synchronous=NORMAL;
-                PRAGMA foreign_keys=ON;
-                PRAGMA busy_timeout=5000;
-                PRAGMA temp_store=MEMORY;
-                """
-            )
-            self._create_tables()
-
-    def is_connected(self) -> bool:
-        return self._conn is not None
-
-    def disconnect(self) -> None:
-        with self._lock:
-            if self._conn:
-                self._conn.close()
-                self._conn = None
-
-    @property
-    def _connection(self) -> Any:
-        if self._conn is None:
-            self.connect()
-        assert self._conn is not None
-        return self._conn
-
-    # Composite indexes for common query patterns
-    _COMPOSITE_INDICES = [
-        # (table, index_name, columns)
-        ("experience_graph", "idx_exp_robot_ts", "robot_id, timestamp DESC"),
-        ("experience_graph", "idx_exp_robot_outcome", "robot_id, outcome"),
-        ("knowledge_graph", "idx_kg_subj_pred", "subject, predicate"),
-        ("heuristic_rules", "idx_hr_priority_action", "priority DESC, action"),
-        # Sprint 8 — Knowledge Plane composite indexes
-        ("episodes", "idx_ep_robot_started", "robot_id, started_at DESC"),
-        ("episodes", "idx_ep_task_outcome", "task_id, outcome"),
-        ("praxis_events", "idx_pe_episode_ts", "episode_id, timestamp DESC"),
-        ("failures", "idx_fail_robot_ts", "robot_id, timestamp DESC"),
-        ("failures", "idx_fail_task_type", "task_id, failure_type"),
-        ("artifacts", "idx_art_episode_type", "episode_id, artifact_type"),
-        ("success_patterns", "idx_sp_skill_robot", "skill_id, robot_id"),
-        ("benchmarks", "idx_bench_robot_run", "robot_id, run_at DESC"),
-    ]
-
-    def _create_tables(self) -> None:
-        with self._lock:
-            for table_name, schema in ROSCLAW_STRUCTURED_SCHEMAS.items():
-                cols = ", ".join(f"{k} {v}" for k, v in schema["columns"].items())
-                self._connection.execute(f"CREATE TABLE IF NOT EXISTS {table_name} ({cols})")
-            self._connection.commit()
-            # Add any columns that were added to ROSCLAW_STRUCTURED_SCHEMAS after the table
-            # was first created before creating indexes that may reference them.
-            self._migrate_missing_columns()
-            # Create single-column and composite indexes
-            for table_name, schema in ROSCLAW_STRUCTURED_SCHEMAS.items():
-                for idx_col in schema.get("indices", []):
-                    idx_name = f"idx_{table_name}_{idx_col}"
-                    self._connection.execute(
-                        f"CREATE INDEX IF NOT EXISTS {idx_name} ON {table_name}({idx_col})"
-                    )
-            for table_name, idx_name, columns in self._COMPOSITE_INDICES:
-                self._connection.execute(
-                    f"CREATE INDEX IF NOT EXISTS {idx_name} ON {table_name}({columns})"
-                )
-            self._connection.commit()
-            from rosclaw.storage.migrations import MigrationRunner
-
-            MigrationRunner().apply(self._connection, "sqlite")
-
-    def _migrate_missing_columns(self) -> None:
-        """Add columns that were added to ROSCLAW_STRUCTURED_SCHEMAS after table creation.
-
-        SQLite ``ALTER TABLE ADD COLUMN`` rejects adding a ``NOT NULL`` column
-        without a default value. We therefore strip ``NOT NULL`` and add a safe
-        default when migrating older databases.
-        """
-        with self._lock:
-            for table_name, schema in ROSCLAW_STRUCTURED_SCHEMAS.items():
-                cursor = self._connection.execute(f"PRAGMA table_info({table_name})")
-                existing = {row["name"] for row in cursor.fetchall()}
-                if not existing:
-                    continue
-                for col_name, col_type in schema["columns"].items():
-                    if col_name in existing:
-                        continue
-                    # Strip PRIMARY KEY because ALTER TABLE ADD COLUMN rejects it.
-                    safe_type = col_type.replace(" PRIMARY KEY", "").strip()
-                    if "NOT NULL" in safe_type.upper() and "DEFAULT" not in safe_type.upper():
-                        safe_type = safe_type.replace("NOT NULL", "").strip()
-                        safe_type += " DEFAULT ''"
-                    try:
-                        self._connection.execute(
-                            f"ALTER TABLE {table_name} ADD COLUMN {col_name} {safe_type}"
-                        )
-                    except sqlite3.Error as exc:
-                        logger.warning(
-                            "Failed to add column %s to %s: %s", col_name, table_name, exc
-                        )
-            self._connection.commit()
-
-    @staticmethod
-    def _validate_table_and_columns(
-        table: str,
-        columns: list[str] | None = None,
-    ) -> dict[str, Any]:
-        if table not in ROSCLAW_STRUCTURED_SCHEMAS:
-            raise ValueError(f"Unknown table: {table}")
-        schema = ROSCLAW_STRUCTURED_SCHEMAS[table]
-        if columns:
-            unknown = set(columns) - set(schema["columns"])
-            if unknown:
-                raise ValueError(f"Unknown columns for {table}: {sorted(unknown)}")
-        return schema
-
-    def insert(self, table: str, record: dict) -> str:
-        self._validate_table_and_columns(table, list(record))
-        serialized = {}
-        for k, v in record.items():
-            serialized[k] = json.dumps(v) if isinstance(v, (list, dict)) else v
-        # The id column is required (PRIMARY KEY). Assign a deterministic fallback
-        # before building the INSERT so the column list always includes it.
-        if "id" not in serialized:
-            serialized["id"] = str(uuid.uuid4())
-        cols = ", ".join(serialized.keys())
-        placeholders = ", ".join("?" for _ in serialized)
-        values = list(serialized.values())
-        set_clause = ", ".join(f"{k}=excluded.{k}" for k in serialized)
-        with self._lock:
-            self._connection.execute(
-                f"INSERT INTO {table} ({cols}) VALUES ({placeholders}) "
-                f"ON CONFLICT(id) DO UPDATE SET {set_clause}",
-                values,
-            )
-            self._connection.commit()
-        self._index_vector(table, serialized["id"], record)
-        return serialized["id"]
-
-    def query(
-        self,
-        table: str,
-        filters: dict | None = None,
-        order_by: str | None = None,
-        limit: int = 100,
-    ) -> list[dict]:
-        self._validate_table_and_columns(table, list(filters or {}))
-        sql = f"SELECT * FROM {table}"
-        params = []
-        if filters:
-            conditions = []
-            for k, v in filters.items():
-                if v is None:
-                    conditions.append(f"{k} IS NULL")
-                else:
-                    conditions.append(f"{k} = ?")
-                    params.append(v)
-            sql += " WHERE " + " AND ".join(conditions)
-        if order_by:
-            direction = "DESC" if order_by.startswith("-") else "ASC"
-            key = order_by.lstrip("-")
-            self._validate_table_and_columns(table, [key])
-            sql += f" ORDER BY {key} {direction}"
-        sql += " LIMIT ?"
-        params.append(max(0, int(limit)))
-        with self._lock:
-            cursor = self._connection.execute(sql, params)
-            rows = cursor.fetchall()
-        results = []
-        json_columns = self._json_columns(table)
-        for row in rows:
-            record = dict(row)
-            for k in json_columns:
-                v = record.get(k)
-                if isinstance(v, str) and (v.startswith("[") or v.startswith("{")):
-                    with contextlib.suppress(json.JSONDecodeError):
-                        record[k] = json.loads(v)
-            results.append(record)
-        return results
-
-    def update(self, table: str, record_id: str, updates: dict) -> bool:
-        if not updates:
-            return False
-        self._validate_table_and_columns(table, list(updates))
-        serialized = {}
-        for k, v in updates.items():
-            serialized[k] = json.dumps(v) if isinstance(v, (list, dict)) else v
-        set_clause = ", ".join(f"{k} = ?" for k in serialized)
-        values = list(serialized.values()) + [record_id]
-        with self._lock:
-            cursor = self._connection.execute(
-                f"UPDATE {table} SET {set_clause} WHERE id = ?",
-                values,
-            )
-            self._connection.commit()
-        if cursor.rowcount > 0:
-            # Re-read the updated record to keep the vector index in sync.
-            rows = self.query(table, filters={"id": record_id}, limit=1)
-            if rows:
-                self._index_vector(table, record_id, rows[0])
-        return cursor.rowcount > 0
-
-    def count(self, table: str, filters: dict | None = None) -> int:
-        self._validate_table_and_columns(table, list(filters or {}))
-        sql = f"SELECT COUNT(*) FROM {table}"
-        params = []
-        if filters:
-            conditions = []
-            for k, v in filters.items():
-                if v is None:
-                    conditions.append(f"{k} IS NULL")
-                else:
-                    conditions.append(f"{k} = ?")
-                    params.append(v)
-            sql += " WHERE " + " AND ".join(conditions)
-        with self._lock:
-            cursor = self._connection.execute(sql, params)
-            return cursor.fetchone()[0]
-
-    def delete(self, table: str, record_id: str) -> bool:
-        self._validate_table_and_columns(table)
-        with self._lock:
-            cursor = self._connection.execute(
-                f"DELETE FROM {table} WHERE id = ?",
-                (record_id,),
-            )
-            self._connection.commit()
-        return cursor.rowcount > 0
-
-    def delete_where(self, table: str, filters: dict) -> int:
-        if not filters:
-            return 0
-        self._validate_table_and_columns(table, list(filters))
-        conditions = []
-        params = []
-        for k, v in filters.items():
-            conditions.append(f"{k} = ?")
-            params.append(v)
-        sql = f"DELETE FROM {table} WHERE " + " AND ".join(conditions)
-        with self._lock:
-            cursor = self._connection.execute(sql, params)
-            self._connection.commit()
-        return cursor.rowcount
-
-
 class _PooledConnection:
     """Context manager that returns a connection to its pool on exit."""
 
@@ -1650,10 +1111,14 @@ class SeekDBSQLStore(StructuredStore):
         self._read_timeout = read_timeout
         self._write_timeout = write_timeout
         self._initialized = False
-        self._pool = _ConnectionPool(
+        self._pool_size = pool_size
+        self._pool = self._new_pool()
+
+    def _new_pool(self) -> _ConnectionPool:
+        return _ConnectionPool(
             creator=self._create_raw_connection,
-            pool_size=pool_size,
-            timeout=max(connect_timeout, 10.0),
+            pool_size=self._pool_size,
+            timeout=max(self._connect_timeout, 10.0),
         )
 
     def _open_connection(self, database: str | None) -> Any:
@@ -1711,6 +1176,10 @@ class SeekDBSQLStore(StructuredStore):
                 "PyMySQL is required for SeekDB server connections; install rosclaw again "
                 "with current dependencies"
             ) from exc
+
+        if self._pool._closed:
+            # A prior owner may have stopped and released all connections.
+            self._pool = self._new_pool()
 
         if not self._initialize_schema:
             # Runtime roles only use pre-provisioned schemas. Never require DDL.
@@ -1850,13 +1319,16 @@ class SeekDBSQLStore(StructuredStore):
                     row["Key_name"] if isinstance(row, dict) else row[2]
                     for row in cursor.fetchall()
                 }
-                for column_name in indexed:
-                    index_name = f"idx_{table_name}_{column_name}"
+                indices = [(col,) for col in sorted(indexed)]
+                indices.extend(schema.get("compound_indices", []))
+                for columns in indices:
+                    index_name = f"idx_{table_name}_{'_'.join(columns)}"
                     if index_name in existing_indices:
                         continue
+                    keys = ", ".join(self._quoted(col) for col in columns)
                     cursor.execute(
                         f"CREATE INDEX {self._quoted(index_name)} "
-                        f"ON {self._quoted(table_name)} ({self._quoted(column_name)})"
+                        f"ON {self._quoted(table_name)} ({keys})"
                     )
             from rosclaw.storage.migrations import MigrationRunner
 
@@ -1922,6 +1394,44 @@ class SeekDBSQLStore(StructuredStore):
         limit: int = 100,
     ) -> list[dict]:
         return self._query_rows(lambda: self._connection, table, filters, order_by, limit)
+
+    def read_episodes(
+        self, body_id: str | None, skill_id: str | None, outcome: str | None, limit: int
+    ) -> list[dict]:
+        """Filter in SQL before limiting, including sparse per-body histories."""
+        predicates, values = [], []
+        if outcome is not None:
+            predicates.append("BINARY outcome = %s")
+            values.append(outcome)
+        for key, value in (("body_id", body_id), ("skill_id", skill_id)):
+            if value is not None:
+                predicates.append(
+                    f"BINARY JSON_UNQUOTE(JSON_EXTRACT(IF(JSON_VALID(metadata), "
+                    f"metadata, '{{}}'), '$.{key}')) = %s"
+                )
+                values.append(value)
+        sql = "SELECT * FROM episodes"
+        if predicates:
+            sql += " WHERE " + " AND ".join(predicates)
+        sql += " ORDER BY started_at DESC, id LIMIT %s"
+        with self._connection as connection, connection.cursor() as cursor:
+            cursor.execute(sql, [*values, limit])
+            return [self._deserialize_record(dict(row)) for row in cursor.fetchall()]
+
+    def read_memory_items(self, ids: list[str]) -> dict[str, dict[str, Any]]:
+        """Hydrate only index candidates, in bounded SQL batches."""
+        records: dict[str, dict[str, Any]] = {}
+        unique = list(dict.fromkeys(ids))
+        if not unique:
+            return records
+        with self._connection as conn, conn.cursor() as cursor:
+            for offset in range(0, len(unique), 256):
+                batch = unique[offset : offset + 256]
+                placeholders = ", ".join(["%s"] * len(batch))
+                cursor.execute(f"SELECT * FROM memory_items WHERE id IN ({placeholders})", batch)
+                for row in cursor.fetchall():
+                    records[row["id"]] = self._deserialize_record(dict(row))
+        return records
 
     def read_receipt_facts(self, filters: dict[str, str]) -> list[dict]:
         """Read with a SELECT-only DB account, bypassing schema initialization."""
@@ -2214,26 +1724,11 @@ class SeekDBMemoryClient(InMemoryStructuredStore):
         super().__init__(*args, **kwargs)
 
 
-class SeekDBSQLiteClient(SQLiteStructuredStore):
-    """Deprecated alias for :class:`SQLiteStructuredStore`."""
-
-    def __init__(self, *args: Any, **kwargs: Any) -> None:
-        import warnings
-
-        warnings.warn(
-            "SeekDBSQLiteClient is deprecated; use SQLiteStructuredStore",
-            DeprecationWarning,
-            stacklevel=2,
-        )
-        super().__init__(*args, **kwargs)
-
-
 # ---------------------------------------------------------------------------
 # ADR-0010 compatibility aliases (pre-DF-01 names — import surface kept until
 # all internal/external references migrate; do not add new uses).
 # ---------------------------------------------------------------------------
 SeekDBClient = StructuredStore
 InMemoryKnowledgeStore = InMemoryStructuredStore
-SQLiteKnowledgeStore = SQLiteStructuredStore
 SeekDBMySQLClient = SeekDBSQLStore
 SEEKDB_SCHEMAS = ROSCLAW_STRUCTURED_SCHEMAS

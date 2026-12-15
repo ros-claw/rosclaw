@@ -5,15 +5,11 @@ import sys
 from unittest.mock import MagicMock
 
 from rosclaw.cli import main
-from rosclaw.memory.seekdb_client import SQLiteStructuredStore
+from tests.legacy_archive import seed_archive
 
 
 def _seed_legacy(db_path, rows=3):
-    store = SQLiteStructuredStore(str(db_path))
-    store.connect()
-    for i in range(rows):
-        store.insert(
-            "experience_graph",
+    seed_archive(db_path, "experience_graph", [
             {
                 "id": f"exp_{i}",
                 "robot_id": "sim_test",
@@ -22,10 +18,8 @@ def _seed_legacy(db_path, rows=3):
                 "outcome": "failure" if i == 0 else "success",
                 "error_details": "slip" if i == 0 else None,
                 "timestamp": 1700000000.0 + i,
-            },
-        )
-    store.disconnect()
-    return store
+            } for i in range(rows)
+    ])
 
 
 def test_migrate_cli_and_idempotency(tmp_path, monkeypatch, capsys):

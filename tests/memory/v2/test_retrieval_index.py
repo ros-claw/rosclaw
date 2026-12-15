@@ -6,15 +6,10 @@ import time
 
 import pytest
 
-from rosclaw.memory.index import (
-    EmbeddingIndexManager,
-    IndexModelMismatchError,
-)
 from rosclaw.memory.models import MemoryItem
 from rosclaw.memory.repository import MemoryRepository
 from rosclaw.memory.retrieval import MemoryQuery, MemoryRetriever
-from rosclaw.memory.seekdb_client import InMemoryKnowledgeStore, SQLiteKnowledgeStore
-from rosclaw.storage.vector import SQLiteVectorStore, TfidfEmbedder
+from rosclaw.memory.seekdb_client import InMemoryKnowledgeStore
 
 
 @pytest.fixture
@@ -167,146 +162,8 @@ def test_expired_memory_excluded(repo: MemoryRepository) -> None:
 
 
 # ---------------------------------------------------------------------------
-# Index lifecycle
+# Ranking
 # ---------------------------------------------------------------------------
-
-
-@pytest.fixture
-def sqlite_stack(tmp_path):
-    client = SQLiteKnowledgeStore(str(tmp_path / "knowledge.sqlite"))
-    client.connect()
-    vector = SQLiteVectorStore(client)
-    repo = MemoryRepository(client)
-    manager = EmbeddingIndexManager(client, vector)
-    return client, vector, repo, manager
-
-
-def test_index_build_and_generation_switch(sqlite_stack) -> None:
-    client, vector, repo, manager = sqlite_stack
-    _store_samples(repo)
-    embedder = TfidfEmbedder()
-    memories = repo.query({"robot_id": "rh56_rps_robot"}, limit=100)
-    first = manager.build(memories, embedder)
-    assert first["status"] == "READY"
-    assert first["record_count"] == len(memories)
-    assert first["index_version"] == 1
-
-    # Rebuild with new corpus: old becomes OLD, new becomes READY v2.
-    second = manager.build(memories, embedder)
-    assert second["index_version"] == 2
-    assert second["status"] == "READY"
-    registry = client.query("memory_index_registry", filters={"id": first["id"]}, limit=1)
-    assert registry[0]["status"] == "OLD"
-
-
-def test_index_rebuild_replaces_stale_corpus(sqlite_stack) -> None:
-    _, vector, repo, manager = sqlite_stack
-    _store_samples(repo)
-    memories = repo.query(limit=100)
-    manager.build(memories, TfidfEmbedder())
-    kept = memories[:1]
-    second = manager.build(kept, TfidfEmbedder())
-    assert second["record_count"] == 1
-    assert vector.count("memory_items") == 1
-    assert {row["record_id"] for row in vector._all_rows("memory_items")} == {kept[0].memory_id}
-
-
-def test_index_manager_fits_tfidf_over_full_corpus(sqlite_stack) -> None:
-    _, vector, repo, manager = sqlite_stack
-    repo.store(
-        MemoryItem(
-            memory_type="episodic",
-            robot_id="r1",
-            title="alpha",
-            document="firsttoken",
-            evidence_refs=["e1"],
-        )
-    )
-    repo.store(
-        MemoryItem(
-            memory_type="episodic",
-            robot_id="r1",
-            title="beta",
-            document="secondtoken",
-            evidence_refs=["e2"],
-        )
-    )
-    embedder = TfidfEmbedder()
-    manager.build(repo.query(limit=10), embedder)
-    assert embedder.dim is not None and embedder.dim >= 4
-    assert vector.search("memory_items", embedder.encode("secondtoken"), limit=1)
-
-
-def test_index_restart_consistency(sqlite_stack, tmp_path) -> None:
-    """Index survives a store restart: same query returns same results."""
-    client, vector, repo, manager = sqlite_stack
-    _store_samples(repo)
-    embedder = TfidfEmbedder()
-    memories = repo.query({"robot_id": "rh56_rps_robot"}, limit=100)
-    manager.build(memories, embedder)
-    client.disconnect()
-
-    client2 = SQLiteKnowledgeStore(str(tmp_path / "knowledge.sqlite"))
-    client2.connect()
-    vector2 = SQLiteVectorStore(client2)
-    hits = vector2.search("memory_items", embedder.encode("剪刀"), limit=5)
-    assert hits
-    client2.disconnect()
-
-
-def test_model_change_requires_rebuild(sqlite_stack) -> None:
-    client, vector, repo, manager = sqlite_stack
-    _store_samples(repo)
-    embedder = TfidfEmbedder()
-    manager.build(repo.query(limit=100), embedder)
-
-    class _OtherEmbedder(TfidfEmbedder):
-        model_name = "different-model"
-
-    rebuild, reason = manager.needs_rebuild(_OtherEmbedder())
-    assert rebuild
-    assert "model changed" in reason
-    with pytest.raises(IndexModelMismatchError):
-        manager.check_query_embedder(_OtherEmbedder())
-
-
-def test_tfidf_vocabulary_change_requires_rebuild(sqlite_stack) -> None:
-    _, _, repo, manager = sqlite_stack
-    _store_samples(repo)
-    embedder = TfidfEmbedder()
-    manager.build(repo.query(limit=100), embedder)
-
-    different_vocabulary = TfidfEmbedder()
-    dimension = embedder.dim
-    assert dimension is not None
-    different_vocabulary.fit([" ".join(f"replacement{index}" for index in range(dimension))])
-    assert different_vocabulary.dim == dimension
-    rebuild, reason = manager.needs_rebuild(different_vocabulary)
-    assert rebuild
-    assert "model revision changed" in reason
-
-
-def test_delete_syncs_vector_index(sqlite_stack) -> None:
-    client, vector, repo, manager = sqlite_stack
-    ids = _store_samples(repo)
-    embedder = TfidfEmbedder()
-    manager.build(repo.query(limit=100), embedder)
-    target = ids["right scissors failed: joint_not_reached"]
-    assert vector.count("memory_items") > 0
-    assert manager.on_memory_deleted(target)
-    assert vector.count("memory_items") == manager.active_index()["record_count"]
-
-
-def test_dimension_guard(sqlite_stack) -> None:
-    client, vector, repo, manager = sqlite_stack
-    _store_samples(repo)
-
-    class _BadDimEmbedder(TfidfEmbedder):
-        def dim(self):
-            return 999
-
-    with pytest.raises(IndexModelMismatchError):
-        manager.build(repo.query(limit=100), _BadDimEmbedder())
 
 
 def test_retrieval_tie_break_prefers_more_specific_document() -> None:
@@ -315,9 +172,8 @@ def test_retrieval_tie_break_prefers_more_specific_document() -> None:
     from rosclaw.memory.models import MemoryItem
     from rosclaw.memory.repository import MemoryRepository
     from rosclaw.memory.retrieval import MemoryQuery, MemoryRetriever
-    from rosclaw.memory.seekdb_client import SQLiteKnowledgeStore
 
-    client = SQLiteKnowledgeStore(":memory:")
+    client = InMemoryKnowledgeStore()
     client.connect()
     repo = MemoryRepository(client)
     repo.store(

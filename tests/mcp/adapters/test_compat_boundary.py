@@ -65,23 +65,18 @@ async def test_compat_readers_use_only_existing_data(client, tmp_path, monkeypat
 
 
 async def test_compat_memory_archive_is_read_only_and_robot_filtered(client, tmp_path):
-    from rosclaw.memory.seekdb_client import SQLiteStructuredStore
+    from tests.legacy_archive import seed_archive
 
     path = tmp_path / "data/memory/knowledge.sqlite"
-    store = SQLiteStructuredStore(str(path))
-    store.connect()
-    for robot in ("sim_ur5e", "other"):
-        store.insert(
-            "experience_graph",
-            {
+    seed_archive(path, "experience_graph", [
+{
                 "event_type": "task",
                 "timestamp": 1,
                 "robot_id": robot,
                 "instruction": "inspect camera",
                 "outcome": "success",
-            },
-        )
-    store.disconnect()
+            } for robot in ("sim_ur5e", "other")
+    ])
     before = path.read_bytes()
     data = await client.query_memory("inspect camera", outcome_filter="success")
     assert [row["robot_id"] for row in data["experiences"]] == ["sim_ur5e"]

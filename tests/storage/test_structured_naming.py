@@ -1,7 +1,7 @@
 """PR-DF-01 / ADR-0010: canonical storage naming + backward-compat aliases.
 
 The canonical names (StructuredStore, StoreFactory, SeekDBRetrievalStore,
-MemoryRetrievalProjection, ROSCLAW_STRUCTURED_SCHEMAS) are the real
+ROSCLAW_STRUCTURED_SCHEMAS) are the real
 definitions; every pre-DF-01 name must remain importable and identical
 until the compat layer is retired.
 """
@@ -20,14 +20,11 @@ def test_structured_store_aliases_are_identical():
         SeekDBClient,
         SeekDBMySQLClient,
         SeekDBSQLStore,
-        SQLiteKnowledgeStore,
-        SQLiteStructuredStore,
         StructuredStore,
     )
 
     assert SeekDBClient is StructuredStore
     assert InMemoryKnowledgeStore is InMemoryStructuredStore
-    assert SQLiteKnowledgeStore is SQLiteStructuredStore
     assert SeekDBMySQLClient is SeekDBSQLStore
     assert SEEKDB_SCHEMAS is ROSCLAW_STRUCTURED_SCHEMAS
 
@@ -56,18 +53,6 @@ def test_retrieval_store_aliases_are_identical():
     assert SeekDBServerStore is SeekDBServerRetrievalStore
 
 
-def test_projection_aliases_are_identical():
-    from rosclaw.storage.seekdb_projection import (
-        MemoryRetrievalProjection,
-        MemoryRetrievalProjectionCommitter,
-        SeekDBProjection,
-        SeekDBProjectionCommitter,
-    )
-
-    assert SeekDBProjection is MemoryRetrievalProjection
-    assert SeekDBProjectionCommitter is MemoryRetrievalProjectionCommitter
-
-
 def test_phase0_deprecated_subclasses_still_warn():
     from rosclaw.memory.seekdb_client import InMemoryStructuredStore, SeekDBMemoryClient
 
@@ -85,7 +70,6 @@ def test_package_level_exports_keep_old_names():
     for name in (
         "SeekDBClient",
         "InMemoryKnowledgeStore",
-        "SQLiteKnowledgeStore",
         "SeekDBMySQLClient",
         "SEEKDB_SCHEMAS",
     ):
@@ -99,7 +83,6 @@ def test_new_canonical_names_exported():
     for name in (
         "StructuredStore",
         "InMemoryStructuredStore",
-        "SQLiteStructuredStore",
         "SeekDBSQLStore",
         "ROSCLAW_STRUCTURED_SCHEMAS",
     ):

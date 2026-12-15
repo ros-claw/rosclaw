@@ -5,24 +5,13 @@ from __future__ import annotations
 from rosclaw.core.event_bus import Event, EventBus
 from rosclaw.knowledge.usage_ledger import KnowledgeUsageLedger
 from rosclaw.knowledge.usage_tracker import KnowledgeUsageTracker
-from rosclaw.memory.seekdb_client import InMemoryStructuredStore, SQLiteStructuredStore
+from rosclaw.memory.seekdb_client import InMemoryStructuredStore
 
 
 def _store():
     s = InMemoryStructuredStore()
     s.connect()
     return s
-
-
-def test_schema_in_structured_store(tmp_path):
-    store = SQLiteStructuredStore(str(tmp_path / "k.sqlite"))
-    store.connect()
-    store.insert(
-        "knowledge_usage_events",
-        {"id": "use_1", "knowledge_unit_id": "ku_1", "verdict": "useful"},
-    )
-    assert store.count("knowledge_usage_events", {}) == 1
-    store.disconnect()
 
 
 def test_ledger_record_and_aggregate():

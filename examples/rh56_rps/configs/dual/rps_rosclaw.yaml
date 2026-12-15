@@ -44,20 +44,12 @@ practice:
     fallback_dir: ~/.rosclaw/practice/runs/rh56_rps/fallback
 
 # Body workspace used for skill/body compatibility checks.
-# The demo does not yet have a linked rosclaw body model, so we point this at
-# the config directory (which has no body/ subdir).  SkillExecutor treats an
-# unlinked workspace as backward-compatible fail-open, while the body_id above
-# still lets SeekDB tag and query sessions correctly.
 body:
   workspace: .
 
-# Memory / Knowledge Plane backend.
-#   backend: memory  -> in-memory SeekDB (default, no persistence across runs)
-#   backend: sqlite -> local SQLite-backed SeekDB
+# Set ROSCLAW_SEEKDB_URL for persistence. Use memory for an ephemeral simulation.
 memory:
-  # backend: memory
-  backend: sqlite
-  db_path: ~/.rosclaw/practice/runs/rh56_rps/seekdb.sqlite
+  backend: seekdb
 
 # Path to the skill manifest, relative to --config-dir.
 skill_manifest: skills/rh56_rps/skill.yaml

@@ -30,9 +30,23 @@ def index(tmp_path, monkeypatch) -> CatalogIndex:
     return CatalogIndex("http://localhost:8787", HubCache())
 
 
-def test_index_creates_database(index: CatalogIndex) -> None:
-    """The index database file is created on initialization."""
-    assert index.db_path.exists()
+def test_snapshot_isolated_and_atomic(index, catalog_entries, monkeypatch):
+    assert not index.path.exists()
+    index.index_entries(catalog_entries)
+    reopened = CatalogIndex(index.registry, index.cache)
+    assert reopened.count() == len(catalog_entries)
+    assert not list(index.cache.indexes_dir.rglob("*.sqlite*"))
+    assert CatalogIndex(index.registry + "/", index.cache).count() == 0
+    reopened.index_entries(catalog_entries[:1], replace=True)
+    assert index.count() == 1
+
+    def fail(*args):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(index.cache, "_atomic_write", fail)
+    with pytest.raises(OSError):
+        index.index_entries(catalog_entries, replace=True)
+    assert reopened.count() == 1
 
 
 def test_index_entries_and_count(index: CatalogIndex, catalog_entries) -> None:

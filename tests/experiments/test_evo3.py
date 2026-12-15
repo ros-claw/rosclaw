@@ -144,7 +144,7 @@ def test_exp3_counter_regime_passes() -> None:
     )
     validator = ChoreographyValidator(load_contract("configs/choreography/rh56_rps_v1.yaml"))
     pipeline = SelectiveInterventionPipeline(
-        build_retrieval_facade(sqlite_store=client), store, choreography_validator=validator
+        build_retrieval_facade(source_store=client), store, choreography_validator=validator
     )
     healthy = empty_regime(robot_id="r1", body_id="rh56_right_01", task_id="rh56_rps")
     healthy.regime_label = RegimeLabel.COLD_HEALTHY.value

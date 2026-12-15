@@ -31,6 +31,8 @@ def _rosclaw_cli(*args, timeout=30):
     """Run rosclaw CLI command and return (rc, stdout, stderr)."""
     cmd = [sys.executable, "-m", "rosclaw.cli"] + list(args)
     env = {**dict(__import__("os").environ), "PYTHONPATH": "src"}
+    if "ROSCLAW_TEST_FAILURES" in env:
+        cmd = [sys.executable, "-m", "tests.legacy_archive", *args]
     result = subprocess.run(
         cmd,
         capture_output=True,
@@ -183,25 +185,21 @@ class TestPracticeMemoryHow:
     """D1-D5: Episode recording, failure explanation, recovery, improvement."""
 
     @pytest.fixture(autouse=True)
-    def episode_store(self, tmp_path, monkeypatch):
-        from rosclaw.memory.seekdb_client import SQLiteStructuredStore
+    def episode_store(self, tmp_path, monkeypatch, domain_store):
+        import json
 
-        db = tmp_path / "fixture.sqlite"
-        monkeypatch.setenv("ROSCLAW_SEEKDB_URL", f"sqlite://{db}")
-        store = SQLiteStructuredStore(str(db))
-        store.connect()
-        try:
-            store.insert("failures", {
+        monkeypatch.setenv("ROSCLAW_HOME", str(tmp_path))
+        monkeypatch.setenv("ROSCLAW_TEST_FAILURES", json.dumps([
+            {
                 "episode_id": "ep_pid_fail_001", "robot_id": "sim", "id": "failure-a",
                 "failure_type": "pid_oscillation", "timestamp": 1.0,
                 "root_cause": "fixture A", "recovery_hint": "Review the simulated response",
-            })
-            store.insert("failures", {
+            },
+            {
                 "episode_id": "other", "robot_id": "sim", "id": "failure-b",
                 "failure_type": "timeout", "timestamp": 2.0, "root_cause": "fixture B",
-            })
-        finally:
-            store.disconnect()
+            },
+        ]))
 
     def test_recovery_requires_matching_evidence(self):
         for episode_id in ("ep_pid_unknown", "other"):

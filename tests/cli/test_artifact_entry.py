@@ -34,14 +34,14 @@ def _make_artifact(
     读的是 home/agentd/missions.db）。"""
     import sqlite3
 
-    from rosclaw.storage.migrations import MigrationRunner
     from rosclaw.task_kernel.service import TaskKernel
 
     db_path = home / "agentd" / "missions.db"
     db_path.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(str(db_path), check_same_thread=False)
     conn.row_factory = sqlite3.Row
-    MigrationRunner().apply(conn, "sqlite")
+    schema = Path(__file__).parents[1] / "fixtures" / "legacy_tasks.sql"
+    conn.executescript(schema.read_text())
     kernel = TaskKernel(conn, home)
     kernel.persist_input(
         mission_id="mis_1", session_ref="s1",

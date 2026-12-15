@@ -40,6 +40,40 @@ class PracticeLayout:
     def catalog_db_path(self) -> Path:
         return self.indexes_dir / "practice_catalog.sqlite"
 
+    def recorded_practice(self, practice_id: str) -> dict[str, Any] | None:
+        """Inspect a recording without creating, migrating or starting its writers."""
+        from rosclaw.practice.storage.catalog import PracticeCatalog
+
+        if not self.catalog_db_path.is_file():
+            return None
+        with PracticeCatalog(self.catalog_db_path, read_only=True) as catalog:
+            return catalog.get_practice(practice_id)
+
+    def recorded_events_path(self, practice_id: str) -> Path:
+        path = self.events_jsonl_path(practice_id)
+        if not path.exists():
+            record = self.recorded_practice(practice_id)
+            if record and record.get("events_jsonl_path"):
+                return Path(record["events_jsonl_path"])
+        return path
+
+    def load_export_events(self, practice_id: str) -> list[dict[str, Any]]:
+        jsonl_path = self.recorded_events_path(practice_id)
+        if not jsonl_path.exists():
+            return []
+
+        events: list[dict[str, Any]] = []
+        with open(jsonl_path, encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    events.append(json.loads(line))
+                except json.JSONDecodeError as e:
+                    logger.warning("Skipping malformed JSONL line: %s", e)
+        return events
+
     def ensure_directories(self) -> None:
         for sub in (
             "sessions",

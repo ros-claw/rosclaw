@@ -2,12 +2,12 @@
 
 from __future__ import annotations
 
-import sqlite3
 from pathlib import Path
 
 import pytest
 
 from rosclaw.storage.migrations import MigrationRunner
+from tests.storage.test_migrations import _FakeMySQLConnection
 
 
 def _make_migrations(dir_path: Path, sql: str) -> Path:
@@ -21,10 +21,9 @@ def test_checksum_mismatch_is_rejected(tmp_path: Path) -> None:
         tmp_path / "migrations",
         "CREATE TABLE widgets (id TEXT PRIMARY KEY, value INTEGER);\n",
     )
-    db = tmp_path / "app.sqlite"
-    conn = sqlite3.connect(str(db))
+    conn = _FakeMySQLConnection()
     runner = MigrationRunner(migrations_dir=mig_dir)
-    applied = runner.apply(conn, "sqlite")
+    applied = runner.apply(conn, "mysql")
     assert applied == ["001"]
 
     # An operator/hot-patcher edits the applied migration: drift.
@@ -33,8 +32,7 @@ def test_checksum_mismatch_is_rejected(tmp_path: Path) -> None:
         encoding="utf-8",
     )
     with pytest.raises(RuntimeError, match="checksum mismatch"):
-        runner.apply(conn, "sqlite")
-    conn.close()
+        runner.apply(conn, "mysql")
 
 
 def test_pending_reports_nothing_after_clean_apply(tmp_path: Path) -> None:
@@ -42,8 +40,7 @@ def test_pending_reports_nothing_after_clean_apply(tmp_path: Path) -> None:
         tmp_path / "migrations",
         "CREATE TABLE widgets (id TEXT PRIMARY KEY);\n",
     )
-    conn = sqlite3.connect(str(tmp_path / "app.sqlite"))
+    conn = _FakeMySQLConnection()
     runner = MigrationRunner(migrations_dir=mig_dir)
-    runner.apply(conn, "sqlite")
-    assert runner.pending(conn, "sqlite") == []
-    conn.close()
+    runner.apply(conn, "mysql")
+    assert runner.pending(conn, "mysql") == []

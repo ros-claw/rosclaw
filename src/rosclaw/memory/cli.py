@@ -18,12 +18,6 @@ from typing import Any
 from rosclaw.memory.consolidate import MemoryConsolidator
 from rosclaw.memory.distill import distill_session_dir
 from rosclaw.memory.gate import MemoryWriteGate
-from rosclaw.memory.index import (
-    SQLITE_HARD_MAX_RECORDS,
-    EmbeddingIndexManager,
-    IndexModelMismatchError,
-    memory_embedding_text,
-)
 from rosclaw.memory.repository import MemoryRepository
 from rosclaw.memory.retrieval import MemoryQuery, MemoryRetriever, SafetyRetrievalPolicy
 from rosclaw.memory.runtime_retrieval import (
@@ -32,55 +26,15 @@ from rosclaw.memory.runtime_retrieval import (
     RetrievalPurpose,
     build_retrieval_facade,
 )
-from rosclaw.memory.seekdb_client import SeekDBSQLStore, SQLiteStructuredStore
+from rosclaw.memory.seekdb_client import SeekDBSQLStore
 from rosclaw.storage.factory import StoreFactory, open_memory_store, retrieval_store
 from rosclaw.storage.seekdb_native import SeekDBRetrievalStore
-from rosclaw.storage.vector import SQLiteVectorStore, TfidfEmbedder
 
 # ADR-0010 compat (PR-DF-01): keep the pre-rename module attribute
-SQLiteKnowledgeStore = SQLiteStructuredStore
 StorageFactory = StoreFactory
 SeekDBNativeStore = SeekDBRetrievalStore
 
-# Score-semantics disclosure: a vector score only has meaning relative to the
-# backend that produced it.  Never present a local TF-IDF cosine as a native
-# SeekDB vector score (or vice versa).
-_SCORE_SEMANTICS = {
-    "tfidf_cosine_local": (
-        "vector_score is cosine similarity of a locally-fitted TF-IDF embedding "
-        "(SQLite store); corpus-dependent, NOT comparable to native SeekDB scores"
-    ),
-    "seekdb_native_1_minus_distance": (
-        "vector_score is 1 - distance from the SeekDB server-side embedder, "
-        "computed natively by the SeekDB engine"
-    ),
-}
-
-
-class _QueryTextPassthrough:
-    """Embedder stand-in that hands the raw query text to a native backend."""
-
-    def encode(self, text: str) -> str:
-        return text
-
-
-class _NativeSeekDBVectorAdapter:
-    """Adapt :meth:`SeekDBRetrievalStore.similar` to the retriever's
-    ``vector_store.search(table, embedding, limit)`` protocol.
-
-    The server embeds the query text itself, so ``embedding`` here is the raw
-    query text supplied by :class:`_QueryTextPassthrough`.
-    """
-
-    def __init__(self, client: SeekDBRetrievalStore):
-        self._client = client
-
-    def search(self, table: str, embedding: Any, *, limit: int) -> list[dict[str, Any]]:
-        hits = self._client.similar(table, str(embedding), limit=limit)
-        return [{"record_id": hit.get("id"), "score": float(hit.get("score", 0.0))} for hit in hits]
-
-
-def _open_stack(args: argparse.Namespace, *, with_vector: bool = False):
+def _open_stack(args: argparse.Namespace):
     """Use SeekDB SQL unless the caller explicitly selected a different store."""
     client, meta = open_memory_store(args)
     try:
@@ -95,34 +49,7 @@ def _open_stack(args: argparse.Namespace, *, with_vector: bool = False):
         _close(client)
         raise
 
-    vector = None
-    embedder = None
-    if with_vector:
-        if isinstance(client, SeekDBSQLStore) and client.retrieval is not None:
-            meta["vector_source"] = "seekdb_active"
-        elif isinstance(client, SeekDBRetrievalStore):
-            vector = _NativeSeekDBVectorAdapter(client)
-            embedder = _QueryTextPassthrough()
-            meta["vector_source"] = "seekdb_native"
-            meta["score_semantics"] = _SCORE_SEMANTICS["seekdb_native_1_minus_distance"]
-            with contextlib.suppress(Exception):
-                meta["embedder"] = client.embedding_info("memory_items")
-        elif isinstance(client, SQLiteStructuredStore):
-            vector = SQLiteVectorStore(client)
-            embedder = TfidfEmbedder()
-            corpus = [
-                memory_embedding_text(item) for item in repo.query(limit=SQLITE_HARD_MAX_RECORDS)
-            ]
-            embedder.fit(corpus)
-            meta["vector_source"] = "sqlite_tfidf"
-            meta["score_semantics"] = _SCORE_SEMANTICS["tfidf_cosine_local"]
-        else:
-            meta["vector_source"] = "unavailable"
-            meta["score_semantics"] = (
-                f"backend {type(client).__name__} has no vector path in the v2 CLI; "
-                "retrieval is lexical+metadata only"
-            )
-    return client, repo, vector, embedder, meta
+    return client, repo, meta
 
 
 def _close(client: Any) -> None:
@@ -140,9 +67,10 @@ def _build_facade(
 
     Never attach a legacy SQLite file to a SeekDB query.
     """
-    native = retrieval_store(client)
-    sqlite = client if isinstance(client, SQLiteStructuredStore) else None
-    if native is None and sqlite is None:
+    lexical = getattr(args, "no_vector", False)
+    native = None if lexical else retrieval_store(client)
+    source = client if lexical or isinstance(client, SeekDBSQLStore) else None
+    if native is None and source is None:
         return None, lambda: None
     reranker = None
     if with_reranker:
@@ -153,7 +81,7 @@ def _build_facade(
     return (
         build_retrieval_facade(
             native_store=native,
-            sqlite_store=sqlite,
+            source_store=source,
             reranker=reranker,
         ),
         lambda: None,
@@ -178,7 +106,7 @@ def _emit(payload: Any, **json_kwargs: Any) -> None:
 
 
 def cmd_memory_v2_status(args: argparse.Namespace) -> int:
-    client, repo, _, _, meta = _open_stack(args)
+    client, repo, meta = _open_stack(args)
     try:
         by_type: dict[str, int] = {}
         for row in client.query("memory_items", limit=10000):
@@ -194,8 +122,6 @@ def cmd_memory_v2_status(args: argparse.Namespace) -> int:
                 "mode": "seekdb_native_server_side",
                 "memory_items": client.embedding_info("memory_items"),
             }
-        elif isinstance(client, SQLiteStructuredStore):
-            index_info = EmbeddingIndexManager(client, SQLiteVectorStore(client)).status()["active"]
         else:
             index_info = {"mode": "unsupported", "backend": type(client).__name__}
         result = {
@@ -214,7 +140,7 @@ def cmd_memory_v2_status(args: argparse.Namespace) -> int:
 
 
 def cmd_memory_v2_query(args: argparse.Namespace) -> int:
-    client, repo, vector, embedder, meta = _open_stack(args, with_vector=not args.no_vector)
+    client, repo, meta = _open_stack(args)
     facade, facade_cleanup = _build_facade(
         args, client, with_reranker=getattr(args, "reranker", False)
     )
@@ -251,11 +177,7 @@ def cmd_memory_v2_query(args: argparse.Namespace) -> int:
                     "in the retrieval facade"
                 )
         else:
-            if vector is not None and not isinstance(client, SeekDBRetrievalStore):
-                manager = EmbeddingIndexManager(client, vector)
-                if manager.active_index() is not None:
-                    manager.check_query_embedder(embedder)
-            retriever = MemoryRetriever(repo, vector_store=vector, embedder=embedder)
+            retriever = MemoryRetriever(repo)
             results = retriever.retrieve(query)
             if getattr(args, "safety_filter", False):
                 results = SafetyRetrievalPolicy().filter(results, query)
@@ -263,9 +185,6 @@ def cmd_memory_v2_query(args: argparse.Namespace) -> int:
                 "retrieval": meta,
                 "results": [r.to_dict() for r in results],
             }
-    except IndexModelMismatchError as exc:
-        print(str(exc), file=sys.stderr)
-        return 2
     finally:
         facade_cleanup()
         _close(client)
@@ -277,7 +196,7 @@ def cmd_memory_v2_explain(args: argparse.Namespace) -> int:
     if not getattr(args, "memory_id", None):
         print("memory explain --v2 requires --memory-id", file=sys.stderr)
         return 2
-    client, repo, vector, embedder, meta = _open_stack(args, with_vector=not args.no_vector)
+    client, repo, meta = _open_stack(args)
     facade, facade_cleanup = _build_facade(
         args, client, with_reranker=getattr(args, "reranker", False)
     )
@@ -313,19 +232,10 @@ def cmd_memory_v2_explain(args: argparse.Namespace) -> int:
                 "score_semantics": response.score_semantics,
             }
         else:
-            if vector is not None and not isinstance(client, SeekDBRetrievalStore):
-                manager = EmbeddingIndexManager(client, vector)
-                if manager.active_index() is not None:
-                    manager.check_query_embedder(embedder)
-            retriever = MemoryRetriever(repo, vector_store=vector, embedder=embedder)
+            retriever = MemoryRetriever(repo)
             output = retriever.explain(args.memory_id, query)
             output["trace"] = repo.trace(args.memory_id)
-            # Retrieval-backend disclosure (P0): backend + score semantics so a
-            # TF-IDF cosine is never mistaken for a native SeekDB vector score.
             output["retrieval"] = meta
-    except IndexModelMismatchError as exc:
-        print(str(exc), file=sys.stderr)
-        return 2
     finally:
         facade_cleanup()
         _close(client)
@@ -340,15 +250,15 @@ def cmd_memory_v2_active(args: argparse.Namespace) -> int:
     engine catalog, never assumes.  Exit 2 when no ACTIVE index can serve
     (the printed fallback chain states what queries would do instead).
     """
-    client, _, _, _, _meta = _open_stack(args)
+    client, _, _meta = _open_stack(args)
     facade, facade_cleanup = _build_facade(args, client)
     exit_code = 0
     try:
         native = retrieval_store(client)
-        sqlite = client if isinstance(client, SQLiteStructuredStore) else None
+        source = client if isinstance(client, SeekDBSQLStore) else None
         probe = RetrievalHealthProbe(
             native_store=native,
-            sqlite_store=sqlite,
+            source_store=source,
             provider_resolver=getattr(facade, "_provider_resolver", None) if facade else None,
             logical_name=getattr(args, "logical", "memory_items"),
         )
@@ -365,7 +275,7 @@ def cmd_memory_v2_active(args: argparse.Namespace) -> int:
 
 def cmd_memory_v2_verify(args: argparse.Namespace) -> int:
     """Verify every active memory is traceable to evidence."""
-    client, repo, _, _, _meta = _open_stack(args)
+    client, repo, _meta = _open_stack(args)
     try:
         items = repo.query(limit=10000)
         untraceable = [i.memory_id for i in items if not repo.trace(i.memory_id)["traceable"]]
@@ -382,7 +292,7 @@ def cmd_memory_v2_verify(args: argparse.Namespace) -> int:
 
 
 def cmd_memory_v2_consolidate(args: argparse.Namespace) -> int:
-    client, repo, _, _, _meta = _open_stack(args)
+    client, repo, _meta = _open_stack(args)
     try:
         result = MemoryConsolidator(repo).consolidate(robot_id=getattr(args, "robot_id", None))
         output = vars(result)
@@ -394,7 +304,7 @@ def cmd_memory_v2_consolidate(args: argparse.Namespace) -> int:
 
 def cmd_memory_v2_forget(args: argparse.Namespace) -> int:
     """Delete a memory and sync the vector index."""
-    client, repo, vector, _, _meta = _open_stack(args, with_vector=True)
+    client, repo, _meta = _open_stack(args)
     try:
         item = repo.get(args.memory_id)
         if item is None:
@@ -417,7 +327,7 @@ def cmd_memory_v2_forget(args: argparse.Namespace) -> int:
             ActiveProjection(client).project_delete(args.memory_id)
             index_deleted = True
         else:
-            index_deleted = EmbeddingIndexManager(client, vector).on_memory_deleted(args.memory_id)
+            index_deleted = False
         output = {"deleted": True, "memory_id": args.memory_id, "index_synced": index_deleted}
     finally:
         _close(client)
@@ -427,7 +337,7 @@ def cmd_memory_v2_forget(args: argparse.Namespace) -> int:
 
 def cmd_memory_v2_distill(args: argparse.Namespace) -> int:
     """Distill a practice session into Memory 2.0."""
-    client, repo, _, _, _meta = _open_stack(args)
+    client, repo, _meta = _open_stack(args)
     try:
         gate = MemoryWriteGate(repo)
         result = distill_session_dir(args.session_dir, gate=gate, repository=repo)
@@ -447,7 +357,7 @@ def cmd_memory_v2_distill(args: argparse.Namespace) -> int:
 
 
 def cmd_memory_v2_index_status(args: argparse.Namespace) -> int:
-    client, repo, vector, _, _meta = _open_stack(args, with_vector=True)
+    client, repo, _meta = _open_stack(args)
     try:
         if isinstance(client, SeekDBSQLStore) and client.retrieval is not None:
             from rosclaw.storage.versioned_collections import VersionedCollectionManager
@@ -463,8 +373,6 @@ def cmd_memory_v2_index_status(args: argparse.Namespace) -> int:
                 "memory_items": client.embedding_info("memory_items"),
                 "count": client.count("memory_items"),
             }
-        elif isinstance(client, SQLiteStructuredStore):
-            output = EmbeddingIndexManager(client, vector).status()
         else:
             output = {"mode": "unsupported", "backend": type(client).__name__}
     finally:
@@ -477,7 +385,7 @@ def cmd_memory_v2_index_describe(args: argparse.Namespace) -> int:
     """Truth fields for a versioned multilingual index (数据库优化v3 §13):
     backend, collection, embedding model + revision + dimension,
     analyzer, vector source, score semantics, reranker, fallback state."""
-    client, _, _, _, _meta = _open_stack(args)
+    client, _, _meta = _open_stack(args)
     exit_code = 0
     try:
         from rosclaw.embedding.registry import get_provider
@@ -492,7 +400,7 @@ def cmd_memory_v2_index_describe(args: argparse.Namespace) -> int:
             }
             exit_code = 2
         else:
-            provider = get_provider(args.profile, cache_path=args.cache or None)
+            provider = get_provider(args.profile, cache_entries=getattr(args, "cache_entries", 0))
             mgr = VersionedCollectionManager(native, provider)
             output = mgr.describe(args.logical)
             output["requested_provider_health"] = (
@@ -507,19 +415,13 @@ def cmd_memory_v2_index_describe(args: argparse.Namespace) -> int:
 
 
 def cmd_memory_v2_index_rebuild(args: argparse.Namespace) -> int:
-    client, repo, vector, _, _meta = _open_stack(args, with_vector=True)
+    client, repo, _meta = _open_stack(args)
     try:
         native = retrieval_store(client)
         if native is not None:
             from rosclaw.storage.versioned_collections import rebuild_memory_index
 
             output = {"rebuilt": True, "index": rebuild_memory_index(client, native)}
-        elif isinstance(client, SQLiteStructuredStore):
-            embedder = TfidfEmbedder()
-            items = repo.query(limit=200000)
-            manager = EmbeddingIndexManager(client, vector)
-            record = manager.build(items, embedder)
-            output = {"rebuilt": True, "index": record}
         else:
             output = {"rebuilt": False, "mode": "unsupported", "backend": type(client).__name__}
     finally:
@@ -552,7 +454,7 @@ def cmd_memory_v2_index_sync(args: argparse.Namespace) -> int:
     or whose projection failed (provider unavailable), are embedded and
     upserted; rows whose memory is no longer active are removed.
     """
-    client, repo, _, _, _meta = _open_stack(args)
+    client, repo, _meta = _open_stack(args)
     exit_code = 0
     try:
         native = retrieval_store(client)
@@ -602,7 +504,7 @@ def cmd_memory_v2_index_rollback(args: argparse.Namespace) -> int:
     source of truth runs first and the pointer switch aborts if the
     catch-up cannot verify.
     """
-    client, repo, _, _, _meta = _open_stack(args)
+    client, repo, _meta = _open_stack(args)
     try:
         native = retrieval_store(client)
         if native is None:
@@ -654,9 +556,9 @@ def _add_backend_arguments(p: Any) -> None:
     """Add StoreFactory backend selection args to a v2 parser."""
     p.add_argument(
         "--backend",
-        choices=["sqlite", "seekdb_embedded", "seekdb_server", "mysql", "memory"],
+        choices=["seekdb_embedded", "seekdb_server", "mysql", "memory"],
         default=None,
-        help="SeekDB SQL by default. Use --v2-path only for a legacy SQLite fixture.",
+        help="SeekDB SQL by default. Use --v2-path with a local SeekDB runtime.",
     )
     p.add_argument(
         "--seekdb-url",
@@ -685,7 +587,7 @@ def register_memory_v2_commands(memory_subparsers: Any) -> None:
     add_physical_memory_parsers(memory_subparsers)
 
     p = memory_subparsers.add_parser("verify", help="Verify all memories are traceable (v2)")
-    p.add_argument("--v2-path", default=None, help="Explicit SQLite fixture path")
+    p.add_argument("--v2-path", default=None, help="Local SeekDB runtime directory")
     _add_backend_arguments(p)
     p.set_defaults(v2_handler=cmd_memory_v2_verify)
 
@@ -723,7 +625,7 @@ def register_memory_v2_commands(memory_subparsers: Any) -> None:
     pi.add_argument("--v2-path", default=None)
     pi.add_argument("--logical", default="memory_items")
     pi.add_argument("--profile", default="seekdb_minilm_384_v1")
-    pi.add_argument("--cache", default=None, help="embedding cache sqlite path (optional)")
+    pi.add_argument("--cache-entries", type=int, default=512, help="Process-local embedding cache size (0 disables)")
     pi.add_argument(
         "--probe-provider",
         action="store_true",

@@ -155,7 +155,7 @@ def _load_from_catalog(
     if not layout.catalog_db_path.exists():
         return None
 
-    with PracticeCatalog(layout.catalog_db_path) as catalog:
+    with PracticeCatalog(layout.catalog_db_path, read_only=True) as catalog:
         catalog_episode = catalog.get_episode(episode_id)
         session: dict[str, Any] | None = None
         practice: dict[str, Any] | None = None

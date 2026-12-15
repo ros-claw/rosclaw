@@ -7,11 +7,6 @@ Flow::
     → ActiveProjectionCommitter
     → ACTIVE physical collection
 
-The plain ``memory_items`` projection (:mod:`rosclaw.storage.seekdb_projection`)
-keeps the logical collection current, but the versioned ACTIVE collection is
-what runtime queries actually serve — without this module it silently goes
-stale the moment a new memory is written.
-
 Queued records are notifications about a memory ID. Delivery reads the current
 canonical record, so an older notification can never replay stale content.
 
@@ -243,6 +238,8 @@ class ActiveProjectionCommitter:
 
     def _source_records(self, source: Any, ids: list[str]) -> dict[str, dict[str, Any]]:
         if self._source_store is not None:
+            if self._logical_name == "memory_items" and hasattr(source, "read_memory_items"):
+                return source.read_memory_items(ids)
             return {
                 memory_id: row
                 for memory_id in ids
@@ -304,9 +301,8 @@ class ActiveProjectionCommitter:
 class ActiveProjection:
     """Repository projection hook targeting the ACTIVE physical collection.
 
-    Mirrors :class:`rosclaw.storage.seekdb_projection.MemoryRetrievalProjection`:
-    with an outbox the projection is asynchronous and durable; without one it
-    is a direct synchronous commit (still idempotent — upsert keyed by id).
+    An optional outbox delivers ID notifications asynchronously. Direct writes
+    and retries share the same idempotent committer.
     """
 
     def __init__(
@@ -333,12 +329,10 @@ class ActiveProjection:
             # The marker distinguishes mutations of the SAME memory: an
             # outbox dedup must only collapse redeliveries of one mutation,
             # never drop a later supersede (review finding).
-            marker = _revision_time(item_record)
-            if marker is None:
-                marker = _canonical_sha256(item_record)
+            marker = _canonical_sha256(item_record)
             self._outbox.enqueue(
                 ACTIVE_PROJECTION_TARGET,
-                item_record,
+                {"id": memory_id} if self._source_store is not None else item_record,
                 idempotency_key=f"memory:{memory_id}:active_projection:{marker}",
                 entity_type="memory",
                 entity_id=str(memory_id),

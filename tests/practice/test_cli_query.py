@@ -18,7 +18,7 @@ from rosclaw.practice.seekdb_ingestor import SeekDBIngestor
 from rosclaw.runtime.bus import RuntimeBus
 
 
-def _ingest_session(tmp: str, seekdb_path: str) -> str:
+def _ingest_session(tmp: str, seekdb_path) -> str:
     bus = RuntimeBus()
     recorder = PracticeRecorder(bus, data_root=tmp, publish_to_event_bus=False)
     recorder.initialize()
@@ -85,17 +85,15 @@ def _ingest_session(tmp: str, seekdb_path: str) -> str:
     coord.stop()
     recorder.stop()
 
-    from rosclaw.memory.seekdb_client import SQLiteKnowledgeStore
-
-    client = SQLiteKnowledgeStore(seekdb_path)
+    client = seekdb_path
     ingestor = SeekDBIngestor(tmp, seekdb_client=client)
     ingestor.ingest_practice(practice_id)
     ingestor.close()
     return practice_id
 
 
-def test_cli_query_failures(capsys, monkeypatch, tmp_path):
-    seekdb_path = str(tmp_path / "seekdb.sqlite")
+def test_cli_query_failures(capsys, monkeypatch, tmp_path, domain_store):
+    seekdb_path = domain_store
     with tempfile.TemporaryDirectory() as tmp:
         _ingest_session(tmp, seekdb_path)
         monkeypatch.setattr(
@@ -111,8 +109,6 @@ def test_cli_query_failures(capsys, monkeypatch, tmp_path):
                 "over_contact",
                 "--data-root",
                 tmp,
-                "--seekdb-path",
-                seekdb_path,
             ],
         )
         rc = main()
@@ -122,8 +118,8 @@ def test_cli_query_failures(capsys, monkeypatch, tmp_path):
         assert "over_contact" in captured.out
 
 
-def test_cli_query_interventions(capsys, monkeypatch, tmp_path):
-    seekdb_path = str(tmp_path / "seekdb.sqlite")
+def test_cli_query_interventions(capsys, monkeypatch, tmp_path, domain_store):
+    seekdb_path = domain_store
     with tempfile.TemporaryDirectory() as tmp:
         _ingest_session(tmp, seekdb_path)
         monkeypatch.setattr(
@@ -137,8 +133,6 @@ def test_cli_query_interventions(capsys, monkeypatch, tmp_path):
                 "over_contact",
                 "--data-root",
                 tmp,
-                "--seekdb-path",
-                seekdb_path,
                 "--json",
             ],
         )
@@ -148,8 +142,8 @@ def test_cli_query_interventions(capsys, monkeypatch, tmp_path):
         assert '"outcome": "resolved"' in captured.out
 
 
-def test_cli_query_body_cognition(capsys, monkeypatch, tmp_path):
-    seekdb_path = str(tmp_path / "seekdb.sqlite")
+def test_cli_query_body_cognition(capsys, monkeypatch, tmp_path, domain_store):
+    seekdb_path = domain_store
     with tempfile.TemporaryDirectory() as tmp:
         _ingest_session(tmp, seekdb_path)
         monkeypatch.setattr(
@@ -163,8 +157,6 @@ def test_cli_query_body_cognition(capsys, monkeypatch, tmp_path):
                 "body_rh56_left",
                 "--data-root",
                 tmp,
-                "--seekdb-path",
-                seekdb_path,
             ],
         )
         rc = main()
@@ -173,8 +165,8 @@ def test_cli_query_body_cognition(capsys, monkeypatch, tmp_path):
         assert "Query results: body-cognition" in captured.out
 
 
-def test_cli_query_episodes(capsys, monkeypatch, tmp_path):
-    seekdb_path = str(tmp_path / "seekdb.sqlite")
+def test_cli_query_episodes(capsys, monkeypatch, tmp_path, domain_store):
+    seekdb_path = domain_store
     with tempfile.TemporaryDirectory() as tmp:
         _ingest_session(tmp, seekdb_path)
         monkeypatch.setattr(
@@ -188,8 +180,6 @@ def test_cli_query_episodes(capsys, monkeypatch, tmp_path):
                 "body_rh56_left",
                 "--data-root",
                 tmp,
-                "--seekdb-path",
-                seekdb_path,
             ],
         )
         rc = main()
@@ -211,8 +201,6 @@ def test_cli_query_backend_error_is_clear(capsys, monkeypatch, tmp_path):
                 "failures",
                 "--data-root",
                 tmp,
-                "--seekdb-path",
-                str(seekdb_path),
             ],
         )
         rc = main()

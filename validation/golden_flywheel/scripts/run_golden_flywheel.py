@@ -276,11 +276,11 @@ def run_golden_flywheel(workdir: str | Path, *, seeds: list[int] | None = None) 
     from rosclaw.memory.repository import MemoryRepository
     from rosclaw.memory.retrieval import MemoryQuery
     from rosclaw.memory.runtime_retrieval import RetrievalPurpose, build_retrieval_facade
-    from rosclaw.memory.seekdb_client import SQLiteStructuredStore
+    from rosclaw.memory.seekdb_client import InMemoryStructuredStore
     from rosclaw.storage.lineage import LineageRepository
 
     # -- the data plane ------------------------------------------------------
-    store = SQLiteStructuredStore(str(work / "structured.sqlite"))
+    store = InMemoryStructuredStore()
     store.connect()
     bus = EventBus()
     lineage = LineageRepository(store)
@@ -293,9 +293,9 @@ def run_golden_flywheel(workdir: str | Path, *, seeds: list[int] | None = None) 
     )
     insights.subscribe()
 
-    # retrieval: real embedded SeekDB when available, sqlite lexical otherwise
+    # retrieval: real embedded SeekDB when available, source lexical otherwise
     retrieval_store = None
-    retrieval_note = "sqlite lexical fallback"
+    retrieval_note = "source lexical fallback"
     try:
         from rosclaw.storage.seekdb_native import SeekDBEmbeddedRetrievalStore
 
@@ -305,13 +305,13 @@ def run_golden_flywheel(workdir: str | Path, *, seeds: list[int] | None = None) 
     except RuntimeError as exc:
         # pylibseekdb allows ONE embedded target per process — a second demo
         # run in the same process (e.g. the determinism test) honestly
-        # degrades to the sqlite lexical lane.
+        # degrades to the source lexical lane.
         retrieval_store = None
-        retrieval_note = f"sqlite lexical fallback ({exc.__class__.__name__}: one-path limit)"
+        retrieval_note = f"source lexical fallback ({exc.__class__.__name__}: one-path limit)"
     except Exception as exc:  # noqa: BLE001
         retrieval_store = None
-        retrieval_note = f"sqlite lexical fallback ({type(exc).__name__})"
-    facade = build_retrieval_facade(native_store=retrieval_store, sqlite_store=store)
+        retrieval_note = f"source lexical fallback ({type(exc).__name__})"
+    facade = build_retrieval_facade(native_store=retrieval_store, source_store=store)
 
     # How: operator knowledge rule (the recovery hint for round 1).
     store.insert(
@@ -382,9 +382,9 @@ def run_golden_flywheel(workdir: str | Path, *, seeds: list[int] | None = None) 
     def project_retrieval() -> None:
         if retrieval_store is None:
             return
-        from rosclaw.storage.seekdb_projection import MemoryRetrievalProjection
+        from rosclaw.storage.versioned_collections import rebuild_memory_index
 
-        MemoryRetrievalProjection(retrieval_store).rebuild(repo)
+        rebuild_memory_index(store, retrieval_store)
 
     # =======================================================================
     # Round 1 — closure too shallow -> fingers never reach the box
@@ -603,7 +603,7 @@ def run_golden_flywheel(workdir: str | Path, *, seeds: list[int] | None = None) 
         from rosclaw.storage.cli import _render_lineage_tree
 
         lineage_tree = "\n".join(_render_lineage_tree(graph))
-        cli_tree = _run_lineage_cli(work, champion.id)
+        cli_tree = _run_lineage_cli(store, champion.id)
 
     # =======================================================================
     # §44 — the twelve criteria, computed from real state
@@ -770,7 +770,7 @@ def run_golden_flywheel(workdir: str | Path, *, seeds: list[int] | None = None) 
     return result
 
 
-def _run_lineage_cli(work: Path, champion_id: str) -> str:
+def _run_lineage_cli(store: Any, champion_id: str) -> str:
     """§43 verbatim: `rosclaw data lineage champion:<id>` against the store."""
     import contextlib
     import io
@@ -779,8 +779,8 @@ def _run_lineage_cli(work: Path, champion_id: str) -> str:
 
     args = argparse.Namespace(
         entity=f"champion:{champion_id}",
-        backend="sqlite",
-        path=str(work / "structured.sqlite"),
+        backend="memory",
+        path=None,
         url=None,
         json=False,
         max_depth=16,
@@ -788,7 +788,7 @@ def _run_lineage_cli(work: Path, champion_id: str) -> str:
     )
     buf = io.StringIO()
     with contextlib.redirect_stdout(buf):
-        rc = cmd_data_lineage(args)
+        rc = cmd_data_lineage(args, store=store)
     return buf.getvalue() if rc == 0 else f"<cli exited {rc}>"
 
 

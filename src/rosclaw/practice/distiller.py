@@ -16,7 +16,6 @@ from typing import Any
 
 from rosclaw.practice.artifact_store import ArtifactStore
 from rosclaw.practice.ids import generate_asset_id, generate_candidate_id
-from rosclaw.practice.storage.catalog import PracticeCatalog
 from rosclaw.practice.storage.layout import PracticeLayout
 
 logger = logging.getLogger("rosclaw.practice.distiller")
@@ -69,27 +68,23 @@ class EpisodeFactExtractor:
         write_artifacts: bool = True,
     ) -> EpisodeFactBundle:
         """Distill one practice session."""
-        catalog = PracticeCatalog(self._layout.catalog_db_path)
-        try:
-            practice = catalog.get_practice(practice_id)
-            if practice is None:
-                raise ValueError(f"practice {practice_id} not found in catalog")
+        practice = self._layout.recorded_practice(practice_id)
+        if practice is None:
+            raise ValueError(f"practice {practice_id} not found in catalog")
 
-            session_id = practice.get("session_id") or practice_id
-            episode_id = practice.get("episode_id")
-            events_path = Path(practice.get("events_jsonl_path", ""))
-            events = self._load_events(events_path)
+        session_id = practice.get("session_id") or practice_id
+        episode_id = practice.get("episode_id")
+        events_path = Path(practice.get("events_jsonl_path", ""))
+        events = self._load_events(events_path)
 
-            result = self._distill_events(
-                practice_id, session_id, episode_id, events, body_id=body_id
-            )
+        result = self._distill_events(
+            practice_id, session_id, episode_id, events, body_id=body_id
+        )
 
-            if write_artifacts:
-                self._write_distilled_artifacts(result)
+        if write_artifacts:
+            self._write_distilled_artifacts(result)
 
-            return result
-        finally:
-            catalog.close()
+        return result
 
     @staticmethod
     def _load_events(path: Path) -> list[dict[str, Any]]:

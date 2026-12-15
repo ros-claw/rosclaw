@@ -60,7 +60,7 @@ def _records() -> list[dict]:
 @pytest.fixture()
 def active_collection(shared_embedded_seekdb_target):
     path = shared_embedded_seekdb_target["path"]
-    client, _, _, _, _ = _open_stack(_stack_args(path), with_vector=False)
+    client, _, _ = _open_stack(_stack_args(path))
     try:
         for table in ("memory_items", "projection_registry"):
             client.delete_where(table, {})
@@ -124,7 +124,7 @@ def test_how_purpose_abstains_cross_body_on_real_engine(active_collection) -> No
 def test_cli_and_facade_topk_match(shared_embedded_seekdb_target, capsys) -> None:
     """v4 §13: Runtime facade and CLI query --v2 return the same Top-K."""
     path = shared_embedded_seekdb_target["path"]
-    client, _, _, _, _ = _open_stack(_stack_args(path), with_vector=False)
+    client, _, _ = _open_stack(_stack_args(path))
     try:
         for table in ("memory_items", "projection_registry"):
             client.delete_where(table, {})

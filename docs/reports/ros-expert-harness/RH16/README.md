@@ -46,11 +46,11 @@ Memory's success record previously used the generic instruction `ROS ros.expert`
 and duration zero. The ROS Practice adapter now identifies `coverage.execute`,
 adds bilingual cleaning semantics, and obtains elapsed time from canonical receipt
 timestamps. Missing, invalid or reversed timing remains zero and cannot invent a
-duration. The raw verification is retained unchanged. Tests reopen a real SQLite
+duration. The raw verification is retained unchanged. The original tests reopened a real SQLite
 store, retrieve both English and Chinese queries, and check timing/error cases.
-No existing historical database is silently migrated: acceptance replays into a
-private SQLite backup only. Query timings describe this single-record store and
-the existing result cache; they do not prove an agent or mission speedup.
+The archived run used a private SQLite backup and a query result cache.
+Its timings apply only to that single-record fixture. The 1.5 replay reads the
+archive in read-only mode and reopens a disposable SeekDB database.
 
 Native011 is also [archived here](native-011-watchdog-full-pass/acceptance.json).
 It passed at 98.07046979865772% independent coverage, zero contacts and complete
@@ -101,7 +101,8 @@ Entry points under `integrations/ros_probe/acceptance`:
 
 - `safety.py daemon_restart`: fresh owned golden world; MCP request_action to a
   separate daemon; `--persistent-ledger` is confined to the daemon fixture.
-- `memory_reuse.py`: `--source-memory`, `--verification`, `--output`; actual accepted
+- `memory_reuse.py`: `--source-memory`, `--verification`, `--output`,
+  `--test-port` for a disposable loopback SeekDB server. Actual accepted
   verifier required, source read-only, output directory must be new.
 - `knowledge_feedback.py write` then `read` in separate processes: an owned SeekDB
   copy plus actual advice, verification and Practice files; exact immutable

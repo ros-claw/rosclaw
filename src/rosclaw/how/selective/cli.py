@@ -23,7 +23,7 @@ from rosclaw.memory.regime.session_samples import (
     load_session_events,
 )
 from rosclaw.memory.runtime_retrieval import build_retrieval_facade
-from rosclaw.memory.seekdb_client import SQLiteStructuredStore
+from rosclaw.memory.seekdb_client import SeekDBSQLStore
 from rosclaw.storage.factory import StoreFactory
 from rosclaw.storage.seekdb_native import SeekDBRetrievalStore
 
@@ -31,7 +31,6 @@ from .metrics import SelectiveRiskLedger
 from .pipeline import SelectiveInterventionPipeline
 
 # ADR-0010 compat (PR-DF-01): keep the pre-rename module attribute
-SQLiteKnowledgeStore = SQLiteStructuredStore
 StorageFactory = StoreFactory
 SeekDBNativeStore = SeekDBRetrievalStore
 
@@ -107,8 +106,8 @@ def cmd_how_decide(args: argparse.Namespace) -> int:
         from rosclaw.storage.factory import retrieval_store
 
         native = retrieval_store(client)
-        sqlite = client if isinstance(client, SQLiteStructuredStore) else None
-        facade = build_retrieval_facade(native_store=native, sqlite_store=sqlite)
+        source = client if isinstance(client, SeekDBSQLStore) else None
+        facade = build_retrieval_facade(native_store=native, source_store=source)
         matcher_config = MatcherConfig()
         config_path = getattr(args, "config", None) or _DEFAULT_REGIME_CONFIG
         if Path(config_path).is_file():
@@ -203,10 +202,10 @@ def register_selective_commands(how_subparsers: Any) -> None:
         default=None,
         help="choreography contract YAML (enables the APPLY rung)",
     )
-    p.add_argument("--v2-path", default=None, help="Explicit SQLite fixture path")
+    p.add_argument("--v2-path", default=None, help="Local SeekDB runtime directory")
     p.add_argument(
         "--backend",
-        choices=["sqlite", "seekdb_embedded", "seekdb_server", "mysql", "memory"],
+        choices=["seekdb_embedded", "seekdb_server", "mysql", "memory"],
         default=None,
     )
     p.add_argument("--seekdb-url", default=None)
@@ -219,7 +218,7 @@ def register_selective_commands(how_subparsers: Any) -> None:
     p.add_argument("--v2-path", default=None)
     p.add_argument(
         "--backend",
-        choices=["sqlite", "seekdb_embedded", "seekdb_server", "mysql", "memory"],
+        choices=["seekdb_embedded", "seekdb_server", "mysql", "memory"],
         default=None,
     )
     p.add_argument("--seekdb-url", default=None)

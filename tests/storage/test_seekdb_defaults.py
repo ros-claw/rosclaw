@@ -44,7 +44,8 @@ def test_sql_dsn_overrides_legacy_workspace(tmp_path, monkeypatch):
     cfg = {"runtime": {"seekdb_backend": "sqlite", "seekdb_path": "legacy.sqlite"}}
     with pytest.raises(StoreConfigurationError, match="Legacy SQLite"):
         resolve_store_config(cfg, tmp_path)
-    assert resolve_store_config(cfg, tmp_path, backend="sqlite")["path"] == "legacy.sqlite"
+    with pytest.raises(StoreConfigurationError, match="Legacy SQLite"):
+        resolve_store_config(cfg, tmp_path, backend="sqlite")
     monkeypatch.setenv("ROSCLAW_SEEKDB_URL", DSN)
     assert resolve_store_config(cfg, tmp_path) == {"backend": "mysql", "url": DSN, "path": None}
 
@@ -78,8 +79,8 @@ def test_connect_uses_existing_database_without_ddl():
 
 
 def test_no_unconfigured_sqlite_in_health_chain():
-    report = RetrievalHealthProbe(native_store=None, sqlite_store=None).probe()
-    assert report["sqlite_fallback"] is None
+    report = RetrievalHealthProbe(native_store=None, source_store=None).probe()
+    assert report["source_fallback"] is None
     assert report["fallback_chain"] == ["abstain"]
 
 
@@ -131,7 +132,7 @@ def test_hybrid_search_never_attaches_old_sqlite(tmp_path):
     client = MagicMock(spec=SeekDBSQLStore)
     with patch("rosclaw.memory.cli.build_retrieval_facade") as build:
         _build_facade(Namespace(), client)
-        build.assert_called_once_with(native_store=client.retrieval, sqlite_store=None, reranker=None)
+        build.assert_called_once_with(native_store=client.retrieval, source_store=client, reranker=None)
     assert legacy.read_bytes() == b"old"
 
 
@@ -181,3 +182,82 @@ def test_native_server_requires_identity_and_explicit_provisioning():
     with pytest.raises(ValueError, match="does not exist"):
         reader.query("foo")
     reader._client.create_collection.assert_not_called()
+
+
+def test_retired_workspace_fixture_cannot_revive_sqlite(tmp_path, monkeypatch):
+    path = str(tmp_path / "legacy.sqlite")
+    url = f"sqlite:///{path}"
+    cfg = {"storage": {"structured": {"backend": "sqlite", "fixture": True, "path": path}}}
+    with pytest.raises(StoreConfigurationError, match="Legacy SQLite"):
+        resolve_store_config(cfg, tmp_path)
+    monkeypatch.setenv("ROSCLAW_SEEKDB_URL", url)
+    with pytest.raises(StoreConfigurationError, match="Legacy SQLite"):
+        StoreFactory.create_structured_store()
+    with pytest.raises(StoreConfigurationError, match="Legacy SQLite"):
+        resolve_store_config({}, tmp_path, backend="sqlite", path=path)
+    with pytest.raises(StoreConfigurationError, match="Legacy SQLite"):
+        StoreFactory.create_structured_store(backend="mysql", url=url)
+    assert not list(tmp_path.iterdir())
+
+
+def test_legacy_archive_is_read_only_and_never_provisions(tmp_path):
+    import sqlite3
+
+    from rosclaw.storage.legacy_archive import LegacyArchive
+
+    path = tmp_path / "old #archive?.sqlite"
+    archive = LegacyArchive(str(path))
+    with pytest.raises(sqlite3.OperationalError):
+        archive.connect()
+    assert not path.exists()
+    conn = sqlite3.connect(path)
+    conn.execute("CREATE TABLE experience_graph (id TEXT, robot_id TEXT)")
+    conn.execute("INSERT INTO experience_graph VALUES ('one', 'r1')")
+    conn.commit()
+    conn.close()
+    before = path.read_bytes()
+    try:
+        assert archive.count("experience_graph", {"robot_id": "r1"}) == 1
+        assert not hasattr(archive, "insert")
+        with pytest.raises(sqlite3.OperationalError):
+            archive._connection.execute("DELETE FROM experience_graph")
+    finally:
+        archive.disconnect()
+    assert path.read_bytes() == before
+
+
+def test_sql_query_survives_index_failure_and_honors_no_vector(tmp_path, caplog):
+    from argparse import Namespace
+
+    from rosclaw.storage.factory import open_memory_store
+
+    (tmp_path / "config").mkdir()
+    (tmp_path / "config/rosclaw.yaml").write_text("storage:\n  retrieval:\n    enabled: true\n")
+    client = MagicMock(spec=SeekDBSQLStore)
+    client.open_retrieval.side_effect = RuntimeError("private connection details")
+    with patch.object(StoreFactory, "create_structured_store", return_value=client):
+        args = Namespace(memory_command="query", no_vector=True)
+        assert open_memory_store(args)[0] is client
+        client.open_retrieval.assert_not_called()
+        args.no_vector = False
+        assert open_memory_store(args)[0] is client
+        client.open_retrieval.assert_called_once()
+        assert "private connection details" not in caplog.text
+        args.index_command = "rebuild"
+        with pytest.raises(RuntimeError):
+            open_memory_store(args)
+        client.disconnect.assert_called_once()
+
+
+def test_domain_packages_do_not_open_sqlite():
+    import ast
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[2] / "src/rosclaw"
+    for package in ("memory", "knowledge", "how", "embedding", "hub", "cognition", "continual"):
+        for module in (root / package).rglob("*.py"):
+            for node in ast.walk(ast.parse(module.read_text(encoding="utf-8"))):
+                if isinstance(node, ast.Import):
+                    assert all(name.name != "sqlite3" for name in node.names), module
+                if isinstance(node, ast.ImportFrom):
+                    assert node.module != "sqlite3", module

@@ -13,7 +13,6 @@ Real-machine validation on the SeekDB server:
 
 Usage:
     build_qwen3_index.py --sqlite /tmp/mem3_scratch/knowledge.sqlite \
-        --cache /secure/evidence/embedding_cache.sqlite \
         --out /tmp/qwen3_index_report.json
 """
 
@@ -68,7 +67,7 @@ def main() -> int:
     parser.add_argument("--port", type=int, default=2881)
     parser.add_argument("--database", default="rosclaw")
     parser.add_argument("--out", required=True)
-    parser.add_argument("--cache", required=True, help="embedding cache path outside the repo")
+    parser.add_argument("--cache-entries", type=int, default=512, help="Process-local embedding cache size (0 disables)")
     parser.add_argument("--activate-analyzer", choices=["ik", "ngram"], default=None)
     parser.add_argument(
         "--confirm-activation",
@@ -80,14 +79,14 @@ def main() -> int:
     if args.activate_analyzer and args.confirm_activation != "ACTIVATE":
         parser.error("--activate-analyzer requires --confirm-activation ACTIVATE")
     repo_root = Path(__file__).resolve().parents[2]
-    for label, raw_path in (("--out", args.out), ("--cache", args.cache)):
+    for label, raw_path in (("--out", args.out),):
         if Path(raw_path).expanduser().resolve().is_relative_to(repo_root):
             parser.error(f"{label} must point outside the source repository")
 
     records = load_memories(args.sqlite)
     print(f"loaded {len(records)} memories from {args.sqlite}")
 
-    provider = get_provider(PROFILE_ID, cache_path=args.cache)
+    provider = get_provider(PROFILE_ID, cache_entries=args.cache_entries)
     store = SeekDBServerStore(
         host=args.host, port=args.port, user=args.user, database=args.database, provision=True
     )

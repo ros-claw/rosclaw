@@ -2,20 +2,20 @@
 
 from __future__ import annotations
 
+import contextlib
 import os
 import threading
 import time
 from abc import ABC, abstractmethod
-from typing import Any, List, Optional
-
-import serial
-
-from rosclaw_rh56.protocol.inspire_protocol import DOF_NAMES, InspireProtocol
-from rosclaw_rh56.transport.serial_rs485 import SerialRS485Transport, TransportConfig
+from typing import TYPE_CHECKING, Any
 
 from ..gesture_schema import HandTelemetry
 from .guardian_transport import GuardianTransport
-from .port_scanner import get_open_serial, resolve_port
+
+if TYPE_CHECKING:
+    import serial
+
+_MOCK_DOF_NAMES = ("little", "ring", "middle", "index", "thumb", "thumb_rot")
 
 
 class HandController(ABC):
@@ -23,7 +23,7 @@ class HandController(ABC):
 
     @abstractmethod
     def move_to_gesture(
-        self, gesture_name: str, angles: List[int], speed: int, force: int
+        self, gesture_name: str, angles: list[int], speed: int, force: int
     ) -> bool: ...
 
     @abstractmethod
@@ -39,13 +39,13 @@ class HandController(ABC):
 class MockHandController(HandController):
     """Software-only hand controller for mock/camera-only modes."""
 
-    def __init__(self, initial_angles: Optional[List[int]] = None):
+    def __init__(self, initial_angles: list[int] | None = None):
         self._angles = list(initial_angles) if initial_angles else [1000] * 6
         self._last_gesture = "ready"
         self._connected = True
 
     def move_to_gesture(
-        self, gesture_name: str, angles: List[int], speed: int, force: int
+        self, gesture_name: str, angles: list[int], speed: int, force: int
     ) -> bool:
         self._angles = list(angles)
         self._last_gesture = gesture_name
@@ -54,8 +54,8 @@ class MockHandController(HandController):
     def read_telemetry(self) -> HandTelemetry:
         return HandTelemetry(
             timestamp=time.time(),
-            angle_actual={name: self._angles[i] for i, name in enumerate(DOF_NAMES)},
-            angle_set={name: self._angles[i] for i, name in enumerate(DOF_NAMES)},
+            angle_actual={name: self._angles[i] for i, name in enumerate(_MOCK_DOF_NAMES)},
+            angle_set={name: self._angles[i] for i, name in enumerate(_MOCK_DOF_NAMES)},
         )
 
     def safe_open(self) -> None:
@@ -83,10 +83,8 @@ class _ExistingSerialTransport:
 
     def close(self) -> None:
         if self._ser.is_open:
-            try:
+            with contextlib.suppress(Exception):
                 self._ser.flush()
-            except Exception:
-                pass
             time.sleep(0.05)
             self._ser.close()
 
@@ -100,7 +98,7 @@ class _ExistingSerialTransport:
     def flush_input(self) -> None:
         self._ser.reset_input_buffer()
 
-    def read(self, n: int, timeout_s: Optional[float] = None) -> bytes:
+    def read(self, n: int, timeout_s: float | None = None) -> bytes:
         old_timeout = self._ser.timeout
         try:
             if timeout_s is not None:
@@ -121,9 +119,13 @@ class RH56Controller(HandController):
         timeout_s: float = 0.3,
         default_speed: int = 600,
         default_force: int = 300,
-        existing_serial: Optional[serial.Serial] = None,
-        transport: Optional[Any] = None,
+        existing_serial: serial.Serial | None = None,
+        transport: Any | None = None,
     ):
+        from rosclaw_rh56.protocol.inspire_protocol import DOF_NAMES, InspireProtocol
+        from rosclaw_rh56.transport.serial_rs485 import SerialRS485Transport, TransportConfig
+
+        self._dof_names = DOF_NAMES
         self._device_id = device_id
         self._default_speed = default_speed
         self._default_force = default_force
@@ -141,7 +143,7 @@ class RH56Controller(HandController):
                     timeout_s=timeout_s,
                 )
             )
-        self._last_angles: List[int] = [1000] * 6
+        self._last_angles: list[int] = [1000] * 6
         # Serialize all Modbus transactions on this port: the 5 Hz telemetry
         # thread and gesture execution share one serial transport, and FTDI
         # adapters raise SerialException on concurrent reads where CH340
@@ -163,7 +165,7 @@ class RH56Controller(HandController):
             time.sleep(0.05)
 
     def move_to_gesture(
-        self, gesture_name: str, angles: List[int], speed: int, force: int
+        self, gesture_name: str, angles: list[int], speed: int, force: int
     ) -> bool:
         with self._io_lock:
             if not self._transport.is_open():
@@ -241,8 +243,8 @@ class RH56Controller(HandController):
 
         def _to_dict(values):
             if values is None:
-                return {name: None for name in DOF_NAMES}
-            return {name: values[i] for i, name in enumerate(DOF_NAMES)}
+                return dict.fromkeys(self._dof_names)
+            return {name: values[i] for i, name in enumerate(self._dof_names)}
 
         return HandTelemetry(
             timestamp=now,
@@ -281,6 +283,8 @@ def build_hand_controller(config: dict) -> HandController:
                     socket_path, timeout_s=float(config.get("timeout_s", 0.3))
                 ),
             )
+
+        from .port_scanner import get_open_serial, resolve_port
 
         port = config.get("port", "/dev/ttyUSB0")
         resolved_port = resolve_port(device_id, port)

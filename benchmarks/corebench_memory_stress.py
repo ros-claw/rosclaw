@@ -2,7 +2,7 @@
 
 Priority order:
   1. Concurrency stress (multi-thread write + query)
-  2. Backend comparison (MemoryClient vs SQLiteClient)
+  2. Backend comparison (MemoryClient vs disposable SeekDB)
   3. Scale test (10K → 1M records)
   4. Memory leak detection (long-running tracemalloc)
   5. RecoveryLoop stress (rapid failure/success events)
@@ -28,11 +28,14 @@ from typing import Any
 
 sys.path.insert(0, "src")
 
+import tempfile
+
 from rosclaw.core.event_bus import Event, EventBus
 from rosclaw.how.engine import HeuristicEngine
 from rosclaw.how.recovery_loop import RecoveryLoop
 from rosclaw.memory.interface import MemoryInterface
-from rosclaw.memory.seekdb_client import SeekDBMemoryClient, SeekDBSQLiteClient
+from rosclaw.memory.seekdb_client import InMemoryStructuredStore
+from rosclaw.storage.seekdb_native import SeekDBEmbeddedRetrievalStore
 
 # ---------------------------------------------------------------------------
 # Harness
@@ -148,9 +151,10 @@ def bench_backend(n: int = 5000) -> dict[str, Any]:
     print(f"\n[Phase 2] Backend Comparison — {n} records")
     results = {}
 
+    work = tempfile.TemporaryDirectory()
     for backend_name, client in [
-        ("Memory", SeekDBMemoryClient()),
-        ("SQLite", SeekDBSQLiteClient("/tmp/bench_seekdb.sqlite")),
+        ("Memory", InMemoryStructuredStore()),
+        ("SeekDB", SeekDBEmbeddedRetrievalStore(path=work.name)),
     ]:
         mem = MemoryInterface("back_bot", seekdb_client=client)
         mem.initialize()

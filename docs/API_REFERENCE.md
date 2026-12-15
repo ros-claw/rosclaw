@@ -86,6 +86,8 @@ mod.stop()        # RUNNING -> STOPPED
 ## 4. Runtime
 
 ```python
+import os
+
 from rosclaw.core.runtime import Runtime, RuntimeConfig
 
 config = RuntimeConfig(
@@ -93,8 +95,8 @@ config = RuntimeConfig(
     robot_model_path="./models/ur5e.urdf",
     safety_level="MODERATE",        # STRICT | MODERATE | LENIENT
     timeline_output_dir="./data",
-    seekdb_backend="sqlite",        # "memory" | "sqlite"
-    seekdb_path="./seekdb.sqlite",
+    seekdb_backend="mysql",
+    seekdb_url=os.environ["ROSCLAW_SEEKDB_URL"],
 )
 
 runtime = Runtime(config)
@@ -313,16 +315,11 @@ bus.publish(Event(
 ## 10. Memory (SeekDB)
 
 ```python
-from rosclaw.memory import MemoryInterface, SeekDBSQLiteClient  # or SQLiteSeekDB (alias)
-from rosclaw.core.event_bus import EventBus
+from rosclaw.memory import MemoryInterface
 
-# Option 1: In-memory (testing)
+# Use a provisioned workspace and ROSCLAW_SEEKDB_URL with write access.
+# For a disposable test use MemoryInterface.in_memory("ur5e_001").
 mem = MemoryInterface(robot_id="ur5e_001")
-
-# Option 2: SQLite
-client = SeekDBSQLiteClient("./seekdb.sqlite")
-mem = MemoryInterface(robot_id="ur5e_001", seekdb_client=client)
-
 mem.initialize()
 
 # Store experience
@@ -339,6 +336,7 @@ mem.store_experience(
 exp = mem.get_experience("exp1")
 similar = mem.find_similar_experiences("pick up block", limit=5)
 stats = mem.get_statistics()
+mem.stop()
 ```
 
 ---
@@ -402,7 +400,6 @@ stats = registry.get_stats()
 |---------------|-------------|-------------|
 | `AgentRuntime` | `AgentContext` | `rosclaw.agent_runtime` |
 | `EUrdfParser` | `EURDFParser` | `rosclaw.e_urdf` |
-| `SQLiteSeekDB` | `SeekDBSQLiteClient` | `rosclaw.memory` |
 | `MemorySeekDB` | `SeekDBMemoryClient` | `rosclaw.memory` |
 
 ---
@@ -427,13 +424,11 @@ from rosclaw.e_urdf import EURDFParser   # canonical
 from rosclaw.e_urdf import EUrdfParser   # alias (same class)
 ```
 
-### Issue 3: SQLiteSeekDB class name
-- **Problem**: Docs used `SQLiteSeekDB`, actual is `SeekDBSQLiteClient`
-- **Fix**: `SQLiteSeekDB` alias added. Both work:
-```python
-from rosclaw.memory import SeekDBSQLiteClient  # canonical
-from rosclaw.memory import SQLiteSeekDB         # alias (same class)
-```
+### Import pre-1.5 memory
+
+Use `rosclaw memory migrate --source-sqlite "$archive" --json` to copy
+`experience_graph` into SeekDB memory items. Keep the original file for
+other tables. The 1.5 SDK has no SQLite writer.
 
 ### Issue 4: PraxisEventType enum
 - **Problem**: Tests expected `PraxisEventType.MOVE` but enum didn't exist

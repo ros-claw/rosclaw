@@ -50,11 +50,8 @@ class FirstbootConfig:
             self.generated_at = datetime.now(UTC).isoformat().replace("+00:00", "Z")
 
         self._normalize_legacy_config()
-        self._sync_memory_backend()
         self._apply_defaults()
         structured = self.storage["structured"]
-        if structured["backend"] == "sqlite" and not structured.get("path"):
-            structured["path"] = str(Path(self.workspace["home"]).expanduser() / "data" / "memory" / "knowledge.sqlite")
         self.memory["backend"] = (
             "seekdb" if structured["backend"] == "mysql" else structured["backend"]
         )
@@ -145,25 +142,6 @@ class FirstbootConfig:
         retrieval = self.storage.get("retrieval", {})
         if "enabled" in retrieval:
             self.storage.setdefault("vector_enabled", retrieval["enabled"])
-
-    def _sync_memory_backend(self) -> None:
-        """Map legacy memory.backend values to runtime.seekdb_backend."""
-        backend = self.memory.get("backend")
-        if backend is None:
-            return
-        # Only map if user has not explicitly set runtime.seekdb_backend.
-        if "seekdb_backend" in self.runtime:
-            return
-        mapping = {
-            "local": "sqlite",
-            "sqlite": "sqlite",
-            "memory": "memory",
-            "mysql": "mysql",
-            "seekdb": "mysql",
-        }
-        mapped = mapping.get(backend)
-        if mapped:
-            self.runtime["seekdb_backend"] = mapped
 
     def _apply_defaults(self) -> None:
         home = self.workspace.get("home", "~/.rosclaw")

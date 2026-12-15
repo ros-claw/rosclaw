@@ -1,4 +1,4 @@
-"""Replay an actual accepted mission into a private copy of its Memory store.
+"""Replay an actual accepted mission into a disposable loopback SeekDB database.
 
 This measures retrieval and persistence, not a new physical execution or a
 causal benefit from Memory. The source SQLite database and verifier are read-only.
@@ -7,18 +7,38 @@ causal benefit from Memory. The source SQLite database and verifier are read-onl
 import argparse
 import hashlib
 import json
-import sqlite3
 import statistics
 import time
+import uuid
+from contextlib import contextmanager
 from pathlib import Path
 
 from rosclaw.connectors.ros.practice import RosPracticeAdapter
 from rosclaw.core.event_bus import Event, EventBus
 from rosclaw.memory.interface import MemoryInterface
-from rosclaw.memory.seekdb_client import SQLiteStructuredStore
+from rosclaw.memory.seekdb_client import SeekDBSQLStore
+from rosclaw.storage.legacy_archive import LegacyArchive
 
 
-def run(source: Path, verification_path: Path, output: Path):
+@contextmanager
+def _scratch_database(port: int):
+    """Own only a fresh database created by this invocation."""
+    import pymysql
+
+    name = f"replay_{uuid.uuid4().hex}"
+    with (
+        pymysql.connect(host="127.0.0.1", user="root", port=port) as connection,
+        connection.cursor() as cursor,
+    ):
+        cursor.execute(f"CREATE DATABASE `{name}` CHARACTER SET utf8mb4")
+        try:
+            yield f"seekdb://root@127.0.0.1:{port}/{name}"
+        finally:
+            cursor.execute(f"DROP DATABASE `{name}`")
+
+
+
+def run(source: Path, verification_path: Path, output: Path, *, test_port: int):
     verification_bytes = verification_path.read_bytes()
     verification = json.loads(verification_bytes)
     if verification["verification_status"] != "PASS" or verification["success"] is not True:
@@ -27,12 +47,28 @@ def run(source: Path, verification_path: Path, output: Path):
     if not receipts or any(r["final_state"] != "COMPLETED" for r in receipts):
         raise ValueError("completed canonical execution receipts are required")
     output.mkdir(parents=True, exist_ok=False)
-    database = output / "memory.sqlite"
-    with (
-        sqlite3.connect(f"file:{source}?mode=ro", uri=True) as original,
-        sqlite3.connect(database) as copy,
-    ):
-        original.backup(copy)
+    archive = LegacyArchive(str(source))
+    try:
+        count = archive.count("experience_graph")
+        if not 0 < count <= 100_000:
+            raise ValueError("expected 1 to 100000 historical experiences")
+        rows = archive.query("experience_graph", limit=count)
+    finally:
+        archive.disconnect()
+    with _scratch_database(test_port) as dsn:
+        store = SeekDBSQLStore(dsn, initialize_schema=True)
+        store.connect()
+        try:
+            for row in rows:
+                store.insert("experience_graph", row)
+            if store.count("experience_graph") != count:
+                raise RuntimeError("incomplete archive import")
+            _replay(verification, verification_bytes, output, store, dsn)
+        finally:
+            store.disconnect()
+
+
+def _replay(verification, verification_bytes, output, store, dsn):
     queries = (
         "complete room cleaning",
         "cleaning coverage",
@@ -42,7 +78,7 @@ def run(source: Path, verification_path: Path, output: Path):
     )
     mission_id = verification["mission_id"]
     bus = EventBus()
-    memory = MemoryInterface(verification["body_id"], bus, SQLiteStructuredStore(str(database)))
+    memory = MemoryInterface(verification["body_id"], bus, store)
     memory.initialize()
     baseline = {q: [r["id"] for r in memory.find_similar_experiences(q)] for q in queries}
     original_record = memory.get_experience(mission_id)
@@ -68,7 +104,7 @@ def run(source: Path, verification_path: Path, output: Path):
     adapter.stop()
     memory.stop()
     reopened = MemoryInterface(
-        verification["body_id"], seekdb_client=SQLiteStructuredStore(str(database))
+        verification["body_id"], seekdb_client=SeekDBSQLStore(dsn)
     )
     reopened.initialize()
     try:
@@ -103,7 +139,7 @@ def run(source: Path, verification_path: Path, output: Path):
                 warm = reopened.find_similar_experiences(query, outcome_filter="success")
                 timings.append((time.perf_counter() - start) * 1000)
                 if warm[0]["id"] != mission_id:
-                    raise RuntimeError("cached retrieval changed the mission")
+                    raise RuntimeError("repeated retrieval changed the mission")
             result["retrieval_after_reopen"][query] = {
                 "mission_id": row["id"],
                 "duration_sec": row["duration_sec"],
@@ -126,5 +162,6 @@ if __name__ == "__main__":
     parser.add_argument("--source-memory", type=Path, required=True)
     parser.add_argument("--verification", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--test-port", type=int, required=True, help="Disposable loopback SeekDB")
     args = parser.parse_args()
-    run(args.source_memory, args.verification, args.output)
+    run(args.source_memory, args.verification, args.output, test_port=args.test_port)

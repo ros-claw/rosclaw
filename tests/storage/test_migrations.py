@@ -13,8 +13,8 @@ import pytest
 from rosclaw.storage.migrations import MigrationRunner, _split_statements
 
 
-@pytest.mark.parametrize("backend", ["sqlite", "mysql"])
-def test_backend_migrations_do_not_alter_tables_created_only_for_another_backend(backend):
+def test_packaged_migrations_only_target_seekdb():
+    backend = "mysql"
     import re
 
     from rosclaw.storage.migrations import _read_backend
@@ -28,8 +28,7 @@ def test_backend_migrations_do_not_alter_tables_created_only_for_another_backend
 
         tables.update(ROSCLAW_STRUCTURED_SCHEMAS)
     for path in sorted(folder.glob("*.sql"), key=lambda p: int(p.name.split("_")[0])):
-        if _read_backend(path) not in ["all", backend]:
-            continue
+        assert _read_backend(path) in {"mysql", "all"}
         for statement in _split_statements(path.read_text()):
             created = re.match(
                 r"CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?`?(\w+)", statement, re.I
@@ -135,33 +134,13 @@ class _FakeMySQLConnection:
         pass
 
 
-def test_migration_applies_sqlite(tmp_path: Path) -> None:
-    migrations_dir = tmp_path / "migrations"
-    migrations_dir.mkdir()
-    (migrations_dir / "001_create_test_table_sqlite.sql").write_text(
-        "-- backend: sqlite\nCREATE TABLE IF NOT EXISTS test_table (id TEXT PRIMARY KEY);",
-        encoding="utf-8",
-    )
-    (migrations_dir / "002_create_test_table_mysql.sql").write_text(
-        "-- backend: mysql\nCREATE TABLE IF NOT EXISTS test_table (id VARCHAR(64) PRIMARY KEY);",
-        encoding="utf-8",
-    )
-
-    db_path = tmp_path / "test.sqlite"
-    conn = sqlite3.connect(str(db_path))
-    runner = MigrationRunner(migrations_dir)
-    applied = runner.apply(conn, "sqlite")
-    assert "001" in applied
-    assert "002" not in applied
-
-    cursor = conn.execute("SELECT name FROM sqlite_master WHERE type='table'")
-    tables = {row[0] for row in cursor.fetchall()}
-    assert "test_table" in tables
-    assert "schema_migrations" in tables
-
-    # Idempotent: second apply returns nothing new.
-    applied2 = runner.apply(conn, "sqlite")
-    assert applied2 == []
+def test_migrations_refuse_sqlite_before_writing() -> None:
+    conn = sqlite3.connect(":memory:")
+    for action in (MigrationRunner().apply, MigrationRunner().pending):
+        with pytest.raises(ValueError, match="SeekDB"):
+            action(conn, "sqlite")
+    assert not list(conn.execute("SELECT name FROM sqlite_master"))
+    conn.close()
 
 
 def test_migration_tracks_versions(tmp_path: Path) -> None:
@@ -170,50 +149,48 @@ def test_migration_tracks_versions(tmp_path: Path) -> None:
     (migrations_dir / "001_first.sql").write_text("-- backend: all\nSELECT 1;", encoding="utf-8")
     (migrations_dir / "002_second.sql").write_text("-- backend: all\nSELECT 1;", encoding="utf-8")
 
-    conn = sqlite3.connect(":memory:")
+    conn = _FakeMySQLConnection()
     runner = MigrationRunner(migrations_dir)
-    assert runner.apply(conn, "sqlite") == ["001", "002"]
-    assert runner.apply(conn, "sqlite") == []
+    assert runner.apply(conn, "mysql") == ["001", "002"]
+    assert runner.apply(conn, "mysql") == []
 
 
 def test_migration_rejects_checksum_drift(tmp_path: Path) -> None:
     migrations_dir = tmp_path / "migrations"
     migrations_dir.mkdir()
     migration = migrations_dir / "001_first.sql"
-    migration.write_text("-- backend: sqlite\nSELECT 1;", encoding="utf-8")
-    conn = sqlite3.connect(":memory:")
+    migration.write_text("-- backend: mysql\nSELECT 1;", encoding="utf-8")
+    conn = _FakeMySQLConnection()
     runner = MigrationRunner(migrations_dir)
-    assert runner.apply(conn, "sqlite") == ["001"]
+    assert runner.apply(conn, "mysql") == ["001"]
 
-    migration.write_text("-- backend: sqlite\nSELECT 2;", encoding="utf-8")
+    migration.write_text("-- backend: mysql\nSELECT 2;", encoding="utf-8")
     with pytest.raises(RuntimeError, match="checksum mismatch"):
-        runner.apply(conn, "sqlite")
-
-
-def test_failed_sqlite_migration_rolls_back_partial_schema(tmp_path: Path) -> None:
-    migrations_dir = tmp_path / "migrations"
-    migrations_dir.mkdir()
-    (migrations_dir / "001_broken.sql").write_text(
-        "-- backend: sqlite\nCREATE TABLE partial_table (id TEXT PRIMARY KEY);\nTHIS IS NOT SQL;",
-        encoding="utf-8",
-    )
-    conn = sqlite3.connect(":memory:")
-
-    with pytest.raises(sqlite3.Error):
-        MigrationRunner(migrations_dir).apply(conn, "sqlite")
-
-    tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-    assert "partial_table" not in tables
-    assert conn.execute("SELECT COUNT(*) FROM schema_migrations").fetchone()[0] == 0
+        runner.apply(conn, "mysql")
 
 
 def test_migration_bad_filename(tmp_path: Path) -> None:
     migrations_dir = tmp_path / "migrations"
     migrations_dir.mkdir()
     (migrations_dir / "bad_name.sql").write_text("SELECT 1;", encoding="utf-8")
-    conn = sqlite3.connect(":memory:")
+    conn = _FakeMySQLConnection()
     with pytest.raises(ValueError, match="version number"):
-        MigrationRunner(migrations_dir).apply(conn, "sqlite")
+        MigrationRunner(migrations_dir).apply(conn, "mysql")
+
+
+def test_failed_migration_rolls_back_and_leaves_version_pending(tmp_path, monkeypatch):
+    from unittest.mock import Mock
+
+    (tmp_path / "001_first.sql").write_text("SELECT 1;")
+    conn = _FakeMySQLConnection()
+    runner = MigrationRunner(tmp_path)
+    rollback = Mock()
+    monkeypatch.setattr(conn, "rollback", rollback)
+    monkeypatch.setattr(runner, "_execute_script", Mock(side_effect=RuntimeError("DDL failed")))
+    with pytest.raises(RuntimeError, match="DDL failed"):
+        runner.apply(conn, "mysql")
+    rollback.assert_called_once()
+    assert runner.pending(conn, "mysql") == ["001"]
 
 
 def test_migration_applies_mysql(tmp_path: Path) -> None:

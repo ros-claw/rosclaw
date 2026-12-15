@@ -1,6 +1,5 @@
 """Tests for SeekDB Client (Sprint 5)."""
 
-import os
 
 import pytest
 
@@ -10,8 +9,6 @@ from rosclaw.memory.seekdb_client import (
     InMemoryKnowledgeStore,
     SeekDBMemoryClient,
     SeekDBMySQLClient,
-    SeekDBSQLiteClient,
-    SQLiteKnowledgeStore,
 )
 
 
@@ -88,46 +85,10 @@ def test_memory_client_crud():
     assert count == 1
 
 
-def test_sqlite_client_crud():
-    """Same operations on SQLite backend."""
-    db_path = "/tmp/test_seekdb.sqlite"
-    if os.path.exists(db_path):
-        os.remove(db_path)
+def test_sql_client_rejects_unknown_tables_and_columns():
+    from rosclaw.memory.seekdb_client import SeekDBSQLStore
 
-    client = SQLiteKnowledgeStore(db_path)
-    client.connect()
-
-    record_id = client.insert(
-        "experience_graph",
-        {
-            "id": "exp2",
-            "event_type": "praxis",
-            "robot_id": "r2",
-            "timestamp": 2.0,
-            "instruction": "move arm",
-            "cot_trace": ["step1", "step2"],
-            "tags": ["grasp", "red"],
-        },
-    )
-    assert record_id is not None
-
-    results = client.query("experience_graph", filters={"robot_id": "r2"})
-    assert len(results) == 1
-    assert results[0]["instruction"] == "move arm"
-    # JSON fields deserialized
-    assert results[0]["cot_trace"] == ["step1", "step2"]
-    assert results[0]["tags"] == ["grasp", "red"]
-
-    count = client.count("experience_graph")
-    assert count == 1
-
-    client.disconnect()
-    os.remove(db_path)
-
-
-def test_sqlite_client_rejects_unknown_tables_and_columns(tmp_path):
-    client = SQLiteKnowledgeStore(str(tmp_path / "validated.sqlite"))
-    client.connect()
+    client = SeekDBSQLStore("seekdb://reader@localhost:2881/robot")
     try:
         with pytest.raises(ValueError, match="Unknown table"):
             client.query("experience_graph; DROP TABLE skills")
@@ -251,24 +212,3 @@ def test_legacy_seekdb_memory_client_alias():
         },
     )
     assert record_id == "alias_exp"
-
-
-def test_legacy_seekdb_sqlite_client_alias(tmp_path):
-    """SeekDBSQLiteClient is a deprecated alias for SQLiteKnowledgeStore."""
-    db_path = tmp_path / "alias_test.sqlite"
-    with pytest.warns(DeprecationWarning, match="SeekDBSQLiteClient is deprecated"):
-        client = SeekDBSQLiteClient(str(db_path))
-    assert isinstance(client, SQLiteKnowledgeStore)
-    client.connect()
-    record_id = client.insert(
-        "experience_graph",
-        {
-            "id": "alias_sqlite_exp",
-            "event_type": "praxis",
-            "robot_id": "r_alias_sqlite",
-            "timestamp": 1.0,
-            "instruction": "alias sqlite test",
-        },
-    )
-    assert record_id == "alias_sqlite_exp"
-    client.disconnect()

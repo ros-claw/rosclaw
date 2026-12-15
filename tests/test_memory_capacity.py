@@ -16,7 +16,7 @@ import time
 import pytest
 
 from rosclaw.memory.interface import MemoryInterface
-from rosclaw.memory.seekdb_client import InMemoryKnowledgeStore, SQLiteKnowledgeStore
+from rosclaw.memory.seekdb_client import InMemoryKnowledgeStore
 
 # ---------------------------------------------------------------------------
 # SeekDB delete operations
@@ -76,36 +76,6 @@ class TestSeekDBDelete:
         assert "e1" in idx["robot_id"]["r1"]
         c.delete("experience_graph", "e1")
         assert "e1" not in idx["robot_id"].get("r1", set())
-
-    def test_sqlite_client_delete(self, tmp_path):
-        c = SQLiteKnowledgeStore(str(tmp_path / "t.sqlite"))
-        c.connect()
-        c.insert(
-            "experience_graph", {"id": "e1", "robot_id": "r1", "timestamp": 1.0, "event_type": "t"}
-        )
-        assert c.count("experience_graph") == 1
-        assert c.delete("experience_graph", "e1") is True
-        assert c.count("experience_graph") == 0
-        c.disconnect()
-
-    def test_sqlite_client_delete_where(self, tmp_path):
-        c = SQLiteKnowledgeStore(str(tmp_path / "t.sqlite"))
-        c.connect()
-        for i in range(5):
-            c.insert(
-                "experience_graph",
-                {
-                    "id": f"e{i}",
-                    "robot_id": "r1",
-                    "outcome": "failure" if i < 3 else "success",
-                    "timestamp": float(i),
-                    "event_type": "t",
-                },
-            )
-        deleted = c.delete_where("experience_graph", {"outcome": "failure"})
-        assert deleted == 3
-        assert c.count("experience_graph") == 2
-        c.disconnect()
 
 
 # ---------------------------------------------------------------------------

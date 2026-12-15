@@ -7,13 +7,12 @@ import pytest
 from rosclaw.how.engine import HeuristicEngine
 from rosclaw.knowledge.legacy.interface import KnowledgeInterface
 from rosclaw.memory.interface import MemoryInterface
-from rosclaw.memory.seekdb_client import SQLiteKnowledgeStore
+from rosclaw.memory.seekdb_client import InMemoryStructuredStore
 
 
 @pytest.fixture
 def vector_client(tmp_path):
-    db_path = tmp_path / "know_how_memory.sqlite"
-    client = SQLiteKnowledgeStore(db_path=str(db_path), vector_enabled=True)
+    client = InMemoryStructuredStore()
     client.connect()
     return client
 
@@ -29,15 +28,18 @@ def memory_interface(vector_client):
 
 
 def test_knowledge_interface_vector_match(memory_interface):
-    memory_interface.store_experience(
-        event_id="fail1",
-        event_type="praxis",
-        instruction="gripper slipped while lifting the red cup",
-        outcome="failure",
-        error_details="gripper slip caused the cup to fall",
-        tags=["gripper", "slip", "cup"],
+    from rosclaw.memory.models import MemoryItem
+    from rosclaw.memory.repository import MemoryRepository
+    from rosclaw.memory.runtime_retrieval import build_retrieval_facade
+
+    store = memory_interface.seekdb_client
+    memory_interface._retrieval_facade = build_retrieval_facade(source_store=store)
+    MemoryRepository(store).store(MemoryItem(
+        memory_id="fail1", robot_id="test_robot", memory_type="failure",
+        title="gripper slipped while lifting the red cup", outcome="failure",
+        document="gripper slip caused the cup to fall", evidence_refs=["evt1"],
         metadata={"recovery_hint": "Increase grip force by 20%", "domain": "Manipulation"},
-    )
+    ))
 
     know = KnowledgeInterface(
         robot_id="test_robot",
@@ -49,11 +51,12 @@ def test_knowledge_interface_vector_match(memory_interface):
     try:
         result = know.match_symptom("the gripper slipped and dropped the cup")
         assert result is not None
-        assert result.get("source") == "vector_memory"
-        assert result.get("experience_id") == "fail1"
+        assert result.get("source") == "memory_v2_source"
+        assert result.get("memory_id") == "fail1"
         assert "gripper" in result.get("symptom", "").lower()
         assert result.get("fix") == "Increase grip force by 20%"
-        assert result.get("similarity", 0) >= 0.02
+        assert result["similarity"] is None
+        assert result["physical_collection"] is None
     finally:
         know.stop()
 

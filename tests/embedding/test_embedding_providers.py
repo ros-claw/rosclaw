@@ -13,7 +13,6 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import sqlite3
 
 import pytest
 
@@ -107,7 +106,7 @@ def test_embedding_profile_hash():
 
 
 def test_embedding_cache_query_document_isolation(tmp_path):
-    cache = EmbeddingCache(tmp_path / "c.sqlite")
+    cache = EmbeddingCache()
     vec_q = [0.1] * 8
     vec_d = [0.9] * 8
     cache.put(FAKE_PROFILE, "query", "same text", vec_q)
@@ -117,22 +116,26 @@ def test_embedding_cache_query_document_isolation(tmp_path):
 
 
 def test_cache_dimension_guard(tmp_path):
-    cache = EmbeddingCache(tmp_path / "c.sqlite")
+    cache = EmbeddingCache()
     cache.put(FAKE_PROFILE, "document", "x", [0.1] * 7)  # wrong dim: refused
     assert cache.get(FAKE_PROFILE, "document", "x") is None
 
 
-def test_cache_never_deserializes_legacy_pickle_rows(tmp_path):
-    path = tmp_path / "c.sqlite"
-    cache = EmbeddingCache(path)
-    cache.put(FAKE_PROFILE, "document", "x", [0.1] * 8)
-    with sqlite3.connect(path) as conn:
-        conn.execute(
-            "UPDATE embedding_cache SET encoding='legacy_pickle', embedding_blob=?",
-            (b"cos\nsystem\n(S'false'\ntR.",),
-        )
-
-    assert cache.get(FAKE_PROFILE, "document", "x") is None
+def test_cache_is_bounded_and_does_not_reopen_old_files(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    path = tmp_path / "embedding_cache.sqlite"
+    path.write_bytes(b"legacy")
+    cache = EmbeddingCache(max_entries=2)
+    for key in "ab":
+        cache.put(FAKE_PROFILE, "query", key, [1.0] * 8)
+    cache.get(FAKE_PROFILE, "query", "a")[0] = 0
+    cache.put(FAKE_PROFILE, "query", "c", [2.0] * 8)
+    cache.put(FAKE_PROFILE, "query", "d", [float("nan")] * 8)
+    assert cache.count() == 2
+    assert cache.get(FAKE_PROFILE, "query", "a") == [1.0] * 8
+    assert cache.get(FAKE_PROFILE, "query", "b") is None
+    assert EmbeddingCache().count() == 0
+    assert list(tmp_path.iterdir()) == [path] and path.read_bytes() == b"legacy"
 
 
 def test_reranker_loads_with_rosclaw_prompt_and_cpu_safe_dtype(monkeypatch):
@@ -193,7 +196,7 @@ def test_dimension_mismatch_fails():
     reason="real model load; enable with ROSCLAW_QWEN3_TEST=1",
 )
 def test_real_qwen3_provider_identity_and_health():
-    provider = get_provider("qwen3_06b_1024_v1", cache_path=None)
+    provider = get_provider("qwen3_06b_1024_v1", cache_entries=0)
     health = provider.health()
     assert health["ok"] is True
     assert health["model_revision"] == QWEN3_06B_1024.model_revision
@@ -212,8 +215,8 @@ def test_embedding_unavailable_degrades_not_blocks():
 
 def test_index_describe_rejects_non_native_backend_without_loading_model(tmp_path, capsys):
     args = argparse.Namespace(
-        v2_path=str(tmp_path / "memory.sqlite"),
-        backend="sqlite",
+        v2_path=None,
+        backend="memory",
         seekdb_url=None,
         logical="memory_items",
         profile="qwen3_06b_1024_v1",
@@ -225,4 +228,4 @@ def test_index_describe_rejects_non_native_backend_without_loading_model(tmp_pat
 
     output = json.loads(capsys.readouterr().out)
     assert output["ok"] is False
-    assert output["backend"] == "SQLiteStructuredStore"
+    assert output["backend"] == "InMemoryStructuredStore"

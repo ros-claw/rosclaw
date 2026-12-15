@@ -41,15 +41,15 @@ class MemoryClient:
 
         from rosclaw.memory.interface import MemoryInterface
         from rosclaw.memory.runtime_retrieval import build_retrieval_facade
-        from rosclaw.memory.seekdb_client import SQLiteStructuredStore
+        from rosclaw.storage.legacy_archive import LegacyArchive
 
-        store = SQLiteStructuredStore(str(path), read_only=True)
+        store = LegacyArchive(str(path))
         try:
             store.connect()
             memory = MemoryInterface(
                 robot_id,
                 seekdb_client=store,
-                retrieval_facade=build_retrieval_facade(sqlite_store=store),
+                retrieval_facade=build_retrieval_facade(source_store=store),
             )
             return {
                 **cls(memory).find_similar_experiences(**query),

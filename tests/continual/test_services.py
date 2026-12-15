@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import json
-import sqlite3
 from dataclasses import replace
 from pathlib import Path
 
@@ -244,13 +243,7 @@ def test_legacy_unbound_boundary_completion_is_quarantined_and_requeued(
         "BOUNDARY_COMPLETED",
         {"request_hash": request.request_hash, "record_hash": legacy_record.record_hash},
     )
-    database = sqlite3.connect(tmp_path / "experience" / "catalog.sqlite3")
-    with database:
-        database.execute(
-            "UPDATE boundary_requests SET completed_record_hash=? WHERE request_hash=?",
-            (legacy_record.record_hash, request.request_hash),
-        )
-    database.close()
+    assert not (tmp_path / "experience" / "catalog.sqlite3").exists()
 
     with ExperienceService(tmp_path, source_checkout=_source_checkout()) as recovered:
         receipt = recovered.audit_receipt()
@@ -288,20 +281,16 @@ def test_rollout_rejects_trajectory_from_another_scenario(tmp_path: Path) -> Non
         )
 
 
-def test_experience_recovery_rejects_corrupted_catalog_row(tmp_path: Path) -> None:
+def test_experience_replay_ignores_stale_catalog(tmp_path: Path) -> None:
     _, records, _ = _four_partition_store()
     with ExperienceService(tmp_path, source_checkout=_source_checkout()) as service:
         service.append(records[0])
-    database = sqlite3.connect(tmp_path / "experience" / "catalog.sqlite3")
-    with database:
-        database.execute(
-            "UPDATE experience_records SET partition='anchor' WHERE record_hash=?",
-            (records[0].record_hash,),
-        )
-    database.close()
-
-    with pytest.raises(ValueError, match="catalog diverges"):
-        ExperienceService(tmp_path, source_checkout=_source_checkout())
+    catalog = tmp_path / "experience" / "catalog.sqlite3"
+    assert not catalog.exists()
+    catalog.write_bytes(b"corrupt pre-1.5 cache")
+    with ExperienceService(tmp_path, source_checkout=_source_checkout()) as recovered:
+        assert recovered.catalog_counts()[records[0].partition] == 1
+    assert catalog.read_bytes() == b"corrupt pre-1.5 cache"
 
 
 def _matching_gate(parent, candidate):

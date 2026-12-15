@@ -14,7 +14,7 @@ from rosclaw.memory.models import (
     MemoryType,
 )
 from rosclaw.memory.repository import MemoryRepository
-from rosclaw.memory.seekdb_client import InMemoryKnowledgeStore, SQLiteKnowledgeStore
+from rosclaw.memory.seekdb_client import InMemoryKnowledgeStore
 
 
 @pytest.fixture
@@ -175,21 +175,6 @@ def test_store_deduplicates_pre_tenant_hash_within_scope(repo: MemoryRepository)
 
     other_tenant = _item("episodic", tenant_id="beta")
     assert repo.store(other_tenant) != old.memory_id
-
-
-def test_sqlite_backend_stores_memory_items(tmp_path) -> None:
-    """The new tables exist and work on the real SQLite backend too."""
-    client = SQLiteKnowledgeStore(str(tmp_path / "knowledge.sqlite"))
-    client.connect()
-    try:
-        repo = MemoryRepository(client)
-        memory_id = repo.store(_item("failure"))
-        trace = repo.trace(memory_id)
-        assert trace["traceable"]
-        assert client.count("memory_items") == 1
-        assert client.count("memory_evidence") == 1
-    finally:
-        client.disconnect()
 
 
 def test_migrate_experience_graph_idempotent(repo: MemoryRepository) -> None:

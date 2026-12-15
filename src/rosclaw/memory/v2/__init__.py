@@ -13,7 +13,6 @@ distill = _sys.modules[__name__ + ".distill"] = _importlib.import_module("roscla
 distillation_service = _sys.modules[__name__ + ".distillation_service"] = _importlib.import_module("rosclaw.memory.distillation_service")
 document = _sys.modules[__name__ + ".document"] = _importlib.import_module("rosclaw.memory.document")
 gate = _sys.modules[__name__ + ".gate"] = _importlib.import_module("rosclaw.memory.gate")
-index = _sys.modules[__name__ + ".index"] = _importlib.import_module("rosclaw.memory.index")
 models = _sys.modules[__name__ + ".models"] = _importlib.import_module("rosclaw.memory.models")
 repository = _sys.modules[__name__ + ".repository"] = _importlib.import_module("rosclaw.memory.repository")
 retrieval = _sys.modules[__name__ + ".retrieval"] = _importlib.import_module("rosclaw.memory.retrieval")

@@ -1,22 +1,11 @@
-"""
-Tests for SeekDB query indexes.
-
-Verifies:
-1. InMemoryKnowledgeStore uses inverted indexes for common filter patterns
-2. SQLiteKnowledgeStore creates composite indexes for common query patterns
-3. Index correctness: indexed queries return same results as full scans
-
-P1 Issue 3: https://github.com/ros-claw/rosclaw-v1.0/issues/XXX
-"""
+"""In-memory fixture query parity. SQL indexes run in the SeekDB integration gate."""
 
 import time
 
 import pytest
 
 from rosclaw.memory.seekdb_client import (
-    SEEKDB_SCHEMAS,
     InMemoryKnowledgeStore,
-    SQLiteKnowledgeStore,
 )
 
 # ---------------------------------------------------------------------------
@@ -168,114 +157,6 @@ class TestMemoryClientInvertedIndex:
 
 
 # ---------------------------------------------------------------------------
-# SQLiteKnowledgeStore — Composite Indexes
-# ---------------------------------------------------------------------------
-
-
-class TestSQLiteClientCompositeIndexes:
-    """Verify composite indexes are created in SQLite backend."""
-
-    @pytest.fixture
-    def client(self, tmp_path):
-        db_path = str(tmp_path / "test_seekdb.sqlite")
-        c = SQLiteKnowledgeStore(db_path)
-        c.connect()
-        yield c
-        c.disconnect()
-
-    def test_tables_created(self, client):
-        """All schema tables should exist."""
-        cursor = client._conn.execute("SELECT name FROM sqlite_master WHERE type='table'")
-        tables = {row[0] for row in cursor.fetchall()}
-        for table_name in SEEKDB_SCHEMAS:
-            assert table_name in tables
-
-    def test_single_column_indexes_created(self, client):
-        """Single-column indexes from schema should exist."""
-        cursor = client._conn.execute("SELECT name FROM sqlite_master WHERE type='index'")
-        indexes = {row[0] for row in cursor.fetchall()}
-        for table_name, schema in SEEKDB_SCHEMAS.items():
-            for col in schema.get("indices", []):
-                assert f"idx_{table_name}_{col}" in indexes
-
-    def test_composite_indexes_created(self, client):
-        """Composite indexes should be created."""
-        cursor = client._conn.execute("SELECT name FROM sqlite_master WHERE type='index'")
-        indexes = {row[0] for row in cursor.fetchall()}
-        for _, idx_name, _ in SQLiteKnowledgeStore._COMPOSITE_INDICES:
-            assert idx_name in indexes, f"Composite index {idx_name} missing"
-
-    def test_composite_index_used_for_robot_ts_query(self, client):
-        """EXPLAIN QUERY PLAN should show index usage for robot_id+timestamp query."""
-        # Insert test data
-        for i in range(100):
-            client.insert(
-                "experience_graph",
-                {
-                    "id": f"exp_{i}",
-                    "event_type": "praxis",
-                    "robot_id": "bot_1",
-                    "timestamp": float(i),
-                    "instruction": f"task {i}",
-                    "outcome": "success",
-                },
-            )
-
-        # Check query plan uses composite index
-        cursor = client._conn.execute(
-            "EXPLAIN QUERY PLAN SELECT * FROM experience_graph "
-            "WHERE robot_id = ? ORDER BY timestamp DESC LIMIT 10",
-            ("bot_1",),
-        )
-        plan_rows = cursor.fetchall()
-        # sqlite3.Row needs dict conversion; extract 'detail' column
-        plan_text = " ".join(dict(row).get("detail", str(dict(row))) for row in plan_rows)
-        # Should use an index (either idx_exp_robot_ts or idx_experience_graph_robot_id)
-        assert "INDEX" in plan_text.upper() or "USING" in plan_text.upper()
-
-    def test_query_correctness_with_composite_index(self, client):
-        """Query results should be correct with composite index."""
-        for i in range(50):
-            robot = f"bot_{i % 2}"
-            client.insert(
-                "experience_graph",
-                {
-                    "id": f"exp_{i}",
-                    "event_type": "praxis",
-                    "robot_id": robot,
-                    "timestamp": float(i),
-                    "instruction": f"task {i}",
-                    "outcome": "success" if i % 3 != 0 else "failure",
-                },
-            )
-
-        results = client.query(
-            "experience_graph", filters={"robot_id": "bot_0"}, order_by="-timestamp", limit=10
-        )
-        assert len(results) <= 10
-        for r in results:
-            assert r["robot_id"] == "bot_0"
-        timestamps = [r["timestamp"] for r in results]
-        assert timestamps == sorted(timestamps, reverse=True)
-
-    def test_count_uses_index(self, client):
-        """COUNT query should use index for filtered counts."""
-        for i in range(20):
-            client.insert(
-                "experience_graph",
-                {
-                    "id": f"exp_{i}",
-                    "event_type": "praxis",
-                    "robot_id": "bot_x",
-                    "timestamp": float(i),
-                    "outcome": "success",
-                },
-            )
-        count = client.count("experience_graph", filters={"robot_id": "bot_x"})
-        assert count == 20
-
-
-# ---------------------------------------------------------------------------
 # Performance benchmark
 # ---------------------------------------------------------------------------
 
@@ -316,33 +197,4 @@ class TestSeekDBPerformance:
         # Just verify both complete within reasonable time
         assert indexed_time < 5.0, f"Indexed query too slow: {indexed_time:.3f}s"
         assert scan_time < 5.0, f"Scan query too slow: {scan_time:.3f}s"
-        c.disconnect()
-
-    def test_sqlite_client_10k_rows(self, tmp_path):
-        """SQLite should handle 10K rows with indexed queries."""
-        db_path = str(tmp_path / "perf_test.sqlite")
-        c = SQLiteKnowledgeStore(db_path)
-        c.connect()
-
-        for i in range(1000):
-            c.insert(
-                "experience_graph",
-                {
-                    "id": f"exp_{i}",
-                    "event_type": "praxis",
-                    "robot_id": "bot_1",
-                    "timestamp": float(i),
-                    "instruction": f"task {i}",
-                    "outcome": "success",
-                },
-            )
-
-        t0 = time.time()
-        results = c.query(
-            "experience_graph", filters={"robot_id": "bot_1"}, order_by="-timestamp", limit=10
-        )
-        query_time = time.time() - t0
-
-        assert len(results) == 10
-        assert query_time < 0.1, f"Query too slow: {query_time * 1000:.1f}ms"
         c.disconnect()

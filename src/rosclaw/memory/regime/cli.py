@@ -200,5 +200,5 @@ def register_regime_commands(subparsers: Any) -> None:
     p.add_argument("--hand", choices=["left", "right"], default="right")
     p.add_argument("--backend", default=None, help="Knowledge-store backend (default: SeekDB SQL)")
     p.add_argument("--seekdb-url", default=None, help="SeekDB server DSN (implies seekdb_server)")
-    p.add_argument("--v2-path", default=None, help="Explicit SQLite fixture path")
+    p.add_argument("--v2-path", default=None, help="Local SeekDB runtime directory")
     p.set_defaults(handler=cmd_regime_build_envelopes)

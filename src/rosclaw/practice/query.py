@@ -1,26 +1,13 @@
-"""Query interface for ROSClaw Practice closed-loop data.
-
-``PracticeQuery`` provides a unified read API across the local Practice Catalog
-(L1) and the SeekDB Knowledge Plane (L2). It is used by
-``rosclaw practice query`` and by agent/runtime consumers that need to ask
-"Why did this episode fail?" or "Which candidates are ready for promotion?".
-"""
+"""Query ingested Practice data through the configured domain store."""
 
 from __future__ import annotations
 
-import logging
+import json
 from pathlib import Path
 from typing import Any
 
-from rosclaw.memory.seekdb_client import InMemoryStructuredStore, StructuredStore
-from rosclaw.practice.storage.catalog import PracticeCatalog
+from rosclaw.memory.seekdb_client import SeekDBSQLStore, StructuredStore
 from rosclaw.practice.storage.layout import PracticeLayout
-
-# ADR-0010 compat (PR-DF-01): keep the pre-rename module attribute
-SeekDBClient = StructuredStore
-InMemoryKnowledgeStore = InMemoryStructuredStore
-
-logger = logging.getLogger("rosclaw.practice.query")
 
 
 class PracticeQuery:
@@ -33,8 +20,7 @@ class PracticeQuery:
         seekdb_client: StructuredStore | None = None,
         layout: PracticeLayout | None = None,
     ):
-        self._data_root = Path(data_root)
-        self._layout = layout or PracticeLayout(self._data_root)
+        # Retain positional compatibility without touching a recorder directory.
         if seekdb_client is None:
             from rosclaw.storage.factory import workspace_store
 
@@ -54,10 +40,6 @@ class PracticeQuery:
     def __exit__(self, exc_type, exc, tb) -> None:
         self.close()
 
-    # ------------------------------------------------------------------
-    # Catalog (L1) queries
-    # ------------------------------------------------------------------
-
     def list_episodes(
         self,
         body_id: str | None = None,
@@ -65,64 +47,37 @@ class PracticeQuery:
         outcome: str | None = None,
         limit: int = 100,
     ) -> list[dict[str, Any]]:
-        """Query recorded practice episodes from the local catalog or SeekDB.
-
-        The catalog v2 ``practice_episodes`` table is authoritative when present.
-        If it is empty or unavailable, fall back to the SeekDB ``episodes`` table
-        so that ingested sessions remain queryable without catalog v2 writes.
-        """
-        catalog = PracticeCatalog(self._layout.catalog_db_path)
-        try:
-            rows = catalog.list_episodes(
-                body_id=body_id,
-                skill_id=skill_id,
-                outcome=outcome,
-                limit=limit,
+        """Only ingested episodes are visible, even with a local recorder."""
+        if limit <= 0:
+            return []
+        if isinstance(self._client, SeekDBSQLStore):
+            candidates = self._client.read_episodes(body_id, skill_id, outcome, limit)
+        else:
+            # Explicit test stores have no SQL JSON operators.
+            candidates = self._client.query(
+                "episodes",
+                filters={"outcome": outcome} if outcome is not None else None,
+                order_by="-started_at",
+                limit=self._client.count("episodes"),
             )
-            if rows:
-                return rows
-        except Exception as exc:  # noqa: BLE001
-            logger.debug("Catalog episode query failed: %s", exc)
-        finally:
-            catalog.close()
-
-        # Fallback: SeekDB episodes table stores body_id/skill_id in JSON metadata.
-        filters: dict[str, Any] = {}
-        if outcome:
-            filters["outcome"] = outcome
-        candidates = self._client.query(
-            "episodes",
-            filters=filters if filters else None,
-            order_by="-started_at",
-            limit=limit * 4,
-        )
         results: list[dict[str, Any]] = []
         for ep in candidates:
-            meta = ep.get("metadata") or {}
+            meta = ep.get("metadata")
             if isinstance(meta, str):
-                import json
-
                 try:
                     meta = json.loads(meta)
-                except Exception:
+                except json.JSONDecodeError:
                     meta = {}
-            if body_id and meta.get("body_id") != body_id:
+            if not isinstance(meta, dict):
+                meta = {}
+            if body_id is not None and meta.get("body_id") != body_id:
                 continue
-            if skill_id and meta.get("skill_id") != skill_id:
+            if skill_id is not None and meta.get("skill_id") != skill_id:
                 continue
-            merged = dict(ep)
-            merged.update(meta)
-            merged.setdefault("episode_id", ep.get("id"))
-            merged.setdefault("body_id", meta.get("body_id"))
-            merged.setdefault("skill_id", meta.get("skill_id"))
-            results.append(merged)
+            results.append({**meta, **ep, "episode_id": ep["id"]})
             if len(results) >= limit:
                 break
         return results
-
-    # ------------------------------------------------------------------
-    # SeekDB (L2) queries
-    # ------------------------------------------------------------------
 
     def list_failures(
         self,

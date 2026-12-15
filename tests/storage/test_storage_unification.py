@@ -18,42 +18,6 @@ from rosclaw.storage.outbox import OutboxStore
 
 
 class TestStorageFactoryUnification:
-    def test_factory_creates_sqlite_with_vector_and_outbox(self, tmp_path: Path) -> None:
-        db_path = tmp_path / "knowledge.sqlite"
-        client = StorageFactory.create_knowledge_store(
-            backend="sqlite",
-            path=str(db_path),
-            vector_enabled=True,
-        )
-        try:
-            caps = StorageFactory.capabilities(client)
-            assert caps["persistent"]
-            assert caps["sql"]
-            assert caps["sqlite"]
-            assert caps["vector"]
-
-            ping = StorageFactory.ping(client)
-            assert ping["connected"]
-            assert ping["latency_ms"] is not None
-
-            # Initialize vector extension tables.
-            client._ensure_vector_store()
-            # Force creation of a vector side table.
-            assert client._vector_store is not None
-            client._vector_store._ensure_table("experience_graph")
-
-            # Vector extension tables should have been created.
-            tables = {
-                row[0]
-                for row in client._connection.execute(
-                    "SELECT name FROM sqlite_master WHERE type='table'"
-                ).fetchall()
-            }
-            assert "schema_migrations" in tables
-            assert any(name.startswith("vec_") for name in tables)
-        finally:
-            getattr(client, "disconnect", getattr(client, "close", lambda: None))()
-
     def test_factory_rejects_http_url_for_sql_backend(self) -> None:
         with pytest.raises(ValueError, match="HTTP"):
             StorageFactory.create_knowledge_store(
@@ -82,22 +46,14 @@ class TestOutboxAndMigrationsTogether:
             "oldest_pending_sec": None,
         }
 
-    def test_migration_runner_baseline_idempotent(self, tmp_path: Path) -> None:
-        import sqlite3
+    def test_migration_runner_baseline_idempotent(self) -> None:
+        from tests.storage.test_migrations import _FakeMySQLConnection
 
-        db_path = tmp_path / "mig.sqlite"
-        conn = sqlite3.connect(str(db_path))
+        conn = _FakeMySQLConnection()
         runner = MigrationRunner()
-        applied1 = runner.apply(conn, "sqlite")
-        applied2 = runner.apply(conn, "sqlite")
-        assert "001" in applied1
-        assert applied2 == []
-
-        tables = {
-            row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")
-        }
-        assert "schema_migrations" in tables
-        conn.close()
+        assert "001" in runner.apply(conn, "mysql")
+        assert runner.apply(conn, "mysql") == []
+        assert "schema_migrations" in conn.cursor_instance._tables
 
     def test_split_statements_ignores_semicolons_in_strings(self) -> None:
         from rosclaw.storage.migrations import _split_statements
@@ -156,135 +112,3 @@ class TestOutboxAndMigrationsTogether:
         assert applied == ["001"]
         assert commits, "MigrationRunner must commit MySQL migrations"
         assert any("schema_migrations" in sql for sql in executed)
-
-
-class TestVectorSearchEndToEnd:
-    def test_similar_search_returns_results(self, tmp_path: Path) -> None:
-        db_path = tmp_path / "vec.sqlite"
-        client = StorageFactory.create_knowledge_store(
-            backend="sqlite",
-            path=str(db_path),
-            vector_enabled=True,
-        )
-        try:
-            # Insert two records into a table that has a vector side table.
-            id1 = client.insert(
-                "experience_graph",
-                {
-                    "event_type": "test",
-                    "robot_id": "r1",
-                    "timestamp": 1.0,
-                    "instruction": "grasp a red cube on the table",
-                    "outcome": "success",
-                },
-            )
-            id2 = client.insert(
-                "experience_graph",
-                {
-                    "event_type": "test",
-                    "robot_id": "r1",
-                    "timestamp": 2.0,
-                    "instruction": "push the cube off the table",
-                    "outcome": "failure",
-                },
-            )
-
-            client._ensure_vector_store()
-            embedder = client._embedder
-            assert embedder is not None
-            client._vector_store.upsert(
-                "experience_graph",
-                id1,
-                "grasp a red cube on the table",
-                embedder.encode("grasp a red cube on the table"),
-            )
-            client._vector_store.upsert(
-                "experience_graph",
-                id2,
-                "push the cube off the table",
-                embedder.encode("push the cube off the table"),
-            )
-
-            results = client.similar(
-                "experience_graph",
-                query_text="grasp cube",
-                filters={"robot_id": "r1"},
-                limit=5,
-            )
-            assert len(results) == 2
-            # The grasp record should rank at least as high as the push record.
-            assert results[0]["id"] == id1
-        finally:
-            getattr(client, "disconnect", getattr(client, "close", lambda: None))()
-
-    def test_similar_search_filters_by_robot_id(self, tmp_path: Path) -> None:
-        db_path = tmp_path / "vec_filters.sqlite"
-        client = StorageFactory.create_knowledge_store(
-            backend="sqlite",
-            path=str(db_path),
-            vector_enabled=True,
-        )
-        try:
-            id1 = client.insert(
-                "experience_graph",
-                {
-                    "event_type": "test",
-                    "robot_id": "r1",
-                    "timestamp": 1.0,
-                    "instruction": "grasp a red cube on the table",
-                    "outcome": "success",
-                },
-            )
-            id2 = client.insert(
-                "experience_graph",
-                {
-                    "event_type": "test",
-                    "robot_id": "r2",
-                    "timestamp": 2.0,
-                    "instruction": "grasp a blue cube on the table",
-                    "outcome": "success",
-                },
-            )
-
-            client._ensure_vector_store()
-            embedder = client._embedder
-            assert embedder is not None
-            client._vector_store.upsert(
-                "experience_graph",
-                id1,
-                "grasp a red cube on the table",
-                embedder.encode("grasp a red cube on the table"),
-            )
-            client._vector_store.upsert(
-                "experience_graph",
-                id2,
-                "grasp a blue cube on the table",
-                embedder.encode("grasp a blue cube on the table"),
-            )
-
-            results = client.similar(
-                "experience_graph",
-                query_text="grasp cube",
-                filters={"robot_id": "r1"},
-                limit=5,
-            )
-            assert len(results) == 1
-            assert results[0]["id"] == id1
-        finally:
-            getattr(client, "disconnect", getattr(client, "close", lambda: None))()
-
-    def test_invalid_table_name_rejected(self, tmp_path: Path) -> None:
-        db_path = tmp_path / "vec_invalid.sqlite"
-        client = StorageFactory.create_knowledge_store(
-            backend="sqlite",
-            path=str(db_path),
-            vector_enabled=True,
-        )
-        try:
-            client._ensure_vector_store()
-            store = client._vector_store
-            assert store is not None
-            with pytest.raises(ValueError, match="Invalid SQL table name"):
-                store.upsert("experience graph; DROP", "id", "text", [1.0])
-        finally:
-            getattr(client, "disconnect", getattr(client, "close", lambda: None))()

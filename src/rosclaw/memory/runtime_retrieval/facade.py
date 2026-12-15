@@ -5,7 +5,7 @@ resolves the canonical ACTIVE index, pins the embedding provider to the
 ACTIVE descriptor, runs the versioned native retriever, and degrades through
 the declared fallback chain — always disclosing mode and reason.
 
-Modules must not construct ``SQLiteVectorStore`` / ``SeekDBRetrievalStore.similar``
+Modules must not construct ``SeekDBRetrievalStore.similar``
 / ``VersionedCollectionManager.shadow_query`` for serving queries; those are
 build-time or legacy-compat paths only.
 """
@@ -15,11 +15,13 @@ from __future__ import annotations
 import logging
 import re
 from collections.abc import Callable
+from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol
 
 from rosclaw.embedding.errors import EmbeddingUnavailableError
 from rosclaw.kernel.contracts import EvidenceDomain
+from rosclaw.memory.document import extract_exact_terms
 from rosclaw.memory.repository import MemoryRepository
 from rosclaw.memory.retrieval import MemoryQuery, MemoryRetriever
 
@@ -27,7 +29,7 @@ from .active_resolver import ActiveCollectionResolver, ActiveIndexUnavailableErr
 from .fallback import (
     MODE_ABSTAIN,
     MODE_ACTIVE_BM25,
-    MODE_SQLITE_LEXICAL,
+    MODE_SOURCE_LEXICAL,
     REASON_ACTIVE_UNAVAILABLE,
     REASON_NATIVE_STORE_UNAVAILABLE,
     REASON_NO_MEMORY_STORE,
@@ -64,13 +66,13 @@ class MemoryRetrievalFacade:
         self,
         *,
         native_store: Any | None = None,
-        sqlite_store: Any | None = None,
+        source_store: Any | None = None,
         provider_resolver: EmbeddingProviderResolver | None = None,
         reranker: Any | None = None,
         logical_name: str = DEFAULT_LOGICAL_NAME,
     ) -> None:
         self._native_store = native_store
-        self._sqlite_store = sqlite_store
+        self._source_store = source_store
         self._provider_resolver = provider_resolver or EmbeddingProviderResolver()
         self._reranker = reranker
         self._logical_name = logical_name
@@ -280,6 +282,12 @@ class MemoryRetrievalFacade:
         purpose: RetrievalPurpose = RetrievalPurpose.HUMAN_SEARCH,
     ) -> RetrievalResponse:
         policy = policy_for(purpose)
+        # Constrain both the index and the source before candidate selection.
+        # Only human/reference searches may retry on the other hand.
+        if not policy.cross_body_allowed and not query.body_id:
+            hands = extract_exact_terms(query.text or "").get("hands") or []
+            if len(hands) == 1:
+                query = replace(query, body_id=f"rh56_{hands[0]}_01")
         attempts: list[RetrievalAttempt] = []
 
         # 1) ACTIVE physical collection on the native SeekDB engine.
@@ -296,18 +304,18 @@ class MemoryRetrievalFacade:
                 )
             )
 
-        # 2) SQLite Memory V2 lexical (source-of-truth store, no vectors).
+        # 2) Canonical Memory V2 lexical (source-of-truth store, no vectors).
         # The fallback reason names why the PRIMARY path could not serve —
         # the first failed attempt — while `attempts` keeps the full chain.
-        if self._sqlite_store is not None:
+        if self._source_store is not None:
             try:
-                candidates = self._sqlite_candidates(query)
+                candidates = self._source_candidates(query, policy)
                 reason = next(
                     (a.reason for a in attempts if a.reason),
                     REASON_ACTIVE_UNAVAILABLE,
                 )
                 return RetrievalResponse(
-                    retrieval_mode=MODE_SQLITE_LEXICAL,
+                    retrieval_mode=MODE_SOURCE_LEXICAL,
                     logical_collection=self._logical_name,
                     physical_collection=None,
                     embedding_profile_id=None,
@@ -319,16 +327,16 @@ class MemoryRetrievalFacade:
                     reranker_required=policy.reranker_required,
                 )
             except Exception as exc:  # noqa: BLE001
-                logger.warning("sqlite lexical fallback failed: %s", exc)
+                logger.warning("source lexical fallback failed: %s", exc)
                 attempts.append(
-                    RetrievalAttempt(mode=MODE_SQLITE_LEXICAL, ok=False, reason=str(exc))
+                    RetrievalAttempt(mode=MODE_SOURCE_LEXICAL, ok=False, reason=str(exc))
                 )
         else:
             attempts.append(
                 RetrievalAttempt(
-                    mode=MODE_SQLITE_LEXICAL,
+                    mode=MODE_SOURCE_LEXICAL,
                     ok=False,
-                    reason="sqlite store not configured",
+                    reason="source store not configured",
                 )
             )
 
@@ -376,7 +384,11 @@ class MemoryRetrievalFacade:
             )
             return None
 
-        retriever = VersionedNativeRetriever(self._native_store, reranker=self._reranker)
+        retriever = VersionedNativeRetriever(
+            self._native_store, reranker=self._reranker,
+            read_source=getattr(self._source_store, "read_memory_items", None)
+            if self._logical_name == DEFAULT_LOGICAL_NAME else None,
+        )
         mode = hybrid_mode_for(descriptor.embedding_profile_id)
 
         provider = None
@@ -438,15 +450,13 @@ class MemoryRetrievalFacade:
             reranker_required=policy.reranker_required,
         )
 
-    def _sqlite_candidates(self, query: MemoryQuery) -> list[RetrievalCandidate]:
-        repo = MemoryRepository(self._sqlite_store)
+    def _source_candidates(self, query: MemoryQuery, policy: Any) -> list[RetrievalCandidate]:
+        repo = MemoryRepository(self._source_store)
         retriever = MemoryRetriever(repo)  # lexical + metadata only, no vector
         results = retriever.retrieve(query)
         # Exact-entity disclosure computed from the query, not assumed:
         # the lexical path validates entities the same way the native one
         # does (unknown stays unknown).
-        from rosclaw.memory.document import extract_exact_terms
-
         exact = extract_exact_terms(query.text or "")
         candidates: list[RetrievalCandidate] = []
         for result in results:
@@ -462,13 +472,16 @@ class MemoryRetrievalFacade:
                 joint_match = matches["joint_match"]
                 failure_match = matches["failure_type_match"]
                 exact_entity = bool(matches["exact_entity_match"])
+            if body_match is False and not policy.cross_body_allowed:
+                continue
             candidates.append(
                 RetrievalCandidate(
                     memory_id=item.memory_id,
+                    cross_body_reference=body_match is False,
                     memory_type=item.memory_type,
                     vector_rank=None,
                     bm25_rank=None,
-                    fusion_rank=result.rank,
+                    fusion_rank=len(candidates) + 1,
                     rerank_score=None,
                     exact_entity_match=exact_entity,
                     body_match=body_match,
@@ -477,7 +490,7 @@ class MemoryRetrievalFacade:
                     physical_collection=None,
                     embedding_profile_id=None,
                     score_semantics=(
-                        "sqlite lexical+metadata fusion (source-of-truth store, "
+                        "source lexical+metadata fusion (source-of-truth store, "
                         "no embedding); fusion scores, not similarities"
                     ),
                     item=item,
@@ -489,7 +502,7 @@ class MemoryRetrievalFacade:
 def build_retrieval_facade(
     *,
     native_store: Any | None = None,
-    sqlite_store: Any | None = None,
+    source_store: Any | None = None,
     provider_resolver: EmbeddingProviderResolver | None = None,
     reranker: Any | None = None,
     logical_name: str = DEFAULT_LOGICAL_NAME,
@@ -498,7 +511,7 @@ def build_retrieval_facade(
     through the declared chain instead of failing at construction time."""
     return MemoryRetrievalFacade(
         native_store=native_store,
-        sqlite_store=sqlite_store,
+        source_store=source_store,
         provider_resolver=provider_resolver,
         reranker=reranker,
         logical_name=logical_name,

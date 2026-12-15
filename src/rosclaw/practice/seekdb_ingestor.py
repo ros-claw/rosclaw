@@ -101,6 +101,8 @@ class PracticeFactIngestor:
         task_id: str | None = None,
     ) -> IngestionReport:
         """Ingest one practice session and its distilled knowledge into SeekDB."""
+        if not self._layout.catalog_db_path.is_file():
+            raise ValueError(f"practice {practice_id} not found in catalog")
         catalog = PracticeCatalog(self._layout.catalog_db_path)
         try:
             practice = catalog.get_practice(practice_id)

@@ -301,7 +301,7 @@ def test_explain_episode_snapshot():
             ).model_dump(mode="json"),
         ]
         practice_id, query = _ingest_and_query(tmp, events)
-        # episode_id comes from catalog; fetch it via list_episodes
+        # The identity comes from the ingested episode.
         episodes = query.list_episodes()
         episode_id = episodes[0]["episode_id"]
 
@@ -309,3 +309,10 @@ def test_explain_episode_snapshot():
         assert snapshot["episode_id"] == episode_id
         assert len(snapshot["sim2real_deltas"]) == 1
         query.close()
+
+def test_episode_read_never_creates_local_catalog(tmp_path):
+    root = tmp_path / "recordings"
+    client = InMemoryKnowledgeStore()
+    with PracticeQuery(root, seekdb_client=client) as query:
+        assert query.list_episodes() == []
+        assert not root.exists()

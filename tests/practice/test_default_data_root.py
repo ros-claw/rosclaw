@@ -23,7 +23,7 @@ def test_default_data_root_follows_rosclaw_home(tmp_path: Path, monkeypatch) -> 
 
 
 def test_practice_cli_honors_data_root_environment(tmp_path: Path) -> None:
-    """A clean CLI process must route all default Practice writes to the override."""
+    """A clean CLI process must inspect the override without provisioning a catalog."""
     project_root = Path(__file__).resolve().parents[2]
     data_root = tmp_path / "practice-data"
     env = os.environ.copy()
@@ -43,4 +43,6 @@ def test_practice_cli_honors_data_root_environment(tmp_path: Path) -> None:
     )
 
     assert result.returncode == 0, result.stderr
-    assert (data_root / "indexes" / "practice_catalog.sqlite").is_file()
+    assert str(data_root) in result.stdout
+    assert not data_root.exists()
+    assert not list(tmp_path.rglob("practice_catalog.sqlite"))

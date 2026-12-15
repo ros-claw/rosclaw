@@ -588,12 +588,22 @@ Practice ingestion deduplicates by episode and evidence IDs. Without
 `--data-root`, input comes from `ROSCLAW_PRACTICE_DATA_ROOT` or
 `$ROSCLAW_HOME/data/practice` (default `~/.rosclaw/data/practice`).
 
-The local action ledger and bounded delivery queue still use SQLite so
-control can continue during a server outage. Recording catalogs also
-remain local. Old SQLite workspace settings require an explicit
-SeekDB URL or a fixture opt-in (`storage.structured.fixture: true`). Reserve `--seekdb-path`, `--v2-path` and
-`sqlite://` for fixtures. Migration copies only legacy experiences into
-`memory_items`. Keep the original archive for other records.
+SeekDB holds domain records. When enabled, the ACTIVE search index is rebuilt
+from those records. A missing index allows SQL keyword search. A missing
+SeekDB connection cannot create a local business database. The SDK's
+`MemoryInterface.in_memory(...)` is an explicit, ephemeral test fixture.
+
+Remove old SQLite settings and set `ROSCLAW_SEEKDB_URL`. The migration
+above reads a snapshot of `experience_graph` into `memory_items`. Retain
+the original archive for other records. SQLite URLs, fixture flags and
+`--backend sqlite` cannot reactivate the retired backend.
+
+Local SQLite transactions remain for action recovery, bounded delivery
+queues and Practice recording catalogs. These must work during a server
+outage. Use `rosclaw practice list` to inspect existing local recordings and
+`rosclaw practice query episodes` for episodes ingested into SeekDB.
+After upgrading, run `rosclaw hub sync` to rebuild the registry manifest.
+Search matches literal terms in that manifest. Robot inspection reads installed assets.
 
 ---
 

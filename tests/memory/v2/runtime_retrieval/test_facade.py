@@ -10,13 +10,13 @@ from rosclaw.memory.retrieval import MemoryQuery
 from rosclaw.memory.runtime_retrieval import (
     MODE_ABSTAIN,
     MODE_ACTIVE_BM25,
-    MODE_SQLITE_LEXICAL,
+    MODE_SOURCE_LEXICAL,
     EmbeddingProviderResolver,
     RetrievalPurpose,
     build_retrieval_facade,
 )
 from rosclaw.memory.runtime_retrieval.fallback import hybrid_mode_for
-from rosclaw.memory.seekdb_client import SQLiteKnowledgeStore
+from rosclaw.memory.seekdb_client import InMemoryStructuredStore
 from tests.embedding.test_embedding_providers import FAKE_PROFILE, FakeProvider
 from tests.memory.v2.runtime_retrieval.test_resolvers import (
     FakeNativeStore,
@@ -103,26 +103,26 @@ def test_provider_failure_bm25_fallback_on_active() -> None:
     assert not store.hybrid_calls
 
 
-def test_missing_active_pointer_falls_to_sqlite_lexical(tmp_path) -> None:
+def test_missing_active_pointer_falls_to_source_lexical() -> None:
     store = FakeNativeStore(registry_rows=[])  # no pointer at all
-    sqlite = SQLiteKnowledgeStore(str(tmp_path / "knowledge.sqlite"))
-    sqlite.connect()
-    repo = MemoryRepository(sqlite)
+    source = InMemoryStructuredStore()
+    source.connect()
+    repo = MemoryRepository(source)
     repo.store(
         MemoryItem(
             memory_type="failure",
             robot_id="r1",
             title=" lexical-only fallback target",
-            document="sqlite lexical path document",
+            document="source lexical path document",
             evidence_refs=["evt_1"],
         )
     )
-    facade = build_retrieval_facade(native_store=store, sqlite_store=sqlite)
+    facade = build_retrieval_facade(native_store=store, source_store=source)
     response = facade.retrieve(
         MemoryQuery(text="fallback target", limit=5),
         purpose=RetrievalPurpose.HUMAN_SEARCH,
     )
-    assert response.retrieval_mode == MODE_SQLITE_LEXICAL
+    assert response.retrieval_mode == MODE_SOURCE_LEXICAL
     assert response.fallback is True
     assert response.fallback_reason == "no_active_pointer"
     assert response.candidates
@@ -130,7 +130,7 @@ def test_missing_active_pointer_falls_to_sqlite_lexical(tmp_path) -> None:
 
 
 def test_all_stores_down_abstains_honestly() -> None:
-    facade = build_retrieval_facade(native_store=None, sqlite_store=None)
+    facade = build_retrieval_facade(native_store=None, source_store=None)
     response = facade.retrieve(MemoryQuery(text="anything", limit=5))
     assert response.retrieval_mode == MODE_ABSTAIN
     assert response.candidates == []
@@ -381,3 +381,73 @@ def test_how_intervention_widens_candidate_window() -> None:
     assert store.hybrid_calls[0]["candidate_window"] >= 50
     assert store.hybrid_calls[1]["limit"] == 20
     assert store.hybrid_calls[1]["candidate_window"] == 20
+
+
+def test_source_fallback_respects_hand_before_limiting() -> None:
+    source = InMemoryStructuredStore()
+    source.connect()
+    source.insert("memory_items", _failure_row("right", "rh56_right_01", "middle"))
+    facade = build_retrieval_facade(source_store=source)
+    query = MemoryQuery(text="左手 middle joint_not_reached", limit=1)
+    assert not facade.retrieve(query, purpose=RetrievalPurpose.HOW_INTERVENTION).candidates
+    assert query.body_id is None
+    assert facade.retrieve(query).candidates[0].body_match is False
+
+
+def test_native_scope_expiry_ranking_and_final_limit() -> None:
+    row = _failure_row("target", "rh56_left_01")
+    rows = [
+        {**row, "id": "expired", "expires_at": "1.0"},
+        {**row, "id": "other", "robot_id": "r2"},
+        {**row, "id": "type", "memory_type": "episodic"},
+        {**row, "id": "weak", "confidence": 0.1},
+        {**row, "id": "distant", "event_time": 1},
+        {**row, "id": "secondary"},
+        {**row, "title": "overshoot"},
+    ]
+    store = FakeNativeStore(
+        collections={PHYSICAL: rows}, registry_rows=_pointer_and_build_rows(physical=PHYSICAL)
+    )
+    facade = build_retrieval_facade(native_store=store, provider_resolver=_resolver())
+    query = MemoryQuery(
+        robot_id="r1", memory_types=["failure"], text="overshoot",
+        minimum_confidence=0.5, time_range=(2, time.time() + 1), limit=10,
+    )
+    assert [c.memory_id for c in facade.retrieve(query).candidates] == ["target", "secondary"]
+    query.limit = 1
+    assert [c.memory_id for c in facade.retrieve(query).candidates] == ["target"]
+    query.limit = 0
+    assert not facade.retrieve(query).candidates
+
+
+def test_lagging_index_cannot_replay_deleted_or_reassigned_memory() -> None:
+    from unittest.mock import Mock
+
+    rows = [_failure_row(key, "rh56_left_01") for key in ("gone", "moved", "old", "fresh")]
+    store = FakeNativeStore(
+        collections={PHYSICAL: rows}, registry_rows=_pointer_and_build_rows(physical=PHYSICAL)
+    )
+    source = Mock()
+    source.read_memory_items.return_value = {
+        "moved": {**rows[1], "robot_id": "r2"},
+        "old": {**rows[2], "status": "superseded"},
+        "fresh": {**rows[3], "document": "updated recovery instructions"},
+    }
+    facade = build_retrieval_facade(native_store=store, source_store=source, provider_resolver=_resolver())
+    response = facade.retrieve(MemoryQuery(robot_id="r1", text="failure"))
+    assert not response.fallback
+    [hit] = response.candidates
+    assert hit.memory_id == "fresh"
+    assert hit.item.document == "updated recovery instructions"
+    source.read_memory_items.assert_called_once()
+
+
+def test_repeat_sdk_query_rechecks_authoritative_scope() -> None:
+    from rosclaw.memory.interface import MemoryInterface
+
+    facade = _StubFacade(_stub_facade_response([_failure_row("gone", "rh56_left_01")]))
+    memory = MemoryInterface.in_memory("r1", retrieval_facade=facade)
+    assert memory.find_similar_experiences("failure")[0]["id"] == "gone"
+    facade._response = _stub_facade_response([])
+    assert memory.find_similar_experiences("failure") == []
+    assert len(facade.calls) == 2

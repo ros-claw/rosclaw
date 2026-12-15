@@ -99,3 +99,25 @@ def test_insert_event():
             ).fetchall()
         assert len(rows) == 1
         db.close()
+
+
+def test_recording_reader_is_read_only_and_starts_no_writers(tmp_path):
+    import sqlite3
+
+    import pytest
+
+    path = tmp_path / "recording #?.sqlite"
+    with pytest.raises(sqlite3.OperationalError):
+        PracticeCatalog(path, read_only=True)
+    assert not path.exists()
+    with PracticeCatalog(path) as recorder:
+        assert recorder.list_practices() == []
+    original = path.read_bytes()
+    with PracticeCatalog(path, read_only=True) as reader:
+        assert reader.list_practices() == []
+        assert reader._event_writer is reader._event_index_writer is None
+        with pytest.raises(RuntimeError, match="read-only"):
+            reader.resume_writers()
+        with pytest.raises(sqlite3.OperationalError):
+            reader._conn.execute("DELETE FROM practices")
+    assert path.read_bytes() == original

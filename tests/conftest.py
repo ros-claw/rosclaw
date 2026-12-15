@@ -392,3 +392,16 @@ def practice_storage(
         "rosclaw.practice.recorder.DataFlywheel",
         partial(DataFlywheel, storage_path=tmp_path / "flywheel"),
     )
+
+
+@pytest.fixture
+def domain_store(monkeypatch):
+    """Share a disposable domain store across CLI invocations in one test."""
+    from rosclaw.memory.seekdb_client import InMemoryStructuredStore
+    from rosclaw.storage.factory import StoreFactory
+
+    store = InMemoryStructuredStore()
+    store.connect()
+    monkeypatch.setenv("ROSCLAW_SEEKDB_URL", "seekdb://fixture@localhost/robot")
+    monkeypatch.setattr(StoreFactory, "create_structured_store", staticmethod(lambda **kw: store))
+    return store

@@ -284,7 +284,7 @@ class TestPracticeExportEdgeCases:
 # ------------------------------------------------------------------
 
 
-@patch.dict("os.environ", ROSCLAW_SEEKDB_URL="sqlite://:memory:")
+@pytest.mark.usefixtures("domain_store")
 class TestMemoryQueryEdgeCases:
     @patch("rosclaw.memory.interface.MemoryInterface")
     def test_memory_query_with_results(self, mock_mem_cls, capsys):

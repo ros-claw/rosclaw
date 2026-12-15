@@ -267,53 +267,28 @@ class DataReconciler:
     def reconcile_projection(self, *, dry_run: bool = False) -> dict[str, Any]:
         if self._retrieval_store is None:
             return {"skipped": "no retrieval store"}
+        from rosclaw.embedding.registry import get_provider
         from rosclaw.memory.repository import MemoryRepository
-        from rosclaw.storage.seekdb_projection import MemoryRetrievalProjection
+        from rosclaw.storage.versioned_collections import VersionedCollectionManager
+        from rosclaw.storage.versioned_projection import catch_up_collection
 
         repository = MemoryRepository(self._store)
-        from rosclaw.memory.seekdb_client import SeekDBSQLStore
-
-        if isinstance(self._store, SeekDBSQLStore):
-            from rosclaw.embedding.registry import get_provider
-            from rosclaw.storage.versioned_collections import VersionedCollectionManager
-            from rosclaw.storage.versioned_projection import catch_up_collection
-
-            logical = "memory_items"
-            native = self._retrieval_store
-            active = VersionedCollectionManager(native).active(logical)
-            if not active:
-                raise RuntimeError("Missing ACTIVE memory index. Run rosclaw memory index rebuild")
-            physical = active["physical_collection"]
-            total = repository.count({"status": "active"})
-            lag = total - native.count(physical)
-            summary = {"lag_before": lag, "source_count": total, "dry_run": dry_run}
-            if dry_run:
-                return {**summary, "action": "would_sync", "target_collection": physical}
-            # Equal counts can still hide updates and deletions.
-            report = catch_up_collection(
-                native, repository, logical, physical, get_provider(active["embedding_profile_id"])
-            )
-            return {**summary, **report, "action": "sync", "lag_after": total - report["final_count"]}
-        projection = MemoryRetrievalProjection(self._retrieval_store)
-        before = projection.status(repository)
-        result: dict[str, Any] = {
-            "lag_before": before.get("lag"),
-            "source_count": before.get("source_count"),
-            "projection_count_before": before.get("projection_count"),
-            "dry_run": dry_run,
-        }
+        logical = "memory_items"
+        native = self._retrieval_store
+        active = VersionedCollectionManager(native).active(logical)
+        if not active:
+            raise RuntimeError("Missing ACTIVE memory index. Run rosclaw memory index rebuild")
+        physical = active["physical_collection"]
+        total = repository.count({"status": "active"})
+        lag = total - native.count(physical)
+        summary = {"lag_before": lag, "source_count": total, "dry_run": dry_run}
         if dry_run:
-            result["action"] = "would_rebuild" if before.get("lag") else "noop"
-            return result
-        if before.get("lag"):
-            rebuild = projection.rebuild(repository)
-            after = projection.status(repository)
-            result["rebuilt"] = rebuild.get("rebuilt")
-            result["lag_after"] = after.get("lag")
-        else:
-            result["action"] = "noop"
-            result["lag_after"] = before.get("lag", 0)
-        return result
+            return {**summary, "action": "would_sync", "target_collection": physical}
+        # Equal counts can still hide updates and deletions.
+        report = catch_up_collection(
+            native, repository, logical, physical, get_provider(active["embedding_profile_id"])
+        )
+        return {**summary, **report, "action": "sync", "lag_after": total - report["final_count"]}
 
     # ------------------------------------------------------------------
     # §22/§25: reconcile_evolution_spool — LocalStore cache -> structured

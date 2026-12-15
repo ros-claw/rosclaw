@@ -79,7 +79,7 @@ class HeuristicEngine:
     """Fast heuristic rule engine backed by SeekDB.
 
     Args:
-        seekdb_client: Any StructuredStore implementation (memory / SQLite).
+        seekdb_client: Any StructuredStore implementation (memory / SeekDB).
         knowledge_interface: Optional knowledge interface for analogy fallback.
     """
 

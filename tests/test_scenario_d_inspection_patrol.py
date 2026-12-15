@@ -19,9 +19,8 @@ def runtime_with_go2(tmp_path):
         enable_provider=True,
         enable_practice=True,
         enable_memory=True,
-        seekdb_backend="sqlite",
+        seekdb_backend="memory",
         timeline_output_dir=str(tmp_path / "practice"),
-        seekdb_path=str(tmp_path / "knowledge.sqlite"),
     )
     runtime = Runtime(config)
     runtime.initialize()

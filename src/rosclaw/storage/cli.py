@@ -49,9 +49,9 @@ def _with_stdout_flush(fn: Any) -> Any:
     """Decorator: guarantee buffered output lands before process teardown."""
 
     @functools.wraps(fn)
-    def wrapper(args: argparse.Namespace) -> int:
+    def wrapper(args: argparse.Namespace, **kwargs: Any) -> int:
         try:
-            return fn(args)
+            return fn(args, **kwargs)
         finally:
             _flush_stdout()
 
@@ -91,7 +91,6 @@ def _load_storage_config(args: argparse.Namespace) -> dict[str, Any]:
         ),
         **resolved,
         "pool_size": (storage_cfg.get("structured") or {}).get("pool_size", storage_cfg.get("pool_size", 4)),
-        "vector_enabled": storage_cfg.get("vector_enabled", False),
         "outbox_enabled": outbox_enabled,
         "outbox_path": outbox_path,
         "retrieval_enabled": retrieval_enabled,
@@ -107,28 +106,7 @@ def _create_client(cfg: dict[str, Any]) -> Any:
         url=cfg["url"],
         path=cfg["path"],
         pool_size=cfg["pool_size"],
-        vector_enabled=cfg["vector_enabled"],
     )
-
-
-def _sqlite_pragmas(connection: sqlite3.Connection) -> dict[str, Any]:
-    """Read current SQLite PRAGMA settings."""
-    pragmas = {}
-    for name in ("journal_mode", "synchronous", "busy_timeout", "foreign_keys"):
-        row = connection.execute(f"PRAGMA {name}").fetchone()
-        pragmas[name] = row[0] if row else None
-    return pragmas
-
-
-def _sqlite_table_names(connection: sqlite3.Connection) -> list[str]:
-    cursor = connection.execute("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name")
-    return [row[0] for row in cursor.fetchall()]
-
-
-def _sqlite_wal_size(path: str) -> int:
-    db_path = Path(path).expanduser()
-    wal_path = db_path.parent / f"{db_path.name}-wal"
-    return wal_path.stat().st_size if wal_path.exists() else 0
 
 
 def _mysql_table_names(connection: Any) -> list[str]:
@@ -151,11 +129,8 @@ def _migration_status(client: Any, backend: str) -> dict[str, Any]:
         return {"pending": 0, "versions": []}
     try:
         runner = MigrationRunner()
-        if backend == "sqlite":
-            pending = runner.pending(client._connection, backend)
-        else:
-            with client._connection as connection:
-                pending = runner.pending(connection, backend)
+        with client._connection as connection:
+            pending = runner.pending(connection, backend)
         return {"pending": len(pending), "versions": pending}
     except Exception as exc:  # noqa: BLE001
         return {"pending": None, "error": str(exc)}
@@ -180,33 +155,16 @@ def _vector_status(client: Any) -> dict[str, Any]:
     if type(client).__name__ in {"SeekDBEmbeddedRetrievalStore", "SeekDBServerRetrievalStore", "SeekDBRetrievalStore"}:
         # Native SeekDB embeds server-side on every write; there is no local
         # warmup step.  Report the deployment mode honestly instead of the
-        # SQLite-only "disabled".
+        # default "disabled".
         status["enabled"] = True
         status["mode"] = "seekdb_native_server_side"
         with contextlib.suppress(Exception):
             status["collections"] = len(client.list_collections())
         return status
-    if type(client).__name__ != "SQLiteStructuredStore":
-        return status
-    enabled = getattr(client, "_vector_enabled", False)
-    status["enabled"] = enabled
-    if not enabled:
-        return status
-    status["warmed"] = getattr(client, "_embedder_warmed", False)
-    try:
-        connection = client._connection
-        vec_tables = [
-            row[0]
-            for row in connection.execute(
-                "SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'vec_%'"
-            ).fetchall()
-        ]
-        status["indexed_counts"] = {
-            table[4:]: connection.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
-            for table in vec_tables
-        }
-    except Exception as exc:  # noqa: BLE001
-        status["error"] = str(exc)
+    from rosclaw.storage.factory import retrieval_store
+
+    if retrieval_store(client) is not None:
+        return {"enabled": True, "mode": "seekdb_active"}
     return status
 
 
@@ -353,18 +311,18 @@ def cmd_db_status(args: argparse.Namespace) -> int:
 
     try:
         ping = StoreFactory.ping(client)
-        caps = StoreFactory.capabilities(client)
         extras: dict[str, Any] = {}
-        if cfg["backend"] in {"sqlite", "mysql"}:
+        if cfg["backend"] == "mysql":
             extras["migrations"] = _migration_status(client, cfg["backend"])
         outbox_stats = _outbox_status(cfg)
         if outbox_stats is not None:
             extras["outbox"] = outbox_stats
-        extras["vector"] = _vector_status(client)
         extras["practice"] = _practice_status(cfg)
         projection = _projection_status(cfg, client)
         if projection is not None:
             extras["projection"] = projection
+        caps = StoreFactory.capabilities(client)
+        extras["vector"] = _vector_status(client)
     finally:
         _close_client(client)
 
@@ -810,13 +768,13 @@ def cmd_db_doctor(args: argparse.Namespace) -> int:
     # 2. Backend resolution and URL sanity
     backend = cfg["backend"]
     url = cfg["url"]
-    resolved_ok = backend in {"memory", "sqlite", "mysql"} | _NATIVE_SEEKDB_BACKENDS
+    resolved_ok = backend in {"memory", "mysql"} | _NATIVE_SEEKDB_BACKENDS
     checks.append(("backend", backend, resolved_ok))
     if not resolved_ok:
         issues.append(f"Unknown backend '{backend}'.")
 
     if (
-        backend in {"sqlite", "mysql"}
+        backend == "mysql"
         and url
         and str(url).lower().startswith(("http://", "https://"))
     ):
@@ -849,70 +807,6 @@ def cmd_db_doctor(args: argparse.Namespace) -> int:
 
     # 4. Backend-specific checks
     tables: list[str] = []
-    pragmas: dict[str, Any] = {}
-    if client is not None and backend == "sqlite":
-        try:
-            connection = client._connection
-            pragmas = _sqlite_pragmas(connection)
-            tables = _sqlite_table_names(connection)
-            checks.append(
-                (
-                    "journal_mode",
-                    str(pragmas.get("journal_mode")),
-                    pragmas.get("journal_mode") == "wal",
-                )
-            )
-            if pragmas.get("journal_mode") != "wal":
-                issues.append("SQLite journal_mode is not WAL.")
-                if args.fix:
-                    connection.execute("PRAGMA journal_mode=WAL")
-                    fixes.append("Set SQLite journal_mode=WAL.")
-                    pragmas["journal_mode"] = "wal"
-            checks.append(
-                (
-                    "busy_timeout",
-                    str(pragmas.get("busy_timeout")),
-                    bool(pragmas.get("busy_timeout")),
-                )
-            )
-            if not pragmas.get("busy_timeout"):
-                issues.append("SQLite busy_timeout is not set.")
-                if args.fix:
-                    connection.execute("PRAGMA busy_timeout=5000")
-                    fixes.append("Set SQLite busy_timeout=5000.")
-                    pragmas["busy_timeout"] = 5000
-            wal_size = _sqlite_wal_size(cfg["path"])
-            wal_ok = wal_size < 100 * 1024 * 1024
-            checks.append(("wal_size", f"{wal_size / (1024 * 1024):.2f} MB", wal_ok))
-            if not wal_ok:
-                issues.append("SQLite WAL is larger than 100 MB.")
-                if args.fix:
-                    connection.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-                    fixes.append("Ran PRAGMA wal_checkpoint(TRUNCATE).")
-            db_size = Path(cfg["path"]).stat().st_size
-            size_ok = db_size < 2 * 1024 * 1024 * 1024
-            checks.append(("db_size", f"{db_size / (1024 * 1024):.2f} MB", size_ok))
-            if not size_ok:
-                issues.append("SQLite database is larger than 2 GB.")
-
-            # Vector-store checks for SQLite.
-            vec = _vector_status(client)
-            checks.append(("vector", "enabled" if vec["enabled"] else "disabled", True))
-            if vec.get("enabled"):
-                warmed = vec.get("warmed", False)
-                if not warmed and args.fix:
-                    try:
-                        client.warmup_embedder()
-                        warmed = True
-                        fixes.append("Warmed vector embedder.")
-                    except Exception as warmup_exc:  # noqa: BLE001
-                        issues.append(f"Vector warmup failed: {warmup_exc}")
-                checks.append(("vector warmup", "warmed" if warmed else "not warmed", warmed))
-                if not warmed:
-                    issues.append("Vector store is enabled but embedder is not warmed.")
-        except Exception as exc:  # noqa: BLE001
-            issues.append(f"SQLite introspection failed: {exc}")
-
     if client is not None and backend == "mysql":
         try:
             with client._connection as connection:
@@ -924,28 +818,15 @@ def cmd_db_doctor(args: argparse.Namespace) -> int:
         _native_seekdb_checks(client, backend, args, checks, issues, result)
 
     # 5. Schema migrations
-    if client is not None and backend in {"sqlite", "mysql"}:
+    if client is not None and backend == "mysql":
         try:
             runner = MigrationRunner()
-            if backend == "sqlite":
-                pending = runner.pending(client._connection, backend)
-            else:
-                with client._connection as connection:
-                    pending = runner.pending(connection, backend)
-
+            with client._connection as connection:
+                pending = runner.pending(connection, backend)
             if args.fix:
-                if backend == "mysql":
-                    with client._connection as connection:
-                        applied = runner.apply(connection, backend)
-                else:
-                    applied = runner.apply(client._connection, backend)
-                # Recompute pending after applying so the check reflects the
-                # post-fix state rather than the pre-fix count.
-                if backend == "mysql":
-                    with client._connection as connection:
-                        pending_after = runner.pending(connection, backend)
-                else:
-                    pending_after = runner.pending(client._connection, backend)
+                with client._connection as connection:
+                    applied = runner.apply(connection, backend)
+                    pending_after = runner.pending(connection, backend)
                 checks.append(
                     (
                         "migrations",
@@ -1427,7 +1308,7 @@ def _render_lineage_tree(graph: dict[str, Any]) -> list[str]:
 
 
 @_with_stdout_flush
-def cmd_data_lineage(args: argparse.Namespace) -> int:
+def cmd_data_lineage(args: argparse.Namespace, *, store: Any = None) -> int:
     """Print the typed ancestry graph for an entity (``type:id``)."""
     entity = getattr(args, "entity", "") or ""
     if ":" not in entity:
@@ -1441,9 +1322,8 @@ def cmd_data_lineage(args: argparse.Namespace) -> int:
         print("[rosclaw data lineage] entity type and id must both be non-empty", file=sys.stderr)
         return 2
 
-    cfg = _load_storage_config(args)
     try:
-        client = _create_client(cfg)
+        client = store if store is not None else _create_client(_load_storage_config(args))
     except Exception as exc:  # noqa: BLE001
         print(f"[rosclaw data lineage] Failed to create backend: {exc}", file=sys.stderr)
         return 1
@@ -1461,7 +1341,8 @@ def cmd_data_lineage(args: argparse.Namespace) -> int:
         print(f"[rosclaw data lineage] trace failed: {exc}", file=sys.stderr)
         return 1
     finally:
-        _close_client(client)
+        if store is None:
+            _close_client(client)
 
     if args.json:
         print(json.dumps(graph, indent=2))
@@ -1617,7 +1498,7 @@ def add_data_subparser(subparsers: Any) -> Any:
     lineage_parser.add_argument("--max-nodes", type=int, default=500, help="Max graph nodes")
     lineage_parser.add_argument("--backend", default=None, help="Override backend")
     lineage_parser.add_argument("--url", default=None, help="Override SQL URL")
-    lineage_parser.add_argument("--path", default=None, help="Override SQLite path")
+    lineage_parser.add_argument("--path", default=None, help="Local SeekDB directory")
 
     reconcile_parser = data_subparsers.add_parser(
         "reconcile",
@@ -1639,7 +1520,7 @@ def add_data_subparser(subparsers: Any) -> Any:
     )
     reconcile_parser.add_argument("--backend", default=None, help="Override backend")
     reconcile_parser.add_argument("--url", default=None, help="Override SQL URL")
-    reconcile_parser.add_argument("--path", default=None, help="Override SQLite path")
+    reconcile_parser.add_argument("--path", default=None, help="Local SeekDB directory")
 
     usage_parser = data_subparsers.add_parser(
         "usage", help="Per-Knowledge-Unit usage aggregation (DF-21, observation only)"
@@ -1648,7 +1529,7 @@ def add_data_subparser(subparsers: Any) -> Any:
     usage_parser.add_argument("--json", action="store_true", help="Output JSON")
     usage_parser.add_argument("--backend", default=None, help="Override backend")
     usage_parser.add_argument("--url", default=None, help="Override SQL URL")
-    usage_parser.add_argument("--path", default=None, help="Override SQLite path")
+    usage_parser.add_argument("--path", default=None, help="Local SeekDB directory")
     return data_parser
 
 
@@ -1695,14 +1576,14 @@ def add_db_subparser(subparsers: Any) -> Any:
     status_parser.add_argument("--json", action="store_true", help="Output JSON")
     status_parser.add_argument("--backend", default=None, help="Override backend")
     status_parser.add_argument("--url", default=None, help="Override SQL URL")
-    status_parser.add_argument("--path", default=None, help="Override SQLite path")
+    status_parser.add_argument("--path", default=None, help="Local SeekDB directory")
 
     doctor_parser = db_subparsers.add_parser("doctor", help="Run storage health checks")
     doctor_parser.add_argument("--json", action="store_true", help="Output JSON")
     doctor_parser.add_argument("--fix", action="store_true", help="Apply safe fixes")
     doctor_parser.add_argument("--backend", default=None, help="Override backend")
     doctor_parser.add_argument("--url", default=None, help="Override SQL URL")
-    doctor_parser.add_argument("--path", default=None, help="Override SQLite path")
+    doctor_parser.add_argument("--path", default=None, help="Local SeekDB directory")
 
     reconcile_parser = db_subparsers.add_parser(
         "reconcile",
@@ -1721,7 +1602,7 @@ def add_db_subparser(subparsers: Any) -> Any:
     reconcile_parser.add_argument("--json", action="store_true", help="Output JSON")
     reconcile_parser.add_argument("--backend", default=None, help="Override backend")
     reconcile_parser.add_argument("--url", default=None, help="Override SQL URL")
-    reconcile_parser.add_argument("--path", default=None, help="Override SQLite path")
+    reconcile_parser.add_argument("--path", default=None, help="Local SeekDB directory")
     reconcile_parser.add_argument(
         "--max-missing", type=int, default=20, help="Max missing event ids to list"
     )

@@ -79,21 +79,17 @@ async def test_list_skills_live(live_runtime_client: RuntimeClient) -> None:
 
 
 async def test_query_memory_archive(live_runtime_client: RuntimeClient, tmp_path) -> None:
-    from rosclaw.memory.seekdb_client import SQLiteStructuredStore
+    from tests.legacy_archive import seed_archive
 
-    store = SQLiteStructuredStore(str(tmp_path / "data/memory/knowledge.sqlite"))
-    store.connect()
-    store.insert(
-        "experience_graph",
-        {
+    seed_archive(tmp_path / "data/memory/knowledge.sqlite", "experience_graph", [
+{
             "event_type": "task",
             "timestamp": 1,
             "robot_id": "sim_ur5e",
             "instruction": "pick an object",
             "outcome": "success",
-        },
-    )
-    store.disconnect()
+        }
+    ])
     response = await live_runtime_client.query_memory(
         "pick an object",
         limit=3,

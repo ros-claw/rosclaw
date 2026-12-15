@@ -4,7 +4,7 @@ import json
 
 from rosclaw.evolution.orchestrator.storage.local_store import LocalStore
 from rosclaw.evolution.repository import EvolutionRepository
-from rosclaw.memory.seekdb_client import InMemoryStructuredStore, SQLiteStructuredStore
+from rosclaw.memory.seekdb_client import InMemoryStructuredStore
 
 
 def _repo(tmp_path):
@@ -50,18 +50,6 @@ def test_store_down_falls_back_to_spool(tmp_path):
     repo.save("champions", "champ_2", {"skill": "place", "version": "1.0"})
     assert repo.load("champions", "champ_1")["version"] == "1.7"
     assert set(repo.list_keys("champions")) == {"champ_1", "champ_2"}
-
-
-def test_sqlite_roundtrip_with_schema(tmp_path):
-    """The evolution_records table exists in ROSCLAW_STRUCTURED_SCHEMAS."""
-    store = SQLiteStructuredStore(str(tmp_path / "knowledge.sqlite"))
-    store.connect()
-    cache = LocalStore(str(tmp_path / "auto"))
-    repo = EvolutionRepository(store, cache)
-    repo.save("patches", "patch_1", {"changes": {"force": 300}})
-    assert repo.load("patches", "patch_1")["changes"] == {"force": 300}
-    assert repo.list_keys("patches") == ["patch_1"]
-    store.disconnect()
 
 
 def test_namespaces_isolated_by_composite_id(tmp_path):

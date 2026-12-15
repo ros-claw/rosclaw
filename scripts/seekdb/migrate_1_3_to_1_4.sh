@@ -17,7 +17,7 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 FROM_URL=""
 TO_URL=""
-WORK="$(mktemp -d /tmp/seekdb-migrate-XXXXXX)"
+WORK=""
 while [ $# -gt 0 ]; do
     case "$1" in
         --from) FROM_URL="$2"; shift 2 ;;
@@ -31,20 +31,29 @@ if [ -z "$FROM_URL" ] || [ -z "$TO_URL" ]; then
     exit 2
 fi
 
+if [[ "${TO_URL,,}" == sqlite:* ]]; then
+    echo "SQLite is a read-only archive. Use a fresh SeekDB destination." >&2
+    exit 2
+fi
+umask 077
+if [ -z "$WORK" ]; then WORK="$(mktemp -d /tmp/seekdb-migrate-XXXXXX)"; fi
+mkdir -p "$WORK"
+if [ -e "$WORK/parity_verdict.json" ] || [ -e "$WORK/dump" ]; then
+    echo "Use a new migration work directory." >&2
+    exit 2
+fi
+
 REPO_ROOT="$(cd "$HERE/../.." && pwd)"
 PYBIN="python3"
 [ -x "$REPO_ROOT/.venv/bin/python" ] && PYBIN="$REPO_ROOT/.venv/bin/python"
 
 echo "migration workdir: $WORK"
-echo "from: $FROM_URL"
-echo "to:   $TO_URL"
 
 set +e
 PYTHONPATH="$REPO_ROOT/src" "$PYBIN" - "$FROM_URL" "$TO_URL" "$WORK" <<'PY'
 import os
 import sys
 from rosclaw.storage.migrate import StoreMigrator, MANIFEST
-from rosclaw.storage.factory import StoreFactory
 import json
 from pathlib import Path
 
@@ -52,8 +61,8 @@ from_url, to_url, work = sys.argv[1], sys.argv[2], Path(sys.argv[3])
 
 def open_store(url: str, *, destination=False):
     if url.startswith("sqlite:"):
-        from rosclaw.memory.seekdb_client import SQLiteStructuredStore
-        s = SQLiteStructuredStore(url[len("sqlite:"):], read_only=not destination)
+        from rosclaw.storage.legacy_archive import LegacyArchive
+        s = LegacyArchive(url[len("sqlite:"):])
     elif url.startswith("embedded:"):
         # legacy pylibseekdb embedded dir (1.3-era); database via #fragment
         from rosclaw.storage.seekdb_native import SeekDBEmbeddedRetrievalStore
@@ -83,17 +92,36 @@ def open_store(url: str, *, destination=False):
     return s
 
 src = open_store(from_url)
-manifest = StoreMigrator(src).dump(work / "dump")
-src.disconnect()
+try:
+    if from_url.startswith("sqlite:"):
+        from rosclaw.memory.seekdb_client import ROSCLAW_STRUCTURED_SCHEMAS
+        tables = {row[0] for row in src._connection.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
+        )}
+        supported = tables.intersection(ROSCLAW_STRUCTURED_SCHEMAS)
+        if not supported:
+            raise ValueError("No supported historical domain tables")
+        if tables - supported:
+            print("Excluded non-domain tables:", sorted(tables - supported))
+    manifest = StoreMigrator(src).dump(work / "dump")
+    if from_url.startswith("sqlite:") and (
+        set(manifest["tables"]) != supported or any(
+            src.count(table) != manifest["tables"][table]["rows"] for table in supported
+        )
+    ):
+        raise ValueError("Incomplete legacy archive dump")
+finally:
+    src.disconnect()
 print(f"[1/3] dump: {sum(t['rows'] for t in manifest['tables'].values())} rows, "
       f"{len(manifest['tables'])} tables")
 
 dst = open_store(to_url, destination=True)
-restored = StoreMigrator(dst).restore(work / "dump")
-print(f"[2/3] restore: {sum(restored.values())} rows")
-
-report = StoreMigrator.parity(json.loads((work / 'dump' / MANIFEST).read_text()), dst)
-dst.disconnect()
+try:
+    restored = StoreMigrator(dst).restore(work / "dump")
+    print(f"[2/3] restore: {sum(restored.values())} rows")
+    report = StoreMigrator.parity(json.loads((work / 'dump' / MANIFEST).read_text()), dst)
+finally:
+    dst.disconnect()
 ok = report["ok"]
 bad = {t: r for t, r in report["tables"].items() if not r["ok"]}
 print(f"[3/3] parity: {'PASS' if ok else 'FAIL'}"
@@ -109,10 +137,13 @@ os._exit(verdict)
 PY
 RC=$?
 set -e
+if [ "$RC" = "0" ] && ! grep -q '"ok": true' "$WORK/parity_verdict.json"; then
+    RC=1
+fi
 if [ "$RC" != "0" ]; then
     echo "MIGRATION FAILED (python exit $RC) — parity did not pass; NOT safe to cut over" >&2
     exit "$RC"
 fi
 
 echo "migration complete.  Cutover is your deliberate next step:"
-echo "  set runtime.seekdb_url in rosclaw.yaml to $TO_URL"
+echo "  configure the verified destination using the application role"

@@ -2,8 +2,7 @@
 
 seekdb 1.3 -> 1.4 has NO in-place upgrade (upstream): the only supported
 path is a logical dump -> restore -> parity -> cutover.  This module does
-that through the StructuredStore interface, so it works for any pair of
-backends (sqlite / mysql / seekdb_embedded / seekdb_server):
+that through the StructuredStore interface. Legacy archives are dump-only.
 
     dump:    every table -> one JSONL file + a manifest with a
              deterministic per-table checksum (sorted id + canonical JSON)

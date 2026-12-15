@@ -29,7 +29,6 @@ REPO_ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(REPO_ROOT / "src"))
 sys.path.insert(0, str(REPO_ROOT / "benchmarks" / "memory" / "regime"))
 
-from rosclaw.memory.seekdb_client import SQLiteStructuredStore  # noqa: E402
 from rosclaw.practice.config import PracticeConfig, SourceConfig  # noqa: E402
 from rosclaw.practice.coordinator import PracticeCoordinator  # noqa: E402
 from rosclaw.storage.reconciler import DataReconciler  # noqa: E402
@@ -81,7 +80,9 @@ def _run_loop(args: argparse.Namespace, stack: Any) -> dict[str, Any]:
 
         store = SeekDBSQLStore(f"seekdb://root@127.0.0.1:{args.test_port}/{args.test_database}", initialize_schema=True)
     else:
-        store = SQLiteStructuredStore(str(work / "structured.sqlite"))
+        from rosclaw.memory.seekdb_client import InMemoryStructuredStore
+
+        store = InMemoryStructuredStore()
     stack.callback(store.disconnect)
     store.connect()
 
@@ -145,7 +146,7 @@ def _run_loop(args: argparse.Namespace, stack: Any) -> dict[str, Any]:
             t0 = time.perf_counter()
             reconciler.reconcile_memory(limit=args.reconcile_every + 5)
             write_lat.append(time.perf_counter() - t0)
-            if real:
+            if retrieval_store is not None:
                 from rosclaw.storage.versioned_collections import rebuild_memory_index
 
                 t1 = time.perf_counter()
@@ -157,22 +158,6 @@ def _run_loop(args: argparse.Namespace, stack: Any) -> dict[str, Any]:
                     max_lag = max(max_lag, abs(sync["lag_before"]))
                     metrics.setdefault("incremental_sync", []).append(sync)
                 metrics.setdefault("catchup_times_s", []).append(round(time.perf_counter() - t1, 3))
-            if retrieval_store is not None and not real:
-                from rosclaw.memory.repository import MemoryRepository
-                from rosclaw.storage.seekdb_projection import MemoryRetrievalProjection
-
-                status = MemoryRetrievalProjection(retrieval_store).status(
-                    MemoryRepository(store)
-                )
-                lag = status.get("lag") or 0
-                max_lag = max(max_lag, lag)
-                if lag:
-                    t1 = time.perf_counter()
-                    MemoryRetrievalProjection(retrieval_store).rebuild(MemoryRepository(store))
-                    metrics.setdefault("catchup_times_s", []).append(
-                        round(time.perf_counter() - t1, 3)
-                    )
-
     metrics["episodes_completed"] = completed
     metrics["structured_write"] = _latency_stats(write_lat)
 
@@ -264,7 +249,7 @@ def _run_loop(args: argparse.Namespace, stack: Any) -> dict[str, Any]:
         )
 
         facade = build_retrieval_facade(
-            native_store=retrieval_store, sqlite_store=None if real else store
+            native_store=retrieval_store, source_store=store
         )
         query_lat: list[float] = []
         fallback = abstain = served = hits = 0

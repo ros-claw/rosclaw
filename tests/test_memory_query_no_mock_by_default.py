@@ -11,10 +11,9 @@ from rosclaw.cli import cmd_memory_query
 class TestMemoryQueryNoMockByDefault:
     """Phase H no-mock memory query tests."""
 
-    def test_query_without_real_experiences_returns_empty(self, capsys, monkeypatch, tmp_path):
+    def test_query_without_real_experiences_returns_empty(self, capsys, monkeypatch, tmp_path, domain_store):
         """Without --demo, an empty memory must not fall back to artifact mock data."""
         # Isolate the persistent memory DB and artifact fallback directories.
-        monkeypatch.setenv("ROSCLAW_SEEKDB_URL", f"sqlite://{tmp_path}/seekdb.sqlite")
         monkeypatch.setattr("rosclaw.cli._practice_artifacts_dir", lambda: tmp_path / "practice")
 
         args = SimpleNamespace(query="RealSense D405 RGB-D capture", limit=5, demo=False)
@@ -23,9 +22,8 @@ class TestMemoryQueryNoMockByDefault:
         captured = capsys.readouterr().out
         assert "No matching experiences found." in captured
 
-    def test_query_with_demo_uses_artifact_fallback(self, capsys, monkeypatch, tmp_path):
+    def test_query_with_demo_uses_artifact_fallback(self, capsys, monkeypatch, tmp_path, domain_store):
         """With --demo, the artifact fallback may return matching episodes."""
-        monkeypatch.setenv("ROSCLAW_SEEKDB_URL", f"sqlite://{tmp_path}/seekdb.sqlite")
 
         practice_root = tmp_path / "practice"
         episodes_dir = practice_root / "episodes" / "ep_demo_01"

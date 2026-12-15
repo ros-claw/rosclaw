@@ -34,7 +34,7 @@ def test_unknown_mode_fails_closed(monkeypatch):
 def test_mode_conflicts_with_explicit_backend(monkeypatch):
     monkeypatch.setenv("ROSCLAW_SEEKDB_MODE", "server")
     with pytest.raises(ValueError, match="conflicts"):
-        StoreFactory.create_structured_store(backend="sqlite", path="/tmp/x.sqlite")
+        StoreFactory.create_structured_store(backend="seekdb_embedded", path="/tmp/x")
 
 
 def test_local_runtime_unavailable_fails_closed(monkeypatch, tmp_path):

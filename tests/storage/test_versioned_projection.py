@@ -395,3 +395,17 @@ def test_shared_resolver_reused_across_projections(store) -> None:
     committer_a = ActiveProjectionCommitter(store)
     committer_b = ActiveProjectionCommitter(store)
     assert committer_a._resolver is committer_b._resolver
+
+
+def test_sql_projection_notifies_by_id_and_distinguishes_concurrent_revisions() -> None:
+    outbox = OutboxStore(":memory:")
+    try:
+        projection = ActiveProjection(None, source_store=object(), outbox=outbox)
+        record = {"id": "mem_a", "document": "first", "updated_at": 42}
+        projection.project(record)
+        projection.project(record)
+        projection.project({**record, "document": "second"})
+        notifications = outbox.claim(10, owner="test", lease_sec=1)
+        assert [event.payload for event in notifications] == [{"id": "mem_a"}] * 2
+    finally:
+        outbox.close()

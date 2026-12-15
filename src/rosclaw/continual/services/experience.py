@@ -1,8 +1,7 @@
-"""Persistent four-partition experience service with a SQLite catalog."""
+"""Persistent four-partition experience service replayed from its durable journal."""
 
 from __future__ import annotations
 
-import sqlite3
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
@@ -40,16 +39,11 @@ class ExperienceService:
         self._records: dict[str, ExperienceRecord] = {}
         self._boundary: dict[str, tuple[BoundaryReplayRequest, str | None]] = {}
         self._legacy_completion_quarantine_count = 0
-        self._database = sqlite3.connect(self.root / "catalog.sqlite3")
-        self._database.execute("PRAGMA journal_mode=WAL")
-        self._database.execute("PRAGMA synchronous=FULL")
-        self._create_schema()
         for event in self.log.events:
             self._apply(event.kind, dict(event.payload))
-        self._audit_catalog()
 
     def close(self) -> None:
-        self._database.close()
+        """The journal closes each append before returning."""
 
     def __enter__(self) -> ExperienceService:
         return self
@@ -119,12 +113,9 @@ class ExperienceService:
         return tuple(request for request, completed in self._boundary.values() if completed is None)
 
     def catalog_counts(self) -> Mapping[ExperiencePartition, int]:
-        rows = self._database.execute(
-            "SELECT partition, COUNT(*) FROM experience_records GROUP BY partition"
-        ).fetchall()
         values = dict.fromkeys(ExperiencePartition, 0)
-        for name, count in rows:
-            values[ExperiencePartition(str(name))] = int(count)
+        for record in self._records.values():
+            values[record.partition] += 1
         return values
 
     def audit_receipt(self) -> dict[str, Any]:
@@ -145,44 +136,11 @@ class ExperienceService:
             "hardware_authorized": False,
         }
 
-    def _create_schema(self) -> None:
-        self._database.executescript(
-            """
-            CREATE TABLE IF NOT EXISTS experience_records (
-                record_hash TEXT PRIMARY KEY,
-                trajectory_hash TEXT NOT NULL,
-                partition TEXT NOT NULL,
-                policy_version INTEGER NOT NULL,
-                event_sequence INTEGER NOT NULL UNIQUE
-            );
-            CREATE TABLE IF NOT EXISTS boundary_requests (
-                request_hash TEXT PRIMARY KEY,
-                scenario_commitment TEXT NOT NULL,
-                replay_partition TEXT NOT NULL,
-                completed_record_hash TEXT,
-                event_sequence INTEGER NOT NULL UNIQUE
-            );
-            """
-        )
-        self._database.commit()
-
     def _apply(self, kind: str, payload: dict[str, Any]) -> None:
         if kind == "EXPERIENCE_APPENDED":
             record = experience_record_from_dict(_mapping(payload, "envelope"))
             if record.record_hash in self._records:
                 raise ValueError("append-only experience log contains a duplicate record")
-            event_sequence = _event_sequence_for_payload(self.log, payload)
-            with self._database:
-                self._database.execute(
-                    "INSERT OR IGNORE INTO experience_records VALUES (?, ?, ?, ?, ?)",
-                    (
-                        record.record_hash,
-                        record.trajectory.trajectory_hash,
-                        record.partition.value,
-                        record.trajectory.policy.version,
-                        event_sequence,
-                    ),
-                )
             self.store.append(record)
             self._records[record.record_hash] = record
             return
@@ -190,17 +148,6 @@ class ExperienceService:
             request = _boundary_request(_mapping(payload, "request"))
             if request.request_hash in self._boundary:
                 raise ValueError("append-only log contains a duplicate boundary request")
-            event_sequence = _event_sequence_for_payload(self.log, payload)
-            with self._database:
-                self._database.execute(
-                    "INSERT OR IGNORE INTO boundary_requests VALUES (?, ?, ?, NULL, ?)",
-                    (
-                        request.request_hash,
-                        request.scenario_commitment,
-                        request.replay_partition,
-                        event_sequence,
-                    ),
-                )
             self._boundary[request.request_hash] = (request, None)
             return
         if kind == "BOUNDARY_COMPLETED":
@@ -220,14 +167,7 @@ class ExperienceService:
                 or payload.get("completion_commitment") != expected_completion
             ):
                 # Pre-hardening completions cannot prove which queued request
-                # their record satisfied.  Keep the request pending and repair
-                # only the derived SQLite cache; immutable log truth is retained.
-                with self._database:
-                    self._database.execute(
-                        "UPDATE boundary_requests SET completed_record_hash=NULL "
-                        "WHERE request_hash=?",
-                        (request_hash,),
-                    )
+                # their record satisfied. Keep the request pending.
                 self._legacy_completion_quarantine_count += 1
                 return
             _validate_boundary_completion(
@@ -235,84 +175,9 @@ class ExperienceService:
                 request=request,
                 record=self._records[record_hash],
             )
-            with self._database:
-                self._database.execute(
-                    "UPDATE boundary_requests SET completed_record_hash=? WHERE request_hash=?",
-                    (record_hash, request_hash),
-                )
             self._boundary[request_hash] = (request, record_hash)
             return
         raise ValueError(f"unsupported experience service event: {kind}")
-
-    def _audit_catalog(self) -> None:
-        records = {
-            str(row[0]): (str(row[1]), str(row[2]), int(row[3]), int(row[4]))
-            for row in self._database.execute(
-                "SELECT record_hash, trajectory_hash, partition, policy_version, "
-                "event_sequence FROM experience_records"
-            )
-        }
-        expected_records = {
-            record.record_hash: (
-                record.trajectory.trajectory_hash,
-                record.partition.value,
-                record.trajectory.policy.version,
-                _record_event_sequence(self.log, record.record_hash),
-            )
-            for record in self._records.values()
-        }
-        if records != expected_records:
-            raise ValueError("experience SQLite catalog diverges from append-only truth")
-        requests = {
-            str(row[0]): (str(row[1]), str(row[2]), row[3], int(row[4]))
-            for row in self._database.execute(
-                "SELECT request_hash, scenario_commitment, replay_partition, "
-                "completed_record_hash, event_sequence FROM boundary_requests"
-            )
-        }
-        expected_requests = {
-            request.request_hash: (
-                request.scenario_commitment,
-                request.replay_partition,
-                completed,
-                _boundary_event_sequence(self.log, request.request_hash),
-            )
-            for request, completed in self._boundary.values()
-        }
-        if requests != expected_requests:
-            raise ValueError("boundary SQLite catalog diverges from append-only truth")
-
-
-def _event_sequence_for_payload(log: DurableEventLog, payload: dict[str, Any]) -> int:
-    for event in reversed(log.events):
-        if dict(event.payload) == payload:
-            return event.sequence
-    raise RuntimeError("service event payload is not present in its durable log")
-
-
-def _record_event_sequence(log: DurableEventLog, record_hash: str) -> int:
-    for event in log.events:
-        envelope = event.payload.get("envelope")
-        if (
-            event.kind == "EXPERIENCE_APPENDED"
-            and isinstance(envelope, Mapping)
-            and isinstance(envelope.get("record"), Mapping)
-            and envelope["record"].get("record_hash") == record_hash
-        ):
-            return event.sequence
-    raise RuntimeError("experience record has no durable append event")
-
-
-def _boundary_event_sequence(log: DurableEventLog, request_hash: str) -> int:
-    for event in log.events:
-        request = event.payload.get("request")
-        if (
-            event.kind == "BOUNDARY_QUEUED"
-            and isinstance(request, Mapping)
-            and request.get("request_hash") == request_hash
-        ):
-            return event.sequence
-    raise RuntimeError("boundary request has no durable queue event")
 
 
 def _mapping(value: Mapping[str, Any], key: str) -> Mapping[str, Any]:

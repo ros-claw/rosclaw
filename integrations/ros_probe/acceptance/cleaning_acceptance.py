@@ -14,7 +14,7 @@ from observations import latest_completed_observation
 
 from rosclaw.connectors.ros.verification.mission import verify_mission
 from rosclaw.memory.interface import MemoryInterface
-from rosclaw.memory.seekdb_client import SQLiteStructuredStore
+from rosclaw.storage.legacy_archive import LegacyArchive
 
 
 def main(root, fixture, output, native=False):
@@ -67,7 +67,7 @@ def main(root, fixture, output, native=False):
     if replay != original or not replay["success"]:
         raise RuntimeError("independent coverage replay or exact receipt binding failed")
     memory = MemoryInterface(
-        evidence["body_id"], seekdb_client=SQLiteStructuredStore(str(root / "memory.sqlite"))
+        evidence["body_id"], seekdb_client=LegacyArchive(str(root / "memory.sqlite"))
     )
     memory.initialize()
     try:

@@ -279,6 +279,7 @@ class TestPracticeCommands:
         assert main() == 0
         captured = capsys.readouterr()
         assert "No practice sessions" in captured.out or "Sessions" in captured.out
+        assert not list(data_root.rglob("*.sqlite*"))
 
     def test_practice_show_not_found(self, tmp_path, capsys):
         from rosclaw.cli import main
@@ -599,7 +600,7 @@ class TestSandboxCommands:
         assert payload["errors"][0]["code"] == "PHYSICS_UNAVAILABLE"
 
 
-@patch.dict("os.environ", ROSCLAW_SEEKDB_URL="sqlite://:memory:")
+@pytest.mark.usefixtures("domain_store")
 class TestMemoryCommands:
     def test_memory_status(self, capsys):
         from rosclaw.cli import main

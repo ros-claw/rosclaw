@@ -14,24 +14,12 @@ from dataclasses import dataclass, field
 from typing import Any
 
 
-def _default_structured_path() -> str:
-    # Deliberately the pre-v2 data location (phase-II §16: no path move
-    # in DF-18 — a move needs its own migration PR with a mover).
-    from rosclaw.firstboot.workspace import get_rosclaw_home
-
-    return str(get_rosclaw_home() / "data" / "memory" / "knowledge.sqlite")
-
-
 @dataclass
 class StructuredStoreConfig:
     backend: str = "mysql"
     path: str | None = None
     dsn: str | None = None
     pool_size: int = 4
-
-    def __post_init__(self) -> None:
-        if self.backend == "sqlite" and self.path is None:
-            self.path = _default_structured_path()
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> StructuredStoreConfig:

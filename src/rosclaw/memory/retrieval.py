@@ -64,6 +64,36 @@ class MemoryQuery:
     minimum_confidence: float = 0.0
     limit: int = 10
 
+    def accepts(self, item: MemoryItem) -> bool:
+        """Apply the same validity and scope checks to source and index hits."""
+        if item.status != "active":
+            return False
+        if item.expires_at is not None and not float(item.expires_at) > time.time():
+            return False
+        if self.memory_types and item.memory_type not in self.memory_types:
+            return False
+        if self.time_range and not self.time_range[0] <= item.event_time <= self.time_range[1]:
+            return False
+        return item.confidence >= self.minimum_confidence and all(
+            getattr(item, key) == value for key, value in self.filters().items()
+        )
+
+    def filters(self) -> dict[str, Any]:
+        return {
+            key: value
+            for key in ("tenant_id", "project_id", "site_id", "robot_id", "body_id",
+                        "task_id", "skill_id", "outcome")
+            if (value := getattr(self, key))
+        }
+
+
+def lexical_overlap(tokens: set[str], title: str, document: str) -> float:
+    """Give title matches extra weight within the same physical entity."""
+    if not tokens:
+        return 0.0
+    shared = tokens & token_set(f"{title} {document}")
+    return (len(shared) + 0.5 * len(tokens & token_set(title))) / len(tokens)
+
 
 @dataclass
 class RetrievalResult:
@@ -99,6 +129,30 @@ class RetrievalResult:
             "explanation": self.explanation,
         }
 
+
+def score_parts(
+    item: MemoryItem, query: MemoryQuery, *, lexical: float, vector: float = 0.0,
+    now: float, half_life_s: float = 30 * 86400,
+) -> dict[str, float]:
+    """Score the same physical evidence for SQL and ACTIVE candidates."""
+    parts = {"vector": vector, "lexical": min(1.0, lexical)}
+    metadata = 0.0
+    if query.task_id and item.task_id == query.task_id:
+        metadata += 0.5
+    if query.body_id and item.body_id == query.body_id:
+        metadata += 0.5
+    if not (query.task_id or query.body_id):
+        metadata = 0.5  # neutral when no context given
+    parts["metadata"] = metadata
+
+    age_s = max(now - item.event_time, 0.0)
+    parts["recency"] = (
+        0.5 ** (age_s / half_life_s) if half_life_s > 0 else 1.0
+    )
+
+    parts["evidence"] = min(1.0, len(item.evidence_refs) / 3.0)
+    parts["confidence"] = min(1.0, (item.confidence + item.importance) / 2.0)
+    return parts
 
 class MemoryRetriever:
     """Hybrid retrieval over :class:`MemoryRepository` with optional vector search."""
@@ -139,30 +193,31 @@ class MemoryRetriever:
             return []
 
         # 3. Candidate scoring per source.
-        lexical, lexical_raw = self._lexical_scores(candidates, query_tokens)
         vector = self._vector_scores(candidates, query.text)
 
         # 4-5. Normalize + fuse.
         now = time.time()
         scored: list[tuple[MemoryItem, dict[str, Any]]] = []
         for item in candidates:
-            parts = self._score_parts(item, query, query_tokens, lexical, vector, now)
+            lexical = lexical_overlap(query_tokens, item.title, item.document)
+            parts = score_parts(
+                item, query, lexical=lexical, vector=(vector or {}).get(item.memory_id, 0.0),
+                now=now, half_life_s=self._recency_half_life_s,
+            )
             # Tie-break on the UNCAPPED lexical score: the capped fusion can
             # saturate (min(1.0, overlap + 0.5*title) → 1.0 for several docs),
             # and an arbitrary order on ties can rank the wrong joint/body
             # first (MEM-02 acceptance finding).  The raw score keeps the
             # more specific document ahead without changing fusion values.
-            parts["lexical_raw"] = lexical_raw.get(item.memory_id, 0.0)
+            parts["lexical_raw"] = lexical
             fusion = sum(self._weights[key] * parts[key] for key in self._weights)
             exact_mult, exact_note = _exact_entity_multiplier(item, exact)
             parts["exact_entity"] = exact_mult
             if exact_note:
                 parts["exact_entity_note"] = exact_note
             fusion *= exact_mult
-            scored.append((item, {"parts": parts, "fusion": fusion}))
-
-        # 6. Safety/validity filter.
-        scored = [(item, meta) for item, meta in scored if self._passes_validity(item, meta)]
+            if fusion > 0:
+                scored.append((item, {"parts": parts, "fusion": fusion}))
 
         # 7. Rank + explain.  Fusion is quantized to 1e-6 for ordering so
         # microsecond-level recency jitter between same-batch items does not
@@ -176,7 +231,7 @@ class MemoryRetriever:
             reverse=True,
         )
         results: list[RetrievalResult] = []
-        for rank, (item, meta) in enumerate(scored[: query.limit], start=1):
+        for rank, (item, meta) in enumerate(scored[: max(0, query.limit)], start=1):
             parts = meta["parts"]
             score_type = self._score_type(parts)
             results.append(
@@ -209,64 +264,8 @@ class MemoryRetriever:
     # ------------------------------------------------------------------
 
     def _metadata_prefilter(self, query: MemoryQuery) -> list[MemoryItem]:
-        filters: dict[str, Any] = {}
-        if query.tenant_id:
-            filters["tenant_id"] = query.tenant_id
-        if query.project_id:
-            filters["project_id"] = query.project_id
-        if query.site_id:
-            filters["site_id"] = query.site_id
-        if query.robot_id:
-            filters["robot_id"] = query.robot_id  # hard cross-robot isolation
-        if query.body_id:
-            filters["body_id"] = query.body_id
-        if query.task_id:
-            filters["task_id"] = query.task_id
-        if query.skill_id:
-            filters["skill_id"] = query.skill_id
-        if query.outcome:
-            filters["outcome"] = query.outcome
-        candidates = self._repo.query(filters, limit=1000)
-        if query.memory_types:
-            allowed = set(query.memory_types)
-            candidates = [item for item in candidates if item.memory_type in allowed]
-        if query.time_range:
-            start, end = query.time_range
-            candidates = [item for item in candidates if start <= item.event_time <= end]
-        if query.minimum_confidence > 0:
-            candidates = [
-                item for item in candidates if item.confidence >= query.minimum_confidence
-            ]
-        return candidates
-
-    def _lexical_scores(
-        self, candidates: list[MemoryItem], query_tokens: set[str]
-    ) -> tuple[dict[str, float], dict[str, float]]:
-        """Token-overlap score in [0, 1] with a title-match boost.
-
-        Returns ``(capped, raw)``: the capped score feeds the fusion, the
-        uncapped raw score is the deterministic tie-breaker so a saturated
-        cap never leaves the wrong joint/body on top.
-        """
-        capped: dict[str, float] = {}
-        raw: dict[str, float] = {}
-        if not query_tokens:
-            return {item.memory_id: 0.0 for item in candidates}, {
-                item.memory_id: 0.0 for item in candidates
-            }
-        for item in candidates:
-            doc_tokens = token_set(f"{item.title} {item.document}")
-            if not doc_tokens:
-                capped[item.memory_id] = 0.0
-                raw[item.memory_id] = 0.0
-                continue
-            overlap = len(query_tokens & doc_tokens) / len(query_tokens)
-            title_tokens = token_set(item.title)
-            title_overlap = len(query_tokens & title_tokens) / len(query_tokens)
-            score = overlap + 0.5 * title_overlap
-            capped[item.memory_id] = min(1.0, score)
-            raw[item.memory_id] = score
-        return capped, raw
+        candidates = self._repo.query(query.filters(), limit=1000)
+        return [item for item in candidates if query.accepts(item)]
 
     def _vector_scores(
         self, candidates: list[MemoryItem], query_text: str
@@ -288,47 +287,6 @@ class MemoryRetriever:
             if record_id in candidate_ids:
                 scores[record_id] = float(hit.get("score", 0.0))
         return scores
-
-    def _score_parts(
-        self,
-        item: MemoryItem,
-        query: MemoryQuery,
-        query_tokens: set[str],
-        lexical: dict[str, float],
-        vector: dict[str, float] | None,
-        now: float,
-    ) -> dict[str, float]:
-        parts: dict[str, float] = {}
-        parts["vector"] = (vector or {}).get(item.memory_id, 0.0)
-        parts["lexical"] = lexical.get(item.memory_id, 0.0)
-
-        metadata = 0.0
-        if query.task_id and item.task_id == query.task_id:
-            metadata += 0.5
-        if query.body_id and item.body_id == query.body_id:
-            metadata += 0.5
-        if not (query.task_id or query.body_id):
-            metadata = 0.5  # neutral when no context given
-        parts["metadata"] = metadata
-
-        age_s = max(now - item.event_time, 0.0)
-        parts["recency"] = (
-            0.5 ** (age_s / self._recency_half_life_s) if self._recency_half_life_s > 0 else 1.0
-        )
-
-        parts["evidence"] = min(1.0, len(item.evidence_refs) / 3.0)
-        parts["confidence"] = min(1.0, (item.confidence + item.importance) / 2.0)
-        return parts
-
-    def _passes_validity(self, item: MemoryItem, meta: dict[str, Any]) -> bool:
-        """Safety/validity filter (§6.8): expired and zero-relevance items drop."""
-        if item.expires_at and item.expires_at <= time.time():
-            meta["filtered"] = "expired"
-            return False
-        if meta["fusion"] <= 0.0:
-            meta["filtered"] = "zero fusion score"
-            return False
-        return True
 
     def _score_type(self, parts: dict[str, float]) -> str:
         used = [name for name in ("vector", "lexical") if parts.get(name, 0.0) > 0.0]
@@ -457,7 +415,7 @@ class SafetyRetrievalPolicy:
         # Validity: expired/quarantined/superseded memories never pass.
         if item.status != "active":
             return PolicyDecision(False, TIER_MEMORY, f"status={item.status}")
-        if item.expires_at and item.expires_at <= time.time():
+        if item.expires_at is not None and not float(item.expires_at) > time.time():
             return PolicyDecision(False, TIER_MEMORY, "expired")
         # Evidence: HOW-impacting types need evidence.
         if (

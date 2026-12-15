@@ -546,13 +546,19 @@ class PracticeCatalog:
         self,
         db_path: Path | str,
         *,
+        read_only: bool = False,
         event_batch_size: int = 500,
         event_flush_ms: float = 300.0,
         event_max_queue: int = 2000,
     ):
         self._db_path = Path(db_path)
-        self._db_path.parent.mkdir(parents=True, exist_ok=True)
-        self._conn = sqlite3.connect(str(self._db_path), check_same_thread=False)
+        self._read_only = read_only
+        if read_only:
+            uri = self._db_path.absolute().as_uri() + "?mode=ro"
+            self._conn = sqlite3.connect(uri, uri=True, check_same_thread=False)
+        else:
+            self._db_path.parent.mkdir(parents=True, exist_ok=True)
+            self._conn = sqlite3.connect(str(self._db_path), check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         self._lock = threading.RLock()
         self._event_batch_size = event_batch_size
@@ -571,6 +577,10 @@ class PracticeCatalog:
         self._event_index_writer: _BatchWriter | None = None
         self._closed = False
         try:
+            if read_only:
+                self._conn.execute("PRAGMA query_only=ON")
+                self._conn.execute("BEGIN")
+                return
             self._init_schema()
             self.resume_writers()
         except BaseException:
@@ -689,6 +699,8 @@ class PracticeCatalog:
 
     def resume_writers(self) -> None:
         """Acquire writers transactionally, including partial-start unwind."""
+        if self._read_only:
+            raise RuntimeError("PracticeCatalog is read-only")
         if self._closed:
             raise RuntimeError("PracticeCatalog is closed")
         try:

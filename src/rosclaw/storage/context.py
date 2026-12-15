@@ -27,7 +27,7 @@ class DataPlaneContext:
 
     Attributes:
         structured_store: canonical structured source of truth
-            (SQLite edge / SeekDB SQL production / InMemory tests).
+            (SeekDB SQL production / InMemory tests).
         retrieval_store: the SeekDB native retrieval store when the
             structured store itself is native (None otherwise).
         outbox: the transactional outbox for non-safety-realtime writes,

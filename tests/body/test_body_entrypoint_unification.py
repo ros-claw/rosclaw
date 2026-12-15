@@ -358,3 +358,23 @@ def test_parallel_registry_creations_preserve_both_entries(tmp_workspace, monkey
         for future in futures:
             future.result()
     assert set(BodyRegistryManager(tmp_workspace).load().bodies) == {"left", "right"}
+
+
+def test_reading_current_body_does_not_write_compiled_artifacts(tmp_workspace):
+    from rosclaw.body.resolver import BodyResolver
+
+    BodyInstanceService(workspace=tmp_workspace).create_or_init(
+        robot="unitree-g1",
+        name="test-g1",
+        mode="single",
+        update_registry=False,
+        switch_active=False,
+    )
+    resolver = BodyResolver(workspace=tmp_workspace)
+    path = resolver.effective_body_path
+    path.unlink()
+    current = resolver.get_effective_body_hash()
+    assert current
+    assert not path.exists()
+    assert resolver.recompile_effective_body().effective_body_hash == current
+    assert path.is_file()

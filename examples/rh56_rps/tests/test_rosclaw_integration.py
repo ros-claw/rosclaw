@@ -2,18 +2,17 @@
 from __future__ import annotations
 
 import json
-import sqlite3
+import os
 from pathlib import Path
 
 import pytest
 
-from rosclaw.body.resolver import BodyResolver
-
 # Importing registers the runtime handler side effect.
 from rosclaw_rps.rosclaw_integration import RosclawRpsSession
+
+from rosclaw.body.resolver import BodyResolver
 from rosclaw.skill_manager.loader import SkillLoader
 from rosclaw.skill_manager.registry import SkillRegistry
-
 
 CONFIG_DIR = Path(__file__).resolve().parent.parent / "configs" / "dual"
 MANIFEST_PATH = CONFIG_DIR / "skills" / "rh56_rps.skill.yaml"
@@ -40,7 +39,7 @@ def _rosclaw_config(tmp_path: Path) -> dict:
 
 def _event_types(events_jsonl: Path) -> set[str]:
     types: set[str] = set()
-    with open(events_jsonl, "r", encoding="utf-8") as f:
+    with open(events_jsonl, encoding="utf-8") as f:
         for line in f:
             if not line.strip():
                 continue
@@ -98,7 +97,7 @@ def test_mock_round_emits_events(session: RosclawRpsSession, tmp_path: Path) -> 
     practice_id = session.active_practice_id
     events_jsonl = tmp_path / "practice" / "sessions" / practice_id / "raw" / "events.jsonl"
     events_by_type: dict[str, dict] = {}
-    with open(events_jsonl, "r", encoding="utf-8") as f:
+    with open(events_jsonl, encoding="utf-8") as f:
         for line in f:
             if not line.strip():
                 continue
@@ -175,7 +174,7 @@ def test_practice_recorder_writes_jsonl(session: RosclawRpsSession, tmp_path: Pa
     events_jsonl = tmp_path / "practice" / "sessions" / practice_id / "raw" / "events.jsonl"
 
     resolved = []
-    with open(events_jsonl, "r", encoding="utf-8") as f:
+    with open(events_jsonl, encoding="utf-8") as f:
         for line in f:
             data = json.loads(line)
             if data.get("event_type") == "rps.round.resolved":
@@ -191,7 +190,7 @@ def test_continuous_telemetry_is_recorded(session: RosclawRpsSession, tmp_path: 
     events_jsonl = tmp_path / "practice" / "sessions" / practice_id / "raw" / "events.jsonl"
 
     telemetry = []
-    with open(events_jsonl, "r", encoding="utf-8") as f:
+    with open(events_jsonl, encoding="utf-8") as f:
         for line in f:
             data = json.loads(line)
             if data.get("event_type") == "rps.telemetry":
@@ -206,31 +205,51 @@ def test_continuous_telemetry_is_recorded(session: RosclawRpsSession, tmp_path: 
     assert "summary" in hand
 
 
-def test_sqlite_seekdb_backend(tmp_path: Path) -> None:
+def test_sqlite_backend_is_retired(tmp_path: Path) -> None:
     cfg = _rosclaw_config(tmp_path)
     cfg["memory"] = {"backend": "sqlite", "db_path": str(tmp_path / "seekdb.sqlite")}
-
     sess = RosclawRpsSession(config_dir=CONFIG_DIR, rosclaw_config=cfg)
-    try:
+    with pytest.raises(ValueError, match="memory.backend"):
         sess.initialize()
-        sess.start()
-        result = sess.run_skill({"mode": "mock", "rounds": 1, "auto": True})
-        assert result.get("handler_result", {}).get("status") == "success"
-    finally:
-        sess.stop()
+    assert not (tmp_path / "seekdb.sqlite").exists()
 
-    db_path = tmp_path / "seekdb.sqlite"
-    assert db_path.exists()
 
-    conn = sqlite3.connect(str(db_path))
+@pytest.mark.integration
+def test_seekdb_skill_metadata(tmp_path: Path, monkeypatch) -> None:
+    from rosclaw.memory.seekdb_client import SeekDBSQLStore
+
+    port = os.getenv("ROSCLAW_TEST_SEEKDB_RESTORE_PORT")
+    if not port:
+        pytest.skip("requires disposable loopback SeekDB")
+    import uuid
+
+    import pymysql
+
+    database = f"rh56_{uuid.uuid4().hex}"
+    url = f"seekdb://root@127.0.0.1:{int(port)}/{database}"
+    monkeypatch.setenv("ROSCLAW_SEEKDB_URL", url)
+    monkeypatch.setenv("ROSCLAW_HOME", str(tmp_path / "home"))
+    cfg = _rosclaw_config(tmp_path)
+    cfg["memory"] = {"backend": "seekdb"}
+    store = SeekDBSQLStore(url, initialize_schema=True)
+    store.connect()
     try:
-        rows = conn.execute(
-            "SELECT name, success_count, failure_count FROM skill_metadata WHERE skill_id = ?",
-            ("rh56_rps",),
-        ).fetchall()
-        assert len(rows) == 1
-        name, success_count, failure_count = rows[0]
-        assert name == "rh56_rps"
-        assert success_count + failure_count >= 1
+        sess = RosclawRpsSession(config_dir=CONFIG_DIR, rosclaw_config=cfg)
+        try:
+            sess.initialize()
+            sess.start()
+            result = sess.run_skill({"mode": "mock", "rounds": 1, "auto": True})
+            assert result.get("handler_result", {}).get("status") == "success"
+        finally:
+            sess.stop()
+        [row] = store.query("skill_metadata", filters={"skill_id": "rh56_rps"})
+        assert row["name"] == "rh56_rps"
+        assert row["success_count"] == 1
+        assert row["failure_count"] == 0
     finally:
-        conn.close()
+        store.disconnect()
+        with (
+            pymysql.connect(host="127.0.0.1", port=int(port), user="root") as conn,
+            conn.cursor() as cursor,
+        ):
+            cursor.execute(f"DROP DATABASE `{database}`")

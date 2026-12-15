@@ -45,7 +45,7 @@ class EmbeddingProviderResolver:
         self,
         provider_factory: Callable[..., EmbeddingProvider] | None = None,
         *,
-        cache_path: str | None = None,
+        cache_entries: int = 0,
         device: str | None = None,
         profiles: dict[str, Any] | None = None,
     ) -> None:
@@ -54,7 +54,7 @@ class EmbeddingProviderResolver:
 
             provider_factory = get_provider
         self._factory = provider_factory
-        self._cache_path = cache_path
+        self._cache_entries = cache_entries
         self._device = device
         # Injectable profile registry (tests use a fake profile; production
         # uses the pinned built-ins).
@@ -89,8 +89,8 @@ class EmbeddingProviderResolver:
             with self._lock:
                 if profile_id not in self._providers:
                     kwargs: dict[str, Any] = {}
-                    if self._cache_path is not None:
-                        kwargs["cache_path"] = self._cache_path
+                    if self._cache_entries:
+                        kwargs["cache_entries"] = self._cache_entries
                     if self._device is not None:
                         kwargs["device"] = self._device
                     try:

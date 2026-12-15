@@ -1,10 +1,4 @@
-"""Schema migration runner for SQLite and MySQL-compatible backends.
-
-Migrations live as plain ``.sql`` files in ``src/rosclaw/storage/migrations``.
-Each file may start with a backend marker comment such as ``-- backend: sqlite``
-or ``-- backend: all`` (default).  The runner records applied versions in a
-``schema_migrations`` table and skips already-applied migrations.
-"""
+"""Checksummed SQL migrations for the SeekDB domain schema."""
 
 from __future__ import annotations
 
@@ -122,12 +116,12 @@ class MigrationRunner:
     def apply(self, connection: Any, backend: str) -> list[str]:
         """Apply all pending migrations for *backend*.
 
-        :param connection: ``sqlite3.Connection`` or a PyMySQL connection.
-        :param backend: ``sqlite`` or ``mysql``.
-        :return: list of applied migration version strings.
+        Raises before opening a cursor for any retired backend.
         """
-        self._ensure_table(connection, backend)
-        applied = self._applied_versions(connection, backend)
+        if backend != "mysql":
+            raise ValueError("Domain migrations require SeekDB SQL (mysql)")
+        self._ensure_table(connection)
+        applied = self._applied_versions(connection)
         applied_by_version = {row["version"]: row for row in applied}
 
         new: list[str] = []
@@ -150,28 +144,17 @@ class MigrationRunner:
                         "applied migrations must not be modified"
                     )
                 if not recorded_checksum:
-                    self._update_checksum(connection, version, checksum, backend)
+                    self._update_checksum(connection, version, checksum)
                     connection.commit()
                 continue
             logger.info("Applying migration %s for backend %s", path.name, backend)
             sql = path.read_text(encoding="utf-8")
-            if backend == "sqlite":
-                connection.execute("SAVEPOINT rosclaw_migration")
-                try:
-                    self._execute_script(connection, sql, backend)
-                    self._record(connection, version, checksum, backend)
-                    connection.execute("RELEASE SAVEPOINT rosclaw_migration")
-                except Exception:
-                    connection.execute("ROLLBACK TO SAVEPOINT rosclaw_migration")
-                    connection.execute("RELEASE SAVEPOINT rosclaw_migration")
-                    raise
-            else:
-                try:
-                    self._execute_script(connection, sql, backend)
-                    self._record(connection, version, checksum, backend)
-                except Exception:
-                    connection.rollback()
-                    raise
+            try:
+                self._execute_script(connection, sql)
+                self._record(connection, version, checksum)
+            except Exception:
+                connection.rollback()
+                raise
             connection.commit()
             new.append(version)
 
@@ -191,7 +174,9 @@ class MigrationRunner:
         This is a read-only helper for ``db status`` / ``db doctor``; it does
         not modify the database.
         """
-        applied_versions = {row["version"] for row in self._applied_versions(connection, backend)}
+        if backend != "mysql":
+            raise ValueError("Domain migrations require SeekDB SQL (mysql)")
+        applied_versions = {row["version"] for row in self._applied_versions(connection)}
         pending_versions: list[str] = []
         migration_paths = sorted(
             self._migrations_dir.glob("*.sql"),
@@ -208,50 +193,28 @@ class MigrationRunner:
         return pending_versions
 
     @staticmethod
-    def _ensure_table(connection: Any, backend: str) -> None:
-        if backend == "sqlite":
-            connection.execute(
+    def _ensure_table(connection: Any) -> None:
+        with connection.cursor() as cursor:
+            cursor.execute(
                 """
                 CREATE TABLE IF NOT EXISTS schema_migrations (
-                    version TEXT PRIMARY KEY,
-                    applied_at REAL NOT NULL,
-                    checksum TEXT
-                )
+                    version VARCHAR(64) PRIMARY KEY,
+                    applied_at DOUBLE NOT NULL,
+                    checksum VARCHAR(64) NULL
+                ) DEFAULT CHARACTER SET utf8mb4
                 """
             )
-            columns = {row[1] for row in connection.execute("PRAGMA table_info(schema_migrations)")}
+            cursor.execute("SHOW COLUMNS FROM schema_migrations")
+            columns = {
+                row["Field"] if isinstance(row, dict) else row[0] for row in cursor.fetchall()
+            }
             if "checksum" not in columns:
-                connection.execute("ALTER TABLE schema_migrations ADD COLUMN checksum TEXT")
-        else:
-            with connection.cursor() as cursor:
                 cursor.execute(
-                    """
-                    CREATE TABLE IF NOT EXISTS schema_migrations (
-                        version VARCHAR(64) PRIMARY KEY,
-                        applied_at DOUBLE NOT NULL,
-                        checksum VARCHAR(64) NULL
-                    ) DEFAULT CHARACTER SET utf8mb4
-                    """
+                    "ALTER TABLE schema_migrations ADD COLUMN checksum VARCHAR(64) NULL"
                 )
-                cursor.execute("SHOW COLUMNS FROM schema_migrations")
-                columns = {
-                    row["Field"] if isinstance(row, dict) else row[0] for row in cursor.fetchall()
-                }
-                if "checksum" not in columns:
-                    cursor.execute(
-                        "ALTER TABLE schema_migrations ADD COLUMN checksum VARCHAR(64) NULL"
-                    )
 
     @staticmethod
-    def _applied_versions(connection: Any, backend: str) -> list[dict[str, Any]]:
-        if backend == "sqlite":
-            cursor = connection.execute(
-                "SELECT version, applied_at, checksum FROM schema_migrations"
-            )
-            return [
-                {"version": row[0], "applied_at": row[1], "checksum": row[2]}
-                for row in cursor.fetchall()
-            ]
+    def _applied_versions(connection: Any) -> list[dict[str, Any]]:
         with connection.cursor() as cursor:
             cursor.execute("SELECT version, applied_at, checksum FROM schema_migrations")
             rows = cursor.fetchall()
@@ -271,41 +234,24 @@ class MigrationRunner:
         return [dict(zip(columns, row, strict=True)) for row in rows]
 
     @staticmethod
-    def _record(connection: Any, version: str, checksum: str, backend: str) -> None:
-        if backend == "sqlite":
-            connection.execute(
-                "INSERT OR REPLACE INTO schema_migrations "
-                "(version, applied_at, checksum) VALUES (?, ?, ?)",
+    def _record(connection: Any, version: str, checksum: str) -> None:
+        with connection.cursor() as cursor:
+            cursor.execute(
+                "REPLACE INTO schema_migrations "
+                "(version, applied_at, checksum) VALUES (%s, %s, %s)",
                 (version, time.time(), checksum),
             )
-        else:
-            with connection.cursor() as cursor:
-                cursor.execute(
-                    "REPLACE INTO schema_migrations "
-                    "(version, applied_at, checksum) VALUES (%s, %s, %s)",
-                    (version, time.time(), checksum),
-                )
 
     @staticmethod
-    def _update_checksum(connection: Any, version: str, checksum: str, backend: str) -> None:
-        if backend == "sqlite":
-            connection.execute(
-                "UPDATE schema_migrations SET checksum = ? WHERE version = ?",
+    def _update_checksum(connection: Any, version: str, checksum: str) -> None:
+        with connection.cursor() as cursor:
+            cursor.execute(
+                "UPDATE schema_migrations SET checksum = %s WHERE version = %s",
                 (checksum, version),
             )
-        else:
-            with connection.cursor() as cursor:
-                cursor.execute(
-                    "UPDATE schema_migrations SET checksum = %s WHERE version = %s",
-                    (checksum, version),
-                )
 
     @staticmethod
-    def _execute_script(connection: Any, sql: str, backend: str) -> None:
-        if backend == "sqlite":
-            for statement in _split_statements(sql):
-                connection.execute(statement)
-            return
+    def _execute_script(connection: Any, sql: str) -> None:
 
         # MySQL: prefer multi=True so the server parses statements itself.
         # This correctly handles triggers, stored procedures, and backtick

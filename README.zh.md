@@ -486,11 +486,19 @@ Practice 按 episode 和 evidence ID 去重。省略 `--data-root` 时优先读�
 `ROSCLAW_PRACTICE_DATA_ROOT`，默认目录为
 `$ROSCLAW_HOME/data/practice`（通常是 `~/.rosclaw/data/practice`）。
 
-本地动作账本和有容量上限的待投递队列仍使用 SQLite，以便断库时控制面继续运行。
-录制目录索引也仍在本地。旧工作区指定了 SQLite 时须配置 SeekDB 地址，或显式启用测试模式
-（`storage.structured.fixture: true`）。
-`--seekdb-path`、`--v2-path` 和 `sqlite://` 仅用于测试夹具。
-上述迁移只将旧经验复制到 `memory_items`，请保留含有其他记录的原库。
+领域记录由 SeekDB 持久化。启用检索后，ACTIVE 索引可从这些记录重建。
+索引不可用时可以在 SQL 原表中进行关键词查询。未配置 SeekDB 时不会创建本地业务库。
+测试可显式使用 `MemoryInterface.in_memory(...)`，进程退出后数据不保留。
+
+升级时请移除旧 SQLite 配置，设置 `ROSCLAW_SEEKDB_URL`。上述迁移以只读快照方式将
+`experience_graph` 导入 `memory_items`，其他记录请保留原库。
+`sqlite://`、旧测试开关和 `--backend sqlite` 均不能重新启用旧后端。
+
+动作恢复账本、有界待投递队列和 Practice 录制目录仍使用本地 SQLite 事务，
+以便断库时继续工作。`rosclaw practice list` 只读查看本地录制，
+`rosclaw practice query episodes` 查询已经写入 SeekDB 的记录。
+升级后请运行 `rosclaw hub sync` 重建仓库清单，搜索按字面词匹配。
+本体检查直接读取安装目录中的资产。
 
 ---
 

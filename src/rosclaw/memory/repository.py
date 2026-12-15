@@ -31,7 +31,7 @@ class MemoryRepository:
 
     def __init__(self, client: Any, projection: Any | None = None):
         self._client = client
-        # Optional SQLite → native SeekDB retrieval projection (§7.5).
+        # Optional projection from committed facts to the ACTIVE index.
         # When present, every successful local write is projected (via the
         # projection's outbox or directly) so the native index stays current.
         self._projection = projection

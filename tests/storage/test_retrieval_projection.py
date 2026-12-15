@@ -21,132 +21,40 @@ def native_projection_store():
     return NativeProjectionStore()
 
 
-def test_projection_status_reports_lag():
-    from rosclaw.memory.repository import MemoryRepository
-    from rosclaw.memory.seekdb_client import InMemoryStructuredStore
-    from rosclaw.storage.seekdb_projection import MemoryRetrievalProjection
-
-    source = InMemoryStructuredStore()
-    source.connect()
-    native = InMemoryStructuredStore()  # stand-in for the native store (count API)
-    native.connect()
-    repo = MemoryRepository(source)
-
-    from rosclaw.memory.models import MemoryItem
-
-    for i in range(3):
-        repo.store(
-            MemoryItem(
-                memory_type="episodic",
-                robot_id="sim",
-                title=f"mem {i}",
-                document=f"doc {i}",
-                evidence_refs=[f"evd_{i}"],
-            )
-        )
-    proj = MemoryRetrievalProjection(native)
-    status = proj.status(repo)
-    assert status["source_count"] == 3
-    assert status["projection_count"] == 0
-    assert status["lag"] == 3
-
-    # project one record; lag closes
-    proj.project(source.query("memory_items", {})[0])
-    status = proj.status(repo)
-    assert status["lag"] == 2
-
-
-def test_projection_outbox_enqueue():
-    from rosclaw.memory.seekdb_client import InMemoryStructuredStore
-    from rosclaw.storage.outbox import OutboxStore
-    from rosclaw.storage.seekdb_projection import MemoryRetrievalProjection
-
-    outbox = OutboxStore(db_path=":memory:")
-    outbox.connect()
-    native = InMemoryStructuredStore()
-    proj = MemoryRetrievalProjection(native, outbox=outbox)
-    proj.project({"id": "mem_1", "title": "t", "document": "d"})
-    stats = outbox.stats()
-    assert stats["pending"] == 1
-    # nothing written to the native store until a worker drains
-    assert native.count("memory_items") == 0
-
-
-def test_distinct_mutations_of_a_memory_queue_separately():
-    from rosclaw.memory.seekdb_client import InMemoryStructuredStore
-    from rosclaw.storage.outbox import OutboxStore
-    from rosclaw.storage.seekdb_projection import MemoryRetrievalProjection
-
-    outbox = OutboxStore(db_path=":memory:")
-    projection = MemoryRetrievalProjection(InMemoryStructuredStore(), outbox=outbox)
-    active = {"id": "mem_1", "status": "active", "updated_at": 10}
-    superseded = {"id": "mem_1", "status": "superseded", "updated_at": 11}
-    projection.project(active)
-    projection.project(superseded)
-    projection.project(superseded)
-    assert [record.payload for record in outbox.records()] == [superseded, active]
-
-
 def test_target_filtered_worker_drains_only_its_target():
     """Two pipelines share one outbox; each worker claims only its target."""
-    from rosclaw.memory.seekdb_client import InMemoryStructuredStore
+    from unittest.mock import Mock
+
     from rosclaw.storage.outbox import OutboxStore, OutboxWorker
-    from rosclaw.storage.seekdb_projection import MemoryRetrievalProjectionCommitter
+    from rosclaw.storage.versioned_projection import ACTIVE_PROJECTION_TARGET
 
     outbox = OutboxStore(db_path=":memory:")
     outbox.connect()
-    outbox.enqueue("seekdb_projection", {"id": "mem_a", "title": "a"}, entity_id="mem_a")
+    outbox.enqueue(ACTIVE_PROJECTION_TARGET, {"id": "mem_a", "title": "a"}, entity_id="mem_a")
     outbox.enqueue("practice_events", {"id": "evt_1"}, entity_id="evt_1")
 
-    native = InMemoryStructuredStore()
+    committer = Mock()
     worker = OutboxWorker(
         outbox,
-        MemoryRetrievalProjectionCommitter(native),
-        target="seekdb_projection",
+        committer,
+        target=ACTIVE_PROJECTION_TARGET,
         interval_sec=0.05,
     )
     delivered = worker.flush(timeout=5.0)
     assert delivered == 1
-    assert native.count("memory_items") == 1
+    assert committer.save_to_seekdb.call_args.args[0]["id"] == "mem_a"
     # the practice record is untouched for its own worker
     assert outbox.stats()["pending"] == 1
 
 
-def test_legacy_projection_replays_the_latest_committed_state(native_projection_store):
-    from rosclaw.memory.seekdb_client import InMemoryStructuredStore
-    from rosclaw.storage.outbox import OutboxStore, OutboxWorker
-    from rosclaw.storage.seekdb_projection import (
-        PROJECTION_TABLE,
-        PROJECTION_TARGET,
-        MemoryRetrievalProjection,
-        MemoryRetrievalProjectionCommitter,
-    )
+def _sql_source(native):
+    from unittest.mock import MagicMock
 
-    source = InMemoryStructuredStore()
-    native = native_projection_store
-    with_outbox = OutboxStore(":memory:")
-    projection = MemoryRetrievalProjection(native, outbox=with_outbox, source_store=source)
-    worker = OutboxWorker(
-        with_outbox,
-        MemoryRetrievalProjectionCommitter(native, source_store=source),
-        target=PROJECTION_TARGET,
-    )
-    active = {"id": "mem_a", "status": "active", "title": "before", "updated_at": 10}
-    superseded = {**active, "status": "superseded", "updated_at": 20}
-    try:
-        source.insert(PROJECTION_TABLE, superseded)
-        projection.project(superseded)
-        assert worker.flush() == 1
-        projection.project(active)
-        assert worker.flush() == 1
-        assert native.query(PROJECTION_TABLE) == [superseded]
+    from rosclaw.memory.seekdb_client import InMemoryStructuredStore, SeekDBSQLStore
 
-        source.delete(PROJECTION_TABLE, "mem_a")
-        projection.project_delete("mem_a")
-        assert worker.flush() == 1
-        assert native.count(PROJECTION_TABLE) == 0
-    finally:
-        with_outbox.close()
+    source = MagicMock(spec=SeekDBSQLStore, wraps=InMemoryStructuredStore())
+    source.open_retrieval = MagicMock(return_value=native)
+    return source
 
 
 def test_runtime_assembles_configured_projection_outbox_without_practice_http(
@@ -160,8 +68,8 @@ def test_runtime_assembles_configured_projection_outbox_without_practice_http(
 
     cfg = RuntimeConfig(
         robot_id="sim_test",
-        seekdb_backend="sqlite",
-        seekdb_path=str(tmp_path / "knowledge.sqlite"),
+        seekdb_backend="mysql",
+        seekdb_url="seekdb://fixture@localhost/robot",
         seekdb_http_url=None,
         storage={
             "retrieval": {"enabled": True, "path": str(tmp_path / "seekdb")},
@@ -170,7 +78,7 @@ def test_runtime_assembles_configured_projection_outbox_without_practice_http(
     )
     rt = Runtime(cfg)
     native = native_projection_store
-    with patch("rosclaw.storage.seekdb_native.SeekDBEmbeddedRetrievalStore", return_value=native):
+    with patch.object(rt, "_create_seekdb_client", return_value=_sql_source(native)):
         context = rt._create_data_plane(tmp_path)
     try:
         assert context.outbox is not None
@@ -183,9 +91,14 @@ def test_runtime_assembles_configured_projection_outbox_without_practice_http(
             evidence_refs=["demo"],
         )
         MemoryRepository(context.structured_store, projection=context.memory_projection).store(item)
+        from rosclaw.storage.versioned_projection import read_watermark
+
         rt._projection_worker.flush()
-        [row] = native.query("memory_items")
-        assert row["title"] == item.title
+        # No ACTIVE generation yet. Record a repairable gap without writing
+        # any unversioned index or losing the original source row.
+        assert context.structured_store.count("memory_items") == 1
+        assert native.count("memory_items") == 0
+        assert read_watermark(native, "memory_items")["failed_count"] == 1
         assert context.outbox.stats()["delivered"] == 1
     finally:
         if rt._projection_worker is not None:
@@ -206,8 +119,8 @@ def test_unavailable_configured_outbox_preserves_the_canonical_commit(
     from rosclaw.memory.repository import MemoryRepository
 
     cfg = RuntimeConfig(
-        seekdb_backend="sqlite",
-        seekdb_path=str(tmp_path / "knowledge.sqlite"),
+        seekdb_backend="mysql",
+        seekdb_url="seekdb://fixture@localhost/robot",
         seekdb_http_url=None,
         storage={
             "retrieval": {"enabled": True, "path": str(tmp_path / "seekdb")},
@@ -215,10 +128,7 @@ def test_unavailable_configured_outbox_preserves_the_canonical_commit(
         },
     )
     rt = Runtime(cfg)
-    with patch(
-        "rosclaw.storage.seekdb_native.SeekDBEmbeddedRetrievalStore",
-        return_value=native_projection_store,
-    ):
+    with patch.object(rt, "_create_seekdb_client", return_value=_sql_source(native_projection_store)):
         context = rt._create_data_plane(tmp_path)
     try:
         assert context.outbox is None
@@ -239,13 +149,13 @@ def test_unavailable_configured_outbox_preserves_the_canonical_commit(
         context.structured_store.disconnect()
 
 
-def test_runtime_builds_projection_when_retrieval_enabled(tmp_path):
+def test_runtime_builds_projection_when_retrieval_enabled(tmp_path, native_projection_store, monkeypatch):
     from rosclaw.core.runtime import Runtime, RuntimeConfig
 
     cfg = RuntimeConfig(
         robot_id="sim_test",
-        seekdb_backend="sqlite",
-        seekdb_path=str(tmp_path / "knowledge.sqlite"),
+        seekdb_backend="mysql",
+        seekdb_url="seekdb://fixture@localhost/robot",
         enable_memory=True,
         enable_practice=False,
         enable_how=False,
@@ -260,10 +170,8 @@ def test_runtime_builds_projection_when_retrieval_enabled(tmp_path):
         storage={"retrieval": {"enabled": True, "path": str(tmp_path / "seekdb")}},
     )
     rt = Runtime(cfg)
-    try:
-        rt.initialize()
-    except Exception as exc:  # native store unavailable on this host
-        pytest.skip(f"native SeekDB unavailable: {exc}")
+    monkeypatch.setattr(rt, "_create_seekdb_client", lambda: _sql_source(native_projection_store))
+    rt.initialize()
     assert rt._data_plane is not None
     assert rt._data_plane.retrieval_store is not None
     assert rt._data_plane.memory_projection is not None
@@ -274,13 +182,13 @@ def test_runtime_builds_projection_when_retrieval_enabled(tmp_path):
     time.sleep(0.1)
 
 
-def test_runtime_projection_disabled_by_default(tmp_path):
+def test_runtime_projection_disabled_by_default(tmp_path, monkeypatch):
     from rosclaw.core.runtime import Runtime, RuntimeConfig
 
     cfg = RuntimeConfig(
         robot_id="sim_test",
-        seekdb_backend="sqlite",
-        seekdb_path=str(tmp_path / "knowledge.sqlite"),
+        seekdb_backend="mysql",
+        seekdb_url="seekdb://fixture@localhost/robot",
         enable_memory=True,
         enable_practice=False,
         enable_how=False,
@@ -294,6 +202,9 @@ def test_runtime_projection_disabled_by_default(tmp_path):
         enable_tracing=False,
     )
     rt = Runtime(cfg)
+    source = _sql_source(None)
+    monkeypatch.setattr(rt, "_create_seekdb_client", lambda: source)
     rt.initialize()
+    source.open_retrieval.assert_not_called()
     assert rt._data_plane.memory_projection is None
     rt.stop()

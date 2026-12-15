@@ -79,10 +79,6 @@ def normalize_storage_config(value: Any, *, legacy: Any) -> StorageConfig:
         path = getattr(legacy, "seekdb_path", None)
         if path:
             cfg.structured.path = path
-    if cfg.structured.backend == "sqlite" and cfg.structured.path is None:
-        from .models import StructuredStoreConfig
-
-        cfg.structured.path = StructuredStoreConfig(backend="sqlite").path
     if not structured.get("dsn"):
         dsn = getattr(legacy, "seekdb_url", None)
         if dsn:

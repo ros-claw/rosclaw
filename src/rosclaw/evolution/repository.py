@@ -8,7 +8,7 @@ demoted to a *cache / offline spool*:
   if the store is down the record spools to the cache and the failure is
   logged — never silently lost, never blocking the engine.
 * ``load`` / ``iterate`` / ``list_keys`` read the store first and fall
-  back to the cache, so an offline SeekDB/SQLite degrades to pre-DF-12
+  back to the cache, so an offline SeekDB degrades to pre-DF-12
   behavior (ADR-0009 §4).
 
 The repository deliberately implements the ``LocalStore`` interface

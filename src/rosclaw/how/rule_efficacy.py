@@ -15,7 +15,6 @@ from __future__ import annotations
 import logging
 import math
 import re
-import sqlite3
 import time
 from contextlib import nullcontext
 from dataclasses import dataclass, field
@@ -208,20 +207,7 @@ def record_outcome_atomic(
     column = "success_count" if success else "failure_count"
     now = time.time()
     conn = getattr(client, "_connection", None)
-    if isinstance(conn, sqlite3.Connection):
-        try:
-            with client._lock:  # type: ignore[attr-defined]
-                cursor = conn.execute(
-                    f"UPDATE {table} SET {column} = {column} + 1, "
-                    f"evidence_count = evidence_count + ?, last_validated_at = ? WHERE id = ?",
-                    (1 if evidence_ref else 0, now, rule_id),
-                )
-                conn.commit()
-            return cursor.rowcount > 0
-        except Exception as exc:  # noqa: BLE001
-            logger.warning("atomic SQLite outcome update failed for %s: %s", rule_id, exc)
-            return False
-    if conn is not None and hasattr(conn, "__enter__"):
+    if conn is not None and hasattr(conn, "__enter__") and not hasattr(conn, "execute"):
         try:
             with conn as sql_conn, sql_conn.cursor() as cursor:
                 cursor.execute(

@@ -1,4 +1,4 @@
-"""PR-SDB-140-2: StoreMigrator dump/restore/parity unit tests (sqlite, no engine)."""
+"""PR-SDB-140-2: StoreMigrator dump/restore/parity unit tests (ephemeral stores)."""
 
 from __future__ import annotations
 
@@ -6,14 +6,14 @@ import json
 
 import pytest
 
-from rosclaw.memory.seekdb_client import SQLiteStructuredStore
+from rosclaw.memory.seekdb_client import InMemoryStructuredStore
 from rosclaw.storage.migrate import MANIFEST, StoreMigrator
 
 
 @pytest.fixture
-def pair(tmp_path):
-    src = SQLiteStructuredStore(str(tmp_path / "src.sqlite"))
-    dst = SQLiteStructuredStore(str(tmp_path / "dst.sqlite"))
+def pair():
+    src = InMemoryStructuredStore()
+    dst = InMemoryStructuredStore()
     src.connect()
     dst.connect()
     yield src, dst

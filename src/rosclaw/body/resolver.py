@@ -210,9 +210,10 @@ class BodyResolver:
             with open(self.effective_body_path, encoding="utf-8") as f:
                 data = json.load(f)
             return EffectiveBody.from_dict(data)
-        return self.recompile_effective_body()
+        return self._compile_effective_body()
 
-    def recompile_effective_body(self) -> EffectiveBody:
+    def _compile_effective_body(self) -> EffectiveBody:
+        """Evaluate the current inputs without modifying the installed body."""
         body = self.get_current_body_yaml()
         eurdf = self.get_current_eurdf_profile()
         calibration = self.get_calibration()
@@ -224,7 +225,11 @@ class BodyResolver:
                     previous = EffectiveBody.from_dict(json.load(f))
             except Exception:
                 previous = None
-        effective = self.compiler.compile(eurdf, body, calibration, maintenance, previous=previous)
+        return self.compiler.compile(eurdf, body, calibration, maintenance, previous=previous)
+
+    def recompile_effective_body(self) -> EffectiveBody:
+        """Explicit refresh persists the derived model for later offline reads."""
+        effective = self._compile_effective_body()
         self.effective_body_path.parent.mkdir(parents=True, exist_ok=True)
         with open(self.effective_body_path, "w", encoding="utf-8") as f:
             json.dump(effective.to_dict(), f, indent=2, default=str)

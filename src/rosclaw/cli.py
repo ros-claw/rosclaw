@@ -1433,7 +1433,7 @@ def _practice_seekdb_client(args: argparse.Namespace) -> Any:
       SeekDB / OceanBase server over the native pyseekdb protocol (port 2881);
     - ``mysql://`` / ``mysql+pymysql://`` / ``seekdb://`` — the default
       SeekDB SQL backend;
-    - explicit --seekdb-path — local SQLite fixture.
+    - local paths require an explicit SeekDB runtime.
     """
     from urllib.parse import urlparse
 
@@ -1471,8 +1471,12 @@ def cmd_practice_list(args: argparse.Namespace) -> int:
     """List recorded practice sessions from the local catalog."""
     data_root = resolve_practice_data_root(getattr(args, "data_root", None))
     layout = PracticeLayout(data_root)
-    catalog = PracticeCatalog(layout.catalog_db_path)
-    records = catalog.list_practices(limit=100)
+    records = []
+    if layout.catalog_db_path.is_file():
+        with PracticeCatalog(layout.catalog_db_path, read_only=True) as catalog:
+            records = catalog.list_practices(limit=100)
+            for record in records:
+                record["event_count"] = catalog.count_events(record["practice_id"])
 
     if not records:
         print("No practice sessions found.")
@@ -1488,7 +1492,7 @@ def cmd_practice_list(args: argparse.Namespace) -> int:
     )
     print("-" * 90)
     for rec in records:
-        event_count = catalog.count_events(rec["practice_id"])
+        event_count = rec["event_count"]
         start = rec.get("start_time", "N/A") or "N/A"
         robot = rec.get("robot_id", "N/A") or "N/A"
         task = rec.get("task_name") or rec.get("task_id") or "N/A"
@@ -1582,8 +1586,7 @@ def cmd_practice_replay(args: argparse.Namespace) -> int:
     practice_id = args.episode_id
     data_root = resolve_practice_data_root(getattr(args, "data_root", None))
     layout = PracticeLayout(data_root)
-    catalog = PracticeCatalog(layout.catalog_db_path)
-    record = catalog.get_practice(practice_id)
+    record = layout.recorded_practice(practice_id)
 
     if record is None:
         print(f"[ROSClaw] Practice '{practice_id}' not found.", file=sys.stderr)
@@ -1641,13 +1644,7 @@ def cmd_practice_export(args: argparse.Namespace) -> int:
     if args.format == "jsonl":
         practice_id = args.practice_id or episode_id
         layout = PracticeLayout(args.data_root)
-        jsonl_path = layout.events_jsonl_path(practice_id)
-        if not jsonl_path.exists():
-            # Fall back to catalog lookup
-            catalog = PracticeCatalog(layout.catalog_db_path)
-            record = catalog.get_practice(practice_id)
-            if record and record.get("events_jsonl_path"):
-                jsonl_path = Path(record["events_jsonl_path"])
+        jsonl_path = layout.recorded_events_path(practice_id)
         if not jsonl_path.exists():
             print(f"[ROSClaw] Practice '{practice_id}' events not found.", file=sys.stderr)
             return 1
@@ -2281,7 +2278,7 @@ def cmd_practice_start(args: argparse.Namespace) -> int:
     config.seekdb.fallback_dir = fallback_dir
     # Only treat ROSCLAW_SEEKDB_URL as a SQL DSN for post-session ingestion.
     sql_url = os.environ.get("ROSCLAW_SEEKDB_URL")
-    if sql_url and str(sql_url).lower().startswith(("mysql://", "seekdb://", "sqlite://")):
+    if sql_url and str(sql_url).lower().startswith(("mysql://", "mysql+pymysql://", "seekdb://")):
         config.seekdb.url = sql_url
 
     coordinator = PracticeCoordinator(config)
@@ -4754,7 +4751,7 @@ def cmd_memory_migrate(args: argparse.Namespace) -> int:
     idempotent by content-hash dedup — rerunning never duplicates.
     """
     from rosclaw.memory.repository import MemoryRepository
-    from rosclaw.memory.seekdb_client import SQLiteStructuredStore
+    from rosclaw.storage.legacy_archive import LegacyArchive
 
     db_path = Path(args.source_sqlite).expanduser() if args.source_sqlite else _memory_db_path()
     if not db_path.exists():
@@ -4766,7 +4763,7 @@ def cmd_memory_migrate(args: argparse.Namespace) -> int:
     store = _practice_seekdb_client(args)
     if not isinstance(store, SeekDBSQLStore):
         raise StoreConfigurationError("memory migrate requires a SeekDB SQL destination")
-    source = SQLiteStructuredStore(str(db_path), read_only=True)
+    source = LegacyArchive(str(db_path))
     try:
         source.connect()
         count = source.count("experience_graph")
@@ -8254,7 +8251,7 @@ def _main() -> int:
         backend_group.add_argument(
             "--seekdb-path",
             default=None,
-            help="Use an explicit local SQLite test fixture",
+            help="Local SeekDB directory (requires a configured local runtime)",
         )
         backend_group.add_argument(
             "--seekdb-url",

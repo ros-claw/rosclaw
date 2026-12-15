@@ -112,12 +112,11 @@ class TestHowAdviseRealSenseEvidence:
         assert result["evidence"]["event_count"] == 0
         assert result["intervention"]["rule_id"] == "fallback"
 
-    def test_cli_how_advise(self, monkeypatch, capsys, tmp_path):
+    def test_cli_how_advise(self, monkeypatch, capsys, tmp_path, domain_store):
         episode_id = "ep_cli_low_fps"
         data_root = tmp_path / "practice"
         _make_advise_episode(data_root, episode_id)
 
-        monkeypatch.setenv("ROSCLAW_SEEKDB_URL", "sqlite://:memory:")
         monkeypatch.setattr("rosclaw.how.engine.HeuristicEngine", _FakeHeuristicEngine)
 
         args = SimpleNamespace(
@@ -133,12 +132,11 @@ class TestHowAdviseRealSenseEvidence:
         assert "Evidence-backed Intervention" in captured
         assert "Switch to USB3" in captured
 
-    def test_cli_how_advise_json(self, monkeypatch, capsys, tmp_path):
+    def test_cli_how_advise_json(self, monkeypatch, capsys, tmp_path, domain_store):
         episode_id = "ep_cli_low_fps_json"
         data_root = tmp_path / "practice"
         _make_advise_episode(data_root, episode_id)
 
-        monkeypatch.setenv("ROSCLAW_SEEKDB_URL", "sqlite://:memory:")
         monkeypatch.setattr("rosclaw.how.engine.HeuristicEngine", _FakeHeuristicEngine)
 
         args = SimpleNamespace(

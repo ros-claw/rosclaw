@@ -190,7 +190,7 @@ class SelectiveInterventionPipeline:
                     explanation=f"query names joint {joint}; no {joint} memory on {body}",
                 )
 
-        # 4) Degraded retrieval (BM25-on-ACTIVE / sqlite lexical / abstain
+        # 4) Degraded retrieval (BM25-on-ACTIVE / SeekDB SQL lexical / abstain
         #    chain) — tracked and enforced at the APPLY rung below (v4 §7.3:
         #    the pinned embedding path is required to AUTO-APPLY; degraded
         #    evidence may still SUGGEST with disclosure).

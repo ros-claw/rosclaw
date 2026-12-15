@@ -252,7 +252,7 @@ class EvoRpsOrchestrator:
         if not records:
             return {"ok": False, "reason": "no active memories to index"}
         provider = get_provider(
-            "qwen3_06b_1024_v1", cache_path="/tmp/mem3_scratch/embedding_cache.sqlite"
+            "qwen3_06b_1024_v1", cache_entries=512
         )
         manager = VersionedCollectionManager(store, provider)
         row = manager.build("memory_items", records, analyzer="ik")

@@ -196,47 +196,34 @@ def test_case4_crash_before_distill_discovered_and_finished(tmp_path):
 # -- §26 Case 1: retrieval down -> projection lag -> rebuild ------------------
 
 
-class _FakeRetrievalStore:
-    def __init__(self):
-        self.rows = {}
+def test_case1_projection_lag_rebuilds_to_zero(tmp_path, monkeypatch):
+    from unittest.mock import Mock
 
-    def connect(self):
-        return None
+    from rosclaw.storage.versioned_collections import VersionedCollectionManager
 
-    def insert(self, table, record):
-        self.rows[record["id"]] = record
-        return record["id"]
-
-    def insert_many(self, table, records):
-        for r in records:
-            self.rows[r["id"]] = r
-        return len(records)
-
-    def refresh_index(self, table):
-        return None
-
-    def count(self, table):
-        return len(self.rows)
-
-
-def test_case1_projection_lag_rebuilds_to_zero(tmp_path):
     summary = _make_session(tmp_path)
     store = _store()
-    # ingest + distill while retrieval is "down" (no projection writes)
-    rec_no_retrieval = _reconciler(store, tmp_path)
-    rec_no_retrieval.reconcile_practice(summary.practice_id)
-    source = store.count("memory_items", {})
+    _reconciler(store, tmp_path).reconcile_practice(summary.practice_id)
+    source = store.count("memory_items", {"status": "active"})
     assert source >= 1
 
-    retrieval = _FakeRetrievalStore()  # empty: lag = source
+    retrieval = Mock()
+    retrieval.count.return_value = 0
+    active = {"physical_collection": "generation", "embedding_profile_id": "test"}
+    monkeypatch.setattr(VersionedCollectionManager, "active", lambda self, name: active)
+    monkeypatch.setattr("rosclaw.embedding.registry.get_provider", lambda name: "provider")
+    sync = Mock(return_value={"final_count": source})
+    monkeypatch.setattr("rosclaw.storage.versioned_projection.catch_up_collection", sync)
     rec = _reconciler(store, tmp_path, retrieval_store=retrieval)
     status = rec.reconcile_projection(dry_run=True)
     assert status["lag_before"] == source
-    assert status["action"] == "would_rebuild"
-
-    done = rec.reconcile_projection()
-    assert done["rebuilt"] == source
-    assert done["lag_after"] == 0
+    assert status["action"] == "would_sync"
+    sync.assert_not_called()
+    assert rec.reconcile_projection()["lag_after"] == 0
+    assert sync.call_args.args[2:] == ("memory_items", "generation", "provider")
+    retrieval.count.return_value = source
+    rec.reconcile_projection()
+    assert sync.call_count == 2  # same count can hide supersession
 
 
 def test_projection_skipped_without_retrieval_store(tmp_path):
@@ -294,14 +281,9 @@ def test_evolution_spool_skipped_without_cache(tmp_path):
 # -- CLI ------------------------------------------------------------------------
 
 
-def test_cmd_data_reconcile_json(tmp_path, capsys):
+def test_cmd_data_reconcile_json(tmp_path, capsys, monkeypatch):
     summary = _make_session(tmp_path)
-    store_path = tmp_path / "k.sqlite"
-    from rosclaw.memory.seekdb_client import SQLiteStructuredStore
-
-    store = SQLiteStructuredStore(str(store_path))
-    store.connect()
-    store.disconnect()
+    store = _store()
 
     import argparse
 
@@ -314,10 +296,11 @@ def test_cmd_data_reconcile_json(tmp_path, capsys):
         json=True,
         data_root=str(tmp_path),
         spool_path=str(tmp_path / "auto"),
-        backend="sqlite",
+        backend="memory",
         url=None,
-        path=str(store_path),
+        path=None,
     )
+    monkeypatch.setattr("rosclaw.storage.cli._create_client", lambda cfg: store)
     rc = cmd_data_reconcile(args)
     out = capsys.readouterr().out
     report = json.loads(out[out.index("{"):])
@@ -325,7 +308,4 @@ def test_cmd_data_reconcile_json(tmp_path, capsys):
     assert report["memory"]["processed"] is True
     assert report["memory"]["steps"]["memory_distill"]["status"] == "completed"
 
-    store2 = SQLiteStructuredStore(str(store_path))
-    store2.connect()
-    assert store2.count("memory_items", {}) >= 1
-    store2.disconnect()
+    assert store.count("memory_items", {}) >= 1

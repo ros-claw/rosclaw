@@ -90,12 +90,11 @@ def test_body_update_does_not_block_when_memory_fails(linked_workspace: Path):
     assert "memory unavailable" in result["reason"]
 
 
-def test_body_change_survives_reopening_the_workspace(tmp_path, monkeypatch):
+def test_body_change_survives_reopening_the_workspace(tmp_path, monkeypatch, domain_store):
     from rosclaw.body.cli import _record_body_change_events
     from rosclaw.memory.interface import workspace_memory
 
     monkeypatch.setenv("ROSCLAW_HOME", str(tmp_path))
-    monkeypatch.setenv("ROSCLAW_SEEKDB_URL", f"sqlite://{tmp_path}/fixture.sqlite")
     _record_body_change_events("sim", "old", "new", "calibration", None)
     with workspace_memory("sim") as memory:
         [change] = memory.seekdb_client.query("body_events", {"body_instance_id": "sim"})

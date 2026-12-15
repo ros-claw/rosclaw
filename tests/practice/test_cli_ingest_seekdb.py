@@ -68,8 +68,7 @@ def _run_session(tmp: str):
     return practice_id
 
 
-def test_cli_practice_ingest_seekdb(capsys, monkeypatch, tmp_path):
-    seekdb_path = tmp_path / "seekdb.sqlite"
+def test_cli_practice_ingest_seekdb(capsys, monkeypatch, tmp_path, domain_store):
     with tempfile.TemporaryDirectory() as tmp:
         practice_id = _run_session(tmp)
         monkeypatch.setattr(
@@ -81,8 +80,6 @@ def test_cli_practice_ingest_seekdb(capsys, monkeypatch, tmp_path):
                 practice_id,
                 "--data-root",
                 tmp,
-                "--seekdb-path",
-                str(seekdb_path),
             ],
         )
         rc = main()
@@ -92,8 +89,7 @@ def test_cli_practice_ingest_seekdb(capsys, monkeypatch, tmp_path):
         assert "failures: 1" in captured.out
 
 
-def test_cli_practice_ingest_seekdb_json(capsys, monkeypatch, tmp_path):
-    seekdb_path = tmp_path / "seekdb.sqlite"
+def test_cli_practice_ingest_seekdb_json(capsys, monkeypatch, tmp_path, domain_store):
     with tempfile.TemporaryDirectory() as tmp:
         practice_id = _run_session(tmp)
         monkeypatch.setattr(
@@ -105,8 +101,6 @@ def test_cli_practice_ingest_seekdb_json(capsys, monkeypatch, tmp_path):
                 practice_id,
                 "--data-root",
                 tmp,
-                "--seekdb-path",
-                str(seekdb_path),
                 "--json",
             ],
         )
@@ -117,8 +111,7 @@ def test_cli_practice_ingest_seekdb_json(capsys, monkeypatch, tmp_path):
         assert '"failures": 1' in captured.out
 
 
-def test_cli_practice_ingest_seekdb_missing(capsys, monkeypatch, tmp_path):
-    seekdb_path = tmp_path / "seekdb.sqlite"
+def test_cli_practice_ingest_seekdb_missing(capsys, monkeypatch, tmp_path, domain_store):
     with tempfile.TemporaryDirectory() as tmp:
         monkeypatch.setattr(
             "sys.argv",
@@ -129,8 +122,6 @@ def test_cli_practice_ingest_seekdb_missing(capsys, monkeypatch, tmp_path):
                 "does_not_exist",
                 "--data-root",
                 tmp,
-                "--seekdb-path",
-                str(seekdb_path),
             ],
         )
         rc = main()
@@ -153,8 +144,6 @@ def test_cli_practice_ingest_seekdb_connection_error_is_clear(capsys, monkeypatc
                 practice_id,
                 "--data-root",
                 tmp,
-                "--seekdb-path",
-                str(seekdb_path),
             ],
         )
         rc = main()

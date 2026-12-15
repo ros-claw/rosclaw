@@ -9,7 +9,6 @@ import pytest
 from rosclaw.memory.seekdb_client import (
     InMemoryKnowledgeStore,
     SeekDBMySQLClient,
-    SQLiteKnowledgeStore,
 )
 from rosclaw.storage.factory import StorageFactory
 
@@ -23,9 +22,12 @@ def test_factory_requires_seekdb_or_explicit_fixture(monkeypatch):
     assert isinstance(client, InMemoryKnowledgeStore)
 
 
-def test_factory_detects_sqlite_url():
-    client = StorageFactory.create_knowledge_store(url="sqlite:///tmp/test.sqlite")
-    assert isinstance(client, SQLiteKnowledgeStore)
+@pytest.mark.parametrize("backend", [None, "memory", "mysql", "sqlite", "seekdb_server"])
+def test_factory_rejects_sqlite_url(backend, tmp_path):
+    path = tmp_path / "archive.sqlite"
+    with pytest.raises(ValueError, match="--source-sqlite"):
+        StorageFactory.create_knowledge_store(backend=backend, url=f"sqlite://{path}")
+    assert not path.exists()
 
 
 def test_factory_detects_mysql_url():
@@ -37,22 +39,6 @@ def test_factory_detects_mysql_url():
 def test_factory_detects_seekdb_url():
     client = StorageFactory.create_knowledge_store(url="seekdb://root@127.0.0.1:2881/rosclaw")
     assert isinstance(client, SeekDBMySQLClient)
-
-
-def test_factory_sqlite_path(tmp_path: Path):
-    db = tmp_path / "knowledge.sqlite"
-    client = StorageFactory.create_knowledge_store(backend="sqlite", path=str(db))
-    assert isinstance(client, SQLiteKnowledgeStore)
-    client.connect()
-    assert db.exists()
-
-
-def test_factory_memory_backend_defers_to_url_scheme():
-    # "memory" is the neutral default; a concrete sqlite:// URL selects the real backend.
-    client = StorageFactory.create_knowledge_store(
-        backend="memory", url="sqlite:///tmp/ignored.sqlite"
-    )
-    assert isinstance(client, SQLiteKnowledgeStore)
 
 
 def test_factory_rejects_http_for_sql_backend():
@@ -72,19 +58,18 @@ def test_factory_rejects_unknown_backend():
 
 def test_resolve_backend():
     assert StorageFactory.resolve_backend(url="mysql://x") == "mysql"
-    assert StorageFactory.resolve_backend(url="sqlite://x") == "sqlite"
     assert StorageFactory.resolve_backend(url="http://x") == "http"
-    assert StorageFactory.resolve_backend(backend="sqlite", url="mysql://x") == "sqlite"
+    with pytest.raises(ValueError, match="Legacy SQLite"):
+        StorageFactory.resolve_backend(backend="sqlite", url="mysql://x")
 
 
 def test_capabilities():
     mem = StorageFactory.create_knowledge_store(backend="memory")
     assert StorageFactory.capabilities(mem)["persistent"] is False
-    sqlite = StorageFactory.create_knowledge_store(backend="sqlite", path=":memory:")
-    caps = StorageFactory.capabilities(sqlite)
-    assert caps["persistent"] is True
-    assert caps["sqlite"] is True
-    assert caps["mysql"] is False
+    sql = StorageFactory.create_structured_store(url="seekdb://reader@localhost/robot")
+    caps = StorageFactory.capabilities(sql)
+    assert caps["persistent"] and caps["sql"] and caps["mysql"]
+    assert "sqlite" not in caps
 
 
 def test_native_seekdb_capabilities(tmp_path: Path):
@@ -104,19 +89,3 @@ def test_ping_memory():
     assert result["connected"] is True
     assert result["latency_ms"] is not None
     assert result["error"] is None
-
-
-def test_ping_sqlite(tmp_path: Path):
-    db = tmp_path / "knowledge.sqlite"
-    sqlite = StorageFactory.create_knowledge_store(backend="sqlite", path=str(db))
-    result = StorageFactory.ping(sqlite)
-    assert result["connected"] is True
-    assert result["latency_ms"] is not None
-    assert "wal_size_bytes" in result
-
-
-def test_sanitize_url_redacts_password():
-    from rosclaw.storage.factory import _sanitize_url
-
-    assert "secret" not in _sanitize_url("mysql://user:secret@host/db")
-    assert _sanitize_url("mysql://user:secret@host/db").count("***") == 1

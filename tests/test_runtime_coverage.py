@@ -200,14 +200,14 @@ class TestRuntimeSeekDBBackendSelection:
     def test_sqlite_backend_from_path(self):
         cfg = RuntimeConfig(seekdb_backend="sqlite", seekdb_path=":memory:")
         rt = Runtime(config=cfg)
-        client = rt._create_seekdb_client()
-        assert type(client).__name__ == "SQLiteStructuredStore"
+        with pytest.raises(ValueError, match="Legacy SQLite"):
+            rt._create_seekdb_client()
 
     def test_sqlite_backend_auto_detected_from_url(self):
         cfg = RuntimeConfig(seekdb_backend="memory", seekdb_url="sqlite://:memory:")
         rt = Runtime(config=cfg)
-        client = rt._create_seekdb_client()
-        assert type(client).__name__ == "SQLiteStructuredStore"
+        with pytest.raises(ValueError, match="Legacy SQLite"):
+            rt._create_seekdb_client()
 
     def test_http_url_rejected_for_mysql_backend(self):
         cfg = RuntimeConfig(
@@ -237,7 +237,7 @@ class TestRuntimeInit:
         cfg = RuntimeConfig(
             workspace_home=str(workspace),
             robot_id="storage_test_bot",
-            seekdb_backend="sqlite",
+            seekdb_backend="memory",
             robot_zoo_path=str(tmp_path / "missing-zoo"),
             enable_firewall=False,
             enable_memory=False,
@@ -255,7 +255,7 @@ class TestRuntimeInit:
         runtime = Runtime(config=cfg)
         runtime.initialize()
         try:
-            assert Path(cfg.seekdb_path) == workspace / "data" / "memory" / "knowledge.sqlite"
+            assert cfg.seekdb_path is None
             assert Path(cfg.seekdb_fallback_dir) == workspace / "data" / "practice" / "fallback"
             assert runtime._practice._output_dir == workspace / "data" / "practice"
             assert runtime._auto.engine.store.base == workspace / "data" / "auto"
@@ -2369,37 +2369,6 @@ class TestSandboxInitialization:
 
 
 class TestMemorySeekDB:
-    def test_sqlite_backend(self, fresh_runtime):
-        rt = fresh_runtime
-        cfg = RuntimeConfig(
-            enable_firewall=False,
-            enable_memory=True,
-            enable_practice=False,
-            enable_swarm=False,
-            enable_skill_manager=False,
-            enable_knowledge=False,
-            enable_how=False,
-            enable_provider=False,
-            seekdb_backend="sqlite",
-            seekdb_path=":memory:",
-        )
-        rt = Runtime(config=cfg)
-        with (
-            patch("rosclaw.memory.interface.MemoryInterface") as mock_mem_cls,
-            patch("rosclaw.storage.factory.StoreFactory.create_structured_store") as mock_create,
-        ):
-            mock_mem = MagicMock()
-            mock_mem_cls.return_value = mock_mem
-            mock_create.return_value = MagicMock()
-            rt.initialize()
-            mock_create.assert_called_once_with(
-                backend="sqlite",
-                url=None,
-                path=":memory:",
-                pool_size=4,
-                vector_enabled=False,
-            )
-
     def test_memory_backend(self, fresh_runtime):
         rt = fresh_runtime
         cfg = RuntimeConfig(
@@ -2427,7 +2396,6 @@ class TestMemorySeekDB:
                 url=None,
                 path=cfg.seekdb_path,
                 pool_size=4,
-                vector_enabled=False,
             )
 
 

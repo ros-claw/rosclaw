@@ -6,7 +6,7 @@
 MemoryInterface (体验存储 + 语义搜索)
     ├── SeekDBClient (抽象接口)
     │       ├── SeekDBMemoryClient (内存版，测试用)
-    │       └── SeekDBSQLiteClient (SQLite版，生产用)
+    │       └── SeekDBSQLStore (SeekDB SQL，生产用)
     ├── KnowledgeGraphWrapper (KNOW 三元组)
     ├── HeuristicRuleWrapper (HOW 启发规则)
     └── EmbodiedMemory bridge (可选，物理智能)
@@ -51,7 +51,7 @@ MemoryInterface (体验存储 + 语义搜索)
 ```python
 from rosclaw.memory import (
     MemoryInterface,
-    SeekDBClient, SeekDBMemoryClient, SeekDBSQLiteClient,
+    SeekDBClient, SeekDBMemoryClient, SeekDBSQLStore,
     PraxisEvent, FailureMemory, ArtifactRef,
 )
 ```

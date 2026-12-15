@@ -4,7 +4,7 @@ Chain::
 
     ACTIVE + Qwen Provider 正常      → <family>_hybrid          (e.g. qwen3_hybrid)
     ACTIVE 存在，Provider 不可用      → active_bm25_metadata
-    SeekDB / ACTIVE 不可用           → sqlite_memory_v2_lexical
+    SeekDB / ACTIVE 不可用           → source_memory_v2_lexical
     以上均不可用                      → abstain
 
 Every response names its mode and, when degraded, the machine-readable
@@ -16,7 +16,7 @@ from __future__ import annotations
 
 # Retrieval modes.
 MODE_ACTIVE_BM25 = "active_bm25_metadata"
-MODE_SQLITE_LEXICAL = "sqlite_memory_v2_lexical"
+MODE_SOURCE_LEXICAL = "source_memory_v2_lexical"
 MODE_ABSTAIN = "abstain"
 
 
@@ -30,5 +30,4 @@ def hybrid_mode_for(profile_id: str) -> str:
 REASON_PROVIDER_UNAVAILABLE = "embedding_provider_unavailable"
 REASON_ACTIVE_UNAVAILABLE = "active_index_unavailable"
 REASON_NATIVE_STORE_UNAVAILABLE = "seekdb_native_store_unavailable"
-REASON_SQLITE_UNAVAILABLE = "sqlite_store_unavailable"
 REASON_NO_MEMORY_STORE = "no_memory_store_available"

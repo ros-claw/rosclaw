@@ -17,7 +17,6 @@ from rosclaw.how.rule_efficacy import (
 from rosclaw.memory.seekdb_client import (
     InMemoryKnowledgeStore,
     SeekDBMySQLClient,
-    SQLiteKnowledgeStore,
 )
 
 
@@ -71,21 +70,6 @@ def test_rule_rank_score() -> None:
     well = RecoveryRule("a", "sig", {}, success_count=90, failure_count=10)
     tiny = RecoveryRule("b", "sig", {}, success_count=1, failure_count=0)
     assert rule_rank_score(well) > rule_rank_score(tiny)
-
-
-def test_record_outcome_atomic_sqlite(tmp_path) -> None:
-    client = SQLiteKnowledgeStore(str(tmp_path / "knowledge.sqlite"))
-    client.connect()
-    rule = RecoveryRule("r1", "sig", {})
-    client.insert("heuristic_rules", rule.to_record())
-    assert record_outcome_atomic(client, "r1", True, evidence_ref="evt_1")
-    assert record_outcome_atomic(client, "r1", False)
-    row = client.query("heuristic_rules", {"id": "r1"}, limit=1)[0]
-    assert row["success_count"] == 1
-    assert row["failure_count"] == 1
-    assert row["evidence_count"] == 1  # only one evidence_ref given
-    assert row["last_validated_at"] is not None
-    client.disconnect()
 
 
 def test_record_outcome_atomic_inmemory() -> None:

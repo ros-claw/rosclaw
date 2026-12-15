@@ -13,7 +13,6 @@ from __future__ import annotations
 import hashlib
 from pathlib import Path
 
-from rosclaw.cognition.index.builder import build_index
 from rosclaw.cognition.index.query import robot_chain
 
 #: 测试夹具目录标记（production 解析永不命中）。
@@ -71,12 +70,7 @@ def resolve_resource(
         fixture = _fixture_manifest(product_root, resource_id)
         if fixture is not None:
             return None if production_only else fixture
-        # 生产路径：Ecosystem Index 权威链。
-        index_dir = product_root / ".rosclaw-index"
-        index_path = index_dir / "ecosystem.db"
-        if not index_path.exists():
-            build_index(index_dir, product_root)
-        chain = robot_chain(index_path, resource_id, product_root=product_root)
+        chain = robot_chain(product_root, resource_id)
         if chain is None:
             return None
         paths = {
@@ -87,7 +81,7 @@ def resolve_resource(
             "capabilities": chain.get("capabilities_path", ""),
         }
         paths = {k: v for k, v in paths.items() if v}
-        assets_dir = Path(chain.get("mjcf_path", "")).parent / "assets"
+        assets_dir = Path(chain["eurdf_path"]).parent / "assets"
         if assets_dir.is_dir():
             paths["meshes"] = str(assets_dir)
         digests = {

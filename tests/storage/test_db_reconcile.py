@@ -145,9 +145,9 @@ def test_cmd_db_reconcile_all_json(tmp_path: Path, capsys) -> None:
         data_root=str(tmp_path),
         remote=False,
         json=True,
-        backend="sqlite",
+        backend="memory",
         url=None,
-        path=str(tmp_path / "knowledge.sqlite"),
+        path=None,
         max_missing=20,
     )
     rc = cmd_db_reconcile(args)

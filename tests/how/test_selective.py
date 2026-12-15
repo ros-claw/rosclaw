@@ -397,7 +397,7 @@ def test_apply_disabled_when_sqlite_lexical_fallback_serves() -> None:
     with zero vector retrieval — degraded modes disable APPLY (downgrade
     to SUGGEST), they do not silently abstain either."""
     pipeline, _ = _pipeline(
-        _response([_candidate("mem_slow")], mode="sqlite_memory_v2_lexical"),
+        _response([_candidate("mem_slow")], mode="source_memory_v2_lexical"),
         [_validated_envelope("mem_slow")],
         choreography=object(),
     )

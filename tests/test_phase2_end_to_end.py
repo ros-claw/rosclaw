@@ -111,7 +111,11 @@ class TestPhase2CLI:
         assert "Sandbox Worlds" in result.stdout
 
     def test_cli_memory_status(self, tmp_path, monkeypatch):
-        monkeypatch.setenv("ROSCLAW_SEEKDB_URL", f"sqlite://{tmp_path}/fixture.sqlite")
+        monkeypatch.delenv("ROSCLAW_SEEKDB_URL", raising=False)
+        monkeypatch.setenv("ROSCLAW_HOME", str(tmp_path))
+        config = tmp_path / "config"
+        config.mkdir()
+        (config / "rosclaw.yaml").write_text("storage:\n  structured:\n    backend: memory\n")
         result = subprocess.run(
             [sys.executable, "-m", "rosclaw.cli", "memory", "status"],
             capture_output=True,

@@ -13,8 +13,7 @@ def test_runtime_session_close_auto_distills(tmp_path):
     cfg = RuntimeConfig(
         robot_id="sim_flywheel",
         workspace_home=str(tmp_path / "home"),
-        seekdb_backend="sqlite",
-        seekdb_path=str(tmp_path / "knowledge.sqlite"),
+        seekdb_backend="memory",
         enable_memory=True,
         enable_practice=False,
         enable_how=False,

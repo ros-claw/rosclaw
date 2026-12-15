@@ -2,7 +2,7 @@
 
 from rosclaw.core.event_bus import Event, EventBus
 from rosclaw.core.event_topics import EventTopics
-from rosclaw.memory.seekdb_client import InMemoryStructuredStore, SQLiteStructuredStore
+from rosclaw.memory.seekdb_client import InMemoryStructuredStore
 from rosclaw.storage.lineage import LineageRepository
 from rosclaw.storage.receipts import ReceiptProjector
 
@@ -94,20 +94,3 @@ def test_receipt_projector_failure_never_raises():
     bus.publish(
         Event(topic=EventTopics.ACTION_RECEIPT, payload={"action_id": "act_x"})
     )  # must not raise
-
-
-def test_schemas_in_structured_store(tmp_path):
-    """execution_receipts + lineage_edges exist in the SQLite schema set."""
-    store = SQLiteStructuredStore(str(tmp_path / "k.sqlite"))
-    store.connect()
-    store.insert(
-        "execution_receipts", {"id": "r1", "action_id": "a1", "final_state": "SUCCEEDED"}
-    )
-    store.insert(
-        "lineage_edges",
-        {"id": "l1", "from_type": "receipt", "from_id": "r1", "relation": "generated_from",
-         "to_type": "action", "to_id": "a1"},
-    )
-    assert store.count("execution_receipts", {}) == 1
-    assert store.count("lineage_edges", {}) == 1
-    store.disconnect()

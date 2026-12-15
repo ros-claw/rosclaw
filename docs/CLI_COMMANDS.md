@@ -229,7 +229,7 @@ uses the same command to prove a fixed bound in an abstract numeric model.
 | `practice record` | Record a deterministic fixture | `rosclaw practice record --fixture FIXTURE --out DATA_ROOT [--json]` |
 | `practice verify` | Verify event envelopes and artifacts | `rosclaw practice verify practice_id --data-root DATA_ROOT [--strict] [--json]` |
 | `practice distill` | Distill closed-loop evidence | `rosclaw practice distill practice_id --data-root DATA_ROOT [--json]` |
-| `practice ingest-seekdb` | Ingest into SQLite or real SeekDB | `rosclaw practice ingest-seekdb practice_id [--seekdb-path FILE | --seekdb-url MYSQL_DSN] [--json]` |
+| `practice ingest-seekdb` | Ingest into SeekDB | `rosclaw practice ingest-seekdb practice_id [--seekdb-url MYSQL_DSN] [--json]` |
 | `practice query` | Query distilled Practice data | `rosclaw practice query {episodes,failures,body-cognition,sim2real,candidates,interventions,explain-episode,explain-failure} ...` |
 | `practice export` | Export Practice artifacts | `rosclaw practice export practice_id --format {parquet,lerobot} --output PATH` |
 

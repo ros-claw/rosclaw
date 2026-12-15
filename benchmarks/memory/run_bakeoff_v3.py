@@ -94,7 +94,7 @@ def main() -> int:
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=2881)
     parser.add_argument("--database", default="rosclaw_benchmark")
-    parser.add_argument("--cache", default=str(evidence_root / "embedding_cache.sqlite"))
+    parser.add_argument("--cache-entries", type=int, default=512, help="Process-local embedding cache size (0 disables)")
     parser.add_argument("--out", default=None)
     args = parser.parse_args()
     os.umask(0o077)
@@ -113,7 +113,6 @@ def main() -> int:
     repo_root = HERE.parent.parent.resolve()
     for label, raw_path in (
         ("--data-dir", data_dir),
-        ("--cache", Path(args.cache)),
         ("--out", out_dir),
     ):
         if raw_path.expanduser().resolve().is_relative_to(repo_root):
@@ -136,7 +135,7 @@ def _run(args, corpus: list[dict], queries: list[dict], out_dir: Path, store) ->
     results: dict[str, dict] = {}
     profiles_run = [p for p in args.profiles.split(",") if p]
     for profile_id in profiles_run:
-        provider = get_provider(profile_id, cache_path=args.cache)
+        provider = get_provider(profile_id, cache_entries=args.cache_entries)
         mgr = VersionedCollectionManager(store, provider)
         print(f"--- building {profile_id} ({provider.profile.dimension}d)")
         t0 = time.monotonic()
@@ -207,7 +206,7 @@ def _run(args, corpus: list[dict], queries: list[dict], out_dir: Path, store) ->
         from rosclaw.embedding.reranker import Qwen3RerankerProvider
 
         base_profile = next(p for p in profiles_run if p.startswith("qwen3"))
-        provider = get_provider(base_profile, cache_path=args.cache)
+        provider = get_provider(base_profile, cache_entries=args.cache_entries)
         mgr = VersionedCollectionManager(store, provider)
         reranker = Qwen3RerankerProvider()
         print(f"--- reranker lane on {base_profile}")

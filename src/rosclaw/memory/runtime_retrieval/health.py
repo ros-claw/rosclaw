@@ -14,7 +14,7 @@ from typing import Any
 from rosclaw.embedding.profile import PROFILES
 
 from .active_resolver import ActiveCollectionResolver, ActiveIndexUnavailableError
-from .fallback import MODE_ABSTAIN, MODE_ACTIVE_BM25, MODE_SQLITE_LEXICAL, hybrid_mode_for
+from .fallback import MODE_ABSTAIN, MODE_ACTIVE_BM25, MODE_SOURCE_LEXICAL, hybrid_mode_for
 from .provider_resolver import EmbeddingProviderResolver, ProviderUnavailableError
 
 logger = logging.getLogger("rosclaw.memory.v2.runtime_retrieval.health")
@@ -27,12 +27,12 @@ class RetrievalHealthProbe:
         self,
         *,
         native_store: Any | None,
-        sqlite_store: Any | None,
+        source_store: Any | None,
         provider_resolver: EmbeddingProviderResolver | None = None,
         logical_name: str = "memory_items",
     ) -> None:
         self._native_store = native_store
-        self._sqlite_store = sqlite_store
+        self._source_store = source_store
         self._provider_resolver = provider_resolver or EmbeddingProviderResolver()
         self._logical_name = logical_name
 
@@ -40,18 +40,18 @@ class RetrievalHealthProbe:
         report: dict[str, Any] = {
             "logical_collection": self._logical_name,
             "native_store": type(self._native_store).__name__ if self._native_store else None,
-            "sqlite_fallback": (type(self._sqlite_store).__name__ if self._sqlite_store else None),
+            "source_fallback": (type(self._source_store).__name__ if self._source_store else None),
             "active": None,
             "serving_mode": None,
             "fallback_chain": [
                 *(["<profile>_hybrid", MODE_ACTIVE_BM25] if self._native_store is not None else []),
-                *([MODE_SQLITE_LEXICAL] if self._sqlite_store is not None else []),
+                *([MODE_SOURCE_LEXICAL] if self._source_store is not None else []),
                 MODE_ABSTAIN,
             ],
         }
         if self._native_store is None:
             report["serving_mode"] = (
-                MODE_SQLITE_LEXICAL if self._sqlite_store is not None else MODE_ABSTAIN
+                MODE_SOURCE_LEXICAL if self._source_store is not None else MODE_ABSTAIN
             )
             report["active"] = {"ok": False, "reason": "seekdb_native_store_unavailable"}
             return report
@@ -61,13 +61,13 @@ class RetrievalHealthProbe:
         except ActiveIndexUnavailableError as exc:
             report["active"] = {"ok": False, "reason": exc.reason, "detail": exc.detail}
             report["serving_mode"] = (
-                MODE_SQLITE_LEXICAL if self._sqlite_store is not None else MODE_ABSTAIN
+                MODE_SOURCE_LEXICAL if self._source_store is not None else MODE_ABSTAIN
             )
             return report
         except Exception as exc:  # noqa: BLE001
             report["active"] = {"ok": False, "reason": f"native_store_error:{exc}"}
             report["serving_mode"] = (
-                MODE_SQLITE_LEXICAL if self._sqlite_store is not None else MODE_ABSTAIN
+                MODE_SOURCE_LEXICAL if self._source_store is not None else MODE_ABSTAIN
             )
             return report
 

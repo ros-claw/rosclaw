@@ -171,7 +171,7 @@ and `rosclaw mcp` discovery.
 | `rosclaw practice record --fixture <json> --out <dir> --json` | Stable | Record a deterministic fixture through RuntimeBus and PracticeRecorder |
 | `rosclaw practice verify <practice_id> --strict --json` | Stable | Verify catalog, event envelopes, and artifact hashes |
 | `rosclaw practice distill <practice_id> --json` | Stable | Distill failures, cognition, interventions, candidates, and sim2real deltas |
-| `rosclaw practice ingest-seekdb <practice_id> --seekdb-path <file>` | Stable | Ingest into local SQLite-backed SeekDB |
+| `rosclaw practice ingest-seekdb <practice_id>` | Stable | Ingest into the provisioned SeekDB workspace |
 | `rosclaw practice ingest-seekdb <practice_id> --seekdb-url <mysql-dsn>` | Stable | Ingest into a real SeekDB/OceanBase server |
 | `rosclaw practice query <mode> [filters]` | Stable | Query episodes and distilled knowledge |
 | `rosclaw practice export <practice_id> --format <parquet\|lerobot>` | Stable | Export training/evaluation artifacts |

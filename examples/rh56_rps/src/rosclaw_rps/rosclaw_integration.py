@@ -5,7 +5,7 @@ This module wires the existing RPS game logic into the ROSClaw runtime:
 - EventBus / RuntimeBus for all key game events.
 - PracticeCoordinator + PracticeRecorder for the data flywheel.
 - SkillRegistry + SkillExecutor so the demo is executed as a ROSClaw skill.
-- Optional SeekDB/SQLite backend for knowledge-plane persistence.
+- Optional SeekDB SQL backend for knowledge-plane persistence.
 
 The legacy ``cli.py`` paths are left untouched; this is an additive ROSClaw
 version of the demo.
@@ -17,12 +17,11 @@ import logging
 import threading
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any
 
 # ROSClaw runtime / practice / skill / memory
 from rosclaw.body.resolver import BodyResolver
 from rosclaw.core.event_bus import EventBus
-from rosclaw.memory.seekdb_client import SeekDBMemoryClient, SeekDBSQLiteClient
 from rosclaw.practice.config import (
     PracticeConfig,
     RecorderConfig,
@@ -38,6 +37,7 @@ from rosclaw.runtime.plugin import get_runtime_plugin
 from rosclaw.skill_manager.executor import SkillExecutor
 from rosclaw.skill_manager.loader import SkillLoader
 from rosclaw.skill_manager.registry import SkillRegistry
+from rosclaw.storage.factory import StoreFactory, workspace_store
 
 # RPS demo modules
 from .cli import _referee_enabled, load_configs
@@ -47,10 +47,6 @@ from .hand.gesture_executor import GestureExecutor, GestureVerifier
 from .hand.rh56_controller import MockHandController, build_hand_controller
 
 logger = logging.getLogger("rosclaw_rps.integration")
-
-
-def _expand(path: str | Path) -> Path:
-    return Path(path).expanduser().resolve()
 
 
 def _telemetry_summary(telemetry) -> dict[str, Any]:
@@ -149,7 +145,7 @@ def _load_demo_skill_manifest(
 
 
 def _build_executor(
-    config_section: dict, gestures: Dict[str, GestureConfig]
+    config_section: dict, gestures: dict[str, GestureConfig]
 ) -> GestureExecutor:
     hand = build_hand_controller(config_section)
     return GestureExecutor(hand, gestures, GestureVerifier())
@@ -161,19 +157,19 @@ class RosclawRpsSession:
     def __init__(self, config_dir: Path, rosclaw_config: dict[str, Any]):
         self.config_dir = Path(config_dir)
         self.rosclaw_config = rosclaw_config
-        self.gestures: Dict[str, GestureConfig] = {}
-        self.referee_gestures: Dict[str, GestureConfig] = {}
+        self.gestures: dict[str, GestureConfig] = {}
+        self.referee_gestures: dict[str, GestureConfig] = {}
         self.demo_config: dict[str, Any] = {}
         self._load_demo_configs()
 
-        self.event_bus: Optional[EventBus] = None
-        self.runtime_bus: Optional[RuntimeBus] = None
-        self.recorder: Optional[PracticeRecorder] = None
-        self.coordinator: Optional[PracticeCoordinator] = None
-        self.registry: Optional[SkillRegistry] = None
-        self.skill_executor: Optional[SkillExecutor] = None
-        self.seekdb_client: Optional[Any] = None
-        self._skill_handler: Optional[RpsSkillHandler] = None
+        self.event_bus: EventBus | None = None
+        self.runtime_bus: RuntimeBus | None = None
+        self.recorder: PracticeRecorder | None = None
+        self.coordinator: PracticeCoordinator | None = None
+        self.registry: SkillRegistry | None = None
+        self.skill_executor: SkillExecutor | None = None
+        self.seekdb_client: Any | None = None
+        self._skill_handler: RpsSkillHandler | None = None
 
     def _load_demo_configs(self) -> None:
         self.gestures, self.referee_gestures, self.demo_config = load_configs(
@@ -189,7 +185,7 @@ class RosclawRpsSession:
         return self.rosclaw_config.get("practice", {}).get("skill_id", "rh56_rps")
 
     @property
-    def task_id(self) -> Optional[str]:
+    def task_id(self) -> str | None:
         return self.rosclaw_config.get("practice", {}).get("task_id")
 
     def initialize(self) -> None:
@@ -199,16 +195,12 @@ class RosclawRpsSession:
 
         # SeekDB backend -----------------------------------------------------
         backend = mem_cfg.get("backend", "memory")
-        if seekdb_cfg.get("enabled") or backend == "sqlite":
-            db_path = _expand(
-                mem_cfg.get(
-                    "db_path", "~/.rosclaw/practice/runs/rh56_rps/seekdb.sqlite"
-                )
-            )
-            db_path.parent.mkdir(parents=True, exist_ok=True)
-            self.seekdb_client = SeekDBSQLiteClient(str(db_path))
+        if backend not in {"memory", "seekdb", "mysql"}:
+            raise ValueError("Configure memory.backend as seekdb or memory")
+        if seekdb_cfg.get("enabled") or backend != "memory":
+            self.seekdb_client = workspace_store()
         else:
-            self.seekdb_client = SeekDBMemoryClient()
+            self.seekdb_client = StoreFactory.create_structured_store(backend="memory")
         self.seekdb_client.connect()
 
         # Buses --------------------------------------------------------------
@@ -248,9 +240,7 @@ class RosclawRpsSession:
             publish_to_event_bus=True,
             event_bus=self.event_bus,
         )
-        # The demo hardware is not yet modeled as a full rosclaw body, so we
-        # explicitly tag sessions with the robot_id as body_id for SeekDB
-        # queryability without relying on BodyResolver finding a linked body.
+        # Use the configured Practice identity for SeekDB episode filters.
         practice_config.body_id = pc.get("body_id") or pc.get(
             "robot_id", "rh56_rps_robot"
         )
@@ -283,9 +273,7 @@ class RosclawRpsSession:
         get_runtime_plugin().register(self.skill_id, self._skill_handler.run)
 
         # Skill executor -----------------------------------------------------
-        # Point the resolver at the config dir, which has no linked body.  This
-        # keeps SkillExecutor in backward-compatible fail-open mode so the demo
-        # can run before a full RH56 e-URDF body model is registered.
+        # Resolve the linked body distributed with the demo configuration.
         body_resolver = BodyResolver(workspace=self.config_dir)
         self.skill_executor = SkillExecutor(
             event_bus=self.event_bus,
@@ -331,7 +319,7 @@ class RosclawRpsSession:
                 logger.exception("SeekDB disconnect failed")
 
     @property
-    def active_practice_id(self) -> Optional[str]:
+    def active_practice_id(self) -> str | None:
         if self.coordinator is not None and self.coordinator.session is not None:
             return self.coordinator.session.practice_id
         return None
@@ -351,10 +339,10 @@ class RpsSkillHandler:
 
     def __init__(self, session: RosclawRpsSession):
         self.session = session
-        self._telemetry_thread: Optional[threading.Thread] = None
-        self._telemetry_stop: Optional[threading.Event] = None
+        self._telemetry_thread: threading.Thread | None = None
+        self._telemetry_stop: threading.Event | None = None
         self._telemetry_lock = threading.Lock()
-        self._telemetry_executors: tuple[Optional[Any], Optional[Any]] = (None, None)
+        self._telemetry_executors: tuple[Any | None, Any | None] = (None, None)
 
     @property
     def runtime_bus(self) -> RuntimeBus:
@@ -371,7 +359,7 @@ class RpsSkillHandler:
         cfg = recorder.config
         return cfg.telemetry_enabled, cfg.telemetry_hz
 
-    def _start_telemetry(self, executor: Any, ref_executor: Optional[Any]) -> None:
+    def _start_telemetry(self, executor: Any, ref_executor: Any | None) -> None:
         enabled, hz = self._telemetry_config()
         if not enabled or hz <= 0:
             return
@@ -437,8 +425,8 @@ class RpsSkillHandler:
 
     @staticmethod
     def _read_hand_telemetry(
-        executor: Optional[Any], label: str
-    ) -> Optional[dict[str, Any]]:
+        executor: Any | None, label: str
+    ) -> dict[str, Any] | None:
         if executor is None or not hasattr(executor, "hand"):
             return None
         try:
@@ -456,7 +444,7 @@ class RpsSkillHandler:
         event_type: str,
         payload: dict[str, Any],
         source: str = "rps_demo",
-        tags: Optional[List[str]] = None,
+        tags: list[str] | None = None,
     ) -> None:
         self.runtime_bus.publish(
             RuntimeEvent(
@@ -479,7 +467,7 @@ class RpsSkillHandler:
         event_type: str,
         payload: dict[str, Any],
         source: str = "agent",
-        tags: Optional[List[str]] = None,
+        tags: list[str] | None = None,
     ) -> None:
         practice_id = self._practice_id()
         self.coordinator.emit_event(
@@ -549,7 +537,7 @@ class RpsSkillHandler:
     # ------------------------------------------------------------------
     # Mock mode
     # ------------------------------------------------------------------
-    def _run_mock(self, rounds: Optional[int], auto: bool) -> dict[str, Any]:
+    def _run_mock(self, rounds: int | None, auto: bool) -> dict[str, Any]:
         demo = self.session.demo_config
         gestures = self.session.gestures
         referee_gestures = self.session.referee_gestures
@@ -557,7 +545,7 @@ class RpsSkillHandler:
 
         hand = MockHandController()
         executor = GestureExecutor(hand, gestures, GestureVerifier())
-        ref_executor: Optional[GestureExecutor] = None
+        ref_executor: GestureExecutor | None = None
         if _referee_enabled(demo):
             ref_section = demo.get("referee", {}).copy()
             ref_section["controller"] = "mock"
@@ -569,7 +557,7 @@ class RpsSkillHandler:
 
         recognizer = MockRecognizer() if auto else KeyboardRecognizer()
         engine = GameEngine()
-        rounds_played: List[RPSRound] = []
+        rounds_played: list[RPSRound] = []
 
         self._execute_and_emit(executor, "ready")
         if ref_executor:
@@ -669,7 +657,7 @@ class RpsSkillHandler:
         referee_gestures = self.session.referee_gestures
 
         executor = _build_executor(demo["hand"], gestures)
-        ref_executor: Optional[GestureExecutor] = None
+        ref_executor: GestureExecutor | None = None
         if _referee_enabled(demo):
             ref_executor = _build_executor(demo.get("referee", {}), referee_gestures)
 
@@ -727,7 +715,7 @@ class RpsSkillHandler:
     # ------------------------------------------------------------------
     def _run_full(
         self,
-        rounds: Optional[int],
+        rounds: int | None,
         auto: bool,
         headless: bool,
     ) -> dict[str, Any]:
@@ -747,7 +735,7 @@ class RpsSkillHandler:
         referee_gestures = self.session.referee_gestures
 
         executor = _build_executor(demo["hand"], gestures)
-        ref_executor: Optional[GestureExecutor] = None
+        ref_executor: GestureExecutor | None = None
         if _referee_enabled(demo):
             ref_executor = _build_executor(demo.get("referee", {}), referee_gestures)
 
@@ -837,7 +825,7 @@ class RpsSkillHandler:
         # the old multi-second window to ~2 s and latched mid-motion).
         settle_s = float(demo["capture"].get("settle_s", 1.0))
 
-        rounds_played: List[RPSRound] = []
+        rounds_played: list[RPSRound] = []
 
         self._execute_and_emit(executor, "ready")
         if ref_executor:
@@ -867,8 +855,8 @@ class RpsSkillHandler:
             last_age = health.get("last_frame_age_s")
             return last_age is None or last_age > 2.0
 
-        _exec_result: List[Optional[GestureExecutionResult]] = [None]
-        _exec_thread: List[Optional[threading.Thread]] = [None]
+        _exec_result: list[GestureExecutionResult | None] = [None]
+        _exec_thread: list[threading.Thread | None] = [None]
         _exec_lock = threading.Lock()
 
         def run_gesture_async(name: str) -> None:
@@ -893,7 +881,7 @@ class RpsSkillHandler:
 
         def wait_gesture_async(
             min_wait_s: float = 0.0,
-        ) -> Optional[GestureExecutionResult]:
+        ) -> GestureExecutionResult | None:
             deadline = time.time() + min_wait_s
             while True:
                 if gesture_async_done() and time.time() >= deadline:
@@ -911,8 +899,8 @@ class RpsSkillHandler:
                 _exec_thread[0].join()
             return last_gesture_result()
 
-        ref_thread: Optional[threading.Thread] = None
-        ref_result: List[Optional[GestureExecutionResult]] = [None]
+        ref_thread: threading.Thread | None = None
+        ref_result: list[GestureExecutionResult | None] = [None]
 
         def run_referee_async(name: str) -> None:
             nonlocal ref_thread
@@ -980,7 +968,7 @@ class RpsSkillHandler:
                 )
 
                 worker.reset_vote()
-                for label, gesture_name in zip(countdown_labels, countdown_gestures):
+                for label, gesture_name in zip(countdown_labels, countdown_gestures, strict=False):
                     run_gesture_async(gesture_name)
                     robot_result = wait_gesture_async(min_wait_s=step_s)
                     self._emit_runtime(

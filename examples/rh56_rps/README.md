@@ -93,13 +93,9 @@ The ROSClaw-native run writes every game event to:
 ~/.rosclaw/practice/runs/rh56_rps/indexes/practice_catalog.sqlite
 ```
 
-To enable the SQLite-backed SeekDB knowledge plane, edit `configs/dual/rps_rosclaw.yaml`:
-
-```yaml
-memory:
-  backend: sqlite
-  db_path: ~/.rosclaw/practice/runs/rh56_rps/seekdb.sqlite
-```
+Skill metadata uses the provisioned SeekDB workspace configured by
+`ROSCLAW_SEEKDB_URL`. Select `memory.backend: memory` for an ephemeral mock run.
+See the [Practice ingestion guide](docs/seekdb_tutorial.md) to persist recordings.
 
 ## Coordinate and command conventions
 

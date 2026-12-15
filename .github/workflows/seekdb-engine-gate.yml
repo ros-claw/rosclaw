@@ -70,10 +70,14 @@ jobs:
       - name: Lifecycle adversarial tests L1-L10 (real engines, scratch homes)
         run: pytest tests/integration/seekdb/test_lifecycle_identity.py -q -m integration
 
-      - name: Recover a physical restore after process death
+      - name: Check SQL concurrency, scoped retrieval, replay and restore recovery
         env:
           ROSCLAW_TEST_SEEKDB_RESTORE_PORT: "2881"
-        run: pytest tests/storage/test_physical_backup.py -q -m integration
+        run: |
+          python -m pytest tests/storage/test_physical_backup.py \
+            tests/integration/seekdb/test_sql_concurrency.py -q -m integration
+          PYTHONPATH="$PWD/examples/rh56_rps/src${PYTHONPATH:+:$PYTHONPATH}" python -m pytest \
+            examples/rh56_rps/tests/test_rosclaw_integration.py -q -m integration
 
       - uses: actions/cache@v4
         with:
@@ -93,28 +97,29 @@ jobs:
 
       - name: Migration fixture (sqlite -> server -> parity)
         run: |
+          export fixture="$(mktemp -d)"
           python - <<'PY'
-          import json, tempfile
-          from rosclaw.memory.seekdb_client import SeekDBSQLStore
-          from rosclaw.storage.migrate import StoreMigrator
+          import os
+          from pathlib import Path
+          from tests.legacy_archive import seed_archive
 
-          tmp = tempfile.mkdtemp()
-          from rosclaw.memory.seekdb_client import SQLiteStructuredStore
-          src = SQLiteStructuredStore(f"{tmp}/src.sqlite")
-          src.connect()
-          src.insert("memory_items", {"id": "mig1", "memory_type": "episode", "robot_id": "h1",
-                                      "document": "gate h1 migration fixture"})
-          manifest = StoreMigrator(src).dump(f"{tmp}/dump")
-          src.disconnect()
-
-          dst = SeekDBSQLStore("mysql://root@127.0.0.1:2881/gate_h1_migrated", initialize_schema=True)
-          dst.connect()
-          StoreMigrator(dst).restore(f"{tmp}/dump")
-          parity = StoreMigrator.parity(manifest, dst)
-          dst.disconnect()
-          print(json.dumps(parity, indent=1))
-          assert parity["ok"], parity
+          tmp = os.environ["fixture"]
+          seed_archive(Path(tmp) / "src.sqlite", "memory_items", [
+              {"id": "mig1", "memory_type": "episode", "robot_id": "h1",
+               "document": "gate h1 migration fixture", "status": "active",
+               "confidence": 1.0, "importance": 0.5, "novelty": 0.5, "quality_score": 0.5, "pinned": 0}
+          ])
           PY
+          sha256sum "$fixture/src.sqlite" > "$fixture/before"
+          bash scripts/seekdb/migrate_1_3_to_1_4.sh \
+            --from "sqlite:$fixture/src.sqlite" --to mysql://root@127.0.0.1:2881/gate_h1_migrated \
+            --workdir "$fixture/migrate"
+          sha256sum --check "$fixture/before"
+          if bash scripts/seekdb/migrate_1_3_to_1_4.sh \
+              --from "sqlite:$fixture/src.sqlite" --to "sqlite:$fixture/dst.sqlite"; then
+            exit 1
+          fi
+          test ! -e "$fixture/dst.sqlite"
 
       - name: Graceful shutdown (identity-verified stop)
         run: scripts/seekdb/stop.sh

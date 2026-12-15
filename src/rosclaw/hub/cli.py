@@ -628,12 +628,10 @@ def cmd_hub_sync(args: argparse.Namespace) -> int:
 
     cache = HubCache()
     catalog_index = CatalogIndex(registry, cache)
-    if args.clear:
-        catalog_index.clear()
-    catalog_index.index_entries(validated_entries)
 
     for ref, manifest_bytes in validated_manifests:
         cache.put_manifest(ref, manifest_bytes)
+    catalog_index.index_entries(validated_entries, replace=args.clear)
 
     print(f"[ROSClaw] ✅ Synced {len(entries)} assets from {registry}")
     print(f"  Indexed: {catalog_index.count()}")

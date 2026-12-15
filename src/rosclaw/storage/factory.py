@@ -1,10 +1,4 @@
-"""Storage factory for ROSClaw.
-
-Centralizes selection and health-checking of the knowledge-store backend
-(Memory / SQLite / MySQL-compatible SeekDB/OceanBase).  Other modules should
-use :class:`StoreFactory` instead of importing backend classes directly so
-that backend detection, URL validation, and observability stay in one place.
-"""
+"""Resolve workspace storage and open a SeekDB backend."""
 
 from __future__ import annotations
 
@@ -17,10 +11,8 @@ from urllib.parse import urlparse
 from rosclaw.memory.seekdb_client import (
     InMemoryStructuredStore,
     SeekDBSQLStore,
-    SQLiteStructuredStore,
     StructuredStore,
 )
-from rosclaw.storage.vector import TfidfEmbedder
 
 logger = logging.getLogger("rosclaw.storage.factory")
 
@@ -57,6 +49,12 @@ def _detect_backend_from_url(url: str | None) -> str | None:
     return None
 
 
+_LEGACY_ERROR = (
+    "Legacy SQLite is read-only. Configure ROSCLAW_SEEKDB_URL and import "
+    "experience_graph with memory migrate --source-sqlite PATH."
+)
+
+
 class StoreConfigurationError(ValueError):
     """An actionable storage configuration error safe to show in CLI output."""
 
@@ -73,28 +71,24 @@ def resolve_store_config(
     structured = (cfg.get("storage") or {}).get("structured") or {}
     legacy = cfg.get("runtime") or {}
     selected = backend.lower() if backend else None
-    if path and (url or selected in {"mysql", "seekdb_server"}):
-        raise StoreConfigurationError("Specify either a SQL URL or a fixture path")
-    if path and not selected:
-        selected = "sqlite"
-    if not url and selected not in {"memory", "sqlite", "seekdb_embedded", "local_runtime"}:
+    if not url and not path and selected not in {"memory", "sqlite", "seekdb_embedded", "local_runtime"}:
         url = os.environ.get("ROSCLAW_SEEKDB_URL")
     if url and not selected:
         selected = _detect_backend_from_url(url) or "mysql"
     if not selected:
         selected = str(structured.get("backend") or legacy.get("seekdb_backend") or "mysql").lower()
-        if selected == "sqlite" and structured.get("fixture") is not True:
-            raise StoreConfigurationError(
-                "Legacy SQLite workspace detected. Configure ROSCLAW_SEEKDB_URL and import "
-                "experience_graph with memory migrate --source-sqlite PATH. For tests only, "
-                "set storage.structured.fixture to true or select --backend sqlite explicitly."
-            )
+    if selected == "sqlite":
+        raise StoreConfigurationError(_LEGACY_ERROR)
+    if path and selected in {"mysql", "seekdb_server", "memory"}:
+        raise StoreConfigurationError("Local paths require a SeekDB runtime. " + _LEGACY_ERROR)
     if not url and selected in {"mysql", "seekdb_server"}:
         url = structured.get("dsn") or legacy.get("seekdb_url")
-    if selected in {"sqlite", "seekdb_embedded", "local_runtime"}:
+    if selected in {"seekdb_embedded", "local_runtime"}:
         path = path or structured.get("path") or legacy.get("seekdb_path")
         if not path:
-            path = str(home / "data" / ("memory/knowledge.sqlite" if selected == "sqlite" else "seekdb"))
+            path = str(home / "data" / "seekdb")
+    if _detect_backend_from_url(url) == "sqlite":
+        raise StoreConfigurationError(_LEGACY_ERROR)
     return {"backend": selected, "url": url, "path": path}
 
 
@@ -108,25 +102,8 @@ class StoreFactory:
         url: str | None = None,
         path: str | None = None,
         pool_size: int = 4,
-        vector_enabled: bool = False,
-        embedder: Any | None = None,
     ) -> StructuredStore:
-        """Return a :class:`StructuredStore` for the chosen backend.
-
-        Resolution order:
-        1. If ``backend`` is explicitly provided, it wins (after validating the
-           URL is not an HTTP URL for a SQL backend).
-        2. If ``url`` is provided and has a recognizable scheme, derive the
-           backend from it.
-        3. Otherwise require a configured SeekDB SQL server.
-
-        :param backend: ``memory``, ``sqlite``, or ``mysql``.
-        :param url: SQL DSN or bare path. HTTP URLs are rejected for SQL backends.
-        :param path: SQLite file path; used when ``url`` is absent or empty.
-        :param pool_size: Reserved for future connection-pool sizing; currently
-            passed through to MySQL-compatible backends.
-        :raises ValueError: on ambiguous or unsupported backend configuration.
-        """
+        """Create a provisioned domain client or an explicit ephemeral fixture."""
         if not backend and not url and not path:
             url = os.environ.get("ROSCLAW_SEEKDB_URL")
         detected = _detect_backend_from_url(url)
@@ -190,7 +167,7 @@ class StoreFactory:
             raise ValueError(
                 "backend='http' is not a knowledge-store backend. "
                 "For the rosclaw_practice HTTP bridge use seekdb_http_url / "
-                "ROSCLAW_PRACTICE_HTTP_ADAPTER_URL; for SQL use sqlite:// or mysql://."
+                "ROSCLAW_PRACTICE_HTTP_ADAPTER_URL; for SQL use seekdb:// or mysql://."
             )
 
         if chosen == "memory":
@@ -201,25 +178,6 @@ class StoreFactory:
                 )
             logger.info("Knowledge store backend: memory")
             return InMemoryStructuredStore()
-
-        if chosen == "sqlite":
-            if url and "://" in url and detected != "sqlite":
-                raise StoreConfigurationError("SQLite fixture requires a file path or sqlite:// URL")
-            db_path = None
-            if url:
-                db_path = str(url)
-                if db_path.lower().startswith("sqlite://"):
-                    db_path = db_path[len("sqlite://") :]
-            if not db_path:
-                db_path = path
-            if not db_path:
-                raise ValueError("seekdb_backend='sqlite' requires seekdb_path or a sqlite:// URL.")
-            logger.info("Knowledge store backend: sqlite (%s)", db_path)
-            return SQLiteStructuredStore(
-                db_path,
-                vector_enabled=vector_enabled,
-                embedder=embedder or (TfidfEmbedder() if vector_enabled else None),
-            )
 
         if chosen == "mysql":
             if not url:
@@ -279,7 +237,7 @@ class StoreFactory:
 
         raise ValueError(
             f"Unknown knowledge-store backend '{chosen}'. "
-            "Supported: memory, sqlite, mysql, seekdb_embedded, seekdb_server."
+            "Supported: memory, mysql, seekdb_embedded, seekdb_server."
         )
 
     @staticmethod
@@ -290,17 +248,15 @@ class StoreFactory:
     ) -> str:
         """Return the backend that :meth:`create_structured_store` would select."""
         detected = _detect_backend_from_url(url)
+        if (backend or "").lower() == "sqlite" or detected == "sqlite":
+            raise StoreConfigurationError(_LEGACY_ERROR)
         if backend == "memory" and detected:
             return detected
         return (backend or detected or "mysql").lower()
 
     @staticmethod
     def ping(client: StructuredStore) -> dict[str, Any]:
-        """Ping *client* and return latency/health metadata.
-
-        The client is connected if necessary.  For SQLite, the WAL size is also
-        reported so operators can spot checkpoint pressure.
-        """
+        """Measure a read against the domain schema."""
         result: dict[str, Any] = {
             "backend": type(client).__name__,
             "connected": False,
@@ -312,26 +268,11 @@ class StoreFactory:
         try:
             client.connect()
             t0 = time.perf_counter()
-            # InMemoryStructuredStore does not support arbitrary SQL; count a known table.
-            if isinstance(client, InMemoryStructuredStore):
-                client.count("experience_graph", {})
-            else:
-                client.count("experience_graph", {})
+            client.count("experience_graph", {})
             result["latency_ms"] = round((time.perf_counter() - t0) * 1000, 3)
             result["connected"] = True
         except Exception as exc:  # noqa: BLE001
             result["error"] = str(exc)
-            return result
-
-        if isinstance(client, SQLiteStructuredStore):
-            try:
-                db_path = Path(client._db_path).expanduser()
-                wal_path = db_path.parent / f"{db_path.name}-wal"
-                result["wal_size_bytes"] = wal_path.stat().st_size if wal_path.exists() else 0
-                result["wal_size_mb"] = round(result["wal_size_bytes"] / (1024 * 1024), 3)
-            except Exception:  # noqa: BLE001
-                pass
-
         return result
 
     @staticmethod
@@ -344,23 +285,13 @@ class StoreFactory:
         """Return capability flags for *client*."""
         from rosclaw.storage.seekdb_native import SeekDBRetrievalStore
 
-        has_vector = False
-        if isinstance(client, SQLiteStructuredStore):
-            has_vector = getattr(client, "_vector_enabled", False)
-        elif isinstance(client, SeekDBRetrievalStore):
-            has_vector = True
         return {
             "persistent": not isinstance(client, InMemoryStructuredStore),
-            "sql": isinstance(client, (SQLiteStructuredStore, SeekDBSQLStore)),
+            "sql": isinstance(client, SeekDBSQLStore),
             "mysql": isinstance(client, SeekDBSQLStore),
-            "sqlite": isinstance(client, SQLiteStructuredStore),
-            "vector": has_vector,
+            "vector": retrieval_store(client) is not None,
             "native_seekdb": isinstance(client, SeekDBRetrievalStore),
         }
-
-
-# ADR-0010 compatibility aliases (PR-DF-01).
-StorageFactory = StoreFactory
 
 
 # ADR-0010 compatibility aliases (PR-DF-01).
@@ -375,6 +306,20 @@ def workspace_store(*, url: str | None = None, path: str | None = None) -> Struc
     home = resolve_home()
     config = resolve_store_config(load_rosclaw_yaml(home), home, url=url, path=path)
     return StoreFactory.create_structured_store(**config)
+
+
+def open_query_index(client: SeekDBSQLStore, storage: dict[str, Any] | None = None) -> None:
+    """Connect only to a configured query index. SQL remains available on failure."""
+    if storage is None:
+        from rosclaw.firstboot.config import load_rosclaw_yaml
+        from rosclaw.firstboot.workspace import resolve_home
+
+        storage = (load_rosclaw_yaml(resolve_home()) or {}).get("storage") or {}
+    if (storage.get("retrieval") or {}).get("enabled", storage.get("vector_enabled", False)):
+        try:
+            client.open_retrieval()
+        except Exception as exc:
+            logger.warning("SeekDB index unavailable (%s), using SQL", type(exc).__name__)
 
 
 def open_memory_store(args: Any) -> tuple[StructuredStore, dict[str, Any]]:
@@ -393,12 +338,13 @@ def open_memory_store(args: Any) -> tuple[StructuredStore, dict[str, Any]]:
     client = StoreFactory.create_structured_store(**config)
     try:
         client.connect()
-        if isinstance(client, SeekDBSQLStore) and (
-            (storage.get("retrieval") or {}).get("enabled", storage.get("vector_enabled", False))
-            or getattr(args, "index_command", None)
-            or getattr(args, "memory_command", None) == "active"
-        ):
-            client.open_retrieval(provision=getattr(args, "index_command", None) == "rebuild")
+        if isinstance(client, SeekDBSQLStore) and not getattr(args, "no_vector", False):
+            command = getattr(args, "memory_command", None)
+            index = getattr(args, "index_command", None)
+            if index or command == "active":
+                client.open_retrieval(provision=index == "rebuild")
+            else:
+                open_query_index(client, storage)
     except Exception:
         client.disconnect()
         raise

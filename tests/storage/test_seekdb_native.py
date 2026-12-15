@@ -18,7 +18,7 @@ pytestmark = pytest.mark.integration
 from rosclaw.memory.models import MemoryItem
 from rosclaw.memory.repository import MemoryRepository
 from rosclaw.storage.seekdb_native import SeekDBEmbeddedStore
-from rosclaw.storage.seekdb_projection import SeekDBProjection
+from rosclaw.storage.versioned_collections import rebuild_memory_index
 
 TEST_PATH = "/tmp/seekdb_native_tests"
 
@@ -124,61 +124,33 @@ def test_embedding_info(store: SeekDBEmbeddedStore) -> None:
     assert info["model_name"] == "all-MiniLM-L6-v2"
 
 
-def test_projection_rebuild(tmp_path, store: SeekDBEmbeddedStore) -> None:
-    from rosclaw.memory.seekdb_client import SQLiteKnowledgeStore
+def test_projection_rebuild(store: SeekDBEmbeddedStore) -> None:
+    from rosclaw.memory.seekdb_client import InMemoryStructuredStore
+    from rosclaw.storage.versioned_projection import ActiveProjection
 
-    sqlite_client = SQLiteKnowledgeStore(str(tmp_path / "knowledge.sqlite"))
-    sqlite_client.connect()
-    repo = MemoryRepository(sqlite_client)
-    for record in _sample_records()[:10]:
-        repo.store(
-            MemoryItem(
-                memory_type=record["memory_type"],
-                robot_id=record["robot_id"],
-                title=record["title"],
-                document=record["document"],
-                evidence_refs=["evt_1"],
-            )
-        )
-
-    projection = SeekDBProjection(store)
-    result = projection.rebuild(repo)
-    assert result["rebuilt"] == 10
-    hits = store.similar("memory_items", "剪刀 过流", limit=5)
-    assert hits
-    sqlite_client.disconnect()
-
-
-def test_repository_dual_write_via_projection(tmp_path, store: SeekDBEmbeddedStore) -> None:
-    from rosclaw.memory.seekdb_client import SQLiteKnowledgeStore
-
-    sqlite_client = SQLiteKnowledgeStore(str(tmp_path / "knowledge.sqlite"))
-    sqlite_client.connect()
-    projection = SeekDBProjection(store)
-    repo = MemoryRepository(sqlite_client, projection=projection)
-
+    source = InMemoryStructuredStore()
+    source.connect()
+    for row in _sample_records()[:10]:
+        source.insert("memory_items", {**row, "status": "active"})
+    active = rebuild_memory_index(source, store)
+    physical = active["physical_collection"]
+    assert store.count(physical) == 10
+    assert store.fulltext_search(physical, "剪刀", limit=5)
+    repo = MemoryRepository(source, projection=ActiveProjection(store, source_store=source))
     item = MemoryItem(
-        memory_type="failure",
-        robot_id="rh56_rps_robot",
-        title="dual write test failure",
-        document="双手剪刀失败 dual write。",
-        evidence_refs=["evt_1"],
+        memory_type="failure", robot_id="rh56_rps_robot", title="dual write test failure",
+        document="双手剪刀失败 dual write。", evidence_refs=["evt_1"],
     )
     repo.store(item)
-    store.refresh_index("memory_items")
-    assert store.count("memory_items") == 1
-    sqlite_client.disconnect()
+    assert store.count(physical) == 11
+    assert store.query(physical, {"id": item.memory_id})[0]["document"] == item.document
+    source.disconnect()
 
 
 @pytest.mark.slow
-# 墙钟对比基准（native hnsw vs sqlite 扫描）：并行负载下两次测量
-# 受竞争影响不可比——perf_serial 串行段运行。
 @pytest.mark.perf_serial
-def test_native_benchmark_vs_sqlite_scan(tmp_path, store: SeekDBEmbeddedStore) -> None:
-    """Native HNSW vector search must beat SQLite full-table scan at 10k records."""
-    from rosclaw.memory.seekdb_client import SQLiteKnowledgeStore
-    from rosclaw.storage.vector import SQLiteVectorStore, TfidfEmbedder
-
+def test_native_benchmark_search_10k(store: SeekDBEmbeddedStore) -> None:
+    """Measure the real index separately from ingestion and validate top-k."""
     base = _sample_records()
     records = [
         {
@@ -197,25 +169,10 @@ def test_native_benchmark_vs_sqlite_scan(tmp_path, store: SeekDBEmbeddedStore) -
         store.similar("memory_items", "剪刀 过流", limit=5)
     native_ms = (time.perf_counter() - t0) / 10 * 1000
 
-    # SQLite TF-IDF fallback (full table scan)
-    sqlite_client = SQLiteKnowledgeStore(str(tmp_path / "knowledge.sqlite"))
-    sqlite_client.connect()
-    vector = SQLiteVectorStore(sqlite_client)
-    embedder = TfidfEmbedder().fit([r["document"] for r in records])
-    vector.upsert_many(
-        "memory_items", [(r["id"], r["document"], embedder.encode(r["document"])) for r in records]
-    )
-    query_vec = embedder.encode("剪刀 过流")
-    t0 = time.perf_counter()
-    for _ in range(10):
-        vector.search("memory_items", query_vec, limit=5)
-    sqlite_ms = (time.perf_counter() - t0) / 10 * 1000
-
-    print(
-        f"\nnative hnsw: {native_ms:.1f}ms  sqlite tfidf scan: {sqlite_ms:.1f}ms  ({len(records)} records)"
-    )
-    assert native_ms < sqlite_ms, f"native {native_ms}ms not faster than sqlite {sqlite_ms}ms"
-    sqlite_client.disconnect()
+    print(f"native hnsw: {native_ms:.1f}ms ({len(records)} records)")
+    assert native_ms < 500
+    hits = store.similar("memory_items", "剪刀 过流", limit=5)
+    assert len({hit["id"] for hit in hits}) == 5
 
 
 # ---------------------------------------------------------------------------

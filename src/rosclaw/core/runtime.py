@@ -106,7 +106,7 @@ class RuntimeConfig:
     timeline_output_dir: str = "./practice_data"
     enable_mcap: bool = False
     # Knowledge-store backend for Memory/Knowledge/HOW/Auto modules.
-    # Supported: "memory" (ephemeral), "sqlite" (local file), "mysql" (SeekDB/OceanBase SQL).
+    # Supported: "memory" (ephemeral), "mysql" (SeekDB/OceanBase SQL).
     seekdb_backend: str = "mysql"
     seekdb_path: str | None = None
     seekdb_url: str | None = field(default_factory=lambda: os.environ.get("ROSCLAW_SEEKDB_URL"))
@@ -290,12 +290,6 @@ class Runtime(LifecycleMixin):
         )
         default_home = get_rosclaw_home().expanduser().resolve()
         structured_cfg = self.config.storage.structured
-        if structured_cfg.path and Path(structured_cfg.path).expanduser().resolve() == (
-            default_home / "data" / "memory" / "knowledge.sqlite"
-        ):
-            structured_cfg.path = str(workspace_home / "data" / "memory" / "knowledge.sqlite")
-            # keep the legacy mirror consistent for pre-DF-18 readers
-            self.config.seekdb_path = structured_cfg.path
         if Path(self.config.seekdb_fallback_dir).expanduser().resolve() == (
             default_home / "data" / "practice" / "fallback"
         ):
@@ -924,75 +918,45 @@ class Runtime(LifecycleMixin):
             try:
                 # SeekDB SQL owns the facts. Optional retrieval uses its own projection.
                 from rosclaw.memory.runtime_retrieval import build_retrieval_facade
-                from rosclaw.memory.seekdb_client import SeekDBSQLStore, SQLiteStructuredStore
+                from rosclaw.memory.seekdb_client import SeekDBSQLStore
                 from rosclaw.storage.seekdb_native import SeekDBRetrievalStore
-                from rosclaw.storage.versioned_projection import ActiveProjection
+                from rosclaw.storage.versioned_projection import (
+                    ACTIVE_PROJECTION_TARGET,
+                    ActiveProjection,
+                    ActiveProjectionCommitter,
+                )
 
+                source = store if isinstance(store, SeekDBSQLStore) else None
                 if isinstance(store, SeekDBRetrievalStore):
                     ctx.retrieval_store = store
-                    ctx.memory_projection = ActiveProjection(store)
-                elif isinstance(store, SeekDBSQLStore) and retrieval_cfg.enabled:
-                    ctx.retrieval_store = store.open_retrieval()
-                    ctx.memory_projection = ActiveProjection(ctx.retrieval_store, source_store=store)
-                sqlite = store if isinstance(store, SQLiteStructuredStore) else None
-                if ctx.retrieval_store is not None or sqlite is not None:
+                elif source is not None and retrieval_cfg.enabled:
+                    try:
+                        ctx.retrieval_store = source.open_retrieval()
+                    except Exception as exc:
+                        logger.warning("SeekDB index unavailable (%s)", type(exc).__name__)
+                native = ctx.retrieval_store
+                if native is not None or source is not None:
                     ctx.memory_retrieval = build_retrieval_facade(
-                        native_store=ctx.retrieval_store, sqlite_store=sqlite
+                        native_store=native, source_store=source
                     )
-            except Exception as facade_exc:  # noqa: BLE001
-                logger.info("Retrieval facade not available: %s", facade_exc)
-            # PR-DF-07 (flywheel §17-18): when the structured store is the
-            # SQLite source of truth and a retrieval backend is configured,
-            # maintain the native SeekDB retrieval projection of
-            # memory_items — rebuildable, never the source of truth.  All
-            # best-effort: a missing pyseekdb or a dead native store leaves
-            # the fields None and changes nothing else.
-            try:
-                from rosclaw.memory.seekdb_client import SQLiteStructuredStore as _SQLite
-
-                if retrieval_cfg.enabled and isinstance(store, _SQLite):
-                    from rosclaw.storage.seekdb_native import SeekDBEmbeddedRetrievalStore
-                    from rosclaw.storage.seekdb_projection import (
-                        PROJECTION_TARGET,
-                        MemoryRetrievalProjection,
-                        MemoryRetrievalProjectionCommitter,
-                    )
-
-                    native_path = retrieval_cfg.path or str(workspace_home / "data" / "seekdb")
-                    ctx.retrieval_store = SeekDBEmbeddedRetrievalStore(path=native_path)
-                    projection_outbox = ctx.outbox
-                    if projection_outbox is not None:
-                        # Target-filtered worker: drains ONLY projection
-                        # records off the shared outbox (the practice
-                        # bridge's worker owns its own target), so the two
-                        # pipelines never race each other's rows.
+                if native is not None and (not outbox_cfg.enabled or ctx.outbox is not None):
+                    if ctx.outbox is not None:
                         from rosclaw.storage.outbox import OutboxWorker
 
                         self._projection_worker = OutboxWorker(
-                            projection_outbox,
-                            MemoryRetrievalProjectionCommitter(
-                                ctx.retrieval_store, source_store=store
-                            ),
-                            target=PROJECTION_TARGET,
+                            ctx.outbox,
+                            ActiveProjectionCommitter(native, source_store=source),
+                            target=ACTIVE_PROJECTION_TARGET,
                             name="memory-projection-worker",
                             interval_sec=outbox_cfg.flush_interval_sec,
                             batch_size=outbox_cfg.batch_size,
                         )
                         self._projection_worker.start()
-                    # Preserve the durable delivery choice when an explicitly
-                    # configured outbox cannot open. The source still commits
-                    # canonical memory, which can be rebuilt into the index.
-                    if not outbox_cfg.enabled or projection_outbox is not None:
-                        ctx.memory_projection = MemoryRetrievalProjection(
-                            ctx.retrieval_store, outbox=projection_outbox, source_store=store
-                        )
-                        logger.info(
-                            "Memory retrieval projection: native SeekDB at %s (outbox=%s)",
-                            native_path,
-                            projection_outbox is not None,
-                        )
-            except Exception as proj_exc:  # noqa: BLE001
-                logger.info("Memory retrieval projection not available: %s", proj_exc)
+                    ctx.memory_projection = ActiveProjection(
+                        native, outbox=ctx.outbox, source_store=source
+                    )
+            except Exception as facade_exc:  # noqa: BLE001
+                logger.info("Retrieval index unavailable: %s", facade_exc)
         # PR-DF-14 (flywheel §21/§36): receipt projection + lineage graph.
         # Async index only — the authorization path never consults it.
         try:
@@ -1040,7 +1004,6 @@ class Runtime(LifecycleMixin):
             url=structured.dsn,
             path=structured.path,
             pool_size=structured.pool_size,
-            vector_enabled=self.config.storage.retrieval.enabled,
         )
         capabilities = StoreFactory.capabilities(client)
         logger.info(

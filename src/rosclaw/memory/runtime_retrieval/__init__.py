@@ -15,7 +15,7 @@ from .facade import DEFAULT_LOGICAL_NAME, MemoryRetrievalFacade, build_retrieval
 from .fallback import (
     MODE_ABSTAIN,
     MODE_ACTIVE_BM25,
-    MODE_SQLITE_LEXICAL,
+    MODE_SOURCE_LEXICAL,
     hybrid_mode_for,
 )
 from .health import RetrievalHealthProbe
@@ -34,7 +34,7 @@ __all__ = [
     "DEFAULT_LOGICAL_NAME",
     "MODE_ABSTAIN",
     "MODE_ACTIVE_BM25",
-    "MODE_SQLITE_LEXICAL",
+    "MODE_SOURCE_LEXICAL",
     "ActiveCollectionResolver",
     "ActiveIndexDescriptor",
     "ActiveIndexUnavailableError",

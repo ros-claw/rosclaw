@@ -11,7 +11,7 @@ T2  dual-leg RRF, both filtered   T10 restart persistence
 T3  query() + simple where        T11 wrong vector dimension
 T4  KNN + metadata where          T12 collection lifecycle
 T5  $and compound metadata filter T13 versioned collections
-T6  batch upsert                  T14 projection (seekdb_projection)
+T6  batch upsert                  T14 ACTIVE projection
 T7  update (upsert same id)       T15 idempotent ingestion
 
 The known-bad SDK (pyseekdb 1.4.0) fails T1/T2/T4 — that is the point of
@@ -276,16 +276,19 @@ def test_t13_versioned_collections(store):
 
 
 def test_t14_projection(store):
-    from rosclaw.storage.seekdb_projection import MemoryRetrievalProjection
+    from rosclaw.memory.seekdb_client import InMemoryStructuredStore
+    from rosclaw.storage.versioned_collections import rebuild_memory_index
 
-    store.insert(
-        "memory_items",
-        {"id": "proj_1", "title": "projection", "document": "projection target"},
-    )
-    store.refresh_index("memory_items")  # strict by default — must not raise
-    proj = MemoryRetrievalProjection(store)
-    status = proj.status()
-    assert status is not None and "projection_count" in status
+    source = InMemoryStructuredStore()
+    source.connect()
+    source.insert("memory_items", {
+        "id": "proj_1", "title": "projection", "document": "projection target", "status": "active",
+    })
+    active = rebuild_memory_index(source, store)
+    target = active["physical_collection"]
+    store.refresh_index(target)
+    assert store.count(target) == 1
+    assert store.query(target, {"id": "proj_1"})[0]["document"] == "projection target"
 
 
 def test_t15_idempotent_ingestion(store):

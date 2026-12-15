@@ -597,7 +597,7 @@ class KnowledgeInterface(LifecycleMixin):
                         "score_semantics": candidate.score_semantics,
                         "physical_collection": candidate.physical_collection,
                         "retrieval_mode": response.retrieval_mode,
-                        "source": "memory_v2_active",
+                        "source": "memory_v2_active" if candidate.physical_collection else "memory_v2_source",
                         "memory_id": candidate.memory_id,
                         "tags": list(item.tags),
                     }

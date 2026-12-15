@@ -5,18 +5,17 @@ from __future__ import annotations
 import pytest
 
 from rosclaw.memory.interface import MemoryInterface
-from rosclaw.memory.seekdb_client import SQLiteKnowledgeStore
+from rosclaw.memory.seekdb_client import InMemoryStructuredStore
 
 
 @pytest.fixture
 def vector_client(tmp_path):
-    db_path = tmp_path / "memory.sqlite"
-    client = SQLiteKnowledgeStore(db_path=str(db_path), vector_enabled=True)
+    client = InMemoryStructuredStore()
     client.connect()
     return client
 
 
-def test_vector_backend_is_used_when_available(vector_client):
+def test_matching_experience_ranks_first(vector_client):
     mem = MemoryInterface("ur5e_lab_01", seekdb_client=vector_client)
     mem.initialize()
     try:
@@ -36,9 +35,9 @@ def test_vector_backend_is_used_when_available(vector_client):
         )
         results = mem.find_similar_experiences("grasp a red cup", limit=2)
         assert len(results) >= 1
-        # The vector path should surface the cup experience first.
+        # The source path should surface the cup experience first.
         assert results[0]["id"] == "exp1"
-        assert "vector_score" in results[0]
+        assert "vector_score" not in results[0]
     finally:
         mem.stop()
         vector_client.disconnect()
@@ -64,7 +63,7 @@ def test_keyword_fallback_when_vector_disabled():
         mem.stop()
 
 
-def test_experience_is_indexed_after_store(vector_client):
+def test_experience_is_available_without_side_index(vector_client):
     mem = MemoryInterface("ur5e_lab_01", seekdb_client=vector_client)
     mem.initialize()
     try:
@@ -76,9 +75,8 @@ def test_experience_is_indexed_after_store(vector_client):
             error_details="box tipped over",
             tags=["slide", "box"],
         )
-        vector_store = vector_client._vector_store
-        rows = vector_store._all_rows("experience_graph")
-        assert any(r["record_id"] == "exp3" for r in rows)
+        assert mem.get_experience("exp3")["id"] == "exp3"
+        assert not hasattr(vector_client, "_vector_store")
     finally:
         mem.stop()
         vector_client.disconnect()

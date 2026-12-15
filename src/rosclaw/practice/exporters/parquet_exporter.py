@@ -52,7 +52,7 @@ class ParquetExporter:
                 "Parquet export requires pyarrow. Install with: pip install pyarrow"
             ) from e
 
-        events = self._load_events(practice_id)
+        events = self._layout.load_export_events(practice_id)
         if not events:
             raise ValueError(f"No events found for practice {practice_id}")
 
@@ -128,34 +128,6 @@ class ParquetExporter:
         logger.info("Exported %d events to %s", len(rows), output_path)
         return output_path
 
-    def _load_events(self, practice_id: str) -> list[dict[str, Any]]:
-        """Load raw events from JSONL, falling back to the catalog path."""
-        jsonl_path = self._layout.events_jsonl_path(practice_id)
-        if not jsonl_path.exists():
-            from rosclaw.practice.storage.catalog import PracticeCatalog
-
-            catalog = PracticeCatalog(self._layout.catalog_db_path)
-            try:
-                record = catalog.get_practice(practice_id)
-                if record and record.get("events_jsonl_path"):
-                    jsonl_path = Path(record["events_jsonl_path"])
-            finally:
-                catalog.close()
-
-        if not jsonl_path.exists():
-            return []
-
-        events: list[dict[str, Any]] = []
-        with open(jsonl_path, encoding="utf-8") as f:
-            for line in f:
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    events.append(json.loads(line))
-                except json.JSONDecodeError as e:
-                    logger.warning("Skipping malformed JSONL line: %s", e)
-        return events
 
     @staticmethod
     def _infer_metadata(events: list[dict[str, Any]]) -> dict[str, Any]:

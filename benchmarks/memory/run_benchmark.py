@@ -1,12 +1,8 @@
 #!/usr/bin/env python3
 """Run the memory retrieval benchmark (§6.7).
 
-Compares three retriever configurations over the same dataset/queries:
-
-* ``keyword`` — metadata filter + lexical token overlap only;
-* ``vector`` — TF-IDF vector similarity only (SQLite fallback);
-* ``hybrid`` — full fusion pipeline (lexical + vector + metadata + recency
-  + evidence + confidence).
+Compare source-only retrieval with a disposable SeekDB ACTIVE generation.
+Any fallback in the hybrid run is a benchmark failure.
 
 Writes ``benchmark_results.json`` next to this script.
 """
@@ -14,6 +10,7 @@ Writes ``benchmark_results.json`` next to this script.
 from __future__ import annotations
 
 import json
+import os
 import sys
 import tempfile
 import time
@@ -31,12 +28,13 @@ from evaluate import (  # noqa: E402  # noqa: E402
     reciprocal_rank,
 )
 
-from rosclaw.memory.index import EmbeddingIndexManager  # noqa: E402
 from rosclaw.memory.models import MemoryItem  # noqa: E402
 from rosclaw.memory.repository import MemoryRepository  # noqa: E402
-from rosclaw.memory.retrieval import MemoryQuery, MemoryRetriever  # noqa: E402
-from rosclaw.memory.seekdb_client import SQLiteKnowledgeStore  # noqa: E402
-from rosclaw.storage.vector import SQLiteVectorStore, TfidfEmbedder  # noqa: E402
+from rosclaw.memory.retrieval import MemoryQuery  # noqa: E402
+from rosclaw.memory.runtime_retrieval import build_retrieval_facade  # noqa: E402
+from rosclaw.memory.seekdb_client import InMemoryStructuredStore  # noqa: E402
+from rosclaw.storage.seekdb_native import SeekDBEmbeddedRetrievalStore  # noqa: E402
+from rosclaw.storage.versioned_collections import rebuild_memory_index  # noqa: E402
 
 
 def _load_jsonl(path: Path) -> list[dict]:
@@ -64,27 +62,11 @@ def _item_from_bench(row: dict) -> MemoryItem:
     )
 
 
-def _build_stack(dataset: list[dict], tmpdir: str, *, with_vector: bool):
-    client = SQLiteKnowledgeStore(str(Path(tmpdir) / "knowledge.sqlite"))
-    client.connect()
-    repo = MemoryRepository(client)
-    items = [_item_from_bench(row) for row in dataset]
-    for item in items:
-        repo.store(item)
-    vector = SQLiteVectorStore(client) if with_vector else None
-    embedder = TfidfEmbedder() if with_vector else None
-    if vector is not None and embedder is not None:
-        embedder.fit([f"{i.title}\n{i.document}" for i in items])
-        manager = EmbeddingIndexManager(client, vector)
-        manager.build(items, embedder)
-    return client, repo, vector, embedder
-
-
 def _run_queries(
-    retriever: MemoryRetriever,
+    retriever,
     queries: list[dict],
     labels: dict[str, dict[str, int]],
-    dataset_by_id: dict[str, dict],
+    *, require_hybrid: bool,
 ) -> list[dict]:
     per_query: list[dict] = []
     for query in queries:
@@ -97,16 +79,21 @@ def _run_queries(
             limit=10,
         )
         start = time.perf_counter()
-        results = retriever.retrieve(memory_query)
+        response = retriever.retrieve(memory_query)
+        if require_hybrid and (response.fallback or not response.retrieval_mode.endswith("_hybrid")):
+            raise RuntimeError(f"SeekDB benchmark degraded: {response.fallback_reason}")
+        if not require_hybrid and response.retrieval_mode != "source_memory_v2_lexical":
+            raise RuntimeError("Source benchmark unavailable")
+        results = response.candidates
         latency_ms = (time.perf_counter() - start) * 1000.0
         relevant = labels.get(query["query_id"], {})
         ranked_ids = [r.memory_id for r in results]
         ranked_dicts = [
             {
                 "memory_id": r.memory_id,
-                "robot_id": r.memory.robot_id,
-                "age_days": (1784208000.0 - r.memory.event_time) / 86400.0,
-                "stale": "已被新证据取代" in r.memory.document,
+                "robot_id": r.item.robot_id,
+                "age_days": (1784208000.0 - r.item.event_time) / 86400.0,
+                "stale": "已被新证据取代" in r.item.document,
             }
             for r in results
         ]
@@ -137,42 +124,27 @@ def main() -> int:
     labels = {
         row["query_id"]: row["relevance"] for row in _load_jsonl(HERE / "relevance_labels.jsonl")
     }
-    dataset_by_id = {row["memory_id"]: row for row in dataset}
-
     results: dict[str, object] = {"dataset_size": len(dataset), "query_count": len(queries)}
-
-    # keyword (lexical + metadata only)
+    source = InMemoryStructuredStore()
+    source.connect()
+    repo = MemoryRepository(source)
+    for row in dataset:
+        repo.store(_item_from_bench(row))
     with tempfile.TemporaryDirectory() as tmpdir:
-        client, repo, _, _ = _build_stack(dataset, tmpdir, with_vector=False)
-        retriever = MemoryRetriever(repo)
-        results["keyword"] = aggregate(_run_queries(retriever, queries, labels, dataset_by_id))
-        client.disconnect()
+        native = SeekDBEmbeddedRetrievalStore(path=tmpdir)
+        try:
+            native.connect()
+            rebuild_memory_index(source, native)
+            for mode, index in (("keyword", None), ("hybrid", native)):
+                facade = build_retrieval_facade(native_store=index, source_store=source)
+                results[mode] = aggregate(
+                    _run_queries(facade, queries, labels, require_hybrid=index is not None)
+                )
+        finally:
+            native.disconnect()
+            source.disconnect()
 
-    # vector only (TF-IDF vectors, lexical weight 0)
-    with tempfile.TemporaryDirectory() as tmpdir:
-        client, repo, vector, embedder = _build_stack(dataset, tmpdir, with_vector=True)
-        vector_only_weights = {
-            "vector": 0.70,
-            "lexical": 0.0,
-            "metadata": 0.10,
-            "recency": 0.05,
-            "evidence": 0.05,
-            "confidence": 0.10,
-        }
-        retriever = MemoryRetriever(
-            repo, vector_store=vector, embedder=embedder, fusion_weights=vector_only_weights
-        )
-        results["vector_tfidf"] = aggregate(_run_queries(retriever, queries, labels, dataset_by_id))
-        client.disconnect()
-
-    # hybrid (full fusion pipeline)
-    with tempfile.TemporaryDirectory() as tmpdir:
-        client, repo, vector, embedder = _build_stack(dataset, tmpdir, with_vector=True)
-        retriever = MemoryRetriever(repo, vector_store=vector, embedder=embedder)
-        results["hybrid"] = aggregate(_run_queries(retriever, queries, labels, dataset_by_id))
-        client.disconnect()
-
-    out_path = HERE / "benchmark_results.json"
+    out_path = Path(os.environ.get("ROSCLAW_BENCHMARK_REPORT", HERE / "benchmark_results.json"))
     out_path.write_text(json.dumps(results, indent=2, ensure_ascii=False))
     print(json.dumps(results, indent=2, ensure_ascii=False))
     return 0

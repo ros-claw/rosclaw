@@ -9,7 +9,6 @@ models never phone home inside the robot runtime.
 from __future__ import annotations
 
 import os
-from pathlib import Path
 
 from .cache import CachedEmbeddingProvider, EmbeddingCache
 from .local_sentence_transformer import LocalSentenceTransformerProvider
@@ -20,7 +19,7 @@ from .protocol import EmbeddingProfile, EmbeddingProvider
 def get_provider(
     profile_id: str,
     *,
-    cache_path: str | Path | None = None,
+    cache_entries: int = 0,
     device: str | None = None,
 ) -> EmbeddingProvider:
     if profile_id not in PROFILES:
@@ -41,8 +40,8 @@ def get_provider(
         )
     else:  # pragma: no cover - defensive
         raise KeyError(f"no provider factory for type {profile.provider_type!r}")
-    if cache_path is not None:
-        provider = CachedEmbeddingProvider(provider, EmbeddingCache(cache_path))
+    if cache_entries:
+        provider = CachedEmbeddingProvider(provider, EmbeddingCache(cache_entries))
     return provider
 
 

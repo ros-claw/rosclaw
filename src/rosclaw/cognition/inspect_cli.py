@@ -10,42 +10,27 @@ import json
 import sys
 from pathlib import Path
 
-from rosclaw.cognition.index.builder import build_index
 from rosclaw.cognition.index.query import health, robot_chain, search
 
 
 def _product_root() -> Path:
     """产品根：本文件上溯 4 级（src/rosclaw/cognition/inspect_cli.py → 根）。"""
-    return Path(__file__).resolve().parents[3]
+    package = Path(__file__).resolve().parents[1]
+    return package.parent.parent if package.parent.name == "src" else package
 
 
-def _index_path(rosclaw_home: Path | None) -> Path:
-    home = rosclaw_home or Path.home() / ".rosclaw"
-    return home / "index" / "ecosystem.db"
-
-
-def ensure_index(rosclaw_home: Path | None = None) -> Path:
-    """索引存在且新鲜则直接用；否则（缺/损坏/陈旧）重建。"""
-    index_path = _index_path(rosclaw_home)
-    h = health(index_path)
-    if h["ok"] and not h["stale"]:
-        return index_path
-    return build_index(index_path.parent, _product_root())
-
-
-def inspect_self(rosclaw_home: Path | None = None,
-                 index_path: Path | None = None) -> dict:
+def inspect_self(rosclaw_home: Path | None = None) -> dict:
     """统一自检：版本/包根/根目录/索引健康/索引摘要。"""
     from rosclaw import __version__
+    from rosclaw.firstboot.workspace import resolve_home
 
-    idx = index_path or ensure_index(rosclaw_home)
-    h = health(idx)
+    h = health(_product_root())
     return {
         "schema_version": "rosclaw.inspect_self.v1",
         "version": str(__version__),
         "product_root": str(_product_root()),
-        "package_root": str(_product_root() / "src" / "rosclaw"),
-        "rosclaw_home": str(rosclaw_home or Path.home() / ".rosclaw"),
+        "package_root": str(Path(__file__).resolve().parents[1]),
+        "rosclaw_home": str(rosclaw_home or resolve_home()),
         "index": h,
     }
 
@@ -92,12 +77,11 @@ def dispatch_inspect_argv(argv: list[str]) -> int | None:
                 print(f"  {name}: {msg}")
         return 0 if backend else 1
 
-    idx = ensure_index()
     if kind == "robot":
         if not query:
             print("用法: rosclaw inspect robot <robot_id> [--json]", file=sys.stderr)
             return 2
-        chain = robot_chain(idx, query, product_root=_product_root())
+        chain = robot_chain(_product_root(), query)
         if chain is None:
             print(f"未知机器人 {query!r}（索引无权威链）", file=sys.stderr)
             return 1
@@ -128,7 +112,7 @@ def dispatch_inspect_argv(argv: list[str]) -> int | None:
                 print(f"  {key}: {path}")
         return 0
     if kind == "capability":
-        hits = search(idx, query or kind, limit=20)
+        hits = search(_product_root(), query or kind, limit=20)
         if json_out:
             print(json.dumps({"hits": hits}, ensure_ascii=False, indent=2))
         else:

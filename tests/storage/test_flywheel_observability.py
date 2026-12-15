@@ -1,14 +1,14 @@
 """PR-DF-15: observability — db doctor flywheel checks + dashboard endpoint."""
 
 
-from rosclaw.memory.seekdb_client import SQLiteStructuredStore
+from rosclaw.memory.seekdb_client import InMemoryStructuredStore
 from rosclaw.storage.cli import _flywheel_checks
 
 
 def _make_cfg(tmp_path, **over):
     cfg = {
-        "backend": "sqlite",
-        "path": str(tmp_path / "knowledge.sqlite"),
+        "backend": "memory",
+        "path": None,
         "retrieval_enabled": False,
         "outbox_enabled": False,
         "outbox_path": str(tmp_path / "outbox.sqlite"),
@@ -19,7 +19,7 @@ def _make_cfg(tmp_path, **over):
 
 
 def test_doctor_flags_active_memory_without_evidence(tmp_path):
-    store = SQLiteStructuredStore(str(tmp_path / "knowledge.sqlite"))
+    store = InMemoryStructuredStore()
     store.connect()
     store.insert(
         "memory_items",
@@ -42,7 +42,7 @@ def test_doctor_flags_active_memory_without_evidence(tmp_path):
 
 
 def test_doctor_clean_when_evidence_present(tmp_path):
-    store = SQLiteStructuredStore(str(tmp_path / "knowledge.sqlite"))
+    store = InMemoryStructuredStore()
     store.connect()
     store.insert(
         "memory_items",
@@ -69,7 +69,7 @@ def test_doctor_clean_when_evidence_present(tmp_path):
 
 
 def test_doctor_flags_unlinked_receipts(tmp_path):
-    store = SQLiteStructuredStore(str(tmp_path / "knowledge.sqlite"))
+    store = InMemoryStructuredStore()
     store.connect()
     store.insert("execution_receipts", {"id": "rcpt_1", "action_id": "a1"})
     checks, issues = [], []
@@ -92,11 +92,10 @@ def test_doctor_survives_dead_store(tmp_path):
     _flywheel_checks(_make_cfg(tmp_path), _Dead(), checks, issues)  # must not raise
 
 
-def test_dashboard_flywheel_endpoint(tmp_path, monkeypatch):
+def test_dashboard_flywheel_endpoint(tmp_path, monkeypatch, domain_store):
     """The aggregate endpoint reports store counts without a runtime."""
     monkeypatch.setenv("ROSCLAW_HOME", str(tmp_path / ".rosclaw"))
-    monkeypatch.setenv("ROSCLAW_SEEKDB_URL", f"sqlite://{tmp_path}/.rosclaw/data/memory/knowledge.sqlite")
-    store = SQLiteStructuredStore(str(tmp_path / ".rosclaw" / "data" / "memory" / "knowledge.sqlite"))
+    store = domain_store
     store.connect()
     store.insert(
         "memory_items",

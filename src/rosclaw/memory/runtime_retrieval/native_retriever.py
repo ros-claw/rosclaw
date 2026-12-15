@@ -23,12 +23,20 @@ from __future__ import annotations
 
 import json
 import logging
+import time
+from collections.abc import Callable
 from typing import Any
 
 from rosclaw.embedding.protocol import EmbeddingProvider
 from rosclaw.memory.document import extract_exact_terms
 from rosclaw.memory.models import MemoryItem
-from rosclaw.memory.retrieval import MemoryQuery
+from rosclaw.memory.retrieval import (
+    DEFAULT_FUSION_WEIGHTS,
+    MemoryQuery,
+    lexical_overlap,
+    score_parts,
+)
+from rosclaw.memory.tokenizer import token_set
 from rosclaw.storage.versioned_collections import _exact_row_multiplier
 
 from .active_resolver import ActiveIndexDescriptor
@@ -44,29 +52,11 @@ logger = logging.getLogger("rosclaw.memory.v2.runtime_retrieval.native_retriever
 
 SCORE_SEMANTICS_HYBRID = (
     "native RRF over BM25 + manual-embedding KNN legs (rank_constant=60), "
-    "exact-entity multipliers applied post-fusion; ranks, not similarities"
+    "physical entity, evidence, recency and term overlap applied post-fusion; ranks, not similarities"
 )
 SCORE_SEMANTICS_BM25 = (
-    "native BM25 + metadata filter only (embedding provider unavailable); ranks, not similarities"
+    "native BM25 + metadata, evidence, recency and term overlap (embedding provider unavailable); ranks, not similarities"
 )
-
-
-def _hard_filters(query: MemoryQuery) -> dict[str, Any]:
-    filters: dict[str, Any] = {"status": "active"}
-    for key in (
-        "tenant_id",
-        "project_id",
-        "site_id",
-        "robot_id",
-        "body_id",
-        "task_id",
-        "skill_id",
-        "outcome",
-    ):
-        value = getattr(query, key, None)
-        if value:
-            filters[key] = value
-    return filters
 
 
 def _entity_matches(row: dict[str, Any], exact: dict[str, list[str]]) -> dict[str, bool | None]:
@@ -143,7 +133,11 @@ def _actionability_multiplier(row: dict[str, Any], policy: PurposePolicy) -> flo
 class VersionedNativeRetriever:
     """Hybrid retrieval against one ACTIVE physical collection."""
 
-    def __init__(self, store: Any, *, reranker: Any | None = None) -> None:
+    def __init__(
+        self, store: Any, *, reranker: Any | None = None,
+        read_source: Callable[[list[str]], dict[str, dict[str, Any]]] | None = None,
+    ) -> None:
+        self._read_source = read_source
         self._store = store
         self._reranker = reranker
 
@@ -158,7 +152,7 @@ class VersionedNativeRetriever:
         """Returns ``(candidates, notes)``; notes disclose mode/cross-body/reranker."""
         text = query.text or ""
         exact = extract_exact_terms(text)
-        filters = _hard_filters(query)
+        filters = {"status": "active", **query.filters()}
         limit = max(1, query.limit)
         # The intervention path scans a wider pool so recovery-bearing
         # memories reach the actionability re-ranking below even when the
@@ -199,7 +193,7 @@ class VersionedNativeRetriever:
                 )
                 notes["cross_body_retry"] = policy.cross_body  # annotate | demote
 
-        candidates = self._candidates(rows, exact, descriptor, provider, policy)
+        candidates = self._candidates(rows, exact, descriptor, provider, policy, query)
         if self._reranker is not None and candidates and text.strip():
             try:
                 documents = [c.item.document if c.item else "" for c in candidates]
@@ -218,7 +212,7 @@ class VersionedNativeRetriever:
                 # must not drop the already-retrieved candidates.
                 logger.warning("reranker failed; keeping fused order: %s", exc)
                 notes["reranker_error"] = str(exc)
-        return candidates, notes
+        return candidates[: max(0, query.limit)], notes
 
     # ------------------------------------------------------------------
 
@@ -254,26 +248,30 @@ class VersionedNativeRetriever:
         descriptor: ActiveIndexDescriptor,
         provider: EmbeddingProvider | None,
         policy: PurposePolicy,
+        query: MemoryQuery,
     ) -> list[RetrievalCandidate]:
         semantics = SCORE_SEMANTICS_HYBRID if provider is not None else SCORE_SEMANTICS_BM25
-        # Exact-entity multipliers (§6.3) and, on the intervention path, the
-        # actionability boost re-order the fused pool; original rank breaks
-        # ties so the fusion order is preserved within equal multipliers.
-        if exact or policy.purpose is RetrievalPurpose.HOW_INTERVENTION:
-            rows = sorted(
-                enumerate(rows),
-                key=lambda pair: (
-                    _exact_row_multiplier(pair[1], exact)
-                    * _actionability_multiplier(pair[1], policy),
-                    -pair[0],
-                ),
-                reverse=True,
-            )
-            ordered = [row for _, row in rows]
-        else:
-            ordered = list(rows)
+        # The index can lag a delete, supersession, or scope change. Resolve
+        # candidate IDs in one SQL batch before inspecting text or evidence.
+        if self._read_source is not None:
+            ids = list(dict.fromkeys(str(row["id"]) for row in rows))
+            current = self._read_source(ids)
+            rows = [current[key] for key in ids if key in current]
+        # Preserve native fusion order for equal domain scores.
+        tokens = token_set(query.text or "")
+        now = time.time()
+        ranked = []
+        for row in rows:
+            item = MemoryItem.from_record(row)
+            if query.accepts(item):
+                weight = _exact_row_multiplier(row, exact) * _actionability_multiplier(row, policy)
+                overlap = lexical_overlap(tokens, item.title, item.document)
+                parts = score_parts(item, query, lexical=overlap, now=now)
+                score = sum(w * parts[k] for k, w in DEFAULT_FUSION_WEIGHTS.items())
+                ranked.append((round(weight * score, 6), overlap, row, item))
+        ranked.sort(key=lambda hit: hit[:2], reverse=True)
         candidates: list[RetrievalCandidate] = []
-        for rank, row in enumerate(ordered, start=1):
+        for _, _, row, item in ranked:
             matches = _entity_matches(row, exact)
             cross_body = (
                 matches["wanted_body"] is not None
@@ -288,7 +286,7 @@ class VersionedNativeRetriever:
                     memory_type=str(row.get("memory_type") or ""),
                     vector_rank=None,
                     bm25_rank=None,
-                    fusion_rank=rank,
+                    fusion_rank=len(candidates) + 1,
                     rerank_score=None,
                     exact_entity_match=bool(matches["exact_entity_match"]),
                     body_match=matches["body_match"],
@@ -300,7 +298,7 @@ class VersionedNativeRetriever:
                     cross_body_reference=(
                         bool(cross_body) and policy.cross_body is CROSS_BODY_ANNOTATE
                     ),
-                    item=MemoryItem.from_record(row),
+                    item=item,
                 )
             )
         return candidates
