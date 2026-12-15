@@ -6,8 +6,11 @@ FailureMemory — structured failure case with root cause and recovery hint.
 
 from __future__ import annotations
 
+import hashlib
+import json
 import time
 from dataclasses import dataclass, field
+from datetime import datetime
 
 
 @dataclass
@@ -152,3 +155,43 @@ class ArtifactRef:
             "created_at": self.created_at,
             "metadata": self.metadata,
         }
+
+
+def camera_artifacts(episode_id: str | None, frame_id: str, payload: dict) -> list[ArtifactRef]:
+    """Keep frame identity separate from the camera stream and modality."""
+    refs = []
+    for kind, key in (
+        ("rgb_frame", "rgb_ref"),
+        ("depth_frame", "depth_ref"),
+        ("camera_info", "camera_info_ref"),
+        ("extrinsics", "extrinsics_ref"),
+    ):
+        uri = payload.get(key)
+        if isinstance(uri, str) and uri.strip():
+            identity = json.dumps([episode_id, frame_id, kind])
+            refs.append(
+                ArtifactRef(
+                    artifact_id="frame_" + hashlib.sha256(identity.encode()).hexdigest(),
+                    artifact_type=kind,
+                    uri=uri,
+                    episode_id=episode_id,
+                    metadata={
+                        "camera_id": payload.get("camera_id"),
+                        "event_type": "camera.rgbd_frame",
+                        "frame_id": frame_id,
+                    },
+                )
+            )
+    return refs
+
+
+def recording_time(event: dict) -> float:
+    """Use the recorded clock, leaving an unknown epoch explicit for the caller."""
+    ns = event.get("timestamp_ns")
+    if isinstance(ns, (float, int)) and not isinstance(ns, bool) and ns > 0:
+        return ns / 1e9
+    try:
+        stamp = datetime.fromisoformat(str(event.get("timestamp_utc")).replace("Z", "+00:00"))
+    except ValueError:
+        return 0.0
+    return stamp.timestamp() if stamp.tzinfo is not None else 0.0

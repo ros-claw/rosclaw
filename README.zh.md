@@ -482,6 +482,18 @@ rosclaw practice query failures --robot-id rh56 --json
 rosclaw memory query --v2 "接触失败" --robot-id rh56
 ```
 
+要让 Agent 检索已完成的录制，请使用录制的 episode ID。机器人和本体身份取自录制记录。
+
+```bash
+rosclaw memory ingest --episode-id "$episode_id" --data-root "$recording_root"
+rosclaw memory status --v2 --robot-id rh56
+rosclaw memory query --v2 "contact" --robot-id rh56
+```
+
+SeekDB 在同一笔事务中提交摘要、证据、经验和相机文件引用。原始文件保留在录制目录。
+重复导入同一份录制会返回原记忆 ID。相同 ID 下的清单、事件流或模型结果发生变化时，导入会被拒绝。
+摘要校验覆盖录制信息和文件引用，不校验引用指向的图像字节。
+
 Practice 按 episode 和 evidence ID 去重。省略 `--data-root` 时优先读取
 `ROSCLAW_PRACTICE_DATA_ROOT`，默认目录为
 `$ROSCLAW_HOME/data/practice`（通常是 `~/.rosclaw/data/practice`）。

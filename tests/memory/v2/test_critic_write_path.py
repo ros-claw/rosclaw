@@ -102,3 +102,27 @@ def test_memory_items_absent_when_store_missing():
     rt = _runtime(None)
     assert rt._memory_gate is None
     _judgment(rt.event_bus)  # must not raise
+
+
+def test_critic_update_returns_active_successor():
+    from rosclaw.memory.seekdb_client import InMemoryStructuredStore
+
+    store = InMemoryStructuredStore()
+    store.connect()
+    rt = _runtime(store)
+    args = {
+        "status": "SUCCESS",
+        "reward": 0.5,
+        "reason": "",
+        "skill_name": "pick",
+        "instruction": "pick up cup",
+        "tags": [],
+    }
+    first = rt._store_critic_memory_item(episode_id="a", **args)
+    second = rt._store_critic_memory_item(episode_id="b", **args)
+    assert first and second and second != first
+    assert rt._memory_repository.get(first).status == "superseded"
+    assert rt._memory_repository.get(second).status == "active"
+    evidence = rt._memory_repository.evidence_for(second)
+    assert {row.source_event_id for row in evidence} == {"critic_result:a", "critic_result:b"}
+    assert all(row.evidence_type == "critic_result" for row in evidence)

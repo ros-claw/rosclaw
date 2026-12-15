@@ -128,3 +128,16 @@ def test_near_duplicate_is_merge(gate: MemoryWriteGate, repo: MemoryRepository) 
 def test_novel_candidate_is_store(gate: MemoryWriteGate) -> None:
     decision = gate.evaluate(_candidate(title="a brand new observation"))
     assert decision.decision == GateDecision.STORE.value
+
+
+def test_identical_title_on_another_body_is_not_a_merge(repo, gate):
+    repo.store(_candidate(body_id="left"))
+    assert gate.evaluate(_candidate(body_id="right")).decision == "STORE"
+
+
+def test_new_artifact_with_same_events_is_new_evidence(repo, gate):
+    first = _candidate()
+    repo.store(first)
+    result = gate.evaluate(_candidate(artifact_refs=["artifact://episode.mcap"]))
+    assert result.decision == GateDecision.UPDATE
+    assert result.target_memory_id == first.memory_id

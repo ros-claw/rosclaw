@@ -137,6 +137,11 @@ class MemoryItem:
     status: str = MemoryStatus.ACTIVE.value
     pinned: bool = False
 
+    def same_scope(self, other: MemoryItem) -> bool:
+        return all(getattr(self, key) == getattr(other, key) for key in (
+            "tenant_id", "project_id", "site_id", "robot_id", "body_id", "memory_type",
+        ))
+
     def compute_content_hash(self) -> str:
         """Tenant-scoped semantic identity for idempotent distillation."""
         return _content_hash(

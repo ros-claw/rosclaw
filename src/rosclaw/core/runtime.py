@@ -1413,10 +1413,7 @@ class Runtime(LifecycleMixin):
     ) -> str | None:
         """Write one critic judgment as an evidence-backed MemoryItem (PR-DF-05 §14).
 
-        The WriteGate decides STORE/MERGE/UPDATE/IGNORE/QUARANTINE exactly as
-        the session distiller's candidates; application mirrors
-        ``distill_events``.  Idempotent: repository content-hash dedup makes
-        a repeated judgment a no-op.  Returns the memory_id or None.
+        Use the same decision and persisted identity as the session distiller.
         """
         if self._memory_gate is None or self._memory_repository is None:
             return None
@@ -1451,18 +1448,7 @@ class Runtime(LifecycleMixin):
                 },
             )
             decision = self._memory_gate.evaluate(item)
-            if decision.decision == "STORE":
-                return self._memory_repository.store(item)
-            if decision.decision == "MERGE" and decision.target_memory_id:
-                self._memory_repository.merge_into(decision.target_memory_id, item)
-                return decision.target_memory_id
-            if decision.decision == "UPDATE" and decision.target_memory_id:
-                self._memory_repository.supersede(decision.target_memory_id, item)
-                return decision.target_memory_id
-            if decision.decision == "QUARANTINE":
-                item.status = "quarantined"
-                return self._memory_repository.store(item)
-            return None  # IGNORE
+            return self._memory_repository.apply_decision(item, decision)
         except Exception as exc:  # noqa: BLE001 — memory write never breaks the loop
             logger.info("Critic MemoryItem write failed (non-fatal): %s", exc)
             return None

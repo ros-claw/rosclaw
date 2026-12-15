@@ -50,6 +50,12 @@ def test_memory_ingest_consumes_practice_v2_episode(tmp_path, capsys):
     assert metadata["episode"]["practice_id"] == "practice_rh56_minimal_loop"
     assert metadata["episode"]["robot_id"] == "rh56"
     assert len(metadata["events"]) == 9
+    assert all("payload" not in event for event in metadata["events"])
+    item = client.query("memory_items")[0]
+    assert item["body_id"] == "body_rh56_left"
+    assert item["event_time"] == 1783468800.8
+    assert item["event_time"] == experiences[0]["timestamp"]
+    assert item["episode_id"] == EPISODE_ID
 
 
 def test_know_compile_consumes_practice_v2_episode(tmp_path, capsys):

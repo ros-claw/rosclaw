@@ -584,6 +584,21 @@ rosclaw practice query failures --robot-id rh56 --json
 rosclaw memory query --v2 "contact failure" --robot-id rh56
 ```
 
+To make a completed recording searchable by an agent, use its episode ID.
+The recording supplies the robot and body identity.
+
+```bash
+rosclaw memory ingest --episode-id "$episode_id" --data-root "$recording_root"
+rosclaw memory status --v2 --robot-id rh56
+rosclaw memory query --v2 "contact" --robot-id rh56
+```
+
+SeekDB commits the summary, evidence, experience and camera references together.
+The original files stay in the recording directory. Repeating the same import
+returns the original memory ID. A changed manifest, event stream or provider
+result under that ID is rejected. The digest covers the recording metadata
+and references. It does not verify the bytes of linked images.
+
 Practice ingestion deduplicates by episode and evidence IDs. Without
 `--data-root`, input comes from `ROSCLAW_PRACTICE_DATA_ROOT` or
 `$ROSCLAW_HOME/data/practice` (default `~/.rosclaw/data/practice`).

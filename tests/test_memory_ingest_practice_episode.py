@@ -6,32 +6,12 @@ import json
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
+
 from rosclaw.cli import cmd_memory_ingest
 from rosclaw.memory.interface import MemoryInterface
 from rosclaw.memory.seekdb_client import InMemoryKnowledgeStore
-
-
-class _SpyMemoryInterface:
-    """Capture ingest calls for CLI tests without touching real storage."""
-
-    def __init__(self, robot_id: str, *args, **kwargs):
-        self.robot_id = robot_id
-        self.calls = []
-
-    def _do_initialize(self):
-        pass
-
-    def _do_stop(self):
-        pass
-
-    def ingest_episode(self, episode_id: str, data_root: str | None = None) -> dict:
-        self.calls.append({"episode_id": episode_id, "data_root": data_root})
-        return {
-            "status": "success",
-            "experience_id": "exp-123",
-            "event_count": 3,
-            "outcome": "success",
-        }
+from rosclaw.storage.factory import StoreConfigurationError, StoreFactory
 
 
 def _make_episode(data_root: Path, episode_id: str) -> Path:
@@ -130,15 +110,102 @@ class TestMemoryIngestPracticeEpisode:
         data_root = tmp_path / "practice"
         _make_episode(data_root, episode_id)
 
-        spy = _SpyMemoryInterface("cli")
-        monkeypatch.setattr("rosclaw.memory.interface.MemoryInterface", lambda _rid, **kwargs: spy)
+        client = InMemoryKnowledgeStore()
+        url = "seekdb://tester@127.0.0.1:2881/robot"
+        monkeypatch.setenv("ROSCLAW_HOME", str(tmp_path / "home"))
+        monkeypatch.setenv("ROSCLAW_SEEKDB_URL", url)
 
-        args = SimpleNamespace(
-            episode_id=episode_id,
-            seekdb_path=str(tmp_path / "fixture.sqlite"),
-            data_root=str(data_root),
-        )
+        def open_store(**config):
+            assert config == {"backend": "mysql", "url": url, "path": None}
+            return client
+
+        monkeypatch.setattr(StoreFactory, "create_structured_store", open_store)
+        args = SimpleNamespace(episode_id=episode_id, data_root=str(data_root))
         assert cmd_memory_ingest(args) == 0
-        assert len(spy.calls) == 1
-        assert spy.calls[0]["episode_id"] == episode_id
-        assert spy.calls[0]["data_root"] == str(data_root)
+        assert client.query("experience_graph")[0]["robot_id"] == "d405_lab_01"
+        assert client.query("memory_items")[0]["episode_id"] == episode_id
+        assert client.count("memory_evidence") == 2
+        args.seekdb_path = str(tmp_path / "fixture.sqlite")
+        with pytest.raises(StoreConfigurationError, match="Legacy SQLite"):
+            cmd_memory_ingest(args)
+        assert not Path(args.seekdb_path).exists()
+
+
+def test_frames_survive_retry_and_changed_source_is_rejected(tmp_path):
+    session = _make_episode(tmp_path, "ep")
+    events = session / "raw/events.jsonl"
+    frame = {
+        "event_type": "rgbd_frame",
+        "payload": {
+            "rgb_ref": "rgb2.png",
+            "depth_ref": "depth.png",
+            "camera_info_ref": "camera.json",
+            "extrinsics_ref": "pose.json",
+        },
+    }
+    events.write_text(events.read_text() + "\n" + json.dumps(frame))
+    raw = events.read_bytes()
+    client = InMemoryKnowledgeStore()
+    mem = MemoryInterface("d405_lab_01", seekdb_client=client)
+    mem._do_initialize()
+    first = mem.ingest_episode("ep", tmp_path)
+    original = mem.get_experience("ep")
+    assert first["status"] == "success"
+    assert mem.ingest_episode("ep", tmp_path)["replayed"]
+    assert events.read_bytes() == raw
+    assert len(client.query("artifacts")) == 5
+    assert client.count("memory_evidence") == 6
+    assert client.count("memory_items") == 1
+    assert mem.get_experience("ep") == original
+    events.write_bytes(raw.replace(b"rgb2", b"rgb3"))
+    assert mem.ingest_episode("ep", tmp_path)["status"] == "error"
+    assert mem.get_experience("ep") == original
+    assert not client.query("artifacts", {"uri": "rgb3.png"})
+
+
+def test_robot_cannot_read_delete_or_claim_another_recording(tmp_path):
+    _make_episode(tmp_path, "ep")
+    client = InMemoryKnowledgeStore()
+    owner = MemoryInterface("d405_lab_01", seekdb_client=client)
+    owner._do_initialize()
+    other = MemoryInterface("other", seekdb_client=client)
+    assert owner.ingest_episode("ep", tmp_path)["status"] == "success"
+    assert other.ingest_episode("ep", tmp_path)["status"] == "error"
+    assert not other.get_experience("ep")
+    assert not other.get_statistics()["total_experiences"]
+    assert not other.delete_experience("ep")
+    assert owner.get_experience("ep")
+
+
+@pytest.mark.parametrize(
+    "source", ["missing_robot", "wrong_episode", "mixed_events", "bad_provider"]
+)
+def test_invalid_recording_does_not_write_partial_rows(tmp_path, source):
+    session = _make_episode(tmp_path, "ep")
+    manifest = session / "episode.json"
+    episode = json.loads(manifest.read_text())
+    if source == "missing_robot":
+        del episode["robot_id"]
+    elif source == "wrong_episode":
+        episode["episode_id"] = "another"
+    elif source == "mixed_events":
+        with (session / "raw/events.jsonl").open("a") as stream:
+            stream.write('\n{"robot_id":"another"}')
+    else:
+        (session / "provider/provider_result.json").write_text("{")
+    manifest.write_text(json.dumps(episode))
+    mem = MemoryInterface.in_memory("d405_lab_01")
+    mem._do_initialize()
+    assert mem.ingest_episode("ep", tmp_path)["status"] == "error"
+    for table in ("memory_items", "memory_evidence", "experience_graph", "artifacts"):
+        assert mem.seekdb_client.count(table) == 0
+
+
+def test_existing_experience_id_blocks_import_without_overwriting(tmp_path):
+    _make_episode(tmp_path, "ep")
+    mem = MemoryInterface.in_memory("d405_lab_01")
+    mem._do_initialize()
+    mem.store_experience("ep", "praxis", "preserve")
+    assert mem.ingest_episode("ep", tmp_path)["status"] == "error"
+    assert mem.get_experience("ep")["instruction"] == "preserve"
+    assert mem.seekdb_client.count("memory_items") == 0

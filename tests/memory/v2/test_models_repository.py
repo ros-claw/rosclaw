@@ -199,3 +199,39 @@ def test_migrate_experience_graph_idempotent(repo: MemoryRepository) -> None:
     failures = repo.query({"memory_type": "failure"})
     assert len(failures) == 1
     assert failures[0].evidence_refs == ["exp_0"]
+
+
+def test_retry_does_not_multiply_evidence(repo):
+    item = _item("skill", artifact_refs=["a.mcap"])
+    repo.store(item)
+    repo.store(item)
+    for _ in range(2):
+        assert repo.merge_into(item.memory_id, _item("skill", evidence_refs=["extra"]))
+    assert len(repo.evidence_for(item.memory_id)) == 3
+
+
+@pytest.mark.parametrize("field", ["body_id", "robot_id", "tenant_id", "project_id", "site_id"])
+def test_memory_writes_cannot_cross_scope(repo, field):
+    old = _item("body", body_id="left")
+    repo.store(old)
+    other = _item("body", **{**{"body_id": "left"}, field: "other"})
+    with pytest.raises(ValueError, match="scope"):
+        repo.merge_into(old.memory_id, other)
+    with pytest.raises(ValueError, match="scope"):
+        repo.supersede(old.memory_id, other)
+    other.memory_id = old.memory_id
+    with pytest.raises(ValueError, match="scope"):
+        repo.store(other)
+    assert repo.get(old.memory_id).status == MemoryStatus.ACTIVE.value
+
+
+def test_evidence_id_cannot_be_reassigned_and_old_row_survives(repo):
+    first = _item("failure")
+    evidence = MemoryEvidence(first.memory_id, "human_feedback", source_event_id="evt_1")
+    repo.store(first, [evidence])
+    other = _item("failure", robot_id="another")
+    with pytest.raises(ValueError, match="evidence identity conflict"):
+        repo.store(other, [evidence])
+    assert repo.get(other.memory_id) is None
+    assert repo.trace(first.memory_id)["evidence_count"] == 1
+    assert repo.evidence_for(first.memory_id)[0].evidence_id == evidence.evidence_id

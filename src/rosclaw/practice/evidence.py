@@ -123,10 +123,9 @@ def _load_from_paths(
     events = _read_jsonl_objects(events_path, errors, label="events.jsonl")
     provider = None
     if provider_path.exists():
-        provider_errors: list[str] = []
         provider = _read_json_object(
             provider_path,
-            provider_errors,
+            errors,
             label="provider_result.json",
         )
 
@@ -215,10 +214,8 @@ def _find_practice_for_episode(
     catalog: PracticeCatalog,
     episode_id: str,
 ) -> dict[str, Any] | None:
-    for row in catalog.list_practices(limit=10_000):
-        if row.get("episode_id") == episode_id:
-            return row
-    return None
+    matches = catalog.list_practices(episode_id=episode_id, limit=2)
+    return matches[0] if len(matches) == 1 else None
 
 
 def _merge_catalog_fields(

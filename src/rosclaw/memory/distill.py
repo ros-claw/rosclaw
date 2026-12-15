@@ -27,6 +27,7 @@ from typing import Any
 from rosclaw.memory.gate import MemoryWriteGate
 from rosclaw.memory.models import MemoryItem, MemoryType
 from rosclaw.memory.repository import MemoryRepository
+from rosclaw.memory.types import recording_time
 
 logger = logging.getLogger("rosclaw.memory.v2.distill")
 
@@ -93,10 +94,7 @@ def load_session_events(session_dir: str | Path) -> tuple[SessionContext, list[d
 
 def _event_time(event: dict[str, Any]) -> float:
     """Evidence time of an event in epoch seconds (fallback: now)."""
-    ts_ns = event.get("timestamp_ns")
-    if isinstance(ts_ns, (int, float)) and ts_ns > 0:
-        return ts_ns / 1_000_000_000.0
-    return time.time()
+    return recording_time(event) or time.time()
 
 
 def _gesture_failed(payload: dict[str, Any]) -> bool:
@@ -439,10 +437,25 @@ def distill_events(
     Idempotent: re-distilling the same session produces the same content
     hashes, which dedup at the gate (IGNORE/UPDATE) and repository layers.
     """
-    result = DistillResult(practice_id=context.practice_id)
-    candidates = build_candidates(context, events)
-    result.candidates = len(candidates)
+    return write_candidates(
+        context.practice_id, build_candidates(context, events), gate=gate, repository=repository
+    )
+
+
+def write_candidates(
+    practice_id: str,
+    candidates: list[MemoryItem],
+    *,
+    gate: MemoryWriteGate,
+    repository: MemoryRepository,
+) -> DistillResult:
+    """Apply the same evidence, gate and persistence rules for CLI and background runs."""
+    result = DistillResult(practice_id=practice_id, candidates=len(candidates))
     for candidate in candidates:
+        if not candidate.evidence_refs and not candidate.artifact_refs:
+            session_ref = candidate.metadata.get("session_evidence_ref")
+            if session_ref:
+                candidate.evidence_refs = [session_ref]
         decision = gate.evaluate(candidate)
         result.decisions.append(
             {
@@ -452,19 +465,19 @@ def distill_events(
                 "reason": decision.reason,
             }
         )
-        if decision.decision == "STORE":
-            result.stored.append(repository.store(candidate))
-        elif decision.decision == "MERGE" and decision.target_memory_id:
-            if repository.merge_into(decision.target_memory_id, candidate):
-                result.merged.append(decision.target_memory_id)
-        elif decision.decision == "UPDATE" and decision.target_memory_id:
-            result.updated.append(repository.supersede(decision.target_memory_id, candidate))
-        elif decision.decision == "QUARANTINE":
-            result.quarantined += 1
-            candidate.status = "quarantined"
-            repository.store(candidate)
-        else:
+        memory_id = repository.apply_decision(candidate, decision)
+        if memory_id is None:
             result.ignored += 1
+            continue
+        result.decisions[-1]["memory_id"] = memory_id
+        if decision.decision == "STORE":
+            result.stored.append(memory_id)
+        elif decision.decision == "MERGE":
+            result.merged.append(memory_id)
+        elif decision.decision == "UPDATE":
+            result.updated.append(memory_id)
+        else:
+            result.quarantined += 1
     return result
 
 

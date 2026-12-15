@@ -24,6 +24,7 @@ from typing import Any
 
 from rosclaw.memory.document import MultilingualMemoryDocumentBuilder
 from rosclaw.memory.models import MemoryItem, MemoryType
+from rosclaw.memory.types import recording_time as _event_time
 
 from .base import TaskDistillationAdapter
 
@@ -525,16 +526,3 @@ def _body_for_hand(context: Any, hand: str | None) -> str | None:
     if hand == "right":
         return "rh56_right_01"
     return context.body_id
-
-
-def _event_time(event: dict[str, Any]) -> float:
-    ns = event.get("timestamp_ns")
-    if isinstance(ns, (int, float)) and ns:
-        return float(ns) / 1e9
-    raw = event.get("timestamp_utc") or ""
-    try:
-        from datetime import datetime
-
-        return datetime.fromisoformat(str(raw).replace("Z", "+00:00")).timestamp()
-    except (ValueError, TypeError):
-        return 0.0

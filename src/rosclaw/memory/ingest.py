@@ -1,0 +1,129 @@
+"""Prepare a traceable episode summary without copying raw sensor or model payloads."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from typing import Any
+
+from rosclaw.memory.gate import MemoryWriteGate
+from rosclaw.memory.models import GateDecision, MemoryItem
+from rosclaw.memory.types import camera_artifacts, recording_time
+from rosclaw.practice.evidence import PracticeEpisodeEvidence
+
+
+def prepare_episode(
+    evidence: PracticeEpisodeEvidence,
+    robot_id: str,
+) -> tuple[MemoryItem, dict[str, Any], list[dict]]:
+    if not evidence.found:
+        raise ValueError(evidence.reason or "session not found")
+    if evidence.errors:
+        raise ValueError(evidence.errors[0])
+    episode = evidence.episode
+    episode_id = episode.get("episode_id")
+    if not isinstance(episode_id, str) or not episode_id.strip():
+        raise ValueError("missing episode_id")
+    if not robot_id.strip() or episode.get("robot_id") != robot_id:
+        raise ValueError("recording robot_id mismatch")
+    if evidence.query_episode_id not in (episode_id, episode.get("practice_id")):
+        raise ValueError("episode_id does not match the requested recording")
+    for source in (evidence.practice, evidence.session):
+        if source and any(
+            source.get(k) and source[k] != episode.get(k)
+            for k in ("robot_id", "body_id", "episode_id")
+        ):
+            raise ValueError("recording identity conflicts with the practice catalog")
+
+    task = episode.get("task") or {}
+    label = task.get("skill_id") or task.get("task_name") or task.get("task_id") or "unknown"
+    title = f"Practice episode {episode_id}: {label}"
+    status = episode.get("status")
+    outcome = str(
+        episode.get("outcome")
+        or (status.get("outcome") if isinstance(status, dict) else status)
+        or "unknown"
+    ).lower()
+    digest = hashlib.sha256(
+        json.dumps(
+            [episode, evidence.events, evidence.provider],
+            sort_keys=True,
+            allow_nan=False,
+        ).encode()
+    ).hexdigest()
+    artifacts = []
+    events = []
+    event_time = 0.0
+    for index, event in enumerate(evidence.events):
+        if any(
+            event.get(k) and episode.get(k) and event[k] != episode[k]
+            for k in ("episode_id", "robot_id", "body_id")
+        ):
+            raise ValueError("event identity conflicts with the recording")
+        event_time = recording_time(event) or event_time
+        payload = event.get("payload")
+        if isinstance(payload, dict):
+            for ref in camera_artifacts(episode_id, str(index), payload):
+                artifacts.append(ref.to_seekdb_record())
+        events.append(
+            {k: event[k] for k in ("event_id", "event_type", "timestamp_utc") if k in event}
+        )
+
+    tags = ["practice", str(episode.get("robot_type") or "unknown"), robot_id]
+    if task.get("skill_id"):
+        tags.append(str(task["skill_id"]))
+    item = MemoryItem(
+        memory_id="mem_episode_" + hashlib.sha256(episode_id.encode()).hexdigest(),
+        memory_type="episodic",
+        event_time=event_time,
+        robot_id=robot_id,
+        body_id=episode.get("body_id"),
+        tenant_id=episode.get("tenant_id"),
+        project_id=episode.get("project_id"),
+        site_id=episode.get("site_id"),
+        episode_id=episode_id,
+        practice_id=episode.get("practice_id"),
+        session_id=episode.get("session_id"),
+        task_id=task.get("task_id"),
+        task_name=task.get("task_name"),
+        skill_id=task.get("skill_id"),
+        title=title,
+        document=f"{title}. Outcome {outcome}. {len(events)} events.",
+        outcome=outcome,
+        tags=tags,
+        evidence_refs=[episode_id],
+        artifact_refs=list(dict.fromkeys(row["uri"] for row in artifacts)),
+        metadata={"recording_sha256": digest, "event_count": len(events)},
+    )
+    decision = MemoryWriteGate().evaluate(item)
+    if decision.decision != GateDecision.STORE:
+        raise ValueError(decision.reason)
+
+    duration = episode.get("duration_ms")
+    experience = {
+        "id": episode_id,
+        "event_type": "practice_episode",
+        "robot_id": robot_id,
+        "timestamp": item.event_time,
+        "instruction": title,
+        "outcome": outcome,
+        "tags": tags,
+        "duration_sec": duration / 1000 if isinstance(duration, (int, float)) else 0.0,
+        "metadata": {
+            "episode": {
+                key: episode[key]
+                for key in (
+                    "robot_id",
+                    "robot_type",
+                    "body_id",
+                    "episode_id",
+                    "practice_id",
+                    "session_id",
+                )
+                if key in episode
+            },
+            "events": events,
+            "memory_id": item.memory_id,
+        },
+    }
+    return item, experience, artifacts

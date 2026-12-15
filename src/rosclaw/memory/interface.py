@@ -15,14 +15,18 @@ Sprint 5 of DESIGN_SPRINT3_5.
 import logging
 import threading
 import time
+import uuid
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Final
+from typing import TYPE_CHECKING, Any, Final
 
 from rosclaw.core.event_bus import Event, EventBus
 from rosclaw.core.lifecycle import LifecycleMixin
 from rosclaw.memory.seekdb_client import InMemoryStructuredStore, SeekDBSQLStore, StructuredStore
 from rosclaw.memory.types import ArtifactRef, FailureMemory, PraxisEvent
+
+if TYPE_CHECKING:
+    from rosclaw.practice.evidence import PracticeEpisodeEvidence
 
 # ADR-0010 compat (PR-DF-01): keep the pre-rename module attribute
 SeekDBClient = StructuredStore
@@ -102,7 +106,7 @@ def workspace_memory(robot_id: str, args: Any = None):
     )
     memory = MemoryInterface(robot_id, seekdb_client=client)
     try:
-        memory._do_initialize()
+        memory._do_initialize(open_index=True)
         yield memory
     finally:
         memory._do_stop()
@@ -214,6 +218,7 @@ class MemoryInterface(LifecycleMixin):
         item = candidate.item
         return {
             "id": candidate.memory_id,
+            "event_type": item.memory_type if item else "unknown",
             "instruction": item.title if item else "",
             "error_details": item.document if item else "",
             "outcome": item.outcome if item else None,
@@ -256,13 +261,13 @@ class MemoryInterface(LifecycleMixin):
                 except Exception as exc:
                     logger.debug("Preload failed: %s", exc)
 
-    def _do_initialize(self) -> None:
+    def _do_initialize(self, *, open_index: bool = False) -> None:
         self._client.connect()
         if self._retrieval_facade is None and isinstance(self._client, SeekDBSQLStore):
             from rosclaw.memory.runtime_retrieval import build_retrieval_facade
             from rosclaw.storage.factory import open_query_index
 
-            if self._uses_workspace:
+            if self._uses_workspace or open_index:
                 open_query_index(self._client)
             self._retrieval_facade = build_retrieval_facade(
                 native_store=self._client.retrieval, source_store=self._client
@@ -480,7 +485,7 @@ class MemoryInterface(LifecycleMixin):
     ) -> str:
         """Store a new experience in SeekDB."""
         record = {
-            "id": event_id,
+            "id": event_id or str(uuid.uuid4()),
             "event_type": event_type,
             "robot_id": self._robot_id,
             "timestamp": time.time(),
@@ -494,7 +499,13 @@ class MemoryInterface(LifecycleMixin):
             "metadata": metadata or {},
         }
 
-        record_id = self._client.insert("experience_graph", record)
+        from rosclaw.memory.repository import MemoryRepository
+
+        record_id = MemoryRepository(self._client).store_experience(record)
+        self._experience_committed(record_id, event_type)
+        return record_id
+
+    def _experience_committed(self, record_id: str, event_type: str) -> None:
         self._invalidate_search_cache()
 
         if self.event_bus is not None:
@@ -521,8 +532,6 @@ class MemoryInterface(LifecycleMixin):
         self._insert_count = getattr(self, "_insert_count", 0) + 1
         if self._insert_count % 100 == 0:
             self.enforce_capacity()
-
-        return record_id
 
     @staticmethod
     def _tokenize(text: str) -> list[str]:
@@ -851,17 +860,18 @@ class MemoryInterface(LifecycleMixin):
         """Retrieve a single experience by ID."""
         results = self._client.query(
             "experience_graph",
-            filters={"id": experience_id},
+            filters={"id": experience_id, "robot_id": self._robot_id},
             limit=1,
         )
         return results[0] if results else None
 
     def get_statistics(self) -> dict:
         """Get experience statistics."""
-        total = self._client.count("experience_graph")
-        successes = self._client.count("experience_graph", {"outcome": "success"})
-        failures = self._client.count("experience_graph", {"outcome": "failure"})
-        emergencies = self._client.count("experience_graph", {"outcome": "emergency"})
+        scope = {"robot_id": self._robot_id}
+        total = self._client.count("experience_graph", scope)
+        successes = self._client.count("experience_graph", {**scope, "outcome": "success"})
+        failures = self._client.count("experience_graph", {**scope, "outcome": "failure"})
+        emergencies = self._client.count("experience_graph", {**scope, "outcome": "emergency"})
 
         return {
             "total_experiences": total,
@@ -902,7 +912,9 @@ class MemoryInterface(LifecycleMixin):
 
     def delete_experience(self, experience_id: str) -> bool:
         """Delete a single experience by ID."""
-        result = self._client.delete("experience_graph", experience_id)
+        result = bool(self._client.delete_where(
+            "experience_graph", {"id": experience_id, "robot_id": self._robot_id}
+        ))
         if result:
             self._invalidate_search_cache()
         return result
@@ -1125,70 +1137,31 @@ class MemoryInterface(LifecycleMixin):
         """
         from rosclaw.practice.evidence import load_episode_evidence
 
-        evidence = load_episode_evidence(episode_id, data_root)
-        if not evidence.found:
-            return {"status": "error", "reason": evidence.reason or "session not found"}
-        if evidence.errors:
-            return {"status": "error", "reason": evidence.errors[0]}
+        return self.ingest_evidence(load_episode_evidence(episode_id, data_root))
 
-        episode = evidence.episode
-        events = evidence.events
-        provider_data = evidence.provider
+    def ingest_evidence(self, evidence: "PracticeEpisodeEvidence") -> dict[str, Any]:
+        """Validate the recording once and publish events only after SQL commit."""
+        from rosclaw.memory.ingest import prepare_episode
+        from rosclaw.memory.repository import MemoryRepository
 
-        task = episode.get("task", {}) or {}
-        task_label = (
-            task.get("skill_id") or task.get("task_name") or task.get("task_id") or "unknown"
-        )
-        instruction = f"Practice episode {episode_id}: {task_label}"
-        outcome = str(
-            episode.get("outcome", episode.get("status", {}).get("outcome", "unknown"))
-        ).lower()
-        duration_ms = episode.get("duration_ms", 0)
-        duration_sec = duration_ms / 1000.0 if isinstance(duration_ms, (int, float)) else 0.0
-
-        robot_type = str(episode.get("robot_type") or "unknown")
-        robot_id = str(episode.get("robot_id") or "unknown")
-        tags = ["practice", robot_type, robot_id]
-        if task.get("skill_id"):
-            tags.append(str(task["skill_id"]))
-
-        record_id = self.store_experience(
-            event_id=episode_id,
-            event_type="practice_episode",
-            instruction=instruction,
-            outcome=outcome,
-            duration_sec=duration_sec,
-            tags=tags,
-            metadata={
-                "episode": episode,
-                "events": events,
-                "provider": provider_data,
-            },
-        )
-
-        # Index the RGB frame artifact for retrieval.
-        for ev in events:
-            payload = ev.get("payload", {})
-            rgb_ref = payload.get("rgb_ref")
-            if rgb_ref:
-                artifact_id = f"{episode_id}_{ev.get('event_type', 'frame')}"
-                self._client.insert(
-                    "artifacts",
-                    {
-                        "id": artifact_id,
-                        "episode_id": episode_id,
-                        "artifact_type": "rgb_frame",
-                        "uri": str(rgb_ref),
-                        "created_at": time.time(),
-                        "metadata": ev,
-                    },
-                )
-
+        try:
+            item, experience, artifacts = prepare_episode(evidence, self._robot_id)
+            created = MemoryRepository.with_index(self._client).store_episode(
+                item, experience, artifacts
+            )
+        except ValueError as exc:
+            return {"status": "error", "reason": str(exc)}
+        if created:
+            self._experience_committed(experience["id"], "practice_episode")
         return {
             "status": "success",
-            "experience_id": record_id,
-            "event_count": len(events),
-            "outcome": outcome,
+            "experience_id": experience["id"],
+            "memory_id": item.memory_id,
+            "robot_id": self._robot_id,
+            "replayed": not created,
+            "event_count": len(evidence.events),
+            "artifact_count": len(artifacts),
+            "outcome": item.outcome,
         }
 
     def retrieve_similar_episode(

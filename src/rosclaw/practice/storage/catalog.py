@@ -460,6 +460,7 @@ class PracticeCatalog:
         summary_json TEXT
     );
 
+    CREATE INDEX IF NOT EXISTS idx_practices_episode ON practices(episode_id);
     CREATE INDEX IF NOT EXISTS idx_practices_robot ON practices(robot_id);
     CREATE INDEX IF NOT EXISTS idx_practices_task ON practices(task_id);
     CREATE INDEX IF NOT EXISTS idx_practices_outcome ON practices(outcome);
@@ -840,9 +841,14 @@ class PracticeCatalog:
         task_id: str | None = None,
         outcome: str | None = None,
         limit: int = 100,
+        *,
+        episode_id: str | None = None,
     ) -> list[dict[str, Any]]:
         where: list[str] = []
         params: list[Any] = []
+        if episode_id is not None:
+            where.append("episode_id = ?")
+            params.append(episode_id)
         if robot_id:
             where.append("robot_id = ?")
             params.append(robot_id)

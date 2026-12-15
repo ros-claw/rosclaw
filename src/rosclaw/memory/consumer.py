@@ -18,7 +18,7 @@ from typing import Any
 
 from rosclaw.memory.interface import MemoryInterface
 from rosclaw.memory.seekdb_client import StructuredStore
-from rosclaw.memory.types import ArtifactRef, FailureMemory, PraxisEvent
+from rosclaw.memory.types import FailureMemory, PraxisEvent, camera_artifacts
 from rosclaw.runtime.component import RuntimeConsumer
 from rosclaw.runtime.event import RuntimeEvent
 
@@ -98,28 +98,8 @@ class MemoryConsumer(RuntimeConsumer):
     def _handle_camera_frame(self, event: RuntimeEvent) -> None:
         payload = event.payload or {}
         episode_id = self._episode_id(event)
-        refs = {
-            "rgb_frame": payload.get("rgb_ref"),
-            "depth_frame": payload.get("depth_ref"),
-            "camera_info": payload.get("camera_info_ref"),
-            "extrinsics": payload.get("extrinsics_ref"),
-        }
-        for artifact_type, uri in refs.items():
-            if not isinstance(uri, str) or not uri:
-                continue
-            artifact_id = f"{episode_id or 'no_ep'}_{event.id}_{artifact_type}"
-            self._memory.store_artifact(
-                ArtifactRef(
-                    artifact_id=artifact_id,
-                    artifact_type=artifact_type,
-                    uri=uri,
-                    episode_id=episode_id,
-                    metadata={
-                        "camera_id": payload.get("camera_id"),
-                        "event_type": "camera.rgbd_frame",
-                    },
-                )
-            )
+        for artifact in camera_artifacts(episode_id, event.id, payload):
+            self._memory.store_artifact(artifact)
         self._write_praxis_event(event, episode_id=episode_id)
 
     def _handle_provider_result(self, event: RuntimeEvent) -> None:

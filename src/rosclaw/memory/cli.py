@@ -38,13 +38,7 @@ def _open_stack(args: argparse.Namespace):
     """Use SeekDB SQL unless the caller explicitly selected a different store."""
     client, meta = open_memory_store(args)
     try:
-        native = retrieval_store(client)
-        projection = None
-        if native is not None:
-            from rosclaw.storage.versioned_projection import ActiveProjection
-
-            projection = ActiveProjection(native, source_store=client if native is not client else None)
-        repo = MemoryRepository(client, projection=projection)
+        repo = MemoryRepository.with_index(client)
     except Exception:
         _close(client)
         raise
@@ -108,11 +102,16 @@ def _emit(payload: Any, **json_kwargs: Any) -> None:
 def cmd_memory_v2_status(args: argparse.Namespace) -> int:
     client, repo, meta = _open_stack(args)
     try:
-        by_type: dict[str, int] = {}
-        for row in client.query("memory_items", limit=10000):
-            if row.get("status", "active") == "active":
-                memory_type = row.get("memory_type", "?")
-                by_type[memory_type] = by_type.get(memory_type, 0) + 1
+        robot_id = getattr(args, "robot_id", None)
+        scope = {"robot_id": robot_id} if robot_id else {}
+        if isinstance(client, SeekDBSQLStore):
+            by_type = client.active_memory_counts(robot_id)
+        else:
+            by_type = {}
+            for row in client.query("memory_items", filters=scope, limit=10000):
+                if row.get("status", "active") == "active":
+                    memory_type = row.get("memory_type", "?")
+                    by_type[memory_type] = by_type.get(memory_type, 0) + 1
         if isinstance(client, SeekDBSQLStore) and client.retrieval is not None:
             from rosclaw.storage.versioned_collections import VersionedCollectionManager
 
@@ -130,7 +129,7 @@ def cmd_memory_v2_status(args: argparse.Namespace) -> int:
             "store_path": meta["store_path"],
             "total_active": sum(by_type.values()),
             "by_type": by_type,
-            "legacy_experience_graph": client.count("experience_graph"),
+            "legacy_experience_graph": client.count("experience_graph", scope),
             "index": index_info,
         }
     finally:
@@ -659,6 +658,7 @@ def extend_legacy_memory_parsers(
     """Add ``--v2`` routing flags to the legacy memory subcommands."""
     status_parser.add_argument("--v2", action="store_true", help="Use Memory 2.0 status")
     status_parser.add_argument("--v2-path", default=None)
+    status_parser.add_argument("--robot-id", default=None)
     _add_backend_arguments(status_parser)
     status_parser.set_defaults(v2_handler=cmd_memory_v2_status)
 

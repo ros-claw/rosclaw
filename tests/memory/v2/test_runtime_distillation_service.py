@@ -75,7 +75,9 @@ def test_t1_normal_session_distills_to_memory(tmp_path):
     assert store.count("memory_items", {}) >= 1
     # every ACTIVE memory has evidence rows (§5.4 evidence-backed)
     for item in store.query("memory_items", {"status": "active"}):
-        assert store.query("memory_evidence", {"memory_id": item["id"]}) or item.get("evidence_refs")
+        assert store.query("memory_evidence", {"memory_id": item["id"]}) or item.get(
+            "evidence_refs"
+        )
 
 
 def test_t2_failure_event_becomes_failure_memory(tmp_path):
@@ -191,3 +193,37 @@ def test_lineage_edges_link_memory_to_episode_and_practice(tmp_path):
         relations = {(e["from_type"], e["relation"], e["to_type"]) for e in edges}
         assert ("memory", "derived_from", "episode") in relations
         assert ("episode", "observed_in", "practice") in relations
+
+
+def test_merged_lineage_uses_persisted_memory_id(tmp_path, monkeypatch):
+    from rosclaw.memory.models import MemoryItem
+
+    store = InMemoryStructuredStore()
+    store.connect()
+    repo = MemoryRepository(store)
+    target = MemoryItem("skill", "sim_bot", "pick cup", "reviewed", evidence_refs=["prior"])
+    repo.store(target)
+    candidate = MemoryItem("skill", "sim_bot", "pick cup", "new", evidence_refs=["new"])
+    monkeypatch.setattr(
+        "rosclaw.memory.distillation_service.build_candidates", lambda *_: [candidate]
+    )
+    svc = MemoryDistillationService(
+        EventBus(), repo, MemoryWriteGate(repo), LineageRepository(store)
+    )
+    summary, session_dir = _make_session(tmp_path)
+    from rosclaw.memory.distill import SessionContext
+
+    context = SessionContext(practice_id=summary.practice_id, episode_id="ep_1")
+    monkeypatch.setattr(
+        "rosclaw.memory.distillation_service.load_session_events", lambda *_: (context, [])
+    )
+    svc._work(
+        {
+            "practice_id": summary.practice_id,
+            "session_dir": str(session_dir),
+            "fact_verify": {"passed": True},
+        }
+    )
+    edges = store.query("lineage_edges", {"from_type": "memory"})
+    assert [edge["from_id"] for edge in edges] == [target.memory_id]
+    assert repo.get(candidate.memory_id) is None

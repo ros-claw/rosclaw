@@ -31,7 +31,7 @@ from typing import Any
 
 from rosclaw.core.event_topics import EventTopics
 
-from .distill import build_candidates, load_session_events
+from .distill import DistillResult, build_candidates, load_session_events, write_candidates
 from .models import MemoryStatus
 
 logger = logging.getLogger("rosclaw.memory.v2.distillation_service")
@@ -176,7 +176,9 @@ class MemoryDistillationService:
             candidates = build_candidates(context, events)
             fact_verify = payload.get("fact_verify") or {}
             candidates = self._apply_quality_policy(candidates, fact_verify)
-            result = self._apply(candidates)
+            result = write_candidates(
+                practice_id, candidates, gate=self._gate, repository=self._repo
+            )
             self._link(context, result)
             self._ledger_write(
                 ledger_id,
@@ -184,11 +186,11 @@ class MemoryDistillationService:
                     "practice_id": practice_id,
                     "status": "completed",
                     "candidate_count": len(candidates),
-                    "stored_count": len(result["stored"]),
-                    "merged_count": len(result["merged"]),
-                    "updated_count": len(result["updated"]),
-                    "ignored_count": result["ignored"],
-                    "quarantined_count": result["quarantined"],
+                    "stored_count": len(result.stored),
+                    "merged_count": len(result.merged),
+                    "updated_count": len(result.updated),
+                    "ignored_count": result.ignored,
+                    "quarantined_count": result.quarantined,
                     "finished_at": time.time(),
                     "last_error": None,
                 },
@@ -197,9 +199,9 @@ class MemoryDistillationService:
                 "distilled %s: %d candidates -> %d stored / %d merged / %d quarantined",
                 practice_id,
                 len(candidates),
-                len(result["stored"]),
-                len(result["merged"]),
-                result["quarantined"],
+                len(result.stored),
+                len(result.merged),
+                result.quarantined,
             )
             self._mark_catalog(session_dir, practice_id, ok=True)
         except Exception as exc:  # noqa: BLE001 — T8: corrupt session -> ledger error, never crash
@@ -277,73 +279,17 @@ class MemoryDistillationService:
                 out.append(c)
         return out
 
-    # -- gate application (mirrors distill_events, §5.11 reuse) -----------
-
-    def _apply(self, candidates: list[Any]) -> dict[str, Any]:
-        result: dict[str, Any] = {
-            "stored": [],
-            "merged": [],
-            "updated": [],
-            "ignored": 0,
-            "quarantined": 0,
-            "items": [],
-        }
-        for candidate in candidates:
-            try:
-                self._apply_one(candidate, result)
-            except ValueError as ev:
-                # active-without-evidence etc. — quarantine, never crash (T8)
-                logger.info("candidate quarantined on store error: %s", ev)
-                candidate.status = "quarantined"
-                import contextlib
-
-                with contextlib.suppress(Exception):
-                    self._repo.store(candidate)
-                result["quarantined"] += 1
-        return result
-
-    def _apply_one(self, candidate: Any, result: dict[str, Any]) -> None:
-        # Evidence guarantee (§5.4): attach the session-level evidence ref
-        # when the extractor left the candidate bare.
-        if not candidate.evidence_refs and not candidate.artifact_refs:
-            session_ref = (candidate.metadata or {}).get("session_evidence_ref")
-            if session_ref:
-                candidate.evidence_refs = [session_ref]
-        if candidate.status == MemoryStatus.QUARANTINED.value:
-            self._repo.store(candidate)
-            result["quarantined"] += 1
-            result["items"].append(candidate)
-            return
-        decision = self._gate.evaluate(candidate)
-        if decision.decision == "STORE":
-            result["stored"].append(self._repo.store(candidate))
-            result["items"].append(candidate)
-        elif decision.decision == "MERGE" and decision.target_memory_id:
-            if self._repo.merge_into(decision.target_memory_id, candidate):
-                result["merged"].append(decision.target_memory_id)
-                result["items"].append(candidate)
-        elif decision.decision == "UPDATE" and decision.target_memory_id:
-            result["updated"].append(self._repo.supersede(decision.target_memory_id, candidate))
-            result["items"].append(candidate)
-        elif decision.decision == "QUARANTINE":
-            candidate.status = "quarantined"
-            self._repo.store(candidate)
-            result["quarantined"] += 1
-            result["items"].append(candidate)
-        else:
-            result["ignored"] += 1
-
     # -- lineage (phase-II §6): derived -> source; never guess receipts ----
 
-    def _link(self, context: Any, result: dict[str, Any]) -> None:
+    def _link(self, context: Any, result: DistillResult) -> None:
         if self._lineage is None:
             return
         episode_id = getattr(context, "episode_id", None)
         practice_id = getattr(context, "practice_id", None)
         try:
-            for item in result["items"]:
-                if episode_id:
-                    self._lineage.link("memory", item.memory_id, "derived_from", "episode", episode_id)
+            for decision in result.decisions:
+                if episode_id and (memory_id := decision.get("memory_id")):
+                    self._lineage.link("memory", memory_id, "derived_from", "episode", episode_id)
             if episode_id and practice_id:
                 self._lineage.link("episode", episode_id, "observed_in", "practice", practice_id)
         except Exception as exc:  # noqa: BLE001

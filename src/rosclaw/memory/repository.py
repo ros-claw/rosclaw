@@ -2,15 +2,22 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import logging
 import time
+from contextlib import nullcontext
+from dataclasses import replace
 from typing import Any
 
+from rosclaw.memory.gate import MemoryDecision
 from rosclaw.memory.models import (
+    GateDecision,
     MemoryEvidence,
     MemoryItem,
     MemoryStatus,
 )
+from rosclaw.memory.seekdb_client import InMemoryStructuredStore, SeekDBSQLStore
 
 logger = logging.getLogger("rosclaw.memory.v2.repository")
 
@@ -40,84 +47,196 @@ class MemoryRepository:
     # Write path
     # ------------------------------------------------------------------
 
-    def store(self, item: MemoryItem, evidence: list[MemoryEvidence] | None = None) -> str:
-        """Persist *item* and its evidence; returns the memory_id.
+    @classmethod
+    def with_index(cls, client: Any) -> MemoryRepository:
+        from rosclaw.storage.factory import retrieval_store
 
-        Idempotency rules:
+        native = retrieval_store(client)
+        if native is None:
+            return cls(client)
+        from rosclaw.storage.versioned_projection import ActiveProjection
 
-        * Same ``memory_id`` — upsert (refresh ``updated_at`` and fields).
-        * Same ``content_hash`` already active — no new row; the existing
-          memory_id is returned so re-distillation stays a no-op.
-        """
-        existing = self.find_duplicate(item)
-        if existing is not None and existing.memory_id != item.memory_id:
-            logger.debug(
-                "Dedup by content_hash: %s already stored as %s",
-                item.memory_id,
-                existing.memory_id,
-            )
-            return existing.memory_id
+        return cls(
+            client, ActiveProjection(native, source_store=client if native is not client else None)
+        )
 
+    def _transaction(self):
+        if isinstance(self._client, (SeekDBSQLStore, InMemoryStructuredStore)):
+            return self._client.memory_transaction()
+        return nullcontext()
+
+    @staticmethod
+    def _check_scope(target: MemoryItem, item: MemoryItem) -> None:
+        if not target.same_scope(item):
+            raise ValueError("memory scope mismatch")
+
+    def _write(
+        self,
+        item: MemoryItem,
+        evidence: list[MemoryEvidence] | None = None,
+        *,
+        replace_existing: bool = False,
+    ) -> None:
         rows = evidence if evidence is not None else self._evidence_from_refs(item)
         if item.status == MemoryStatus.ACTIVE.value and not rows:
-            raise ValueError(
-                f"active memory {item.memory_id} has no evidence; "
-                "provide evidence_refs, artifact_refs, or MemoryEvidence rows"
-            )
+            raise ValueError(f"active memory {item.memory_id} has no evidence")
         item.updated_at = time.time()
-        self._client.insert(ITEMS_TABLE, item.to_record())
+        record = item.to_record()
+        if not self._claim(ITEMS_TABLE, record):
+            current = self.get(item.memory_id)
+            if not replace_existing or not current or current.memory_id != item.memory_id:
+                raise ValueError("memory ID conflict")
+            self._check_scope(current, item)
+            if current.status != item.status or current.metadata.get("recording_sha256"):
+                raise ValueError("cannot replace a recording or change status through store")
+            self._client.insert(ITEMS_TABLE, record)
+        self._write_evidence(item, rows)
+
+    def _write_evidence(self, item: MemoryItem, rows: list[MemoryEvidence]) -> None:
         for ev in rows:
-            ev.memory_id = item.memory_id
-            self._client.insert(EVIDENCE_TABLE, ev.to_record())
+            row = {**ev.to_record(), "memory_id": item.memory_id}
+            if not self._claim(EVIDENCE_TABLE, row):
+                matches = self._client.query(EVIDENCE_TABLE, {"id": ev.evidence_id}, limit=1)
+                if not matches or any(
+                    matches[0].get(k) != row[k]
+                    for k in (
+                        "id",
+                        "memory_id",
+                        "evidence_type",
+                        "source_event_id",
+                        "artifact_uri",
+                        "sha256",
+                        "byte_offset",
+                    )
+                ):
+                    raise ValueError("evidence identity conflict")
+
+    def apply_decision(self, item: MemoryItem, decision: MemoryDecision) -> str | None:
+        """Return the actual persisted ID, including after merge or replacement."""
+        if decision.decision == GateDecision.IGNORE:
+            return None
+        if decision.decision == GateDecision.QUARANTINE:
+            item.status = MemoryStatus.QUARANTINED.value
+            return self.store(item)
+        if decision.decision == GateDecision.STORE:
+            return self.store(item)
+        target = decision.target_memory_id
+        if decision.decision == GateDecision.MERGE and target:
+            if not self.merge_into(target, item):
+                raise ValueError("merge target is no longer active")
+            return target
+        if decision.decision == GateDecision.UPDATE and target:
+            return self.supersede(target, item)
+        raise ValueError("invalid memory decision or missing target")
+
+    def store(self, item: MemoryItem, evidence: list[MemoryEvidence] | None = None) -> str:
+        """Commit the memory and its evidence before updating retrieval."""
+        with self._transaction():
+            existing = self.find_duplicate(item)
+            if existing is not None and existing.memory_id != item.memory_id:
+                return existing.memory_id
+            self._write(item, evidence, replace_existing=True)
         self._project(item.to_record())
         return item.memory_id
 
-    def merge_into(self, target_id: str, item: MemoryItem) -> bool:
-        """Fold *item* into the existing memory *target_id* (MERGE decision).
-
-        Appends evidence refs, keeps the higher confidence/importance, and
-        refreshes ``updated_at``.  The target's document/title are preserved —
-        a merge never silently rewrites the curated record.
-        """
-        target = self.get(target_id)
-        if target is None:
+    def _claim(self, table: str, record: dict) -> bool:
+        if isinstance(self._client, (SeekDBSQLStore, InMemoryStructuredStore)):
+            return self._client.claim_memory_row(table, record)
+        if self._client.query(table, {"id": record["id"]}, limit=1):
             return False
-        merged_refs = sorted(set(target.evidence_refs) | set(item.evidence_refs))
-        merged_artifacts = sorted(set(target.artifact_refs) | set(item.artifact_refs))
-        merged_tags = sorted(set(target.tags) | set(item.tags))
-        self._client.update(
-            ITEMS_TABLE,
-            target_id,
-            {
-                "evidence_refs": _json_list(merged_refs),
-                "artifact_refs": _json_list(merged_artifacts),
-                "tags": _json_list(merged_tags),
-                "confidence": max(target.confidence, item.confidence),
-                "importance": max(target.importance, item.importance),
-                "updated_at": time.time(),
-            },
-        )
-        for ev in self._evidence_from_refs(item):
-            ev.memory_id = target_id
-            self._client.insert(EVIDENCE_TABLE, ev.to_record())
-        self._project_current(target_id)
+        self._client.insert(table, record)
+        return True
+
+    def store_experience(self, record: dict) -> str:
+        """Permit same-robot edits without allowing another recording to be overwritten."""
+        if not isinstance(self._client, (SeekDBSQLStore, InMemoryStructuredStore)):
+            return self._client.insert("experience_graph", record)
+        with self._transaction():
+            if not self._claim("experience_graph", record):
+                rows = self._client.query("experience_graph", {"id": record["id"]}, limit=1)
+                if (
+                    not rows
+                    or rows[0]["id"] != record["id"]
+                    or rows[0]["robot_id"] != record["robot_id"]
+                    or rows[0]["event_type"] == "practice_episode"
+                ):
+                    raise ValueError("experience identity conflict")
+                self._client.insert("experience_graph", record)
+        return record["id"]
+
+    def store_episode(self, item: MemoryItem, experience: dict, artifacts: list[dict]) -> bool:
+        """The typed summary owns the recording identity even after cache eviction."""
+        if not isinstance(self._client, (SeekDBSQLStore, InMemoryStructuredStore)):
+            raise ValueError("recording ingestion requires a SeekDB SQL destination")
+        with self._transaction():
+            if not self._claim(ITEMS_TABLE, item.to_record()):
+                current = self.get(item.memory_id)
+                if (
+                    current
+                    and current.same_scope(item)
+                    and current.episode_id == item.episode_id
+                    and current.metadata.get("recording_sha256")
+                    == item.metadata["recording_sha256"]
+                ):
+                    return False
+                raise ValueError("episode identity or recording content conflict")
+            if not self._claim("experience_graph", experience):
+                raise ValueError("episode ID already belongs to an existing experience")
+            self._write_evidence(item, self._evidence_from_refs(item))
+            for artifact in artifacts:
+                self._client.insert("artifacts", artifact)
+        self._project(item.to_record())
+        return True
+
+    def merge_into(self, target_id: str, item: MemoryItem) -> bool:
+        """Merge evidence without replacing the curated document."""
+        with self._transaction():
+            target = self.get(target_id)
+            if target is None or target.status != MemoryStatus.ACTIVE.value:
+                return False
+            self._check_scope(target, item)
+            if target.metadata.get("recording_sha256"):
+                raise ValueError("a recorded episode cannot absorb another memory")
+            target.evidence_refs = sorted(set(target.evidence_refs) | set(item.evidence_refs))
+            target.artifact_refs = sorted(set(target.artifact_refs) | set(item.artifact_refs))
+            target.tags = sorted(set(target.tags) | set(item.tags))
+            target.confidence = max(target.confidence, item.confidence)
+            target.importance = max(target.importance, item.importance)
+            target.updated_at = time.time()
+            self._client.insert(ITEMS_TABLE, target.to_record())
+            self._write_evidence(
+                target, self._evidence_from_refs(replace(item, memory_id=target_id))
+            )
+        self._project(target.to_record())
         return True
 
     def supersede(self, old_id: str, new_item: MemoryItem) -> str:
-        """Mark *old_id* superseded and store *new_item* (UPDATE decision).
-
-        The old memory's evidence chain is carried forward into the new item
-        so the active record always holds the union of all evidence seen for
-        this content — otherwise redistilling an older session would look
-        like it brings "new" evidence and trigger endless update cycles.
-        """
-        old = self.get(old_id)
-        if old is not None:
+        """Replace an active item atomically, carrying its evidence forward."""
+        with self._transaction():
+            old = self.get(old_id)
+            if old is None or old.status != MemoryStatus.ACTIVE.value:
+                raise ValueError("supersession requires an active predecessor")
+            self._check_scope(old, new_item)
+            if new_item.status != MemoryStatus.ACTIVE.value or new_item.memory_id == old_id:
+                raise ValueError("supersession requires a new memory ID")
             new_item.evidence_refs = sorted(set(new_item.evidence_refs) | set(old.evidence_refs))
             new_item.artifact_refs = sorted(set(new_item.artifact_refs) | set(old.artifact_refs))
-        self.mark_status(old_id, MemoryStatus.SUPERSEDED.value)
-        new_item.metadata = {**new_item.metadata, "supersedes": old_id}
-        return self.store(new_item)
+            new_item.metadata = {**new_item.metadata, "supersedes": old_id}
+            self._write(new_item)
+            old.status = MemoryStatus.SUPERSEDED.value
+            old.updated_at = time.time()
+            if not self._client.update(
+                ITEMS_TABLE,
+                old_id,
+                {
+                    "status": old.status,
+                    "updated_at": old.updated_at,
+                },
+            ):
+                raise ValueError("predecessor disappeared during supersession")
+        self._project(old.to_record())
+        self._project(new_item.to_record())
+        return new_item.memory_id
 
     def mark_status(self, memory_id: str, status: str) -> bool:
         updated = bool(
@@ -147,6 +266,16 @@ class MemoryRepository:
 
     def update_fields(self, memory_id: str, updates: dict[str, Any]) -> bool:
         """Update one memory and keep the optional retrieval projection current."""
+        if {
+            "id",
+            "robot_id",
+            "tenant_id",
+            "project_id",
+            "site_id",
+            "body_id",
+            "memory_type",
+        } & updates.keys():
+            raise ValueError("cannot reassign memory scope")
         payload = {**updates, "updated_at": time.time()}
         updated = bool(self._client.update(ITEMS_TABLE, memory_id, payload))
         if updated:
@@ -170,6 +299,7 @@ class MemoryRepository:
         content_hash: str,
         *,
         robot_id: str | None = None,
+        body_id: str | None | object = _SCOPE_UNSET,
         tenant_id: str | None | object = _SCOPE_UNSET,
         project_id: str | None | object = _SCOPE_UNSET,
         site_id: str | None | object = _SCOPE_UNSET,
@@ -181,6 +311,8 @@ class MemoryRepository:
         }
         if robot_id is not None:
             filters["robot_id"] = robot_id
+        if body_id is not _SCOPE_UNSET:
+            filters["body_id"] = body_id
         if tenant_id is not _SCOPE_UNSET:
             filters["tenant_id"] = tenant_id
         if project_id is not _SCOPE_UNSET:
@@ -197,12 +329,13 @@ class MemoryRepository:
             existing = self.find_by_content_hash(
                 content_hash,
                 robot_id=item.robot_id,
+                body_id=item.body_id,
                 tenant_id=item.tenant_id,
                 project_id=item.project_id,
                 site_id=item.site_id,
                 status=item.status,
             )
-            if existing is not None:
+            if existing is not None and existing.same_scope(item):
                 return existing
         return None
 
@@ -244,7 +377,9 @@ class MemoryRepository:
     # Migration from experience_graph (§5.9)
     # ------------------------------------------------------------------
 
-    def migrate_experience_graph(self, *, limit: int = 10_000, source: Any | None = None) -> dict[str, int]:
+    def migrate_experience_graph(
+        self, *, limit: int = 10_000, source: Any | None = None
+    ) -> dict[str, int]:
         """Migrate legacy ``experience_graph`` rows into typed memory items.
 
         Idempotent via content-hash dedup: rerunning the migration never
@@ -296,33 +431,33 @@ class MemoryRepository:
 
     def _evidence_from_refs(self, item: MemoryItem) -> list[MemoryEvidence]:
         """Build default practice-event evidence rows from item refs."""
-        evidence: list[MemoryEvidence] = []
-        for ref in item.evidence_refs:
-            if not ref:
-                continue
-            evidence.append(
-                MemoryEvidence(
-                    memory_id=item.memory_id,
-                    evidence_type="practice_event",
-                    source_event_id=ref,
-                    confidence=item.confidence,
+        evidence = []
+        for ref in dict.fromkeys(item.evidence_refs):
+            if ref:
+                kind = "practice_event"
+                if ref == item.episode_id:
+                    kind = "episode_summary"
+                elif ref.startswith("critic_result:"):
+                    kind = "critic_result"
+                evidence.append(
+                    MemoryEvidence(
+                        memory_id=item.memory_id,
+                        evidence_type=kind,
+                        source_event_id=ref,
+                        confidence=item.confidence,
+                    )
                 )
-            )
-        for uri in item.artifact_refs:
-            if not uri:
-                continue
-            evidence.append(
-                MemoryEvidence(
-                    memory_id=item.memory_id,
-                    evidence_type="mcap" if uri.endswith(".mcap") else "frame",
-                    artifact_uri=uri,
-                    confidence=item.confidence,
+        for uri in dict.fromkeys(item.artifact_refs):
+            if uri:
+                evidence.append(
+                    MemoryEvidence(
+                        memory_id=item.memory_id,
+                        evidence_type="mcap" if uri.endswith(".mcap") else "frame",
+                        artifact_uri=uri,
+                        confidence=item.confidence,
+                    )
                 )
-            )
+        for ev in evidence:
+            key = json.dumps([ev.memory_id, ev.evidence_type, ev.source_event_id, ev.artifact_uri])
+            ev.evidence_id = "evd_" + hashlib.sha256(key.encode()).hexdigest()
         return evidence
-
-
-def _json_list(values: list[str]) -> str:
-    import json
-
-    return json.dumps(values, ensure_ascii=False)

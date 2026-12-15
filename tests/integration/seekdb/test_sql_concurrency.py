@@ -428,3 +428,120 @@ def test_episode_scope_precedes_limit_and_survives_reconnect(store, tmp_path):
         assert query.list_episodes("left", "other") == []
         assert query.list_episodes(outcome="failed") == []
         assert not list(tmp_path.iterdir())
+
+
+def test_memory_failure_rolls_back_before_projection(store, monkeypatch):
+    from unittest.mock import Mock
+
+    from rosclaw.memory.models import MemoryItem
+    from rosclaw.memory.repository import MemoryRepository
+
+    projection = Mock()
+    repo = MemoryRepository(store, projection=projection)
+    old = MemoryItem("body", "sim", "old", "old", evidence_refs=["old"])
+    new = MemoryItem("body", "sim", "new", "new", evidence_refs=["new"])
+    repo.store(old)
+    projection.reset_mock()
+    original = store.claim_memory_row
+
+    def fail_evidence(table, row):
+        if table == "memory_evidence":
+            # count uses another pooled connection, so only committed rows are visible
+            assert store.count("memory_items") == 1
+            raise RuntimeError("evidence unavailable")
+        return original(table, row)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "claim_memory_row", fail_evidence)
+        with pytest.raises(RuntimeError, match="evidence unavailable"):
+            repo.supersede(old.memory_id, new)
+        with pytest.raises(RuntimeError, match="evidence unavailable"):
+            repo.merge_into(old.memory_id, new)
+    assert repo.get(old.memory_id).status == "active"
+    assert repo.get(old.memory_id).evidence_refs == ["old"]
+    assert repo.get(new.memory_id) is None
+    assert store.count("memory_evidence") == 1
+    projection.project.assert_not_called()
+    repo.supersede(old.memory_id, new)
+    assert repo.get(old.memory_id).status == "superseded"
+    assert len(repo.evidence_for(new.memory_id)) == 2
+    assert projection.project.call_count == 2
+
+
+def test_recording_transaction_and_robot_isolation(store, monkeypatch, tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from rosclaw.memory.interface import MemoryInterface
+    from tests.test_memory_ingest_practice_episode import _make_episode
+
+    session = _make_episode(tmp_path, "ep")
+    path = session / "raw/events.jsonl"
+    path.write_text(path.read_text() + '\n{"payload":{"depth_ref":"d.png"}}')
+    mem = MemoryInterface("d405_lab_01", seekdb_client=store)
+    original = store.insert
+
+    def fail_frame(table, row):
+        if table == "artifacts" and row["uri"] == "d.png":
+            raise RuntimeError("frame write failed")
+        return original(table, row)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "insert", fail_frame)
+        with pytest.raises(RuntimeError, match="frame write failed"):
+            mem.ingest_episode("ep", tmp_path)
+    for table in ("memory_items", "memory_evidence", "experience_graph", "artifacts"):
+        assert store.count(table) == 0
+
+    barrier = threading.Barrier(2)
+
+    def ingest():
+        barrier.wait(timeout=5)
+        return mem.ingest_episode("ep", tmp_path)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        jobs = [pool.submit(ingest) for _ in range(2)]
+        results = [job.result(timeout=15) for job in jobs]
+    assert sorted(r["replayed"] for r in results) == [False, True]
+    assert store.count("memory_items") == 1
+    assert store.count("memory_evidence") == 3
+    assert store.count("artifacts") == 2
+    other = MemoryInterface("D405_lab_01", seekdb_client=store)
+    assert other.get_experience("ep") is None
+    assert other.get_statistics()["total_experiences"] == 0
+    assert not other.delete_experience("ep")
+    assert mem.get_experience("ep")
+
+    assert store.active_memory_counts("D405_lab_01") == {}
+    assert store.active_memory_counts("d405_lab_01") == {"episodic": 1}
+    with pytest.raises(ValueError, match="identity conflict"):
+        other.store_experience("ep", "test", "cannot overwrite")
+    path.write_text(path.read_text().replace("d.png", "x.png"))
+    assert mem.ingest_episode("ep", tmp_path)["status"] == "error"
+    assert store.count("artifacts", {"uri": "x.png"}) == 0
+
+
+def test_conflicting_first_imports_cannot_mix_frames(store, tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from rosclaw.memory.interface import MemoryInterface
+    from tests.test_memory_ingest_practice_episode import _make_episode
+
+    roots = [tmp_path / name for name in ("left", "right")]
+    for root in roots:
+        _make_episode(root, "shared")
+    barrier = threading.Barrier(2)
+
+    def ingest(root):
+        reader = MemoryInterface("d405_lab_01", seekdb_client=store)
+        barrier.wait(timeout=5)
+        return reader.ingest_episode("shared", root)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(ingest, roots, timeout=15))
+    assert sorted(r["status"] for r in results) == ["error", "success"]
+    winner = roots[0] if results[0]["status"] == "success" else roots[1]
+    assert [a["uri"] for a in store.query("artifacts")] == [
+        str(winner / "sessions/shared/color.png")
+    ]
+    assert store.count("memory_evidence") == 2
+    assert store.count("memory_items") == store.count("experience_graph") == 1

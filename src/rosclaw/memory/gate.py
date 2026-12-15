@@ -16,7 +16,7 @@ import re
 from dataclasses import dataclass, field
 from typing import Any
 
-from rosclaw.memory.models import GateDecision, MemoryItem, MemoryType
+from rosclaw.memory.models import GateDecision, MemoryItem, MemoryStatus, MemoryType
 
 logger = logging.getLogger("rosclaw.memory.v2.gate")
 
@@ -106,6 +106,11 @@ class MemoryWriteGate:
                 "full CoT requires quarantine + TTL + debug tag",
             )
 
+        # Quality policy can quarantine a recording before the gate. Still
+        # apply noise, redaction and secret checks before persisting it.
+        if candidate.status == MemoryStatus.QUARANTINED.value:
+            return MemoryDecision(GateDecision.QUARANTINE.value, "recording failed verification")
+
         # 4. Evidence requirements.
         if candidate.memory_type in _EVIDENCE_REQUIRED_TYPES and not candidate.evidence_refs:
             if candidate.memory_type in {MemoryType.FAILURE.value, MemoryType.INTERVENTION.value}:
@@ -128,12 +133,16 @@ class MemoryWriteGate:
                 redacted_fields=redacted,
             )
 
+        if not any(candidate.evidence_refs) and not any(candidate.artifact_refs):
+            return MemoryDecision(GateDecision.QUARANTINE.value, "no traceable evidence")
+
         # 6. Dedup: exact content hash → UPDATE only when new evidence arrives,
         #    otherwise IGNORE; near-dup → MERGE.
         if self._repo is not None:
             existing = self._repo.find_duplicate(candidate)
             if existing is not None:
                 new_evidence = set(candidate.evidence_refs) - set(existing.evidence_refs)
+                new_evidence.update(set(candidate.artifact_refs) - set(existing.artifact_refs))
                 if new_evidence:
                     return MemoryDecision(
                         GateDecision.UPDATE.value,
@@ -195,6 +204,7 @@ class MemoryWriteGate:
                 {
                     "robot_id": candidate.robot_id,
                     "memory_type": candidate.memory_type,
+                    "body_id": candidate.body_id,
                     "tenant_id": candidate.tenant_id,
                     "project_id": candidate.project_id,
                     "site_id": candidate.site_id,
@@ -209,7 +219,8 @@ class MemoryWriteGate:
         best: MemoryItem | None = None
         best_score = 0.0
         for sibling in siblings:
-            if sibling.memory_id == candidate.memory_id:
+            if (sibling.memory_id == candidate.memory_id or not sibling.same_scope(candidate)
+                    or sibling.metadata.get("recording_sha256")):
                 continue
             score = _jaccard(candidate_tokens, _token_set(sibling.title))
             if score > best_score:

@@ -4557,7 +4557,7 @@ def cmd_sandbox_generate_config(args: argparse.Namespace) -> int:
 def _cli_memory(args: argparse.Namespace):
     from rosclaw.memory.interface import workspace_memory
 
-    return workspace_memory("cli", args)
+    return workspace_memory(getattr(args, "robot_id", None) or "cli", args)
 
 
 def cmd_memory_status(_args: argparse.Namespace) -> int:
@@ -4726,8 +4726,17 @@ def cmd_memory_ingest(args: argparse.Namespace) -> int:
     """Ingest a practice episode into memory."""
     episode_id = args.episode_id
     data_root = str(resolve_practice_data_root(getattr(args, "data_root", None)))
-    with _cli_memory(args) as mem:
-        result = mem.ingest_episode(episode_id, data_root=data_root)
+    from rosclaw.memory.interface import workspace_memory
+    from rosclaw.practice.evidence import load_episode_evidence
+
+    evidence = load_episode_evidence(episode_id, data_root)
+    robot_id = evidence.episode.get("robot_id")
+    if not evidence.found or evidence.errors or not isinstance(robot_id, str) or not robot_id.strip():
+        reason = evidence.reason or (evidence.errors or ["missing recording robot_id"])[0]
+        print(f"[ROSClaw] Memory ingest failed: {reason}", file=sys.stderr)
+        return 1
+    with workspace_memory(robot_id, args) as mem:
+        result = mem.ingest_evidence(evidence)
 
     if result.get("status") != "success":
         print(f"[ROSClaw] Memory ingest failed: {result.get('reason')}", file=sys.stderr)
@@ -4737,7 +4746,10 @@ def cmd_memory_ingest(args: argparse.Namespace) -> int:
     print("ROSClaw Memory — Episode Ingested")
     print("=" * 60)
     print(f"Experience ID: {result.get('experience_id')}")
-    print(f"Episode:       {episode_id}")
+    print(f"Episode:       {result['experience_id']}")
+    print(f"Robot:         {result['robot_id']}")
+    print(f"Memory ID:     {result['memory_id']}")
+    print(f"Replayed:      {result['replayed']}")
     print(f"Events:        {result.get('event_count')}")
     print(f"Outcome:       {result.get('outcome')}")
     print("=" * 60)

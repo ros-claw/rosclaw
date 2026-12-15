@@ -8,7 +8,7 @@ import re
 import threading
 import uuid
 from abc import ABC, abstractmethod
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from typing import Any
 from urllib.parse import unquote, urlparse
 
@@ -780,9 +780,35 @@ class InMemoryStructuredStore(StructuredStore):
         self._tables: dict[str, dict[str, dict]] = {}
         # Inverted indexes: _indices[table][column][value] = set of record_ids
         self._indices: dict[str, dict[str, dict[Any, set[str]]]] = {}
-        import threading
-
         self._lock = threading.RLock()
+        self._undo: dict[tuple[str, str], dict | None] | None = None
+
+    @contextlib.contextmanager
+    def memory_transaction(self) -> Iterator[None]:
+        """Keep fixture rollback proportional to the touched rows."""
+        with self._lock:
+            if self._undo is not None:
+                raise RuntimeError("nested memory transaction")
+            self._undo = {}
+            try:
+                yield
+            except BaseException:
+                before, self._undo = self._undo, None
+                for (table, key), row in before.items():
+                    if row is None:
+                        self.delete(table, key)
+                    else:
+                        self.insert(table, row)
+                raise
+            finally:
+                self._undo = None
+
+    def claim_memory_row(self, table: str, record: dict) -> bool:
+        with self._lock:
+            if record["id"] in self._tables.get(table, {}):
+                return False
+            self.insert(table, record)
+            return True
 
     def connect(self) -> None:
         for table_name, schema in ROSCLAW_STRUCTURED_SCHEMAS.items():
@@ -806,6 +832,10 @@ class InMemoryStructuredStore(StructuredStore):
                 self._tables[table] = {}
                 self._indices[table] = {}
             record_id = record.get("id") or str(uuid.uuid4())
+            if self._undo is not None:
+                self._undo.setdefault((table, record_id), self._tables[table].get(record_id))
+            if record_id in self._tables[table]:
+                self.delete(table, record_id)
             stored = dict(record)
             stored["id"] = record_id
             self._tables[table][record_id] = stored
@@ -874,23 +904,7 @@ class InMemoryStructuredStore(StructuredStore):
         with self._lock:
             if table not in self._tables or record_id not in self._tables[table]:
                 return False
-            old_record = self._tables[table][record_id]
-            # Remove old index entries
-            if table in self._indices:
-                for col, idx in self._indices[table].items():
-                    old_val = old_record.get(col)
-                    if old_val is not None and old_val in idx:
-                        idx[old_val].discard(record_id)
-            # Apply updates
-            old_record.update(updates)
-            # Add new index entries
-            if table in self._indices:
-                for col, idx in self._indices[table].items():
-                    new_val = old_record.get(col)
-                    if new_val is not None:
-                        if new_val not in idx:
-                            idx[new_val] = set()
-                        idx[new_val].add(record_id)
+            self.insert(table, {**self._tables[table][record_id], **updates, "id": record_id})
             return True
 
     def count(self, table: str, filters: dict | None = None) -> int:
@@ -914,6 +928,8 @@ class InMemoryStructuredStore(StructuredStore):
             if table not in self._tables or record_id not in self._tables[table]:
                 return False
             record = self._tables[table].pop(record_id)
+            if self._undo is not None:
+                self._undo.setdefault((table, record_id), record)
             # Remove from indexes
             if table in self._indices:
                 for col, idx in self._indices[table].items():
@@ -1081,6 +1097,7 @@ class SeekDBSQLStore(StructuredStore):
         unix_socket: str | None = None,
         initialize_schema: bool = False,
     ):
+        self._memory_tx = threading.local()
         parsed = urlparse(url)
         if parsed.scheme not in self._SUPPORTED_SCHEMES:
             raise ValueError(
@@ -1347,6 +1364,32 @@ class SeekDBSQLStore(StructuredStore):
                     decoded[key] = json.loads(value)
         return decoded
 
+    @contextlib.contextmanager
+    def memory_transaction(self) -> Iterator[None]:
+        """Bind synchronous memory row reads and writes to one pooled connection."""
+        if getattr(self._memory_tx, "connection", None) is not None:
+            raise RuntimeError("nested memory transaction")
+        with self._connection as connection:
+            self._memory_tx.connection = connection
+            try:
+                yield
+                connection.commit()
+            except BaseException:
+                connection.rollback()
+                raise
+            finally:
+                del self._memory_tx.connection
+
+    @contextlib.contextmanager
+    def _row_write(self) -> Iterator[Any]:
+        connection = getattr(self._memory_tx, "connection", None)
+        if connection is not None:
+            yield connection
+        else:
+            with self._connection as connection:
+                yield connection
+                connection.commit()
+
     def insert(self, table: str, record: dict) -> str:
         if table == "daemon_receipt_facts":
             return self._insert_immutable_fact(
@@ -1354,31 +1397,33 @@ class SeekDBSQLStore(StructuredStore):
             )
         if table == "practice_recording_facts":
             return self.write_practice_recording_fact(record)
-        schema = self._validate_table_and_columns(table, list(record))
+        return self._insert_row(table, record, replace=True)[0]
+
+    def claim_memory_row(self, table: str, record: dict) -> bool:
+        """Let the primary key arbitrate concurrent first writes, including absent rows."""
+        if table not in {"memory_items", "experience_graph", "memory_evidence"} or not record.get("id"):
+            raise ValueError("memory claim requires a stable row ID")
+        if getattr(self._memory_tx, "connection", None) is None:
+            raise RuntimeError("memory claim requires a transaction")
+        return self._insert_row(table, record, replace=False)[1]
+
+    def _insert_row(self, table: str, record: dict, *, replace: bool) -> tuple[str, bool]:
         serialized = {key: self._serialize(value) for key, value in record.items()}
         serialized.setdefault("id", str(uuid.uuid4()))
         self._validate_table_and_columns(table, list(serialized))
-
         columns = list(serialized)
-        placeholders = ", ".join("%s" for _ in columns)
-        update_columns = [column for column in columns if column != "id"]
-        update_clause = ", ".join(
-            f"{self._quoted(column)} = VALUES({self._quoted(column)})" for column in update_columns
-        )
-        if not update_clause:
-            update_clause = f"{self._quoted('id')} = {self._quoted('id')}"
-
-        with self._connection as conn:
-            with conn.cursor() as cursor:
-                cursor.execute(
-                    f"INSERT INTO {self._quoted(table)} "
-                    f"({', '.join(self._quoted(column) for column in columns)}) "
-                    f"VALUES ({placeholders}) ON DUPLICATE KEY UPDATE {update_clause}",
-                    list(serialized.values()),
-                )
-            conn.commit()
-        assert "id" in schema["columns"]
-        return str(serialized["id"])
+        updates = ", ".join(
+            f"{self._quoted(col)} = VALUES({self._quoted(col)})"
+            for col in columns if replace and col != "id"
+        ) or "`id` = `id`"
+        with self._row_write() as conn, conn.cursor() as cursor:
+            cursor.execute(
+                f"INSERT INTO {self._quoted(table)} "
+                f"({', '.join(self._quoted(column) for column in columns)}) "
+                f"VALUES ({', '.join('%s' for _ in columns)}) ON DUPLICATE KEY UPDATE {updates}",
+                list(serialized.values()),
+            )
+            return str(serialized["id"]), cursor.rowcount == 1
 
     def write_receipt_fact(self, record: dict) -> str:
         """Insert or reconcile a daemon fact in a preprovisioned database."""
@@ -1393,6 +1438,12 @@ class SeekDBSQLStore(StructuredStore):
         order_by: str | None = None,
         limit: int = 100,
     ) -> list[dict]:
+        connection = getattr(self._memory_tx, "connection", None)
+        if connection is not None:
+            return self._query_rows(
+                lambda: contextlib.nullcontext(connection), table, filters, order_by, limit,
+                lock=bool(filters and "id" in filters),
+            )
         return self._query_rows(lambda: self._connection, table, filters, order_by, limit)
 
     def read_episodes(
@@ -1603,26 +1654,45 @@ class SeekDBSQLStore(StructuredStore):
             prepare_assets()
             connection.commit()
 
+    def active_memory_counts(self, robot_id: str | None = None) -> dict[str, int]:
+        filters = {"status": "active"}
+        if robot_id is not None:
+            filters["robot_id"] = robot_id
+        where, params = self._where("memory_items", filters)
+        with self._connection as conn, conn.cursor() as cursor:
+            cursor.execute(
+                f"SELECT memory_type, COUNT(*) AS n FROM memory_items{where} GROUP BY memory_type",
+                params,
+            )
+            return {row["memory_type"]: int(row["n"]) for row in cursor.fetchall()}
+
+    def _where(self, table: str, filters: dict | None) -> tuple[str, list[Any]]:
+        self._validate_table_and_columns(table, list(filters or {}))
+        conditions = []
+        params = []
+        for key, value in (filters or {}).items():
+            column = self._quoted(key)
+            if value is None:
+                conditions.append(f"{column} IS NULL")
+                continue
+            # SeekDB databases can default to case-insensitive text comparisons.
+            exact = key in {"robot_id", "body_id", "tenant_id", "project_id", "site_id"}
+            conditions.append(f"{column} = BINARY %s" if exact else f"{column} = %s")
+            params.append(value)
+        return (" WHERE " + " AND ".join(conditions) if conditions else ""), params
+
     def _query_rows(
         self,
-        connection: Callable[[], _PooledConnection],
+        connection: Callable[[], contextlib.AbstractContextManager[Any]],
         table: str,
         filters: dict | None,
         order_by: str | None,
         limit: int,
+        *,
+        lock: bool = False,
     ) -> list[dict]:
-        self._validate_table_and_columns(table, list(filters or {}))
-        sql = f"SELECT * FROM {self._quoted(table)}"
-        params: list[Any] = []
-        if filters:
-            conditions = []
-            for key, value in filters.items():
-                if value is None:
-                    conditions.append(f"{self._quoted(key)} IS NULL")
-                else:
-                    conditions.append(f"{self._quoted(key)} = %s")
-                    params.append(value)
-            sql += " WHERE " + " AND ".join(conditions)
+        where, params = self._where(table, filters)
+        sql = f"SELECT * FROM {self._quoted(table)}{where}"
         if order_by:
             descending = order_by.startswith("-")
             key = order_by.lstrip("-")
@@ -1630,6 +1700,8 @@ class SeekDBSQLStore(StructuredStore):
             sql += f" ORDER BY {self._quoted(key)} {'DESC' if descending else 'ASC'}"
         sql += " LIMIT %s"
         params.append(max(0, int(limit)))
+        if lock:
+            sql += " FOR UPDATE"
 
         with connection() as conn, conn.cursor() as cursor:
             cursor.execute(sql, params)
@@ -1644,29 +1716,17 @@ class SeekDBSQLStore(StructuredStore):
         self._validate_table_and_columns(table, list(updates))
         serialized = {key: self._serialize(value) for key, value in updates.items()}
         set_clause = ", ".join(f"{self._quoted(key)} = %s" for key in serialized)
-        with self._connection as conn:
-            with conn.cursor() as cursor:
-                cursor.execute(
-                    f"UPDATE {self._quoted(table)} SET {set_clause} WHERE {self._quoted('id')} = %s",
-                    [*serialized.values(), record_id],
-                )
-                changed = cursor.rowcount > 0
-            conn.commit()
+        with self._row_write() as conn, conn.cursor() as cursor:
+            cursor.execute(
+                f"UPDATE {self._quoted(table)} SET {set_clause} WHERE {self._quoted('id')} = %s",
+                [*serialized.values(), record_id],
+            )
+            changed = cursor.rowcount > 0
         return changed
 
     def count(self, table: str, filters: dict | None = None) -> int:
-        self._validate_table_and_columns(table, list(filters or {}))
-        sql = f"SELECT COUNT(*) AS row_count FROM {self._quoted(table)}"
-        params: list[Any] = []
-        if filters:
-            conditions = []
-            for key, value in filters.items():
-                if value is None:
-                    conditions.append(f"{self._quoted(key)} IS NULL")
-                else:
-                    conditions.append(f"{self._quoted(key)} = %s")
-                    params.append(value)
-            sql += " WHERE " + " AND ".join(conditions)
+        where, params = self._where(table, filters)
+        sql = f"SELECT COUNT(*) AS row_count FROM {self._quoted(table)}{where}"
         with self._connection as conn, conn.cursor() as cursor:
             cursor.execute(sql, params)
             row = cursor.fetchone()
@@ -1693,18 +1753,11 @@ class SeekDBSQLStore(StructuredStore):
             return 0
         if table in {"daemon_receipt_facts", "practice_recording_facts"}:
             raise ValueError(f"{table} are immutable")
-        self._validate_table_and_columns(table, list(filters))
-        conditions = []
-        params = []
-        for key, value in filters.items():
-            conditions.append(f"{self._quoted(key)} = %s")
-            params.append(value)
+        where, params = self._where(table, filters)
+        sql = f"DELETE FROM {self._quoted(table)}{where}"
         with self._connection as conn:
             with conn.cursor() as cursor:
-                cursor.execute(
-                    f"DELETE FROM {self._quoted(table)} WHERE " + " AND ".join(conditions),
-                    params,
-                )
+                cursor.execute(sql, params)
                 deleted = cursor.rowcount
             conn.commit()
         return int(deleted)
