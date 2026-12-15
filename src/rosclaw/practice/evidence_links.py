@@ -19,6 +19,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from rosclaw.practice.storage.events import iter_recording_events
+
 from .data_quality import DataQualityReport, run_data_quality_gate
 
 
@@ -56,17 +58,10 @@ def validate_session_links(session_dir: str | Path) -> LinkReport:
     if not manifest_path.is_file():
         missing.append("manifest.yaml")
 
-    events: list[dict[str, Any]] = []
-    with events_path.open(encoding="utf-8") as handle:
-        for line in handle:
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                events.append(json.loads(line))
-            except json.JSONDecodeError:
-                continue
-
+    try:
+        events = list(iter_recording_events(events_path))
+    except (ValueError, OSError) as exc:
+        return LinkReport(subject=str(session_dir), ok=False, missing_links=[str(exc)])
     if not events:
         missing.append("events:empty")
     else:

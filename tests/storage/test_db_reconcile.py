@@ -122,18 +122,31 @@ def test_reconcile_missing_session_reports_error(tmp_path: Path) -> None:
 
 
 def test_reconcile_remote_counts(tmp_path: Path) -> None:
-    ids = [f"evt_{i:04d}" for i in range(3)]
-    _write_session(tmp_path, "prac_remote", ids)
+    from rosclaw.memory.seekdb_client import InMemoryStructuredStore
+    from rosclaw.practice.seekdb_ingestor import PracticeFactIngestor
+    from tests.test_practice_v2_evidence_bridge import _record_practice_v2_fixture
 
-    class _FakeRemote:
-        def count(self, table: str, filters: dict | None = None) -> int:
-            assert filters == {"practice_id": "prac_remote"}
-            return {"episodes": 1, "body_cognition": 4}.get(table, 0)
+    pid = "practice_rh56_minimal_loop"
+    _record_practice_v2_fixture(tmp_path)
+    remote = InMemoryStructuredStore()
+    with PracticeFactIngestor(tmp_path, seekdb_client=remote) as ingestor:
+        imported = ingestor.ingest_practice(pid)
+        assert imported.success
+        report = reconcile_practice(pid, str(tmp_path), remote_client=remote)
+        assert report["passed"]
+        assert report["remote_verified"] == imported.table_counts
+        assert report["remote_episode"] == report["remote_memories"] == 1
+        remote.delete("failures", remote.query("failures")[0]["id"])
+        missing = reconcile_practice(pid, str(tmp_path), remote_client=remote)
+        assert not missing["passed"] and "failures" in missing["remote_error"]
+        assert remote.count("failures") == 0
+        from rosclaw.storage.reconciler import DataReconciler
 
-    report = reconcile_practice("prac_remote", str(tmp_path), remote_client=_FakeRemote())
-    assert report["passed"]
-    assert report["remote_episode"] == 1
-    assert report["remote_memories"] == 4
+        recovered = DataReconciler(structured_store=remote, data_root=tmp_path).reconcile_practice(
+            pid
+        )
+        assert recovered["steps"]["fact_ingest"]["replayed"]
+        assert reconcile_practice(pid, str(tmp_path), remote_client=remote)["passed"]
 
 
 def test_cmd_db_reconcile_all_json(tmp_path: Path, capsys) -> None:

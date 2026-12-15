@@ -127,6 +127,8 @@ def cmd_memory_v2_status(args: argparse.Namespace) -> int:
             "backend": meta["backend"],
             "store": meta["store"],
             "store_path": meta["store_path"],
+            "status": "connected",
+            "robot_id": robot_id,
             "total_active": sum(by_type.values()),
             "by_type": by_type,
             "legacy_experience_graph": client.count("experience_graph", scope),

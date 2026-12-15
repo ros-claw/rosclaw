@@ -8,23 +8,15 @@ into SeekDB by ``PracticeFactIngestor``.
 
 from __future__ import annotations
 
-import json
-import logging
+import hashlib
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 from rosclaw.practice.artifact_store import ArtifactStore
 from rosclaw.practice.ids import generate_asset_id, generate_candidate_id
+from rosclaw.practice.storage.events import iter_recording_events
 from rosclaw.practice.storage.layout import PracticeLayout
-
-logger = logging.getLogger("rosclaw.practice.distiller")
-
-
-def _utc_now_iso() -> str:
-    from datetime import UTC, datetime
-
-    return datetime.now(UTC).isoformat().replace("+00:00", "Z")
 
 
 @dataclass
@@ -39,6 +31,8 @@ class EpisodeFactBundle:
     promotion_results: list[dict[str, Any]] = field(default_factory=list)
     sim2real_deltas: list[dict[str, Any]] = field(default_factory=list)
     artifact_refs: dict[str, str] = field(default_factory=dict)
+    events_sha256: str = ""
+    event_count: int = 0
 
 
 class EpisodeFactExtractor:
@@ -72,132 +66,79 @@ class EpisodeFactExtractor:
         if practice is None:
             raise ValueError(f"practice {practice_id} not found in catalog")
 
-        session_id = practice.get("session_id") or practice_id
-        episode_id = practice.get("episode_id")
-        events_path = Path(practice.get("events_jsonl_path", ""))
-        events = self._load_events(events_path)
-
-        result = self._distill_events(
-            practice_id, session_id, episode_id, events, body_id=body_id
-        )
-
+        result = self.extract_recording(practice, body_id=body_id)
         if write_artifacts:
             self._write_distilled_artifacts(result)
 
         return result
 
     @staticmethod
-    def _load_events(path: Path) -> list[dict[str, Any]]:
-        if not path.exists():
-            return []
-        events: list[dict[str, Any]] = []
-        with open(path, encoding="utf-8") as f:
-            for line in f:
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    events.append(json.loads(line))
-                except json.JSONDecodeError as e:
-                    logger.warning("Skipping malformed JSONL line: %s", e)
-        return events
-
-    def _distill_events(
-        self,
-        practice_id: str,
-        session_id: str,
-        episode_id: str | None,
-        events: list[dict[str, Any]],
-        body_id: str | None,
+    def extract_recording(
+        practice: dict[str, Any], *, body_id: str | None = None
     ) -> EpisodeFactBundle:
+        """Read the event stream against a single snapshot of the recording index."""
+        body_id = body_id or practice.get("body_id")
         result = EpisodeFactBundle(
-            practice_id=practice_id,
-            session_id=session_id,
-            episode_id=episode_id,
+            practice_id=practice["practice_id"],
+            session_id=practice.get("session_id") or practice["practice_id"],
+            episode_id=practice.get("episode_id"),
         )
 
         contact_distribution: dict[str, int] = {}
-        force_nets: dict[str, list[float]] = {}
-        temperatures: dict[str, list[float]] = {}
-        body_id = body_id or self._infer_body_id(events)
-
-        for ev in events:
-            event_type = ev.get("event_type")
-            payload = ev.get("payload", {})
-
-            if event_type == "physical_feedback_event":
+        forces: dict[str, dict[str, Any]] = {}
+        temperatures: dict[str, float] = {}
+        digest = hashlib.sha256()
+        observed_at = None
+        groups = {
+            "failure_event": result.failures,
+            "how_intervention_event": result.how_interventions,
+            "candidate_policy_event": result.candidates,
+            "promotion_result_event": result.promotion_results,
+            "sim2real_delta_event": result.sim2real_deltas,
+        }
+        for ev in iter_recording_events(Path(practice["events_jsonl_path"]), on_line=digest.update):
+            result.event_count += 1
+            if any(
+                ev.get(k) and practice.get(k) and ev[k] != practice[k]
+                for k in ("robot_id", "session_id", "episode_id")
+            ):
+                raise ValueError("event identity conflicts with the recording")
+            if not ev.get("event_type") or not isinstance(ev.get("payload"), dict):
+                raise ValueError("invalid event envelope")
+            event_type = ev["event_type"]
+            payload = ev["payload"]
+            body_id = body_id or ev.get("body_id") or payload.get("body_id")
+            timestamp = ev.get("timestamp_utc")
+            if not timestamp and ev.get("timestamp_ns"):
+                timestamp = ev["timestamp_ns"] / 1e9
+            observed_at = timestamp or observed_at
+            if event_type in groups:
+                payload.setdefault("timestamp", timestamp)
+                groups[event_type].append(payload)
+            elif event_type == "physical_feedback_event":
                 primary = payload.get("primary_event", "unknown")
                 contact_distribution[primary] = contact_distribution.get(primary, 0) + 1
                 for dof, value in (payload.get("force_net") or {}).items():
                     if value is not None:
-                        force_nets.setdefault(dof, []).append(value)
+                        stats = forces.setdefault(
+                            dof, {"sum": 0, "count": 0, "min": value, "max": value}
+                        )
+                        stats["count"] += 1
+                        stats["sum"] += value
+                        stats["min"] = min(stats["min"], value)
+                        stats["max"] = max(stats["max"], value)
                 for dof, value in (payload.get("temperature") or {}).items():
                     if value is not None:
-                        temperatures.setdefault(dof, []).append(value)
-
+                        temperatures[dof] = max(temperatures.get(dof, value), value)
             elif event_type == "contact_event":
-                contact_distribution[payload.get("event_type", "unknown")] = (
-                    contact_distribution.get(payload.get("event_type", "unknown"), 0) + 1
-                )
+                kind = payload.get("event_type", "unknown")
+                contact_distribution[kind] = contact_distribution.get(kind, 0) + 1
 
-            elif event_type == "failure_event":
-                payload.setdefault("timestamp", ev.get("timestamp_utc"))
-                result.failures.append(payload)
-
-            elif event_type == "how_intervention_event":
-                payload.setdefault("timestamp", ev.get("timestamp_utc"))
-                result.how_interventions.append(payload)
-
-            elif event_type == "candidate_policy_event":
-                payload.setdefault("timestamp", ev.get("timestamp_utc"))
-                result.candidates.append(payload)
-
-            elif event_type == "promotion_result_event":
-                payload.setdefault("timestamp", ev.get("timestamp_utc"))
-                result.promotion_results.append(payload)
-
-            elif event_type == "sim2real_delta_event":
-                payload.setdefault("timestamp", ev.get("timestamp_utc"))
-                result.sim2real_deltas.append(payload)
-
-        result.body_cognition = self._build_body_cognition(
-            body_id, contact_distribution, force_nets, temperatures
-        )
-        return result
-
-    @staticmethod
-    def _infer_body_id(events: list[dict[str, Any]]) -> str | None:
-        for ev in events:
-            body_id = ev.get("body_id")
-            if body_id:
-                return body_id
-            payload = ev.get("payload", {})
-            body_id = payload.get("body_id")
-            if body_id:
-                return body_id
-        return None
-
-    @staticmethod
-    def _build_body_cognition(
-        body_id: str | None,
-        contact_distribution: dict[str, int],
-        force_nets: dict[str, list[float]],
-        temperatures: dict[str, list[float]],
-    ) -> dict[str, Any]:
-        force_model: dict[str, Any] = {}
-        for dof, values in force_nets.items():
-            if values:
-                force_model[dof] = {
-                    "mean": sum(values) / len(values),
-                    "max": max(values),
-                    "min": min(values),
-                    "count": len(values),
-                }
-
-        thermal_limits: dict[str, float] = {}
-        for dof, values in temperatures.items():
-            if values:
-                thermal_limits[dof] = max(values)
+        if practice.get("event_count") not in (None, result.event_count):
+            raise ValueError("recording event count mismatch")
+        result.events_sha256 = digest.hexdigest()
+        for stats in forces.values():
+            stats["mean"] = stats.pop("sum") / stats["count"]
 
         known_traits: list[str] = []
         if "no_contact" in contact_distribution:
@@ -209,16 +150,17 @@ class EpisodeFactExtractor:
         if "temperature_limited" in contact_distribution:
             known_traits.append("thermal_limit")
 
-        return {
-            "cognition_id": f"cog_{_utc_now_iso()}",
+        result.body_cognition = {
+            "cognition_id": f"cog_{result.events_sha256}",
             "body_id": body_id,
             "schema_version": "rosclaw.body.cognition.v1",
-            "updated_at": _utc_now_iso(),
+            "updated_at": observed_at,
             "known_traits": known_traits,
-            "force_model": force_model,
-            "thermal_limits": thermal_limits,
+            "force_model": forces,
+            "thermal_limits": temperatures,
             "contact_distribution": contact_distribution,
         }
+        return result
 
     def _write_distilled_artifacts(self, result: EpisodeFactBundle) -> None:
         session_id = result.session_id

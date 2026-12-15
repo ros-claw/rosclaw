@@ -22,6 +22,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from rosclaw.practice.storage.events import iter_recording_events
+
 GATE_VERSION = "rosclaw.data_quality.v1"
 
 # Thresholds (declared, overridable) — v3 §6.5 "configured threshold".
@@ -102,23 +104,6 @@ class DataQualityReport:
         }
 
 
-def _load_events(session_dir: Path) -> list[dict[str, Any]]:
-    path = session_dir / "raw" / "events.jsonl"
-    events: list[dict[str, Any]] = []
-    if not path.is_file():
-        return events
-    with path.open(encoding="utf-8") as handle:
-        for line in handle:
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                events.append(json.loads(line))
-            except json.JSONDecodeError:
-                continue
-    return events
-
-
 def _payload(event: dict[str, Any]) -> dict[str, Any]:
     payload = event.get("payload")
     if isinstance(payload, str):
@@ -158,7 +143,14 @@ def run_data_quality_gate(
 ) -> DataQualityReport:
     """Run the §6.3 gate over one practice session directory (READ-ONLY)."""
     session_dir = Path(session_dir)
-    events = _load_events(session_dir)
+    failure = "no events.jsonl or empty session"
+    try:
+        events = list(
+            iter_recording_events(session_dir / "raw" / "events.jsonl", strict_numbers=False)
+        )
+    except (OSError, ValueError) as exc:
+        events = []
+        failure = str(exc)
     checks: dict[str, CheckResult] = {}
     reasons: list[str] = []
     missing: list[str] = []
@@ -172,7 +164,7 @@ def run_data_quality_gate(
             usable_for_memory=False,
             usable_for_training=False,
             usable_for_promotion=False,
-            reasons=["no events.jsonl or empty session"],
+            reasons=[failure],
             missing_ranges=["events"],
             degraded_sensors=[],
             checks={"events_present": CheckResult("fail", "no events")},

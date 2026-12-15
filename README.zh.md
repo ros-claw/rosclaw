@@ -494,7 +494,15 @@ SeekDB 在同一笔事务中提交摘要、证据、经验和相机文件引用�
 重复导入同一份录制会返回原记忆 ID。相同 ID 下的清单、事件流或模型结果发生变化时，导入会被拒绝。
 摘要校验覆盖录制信息和文件引用，不校验引用指向的图像字节。
 
-Practice 按 episode 和 evidence ID 去重。省略 `--data-root` 时优先读取
+未设置 SeekDB 地址时，`memory status --v2` 显示 `unconfigured`，计数为 `null`。
+查询和写入仍需配置数据库。
+
+`practice ingest-seekdb` 在同一笔 SQL 事务中提交整集及其事实记录。
+JSON 输出中的 `committed` 表示数据库已确认提交，`replayed` 表示本次是重复导入。
+若提交后本地进度更新失败，可对原录制重跑同一命令。ID 冲突或录制不完整时导入失败。
+请将 `events.jsonl.001` 等分卷与 `events.jsonl` 放在同一目录。
+可用 `db reconcile --all --remote` 逐条核验录制对应的 SeekDB 事实。
+省略 `--data-root` 时优先读取
 `ROSCLAW_PRACTICE_DATA_ROOT`，默认目录为
 `$ROSCLAW_HOME/data/practice`（通常是 `~/.rosclaw/data/practice`）。
 

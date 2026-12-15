@@ -784,11 +784,11 @@ class InMemoryStructuredStore(StructuredStore):
         self._undo: dict[tuple[str, str], dict | None] | None = None
 
     @contextlib.contextmanager
-    def memory_transaction(self) -> Iterator[None]:
+    def row_transaction(self) -> Iterator[None]:
         """Keep fixture rollback proportional to the touched rows."""
         with self._lock:
             if self._undo is not None:
-                raise RuntimeError("nested memory transaction")
+                raise RuntimeError("nested row transaction")
             self._undo = {}
             try:
                 yield
@@ -803,7 +803,7 @@ class InMemoryStructuredStore(StructuredStore):
             finally:
                 self._undo = None
 
-    def claim_memory_row(self, table: str, record: dict) -> bool:
+    def claim_row(self, table: str, record: dict) -> bool:
         with self._lock:
             if record["id"] in self._tables.get(table, {}):
                 return False
@@ -1097,7 +1097,7 @@ class SeekDBSQLStore(StructuredStore):
         unix_socket: str | None = None,
         initialize_schema: bool = False,
     ):
-        self._memory_tx = threading.local()
+        self._row_tx = threading.local()
         parsed = urlparse(url)
         if parsed.scheme not in self._SUPPORTED_SCHEMES:
             raise ValueError(
@@ -1365,12 +1365,12 @@ class SeekDBSQLStore(StructuredStore):
         return decoded
 
     @contextlib.contextmanager
-    def memory_transaction(self) -> Iterator[None]:
-        """Bind synchronous memory row reads and writes to one pooled connection."""
-        if getattr(self._memory_tx, "connection", None) is not None:
-            raise RuntimeError("nested memory transaction")
+    def row_transaction(self) -> Iterator[None]:
+        """Bind synchronous row reads and writes to one pooled connection."""
+        if getattr(self._row_tx, "connection", None) is not None:
+            raise RuntimeError("nested row transaction")
         with self._connection as connection:
-            self._memory_tx.connection = connection
+            self._row_tx.connection = connection
             try:
                 yield
                 connection.commit()
@@ -1378,11 +1378,11 @@ class SeekDBSQLStore(StructuredStore):
                 connection.rollback()
                 raise
             finally:
-                del self._memory_tx.connection
+                del self._row_tx.connection
 
     @contextlib.contextmanager
     def _row_write(self) -> Iterator[Any]:
-        connection = getattr(self._memory_tx, "connection", None)
+        connection = getattr(self._row_tx, "connection", None)
         if connection is not None:
             yield connection
         else:
@@ -1399,12 +1399,23 @@ class SeekDBSQLStore(StructuredStore):
             return self.write_practice_recording_fact(record)
         return self._insert_row(table, record, replace=True)[0]
 
-    def claim_memory_row(self, table: str, record: dict) -> bool:
+    def claim_row(self, table: str, record: dict) -> bool:
         """Let the primary key arbitrate concurrent first writes, including absent rows."""
-        if table not in {"memory_items", "experience_graph", "memory_evidence"} or not record.get("id"):
-            raise ValueError("memory claim requires a stable row ID")
-        if getattr(self._memory_tx, "connection", None) is None:
-            raise RuntimeError("memory claim requires a transaction")
+        if table not in {
+            "memory_items",
+            "experience_graph",
+            "memory_evidence",
+            "episodes",
+            "failures",
+            "body_cognition",
+            "how_interventions",
+            "sim2real_deltas",
+            "skill_candidates",
+            "promotion_results",
+        } or not record.get("id"):
+            raise ValueError("row claim requires a stable row ID")
+        if getattr(self._row_tx, "connection", None) is None:
+            raise RuntimeError("row claim requires a transaction")
         return self._insert_row(table, record, replace=False)[1]
 
     def _insert_row(self, table: str, record: dict, *, replace: bool) -> tuple[str, bool]:
@@ -1438,7 +1449,7 @@ class SeekDBSQLStore(StructuredStore):
         order_by: str | None = None,
         limit: int = 100,
     ) -> list[dict]:
-        connection = getattr(self._memory_tx, "connection", None)
+        connection = getattr(self._row_tx, "connection", None)
         if connection is not None:
             return self._query_rows(
                 lambda: contextlib.nullcontext(connection), table, filters, order_by, limit,

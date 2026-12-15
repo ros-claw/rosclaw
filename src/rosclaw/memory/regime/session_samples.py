@@ -13,6 +13,8 @@ import json
 from pathlib import Path
 from typing import Any
 
+from rosclaw.practice.storage.events import iter_recording_events
+
 from .features import TelemetrySample
 
 ROUND_RESOLVED = "rps.stress.round.resolved"
@@ -58,17 +60,7 @@ def load_session_events(session_dir: str | Path) -> list[dict[str, Any]]:
     path = Path(session_dir) / "raw" / "events.jsonl"
     if not path.is_file():
         raise FileNotFoundError(f"no events.jsonl in session dir: {session_dir}")
-    events: list[dict[str, Any]] = []
-    with open(path, encoding="utf-8") as handle:
-        for line in handle:
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                events.append(json.loads(line))
-            except json.JSONDecodeError:
-                continue
-    return events
+    return list(iter_recording_events(path))
 
 
 def extract_samples(

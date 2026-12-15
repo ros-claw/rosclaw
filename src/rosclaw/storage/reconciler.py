@@ -25,12 +25,12 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
-import sqlite3
 import time
 from pathlib import Path
 from typing import Any
 
 from rosclaw.practice.storage.catalog import (
+    PracticeCatalog,
     reconcile_catalog_path,
     update_reconcile_fields,
 )
@@ -76,39 +76,21 @@ class DataReconciler:
         self._lineage = lineage
 
     # ------------------------------------------------------------------
-    # catalog access (read-only, raw sqlite — no batch writers)
+    # Recording index (read-only, no batch writers)
     # ------------------------------------------------------------------
 
     def _catalog_rows(self, practice_id: str | None = None) -> list[dict[str, Any]]:
-        catalog_path = reconcile_catalog_path(self._data_root)
-        if not catalog_path.exists():
+        path = reconcile_catalog_path(self._data_root)
+        if not path.is_file():
             return []
-        conn = sqlite3.connect(f"file:{catalog_path}?mode=ro", uri=True)
-        conn.row_factory = sqlite3.Row
-        try:
-            if practice_id:
-                rows = conn.execute(
-                    "SELECT * FROM practices WHERE practice_id = ?", (practice_id,)
-                ).fetchall()
-            else:
-                rows = conn.execute("SELECT * FROM practices").fetchall()
-            return [dict(r) for r in rows]
-        finally:
-            conn.close()
+        with PracticeCatalog(path, read_only=True) as catalog:
+            if practice_id is None:
+                return catalog.pending_practices()
+            row = catalog.get_practice(practice_id)
+            return [row] if row else []
 
     def pending_practices(self) -> list[dict[str, Any]]:
-        """Catalog rows that still owe the store work (§20 discovery)."""
-        out = []
-        for row in self._catalog_rows():
-            fact_done = bool(row.get("fact_ingested")) or bool(row.get("seekdb_committed"))
-            memory_done = bool(row.get("memory_distilled"))
-            if row.get("reconcile_required") or not fact_done or not memory_done:
-                out.append(row)
-        return out
-
-    # ------------------------------------------------------------------
-    # §22: reconcile_practice — fact ingest + memory distill for one session
-    # ------------------------------------------------------------------
+        return self._catalog_rows()
 
     def reconcile_practice(
         self, practice_id: str, *, dry_run: bool = False
@@ -129,7 +111,17 @@ class DataReconciler:
         catalog_path = reconcile_catalog_path(self._data_root)
 
         # -- fact ingest (idempotent by entity ids) ----------------------
-        if result["fact_ingested_before"]:
+        verified = result["fact_ingested_before"]
+        if verified and not dry_run:
+            from rosclaw.practice.seekdb_ingestor import verify_practice_facts
+
+            # A local checkpoint cannot prove that the current database still
+            # contains this recording (for example, after a restore).
+            try:
+                verify_practice_facts(self._store, self._data_root, practice_id)
+            except Exception:
+                verified = False
+        if verified:
             result["steps"]["fact_ingest"] = "already_done"
         elif dry_run:
             result["steps"]["fact_ingest"] = "would_run"
@@ -141,25 +133,24 @@ class DataReconciler:
                     report = ing.ingest_practice(practice_id)
                 result["steps"]["fact_ingest"] = {
                     "success": report.success,
+                    "committed": report.committed,
+                    "replayed": report.replayed,
                     "tables": report.table_counts,
                     "errors": report.errors,
                 }
-                if not report.success:
-                    update_reconcile_fields(
-                        catalog_path,
-                        practice_id,
-                        {"reconcile_required": 1, "fact_ingest_error": "; ".join(report.errors)[:400]},
-                    )
             except Exception as exc:  # noqa: BLE001
-                result["steps"]["fact_ingest"] = {"success": False, "error": str(exc)}
+                result["steps"]["fact_ingest"] = {"success": False, "error": type(exc).__name__}
                 update_reconcile_fields(
                     catalog_path,
                     practice_id,
-                    {"reconcile_required": 1, "fact_ingest_error": str(exc)[:400]},
+                    {"reconcile_required": 1, "fact_ingest_error": type(exc).__name__},
                 )
 
         # -- memory distill (idempotent by content hash at the gate) -----
-        if result["memory_distilled_before"]:
+        fact = result["steps"]["fact_ingest"]
+        if isinstance(fact, dict) and not fact["success"]:
+            result["steps"]["memory_distill"] = "deferred_fact_ingest"
+        elif result["memory_distilled_before"]:
             result["steps"]["memory_distill"] = "already_done"
         elif not session_dir.exists():
             result["steps"]["memory_distill"] = "skipped_no_session_dir"
@@ -176,8 +167,13 @@ class DataReconciler:
         result["processed"] = True
         if not dry_run:
             after = self._catalog_rows(practice_id)
-            if after:
-                result["reconcile_required_after"] = bool(after[0].get("reconcile_required"))
+            result["reconcile_required_after"] = bool(
+                not after
+                or (isinstance(fact, dict) and not fact["success"])
+                or after[0].get("reconcile_required")
+                or not after[0].get("memory_distilled")
+                or not (after[0].get("fact_ingested") or after[0].get("seekdb_committed"))
+            )
         return result
 
     def _distill_session(

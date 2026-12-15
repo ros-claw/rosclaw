@@ -9,7 +9,6 @@ import argparse
 import functools
 import hashlib
 import json
-import sqlite3
 import sys
 from pathlib import Path
 from typing import Any
@@ -17,6 +16,8 @@ from typing import Any
 from rosclaw.firstboot.config import load_rosclaw_yaml
 from rosclaw.firstboot.workspace import resolve_home
 from rosclaw.practice.config import get_default_data_root
+from rosclaw.practice.storage.catalog import PracticeCatalog, reconcile_catalog_path
+from rosclaw.practice.storage.events import iter_recording_events, recording_lines
 from rosclaw.storage.factory import StoreFactory, _sanitize_url, resolve_store_config
 from rosclaw.storage.migrations import MigrationRunner
 from rosclaw.storage.outbox import OutboxStore
@@ -171,14 +172,12 @@ def _vector_status(client: Any) -> dict[str, Any]:
 def _practice_status(cfg: dict[str, Any]) -> dict[str, Any]:
     """Return practice catalog and latest-session summary."""
     data_root = cfg["practice_data_root"]
-    catalog_path = _practice_catalog_path(data_root)
+    catalog_path = reconcile_catalog_path(data_root)
     status: dict[str, Any] = {"catalog_exists": catalog_path.exists()}
     if catalog_path.exists():
         try:
-            catalog_conn = sqlite3.connect(catalog_path.absolute().as_uri() + "?mode=ro", uri=True)
-            catalog_conn.row_factory = sqlite3.Row
-            count = catalog_conn.execute("SELECT COUNT(*) FROM practices").fetchone()[0]
-            catalog_conn.close()
+            with PracticeCatalog(catalog_path, read_only=True) as catalog:
+                count = catalog.count_practices()
             status["practices"] = count
         except Exception as exc:  # noqa: BLE001
             status["error"] = str(exc)
@@ -195,17 +194,6 @@ def _practice_status(cfg: dict[str, Any]) -> dict[str, Any]:
             "timeline_exists": timeline_exists,
         }
     return status
-
-
-def _practice_catalog_path(data_root: str) -> Path:
-    """Return the catalog path used by PracticeLayout.
-
-    The current layout stores the catalog under ``indexes/``; the legacy root
-    path is used only as a fallback when it already exists.
-    """
-    indexes = Path(data_root) / "indexes" / "practice_catalog.sqlite"
-    legacy = Path(data_root) / "practice_catalog.sqlite"
-    return indexes if indexes.exists() or not legacy.exists() else legacy
 
 
 def _latest_session_dir(data_root: str) -> Path | None:
@@ -232,11 +220,10 @@ def _session_event_consistency(
         with contextlib.suppress(Exception):
             event_count = json.loads(episode_path.read_text(encoding="utf-8")).get("event_count")
 
-    events_lines = 0
-    if events_path.exists():
-        with events_path.open("rb") as f:
-            for _ in f:
-                events_lines += 1
+    try:
+        events_lines = sum(1 for _ in iter_recording_events(events_path))
+    except (ValueError, OSError):
+        return event_count, 0, False, timeline_path.exists()
 
     timeline_exists = timeline_path.exists()
     consistent = event_count is None or event_count == events_lines
@@ -890,13 +877,11 @@ def cmd_db_doctor(args: argparse.Namespace) -> int:
             checks.append(("outbox", "failed", False))
 
     # 7. Practice catalog check
-    catalog_path = _practice_catalog_path(cfg["practice_data_root"])
+    catalog_path = reconcile_catalog_path(cfg["practice_data_root"])
     if catalog_path.exists():
         try:
-            catalog_conn = sqlite3.connect(catalog_path.absolute().as_uri() + "?mode=ro", uri=True)
-            catalog_conn.row_factory = sqlite3.Row
-            count = catalog_conn.execute("SELECT COUNT(*) FROM practices").fetchone()[0]
-            catalog_conn.close()
+            with PracticeCatalog(catalog_path, read_only=True) as catalog:
+                count = catalog.count_practices()
             checks.append(("practice catalog", f"{count} practices", True))
             result["practice_catalog"] = {"path": str(catalog_path), "practices": count}
         except Exception as exc:  # noqa: BLE001
@@ -1001,24 +986,23 @@ def _jsonl_event_stats(events_path: Path) -> dict[str, Any]:
     ids: set[str] = set()
     if not events_path.exists():
         return {"count": 0, "duplicates": 0, "parse_errors": 0, "ids": ids, "exists": False}
-    with events_path.open("r", encoding="utf-8") as f:
-        for line in f:
-            line = line.strip()
-            if not line:
-                continue
+    try:
+        for _, _, line in recording_lines(events_path):
             count += 1
             try:
-                event_id = json.loads(line).get("event_id")
+                event = json.loads(line)
             except json.JSONDecodeError:
                 parse_errors += 1
                 continue
-            if not event_id:
+            event_id = event.get("event_id") if isinstance(event, dict) else None
+            if not isinstance(event_id, str) or not event_id:
                 parse_errors += 1
-                continue
-            if event_id in ids:
+            elif event_id in ids:
                 duplicates += 1
             else:
                 ids.add(event_id)
+    except (ValueError, OSError):
+        parse_errors += 1
     return {
         "count": count,
         "duplicates": duplicates,
@@ -1053,20 +1037,6 @@ def _episode_event_count(session_dir: Path) -> int | None:
         return int(value) if value is not None else None
     except Exception:  # noqa: BLE001
         return None
-
-
-def _remote_counts(client: Any, practice_id: str) -> dict[str, Any]:
-    """Best-effort remote episode/memory counts for *practice_id*."""
-    result: dict[str, Any] = {"remote_episode": None, "remote_memories": None}
-    try:
-        result["remote_episode"] = client.count("episodes", {"practice_id": practice_id})
-    except Exception as exc:  # noqa: BLE001
-        result["remote_episode_error"] = str(exc)
-    try:
-        result["remote_memories"] = client.count("body_cognition", {"practice_id": practice_id})
-    except Exception as exc:  # noqa: BLE001
-        result["remote_memories_error"] = str(exc)
-    return result
 
 
 def reconcile_practice(
@@ -1104,37 +1074,12 @@ def reconcile_practice(
         report["error"] = "events.jsonl not found"
         return report
 
-    catalog_path = _practice_catalog_path(data_root)
-    catalog_ids: set[str] = set()
-    index_ids: set[str] = set()
-    if catalog_path.exists():
-        conn = sqlite3.connect(f"file:{catalog_path}?mode=ro", uri=True)
-        try:
-            rows = conn.execute(
-                "SELECT event_id FROM events WHERE practice_id = ?", (practice_id,)
-            ).fetchall()
-            catalog_ids = {row[0] for row in rows if row[0]}
-            practice_row = conn.execute(
-                "SELECT session_id, episode_id FROM practices WHERE practice_id = ?",
-                (practice_id,),
-            ).fetchone()
-            if practice_row and (practice_row[0] or practice_row[1]):
-                if practice_row[1]:
-                    idx_rows = conn.execute(
-                        "SELECT event_id FROM practice_event_index WHERE episode_id = ?",
-                        (practice_row[1],),
-                    ).fetchall()
-                else:
-                    idx_rows = conn.execute(
-                        "SELECT event_id FROM practice_event_index WHERE session_id = ?",
-                        (practice_row[0],),
-                    ).fetchall()
-                index_ids = {row[0] for row in idx_rows if row[0]}
-        finally:
-            conn.close()
-    else:
+    catalog_path = reconcile_catalog_path(data_root)
+    if not catalog_path.is_file():
         report["error"] = f"catalog not found at {catalog_path}"
         return report
+    with PracticeCatalog(catalog_path, read_only=True) as catalog:
+        catalog_ids, index_ids = catalog.recording_event_ids(practice_id)
 
     report["catalog_events"] = len(catalog_ids)
     report["event_index"] = len(index_ids)
@@ -1167,17 +1112,22 @@ def reconcile_practice(
     )
 
     if remote_client is not None:
-        report.update(_remote_counts(remote_client, practice_id))
-        remote_ok = (
-            report.get("remote_episode") is not None
-            and report.get("remote_episode", 0) >= 1
-            and report.get("remote_memories") is not None
-        )
+        from rosclaw.practice.seekdb_ingestor import FactConflictError, verify_practice_facts
+
         report["remote_checked"] = True
-        report["passed"] = bool(local_ok and remote_ok)
+        try:
+            counts = verify_practice_facts(remote_client, root, practice_id)
+        except Exception as exc:
+            report["remote_error"] = (
+                str(exc) if isinstance(exc, FactConflictError) else type(exc).__name__
+            )
+            return report
+        report["remote_verified"] = counts
+        report["remote_episode"] = counts["episodes"]
+        report["remote_memories"] = counts.get("body_cognition", 0)
     else:
         report["remote_checked"] = False
-        report["passed"] = bool(local_ok)
+    report["passed"] = local_ok
     return report
 
 
@@ -1200,12 +1150,11 @@ def cmd_db_reconcile(args: argparse.Namespace) -> int:
         if getattr(args, "all", False):
             sessions_root = Path(data_root) / "sessions"
             if sessions_root.exists():
-                # Only prac_* dirs are practice event sessions; sess_* dirs
-                # are ArtifactStore layout dirs without raw/events.jsonl.
                 practice_ids = sorted(
                     p.name
                     for p in sessions_root.iterdir()
-                    if p.is_dir() and p.name.startswith("prac_")
+                    if p.is_dir()
+                    and (p.name.startswith("prac_") or (p / "raw" / "events.jsonl").is_file())
                 )
         elif getattr(args, "practice_id", None):
             practice_ids = [args.practice_id]
@@ -1261,6 +1210,8 @@ def cmd_db_reconcile(args: argparse.Namespace) -> int:
             if report.get("remote_checked"):
                 print(f"    {'remote_episode':<24} {report.get('remote_episode')}")
                 print(f"    {'remote_memories':<24} {report.get('remote_memories')}")
+            if report.get("remote_error"):
+                print(f"    remote_error: {report['remote_error']}")
             if report.get("error"):
                 print(f"    error: {report['error']}")
     return 0 if all_passed else 1
@@ -1438,8 +1389,11 @@ def cmd_data_reconcile(args: argparse.Namespace) -> int:
             )
         if report.get("dry_run"):
             print("(dry-run: no writes performed)")
+    memory = report["memory"]
     failed = bool(
-        (report.get("memory", {}).get("still_required") or 0) > 0
+        memory.get("error")
+        or memory.get("reconcile_required_after")
+        or memory.get("still_required")
         or (report.get("evolution_spool", {}).get("errors") or 0) > 0
     )
     return 1 if failed else 0

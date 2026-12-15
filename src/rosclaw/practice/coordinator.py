@@ -486,12 +486,9 @@ class PracticeCoordinator(LifecycleMixin):
                 if seekdb_sql_enabled:
                     try:
                         report = self._ingest_seekdb()
-                        if report.success:
-                            self._summary.seekdb_committed = True
-                            self.catalog.update_practice(
-                                self._session.practice_id,
-                                {"seekdb_committed": 1},
-                            )
+                        self._summary.seekdb_committed = report.committed
+                        if not report.success:
+                            logger.error("Practice ingest needs reconciliation: %s", report.errors)
                     except Exception as e:
                         logger.error("Failed to auto-ingest into SeekDB: %s", e)
 
@@ -824,34 +821,15 @@ class PracticeCoordinator(LifecycleMixin):
 
     def _ingest_seekdb(self) -> Any:
         """Extract facts and ingest the current session into SeekDB."""
-        from rosclaw.practice.distiller import EpisodeFactExtractor
-
         client = self._make_seekdb_client()
         if client is None:
             raise ValueError("SeekDB enabled but no URL configured")
         if self._session is None:
             raise ValueError("No active session to ingest")
-        distiller = EpisodeFactExtractor(self.config.data_root)
-        ingestor = PracticeFactIngestor(
-            self.config.data_root,
-            seekdb_client=client,
-            layout=self.layout,
-        )
-        try:
-            distillation = distiller.distill(
-                self._session.practice_id,
-                body_id=self._session.metadata.get("body_id")
-                or getattr(self.config, "body_id", None),
-                write_artifacts=False,
-            )
-            return ingestor.ingest_practice(
-                self._session.practice_id,
-                distillation_result=distillation,
-                robot_id=self.config.robot_id,
-                task_id=self.config.task_id or self.config.task_name,
-            )
-        finally:
-            ingestor.close()
+        with PracticeFactIngestor(
+            self.config.data_root, seekdb_client=client, layout=self.layout
+        ) as ingestor:
+            return ingestor.ingest_practice(self._session.practice_id)
 
     def _sources_dict(self) -> dict[str, bool]:
         return {

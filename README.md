@@ -599,8 +599,16 @@ returns the original memory ID. A changed manifest, event stream or provider
 result under that ID is rejected. The digest covers the recording metadata
 and references. It does not verify the bytes of linked images.
 
-Practice ingestion deduplicates by episode and evidence IDs. Without
-`--data-root`, input comes from `ROSCLAW_PRACTICE_DATA_ROOT` or
+Without a SeekDB URL, `memory status --v2` reports `unconfigured` with null
+counts. Queries and writes still require a configured store.
+
+`practice ingest-seekdb` commits the episode and its facts in one SQL transaction.
+In JSON output, `committed` confirms the database commit and `replayed` identifies
+a retry. If the local checkpoint fails after commit, rerun the same command on
+the unchanged recording. Conflicting IDs and incomplete recordings fail the
+import. Keep numbered segments such as `events.jsonl.001` beside `events.jsonl`.
+Use `db reconcile --all --remote` to check the recorded facts against SeekDB.
+Without `--data-root`, input comes from `ROSCLAW_PRACTICE_DATA_ROOT` or
 `$ROSCLAW_HOME/data/practice` (default `~/.rosclaw/data/practice`).
 
 SeekDB holds domain records. When enabled, the ACTIVE search index is rebuilt

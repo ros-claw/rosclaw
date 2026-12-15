@@ -1,29 +1,28 @@
-"""SeekDB ingestion for distilled ROSClaw Practice results.
-
-``PracticeFactIngestor`` takes the output of ``EpisodeFactExtractor`` (or distill a
-practice on demand) and writes the structured knowledge into the SeekDB
-Knowledge Plane. All writes are idempotent: repeating an ingestion with the
-same episode/failure/candidate/promotion IDs updates the existing records.
-"""
+"""Commit a recording's structured facts as one replayable SeekDB transaction."""
 
 from __future__ import annotations
 
-import logging
+import hashlib
+import json
 import time
-from dataclasses import dataclass, field
+from collections import Counter
+from dataclasses import dataclass, field, replace
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from rosclaw.memory.seekdb_client import InMemoryStructuredStore, StructuredStore
+from rosclaw.memory.seekdb_client import InMemoryStructuredStore, SeekDBSQLStore, StructuredStore
 from rosclaw.practice.distiller import EpisodeFactBundle, EpisodeFactExtractor
-from rosclaw.practice.storage.catalog import PracticeCatalog
+from rosclaw.practice.storage.catalog import update_reconcile_fields
 from rosclaw.practice.storage.layout import PracticeLayout
 
 # ADR-0010 compat (PR-DF-01): keep the pre-rename module attribute
 SeekDBClient = StructuredStore
 InMemoryKnowledgeStore = InMemoryStructuredStore
 
-logger = logging.getLogger("rosclaw.practice.seekdb_ingestor")
+
+class FactConflictError(ValueError):
+    """The submitted recording conflicts with an existing fact identity."""
 
 
 @dataclass
@@ -32,7 +31,9 @@ class IngestionReport:
 
     practice_id: str
     episode_id: str | None
-    success: bool = True
+    success: bool = False
+    committed: bool = False
+    replayed: bool = False
     table_counts: dict[str, int] = field(default_factory=dict)
     errors: list[str] = field(default_factory=list)
 
@@ -42,17 +43,19 @@ class IngestionReport:
 
 
 def _iso_to_timestamp(value: str | float | int | None) -> float:
-    """Best-effort conversion of an ISO timestamp to Unix seconds."""
-    if value is None:
-        return time.time()
+    """Use the recording clock. Unknown event times must remain stable on replay."""
+    if value is None or value == "":
+        return 0.0
     if isinstance(value, (int, float)):
         return float(value)
-    try:
-        from datetime import UTC, datetime
+    dt = datetime.fromisoformat(value)
+    return (dt if dt.tzinfo else dt.replace(tzinfo=UTC)).timestamp()
 
-        return datetime.fromisoformat(value.replace("Z", "+00:00")).replace(tzinfo=UTC).timestamp()
-    except Exception:
-        return time.time()
+
+def _digest(value: Any) -> str:
+    return hashlib.sha256(
+        json.dumps(value, sort_keys=True, allow_nan=False, separators=(",", ":")).encode()
+    ).hexdigest()
 
 
 class PracticeFactIngestor:
@@ -100,342 +103,61 @@ class PracticeFactIngestor:
         robot_id: str | None = None,
         task_id: str | None = None,
     ) -> IngestionReport:
-        """Ingest one practice session and its distilled knowledge into SeekDB."""
-        if not self._layout.catalog_db_path.is_file():
+        """Commit all facts before marking the local recording for downstream use."""
+        practice = self._layout.recorded_practice(practice_id)
+        if practice is None:
             raise ValueError(f"practice {practice_id} not found in catalog")
-        catalog = PracticeCatalog(self._layout.catalog_db_path)
+        episode_id = practice.get("episode_id") or practice_id
+        report = IngestionReport(practice_id, episode_id)
+        path = self._layout.catalog_db_path
         try:
-            practice = catalog.get_practice(practice_id)
-            if practice is None:
-                raise ValueError(f"practice {practice_id} not found in catalog")
-
-            session_id = practice.get("session_id") or practice_id
-            episode_id = practice.get("episode_id")
-            robot_id = robot_id or practice.get("robot_id") or "unknown"
-            task_id = task_id or practice.get("task_id") or practice.get("task_name")
-
-            if distillation_result is None:
-                distiller = EpisodeFactExtractor(self._data_root)
-                distillation_result = distiller.distill(practice_id, write_artifacts=False)
-
-            report = IngestionReport(
-                practice_id=practice_id,
-                episode_id=episode_id or distillation_result.episode_id,
-            )
-
-            # Episode summary
-            body_id = distillation_result.body_cognition.get("body_id")
-            try:
-                self._ingest_episode_summary(practice, robot_id, task_id, body_id=body_id)
-                report.table_counts["episodes"] = 1
-            except Exception as exc:
-                logger.warning("Failed to ingest episode summary: %s", exc)
-                report.errors.append(f"episodes: {exc}")
-
-            # Failures
-            for payload in distillation_result.failures:
-                try:
-                    self.ingest_failure(
-                        payload,
-                        robot_id,
-                        episode_id,
-                        task_id,
-                        body_id=distillation_result.body_cognition.get("body_id"),
-                    )
-                    report.table_counts["failures"] = report.table_counts.get("failures", 0) + 1
-                except Exception as exc:
-                    logger.warning("Failed to ingest failure: %s", exc)
-                    report.errors.append(f"failure {payload.get('failure_id')}: {exc}")
-
-            # How interventions
-            for payload in distillation_result.how_interventions:
-                try:
-                    self.ingest_how_intervention(payload, robot_id, episode_id, task_id)
-                    report.table_counts["how_interventions"] = (
-                        report.table_counts.get("how_interventions", 0) + 1
-                    )
-                except Exception as exc:
-                    logger.warning("Failed to ingest how_intervention: %s", exc)
-                    report.errors.append(
-                        f"how_intervention {payload.get('intervention_id')}: {exc}"
-                    )
-
-            # Body cognition
-            if distillation_result.body_cognition:
-                try:
-                    self.ingest_body_cognition(
-                        distillation_result.body_cognition,
-                        robot_id,
-                        session_id,
-                        episode_id,
-                    )
-                    report.table_counts["body_cognition"] = 1
-                except Exception as exc:
-                    logger.warning("Failed to ingest body_cognition: %s", exc)
-                    report.errors.append(f"body_cognition: {exc}")
-
-            # Sim2real deltas
-            for payload in distillation_result.sim2real_deltas:
-                try:
-                    self.ingest_sim2real_delta(payload, robot_id, episode_id)
-                    report.table_counts["sim2real_deltas"] = (
-                        report.table_counts.get("sim2real_deltas", 0) + 1
-                    )
-                except Exception as exc:
-                    logger.warning("Failed to ingest sim2real_delta: %s", exc)
-                    report.errors.append(f"sim2real_delta {payload.get('delta_id')}: {exc}")
-
-            # Candidate policies
-            for payload in distillation_result.candidates:
-                try:
-                    self.ingest_candidate_policy(payload, robot_id, episode_id)
-                    report.table_counts["skill_candidates"] = (
-                        report.table_counts.get("skill_candidates", 0) + 1
-                    )
-                except Exception as exc:
-                    logger.warning("Failed to ingest candidate policy: %s", exc)
-                    report.errors.append(f"candidate {payload.get('candidate_id')}: {exc}")
-
-            # Promotion results
-            for payload in distillation_result.promotion_results:
-                try:
-                    self.ingest_promotion_result(payload, robot_id, episode_id)
-                    report.table_counts["promotion_results"] = (
-                        report.table_counts.get("promotion_results", 0) + 1
-                    )
-                except Exception as exc:
-                    logger.warning("Failed to ingest promotion result: %s", exc)
-                    report.errors.append(f"promotion {payload.get('promotion_id')}: {exc}")
-
-            # Candidate policies may be promoted/rejected by promotion results in
-            # the same episode. Update their status after promotions are ingested.
-            for payload in distillation_result.promotion_results:
-                candidate_id = payload.get("candidate_id")
-                if not candidate_id:
-                    continue
-                status = "promoted" if payload.get("passed") else "rejected"
-                try:
-                    self._client.update("skill_candidates", candidate_id, {"status": status})
-                except Exception as exc:
-                    logger.warning("Failed to update candidate status: %s", exc)
-
-            # Mark catalog as committed + reconcile-ledger fact side (DF-19 §21)
-            try:
-                catalog.update_practice(
+            if not isinstance(self._client, (SeekDBSQLStore, InMemoryStructuredStore)):
+                raise FactConflictError("practice facts require transactional SeekDB SQL")
+            if robot_id and practice.get("robot_id") and robot_id != practice["robot_id"]:
+                raise FactConflictError("robot identity conflict")
+            rows = _prepare_facts(practice, distillation_result, task_id)
+            replay = False
+            with self._client.row_transaction():
+                for (table, key), record in rows.items():
+                    inserted = self._client.claim_row(table, record)
+                    if table == "episodes":
+                        replay = not inserted
+                    if inserted:
+                        continue
+                    _verify_fact(self._client, table, key, record)
+        except Exception as exc:
+            error = str(exc) if isinstance(exc, FactConflictError) else type(exc).__name__
+            report.errors.append(error)
+            if not practice.get("fact_ingested"):
+                update_reconcile_fields(
+                    path,
                     practice_id,
                     {
-                        "seekdb_committed": 1,
-                        "fact_ingested": 1,
-                        "last_fact_ingest_at": time.time(),
-                        "fact_ingest_error": None,
+                        "reconcile_required": 1,
+                        "fact_ingest_error": error,
                     },
                 )
-            except Exception as exc:
-                logger.warning("Failed to update catalog seekdb_committed: %s", exc)
-                report.errors.append(f"catalog_commit: {exc}")
-            # Clear reconcile_required only when the memory side is also done.
-            from rosclaw.practice.storage.catalog import update_reconcile_fields
-
-            update_reconcile_fields(
-                catalog._db_path, practice_id, {"reconcile_required": "auto"}
-            )
-
-            if report.errors:
-                report.success = any(
-                    count > 0 for count in report.table_counts.values()
-                ) and not all(err.startswith("catalog_commit") for err in report.errors)
             return report
-        finally:
-            catalog.close()
 
-    def _ingest_episode_summary(
-        self,
-        practice: dict[str, Any],
-        robot_id: str,
-        task_id: str | None,
-        body_id: str | None = None,
-    ) -> str:
-        episode_id = practice.get("episode_id") or practice.get("practice_id")
-        started_at = practice.get("start_time")
-        ended_at = practice.get("end_time")
-        outcome = practice.get("outcome", "unknown")
-        record = {
-            "id": episode_id,
-            "task_id": task_id,
-            "robot_id": robot_id,
-            "started_at": _iso_to_timestamp(started_at) if started_at else time.time(),
-            "ended_at": _iso_to_timestamp(ended_at) if ended_at else None,
-            "outcome": outcome,
-            "artifact_uri": practice.get("events_jsonl_path"),
-            "metadata": {
-                "practice_id": practice.get("practice_id"),
-                "session_id": practice.get("session_id"),
-                "robot_type": practice.get("robot_type"),
-                "task_name": practice.get("task_name"),
-                "skill_id": practice.get("skill_id"),
-                "body_id": body_id,
-                "duration_ms": practice.get("duration_ms"),
-                "reward": practice.get("reward"),
+        report.committed = True
+        report.replayed = replay
+        report.table_counts = dict(Counter(table for table, _ in rows))
+        report.success = update_reconcile_fields(
+            path,
+            practice_id,
+            {
+                "seekdb_committed": 1,
+                "fact_ingested": 1,
+                "last_fact_ingest_at": time.time(),
+                "fact_ingest_error": None,
+                "reconcile_required": "auto",
             },
-        }
-        return self._client.insert("episodes", record)
-
-    def ingest_failure(
-        self,
-        payload: dict[str, Any],
-        robot_id: str,
-        episode_id: str | None,
-        task_id: str | None = None,
-        body_id: str | None = None,
-    ) -> str:
-        record = {
-            "id": payload.get("failure_id") or f"fail_{int(time.time() * 1000)}",
-            "episode_id": episode_id,
-            "task_id": task_id,
-            "robot_id": robot_id,
-            "body_id": body_id or payload.get("body_id"),
-            "failure_type": payload.get("failure_type", "unknown"),
-            "root_cause": payload.get("description", "") or payload.get("root_cause", ""),
-            "timestamp": _iso_to_timestamp(payload.get("timestamp")),
-            "recovery_hint": (
-                payload.get("suggested_fix", {}).get("description")
-                if isinstance(payload.get("suggested_fix"), dict)
-                else None
+        )
+        if not report.success:
+            report.errors.append(
+                "catalog_commit failed after SeekDB commit, retry the same recording"
             )
-            or payload.get("recovery_hint", ""),
-            "metadata": payload,
-        }
-        return self._client.insert("failures", record)
-
-    def ingest_how_intervention(
-        self,
-        payload: dict[str, Any],
-        robot_id: str,
-        episode_id: str | None,
-        task_id: str | None = None,
-    ) -> str:
-        record = {
-            "id": payload.get("intervention_id") or f"how_{int(time.time() * 1000)}",
-            "failure_id": payload.get("failure_id"),
-            "episode_id": payload.get("episode_id") or episode_id,
-            "robot_id": robot_id,
-            "task_id": task_id,
-            "intervention_type": payload.get("intervention_type")
-            or payload.get("description", "").split(" ")[0].lower()
-            or "unknown",
-            "description": payload.get("description", ""),
-            "action_taken": payload.get("action_taken", {}),
-            "outcome": payload.get("outcome", "pending"),
-            "timestamp": _iso_to_timestamp(payload.get("timestamp")),
-            "metadata": payload,
-        }
-        return self._client.insert("how_interventions", record)
-
-    def ingest_body_cognition(
-        self,
-        cognition: dict[str, Any],
-        robot_id: str,
-        session_id: str | None,
-        episode_id: str | None,
-    ) -> str:
-        body_id = cognition.get("body_id") or "unknown"
-        cognition_type = cognition.get("cognition_type") or "body_model"
-        cognition_id = f"cog:{body_id}:{episode_id or session_id or 'unknown'}:{cognition_type}"
-        metadata = dict(cognition.get("metadata", {}))
-        if cognition.get("cognition_id"):
-            metadata["source_cognition_id"] = cognition["cognition_id"]
-        record = {
-            "id": cognition_id,
-            "body_id": body_id,
-            "robot_id": robot_id,
-            "episode_id": episode_id,
-            "session_id": session_id,
-            "cognition_type": cognition_type,
-            "data": cognition.get("data")
-            or {
-                "known_traits": cognition.get("known_traits", []),
-                "force_model": cognition.get("force_model", {}),
-                "thermal_limits": cognition.get("thermal_limits", {}),
-                "contact_distribution": cognition.get("contact_distribution", {}),
-            },
-            "timestamp": _iso_to_timestamp(
-                cognition.get("updated_at") or cognition.get("timestamp")
-            ),
-            "metadata": metadata,
-        }
-        return self._client.insert("body_cognition", record)
-
-    def ingest_sim2real_delta(
-        self,
-        payload: dict[str, Any],
-        robot_id: str,
-        episode_id: str | None,
-    ) -> str:
-        record = {
-            "id": payload.get("delta_id") or f"delta_{int(time.time() * 1000)}",
-            "body_id": payload.get("body_id") or "unknown",
-            "robot_id": robot_id,
-            "episode_id": episode_id,
-            "dofs": payload.get("dofs", []),
-            "sim_value": payload.get("sim_value", {}),
-            "real_value": payload.get("real_value", {}),
-            "delta": payload.get("delta", {}),
-            "unit": payload.get("unit", ""),
-            "timestamp": _iso_to_timestamp(payload.get("timestamp")),
-            "metadata": payload.get("metadata", {}),
-        }
-        return self._client.insert("sim2real_deltas", record)
-
-    def ingest_candidate_policy(
-        self,
-        payload: dict[str, Any],
-        robot_id: str,
-        episode_id: str | None,
-    ) -> str:
-        status = "candidate"
-        promoted = payload.get("promoted")
-        if promoted is True:
-            status = "promoted"
-        elif promoted is False:
-            status = "rejected"
-        record = {
-            "id": payload.get("candidate_id") or f"cand_{int(time.time() * 1000)}",
-            "skill_id": payload.get("skill_id"),
-            "robot_id": robot_id,
-            "episode_id": episode_id,
-            "policy_id": payload.get("policy_id"),
-            "policy_type": payload.get("policy_type", "unknown"),
-            "policy_params": payload.get("policy_params", {}),
-            "metrics": payload.get("metrics", {}),
-            "status": status,
-            "evidence_refs": payload.get("evidence_refs", []),
-            "timestamp": _iso_to_timestamp(payload.get("timestamp")),
-            "metadata": payload.get("metadata", {}),
-        }
-        return self._client.insert("skill_candidates", record)
-
-    def ingest_promotion_result(
-        self,
-        payload: dict[str, Any],
-        robot_id: str,
-        episode_id: str | None,
-    ) -> str:
-        record = {
-            "id": payload.get("promotion_id") or f"promo_{int(time.time() * 1000)}",
-            "candidate_id": payload.get("candidate_id"),
-            "policy_id": payload.get("policy_id"),
-            "robot_id": robot_id,
-            "episode_id": episode_id,
-            "gate_name": payload.get("gate_name", "unknown"),
-            "passed": 1 if payload.get("passed") else 0,
-            "metrics": payload.get("metrics", {}),
-            "failures": payload.get("failures", []),
-            "evidence_refs": payload.get("evidence_refs", []),
-            "promoted_policy_ref": payload.get("promoted_policy_ref"),
-            "timestamp": _iso_to_timestamp(payload.get("timestamp")),
-            "metadata": payload.get("metadata", {}),
-        }
-        return self._client.insert("promotion_results", record)
+        return report
 
     def ingest_artifact_ref(
         self,
@@ -456,6 +178,257 @@ class PracticeFactIngestor:
             "metadata": metadata or {},
         }
         return self._client.insert("artifacts", record)
+
+
+def _verify_fact(client: StructuredStore, table: str, key: str, record: dict[str, Any]) -> None:
+    found = client.query(table, {"id": key}, limit=1)
+    if not found or any(found[0].get(k) != v for k, v in record.items()):
+        raise FactConflictError(f"{table} identity conflict")
+
+
+def verify_practice_facts(client: StructuredStore, root: Path, practice_id: str) -> dict[str, int]:
+    """Compare each expected fact read-only, including the episode's recording digest."""
+    practice = PracticeLayout(root).recorded_practice(practice_id)
+    if not practice:
+        raise FactConflictError("recording is missing")
+    rows = _prepare_facts(practice)
+    for (table, key), record in rows.items():
+        _verify_fact(client, table, key, record)
+    return dict(Counter(table for table, _ in rows))
+
+
+def _prepare_facts(
+    practice: dict[str, Any],
+    bundle: EpisodeFactBundle | None = None,
+    task_id: str | None = None,
+) -> dict[tuple[str, str], dict[str, Any]]:
+    """Prepare and validate a complete write set before taking database locks."""
+    practice_id = practice["practice_id"]
+    episode_id = practice.get("episode_id") or practice_id
+    robot_id = practice.get("robot_id") or "unknown"
+    if not practice.get("end_time"):
+        raise FactConflictError("recording is still open")
+    recorded_task = practice.get("task_id") or practice.get("task_name")
+    if task_id is not None and task_id != recorded_task:
+        raise FactConflictError("task identity conflict")
+    task_id = recorded_task
+    extracted = EpisodeFactExtractor.extract_recording(practice)
+    if bundle is not None and replace(bundle, artifact_refs={}) != extracted:
+        raise FactConflictError("supplied facts differ from the recording")
+    bundle = extracted
+    body_id = bundle.body_cognition.get("body_id")
+    summary = _episode_summary(practice, robot_id, task_id, body_id)
+    rows = {("episodes", episode_id): summary}
+
+    def add(table: str, record: dict[str, Any], index: int = 0) -> None:
+        if not record["id"]:
+            record["id"] = _digest([episode_id, table, index])
+        key = (table, record["id"])
+        if rows.setdefault(key, record) != record:
+            raise FactConflictError(f"duplicate {table} identity conflict")
+
+    for i, failure in enumerate(bundle.failures):
+        add("failures", _failure(failure, robot_id, episode_id, task_id, body_id), i)
+    for i, how in enumerate(bundle.how_interventions):
+        add("how_interventions", _how_intervention(how, robot_id, episode_id, task_id), i)
+    if bundle.body_cognition:
+        add(
+            "body_cognition",
+            _body_cognition(bundle.body_cognition, robot_id, bundle.session_id, episode_id),
+        )
+    for i, delta in enumerate(bundle.sim2real_deltas):
+        add("sim2real_deltas", _sim2real_delta(delta, robot_id, episode_id), i)
+    for i, candidate in enumerate(bundle.candidates):
+        add("skill_candidates", _candidate_policy(candidate, robot_id, episode_id), i)
+    for i, promotion in enumerate(bundle.promotion_results):
+        add("promotion_results", _promotion_result(promotion, robot_id, episode_id), i)
+        # Only a candidate in this recording can receive this promotion.
+        policy = rows.get(("skill_candidates", promotion.get("candidate_id") or ""))
+        if policy is not None:
+            policy["status"] = "promoted" if promotion.get("passed") is True else "rejected"
+
+    summary["metadata"]["fact_sha256"] = _digest([bundle.events_sha256, list(rows.items())])
+    return rows
+
+
+def _episode_summary(
+    practice: dict[str, Any],
+    robot_id: str,
+    task_id: str | None,
+    body_id: str | None = None,
+) -> dict[str, Any]:
+    episode_id = practice.get("episode_id") or practice.get("practice_id")
+    started_at = practice.get("start_time")
+    ended_at = practice.get("end_time")
+    outcome = practice.get("outcome", "unknown")
+    return {
+        "id": episode_id,
+        "task_id": task_id,
+        "robot_id": robot_id,
+        "started_at": _iso_to_timestamp(started_at),
+        "ended_at": _iso_to_timestamp(ended_at) if ended_at else None,
+        "outcome": outcome,
+        "artifact_uri": practice.get("events_jsonl_path"),
+        "metadata": {
+            "practice_id": practice.get("practice_id"),
+            "session_id": practice.get("session_id"),
+            "robot_type": practice.get("robot_type"),
+            "task_name": practice.get("task_name"),
+            "skill_id": practice.get("skill_id"),
+            "body_id": body_id,
+            "duration_ms": practice.get("duration_ms"),
+            "reward": practice.get("reward"),
+        },
+    }
+
+
+def _failure(
+    payload: dict[str, Any],
+    robot_id: str,
+    episode_id: str | None,
+    task_id: str | None = None,
+    body_id: str | None = None,
+) -> dict[str, Any]:
+    return {
+        "id": payload.get("failure_id"),
+        "episode_id": episode_id,
+        "task_id": task_id,
+        "robot_id": robot_id,
+        "body_id": body_id or payload.get("body_id"),
+        "failure_type": payload.get("failure_type", "unknown"),
+        "root_cause": payload.get("description", "") or payload.get("root_cause", ""),
+        "timestamp": _iso_to_timestamp(payload.get("timestamp")),
+        "recovery_hint": (
+            payload.get("suggested_fix", {}).get("description")
+            if isinstance(payload.get("suggested_fix"), dict)
+            else None
+        )
+        or payload.get("recovery_hint", ""),
+        "metadata": payload,
+    }
+
+
+def _how_intervention(
+    payload: dict[str, Any],
+    robot_id: str,
+    episode_id: str | None,
+    task_id: str | None = None,
+) -> dict[str, Any]:
+    return {
+        "id": payload.get("intervention_id"),
+        "failure_id": payload.get("failure_id"),
+        "episode_id": episode_id,
+        "robot_id": robot_id,
+        "task_id": task_id,
+        "intervention_type": payload.get("intervention_type")
+        or payload.get("description", "").split(" ")[0].lower()
+        or "unknown",
+        "description": payload.get("description", ""),
+        "action_taken": payload.get("action_taken", {}),
+        "outcome": payload.get("outcome", "pending"),
+        "timestamp": _iso_to_timestamp(payload.get("timestamp")),
+        "metadata": payload,
+    }
+
+
+def _body_cognition(
+    cognition: dict[str, Any],
+    robot_id: str,
+    session_id: str | None,
+    episode_id: str | None,
+) -> dict[str, Any]:
+    body_id = cognition.get("body_id") or "unknown"
+    cognition_type = cognition.get("cognition_type") or "body_model"
+    cognition_id = f"cog:{body_id}:{episode_id or session_id or 'unknown'}:{cognition_type}"
+    metadata = dict(cognition.get("metadata", {}))
+    if cognition.get("cognition_id"):
+        metadata["source_cognition_id"] = cognition["cognition_id"]
+    return {
+        "id": cognition_id,
+        "body_id": body_id,
+        "robot_id": robot_id,
+        "episode_id": episode_id,
+        "session_id": session_id,
+        "cognition_type": cognition_type,
+        "data": cognition.get("data")
+        or {
+            "known_traits": cognition.get("known_traits", []),
+            "force_model": cognition.get("force_model", {}),
+            "thermal_limits": cognition.get("thermal_limits", {}),
+            "contact_distribution": cognition.get("contact_distribution", {}),
+        },
+        "timestamp": _iso_to_timestamp(cognition.get("updated_at") or cognition.get("timestamp")),
+        "metadata": metadata,
+    }
+
+
+def _sim2real_delta(
+    payload: dict[str, Any],
+    robot_id: str,
+    episode_id: str | None,
+) -> dict[str, Any]:
+    return {
+        "id": payload.get("delta_id"),
+        "body_id": payload.get("body_id") or "unknown",
+        "robot_id": robot_id,
+        "episode_id": episode_id,
+        "dofs": payload.get("dofs", []),
+        "sim_value": payload.get("sim_value", {}),
+        "real_value": payload.get("real_value", {}),
+        "delta": payload.get("delta", {}),
+        "unit": payload.get("unit", ""),
+        "timestamp": _iso_to_timestamp(payload.get("timestamp")),
+        "metadata": payload.get("metadata", {}),
+    }
+
+
+def _candidate_policy(
+    payload: dict[str, Any],
+    robot_id: str,
+    episode_id: str | None,
+) -> dict[str, Any]:
+    status = "candidate"
+    promoted = payload.get("promoted")
+    if promoted is True:
+        status = "promoted"
+    elif promoted is False:
+        status = "rejected"
+    return {
+        "id": payload.get("candidate_id"),
+        "skill_id": payload.get("skill_id"),
+        "robot_id": robot_id,
+        "episode_id": episode_id,
+        "policy_id": payload.get("policy_id"),
+        "policy_type": payload.get("policy_type", "unknown"),
+        "policy_params": payload.get("policy_params", {}),
+        "metrics": payload.get("metrics", {}),
+        "status": status,
+        "evidence_refs": payload.get("evidence_refs", []),
+        "timestamp": _iso_to_timestamp(payload.get("timestamp")),
+        "metadata": payload.get("metadata", {}),
+    }
+
+
+def _promotion_result(
+    payload: dict[str, Any],
+    robot_id: str,
+    episode_id: str | None,
+) -> dict[str, Any]:
+    return {
+        "id": payload.get("promotion_id"),
+        "candidate_id": payload.get("candidate_id"),
+        "policy_id": payload.get("policy_id"),
+        "robot_id": robot_id,
+        "episode_id": episode_id,
+        "gate_name": payload.get("gate_name", "unknown"),
+        "passed": 1 if payload.get("passed") is True else 0,
+        "metrics": payload.get("metrics", {}),
+        "failures": payload.get("failures", []),
+        "evidence_refs": payload.get("evidence_refs", []),
+        "promoted_policy_ref": payload.get("promoted_policy_ref"),
+        "timestamp": _iso_to_timestamp(payload.get("timestamp")),
+        "metadata": payload.get("metadata", {}),
+    }
 
 
 # ADR-0010 compatibility alias (PR-DF-04): pre-rename name.

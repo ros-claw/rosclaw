@@ -7,14 +7,13 @@ consistent, and ready for distillation/export. It checks both the catalog
 
 from __future__ import annotations
 
-import json
 import logging
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
 
 from rosclaw.practice.artifact_store import ArtifactStore
 from rosclaw.practice.storage.catalog import PracticeCatalog
+from rosclaw.practice.storage.events import iter_recording_events
 from rosclaw.practice.storage.layout import PracticeLayout
 
 logger = logging.getLogger("rosclaw.practice.verifier")
@@ -81,9 +80,9 @@ class PracticeVerifier:
         report.checked.append("catalog_exists")
         catalog = PracticeCatalog(catalog_path, read_only=True)
         try:
-            self._verify_practice(catalog, practice_id, report)
+            self._verify_practice(catalog, practice_id, report, required_event_types)
             self._verify_session(catalog, practice_id, report)
-            self._verify_episodes(catalog, practice_id, report, required_event_types)
+            self._verify_episodes(catalog, practice_id, report)
             self._verify_artifacts(catalog, practice_id, report)
             self._verify_episode_artifact_manifests(catalog, practice_id, report)
         finally:
@@ -93,7 +92,11 @@ class PracticeVerifier:
         return report
 
     def _verify_practice(
-        self, catalog: PracticeCatalog, practice_id: str, report: VerificationReport
+        self,
+        catalog: PracticeCatalog,
+        practice_id: str,
+        report: VerificationReport,
+        required_event_types: list[str] | None,
     ) -> None:
         practice = catalog.get_practice(practice_id)
         report.checked.append("practice_record")
@@ -129,7 +132,12 @@ class PracticeVerifier:
             report.add("error", "events_jsonl", f"events.jsonl missing: {events_path}")
         else:
             report.checked.append("events_jsonl_exists")
-            self._verify_jsonl(events_path, report)
+            self._verify_jsonl(
+                events_path,
+                report,
+                required_event_types or [],
+                catalog.count_source_events(practice_id),
+            )
 
     def _verify_session(
         self, catalog: PracticeCatalog, practice_id: str, report: VerificationReport
@@ -168,7 +176,6 @@ class PracticeVerifier:
         catalog: PracticeCatalog,
         practice_id: str,
         report: VerificationReport,
-        required_event_types: list[str] | None,
     ) -> None:
         practice = catalog.get_practice(practice_id)
         if practice is None:
@@ -189,72 +196,6 @@ class PracticeVerifier:
             episode_id = episode.get("episode_id")
             if episode.get("outcome") is None:
                 report.add("warning", "episode", f"episode {episode_id} has no outcome")
-
-        # Check required event types from the raw JSONL.
-        events_path = Path(practice.get("events_jsonl_path", ""))
-        if events_path.exists():
-            event_types: set[str] = set()
-            failure_events: list[dict[str, Any]] = []
-            how_events: list[dict[str, Any]] = []
-            with open(events_path, encoding="utf-8") as f:
-                for line in f:
-                    if not line.strip():
-                        continue
-                    try:
-                        ev = json.loads(line)
-                    except json.JSONDecodeError as e:
-                        report.add("error", "events_jsonl", f"invalid JSON line: {e}")
-                        continue
-                    event_types.add(ev.get("event_type", ""))
-                    if ev.get("event_type") == "failure_event":
-                        failure_events.append(ev)
-                    if ev.get("event_type") == "how_intervention_event":
-                        how_events.append(ev)
-
-            report.checked.append("event_types")
-            required = required_event_types or []
-            missing = [t for t in required if t not in event_types]
-            for t in missing:
-                report.add("error", "event_types", f"missing required event type: {t}")
-
-            for ev in failure_events:
-                payload = ev.get("payload", {})
-                if not payload.get("failure_id"):
-                    report.add("error", "failure_event", "failure_event missing failure_id")
-
-            for ev in how_events:
-                payload = ev.get("payload", {})
-                if not payload.get("failure_id"):
-                    report.add(
-                        "error", "how_intervention", "how_intervention_event missing failure_id"
-                    )
-                if not payload.get("episode_id"):
-                    report.add(
-                        "warning", "how_intervention", "how_intervention_event missing episode_id"
-                    )
-
-            catalog_count = catalog.count_source_events(practice_id)
-            jsonl_count = 0
-            with open(events_path, encoding="utf-8") as f:
-                for line in f:
-                    if not line.strip():
-                        continue
-                    try:
-                        ev = json.loads(line)
-                    except json.JSONDecodeError as e:
-                        report.add(
-                            "error", "events_jsonl", f"invalid JSON line while counting events: {e}"
-                        )
-                        continue
-                    if ev.get("event_type") not in {"runtime.start", "runtime.stop"}:
-                        jsonl_count += 1
-            report.checked.append("event_count")
-            if catalog_count != jsonl_count:
-                report.add(
-                    "error",
-                    "event_count",
-                    f"catalog event count ({catalog_count}) != jsonl line count ({jsonl_count})",
-                )
 
     def _verify_artifacts(
         self, catalog: PracticeCatalog, practice_id: str, report: VerificationReport
@@ -335,8 +276,7 @@ class PracticeVerifier:
             try:
                 manifest = yaml.safe_load(manifest_path.read_text(encoding="utf-8")) or {}
             except Exception as exc:  # noqa: BLE001
-                report.add("error", "artifact_manifest",
-                           f"{manifest_path.name}: unreadable: {exc}")
+                report.add("error", "artifact_manifest", f"{manifest_path.name}: unreadable: {exc}")
                 continue
             artifacts = manifest.get("artifacts") or {}
             for artifact_id, entry in artifacts.items():
@@ -344,15 +284,17 @@ class PracticeVerifier:
                     continue
                 artifact_path = Path(entry.get("path") or "")
                 if not artifact_path.exists():
-                    report.add("error", "artifact_manifest",
-                               f"{artifact_id}: file missing: {artifact_path}")
+                    report.add(
+                        "error",
+                        "artifact_manifest",
+                        f"{artifact_id}: file missing: {artifact_path}",
+                    )
                     continue
                 expected_sha = entry.get("sha256")
                 if expected_sha:
                     actual_sha = ArtifactStore._compute_sha256(artifact_path)
                     if actual_sha != expected_sha:
-                        report.add("error", "artifact_manifest",
-                                   f"{artifact_id}: sha256 mismatch")
+                        report.add("error", "artifact_manifest", f"{artifact_id}: sha256 mismatch")
                         continue
                 expected_size = entry.get("size_bytes")
                 if expected_size is not None and artifact_path.stat().st_size != expected_size:
@@ -363,40 +305,62 @@ class PracticeVerifier:
                     )
 
     @staticmethod
-    def _verify_jsonl(path: Path, report: VerificationReport) -> None:
-        with open(path, encoding="utf-8") as f:
-            for i, line in enumerate(f, 1):
-                if not line.strip():
-                    continue
-                try:
-                    event = json.loads(line)
-                except json.JSONDecodeError as e:
-                    report.add("error", "events_jsonl", f"line {i}: {e}")
-                    break
-                if not isinstance(event, dict):
-                    report.add("error", "events_jsonl", f"line {i}: event is not an object")
-                    continue
-
-                required_fields = (
+    def _verify_jsonl(
+        path: Path, report: VerificationReport, required: list[str], catalog_count: int
+    ) -> None:
+        level = "error" if report.strict else "warning"
+        kinds: set[str] = set()
+        count = 0
+        try:
+            for i, event in enumerate(iter_recording_events(path), 1):
+                for field_name in (
                     "event_id",
                     "event_type",
                     "trace_id",
                     "timestamp_ns",
                     "timestamp_utc",
-                )
-                for field_name in required_fields:
+                ):
                     if event.get(field_name) in (None, ""):
-                        level = "error" if report.strict else "warning"
                         report.add(
                             level,
                             "event_envelope",
                             f"line {i}: missing required field: {field_name}",
                         )
-                if "timestamp_ns" in event and not isinstance(event.get("timestamp_ns"), int):
-                    level = "error" if report.strict else "warning"
+                if "timestamp_ns" in event and not isinstance(event["timestamp_ns"], int):
                     report.add(
                         level, "event_envelope", f"line {i}: timestamp_ns must be an integer"
                     )
+                kind = event.get("event_type")
+                if not isinstance(kind, str):
+                    report.add("error", "event_types", f"invalid event type at line {i}")
+                    continue
+                kinds.add(kind)
+                if kind not in {"runtime.start", "runtime.stop"}:
+                    count += 1
+                if kind in {"failure_event", "how_intervention_event"}:
+                    payload = event.get("payload")
+                    if not isinstance(payload, dict):
+                        report.add("error", "event_envelope", f"invalid payload at line {i}")
+                        continue
+                    scope = "failure_event" if kind == "failure_event" else "how_intervention"
+                    if not payload.get("failure_id"):
+                        report.add("error", scope, f"{kind} missing failure_id")
+                    if kind == "how_intervention_event" and not payload.get("episode_id"):
+                        report.add("warning", scope, f"{kind} missing episode_id")
+        except (OSError, ValueError) as exc:
+            report.add("error", "events_jsonl", str(exc))
+            return
+
+        report.checked.extend(["event_types", "event_count"])
+        for kind in required:
+            if kind not in kinds:
+                report.add("error", "event_types", f"missing required event type: {kind}")
+        if catalog_count != count:
+            report.add(
+                "error",
+                "event_count",
+                f"catalog event count ({catalog_count}) != jsonl line count ({count})",
+            )
 
 
 def format_report(report: VerificationReport) -> str:

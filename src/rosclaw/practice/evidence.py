@@ -15,6 +15,7 @@ from typing import Any
 
 from rosclaw.practice.config import resolve_data_root
 from rosclaw.practice.storage.catalog import PracticeCatalog
+from rosclaw.practice.storage.events import iter_recording_events
 from rosclaw.practice.storage.layout import PracticeLayout
 
 
@@ -121,6 +122,8 @@ def _load_from_paths(
     )
 
     events = _read_jsonl_objects(events_path, errors, label="events.jsonl")
+    if session and session.get("event_count") not in (None, len(events)):
+        errors.append("recording event count mismatch")
     provider = None
     if provider_path.exists():
         provider = _read_json_object(
@@ -288,21 +291,11 @@ def _read_yaml_object(path: Path, errors: list[str], *, label: str) -> dict[str,
 def _read_jsonl_objects(path: Path, errors: list[str], *, label: str) -> list[dict[str, Any]]:
     if not path.exists():
         return []
-    records: list[dict[str, Any]] = []
     try:
-        with open(path, encoding="utf-8") as f:
-            for line_number, line in enumerate(f, 1):
-                if not line.strip():
-                    continue
-                item = json.loads(line)
-                if isinstance(item, dict):
-                    records.append(item)
-                else:
-                    errors.append(f"failed to parse {label}: line {line_number} is not an object")
-    except Exception as exc:  # noqa: BLE001
+        return list(iter_recording_events(path))
+    except (OSError, ValueError) as exc:
         errors.append(f"failed to parse {label}: {exc}")
         return []
-    return records
 
 
 def _catalog_path(value: Any, *, fallback: Path, root: Path) -> Path:

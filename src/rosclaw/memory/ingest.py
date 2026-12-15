@@ -44,13 +44,12 @@ def prepare_episode(
         or (status.get("outcome") if isinstance(status, dict) else status)
         or "unknown"
     ).lower()
-    digest = hashlib.sha256(
-        json.dumps(
-            [episode, evidence.events, evidence.provider],
-            sort_keys=True,
-            allow_nan=False,
-        ).encode()
-    ).hexdigest()
+    # Keep the v1 canonical bytes without allocating the full recording twice.
+    hasher = hashlib.sha256()
+    encoder = json.JSONEncoder(sort_keys=True, allow_nan=False)
+    for chunk in encoder.iterencode([episode, evidence.events, evidence.provider]):
+        hasher.update(chunk.encode())
+    digest = hasher.hexdigest()
     artifacts = []
     events = []
     event_time = 0.0

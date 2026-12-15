@@ -261,3 +261,28 @@ def test_domain_packages_do_not_open_sqlite():
                     assert all(name.name != "sqlite3" for name in node.names), module
                 if isinstance(node, ast.ImportFrom):
                     assert node.module != "sqlite3", module
+
+
+@pytest.mark.parametrize("flags", [[], ["--v2"]])
+def test_status_reports_unconfigured_without_opening_a_store(tmp_path, monkeypatch, capsys, flags):
+    import json
+
+    monkeypatch.setattr(sys, "argv", ["rosclaw", "memory", "status", *flags, "--robot-id", "rh56"])
+    with patch.object(SeekDBSQLStore, "connect") as connect:
+        assert main() == 0
+        connect.assert_not_called()
+    output = capsys.readouterr()
+    assert "ROSCLAW_SEEKDB_URL" in output.out
+    if flags:
+        status = json.loads(output.out)
+        assert status["status"] == "unconfigured"
+        assert status["robot_id"] == "rh56"
+        assert status["total_active"] is None
+    assert not list(tmp_path.rglob("*.sqlite*"))
+
+
+def test_status_rejects_invalid_explicit_configuration(monkeypatch, capsys):
+    monkeypatch.setenv("ROSCLAW_SEEKDB_URL", "sqlite:///retired.sqlite")
+    monkeypatch.setattr(sys, "argv", ["rosclaw", "memory", "status", "--v2"])
+    assert main() == 2
+    assert "Legacy SQLite" in capsys.readouterr().err

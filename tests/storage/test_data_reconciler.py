@@ -309,3 +309,34 @@ def test_cmd_data_reconcile_json(tmp_path, capsys, monkeypatch):
     assert report["memory"]["steps"]["memory_distill"]["status"] == "completed"
 
     assert store.count("memory_items", {}) >= 1
+
+
+def test_single_recording_recovery_fails_closed_on_incomplete_checkpoint(
+    tmp_path, monkeypatch, capsys
+):
+    import argparse
+
+    from rosclaw.storage.cli import cmd_data_reconcile
+
+    store = _store()
+    pid = _make_session(tmp_path).practice_id
+    args = argparse.Namespace(
+        practice=pid,
+        dry_run=False,
+        json=True,
+        data_root=str(tmp_path),
+        spool_path=str(tmp_path / "auto"),
+        backend="memory",
+    )
+    monkeypatch.setattr("rosclaw.storage.cli._create_client", lambda cfg: store)
+    with monkeypatch.context() as patch:
+        patch.setattr("rosclaw.practice.seekdb_ingestor.update_reconcile_fields", lambda *_: False)
+        assert cmd_data_reconcile(args) == 1
+    result = json.loads(capsys.readouterr().out)["memory"]
+    assert result["reconcile_required_after"]
+    assert result["steps"]["memory_distill"] == "deferred_fact_ingest"
+    assert store.count("memory_items") == 0
+    assert cmd_data_reconcile(args) == 0
+    assert store.count("episodes") == 1
+    args.practice = "absent"
+    assert cmd_data_reconcile(args) == 1

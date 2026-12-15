@@ -63,6 +63,7 @@ from rosclaw.practice.config import (
 )
 from rosclaw.practice.coordinator import PracticeCoordinator
 from rosclaw.practice.storage.catalog import PracticeCatalog
+from rosclaw.practice.storage.events import iter_recording_events, recording_lines
 from rosclaw.practice.storage.fallback_sync import FallbackSync
 from rosclaw.practice.storage.layout import PracticeLayout
 from rosclaw.provider.core.registry import ProviderRegistry
@@ -214,7 +215,6 @@ def cmd_run(args: argparse.Namespace) -> int:
 
 def _cmd_doctor_ros2() -> int:
     """Run L1-L5 ROS2 environment profile check."""
-    import shutil
     import subprocess
 
     checks = []
@@ -712,7 +712,6 @@ def cmd_profile(args: argparse.Namespace) -> int:
 
 def cmd_uninstall(args: argparse.Namespace) -> int:
     """Uninstall ROSClaw CLI and optionally remove workspace data."""
-    import shutil
 
     home = resolve_home()
 
@@ -1538,12 +1537,14 @@ def cmd_practice_show(args: argparse.Namespace) -> int:
         print(f"[ROSClaw] Failed to read episode.json: {exc}", file=sys.stderr)
         return 1
 
-    # Derive per-source counts from the timeline.
-    timeline_path = session_dir / "timeline.jsonl"
-    timeline: list[dict[str, Any]] = []
-    if timeline_path.exists():
-        with open(timeline_path, encoding="utf-8") as f:
-            timeline = [json.loads(line) for line in f if line.strip()]
+    events_path = session_dir / "raw" / "events.jsonl"
+    if not events_path.exists():
+        events_path = session_dir / "timeline.jsonl"
+    try:
+        timeline = list(iter_recording_events(events_path)) if events_path.exists() else []
+    except (OSError, ValueError) as exc:
+        print(f"[ROSClaw] Cannot read recording: {exc}", file=sys.stderr)
+        return 1
 
     camera_frames = sum(1 for ev in timeline if ev.get("event_type") == "rgbd_frame")
     provider_results = sum(1 for ev in timeline if ev.get("event_type") == "provider.result")
@@ -1592,32 +1593,25 @@ def cmd_practice_replay(args: argparse.Namespace) -> int:
         print(f"[ROSClaw] Practice '{practice_id}' not found.", file=sys.stderr)
         return 1
 
-    jsonl_path = layout.events_jsonl_path(practice_id)
-    if not jsonl_path.exists() and record.get("events_jsonl_path"):
-        jsonl_path = Path(record["events_jsonl_path"])
-    if not jsonl_path.exists():
-        print(f"[ROSClaw] No event trace for practice '{practice_id}'.", file=sys.stderr)
+    from collections import Counter
+
+    source_counts: Counter[str] = Counter()
+    type_counts: Counter[str] = Counter()
+    sample = []
+    try:
+        for ev in iter_recording_events(layout.recorded_events_path(practice_id)):
+            if len(sample) < 5:
+                sample.append(ev)
+            source_counts[ev.get("source", "unknown")] += 1
+            type_counts[ev.get("event_type", "unknown")] += 1
+    except (OSError, ValueError) as exc:
+        print(f"[ROSClaw] Cannot replay recording: {exc}", file=sys.stderr)
         return 1
-
-    events: list[dict[str, Any]] = []
-    with open(jsonl_path, encoding="utf-8") as f:
-        for line in f:
-            line = line.strip()
-            if line:
-                events.append(json.loads(line))
-
-    source_counts: dict[str, int] = {}
-    type_counts: dict[str, int] = {}
-    for ev in events:
-        source = ev.get("source", "unknown")
-        source_counts[source] = source_counts.get(source, 0) + 1
-        event_type = ev.get("event_type", "unknown")
-        type_counts[event_type] = type_counts.get(event_type, 0) + 1
 
     print("\n" + "=" * 60)
     print(f"REPLAY: Practice {practice_id}")
     print("=" * 60)
-    print(f"Total events: {len(events)}")
+    print(f"Total events: {source_counts.total()}")
 
     print("\nBy source:")
     for source, count in sorted(source_counts.items()):
@@ -1628,7 +1622,7 @@ def cmd_practice_replay(args: argparse.Namespace) -> int:
         print(f"  {event_type}: {count}")
 
     print("\nFirst 5 events:")
-    for ev in events[:5]:
+    for ev in sample:
         ts = ev.get("timestamp_utc", "N/A")
         print(f"  [{ts}] {ev.get('source', 'unknown')}:{ev.get('event_type', 'unknown')}")
 
@@ -1649,12 +1643,28 @@ def cmd_practice_export(args: argparse.Namespace) -> int:
             print(f"[ROSClaw] Practice '{practice_id}' events not found.", file=sys.stderr)
             return 1
         out_path = args.output
-        if out_path:
-            shutil.copyfile(jsonl_path, out_path)
-            print(f"[ROSClaw] Exported JSONL to {out_path}")
-        else:
-            with open(jsonl_path, encoding="utf-8") as f:
-                sys.stdout.write(f.read())
+        try:
+            if out_path:
+                from tempfile import TemporaryDirectory
+
+                output = Path(out_path).resolve()
+                if output.parent == jsonl_path.resolve().parent and (
+                    output.name == jsonl_path.name or output.name.startswith(jsonl_path.name + ".")
+                ):
+                    raise ValueError("export would overwrite a recording segment")
+                with TemporaryDirectory(dir=output.parent) as folder:
+                    staged = Path(folder) / "events.jsonl"
+                    with staged.open("w", encoding="utf-8") as stream:
+                        for _, _, line in recording_lines(jsonl_path):
+                            stream.write(line)
+                    staged.replace(output)
+                print(f"[ROSClaw] Exported JSONL to {out_path}")
+            else:
+                for _, _, line in recording_lines(jsonl_path):
+                    sys.stdout.write(line)
+        except (ValueError, OSError) as exc:
+            print(f"[ROSClaw] Cannot export recording: {exc}", file=sys.stderr)
+            return 1
         return 0
 
     if args.format == "parquet":
@@ -2611,7 +2621,6 @@ def _run_practice_skill_iteration(
         if not src_path.exists():
             return None
         dst = frames_dir / f"{suffix}_{sequence:06d}.png"
-        import shutil
 
         shutil.copy2(src_path, dst)
         sequence += 1
@@ -2908,8 +2917,7 @@ def cmd_practice_validate(args: argparse.Namespace) -> int:
         errors.append(f"missing events.jsonl: {events_path}")
     else:
         try:
-            with open(events_path, encoding="utf-8") as f:
-                events = [json.loads(line) for line in f if line.strip()]
+            events = list(iter_recording_events(events_path))
         except Exception as exc:
             errors.append(f"failed to parse events.jsonl: {exc}")
 
@@ -3193,6 +3201,8 @@ def cmd_practice_ingest_seekdb(args: argparse.Namespace) -> int:
         "practice_id": report.practice_id,
         "episode_id": report.episode_id,
         "success": report.success,
+        "committed": report.committed,
+        "replayed": report.replayed,
         "table_counts": report.table_counts,
         "total_records": report.total_records,
         "errors": report.errors,
@@ -4560,9 +4570,34 @@ def _cli_memory(args: argparse.Namespace):
     return workspace_memory(getattr(args, "robot_id", None) or "cli", args)
 
 
-def cmd_memory_status(_args: argparse.Namespace) -> int:
-    """Show memory module status."""
-    with _cli_memory(_args) as mem:
+def cmd_memory_status(args: argparse.Namespace) -> int:
+    """A missing DSN is a reportable state, not a successful empty query."""
+    from rosclaw.storage.factory import MissingSeekDBURLError
+
+    try:
+        if getattr(args, "v2", False):
+            return args.v2_handler(args)
+        return _experience_status(args)
+    except MissingSeekDBURLError as exc:
+        if getattr(args, "v2", False):
+            print(
+                json.dumps(
+                    {
+                        "status": "unconfigured",
+                        "robot_id": args.robot_id,
+                        "total_active": None,
+                        "legacy_experience_graph": None,
+                        "hint": str(exc),
+                    }
+                )
+            )
+        else:
+            print(f"ROSClaw Memory Status — unconfigured\n{exc}")
+        return 0
+
+
+def _experience_status(args: argparse.Namespace) -> int:
+    with _cli_memory(args) as mem:
         stats = mem.get_statistics()
         cap = mem.get_capacity_info()
 
@@ -5830,7 +5865,6 @@ def _collect_realsense_checks(
 ) -> tuple[list[tuple[str, str, bool]], list[str], list[str]]:
     """Collect RealSense D405 health checks without formatting output."""
     import importlib
-    import shutil
     import subprocess
 
     from rosclaw.mcp.onboarding.installed import InstalledRegistry
@@ -8975,6 +9009,8 @@ def _main() -> int:
             print("regime requires a subcommand: status|explain|replay|transitions|build-envelopes")
             return 1
         elif args.command == "memory":
+            if args.memory_command == "status":
+                return cmd_memory_status(args)
             v2_handler = getattr(args, "v2_handler", None)
             if v2_handler is not None and (
                 getattr(args, "v2", False)
@@ -8982,9 +9018,7 @@ def _main() -> int:
                 in {"active", "action-receipt", "verify", "consolidate", "forget", "distill", "index", "benchmark"}
             ):
                 return v2_handler(args)
-            if args.memory_command == "status":
-                return cmd_memory_status(args)
-            elif args.memory_command == "query":
+            if args.memory_command == "query":
                 return cmd_memory_query(args)
             elif args.memory_command == "explain":
                 return cmd_memory_explain(args)

@@ -10,6 +10,7 @@ from typing import Any
 import yaml
 
 from rosclaw.practice.config import PracticeSession, PracticeSummary
+from rosclaw.practice.storage.events import iter_recording_events
 
 logger = logging.getLogger("rosclaw.practice.storage.layout")
 
@@ -47,7 +48,13 @@ class PracticeLayout:
         if not self.catalog_db_path.is_file():
             return None
         with PracticeCatalog(self.catalog_db_path, read_only=True) as catalog:
-            return catalog.get_practice(practice_id)
+            practice = catalog.get_practice(practice_id)
+            if practice and practice.get("session_id"):
+                session = catalog.get_session(practice["session_id"])
+                if session:
+                    practice["event_count"] = session.get("event_count")
+                    practice["body_id"] = session.get("body_id")
+            return practice
 
     def recorded_events_path(self, practice_id: str) -> Path:
         path = self.events_jsonl_path(practice_id)
@@ -62,17 +69,7 @@ class PracticeLayout:
         if not jsonl_path.exists():
             return []
 
-        events: list[dict[str, Any]] = []
-        with open(jsonl_path, encoding="utf-8") as f:
-            for line in f:
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    events.append(json.loads(line))
-                except json.JSONDecodeError as e:
-                    logger.warning("Skipping malformed JSONL line: %s", e)
-        return events
+        return list(iter_recording_events(jsonl_path))
 
     def ensure_directories(self) -> None:
         for sub in (
@@ -300,15 +297,7 @@ class PracticeLayout:
         """
         self.write_episode_json(practice_id, session, summary, sources=sources)
         if write_timeline:
-            events: list[dict[str, Any]] = []
-            jsonl_path = self.events_jsonl_path(practice_id)
-            if jsonl_path.exists():
-                try:
-                    with open(jsonl_path, encoding="utf-8") as f:
-                        events = [json.loads(line) for line in f if line.strip()]
-                except Exception as e:
-                    logger.warning("Failed to read events for timeline %s: %s", practice_id, e)
-            self.write_timeline_jsonl(practice_id, events)
+            self.write_timeline_jsonl(practice_id, self.load_export_events(practice_id))
 
 
 def _utc_now_iso() -> str:

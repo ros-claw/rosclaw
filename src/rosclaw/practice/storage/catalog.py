@@ -41,6 +41,7 @@ def _is_transient_flush_error(exc: Exception) -> bool:
 # ---------------------------------------------------------------------------
 
 _RECONCILE_COLUMNS = {
+    "seekdb_committed",
     "fact_ingested",
     "memory_distilled",
     "last_fact_ingest_at",
@@ -63,8 +64,8 @@ def update_reconcile_fields(
     catalog_path: str | Path,
     practice_id: str,
     fields: dict[str, Any],
-) -> None:
-    """Best-effort reconcile-ledger update; swallows every error.
+) -> bool:
+    """Return true only when the recording checkpoint was committed.
 
     Recognizes the §21 columns plus the computed ``reconcile_required``
     clear: pass ``reconcile_required="auto"`` to clear the flag only when
@@ -72,7 +73,7 @@ def update_reconcile_fields(
     """
     path = Path(catalog_path)
     if not path.exists():
-        return
+        return False
     sets: list[str] = []
     values: list[Any] = []
     for key, value in fields.items():
@@ -94,20 +95,22 @@ def update_reconcile_fields(
         sets.append(f"{key} = ?")
         values.append(value)
     if not sets:
-        return
+        return False
     try:
-        conn = sqlite3.connect(str(path), timeout=5.0)
+        conn = sqlite3.connect(path.resolve().as_uri() + "?mode=rw", uri=True, timeout=5.0)
         try:
             conn.execute("PRAGMA busy_timeout=5000")
-            conn.execute(
+            cursor = conn.execute(
                 f"UPDATE practices SET {', '.join(sets)} WHERE practice_id = ?",
                 (*values, practice_id),
             )
             conn.commit()
+            return cursor.rowcount == 1
         finally:
             conn.close()
     except Exception as exc:  # noqa: BLE001
         logger.info("reconcile ledger update failed for %s: %s", practice_id, exc)
+        return False
 
 
 class _BatchWriter:
@@ -834,6 +837,36 @@ class PracticeCatalog:
                 (practice_id,),
             ).fetchone()
         return dict(row) if row else None
+
+    def count_practices(self) -> int:
+        with self._lock:
+            return int(self._conn.execute("SELECT COUNT(*) FROM practices").fetchone()[0])
+
+    def recording_event_ids(self, practice_id: str) -> tuple[set[str], set[str]]:
+        """Read source and index identities from the same catalog snapshot."""
+        with self._lock:
+            source = self._conn.execute(
+                "SELECT event_id FROM events WHERE practice_id = ?", (practice_id,)
+            )
+            ids = {row[0] for row in source if row[0]}
+            practice = self.get_practice(practice_id)
+            if not practice:
+                return ids, set()
+            column = "episode_id" if practice["episode_id"] else "session_id"
+            index = self._conn.execute(
+                f"SELECT event_id FROM practice_event_index WHERE {column} = ?", (practice[column],)
+            )
+            return ids, {row[0] for row in index if row[0]}
+
+    def pending_practices(self) -> list[dict[str, Any]]:
+        """Filter recovery work at the recording index, before loading rows."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM practices WHERE reconcile_required = 1 "
+                "OR COALESCE(memory_distilled, 0) != 1 "
+                "OR (COALESCE(fact_ingested, 0) != 1 AND COALESCE(seekdb_committed, 0) != 1)"
+            ).fetchall()
+        return [dict(row) for row in rows]
 
     def list_practices(
         self,

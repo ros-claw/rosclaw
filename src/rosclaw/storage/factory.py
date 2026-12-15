@@ -59,6 +59,10 @@ class StoreConfigurationError(ValueError):
     """An actionable storage configuration error safe to show in CLI output."""
 
 
+class MissingSeekDBURLError(StoreConfigurationError):
+    """A workspace with no server selection can still report its configuration state."""
+
+
 def resolve_store_config(
     cfg: dict[str, Any],
     home: Path,
@@ -181,7 +185,7 @@ class StoreFactory:
 
         if chosen == "mysql":
             if not url:
-                raise StoreConfigurationError(
+                raise MissingSeekDBURLError(
                     "seekdb_backend='mysql' requires seekdb_url (e.g. "
                     "seekdb://rosclaw@127.0.0.1:2881/rosclaw). "
                     "Use ROSCLAW_SEEKDB_URL to set the SQL DSN."

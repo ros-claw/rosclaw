@@ -256,3 +256,126 @@ def test_ingest_practice_missing_raises():
             assert "not found" in str(e)
         finally:
             ingestor.close()
+
+
+def _failure(failure_id=None):
+    return PracticeEventEnvelope(
+        practice_id="prac_1",
+        robot_id="test_bot",
+        source="runtime",
+        event_type="failure_event",
+        payload={
+            "failure_id": failure_id,
+            "failure_type": "timeout",
+            "timestamp": "2026-01-01T08:00:00+08:00",
+        },
+    ).model_dump(mode="json")
+
+
+def test_fact_bundle_rolls_back_before_checkpoint_and_replays(tmp_path, monkeypatch):
+    from rosclaw.practice.storage.layout import PracticeLayout
+
+    pid = _run_session_with_events(str(tmp_path), [_failure(), _failure()])
+    layout = PracticeLayout(tmp_path)
+    db = InMemoryKnowledgeStore()
+    with SeekDBIngestor(tmp_path, seekdb_client=db) as ing:
+        original = db.insert
+
+        def fail(table, record):
+            if table == "body_cognition":
+                raise OSError("private driver detail")
+            return original(table, record)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(db, "insert", fail)
+            result = ing.ingest_practice(pid)
+        assert not result.success and not result.table_counts
+        assert "private driver detail" not in str(result.errors)
+        assert not db.query("episodes") and not db.query("failures")
+        checkpoint = layout.recorded_practice(pid)
+        assert checkpoint["reconcile_required"] and not checkpoint["fact_ingested"]
+        assert not checkpoint["seekdb_committed"]
+        first = ing.ingest_practice(pid)
+        assert first.success and first.committed and not first.replayed
+        failures = db.query("failures")
+        assert len(failures) == 2 and failures[0]["timestamp"] == 1767225600
+        before = db.query("body_cognition")
+        again = ing.ingest_practice(pid)
+        assert again.success and again.replayed and again.table_counts == first.table_counts
+        assert failures == db.query("failures") and before == db.query("body_cognition")
+        assert layout.recorded_practice(pid)["fact_ingested"] == 1
+
+
+def test_conflicting_recording_cannot_overwrite_facts(tmp_path):
+    from pathlib import Path
+
+    from rosclaw.practice.storage.layout import PracticeLayout
+
+    pid = _run_session_with_events(str(tmp_path), [_failure("shared")])
+    other = _run_session_with_events(str(tmp_path), [_failure("shared")])
+    db = InMemoryKnowledgeStore()
+    with SeekDBIngestor(tmp_path, seekdb_client=db) as ing:
+        assert ing.ingest_practice(pid).success
+        original = db.query("failures")
+        assert not ing.ingest_practice(other).success
+        path = Path(PracticeLayout(tmp_path).recorded_practice(pid)["events_jsonl_path"])
+        path.write_text(path.read_text().replace("timeout", "different"))
+        assert not ing.ingest_practice(pid).success
+        assert len(db.query("episodes")) == 1 and db.query("failures") == original
+
+
+def test_invalid_json_defers_memory_until_recording_repaired(tmp_path):
+    from pathlib import Path
+
+    from rosclaw.practice.storage.layout import PracticeLayout
+    from rosclaw.storage.reconciler import DataReconciler
+
+    pid = _run_session_with_events(str(tmp_path), [_failure()])
+    path = Path(PracticeLayout(tmp_path).recorded_practice(pid)["events_jsonl_path"])
+    with path.open("a") as out:
+        out.write("{truncated")
+    db = InMemoryKnowledgeStore()
+    db.connect()
+    reconciler = DataReconciler(structured_store=db, data_root=tmp_path)
+    result = reconciler.reconcile_practice(pid)
+    assert not result["steps"]["fact_ingest"]["success"]
+    assert result["steps"]["memory_distill"] == "deferred_fact_ingest"
+    assert not db.query("episodes")
+    assert [row["practice_id"] for row in reconciler.pending_practices()] == [pid]
+
+
+def test_lost_checkpoint_replays_committed_facts(tmp_path, monkeypatch):
+    from rosclaw.practice.storage.layout import PracticeLayout
+
+    pid = _run_session_with_events(str(tmp_path), [_failure("lost-ack")])
+    db = InMemoryKnowledgeStore()
+    layout = PracticeLayout(tmp_path)
+    with SeekDBIngestor(tmp_path, seekdb_client=db) as ing:
+        with monkeypatch.context() as patch:
+            patch.setattr(
+                "rosclaw.practice.seekdb_ingestor.update_reconcile_fields", lambda *_: False
+            )
+            report = ing.ingest_practice(pid)
+        assert not report.success and report.committed and not report.replayed
+        assert not layout.recorded_practice(pid)["fact_ingested"]
+        retry = ing.ingest_practice(pid)
+        assert retry.success and retry.committed and retry.replayed
+        assert db.count("failures") == 1 and layout.recorded_practice(pid)["fact_ingested"]
+
+
+def test_clean_line_truncation_and_wrong_robot_do_not_commit(tmp_path):
+    from pathlib import Path
+
+    from rosclaw.practice.storage.layout import PracticeLayout
+
+    pid = _run_session_with_events(str(tmp_path), [_failure("original")])
+    path = Path(PracticeLayout(tmp_path).recorded_practice(pid)["events_jsonl_path"])
+    raw = path.read_text()
+    with SeekDBIngestor(tmp_path, seekdb_client=InMemoryKnowledgeStore()) as ing:
+        assert not ing.ingest_practice(pid, robot_id="different").success
+        path.write_text(raw.replace("test_bot", "different"))
+        assert not ing.ingest_practice(pid).success
+        path.write_text("".join(raw.splitlines(keepends=True)[:-1]))
+        assert not ing.ingest_practice(pid).success
+        path.write_text(raw)
+        assert ing.ingest_practice(pid).success

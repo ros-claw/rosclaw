@@ -28,6 +28,7 @@ from rosclaw.memory.gate import MemoryWriteGate
 from rosclaw.memory.models import MemoryItem, MemoryType
 from rosclaw.memory.repository import MemoryRepository
 from rosclaw.memory.types import recording_time
+from rosclaw.practice.storage.events import iter_recording_events
 
 logger = logging.getLogger("rosclaw.memory.v2.distill")
 
@@ -67,16 +68,7 @@ class DistillResult:
 def load_session_events(session_dir: str | Path) -> tuple[SessionContext, list[dict[str, Any]]]:
     """Load events.jsonl and derive the session context from the first event."""
     events_path = Path(session_dir) / "raw" / "events.jsonl"
-    events: list[dict[str, Any]] = []
-    with events_path.open("r", encoding="utf-8") as f:
-        for line in f:
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                events.append(json.loads(line))
-            except json.JSONDecodeError:
-                continue
+    events = list(iter_recording_events(events_path))
     if not events:
         raise ValueError(f"no events found in {events_path}")
     first = events[0]

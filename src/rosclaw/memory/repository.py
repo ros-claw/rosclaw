@@ -62,7 +62,7 @@ class MemoryRepository:
 
     def _transaction(self):
         if isinstance(self._client, (SeekDBSQLStore, InMemoryStructuredStore)):
-            return self._client.memory_transaction()
+            return self._client.row_transaction()
         return nullcontext()
 
     @staticmethod
@@ -141,7 +141,7 @@ class MemoryRepository:
 
     def _claim(self, table: str, record: dict) -> bool:
         if isinstance(self._client, (SeekDBSQLStore, InMemoryStructuredStore)):
-            return self._client.claim_memory_row(table, record)
+            return self._client.claim_row(table, record)
         if self._client.query(table, {"id": record["id"]}, limit=1):
             return False
         self._client.insert(table, record)

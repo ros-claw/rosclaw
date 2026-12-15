@@ -100,3 +100,57 @@ def test_how_advise_consumes_practice_v2_how_intervention(tmp_path, capsys):
     assert result["intervention"]["source"] == "practice_how_intervention"
     assert "back off thumb target" in result["intervention"]["action"]
     assert result["intervention"]["action_taken"]["thumb_target_delta"] == -60.0
+
+
+def test_rotated_recording_has_one_order_across_consumers(tmp_path, capsys):
+    import json
+
+    import pytest
+
+    from rosclaw.cli import cmd_practice_export, cmd_practice_replay
+    from rosclaw.memory.distill import load_session_events
+    from rosclaw.practice.distiller import EpisodeFactExtractor
+    from rosclaw.practice.evidence import load_episode_evidence
+    from rosclaw.practice.seekdb_ingestor import PracticeFactIngestor
+    from rosclaw.practice.storage.layout import PracticeLayout
+    from rosclaw.practice.verifier import PracticeVerifier
+    from rosclaw.practice.writers.jsonl_writer import JsonlWriter
+
+    _record_practice_v2_fixture(tmp_path)
+    layout = PracticeLayout(tmp_path)
+    pid = "practice_rh56_minimal_loop"
+    path = layout.events_jsonl_path(pid)
+    original = [json.loads(line) for line in path.read_text().splitlines()]
+    expected = EpisodeFactExtractor(tmp_path).extract(pid, write_artifacts=False)
+    path.unlink()
+    writer = JsonlWriter(path, rotate_mb=0.00001)
+    for event in original:
+        writer.write(event)
+    writer.close()
+    assert path.stat().st_size == 0
+    assert layout.load_export_events(pid) == original
+    assert load_session_events(layout.session_dir(pid))[1] == original
+    assert load_episode_evidence(EPISODE_ID, tmp_path).events == original
+    assert EpisodeFactExtractor(tmp_path).extract(pid, write_artifacts=False) == expected
+    verification = PracticeVerifier(tmp_path).verify(pid, required_event_types=["failure_event"])
+    assert not [e for e in verification.issues if e.scope in {"event_types", "event_count"}]
+
+    target = tmp_path / "export.jsonl"
+    args = SimpleNamespace(
+        episode_id=pid, practice_id=pid, data_root=str(tmp_path), format="jsonl", output=target
+    )
+    assert cmd_practice_export(args) == 0
+    assert [json.loads(line) for line in target.read_text().splitlines()] == original
+    assert cmd_practice_replay(args) == 0
+    assert "Total events: 9" in capsys.readouterr().out
+
+    path.with_suffix(".jsonl.002").unlink()
+    assert cmd_practice_replay(args) == 1
+    assert cmd_practice_export(args) == 1
+    assert [json.loads(line) for line in target.read_text().splitlines()] == original
+    with pytest.raises(ValueError, match="002"):
+        load_session_events(layout.session_dir(pid))
+    assert load_episode_evidence(EPISODE_ID, tmp_path).errors
+    assert not PracticeVerifier(tmp_path).verify(pid).passed
+    with PracticeFactIngestor(tmp_path, seekdb_client=InMemoryKnowledgeStore()) as ing:
+        assert not ing.ingest_practice(pid).committed

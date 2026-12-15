@@ -442,7 +442,7 @@ def test_memory_failure_rolls_back_before_projection(store, monkeypatch):
     new = MemoryItem("body", "sim", "new", "new", evidence_refs=["new"])
     repo.store(old)
     projection.reset_mock()
-    original = store.claim_memory_row
+    original = store.claim_row
 
     def fail_evidence(table, row):
         if table == "memory_evidence":
@@ -452,7 +452,7 @@ def test_memory_failure_rolls_back_before_projection(store, monkeypatch):
         return original(table, row)
 
     with monkeypatch.context() as patch:
-        patch.setattr(store, "claim_memory_row", fail_evidence)
+        patch.setattr(store, "claim_row", fail_evidence)
         with pytest.raises(RuntimeError, match="evidence unavailable"):
             repo.supersede(old.memory_id, new)
         with pytest.raises(RuntimeError, match="evidence unavailable"):
@@ -545,3 +545,53 @@ def test_conflicting_first_imports_cannot_mix_frames(store, tmp_path):
     ]
     assert store.count("memory_evidence") == 2
     assert store.count("memory_items") == store.count("experience_graph") == 1
+
+
+def test_practice_atomic_retry_and_concurrent_replay(store, tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from rosclaw.practice.seekdb_ingestor import PracticeFactIngestor
+    from rosclaw.practice.storage.layout import PracticeLayout
+    from tests.test_practice_v2_evidence_bridge import _record_practice_v2_fixture
+
+    _record_practice_v2_fixture(tmp_path)
+    pid = "practice_rh56_minimal_loop"
+    layout = PracticeLayout(tmp_path)
+    claim = store.claim_row
+
+    def fail_body(table, record):
+        if table == "body_cognition":
+            raise RuntimeError("injected write failure")
+        return claim(table, record)
+
+    with PracticeFactIngestor(tmp_path, seekdb_client=store) as ing:
+        with monkeypatch.context() as patch:
+            patch.setattr(store, "claim_row", fail_body)
+            failed = ing.ingest_practice(pid)
+        assert not failed.success and not failed.committed
+        assert not store.query("episodes") and not store.query("failures")
+        assert layout.recorded_practice(pid)["reconcile_required"]
+        ready = threading.Barrier(2)
+
+        def submit():
+            ready.wait(timeout=10)
+            return ing.ingest_practice(pid)
+
+        with ThreadPoolExecutor(2) as pool:
+            results = [
+                future.result(timeout=30) for future in (pool.submit(submit), pool.submit(submit))
+            ]
+        assert all(report.success for report in results), results
+        assert sorted(report.replayed for report in results) == [False, True]
+        assert layout.recorded_practice(pid)["fact_ingested"]
+        for table, expected in results[0].table_counts.items():
+            assert store.count(table) == expected
+
+        from rosclaw.storage.cli import reconcile_practice
+
+        verified = reconcile_practice(pid, str(tmp_path), remote_client=store)
+        assert verified["passed"], verified
+        assert verified["remote_episode"] == verified["remote_memories"] == 1
+        path = layout.events_jsonl_path(pid)
+        path.write_text(path.read_text().replace("over_contact", "other_contact"))
+        assert not reconcile_practice(pid, str(tmp_path), remote_client=store)["passed"]

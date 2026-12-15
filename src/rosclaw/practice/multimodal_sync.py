@@ -24,6 +24,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from rosclaw.practice.storage.events import iter_recording_events
+
 from .physical_observation import (
     CameraObservation,
     ClockSyncReport,
@@ -136,16 +138,7 @@ def build_bundles(
     """Build the Synchronized Layer for one session (READ-ONLY)."""
     session_dir = Path(session_dir)
     events_path = session_dir / "raw" / "events.jsonl"
-    events: list[dict[str, Any]] = []
-    with events_path.open(encoding="utf-8") as handle:
-        for line in handle:
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                events.append(json.loads(line))
-            except json.JSONDecodeError:
-                continue
+    events = list(iter_recording_events(events_path))
     if not events:
         raise ValueError(f"no events in {session_dir}")
 
