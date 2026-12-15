@@ -107,7 +107,7 @@ else:
 # round-trip through rosclaw's own store when available
 if SeekDBSQLStore is not None:
     try:
-        store = SeekDBSQLStore(f"mysql://root@127.0.0.1:{port}/rosclaw_doctor")
+        store = SeekDBSQLStore(f"mysql://root@127.0.0.1:{port}/rosclaw_doctor", initialize_schema=True)
         store.connect()
         store.insert("memory_items", {"id": "doctor_p1", "memory_type": "episode", "robot_id": "doctor"})
         rows = store.query("memory_items", {"id": "doctor_p1"})

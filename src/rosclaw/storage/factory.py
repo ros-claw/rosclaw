@@ -57,6 +57,47 @@ def _detect_backend_from_url(url: str | None) -> str | None:
     return None
 
 
+class StoreConfigurationError(ValueError):
+    """An actionable storage configuration error safe to show in CLI output."""
+
+
+def resolve_store_config(
+    cfg: dict[str, Any],
+    home: Path,
+    *,
+    backend: str | None = None,
+    url: str | None = None,
+    path: str | None = None,
+) -> dict[str, Any]:
+    """CLI overrides > environment DSN > canonical and legacy workspace settings."""
+    structured = (cfg.get("storage") or {}).get("structured") or {}
+    legacy = cfg.get("runtime") or {}
+    selected = backend.lower() if backend else None
+    if path and (url or selected in {"mysql", "seekdb_server"}):
+        raise StoreConfigurationError("Specify either a SQL URL or a fixture path")
+    if path and not selected:
+        selected = "sqlite"
+    if not url and selected not in {"memory", "sqlite", "seekdb_embedded", "local_runtime"}:
+        url = os.environ.get("ROSCLAW_SEEKDB_URL")
+    if url and not selected:
+        selected = _detect_backend_from_url(url) or "mysql"
+    if not selected:
+        selected = str(structured.get("backend") or legacy.get("seekdb_backend") or "mysql").lower()
+        if selected == "sqlite" and structured.get("fixture") is not True:
+            raise StoreConfigurationError(
+                "Legacy SQLite workspace detected. Configure ROSCLAW_SEEKDB_URL and import "
+                "experience_graph with memory migrate --source-sqlite PATH. For tests only, "
+                "set storage.structured.fixture to true or select --backend sqlite explicitly."
+            )
+    if not url and selected in {"mysql", "seekdb_server"}:
+        url = structured.get("dsn") or legacy.get("seekdb_url")
+    if selected in {"sqlite", "seekdb_embedded", "local_runtime"}:
+        path = path or structured.get("path") or legacy.get("seekdb_path")
+        if not path:
+            path = str(home / "data" / ("memory/knowledge.sqlite" if selected == "sqlite" else "seekdb"))
+    return {"backend": selected, "url": url, "path": path}
+
+
 class StoreFactory:
     """Create and inspect knowledge-store backends from runtime configuration."""
 
@@ -77,7 +118,7 @@ class StoreFactory:
            URL is not an HTTP URL for a SQL backend).
         2. If ``url`` is provided and has a recognizable scheme, derive the
            backend from it.
-        3. Otherwise default to ``memory``.
+        3. Otherwise require a configured SeekDB SQL server.
 
         :param backend: ``memory``, ``sqlite``, or ``mysql``.
         :param url: SQL DSN or bare path. HTTP URLs are rejected for SQL backends.
@@ -86,14 +127,10 @@ class StoreFactory:
             passed through to MySQL-compatible backends.
         :raises ValueError: on ambiguous or unsupported backend configuration.
         """
+        if not backend and not url and not path:
+            url = os.environ.get("ROSCLAW_SEEKDB_URL")
         detected = _detect_backend_from_url(url)
-        # "memory" is the neutral/ephemeral default. If a concrete URL scheme is
-        # provided, let it select the real backend so callers that only set
-        # ``ROSCLAW_SEEKDB_URL`` get the right implementation.
-        if backend == "memory" and detected:
-            chosen = detected
-        else:
-            chosen = (backend or detected or "memory").lower()
+        chosen = StoreFactory.resolve_backend(backend=backend, url=url)
 
         # PR-SDB-140-4 (outline §五): ROSCLAW_SEEKDB_MODE makes the SeekDB
         # deployment mode EXPLICIT instead of guessed from path/host:
@@ -105,7 +142,7 @@ class StoreFactory:
             mode_map = {
                 "legacy_embedded": "seekdb_embedded",
                 "local_runtime": "local_runtime",
-                "server": "seekdb_server",
+                "server": "mysql",
             }
             if mode not in mode_map:
                 raise ValueError(
@@ -113,6 +150,8 @@ class StoreFactory:
                     f"(supported: {', '.join(mode_map)})."
                 )
             mapped = mode_map[mode]
+            if mode == "server" and backend == "seekdb_server":
+                mapped = "seekdb_server"
             if backend and backend.lower() not in (mapped, "memory"):
                 raise ValueError(
                     f"ROSCLAW_SEEKDB_MODE={mode} conflicts with seekdb_backend={backend!r}; "
@@ -157,13 +196,15 @@ class StoreFactory:
         if chosen == "memory":
             if detected == "http":
                 raise ValueError(
-                    f"seekdb_backend='memory' but seekdb_url looks like an HTTP endpoint ({url}). "
-                    f"Use seekdb_http_url / ROSCLAW_PRACTICE_HTTP_ADAPTER_URL for the HTTP bridge."
+                    "seekdb_backend='memory' but seekdb_url looks like an HTTP endpoint (redacted). "
+                    "Use seekdb_http_url / ROSCLAW_PRACTICE_HTTP_ADAPTER_URL for the HTTP bridge."
                 )
             logger.info("Knowledge store backend: memory")
             return InMemoryStructuredStore()
 
         if chosen == "sqlite":
+            if url and "://" in url and detected != "sqlite":
+                raise StoreConfigurationError("SQLite fixture requires a file path or sqlite:// URL")
             db_path = None
             if url:
                 db_path = str(url)
@@ -182,55 +223,56 @@ class StoreFactory:
 
         if chosen == "mysql":
             if not url:
-                raise ValueError(
+                raise StoreConfigurationError(
                     "seekdb_backend='mysql' requires seekdb_url (e.g. "
-                    "mysql://root@127.0.0.1:2881/rosclaw). "
+                    "seekdb://rosclaw@127.0.0.1:2881/rosclaw). "
                     "Use ROSCLAW_SEEKDB_URL to set the SQL DSN."
                 )
             if _is_http_url(url):
                 raise ValueError(
-                    f"seekdb_backend='mysql' but seekdb_url looks like an HTTP endpoint ({url}). "
-                    f"For the rosclaw_practice HTTP bridge use seekdb_http_url / "
-                    f"ROSCLAW_PRACTICE_HTTP_ADAPTER_URL; for SQL use mysql:// or seekdb://."
+                    "seekdb_backend='mysql' but seekdb_url looks like an HTTP endpoint (redacted). "
+                    "For the rosclaw_practice HTTP bridge use seekdb_http_url / "
+                    "ROSCLAW_PRACTICE_HTTP_ADAPTER_URL; for SQL use mysql:// or seekdb://."
                 )
-            logger.info("Knowledge store backend: mysql (%s)", _sanitize_url(str(url)))
-            return SeekDBSQLStore(
-                str(url),
-                pool_size=pool_size,
-                connect_timeout=5.0,
-                read_timeout=10.0,
-                write_timeout=10.0,
-            )
+            logger.info("Knowledge store backend: SeekDB SQL")
+            try:
+                return SeekDBSQLStore(str(url), pool_size=pool_size)
+            except ValueError as exc:
+                raise StoreConfigurationError(
+                    "Invalid ROSCLAW_SEEKDB_URL. Specify a SeekDB user, host, port and database."
+                ) from exc
 
         if chosen == "seekdb_embedded":
             from rosclaw.storage.seekdb_native import SeekDBEmbeddedRetrievalStore
 
-            db_path = path or (str(url) if url and not _is_http_url(url) else None)
+            if url and "://" in url:
+                raise StoreConfigurationError("Embedded SeekDB requires a local directory")
+            db_path = path or url
             logger.info("Knowledge store backend: seekdb_embedded (%s)", db_path or "default")
             if db_path:
                 return SeekDBEmbeddedRetrievalStore(path=db_path)
             return SeekDBEmbeddedRetrievalStore()
 
         if chosen == "seekdb_server":
-            from urllib.parse import urlparse
-
             from rosclaw.storage.seekdb_native import SeekDBServerRetrievalStore
 
             if not url:
                 raise ValueError(
                     "seekdb_backend='seekdb_server' requires seekdb_url "
-                    "(e.g. mysql://root@127.0.0.1:2881/rosclaw or seekdb://root@host:2881/db)."
+                    "(e.g. seekdb://rosclaw@host:2881/db)."
                 )
             if _is_http_url(url):
                 raise ValueError(
-                    f"seekdb_backend='seekdb_server' but seekdb_url looks like HTTP ({url})."
+                    "seekdb_backend='seekdb_server' but seekdb_url looks like HTTP (redacted)."
                 )
             parsed = urlparse(str(url))
-            logger.info("Knowledge store backend: seekdb_server (%s)", _sanitize_url(str(url)))
+            if not parsed.username:
+                raise StoreConfigurationError("Specify a SeekDB user in ROSCLAW_SEEKDB_URL")
+            logger.info("Knowledge store backend: seekdb_server")
             return SeekDBServerRetrievalStore(
                 host=parsed.hostname or "127.0.0.1",
                 port=parsed.port or 2881,
-                user=parsed.username or "root",
+                user=parsed.username,
                 password=parsed.password or "",
                 database=parsed.path.lstrip("/") or "rosclaw",
             )
@@ -250,7 +292,7 @@ class StoreFactory:
         detected = _detect_backend_from_url(url)
         if backend == "memory" and detected:
             return detected
-        return (backend or detected or "memory").lower()
+        return (backend or detected or "mysql").lower()
 
     @staticmethod
     def ping(client: StructuredStore) -> dict[str, Any]:
@@ -323,3 +365,55 @@ StorageFactory = StoreFactory
 
 # ADR-0010 compatibility aliases (PR-DF-01).
 StorageFactory = StoreFactory
+
+
+def workspace_store(*, url: str | None = None, path: str | None = None) -> StructuredStore:
+    """Resolve the same configured store for direct SDK use and CLI operations."""
+    from rosclaw.firstboot.config import load_rosclaw_yaml
+    from rosclaw.firstboot.workspace import resolve_home
+
+    home = resolve_home()
+    config = resolve_store_config(load_rosclaw_yaml(home), home, url=url, path=path)
+    return StoreFactory.create_structured_store(**config)
+
+
+def open_memory_store(args: Any) -> tuple[StructuredStore, dict[str, Any]]:
+    """Open one configured domain store for Memory, HOW and regime commands."""
+    from rosclaw.firstboot.config import load_rosclaw_yaml
+    from rosclaw.firstboot.workspace import resolve_home
+
+    home = resolve_home()
+    cfg = load_rosclaw_yaml(home) or {}
+    storage = cfg.get("storage") or {}
+    config = resolve_store_config(
+        cfg, home,
+        backend=getattr(args, "backend", None), url=getattr(args, "seekdb_url", None),
+        path=getattr(args, "v2_path", None),
+    )
+    client = StoreFactory.create_structured_store(**config)
+    try:
+        client.connect()
+        if isinstance(client, SeekDBSQLStore) and (
+            (storage.get("retrieval") or {}).get("enabled", storage.get("vector_enabled", False))
+            or getattr(args, "index_command", None)
+            or getattr(args, "memory_command", None) == "active"
+        ):
+            client.open_retrieval(provision=getattr(args, "index_command", None) == "rebuild")
+    except Exception:
+        client.disconnect()
+        raise
+    meta: dict[str, Any] = {
+        "backend": type(client).__name__,
+        "store": config["path"] or config["backend"],
+        "store_path": config["path"],
+    }
+    return client, meta
+
+
+def retrieval_store(client: Any) -> Any:
+    """Return only the projection explicitly associated with this client."""
+    from rosclaw.storage.seekdb_native import SeekDBRetrievalStore
+
+    if isinstance(client, SeekDBSQLStore):
+        return client.retrieval
+    return client if isinstance(client, SeekDBRetrievalStore) else None

@@ -11,7 +11,7 @@
 #
 # Usage:
 #   migrate_1_3_to_1_4.sh --from sqlite:/path/to/knowledge.sqlite   # or embedded:/path | mysql://... \
-#                         --to mysql://root@127.0.0.1:2881/rosclaw
+#                         --to mysql://migrator@127.0.0.1:2881/rosclaw
 set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
@@ -50,10 +50,10 @@ from pathlib import Path
 
 from_url, to_url, work = sys.argv[1], sys.argv[2], Path(sys.argv[3])
 
-def open_store(url: str):
+def open_store(url: str, *, destination=False):
     if url.startswith("sqlite:"):
         from rosclaw.memory.seekdb_client import SQLiteStructuredStore
-        s = SQLiteStructuredStore(url[len("sqlite:"):])
+        s = SQLiteStructuredStore(url[len("sqlite:"):], read_only=not destination)
     elif url.startswith("embedded:"):
         # legacy pylibseekdb embedded dir (1.3-era); database via #fragment
         from rosclaw.storage.seekdb_native import SeekDBEmbeddedRetrievalStore
@@ -68,13 +68,17 @@ def open_store(url: str):
 
         from rosclaw.storage.seekdb_native import SeekDBServerRetrievalStore
 
-        spec = url[len("server:"):]
-        hostport, _, db = spec.partition("#")
-        host, _, port = hostport.partition(":")
-        s = SeekDBServerRetrievalStore(host=host, port=int(port or 2881), database=db or "rosclaw")
+        parsed = urlparse("//" + url[len("server:"):])
+        if not parsed.username or not parsed.hostname:
+            raise ValueError("Use server:USER@HOST:PORT#DATABASE for native migration")
+        s = SeekDBServerRetrievalStore(
+            host=parsed.hostname, port=parsed.port or 2881, user=parsed.username,
+            password=parsed.password or "", database=parsed.fragment or "rosclaw",
+            provision=destination,
+        )
     else:
         from rosclaw.memory.seekdb_client import SeekDBSQLStore
-        s = SeekDBSQLStore(url)
+        s = SeekDBSQLStore(url, initialize_schema=destination)
     s.connect()
     return s
 
@@ -84,7 +88,7 @@ src.disconnect()
 print(f"[1/3] dump: {sum(t['rows'] for t in manifest['tables'].values())} rows, "
       f"{len(manifest['tables'])} tables")
 
-dst = open_store(to_url)
+dst = open_store(to_url, destination=True)
 restored = StoreMigrator(dst).restore(work / "dump")
 print(f"[2/3] restore: {sum(restored.values())} rows")
 

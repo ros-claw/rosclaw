@@ -95,6 +95,7 @@ def test_doctor_survives_dead_store(tmp_path):
 def test_dashboard_flywheel_endpoint(tmp_path, monkeypatch):
     """The aggregate endpoint reports store counts without a runtime."""
     monkeypatch.setenv("ROSCLAW_HOME", str(tmp_path / ".rosclaw"))
+    monkeypatch.setenv("ROSCLAW_SEEKDB_URL", f"sqlite://{tmp_path}/.rosclaw/data/memory/knowledge.sqlite")
     store = SQLiteStructuredStore(str(tmp_path / ".rosclaw" / "data" / "memory" / "knowledge.sqlite"))
     store.connect()
     store.insert(

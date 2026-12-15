@@ -97,6 +97,19 @@ BGE_M3_1024 = EmbeddingProfile(
     provider_type="local_sentence_transformer",
 )
 
+MINILM_384 = EmbeddingProfile(
+    profile_id="seekdb_minilm_384_v1",
+    model_id="sentence-transformers/all-MiniLM-L6-v2",
+    model_revision="1110a243fdf4706b3f48f1d95db1a4f5529b4d41",
+    dimension=384,
+    normalize=True,
+    distance="cosine",
+    query_instruction=None,
+    document_instruction=None,
+    max_tokens=256,
+    provider_type="pyseekdb_onnx",
+)
+
 PROFILES: dict[str, EmbeddingProfile] = {
     p.profile_id: p
     for p in (
@@ -106,5 +119,6 @@ PROFILES: dict[str, EmbeddingProfile] = {
         GTE_MULTI_768,
         GTE_MULTI_512,
         BGE_M3_1024,
+        MINILM_384,
     )
 }

@@ -107,7 +107,7 @@ def _seekdb_server_reachable() -> bool:
 
 @pytest.mark.skipif(not _seekdb_server_reachable(), reason="SeekDB server not reachable")
 def test_record_outcome_atomic_mysql() -> None:
-    client = SeekDBMySQLClient("mysql://root@127.0.0.1:2881/rosclaw_rule_efficacy_test")
+    client = SeekDBMySQLClient("mysql://root@127.0.0.1:2881/rosclaw_rule_efficacy_test", initialize_schema=True)
     client.connect()
     try:
         client.insert("heuristic_rules", RecoveryRule("mysql_r1", "sig", {}).to_record())

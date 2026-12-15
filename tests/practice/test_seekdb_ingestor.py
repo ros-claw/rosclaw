@@ -248,7 +248,7 @@ def test_ingest_candidates_and_promotions():
 
 def test_ingest_practice_missing_raises():
     with tempfile.TemporaryDirectory() as tmp:
-        ingestor = SeekDBIngestor(tmp)
+        ingestor = SeekDBIngestor(tmp, seekdb_client=InMemoryKnowledgeStore())
         try:
             ingestor.ingest_practice("does_not_exist")
             raise AssertionError("expected ValueError")

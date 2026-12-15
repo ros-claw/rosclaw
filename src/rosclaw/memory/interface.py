@@ -15,6 +15,7 @@ Sprint 5 of DESIGN_SPRINT3_5.
 import logging
 import threading
 import time
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Final
 
@@ -91,6 +92,22 @@ except ImportError:
     _HAS_SKLEARN = False
 
 
+@contextmanager
+def workspace_memory(robot_id: str, args: Any = None):
+    """Open the configured structured store for a short-lived workspace operation."""
+    from rosclaw.storage.factory import workspace_store
+
+    client = workspace_store(
+        url=getattr(args, "seekdb_url", None), path=getattr(args, "seekdb_path", None),
+    )
+    memory = MemoryInterface(robot_id, seekdb_client=client)
+    try:
+        memory._do_initialize()
+        yield memory
+    finally:
+        memory._do_stop()
+
+
 class MemoryInterface(LifecycleMixin):
     """
     Experience Grounding engine backed by SeekDB.
@@ -111,6 +128,11 @@ class MemoryInterface(LifecycleMixin):
         Publishes:  memory.experience.stored
     """
 
+    @classmethod
+    def in_memory(cls, robot_id: str, **kwargs: Any) -> "MemoryInterface":
+        """Explicitly select a non-persistent fixture for examples and tests."""
+        return cls(robot_id, seekdb_client=InMemoryKnowledgeStore(), **kwargs)
+
     def __init__(
         self,
         robot_id: str,
@@ -122,11 +144,11 @@ class MemoryInterface(LifecycleMixin):
         super().__init__()
         self._robot_id = robot_id
         self.event_bus = event_bus
-        # NOTE: the default client is constructed through the LEGACY name on
-        # purpose (PR-DF-01 CI audit): downstream tests and integrations patch
-        # ``rosclaw.memory.interface.InMemoryKnowledgeStore``; the alias is an
-        # identity, so behavior is identical either way.
-        self._client = seekdb_client or InMemoryKnowledgeStore()
+        if seekdb_client is None:
+            from rosclaw.storage.factory import workspace_store
+
+            seekdb_client = workspace_store()
+        self._client = seekdb_client
         self._embodied = embodied_memory
         # PR-MEM-5: when the unified retrieval facade is wired, memory
         # queries are served by the canonical ACTIVE index (with declared

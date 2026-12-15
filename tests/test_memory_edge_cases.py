@@ -19,7 +19,7 @@ from rosclaw.memory.types import ArtifactRef
 
 class TestStoreExperienceEdgeCases:
     def test_empty_event_id(self):
-        mem = MemoryInterface("test_bot")
+        mem = MemoryInterface.in_memory("test_bot")
         mem.initialize()
         # Empty string event_id is normalized to a generated id.
         rid = mem.store_experience(
@@ -32,7 +32,7 @@ class TestStoreExperienceEdgeCases:
         mem.stop()
 
     def test_duplicate_event_id_overwrites(self):
-        mem = MemoryInterface("test_bot")
+        mem = MemoryInterface.in_memory("test_bot")
         mem.initialize()
         mem.store_experience(
             event_id="dup", event_type="praxis", instruction="first", outcome="success"
@@ -48,7 +48,7 @@ class TestStoreExperienceEdgeCases:
 
 class TestFindSimilarExperiencesEdgeCases:
     def test_limit_zero_returns_empty(self):
-        mem = MemoryInterface("test_bot")
+        mem = MemoryInterface.in_memory("test_bot")
         mem.initialize()
         mem.store_experience("e1", "praxis", "pick up cup", outcome="success")
         results = mem.find_similar_experiences("pick", limit=0)
@@ -56,7 +56,7 @@ class TestFindSimilarExperiencesEdgeCases:
         mem.stop()
 
     def test_special_chars_only_returns_empty(self):
-        mem = MemoryInterface("test_bot")
+        mem = MemoryInterface.in_memory("test_bot")
         mem.initialize()
         mem.store_experience("e1", "praxis", "pick up cup", outcome="success")
         results = mem.find_similar_experiences("!@#$%", limit=5)
@@ -65,7 +65,7 @@ class TestFindSimilarExperiencesEdgeCases:
 
     def test_query_exceeds_200_experiences(self):
         """find_similar_experiences caps at 200 recent experiences."""
-        mem = MemoryInterface("test_bot")
+        mem = MemoryInterface.in_memory("test_bot")
         mem.initialize()
         for i in range(250):
             mem.store_experience(f"e{i}", "praxis", f"task {i}", outcome="success")
@@ -77,13 +77,13 @@ class TestFindSimilarExperiencesEdgeCases:
 
 class TestFindAnalogyEdgeCases:
     def test_empty_error_log_returns_none(self):
-        mem = MemoryInterface("test_bot")
+        mem = MemoryInterface.in_memory("test_bot")
         mem.initialize()
         assert mem.find_analogy("") is None
         mem.stop()
 
     def test_no_failures_returns_none(self):
-        mem = MemoryInterface("test_bot")
+        mem = MemoryInterface.in_memory("test_bot")
         mem.initialize()
         # Only successes stored
         mem.store_experience("s1", "praxis", "task", outcome="success")
@@ -93,7 +93,7 @@ class TestFindAnalogyEdgeCases:
 
 class TestCapacityEdgeCases:
     def test_forget_zero_days_deletes_all(self):
-        mem = MemoryInterface("test_bot")
+        mem = MemoryInterface.in_memory("test_bot")
         mem.initialize()
         mem.store_experience("e1", "praxis", "task1", outcome="success")
         mem.store_experience("e2", "praxis", "task2", outcome="success")
@@ -103,7 +103,7 @@ class TestCapacityEdgeCases:
         mem.stop()
 
     def test_enforce_capacity_zero_evicts_all(self):
-        mem = MemoryInterface("test_bot")
+        mem = MemoryInterface.in_memory("test_bot")
         mem.initialize()
         mem.store_experience("e1", "praxis", "task1", outcome="success")
         mem.store_experience("e2", "praxis", "task2", outcome="success")
@@ -113,7 +113,7 @@ class TestCapacityEdgeCases:
         mem.stop()
 
     def test_get_capacity_info_empty_store(self):
-        mem = MemoryInterface("test_bot")
+        mem = MemoryInterface.in_memory("test_bot")
         mem.initialize()
         info = mem.get_capacity_info()
         assert info["total_experiences"] == 0
@@ -123,7 +123,7 @@ class TestCapacityEdgeCases:
 
 class TestStatisticsEdgeCases:
     def test_statistics_empty_db(self):
-        mem = MemoryInterface("test_bot")
+        mem = MemoryInterface.in_memory("test_bot")
         mem.initialize()
         stats = mem.get_statistics()
         assert stats["total_experiences"] == 0
@@ -138,26 +138,26 @@ class TestStatisticsEdgeCases:
 
 class TestSprint8EdgeCases:
     def test_explain_last_failure_no_failures(self):
-        mem = MemoryInterface("test_bot")
+        mem = MemoryInterface.in_memory("test_bot")
         mem.initialize()
         assert mem.explain_last_failure() is None
         mem.stop()
 
     def test_retrieve_skill_success_pattern_missing(self):
-        mem = MemoryInterface("test_bot")
+        mem = MemoryInterface.in_memory("test_bot")
         mem.initialize()
         assert mem.retrieve_skill_success_pattern("nonexistent") is None
         mem.stop()
 
     def test_retrieve_robot_capability_empty(self):
-        mem = MemoryInterface("test_bot")
+        mem = MemoryInterface.in_memory("test_bot")
         mem.initialize()
         caps = mem.retrieve_robot_capability()
         assert caps == []
         mem.stop()
 
     def test_write_praxis_event_dict_fallback(self):
-        mem = MemoryInterface("test_bot")
+        mem = MemoryInterface.in_memory("test_bot")
         mem.initialize()
         # Verify dict path works (backward compat)
         record = {
@@ -173,7 +173,7 @@ class TestSprint8EdgeCases:
         mem.stop()
 
     def test_write_failure_memory_dict_fallback(self):
-        mem = MemoryInterface("test_bot")
+        mem = MemoryInterface.in_memory("test_bot")
         mem.initialize()
         record = {
             "id": "fail1",
@@ -195,7 +195,7 @@ class TestSprint8EdgeCases:
 class TestRecoveryLoopEdgeCases:
     def test_duplicate_retry_intent_is_idempotent(self):
         bus = EventBus()
-        mem = MemoryInterface("test_bot", event_bus=bus)
+        mem = MemoryInterface.in_memory("test_bot", event_bus=bus)
         mem.initialize()
         he = HeuristicEngine(mem.seekdb_client)
         rl = RecoveryLoop(bus, mem, he)
@@ -226,7 +226,7 @@ class TestRecoveryLoopEdgeCases:
 
     def test_run_async_works_without_private_executor(self):
         bus = EventBus()
-        mem = MemoryInterface("test_bot", event_bus=bus)
+        mem = MemoryInterface.in_memory("test_bot", event_bus=bus)
         mem.initialize()
         he = HeuristicEngine(mem.seekdb_client)
         rl = RecoveryLoop(bus, mem, he)
@@ -272,7 +272,7 @@ class TestRecoveryLoopEdgeCases:
         mem.stop()
 
     def test_unsubscribe_when_bus_is_none(self):
-        mem = MemoryInterface("test_bot")
+        mem = MemoryInterface.in_memory("test_bot")
         mem.initialize()
         he = HeuristicEngine(mem.seekdb_client)
         rl = RecoveryLoop(None, mem, he)

@@ -69,7 +69,7 @@ class RecorderConfig:
 class SeekDBConfig:
     """SeekDB integration settings.
 
-    ``url`` is the SQL DSN for the knowledge store (sqlite:// or mysql://).
+    ``url`` is the SQL DSN for the knowledge store (seekdb:// or mysql://).
     ``http_adapter_url`` is the HTTP endpoint for the optional
     rosclaw_practice SeekDB bridge (ExperienceCommitter).  Keeping them
     separate removes the ambiguity that caused 2881 to be interpreted as

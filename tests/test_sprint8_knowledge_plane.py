@@ -20,7 +20,7 @@ from rosclaw.memory.types import ArtifactRef, FailureMemory, PraxisEvent
 
 @pytest.fixture
 def mem():
-    m = MemoryInterface("test_bot")
+    m = MemoryInterface.in_memory("test_bot")
     m.initialize()
     yield m
     m.stop()
@@ -29,7 +29,7 @@ def mem():
 @pytest.fixture
 def mem_with_bus():
     bus = EventBus()
-    m = MemoryInterface("test_bot", event_bus=bus)
+    m = MemoryInterface.in_memory("test_bot", event_bus=bus)
     m.initialize()
     yield m
     m.stop()

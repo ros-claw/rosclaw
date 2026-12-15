@@ -58,12 +58,11 @@ def test_runtime_passes_federation_coordinates(tmp_path):
         rt.stop()
 
 
-def test_federation_database_from_dsn(tmp_path):
+def test_federation_database_from_dsn():
     rt = Runtime(
         _cfg(
             seekdb_url="mysql://root@127.0.0.1:2881/rosclaw_prod",
-            seekdb_backend="sqlite",
-            seekdb_path=str(tmp_path / "knowledge.sqlite"),
+            seekdb_backend="mysql",
         )
     )
     rt.initialize()

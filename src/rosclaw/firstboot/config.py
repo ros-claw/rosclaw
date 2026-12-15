@@ -52,6 +52,12 @@ class FirstbootConfig:
         self._normalize_legacy_config()
         self._sync_memory_backend()
         self._apply_defaults()
+        structured = self.storage["structured"]
+        if structured["backend"] == "sqlite" and not structured.get("path"):
+            structured["path"] = str(Path(self.workspace["home"]).expanduser() / "data" / "memory" / "knowledge.sqlite")
+        self.memory["backend"] = (
+            "seekdb" if structured["backend"] == "mysql" else structured["backend"]
+        )
         self._mirror_legacy_sections()
 
     # -- Config v2 (PR-DF-02, ADR-0010) ------------------------------------
@@ -131,11 +137,11 @@ class FirstbootConfig:
         self.auto = merge_config(self.auto, self.evolution)
         structured = self.storage.get("structured", {})
         if structured.get("backend") is not None:
-            self.runtime.setdefault("seekdb_backend", structured["backend"])
+            self.runtime["seekdb_backend"] = structured["backend"]
         if structured.get("path") is not None:
-            self.runtime.setdefault("seekdb_path", structured["path"])
+            self.runtime["seekdb_path"] = structured["path"]
         if structured.get("dsn") is not None:
-            self.runtime.setdefault("seekdb_url", structured["dsn"])
+            self.runtime["seekdb_url"] = structured["dsn"]
         retrieval = self.storage.get("retrieval", {})
         if "enabled" in retrieval:
             self.storage.setdefault("vector_enabled", retrieval["enabled"])
@@ -180,10 +186,6 @@ class FirstbootConfig:
                 "robot_id": "sim_ur5e",
                 "safety_level": "strict",
                 "log_level": "INFO",
-                "seekdb_backend": "sqlite",
-                "seekdb_path": str(
-                    Path(home).expanduser() / "data" / "memory" / "knowledge.sqlite"
-                ),
             },
         )
 
@@ -229,7 +231,7 @@ class FirstbootConfig:
             self.memory,
             {
                 "enabled": True,
-                "backend": "local",
+                "backend": "seekdb",
                 "path": str(Path(home).expanduser() / "data" / "memory"),
                 "write_failures": True,
                 "write_successes": True,
@@ -310,20 +312,15 @@ class FirstbootConfig:
             self.storage,
             {
                 # Config v2 canonical subsections (PR-DF-02 / ADR-0009).
-                # NOTE: the structured default path intentionally stays at the
-                # pre-v2 location so existing deployments keep finding their
-                # data; a path move belongs to a migration PR with a mover.
                 "structured": {
-                    "backend": "sqlite",
-                    "path": str(
-                        Path(home).expanduser() / "data" / "memory" / "knowledge.sqlite"
-                    ),
+                    "backend": "mysql",
+                    "path": None,
                     "dsn": None,
                 },
                 "retrieval": {
                     "backend": "seekdb_native",
                     "enabled": False,
-                    "mode": "embedded",
+                    "mode": "server",
                     "path": str(Path(home).expanduser() / "data" / "seekdb"),
                     "host": None,
                     "port": 2881,
@@ -363,7 +360,6 @@ class FirstbootConfig:
         if profile == "offline":
             self.cloud["enabled"] = False
             self.provider["mode"] = "local"
-            self.memory["backend"] = "local"
         elif profile == "cloud":
             self.cloud["enabled"] = True
             self.cloud.setdefault("sync", {})

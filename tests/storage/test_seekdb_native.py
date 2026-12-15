@@ -241,7 +241,8 @@ def test_server_mode_native_retrieval() -> None:
     from rosclaw.storage.seekdb_native import SeekDBServerStore
 
     store = SeekDBServerStore(
-        host="127.0.0.1", port=2881, user="root", password="", database="rosclaw_pytest_server"
+        host="127.0.0.1", port=2881, user="root", password="", database="rosclaw_pytest_server",
+        provision=True,
     )
     store.connect()
     try:

@@ -176,7 +176,7 @@ class TestMemoryBenchmark:
     """Benchmark MemoryInterface operations."""
 
     def test_memory_write_throughput(self):
-        mem = MemoryInterface("bench_robot")
+        mem = MemoryInterface.in_memory("bench_robot")
         mem.initialize()
         iterations = 1000
 
@@ -190,7 +190,7 @@ class TestMemoryBenchmark:
         assert throughput > 500, f"Memory write too slow: {throughput:.0f} w/s"
 
     def test_memory_search_latency(self):
-        mem = MemoryInterface("bench_robot")
+        mem = MemoryInterface.in_memory("bench_robot")
         mem.initialize()
         for i in range(500):
             mem.write(

@@ -10,11 +10,11 @@ def test_v2_defaults_present():
     cfg = FirstbootConfig()
     assert cfg.schema_version == "2.0"
     structured = cfg.storage["structured"]
-    assert structured["backend"] == "sqlite"
-    assert structured["path"].endswith("knowledge.sqlite")  # pre-v2 path kept
+    assert structured["backend"] == "mysql"
+    assert structured["path"] is None
     retrieval = cfg.storage["retrieval"]
     assert retrieval["backend"] == "seekdb_native"
-    assert retrieval["mode"] == "embedded"
+    assert retrieval["mode"] == "server"
     assert retrieval["port"] == 2881
     assert cfg.storage["outbox"]["batch_size"] == 100
     assert cfg.storage["artifacts"]["backend"] == "filesystem"
@@ -81,7 +81,7 @@ def test_to_dict_carries_both_vocabularies():
     d = FirstbootConfig().to_dict()
     for key in ("knowledge", "evolution", "know", "auto"):
         assert key in d and isinstance(d[key], dict) and d[key]
-    assert d["storage"]["structured"]["backend"] == "sqlite"
+    assert d["storage"]["structured"]["backend"] == "mysql"
 
 
 def test_no_legacy_input_no_deprecation_noise(caplog):

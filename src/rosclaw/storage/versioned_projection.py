@@ -163,7 +163,9 @@ class ActiveProjectionCommitter:
         provider_resolver: EmbeddingProviderResolver | None = None,
         *,
         logical_name: str = "memory_items",
+        source_store: Any | None = None,
     ) -> None:
+        self._source_store = source_store
         self._store = store
         self._resolver = provider_resolver or shared_projection_resolver()
         self._logical_name = logical_name
@@ -193,7 +195,9 @@ class ActiveProjectionCommitter:
         if client is None:
             raise RuntimeError("native store is not connected")
         collection = client.get_collection(descriptor.physical_collection)
-        source = self._store._collection(self._logical_name)
+        source = self._source_store
+        if source is None:
+            source = self._store._collection(self._logical_name)
         ids = sorted(memory_ids)
         if not ids:
             _write_watermark(
@@ -237,8 +241,13 @@ class ActiveProjectionCommitter:
             note=note,
         )
 
-    @staticmethod
-    def _source_records(source: Any, ids: list[str]) -> dict[str, dict[str, Any]]:
+    def _source_records(self, source: Any, ids: list[str]) -> dict[str, dict[str, Any]]:
+        if self._source_store is not None:
+            return {
+                memory_id: row
+                for memory_id in ids
+                for row in source.query(self._logical_name, {"id": memory_id}, limit=1)
+            }
         result = source.get(ids=ids, include=["metadatas"])
         return {
             memory_id: {**(record or {}), "id": memory_id}
@@ -307,7 +316,9 @@ class ActiveProjection:
         outbox: Any | None = None,
         *,
         logical_name: str = "memory_items",
+        source_store: Any | None = None,
     ) -> None:
+        self._source_store = source_store
         self._store = store
         self._resolver = provider_resolver
         self._outbox = outbox
@@ -334,7 +345,8 @@ class ActiveProjection:
             )
             return
         ActiveProjectionCommitter(
-            self._store, self._resolver, logical_name=self._logical_name
+            self._store, self._resolver, logical_name=self._logical_name,
+            source_store=self._source_store,
         ).save_to_seekdb(item_record)
 
     def project_delete(self, memory_id: str) -> None:
@@ -387,9 +399,27 @@ def _collection_rows(store: Any, collection: str, *, page: int = 1000) -> dict[s
         metadatas = list((result or {}).get("metadatas") or [])
         if not ids:
             return rows
-        for record_id, metadata in zip(ids, metadatas, strict=False):
+        for record_id, metadata in zip(ids, metadatas, strict=True):
+            if str(record_id) in rows:
+                raise RuntimeError("Unstable collection pagination, refusing projection sync")
             rows[str(record_id)] = dict(metadata or {})
         offset += len(ids)
+
+
+def _matches_memory(item: Any, metadata: dict[str, Any]) -> bool:
+    """Check search text and filter scope even when a writer preserved the timestamp."""
+    try:
+        if not math.isclose(float(metadata["updated_at"]), item.updated_at, rel_tol=0, abs_tol=1e-6):
+            return False
+    except (KeyError, TypeError, ValueError):
+        return False
+    return all(
+        metadata.get(key) == getattr(item, key)
+        for key in (
+            "tenant_id", "project_id", "site_id", "robot_id", "body_id", "task_id",
+            "memory_type", "title", "document", "status", "content_hash",
+        )
+    )
 
 
 def catch_up_collection(
@@ -403,7 +433,7 @@ def catch_up_collection(
 ) -> dict[str, Any]:
     """Bring one physical collection up to the source-of-truth active set.
 
-    Upserts missing and stale memories (``updated_at`` older than the source)
+    Upserts missing and stale memories (revision, text or scope mismatch)
     with fresh embeddings, removes rows whose memory is no longer active,
     then verifies count + dimension.  Returns a report; raises on verify
     failure so a pointer switch cannot proceed on a stale collection.
@@ -411,21 +441,15 @@ def catch_up_collection(
     started = time.time()
     items = repository.query(limit=500_000)  # source of truth: active only
     wanted = {item.memory_id: item for item in items}
+    if len(wanted) != len(items) or len(wanted) != repository.count({"status": "active"}):
+        raise RuntimeError("Incomplete memory snapshot, refusing destructive projection sync")
     existing = _collection_rows(store, target_collection)
 
     missing = [item for memory_id, item in wanted.items() if memory_id not in existing]
-    stale = []
-    for memory_id, item in wanted.items():
-        current = existing.get(memory_id)
-        if current is None:
-            continue
-        current_updated = current.get("updated_at")
-        try:
-            current_updated = float(current_updated) if current_updated is not None else 0.0
-        except (TypeError, ValueError):
-            current_updated = 0.0
-        if item.updated_at > current_updated + 1e-6:
-            stale.append(item)
+    stale = [
+        item for key, item in wanted.items()
+        if key in existing and not _matches_memory(item, existing[key])
+    ]
     extra = [memory_id for memory_id in existing if memory_id not in wanted]
 
     client = getattr(store, "_client", None)
@@ -454,7 +478,12 @@ def catch_up_collection(
     final_count = store.count(target_collection)
     dimension = store.embedding_info(target_collection).get("dimension")
     expected_dimension = provider.profile.dimension
-    verified = final_count == len(wanted) and dimension == expected_dimension
+    indexed = _collection_rows(store, target_collection)
+    verified = (
+        final_count == len(wanted) and dimension == expected_dimension
+        and indexed.keys() == wanted.keys()
+        and all(_matches_memory(item, indexed[key]) for key, item in wanted.items())
+    )
     report = {
         "target_collection": target_collection,
         "source_active": len(wanted),
@@ -467,6 +496,8 @@ def catch_up_collection(
         "verified": verified,
         "elapsed_s": round(time.time() - started, 2),
     }
+    if not verified:
+        raise RuntimeError(f"catch-up verification failed: {report}")
     last_id = to_upsert[-1].memory_id if to_upsert else None
     _write_watermark(
         store,
@@ -477,8 +508,6 @@ def catch_up_collection(
         failed_delta=0,
         note=f"catch_up:{target_collection}",
     )
-    if not verified:
-        raise RuntimeError(f"catch-up verification failed: {report}")
     return report
 
 

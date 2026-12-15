@@ -207,7 +207,7 @@ def test_seekdb_restore_lock_dies_with_transaction(source, tmp_path, phase):
     data, original = source
     bundle, target = tmp_path / "bundle", tmp_path / "target"
     digest = backup_physical_facts(original, data, bundle)["manifest_sha256"]
-    destination = SeekDBSQLStore(dsn)
+    destination = SeekDBSQLStore(dsn, initialize_schema=True)
     destination.connect()
     child = """
 import sys

@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import argparse
-import contextlib
 import json
+import logging
 import shutil
 import tarfile
 import uuid
@@ -38,7 +38,7 @@ from rosclaw.body.workspace_validator import BodyValidator
 from rosclaw.connectors.ros.transport.base import RosbridgeEndpoint
 from rosclaw.firstboot.workspace import get_rosclaw_home
 from rosclaw.memory.body_events import BodyMemoryEventWriter
-from rosclaw.memory.interface import MemoryInterface
+from rosclaw.memory.interface import workspace_memory
 
 
 def add_body_subparser(
@@ -1182,55 +1182,39 @@ def _record_body_change_events(
     BodyMemoryEventWriter for structured body-change events.
     """
     try:
-        memory = MemoryInterface(robot_id=robot_id)
-        memory._client.connect()
-    except Exception:
-        return
-
-    with contextlib.suppress(Exception):
-        memory.store_experience(
-            event_id=f"body-change-{uuid.uuid4().hex}",
-            event_type="body_change",
-            instruction=f"Body state changed: {reason}",
-            outcome="success",
-            metadata={
-                "effective_body_hash_before": old_hash,
-                "effective_body_hash_after": new_hash,
-                "reason": reason,
-            },
-        )
-
-    writer = BodyMemoryEventWriter(memory_client=memory._client)
-    affected_skills = []
-    if report is not None:
-        affected_skills = [
-            key
-            for key, result in report.skills.items()
-            if result.status in ("blocked", "degraded", "unknown")
-        ]
-    with contextlib.suppress(Exception):
-        writer.write_body_change(
-            body_instance_id=robot_id,
-            old_hash=old_hash,
-            new_hash=new_hash,
-            diff=diff or BodyDiff(),
-            affected_skills=affected_skills,
-        )
-
-    if report is None:
-        return
-    with contextlib.suppress(Exception):
-        memory.store_experience(
-            event_id=f"skill-compat-{uuid.uuid4().hex}",
-            event_type="skill_compatibility_change",
-            instruction="Skill compatibility rechecked after body change",
-            outcome="success",
-            metadata={
-                "effective_body_hash_before": old_hash,
-                "effective_body_hash_after": new_hash,
-                "skills": {key: result.status for key, result in report.skills.items()},
-                "summary": report.summary,
-            },
+        with workspace_memory(robot_id) as memory:
+            affected = [
+                key for key, result in report.skills.items()
+                if result.status in ("blocked", "degraded", "unknown")
+            ] if report else []
+            writer = BodyMemoryEventWriter(memory_client=memory.seekdb_client)
+            writer.write_body_change(
+                body_instance_id=robot_id, old_hash=old_hash, new_hash=new_hash,
+                diff=diff or BodyDiff(), affected_skills=affected,
+            )
+            hashes = {"effective_body_hash_before": old_hash, "effective_body_hash_after": new_hash}
+            memory.store_experience(
+                event_id=f"body-change-{uuid.uuid4().hex}",
+                event_type="body_change",
+                instruction=f"Body state changed: {reason}",
+                outcome="success",
+                metadata={**hashes, "reason": reason},
+            )
+            if report is not None:
+                memory.store_experience(
+                    event_id=f"skill-compat-{uuid.uuid4().hex}",
+                    event_type="skill_compatibility_change",
+                    instruction="Skill compatibility rechecked after body change",
+                    outcome="success",
+                    metadata={
+                        **hashes,
+                        "skills": {key: result.status for key, result in report.skills.items()},
+                        "summary": report.summary,
+                    },
+                )
+    except Exception as exc:
+        logging.getLogger(__name__).warning(
+            "Body update completed with incomplete memory history (%s)", type(exc).__name__
         )
 
 

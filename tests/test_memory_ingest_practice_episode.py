@@ -21,6 +21,9 @@ class _SpyMemoryInterface:
     def _do_initialize(self):
         pass
 
+    def _do_stop(self):
+        pass
+
     def ingest_episode(self, episode_id: str, data_root: str | None = None) -> dict:
         self.calls.append({"episode_id": episode_id, "data_root": data_root})
         return {
@@ -132,6 +135,7 @@ class TestMemoryIngestPracticeEpisode:
 
         args = SimpleNamespace(
             episode_id=episode_id,
+            seekdb_path=str(tmp_path / "fixture.sqlite"),
             data_root=str(data_root),
         )
         assert cmd_memory_ingest(args) == 0

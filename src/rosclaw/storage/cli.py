@@ -9,7 +9,6 @@ import argparse
 import functools
 import hashlib
 import json
-import os
 import sqlite3
 import sys
 from pathlib import Path
@@ -18,7 +17,7 @@ from typing import Any
 from rosclaw.firstboot.config import load_rosclaw_yaml
 from rosclaw.firstboot.workspace import resolve_home
 from rosclaw.practice.config import get_default_data_root
-from rosclaw.storage.factory import StoreFactory, _sanitize_url
+from rosclaw.storage.factory import StoreFactory, _sanitize_url, resolve_store_config
 from rosclaw.storage.migrations import MigrationRunner
 from rosclaw.storage.outbox import OutboxStore
 
@@ -63,23 +62,19 @@ def _load_storage_config(args: argparse.Namespace) -> dict[str, Any]:
     """Resolve storage configuration from CLI args, rosclaw.yaml, and env."""
     home = resolve_home()
     cfg = load_rosclaw_yaml(home) or {}
-    runtime_cfg = cfg.get("runtime", {})
     storage_cfg = cfg.get("storage", {})
     practice_cfg = cfg.get("practice", {})
 
-    backend = getattr(args, "backend", None) or runtime_cfg.get("seekdb_backend") or "sqlite"
-    backend = backend.lower()
+    resolved = resolve_store_config(
+        cfg, home, backend=getattr(args, "backend", None),
+        url=getattr(args, "url", None), path=getattr(args, "path", None),
+    )
 
-    url = getattr(args, "url", None)
-    if url is None:
-        url = runtime_cfg.get("seekdb_url") or os.environ.get("ROSCLAW_SEEKDB_URL")
-
-    path = getattr(args, "path", None)
-    if path is None:
-        path = runtime_cfg.get("seekdb_path") or str(home / "data" / "memory" / "knowledge.sqlite")
-
-    outbox_enabled = storage_cfg.get("outbox_enabled", False)
-    outbox_path = storage_cfg.get("outbox_path") or str(home / "storage" / "outbox.sqlite")
+    outbox = storage_cfg.get("outbox") or {}
+    outbox_enabled = outbox.get("enabled", storage_cfg.get("outbox_enabled", False))
+    outbox_path = outbox.get("path") or storage_cfg.get("outbox_path") or str(
+        home / "storage" / "outbox.sqlite"
+    )
 
     # PR-DF-07: retrieval projection section (Config v2) with legacy fallback
     retrieval_cfg = storage_cfg.get("retrieval", {})
@@ -94,10 +89,8 @@ def _load_storage_config(args: argparse.Namespace) -> dict[str, Any]:
         "config_overridden": any(
             getattr(args, name, None) is not None for name in ("backend", "url", "path")
         ),
-        "backend": backend,
-        "url": url,
-        "path": path,
-        "pool_size": storage_cfg.get("pool_size", 4),
+        **resolved,
+        "pool_size": (storage_cfg.get("structured") or {}).get("pool_size", storage_cfg.get("pool_size", 4)),
         "vector_enabled": storage_cfg.get("vector_enabled", False),
         "outbox_enabled": outbox_enabled,
         "outbox_path": outbox_path,
@@ -224,7 +217,7 @@ def _practice_status(cfg: dict[str, Any]) -> dict[str, Any]:
     status: dict[str, Any] = {"catalog_exists": catalog_path.exists()}
     if catalog_path.exists():
         try:
-            catalog_conn = sqlite3.connect(str(catalog_path), check_same_thread=False)
+            catalog_conn = sqlite3.connect(catalog_path.absolute().as_uri() + "?mode=ro", uri=True)
             catalog_conn.row_factory = sqlite3.Row
             count = catalog_conn.execute("SELECT COUNT(*) FROM practices").fetchone()[0]
             catalog_conn.close()
@@ -300,6 +293,21 @@ def _projection_status(cfg: dict[str, Any], client: Any) -> dict[str, Any] | Non
     """
     if not cfg.get("retrieval_enabled"):
         return None
+    if cfg.get("backend") == "mysql":
+        from rosclaw.storage.versioned_collections import VersionedCollectionManager
+
+        try:
+            native = client.open_retrieval()
+            active = VersionedCollectionManager(native).active("memory_items")
+            count = native.count(active["physical_collection"]) if active else 0
+            total = client.count("memory_items", {"status": "active"})
+            return {
+                "enabled": True, "projection_backend": type(native).__name__,
+                "physical_collection": active["physical_collection"] if active else None,
+                "source_count": total, "projection_count": count, "lag": total - count,
+            }
+        except Exception as exc:
+            return {"enabled": True, "error": type(exc).__name__}
     # Never create or open a store that doesn't exist: opening an empty path
     # would initialize one (side effect), and an unrelated host store with a
     # different embedding profile reads as a false failure (DF-15 CI audit).
@@ -813,7 +821,7 @@ def cmd_db_doctor(args: argparse.Namespace) -> int:
         and str(url).lower().startswith(("http://", "https://"))
     ):
         issues.append(
-            f"{backend} backend configured but seekdb_url looks like HTTP ({url}). "
+            f"{backend} backend configured but seekdb_url looks like HTTP (redacted). "
             "Use ROSCLAW_PRACTICE_HTTP_ADAPTER_URL for the HTTP bridge."
         )
 
@@ -1004,7 +1012,7 @@ def cmd_db_doctor(args: argparse.Namespace) -> int:
     catalog_path = _practice_catalog_path(cfg["practice_data_root"])
     if catalog_path.exists():
         try:
-            catalog_conn = sqlite3.connect(str(catalog_path), check_same_thread=False)
+            catalog_conn = sqlite3.connect(catalog_path.absolute().as_uri() + "?mode=ro", uri=True)
             catalog_conn.row_factory = sqlite3.Row
             count = catalog_conn.execute("SELECT COUNT(*) FROM practices").fetchone()[0]
             catalog_conn.close()
@@ -1475,7 +1483,14 @@ def cmd_data_reconcile(args: argparse.Namespace) -> int:
         return 1
 
     retrieval_store = None
-    if cfg.get("retrieval_enabled") and Path(str(cfg.get("retrieval_path") or "")).exists():
+    if cfg.get("retrieval_enabled") and cfg.get("backend") == "mysql":
+        try:
+            retrieval_store = client.open_retrieval()
+        except Exception as exc:
+            _close_client(client)
+            print(f"SeekDB index unavailable ({type(exc).__name__})", file=sys.stderr)
+            return 1
+    elif cfg.get("retrieval_enabled") and Path(str(cfg.get("retrieval_path") or "")).exists():
         try:
             from rosclaw.storage.seekdb_native import SeekDBEmbeddedRetrievalStore
 
@@ -1637,6 +1652,29 @@ def add_data_subparser(subparsers: Any) -> Any:
     return data_parser
 
 
+def cmd_db_provision(args: argparse.Namespace) -> int:
+    """Explicit DDL, separate from ordinary application connections."""
+    from rosclaw.memory.seekdb_client import SeekDBSQLStore
+    from rosclaw.storage.factory import StoreConfigurationError
+
+    cfg = _load_storage_config(args)
+    if cfg["backend"] != "mysql" or not cfg["url"]:
+        raise StoreConfigurationError("db provision requires ROSCLAW_SEEKDB_URL for SeekDB SQL")
+    from urllib.parse import urlparse
+
+    if not urlparse(cfg["url"]).username:
+        raise StoreConfigurationError("Specify a SeekDB migration user in ROSCLAW_SEEKDB_URL")
+    store = SeekDBSQLStore(cfg["url"], initialize_schema=True)
+    try:
+        store.connect()
+        if args.with_index:
+            store.open_retrieval(provision=True)
+    finally:
+        store.disconnect()
+    print(json.dumps({"provisioned": True, "index_database": args.with_index}))
+    return 0
+
+
 def add_db_subparser(subparsers: Any) -> Any:
     """Add ``rosclaw db`` subcommands."""
     db_parser = subparsers.add_parser("db", help="Storage backend diagnostics")
@@ -1648,6 +1686,10 @@ def add_db_subparser(subparsers: Any) -> Any:
     add_receipt_facts_parser(db_subparsers)
     add_practice_recordings_parser(db_subparsers)
     add_physical_backup_parsers(db_subparsers)
+
+    provision = db_subparsers.add_parser("provision", help="Initialize or migrate SeekDB SQL")
+    provision.add_argument("--with-index", action="store_true", help="Create the index database")
+    provision.set_defaults(func=cmd_db_provision)
 
     status_parser = db_subparsers.add_parser("status", help="Show storage backend status")
     status_parser.add_argument("--json", action="store_true", help="Output JSON")

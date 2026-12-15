@@ -144,7 +144,7 @@ def test_sqlite_client_rejects_unknown_tables_and_columns(tmp_path):
 def test_experience_storage():
     """store_experience() -> findable in experience_graph."""
     bus = EventBus()
-    memory = MemoryInterface("test_robot", event_bus=bus)
+    memory = MemoryInterface.in_memory("test_robot", event_bus=bus)
     memory.initialize()
 
     exp_id = memory.store_experience(
@@ -167,7 +167,7 @@ def test_experience_storage():
 def test_similarity_search():
     """find_similar_experiences() returns keyword-matched results."""
     bus = EventBus()
-    memory = MemoryInterface("test_robot", event_bus=bus)
+    memory = MemoryInterface.in_memory("test_robot", event_bus=bus)
     memory.initialize()
 
     memory.store_experience("e1", "praxis", "pick up red block", outcome="success", tags=["grasp"])
@@ -188,7 +188,7 @@ def test_similarity_search():
 def test_praxis_auto_ingestion():
     """praxis.recorded event -> experience auto-stored."""
     bus = EventBus()
-    memory = MemoryInterface("test_robot", event_bus=bus)
+    memory = MemoryInterface.in_memory("test_robot", event_bus=bus)
     memory.initialize()
 
     stored_events = []
@@ -219,7 +219,7 @@ def test_praxis_auto_ingestion():
 def test_memory_statistics():
     """get_statistics() returns correct counts."""
     bus = EventBus()
-    memory = MemoryInterface("test_robot", event_bus=bus)
+    memory = MemoryInterface.in_memory("test_robot", event_bus=bus)
     memory.initialize()
 
     memory.store_experience("s1", "praxis", "task1", outcome="success")

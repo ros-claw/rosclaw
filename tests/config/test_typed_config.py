@@ -28,10 +28,10 @@ RUNTIME_PY = Path(__file__).resolve().parents[2] / "src" / "rosclaw" / "core" / 
 # -- models ------------------------------------------------------------
 
 
-def test_storage_model_defaults_keep_pre_v2_path():
+def test_storage_model_defaults_to_seekdb_sql():
     cfg = StorageConfig()
-    assert cfg.structured.backend == "sqlite"
-    assert cfg.structured.path.endswith("data/memory/knowledge.sqlite")  # §16: no path move
+    assert cfg.structured.backend == "mysql"
+    assert cfg.structured.path is None
     assert cfg.retrieval.enabled is False
     assert cfg.outbox.batch_size == 100
     assert cfg.artifacts.backend == "filesystem"
@@ -119,7 +119,7 @@ def test_legacy_fields_mirror_typed():
 
 def test_defaults_unchanged_for_plain_construction():
     cfg = RuntimeConfig()
-    assert cfg.storage.structured.backend == "sqlite"
+    assert cfg.storage.structured.backend == "mysql"
     assert cfg.evolution.enabled is True
     assert cfg.darwin.enabled is False
     assert cfg.knowledge.enabled is True
@@ -174,6 +174,6 @@ def test_load_typed_configs_from_legacy_yaml(tmp_path):
 
 def test_load_typed_configs_missing_file_is_defaults(tmp_path):
     storage, knowledge, evolution, darwin = load_typed_configs(tmp_path / "nope")
-    assert storage.structured.backend == "sqlite"
+    assert storage.structured.backend == "mysql"
     assert evolution.trigger_failure_threshold == 3
     assert darwin.enabled is False

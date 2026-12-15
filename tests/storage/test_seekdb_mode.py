@@ -7,13 +7,13 @@ import pytest
 from rosclaw.storage.factory import StoreFactory
 
 
-def test_mode_server_maps_to_seekdb_server(monkeypatch):
+def test_mode_server_maps_to_seekdb_sql(monkeypatch):
     monkeypatch.setenv("ROSCLAW_SEEKDB_MODE", "server")
     monkeypatch.delenv("ROSCLAW_SEEKDB_URL", raising=False)
-    from rosclaw.storage.seekdb_native import SeekDBServerRetrievalStore
+    from rosclaw.memory.seekdb_client import SeekDBSQLStore
 
     store = StoreFactory.create_structured_store(url="mysql://root@127.0.0.1:2881/rosclaw")
-    assert isinstance(store, SeekDBServerRetrievalStore)
+    assert isinstance(store, SeekDBSQLStore)
 
 
 def test_mode_legacy_embedded_maps(monkeypatch, tmp_path):

@@ -19,7 +19,7 @@ from rosclaw.memory.seekdb_client import InMemoryKnowledgeStore
 
 @pytest.fixture
 def mem():
-    m = MemoryInterface("test_bot")
+    m = MemoryInterface.in_memory("test_bot")
     m.initialize()
     yield m
     m.stop()

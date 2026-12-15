@@ -250,6 +250,12 @@ class TestRunSandboxTask:
             assert result["phase"] == "firewall"
 
 
+@pytest.fixture
+def memory_fixture(monkeypatch):
+    monkeypatch.setenv("ROSCLAW_SEEKDB_URL", "sqlite://:memory:")
+
+
+@pytest.mark.usefixtures("memory_fixture")
 class TestQueryMemory:
     @pytest.mark.asyncio
     async def test_query_similar(self):
@@ -312,6 +318,7 @@ class TestQueryMemory:
             assert "error" in result
 
 
+@pytest.mark.usefixtures("memory_fixture")
 class TestExplainFailure:
     @pytest.mark.asyncio
     async def test_explain_found(self):

@@ -146,11 +146,10 @@ practice:
   output_dir: ./practice_data
   auto_record: true
 
-# SeekDB
-memory:
-  backend: memory
-  # backend: sqlite
-  # db_path: ./rosclaw.db
+# Provide ROSCLAW_SEEKDB_URL through the process environment.
+storage:
+  structured:
+    backend: mysql
 """
     config_path.write_text(config_content, encoding="utf-8")
 
@@ -167,9 +166,12 @@ memory:
 
 def cmd_run(args: argparse.Namespace) -> int:
     """Start the ROSClaw runtime."""
+    from rosclaw.config import load_typed_configs
     from rosclaw.core import Runtime, RuntimeConfig
 
+    storage, _, _, _ = load_typed_configs(get_rosclaw_home())
     config = RuntimeConfig(
+        storage=storage,
         robot_id=args.robot_id,
         robot_model_path=args.model_path,
         enable_firewall=args.firewall,
@@ -734,21 +736,6 @@ def cmd_uninstall(args: argparse.Namespace) -> int:
 
     print("[ROSClaw] Use --keep-data to keep workspace, or --purge to remove everything.")
     return 1
-
-
-class _MockSeekDB:
-    """Mock seekdb client for CLI HOW commands."""
-
-    def query(self, table, filters=None, order_by=None, limit=None):
-        cond = filters.get("condition") if filters else ""
-        return [
-            {
-                "rule_id": "cli-rule-001",
-                "condition": cond,
-                "action": "Review episode logs and retry with adjusted parameters",
-                "priority": 1,
-            }
-        ]
 
 
 def _builtin_provider_catalog() -> list[dict[str, Any]]:
@@ -1433,7 +1420,7 @@ def _add_practice_data_root_argument(parser: argparse.ArgumentParser) -> None:
 
 
 def _memory_db_path() -> Path:
-    """Return the default SQLite path for persistent SeekDB memory."""
+    """Locate the pre-1.5 experience archive for read-only migration."""
     return get_rosclaw_home() / "memory" / "seekdb.sqlite"
 
 
@@ -1444,36 +1431,40 @@ def _practice_seekdb_client(args: argparse.Namespace) -> Any:
 
     - ``seekdb+native://[user[:password]@]host[:port][/database]`` — the real
       SeekDB / OceanBase server over the native pyseekdb protocol (port 2881);
-    - ``mysql://`` / ``mysql+pymysql://`` / ``seekdb://`` — the experimental
-      MySQL-protocol backend;
-    - no URL — the local SQLite knowledge store (``--seekdb-path``).
+    - ``mysql://`` / ``mysql+pymysql://`` / ``seekdb://`` — the default
+      SeekDB SQL backend;
+    - explicit --seekdb-path — local SQLite fixture.
     """
-    import os
     from urllib.parse import urlparse
 
-    from rosclaw.memory.seekdb_client import SeekDBSQLStore, SQLiteStructuredStore
+    from rosclaw.firstboot.config import load_rosclaw_yaml
+    from rosclaw.firstboot.workspace import resolve_home
+    from rosclaw.storage.factory import StoreFactory, resolve_store_config
 
-    seekdb_url = getattr(args, "seekdb_url", None) or os.environ.get("ROSCLAW_SEEKDB_URL")
-    if seekdb_url:
-        if urlparse(seekdb_url).scheme == "seekdb+native":
-            from rosclaw.storage.seekdb_native import SeekDBServerRetrievalStore
+    home = resolve_home()
+    config = resolve_store_config(
+        load_rosclaw_yaml(home) or {}, home, url=getattr(args, "seekdb_url", None),
+        path=getattr(args, "seekdb_path", None),
+    )
+    seekdb_url = config["url"]
+    if seekdb_url and urlparse(seekdb_url).scheme == "seekdb+native":
+        from rosclaw.storage.seekdb_native import SeekDBServerRetrievalStore
+        parsed = urlparse(seekdb_url)
+        if not parsed.username:
+            from rosclaw.storage.factory import StoreConfigurationError
 
-            parsed = urlparse(seekdb_url)
-            database = parsed.path.lstrip("/") or "rosclaw"
-            store = SeekDBServerRetrievalStore(
-                host=parsed.hostname or "127.0.0.1",
-                port=parsed.port or 2881,
-                user=parsed.username or "root",
-                password=parsed.password or "",
-                database=database,
-            )
-            store.connect()
-            return store
-        return SeekDBSQLStore(seekdb_url)
-
-    db_path = Path(getattr(args, "seekdb_path", None) or _memory_db_path())
-    db_path.parent.mkdir(parents=True, exist_ok=True)
-    return SQLiteStructuredStore(str(db_path))
+            raise StoreConfigurationError("Provide a SeekDB user in ROSCLAW_SEEKDB_URL")
+        database = parsed.path.lstrip("/") or "rosclaw"
+        store = SeekDBServerRetrievalStore(
+            host=parsed.hostname or "127.0.0.1",
+            port=parsed.port or 2881,
+            user=parsed.username,
+            password=parsed.password or "",
+            database=database,
+        )
+        store.connect()
+        return store
+    return StoreFactory.create_structured_store(**config)
 
 
 def cmd_practice_list(args: argparse.Namespace) -> int:
@@ -2191,21 +2182,7 @@ def cmd_practice_start(args: argparse.Namespace) -> int:
     import signal
 
     seekdb_enabled = args.seekdb
-    # HTTP bridge URL for the optional rosclaw_practice SeekDB adapter.
-    # Prefer the dedicated env var; fall back to the legacy ROSCLAW_SEEKDB_URL
-    # for backward compatibility, but default to port 2882 to avoid colliding
-    # with the SeekDB SQL protocol on port 2881.
-    seekdb_http_url = os.environ.get("ROSCLAW_PRACTICE_HTTP_ADAPTER_URL")
-    if not seekdb_http_url:
-        legacy_url = os.environ.get("ROSCLAW_SEEKDB_URL")
-        if legacy_url and legacy_url.lower().startswith(("http://", "https://")):
-            seekdb_http_url = legacy_url
-            print(
-                "[rosclaw-practice] Warning: ROSCLAW_SEEKDB_URL is deprecated for the HTTP bridge; "
-                "set ROSCLAW_PRACTICE_HTTP_ADAPTER_URL instead.",
-                file=sys.stderr,
-            )
-    seekdb_http_url = seekdb_http_url or "http://localhost:2882"
+    seekdb_http_url = _practice_http_url()
     fallback_dir = os.environ.get(
         "ROSCLAW_SEEKDB_FALLBACK_DIR",
         str(get_default_practice_data_root() / "fallback"),
@@ -3373,13 +3350,30 @@ def cmd_practice_stop(args: argparse.Namespace) -> int:
     return 0
 
 
+def _practice_http_url() -> str:
+    # HTTP bridge URL for the optional rosclaw_practice SeekDB adapter.
+    # Prefer the dedicated env var; fall back to the legacy ROSCLAW_SEEKDB_URL
+    # for backward compatibility, but default to port 2882 to avoid colliding
+    # with the SeekDB SQL protocol on port 2881.
+    seekdb_http_url = os.environ.get("ROSCLAW_PRACTICE_HTTP_ADAPTER_URL")
+    if not seekdb_http_url:
+        legacy_url = os.environ.get("ROSCLAW_SEEKDB_URL")
+        if legacy_url and legacy_url.lower().startswith(("http://", "https://")):
+            seekdb_http_url = legacy_url
+            print(
+                "[rosclaw-practice] Warning: ROSCLAW_SEEKDB_URL is deprecated for the HTTP bridge; "
+                "set ROSCLAW_PRACTICE_HTTP_ADAPTER_URL instead.",
+                file=sys.stderr,
+            )
+    return seekdb_http_url or "http://localhost:2882"
+
+
 def cmd_practice_sync_fallback(args: argparse.Namespace) -> int:
     """Re-submit fallback JSON files to SeekDB."""
-    http_url = (
-        args.seekdb_url
-        or os.environ.get("ROSCLAW_PRACTICE_HTTP_ADAPTER_URL")
-        or os.environ.get("ROSCLAW_SEEKDB_URL", "http://localhost:2882")
-    )
+    http_url = args.seekdb_url or _practice_http_url()
+    if not http_url.lower().startswith(("http://", "https://")):
+        print("Practice sync requires an HTTP adapter URL.", file=sys.stderr)
+        return 2
     fallback_dir = args.fallback_dir or os.environ.get(
         "ROSCLAW_SEEKDB_FALLBACK_DIR",
         str(get_default_practice_data_root() / "fallback"),
@@ -4040,123 +4034,52 @@ def cmd_auto_report(args: argparse.Namespace) -> int:
     return auto_main(argv)
 
 
+def _episode_failure(args: argparse.Namespace) -> dict[str, Any] | None:
+    """Look up the requested episode only. Recovery hints are historical evidence."""
+    with _cli_memory(args) as mem:
+        rows = mem.seekdb_client.query(
+            "failures", filters={"episode_id": args.episode_id}, order_by="-timestamp", limit=1
+        )
+    if not rows:
+        print("No recorded failure for this episode.", file=sys.stderr)
+        return None
+    return rows[0]
+
+
 def cmd_how_explain(args: argparse.Namespace) -> int:
-    """Explain a failure episode via HOW."""
-    from rosclaw.how.engine import HeuristicEngine
-    from rosclaw.memory.interface import MemoryInterface
-
-    episode_id = args.episode_id
-    print(f"[ROSClaw] HOW explaining episode: {episode_id}")
-
-    try:
-        mem = MemoryInterface("cli")
-        mem._do_initialize()
-
-        # Try to find the episode in memory
-        failure = mem.explain_last_failure()
-
-        # Generate recovery suggestion via HOW
-        how = HeuristicEngine(seekdb_client=_MockSeekDB())
-        import asyncio
-
-        async def _explain():
-            return await how.suggest_recovery(
-                f"Episode {episode_id} failure analysis",
-                context={"episode_id": episode_id},
-            )
-
-        loop = asyncio.new_event_loop()
-        asyncio.set_event_loop(loop)
-        recovery = loop.run_until_complete(_explain())
-        loop.close()
-
-        print("\n[ROSClaw] HOW Explanation:")
-        print(f"  Episode:     {episode_id}")
-        print(f"  Failure:     {failure.get('failure_type', 'N/A') if failure else 'N/A'}")
-        print(f"  Root Cause:  {failure.get('root_cause', 'N/A') if failure else 'N/A'}")
-        print(f"  Recovery:    {recovery.get('action', 'N/A')}")
-        print(f"  Confidence:  {recovery.get('priority', 'N/A')}")
-        return 0
-
-    except Exception as exc:
-        print(f"[ROSClaw] HOW explain failed: {exc}")
+    """Explain the failed episode from its recorded evidence."""
+    failure = _episode_failure(args)
+    if not failure:
         return 1
+    print(f"Episode: {args.episode_id}")
+    print(f"Failure: {failure.get('failure_type') or 'unknown'}")
+    print(f"Root Cause: {failure.get('root_cause') or 'unknown'}")
+    print(f"Recorded recovery hint: {failure.get('recovery_hint') or 'none'}")
+    return 0
 
 
 def cmd_how_recover(args: argparse.Namespace) -> int:
-    """Generate recovery plan for an episode."""
-    from rosclaw.how.engine import HeuristicEngine
-
-    episode_id = args.episode_id
-    print(f"[ROSClaw] HOW generating recovery for episode: {episode_id}")
-
-    try:
-        how = HeuristicEngine(seekdb_client=_MockSeekDB())
-        import asyncio
-
-        async def _recover():
-            return await how.suggest_recovery(
-                f"Episode {episode_id} requires recovery",
-                context={"episode_id": episode_id, "generate_plan": True},
-            )
-
-        loop = asyncio.new_event_loop()
-        asyncio.set_event_loop(loop)
-        recovery = loop.run_until_complete(_recover())
-        loop.close()
-
-        # Detect PID-related failures and generate specific recovery patches
-        failure_type = "unknown"
-        root_cause = "Analysis pending"
-        patch = {"action": recovery.get("action", "N/A"), "priority": recovery.get("priority", 0)}
-
-        if "pid" in episode_id.lower() or "oscill" in str(recovery.get("action", "")).lower():
-            failure_type = "pid_oscillation"
-            root_cause = "High Kp or missing Kd damping causes oscillation"
-            patch = {
-                "action": "retry_with_adjusted_pid",
-                "parameter_patch": {
-                    "Kp": "reduce by 50% (e.g., 10.0 → 2.0)",
-                    "Kd": "add damping (0.5–1.0)",
-                    "Ki": "add small integral (0.05–0.1) to eliminate steady-state error",
-                },
-                "expected_improvement": "Reduced overshoot, faster settling",
-            }
-        elif "grasp" in episode_id.lower() or "grip" in str(recovery.get("action", "")).lower():
-            failure_type = "grasp_failure"
-            root_cause = "Insufficient grip force or misaligned approach"
-            patch = {
-                "action": "retry_with_adjusted_grasp",
-                "parameter_patch": {
-                    "gripper_force": "increase by 20%",
-                    "approach_height": "increase by 2cm",
-                    "lateral_speed": "reduce to 80%",
-                },
-            }
-
-        result = {
-            "episode_id": episode_id,
-            "failure_type": failure_type,
-            "root_cause": root_cause,
-            "suggested_patch": patch,
-            "confidence": 0.85 if failure_type != "unknown" else 0.7,
-            "evidence": [episode_id],
-        }
-
-        print("\n[ROSClaw] HOW Recovery Plan:")
-        print(json.dumps(result, indent=2, default=str))
-
-        if args.output:
-            Path(args.output).write_text(
-                json.dumps(result, indent=2, default=str), encoding="utf-8"
-            )
-            print(f"\n[ROSClaw] Recovery plan written to: {args.output}")
-
-        return 0
-
-    except Exception as exc:
-        print(f"[ROSClaw] HOW recover failed: {exc}")
+    """Return a recorded recovery suggestion, never an inferred parameter patch."""
+    failure = _episode_failure(args)
+    if not failure:
         return 1
+    hint = failure.get("recovery_hint")
+    if not hint:
+        print("No recovery hint recorded for this failure.", file=sys.stderr)
+        return 1
+    result = {
+        "episode_id": args.episode_id,
+        "failure_type": failure.get("failure_type"),
+        "root_cause": failure.get("root_cause"),
+        "suggested_patch": {"action": hint, "source": "recorded_hint"},
+        "evidence": [failure["id"]],
+        "usable_for_real_execution": False,
+    }
+    payload = json.dumps(result, indent=2, ensure_ascii=False)
+    if args.output:
+        Path(args.output).write_text(payload + "\n", encoding="utf-8")
+    print(payload)
+    return 0
 
 
 def cmd_how_advise(args: argparse.Namespace) -> int:
@@ -4164,7 +4087,6 @@ def cmd_how_advise(args: argparse.Namespace) -> int:
     import asyncio
 
     from rosclaw.how.engine import HeuristicEngine
-    from rosclaw.memory.seekdb_client import InMemoryStructuredStore
 
     body_id = args.body
     failure = args.failure
@@ -4172,14 +4094,15 @@ def cmd_how_advise(args: argparse.Namespace) -> int:
     data_root = str(resolve_practice_data_root(getattr(args, "data_root", None)))
 
     async def _run() -> dict:
-        engine = HeuristicEngine(seekdb_client=InMemoryStructuredStore())
-        await engine.initialize()
-        return await engine.advise(
-            body_id=body_id,
-            failure=failure,
-            episode_id=episode_id,
-            data_root=data_root,
-        )
+        with _cli_memory(args) as memory:
+            engine = HeuristicEngine(seekdb_client=memory.seekdb_client)
+            await engine.initialize()
+            return await engine.advise(
+                body_id=body_id,
+                failure=failure,
+                episode_id=episode_id,
+                data_root=data_root,
+            )
 
     try:
         result = asyncio.run(_run())
@@ -4634,14 +4557,17 @@ def cmd_sandbox_generate_config(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cli_memory(args: argparse.Namespace):
+    from rosclaw.memory.interface import workspace_memory
+
+    return workspace_memory("cli", args)
+
+
 def cmd_memory_status(_args: argparse.Namespace) -> int:
     """Show memory module status."""
-    from rosclaw.memory.interface import MemoryInterface
-
-    mem = MemoryInterface("cli")
-    mem._do_initialize()
-    stats = mem.get_statistics()
-    cap = mem.get_capacity_info()
+    with _cli_memory(_args) as mem:
+        stats = mem.get_statistics()
+        cap = mem.get_capacity_info()
 
     print("=" * 60)
     print("ROSClaw Memory Status")
@@ -4713,15 +4639,8 @@ def _search_episode_artifacts(query: str, limit: int = 5) -> list[dict]:
 
 def cmd_memory_query(args: argparse.Namespace) -> int:
     """Query memory for similar experiences."""
-    from rosclaw.memory.interface import MemoryInterface
-    from rosclaw.memory.seekdb_client import SQLiteStructuredStore
-
-    db_path = _memory_db_path()
-    db_path.parent.mkdir(parents=True, exist_ok=True)
-
-    mem = MemoryInterface("cli", seekdb_client=SQLiteStructuredStore(str(db_path)))
-    mem._do_initialize()
-    results = mem.find_similar_experiences(args.query, limit=args.limit)
+    with _cli_memory(args) as mem:
+        results = mem.find_similar_experiences(args.query, limit=args.limit)
 
     # Fallback: search episode artifacts only when --demo is requested.
     if not results and getattr(args, "demo", False):
@@ -4782,15 +4701,8 @@ def _find_last_failure_from_artifacts(task_id: str | None = None) -> dict | None
 
 def cmd_memory_explain(args: argparse.Namespace) -> int:
     """Explain the most recent failure."""
-    from rosclaw.memory.interface import MemoryInterface
-    from rosclaw.memory.seekdb_client import SQLiteStructuredStore
-
-    db_path = _memory_db_path()
-    db_path.parent.mkdir(parents=True, exist_ok=True)
-
-    mem = MemoryInterface("cli", seekdb_client=SQLiteStructuredStore(str(db_path)))
-    mem._do_initialize()
-    failure = mem.explain_last_failure(task_id=args.task_id)
+    with _cli_memory(args) as mem:
+        failure = mem.explain_last_failure(task_id=args.task_id)
 
     # Fallback: search episode artifacts for failures
     if failure is None:
@@ -4815,17 +4727,10 @@ def cmd_memory_explain(args: argparse.Namespace) -> int:
 
 def cmd_memory_ingest(args: argparse.Namespace) -> int:
     """Ingest a practice episode into memory."""
-    from rosclaw.memory.interface import MemoryInterface
-    from rosclaw.memory.seekdb_client import SQLiteStructuredStore
-
     episode_id = args.episode_id
     data_root = str(resolve_practice_data_root(getattr(args, "data_root", None)))
-    db_path = _memory_db_path()
-    db_path.parent.mkdir(parents=True, exist_ok=True)
-
-    mem = MemoryInterface("cli", seekdb_client=SQLiteStructuredStore(str(db_path)))
-    mem._do_initialize()
-    result = mem.ingest_episode(episode_id, data_root=data_root)
+    with _cli_memory(args) as mem:
+        result = mem.ingest_episode(episode_id, data_root=data_root)
 
     if result.get("status") != "success":
         print(f"[ROSClaw] Memory ingest failed: {result.get('reason')}", file=sys.stderr)
@@ -4851,15 +4756,27 @@ def cmd_memory_migrate(args: argparse.Namespace) -> int:
     from rosclaw.memory.repository import MemoryRepository
     from rosclaw.memory.seekdb_client import SQLiteStructuredStore
 
-    db_path = _memory_db_path()
+    db_path = Path(args.source_sqlite).expanduser() if args.source_sqlite else _memory_db_path()
     if not db_path.exists():
         print(f"[ROSClaw] Memory database not found: {db_path}", file=sys.stderr)
         return 1
-    store = SQLiteStructuredStore(str(db_path))
-    store.connect()
+    from rosclaw.memory.seekdb_client import SeekDBSQLStore
+    from rosclaw.storage.factory import StoreConfigurationError
+
+    store = _practice_seekdb_client(args)
+    if not isinstance(store, SeekDBSQLStore):
+        raise StoreConfigurationError("memory migrate requires a SeekDB SQL destination")
+    source = SQLiteStructuredStore(str(db_path), read_only=True)
     try:
-        stats = MemoryRepository(store).migrate_experience_graph(limit=args.limit)
+        source.connect()
+        count = source.count("experience_graph")
+        if count > args.limit:
+            print(f"Migration requires --limit >= {count}. No records copied.", file=sys.stderr)
+            return 2
+        store.connect()
+        stats = MemoryRepository(store).migrate_experience_graph(limit=args.limit, source=source)
     finally:
+        source.disconnect()
         store.disconnect()
     if getattr(args, "json", False):
         print(json.dumps({"from": args.migrate_from, **stats}, indent=2))
@@ -4872,7 +4789,7 @@ def cmd_memory_migrate(args: argparse.Namespace) -> int:
         print(f"Deduplicated:  {stats['deduplicated']}")
         print(f"Skipped:       {stats['skipped']}")
         print("=" * 60)
-    return 0
+    return 1 if stats["skipped"] else 0
 
 
 # ------------------------------------------------------------------
@@ -6627,6 +6544,16 @@ def cmd_restart(args: argparse.Namespace) -> int:
 
 
 def main() -> int:
+    from rosclaw.storage.factory import StoreConfigurationError
+
+    try:
+        return _main()
+    except StoreConfigurationError as exc:
+        print(f"[ROSClaw] {exc}", file=sys.stderr)
+        return 2
+
+
+def _main() -> int:
     if len(sys.argv) > 1 and sys.argv[1] == "simforge":
         from rosclaw.simforge.cli import dispatch_simforge_argv
 
@@ -8079,6 +8006,7 @@ def main() -> int:
     memory_migrate_parser.add_argument(
         "--limit", type=int, default=10_000, help="Max legacy rows to scan"
     )
+    memory_migrate_parser.add_argument("--source-sqlite", help="Read-only legacy experience archive")
     memory_migrate_parser.add_argument("--json", action="store_true", help="JSON output")
 
     # acceptance subcommand (Evo-RPS hardware self-evolution, PR-EVO-HW-1)
@@ -8326,15 +8254,15 @@ def main() -> int:
         backend_group.add_argument(
             "--seekdb-path",
             default=None,
-            help="Path to a local SeekDB SQLite file (default: rosclaw home)",
+            help="Use an explicit local SQLite test fixture",
         )
         backend_group.add_argument(
             "--seekdb-url",
             default=None,
             help=(
-                "SeekDB backend DSN: seekdb+native://root@127.0.0.1:2881/rosclaw "
+                "SeekDB backend DSN: seekdb+native://rosclaw@127.0.0.1:2881/rosclaw "
                 "(real SeekDB/OceanBase server, native protocol) or "
-                "mysql://root@127.0.0.1:2881/rosclaw (experimental MySQL protocol)"
+                "seekdb://rosclaw@127.0.0.1:2881/rosclaw (SQL)"
             ),
         )
 

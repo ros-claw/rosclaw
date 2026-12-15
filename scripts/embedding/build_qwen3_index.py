@@ -63,6 +63,7 @@ def load_memories(sqlite_path: str) -> list[dict]:
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--sqlite", required=True)
+    parser.add_argument("--user", required=True)
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=2881)
     parser.add_argument("--database", default="rosclaw")
@@ -87,7 +88,9 @@ def main() -> int:
     print(f"loaded {len(records)} memories from {args.sqlite}")
 
     provider = get_provider(PROFILE_ID, cache_path=args.cache)
-    store = SeekDBServerStore(host=args.host, port=args.port, database=args.database)
+    store = SeekDBServerStore(
+        host=args.host, port=args.port, user=args.user, database=args.database, provision=True
+    )
     store.connect()
     try:
         return _run(args, records, store, provider)

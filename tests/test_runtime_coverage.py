@@ -108,8 +108,8 @@ class TestRuntimeConfig:
         assert cfg.safety_level == "MODERATE"
         assert cfg.timeline_output_dir == "./practice_data"
         assert cfg.enable_mcap is False
-        assert cfg.seekdb_backend == "sqlite"
-        assert cfg.seekdb_path.endswith(".rosclaw/data/memory/knowledge.sqlite")
+        assert cfg.seekdb_backend == "mysql"
+        assert cfg.seekdb_path is None
         assert cfg.embodied_memory is None
         assert cfg.providers_dir is None
         assert cfg.gpu_sam3_endpoint is None
@@ -218,11 +218,11 @@ class TestRuntimeSeekDBBackendSelection:
         with pytest.raises(ValueError, match="HTTP endpoint"):
             rt._create_seekdb_client()
 
-    def test_sqlite_backend_default(self):
-        cfg = RuntimeConfig()
-        rt = Runtime(config=cfg)
-        client = rt._create_seekdb_client()
-        assert type(client).__name__ == "SQLiteStructuredStore"
+    def test_seekdb_requires_dsn_by_default(self, monkeypatch):
+        monkeypatch.delenv("ROSCLAW_SEEKDB_URL", raising=False)
+        rt = Runtime(config=RuntimeConfig())
+        with pytest.raises(ValueError, match="ROSCLAW_SEEKDB_URL"):
+            rt._create_seekdb_client()
 
     def test_unknown_backend_raises(self):
         cfg = RuntimeConfig(seekdb_backend="oceanbase")
@@ -237,6 +237,7 @@ class TestRuntimeInit:
         cfg = RuntimeConfig(
             workspace_home=str(workspace),
             robot_id="storage_test_bot",
+            seekdb_backend="sqlite",
             robot_zoo_path=str(tmp_path / "missing-zoo"),
             enable_firewall=False,
             enable_memory=False,
@@ -2268,6 +2269,7 @@ class TestKnowledgeInitialization:
     def test_knowledge_seed_called(self, fresh_runtime):
         rt = fresh_runtime
         cfg = RuntimeConfig(
+            seekdb_backend="memory",
             enable_firewall=False,
             enable_memory=True,
             enable_practice=False,

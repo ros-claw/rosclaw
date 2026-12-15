@@ -35,7 +35,11 @@ class PracticeQuery:
     ):
         self._data_root = Path(data_root)
         self._layout = layout or PracticeLayout(self._data_root)
-        self._client = seekdb_client or InMemoryStructuredStore()
+        if seekdb_client is None:
+            from rosclaw.storage.factory import workspace_store
+
+            seekdb_client = workspace_store()
+        self._client = seekdb_client
         self._owns_connection = not self._client.is_connected()
         if self._owns_connection:
             self._client.connect()

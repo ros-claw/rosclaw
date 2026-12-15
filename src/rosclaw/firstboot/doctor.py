@@ -570,32 +570,33 @@ class FirstbootDoctor:
             ]
 
     def _check_memory(self) -> list[CheckResult]:
-        try:
-            from rosclaw.memory.interface import MemoryInterface
+        from rosclaw.config import load_typed_configs
+        from rosclaw.storage.factory import StoreConfigurationError, StoreFactory
 
-            mem = MemoryInterface("doctor")
-            mem._do_initialize()
-            stats = mem.get_statistics()
-            return [
-                CheckResult(
-                    "runtime.memory",
-                    "Memory backend",
-                    CheckStatus.PASS,
-                    True,
-                    f"OK ({stats.get('total_experiences', 0)} experiences)",
-                )
-            ]
+        try:
+            config = load_typed_configs(self.home)[0].structured
+            if config.backend != "mysql":
+                return [CheckResult(
+                    "runtime.memory", "Memory backend", CheckStatus.WARN, False,
+                    f"Configured {config.backend} backend. SeekDB SQL was not checked.",
+                )]
+            store = StoreFactory.create_structured_store(backend=config.backend, url=config.dsn)
+            try:
+                store.connect()
+                count = store.count("memory_items", {"status": "active"})
+            finally:
+                store.disconnect()
+            return [CheckResult(
+                "runtime.memory", "Memory backend", CheckStatus.PASS, False,
+                f"SeekDB SQL accessible ({count} active memory items)",
+            )]
         except Exception as exc:
-            return [
-                CheckResult(
-                    "runtime.memory",
-                    "Memory backend",
-                    CheckStatus.FAIL,
-                    True,
-                    str(exc),
-                    "pip install -e .",
-                )
-            ]
+            message = str(exc) if isinstance(exc, StoreConfigurationError) else type(exc).__name__
+            return [CheckResult(
+                "runtime.memory", "Memory backend", CheckStatus.WARN, False,
+                f"SeekDB history unavailable. {message}",
+                "Check ROSCLAW_SEEKDB_URL and run rosclaw db status --json.",
+            )]
 
     def _check_docker(self) -> list[CheckResult]:
         docker_path = shutil.which("docker")

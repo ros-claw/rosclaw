@@ -282,7 +282,7 @@ def test_memory_interface_find_analogy_uses_active_collection() -> None:
 
     row["metadata"] = json.dumps({"recovery_hint": "增加回合间冷却"})
     facade = _StubFacade(_stub_facade_response([row]))
-    memory = MemoryInterface("r1", retrieval_facade=facade)
+    memory = MemoryInterface.in_memory("r1", retrieval_facade=facade)
     analogy = memory.find_analogy("middle joint_not_reached", limit=1)
     assert analogy is not None
     assert analogy["id"] == "mem_left_hint"
@@ -303,7 +303,7 @@ def test_know_match_symptom_uses_active_collection() -> None:
     row = _failure_row("mem_left_hint", "rh56_left_01", "middle")
     row["metadata"] = json.dumps({"recovery_hint": "冷却并复位"})
     facade = _StubFacade(_stub_facade_response([row]))
-    memory = MemoryInterface("r1", retrieval_facade=facade)
+    memory = MemoryInterface.in_memory("r1", retrieval_facade=facade)
     know = KnowledgeInterface(robot_id="r1", memory_interface=memory)
     know._initialized = True
     match = know.match_symptom("middle joint_not_reached")
@@ -320,7 +320,7 @@ def test_memory_interface_falls_back_to_legacy_when_facade_empty() -> None:
     from rosclaw.memory.interface import MemoryInterface
 
     facade = _StubFacade(_stub_facade_response([]))
-    memory = MemoryInterface("r1", retrieval_facade=facade)
+    memory = MemoryInterface.in_memory("r1", retrieval_facade=facade)
     memory._client.connect()
     memory.store_experience(
         event_id="evt_legacy_1",

@@ -84,7 +84,7 @@ def random_instruction() -> str:
 
 def bench_concurrency() -> dict[str, Any]:
     print("\n[Phase 1] Concurrency Stress — 4 writers + 4 readers, 5s burst")
-    mem = MemoryInterface("stress_bot")
+    mem = MemoryInterface.in_memory("stress_bot")
     mem.initialize()
 
     write_metrics = BenchMetrics("concurrent_write")
@@ -193,7 +193,7 @@ def bench_backend(n: int = 5000) -> dict[str, Any]:
 
 def bench_scale() -> dict[str, Any]:
     print("\n[Phase 3] Scale Test — 10K → 50K → 100K → 500K")
-    mem = MemoryInterface("scale_bot")
+    mem = MemoryInterface.in_memory("scale_bot")
     mem.initialize()
 
     scales = [10_000, 50_000, 100_000, 500_000]
@@ -238,7 +238,7 @@ def bench_scale() -> dict[str, Any]:
 
 def bench_memory_leak(duration_sec: int = 30) -> dict[str, Any]:
     print(f"\n[Phase 4] Memory Leak Detection — {duration_sec}s continuous load")
-    mem = MemoryInterface("leak_bot")
+    mem = MemoryInterface.in_memory("leak_bot")
     mem.initialize()
 
     tracemalloc.start()
@@ -294,7 +294,7 @@ def bench_memory_leak(duration_sec: int = 30) -> dict[str, Any]:
 def bench_recovery_loop_stress() -> dict[str, Any]:
     print("\n[Phase 5] RecoveryLoop Stress — 500 rapid failure/success events")
     bus = EventBus()
-    mem = MemoryInterface("rl_bot", event_bus=bus)
+    mem = MemoryInterface.in_memory("rl_bot", event_bus=bus)
     mem.initialize()
     he = HeuristicEngine(mem.seekdb_client)
     rl = RecoveryLoop(bus, mem, he)
@@ -402,7 +402,7 @@ def bench_eventbus() -> dict[str, Any]:
 
 def bench_index_efficiency() -> dict[str, Any]:
     print("\n[Phase 7] Index Efficiency — indexed vs full-scan")
-    mem = MemoryInterface("idx_bot")
+    mem = MemoryInterface.in_memory("idx_bot")
     mem.initialize()
 
     # Populate
@@ -447,7 +447,7 @@ def bench_capacity_boundary() -> dict[str, Any]:
     results = {}
 
     # 8a — max_experiences=0 (should evict all)
-    mem = MemoryInterface("cap0")
+    mem = MemoryInterface.in_memory("cap0")
     mem.initialize()
     for i in range(100):
         mem.store_experience(f"c0_{i}", "praxis", "task")
@@ -457,7 +457,7 @@ def bench_capacity_boundary() -> dict[str, Any]:
     mem.stop()
 
     # 8b — max_age_days=0 (should delete all)
-    mem = MemoryInterface("cap1")
+    mem = MemoryInterface.in_memory("cap1")
     mem.initialize()
     for i in range(100):
         mem.store_experience(f"c1_{i}", "praxis", "task")
@@ -467,7 +467,7 @@ def bench_capacity_boundary() -> dict[str, Any]:
     mem.stop()
 
     # 8c — Rapid insert/delete cycle
-    mem = MemoryInterface("cap2")
+    mem = MemoryInterface.in_memory("cap2")
     mem.initialize()
     cycles = 100
     t0 = timing()

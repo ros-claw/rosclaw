@@ -352,6 +352,20 @@ ROSCLAW_STRUCTURED_SCHEMAS: dict[str, Any] = {
         },
         "indices": ["episode_id", "robot_id", "event_type", "timestamp"],
     },
+    "body_events": {
+        "columns": {
+            "id": "TEXT PRIMARY KEY",
+            "event_type": "TEXT NOT NULL",
+            "body_instance_id": "TEXT NOT NULL",
+            "old_effective_body_hash": "TEXT",
+            "new_effective_body_hash": "TEXT",
+            "diff": "TEXT",
+            "affected_skills": "TEXT",
+            "payload": "TEXT",
+            "timestamp": "REAL NOT NULL",
+        },
+        "indices": ["body_instance_id", "event_type", "timestamp"],
+    },
     "failures": {
         "columns": {
             "id": "TEXT PRIMARY KEY",
@@ -1589,7 +1603,7 @@ class SeekDBSQLStore(StructuredStore):
     """Experimental MySQL-compatible backend (SeekDB/OceanBase SQL port).
 
     URLs use a database DSN, for example
-    ``mysql://root@127.0.0.1:2881/rosclaw``. Port 2881 is the SeekDB SQL
+    ``seekdb://rosclaw@127.0.0.1:2881/rosclaw``. Port 2881 is the SeekDB SQL
     protocol, not an HTTP endpoint.
     """
 
@@ -1597,13 +1611,14 @@ class SeekDBSQLStore(StructuredStore):
 
     def __init__(
         self,
-        url: str = "mysql://root@127.0.0.1:2881/rosclaw",
+        url: str,
         *,
         pool_size: int = 4,
         connect_timeout: float = 5.0,
         read_timeout: float = 10.0,
         write_timeout: float = 10.0,
         unix_socket: str | None = None,
+        initialize_schema: bool = False,
     ):
         parsed = urlparse(url)
         if parsed.scheme not in self._SUPPORTED_SCHEMES:
@@ -1619,13 +1634,17 @@ class SeekDBSQLStore(StructuredStore):
         self._url = url
         self._host = parsed.hostname
         self._port = parsed.port or 2881
-        self._user = unquote(parsed.username or "root")
+        if not parsed.username:
+            raise ValueError("SeekDB server URL must include an explicit user")
+        self._user = unquote(parsed.username)
         self._password = unquote(parsed.password or "")
         self._database = database
         # PR-SDB-140-5 (P0-7): 1.4 local-runtime connection_options() may
         # hand back a Unix socket instead of host/port — never drop it and
         # fall through to a default TCP endpoint (that would be an instance
         # identity error: we'd silently talk to whatever owns :2881).
+        self._retrieval: Any | None = None
+        self._initialize_schema = initialize_schema
         self._unix_socket = unix_socket
         self._connect_timeout = connect_timeout
         self._read_timeout = read_timeout
@@ -1693,6 +1712,13 @@ class SeekDBSQLStore(StructuredStore):
                 "with current dependencies"
             ) from exc
 
+        if not self._initialize_schema:
+            # Runtime roles only use pre-provisioned schemas. Never require DDL.
+            with self._pool.acquire():
+                pass
+            self._initialized = True
+            return
+
         bootstrap = self._open_connection(None)
         try:
             with bootstrap.cursor() as cursor:
@@ -1716,7 +1742,28 @@ class SeekDBSQLStore(StructuredStore):
     def is_connected(self) -> bool:
         return self._initialized and not self._pool._closed
 
+    def open_retrieval(self, *, provision: bool = False) -> Any:
+        """A rebuildable index on the same server, separate from SQL table names."""
+        if self._retrieval is None:
+            from rosclaw.storage.seekdb_native import SeekDBServerRetrievalStore
+
+            index = SeekDBServerRetrievalStore(
+                host=self._host or "localhost", port=self._port, user=self._user,
+                password=self._password, database=self._database + "_index",
+                unix_socket=self._unix_socket, provision=provision,
+            )
+            index.connect()
+            self._retrieval = index
+        return self._retrieval
+
+    @property
+    def retrieval(self) -> Any | None:
+        return self._retrieval
+
     def disconnect(self) -> None:
+        if self._retrieval is not None:
+            self._retrieval.disconnect()
+            self._retrieval = None
         self._pool.close()
         self._initialized = False
 

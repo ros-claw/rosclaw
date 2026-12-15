@@ -15,7 +15,7 @@ from rosclaw.memory.interface import _HAS_BM25, MemoryInterface
 @pytest.fixture
 def mem():
     """MemoryInterface with in-memory SeekDB backend."""
-    m = MemoryInterface("test_bot")
+    m = MemoryInterface.in_memory("test_bot")
     m.initialize()
     yield m
     m.stop()

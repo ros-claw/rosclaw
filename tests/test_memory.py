@@ -4,7 +4,7 @@ from rosclaw.memory.interface import MemoryInterface
 
 
 def test_memory_store_and_query():
-    mem = MemoryInterface("test_bot")
+    mem = MemoryInterface.in_memory("test_bot")
     mem.initialize()
     exp_id = mem.store_experience(
         event_id="exp1",
@@ -23,7 +23,7 @@ def test_memory_store_and_query():
 
 
 def test_memory_get_experience():
-    mem = MemoryInterface("test_bot")
+    mem = MemoryInterface.in_memory("test_bot")
     mem.initialize()
     mem.store_experience(
         event_id="exp2",
@@ -39,14 +39,14 @@ def test_memory_get_experience():
 
 
 def test_memory_get_experience_missing():
-    mem = MemoryInterface("test_bot")
+    mem = MemoryInterface.in_memory("test_bot")
     mem.initialize()
     assert mem.get_experience("nonexistent") is None
     mem.stop()
 
 
 def test_memory_statistics():
-    mem = MemoryInterface("test_bot")
+    mem = MemoryInterface.in_memory("test_bot")
     mem.initialize()
     mem.store_experience("s1", "praxis", "task1", outcome="success")
     mem.store_experience("s2", "praxis", "task2", outcome="success")

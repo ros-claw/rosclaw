@@ -44,9 +44,8 @@ class RetrievalHealthProbe:
             "active": None,
             "serving_mode": None,
             "fallback_chain": [
-                "<profile>_hybrid",
-                MODE_ACTIVE_BM25,
-                MODE_SQLITE_LEXICAL,
+                *(["<profile>_hybrid", MODE_ACTIVE_BM25] if self._native_store is not None else []),
+                *([MODE_SQLITE_LEXICAL] if self._sqlite_store is not None else []),
                 MODE_ABSTAIN,
             ],
         }

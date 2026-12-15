@@ -75,9 +75,10 @@ def main() -> int:
 
     parsed = urlparse(args.seekdb_url)
     store = SeekDBServerRetrievalStore(
+        provision=True,
         host=parsed.hostname or "127.0.0.1",
         port=parsed.port or 2881,
-        user=parsed.username or "root",
+        user=parsed.username or "",
         password=parsed.password or "",
         database=(parsed.path or "/rosclaw").lstrip("/"),
     )

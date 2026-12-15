@@ -107,15 +107,8 @@ class RuntimeConfig:
     enable_mcap: bool = False
     # Knowledge-store backend for Memory/Knowledge/HOW/Auto modules.
     # Supported: "memory" (ephemeral), "sqlite" (local file), "mysql" (SeekDB/OceanBase SQL).
-    # Default matches the canonical firstboot/rosclaw.yaml path so Runtime behavior is
-    # consistent whether a config file is present or not.
-    seekdb_backend: str = "sqlite"
-    seekdb_path: str = field(
-        default_factory=lambda: str(get_rosclaw_home() / "data" / "memory" / "knowledge.sqlite")
-    )
-    # SQL DSN for sqlite/mysql knowledge-store backends.
-    # Examples: "sqlite:///home/user/.rosclaw/memory/knowledge.sqlite"
-    #           "mysql://root@127.0.0.1:2881/rosclaw"
+    seekdb_backend: str = "mysql"
+    seekdb_path: str | None = None
     seekdb_url: str | None = field(default_factory=lambda: os.environ.get("ROSCLAW_SEEKDB_URL"))
     # HTTP URL for the optional rosclaw_practice SeekDB bridge (ExperienceCommitter).
     # This is NOT a SQL DSN; it targets the rosclaw_practice HTTP adapter.
@@ -297,7 +290,7 @@ class Runtime(LifecycleMixin):
         )
         default_home = get_rosclaw_home().expanduser().resolve()
         structured_cfg = self.config.storage.structured
-        if Path(structured_cfg.path).expanduser().resolve() == (
+        if structured_cfg.path and Path(structured_cfg.path).expanduser().resolve() == (
             default_home / "data" / "memory" / "knowledge.sqlite"
         ):
             structured_cfg.path = str(workspace_home / "data" / "memory" / "knowledge.sqlite")
@@ -420,7 +413,7 @@ class Runtime(LifecycleMixin):
                 logger.info(f"Sense module not available: {e}")
 
         # Initialize Experience Grounding (Memory)
-        if self.config.enable_memory:
+        if self.config.enable_memory and seekdb is not None:
             try:
                 from rosclaw.memory.interface import MemoryInterface
 
@@ -929,19 +922,18 @@ class Runtime(LifecycleMixin):
                 logger.warning("Data plane: configured outbox unavailable: %s", exc)
         if store is not None:
             try:
-                # PR-MEM-5: unified retrieval facade — the canonical ACTIVE
-                # index serves Memory/KNOW/HOW queries when the knowledge
-                # backend is native SeekDB; the SQLite store is the declared
-                # lexical fallback.  Construction never loads model weights
-                # and never fails memory init.
+                # SeekDB SQL owns the facts. Optional retrieval uses its own projection.
                 from rosclaw.memory.runtime_retrieval import build_retrieval_facade
-                from rosclaw.memory.seekdb_client import SQLiteStructuredStore
+                from rosclaw.memory.seekdb_client import SeekDBSQLStore, SQLiteStructuredStore
                 from rosclaw.storage.seekdb_native import SeekDBRetrievalStore
                 from rosclaw.storage.versioned_projection import ActiveProjection
 
                 if isinstance(store, SeekDBRetrievalStore):
                     ctx.retrieval_store = store
                     ctx.memory_projection = ActiveProjection(store)
+                elif isinstance(store, SeekDBSQLStore) and retrieval_cfg.enabled:
+                    ctx.retrieval_store = store.open_retrieval()
+                    ctx.memory_projection = ActiveProjection(ctx.retrieval_store, source_store=store)
                 sqlite = store if isinstance(store, SQLiteStructuredStore) else None
                 if ctx.retrieval_store is not None or sqlite is not None:
                     ctx.memory_retrieval = build_retrieval_facade(
@@ -1196,6 +1188,10 @@ class Runtime(LifecycleMixin):
             for module in reversed(self._modules):
                 if isinstance(module, LifecycleMixin):
                     module.stop()
+        if self._data_plane is not None and self._data_plane.structured_store is not None:
+            store = self._data_plane.structured_store
+            if store.is_connected():
+                store.disconnect()
         if self._tracer is not None:
             self._tracer.close()
             self._trace_exporter = None

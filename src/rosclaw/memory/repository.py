@@ -244,7 +244,7 @@ class MemoryRepository:
     # Migration from experience_graph (§5.9)
     # ------------------------------------------------------------------
 
-    def migrate_experience_graph(self, *, limit: int = 10_000) -> dict[str, int]:
+    def migrate_experience_graph(self, *, limit: int = 10_000, source: Any | None = None) -> dict[str, int]:
         """Migrate legacy ``experience_graph`` rows into typed memory items.
 
         Idempotent via content-hash dedup: rerunning the migration never
@@ -253,7 +253,8 @@ class MemoryRepository:
         """
         from rosclaw.memory.models import MemoryType
 
-        rows = self._client.query("experience_graph", limit=limit)
+        reader = self._client if source is None else source
+        rows = reader.query("experience_graph", limit=limit)
         stats = {"scanned": len(rows), "migrated": 0, "deduplicated": 0, "skipped": 0}
         for row in rows:
             try:

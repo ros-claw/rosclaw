@@ -498,7 +498,9 @@ class VersionedCollectionManager:
         )
         return [row for _, row in ranked[:limit]]
 
-    def activate(self, logical_name: str, *, analyzer: str) -> dict[str, Any]:
+    def activate(
+        self, logical_name: str, *, analyzer: str, expected_build: str | None = None
+    ) -> dict[str, Any]:
         """Atomically switch the canonical active pointer to a verified build."""
         target = self._select_build(
             logical_name,
@@ -525,6 +527,8 @@ class VersionedCollectionManager:
                 f"no READY/OLD build for profile={self._require_provider().profile.profile_id}, "
                 f"analyzer={analyzer} to activate (run build+verify first)"
             )
+        if expected_build is not None and target["physical_collection"] != expected_build:
+            raise RuntimeError("Another build superseded this generation before activation")
         if target.get("status") == ACTIVE:
             return target
         verification = self._verify_row(target)
@@ -667,3 +671,32 @@ class VersionedCollectionManager:
                 for r in self.registry(logical_name)
             ],
         }
+
+
+def rebuild_memory_index(source: Any, native: Any, *, limit: int = 100_000) -> dict[str, Any]:
+    """Rebuild a verified ACTIVE projection, keeping the selected profile and analyzer."""
+    from rosclaw.embedding.profile import MINILM_384
+    from rosclaw.embedding.registry import get_provider
+
+    logical = "memory_items"
+    current = VersionedCollectionManager(native).active(logical)
+    profile = current["embedding_profile_id"] if current else MINILM_384.profile_id
+    analyzer = current["analyzer"] if current else "ngram"
+    manager = VersionedCollectionManager(native, get_provider(profile))
+    filters = {"status": "active"}
+    count = source.count(logical, filters)
+    if not 0 < count <= limit:
+        raise ValueError(f"Refusing to publish empty or oversized memory index ({count} records)")
+    rows = source.query(logical, filters, limit=count)
+    if len({row["id"] for row in rows}) != count or len(rows) != count:
+        raise RuntimeError("Incomplete memory snapshot, keeping existing ACTIVE index")
+    built = manager.build(logical, rows, analyzer=analyzer)
+    latest = source.query(logical, filters, limit=count + 1)
+    if (
+        len(latest) != count or {r["id"]: r for r in rows} != {r["id"]: r for r in latest}
+        or manager.active(logical) != current
+    ):
+        manager._mark_build_status(built, FAILED, None)
+        raise RuntimeError("Memory source or ACTIVE pointer changed during rebuild")
+    active = manager.activate(logical, analyzer=analyzer, expected_build=built["physical_collection"])
+    return active

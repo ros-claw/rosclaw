@@ -144,17 +144,11 @@ def cmd_regime_build_envelopes(args: argparse.Namespace) -> int:
     """Backfill OBSERVED applicability envelopes for the memories
     distilled from one practice session (v4 §5 — closes the
     distill → matcher link on real corpora)."""
-    from rosclaw.storage.factory import StoreFactory
+    from rosclaw.storage.factory import open_memory_store
 
     from .session_envelopes import build_session_envelopes
 
-    backend = getattr(args, "backend", None) or None
-    url = getattr(args, "seekdb_url", None) or None
-    store = StoreFactory.create_structured_store(
-        backend=backend or ("seekdb_server" if url else "sqlite"),
-        url=url,
-        path=getattr(args, "v2_path", None),
-    )
+    store, _ = open_memory_store(args)
     try:
         result = build_session_envelopes(
             args.session_dir,
@@ -162,9 +156,7 @@ def cmd_regime_build_envelopes(args: argparse.Namespace) -> int:
             hand=getattr(args, "hand", "right"),
         )
     finally:
-        close = getattr(store, "close", None)
-        if callable(close):
-            close()
+        store.disconnect()
     _emit(result)
     return 0 if result.get("ok") else 1
 
@@ -206,7 +198,7 @@ def register_regime_commands(subparsers: Any) -> None:
     )
     p.add_argument("session_dir", help="Practice session directory (contains raw/events.jsonl)")
     p.add_argument("--hand", choices=["left", "right"], default="right")
-    p.add_argument("--backend", default=None, help="Knowledge-store backend (default: sqlite)")
+    p.add_argument("--backend", default=None, help="Knowledge-store backend (default: SeekDB SQL)")
     p.add_argument("--seekdb-url", default=None, help="SeekDB server DSN (implies seekdb_server)")
-    p.add_argument("--v2-path", default=None, help="SQLite knowledge store path")
+    p.add_argument("--v2-path", default=None, help="Explicit SQLite fixture path")
     p.set_defaults(handler=cmd_regime_build_envelopes)

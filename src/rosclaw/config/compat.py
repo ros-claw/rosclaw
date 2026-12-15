@@ -43,6 +43,12 @@ def _deprecated_once(legacy: str, canonical: str) -> None:
 def normalize_storage_config(value: Any, *, legacy: Any) -> StorageConfig:
     """Fold ``storage`` (dict | StorageConfig | None) + flat seekdb_* fields."""
     if isinstance(value, StorageConfig):
+        if value.structured.backend == "mysql" and not value.structured.dsn:
+            from dataclasses import replace
+
+            return replace(value, structured=replace(
+                value.structured, dsn=getattr(legacy, "seekdb_url", None)
+            ))
         return value
     data = value if isinstance(value, dict) else {}
     cfg = StorageConfig.from_dict(data)
@@ -73,7 +79,11 @@ def normalize_storage_config(value: Any, *, legacy: Any) -> StorageConfig:
         path = getattr(legacy, "seekdb_path", None)
         if path:
             cfg.structured.path = path
-    if "dsn" not in structured:
+    if cfg.structured.backend == "sqlite" and cfg.structured.path is None:
+        from .models import StructuredStoreConfig
+
+        cfg.structured.path = StructuredStoreConfig(backend="sqlite").path
+    if not structured.get("dsn"):
         dsn = getattr(legacy, "seekdb_url", None)
         if dsn:
             cfg.structured.dsn = dsn

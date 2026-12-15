@@ -191,7 +191,6 @@ class MigrationRunner:
         This is a read-only helper for ``db status`` / ``db doctor``; it does
         not modify the database.
         """
-        self._ensure_table(connection, backend)
         applied_versions = {row["version"] for row in self._applied_versions(connection, backend)}
         pending_versions: list[str] = []
         migration_paths = sorted(

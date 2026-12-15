@@ -171,6 +171,7 @@ class TestRuntimeKnowHowIntegration:
     def test_runtime_with_knowledge_disabled(self):
         """Runtime initializes with enable_knowledge=False."""
         config = RuntimeConfig(
+            seekdb_backend="memory",
             robot_id="test_bot",
             enable_knowledge=False,
             enable_how=False,
@@ -185,6 +186,7 @@ class TestRuntimeKnowHowIntegration:
     def test_runtime_with_knowledge_enabled(self):
         """Runtime initializes with enable_knowledge=True."""
         config = RuntimeConfig(
+            seekdb_backend="memory",
             robot_id="test_bot",
             enable_knowledge=True,
             enable_how=False,
@@ -199,6 +201,7 @@ class TestRuntimeKnowHowIntegration:
     def test_runtime_with_how_enabled(self):
         """Runtime initializes with enable_how=True (sync context)."""
         config = RuntimeConfig(
+            seekdb_backend="memory",
             robot_id="test_bot",
             enable_knowledge=True,
             enable_how=True,
@@ -218,6 +221,7 @@ class TestRuntimeKnowHowIntegration:
     def test_runtime_know_query_after_init(self):
         """Runtime KNOW can query after initialization."""
         config = RuntimeConfig(
+            seekdb_backend="memory",
             robot_id="test_bot",
             enable_knowledge=True,
             enable_how=False,
@@ -231,6 +235,7 @@ class TestRuntimeKnowHowIntegration:
     def test_runtime_how_recovery_after_init(self):
         """Runtime HOW can suggest recovery after initialization."""
         config = RuntimeConfig(
+            seekdb_backend="memory",
             robot_id="test_bot",
             enable_knowledge=True,
             enable_how=True,
@@ -251,6 +256,7 @@ class TestRuntimeKnowHowIntegration:
         # is not automatically seeded from e-URDF at Runtime init.
         # Workaround: Manual seeding required.
         config = RuntimeConfig(
+            seekdb_backend="memory",
             robot_id="test_bot",
             enable_knowledge=True,
             enable_how=False,
@@ -266,6 +272,7 @@ class TestRuntimeKnowHowIntegration:
     def test_heuristic_rules_seeded_after_init(self):
         """heuristic_rules are seeded after Runtime init with enable_how=True."""
         config = RuntimeConfig(
+            seekdb_backend="memory",
             robot_id="test_bot",
             enable_knowledge=True,
             enable_how=True,

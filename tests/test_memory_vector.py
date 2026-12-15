@@ -45,7 +45,7 @@ def test_vector_backend_is_used_when_available(vector_client):
 
 
 def test_keyword_fallback_when_vector_disabled():
-    mem = MemoryInterface("ur5e_lab_01")
+    mem = MemoryInterface.in_memory("ur5e_lab_01")
     mem.initialize()
     try:
         mem.store_experience(

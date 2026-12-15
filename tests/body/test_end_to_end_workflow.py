@@ -171,7 +171,9 @@ def test_body_update_state_and_note_write_memory_events(linked_body_with_skills,
 
     shared_client = InMemoryKnowledgeStore()
     shared_client.connect()
-    monkeypatch.setattr("rosclaw.memory.interface.InMemoryKnowledgeStore", lambda: shared_client)
+    monkeypatch.setattr(
+        "rosclaw.storage.factory.StoreFactory.create_structured_store", lambda **_: shared_client
+    )
 
     resolver = BodyResolver()
     robot_id = resolver.get_current_body_yaml().body_instance.get("id") or resolver.body_id

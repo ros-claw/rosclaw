@@ -145,7 +145,7 @@ class TestV10ClosedLoop:
         sandbox.initialize()
 
         # 5. Memory
-        memory = MemoryInterface(robot_id=profile.robot_id)
+        memory = MemoryInterface.in_memory(robot_id=profile.robot_id)
 
         # 6. HOW — seed defaults for rule-based recovery
         how = HeuristicEngine(seekdb_client=memory.seekdb_client)

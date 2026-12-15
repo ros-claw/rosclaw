@@ -117,6 +117,7 @@ class TestHowAdviseRealSenseEvidence:
         data_root = tmp_path / "practice"
         _make_advise_episode(data_root, episode_id)
 
+        monkeypatch.setenv("ROSCLAW_SEEKDB_URL", "sqlite://:memory:")
         monkeypatch.setattr("rosclaw.how.engine.HeuristicEngine", _FakeHeuristicEngine)
 
         args = SimpleNamespace(
@@ -137,6 +138,7 @@ class TestHowAdviseRealSenseEvidence:
         data_root = tmp_path / "practice"
         _make_advise_episode(data_root, episode_id)
 
+        monkeypatch.setenv("ROSCLAW_SEEKDB_URL", "sqlite://:memory:")
         monkeypatch.setattr("rosclaw.how.engine.HeuristicEngine", _FakeHeuristicEngine)
 
         args = SimpleNamespace(

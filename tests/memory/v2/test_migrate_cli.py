@@ -2,6 +2,7 @@
 
 import json
 import sys
+from unittest.mock import MagicMock
 
 from rosclaw.cli import main
 from rosclaw.memory.seekdb_client import SQLiteStructuredStore
@@ -33,6 +34,19 @@ def test_migrate_cli_and_idempotency(tmp_path, monkeypatch, capsys):
     db = home / "memory" / "seekdb.sqlite"
     db.parent.mkdir(parents=True)
     _seed_legacy(db)
+    before = db.read_bytes()
+    from rosclaw.memory.seekdb_client import InMemoryStructuredStore, SeekDBSQLStore
+
+    # Exercise the CLI against a distinct test destination.
+    store = MagicMock(spec=SeekDBSQLStore, wraps=InMemoryStructuredStore())
+    monkeypatch.setattr("rosclaw.cli._practice_seekdb_client", lambda args: store)
+
+    monkeypatch.setattr(sys, "argv", ["rosclaw", "memory", "migrate", "--limit", "1"])
+    assert main() == 2
+    assert "No records copied" in capsys.readouterr().err
+    store.connect.assert_not_called()
+    store.insert.assert_not_called()
+    assert db.read_bytes() == before
 
     monkeypatch.setattr(sys, "argv", ["rosclaw", "memory", "migrate", "--json"])
     assert main() == 0
@@ -42,7 +56,7 @@ def test_migrate_cli_and_idempotency(tmp_path, monkeypatch, capsys):
     assert first["migrated"] == 3
 
     # failure outcome maps to failure memory; the rest episodic
-    store = SQLiteStructuredStore(str(db))
+    assert db.read_bytes() == before
     store.connect()
     assert store.count("memory_items", {"memory_type": "failure"}) == 1
     assert store.count("memory_items", {"memory_type": "episodic"}) == 2
@@ -54,6 +68,7 @@ def test_migrate_cli_and_idempotency(tmp_path, monkeypatch, capsys):
     second = json.loads(capsys.readouterr().out)
     assert second["migrated"] == 0
     assert second["deduplicated"] == 3
+    assert db.read_bytes() == before
 
 
 def test_migrate_missing_db_is_clean_error(tmp_path, monkeypatch, capsys):

@@ -198,16 +198,20 @@ class SeekDBRetrievalStore(StructuredStore):
         path: str | None = None,
         host: str | None = None,
         port: int = 2881,
-        user: str = "root",
+        user: str = "",
         password: str = "",
         database: str = "rosclaw",
         protocol: str | None = None,
         unix_socket: str | None = None,
+        provision: bool = False,
     ):
         if path is None and host is None and unix_socket is None:
             raise ValueError(
                 "SeekDBRetrievalStore requires either path (embedded) or host (server)"
             )
+        if path is None and not user:
+            raise ValueError("SeekDB server retrieval requires an explicit user")
+        self._provision = provision or path is not None
         self._path = path
         self._host = host
         self._port = port
@@ -246,14 +250,15 @@ class SeekDBRetrievalStore(StructuredStore):
             if self._unix_socket:
                 socket_kwargs["unix_socket"] = self._unix_socket
                 conn_host = conn_host or "localhost"
-            with pyseekdb.AdminClient(
-                host=conn_host,
-                port=self._port,
-                user=self._user,
-                password=self._password,
-                **socket_kwargs,
-            ) as admin:
-                self._ensure_database(admin)
+            if self._provision:
+                with pyseekdb.AdminClient(
+                    host=conn_host,
+                    port=self._port,
+                    user=self._user,
+                    password=self._password,
+                    **socket_kwargs,
+                ) as admin:
+                    self._ensure_database(admin)
             client_context = pyseekdb.Client(
                 host=conn_host,
                 port=self._port,
@@ -367,7 +372,7 @@ class SeekDBRetrievalStore(StructuredStore):
             # 数据库优化v3 §2.4: only a genuine "collection not found" may
             # trigger creation.  Auth/permission/network/unknown failures
             # must surface, never masquerade as a missing collection.
-            if not _is_collection_not_found(exc):
+            if not self._provision or not _is_collection_not_found(exc):
                 raise
             collection = client.create_collection(name=table)
         self._collections[table] = collection
@@ -787,10 +792,11 @@ class SeekDBServerRetrievalStore(SeekDBRetrievalStore):
         self,
         host: str = "127.0.0.1",
         port: int = 2881,
-        user: str = "root",
+        user: str = "",
         password: str = "",
         database: str = "rosclaw",
         unix_socket: str | None = None,
+        provision: bool = False,
     ):
         super().__init__(
             host=host,
@@ -799,6 +805,7 @@ class SeekDBServerRetrievalStore(SeekDBRetrievalStore):
             password=password,
             database=database,
             unix_socket=unix_socket,
+            provision=provision,
         )
 
 

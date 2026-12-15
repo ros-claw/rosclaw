@@ -14,8 +14,12 @@ from rosclaw.memory.seekdb_client import (
 from rosclaw.storage.factory import StorageFactory
 
 
-def test_factory_defaults_to_memory():
-    client = StorageFactory.create_knowledge_store()
+def test_factory_requires_seekdb_or_explicit_fixture(monkeypatch):
+    monkeypatch.delenv("ROSCLAW_SEEKDB_URL", raising=False)
+    assert StorageFactory.resolve_backend() == "mysql"
+    with pytest.raises(ValueError, match="ROSCLAW_SEEKDB_URL"):
+        StorageFactory.create_structured_store()
+    client = StorageFactory.create_knowledge_store(backend="memory")
     assert isinstance(client, InMemoryKnowledgeStore)
 
 
@@ -74,7 +78,7 @@ def test_resolve_backend():
 
 
 def test_capabilities():
-    mem = StorageFactory.create_knowledge_store()
+    mem = StorageFactory.create_knowledge_store(backend="memory")
     assert StorageFactory.capabilities(mem)["persistent"] is False
     sqlite = StorageFactory.create_knowledge_store(backend="sqlite", path=":memory:")
     caps = StorageFactory.capabilities(sqlite)
@@ -95,7 +99,7 @@ def test_native_seekdb_capabilities(tmp_path: Path):
 
 
 def test_ping_memory():
-    mem = StorageFactory.create_knowledge_store()
+    mem = StorageFactory.create_knowledge_store(backend="memory")
     result = StorageFactory.ping(mem)
     assert result["connected"] is True
     assert result["latency_ms"] is not None

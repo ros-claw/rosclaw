@@ -208,6 +208,9 @@ def main() -> int:
 
     parsed = urlparse(args.seekdb_url)
     store = SeekDBServerRetrievalStore(
+        provision=True,
+        user=parsed.username or "",
+        password=parsed.password or "",
         host=parsed.hostname or "127.0.0.1",
         port=parsed.port or 2881,
         database=(parsed.path or "/qwen_gate").lstrip("/"),

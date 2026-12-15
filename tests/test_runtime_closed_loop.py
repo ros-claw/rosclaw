@@ -25,6 +25,7 @@ class TestRuntimeClosedLoop:
             robot_id="ur5e",
             enable_firewall=True,
             enable_memory=True,
+            seekdb_backend="memory",
             enable_practice=True,
         )
         runtime = Runtime(config)
@@ -78,6 +79,7 @@ class TestRuntimeClosedLoop:
             robot_id="ur5e",
             enable_firewall=True,
             enable_memory=True,
+            seekdb_backend="memory",
         )
         runtime = Runtime(config)
         runtime.initialize()
@@ -122,6 +124,7 @@ class TestRuntimeClosedLoop:
             robot_id="ur5e",
             enable_firewall=True,
             enable_memory=True,
+            seekdb_backend="memory",
         )
         runtime = Runtime(config)
         runtime.initialize()

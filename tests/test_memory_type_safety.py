@@ -178,7 +178,7 @@ def test_proxy_methods_with_embodied_memory():
     mock_embodied.cognitive_search.return_value = []
 
     # Create MemoryInterface with mock EmbodiedMemory
-    mem = MemoryInterface(robot_id="test_bot", embodied_memory=mock_embodied)
+    mem = MemoryInterface.in_memory(robot_id="test_bot", embodied_memory=mock_embodied)
 
     # Test add_world_object
     mock_obj = MagicMock()
@@ -244,7 +244,7 @@ def test_proxy_methods_with_embodied_memory():
 
 def test_proxy_methods_without_embodied_memory():
     """Verify proxy methods return safe defaults when EmbodiedMemory is not attached."""
-    mem = MemoryInterface(robot_id="test_bot", embodied_memory=None)
+    mem = MemoryInterface.in_memory(robot_id="test_bot", embodied_memory=None)
 
     # All proxy methods should return None/[]/False
     assert mem.add_world_object(MagicMock()) is None

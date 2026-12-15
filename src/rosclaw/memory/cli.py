@@ -15,8 +15,6 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from rosclaw.firstboot.config import load_rosclaw_yaml
-from rosclaw.firstboot.workspace import resolve_home
 from rosclaw.memory.consolidate import MemoryConsolidator
 from rosclaw.memory.distill import distill_session_dir
 from rosclaw.memory.gate import MemoryWriteGate
@@ -34,8 +32,8 @@ from rosclaw.memory.runtime_retrieval import (
     RetrievalPurpose,
     build_retrieval_facade,
 )
-from rosclaw.memory.seekdb_client import SQLiteStructuredStore
-from rosclaw.storage.factory import StoreFactory
+from rosclaw.memory.seekdb_client import SeekDBSQLStore, SQLiteStructuredStore
+from rosclaw.storage.factory import StoreFactory, open_memory_store, retrieval_store
 from rosclaw.storage.seekdb_native import SeekDBRetrievalStore
 from rosclaw.storage.vector import SQLiteVectorStore, TfidfEmbedder
 
@@ -82,63 +80,27 @@ class _NativeSeekDBVectorAdapter:
         return [{"record_id": hit.get("id"), "score": float(hit.get("score", 0.0))} for hit in hits]
 
 
-def _resolve_store_path(args: argparse.Namespace) -> str:
-    if getattr(args, "v2_path", None):
-        return args.v2_path
-    home = resolve_home()
-    cfg = load_rosclaw_yaml(home) or {}
-    runtime_cfg = cfg.get("runtime", {})
-    return runtime_cfg.get("seekdb_path") or str(home / "data" / "memory" / "knowledge.sqlite")
-
-
 def _open_stack(args: argparse.Namespace, *, with_vector: bool = False):
-    """Open the knowledge store via :class:`StoreFactory` and build the
-    retrieval stack on top.
+    """Use SeekDB SQL unless the caller explicitly selected a different store."""
+    client, meta = open_memory_store(args)
+    try:
+        native = retrieval_store(client)
+        projection = None
+        if native is not None:
+            from rosclaw.storage.versioned_projection import ActiveProjection
 
-    Backend resolution order: ``--backend`` → ``--seekdb-url`` /
-    ``ROSCLAW_SEEKDB_URL`` → ``runtime.seekdb_backend`` from rosclaw.yaml →
-    legacy SQLite path (``--v2-path`` / rosclaw.yaml / default).  Returns
-    ``(client, repo, vector, embedder, meta)`` where ``meta`` discloses the
-    actual backend and score semantics so callers never present TF-IDF
-    scores as native SeekDB vector scores.
-    """
-    import os
+            projection = ActiveProjection(native, source_store=client if native is not client else None)
+        repo = MemoryRepository(client, projection=projection)
+    except Exception:
+        _close(client)
+        raise
 
-    backend = getattr(args, "backend", None)
-    url = getattr(args, "seekdb_url", None) or os.environ.get("ROSCLAW_SEEKDB_URL")
-    path = _resolve_store_path(args)
-    if backend is None and not url and getattr(args, "v2_path", None) is None:
-        # Honor the workspace's configured backend (seekdb_embedded /
-        # seekdb_server / mysql) instead of always forcing the legacy
-        # sqlite path — otherwise switching the workspace to a native
-        # SeekDB backend silently breaks the v2 stack.  An explicit
-        # ``--v2-path`` keeps its legacy sqlite meaning and wins.
-        home = resolve_home()
-        cfg = load_rosclaw_yaml(home) or {}
-        backend = (cfg.get("runtime", {}) or {}).get("seekdb_backend") or None
-    client = StoreFactory.create_structured_store(
-        backend=backend or ("sqlite" if not url else None),
-        url=url,
-        path=path,
-    )
-    client.connect()
-    repo = MemoryRepository(client)
-    if isinstance(client, SeekDBRetrievalStore):
-        # PR-MEM-5 (v4 §3.8): every write through this repository is also
-        # projected into the ACTIVE versioned collection (best-effort,
-        # watermarked) so runtime queries never serve a stale generation.
-        from rosclaw.storage.versioned_projection import ActiveProjection
-
-        repo = MemoryRepository(client, projection=ActiveProjection(client))
-
-    meta: dict[str, Any] = {
-        "backend": type(client).__name__,
-        "store": url or path,
-    }
     vector = None
     embedder = None
     if with_vector:
-        if isinstance(client, SeekDBRetrievalStore):
+        if isinstance(client, SeekDBSQLStore) and client.retrieval is not None:
+            meta["vector_source"] = "seekdb_active"
+        elif isinstance(client, SeekDBRetrievalStore):
             vector = _NativeSeekDBVectorAdapter(client)
             embedder = _QueryTextPassthrough()
             meta["vector_source"] = "seekdb_native"
@@ -176,25 +138,10 @@ def _build_facade(
 ) -> tuple[MemoryRetrievalFacade | None, Any]:
     """Build the runtime retrieval facade for the opened store (v4 §3.6).
 
-    On a native SeekDB backend the facade serves from the canonical ACTIVE
-    physical collection; the local SQLite store (when it exists on disk) is
-    attached as the declared lexical fallback.  On a SQLite backend the
-    facade serves the lexical mode directly.  Returns ``(facade, cleanup)``
-    where facade is ``None`` for backends with no facade path (mysql/memory)
-    — the legacy retriever keeps its previous behavior there — and cleanup
-    closes any additionally opened fallback store.
+    Never attach a legacy SQLite file to a SeekDB query.
     """
-    native = client if isinstance(client, SeekDBRetrievalStore) else None
+    native = retrieval_store(client)
     sqlite = client if isinstance(client, SQLiteStructuredStore) else None
-    opened: list[Any] = []
-    if native is not None and sqlite is None:
-        sqlite_path = Path(_resolve_store_path(args)).expanduser()
-        if sqlite_path.is_file():
-            with contextlib.suppress(Exception):
-                fallback_sqlite = SQLiteStructuredStore(str(sqlite_path))
-                fallback_sqlite.connect()
-                sqlite = fallback_sqlite
-                opened.append(fallback_sqlite)
     if native is None and sqlite is None:
         return None, lambda: None
     reranker = None
@@ -203,17 +150,13 @@ def _build_facade(
 
         reranker = Qwen3RerankerProvider()
 
-    def _cleanup() -> None:
-        for extra in opened:
-            _close(extra)
-
     return (
         build_retrieval_facade(
             native_store=native,
             sqlite_store=sqlite,
             reranker=reranker,
         ),
-        _cleanup,
+        lambda: None,
     )
 
 
@@ -242,8 +185,12 @@ def cmd_memory_v2_status(args: argparse.Namespace) -> int:
             if row.get("status", "active") == "active":
                 memory_type = row.get("memory_type", "?")
                 by_type[memory_type] = by_type.get(memory_type, 0) + 1
-        if isinstance(client, SeekDBRetrievalStore):
-            index_info: Any = {
+        if isinstance(client, SeekDBSQLStore) and client.retrieval is not None:
+            from rosclaw.storage.versioned_collections import VersionedCollectionManager
+
+            index_info: Any = {"active": VersionedCollectionManager(client.retrieval).active("memory_items")}
+        elif isinstance(client, SeekDBRetrievalStore):
+            index_info = {
                 "mode": "seekdb_native_server_side",
                 "memory_items": client.embedding_info("memory_items"),
             }
@@ -254,7 +201,7 @@ def cmd_memory_v2_status(args: argparse.Namespace) -> int:
         result = {
             "backend": meta["backend"],
             "store": meta["store"],
-            "store_path": _resolve_store_path(args),
+            "store_path": meta["store_path"],
             "total_active": sum(by_type.values()),
             "by_type": by_type,
             "legacy_experience_graph": client.count("experience_graph"),
@@ -397,7 +344,7 @@ def cmd_memory_v2_active(args: argparse.Namespace) -> int:
     facade, facade_cleanup = _build_facade(args, client)
     exit_code = 0
     try:
-        native = client if isinstance(client, SeekDBRetrievalStore) else None
+        native = retrieval_store(client)
         sqlite = client if isinstance(client, SQLiteStructuredStore) else None
         probe = RetrievalHealthProbe(
             native_store=native,
@@ -456,7 +403,13 @@ def cmd_memory_v2_forget(args: argparse.Namespace) -> int:
         client.delete("memory_items", args.memory_id)
         for evidence in repo.evidence_for(args.memory_id):
             client.delete("memory_evidence", evidence.evidence_id)
-        if isinstance(client, SeekDBRetrievalStore):
+        if isinstance(client, SeekDBSQLStore):
+            index_deleted = client.retrieval is not None
+            if index_deleted:
+                from rosclaw.storage.versioned_projection import ActiveProjection
+
+                ActiveProjection(client.retrieval, source_store=client).project_delete(args.memory_id)
+        elif isinstance(client, SeekDBRetrievalStore):
             # The server-side embedder re-indexes on delete; nudge visibility.
             client.refresh_index("memory_items")
             from rosclaw.storage.versioned_projection import ActiveProjection
@@ -496,7 +449,11 @@ def cmd_memory_v2_distill(args: argparse.Namespace) -> int:
 def cmd_memory_v2_index_status(args: argparse.Namespace) -> int:
     client, repo, vector, _, _meta = _open_stack(args, with_vector=True)
     try:
-        if isinstance(client, SeekDBRetrievalStore):
+        if isinstance(client, SeekDBSQLStore) and client.retrieval is not None:
+            from rosclaw.storage.versioned_collections import VersionedCollectionManager
+
+            output = {"active": VersionedCollectionManager(client.retrieval).active("memory_items")}
+        elif isinstance(client, SeekDBRetrievalStore):
             output = {
                 "mode": "seekdb_native_server_side",
                 "detail": (
@@ -526,7 +483,8 @@ def cmd_memory_v2_index_describe(args: argparse.Namespace) -> int:
         from rosclaw.embedding.registry import get_provider
         from rosclaw.storage.versioned_collections import VersionedCollectionManager
 
-        if not isinstance(client, SeekDBRetrievalStore):
+        native = retrieval_store(client)
+        if native is None:
             output = {
                 "ok": False,
                 "error": "versioned multilingual indexes require a native SeekDB backend",
@@ -535,7 +493,7 @@ def cmd_memory_v2_index_describe(args: argparse.Namespace) -> int:
             exit_code = 2
         else:
             provider = get_provider(args.profile, cache_path=args.cache or None)
-            mgr = VersionedCollectionManager(client, provider)
+            mgr = VersionedCollectionManager(native, provider)
             output = mgr.describe(args.logical)
             output["requested_provider_health"] = (
                 provider.health()
@@ -551,16 +509,11 @@ def cmd_memory_v2_index_describe(args: argparse.Namespace) -> int:
 def cmd_memory_v2_index_rebuild(args: argparse.Namespace) -> int:
     client, repo, vector, _, _meta = _open_stack(args, with_vector=True)
     try:
-        if isinstance(client, SeekDBRetrievalStore):
-            client.refresh_index("memory_items")
-            output = {
-                "rebuilt": False,
-                "mode": "seekdb_native_server_side",
-                "detail": (
-                    "server-side embedding is automatic on write; "
-                    "issued refresh_index instead of a local TF-IDF rebuild"
-                ),
-            }
+        native = retrieval_store(client)
+        if native is not None:
+            from rosclaw.storage.versioned_collections import rebuild_memory_index
+
+            output = {"rebuilt": True, "index": rebuild_memory_index(client, native)}
         elif isinstance(client, SQLiteStructuredStore):
             embedder = TfidfEmbedder()
             items = repo.query(limit=200000)
@@ -602,7 +555,8 @@ def cmd_memory_v2_index_sync(args: argparse.Namespace) -> int:
     client, repo, _, _, _meta = _open_stack(args)
     exit_code = 0
     try:
-        if not isinstance(client, SeekDBRetrievalStore):
+        native = retrieval_store(client)
+        if native is None:
             _emit(
                 {
                     "ok": False,
@@ -622,13 +576,13 @@ def cmd_memory_v2_index_sync(args: argparse.Namespace) -> int:
 
         logical = getattr(args, "logical", "memory_items")
         try:
-            descriptor = ActiveCollectionResolver(client).resolve(logical)
+            descriptor = ActiveCollectionResolver(native).resolve(logical)
         except ActiveIndexUnavailableError as exc:
             _emit({"ok": False, "reason": exc.reason, "detail": exc.detail}, indent=2)
             return 2
         provider = get_provider(descriptor.embedding_profile_id)
         report = catch_up_collection(
-            client,
+            native,
             repo,
             logical,
             descriptor.physical_collection,
@@ -650,7 +604,8 @@ def cmd_memory_v2_index_rollback(args: argparse.Namespace) -> int:
     """
     client, repo, _, _, _meta = _open_stack(args)
     try:
-        if not isinstance(client, SeekDBRetrievalStore):
+        native = retrieval_store(client)
+        if native is None:
             _emit(
                 {
                     "ok": False,
@@ -673,11 +628,11 @@ def cmd_memory_v2_index_rollback(args: argparse.Namespace) -> int:
         def _catch_up(target_row: dict) -> None:
             descriptor = descriptor_for_row(target_row, logical)
             provider = get_provider(descriptor.embedding_profile_id)
-            catch_up_collection(client, repo, logical, descriptor.physical_collection, provider)
+            catch_up_collection(native, repo, logical, descriptor.physical_collection, provider)
 
         # Provider for the post-switch verify: resolved after the pointer
         # flip is known; the manager verifies with require_provider_match=False.
-        mgr = VersionedCollectionManager(client, None)
+        mgr = VersionedCollectionManager(native, None)
         restored = mgr.rollback(logical, catch_up=_catch_up)
         output = {
             "ok": True,
@@ -701,12 +656,12 @@ def _add_backend_arguments(p: Any) -> None:
         "--backend",
         choices=["sqlite", "seekdb_embedded", "seekdb_server", "mysql", "memory"],
         default=None,
-        help="Knowledge-store backend (default: sqlite at --v2-path, or derived from --seekdb-url)",
+        help="SeekDB SQL by default. Use --v2-path only for a legacy SQLite fixture.",
     )
     p.add_argument(
         "--seekdb-url",
         default=None,
-        help="Backend DSN, e.g. seekdb://root@127.0.0.1:2881/rosclaw (or ROSCLAW_SEEKDB_URL)",
+        help="Backend DSN, e.g. seekdb://rosclaw@127.0.0.1:2881/rosclaw (or ROSCLAW_SEEKDB_URL)",
     )
 
 
@@ -730,7 +685,7 @@ def register_memory_v2_commands(memory_subparsers: Any) -> None:
     add_physical_memory_parsers(memory_subparsers)
 
     p = memory_subparsers.add_parser("verify", help="Verify all memories are traceable (v2)")
-    p.add_argument("--v2-path", default=None, help="SQLite knowledge store path")
+    p.add_argument("--v2-path", default=None, help="Explicit SQLite fixture path")
     _add_backend_arguments(p)
     p.set_defaults(v2_handler=cmd_memory_v2_verify)
 
@@ -767,7 +722,7 @@ def register_memory_v2_commands(memory_subparsers: Any) -> None:
     )
     pi.add_argument("--v2-path", default=None)
     pi.add_argument("--logical", default="memory_items")
-    pi.add_argument("--profile", default="qwen3_06b_1024_v1")
+    pi.add_argument("--profile", default="seekdb_minilm_384_v1")
     pi.add_argument("--cache", default=None, help="embedding cache sqlite path (optional)")
     pi.add_argument(
         "--probe-provider",

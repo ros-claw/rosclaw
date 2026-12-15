@@ -110,7 +110,8 @@ class TestPhase2CLI:
         assert result.returncode == 0, result.stderr
         assert "Sandbox Worlds" in result.stdout
 
-    def test_cli_memory_status(self):
+    def test_cli_memory_status(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("ROSCLAW_SEEKDB_URL", f"sqlite://{tmp_path}/fixture.sqlite")
         result = subprocess.run(
             [sys.executable, "-m", "rosclaw.cli", "memory", "status"],
             capture_output=True,
@@ -365,7 +366,7 @@ class TestPhase2MemoryHow:
     def test_memory_explain_last_failure(self):
         from rosclaw.memory.interface import MemoryInterface
 
-        mem = MemoryInterface("test_bot")
+        mem = MemoryInterface.in_memory("test_bot")
         mem._do_initialize()
         # Store a failure
         mem.write_failure_memory(
@@ -384,7 +385,7 @@ class TestPhase2MemoryHow:
     def test_memory_find_similar_experiences(self):
         from rosclaw.memory.interface import MemoryInterface
 
-        mem = MemoryInterface("test_bot")
+        mem = MemoryInterface.in_memory("test_bot")
         mem._do_initialize()
         mem.store_experience(
             event_id="exp_001",

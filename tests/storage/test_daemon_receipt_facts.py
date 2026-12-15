@@ -196,7 +196,7 @@ def test_body_comparison_cli_leaves_live_ros_observation_domain_unknown(monkeypa
     from rosclaw.storage.outbox import _canonical_sha256
 
     monkeypatch.setenv("ROSCLAW_MEMORY_SCOPE", "site-a")
-    monkeypatch.setenv("ROSCLAW_MEMORY_SEEKDB_URL", "seekdb://fixture")
+    monkeypatch.setenv("ROSCLAW_MEMORY_SEEKDB_URL", "seekdb://reader@fixture/rosclaw")
     row = {
         "scope_id": "site-a", "body_id": "limo-fixture", "action_id": "history-1",
         "evidence_domain": "HARDWARE", "id": "fixture-id",

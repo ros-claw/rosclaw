@@ -599,6 +599,7 @@ class TestSandboxCommands:
         assert payload["errors"][0]["code"] == "PHYSICS_UNAVAILABLE"
 
 
+@patch.dict("os.environ", ROSCLAW_SEEKDB_URL="sqlite://:memory:")
 class TestMemoryCommands:
     def test_memory_status(self, capsys):
         from rosclaw.cli import main

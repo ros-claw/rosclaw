@@ -173,9 +173,7 @@ def test_cli_practice_ingest_seekdb_url_backend(capsys, monkeypatch):
         captured_url["url"] = url
         return client
 
-    # PR-DF-01: canonical name; the CLI's function-level import re-reads
-    # the attribute at call time, so patching the definition module works.
-    monkeypatch.setattr("rosclaw.memory.seekdb_client.SeekDBSQLStore", make_client)
+    monkeypatch.setattr("rosclaw.storage.factory.SeekDBSQLStore", make_client)
     with tempfile.TemporaryDirectory() as tmp:
         practice_id = _run_session(tmp)
         monkeypatch.setattr(

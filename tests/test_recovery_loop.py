@@ -27,7 +27,7 @@ def _verified(_receipt: dict) -> SimulationEvidenceVerification:
 @pytest.fixture
 def loop():
     bus = EventBus()
-    mem = MemoryInterface("test_bot", event_bus=bus)
+    mem = MemoryInterface.in_memory("test_bot", event_bus=bus)
     mem.initialize()
     he = HeuristicEngine(mem.seekdb_client)
     rl = RecoveryLoop(bus, mem, he, receipt_verifier=_verified)

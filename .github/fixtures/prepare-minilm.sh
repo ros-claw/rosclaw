@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Match pyseekdb's real ONNX embedder. Validate cache hits as well as downloads.
 set -euo pipefail
-manifest="$(realpath "$(dirname "$0")/minilm.sha256")"
+manifest="$(realpath "$(dirname "$0")/../../src/rosclaw/embedding/minilm.sha256")"
 revision=1110a243fdf4706b3f48f1d95db1a4f5529b4d41
 base="https://huggingface.co/sentence-transformers/all-MiniLM-L6-v2/resolve/$revision"
 cache="$HOME/.cache/pyseekdb/onnx_models/all-MiniLM-L6-v2/onnx"

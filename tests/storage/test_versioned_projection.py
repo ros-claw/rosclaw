@@ -184,6 +184,22 @@ def test_catch_up_repairs_projection_lag(store) -> None:
     assert store.count(physical) == 2
 
 
+def test_sync_repairs_same_timestamp_content_and_scope_change(store) -> None:
+    initial = _item("mem_a", "alpha").to_record()
+    physical = _build_and_activate(store, [initial])
+    store.update("memory_items", "mem_a", {
+        "body_id": "another_body", "document": "revised", "updated_at": initial["updated_at"]
+    })
+    repo = MemoryRepository(store)
+    provider = FakeProvider(FAKE_PROFILE)
+    report = catch_up_collection(store, repo, "memory_items", physical, provider)
+    assert report["upserted_stale"] == 1
+    [row] = store.query(physical)
+    assert row["body_id"] == "another_body"
+    assert row["document"] == "revised"
+    assert catch_up_collection(store, repo, "memory_items", physical, provider)["upserted_stale"] == 0
+
+
 def test_catch_up_removes_no_longer_active_rows(store) -> None:
     physical = _build_and_activate(store, [_record("mem_a", "alpha")])
     repo = MemoryRepository(store, projection=ActiveProjection(store, _resolver()))

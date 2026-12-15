@@ -269,7 +269,7 @@ def cmd_practice_recordings(args: argparse.Namespace) -> int:
             if dsn:
                 from rosclaw.memory.seekdb_client import SeekDBSQLStore
 
-                store = SeekDBSQLStore(dsn)
+                store = SeekDBSQLStore(dsn, initialize_schema=True) if args.provision else SeekDBSQLStore(dsn)
                 try:
                     if args.provision:
                         store.connect()

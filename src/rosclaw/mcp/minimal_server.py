@@ -351,24 +351,23 @@ class ROSClawMinimalMCPServer:
         query_type = arguments.get("query_type", "similar")
         limit = arguments.get("limit", 5)
         try:
-            from rosclaw.memory.interface import MemoryInterface
+            from rosclaw.memory.interface import workspace_memory
 
-            mem = MemoryInterface("mcp")
-            mem._do_initialize()
-            if query_type == "failure":
-                result = mem.explain_last_failure()
-                return {"query": query, "type": query_type, "result": result}
-            elif query_type == "similar":
-                results = mem.find_similar_experiences(query, limit=limit)
-                return {
-                    "query": query,
-                    "type": query_type,
-                    "results": results,
-                    "count": len(results),
-                }
-            else:
-                stats = mem.get_statistics()
-                return {"query": query, "type": query_type, "statistics": stats}
+            with workspace_memory("mcp") as mem:
+                if query_type == "failure":
+                    result = mem.explain_last_failure()
+                    return {"query": query, "type": query_type, "result": result}
+                elif query_type == "similar":
+                    results = mem.find_similar_experiences(query, limit=limit)
+                    return {
+                        "query": query,
+                        "type": query_type,
+                        "results": results,
+                        "count": len(results),
+                    }
+                else:
+                    stats = mem.get_statistics()
+                    return {"query": query, "type": query_type, "statistics": stats}
         except Exception as e:
             return {"query": query, "type": query_type, "error": str(e)}
 
@@ -376,21 +375,20 @@ class ROSClawMinimalMCPServer:
         """Explain the most recent failure."""
         task_id = arguments.get("task_id")
         try:
-            from rosclaw.memory.interface import MemoryInterface
+            from rosclaw.memory.interface import workspace_memory
 
-            mem = MemoryInterface("mcp")
-            mem._do_initialize()
-            failure = mem.explain_last_failure(task_id=task_id)
-            if failure:
-                return {
-                    "status": "found",
-                    "failure_id": failure.get("id"),
-                    "failure_type": failure.get("failure_type"),
-                    "root_cause": failure.get("root_cause"),
-                    "recovery_hint": failure.get("recovery_hint"),
-                    "sandbox_intervened": failure.get("sandbox_intervened"),
-                }
-            return {"status": "not_found", "message": "No failure records found"}
+            with workspace_memory("mcp") as mem:
+                failure = mem.explain_last_failure(task_id=task_id)
+                if failure:
+                    return {
+                        "status": "found",
+                        "failure_id": failure.get("id"),
+                        "failure_type": failure.get("failure_type"),
+                        "root_cause": failure.get("root_cause"),
+                        "recovery_hint": failure.get("recovery_hint"),
+                        "sandbox_intervened": failure.get("sandbox_intervened"),
+                    }
+                return {"status": "not_found", "message": "No failure records found"}
         except Exception as e:
             return {"status": "error", "error": str(e)}
 

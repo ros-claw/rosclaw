@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """DF-20 (phase-II §27-§31): SeekDB live data-flywheel acceptance runner.
 
-Mode A (edge, CI-required): SQLite Structured Store + SeekDB Embedded
-Retrieval.  Drives N mock practice episodes through the WHOLE plane —
+CI uses a disposable SeekDB SQL Server and its versioned retrieval index.
+The unit fixture uses SQLite and optional embedded retrieval.
+Drives N mock practice episodes through the data plane including
 fact ingest, memory distill, projection, retrieval, How lookup, insight,
 evolution, lineage — and records the §30 core metrics.
 
@@ -61,11 +62,27 @@ def _latency_stats(values: list[float]) -> dict[str, Any]:
 
 
 def run_loop(args: argparse.Namespace) -> dict[str, Any]:
+    from contextlib import ExitStack
+
+    with ExitStack() as stack:
+        return _run_loop(args, stack)
+
+
+def _run_loop(args: argparse.Namespace, stack: Any) -> dict[str, Any]:
     work = Path(args.workdir)
     data_root = work / "practice"
     work.mkdir(parents=True, exist_ok=True)
 
-    store = SQLiteStructuredStore(str(work / "structured.sqlite"))
+    real = args.real_seekdb
+    store: Any
+    if real:
+        # Only a dedicated loopback test instance. Never accept a production DSN here.
+        from rosclaw.memory.seekdb_client import SeekDBSQLStore
+
+        store = SeekDBSQLStore(f"seekdb://root@127.0.0.1:{args.test_port}/{args.test_database}", initialize_schema=True)
+    else:
+        store = SQLiteStructuredStore(str(work / "structured.sqlite"))
+    stack.callback(store.disconnect)
     store.connect()
 
     retrieval_store = None
@@ -74,10 +91,14 @@ def run_loop(args: argparse.Namespace) -> dict[str, Any]:
         try:
             from rosclaw.storage.seekdb_native import SeekDBEmbeddedRetrievalStore
 
-            retrieval_store = SeekDBEmbeddedRetrievalStore(path=str(work / "retrieval"))
+            if real:
+                retrieval_store = store.open_retrieval(provision=True)
+            else:
+                retrieval_store = SeekDBEmbeddedRetrievalStore(path=str(work / "retrieval"))
+                stack.callback(retrieval_store.disconnect)
             retrieval_store.connect()
         except Exception as exc:  # noqa: BLE001
-            if getattr(args, "real_seekdb", False):
+            if real:
                 raise
             # e.g. pylibseekdb's one-embedded-target-per-process limit when
             # another suite claimed it first — the store object is unusable
@@ -85,10 +106,11 @@ def run_loop(args: argparse.Namespace) -> dict[str, Any]:
             retrieval_store = None
             retrieval_skipped = f"{type(exc).__name__}: {exc}"
 
-    metrics: dict[str, Any] = {"episodes_target": args.episodes}
+    metrics: dict[str, Any] = {"episodes_target": args.episodes, "structured_store": type(store).__name__}
     write_lat: list[float] = []
     candidate_total = stored_total = merged_total = ignored_total = quarantined_total = 0
     max_lag = 0
+    active = None
 
     from rosclaw.storage.lineage import LineageRepository
 
@@ -102,7 +124,7 @@ def run_loop(args: argparse.Namespace) -> dict[str, Any]:
 
     deadline = time.time() + args.soak_duration_sec if args.soak_duration_sec else None
     completed = 0
-    while completed < args.episodes or (deadline and time.time() < deadline):
+    while (time.time() < deadline if deadline else completed < args.episodes):
         cfg = PracticeConfig(
             robot_id="live_acceptance_bot",
             task_name="live acceptance slide",
@@ -118,11 +140,24 @@ def run_loop(args: argparse.Namespace) -> dict[str, Any]:
         coord.stop()
         completed += 1
 
-        if completed % args.reconcile_every == 0 or completed == args.episodes:
+        finished = time.time() >= deadline if deadline else completed == args.episodes
+        if completed % args.reconcile_every == 0 or finished:
             t0 = time.perf_counter()
             reconciler.reconcile_memory(limit=args.reconcile_every + 5)
             write_lat.append(time.perf_counter() - t0)
-            if retrieval_store is not None:
+            if real:
+                from rosclaw.storage.versioned_collections import rebuild_memory_index
+
+                t1 = time.perf_counter()
+                if active is None:
+                    max_lag = store.count("memory_items", {"status": "active"})
+                    active = rebuild_memory_index(store, retrieval_store)
+                else:
+                    sync = reconciler.reconcile_projection()
+                    max_lag = max(max_lag, abs(sync["lag_before"]))
+                    metrics.setdefault("incremental_sync", []).append(sync)
+                metrics.setdefault("catchup_times_s", []).append(round(time.perf_counter() - t1, 3))
+            if retrieval_store is not None and not real:
                 from rosclaw.memory.repository import MemoryRepository
                 from rosclaw.storage.seekdb_projection import MemoryRetrievalProjection
 
@@ -192,13 +227,28 @@ def run_loop(args: argparse.Namespace) -> dict[str, Any]:
         )
     }
 
+    active_ids = {item["id"] for item in active_items}
+    physical = "memory_items"
+    if active is not None:
+        physical = active["physical_collection"]
+        metrics["active_index"] = {
+            "physical_collection": physical,
+            "embedding_profile_id": active["embedding_profile_id"],
+            "built_records": active["record_count"],
+            "record_count": retrieval_store.count(physical),
+            "matches_source": bool(active_ids) and len(active_ids) == len(active_items) == store.count(
+                "memory_items", {"status": "active"}
+            ) and active_ids == {
+                row["id"] for row in retrieval_store.query(physical, limit=len(active_ids) + 1)
+            },
+        }
     metrics["projection"] = {
         "retrieval_skipped": retrieval_skipped,
         "max_projection_lag": max_lag,
         "final_lag": (
             (
-                store.count("memory_items", {})
-                - (retrieval_store.count("memory_items") if retrieval_store else 0)
+                len(active_items)
+                - (retrieval_store.count(physical) if retrieval_store else 0)
             )
             if retrieval_store
             else None
@@ -214,10 +264,11 @@ def run_loop(args: argparse.Namespace) -> dict[str, Any]:
         )
 
         facade = build_retrieval_facade(
-            native_store=retrieval_store, sqlite_store=store
+            native_store=retrieval_store, sqlite_store=None if real else store
         )
         query_lat: list[float] = []
-        fallback = abstain = served = 0
+        fallback = abstain = served = hits = 0
+        modes = []
         for text in (
             "slide puck overshoot recovery",
             "force spike on contact",
@@ -229,6 +280,12 @@ def run_loop(args: argparse.Namespace) -> dict[str, Any]:
                 MemoryQuery(text=text, limit=5), purpose=RetrievalPurpose.HUMAN_SEARCH
             )
             query_lat.append(time.perf_counter() - t0)
+            modes.append(resp.retrieval_mode)
+            if (
+                resp.candidates and resp.physical_collection == physical
+                and all(candidate.memory_id in active_ids for candidate in resp.candidates)
+            ):
+                hits += 1
             if resp.retrieval_mode == "abstain":
                 abstain += 1
             elif resp.fallback:
@@ -240,6 +297,8 @@ def run_loop(args: argparse.Namespace) -> dict[str, Any]:
             "fallback_rate": round(fallback / 4, 4),
             "abstention_rate": round(abstain / 4, 4),
             "served": served,
+            "active_hits": hits,
+            "modes": modes,
         }
     else:
         metrics["retrieval"] = {"skipped": retrieval_skipped or "disabled"}
@@ -318,7 +377,6 @@ def run_loop(args: argparse.Namespace) -> dict[str, Any]:
         "edges": store.count("lineage_edges", {}),
     }
 
-    store.disconnect()
     return metrics
 
 
@@ -517,11 +575,23 @@ def main() -> int:
     parser.add_argument("--soak-duration-sec", type=float, default=0.0)
     parser.add_argument("--no-retrieval", action="store_true")
     parser.add_argument("--hurt-gate", action="store_true")
-    parser.add_argument("--real-seekdb", action="store_true",
-                        help="run the hurt gate with embedded SeekDB and deterministic vectors")
+    backend = parser.add_mutually_exclusive_group()
+    backend.add_argument("--sqlite-fixture", dest="real_seekdb", action="store_false",
+                         help="exercise the local fixture only, without server acceptance")
+    backend.add_argument("--real-seekdb", action="store_true", default=True,
+                        help="require SeekDB Server and ACTIVE retrieval, plus embedded hurt gate")
+    parser.add_argument("--test-port", type=int, default=2881,
+                        help="port of a disposable local SeekDB Server for --real-seekdb")
     args = parser.parse_args()
-    if args.real_seekdb and not args.hurt_gate:
-        parser.error("--real-seekdb requires --hurt-gate")
+    if args.episodes < 0 or args.reconcile_every <= 0 or args.soak_duration_sec < 0:
+        parser.error("invalid episode count, reconciliation interval or duration")
+    if args.real_seekdb:
+        import uuid
+
+        args.test_database = "rc_test_" + uuid.uuid4().hex[:12]
+        if args.no_retrieval:
+            parser.error("--real-seekdb requires retrieval")
+        args.hurt_gate = True
 
     started = time.time()
     result: dict[str, Any] = {"started_at": started, "config": vars(args)}
@@ -530,7 +600,7 @@ def main() -> int:
         result["live_loop"] = run_loop(args)
         lq = result["live_loop"]
         checks = {
-            "episodes_completed": lq["episodes_completed"] >= args.episodes,
+            "episodes_completed": lq["episodes_completed"] >= (1 if args.soak_duration_sec else args.episodes),
             "memories_stored": (lq["memory"].get("memory_items") or 0) >= 1,
             "duplicate_rate_zero": (lq["memory"].get("duplicate_rate") or 0) == 0,
             "bad_evidence_near_zero": (lq["data_quality"].get("bad_evidence_write_rate") or 0) <= 0.05,
@@ -543,6 +613,14 @@ def main() -> int:
         }
         if lq["projection"].get("retrieval_skipped") is None and not args.no_retrieval:
             checks["projection_final_lag_zero"] = (lq["projection"].get("final_lag") or 0) == 0
+        if args.real_seekdb:
+            checks["index_matches_source"] = lq["active_index"]["matches_source"]
+            checks["active_retrieval"] = (
+                lq["retrieval"]["modes"] == ["seekdb_hybrid"] * 4
+                and lq["retrieval"]["served"] == 4
+                and lq["retrieval"]["active_hits"] == 4
+                and lq["retrieval"]["fallback_rate"] == 0
+            )
         result["live_checks"] = checks
         ok = ok and all(checks.values())
     if args.hurt_gate:

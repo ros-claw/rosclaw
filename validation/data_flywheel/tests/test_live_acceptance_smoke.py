@@ -28,6 +28,7 @@ def _args(workdir: Path, episodes: int = 3) -> argparse.Namespace:
         reconcile_every=2,
         soak_duration_sec=0.0,
         no_retrieval=False,
+        real_seekdb=False,
     )
 
 

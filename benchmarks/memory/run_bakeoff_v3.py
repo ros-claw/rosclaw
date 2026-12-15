@@ -90,6 +90,7 @@ def main() -> int:
     parser.add_argument("--profiles", default=",".join(PROFILES))
     parser.add_argument("--include-minilm", action="store_true")
     parser.add_argument("--reranker", action="store_true")
+    parser.add_argument("--user", required=True)
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=2881)
     parser.add_argument("--database", default="rosclaw_benchmark")
@@ -119,7 +120,9 @@ def main() -> int:
             parser.error(f"{label} must point outside the source repository")
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    store = SeekDBServerStore(host=args.host, port=args.port, database=args.database)
+    store = SeekDBServerStore(
+        host=args.host, port=args.port, user=args.user, database=args.database, provision=True
+    )
     store.connect()
     try:
         return _run(args, corpus, queries, out_dir, store)

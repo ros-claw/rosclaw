@@ -112,7 +112,7 @@ def test_fresh_independent_witness_rejects_incomplete_or_colliding_observation(
 
 def test_diagnostic_event_is_observed_in_actual_memory():
     bus = EventBus()
-    memory = MemoryInterface("regression", event_bus=bus)
+    memory = MemoryInterface.in_memory("regression", event_bus=bus)
     adapter = RosPracticeAdapter(bus)
     memory.initialize()
     adapter.initialize()

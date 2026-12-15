@@ -268,7 +268,7 @@ class TestDbStatusExtensions:
             f"schema_version: '1.0'\n"
             f"workspace:\n  home: {home}\n"
             f"runtime:\n  seekdb_backend: sqlite\n  seekdb_path: {tmp_path / 'knowledge.sqlite'}\n"
-            f"storage:\n  vector_enabled: true\n",
+            f"storage:\n  structured:\n    fixture: true\n  vector_enabled: true\n",
             encoding="utf-8",
         )
 
@@ -346,7 +346,7 @@ class TestMigrationStatusHelper:
             f"workspace:\n  home: {home}\n"
             f"runtime:\n  seekdb_backend: sqlite\n  seekdb_path: {tmp_path / 'knowledge.sqlite'}\n"
             f"practice:\n  output_dir: {practice_root}\n"
-            f"storage:\n  vector_enabled: true\n",
+            f"storage:\n  structured:\n    fixture: true\n  vector_enabled: true\n",
             encoding="utf-8",
         )
 
@@ -376,7 +376,7 @@ class TestMigrationStatusHelper:
             f"schema_version: '1.0'\n"
             f"workspace:\n  home: {home}\n"
             f"runtime:\n  seekdb_backend: sqlite\n  seekdb_path: {tmp_path / 'knowledge.sqlite'}\n"
-            f"storage:\n  vector_enabled: true\n",
+            f"storage:\n  structured:\n    fixture: true\n  vector_enabled: true\n",
             encoding="utf-8",
         )
 

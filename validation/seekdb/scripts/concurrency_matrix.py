@@ -164,7 +164,7 @@ def main() -> int:
     # isolate the matrix's rows from anything else in the target database
     from rosclaw.memory.seekdb_client import SeekDBSQLStore
 
-    store = SeekDBSQLStore(args.seekdb_url)
+    store = SeekDBSQLStore(args.seekdb_url, initialize_schema=True)
     store.connect()
     store.delete_where("memory_items", {"robot_id": "concurrency_bot"})
     store.disconnect()

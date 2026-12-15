@@ -95,24 +95,18 @@ def _regime_for(args: argparse.Namespace) -> Any:
 
 
 def _open_knowledge(args: argparse.Namespace) -> tuple[Any, str]:
-    backend = getattr(args, "backend", None)
-    url = getattr(args, "seekdb_url", None)
-    path = getattr(args, "v2_path", None) or str(
-        Path.home() / "data" / "memory" / "knowledge.sqlite"
-    )
-    client = StoreFactory.create_structured_store(
-        backend=backend or ("sqlite" if not url else None),
-        url=url,
-        path=path,
-    )
-    client.connect()
-    return client, url or path
+    from rosclaw.storage.factory import open_memory_store
+
+    client, meta = open_memory_store(args)
+    return client, meta["store"]
 
 
 def cmd_how_decide(args: argparse.Namespace) -> int:
     client, store_path = _open_knowledge(args)
     try:
-        native = client if isinstance(client, SeekDBRetrievalStore) else None
+        from rosclaw.storage.factory import retrieval_store
+
+        native = retrieval_store(client)
         sqlite = client if isinstance(client, SQLiteStructuredStore) else None
         facade = build_retrieval_facade(native_store=native, sqlite_store=sqlite)
         matcher_config = MatcherConfig()
@@ -209,7 +203,7 @@ def register_selective_commands(how_subparsers: Any) -> None:
         default=None,
         help="choreography contract YAML (enables the APPLY rung)",
     )
-    p.add_argument("--v2-path", default=None, help="SQLite knowledge store path")
+    p.add_argument("--v2-path", default=None, help="Explicit SQLite fixture path")
     p.add_argument(
         "--backend",
         choices=["sqlite", "seekdb_embedded", "seekdb_server", "mysql", "memory"],

@@ -538,7 +538,7 @@ def main() -> None:
     print("ROSClaw-Memory CoreBench")
     print("=" * 70)
 
-    mem = MemoryInterface("benchmark_bot")
+    mem = MemoryInterface.in_memory("benchmark_bot")
     mem.initialize()
 
     n = 1000  # Scale factor

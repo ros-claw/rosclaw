@@ -271,6 +271,29 @@ class DataReconciler:
         from rosclaw.storage.seekdb_projection import MemoryRetrievalProjection
 
         repository = MemoryRepository(self._store)
+        from rosclaw.memory.seekdb_client import SeekDBSQLStore
+
+        if isinstance(self._store, SeekDBSQLStore):
+            from rosclaw.embedding.registry import get_provider
+            from rosclaw.storage.versioned_collections import VersionedCollectionManager
+            from rosclaw.storage.versioned_projection import catch_up_collection
+
+            logical = "memory_items"
+            native = self._retrieval_store
+            active = VersionedCollectionManager(native).active(logical)
+            if not active:
+                raise RuntimeError("Missing ACTIVE memory index. Run rosclaw memory index rebuild")
+            physical = active["physical_collection"]
+            total = repository.count({"status": "active"})
+            lag = total - native.count(physical)
+            summary = {"lag_before": lag, "source_count": total, "dry_run": dry_run}
+            if dry_run:
+                return {**summary, "action": "would_sync", "target_collection": physical}
+            # Equal counts can still hide updates and deletions.
+            report = catch_up_collection(
+                native, repository, logical, physical, get_provider(active["embedding_profile_id"])
+            )
+            return {**summary, **report, "action": "sync", "lag_after": total - report["final_count"]}
         projection = MemoryRetrievalProjection(self._retrieval_store)
         before = projection.status(repository)
         result: dict[str, Any] = {

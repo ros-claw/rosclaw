@@ -16,25 +16,27 @@ from .local_sentence_transformer import LocalSentenceTransformerProvider
 from .profile import PROFILES
 from .protocol import EmbeddingProfile, EmbeddingProvider
 
-_DEFAULT_CACHE = Path.home() / ".rosclaw" / "embedding_cache.sqlite"
-
 
 def get_provider(
     profile_id: str,
     *,
-    cache_path: str | Path | None = _DEFAULT_CACHE,
+    cache_path: str | Path | None = None,
     device: str | None = None,
 ) -> EmbeddingProvider:
     if profile_id not in PROFILES:
         raise KeyError(f"unknown embedding profile {profile_id!r}; known: {sorted(PROFILES)}")
     profile: EmbeddingProfile = PROFILES[profile_id]
     os.environ.setdefault("HF_HUB_OFFLINE", "1")
-    if profile.provider_type == "local_sentence_transformer":
+    if profile.provider_type == "pyseekdb_onnx":
+        from .minilm import MiniLMProvider
+
+        provider: EmbeddingProvider = MiniLMProvider()
+    elif profile.provider_type == "local_sentence_transformer":
         # gte-multilingual-base ships a custom new-impl modeling file;
         # the snapshot is pinned + locally cached, so the trust scope is
         # exactly this one reviewed revision.
         trust = profile_id.startswith("gte_multi")
-        provider: EmbeddingProvider = LocalSentenceTransformerProvider(
+        provider = LocalSentenceTransformerProvider(
             profile, device=device, trust_remote_code=trust
         )
     else:  # pragma: no cover - defensive

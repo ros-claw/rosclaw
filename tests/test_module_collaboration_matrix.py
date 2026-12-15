@@ -361,7 +361,7 @@ class TestMemoryHow:
         from rosclaw.how.engine import HeuristicEngine
         from rosclaw.memory.interface import MemoryInterface
 
-        mem = MemoryInterface(robot_id="test_bot", event_bus=event_bus)
+        mem = MemoryInterface.in_memory(robot_id="test_bot", event_bus=event_bus)
         mem._do_initialize()
 
         how = HeuristicEngine(seekdb_client=mem.seekdb_client)
@@ -387,7 +387,7 @@ class TestMemoryHow:
     def test_memory_stores_how_recovery_outcomes(self, event_bus):
         from rosclaw.memory.interface import MemoryInterface
 
-        mem = MemoryInterface(robot_id="test_bot", event_bus=event_bus)
+        mem = MemoryInterface.in_memory(robot_id="test_bot", event_bus=event_bus)
         mem._do_initialize()
 
         mem.store_experience(

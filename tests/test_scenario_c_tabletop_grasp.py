@@ -18,6 +18,7 @@ def runtime_with_physics(tmp_path):
         enable_provider=True,
         enable_practice=True,
         enable_memory=True,
+        seekdb_backend="memory",
         timeline_output_dir=str(tmp_path / "practice"),
     )
     runtime = Runtime(config)

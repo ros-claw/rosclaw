@@ -450,30 +450,47 @@ RGB-D、IMU 与足部接触事件引用，包括 MCAP 摘要、事件 ID 和时�
 
 ## 将 Practice 持久化到 SeekDB
 
-本地开发可使用 SQLite；真实 SeekDB/OceanBase server 使用 MySQL-compatible DSN：
+新工作区的 Practice 和 Memory 结构化数据默认使用 SeekDB Server。
+配置里的 `mysql` 表示 2881 端口使用的 SQL 协议。为每个角色分别通过环境变量
+`ROSCLAW_SEEKDB_URL` 注入连接地址，格式如
+`seekdb://rosclaw_app@127.0.0.1:2881/rosclaw`。缺少配置时，数据库命令会报告错误，
+不会自动创建本地业务库。Python 的 `MemoryInterface`、`PracticeQuery` 和
+`PracticeFactIngestor` 也使用这套配置。仅需临时测试时可用
+`MemoryInterface.in_memory("sim")`。
 
-未提供 `--data-root` 时，ROSClaw 优先使用 `ROSCLAW_PRACTICE_DATA_ROOT`，
-否则使用 `$ROSCLAW_HOME/data/practice`（默认为
-`~/.rosclaw/data/practice`）。容器部署可以显式将该环境变量设置为
-`/data/rosclaw/practice`。
+混合检索需要安装 `.[seekdb]`，用实际运行模型的账号在源码目录执行
+`bash .github/fixtures/prepare-minilm.sh`，并在
+`~/.rosclaw/config/rosclaw.yaml`（自定义工作区时以 `$ROSCLAW_HOME` 为准） 中启用 `storage.retrieval.enabled`。
+可重建的索引放在同一台服务器的 `<数据库名>_index` 库中。
 
 ```bash
-# 本地文件
-rosclaw practice ingest-seekdb <practice_id> \
-  --seekdb-path ~/.rosclaw/memory/seekdb.sqlite
+# 具有建库建表权限的迁移账号。仅使用 SQL 时去掉 --with-index。
+rosclaw db provision --with-index
 
-# 真实 SeekDB server
-rosclaw practice ingest-seekdb <practice_id> \
-  --seekdb-url mysql://root@127.0.0.1:2881/rosclaw
+# 写入账号，使用已完成录制的实际 ID。
+rosclaw practice ingest-seekdb "$practice_id"
+# 可选，从旧库只读导入 experience_graph。
+rosclaw memory migrate --source-sqlite "$legacy_path" --json
 
-rosclaw practice query failures \
-  --robot-id rh56 \
-  --seekdb-url mysql://root@127.0.0.1:2881/rosclaw \
-  --json
+# 索引维护账号，已有有效记忆后再执行。
+rosclaw memory index rebuild
+rosclaw memory index sync
+
+# 只读账号，混合检索需要两个库的 SELECT 权限。
+rosclaw db status --json
+rosclaw practice query failures --robot-id rh56 --json
+rosclaw memory query --v2 "接触失败" --robot-id rh56
 ```
 
-SeekDB 的 `2881` 端口使用 MySQL-compatible SQL 协议，不是 HTTP API。
-重复执行 Practice ingest 会按 episode 和 evidence ID 幂等更新。
+Practice 按 episode 和 evidence ID 去重。省略 `--data-root` 时优先读取
+`ROSCLAW_PRACTICE_DATA_ROOT`，默认目录为
+`$ROSCLAW_HOME/data/practice`（通常是 `~/.rosclaw/data/practice`）。
+
+本地动作账本和有容量上限的待投递队列仍使用 SQLite，以便断库时控制面继续运行。
+录制目录索引也仍在本地。旧工作区指定了 SQLite 时须配置 SeekDB 地址，或显式启用测试模式
+（`storage.structured.fixture: true`）。
+`--seekdb-path`、`--v2-path` 和 `sqlite://` 仅用于测试夹具。
+上述迁移只将旧经验复制到 `memory_items`，请保留含有其他记录的原库。
 
 ---
 

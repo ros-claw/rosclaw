@@ -182,6 +182,36 @@ class TestSandboxFirewall:
 class TestPracticeMemoryHow:
     """D1-D5: Episode recording, failure explanation, recovery, improvement."""
 
+    @pytest.fixture(autouse=True)
+    def episode_store(self, tmp_path, monkeypatch):
+        from rosclaw.memory.seekdb_client import SQLiteStructuredStore
+
+        db = tmp_path / "fixture.sqlite"
+        monkeypatch.setenv("ROSCLAW_SEEKDB_URL", f"sqlite://{db}")
+        store = SQLiteStructuredStore(str(db))
+        store.connect()
+        try:
+            store.insert("failures", {
+                "episode_id": "ep_pid_fail_001", "robot_id": "sim", "id": "failure-a",
+                "failure_type": "pid_oscillation", "timestamp": 1.0,
+                "root_cause": "fixture A", "recovery_hint": "Review the simulated response",
+            })
+            store.insert("failures", {
+                "episode_id": "other", "robot_id": "sim", "id": "failure-b",
+                "failure_type": "timeout", "timestamp": 2.0, "root_cause": "fixture B",
+            })
+        finally:
+            store.disconnect()
+
+    def test_recovery_requires_matching_evidence(self):
+        for episode_id in ("ep_pid_unknown", "other"):
+            rc, out, _ = _rosclaw_cli("how", "recover", episode_id)
+            assert rc != 0
+            assert "suggested_patch" not in out
+        rc, out, _ = _rosclaw_cli("how", "explain", "ep_pid_fail_001")
+        assert rc == 0
+        assert "fixture A" in out and "fixture B" not in out
+
     def test_d1_episode_recorded(self):
         """D1: Episode 包含完整链路记录。"""
         rc, out, err = _rosclaw_cli("practice", "list")
@@ -200,7 +230,9 @@ class TestPracticeMemoryHow:
         """D3: How 生成 PID 恢复策略。"""
         rc, out, err = _rosclaw_cli("how", "recover", "ep_pid_fail_001")
         assert rc == 0, f"how recover failed: {err}"
-        assert "pid_oscillation" in out.lower() or "Kp" in out or "Kd" in out
+        assert "pid_oscillation" in out.lower()
+        assert "failure-a" in out and "Review the simulated response" in out
+        assert "confidence" not in out
 
     def test_d4_how_recovery_structure(self):
         """D4: How 输出结构化 patch。"""

@@ -134,7 +134,7 @@ def test_practice_memory():
     print("\n[TEST] PracticeRecorder + MemoryInterface + SeekDB")
     bus = EventBus()
     _recorder = PracticeRecorder(robot_id="test_bot", event_bus=bus)
-    memory = MemoryInterface(robot_id="test_bot", event_bus=bus)
+    memory = MemoryInterface.in_memory(robot_id="test_bot", event_bus=bus)
     memory.initialize()
 
     bus.publish(

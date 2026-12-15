@@ -55,7 +55,7 @@ jobs:
       - uses: actions/cache@v4
         with:
           path: ~/.cache/pyseekdb/onnx_models/all-MiniLM-L6-v2/onnx
-          key: pyseekdb-minilm-${{ hashFiles('.github/fixtures/minilm.sha256') }}
+          key: pyseekdb-minilm-${{ hashFiles('src/rosclaw/embedding/minilm.sha256') }}
 
       - name: Verify pinned SeekDB embedding model
         run: bash .github/fixtures/prepare-minilm.sh
@@ -84,8 +84,13 @@ jobs:
           python -m compileall -q src/rosclaw
           git diff --check
 
-      - name: Gate E — live acceptance (embedded, 50 episodes + hurt gate)
+      - name: Gate E — live acceptance (disposable SQL server + ACTIVE hybrid + embedded hurt gate)
+        env:
+          ROSCLAW_SEEKDB_ALLOW_WIDE_BIND: "1"
         run: |
+          scripts/seekdb/install_1_4.sh
+          scripts/seekdb/start_1_4.sh
+          trap 'scripts/seekdb/stop.sh' EXIT
           python validation/data_flywheel/scripts/run_live_acceptance.py \
             --episodes 50 --hurt-gate --real-seekdb \
             --workdir /tmp/data_flywheel_live \

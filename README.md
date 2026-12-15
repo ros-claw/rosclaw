@@ -550,31 +550,50 @@ authority. Python callers use `MemoryRetrievalFacade.retrieve_physical` with
 
 ## Persist Practice to SeekDB
 
-Use SQLite for local development or a MySQL-compatible DSN for a real
-SeekDB/OceanBase server:
+New workspaces use SeekDB Server for structured Practice and Memory data.
+The `mysql` backend label refers to the SQL protocol on port 2881. Supply
+`ROSCLAW_SEEKDB_URL` through the environment for each role, for example
+`seekdb://rosclaw_app@127.0.0.1:2881/rosclaw`. Without a configured server,
+database commands report a configuration error. No local business database
+is created automatically. Python callers using `MemoryInterface`,
+`PracticeQuery` or `PracticeFactIngestor` share this selection. Use
+`MemoryInterface.in_memory("sim")` only for disposable tests.
 
-When `--data-root` is omitted, ROSClaw uses `ROSCLAW_PRACTICE_DATA_ROOT` when
-set, otherwise `$ROSCLAW_HOME/data/practice` (default `~/.rosclaw/data/practice`).
-Container deployments can explicitly set the environment variable to
-`/data/rosclaw/practice`.
+For hybrid search, install `.[seekdb]` and run
+`bash .github/fixtures/prepare-minilm.sh` from a checkout as the account
+that will use the model. Enable `storage.retrieval.enabled` in
+`~/.rosclaw/config/rosclaw.yaml` (under `$ROSCLAW_HOME` for a custom home). The optional index lives in
+`<database>_index` on the same server.
 
 ```bash
-# Local file
-rosclaw practice ingest-seekdb <practice_id> \
-  --seekdb-path ~/.rosclaw/memory/seekdb.sqlite
+# Migration role with DDL privileges. Omit --with-index for SQL only.
+rosclaw db provision --with-index
 
-# Real SeekDB server
-rosclaw practice ingest-seekdb <practice_id> \
-  --seekdb-url mysql://root@127.0.0.1:2881/rosclaw
+# Writer role, using the ID of a completed recording.
+rosclaw practice ingest-seekdb "$practice_id"
+# Optional import from a read-only legacy experience_graph archive.
+rosclaw memory migrate --source-sqlite "$legacy_path" --json
 
-rosclaw practice query failures \
-  --robot-id rh56 \
-  --seekdb-url mysql://root@127.0.0.1:2881/rosclaw \
-  --json
+# Index maintenance role, after active memory items exist.
+rosclaw memory index rebuild
+rosclaw memory index sync
+
+# Reader role with SELECT on both databases for hybrid search.
+rosclaw db status --json
+rosclaw practice query failures --robot-id rh56 --json
+rosclaw memory query --v2 "contact failure" --robot-id rh56
 ```
 
-SeekDB port `2881` uses the MySQL-compatible SQL protocol. It is not an HTTP
-API. Repeated Practice ingestion is idempotent by episode and evidence IDs.
+Practice ingestion deduplicates by episode and evidence IDs. Without
+`--data-root`, input comes from `ROSCLAW_PRACTICE_DATA_ROOT` or
+`$ROSCLAW_HOME/data/practice` (default `~/.rosclaw/data/practice`).
+
+The local action ledger and bounded delivery queue still use SQLite so
+control can continue during a server outage. Recording catalogs also
+remain local. Old SQLite workspace settings require an explicit
+SeekDB URL or a fixture opt-in (`storage.structured.fixture: true`). Reserve `--seekdb-path`, `--v2-path` and
+`sqlite://` for fixtures. Migration copies only legacy experiences into
+`memory_items`. Keep the original archive for other records.
 
 ---
 

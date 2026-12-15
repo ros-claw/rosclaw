@@ -16,6 +16,7 @@ def test_failure_evolves_through_how_auto_darwin_and_skill_registry(
     monkeypatch.setenv("ROSCLAW_HOME", str(tmp_path / ".rosclaw"))
     runtime = Runtime(
         RuntimeConfig(
+            seekdb_backend="memory",
             robot_id="ur5e",
             enable_firewall=True,
             enable_memory=True,

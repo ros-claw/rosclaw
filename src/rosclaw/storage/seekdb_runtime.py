@@ -383,12 +383,14 @@ class LocalRuntimeStructuredStore(StructuredStore):
                 user=user,
                 database=self._database,
                 unix_socket=str(socket_path),
+                provision=self._runtime.role == "owner",
             )
         return SeekDBServerRetrievalStore(
             host=host,
             port=port,
             user=user,
             database=self._database,
+            provision=self._runtime.role == "owner",
         )
 
     def is_connected(self) -> bool:

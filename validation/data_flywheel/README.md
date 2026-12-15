@@ -27,7 +27,14 @@ validation/data_flywheel/
 └── tests/                     ← CI-safe smoke tests
 ```
 
-## CI small loop (§28): 50 episodes
+## CI small loop (§28) with 50 episodes
+
+Start a disposable SeekDB Server on loopback (default port 2881) and prepare
+the pinned MiniLM assets. The default run creates a randomly named SQL
+database and a matching index database on that server. It checks their
+active ID sets and rejects results from another collection. The four
+queries check the serving path and provenance, not semantic precision.
+Use `--sqlite-fixture` for the offline smoke test only.
 
 ```bash
 python validation/data_flywheel/scripts/run_live_acceptance.py \
@@ -40,7 +47,7 @@ Drives mock practice episodes through fact ingest → memory distill →
 projection → retrieval → How lookup → insight → evolution → lineage,
 and asserts the §28 completion set plus: zero duplicates on replay,
 bad-evidence-write rate ≈ 0, proposal lineage reaching insight+memory,
-final projection lag 0 (when the embedded engine is available).
+final projection lag 0, and four queries served from the ACTIVE index.
 
 ## Memory Hurt Gate (§31)
 
@@ -48,7 +55,7 @@ final projection lag 0 (when the embedded engine is available).
 in `benchmarks/memory/regime`. CI adds `--real-seekdb` to build and activate
 a separate `hurt_gate` collection in the embedded engine. Use a disposable
 work directory. Engine errors and a fallback from the expected collection
-fail the run. Omitting this option selects an in-memory retrieval fixture.
+fail the run. Only `--sqlite-fixture --hurt-gate` selects the in-memory benchmark fixture.
 Both modes use deterministic eight-dimensional benchmark vectors, fixture
 labels and the RH56 choreography contract. Neither measures embedding model
 quality or authorizes hardware execution.
@@ -75,10 +82,9 @@ corpus or an all-abstain run fails even when its hurt rate is zero.
 rates, `retrieval` fallback/abstention rates + cross-body stats via the
 hurt gate lanes, `data_quality.bad_evidence_write_rate`.
 
-The episode loop writes raw `memory_items` without an ACTIVE pointer.
-Its sample queries can use the SQLite lexical fallback. Check
-`live_loop.retrieval.fallback_rate` separately from the versioned collection
-used by the hurt gate.
+The server loop builds the first ACTIVE collection from SQL, then syncs
+subsequent batches. Check `live_loop.active_index.matches_source` and
+`live_loop.retrieval.fallback_rate` separately from the embedded hurt gate.
 
 ## Soak (§29) — real machines, not CI
 

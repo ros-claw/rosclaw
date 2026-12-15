@@ -24,19 +24,19 @@ def _default_structured_path() -> str:
 
 @dataclass
 class StructuredStoreConfig:
-    backend: str = "sqlite"
+    backend: str = "mysql"
     path: str | None = None
     dsn: str | None = None
     pool_size: int = 4
 
     def __post_init__(self) -> None:
-        if self.path is None:
+        if self.backend == "sqlite" and self.path is None:
             self.path = _default_structured_path()
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> StructuredStoreConfig:
         return cls(
-            backend=data.get("backend", "sqlite"),
+            backend=data.get("backend", "mysql"),
             path=data.get("path"),
             dsn=data.get("dsn"),
             pool_size=int(data.get("pool_size", 4)),
@@ -47,7 +47,7 @@ class StructuredStoreConfig:
 class RetrievalStoreConfig:
     enabled: bool = False
     backend: str = "seekdb_native"
-    mode: str = "embedded"
+    mode: str = "server"
     path: str | None = None
     host: str | None = None
     port: int = 2881
@@ -58,7 +58,7 @@ class RetrievalStoreConfig:
         return cls(
             enabled=bool(data.get("enabled", False)),
             backend=data.get("backend", "seekdb_native"),
-            mode=data.get("mode", "embedded"),
+            mode=data.get("mode", "server"),
             path=data.get("path"),
             host=data.get("host"),
             port=int(data.get("port", 2881)),

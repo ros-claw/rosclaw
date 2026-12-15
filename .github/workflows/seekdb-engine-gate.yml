@@ -99,7 +99,7 @@ jobs:
           manifest = StoreMigrator(src).dump(f"{tmp}/dump")
           src.disconnect()
 
-          dst = SeekDBSQLStore("mysql://root@127.0.0.1:2881/gate_h1_migrated")
+          dst = SeekDBSQLStore("mysql://root@127.0.0.1:2881/gate_h1_migrated", initialize_schema=True)
           dst.connect()
           StoreMigrator(dst).restore(f"{tmp}/dump")
           parity = StoreMigrator.parity(manifest, dst)
