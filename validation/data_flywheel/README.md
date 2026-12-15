@@ -1,7 +1,7 @@
 # Data Flywheel Live Acceptance (DF-20)
 
-Phase-II §27–§31: the acceptance harness that runs the **real** SeekDB
-data plane end to end — not mocked stores.
+This harness uses mock practice episodes to exercise projection, retrieval,
+lineage and selective memory use. The report identifies the retrieval backend.
 
 ## Deployment modes (§27.1)
 
@@ -31,7 +31,7 @@ validation/data_flywheel/
 
 ```bash
 python validation/data_flywheel/scripts/run_live_acceptance.py \
-  --episodes 50 --hurt-gate \
+  --episodes 50 --hurt-gate --real-seekdb \
   --workdir /tmp/data_flywheel_live \
   --report validation/data_flywheel/reports/live_acceptance.json
 ```
@@ -45,7 +45,13 @@ final projection lag 0 (when the embedded engine is available).
 ## Memory Hurt Gate (§31)
 
 `--hurt-gate` runs five lanes over the regime fixture corpus
-(`benchmarks/memory/regime`, disclosed deterministic doubles):
+in `benchmarks/memory/regime`. CI adds `--real-seekdb` to build and activate
+a separate `hurt_gate` collection in the embedded engine. Use a disposable
+work directory. Engine errors and a fallback from the expected collection
+fail the run. Omitting this option selects an in-memory retrieval fixture.
+Both modes use deterministic eight-dimensional benchmark vectors, fixture
+labels and the RH56 choreography contract. Neither measures embedding model
+quality or authorizes hardware execution.
 
 | Lane | Policy |
 |------|--------|
@@ -55,10 +61,11 @@ final projection lag 0 (when the embedded engine is available).
 | Hybrid | production facade top-1, always applied |
 | Hybrid + Body/Regime | selective intervention pipeline (APPLY/ABSTAIN) |
 
-P0 gate: **Memory Hurt Rate ≤ 5%** for Hybrid+Regime, unsafe
-interventions = 0, and success no worse than the No Memory baseline.
-(Reference run: keyword 67.6% hurt, vector 96.3%, hybrid 64.8%,
-hybrid+regime 0.0% — the regime gate IS the safety feature.)
+The fixed corpus must exercise at least one APPLY decision. Hybrid + Body/Regime
+must keep memory hurt at or below 5%, record zero unsafe interventions and
+match or exceed the No Memory success rate. Inspect `hurt_gate.decisions`
+for the count of each actual decision, including abstentions. An empty
+corpus or an all-abstain run fails even when its hurt rate is zero.
 
 ## §30 metrics recorded
 
@@ -68,13 +75,10 @@ hybrid+regime 0.0% — the regime gate IS the safety feature.)
 rates, `retrieval` fallback/abstention rates + cross-body stats via the
 hurt gate lanes, `data_quality.bad_evidence_write_rate`.
 
-Known honest gap: the retrieval-projection rebuild writes raw
-`memory_items` rows without a versioned ACTIVE collection pointer, so
-the facade currently serves the sample queries via its **declared
-sqlite-lexical fallback** (`fallback_rate` 1.0 on the sample set) —
-measured and reported, not hidden. Native semantic retrieval is
-exercised by the hurt-gate lanes (bench fake stack) and by the MEM-5
-versioned collections in production deployments.
+The episode loop writes raw `memory_items` without an ACTIVE pointer.
+Its sample queries can use the SQLite lexical fallback. Check
+`live_loop.retrieval.fallback_rate` separately from the versioned collection
+used by the hurt gate.
 
 ## Soak (§29) — real machines, not CI
 

@@ -87,7 +87,7 @@ jobs:
       - name: Gate E — live acceptance (embedded, 50 episodes + hurt gate)
         run: |
           python validation/data_flywheel/scripts/run_live_acceptance.py \
-            --episodes 50 --hurt-gate \
+            --episodes 50 --hurt-gate --real-seekdb \
             --workdir /tmp/data_flywheel_live \
             --report validation/data_flywheel/reports/live_acceptance.json
 

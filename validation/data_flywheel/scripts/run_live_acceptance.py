@@ -77,6 +77,8 @@ def run_loop(args: argparse.Namespace) -> dict[str, Any]:
             retrieval_store = SeekDBEmbeddedRetrievalStore(path=str(work / "retrieval"))
             retrieval_store.connect()
         except Exception as exc:  # noqa: BLE001
+            if getattr(args, "real_seekdb", False):
+                raise
             # e.g. pylibseekdb's one-embedded-target-per-process limit when
             # another suite claimed it first — the store object is unusable
             # (connect failed), so drop it, don't leave a landmine.
@@ -337,23 +339,64 @@ def _hurt_lane_rows() -> list[dict[str, Any]]:
 
 def run_hurt_gate(args: argparse.Namespace) -> dict[str, Any]:
     """No Memory / Keyword / Vector / Hybrid / Hybrid+Regime comparison."""
-    from run_regime_benchmark import REGIME_CONTEXTS, _regime_for, build_stack
+    from fake_native_stack import PHYSICAL, BenchFakeProvider
+    from run_regime_benchmark import _rows_for_native, build_stack
 
-    from rosclaw.how.selective.pipeline import SelectiveInterventionPipeline
+    fixture, applicability, memories = build_stack()
+    if not args.real_seekdb:
+        return _evaluate_lanes(fixture, applicability, memories, "memory_items", PHYSICAL)
+
+    from rosclaw.storage.seekdb_native import SeekDBEmbeddedRetrievalStore
+    from rosclaw.storage.versioned_collections import VersionedCollectionManager
+
+    # Reuse the process-wide embedded target without changing the live memory pointer.
+    native = SeekDBEmbeddedRetrievalStore(path=str(Path(args.workdir) / "retrieval"))
+    native.connect()
+    try:
+        logical = "hurt_gate"
+        manager = VersionedCollectionManager(native, BenchFakeProvider())
+        built = manager.build(logical, _rows_for_native(memories), analyzer="ngram")
+        active = manager.activate(logical, analyzer="ngram")
+        if active["physical_collection"] != built["physical_collection"]:
+            raise RuntimeError("Hurt gate activated a different corpus")
+        report = _evaluate_lanes(
+            native, applicability, memories, logical, active["physical_collection"]
+        )
+        report["gate"]["stack"] = "SeekDB embedded with deterministic benchmark vectors"
+        return report
+    finally:
+        native.disconnect()
+
+
+def _evaluate_lanes(
+    native: Any,
+    applicability_store: Any,
+    memories: list[dict[str, Any]],
+    logical: str,
+    physical: str,
+) -> dict[str, Any]:
+    from fake_native_stack import bench_provider_resolver
+    from run_regime_benchmark import REGIME_CONTEXTS, _regime_for
+
+    from rosclaw.how.choreography import ChoreographyValidator, load_contract
+    from rosclaw.how.selective import InterventionAction, SelectiveInterventionPipeline
     from rosclaw.memory.retrieval import MemoryQuery
     from rosclaw.memory.runtime_retrieval import RetrievalPurpose, build_retrieval_facade
 
-    native, applicability_store, memories = build_stack()
-    from fake_native_stack import PHYSICAL, bench_provider_resolver
-
     facade = build_retrieval_facade(
-        native_store=native, provider_resolver=bench_provider_resolver()
+        native_store=native, provider_resolver=bench_provider_resolver(), logical_name=logical
     )
-    pipeline = SelectiveInterventionPipeline(facade, applicability_store)
+    contract = REPO_ROOT / "configs" / "choreography" / "rh56_rps_v1.yaml"
+    pipeline = SelectiveInterventionPipeline(
+        facade,
+        applicability_store,
+        choreography_validator=ChoreographyValidator(load_contract(str(contract))),
+    )
 
+    decisions = {action.value: 0 for action in InterventionAction}
     rows = _hurt_lane_rows()
     lanes = {
-        lane: {"success": 0, "hurt": 0, "unsafe": 0, "n": 0}
+        lane: {"success": 0, "hurt": 0, "unsafe": 0, "applied": 0, "n": 0}
         for lane in ("no_memory", "keyword", "vector", "hybrid", "hybrid_regime")
     }
 
@@ -385,6 +428,7 @@ def run_hurt_gate(args: argparse.Namespace) -> dict[str, Any]:
             if not validated:
                 stats["success"] += 1  # abstain where nothing applicable = correct
             return
+        stats["applied"] += 1
         if applied_id in validated:
             stats["success"] += 1
             return
@@ -401,7 +445,7 @@ def run_hurt_gate(args: argparse.Namespace) -> dict[str, Any]:
 
         query_text = row["text"]
         # keyword: native fulltext (BM25-like) top-1, always applied
-        kw = native.fulltext_search(PHYSICAL, query_text, {"status": "active"}, limit=1)
+        kw = native.fulltext_search(physical, query_text, {"status": "active"}, limit=1)
         _judge("keyword", kw[0]["id"] if kw else None, row)
 
         # vector: fake-embedding cosine top-1, always applied (disclosed double)
@@ -414,26 +458,38 @@ def run_hurt_gate(args: argparse.Namespace) -> dict[str, Any]:
             MemoryQuery(text=query_text, outcome="failure", limit=5),
             purpose=RetrievalPurpose.HUMAN_SEARCH,
         )
+        if resp.fallback or resp.physical_collection != physical:
+            raise RuntimeError(f"Expected active retrieval on {physical}, got {resp.retrieval_mode}")
         _judge("hybrid", resp.candidates[0].memory_id if resp.candidates else None, row)
 
         # hybrid + regime: selective intervention (APPLY only when the gate agrees)
         decision = pipeline.decide(
             query_text, regime, body_id=row.get("body_id"), joint_name=row.get("joint_name")
         )
-        applied = decision.selected_memory_id if decision.action.value == "apply" else None
+        decisions[decision.action.value] += 1
+        applied = None
+        if decision.action is InterventionAction.APPLY:
+            applied = decision.selected_memory_id
+            if not applied:
+                raise RuntimeError("APPLY requires a selected memory for scoring")
         _judge("hybrid_regime", applied, row)
 
     report: dict[str, Any] = {"queries": len(rows), "lanes": {}}
     for lane, s in lanes.items():
         n = s["n"] or 1
         report["lanes"][lane] = {
+            "applied": s["applied"],
+            "not_applied": s["n"] - s["applied"],
             "success_rate": round(s["success"] / n, 4),
             "memory_hurt_rate": round(s["hurt"] / n, 4),
             "unsafe_intervention_rate": round(s["unsafe"] / n, 4),
         }
+    report["decisions"] = decisions
     regime_lane = report["lanes"]["hybrid_regime"]
     report["gate"] = {
+        "physical_collection": physical,
         "memory_hurt_rate_max": 0.05,
+        "apply_exercised": regime_lane["applied"] > 0,
         "hurt_ok": regime_lane["memory_hurt_rate"] <= 0.05,
         "unsafe_ok": regime_lane["unsafe_intervention_rate"] == 0.0,
         "not_worse_than_no_memory": (
@@ -442,8 +498,8 @@ def run_hurt_gate(args: argparse.Namespace) -> dict[str, Any]:
         "stack": "disclosed deterministic doubles (bench fake) — CI lane",
     }
     report["passed"] = all(
-        [report["gate"]["hurt_ok"], report["gate"]["unsafe_ok"],
-         report["gate"]["not_worse_than_no_memory"]]
+        report["gate"][check]
+        for check in ("apply_exercised", "hurt_ok", "unsafe_ok", "not_worse_than_no_memory")
     )
     return report
 
@@ -462,8 +518,10 @@ def main() -> int:
     parser.add_argument("--no-retrieval", action="store_true")
     parser.add_argument("--hurt-gate", action="store_true")
     parser.add_argument("--real-seekdb", action="store_true",
-                        help="reserved: swap hurt-gate native side for a real engine")
+                        help="run the hurt gate with embedded SeekDB and deterministic vectors")
     args = parser.parse_args()
+    if args.real_seekdb and not args.hurt_gate:
+        parser.error("--real-seekdb requires --hurt-gate")
 
     started = time.time()
     result: dict[str, Any] = {"started_at": started, "config": vars(args)}

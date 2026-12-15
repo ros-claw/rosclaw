@@ -48,3 +48,46 @@ def test_hurt_gate_ungated_lanes_actually_hurt():
 def test_hurt_gate_is_deterministic():
     a, b = _report(), _report()
     assert a["lanes"] == b["lanes"]
+
+
+def test_requested_real_gate_propagates_engine_failure(tmp_path, monkeypatch):
+    import pytest
+
+    from rosclaw.storage.seekdb_native import SeekDBEmbeddedRetrievalStore
+
+    def unavailable(self):
+        raise RuntimeError("test engine unavailable")
+
+    monkeypatch.setattr(SeekDBEmbeddedRetrievalStore, "connect", unavailable)
+    with pytest.raises(RuntimeError, match="test engine unavailable"):
+        run_hurt_gate(argparse.Namespace(real_seekdb=True, workdir=str(tmp_path)))
+
+
+def test_gate_discloses_when_it_abstains_and_rejects_empty_corpus(monkeypatch):
+    import run_live_acceptance
+
+    report = _report()
+    assert report["lanes"]["no_memory"]["not_applied"] == report["queries"]
+    assert 0 < report["decisions"]["APPLY"] == report["lanes"]["hybrid_regime"]["applied"]
+    assert sum(report["decisions"].values()) == report["queries"]
+    for lane in report["lanes"].values():
+        assert lane["applied"] + lane["not_applied"] == report["queries"]
+    monkeypatch.setattr(run_live_acceptance, "_hurt_lane_rows", lambda: [])
+    assert not _report()["passed"]
+
+
+def test_nonempty_all_abstain_does_not_pass(monkeypatch):
+    from types import SimpleNamespace
+
+    from rosclaw.how.selective import InterventionAction, SelectiveInterventionPipeline
+
+    monkeypatch.setattr(
+        SelectiveInterventionPipeline,
+        "decide",
+        lambda *a, **kw: SimpleNamespace(action=InterventionAction.ABSTAIN),
+    )
+    result = _report()
+    assert result["queries"] > 0
+    assert result["gate"]["hurt_ok"]
+    assert not result["gate"]["apply_exercised"]
+    assert not result["passed"]
