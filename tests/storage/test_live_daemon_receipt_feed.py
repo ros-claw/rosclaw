@@ -15,6 +15,7 @@ from rosclaw.storage.receipt_facts import stage_live_receipt_feed
 def feed(tmp_path):
     path = tmp_path / "feed"
     path.mkdir(mode=0o750)
+    path.chmod(0o750)  # The daemon requires this exact mode even under umask 077.
     return path
 
 
