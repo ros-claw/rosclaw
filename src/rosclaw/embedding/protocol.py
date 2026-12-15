@@ -11,6 +11,7 @@ refused when it does not match the collection's profile.
 from __future__ import annotations
 
 import hashlib
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Protocol
 
@@ -28,6 +29,17 @@ class EmbeddingProfile:
     max_tokens: int
     provider_type: str
 
+    def matches_index(self, index: Mapping[str, object]) -> bool:
+        """Require identical vector semantics for builds, repairs and queries."""
+        return (
+            index.get("embedding_profile_id") == self.profile_id
+            and index.get("model_id") == self.model_id
+            and index.get("model_revision") == self.model_revision
+            and index.get("dimension") == self.dimension
+            and index.get("normalize") == self.normalize
+            and index.get("distance") == self.distance
+        )
+
     def cache_namespace(self, *, kind: str, text_hash: str) -> str:
         """Cache key material: model + revision + dimension + kind +
         instruction + text (§7.4 — query/document caches never mix)."""
@@ -35,7 +47,7 @@ class EmbeddingProfile:
             [
                 self.model_id,
                 self.model_revision,
-                str(self.dimension),
+                str(self.dimension), str(self.normalize), self.distance, str(self.max_tokens),
                 kind,
                 hashlib.sha256((self.query_instruction or "").encode()).hexdigest()
                 if kind == "query"

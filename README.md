@@ -584,6 +584,18 @@ rosclaw practice query failures --robot-id rh56 --json
 rosclaw memory query --v2 "contact failure" --robot-id rh56
 ```
 
+Use `memory index status` to inspect the active index. After concurrent edits,
+run `memory index sync` again once writes settle. A successful sync reports
+`verified: true`. A repeat with unchanged records should report zero missing,
+stale and extra rows. Rollback checks the previous index against current SQL
+records before switching. It preserves edits made since that index was built.
+
+`memory forget <memory_id>` deletes the SQL memory, its evidence links and
+applicability rules in one transaction. It keeps the original recording and
+experience history. Check `deleted` and `index_synced` separately. If the
+deletion committed and index removal is unconfirmed, run `memory index sync`
+when the index is available. Earlier index generations may still contain copies.
+
 To make a completed recording searchable by an agent, use its episode ID.
 The recording supplies the robot and body identity.
 

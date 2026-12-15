@@ -292,3 +292,26 @@ def test_other_model_never_substituted() -> None:
             )
         )
     assert excinfo.value.reason == PROVIDER_IDENTITY_MISMATCH
+
+
+@pytest.mark.parametrize("changes", [{"normalize": False}, {"distance": "l2"}])
+def test_query_rejects_incompatible_vector_semantics(changes):
+    resolver = EmbeddingProviderResolver(
+        provider_factory=lambda *_: FakeProvider(FAKE_PROFILE),
+        profiles={FAKE_PROFILE.profile_id: FAKE_PROFILE},
+    )
+    with pytest.raises(ProviderUnavailableError) as exc:
+        resolver.resolve(_descriptor(**changes))
+    assert exc.value.reason == PROVIDER_IDENTITY_MISMATCH
+
+
+def test_wrong_factory_result_is_not_cached():
+    results = iter([FakeProvider(OTHER_PROFILE), FakeProvider(FAKE_PROFILE)])
+    resolver = EmbeddingProviderResolver(
+        provider_factory=lambda *_: next(results),
+        profiles={FAKE_PROFILE.profile_id: FAKE_PROFILE},
+    )
+    with pytest.raises(ProviderUnavailableError) as exc:
+        resolver.resolve(_descriptor())
+    assert exc.value.reason == PROVIDER_IDENTITY_MISMATCH
+    assert resolver.resolve(_descriptor()).profile == FAKE_PROFILE

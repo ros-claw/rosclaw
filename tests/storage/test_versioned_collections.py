@@ -241,3 +241,13 @@ def test_describe_never_labels_active_collection_as_requested_other_profile(mgr,
     assert desc["embedding"]["dimension"] == FAKE_PROFILE.dimension
     assert desc["requested_provider_profile_id"] == other_profile.profile_id
     assert desc["provider_matches_active"] is False
+
+
+def test_rollback_does_not_overwrite_a_concurrent_activation(mgr):
+    for _ in range(2):
+        mgr.build("mem_v", RECORDS)
+        mgr.activate("mem_v", analyzer="ngram")
+    newer = mgr.build("mem_v", RECORDS)
+    with pytest.raises(RuntimeError, match="pointer changed"):
+        mgr.rollback("mem_v", catch_up=lambda _: mgr.activate("mem_v", analyzer="ngram"))
+    assert mgr.active("mem_v")["physical_collection"] == newer["physical_collection"]

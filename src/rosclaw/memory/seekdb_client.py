@@ -1749,14 +1749,12 @@ class SeekDBSQLStore(StructuredStore):
         if table in {"daemon_receipt_facts", "practice_recording_facts"}:
             raise ValueError(f"{table} are immutable")
         self._validate_table_and_columns(table)
-        with self._connection as conn:
-            with conn.cursor() as cursor:
-                cursor.execute(
-                    f"DELETE FROM {self._quoted(table)} WHERE {self._quoted('id')} = %s",
-                    (record_id,),
-                )
-                deleted = cursor.rowcount > 0
-            conn.commit()
+        with self._row_write() as conn, conn.cursor() as cursor:
+            cursor.execute(
+                f"DELETE FROM {self._quoted(table)} WHERE {self._quoted('id')} = %s",
+                (record_id,),
+            )
+            deleted = cursor.rowcount > 0
         return deleted
 
     def delete_where(self, table: str, filters: dict) -> int:
@@ -1766,11 +1764,9 @@ class SeekDBSQLStore(StructuredStore):
             raise ValueError(f"{table} are immutable")
         where, params = self._where(table, filters)
         sql = f"DELETE FROM {self._quoted(table)}{where}"
-        with self._connection as conn:
-            with conn.cursor() as cursor:
-                cursor.execute(sql, params)
-                deleted = cursor.rowcount
-            conn.commit()
+        with self._row_write() as conn, conn.cursor() as cursor:
+            cursor.execute(sql, params)
+            deleted = cursor.rowcount
         return int(deleted)
 
 

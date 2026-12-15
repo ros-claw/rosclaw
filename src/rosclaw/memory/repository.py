@@ -238,6 +238,21 @@ class MemoryRepository:
         self._project(new_item.to_record())
         return new_item.memory_id
 
+    def forget(self, memory_id: str) -> tuple[bool, bool]:
+        """Delete owned records together, then report deletion and verified index removal."""
+        with self._transaction():
+            if not self._client.delete(ITEMS_TABLE, memory_id):
+                return False, False
+            for table in (EVIDENCE_TABLE, "memory_applicability"):
+                self._client.delete_where(table, {"memory_id": memory_id})
+        if self._projection is None:
+            return True, False
+        try:
+            return True, bool(self._projection.project_delete(memory_id))
+        except Exception as exc:
+            logger.warning("Memory %s deleted, index removal unconfirmed: %s", memory_id, exc)
+            return True, False
+
     def mark_status(self, memory_id: str, status: str) -> bool:
         updated = bool(
             self._client.update(
@@ -289,6 +304,26 @@ class MemoryRepository:
     # ------------------------------------------------------------------
     # Read path
     # ------------------------------------------------------------------
+
+    def active_records(self, *, limit: int, allow_empty: bool = True) -> dict[str, dict]:
+        """Return the exact persisted rows, without synthesizing missing dates or defaults."""
+        filters = {"status": MemoryStatus.ACTIVE.value}
+        count = self.count(filters)
+        if count > limit or not (allow_empty or count):
+            raise ValueError(f"Refusing to publish empty or oversized memory index ({count} records)")
+        rows = self._client.query(ITEMS_TABLE, filters, limit=count + 1)
+        records = {str(row["id"]): row for row in rows if row.get("id")}
+        if len(records) != count or len(rows) != count:
+            raise RuntimeError("Incomplete memory snapshot, refusing projection sync")
+        return records
+
+    def records_by_id(self, ids: list[str]) -> dict[str, dict]:
+        if hasattr(self._client, "read_memory_items"):
+            return self._client.read_memory_items(ids)
+        return {
+            key: row for key in ids
+            for row in self._client.query(ITEMS_TABLE, {"id": key}, limit=1)
+        }
 
     def get(self, memory_id: str) -> MemoryItem | None:
         rows = self._client.query(ITEMS_TABLE, filters={"id": memory_id}, limit=1)

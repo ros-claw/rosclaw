@@ -255,3 +255,29 @@ def test_open_stack_honors_yaml_seekdb_backend(
         assert facade._native_store is client
     finally:
         _close(client)
+
+
+def test_index_maintenance_returns_structured_failure_on_drift(monkeypatch, capsys):
+    from unittest.mock import Mock
+
+    from rosclaw.memory import cli
+    from rosclaw.memory.runtime_retrieval import ActiveCollectionResolver
+
+    client = Mock()
+    monkeypatch.setattr(cli, "_open_stack", lambda _: (client, Mock(), {}))
+    monkeypatch.setattr(cli, "retrieval_store", lambda _: None)
+    assert cli.cmd_memory_v2_index_rebuild(argparse.Namespace()) == 2
+    assert json.loads(capsys.readouterr().out)["rebuilt"] is False
+    monkeypatch.setattr(cli, "retrieval_store", lambda _: Mock())
+    monkeypatch.setattr(ActiveCollectionResolver, "resolve", lambda *_: Mock())
+    monkeypatch.setattr("rosclaw.embedding.registry.get_provider", lambda _: Mock())
+    failure = Mock(side_effect=RuntimeError("source changed"))
+    monkeypatch.setattr("rosclaw.storage.versioned_projection.catch_up_collection", failure)
+    monkeypatch.setattr("rosclaw.storage.versioned_collections.rebuild_memory_index", failure)
+    for command, field in (
+        (cli.cmd_memory_v2_index_rebuild, "rebuilt"),
+        (cli.cmd_memory_v2_index_sync, "ok"),
+    ):
+        assert command(argparse.Namespace()) == 2
+        assert json.loads(capsys.readouterr().out) == {field: False, "error": "source changed"}
+    assert client.disconnect.call_count == 3

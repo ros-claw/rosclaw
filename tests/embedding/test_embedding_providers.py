@@ -229,3 +229,12 @@ def test_index_describe_rejects_non_native_backend_without_loading_model(tmp_pat
     output = json.loads(capsys.readouterr().out)
     assert output["ok"] is False
     assert output["backend"] == "InMemoryStructuredStore"
+
+
+def test_embedding_cache_does_not_mix_vector_or_tokenization_settings():
+    from dataclasses import replace
+
+    cache = EmbeddingCache()
+    cache.put(FAKE_PROFILE, "document", "text", [0.1] * FAKE_PROFILE.dimension)
+    for change in ({"normalize": False}, {"distance": "l2"}, {"max_tokens": 1}):
+        assert cache.get(replace(FAKE_PROFILE, **change), "document", "text") is None

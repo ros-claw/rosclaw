@@ -53,6 +53,10 @@ def physical_name(
     return f"{base}__g{generation}" if generation else base
 
 
+def index_document(record: dict[str, Any]) -> str:
+    return str(record.get("document") or record.get("title") or record["id"])
+
+
 def corpus_hash(records: list[dict[str, Any]]) -> str:
     digest = hashlib.sha256()
     for record in sorted(records, key=lambda r: str(r.get("id"))):
@@ -129,7 +133,10 @@ class VersionedCollectionManager:
             filters={"logical_name": logical_name},
             limit=_REGISTRY_LIMIT,
         )
-        builds = [row for row in rows if row.get("row_kind") != _POINTER_KIND]
+        builds = [
+            row for row in rows
+            if row.get("physical_collection") and row.get("row_kind", "build") == "build"
+        ]
         return sorted(
             builds,
             key=lambda row: (float(row.get("created_at") or 0.0), str(row.get("id") or "")),
@@ -153,14 +160,14 @@ class VersionedCollectionManager:
     ) -> dict[str, Any] | None:
         if not physical_collection:
             return None
-        return next(
-            (
-                row
-                for row in self._rows(logical_name)
-                if row.get("physical_collection") == physical_collection
-            ),
-            None,
+        rows = self._store.query(
+            REGISTRY_TABLE,
+            filters={"logical_name": logical_name, "physical_collection": physical_collection},
+            limit=2,
         )
+        if len(rows) > 1:
+            raise RuntimeError(f"Ambiguous build records for {physical_collection}")
+        return rows[0] if rows and rows[0].get("row_kind", "build") == "build" else None
 
     def registry(self, logical_name: str) -> list[dict[str, Any]]:
         pointer = self._pointer(logical_name)
@@ -256,6 +263,8 @@ class VersionedCollectionManager:
     ) -> dict[str, Any]:
         """Create the physical collection and backfill it with manual
         embeddings.  Records need ``id`` plus text fields (title/document)."""
+        if batch_size < 1:
+            raise ValueError("batch_size must be positive")
         if not records:
             raise ValueError("refusing to build an empty versioned collection")
         profile = self._require_provider().profile
@@ -313,7 +322,7 @@ class VersionedCollectionManager:
             for start in range(0, len(records), batch_size):
                 batch = records[start : start + batch_size]
                 ids = [str(r["id"]) for r in batch]
-                documents = [str(r.get("document") or r.get("title") or r["id"]) for r in batch]
+                documents = [index_document(r) for r in batch]
                 embeddings = self._provider.encode_documents(documents)
                 metadatas = [self._store._metadata(r) for r in batch]
                 collection.upsert(
@@ -381,14 +390,7 @@ class VersionedCollectionManager:
         actual = self._store.count(name)
         actual_dimension = self._store.embedding_info(name).get("dimension")
         expected_dimension = int(row.get("dimension") or 0)
-        provider_matches = (
-            (
-                row.get("embedding_profile_id") == profile.profile_id
-                and expected_dimension == profile.dimension
-            )
-            if profile is not None
-            else None
-        )
+        provider_matches = profile.matches_index(row) if profile is not None else None
         ok = (
             actual == int(row.get("record_count") or 0)
             and actual_dimension == expected_dimension
@@ -590,6 +592,8 @@ class VersionedCollectionManager:
         verification = self._verify_row(target, require_provider_match=False)
         if not verification["ok"]:
             raise RuntimeError(f"refusing to roll back to unverified build: {verification}")
+        if self._pointer(logical_name) != pointer:
+            raise RuntimeError("ACTIVE pointer changed during rollback")
         now = time.time()
         self._register(
             {
@@ -677,26 +681,21 @@ def rebuild_memory_index(source: Any, native: Any, *, limit: int = 100_000) -> d
     """Rebuild a verified ACTIVE projection, keeping the selected profile and analyzer."""
     from rosclaw.embedding.profile import MINILM_384
     from rosclaw.embedding.registry import get_provider
+    from rosclaw.memory.repository import MemoryRepository
 
     logical = "memory_items"
     current = VersionedCollectionManager(native).active(logical)
     profile = current["embedding_profile_id"] if current else MINILM_384.profile_id
     analyzer = current["analyzer"] if current else "ngram"
     manager = VersionedCollectionManager(native, get_provider(profile))
-    filters = {"status": "active"}
-    count = source.count(logical, filters)
-    if not 0 < count <= limit:
-        raise ValueError(f"Refusing to publish empty or oversized memory index ({count} records)")
-    rows = source.query(logical, filters, limit=count)
-    if len({row["id"] for row in rows}) != count or len(rows) != count:
-        raise RuntimeError("Incomplete memory snapshot, keeping existing ACTIVE index")
-    built = manager.build(logical, rows, analyzer=analyzer)
-    latest = source.query(logical, filters, limit=count + 1)
-    if (
-        len(latest) != count or {r["id"]: r for r in rows} != {r["id"]: r for r in latest}
-        or manager.active(logical) != current
-    ):
+    repo = MemoryRepository(source)
+    rows = repo.active_records(limit=limit, allow_empty=False)
+    built = manager.build(logical, list(rows.values()), analyzer=analyzer)
+    try:
+        if repo.active_records(limit=limit) != rows or manager.active(logical) != current:
+            raise RuntimeError("Memory source or ACTIVE pointer changed during rebuild")
+    except Exception:
         manager._mark_build_status(built, FAILED, None)
-        raise RuntimeError("Memory source or ACTIVE pointer changed during rebuild")
+        raise
     active = manager.activate(logical, analyzer=analyzer, expected_build=built["physical_collection"])
     return active

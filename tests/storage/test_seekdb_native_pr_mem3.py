@@ -125,8 +125,11 @@ def test_order_by_raises(store):
 
 
 def test_count_and_delete_where_paginate(store):
-    for i in range(2300):
-        store.insert("bulk", {"id": f"r{i:04d}", "grp": "x" if i % 2 else "y"})
+    rows = [{"id": f"r{i:04d}", "grp": "x" if i % 2 else "y"} for i in range(2300)]
+    for offset in range(0, len(rows), 256):
+        batch = rows[offset : offset + 256]
+        assert store.insert_many("bulk", batch) == len(batch)
+    assert store.count("bulk") == len(rows)
     assert store.count("bulk", {"grp": "x"}) == 1150
     deleted = store.delete_where("bulk", {"grp": "x"})
     assert deleted == 1150

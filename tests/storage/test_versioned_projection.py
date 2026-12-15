@@ -110,8 +110,8 @@ def test_active_projection_incremental_sync(store) -> None:
     assert "mem_b2" in ids
     assert store.count(physical) == 2
 
-    # Delete sync.
-    ActiveProjection(store, _resolver()).project_delete("mem_b2")
+    # Delete sync follows the committed source mutation.
+    assert repo.forget("mem_b2") == (True, True)
     assert store.count(physical) == 1
 
     watermark = read_watermark(store, "memory_items")
@@ -127,6 +127,7 @@ def test_projection_without_active_records_watermark(store) -> None:
     assert watermark is not None
     assert int(watermark["failed_count"]) == 1
     assert "no_active" in (watermark.get("note") or "")
+    assert VersionedCollectionManager(store).registry("memory_items") == []
 
 
 def test_runtime_uses_the_active_projection_for_native_memory(store, tmp_path) -> None:
@@ -409,3 +410,131 @@ def test_sql_projection_notifies_by_id_and_distinguishes_concurrent_revisions() 
         assert [event.payload for event in notifications] == [{"id": "mem_a"}] * 2
     finally:
         outbox.close()
+
+
+@pytest.mark.parametrize("damage", ["document", "evidence", "scope"])
+def test_sync_verifies_actual_text_and_all_metadata(store, damage):
+    record = _item("mem_a", "alpha").to_record()
+    physical = _build_and_activate(store, [record])
+    collection = store._client.get_collection(physical)
+    provider = FakeProvider(FAKE_PROFILE)
+    text = "stale text" if damage == "document" else record["document"]
+    metadata = dict(record)
+    if damage == "evidence":
+        metadata["evidence_refs"] = '["unrelated"]'
+    if damage == "scope":
+        metadata["joint_name"] = "other"
+    collection.upsert(
+        ids=["mem_a"], documents=[text], metadatas=[metadata],
+        embeddings=provider.encode_documents([text]),
+    )
+    repo = MemoryRepository(store)
+    report = catch_up_collection(store, repo, "memory_items", physical, provider)
+    assert report["upserted_stale"] == 1
+    result = collection.get(ids=["mem_a"], include=["documents", "metadatas"])
+    assert result["documents"] == [record["document"]]
+    assert result["metadatas"] == store.query("memory_items")
+    assert not catch_up_collection(store, repo, "memory_items", physical, provider)["upserted_stale"]
+
+
+def test_rollback_aborts_on_same_count_source_change_during_encoding(store):
+    record = _item("mem_a", "alpha").to_record()
+    old = _build_and_activate(store, [record])
+    current = _build_and_activate(store, [record])
+    store.insert("memory_items", {**record, "document": "edit"})
+    repo = MemoryRepository(store)
+
+    class RacingProvider(FakeProvider):
+        def encode_documents(self, texts):
+            store.insert("memory_items", {**record, "document": "newest"})
+            return super().encode_documents(texts)
+
+    provider = RacingProvider(FAKE_PROFILE)
+    manager = VersionedCollectionManager(store)
+    with pytest.raises(RuntimeError, match="source changed"):
+        manager.rollback("memory_items", catch_up=lambda target: catch_up_collection(
+            store, repo, "memory_items", target["physical_collection"], provider
+        ))
+    assert manager.active("memory_items")["physical_collection"] == current
+    assert read_watermark(store, "memory_items") is None
+    assert store.query(old)[0]["document"] == record["document"]
+
+
+def test_sync_rechecks_source_after_refresh_even_without_writes(store, monkeypatch):
+    record = _item("mem_a", "alpha").to_record()
+    physical = _build_and_activate(store, [record])
+    refresh = store.refresh_index
+
+    def revoke(name):
+        refresh(name)
+        store.update("memory_items", "mem_a", {"status": "superseded"})
+
+    monkeypatch.setattr(store, "refresh_index", revoke)
+    with pytest.raises(RuntimeError, match="source changed"):
+        catch_up_collection(store, MemoryRepository(store), "memory_items", physical,
+                            FakeProvider(FAKE_PROFILE))
+    assert read_watermark(store, "memory_items") is None
+
+
+def test_sync_rejects_incompatible_revision_before_deleting(store):
+    from dataclasses import replace
+
+    physical = _build_and_activate(store, [_item("mem_a", "alpha").to_record()])
+    store.delete("memory_items", "mem_a")
+    wrong = FakeProvider(replace(FAKE_PROFILE, model_revision="another"))
+    with pytest.raises(RuntimeError, match="profile"):
+        catch_up_collection(store, MemoryRepository(store), "memory_items", physical, wrong)
+    assert store.count(physical) == 1
+    assert read_watermark(store, "memory_items") is None
+
+
+def test_direct_delete_cannot_erase_recreated_source_or_confirm_missing_index(store):
+    projection = ActiveProjection(store, _resolver())
+    assert projection.project_delete("absent") is False
+    record = _item("mem_a", "recreated").to_record()
+    physical = _build_and_activate(store, [record])
+    assert projection.project_delete("mem_a") is False
+    assert store.count(physical) == 1
+    assert store.delete("memory_items", "mem_a")
+    assert projection.project_delete("mem_a") is True
+    assert not store.count(physical)
+
+
+def test_incremental_delivery_retries_on_generation_change(store, monkeypatch):
+    record = _item("mem_a", "alpha").to_record()
+    _build_and_activate(store, [record])
+    mgr = VersionedCollectionManager(store, FakeProvider(FAKE_PROFILE))
+    next_build = mgr.build("memory_items", [record])
+    updated = {**record, "document": "revised"}
+    store.insert("memory_items", updated)
+    refresh = store.refresh_index
+
+    def activate_once(name):
+        refresh(name)
+        monkeypatch.setattr(store, "refresh_index", refresh)
+        mgr.activate("memory_items", analyzer="ngram")
+
+    monkeypatch.setattr(store, "refresh_index", activate_once)
+    committer = ActiveProjectionCommitter(store, _resolver())
+    committer.save_to_seekdb(updated)
+    assert store.query(next_build["physical_collection"])[0]["document"] == "revised"
+
+
+def test_seekdb_json_roundtrip_allows_one_float_step_but_not_changed_metadata():
+    import math
+
+    from rosclaw.storage.versioned_projection import _same_index_row
+
+    stamp = 1797342722.0419757
+    adjacent = math.nextafter(stamp, 0.0)
+    meta = {"updated_at": stamp, "evidence_refs": '["evt"]'}
+    assert _same_index_row(("text", meta), ("text", {**meta, "updated_at": adjacent}))
+    for bad in (
+        {**meta, "updated_at": math.nextafter(adjacent, 0.0)},
+        {**meta, "updated_at": str(stamp)},
+        {**meta, "evidence_refs": "[]"},
+        {**meta, "extra": None},
+        {"updated_at": stamp},
+    ):
+        assert not _same_index_row(("text", meta), ("text", bad))
+    assert not _same_index_row(("text", meta), ("other", meta))

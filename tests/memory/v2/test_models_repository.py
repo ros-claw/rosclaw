@@ -235,3 +235,27 @@ def test_evidence_id_cannot_be_reassigned_and_old_row_survives(repo):
     assert repo.get(other.memory_id) is None
     assert repo.trace(first.memory_id)["evidence_count"] == 1
     assert repo.evidence_for(first.memory_id)[0].evidence_id == evidence.evidence_id
+
+
+def test_forget_cleans_all_dependencies_and_preserves_unrelated_memory(repo):
+    key = repo.store(_item("failure"))
+    other = repo.store(_item("episodic"))
+    for n in range(1001):
+        repo._client.insert("memory_evidence", {"id": str(n), "memory_id": key})
+    repo._client.insert("memory_applicability", {"id": "a", "memory_id": key})
+    assert repo.forget(key) == (True, False)
+    assert repo.get(key) is None
+    assert repo._client.count("memory_evidence", {"memory_id": key}) == 0
+    assert repo._client.count("memory_applicability") == 0
+    assert repo.trace(other)["traceable"]
+
+
+def test_forget_reports_index_failure_after_committed_delete(repo):
+    from unittest.mock import Mock
+
+    key = repo.store(_item("failure"))
+    repo._projection = Mock()
+    repo._projection.project_delete.side_effect = RuntimeError("engine offline")
+    assert repo.forget(key) == (True, False)
+    assert repo.get(key) is None
+    assert not repo.evidence_for(key)

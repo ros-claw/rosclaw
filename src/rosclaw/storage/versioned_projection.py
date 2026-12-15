@@ -44,6 +44,10 @@ from rosclaw.memory.runtime_retrieval.provider_resolver import (
 )
 from rosclaw.storage.outbox import _canonical_sha256
 from rosclaw.storage.seekdb_native import REGISTRY_TABLE
+from rosclaw.storage.versioned_collections import (
+    VersionedCollectionManager,
+    index_document,
+)
 
 logger = logging.getLogger("rosclaw.storage.versioned_projection")
 
@@ -145,6 +149,24 @@ def _memory_ids(payloads: list[dict[str, Any]]) -> set[str]:
     }
 
 
+def _same_index_row(expected: tuple[str, dict], actual: tuple[str, dict] | None) -> bool:
+    """SeekDB JSON can round a SQL timestamp to an adjacent IEEE-754 value."""
+    if not actual or expected[0] != actual[0] or expected[1].keys() != actual[1].keys():
+        return False
+    for key, value in expected[1].items():
+        other = actual[1][key]
+        if value == other:
+            continue
+        if (
+            key not in {"event_time", "created_at", "updated_at", "expires_at"}
+            or not isinstance(value, float) or not isinstance(other, float)
+            or not math.isfinite(value) or not math.isfinite(other)
+            or math.nextafter(value, other) != other
+        ):
+            return False
+    return True
+
+
 class ActiveProjectionCommitter:
     """Outbox committer that mirrors memory mutations into the ACTIVE collection.
 
@@ -169,54 +191,45 @@ class ActiveProjectionCommitter:
         self.save_to_seekdb_batch([payload])
 
     def save_to_seekdb_batch(self, payloads: list[dict[str, Any]]) -> None:
+        self.reconcile(payloads)
+
+    def reconcile(self, payloads: list[dict[str, Any]]) -> set[str]:
+        """Apply ID notifications and return IDs confirmed absent from the active index."""
         memory_ids = _memory_ids(payloads)
         invalid_count = sum(not (p.get("id") or p.get("memory_id")) for p in payloads)
-        try:
-            descriptor = ActiveCollectionResolver(self._store).resolve(self._logical_name)
-        except ActiveIndexUnavailableError as exc:
-            # Not a dead-letter: nothing to project into yet.  The watermark
-            # records the gap so catch-up can repair it after activation.
-            _write_watermark(
-                self._store,
-                self._logical_name,
-                last_memory_id=None,
-                last_event_time=None,
-                projected_delta=0,
-                failed_delta=len(payloads),
-                note=f"no_active:{exc.reason}",
-            )
-            return
-        client = getattr(self._store, "_client", None)
-        if client is None:
-            raise RuntimeError("native store is not connected")
-        collection = client.get_collection(descriptor.physical_collection)
-        source = self._source_store
-        if source is None:
-            source = self._store._collection(self._logical_name)
         ids = sorted(memory_ids)
-        if not ids:
-            _write_watermark(
-                self._store,
-                self._logical_name,
-                last_memory_id=None,
-                last_event_time=None,
-                projected_delta=0,
-                failed_delta=invalid_count,
-            )
-            return
-
+        resolver = ActiveCollectionResolver(self._store)
+        source = self._source_store if self._source_store is not None else self._store
         committed: set[str] = set()
         for _ in range(3):
+            try:
+                descriptor = resolver.resolve(self._logical_name)
+            except ActiveIndexUnavailableError as exc:
+                _write_watermark(
+                    self._store, self._logical_name, last_memory_id=None, last_event_time=None,
+                    projected_delta=0, failed_delta=len(payloads), note=f"no_active:{exc.reason}",
+                )
+                return set()
+            if not ids:
+                _write_watermark(
+                    self._store, self._logical_name, last_memory_id=None, last_event_time=None,
+                    projected_delta=0, failed_delta=invalid_count,
+                )
+                return set()
+            collection = self._store._client.get_collection(descriptor.physical_collection)
             canonical = self._source_records(source, ids)
             changed, deferred, note = self._apply(collection, descriptor, ids, canonical)
             committed.update(changed)
-            # An earlier attempt can have changed rows before refresh failed.
-            # Verify visibility even when this delivery has no rows to rewrite.
             self._store.refresh_index(descriptor.physical_collection)
-            if canonical == self._source_records(source, ids):
+            if canonical != self._source_records(source, ids):
+                continue
+            absent = memory_ids - canonical.keys()
+            if absent and collection.get(ids=sorted(absent), include=[])["ids"]:
+                continue
+            if descriptor == resolver.resolve(self._logical_name):
                 break
         else:
-            raise RuntimeError("canonical memory changed repeatedly during ACTIVE projection")
+            raise RuntimeError("Unstable source or ACTIVE generation during projection")
 
         cursor = max(
             (
@@ -235,20 +248,16 @@ class ActiveProjectionCommitter:
             failed_delta=invalid_count + len(deferred),
             note=note,
         )
+        return absent
 
     def _source_records(self, source: Any, ids: list[str]) -> dict[str, dict[str, Any]]:
-        if self._source_store is not None:
-            if self._logical_name == "memory_items" and hasattr(source, "read_memory_items"):
-                return source.read_memory_items(ids)
-            return {
-                memory_id: row
-                for memory_id in ids
-                for row in source.query(self._logical_name, {"id": memory_id}, limit=1)
-            }
-        result = source.get(ids=ids, include=["metadatas"])
+        if self._logical_name == "memory_items":
+            from rosclaw.memory.repository import MemoryRepository
+
+            return MemoryRepository(source).records_by_id(ids)
         return {
-            memory_id: {**(record or {}), "id": memory_id}
-            for memory_id, record in zip(result["ids"], result["metadatas"], strict=True)
+            key: row for key in ids
+            for row in source.query(self._logical_name, {"id": key}, limit=1)
         }
 
     def _apply(
@@ -269,7 +278,7 @@ class ActiveProjectionCommitter:
         upserts = {}
         for memory_id, record in canonical.items():
             if str(record.get("status") or "active") == "active":
-                document = str(record.get("document") or record.get("title") or memory_id)
+                document = index_document(record)
                 metadata = self._store._metadata(record)
                 upserts[memory_id] = (document, metadata)
 
@@ -277,7 +286,7 @@ class ActiveProjectionCommitter:
         if deleted:
             collection.delete(ids=sorted(deleted))
         changed = {
-            memory_id: row for memory_id, row in upserts.items() if row != current.get(memory_id)
+            memory_id: row for memory_id, row in upserts.items() if not _same_index_row(row, current.get(memory_id))
         }
         deferred: set[str] = set()
         note = None
@@ -343,35 +352,17 @@ class ActiveProjection:
             source_store=self._source_store,
         ).save_to_seekdb(item_record)
 
-    def project_delete(self, memory_id: str) -> None:
-        """Remove a memory from the ACTIVE collection (delete sync)."""
+    def project_delete(self, memory_id: str) -> bool:
+        """Reconcile a committed deletion. A queued notification is not confirmation."""
+        payload = {"id": memory_id, "status": "deleted", "updated_at": time.time()}
         if self._outbox is not None:
-            marker = time.time()
-            self._outbox.enqueue(
-                ACTIVE_PROJECTION_TARGET,
-                {"id": memory_id, "status": "deleted", "updated_at": marker},
-                idempotency_key=f"memory:{memory_id}:active_projection:{marker}",
-                entity_type="memory",
-                entity_id=str(memory_id),
-            )
-            return
-        try:
-            descriptor = ActiveCollectionResolver(self._store).resolve(self._logical_name)
-        except ActiveIndexUnavailableError:
-            return  # nothing to delete from
-        client = getattr(self._store, "_client", None)
-        if client is None:
-            return
-        client.get_collection(descriptor.physical_collection).delete(ids=[memory_id])
-        _write_watermark(
-            self._store,
-            self._logical_name,
-            last_memory_id=memory_id,
-            last_event_time=None,
-            projected_delta=1,
-            failed_delta=0,
-            note="delete",
+            self.project(payload)
+            return False
+        committer = ActiveProjectionCommitter(
+            self._store, self._resolver, logical_name=self._logical_name,
+            source_store=self._source_store,
         )
+        return memory_id in committer.reconcile([payload])
 
 
 # ---------------------------------------------------------------------------
@@ -379,41 +370,19 @@ class ActiveProjection:
 # ---------------------------------------------------------------------------
 
 
-def _collection_rows(store: Any, collection: str, *, page: int = 1000) -> dict[str, dict[str, Any]]:
-    """id → metadata for every row in a physical collection (paginated)."""
-    client = getattr(store, "_client", None)
-    if client is None:
-        raise RuntimeError("native store is not connected")
-    coll = client.get_collection(collection)
-    rows: dict[str, dict[str, Any]] = {}
-    offset = 0
+def _collection_rows(coll: Any, *, page: int = 1000) -> dict[str, tuple[str, dict]]:
+    """Read the actual full-text column alongside metadata, including scope and evidence."""
+    rows: dict[str, tuple[str, dict]] = {}
     while True:
-        result = coll.get(limit=page, offset=offset, include=["metadatas"])
-        ids = list((result or {}).get("ids") or [])
-        metadatas = list((result or {}).get("metadatas") or [])
-        if not ids:
+        result = coll.get(limit=page, offset=len(rows), include=["documents", "metadatas"])
+        if not result["ids"]:
             return rows
-        for record_id, metadata in zip(ids, metadatas, strict=True):
-            if str(record_id) in rows:
+        for key, text, metadata in zip(
+            result["ids"], result["documents"], result["metadatas"], strict=True
+        ):
+            if key in rows:
                 raise RuntimeError("Unstable collection pagination, refusing projection sync")
-            rows[str(record_id)] = dict(metadata or {})
-        offset += len(ids)
-
-
-def _matches_memory(item: Any, metadata: dict[str, Any]) -> bool:
-    """Check search text and filter scope even when a writer preserved the timestamp."""
-    try:
-        if not math.isclose(float(metadata["updated_at"]), item.updated_at, rel_tol=0, abs_tol=1e-6):
-            return False
-    except (KeyError, TypeError, ValueError):
-        return False
-    return all(
-        metadata.get(key) == getattr(item, key)
-        for key in (
-            "tenant_id", "project_id", "site_id", "robot_id", "body_id", "task_id",
-            "memory_type", "title", "document", "status", "content_hash",
-        )
-    )
+            rows[key] = (text, metadata)
 
 
 def catch_up_collection(
@@ -432,52 +401,65 @@ def catch_up_collection(
     then verifies count + dimension.  Returns a report; raises on verify
     failure so a pointer switch cannot proceed on a stale collection.
     """
+    if batch_size < 1:
+        raise ValueError("batch_size must be positive")
     started = time.time()
-    items = repository.query(limit=500_000)  # source of truth: active only
-    wanted = {item.memory_id: item for item in items}
-    if len(wanted) != len(items) or len(wanted) != repository.count({"status": "active"}):
-        raise RuntimeError("Incomplete memory snapshot, refusing destructive projection sync")
-    existing = _collection_rows(store, target_collection)
-
-    missing = [item for memory_id, item in wanted.items() if memory_id not in existing]
-    stale = [
-        item for key, item in wanted.items()
-        if key in existing and not _matches_memory(item, existing[key])
-    ]
-    extra = [memory_id for memory_id in existing if memory_id not in wanted]
-
+    manager = VersionedCollectionManager(store)
+    target = manager._row_by_collection(logical_name, target_collection)
     client = getattr(store, "_client", None)
-    if client is None:
-        raise RuntimeError("native store is not connected")
+    if client is None or not client.has_collection(target_collection):
+        raise RuntimeError("Missing physical collection for projection sync")
+    expected_dimension = provider.profile.dimension
+    if (
+        not target or not provider.profile.matches_index(target)
+        or store.embedding_info(target_collection).get("dimension") != expected_dimension
+    ):
+        raise RuntimeError("Incompatible embedding profile, refusing projection sync")
+    pointer = manager._pointer(logical_name)
+    wanted = repository.active_records(limit=500_000)
     coll = client.get_collection(target_collection)
+    existing = _collection_rows(coll)
+
+    def matches(key: str, indexed: dict) -> bool:
+        record = wanted[key]
+        return _same_index_row((index_document(record), store._metadata(record)), indexed[key])
+
+    missing = [key for key in wanted if key not in existing]
+    stale = [key for key in wanted if key in existing and not matches(key, existing)]
+    extra = [key for key in existing if key not in wanted]
+    del existing
 
     to_upsert = missing + stale
     for start in range(0, len(to_upsert), batch_size):
-        batch = to_upsert[start : start + batch_size]
-        records = [item.to_record() for item in batch]
-        documents = [str(r.get("document") or r.get("title") or r["id"]) for r in records]
+        ids = to_upsert[start : start + batch_size]
+        documents = [index_document(wanted[key]) for key in ids]
         embeddings = provider.encode_documents(documents)
+        if repository.records_by_id(ids) != {key: wanted[key] for key in ids}:
+            raise RuntimeError("Memory source changed during embedding")
         coll.upsert(
-            ids=[str(r["id"]) for r in records],
-            documents=documents,
-            embeddings=embeddings,
-            metadatas=[store._metadata(r) for r in records],
+            ids=ids, documents=documents, embeddings=embeddings,
+            metadatas=[store._metadata(wanted[key]) for key in ids],
         )
     for start in range(0, len(extra), batch_size):
-        coll.delete(ids=extra[start : start + batch_size])
-    refresh = getattr(store, "refresh_index", None)
-    if callable(refresh):
-        refresh(target_collection)
+        ids = extra[start : start + batch_size]
+        if any(row.get("status") == "active" for row in repository.records_by_id(ids).values()):
+            raise RuntimeError("Memory source changed before projection delete")
+        coll.delete(ids=ids)
+    store.refresh_index(target_collection)
 
     final_count = store.count(target_collection)
     dimension = store.embedding_info(target_collection).get("dimension")
-    expected_dimension = provider.profile.dimension
-    indexed = _collection_rows(store, target_collection)
+    indexed = _collection_rows(coll)
     verified = (
         final_count == len(wanted) and dimension == expected_dimension
         and indexed.keys() == wanted.keys()
-        and all(_matches_memory(item, indexed[key]) for key, item in wanted.items())
+        and all(matches(key, indexed) for key in wanted)
     )
+    del indexed
+    if repository.active_records(limit=500_000) != wanted:
+        raise RuntimeError("Memory source changed during projection sync")
+    if manager._pointer(logical_name) != pointer:
+        raise RuntimeError("ACTIVE pointer changed during projection sync")
     report = {
         "target_collection": target_collection,
         "source_active": len(wanted),
@@ -492,7 +474,7 @@ def catch_up_collection(
     }
     if not verified:
         raise RuntimeError(f"catch-up verification failed: {report}")
-    last_id = to_upsert[-1].memory_id if to_upsert else None
+    last_id = to_upsert[-1] if to_upsert else None
     _write_watermark(
         store,
         logical_name,
@@ -503,20 +485,3 @@ def catch_up_collection(
         note=f"catch_up:{target_collection}",
     )
     return report
-
-
-def descriptor_for_row(row: dict[str, Any], logical_name: str) -> ActiveIndexDescriptor:
-    """Build an index descriptor from a registry build row (e.g. the OLD
-    rollback target, whose profile may differ from the current ACTIVE)."""
-    return ActiveIndexDescriptor(
-        logical_name=logical_name,
-        physical_collection=str(row["physical_collection"]),
-        embedding_profile_id=str(row["embedding_profile_id"]),
-        model_id=str(row["model_id"]),
-        model_revision=str(row["model_revision"]),
-        dimension=int(row["dimension"]),
-        analyzer=str(row["analyzer"]),
-        normalize=bool(row.get("normalize", True)),
-        distance=str(row.get("distance") or "cosine"),
-        activated_at=float(row.get("activated_at") or 0.0),
-    )

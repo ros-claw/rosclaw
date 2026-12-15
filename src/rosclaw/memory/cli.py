@@ -307,29 +307,11 @@ def cmd_memory_v2_forget(args: argparse.Namespace) -> int:
     """Delete a memory and sync the vector index."""
     client, repo, _meta = _open_stack(args)
     try:
-        item = repo.get(args.memory_id)
-        if item is None:
-            _emit({"deleted": False, "reason": "not found"})
+        deleted, synced = repo.forget(args.memory_id)
+        if not deleted:
+            _emit({"deleted": False, "reason": "not found", "index_synced": False})
             return 1
-        client.delete("memory_items", args.memory_id)
-        for evidence in repo.evidence_for(args.memory_id):
-            client.delete("memory_evidence", evidence.evidence_id)
-        if isinstance(client, SeekDBSQLStore):
-            index_deleted = client.retrieval is not None
-            if index_deleted:
-                from rosclaw.storage.versioned_projection import ActiveProjection
-
-                ActiveProjection(client.retrieval, source_store=client).project_delete(args.memory_id)
-        elif isinstance(client, SeekDBRetrievalStore):
-            # The server-side embedder re-indexes on delete; nudge visibility.
-            client.refresh_index("memory_items")
-            from rosclaw.storage.versioned_projection import ActiveProjection
-
-            ActiveProjection(client).project_delete(args.memory_id)
-            index_deleted = True
-        else:
-            index_deleted = False
-        output = {"deleted": True, "memory_id": args.memory_id, "index_synced": index_deleted}
+        output = {"deleted": True, "memory_id": args.memory_id, "index_synced": synced}
     finally:
         _close(client)
     _emit(output, indent=2)
@@ -416,15 +398,18 @@ def cmd_memory_v2_index_describe(args: argparse.Namespace) -> int:
 
 
 def cmd_memory_v2_index_rebuild(args: argparse.Namespace) -> int:
-    client, repo, _meta = _open_stack(args)
+    from rosclaw.storage.versioned_collections import rebuild_memory_index
+
+    client, _, _meta = _open_stack(args)
     try:
         native = retrieval_store(client)
-        if native is not None:
-            from rosclaw.storage.versioned_collections import rebuild_memory_index
-
-            output = {"rebuilt": True, "index": rebuild_memory_index(client, native)}
-        else:
-            output = {"rebuilt": False, "mode": "unsupported", "backend": type(client).__name__}
+        if native is None:
+            _emit({"rebuilt": False, "mode": "unsupported", "backend": type(client).__name__})
+            return 2
+        output = {"rebuilt": True, "index": rebuild_memory_index(client, native)}
+    except (ValueError, RuntimeError) as exc:
+        _emit({"rebuilt": False, "error": str(exc)})
+        return 2
     finally:
         _close(client)
     _emit(output, indent=2, ensure_ascii=False, default=str)
@@ -456,7 +441,6 @@ def cmd_memory_v2_index_sync(args: argparse.Namespace) -> int:
     upserted; rows whose memory is no longer active are removed.
     """
     client, repo, _meta = _open_stack(args)
-    exit_code = 0
     try:
         native = retrieval_store(client)
         if native is None:
@@ -492,10 +476,13 @@ def cmd_memory_v2_index_sync(args: argparse.Namespace) -> int:
             provider,
         )
         output = {"ok": True, **report}
+    except (ValueError, RuntimeError) as exc:
+        _emit({"ok": False, "error": str(exc)})
+        return 2
     finally:
         _close(client)
     _emit(output, indent=2, ensure_ascii=False, default=str)
-    return exit_code
+    return 0
 
 
 def cmd_memory_v2_index_rollback(args: argparse.Namespace) -> int:
@@ -521,20 +508,14 @@ def cmd_memory_v2_index_rollback(args: argparse.Namespace) -> int:
             return 2
         from rosclaw.embedding.registry import get_provider
         from rosclaw.storage.versioned_collections import VersionedCollectionManager
-        from rosclaw.storage.versioned_projection import (
-            catch_up_collection,
-            descriptor_for_row,
-        )
+        from rosclaw.storage.versioned_projection import catch_up_collection
 
         logical = getattr(args, "logical", "memory_items")
 
         def _catch_up(target_row: dict) -> None:
-            descriptor = descriptor_for_row(target_row, logical)
-            provider = get_provider(descriptor.embedding_profile_id)
-            catch_up_collection(native, repo, logical, descriptor.physical_collection, provider)
+            provider = get_provider(target_row["embedding_profile_id"])
+            catch_up_collection(native, repo, logical, target_row["physical_collection"], provider)
 
-        # Provider for the post-switch verify: resolved after the pointer
-        # flip is known; the manager verifies with require_provider_match=False.
         mgr = VersionedCollectionManager(native, None)
         restored = mgr.rollback(logical, catch_up=_catch_up)
         output = {

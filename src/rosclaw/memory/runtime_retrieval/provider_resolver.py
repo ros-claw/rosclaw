@@ -72,18 +72,10 @@ class EmbeddingProviderResolver:
                 PROVIDER_PROFILE_UNKNOWN,
                 f"ACTIVE profile {profile_id!r} is not a known embedding profile",
             )
-        mismatches = []
-        if profile.model_id != descriptor.model_id:
-            mismatches.append(f"model_id {profile.model_id!r} != {descriptor.model_id!r}")
-        if profile.model_revision != descriptor.model_revision:
-            mismatches.append("model_revision differs")
-        if profile.dimension != descriptor.dimension:
-            mismatches.append(f"dimension {profile.dimension} != {descriptor.dimension}")
-        if mismatches:
+        if not profile.matches_index(vars(descriptor)):
             raise ProviderUnavailableError(
                 PROVIDER_IDENTITY_MISMATCH,
-                f"provider profile {profile_id!r} does not match ACTIVE descriptor: "
-                + "; ".join(mismatches),
+                f"provider profile {profile_id!r} does not match ACTIVE descriptor",
             )
         if profile_id not in self._providers:
             with self._lock:
@@ -94,10 +86,16 @@ class EmbeddingProviderResolver:
                     if self._device is not None:
                         kwargs["device"] = self._device
                     try:
-                        self._providers[profile_id] = self._factory(profile_id, **kwargs)
+                        provider = self._factory(profile_id, **kwargs)
                     except Exception as exc:  # noqa: BLE001
                         raise ProviderUnavailableError(
                             PROVIDER_CONSTRUCTION_FAILED,
                             f"could not construct provider for {profile_id!r}: {exc}",
                         ) from exc
+                    if provider.profile != profile:
+                        raise ProviderUnavailableError(
+                            PROVIDER_IDENTITY_MISMATCH,
+                            f"provider factory returned a different profile for {profile_id!r}",
+                        )
+                    self._providers[profile_id] = provider
         return self._providers[profile_id]

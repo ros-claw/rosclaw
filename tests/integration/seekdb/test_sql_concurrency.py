@@ -595,3 +595,68 @@ def test_practice_atomic_retry_and_concurrent_replay(store, tmp_path, monkeypatc
         path = layout.events_jsonl_path(pid)
         path.write_text(path.read_text().replace("over_contact", "other_contact"))
         assert not reconcile_practice(pid, str(tmp_path), remote_client=store)["passed"]
+
+
+def test_forget_rolls_back_all_memory_rows_before_projection(store, monkeypatch):
+    from unittest.mock import Mock
+
+    from rosclaw.memory.models import MemoryItem
+    from rosclaw.memory.repository import MemoryRepository
+
+    projection = Mock()
+    repo = MemoryRepository(store, projection=projection)
+    key = repo.store(MemoryItem("body", "sim", "test", "test", evidence_refs=["e1"]))
+    store.insert("memory_applicability", {"id": "env", "memory_id": key})
+    tables = ["memory_items", "memory_evidence", "memory_applicability"]
+    original = store.delete_where
+
+    def fail_after_delete(table, filters):
+        result = original(table, filters)
+        if table == "memory_applicability":
+            assert [store.count(t) for t in tables] == [1, 1, 1]
+            raise RuntimeError("interrupted")
+        return result
+
+    with monkeypatch.context() as ctx:
+        ctx.setattr(store, "delete_where", fail_after_delete)
+        with pytest.raises(RuntimeError, match="interrupted"):
+            repo.forget(key)
+    assert [store.count(t) for t in tables] == [1, 1, 1]
+    projection.project_delete.assert_not_called()
+    projection.project_delete.return_value = True
+    assert repo.forget(key) == (True, True)
+    assert [store.count(t) for t in tables] == [0, 0, 0]
+    assert repo.forget(key) == (False, False)
+    projection.project_delete.assert_called_once_with(key)
+
+
+def test_sql_index_sync_preserves_time_and_rechecks_evidence(store):
+    from rosclaw.memory.models import MemoryItem
+    from rosclaw.memory.repository import MemoryRepository
+    from rosclaw.storage.versioned_collections import VersionedCollectionManager
+    from rosclaw.storage.versioned_projection import catch_up_collection
+    from tests.embedding.test_embedding_providers import FAKE_PROFILE, FakeProvider
+
+    repo = MemoryRepository(store)
+    provider = FakeProvider(FAKE_PROFILE)
+    native = store.open_retrieval(provision=True)
+    manager = VersionedCollectionManager(native, provider)
+    item = MemoryItem("body", "sim", "test", "test", event_time=1797342722.0419757,
+                      evidence_refs=["first"])
+    try:
+        key = repo.store(item)
+        manager.build("memory_items", list(repo.active_records(limit=2).values()))
+        name = manager.activate("memory_items", analyzer="ngram")["physical_collection"]
+
+        def sync():
+            return catch_up_collection(native, repo, "memory_items", name, provider)
+
+        assert sync()["upserted_stale"] == 0
+        store.update("memory_items", key, {"evidence_refs": ["new"]})
+        assert sync()["upserted_stale"] == 1
+        assert sync()["upserted_stale"] == 0
+        assert MemoryRepository.with_index(store).forget(key) == (True, True)
+        assert sync()["final_count"] == 0
+    finally:
+        with store._connection as conn, conn.cursor() as cursor:
+            cursor.execute(f"DROP DATABASE `{store._database}_index`")

@@ -482,6 +482,14 @@ rosclaw practice query failures --robot-id rh56 --json
 rosclaw memory query --v2 "接触失败" --robot-id rh56
 ```
 
+用 `memory index status` 查看当前索引。若同步期间原始记忆发生变化，等写入稳定后重跑
+`memory index sync`。成功时返回 `verified: true`，数据未变时重复同步，新增、修复和删除数应全部为零。
+回滚前会用当前 SQL 记录核验并补齐上一版索引，保留该索引建成之后的记忆变更。
+
+`memory forget <memory_id>` 在同一笔 SQL 事务中删除记忆、关联证据和适用条件，保留原始录制与经验历史。
+请分开检查 `deleted` 和 `index_synced`。如果删除已提交，但当前索引尚未确认移除，等索引可用时执行
+`memory index sync`。旧版索引中仍可能留有副本。
+
 要让 Agent 检索已完成的录制，请使用录制的 episode ID。机器人和本体身份取自录制记录。
 
 ```bash

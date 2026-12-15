@@ -426,7 +426,10 @@ class SeekDBRetrievalStore(StructuredStore):
         import uuid
 
         ids = [str(row.get("id") or row.get("memory_id") or uuid.uuid4()) for row in records]
-        metadata = [self._metadata(row) for row in records]
+        metadata = [
+            self._metadata(row if row.get("id") else {**row, "id": key})
+            for key, row in zip(ids, records, strict=True)
+        ]
         # pyseekdb automatically embeds any supplied documents. The registry
         # must work offline, including during a missing-provider fallback.
         documents = None if table == REGISTRY_TABLE else [self._document_text(r) for r in records]
@@ -504,6 +507,15 @@ class SeekDBRetrievalStore(StructuredStore):
             record.setdefault("id", record_id)
             records.append(record)
         return records
+
+    def read_memory_items(self, ids: list[str]) -> dict[str, dict]:
+        if not ids:
+            return {}
+        result = self._collection("memory_items").get(ids=ids, include=["metadatas"])
+        return {
+            key: {**(row or {}), "id": key}
+            for key, row in zip(result["ids"], result["metadatas"], strict=True)
+        }
 
     def update(self, table: str, record_id: str, updates: dict) -> bool:
         collection = self._collection(table)
