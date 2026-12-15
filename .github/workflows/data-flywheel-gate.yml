@@ -52,6 +52,14 @@ jobs:
           print("Gate A OK")
           PY
 
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/pyseekdb/onnx_models/all-MiniLM-L6-v2/onnx
+          key: pyseekdb-minilm-${{ hashFiles('.github/fixtures/minilm.sha256') }}
+
+      - name: Verify pinned SeekDB embedding model
+        run: bash .github/fixtures/prepare-minilm.sh
+
       - name: Gate B — focused data-plane suites
         run: |
           pytest tests/storage tests/memory tests/practice tests/how \

@@ -77,7 +77,7 @@ def build_harness_plugins(
             env["ROSCLAW_DAEMON_SOCKET"] = str(daemon_socket.expanduser().absolute())
         if workspace is not None:
             env["ROSCLAW_HOME"] = str(workspace.expanduser().absolute())
-        server = {
+        server: dict[str, object] = {
             "type": "stdio",
             "command": executable,
             "args": args,
