@@ -77,11 +77,7 @@ class RetrievalHealthProbe:
             provider_status = {
                 "identity_known": True,
                 "profile_id": profile.profile_id,
-                "identity_matches_active": (
-                    profile.model_id == descriptor.model_id
-                    and profile.model_revision == descriptor.model_revision
-                    and profile.dimension == descriptor.dimension
-                ),
+                "identity_matches_active": profile.matches_index(vars(descriptor)),
             }
         if probe_provider:
             try:

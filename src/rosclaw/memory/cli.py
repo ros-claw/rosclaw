@@ -19,7 +19,7 @@ from rosclaw.memory.consolidate import MemoryConsolidator
 from rosclaw.memory.distill import distill_session_dir
 from rosclaw.memory.gate import MemoryWriteGate
 from rosclaw.memory.repository import MemoryRepository
-from rosclaw.memory.retrieval import MemoryQuery, MemoryRetriever, SafetyRetrievalPolicy
+from rosclaw.memory.retrieval import MemoryQuery
 from rosclaw.memory.runtime_retrieval import (
     MemoryRetrievalFacade,
     RetrievalHealthProbe,
@@ -56,30 +56,17 @@ def _build_facade(
     client: Any,
     *,
     with_reranker: bool = False,
-) -> tuple[MemoryRetrievalFacade | None, Any]:
-    """Build the runtime retrieval facade for the opened store (v4 §3.6).
-
-    Never attach a legacy SQLite file to a SeekDB query.
-    """
-    lexical = getattr(args, "no_vector", False)
-    native = None if lexical else retrieval_store(client)
-    source = client if lexical or isinstance(client, SeekDBSQLStore) else None
-    if native is None and source is None:
-        return None, lambda: None
+) -> MemoryRetrievalFacade:
+    """Keep SQL as the authoritative source when a projection is attached."""
+    native = None if getattr(args, "no_vector", False) else retrieval_store(client)
+    source = client if native is None or isinstance(client, SeekDBSQLStore) else None
     reranker = None
     if with_reranker:
         from rosclaw.embedding.reranker import Qwen3RerankerProvider
 
         reranker = Qwen3RerankerProvider()
 
-    return (
-        build_retrieval_facade(
-            native_store=native,
-            source_store=source,
-            reranker=reranker,
-        ),
-        lambda: None,
-    )
+    return build_retrieval_facade(native_store=native, source_store=source, reranker=reranker)
 
 
 def _facade_purpose(args: argparse.Namespace) -> RetrievalPurpose:
@@ -108,7 +95,11 @@ def cmd_memory_v2_status(args: argparse.Namespace) -> int:
             by_type = client.active_memory_counts(robot_id)
         else:
             by_type = {}
-            for row in client.query("memory_items", filters=scope, limit=10000):
+            count = repo.count(scope)
+            rows = client.query("memory_items", filters=scope, limit=count + 1)
+            if len(rows) != count:
+                raise RuntimeError("Incomplete memory snapshot")
+            for row in rows:
                 if row.get("status", "active") == "active":
                     memory_type = row.get("memory_type", "?")
                     by_type[memory_type] = by_type.get(memory_type, 0) + 1
@@ -141,13 +132,22 @@ def cmd_memory_v2_status(args: argparse.Namespace) -> int:
 
 
 def cmd_memory_v2_query(args: argparse.Namespace) -> int:
+    return _run_query(args)
+
+
+def cmd_memory_v2_explain(args: argparse.Namespace) -> int:
+    if not getattr(args, "memory_id", None):
+        print("memory explain --v2 requires --memory-id", file=sys.stderr)
+        return 2
+    return _run_query(args, target=args.memory_id)
+
+
+def _run_query(args: argparse.Namespace, *, target: str | None = None) -> int:
     client, repo, meta = _open_stack(args)
-    facade, facade_cleanup = _build_facade(
-        args, client, with_reranker=getattr(args, "reranker", False)
-    )
     try:
+        facade = _build_facade(args, client, with_reranker=getattr(args, "reranker", False))
         query = MemoryQuery(
-            text=args.query,
+            text=(getattr(args, "text", "") or "") if target else args.query,
             memory_types=getattr(args, "type", None) or [],
             tenant_id=getattr(args, "tenant_id", None),
             project_id=getattr(args, "project_id", None),
@@ -155,93 +155,34 @@ def cmd_memory_v2_query(args: argparse.Namespace) -> int:
             robot_id=getattr(args, "robot_id", None),
             body_id=getattr(args, "body_id", None),
             task_id=getattr(args, "task_id", None),
-            limit=args.limit,
+            limit=500 if target else args.limit,
+            safety_filter=getattr(args, "safety_filter", False),
         )
-        if facade is not None:
-            # PR-MEM-5 (v4 §3.6): the canonical query path — ACTIVE physical
-            # collection with the pinned provider, declared fallback chain.
-            response = facade.retrieve(query, purpose=_facade_purpose(args))
-            output = response.to_dict()
-            output["retrieval"] = {
-                "backend": meta["backend"],
-                "store": meta["store"],
-                "retrieval_mode": response.retrieval_mode,
-                "physical_collection": response.physical_collection,
-                "embedding_profile_id": response.embedding_profile_id,
-                "fallback": response.fallback,
-                "fallback_reason": response.fallback_reason,
-                "score_semantics": response.score_semantics,
-            }
-            if getattr(args, "safety_filter", False):
-                output["safety_filter"] = (
-                    "applied upstream: purpose policy + exact-entity validation "
-                    "in the retrieval facade"
-                )
+        response = facade.retrieve(query, purpose=_facade_purpose(args))
+        if target:
+            hit = next((c for c in response.candidates if c.memory_id == target), None)
+            output = {"memory_id": target, "found": False, "reason": "not in result set"}
+            if hit and hit.item:
+                output = hit.to_dict()
+                output["trace"] = repo.trace(target, expected=hit.item, query=query)
         else:
-            retriever = MemoryRetriever(repo)
-            results = retriever.retrieve(query)
-            if getattr(args, "safety_filter", False):
-                results = SafetyRetrievalPolicy().filter(results, query)
-            output = {
-                "retrieval": meta,
-                "results": [r.to_dict() for r in results],
-            }
+            output = response.to_dict()
+        if query.safety_filter:
+            output["safety_filter"] = "applied before ranking"
+        output["retrieval"] = {
+            "backend": meta["backend"],
+            "store": meta["store"],
+            "retrieval_mode": response.retrieval_mode,
+            "physical_collection": response.physical_collection,
+            "embedding_profile_id": response.embedding_profile_id,
+            "fallback": response.fallback,
+            "fallback_reason": response.fallback_reason,
+            "score_semantics": response.score_semantics,
+        }
     finally:
-        facade_cleanup()
         _close(client)
     _emit(output, indent=2, ensure_ascii=False)
     return 0
-
-
-def cmd_memory_v2_explain(args: argparse.Namespace) -> int:
-    if not getattr(args, "memory_id", None):
-        print("memory explain --v2 requires --memory-id", file=sys.stderr)
-        return 2
-    client, repo, meta = _open_stack(args)
-    facade, facade_cleanup = _build_facade(
-        args, client, with_reranker=getattr(args, "reranker", False)
-    )
-    try:
-        query = MemoryQuery(
-            text=getattr(args, "text", "") or "",
-            tenant_id=getattr(args, "tenant_id", None),
-            project_id=getattr(args, "project_id", None),
-            site_id=getattr(args, "site_id", None),
-            robot_id=getattr(args, "robot_id", None),
-        )
-        if facade is not None:
-            # PR-MEM-5 (v4 §3.6): explain reports the ACTIVE truth — which
-            # physical collection and provider served (or would serve) the
-            # query, and where the memory ranks inside that path.
-            response = facade.retrieve(
-                MemoryQuery(**{**vars(query), "limit": 500}),
-                purpose=_facade_purpose(args),
-            )
-            output = next(
-                (c.to_dict() for c in response.candidates if c.memory_id == args.memory_id),
-                {"memory_id": args.memory_id, "found": False, "reason": "not in result set"},
-            )
-            output["trace"] = repo.trace(args.memory_id)
-            output["retrieval"] = {
-                "backend": meta["backend"],
-                "store": meta["store"],
-                "retrieval_mode": response.retrieval_mode,
-                "physical_collection": response.physical_collection,
-                "embedding_profile_id": response.embedding_profile_id,
-                "fallback": response.fallback,
-                "fallback_reason": response.fallback_reason,
-                "score_semantics": response.score_semantics,
-            }
-        else:
-            retriever = MemoryRetriever(repo)
-            output = retriever.explain(args.memory_id, query)
-            output["trace"] = repo.trace(args.memory_id)
-            output["retrieval"] = meta
-    finally:
-        facade_cleanup()
-        _close(client)
-    _emit(output, indent=2, ensure_ascii=False)
-    return 0 if output.get("found", True) else 1
 
 
 def cmd_memory_v2_active(args: argparse.Namespace) -> int:
@@ -252,7 +193,6 @@ def cmd_memory_v2_active(args: argparse.Namespace) -> int:
     (the printed fallback chain states what queries would do instead).
     """
     client, _, _meta = _open_stack(args)
-    facade, facade_cleanup = _build_facade(args, client)
     exit_code = 0
     try:
         native = retrieval_store(client)
@@ -260,7 +200,6 @@ def cmd_memory_v2_active(args: argparse.Namespace) -> int:
         probe = RetrievalHealthProbe(
             native_store=native,
             source_store=source,
-            provider_resolver=getattr(facade, "_provider_resolver", None) if facade else None,
             logical_name=getattr(args, "logical", "memory_items"),
         )
         output = probe.probe(probe_provider=getattr(args, "probe_provider", False))
@@ -268,7 +207,6 @@ def cmd_memory_v2_active(args: argparse.Namespace) -> int:
         if not active.get("ok"):
             exit_code = 2
     finally:
-        facade_cleanup()
         _close(client)
     _emit(output, indent=2, ensure_ascii=False, default=str)
     return exit_code
@@ -278,14 +216,7 @@ def cmd_memory_v2_verify(args: argparse.Namespace) -> int:
     """Verify every active memory is traceable to evidence."""
     client, repo, _meta = _open_stack(args)
     try:
-        items = repo.query(limit=10000)
-        untraceable = [i.memory_id for i in items if not repo.trace(i.memory_id)["traceable"]]
-        result = {
-            "checked": len(items),
-            "untraceable": len(untraceable),
-            "untraceable_ids": untraceable[:20],
-            "passed": not untraceable,
-        }
+        result = repo.verify_evidence()
     finally:
         _close(client)
     _emit(result, indent=2, ensure_ascii=False)
@@ -678,6 +609,8 @@ def extend_legacy_memory_parsers(
     explain_parser.add_argument("--project-id", default=None)
     explain_parser.add_argument("--site-id", default=None)
     explain_parser.add_argument("--robot-id", default=None)
+    explain_parser.add_argument("--body-id", default=None)
+    explain_parser.add_argument("--safety-filter", action="store_true")
     explain_parser.add_argument("--no-vector", action="store_true")
     explain_parser.add_argument(
         "--purpose",

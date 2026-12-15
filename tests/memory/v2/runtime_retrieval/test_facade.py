@@ -451,3 +451,46 @@ def test_repeat_sdk_query_rechecks_authoritative_scope() -> None:
     facade._response = _stub_facade_response([])
     assert memory.find_similar_experiences("failure") == []
     assert len(facade.calls) == 2
+
+
+def test_retry_reuses_embedding_and_zero_limit_skips_search():
+    provider = FakeProvider(FAKE_PROFILE)
+    store = FakeNativeStore(
+        collections={PHYSICAL: [_failure_row("right", "rh56_right_01", "middle")]},
+        registry_rows=_pointer_and_build_rows(physical=PHYSICAL),
+    )
+    facade = build_retrieval_facade(native_store=store, provider_resolver=_resolver(provider))
+    text = "左手 middle joint_not_reached"
+    result = facade.retrieve(MemoryQuery(text=text))
+    assert result.candidates[0].cross_body_reference
+    assert provider.calls == [("query", [text])]
+    empty = facade.retrieve(MemoryQuery(text=text, limit=0))
+    assert not empty.candidates and not empty.attempts
+    assert provider.calls == [("query", [text])]
+
+
+def test_source_candidates_skip_serialization_and_per_hit_explanations(monkeypatch):
+    from rosclaw.memory import retrieval
+
+    source = InMemoryStructuredStore()
+    source.connect()
+    for index in range(10):
+        source.insert("memory_items", _failure_row(str(index), "rh56_left_01", "middle"))
+    calls = []
+    extract = retrieval.extract_exact_terms
+
+    def once(text):
+        calls.append(text)
+        return extract(text)
+
+    def unexpected(*args):
+        raise AssertionError("unexpected serialization or explanation")
+
+    monkeypatch.setattr(retrieval, "extract_exact_terms", once)
+    monkeypatch.setattr(MemoryItem, "to_record", unexpected)
+    monkeypatch.setattr(retrieval.MemoryRetriever, "_explain", unexpected)
+    text = "左手 middle joint_not_reached"
+    response = build_retrieval_facade(source_store=source).retrieve(MemoryQuery(text=text))
+    assert len(response.candidates) == 10
+    assert all(c.exact_entity_match for c in response.candidates)
+    assert calls == [text]

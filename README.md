@@ -584,6 +584,18 @@ rosclaw practice query failures --robot-id rh56 --json
 rosclaw memory query --v2 "contact failure" --robot-id rh56
 ```
 
+Run `rosclaw memory verify` to check **all active memories in the configured
+database** against their evidence links. A gap returns exit code 1, the full
+count and up to 20 example IDs. The check covers links only. It does not
+open the referenced recordings or validate their contents.
+
+Use `--safety-filter` on `memory query --v2` and `memory explain --v2` to
+require evidence references for failures and interventions. With SeekDB SQL
+the record also needs a linked evidence row. Repeat the same query text
+and scope when explaining a hit. An ID outside the result set returns
+`found: false` without a trace. Lexical fallback ranks up to 1,000 recent
+candidates after SQL filtering. Retrieval never grants permission to act.
+
 Use `memory index status` to inspect the active index. After concurrent edits,
 run `memory index sync` again once writes settle. A successful sync reports
 `verified: true`. A repeat with unchanged records should report zero missing,

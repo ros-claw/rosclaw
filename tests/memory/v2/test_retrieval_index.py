@@ -204,3 +204,25 @@ def test_retrieval_tie_break_prefers_more_specific_document() -> None:
     assert hits[0].memory.tags == ["middle"]
     assert hits[1].memory.tags == ["thumb_rot"]
     client.disconnect()
+
+
+def test_explanation_is_per_result_and_only_requested_hit_is_explained(repo, monkeypatch):
+    _store_samples(repo)
+    retriever = MemoryRetriever(repo)
+    query = MemoryQuery(text="左手 middle joint_not_reached")
+    results = retriever.retrieve(query)
+    first, second = results[:2]
+    first.explanation["exact_terms"]["joints"].clear()
+    first.explanation["query_tokens"].clear()
+    assert second.explanation["exact_terms"]["joints"] == ["middle"]
+    assert second.explanation["query_tokens"]
+    explained = []
+    original = retriever._explain
+
+    def record(item, *args):
+        explained.append(item.memory_id)
+        return original(item, *args)
+
+    monkeypatch.setattr(retriever, "_explain", record)
+    assert retriever.explain(second.memory_id, query)["rank"] == second.rank
+    assert explained == [second.memory_id]

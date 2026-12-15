@@ -65,40 +65,6 @@ def corpus_hash(records: list[dict[str, Any]]) -> str:
     return digest.hexdigest()
 
 
-def _exact_row_multiplier(row: dict[str, Any], exact: dict[str, list[str]]) -> float:
-    """Dict-row mirror of the §6.3 exact-entity multiplier (memory
-    metadata rows carry body_id/joint_name/failure_type/gesture_name at
-    top level after §2.2 flattening)."""
-    if not exact:
-        return 1.0
-    mult = 1.0
-    joints = exact.get("joints") or []
-    if len(joints) == 1 and row.get("memory_type") == "failure":
-        wanted = joints[0]
-        joint = row.get("joint_name")
-        if joint == wanted:
-            mult *= 1.5
-        elif joint is not None and joint != wanted:
-            mult *= 0.25
-    failure_types = exact.get("failure_types") or []
-    if len(failure_types) == 1 and row.get("memory_type") == "failure":
-        wanted = failure_types[0]
-        ftype = row.get("failure_type")
-        if ftype == wanted:
-            mult *= 1.4
-        elif ftype is not None and ftype != wanted:
-            mult *= 0.4
-    hands = exact.get("hands") or []
-    if len(hands) == 1:
-        wanted_body = f"rh56_{hands[0]}_01"
-        body = row.get("body_id")
-        if body == wanted_body:
-            mult *= 1.3
-        elif body in ("rh56_left_01", "rh56_right_01") and body != wanted_body:
-            mult *= 0.3
-    return mult
-
-
 class VersionedCollectionManager:
     """Builds and switches versioned multilingual collections on a
     SeekDBRetrievalStore (embedded or server).
@@ -442,6 +408,7 @@ class VersionedCollectionManager:
         if not client.has_collection(name):
             raise RuntimeError(f"registered physical collection is missing: {name}")
         from rosclaw.memory.document import extract_exact_terms
+        from rosclaw.memory.retrieval import exact_entity_multiplier
 
         exact = extract_exact_terms(query_text) if exact_boost else {}
         hands = (exact.get("hands") or []) if exact else []
@@ -495,7 +462,7 @@ class VersionedCollectionManager:
             return rows[:limit]
         ranked = sorted(
             enumerate(rows),
-            key=lambda pair: (_exact_row_multiplier(pair[1], exact), -pair[0]),
+            key=lambda pair: (exact_entity_multiplier(pair[1], exact)[0], -pair[0]),
             reverse=True,
         )
         return [row for _, row in ranked[:limit]]

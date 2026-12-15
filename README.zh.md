@@ -482,6 +482,15 @@ rosclaw practice query failures --robot-id rh56 --json
 rosclaw memory query --v2 "接触失败" --robot-id rh56
 ```
 
+运行 `rosclaw memory verify`，检查所配置数据库中**全部活跃记忆**是否有关联证据。
+发现缺失时返回退出码 1，列出缺失总数和最多 20 个示例 ID。此检查只核对关联记录，
+不会打开录制文件或核验文件内容。
+
+在 `memory query --v2` 和 `memory explain --v2` 上加 `--safety-filter`，
+可要求失败和干预记忆提供证据引用。使用 SeekDB SQL 时还必须有关联证据行。
+解释命中项时请沿用查询文本和范围，结果集之外的 ID 返回 `found: false`，不附带详情。
+词法回退在 SQL 筛选后对最近最多 1,000 条候选排序。检索结果不授予执行权限。
+
 用 `memory index status` 查看当前索引。若同步期间原始记忆发生变化，等写入稳定后重跑
 `memory index sync`。成功时返回 `verified: true`，数据未变时重复同步，新增、修复和删除数应全部为零。
 回滚前会用当前 SQL 记录核验并补齐上一版索引，保留该索引建成之后的记忆变更。

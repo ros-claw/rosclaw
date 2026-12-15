@@ -63,7 +63,7 @@ def test_open_stack_native_seekdb_backend(shared_embedded_seekdb_target) -> None
         assert meta["backend"] == "SeekDBEmbeddedRetrievalStore"
         from rosclaw.memory.cli import _build_facade
 
-        facade, _ = _build_facade(argparse.Namespace(), client)
+        facade = _build_facade(argparse.Namespace(), client)
         assert facade._native_store is client
     finally:
         _close(client)
@@ -251,7 +251,7 @@ def test_open_stack_honors_yaml_seekdb_backend(
         assert isinstance(client, SeekDBNativeStore)
         from rosclaw.memory.cli import _build_facade
 
-        facade, _ = _build_facade(argparse.Namespace(), client)
+        facade = _build_facade(argparse.Namespace(), client)
         assert facade._native_store is client
     finally:
         _close(client)
@@ -281,3 +281,44 @@ def test_index_maintenance_returns_structured_failure_on_drift(monkeypatch, caps
         assert command(argparse.Namespace()) == 2
         assert json.loads(capsys.readouterr().out) == {field: False, "error": "source changed"}
     assert client.disconnect.call_count == 3
+
+
+@pytest.fixture
+def lexical_stack(monkeypatch):
+    from rosclaw.memory.repository import MemoryRepository
+    from rosclaw.memory.seekdb_client import InMemoryStructuredStore
+    from tests.memory.v2.runtime_retrieval.test_facade import _failure_row
+
+    client = InMemoryStructuredStore()
+    client.connect()
+    for key, joint in (("missing", "middle"), ("eligible", "thumb_rot")):
+        row = _failure_row(key, "rh56_left_01", joint)
+        if key == "missing":
+            row["evidence_refs"] = "[]"
+        client.insert("memory_items", row)
+    repo = MemoryRepository(client)
+    monkeypatch.setattr("rosclaw.memory.cli._open_stack",
+                        lambda args: (client, repo, {"backend": "test", "store": "fixture"}))
+    args = _query_args("", "middle failure")
+    args.no_vector = True
+    return args
+
+
+def test_safety_filter_precedes_limit(lexical_stack, capsys):
+    args = lexical_stack
+    args.safety_filter = True
+    args.limit = 1
+    assert cmd_memory_v2_query(args) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert [item["memory_id"] for item in payload["results"]] == ["eligible"]
+
+
+def test_explain_excludes_foreign_trace(lexical_stack, capsys):
+    args = lexical_stack
+    args.memory_id = "eligible"
+    args.robot_id = "other"
+    assert cmd_memory_v2_explain(args) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["found"] is False
+    assert not payload.get("trace", {}).get("found")
+    assert "thumb_rot" not in str(payload)

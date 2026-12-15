@@ -21,9 +21,9 @@ from typing import TYPE_CHECKING, Any, Protocol
 
 from rosclaw.embedding.errors import EmbeddingUnavailableError
 from rosclaw.kernel.contracts import EvidenceDomain
-from rosclaw.memory.document import extract_exact_terms
 from rosclaw.memory.repository import MemoryRepository
-from rosclaw.memory.retrieval import MemoryQuery, MemoryRetriever
+from rosclaw.memory.retrieval import MemoryQuery, QueryTerms
+from rosclaw.memory.seekdb_client import SeekDBSQLStore
 
 from .active_resolver import ActiveCollectionResolver, ActiveIndexUnavailableError
 from .fallback import (
@@ -36,12 +36,12 @@ from .fallback import (
     REASON_PROVIDER_UNAVAILABLE,
     hybrid_mode_for,
 )
-from .native_retriever import VersionedNativeRetriever
+from .native_retriever import VersionedNativeRetriever, ranked_candidates
 from .physical import PhysicalFactReader, PhysicalMemoryQuery, receipt_match, retrieve_physical
 from .provider_resolver import EmbeddingProviderResolver, ProviderUnavailableError
 from .result import (
+    PurposePolicy,
     RetrievalAttempt,
-    RetrievalCandidate,
     RetrievalPurpose,
     RetrievalResponse,
     policy_for,
@@ -282,17 +282,20 @@ class MemoryRetrievalFacade:
         purpose: RetrievalPurpose = RetrievalPurpose.HUMAN_SEARCH,
     ) -> RetrievalResponse:
         policy = policy_for(purpose)
-        # Constrain both the index and the source before candidate selection.
-        # Only human/reference searches may retry on the other hand.
-        if not policy.cross_body_allowed and not query.body_id:
-            hands = extract_exact_terms(query.text or "").get("hands") or []
-            if len(hands) == 1:
-                query = replace(query, body_id=f"rh56_{hands[0]}_01")
+        if query.limit <= 0:
+            return RetrievalResponse(
+                retrieval_mode=MODE_ABSTAIN, logical_collection=self._logical_name,
+                physical_collection=None, embedding_profile_id=None, purpose=purpose,
+                fallback=False, fallback_reason=None, reranker_required=policy.reranker_required,
+            )
+        terms = QueryTerms(query.text or "")
+        if not policy.cross_body_allowed and not query.body_id and terms.wanted_body:
+            query = replace(query, body_id=terms.wanted_body)
         attempts: list[RetrievalAttempt] = []
 
         # 1) ACTIVE physical collection on the native SeekDB engine.
         if self._native_store is not None:
-            response = self._try_native(query, policy=policy, attempts=attempts)
+            response = self._try_native(query, terms, policy=policy, attempts=attempts)
             if response is not None:
                 return response
         else:
@@ -309,7 +312,12 @@ class MemoryRetrievalFacade:
         # the first failed attempt — while `attempts` keeps the full chain.
         if self._source_store is not None:
             try:
-                candidates = self._source_candidates(query, policy)
+                items = MemoryRepository(self._source_store).candidates(query)
+                candidates = ranked_candidates(
+                    items, query, terms, policy,
+                    semantics="source lexical+metadata fusion (source-of-truth store, "
+                    "no embedding); fusion scores, not similarities",
+                )
                 reason = next(
                     (a.reason for a in attempts if a.reason),
                     REASON_ACTIVE_UNAVAILABLE,
@@ -364,8 +372,9 @@ class MemoryRetrievalFacade:
     def _try_native(
         self,
         query: MemoryQuery,
+        terms: QueryTerms,
         *,
-        policy: Any,
+        policy: PurposePolicy,
         attempts: list[RetrievalAttempt],
     ) -> RetrievalResponse | None:
         purpose = policy.purpose
@@ -384,10 +393,16 @@ class MemoryRetrievalFacade:
             )
             return None
 
+        source = self._source_store
+        reader = None
+        if self._logical_name == DEFAULT_LOGICAL_NAME:
+            if isinstance(source, SeekDBSQLStore):
+                def reader(ids: list[str]) -> dict[str, dict[str, Any]]:
+                    return {row["id"]: row for row in source.memory_candidates(query, ids=ids)}
+            else:
+                reader = getattr(source, "read_memory_items", None)
         retriever = VersionedNativeRetriever(
-            self._native_store, reranker=self._reranker,
-            read_source=getattr(self._source_store, "read_memory_items", None)
-            if self._logical_name == DEFAULT_LOGICAL_NAME else None,
+            self._native_store, reranker=self._reranker, read_source=reader,
         )
         mode = hybrid_mode_for(descriptor.embedding_profile_id)
 
@@ -401,7 +416,7 @@ class MemoryRetrievalFacade:
 
         if provider is not None:
             try:
-                candidates, notes = retriever.retrieve(query, descriptor, provider, policy=policy)
+                candidates, notes = retriever.retrieve(query, descriptor, provider, policy=policy, terms=terms)
                 attempts.append(RetrievalAttempt(mode=mode, ok=True))
                 return RetrievalResponse(
                     retrieval_mode=mode,
@@ -432,7 +447,7 @@ class MemoryRetrievalFacade:
         # Declared degradation: BM25 + metadata on the ACTIVE collection,
         # never another model's vectors (v4 §3.4).
         try:
-            candidates, notes = retriever.retrieve(query, descriptor, None, policy=policy)
+            candidates, notes = retriever.retrieve(query, descriptor, None, policy=policy, terms=terms)
         except Exception as exc:  # noqa: BLE001
             attempts.append(RetrievalAttempt(mode=MODE_ACTIVE_BM25, ok=False, reason=str(exc)))
             return None
@@ -449,54 +464,6 @@ class MemoryRetrievalFacade:
             reranker_applied=bool(notes.get("reranker_applied")),
             reranker_required=policy.reranker_required,
         )
-
-    def _source_candidates(self, query: MemoryQuery, policy: Any) -> list[RetrievalCandidate]:
-        repo = MemoryRepository(self._source_store)
-        retriever = MemoryRetriever(repo)  # lexical + metadata only, no vector
-        results = retriever.retrieve(query)
-        # Exact-entity disclosure computed from the query, not assumed:
-        # the lexical path validates entities the same way the native one
-        # does (unknown stays unknown).
-        exact = extract_exact_terms(query.text or "")
-        candidates: list[RetrievalCandidate] = []
-        for result in results:
-            item = result.memory
-            body_match = joint_match = failure_match = None
-            exact_entity = False
-            if exact:
-                record = item.to_record()
-                from rosclaw.memory.runtime_retrieval.native_retriever import _entity_matches
-
-                matches = _entity_matches(record, exact)
-                body_match = matches["body_match"]
-                joint_match = matches["joint_match"]
-                failure_match = matches["failure_type_match"]
-                exact_entity = bool(matches["exact_entity_match"])
-            if body_match is False and not policy.cross_body_allowed:
-                continue
-            candidates.append(
-                RetrievalCandidate(
-                    memory_id=item.memory_id,
-                    cross_body_reference=body_match is False,
-                    memory_type=item.memory_type,
-                    vector_rank=None,
-                    bm25_rank=None,
-                    fusion_rank=len(candidates) + 1,
-                    rerank_score=None,
-                    exact_entity_match=exact_entity,
-                    body_match=body_match,
-                    joint_match=joint_match,
-                    failure_type_match=failure_match,
-                    physical_collection=None,
-                    embedding_profile_id=None,
-                    score_semantics=(
-                        "source lexical+metadata fusion (source-of-truth store, "
-                        "no embedding); fusion scores, not similarities"
-                    ),
-                    item=item,
-                )
-            )
-        return candidates
 
 
 def build_retrieval_facade(

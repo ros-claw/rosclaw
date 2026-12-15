@@ -67,3 +67,19 @@ def test_cross_lingual_gesture_bridge() -> None:
 def test_empty_and_noise() -> None:
     assert tokenize("") == []
     assert tokenize("   ") == []
+
+
+def test_unique_tokens_and_weighted_overlap_preserve_bilingual_expansion():
+    from rosclaw.memory.retrieval import lexical_overlap
+    from rosclaw.memory.tokenizer import expand_tokens
+
+    query = token_set("左手 middle 电机 overcurrent USB_TIMEOUT -110")
+    title = "RH56 左手 USB_TIMEOUT"
+    document = "left_middle 电机过流 -110 USB_TIMEOUT"
+    for text in (title, document, f"{title} {document}"):
+        expanded = expand_tokens(tokenize(text))
+        assert list(dict.fromkeys(expanded)) == expanded
+        assert token_set(text) == set(expanded)
+    combined = token_set(f"{title} {document}")
+    expected = (len(query & combined) + 0.5 * len(query & token_set(title))) / len(query)
+    assert lexical_overlap(query, title, document) == expected

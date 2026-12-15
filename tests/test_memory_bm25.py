@@ -168,3 +168,64 @@ class TestBM25Fallback:
             assert results == []
         finally:
             iface._HAS_BM25 = original
+
+
+def test_repeat_sparse_queries_reuse_both_windows_and_recheck_scope(mem, monkeypatch):
+    from unittest.mock import Mock
+
+    client = mem.seekdb_client
+    for i in range(600):
+        client.insert("experience_graph", {
+            "id": str(i), "event_type": "praxis", "timestamp": i + 1,
+            "robot_id": "test_bot", "instruction": "trip marker" if i == 0 else "drive ramp",
+        })
+    build = Mock(wraps=mem._build_search_cache)
+    monkeypatch.setattr(mem, "_build_search_cache", build)
+    for _ in range(3):
+        assert [r["id"] for r in mem.search("trip marker")] == ["0"]
+    assert build.call_count == 2
+    client.update("experience_graph", "0", {"robot_id": "other"})
+    assert mem.search("trip marker") == []
+
+
+def test_small_history_skips_second_read_and_empty_requests(mem, monkeypatch):
+    from unittest.mock import Mock
+
+    mem.store_experience("a", "praxis", "drive ramp")
+    reader = Mock(wraps=mem.seekdb_client.query)
+    monkeypatch.setattr(mem.seekdb_client, "query", reader)
+    assert mem.search("trip marker") == []
+    assert reader.call_count == 1
+    assert mem.search("drive", limit=0) == []
+    assert reader.call_count == 1
+
+
+def test_memory_import_and_start_do_not_load_optional_rankers_or_spawn_preloader():
+    import subprocess
+    import sys
+
+    subprocess.run([sys.executable, "-c", """
+import sys
+import threading
+from rosclaw.memory import MemoryInterface
+m = MemoryInterface.in_memory("sim")
+m.initialize()
+m.start()
+try:
+    assert not any(t.name == "memory-preload" for t in threading.enumerate())
+    assert not {"sklearn", "rank_bm25"}.intersection(sys.modules)
+finally:
+    m.stop()
+"""], check=True)
+
+
+@pytest.mark.parametrize("bm25", [True, False])
+def test_history_without_sklearn_serves_current_metadata(populated_mem, monkeypatch, bm25):
+    from rosclaw.memory import interface
+
+    monkeypatch.setattr(interface, "_HAS_SKLEARN", False)
+    monkeypatch.setattr(interface, "_HAS_BM25", bm25)
+    rows = populated_mem.search("kitchen")
+    assert rows[0]["id"] == "exp5"
+    populated_mem.seekdb_client.update("experience_graph", "exp5", {"outcome": "failure"})
+    assert populated_mem.search("kitchen")[0]["outcome"] == "failure"

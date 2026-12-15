@@ -119,18 +119,11 @@ _CROSS_LINGUAL_MAP: dict[str, list[str]] = {
 
 def expand_tokens(tokens: list[str]) -> list[str]:
     """Return tokens plus their cross-lingual equivalents (deduped, order-stable)."""
-    expanded: list[str] = []
-    seen: set[str] = set()
-    for token in tokens + [t for t in tokens for t in _CROSS_LINGUAL_MAP.get(t, [])]:
-        if token not in seen:
-            seen.add(token)
-            expanded.append(token)
-    return expanded
-
-
-def _protect(text: str) -> str:
-    """Lowercase a token for protected-set lookup."""
-    return text.lower()
+    expanded = dict.fromkeys(tokens)
+    for token in tokens:
+        for synonym in _CROSS_LINGUAL_MAP.get(token, ()):
+            expanded[synonym] = None
+    return list(expanded)
 
 
 def tokenize(text: str) -> list[str]:
@@ -147,18 +140,23 @@ def tokenize(text: str) -> list[str]:
     # 2. Code symbols (snake_case, dotted.path) — keep whole AND parts.
     for match in _CODE_SYMBOL_RE.finditer(text):
         symbol = match.group(0)
-        canonical = _PROTECTED_TOKENS.get(_protect(symbol), symbol)
+        canonical = _PROTECTED_TOKENS.get(symbol.lower(), symbol)
         tokens.append(canonical)
         for part in re.split(r"[._]", symbol):
             if part:
-                tokens.append(_PROTECTED_TOKENS.get(_protect(part), part.lower()))
+                lower = part.lower()
+                tokens.append(_PROTECTED_TOKENS.get(lower, lower))
     text = _CODE_SYMBOL_RE.sub(" ", text)
 
-    # 3. Protected device/error tokens that remain.
+    # Preserve the documented ordering without scanning the English words twice.
+    words = []
     for word in _WORD_RE.findall(text):
-        protected = _PROTECTED_TOKENS.get(_protect(word))
+        lower = word.lower()
+        protected = _PROTECTED_TOKENS.get(lower)
         if protected is not None:
             tokens.append(protected)
+        elif len(word) > 2:
+            words.append(lower)
 
     # 4. Chinese segmentation.
     for cjk_run in _CJK_RE.findall(text):
@@ -171,19 +169,13 @@ def tokenize(text: str) -> list[str]:
             else:
                 tokens.extend(cjk_run[i : i + 2] for i in range(len(cjk_run) - 1))
 
-    # 5. Remaining English words (lowercased, skip stop-ish short tokens).
-    for word in _WORD_RE.findall(text):
-        if _protect(word) in _PROTECTED_TOKENS:
-            continue  # already emitted in canonical form
-        if len(word) > 2:
-            tokens.append(word.lower())
-
+    tokens.extend(words)
     return tokens
 
 
 def token_set(text: str, *, expand: bool = True) -> set[str]:
     """Unique token set for overlap scoring (cross-lingual by default)."""
-    tokens = tokenize(text)
+    tokens = set(tokenize(text))
     if expand:
-        tokens = expand_tokens(tokens)
-    return set(tokens)
+        return tokens | {term for t in tokens for term in _CROSS_LINGUAL_MAP.get(t, ())}
+    return tokens

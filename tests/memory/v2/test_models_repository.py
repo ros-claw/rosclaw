@@ -259,3 +259,18 @@ def test_forget_reports_index_failure_after_committed_delete(repo):
     assert repo.forget(key) == (True, False)
     assert repo.get(key) is None
     assert not repo.evidence_for(key)
+
+
+def test_verify_counts_evidence_rows_not_embedded_references(repo):
+    for i in range(10025):
+        repo._client.insert("memory_items", {
+            "id": f"m{i:05}", "status": "active", "evidence_refs": ["claim"],
+        })
+        if i < 10000:
+            repo._client.insert("memory_evidence", {"id": str(i), "memory_id": f"m{i:05}"})
+    repo._client.insert("memory_evidence", {"id": "more", "memory_id": "m00000"})
+    repo._client.insert("memory_items", {"id": "inactive", "status": "expired"})
+    assert repo.verify_evidence() == {
+        "checked": 10025, "untraceable": 25, "passed": False,
+        "untraceable_ids": [f"m{i}" for i in range(10000, 10020)],
+    }

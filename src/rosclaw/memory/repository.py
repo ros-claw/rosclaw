@@ -8,7 +8,7 @@ import logging
 import time
 from contextlib import nullcontext
 from dataclasses import replace
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from rosclaw.memory.gate import MemoryDecision
 from rosclaw.memory.models import (
@@ -18,6 +18,9 @@ from rosclaw.memory.models import (
     MemoryStatus,
 )
 from rosclaw.memory.seekdb_client import InMemoryStructuredStore, SeekDBSQLStore
+
+if TYPE_CHECKING:
+    from rosclaw.memory.retrieval import MemoryQuery
 
 logger = logging.getLogger("rosclaw.memory.v2.repository")
 
@@ -305,11 +308,11 @@ class MemoryRepository:
     # Read path
     # ------------------------------------------------------------------
 
-    def active_records(self, *, limit: int, allow_empty: bool = True) -> dict[str, dict]:
+    def active_records(self, *, limit: int | None, allow_empty: bool = True) -> dict[str, dict]:
         """Return the exact persisted rows, without synthesizing missing dates or defaults."""
         filters = {"status": MemoryStatus.ACTIVE.value}
         count = self.count(filters)
-        if count > limit or not (allow_empty or count):
+        if (limit is not None and count > limit) or not (allow_empty or count):
             raise ValueError(f"Refusing to publish empty or oversized memory index ({count} records)")
         rows = self._client.query(ITEMS_TABLE, filters, limit=count + 1)
         records = {str(row["id"]): row for row in rows if row.get("id")}
@@ -390,14 +393,52 @@ class MemoryRepository:
     def count(self, filters: dict[str, Any] | None = None) -> int:
         return self._client.count(ITEMS_TABLE, filters)
 
+    def candidates(self, query: MemoryQuery, *, limit: int = 1000) -> list[MemoryItem]:
+        if isinstance(self._client, SeekDBSQLStore):
+            rows = self._client.memory_candidates(query, limit=limit)
+            items = [MemoryItem.from_record(row) for row in rows]
+        else:
+            filters = query.filters()
+            if len(query.memory_types) == 1:
+                filters["memory_type"] = query.memory_types[0]
+            items = self.query(filters, limit=limit)
+        return [item for item in items if query.accepts(item)]
+
+    def verify_evidence(self) -> dict[str, Any]:
+        """Count memory IDs with no linked evidence, independent of inline references."""
+        if isinstance(self._client, SeekDBSQLStore):
+            checked, missing, examples = self._client.memory_evidence_summary()
+        else:
+            # Offline fixtures and collection-only stores have no SQL join.
+            records = self.active_records(limit=None)
+            count = self._client.count(EVIDENCE_TABLE)
+            rows = self._client.query(EVIDENCE_TABLE, limit=count + 1)
+            if len(rows) != count:
+                raise RuntimeError("Incomplete evidence snapshot")
+            gaps = records.keys() - {row.get("memory_id") for row in rows}
+            checked, missing, examples = len(records), len(gaps), sorted(gaps)[:20]
+        return {
+            "checked": checked,
+            "untraceable": missing,
+            "untraceable_ids": examples,
+            "passed": missing == 0,
+        }
+
     def evidence_for(self, memory_id: str) -> list[MemoryEvidence]:
         rows = self._client.query(EVIDENCE_TABLE, filters={"memory_id": memory_id}, limit=1000)
         return [MemoryEvidence.from_record(row) for row in rows]
 
-    def trace(self, memory_id: str) -> dict[str, Any]:
+    def trace(
+        self, memory_id: str, *, expected: MemoryItem | None = None,
+        query: MemoryQuery | None = None,
+    ) -> dict[str, Any]:
         """Return a memory with its full evidence chain for verification."""
         item = self.get(memory_id)
-        if item is None:
+        if (
+            item is None or item.memory_id != memory_id
+            or (expected is not None and not item.same_scope(expected))
+            or (query is not None and not query.accepts(item))
+        ):
             return {"found": False, "memory_id": memory_id}
         evidence = self.evidence_for(memory_id)
         return {

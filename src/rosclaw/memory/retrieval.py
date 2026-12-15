@@ -25,7 +25,8 @@ from __future__ import annotations
 
 import logging
 import time
-from dataclasses import dataclass, field
+from collections.abc import Iterable
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 from rosclaw.memory.document import extract_exact_terms
@@ -46,6 +47,11 @@ DEFAULT_FUSION_WEIGHTS = {
 }
 
 
+_SCOPE_FIELDS = (
+    "tenant_id", "project_id", "site_id", "robot_id", "body_id", "task_id", "skill_id", "outcome",
+)
+
+
 @dataclass
 class MemoryQuery:
     """Structured memory query (§6.2)."""
@@ -63,6 +69,7 @@ class MemoryQuery:
     time_range: tuple[float, float] | None = None
     minimum_confidence: float = 0.0
     limit: int = 10
+    safety_filter: bool = False
 
     def accepts(self, item: MemoryItem) -> bool:
         """Apply the same validity and scope checks to source and index hits."""
@@ -74,15 +81,16 @@ class MemoryQuery:
             return False
         if self.time_range and not self.time_range[0] <= item.event_time <= self.time_range[1]:
             return False
+        if self.safety_filter and not SafetyRetrievalPolicy().evaluate_item(item, self).allowed:
+            return False
         return item.confidence >= self.minimum_confidence and all(
-            getattr(item, key) == value for key, value in self.filters().items()
+            not (value := getattr(self, key)) or getattr(item, key) == value for key in _SCOPE_FIELDS
         )
 
     def filters(self) -> dict[str, Any]:
         return {
             key: value
-            for key in ("tenant_id", "project_id", "site_id", "robot_id", "body_id",
-                        "task_id", "skill_id", "outcome")
+            for key in _SCOPE_FIELDS
             if (value := getattr(self, key))
         }
 
@@ -91,8 +99,9 @@ def lexical_overlap(tokens: set[str], title: str, document: str) -> float:
     """Give title matches extra weight within the same physical entity."""
     if not tokens:
         return 0.0
-    shared = tokens & token_set(f"{title} {document}")
-    return (len(shared) + 0.5 * len(tokens & token_set(title))) / len(tokens)
+    title_hits = tokens & token_set(title)
+    shared = title_hits | (tokens & token_set(document))
+    return (len(shared) + 0.5 * len(title_hits)) / len(tokens)
 
 
 @dataclass
@@ -154,6 +163,48 @@ def score_parts(
     parts["confidence"] = min(1.0, (item.confidence + item.importance) / 2.0)
     return parts
 
+
+class QueryTerms:
+    """Parse each request once, including retries and lexical fallback."""
+
+    def __init__(self, text: str):
+        self.tokens = token_set(text)
+        self.exact = extract_exact_terms(text)
+        hands = self.exact.get("hands") or []
+        bodies = self.exact.get("bodies") or []
+        self.hand_body = f"rh56_{hands[0]}_01" if len(hands) == 1 else None
+        self.wanted_body = self.hand_body or (bodies[0] if bodies else None)
+
+    def rank(
+        self, items: Iterable[MemoryItem], query: MemoryQuery, *,
+        weights: dict[str, float] | None = None, vectors: dict[str, float] | None = None,
+        half_life_s: float = 30 * 86400, recovery_boost: float = 1.0,
+    ) -> list[tuple[float, dict[str, Any], MemoryItem]]:
+        """Fuse eligible items. Preserve input order on equal domain scores."""
+        weights = weights or DEFAULT_FUSION_WEIGHTS
+        now = time.time()
+        scored = []
+        for item in items:
+            overlap = lexical_overlap(self.tokens, item.title, item.document)
+            parts: dict[str, Any] = score_parts(
+                item, query, lexical=overlap, now=now, half_life_s=half_life_s,
+                vector=vectors.get(item.memory_id, 0.0) if vectors else 0.0,
+            )
+            parts["lexical_raw"] = overlap
+            multiplier, note = exact_entity_multiplier(vars(item), self.exact)
+            parts["exact_entity"] = multiplier
+            if note:
+                parts["exact_entity_note"] = note
+            score = multiplier * sum(weight * parts[key] for key, weight in weights.items())
+            if recovery_boost != 1.0 and str(item.metadata.get("recovery_hint") or "").strip():
+                score *= recovery_boost
+            if score > 0:
+                scored.append((score, parts, item))
+        # Break capped lexical ties without letting microsecond recency jitter dominate.
+        scored.sort(key=lambda hit: (round(hit[0], 6), hit[1]["lexical_raw"]), reverse=True)
+        return scored
+
+
 class MemoryRetriever:
     """Hybrid retrieval over :class:`MemoryRepository` with optional vector search."""
 
@@ -178,61 +229,25 @@ class MemoryRetriever:
 
     def retrieve(self, query: MemoryQuery) -> list[RetrievalResult]:
         """Run the full retrieval pipeline and return ranked, explained results."""
-        # 1. Query normalization (bilingual tokenization).
-        query_tokens = token_set(query.text)
+        return self._results(query)
 
-        # 1b. Exact-entity extraction (数据库优化v3 §6.3): joints, hands,
-        # gestures, failure types, error codes, devices.  These become
-        # hard boost/demote multipliers — an embedding must never be
-        # allowed to treat "middle" and "thumb_rot" as interchangeable.
-        exact = extract_exact_terms(query.text)
-
-        # 2. Metadata pre-filter (hard constraints, incl. cross-robot isolation).
-        candidates = self._metadata_prefilter(query)
+    def _results(self, query: MemoryQuery, target: str | None = None) -> list[RetrievalResult]:
+        if query.limit <= 0:
+            return []
+        candidates = self._repo.candidates(query)
         if not candidates:
             return []
-
-        # 3. Candidate scoring per source.
-        vector = self._vector_scores(candidates, query.text)
-
-        # 4-5. Normalize + fuse.
-        now = time.time()
-        scored: list[tuple[MemoryItem, dict[str, Any]]] = []
-        for item in candidates:
-            lexical = lexical_overlap(query_tokens, item.title, item.document)
-            parts = score_parts(
-                item, query, lexical=lexical, vector=(vector or {}).get(item.memory_id, 0.0),
-                now=now, half_life_s=self._recency_half_life_s,
-            )
-            # Tie-break on the UNCAPPED lexical score: the capped fusion can
-            # saturate (min(1.0, overlap + 0.5*title) → 1.0 for several docs),
-            # and an arbitrary order on ties can rank the wrong joint/body
-            # first (MEM-02 acceptance finding).  The raw score keeps the
-            # more specific document ahead without changing fusion values.
-            parts["lexical_raw"] = lexical
-            fusion = sum(self._weights[key] * parts[key] for key in self._weights)
-            exact_mult, exact_note = _exact_entity_multiplier(item, exact)
-            parts["exact_entity"] = exact_mult
-            if exact_note:
-                parts["exact_entity_note"] = exact_note
-            fusion *= exact_mult
-            if fusion > 0:
-                scored.append((item, {"parts": parts, "fusion": fusion}))
-
-        # 7. Rank + explain.  Fusion is quantized to 1e-6 for ordering so
-        # microsecond-level recency jitter between same-batch items does not
-        # mask the lexical_raw tie-breaker (real recency differences are
-        # orders of magnitude larger).
-        scored.sort(
-            key=lambda pair: (
-                round(pair[1]["fusion"], 6),
-                pair[1]["parts"].get("lexical_raw", 0.0),
-            ),
-            reverse=True,
+        terms = QueryTerms(query.text)
+        scored = terms.rank(
+            candidates, query, vectors=self._vector_scores(candidates, query.text),
+            weights=self._weights, half_life_s=self._recency_half_life_s,
         )
         results: list[RetrievalResult] = []
-        for rank, (item, meta) in enumerate(scored[: max(0, query.limit)], start=1):
-            parts = meta["parts"]
+        tokens = sorted(terms.tokens)[:20]
+        filters = query.filters()
+        for rank, (fusion, parts, item) in enumerate(scored[:query.limit], start=1):
+            if target is not None and item.memory_id != target:
+                continue
             score_type = self._score_type(parts)
             results.append(
                 RetrievalResult(
@@ -243,29 +258,24 @@ class MemoryRetriever:
                     metadata_score=parts.get("metadata"),
                     temporal_score=parts.get("recency"),
                     evidence_score=parts.get("evidence"),
-                    fusion_score=meta["fusion"],
+                    fusion_score=fusion,
                     rank=rank,
                     score_type=score_type,
-                    explanation=self._explain(item, query, parts, meta["fusion"], rank),
+                    explanation=self._explain(item, terms, tokens, filters, parts, fusion, rank),
                 )
             )
         return results
 
     def explain(self, memory_id: str, query: MemoryQuery) -> dict[str, Any]:
         """Explain why *memory_id* ranks where it does for *query*."""
-        results = self.retrieve(MemoryQuery(**{**vars(query), "limit": 500}))
-        for result in results:
-            if result.memory_id == memory_id:
-                return result.to_dict()
+        results = self._results(replace(query, limit=500), memory_id)
+        if results:
+            return results[0].to_dict()
         return {"memory_id": memory_id, "found": False, "reason": "not in result set"}
 
     # ------------------------------------------------------------------
     # Pipeline stages
     # ------------------------------------------------------------------
-
-    def _metadata_prefilter(self, query: MemoryQuery) -> list[MemoryItem]:
-        candidates = self._repo.query(query.filters(), limit=1000)
-        return [item for item in candidates if query.accepts(item)]
 
     def _vector_scores(
         self, candidates: list[MemoryItem], query_text: str
@@ -295,8 +305,10 @@ class MemoryRetriever:
     def _explain(
         self,
         item: MemoryItem,
-        query: MemoryQuery,
-        parts: dict[str, float],
+        terms: QueryTerms,
+        tokens: list[str],
+        filters: dict[str, Any],
+        parts: dict[str, Any],
         fusion: float,
         rank: int,
     ) -> dict[str, Any]:
@@ -305,22 +317,9 @@ class MemoryRetriever:
             "score_parts": parts,
             "fusion_score": fusion,
             "rank": rank,
-            "query_tokens": sorted(token_set(query.text))[:20],
-            "exact_terms": extract_exact_terms(query.text),
-            "matched_filters": {
-                key: value
-                for key, value in (
-                    ("tenant_id", query.tenant_id),
-                    ("project_id", query.project_id),
-                    ("site_id", query.site_id),
-                    ("robot_id", query.robot_id),
-                    ("body_id", query.body_id),
-                    ("task_id", query.task_id),
-                    ("skill_id", query.skill_id),
-                    ("outcome", query.outcome),
-                )
-                if value is not None
-            },
+            "query_tokens": tokens.copy(),
+            "exact_terms": {key: values.copy() for key, values in terms.exact.items()},
+            "matched_filters": filters.copy(),
             "evidence_count": len(item.evidence_refs),
             "age_days": round((time.time() - item.event_time) / 86400.0, 1),
             "safety_notice": "safety" in item.tags or bool(item.metadata.get("safety")),
@@ -340,51 +339,34 @@ TIER_MEMORY = 4  # similar memory experience
 TIER_LLM = 5  # LLM suggestions
 
 
-def _exact_entity_multiplier(item: MemoryItem, exact: dict[str, list[str]]) -> tuple[float, str]:
-    """Boost/demote from query-time exact entities (数据库优化v3 §6.3).
-
-    ``middle`` and ``thumb_rot`` (and left/right hands, failure types)
-    are NOT synonyms the embedding gets to blur: when the query names a
-    specific joint, memories attributed to a DIFFERENT joint are
-    demoted hard, matching-joint memories are boosted, and unattributed
-    memories (joint_name=None) stay neutral — we never invent
-    attribution, we only honor what is recorded.
-    """
-    if not exact:
-        return 1.0, ""
+def exact_entity_multiplier(row: dict[str, Any], exact: dict[str, list[str]]) -> tuple[float, str]:
+    """Identical joint, failure and hand weighting for serving and shadow evaluation."""
     mult = 1.0
     notes: list[str] = []
-
-    joints = exact.get("joints") or []
-    if len(joints) == 1 and item.memory_type == "failure":
-        wanted = joints[0]
-        if item.joint_name == wanted:
-            mult *= 1.5
-            notes.append(f"joint={wanted} boost")
-        elif item.joint_name is not None and item.joint_name != wanted:
-            mult *= 0.25
-            notes.append(f"joint!={wanted} demote (item has {item.joint_name})")
-
-    failure_types = exact.get("failure_types") or []
-    if len(failure_types) == 1 and item.memory_type == "failure":
-        wanted = failure_types[0]
-        if item.failure_type == wanted:
-            mult *= 1.4
-            notes.append(f"failure_type={wanted} boost")
-        elif item.failure_type is not None and item.failure_type != wanted:
-            mult *= 0.4
-            notes.append(f"failure_type!={wanted} demote")
-
+    if row.get("memory_type") == "failure":
+        for key, field_name, label, boost, demote in (
+            ("joints", "joint_name", "joint", 1.5, 0.25),
+            ("failure_types", "failure_type", "failure_type", 1.4, 0.4),
+        ):
+            requested = exact.get(key) or []
+            actual = row.get(field_name)
+            if len(requested) == 1 and actual is not None:
+                if actual == requested[0]:
+                    mult *= boost
+                    notes.append(f"{label}={actual} boost")
+                else:
+                    mult *= demote
+                    detail = f" (item has {actual})" if label == "joint" else ""
+                    notes.append(f"{label}!={requested[0]} demote{detail}")
     hands = exact.get("hands") or []
+    body = row.get("body_id")
     if len(hands) == 1:
-        wanted_body = f"rh56_{hands[0]}_01"
-        if item.body_id == wanted_body:
+        if body == f"rh56_{hands[0]}_01":
             mult *= 1.3
             notes.append(f"hand={hands[0]} boost")
-        elif item.body_id in ("rh56_left_01", "rh56_right_01") and item.body_id != wanted_body:
+        elif body in ("rh56_left_01", "rh56_right_01"):
             mult *= 0.3
-            notes.append(f"hand!={hands[0]} demote (item body {item.body_id})")
-
+            notes.append(f"hand!={hands[0]} demote (item body {body})")
     return mult, "; ".join(notes)
 
 
@@ -411,7 +393,9 @@ class SafetyRetrievalPolicy:
         self._min_evidence = min_evidence
 
     def evaluate(self, result: RetrievalResult, query: MemoryQuery) -> PolicyDecision:
-        item = result.memory
+        return self.evaluate_item(result.memory, query)
+
+    def evaluate_item(self, item: MemoryItem, query: MemoryQuery) -> PolicyDecision:
         # Validity: expired/quarantined/superseded memories never pass.
         if item.status != "active":
             return PolicyDecision(False, TIER_MEMORY, f"status={item.status}")

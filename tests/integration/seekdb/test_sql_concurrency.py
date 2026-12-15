@@ -660,3 +660,97 @@ def test_sql_index_sync_preserves_time_and_rechecks_evidence(store):
     finally:
         with store._connection as conn, conn.cursor() as cursor:
             cursor.execute(f"DROP DATABASE `{store._database}_index`")
+
+
+def test_memory_verify_all_rows_one_statement(store, monkeypatch, capsys):
+    import argparse
+    import json
+
+    from pymysql.cursors import Cursor
+
+    from rosclaw.memory import cli
+    from rosclaw.memory.repository import MemoryRepository
+
+    repo = MemoryRepository(store)
+    monkeypatch.setattr(cli, "_open_stack", lambda _: (store, repo, {}))
+    monkeypatch.setattr(cli, "_close", lambda _: None)
+
+    def verify(code):
+        statements = []
+        execute = Cursor.execute
+
+        def record(cursor, sql, *args, **kwargs):
+            statements.append(sql)
+            return execute(cursor, sql, *args, **kwargs)
+
+        with monkeypatch.context() as ctx:
+            ctx.setattr(Cursor, "execute", record)
+            assert cli.cmd_memory_v2_verify(argparse.Namespace()) == code
+        assert len(statements) == 1
+        return json.loads(capsys.readouterr().out)
+
+    assert verify(0) == {"checked": 0, "untraceable": 0, "untraceable_ids": [], "passed": True}
+    with store._row_write() as conn, conn.cursor() as cursor:
+        cursor.executemany(
+            "INSERT INTO memory_items (id, robot_id, memory_type, status) "
+            "VALUES (%s, 'sim', 'failure', 'active')",
+            [(f"m{i:05}",) for i in range(10025)],
+        )
+        cursor.executemany(
+            "INSERT INTO memory_evidence (id, memory_id, evidence_type) VALUES (%s, %s, 'event')",
+            [(str(i), f"m{i:05}") for i in range(10000)]
+            + [("second", "m00000"), ("other", "M10000")],
+        )
+    store.insert("memory_items", {
+        "id": "old", "robot_id": "sim", "memory_type": "failure", "status": "superseded",
+    })
+    assert verify(1) == {
+        "checked": 10025, "untraceable": 25, "passed": False,
+        "untraceable_ids": [f"m{i}" for i in range(10000, 10020)],
+    }
+
+
+def test_scoped_retrieval_filters_before_candidate_window(store):
+    from rosclaw.memory.repository import MemoryRepository
+    from rosclaw.memory.retrieval import MemoryQuery
+    from rosclaw.memory.runtime_retrieval import build_retrieval_facade
+    from tests.memory.v2.runtime_retrieval.test_facade import (
+        PHYSICAL,
+        FakeNativeStore,
+        _failure_row,
+        _pointer_and_build_rows,
+        _resolver,
+    )
+
+    # Newer rows include expired, low-confidence and unsupported memories.
+    noise = [
+        ("failure", 20, 1, 1.0), ("failure", 20, None, 0.1),
+        ("failure", 20, None, 0.9), ("failure", 50, None, 0.9),
+        ("body", 20, None, 1.0),
+    ]
+    with store._row_write() as conn, conn.cursor() as cursor:
+        cursor.executemany(
+            "INSERT INTO memory_items (id, robot_id, memory_type, status, event_time, expires_at, "
+            "confidence, evidence_refs) VALUES (%s,'r1',%s,'active',%s,%s,%s,'[\"claim\"]')",
+            [(f"m{i:04}", *noise[i % len(noise)]) for i in range(1100)],
+        )
+    row = {**_failure_row("target", "rh56_left_01"), "event_time": 10}
+    unlinked = {**row, "id": "unlinked"}
+    for record in (row, unlinked):
+        store.insert("memory_items", record)
+    for key in ("target", "UNLINKED"):
+        store.insert("memory_evidence", {"id": key, "memory_id": key, "evidence_type": "event"})
+    assert not MemoryRepository(store).evidence_for("unlinked")
+    native = FakeNativeStore(
+        collections={PHYSICAL: [row, unlinked]}, registry_rows=_pointer_and_build_rows(physical=PHYSICAL)
+    )
+    query = MemoryQuery(text="failure", robot_id="r1", minimum_confidence=0.5,
+                        memory_types=["failure", "intervention"], time_range=(10, 20),
+                        safety_filter=True)
+    for engine in (None, native):
+        facade = build_retrieval_facade(
+            native_store=engine, source_store=store, provider_resolver=_resolver()
+        )
+        result = facade.retrieve(query)
+        assert result.fallback is (engine is None)
+        assert [hit.memory_id for hit in result.candidates] == ["target"]

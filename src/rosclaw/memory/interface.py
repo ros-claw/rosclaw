@@ -17,6 +17,7 @@ import threading
 import time
 import uuid
 from contextlib import contextmanager
+from importlib.util import find_spec
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final
 
@@ -78,22 +79,9 @@ except ImportError:
     PermanenceReportLike = Any  # type: ignore
     MemoryAtomLike = Any  # type: ignore
 
-# Conditional import: BM25 ranking for semantic search
-try:
-    from rank_bm25 import BM25Okapi
-
-    _HAS_BM25 = True
-except ImportError:
-    _HAS_BM25 = False
-
-# Conditional import: sklearn TF-IDF for lightweight semantic similarity
-try:
-    from sklearn.feature_extraction.text import TfidfVectorizer
-    from sklearn.metrics.pairwise import cosine_similarity
-
-    _HAS_SKLEARN = True
-except ImportError:
-    _HAS_SKLEARN = False
+# Most requests use SeekDB directly. Import historical rankers only on a miss.
+_HAS_BM25 = find_spec("rank_bm25") is not None
+_HAS_SKLEARN = find_spec("sklearn") is not None
 
 
 @contextmanager
@@ -161,13 +149,9 @@ class MemoryInterface(LifecycleMixin):
         self._retrieval_facade = retrieval_facade
         self._sense_runtime: Any | None = None
         self._memory_writer_adapter: Any | None = None
-        # Semantic-search cache: invalidated on any experience mutation
+        # One bounded ranking index per historical window, never cached results.
         self._search_cache_lock = threading.Lock()
-        self._search_cache: dict[str, Any] = {}
-        self._cache_version = 0
-        # Background preloader: rebuilds index during idle time
-        self._preload_thread: threading.Thread | None = None
-        self._preload_stop = threading.Event()
+        self._search_cache: dict[int, dict[str, Any]] = {}
 
     @property
     def retrieval_facade(self) -> Any | None:
@@ -233,34 +217,6 @@ class MemoryInterface(LifecycleMixin):
             "source": "memory_v2_active",
         }
 
-    def _preload_worker(self) -> None:
-        """Daemon thread that rebuilds the semantic index when stale."""
-        while not self._preload_stop.is_set():
-            # Wait up to 2 seconds or until stop is requested
-            if self._preload_stop.wait(timeout=2.0):
-                break
-            # Check if cache is stale
-            with self._search_cache_lock:
-                cache = self._search_cache
-                if cache.get("version") == self._cache_version:
-                    continue  # Cache is warm
-                # Rebuild in background
-                try:
-                    filters = {"robot_id": self._robot_id}
-                    all_experiences = self._client.query(
-                        "experience_graph",
-                        filters=filters,
-                        order_by="-timestamp",
-                        limit=200,
-                    )
-                    if all_experiences:
-                        self._search_cache = self._build_search_cache(all_experiences, filters)
-                        logger.debug(
-                            "Preloaded semantic index (%d experiences)", len(all_experiences)
-                        )
-                except Exception as exc:
-                    logger.debug("Preload failed: %s", exc)
-
     def _do_initialize(self, *, open_index: bool = False) -> None:
         self._client.connect()
         if self._retrieval_facade is None and isinstance(self._client, SeekDBSQLStore):
@@ -296,14 +252,6 @@ class MemoryInterface(LifecycleMixin):
         logger.info("Initialized for %s, backend=%s", self._robot_id, type(self._client).__name__)
 
     def _do_start(self) -> None:
-        # Start background preloader to eliminate cold-start latency
-        if self._preload_thread is None or not self._preload_thread.is_alive():
-            self._preload_stop.clear()
-            self._preload_thread = threading.Thread(
-                target=self._preload_worker, daemon=True, name="memory-preload"
-            )
-            self._preload_thread.start()
-
         if self.event_bus is not None:
             self.event_bus.publish(
                 Event(
@@ -319,12 +267,7 @@ class MemoryInterface(LifecycleMixin):
             )
 
     def _do_stop(self) -> None:
-        # Signal and join background preloader
-        if self._preload_thread is not None and self._preload_thread.is_alive():
-            self._preload_stop.set()
-            self._preload_thread.join(timeout=1.0)
-            self._preload_thread = None
-
+        self._invalidate_search_cache()
         if self.event_bus is not None:
             self.event_bus.unsubscribe("praxis.recorded", self._on_praxis_recorded)
             self.event_bus.unsubscribe(
@@ -541,118 +484,74 @@ class MemoryInterface(LifecycleMixin):
         from rosclaw.memory.tokenizer import expand_tokens, tokenize
 
         tokens = re.findall(r"[a-z0-9一-鿿]+", text.lower())
-        return list(dict.fromkeys(t for t in expand_tokens(tokens + tokenize(text)) if len(t) >= 2))
+        return [t for t in expand_tokens(tokens + tokenize(text)) if len(t) >= 2]
 
     def _invalidate_search_cache(self) -> None:
-        """Bump cache version so the next semantic query rebuilds the index."""
         with self._search_cache_lock:
-            self._cache_version += 1
             self._search_cache.clear()
 
-    def _build_search_cache(
-        self,
-        experiences: list[dict],
-        filters: dict[str, Any],
-    ) -> dict[str, Any]:
-        """Pre-build TF-IDF matrix and BM25 index from experiences."""
-        cache: dict[str, Any] = {
-            "version": self._cache_version,
-            "filters": dict(filters),
-            "experiences": experiences,
-        }
-
-        # Build texts and corpus
-        texts: list[str] = []
-        corpus: list[list[str]] = []
-        for exp in experiences:
-            instruction = exp.get("instruction") or ""
-            tags = " ".join(exp.get("tags") or [])
-            error = str(exp.get("error_details") or "")
-            text = " ".join(p for p in [instruction, tags, error] if p)
-            texts.append(text)
-            corpus.append(self._tokenize(text))
-
-        cache["corpus"] = corpus
-
-        # TF-IDF
-        if _HAS_SKLEARN and texts and any(texts):
+    def _build_search_cache(self, texts: tuple[str, ...]) -> dict[str, Any]:
+        """Build only the ranker that will serve this ordered corpus."""
+        cache: dict[str, Any] = {"texts": texts}
+        if _HAS_SKLEARN and any(texts):
             try:
+                from sklearn.feature_extraction.text import TfidfVectorizer
+
                 vectorizer = TfidfVectorizer(
-                    tokenizer=self._tokenize,
-                    token_pattern=None,
-                    lowercase=True,
-                    stop_words="english",
-                    min_df=1,
-                    max_df=1.0,
+                    tokenizer=self._tokenize, token_pattern=None, stop_words="english",
                 )
-                tfidf_matrix = vectorizer.fit_transform(texts)
+                cache["matrix"] = vectorizer.fit_transform(texts)
                 cache["vectorizer"] = vectorizer
-                cache["tfidf_matrix"] = tfidf_matrix
-            except Exception:
-                cache["vectorizer"] = None
-                cache["tfidf_matrix"] = None
-
-        # BM25
-        if _HAS_BM25 and corpus:
+                return cache
+            except Exception as exc:
+                logger.debug("TF-IDF unavailable: %s", exc)
+        if _HAS_BM25:
             try:
-                cache["bm25"] = BM25Okapi(corpus)
-            except Exception:
-                cache["bm25"] = None
+                from rank_bm25 import BM25Okapi
 
+                cache["bm25"] = BM25Okapi([self._tokenize(text) for text in texts])
+            except Exception as exc:
+                logger.debug("BM25 unavailable: %s", exc)
         return cache
 
-    def _semantic_search_cached(
-        self,
-        query: str,
-        limit: int,
-        cache: dict[str, Any],
+    def _rank_history(
+        self, instruction: str, tokens: list[str], rows: list[dict], window: int, limit: int,
     ) -> list[dict]:
-        """Rank experiences using cached TF-IDF + cosine similarity."""
-        vectorizer = cache.get("vectorizer")
-        tfidf_matrix = cache.get("tfidf_matrix")
-        experiences = cache["experiences"]
+        # Index only the text. Always return the freshly scoped rows, even when
+        # a replacement record happens to have the same searchable fields.
+        labels = [(row.get("instruction") or "") + " " + " ".join(row.get("tags") or [])
+                  for row in rows]
+        texts = tuple(
+            f"{label.strip()} {row.get('error_details') or ''}".strip()
+            for label, row in zip(labels, rows, strict=True)
+        )
+        with self._search_cache_lock:
+            cache = self._search_cache.get(window)
+            if cache is None or cache["texts"] != texts:
+                cache = self._build_search_cache(texts)
+                self._search_cache[window] = cache
 
-        if vectorizer is None or tfidf_matrix is None:
-            return self._keyword_search(experiences, self._tokenize(query), limit)
+        def top(scores: Any) -> list[dict]:
+            hits = [(score, row) for score, row in zip(scores, rows, strict=True) if score > 0]
+            hits.sort(key=lambda hit: hit[0], reverse=True)
+            return [row for _, row in hits[:limit]]
 
         try:
-            query_vec = vectorizer.transform([query])
-            similarities = cosine_similarity(query_vec, tfidf_matrix)[0]
-        except Exception:
-            return self._keyword_search(experiences, self._tokenize(query), limit)
+            if "vectorizer" in cache:
+                from sklearn.metrics.pairwise import cosine_similarity
 
-        scored = [
-            (sim, exp) for sim, exp in zip(similarities, experiences, strict=False) if sim > 0
-        ]
-        if not scored:
-            return self._keyword_search(experiences, self._tokenize(query), limit)
-
-        scored.sort(key=lambda x: x[0], reverse=True)
-        return [exp for _, exp in scored[:limit]]
-
-    def _bm25_search_cached(
-        self,
-        query_tokens: list[str],
-        limit: int,
-        cache: dict[str, Any],
-    ) -> list[dict]:
-        """Rank experiences using cached BM25Okapi."""
-        bm25 = cache.get("bm25")
-        experiences = cache["experiences"]
-
-        if bm25 is None:
-            return self._keyword_search(experiences, query_tokens, limit)
-
-        scores = bm25.get_scores(query_tokens)
-        scored = [
-            (score, exp) for score, exp in zip(scores, experiences, strict=False) if score > 0
-        ]
-
-        if not scored:
-            return self._keyword_search(experiences, query_tokens, limit)
-
-        scored.sort(key=lambda x: x[0], reverse=True)
-        return [exp for _, exp in scored[:limit]]
+                query = cache["vectorizer"].transform([instruction])
+                ranked = top(cosine_similarity(query, cache["matrix"])[0])
+                if ranked:
+                    return ranked
+            elif "bm25" in cache:
+                ranked = top(cache["bm25"].get_scores(tokens))
+                if ranked:
+                    return ranked
+        except Exception as exc:
+            logger.debug("Historical ranking failed: %s", exc)
+        keywords = set(tokens)
+        return top(len(keywords.intersection(self._tokenize(label))) for label in labels)
 
     def find_similar_experiences(
         self,
@@ -660,113 +559,35 @@ class MemoryInterface(LifecycleMixin):
         limit: int = 5,
         outcome_filter: str | None = None,
     ) -> list[dict]:
-        """
-        Find past experiences similar to the given instruction.
-
-        Recheck ACTIVE candidates against the source on every request.
-        For historical experiences reuse TF-IDF or BM25 only while the
-        source rows match, with keyword scoring as a fallback.
-
-        Tiered retrieval: if the first 200 experiences don't yield enough
-        matches, automatically expands to 400 then 600 records.
-        """
-        filters = {"robot_id": self._robot_id}
-        if outcome_filter:
-            filters["outcome"] = outcome_filter
-
+        """Check ACTIVE first, then expand sparse historical searches from 200 to 600."""
+        if limit <= 0:
+            return []
         query_tokens = self._tokenize(instruction)
         if not query_tokens:
             return []
-
-        # PR-MEM-5: canonical ACTIVE index first (purpose=MEMORY_CONTEXT);
-        # a response with candidates serves, anything else falls through to
-        # the legacy experience_graph path below (declared in the response's
-        # fallback chain).
         response = self._facade_query(
-            instruction,
-            purpose=self._facade_purpose("memory_context"),
-            outcome=outcome_filter,
-            limit=limit,
+            instruction, purpose=self._facade_purpose("memory_context"),
+            outcome=outcome_filter, limit=limit,
         )
         if response is not None and response.candidates:
-            results = [
-                self._candidate_to_experience(candidate, response)
-                for candidate in response.candidates
-            ]
-            return results
+            return [self._candidate_to_experience(hit, response) for hit in response.candidates]
 
-        # 2) Tiered retrieval: fast path 200, expand to 600 only if needed
-        all_experiences = self._client.query(
-            "experience_graph",
-            filters=filters,
-            order_by="-timestamp",
-            limit=200,
-        )
-
-        if not all_experiences:
-            return []
-
-        # Build cache once (max 600 experiences to avoid repeated rebuilds)
-        with self._search_cache_lock:
-            cache = self._search_cache
-            if (
-                cache.get("version") != self._cache_version
-                or cache.get("filters") != filters
-                or cache.get("experiences") != all_experiences
-            ):
-                cache = self._build_search_cache(all_experiences, filters)
-                self._search_cache = cache
-
-        # Try semantic search on first 200
-        if _HAS_SKLEARN:
-            results = self._semantic_search_cached(instruction, limit, cache)
-        elif _HAS_BM25:
-            results = self._bm25_search_cached(query_tokens, limit, cache)
-        else:
-            results = self._keyword_search(all_experiences, query_tokens, limit)
-
-        if len(results) >= limit:
-            return results
-
-        # Expand to 600 if first 200 didn't yield enough matches
-        expanded = self._client.query(
-            "experience_graph",
-            filters=filters,
-            order_by="-timestamp",
-            limit=600,
-        )
-        if len(expanded) > len(all_experiences):
-            all_experiences = expanded
-            with self._search_cache_lock:
-                cache = self._build_search_cache(all_experiences, filters)
-                self._search_cache = cache
-            if _HAS_SKLEARN:
-                results = self._semantic_search_cached(instruction, limit, cache)
-            elif _HAS_BM25:
-                results = self._bm25_search_cached(query_tokens, limit, cache)
-            else:
-                results = self._keyword_search(all_experiences, query_tokens, limit)
-
+        filters = {"robot_id": self._robot_id}
+        if outcome_filter:
+            filters["outcome"] = outcome_filter
+        results: list[dict] = []
+        for window in (200, 600):
+            # One extra row determines whether expanding can find anything new.
+            rows = self._client.query(
+                "experience_graph", filters=filters, order_by="-timestamp",
+                limit=201 if window == 200 else window,
+            )
+            if not rows:
+                return []
+            results = self._rank_history(instruction, query_tokens, rows[:window], window, limit)
+            if len(results) >= limit or len(rows) <= window:
+                break
         return results
-
-    def _keyword_search(
-        self,
-        experiences: list[dict],
-        query_tokens: list[str],
-        limit: int,
-    ) -> list[dict]:
-        """Fallback: keyword set intersection scoring."""
-        keywords = set(query_tokens)
-        scored = []
-        for exp in experiences:
-            text = (exp.get("instruction") or "") + " " + " ".join(exp.get("tags") or [])
-            exp_words = set(self._tokenize(text))
-            overlap = len(keywords & exp_words)
-            if overlap > 0:
-                scored.append((overlap, exp))
-
-        scored.sort(key=lambda x: x[0], reverse=True)
-        return [exp for _, exp in scored[:limit]]
 
     def find_analogy(self, error_log: str, limit: int = 3) -> dict | None:
         """Find similar past failures and their recovery actions as analogy.

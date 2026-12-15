@@ -6,11 +6,15 @@ import logging
 import queue
 import re
 import threading
+import time
 import uuid
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterator
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from urllib.parse import unquote, urlparse
+
+if TYPE_CHECKING:
+    from rosclaw.memory.retrieval import MemoryQuery
 
 logger = logging.getLogger(__name__)
 
@@ -912,7 +916,7 @@ class InMemoryStructuredStore(StructuredStore):
             # Use index for simple counts when possible
             if filters and table in self._indices:
                 indexed_keys = [k for k in filters if k in self._indices[table]]
-                if len(indexed_keys) == len(filters) and len(indexed_keys) > 0:
+                if len(indexed_keys) == len(filters) and None not in filters.values():
                     candidate_ids = None
                     for k in indexed_keys:
                         matched = self._indices[table][k].get(filters[k], set())
@@ -921,7 +925,12 @@ class InMemoryStructuredStore(StructuredStore):
                         else:
                             candidate_ids &= matched
                     return len(candidate_ids) if candidate_ids else 0
-            return len(self.query(table, filters, limit=self.MAX_SCAN_LIMIT))
+            rows = self._tables.get(table, {})
+            if not filters:
+                return len(rows)
+            return sum(
+                all(row.get(k) == v for k, v in filters.items()) for row in rows.values()
+            )
 
     def delete(self, table: str, record_id: str) -> bool:
         with self._lock:
@@ -1480,6 +1489,44 @@ class SeekDBSQLStore(StructuredStore):
             cursor.execute(sql, [*values, limit])
             return [self._deserialize_record(dict(row)) for row in cursor.fetchall()]
 
+    def memory_candidates(
+        self, query: "MemoryQuery", *, ids: list[str] | None = None, limit: int = 1000,
+    ) -> list[dict[str, Any]]:
+        """Apply hard constraints before the lexical window or during ACTIVE hydration."""
+        if ids == []:
+            return []
+        where, params = self._where("memory_items", {"status": "active", **query.filters()})
+        now = time.time()
+        where += " AND (expires_at IS NULL OR expires_at > %s) AND COALESCE(confidence, 1) >= %s"
+        params.extend([now, query.minimum_confidence])
+        if query.time_range:
+            where += " AND COALESCE(event_time, %s) BETWEEN %s AND %s"
+            params.extend([now, *query.time_range])
+        if query.memory_types:
+            where += " AND BINARY memory_type IN (" + ",".join(["%s"] * len(query.memory_types)) + ")"
+            params.extend(query.memory_types)
+        if query.safety_filter:
+            where += """ AND (memory_type NOT IN ('failure','intervention') OR EXISTS (
+                SELECT 1 FROM memory_evidence e WHERE e.memory_id = memory_items.id
+                AND BINARY e.memory_id = BINARY memory_items.id))"""
+        sql = "SELECT * FROM memory_items" + where
+        with self._connection as connection, connection.cursor() as cursor:
+            if ids is None:
+                cursor.execute(sql + " ORDER BY event_time DESC, id LIMIT %s", [*params, limit])
+                # MemoryItem.from_record decodes only JSON columns, leaving text intact.
+                return list(cursor.fetchall())
+            return self._memory_rows_by_id(cursor, ids, sql, params)
+
+    @staticmethod
+    def _memory_rows_by_id(cursor: Any, ids: list[str], sql: str, params: list[Any]) -> list[dict]:
+        rows = []
+        for offset in range(0, len(ids), 256):
+            batch = ids[offset : offset + 256]
+            placeholders = ", ".join(["%s"] * len(batch))
+            cursor.execute(f"{sql} AND id IN ({placeholders})", [*params, *batch])
+            rows.extend(cursor.fetchall())
+        return rows
+
     def read_memory_items(self, ids: list[str]) -> dict[str, dict[str, Any]]:
         """Hydrate only index candidates, in bounded SQL batches."""
         records: dict[str, dict[str, Any]] = {}
@@ -1487,12 +1534,9 @@ class SeekDBSQLStore(StructuredStore):
         if not unique:
             return records
         with self._connection as conn, conn.cursor() as cursor:
-            for offset in range(0, len(unique), 256):
-                batch = unique[offset : offset + 256]
-                placeholders = ", ".join(["%s"] * len(batch))
-                cursor.execute(f"SELECT * FROM memory_items WHERE id IN ({placeholders})", batch)
-                for row in cursor.fetchall():
-                    records[row["id"]] = self._deserialize_record(dict(row))
+            rows = self._memory_rows_by_id(cursor, unique, "SELECT * FROM memory_items WHERE 1", [])
+            for row in rows:
+                records[row["id"]] = self._deserialize_record(row)
         return records
 
     def read_receipt_facts(self, filters: dict[str, str]) -> list[dict]:
@@ -1665,6 +1709,28 @@ class SeekDBSQLStore(StructuredStore):
             prepare_assets()
             connection.commit()
 
+    def memory_evidence_summary(self) -> tuple[int, int, list[str]]:
+        """Check all active IDs in one statement snapshot. Return at most 20 examples."""
+        with self._connection as conn, conn.cursor() as cursor:
+            cursor.execute("""
+                SELECT id, missing, COUNT(*) OVER () AS checked, SUM(missing) OVER () AS gaps
+                FROM (
+                    SELECT m.id, CASE WHEN COUNT(e.id) = 0 THEN 1 ELSE 0 END AS missing
+                    FROM memory_items m
+                    LEFT JOIN memory_evidence e
+                        ON e.memory_id = m.id AND BINARY e.memory_id = BINARY m.id
+                    WHERE m.status = BINARY 'active'
+                    GROUP BY m.id
+                ) coverage
+                ORDER BY missing DESC, BINARY id LIMIT 20
+            """)
+            rows = cursor.fetchall()
+        if not rows:
+            return 0, 0, []
+        return int(rows[0]["checked"]), int(rows[0]["gaps"]), [
+            row["id"] for row in rows if row["missing"]
+        ]
+
     def active_memory_counts(self, robot_id: str | None = None) -> dict[str, int]:
         filters = {"status": "active"}
         if robot_id is not None:
@@ -1687,7 +1753,9 @@ class SeekDBSQLStore(StructuredStore):
                 conditions.append(f"{column} IS NULL")
                 continue
             # SeekDB databases can default to case-insensitive text comparisons.
-            exact = key in {"robot_id", "body_id", "tenant_id", "project_id", "site_id"}
+            exact = key in {"robot_id", "body_id", "tenant_id", "project_id", "site_id", "memory_id"}
+            if table == "memory_items" and key in {"task_id", "skill_id", "outcome", "status"}:
+                exact = True
             conditions.append(f"{column} = BINARY %s" if exact else f"{column} = %s")
             params.append(value)
         return (" WHERE " + " AND ".join(conditions) if conditions else ""), params
