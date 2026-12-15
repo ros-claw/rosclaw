@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+ROBOT_SKILL_URI = "rosclaw://skills/rosclaw-robot/SKILL.md"
+
 READINESS_GUIDE = (
     "For ROSClaw tasks use the advertised MCP functions directly. Never use a shell or "
     "call the namespace mcp__rosclaw itself. If the required tool is missing, report it.\n"
+    f'If skill instructions are needed, use read_mcp_resource with {{"server":"rosclaw","uri":"{ROBOT_SKILL_URI}"}}.\n'
     "For a ROSClaw readiness check only, call the host function read_mcp_resource with "
     'arguments {"server":"rosclaw","uri":"rosclaw://daemon/status"}. '
     "Use get_runtime_status on tool-only hosts. "

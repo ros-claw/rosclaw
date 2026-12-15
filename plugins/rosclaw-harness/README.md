@@ -43,6 +43,8 @@ Open a trusted project and check `/mcp`. Ask the agent to read
 invalid. If the read fails, quote `error.code` and report the state as
 unknown. An operator can run `rosclaw status` locally for socket diagnostics.
 Readiness information grants no execution permissions.
+On hosts without shell access, read the installed robot skill at
+`rosclaw://skills/rosclaw-robot/SKILL.md` on the local stdio server.
 Continue with `get_robot_state` and
 `list_body_capabilities`. A REAL action requires an exact approval through the
 Operator Broker. Use the returned action ID to read the terminal receipt.

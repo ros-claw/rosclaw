@@ -14,7 +14,7 @@ from typing import Any
 from mcp.server.fastmcp import FastMCP
 from mcp.types import CallToolResult, TextContent, ToolAnnotations
 
-from rosclaw.agent.tool_catalog import MCP_TOOL_SAFETY_LEVELS, READINESS_GUIDE
+from rosclaw.agent.tool_catalog import MCP_TOOL_SAFETY_LEVELS, READINESS_GUIDE, ROBOT_SKILL_URI
 from rosclaw.mcp.schemas.common import SCHEMA_VERSION, make_error
 
 logger = logging.getLogger("rosclaw.mcp.server")
@@ -162,6 +162,13 @@ def build_server(
             error.code and unknown state. This read grants no action authority.
             """
             return await local["get_runtime_status"]()
+
+        @mcp.resource(ROBOT_SKILL_URI, mime_type="text/markdown")
+        def robot_skill() -> str:
+            """Read the installed ROSClaw robot skill without shell or filesystem access."""
+            from rosclaw.agent.plugins import PLUGIN_SOURCE
+
+            return (PLUGIN_SOURCE / "skills/rosclaw-robot/SKILL.md").read_text(encoding="utf-8")
 
         @mcp.resource(
             "rosclaw://history/{body_id}/{domain}/{final_state}", mime_type="application/json"

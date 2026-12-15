@@ -77,7 +77,16 @@ async def test_harness_profile_advertises_only_robot_tools(tmp_path: Path) -> No
         assert instructions and "read_mcp_resource" in instructions
         resources = await session.list_resources()
         templates = await session.list_resource_templates()
-        assert len(resources.resources) == 1
+        from rosclaw.agent.plugins import PLUGIN_SOURCE
+
+        skill_uri = "rosclaw://skills/rosclaw-robot/SKILL.md"
+        assert [str(item.uri) for item in resources.resources] == ["rosclaw://daemon/status", skill_uri]
+        skill = await session.read_resource(resources.resources[1].uri)
+        assert skill.contents[0].mimeType == "text/markdown"
+        assert skill.contents[0].text == (
+            PLUGIN_SOURCE / "skills/rosclaw-robot/SKILL.md"
+        ).read_text(encoding="utf-8")
+        assert skill_uri in instructions
         status_hint = resources.resources[0].description
         assert status_hint and "daemon_instance_id" in status_hint and "daemon_blocker_values" in status_hint
         history_hint = templates.resourceTemplates[0].description
@@ -240,7 +249,7 @@ async def test_harness_reads_original_daemon_receipt_after_restart(tmp_path):
         try:
             await session.initialize()
             resources = await session.list_resources()
-            assert [str(item.uri) for item in resources.resources] == ["rosclaw://daemon/status"]
+            assert str(resources.resources[0].uri) == "rosclaw://daemon/status"
             status = await session.call_tool("get_runtime_status", {})
             assert status.isError is False
             reported = status.structuredContent["data"]
