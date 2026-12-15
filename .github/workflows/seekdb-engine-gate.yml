@@ -75,6 +75,14 @@ jobs:
           ROSCLAW_TEST_SEEKDB_RESTORE_PORT: "2881"
         run: pytest tests/storage/test_physical_backup.py -q -m integration
 
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/pyseekdb/onnx_models/all-MiniLM-L6-v2/onnx
+          key: pyseekdb-minilm-${{ hashFiles('src/rosclaw/embedding/minilm.sha256') }}
+
+      - name: Verify pinned SeekDB embedding model
+        run: bash .github/fixtures/prepare-minilm.sh
+
       - name: W2R smoke + small benchmark on the real server
         run: |
           python validation/seekdb/benchmarks/seekdb_benchmark.py \
@@ -127,6 +135,14 @@ jobs:
         run: |
           uv pip install -e ".[dev,seekdb]" -e ./packages/rosclaw-sandbox-mujoco --system
           uv pip install "seekdb==1.4.0.dev2" --system
+
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/pyseekdb/onnx_models/all-MiniLM-L6-v2/onnx
+          key: pyseekdb-minilm-${{ hashFiles('src/rosclaw/embedding/minilm.sha256') }}
+
+      - name: Verify pinned SeekDB embedding model
+        run: bash .github/fixtures/prepare-minilm.sh
 
       - name: Local-runtime E2E (real engine process, real socket)
         run: pytest tests/integration/seekdb/test_local_runtime_e2e.py -q -m integration
