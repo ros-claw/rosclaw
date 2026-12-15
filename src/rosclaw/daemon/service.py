@@ -31,7 +31,12 @@ from rosclaw.daemon.ledger import (
     LedgerIntegrityError,
 )
 from rosclaw.daemon.operator_registry import OperatorRegistry, RegistryError
-from rosclaw.daemon.permits import ExecutionPermit, PermitAuthority, action_intent_hash
+from rosclaw.daemon.permits import (
+    ExecutionPermit,
+    PermitAuthority,
+    action_intent_hash,
+    pack_action_blocker,
+)
 from rosclaw.daemon.protocol import (
     CAPABILITY_STATUS_FILTERS,
     DAEMON_PROTOCOL_VERSION,
@@ -402,6 +407,23 @@ class DaemonControlPlane:
             result["session_created_by_request"] = session.creation_id == creation_id
         return result
 
+    def _check_pack_action(self, action: ActionEnvelope, *, at_issuance: bool = False) -> None:
+        pack = getattr(self.runtime, "robot_pack_status", None)
+        if pack:
+            blocker = pack_action_blocker(action, pack, self.runtime.robot_pack_capabilities)
+            if blocker:
+                raise ControlPlaneError(*blocker)
+        elif not at_issuance:
+            # Standalone executors do not publish a Pack descriptor.
+            return
+        mode = action.execution_mode.value
+        registered = getattr(self.runtime.action_gateway, "registered_executors", ())
+        if f"{action.capability_id}:{mode}" not in registered:
+            raise ControlPlaneError(
+                "REAL_EXECUTOR_UNAVAILABLE",
+                f"No daemon-side {mode} executor is registered for {action.capability_id!r}",
+            )
+
     def create_operator_proposal(
         self,
         action: ActionEnvelope,
@@ -415,24 +437,18 @@ class DaemonControlPlane:
         """Create a daemon-owned pending proposal without accepting caller approval claims."""
 
         self._require_running()
-        if self.ledger is None:
+        ledger = self.ledger
+        if ledger is None:
             raise ControlPlaneError(
                 "PROPOSAL_LEDGER_REQUIRED",
                 "Operator proposals require the durable daemon ledger",
             )
-        try:
-            proposal = self.operator_proposals.create(
-                action,
-                display=display,
-                origin_peer=peer,
-                daemon_instance_id=self._instance_id,
-                ttl_sec=ttl_sec,
-                client_reference=client_reference,
-            )
-            new_proposal = proposal.audited_transition_count == 0
-            if not new_proposal:
-                self._require_proposal_reader(proposal, peer)
-                return self._operator_submission_result(proposal)
+        owns_session: bool | None = None
+        attempt_id = session_creation_id if session_creation_id is not None else uuid.uuid4().hex
+
+        def commit_new(proposal: OperatorProposal) -> None:
+            nonlocal owns_session
+            self._check_pack_action(proposal.action)
             session_ttl_ms = min(
                 3_600_000,
                 max(60_000, int(float(ttl_sec) * 1000) + 10_000, action.lease_ttl_ms),
@@ -445,43 +461,62 @@ class DaemonControlPlane:
                 capability_scope=[proposal.action.capability_id],
                 ttl_ms=session_ttl_ms,
                 peer=peer,
-                creation_id=session_creation_id,
+                creation_id=attempt_id,
+            )
+            try:
+                ledger.append(
+                    "SESSION_CREATED",
+                    entity_kind="SESSION",
+                    entity_id=session.session_id,
+                    payload={"session": session.to_dict()},
+                )
+                ledger.append(
+                    "OPERATOR_PROPOSAL_CREATED",
+                    entity_kind="OPERATOR_PROPOSAL",
+                    entity_id=proposal.request_id,
+                    payload={
+                        "proposal": proposal.operator_dict(),
+                        "action": proposal.action.to_dict(),
+                    },
+                )
+                proposal.audited_transition_count = len(proposal.transitions)
+                owns_session = session_creation_id is not None and session.creation_id == attempt_id
+            except Exception as exc:  # noqa: BLE001
+                with self._lock:
+                    self._mark_ledger_failure_locked(exc)
+                if session.creation_id == attempt_id:
+                    self.close_session(
+                        session.session_id,
+                        peer,
+                        reason="proposal_write_failed",
+                        creation_id=attempt_id,
+                    )
+                raise ControlPlaneError(
+                    "LEDGER_UNAVAILABLE",
+                    "rosclawd could not durably record the operator proposal",
+                ) from exc
+
+        try:
+            proposal = self.operator_proposals.create(
+                action,
+                display=display,
+                origin_peer=peer,
+                daemon_instance_id=self._instance_id,
+                ttl_sec=ttl_sec,
+                client_reference=client_reference,
+                commit_new=commit_new,
             )
         except (OperatorProposalError, SessionError) as exc:
             raise ControlPlaneError(exc.code, exc.message) from exc
-        self._append_session_event("SESSION_CREATED", session)
-        try:
-            self.ledger.append(
-                "OPERATOR_PROPOSAL_CREATED",
-                entity_kind="OPERATOR_PROPOSAL",
-                entity_id=proposal.request_id,
-                payload={
-                    "proposal": proposal.operator_dict(),
-                    "action": proposal.action.to_dict(),
-                },
-            )
-            proposal.audited_transition_count = len(proposal.transitions)
-        except Exception as exc:  # noqa: BLE001
-            with self._lock:
-                self._mark_ledger_failure_locked(exc)
-            self.operator_proposals.transition(
-                proposal,
-                ProposalState.INVALIDATED,
-                failure_code="LEDGER_UNAVAILABLE",
-                failure_message="Proposal creation could not be recorded durably",
-            )
-            raise ControlPlaneError(
-                "LEDGER_UNAVAILABLE",
-                "rosclawd could not durably record the operator proposal",
-            ) from exc
+        if owns_session is None:
+            self._require_proposal_reader(proposal, peer)
+            return {**self._operator_submission_result(proposal), "session_created_by_request": False}
         return {
             "proposal": proposal.public_dict(),
             "decision": "APPROVAL_PENDING",
             "command_dispatched": False,
             "permit_exposed": False,
-            "session_created_by_request": (
-                session_creation_id is not None and session.creation_id == session_creation_id
-            ),
+            "session_created_by_request": owns_session,
         }
 
     def get_operator_proposal(
@@ -851,6 +886,7 @@ class DaemonControlPlane:
 
             armed_by_decision = False
             try:
+                self._check_pack_action(proposal.action)
                 self.operator_proposals.transition(
                     proposal,
                     ProposalState.ACCEPTED,
@@ -1240,7 +1276,6 @@ class DaemonControlPlane:
             if now >= authorization_expires_at:
                 raise ControlPlaneError("PROPOSAL_EXPIRED", "Operator proposal has expired")
             expires_at = min(expires_at, authorization_expires_at)
-        expected_executor = f"{action.capability_id}:{ExecutionMode.REAL.value}"
         with self._lock:
             if self._supervision_state is not SupervisionState.ARMED:
                 raise ControlPlaneError(
@@ -1262,21 +1297,7 @@ class DaemonControlPlane:
                     "EMERGENCY_STOP_LATCHED",
                     "Restart rosclawd and complete preflight before permit issuance",
                 )
-            expected_shadow_executor = f"{action.capability_id}:{ExecutionMode.SHADOW.value}"
-            registered = set(getattr(self.runtime.action_gateway, "registered_executors", ()))
-            required_executor = (
-                expected_executor
-                if action.execution_mode is ExecutionMode.REAL
-                else expected_shadow_executor
-            )
-            if required_executor not in registered:
-                raise ControlPlaneError(
-                    "REAL_EXECUTOR_UNAVAILABLE",
-                    (
-                        f"No daemon-side {action.execution_mode.value} executor is registered "
-                        f"for {action.capability_id!r}"
-                    ),
-                )
+            self._check_pack_action(action, at_issuance=True)
             issued_at = _iso(now)
             permit = ExecutionPermit(
                 permit_id=f"permit_{uuid.uuid4().hex}",

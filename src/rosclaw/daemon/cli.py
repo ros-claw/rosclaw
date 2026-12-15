@@ -568,6 +568,36 @@ def _cmd_emergency_stop(args: argparse.Namespace) -> int:
     return 0 if physically_confirmed else 3
 
 
+def _boundary_blockers(check: dict[str, Any]) -> list[str]:
+    """Report every failed condition using the same fields that determine readiness."""
+    required = (
+        "process_separated",
+        "privilege_separated",
+        "daemon_observed_client",
+        "daemon_peer_matches_status",
+        "daemon_uid_pinned",
+        "daemon_uid_pin_matches",
+        "socket_owner_matches_daemon",
+        "socket_group_member",
+        "socket_client_read_write",
+        "runtime_directory_owner_trusted",
+        "ledger_enabled",
+        "ledger_integrity_verified",
+        "ledger_write_available",
+        "ledger_state_private",
+    )
+    forbidden = (
+        "socket_world_accessible",
+        "runtime_directory_group_world_writable",
+        "runtime_directory_client_writable",
+        "client_in_dialout",
+        "accessible_serial_devices",
+    )
+    return [key for key in required if check[key] is not True] + [
+        key for key in forbidden if check[key]
+    ]
+
+
 def _cmd_security_check(args: argparse.Namespace) -> int:
     client = _client(args)
     status = client.get_runtime_status()
@@ -652,27 +682,8 @@ def _cmd_security_check(args: argparse.Namespace) -> int:
         "writable_serial_devices": writable_devices,
         "accessible_serial_devices": accessible_devices,
     }
-    check["boundary_ready"] = bool(
-        check["process_separated"]
-        and check["privilege_separated"]
-        and check["daemon_observed_client"]
-        and check["daemon_peer_matches_status"]
-        and check["daemon_uid_pinned"]
-        and check["daemon_uid_pin_matches"]
-        and check["socket_owner_matches_daemon"]
-        and check["socket_group_member"]
-        and check["socket_client_read_write"]
-        and not check["socket_world_accessible"]
-        and check["runtime_directory_owner_trusted"]
-        and not check["runtime_directory_group_world_writable"]
-        and not check["runtime_directory_client_writable"]
-        and check["ledger_enabled"]
-        and check["ledger_integrity_verified"]
-        and check["ledger_write_available"]
-        and check["ledger_state_private"]
-        and not check["client_in_dialout"]
-        and not check["accessible_serial_devices"]
-    )
+    check["boundary_blockers"] = _boundary_blockers(check)
+    check["boundary_ready"] = not check["boundary_blockers"]
     _print_payload(args, check)
     return 0 if check["boundary_ready"] else 3
 

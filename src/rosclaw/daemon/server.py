@@ -36,6 +36,7 @@ _ALLOWED_METHODS = frozenset(
         "runtime.shutdown",
         "permit.issue",
         "operator.proposal.create",
+        "operator.proposal.create_owned",
         "operator.proposal.status",
         "operator.proposal.cancel",
         "operator.proposal.pending",
@@ -386,7 +387,7 @@ class RosclawDaemon:
                 ),
                 False,
             )
-        if method == "operator.proposal.create":
+        if method in {"operator.proposal.create", "operator.proposal.create_owned"}:
             display = params.get("display")
             if not isinstance(display, dict):
                 raise ControlPlaneError("INVALID_ARGUMENT", "display must be an object")
@@ -403,7 +404,7 @@ class RosclawDaemon:
                     ),
                     session_creation_id=(
                         _required_id(params, "session_creation_id")
-                        if "session_creation_id" in params
+                        if method == "operator.proposal.create_owned" or "session_creation_id" in params
                         else None
                     ),
                 ),

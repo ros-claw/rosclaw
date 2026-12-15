@@ -196,3 +196,52 @@ async def test_invalid_time_budgets_fail_before_admission(_daemon_client, guarde
     assert field in error["message"]
     assert _daemon_client.created_sessions == []
     assert _daemon_client.action is None
+
+
+@pytest.mark.parametrize(
+    ("snapshot", "mode", "expected"),
+    [
+        ("stale", "SHADOW", "ROBOT_PACK_BODY_SNAPSHOT_MISMATCH"),
+        ("current", "SHADOW", "LIMO_NAVIGATION_CANCEL_PROTOCOL_REQUIRED"),
+        ("current", "REAL", "REAL_EXECUTOR_UNAVAILABLE"),
+    ],
+)
+async def test_harness_checks_daemon_pack_before_operator_interaction(
+    _daemon_client, monkeypatch, tmp_path, snapshot, mode, expected
+):
+    from unittest.mock import Mock
+
+    descriptor = {"supported_modes": [mode], "registered_modes": []}
+    if mode == "SHADOW":
+        descriptor["unavailable_modes"] = {
+            "REAL": {"code": "LIMO_NAVIGATION_CANCEL_PROTOCOL_REQUIRED", "message": "Not qualified"}
+        }
+    inventory = {
+        "body": {"configured": True, "instance_id": "limo", "body_snapshot_hash": "current"},
+        "capabilities": {"limo.navigate_to_pose": descriptor},
+    }
+    read = Mock(return_value=inventory)
+    monkeypatch.setattr(_daemon_client, "get_capability_inventory", read, raising=False)
+    client = RuntimeClient(
+        project_root=tmp_path,
+        robot_id="limo",
+        runtime_profile={},
+        daemon_client=_daemon_client,
+        tool_profile="harness",
+    )
+    set_client(client)
+    interact = Mock(side_effect=AssertionError("unavailable action shown to operator"))
+    monkeypatch.setattr("rosclaw.mcp.tools.InteractionCoordinator", interact)
+    raw = await request_guarded_action(
+        ctx=None,
+        title="Fixture",
+        summary="Fixture",
+        physical_effects=["fixture"],
+        capability_id="limo.navigate_to_pose",
+        arguments={},
+        body_snapshot_hash=snapshot,
+    )
+    assert json.loads(raw)["error"]["code"] == expected
+    read.assert_called_once_with("all")
+    interact.assert_not_called()
+    assert not _daemon_client.created_sessions and _daemon_client.action is None

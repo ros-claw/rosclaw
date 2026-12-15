@@ -157,6 +157,21 @@ def test_daemon_security_check_same_uid_and_readable_ledger_fail_closed(
         str(key.resolve()),
     }
     assert payload["boundary_ready"] is False
+    assert {"process_separated", "privilege_separated", "ledger_state_private"} <= set(
+        payload["boundary_blockers"]
+    )
+    assert "daemon_uid_pinned" not in payload["boundary_blockers"]
+
+    # Reproduce a separated deployment whose only blocker is direct device access.
+    clean = dict(payload)
+    for field in payload["boundary_blockers"]:
+        clean[field] = not clean[field]
+    clean["accessible_serial_devices"] = []
+    assert daemon_cli._boundary_blockers(clean) == []
+    clean["accessible_serial_devices"] = ["/dev/fixture"]
+    assert daemon_cli._boundary_blockers(clean) == ["accessible_serial_devices"]
+    clean["daemon_uid_pinned"] = False
+    assert daemon_cli._boundary_blockers(clean) == ["daemon_uid_pinned", "accessible_serial_devices"]
 
 
 def test_socket_mode_parser_requires_owner_access_and_blocks_world_access() -> None:

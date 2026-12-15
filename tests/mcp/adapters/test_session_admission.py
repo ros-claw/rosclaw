@@ -169,3 +169,32 @@ async def test_cancelled_create_cannot_arrive_after_its_cleanup(boundary, monkey
         client.get_session(action_id)
     assert absent.value.code == "SESSION_NOT_FOUND"
     assert dispatched == []
+
+
+@pytest.mark.parametrize("defer", [True, False])
+async def test_legacy_daemon_must_never_receive_an_unowned_proposal(boundary, monkeypatch, defer):
+    facade, client, _service, dispatched = boundary
+    attempted = []
+
+    def legacy(method, params=None):
+        attempted.append(method)
+        if method == "runtime.status":
+            return {"supervision_state": "DISARMED"}
+        if method == "operator.proposal.create":
+            pytest.fail("Legacy proposal creation can ignore session_creation_id")
+        raise DaemonRequestError("METHOD_NOT_ALLOWED", method)
+
+    monkeypatch.setattr(client, "call", legacy)
+    prepared = facade.prepare_operator_action(**_ACTION)
+    with pytest.raises(MCPError) as error:
+        if defer:
+            await facade.defer_operator_action(prepared)
+        else:
+            await facade.confirm_operator_action(
+                prepared,
+                principal_id="operator",
+                confirmation={"accepted": True, **prepared.approval_request},
+            )
+    assert error.value.code == "DAEMON_UPGRADE_REQUIRED"
+    assert attempted == ([] if defer else ["runtime.status"]) + ["operator.proposal.create_owned"]
+    assert not dispatched and not facade._action_supervisors

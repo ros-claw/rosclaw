@@ -8,7 +8,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from rosclaw.daemon.client import DaemonRequestError
+from rosclaw.daemon.client import DaemonClient, DaemonRequestError
 from rosclaw.kernel import ExecutionMode
 from rosclaw.mcp.adapters.runtime_client import RuntimeClient
 from rosclaw.mcp.schemas.common import MCPError
@@ -196,20 +196,46 @@ async def test_state_query_before_first_sample_does_not_read_collector(
     observed.get_readiness.assert_not_called()
 
 
-async def test_older_daemon_does_not_fall_back_to_local_runtime(tmp_path, monkeypatch):
-    rpc = SimpleNamespace(
-        get_robot_state=Mock(side_effect=DaemonRequestError("METHOD_NOT_ALLOWED", "old daemon"))
-    )
+@pytest.mark.parametrize(
+    ("operation", "method"),
+    [
+        ("get_robot_state", "observation.robot_state"),
+        ("list_body_capabilities", "capability.inventory"),
+    ],
+)
+@pytest.mark.parametrize(
+    ("code", "expected"),
+    [
+        ("METHOD_NOT_ALLOWED", "DAEMON_UPGRADE_REQUIRED"),
+        ("STATE_PROVENANCE_UNAVAILABLE", "STATE_PROVENANCE_UNAVAILABLE"),
+    ],
+)
+async def test_daemon_read_failure_never_falls_back_to_local_runtime(
+    tmp_path, monkeypatch, operation, method, code, expected
+):
+    rpc = DaemonClient(socket_path=tmp_path / "daemon.sock")
+    call = Mock(side_effect=DaemonRequestError(code, "private daemon detail"))
+    monkeypatch.setattr(rpc, "call", call)
     client = RuntimeClient(
-        project_root=tmp_path, robot_id="fixture", runtime_profile={}, daemon_client=rpc
+        project_root=tmp_path,
+        robot_id="fixture",
+        runtime_profile={},
+        daemon_client=rpc,
+        tool_profile="harness",
     )
     monkeypatch.setattr(
         "rosclaw.core.runtime.Runtime.__init__",
         Mock(side_effect=AssertionError("No local fallback")),
     )
     with pytest.raises(MCPError) as error:
-        await client.get_robot_state()
-    assert error.value.code == "METHOD_NOT_ALLOWED" and not hasattr(client, "_runtime")
+        await getattr(client, operation)()
+    assert error.value.code == expected
+    assert not hasattr(client, "_runtime")
+    call.assert_called_once()
+    assert call.call_args.args[0] == method
+    if expected == "DAEMON_UPGRADE_REQUIRED":
+        assert method in str(error.value) and "Upgrade rosclawd" in str(error.value)
+        assert "private daemon detail" not in str(error.value)
 
 
 def test_read_endpoint_rejects_caller_collector_or_body_configuration(daemon_client):

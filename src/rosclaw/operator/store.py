@@ -7,6 +7,7 @@ import json
 import secrets
 import threading
 import uuid
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from math import isfinite
 from typing import TYPE_CHECKING, Any
@@ -40,6 +41,7 @@ class OperatorProposalStore:
         self.capacity = capacity
         self._proposals: dict[str, OperatorProposal] = {}
         self._action_requests: dict[str, str] = {}
+        self._creating: set[str] = set()
         self._lock = threading.RLock()
 
     def create(
@@ -52,6 +54,7 @@ class OperatorProposalStore:
         ttl_sec: float,
         now: datetime | None = None,
         client_reference: dict[str, str] | None = None,
+        commit_new: Callable[[OperatorProposal], None] | None = None,
     ) -> OperatorProposal:
         """Create one immutable proposal and strip all caller approval claims."""
 
@@ -88,9 +91,14 @@ class OperatorProposalStore:
                         "action_id is already bound to a different operator proposal",
                     )
                 return existing
-            if len(self._proposals) >= self.capacity:
+            if normalized_action.action_id in self._creating:
+                raise OperatorProposalError(
+                    "PROPOSAL_CREATION_PENDING",
+                    "Admission is still pending. Reconcile using the original action ID.",
+                )
+            if len(self._proposals) + len(self._creating) >= self.capacity:
                 self._evict_terminal_locked()
-            if len(self._proposals) >= self.capacity:
+            if len(self._proposals) + len(self._creating) >= self.capacity:
                 raise OperatorProposalError(
                     "PROPOSAL_STORE_FULL",
                     "Operator proposal store is full",
@@ -109,8 +117,21 @@ class OperatorProposalStore:
                 transitions=[{"state": ProposalState.CREATED.value, "at": _iso(current)}],
                 client_reference=self._client_reference(client_reference),
             )
+            # Reserve capacity and identity without exposing a pending challenge.
+            # Ledger I/O must not hold the store lock used by runtime.status.
+            action_id = normalized_action.action_id
+            self._creating.add(action_id)
+        try:
+            if commit_new is not None:
+                commit_new(proposal)
+        except BaseException:
+            with self._lock:
+                self._creating.remove(action_id)
+            raise
+        with self._lock:
+            self._creating.remove(action_id)
             self._proposals[request_id] = proposal
-            self._action_requests[normalized_action.action_id] = request_id
+            self._action_requests[action_id] = request_id
             return proposal
 
     def get(
@@ -271,7 +292,7 @@ class OperatorProposalStore:
                 continue
             self._proposals.pop(request_id, None)
             self._action_requests.pop(proposal.action.action_id, None)
-            if len(self._proposals) < self.capacity:
+            if len(self._proposals) + len(self._creating) < self.capacity:
                 return
 
 

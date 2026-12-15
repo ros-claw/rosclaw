@@ -8,7 +8,10 @@ decline a proposal.
 ## Core flow
 
 1. A robot MCP prepares an immutable REAL `ActionEnvelope` and an `ActionDisplay`.
-2. `operator.proposal.create` strips caller approval claims, binds the proposal to the authenticated
+   Before prompting, the harness checks the configured Pack's Body, snapshot,
+   supported mode and registered executor. The daemon repeats these checks for
+   new proposals, before arming and at permit issuance.
+2. `operator.proposal.create_owned` strips caller approval claims, binds the proposal to the authenticated
    Unix peer UID, Body Snapshot, action-intent hash, daemon generation, nonce, and TTL, and writes
    `OPERATOR_PROPOSAL_CREATED` to the daemon Ledger.
 3. A trusted broker process lists pending proposals. This is the only RPC view containing the
@@ -20,6 +23,17 @@ decline a proposal.
    and the decision challenge are never returned through the Agent MCP result.
 6. The Receipt authorization decision includes bounded provenance: proposal request ID, operator
    principal, decision channel, decision time, and action-intent hash.
+
+The harness supplies a per-attempt Session creation ID and checks the daemon's
+boolean ownership acknowledgement. A daemon missing the owned method returns
+`DAEMON_UPGRADE_REQUIRED` through the client. Never retry via the legacy
+`operator.proposal.create` method, which can ignore ownership on older services.
+
+While Session and proposal creation records are being written, a concurrent
+request for the same action returns `PROPOSAL_CREATION_PENDING`. Only committed
+proposals appear in the operator queue. Reconcile using the original action ID
+and unchanged intent. Replays return the original proposal without transferring
+Session ownership. Failure to write either record prevents publication.
 
 The durable lifecycle is:
 

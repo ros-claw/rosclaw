@@ -457,7 +457,8 @@ async def request_guarded_action(
         verification=verification or [],
         abort=abort or [],
     )
-    prepared = _client().prepare_operator_action(
+    client = _client()
+    prepared = client.prepare_operator_action(
         capability_id=capability_id,
         arguments=arguments,
         body_snapshot_hash=body_snapshot_hash,
@@ -469,7 +470,8 @@ async def request_guarded_action(
         display=display.model_dump(mode="json"),
         verification_evidence=verification_evidence,
     )
-    coordinator = InteractionCoordinator(InteractionClient(_client()))
+    await client.check_operator_action(prepared)
+    coordinator = InteractionCoordinator(InteractionClient(client))
     return await coordinator.complete_prepared(
         ctx,
         prepared_action=prepared,

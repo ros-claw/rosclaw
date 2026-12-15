@@ -1080,6 +1080,25 @@ class RuntimeClient:
         }
         return PreparedOperatorAction(action=action, approval_request=approval_request)
 
+    async def check_operator_action(self, prepared: PreparedOperatorAction) -> None:
+        """Avoid asking for approval when the configured Pack already excludes the action."""
+        if self._tool_profile != "harness":
+            return
+        from rosclaw.daemon.permits import pack_action_blocker
+
+        inventory = await self.list_body_capabilities()
+        body = inventory["body"]
+        if body["configured"] is False:
+            # Standalone executors have no Pack descriptor. The daemon checks them at issuance.
+            return
+        action = prepared.action
+        capabilities = inventory["capabilities"]
+        blocker = pack_action_blocker(action, body, capabilities)
+        if blocker:
+            raise MCPError(*blocker)
+        if action.execution_mode.value not in capabilities[action.capability_id]["registered_modes"]:
+            raise MCPError("REAL_EXECUTOR_UNAVAILABLE", "No REAL executor registered for this action")
+
     async def confirm_operator_action(
         self,
         prepared: PreparedOperatorAction,
@@ -1215,7 +1234,11 @@ class RuntimeClient:
                     await asyncio.to_thread(
                         self._daemon_client.cancel_operator_proposal, proposal_id
                     )
-            if creation_id is not None and action.action_id not in self._action_supervisors:
+            if (
+                creation_id is not None
+                and action.action_id not in self._action_supervisors
+                and getattr(exc, "code", None) != "DAEMON_UPGRADE_REQUIRED"
+            ):
                 await self._close_request_session(
                     action.session_id, "confirmation_failed", creation_id
                 )
@@ -1364,7 +1387,7 @@ class RuntimeClient:
                 )
             raise
         except Exception as exc:  # noqa: BLE001
-            if creation_id is not None:
+            if creation_id is not None and getattr(exc, "code", None) != "DAEMON_UPGRADE_REQUIRED":
                 await self._close_request_session(action.session_id, "proposal_failed", creation_id)
             self._raise_daemon_error("defer_operator_action", exc)
         proposal = result.get("proposal")

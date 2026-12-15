@@ -471,6 +471,26 @@ class PermitAuthority:
         self.revoke_all(reason="daemon_restart_generation_changed")
 
 
+def pack_action_blocker(
+    action: ActionEnvelope,
+    body: dict[str, Any],
+    capabilities: dict[str, Any],
+) -> tuple[str, str] | None:
+    """Use the same static Pack exclusions before display and daemon admission."""
+    if action.body_id != body.get("instance_id"):
+        return "ROBOT_PACK_BODY_MISMATCH", "Action Body does not match the configured instance"
+    if action.body_snapshot_hash != body.get("body_snapshot_hash"):
+        return "ROBOT_PACK_BODY_SNAPSHOT_MISMATCH", "Action Body snapshot is stale"
+    descriptor = capabilities.get(action.capability_id, {})
+    mode = action.execution_mode.value
+    reason = descriptor.get("unavailable_modes", {}).get(mode)
+    if reason:
+        return reason["code"], reason["message"]
+    if mode not in descriptor.get("supported_modes", ()):
+        return "ROBOT_PACK_CAPABILITY_MISMATCH", "Pack does not support this capability and mode"
+    return None
+
+
 def action_intent_hash(action: ActionEnvelope) -> str:
     """Hash the physical intent and constraints, excluding caller approval claims."""
 

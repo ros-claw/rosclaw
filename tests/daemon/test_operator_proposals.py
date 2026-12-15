@@ -660,3 +660,145 @@ def test_proposal_audit_failure_revokes_permit_and_prevents_dispatch(
     assert status["hardware_actions_executed"] == 0
     assert status["ledger"]["write_failed"] is True
     assert status["supervision_state"] == "ESTOPPED"
+
+
+def test_owned_proposal_checks_pack_before_creating_session_and_preserves_replay(tmp_path):
+    runtime = _runtime()
+    action = _action("pack-bound")
+    pack = {"instance_id": action.body_id, "body_snapshot_hash": action.body_snapshot_hash}
+    runtime.robot_pack_status = pack
+    modes = {"REAL": {"code": "MODE_UNAVAILABLE", "message": "Only shadow is qualified"}}
+    runtime.robot_pack_capabilities = {action.capability_id: {"unavailable_modes": modes}}
+    with DaemonLedger(
+        tmp_path / "state" / "ledger.sqlite3", key_path=tmp_path / "state" / "ledger.key"
+    ) as ledger:
+        service = DaemonControlPlane(runtime=runtime, ledger=ledger)
+        daemon = RosclawDaemon(service=service, socket_path=tmp_path / "run" / "rosclawd.sock")
+        daemon.start()
+        client = DaemonClient(socket_path=daemon.socket_path)
+        try:
+            display = {"title": "Bound proposal"}
+
+            def create(attempt):
+                return client.create_operator_proposal(
+                    action, display=display, session_creation_id=attempt
+                )
+
+            with pytest.raises(DaemonRequestError, match="session_creation_id"):
+                client.call(
+                    "operator.proposal.create_owned",
+                    {
+                        "action": action.to_dict(),
+                        "display": display,
+                        "ttl_sec": 60,
+                    },
+                )
+            for field, expected in [
+                ("instance_id", "ROBOT_PACK_BODY_MISMATCH"),
+                ("body_snapshot_hash", "ROBOT_PACK_BODY_SNAPSHOT_MISMATCH"),
+                (None, "MODE_UNAVAILABLE"),
+            ]:
+                if field:
+                    pack[field] = "wrong"
+                with pytest.raises(DaemonRequestError) as error:
+                    create("blocked")
+                assert error.value.code == expected
+                if field:
+                    pack[field] = getattr(action, "body_id" if field == "instance_id" else field)
+            assert service.operator_proposals.all() == []
+            with pytest.raises(DaemonRequestError) as absent:
+                client.get_session(action.session_id)
+            assert absent.value.code == "SESSION_NOT_FOUND"
+            runtime.robot_pack_capabilities[action.capability_id] = {"supported_modes": ["REAL"]}
+            with pytest.raises(DaemonRequestError) as missing:
+                create("missing-executor")
+            assert missing.value.code == "REAL_EXECUTOR_UNAVAILABLE"
+            runtime.action_gateway.register_executor(
+                action.capability_id, ExecutionMode.REAL, _executor
+            )
+            created = create("first")
+            assert created["session_created_by_request"] is True
+            pack["body_snapshot_hash"] = "changed"
+            replay = create("second")
+            assert replay["session_created_by_request"] is False
+            assert replay["proposal"]["request_id"] == created["proposal"]["request_id"]
+            assert client.get_session(action.session_id)["session"]["state"] == "ACTIVE"
+            identity = make_identity(tmp_path / "operatord")
+            register_identity(client, identity)
+            with pytest.raises(DaemonRequestError) as stale:
+                decide_via_proof(
+                    client,
+                    created["proposal"]["request_id"],
+                    identity,
+                    "ACCEPT",
+                    principal_id="operator",
+                    channel="operator_cli",
+                    reason="Fixture",
+                )
+            assert stale.value.code == "ROBOT_PACK_BODY_SNAPSHOT_MISMATCH"
+            status = client.get_runtime_status()
+            assert status["supervision_state"] == "DISARMED"
+            assert status["permits"]["registered"] == status["hardware_actions_executed"] == 0
+        finally:
+            daemon.stop()
+
+
+@pytest.mark.parametrize("failure", [None, "SESSION_CREATED", "OPERATOR_PROPOSAL_CREATED"])
+def test_proposal_is_invisible_until_both_writes_commit(tmp_path, monkeypatch, failure):
+    with DaemonLedger(
+        tmp_path / "state" / "ledger.sqlite3", key_path=tmp_path / "state" / "ledger.key"
+    ) as ledger:
+        service = DaemonControlPlane(runtime=_runtime(), ledger=ledger)
+        service.start()
+        peer = PeerCredentials(pid=100, uid=os.geteuid(), gid=os.getegid())
+        action = _action("pending-write")
+        entered, release = threading.Event(), threading.Event()
+        append = ledger.append
+
+        def delayed(event_type, **kwargs):
+            if event_type == (failure or "OPERATOR_PROPOSAL_CREATED"):
+                entered.set()
+                assert release.wait(5)
+                if failure:
+                    raise LedgerError("write failed")
+            return append(event_type, **kwargs)
+
+        def create(attempt):
+            return service.create_operator_proposal(
+                action,
+                display={"title": "Fixture"},
+                ttl_sec=60,
+                peer=peer,
+                session_creation_id=attempt,
+            )
+
+        monkeypatch.setattr(ledger, "append", delayed)
+        try:
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                first = pool.submit(create, "first")
+                try:
+                    assert entered.wait(3)
+                    pending = pool.submit(service.list_pending_operator_proposals, peer)
+                    assert pending.result(timeout=1)["count"] == 0
+                    with pytest.raises(ControlPlaneError) as busy:
+                        pool.submit(create, "second").result(timeout=1)
+                    assert busy.value.code == "PROPOSAL_CREATION_PENDING"
+                finally:
+                    release.set()
+                if failure:
+                    with pytest.raises(ControlPlaneError) as error:
+                        first.result()
+                    assert error.value.code == "LEDGER_UNAVAILABLE"
+                    assert service.operator_proposals.all() == []
+                    assert (
+                        service.get_session(action.session_id, peer)["session"]["state"] == "CLOSED"
+                    )
+                else:
+                    result = first.result()
+                    repeated = create("second")
+                    assert result["proposal"]["request_id"] == repeated["proposal"]["request_id"]
+                    assert service.list_pending_operator_proposals(peer)["count"] == 1
+                    assert result["session_created_by_request"]
+                    assert not repeated["session_created_by_request"]
+        finally:
+            service.close()

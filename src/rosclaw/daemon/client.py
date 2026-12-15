@@ -225,12 +225,26 @@ class DaemonClient:
         result.setdefault("daemon_peer", daemon_peer.to_dict())
         return result
 
+    def _call_required(
+        self, method: str, params: dict[str, Any] | None = None
+    ) -> dict[str, Any]:
+        """Surface version skew only for known methods without a safe fallback."""
+        try:
+            return self.call(method, params)
+        except DaemonRequestError as exc:
+            if exc.code != "METHOD_NOT_ALLOWED":
+                raise
+            raise DaemonRequestError(
+                "DAEMON_UPGRADE_REQUIRED",
+                f"Upgrade rosclawd to the same release as the client to use {method}",
+            ) from exc
+
     def get_robot_state(self) -> dict[str, Any]:
         """Read the configured daemon Sense; unavailable is never synthesized."""
-        return self.call("observation.robot_state")
+        return self._call_required("observation.robot_state")
 
     def get_capability_inventory(self, status: str = "all") -> dict[str, Any]:
-        return self.call("capability.inventory", {"status": status})
+        return self._call_required("capability.inventory", {"status": status})
 
     def get_runtime_status(self) -> dict[str, Any]:
         return self.call("runtime.status")
@@ -370,15 +384,10 @@ class DaemonClient:
         if creation_id is None:
             return self.call("session.create", params)
         params["creation_id"] = creation_id
-        try:
-            result = self.call("session.create_owned", params)
-        except DaemonRequestError as exc:
-            if exc.code != "METHOD_NOT_ALLOWED":
-                raise
-            raise DaemonRequestError(
-                "DAEMON_UPGRADE_REQUIRED",
-                "Upgrade rosclawd to the same release as the MCP client for owned Session creation",
-            ) from exc
+        return self._call_owned("session.create_owned", params)
+
+    def _call_owned(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
+        result = self._call_required(method, params)
         if not isinstance(result.get("session_created_by_request"), bool):
             raise DaemonRequestError(
                 "INVALID_RESPONSE", "Missing Session creation ownership acknowledgement"
@@ -398,7 +407,7 @@ class DaemonClient:
         self, session_id: str, *, creation_id: str, reason: str
     ) -> dict[str, Any]:
         """Close only the Session admitted by this creation attempt."""
-        return self.call(
+        return self._call_required(
             "session.close_owned",
             {"session_id": session_id, "creation_id": creation_id, "reason": reason},
         )
@@ -452,6 +461,8 @@ class DaemonClient:
             params["client_reference"] = dict(client_reference)
         if session_creation_id is not None:
             params["session_creation_id"] = session_creation_id
+            # An older daemon can accept the original method and ignore this field.
+            return self._call_owned("operator.proposal.create_owned", params)
         return self.call("operator.proposal.create", params)
 
     def get_operator_proposal(self, request_id: str) -> dict[str, Any]:
