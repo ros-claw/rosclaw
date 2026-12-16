@@ -79,6 +79,15 @@ The following actions require explicit human confirmation by default:
 
 ---
 
+## Action lease history
+
+For new ledger entries, read the initial lease from
+`ACTION_SUBMITTED.payload.action_lease` and its session ID from
+`payload.action.session_id`. Both are committed together before scheduling.
+Subsequent renewals retain their `ACTION_LEASE_RENEWED` records. Older ledgers
+may also contain a duplicate `ACTION_LEASE_CREATED` event. Readers should count
+one initial lease per admitted action. Historical entries remain intact.
+
 ## What ROSClaw Does Not Guarantee
 
 - ROSClaw cannot prove that a physical action is safe in all possible worlds.

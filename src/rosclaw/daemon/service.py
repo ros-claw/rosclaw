@@ -1188,7 +1188,7 @@ class DaemonControlPlane:
         except SessionError as exc:
             self._propagate_expired_session(session_id, session_peer, exc)
             raise ControlPlaneError(exc.code, exc.message) from exc
-        self._append_lease_event(action_id, session_id, "ACTION_LEASE_RENEWED", lease)
+        self._record_lease_renewal(action_id, session_id, lease)
         return {"action_id": action_id, "session_id": session_id, "action_lease": lease}
 
     def _propagate_expired_session(
@@ -1742,6 +1742,9 @@ class DaemonControlPlane:
                     lease_expires_at=now + timedelta(milliseconds=action.lease_ttl_ms),
                     lease_expires_monotonic=time.monotonic() + action.lease_ttl_ms / 1000.0,
                 )
+                # One commit binds the initial lease to its action before scheduling.
+                # Only subsequent renewals require separate lease events.
+                ticket = job.to_dict()
                 if self.ledger is not None:
                     try:
                         self.ledger.append(
@@ -1752,7 +1755,7 @@ class DaemonControlPlane:
                                 "action": action.to_dict(),
                                 "peer": peer.to_dict(),
                                 "submitted_at": _iso(job.submitted_at),
-                                "action_lease": job.to_dict()["action_lease"],
+                                "action_lease": ticket["action_lease"],
                             },
                         )
                     except Exception as exc:  # noqa: BLE001
@@ -1788,13 +1791,7 @@ class DaemonControlPlane:
                 self._queue_slots.release()
                 return job.to_dict()
             job.future.add_done_callback(lambda _future: self._queue_slots.release())
-            self._append_lease_event(
-                action.action_id,
-                action.session_id,
-                "ACTION_LEASE_CREATED",
-                job.to_dict()["action_lease"],
-            )
-            return job.to_dict()
+            return ticket
 
     def get_action_status(
         self,
@@ -2664,18 +2661,17 @@ class DaemonControlPlane:
             with self._lock:
                 self._mark_ledger_failure_locked(exc)
 
-    def _append_lease_event(
+    def _record_lease_renewal(
         self,
         action_id: str,
         session_id: str,
-        event_type: str,
         lease: dict[str, Any],
     ) -> None:
         if self.ledger is None:
             return
         try:
             self.ledger.append(
-                event_type,
+                "ACTION_LEASE_RENEWED",
                 entity_kind="ACTION_LEASE",
                 entity_id=action_id,
                 payload={"session_id": session_id, "lease": lease},

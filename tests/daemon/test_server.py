@@ -238,7 +238,7 @@ def test_terminal_action_and_receipt_survive_daemon_restart(tmp_path: Path) -> N
     with DaemonLedger(database, key_path=key) as ledger:
         first_service = DaemonControlPlane(runtime=_runtime(), ledger=ledger)
         first_service.start()
-        first_service.request_action(action, peer)
+        ticket = first_service.request_action(action, peer)
         deadline = time.monotonic() + 2.0
         while time.monotonic() < deadline:
             first_status = first_service.get_action_status(action.action_id, peer)
@@ -255,6 +255,20 @@ def test_terminal_action_and_receipt_survive_daemon_restart(tmp_path: Path) -> N
         restored_status = restored_service.get_action_status(action.action_id, peer)
         repeated_status = restored_service.request_action(action, peer)
         restored_service.close()
+
+        submissions = ledger.events(
+            entity_kind="ACTION", entity_id=action.action_id, event_type="ACTION_SUBMITTED"
+        )
+        assert len(submissions) == 1
+        submitted = submissions[0].payload
+        assert submitted["action"]["session_id"] == action.session_id
+        assert submitted["action_lease"] == ticket["action_lease"]
+        assert submitted["action_lease"]["active"]
+        assert not ledger.events(
+            entity_kind="ACTION_LEASE",
+            entity_id=action.action_id,
+            event_type="ACTION_LEASE_CREATED",
+        )
 
     assert restored_status == first_status
     assert repeated_status == first_status
