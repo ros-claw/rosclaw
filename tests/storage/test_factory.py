@@ -89,3 +89,18 @@ def test_ping_memory():
     assert result["connected"] is True
     assert result["latency_ms"] is not None
     assert result["error"] is None
+
+
+def test_ping_index_reads_catalog_without_provisioning_domain_tables():
+    from unittest.mock import MagicMock
+
+    from rosclaw.storage.seekdb_native import SeekDBServerRetrievalStore
+
+    index = SeekDBServerRetrievalStore(user="reader")
+    index._client = MagicMock()
+    index._client.list_collections.return_value = []
+    index._client.get_collection.side_effect = ValueError("No such collection")
+    assert StorageFactory.ping(index)["connected"]
+    index._client.get_collection.assert_not_called()
+    index._client.list_collections.side_effect = RuntimeError("catalog unavailable")
+    assert not StorageFactory.ping(index)["connected"]

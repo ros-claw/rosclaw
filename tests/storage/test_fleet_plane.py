@@ -1,13 +1,15 @@
 """Real OceanBase fleet plane tests (PR-OB-1 §8.5, §8.6) — no mocks.
 
-Requires the quay.io/oceanbase/seekdb container on :2881 (skip otherwise).
+Uses a temporary database on an explicitly selected disposable SeekDB server.
 Three logical robots (rh56_left, rh56_right, mobile_base_01), two tenants.
 """
 # ruff: noqa: E402 - imports follow pytest.importorskip by design
 
 from __future__ import annotations
 
+import os
 import time
+import uuid
 
 import pytest
 
@@ -16,57 +18,35 @@ pymysql = pytest.importorskip("pymysql", reason="pymysql not installed")
 from rosclaw.storage.fleet import FleetIngestCommitter, FleetPlane
 from rosclaw.storage.outbox import OutboxStore, OutboxWorker
 
-HOST, PORT = "127.0.0.1", 2881
-DB = "rosclaw_fleet_test"
-
-
-def _server_reachable() -> bool:
-    import socket
-
-    try:
-        with socket.create_connection((HOST, PORT), timeout=2):
-            return True
-    except OSError:
-        return False
-
-
-pytestmark = pytest.mark.skipif(not _server_reachable(), reason="fleet container not on :2881")
-
 TENANT_A, TENANT_B = "lab_alpha", "lab_beta"
 
 
 @pytest.fixture(scope="module")
 def planes():
-    admin = pymysql.connect(host=HOST, port=PORT, user="root", password="")
-    with admin.cursor() as cursor:
-        cursor.execute(f"CREATE DATABASE IF NOT EXISTS {DB}")
-    admin.close()
-    conn = pymysql.connect(host=HOST, port=PORT, user="root", password="", database=DB)
-    plane_a = FleetPlane(conn, tenant_id=TENANT_A)
-    plane_b = FleetPlane(conn, tenant_id=TENANT_B)
-    plane_a.ensure_schema()
-    # Tests assert on exact tenant contents — start from a clean slate.
-    with conn.cursor() as cursor:
-        for table in (
-            "fleet_robots",
-            "fleet_episodes",
-            "fleet_memories",
-            "fleet_failures",
-            "fleet_interventions",
-            "fleet_skill_evidence",
-            "fleet_sync_watermarks",
-            "fleet_sync_receipts",
-            "fleet_memory_search",
-        ):
-            cursor.execute(f"DELETE FROM {table}")
-    conn.commit()
-    yield plane_a, plane_b, conn
-    conn.close()
+    port = os.getenv("ROSCLAW_TEST_SEEKDB_RESTORE_PORT")
+    if not port:
+        pytest.skip("requires a disposable SeekDB server")
+    database = "fleet_" + uuid.uuid4().hex
+    with (
+        pymysql.connect(host="127.0.0.1", port=int(port), user="root") as admin,
+        admin.cursor() as cursor,
+    ):
+        cursor.execute(f"CREATE DATABASE `{database}`")
+        try:
+            with pymysql.connect(
+                host="127.0.0.1", port=int(port), user="root", database=database
+            ) as conn:
+                plane_a = FleetPlane(conn, tenant_id=TENANT_A)
+                plane_b = FleetPlane(conn, tenant_id=TENANT_B)
+                plane_a.ensure_schema()
+                yield plane_a, plane_b, conn
+        finally:
+            cursor.execute(f"DROP DATABASE `{database}`")
 
 
 def _mem(robot: str, body: str, mtype: str, title: str, **kw) -> dict:
     return {
-        "memory_id": kw.get("memory_id", f"{robot}_{mtype}_{int(time.time() * 1000) % 100000}"),
+        "memory_id": kw.get("memory_id", f"{robot}_{mtype}_{uuid.uuid4().hex}"),
         "robot_id": robot,
         "body_id": body,
         "memory_type": mtype,

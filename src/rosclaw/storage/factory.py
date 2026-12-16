@@ -260,7 +260,9 @@ class StoreFactory:
 
     @staticmethod
     def ping(client: StructuredStore) -> dict[str, Any]:
-        """Measure a read against the domain schema."""
+        """Probe SQL facts or the retrieval catalog without creating collections."""
+        from rosclaw.storage.seekdb_native import SeekDBRetrievalStore
+
         result: dict[str, Any] = {
             "backend": type(client).__name__,
             "connected": False,
@@ -272,7 +274,10 @@ class StoreFactory:
         try:
             client.connect()
             t0 = time.perf_counter()
-            client.count("experience_graph", {})
+            if isinstance(client, SeekDBRetrievalStore):
+                client.list_collections()
+            else:
+                client.count("experience_graph", {})
             result["latency_ms"] = round((time.perf_counter() - t0) * 1000, 3)
             result["connected"] = True
         except Exception as exc:  # noqa: BLE001

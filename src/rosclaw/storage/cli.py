@@ -6,6 +6,7 @@ Adds ``rosclaw db status`` and ``rosclaw db doctor``.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import functools
 import hashlib
 import json
@@ -142,10 +143,7 @@ def _outbox_status(cfg: dict[str, Any]) -> dict[str, Any] | None:
     if not cfg["outbox_enabled"]:
         return None
     try:
-        outbox = OutboxStore(db_path=cfg["outbox_path"])
-        stats = outbox.stats()
-        outbox.close()
-        return stats
+        return OutboxStore.inspect(cfg["outbox_path"])
     except Exception as exc:  # noqa: BLE001
         return {"error": str(exc)}
 
@@ -236,46 +234,28 @@ def _projection_status(cfg: dict[str, Any], client: Any) -> dict[str, Any] | Non
     Only meaningful when the structured store is the SQL source of truth and
     a retrieval backend is enabled; entirely best-effort.
     """
-    if not cfg.get("retrieval_enabled"):
+    if not cfg.get("retrieval_enabled") or cfg.get("backend") != "mysql":
         return None
-    if cfg.get("backend") == "mysql":
-        from rosclaw.storage.versioned_collections import VersionedCollectionManager
+    from rosclaw.storage.seekdb_native import REGISTRY_TABLE
+    from rosclaw.storage.versioned_collections import VersionedCollectionManager
 
-        try:
-            native = client.open_retrieval()
+    try:
+        native = client.open_retrieval()
+        active = None
+        if REGISTRY_TABLE in native.list_collections():
             active = VersionedCollectionManager(native).active("memory_items")
-            count = native.count(active["physical_collection"]) if active else 0
-            total = client.count("memory_items", {"status": "active"})
-            return {
-                "enabled": True, "projection_backend": type(native).__name__,
-                "physical_collection": active["physical_collection"] if active else None,
-                "source_count": total, "projection_count": count, "lag": total - count,
-            }
-        except Exception as exc:
-            return {"enabled": True, "error": type(exc).__name__}
-    # Never create or open a store that doesn't exist: opening an empty path
-    # would initialize one (side effect), and an unrelated host store with a
-    # different embedding profile reads as a false failure (DF-15 CI audit).
-    if not Path(str(cfg.get("retrieval_path") or "")).exists():
-        return None
-    result: dict[str, Any] = {"enabled": True, "path": cfg.get("retrieval_path")}
-    try:
-        result["source_count"] = client.count("memory_items")
-    except Exception:  # noqa: BLE001
-        result["source_count"] = None
-    try:
-        from rosclaw.storage.seekdb_native import SeekDBEmbeddedRetrievalStore
-
-        native = SeekDBEmbeddedRetrievalStore(path=cfg["retrieval_path"])
-        native.connect()
-        result["projection_backend"] = type(native).__name__
-        result["projection_count"] = native.count("memory_items")
-        if result["source_count"] is not None:
-            result["lag"] = result["source_count"] - result["projection_count"]
-    except Exception as exc:  # noqa: BLE001
-        result["projection_count"] = None
-        result["error"] = str(exc)
-    return result
+        count = native.count(active["physical_collection"]) if active else 0
+        total = client.count("memory_items", {"status": "active"})
+        return {
+            "enabled": True,
+            "projection_backend": type(native).__name__,
+            "physical_collection": active["physical_collection"] if active else None,
+            "source_count": total,
+            "projection_count": count,
+            "lag": total - count,
+        }
+    except Exception as exc:
+        return {"enabled": True, "error": type(exc).__name__}
 
 
 @_with_stdout_flush
@@ -567,20 +547,23 @@ def _native_seekdb_checks(
     # the collection's own profile, or with the ACTIVE descriptor, is a fault.
     mismatched = _versioned_dimension_faults(dimensions)
     active_dim_fault: str | None = None
-    try:
-        from rosclaw.memory.runtime_retrieval.active_resolver import (
-            ActiveCollectionResolver,
-        )
+    from rosclaw.storage.seekdb_native import REGISTRY_TABLE
 
-        descriptor = ActiveCollectionResolver(client).resolve("memory_items")
-        active_dim = dimensions.get(descriptor.physical_collection)
-        if active_dim is not None and active_dim != descriptor.dimension:
-            active_dim_fault = (
-                f"ACTIVE {descriptor.physical_collection} dim {active_dim} "
-                f"!= descriptor {descriptor.dimension}"
+    if REGISTRY_TABLE in collections:
+        try:
+            from rosclaw.memory.runtime_retrieval.active_resolver import (
+                ActiveCollectionResolver,
             )
-    except Exception:  # noqa: BLE001 - no ACTIVE pointer is a state, not a fault
-        descriptor = None
+
+            descriptor = ActiveCollectionResolver(client).resolve("memory_items")
+            active_dim = dimensions.get(descriptor.physical_collection)
+            if active_dim is not None and active_dim != descriptor.dimension:
+                active_dim_fault = (
+                    f"ACTIVE {descriptor.physical_collection} dim {active_dim} "
+                    f"!= descriptor {descriptor.dimension}"
+                )
+        except Exception:  # noqa: BLE001 - no ACTIVE pointer is a state, not a fault
+            descriptor = None
     dim_ok = not mismatched and active_dim_fault is None
     checks.append(
         (
@@ -684,50 +667,20 @@ def _flywheel_checks(
     except Exception:  # noqa: BLE001
         pass
 
-    # Retrieval projection (§18/§45): source vs projected watermark lag.
-    if cfg.get("retrieval_enabled") and Path(str(cfg.get("retrieval_path") or "")).exists():
-        try:
-            source = client.count("memory_items")
-            projected = None
-            error = None
-            try:
-                from rosclaw.storage.seekdb_native import SeekDBEmbeddedRetrievalStore
-
-                native = SeekDBEmbeddedRetrievalStore(path=cfg["retrieval_path"])
-                native.connect()
-                projected = native.count("memory_items")
-            except Exception as exc:  # noqa: BLE001
-                error = str(exc)
-            if projected is None:
-                checks.append(("retrieval projection", f"unavailable: {error}", False))
-                issues.append(f"Retrieval projection unavailable: {error}")
-            else:
-                lag = source - projected
-                checks.append(
-                    ("projection lag", f"{lag} (source {source} / projected {projected})", lag == 0)
-                )
-                if lag != 0:
-                    issues.append(
-                        f"Retrieval projection lag {lag} — run the projection rebuild/catch-up."
-                    )
-        except Exception:  # noqa: BLE001
-            pass
-
-    # Outbox health (§45): pending + dead letters.
-    if cfg.get("outbox_enabled"):
-        try:
-            from rosclaw.storage.outbox import OutboxStore
-
-            outbox = OutboxStore(db_path=cfg["outbox_path"])
-            outbox.connect()
-            stats = outbox.stats()
-            pending = stats.get("pending", 0)
-            dead = stats.get("deadletters", stats.get("dead_letters", 0)) or 0
-            checks.append(("outbox", f"pending={pending} dead={dead}", dead == 0))
-            if dead:
-                issues.append(f"Outbox has {dead} dead-letter record(s).")
-        except Exception:  # noqa: BLE001
-            pass
+    # Use the same active projection and SQL source as db status.
+    projection = _projection_status(cfg, client)
+    if projection is None:
+        return
+    if "lag" not in projection:
+        error = projection.get("error", "missing projection count")
+        checks.append(("retrieval projection", f"unavailable: {error}", False))
+        issues.append(f"Retrieval projection unavailable: {error}")
+        return
+    lag = projection["lag"]
+    source, projected = projection["source_count"], projection["projection_count"]
+    checks.append(("projection lag", f"{lag} (source {source} / projected {projected})", lag == 0))
+    if lag:
+        issues.append(f"Retrieval projection lag {lag} — run the projection rebuild/catch-up.")
 
 
 @_with_stdout_flush
@@ -855,16 +808,14 @@ def cmd_db_doctor(args: argparse.Namespace) -> int:
     # 6. Outbox check
     if cfg["outbox_enabled"]:
         try:
-            outbox = OutboxStore(db_path=cfg["outbox_path"])
-            stats = outbox.stats()
-            outbox.close()
+            stats = OutboxStore.inspect(cfg["outbox_path"])
             oldest_sec = stats.get("oldest_pending_sec")
             oldest_str = f"oldest={oldest_sec}s" if oldest_sec is not None else "oldest=n/a"
             checks.append(
                 (
                     "outbox",
                     f"{stats['total']} total / {stats['pending']} pending / {stats.get('dead_letters', 0)} dead ({oldest_str})",
-                    True,
+                    not stats["failed"] and not stats["dead_letters"],
                 )
             )
             if stats["failed"]:
@@ -928,9 +879,10 @@ def cmd_db_doctor(args: argparse.Namespace) -> int:
         except Exception as exc:  # noqa: BLE001
             issues.append(f"Latest session consistency check failed: {exc}")
 
-    # PR-DF-15: data-flywheel integrity checks (memory evidence, lineage,
-    # projection lag, outbox dead letters)
-    _flywheel_checks(cfg, client, checks, issues)
+    # Business facts are stored in SQL. A native index probe must not
+    # provision empty collections by asking for unrelated domain tables.
+    if backend not in _NATIVE_SEEKDB_BACKENDS:
+        _flywheel_checks(cfg, client, checks, issues)
 
     if client is not None:
         _close_client(client)
@@ -1562,10 +1514,6 @@ def add_db_subparser(subparsers: Any) -> Any:
     )
     return db_parser
 
-
-# contextlib is imported lazily here to avoid a top-level dependency on
-# an unused module for the happy path.
-import contextlib  # noqa: E402
 
 # ADR-0010 compat (PR-DF-01): keep the pre-rename module attribute
 StorageFactory = StoreFactory

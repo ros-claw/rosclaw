@@ -246,3 +246,33 @@ def test_v1_database_migrates_in_place(tmp_path: Path) -> None:
     for expected in ("idempotency_key", "status", "lease_owner", "payload_sha256"):
         assert expected in columns
     store.close()
+
+
+def test_inspection_never_migrates_or_creates_queue(tmp_path):
+    path = tmp_path / "snapshot #?.sqlite"
+    assert OutboxStore.inspect(path)["total"] == 0
+    assert not path.exists()
+    with sqlite3.connect(path) as db:
+        db.execute("CREATE TABLE outbox(id TEXT PRIMARY KEY)")
+    before = path.read_bytes()
+    with pytest.raises(sqlite3.OperationalError):
+        OutboxStore.inspect(path)
+    assert path.read_bytes() == before
+
+
+def test_queue_snapshot_has_same_counts_with_inflight_and_backoff(tmp_path, monkeypatch):
+    monkeypatch.setattr(time, "time", lambda: 1000.0)
+    path = tmp_path / "queue #?.sqlite"
+    queue = OutboxStore(str(path))
+    try:
+        queue.enqueue("t", {"i": 1})
+        queue.claim(limit=1, owner="worker", lease_sec=60)
+        queue.mark_failed(queue.enqueue("t", {"i": 2}), "later")
+        queue.mark_failed(queue.enqueue("t", {"i": 3}), "failed", max_retries=1)
+        stats = OutboxStore.inspect(path)
+        assert stats["total"] == 2 and stats["inflight"] == stats["retry"] == 1
+        assert stats["pending"] == 0 and stats["oldest_pending_sec"] is None
+        assert stats["failed"] == stats["dead_letters"] == 1
+        assert stats == queue.stats()
+    finally:
+        queue.close()

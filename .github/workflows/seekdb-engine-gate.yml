@@ -87,6 +87,13 @@ jobs:
       - name: Verify pinned SeekDB embedding model
         run: bash .github/fixtures/prepare-minilm.sh
 
+      - name: Verify native index diagnostics and fleet delivery on disposable databases
+        env:
+          ROSCLAW_TEST_SEEKDB_RESTORE_PORT: "2881"
+        run: |
+          python -m pytest -q tests/storage/test_fleet_plane.py \
+            tests/storage/test_db_doctor_native.py::test_doctor_server_dsn_auth_and_counts
+
       - name: W2R smoke + small benchmark on the real server
         run: |
           python validation/seekdb/benchmarks/seekdb_benchmark.py \

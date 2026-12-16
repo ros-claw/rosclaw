@@ -39,6 +39,7 @@ import threading
 import time
 import uuid
 from collections.abc import Callable
+from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -618,48 +619,56 @@ class OutboxStore:
     # Inspection
     # ------------------------------------------------------------------
 
+    @staticmethod
+    def inspect(db_path: str | Path) -> dict[str, Any]:
+        """Inspect an existing queue without provisioning or migrating it."""
+        path = Path(db_path).expanduser().absolute()
+        try:
+            path.stat()
+        except FileNotFoundError:
+            return {
+                "total": 0,
+                "pending": 0,
+                "inflight": 0,
+                "retry": 0,
+                "delivered": 0,
+                "failed": 0,
+                "dead_letters": 0,
+                "oldest_pending_sec": None,
+                "initialized": False,
+            }
+        with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as connection:
+            return OutboxStore._stats(connection)
+
     def stats(self) -> dict[str, Any]:
-        now = time.time()
         with self._lock:
-            total = self._connection.execute(
-                f"SELECT COUNT(*) FROM outbox WHERE status IN ({_ACTIVE_PLACEHOLDERS})",
-                _ACTIVE_STATUSES,
-            ).fetchone()[0]
-            pending = self._connection.execute(
-                """
-                SELECT COUNT(*) FROM outbox
-                WHERE status IN ('pending', 'retry')
-                  AND (next_retry_at IS NULL OR next_retry_at <= ?)
-                """,
-                (now,),
-            ).fetchone()[0]
-            inflight = self._connection.execute(
-                "SELECT COUNT(*) FROM outbox WHERE status = 'inflight'"
-            ).fetchone()[0]
-            retry = self._connection.execute(
-                "SELECT COUNT(*) FROM outbox WHERE status = 'retry'"
-            ).fetchone()[0]
-            delivered = self._connection.execute(
-                "SELECT COUNT(*) FROM outbox WHERE status = 'delivered'"
-            ).fetchone()[0]
-            failed = self._connection.execute(
-                "SELECT COUNT(*) FROM outbox WHERE retry_count > 0"
-            ).fetchone()[0]
-            dead_letters = self._connection.execute(
-                "SELECT COUNT(*) FROM outbox_dead_letters"
-            ).fetchone()[0]
-            oldest_pending_row = self._connection.execute(
-                """
-                SELECT MIN(created_at) FROM outbox
-                WHERE status IN ('pending', 'retry')
-                  AND (next_retry_at IS NULL OR next_retry_at <= ?)
-                """,
-                (now,),
-            ).fetchone()
-            oldest_created = oldest_pending_row[0] if oldest_pending_row else None
-        oldest_pending_sec: float | None = None
-        if oldest_created is not None:
-            oldest_pending_sec = round(now - oldest_created, 3)
+            return self._stats(self._connection)
+
+    @staticmethod
+    def _stats(connection: sqlite3.Connection) -> dict[str, Any]:
+        """All counters reflect one snapshot even while another process delivers."""
+        now = time.time()
+        row = connection.execute(
+            f"""
+            WITH records AS (
+                SELECT status, created_at, retry_count,
+                       status IN ('pending','retry')
+                       AND (next_retry_at IS NULL OR next_retry_at <= ?) AS ready
+                FROM outbox
+            )
+            SELECT COUNT(CASE WHEN status IN ({_ACTIVE_PLACEHOLDERS}) THEN 1 END),
+                   COUNT(CASE WHEN ready THEN 1 END),
+                   COUNT(CASE WHEN status = 'inflight' THEN 1 END),
+                   COUNT(CASE WHEN status = 'retry' THEN 1 END),
+                   COUNT(CASE WHEN status = 'delivered' THEN 1 END),
+                   COUNT(CASE WHEN retry_count > 0 THEN 1 END),
+                   (SELECT COUNT(*) FROM outbox_dead_letters),
+                   MIN(CASE WHEN ready THEN created_at END)
+            FROM records
+            """,
+            (now, *_ACTIVE_STATUSES),
+        ).fetchone()
+        total, pending, inflight, retry, delivered, failed, dead_letters, oldest = row
         return {
             "total": total,
             "pending": pending,
@@ -668,7 +677,7 @@ class OutboxStore:
             "delivered": delivered,
             "failed": failed,
             "dead_letters": dead_letters,
-            "oldest_pending_sec": oldest_pending_sec,
+            "oldest_pending_sec": round(now - oldest, 3) if oldest is not None else None,
         }
 
     def records(self, limit: int | None = None) -> list[OutboxRecord]:

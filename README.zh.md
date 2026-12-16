@@ -539,6 +539,8 @@ JSON 输出中的 `committed` 表示数据库已确认提交，`replayed` 表示
 录制事件和 JSONL 偏移量在同一个本地事务中提交。
 [录制导入](INSTALL.md)要求写入成功，且事件与索引逐条对应。缺少提交证据的
 旧录制请保留作离线核查。SeekDB 断连时，记忆查询不会切换到本地目录。
+启用待投递队列后，`rosclaw db status` 和 `rosclaw db doctor` 只读检查队列。
+尚未创建的队列会报告 `initialized: false`，诊断不会创建或升级队列文件。
 
 升级后请运行 `rosclaw hub sync` 重建仓库清单，搜索按字面词匹配。
 本体检查直接读取安装目录中的资产。

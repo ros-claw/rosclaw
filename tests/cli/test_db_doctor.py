@@ -111,6 +111,28 @@ class TestDbDoctor:
         data = json.loads(captured.out)
         assert data["outbox"]["total"] == 0
         assert data["outbox"]["pending"] == 0
+        assert not (home / "storage" / "outbox.sqlite").exists()
+        assert [c["name"] for c in data["checks"]].count("outbox") == 1
+
+        from rosclaw.storage.outbox import OutboxStore
+
+        path = home / "storage" / "outbox.sqlite"
+        queue = OutboxStore(str(path))
+        try:
+            queue.mark_failed(queue.enqueue("t", {"i": 1}), "failure", max_retries=1)
+            queue.enqueue("t", {"i": 2})
+        finally:
+            queue.close()
+        original = path.read_bytes()
+        assert main() == 1
+        report = json.loads(capsys.readouterr().out)
+        assert report["outbox"]["pending"] == report["outbox"]["dead_letters"] == 1
+        assert [c["ok"] for c in report["checks"] if c["name"] == "outbox"] == [False]
+        assert len([i for i in report["issues"] if "dead-letter" in i]) == 1
+        sys.argv = ["rosclaw", "db", "status", "--json"]
+        assert main() == 0
+        assert json.loads(capsys.readouterr().out)["outbox"]["pending"] == 1
+        assert path.read_bytes() == original
 
     def test_db_doctor_detects_event_count_mismatch(self, tmp_path: Path, capsys, monkeypatch):
         from rosclaw.cli import main

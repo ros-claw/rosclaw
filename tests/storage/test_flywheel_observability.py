@@ -114,3 +114,37 @@ def test_dashboard_flywheel_endpoint(tmp_path, monkeypatch, domain_store):
     payload = asyncio.run(routes["/api/data-flywheel"]())
     assert payload["structured_store_connected"] is True
     assert payload["memory"]["items"] == 1
+
+
+def test_sql_diagnostics_follow_active_index_without_local_fallback(tmp_path):
+    from unittest.mock import MagicMock
+
+    from rosclaw.storage.cli import _projection_status
+    from rosclaw.storage.seekdb_native import REGISTRY_TABLE
+
+    cfg = _make_cfg(tmp_path, backend="mysql", retrieval_enabled=True)
+    source = MagicMock()
+    source.query.return_value = []
+    source.count.return_value = 3
+    native = source.open_retrieval.return_value
+    native.list_collections.return_value = [REGISTRY_TABLE, "version2"]
+    native.query.side_effect = lambda *a, **k: (
+        [{"active_physical_collection": "version2"}]
+        if "id" in k["filters"]
+        else [{"physical_collection": "version2"}]
+    )
+    native.count.return_value = 2
+    assert _projection_status(cfg, source)["lag"] == 1
+    source.count.assert_called_once_with("memory_items", {"status": "active"})
+    native.count.assert_called_once_with("version2")
+    checks, issues = [], []
+    _flywheel_checks(cfg, source, checks, issues)
+    assert checks == [("projection lag", "1 (source 3 / projected 2)", False)]
+    assert len(issues) == 1
+    native.list_collections.return_value = []
+    assert _projection_status(cfg, source)["lag"] == 3
+    source.open_retrieval.side_effect = ConnectionError("private details")
+    checks, issues = [], []
+    _flywheel_checks(cfg, source, checks, issues)
+    assert issues == ["Retrieval projection unavailable: ConnectionError"]
+    assert not (tmp_path / "seekdb").exists()

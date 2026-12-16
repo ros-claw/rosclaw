@@ -660,6 +660,9 @@ Each recorded event and its JSONL offset share a single catalog transaction.
 [Recording import](INSTALL.md) requires a successful flush and matching event
 and index rows. Keep older captures missing that evidence for offline review.
 A SeekDB outage never switches memory queries to the local catalog.
+When delivery is enabled, `rosclaw db status` and `rosclaw db doctor` inspect
+the queue read-only. They report `initialized: false` for a missing queue
+without creating or upgrading the queue file.
 
 After upgrading, run `rosclaw hub sync` to rebuild the registry manifest.
 Search matches literal terms in that manifest. Robot inspection reads installed assets.
