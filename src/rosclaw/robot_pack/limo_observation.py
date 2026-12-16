@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import json
 import math
+import socket
 import subprocess
 import tempfile
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -142,10 +144,13 @@ class _LimoCollector(BodyStateCollector):
             raise ObservationUnavailableError(ObservationFailure.TIMEOUT) from exc
         except (OSError, subprocess.SubprocessError, UnicodeError) as exc:
             raise ObservationUnavailableError(ObservationFailure.WORKER) from exc
-        if len(completed.stdout) > self.response_limit or not completed.stdout:
+        return self._decode_output(completed.returncode, completed.stdout)
+
+    def _decode_output(self, status: int, output: str) -> BodyState:
+        if len(output) > self.response_limit or not output:
             raise ObservationUnavailableError(ObservationFailure.WORKER)
-        reply = json.loads(completed.stdout)
-        if completed.returncode != 0 or not isinstance(reply, dict) or reply.get("ok") is not True:
+        reply = json.loads(output)
+        if status != 0 or not isinstance(reply, dict) or reply.get("ok") is not True:
             error = reply.get("error") if isinstance(reply, dict) else None
             if isinstance(error, str):
                 if error.startswith("ImportError:"):
@@ -212,6 +217,24 @@ class LimoPoseCollector(_LimoCollector):
         )
 
 
+# Python 2 (Melodic) and Python 3 (fixtures). Keep the revision-bound v1
+# validator, serializer and exact one-input/one-response interface intact.
+_SCAN_LOOP = r"""
+import sys
+try:
+    from cStringIO import StringIO
+except ImportError:
+    from io import StringIO
+_control, _responses = sys.stdin, sys.stdout
+while _control.read(1) == '?':
+    sys.stdin = StringIO(_fixed_request)
+    sys.stdout = StringIO()
+    _status = main()
+    _responses.write(str(_status) + sys.stdout.getvalue())
+    _responses.flush()
+"""
+
+
 class LimoScanCollector(_LimoCollector):
     """Compact read-only diagnostics. The v1 header cannot attest the ROS clock domain."""
 
@@ -223,8 +246,123 @@ class LimoScanCollector(_LimoCollector):
         "timeout_sec": 0.5,
     }
     response_limit = 262144
-    worker_timeout_sec = 4.0
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._sampling = threading.Lock()
+        self._interrupted = threading.Event()
+        self._directory: tempfile.TemporaryDirectory[str] | None = None
+        self._process: subprocess.Popen[bytes] | None = None
+        self._channel: socket.socket | None = None
+
+    # Melodic imports and node registration happen once, before the first scan.
+    # Neither deadline changes the sensor wait or admissible source age.
+    startup_timeout_sec = 15.0
+    worker_timeout_sec = 1.5
     max_age_ms = 2500
+
+    def start(self) -> None:
+        self._interrupted.clear()
+
+    def interrupt(self) -> None:
+        self._interrupted.set()
+
+    def stop(self) -> None:
+        self.interrupt()
+        with self._sampling:
+            self._close()
+
+    def _close(self) -> None:
+        if self._channel is not None:
+            self._channel.close()
+            self._channel = None
+        if self._process is not None:
+            try:
+                self._process.wait(timeout=0.25)
+            except subprocess.TimeoutExpired:
+                self._process.kill()
+                self._process.wait()
+            self._process = None
+        if self._directory is not None:
+            self._directory.cleanup()
+            self._directory = None
+
+    def _open(self) -> None:
+        self._directory = tempfile.TemporaryDirectory(prefix="rosclaw-scan-")
+        home = self._directory.name
+        self._channel, child = socket.socketpair()
+        with child:
+            # Invoke the locked worker's original main once per tick. The
+            # trigger carries no topic, arguments or executable content.
+            script = (
+                "__name__ = 'limo_readiness'\n"
+                + self._worker
+                + "\n_fixed_request = "
+                + repr(json.dumps(self.request))
+                + "\n"
+                + _SCAN_LOOP
+            )
+            self._process = subprocess.Popen(
+                [self._python, "-B", "-u", "-c", script],
+                stdin=child,
+                stdout=child,
+                stderr=subprocess.DEVNULL,
+                env={**self._environment, "HOME": home, "ROS_LOG_DIR": home},
+                cwd="/",
+            )
+
+    def _exchange(self) -> tuple[int, str]:
+        timeout = self.worker_timeout_sec
+        if self._channel is None:
+            timeout = self.startup_timeout_sec
+            self._open()
+        channel = self._channel
+        assert channel is not None
+        deadline = time.monotonic() + timeout
+        channel.settimeout(timeout)
+        channel.sendall(b"?")
+        frame = bytearray()
+        # One status byte plus the bounded JSON line, no unsolicited samples.
+        while not self._interrupted.is_set():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError
+            channel.settimeout(min(remaining, 0.1))
+            try:
+                chunk = channel.recv(self.response_limit + 2 - len(frame))
+            except TimeoutError:
+                continue
+            if not chunk:
+                break
+            frame.extend(chunk)
+            if b"\n" in chunk:
+                if frame[:1] in (b"0", b"1") and frame.count(b"\n") == 1 and frame.endswith(b"\n"):
+                    return int(frame[:1]), frame[1:-1].decode("utf-8")
+                break
+            if len(frame) > self.response_limit + 1:
+                break
+        raise OSError("Invalid or interrupted scan")
+
+    def collect(self) -> BodyState:
+        with self._sampling:
+            if self._interrupted.is_set():
+                raise ObservationUnavailableError(ObservationFailure.WORKER)
+            try:
+                status, output = self._exchange()
+                return self._decode_output(status, output)
+            except ObservationUnavailableError as exc:
+                if exc.failure != ObservationFailure.TOPIC:
+                    self._close()
+                raise
+            except TimeoutError as exc:
+                self._close()
+                raise ObservationUnavailableError(ObservationFailure.TIMEOUT) from exc
+            except (OSError, UnicodeError, subprocess.SubprocessError) as exc:
+                self._close()
+                raise ObservationUnavailableError(ObservationFailure.WORKER) from exc
+            except Exception:
+                self._close()
+                raise
 
     def _state_from_reply(self, reply: dict[str, Any]) -> BodyState:
         return self.decode(self._robot_id, reply)

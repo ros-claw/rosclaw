@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from rosclaw.daemon.client import (
+    DEFAULT_FIRST_OBSERVATION_WAIT_SEC,
     SYSTEM_DAEMON_SOCKET_PATH,
     DaemonClient,
     DaemonClientError,
@@ -225,6 +226,12 @@ def _build_client_parser() -> argparse.ArgumentParser:
 
     state = subparsers.add_parser("robot-state", help="Read the cached daemon observation")
     _add_client_arguments(state)
+    state.add_argument(
+        "--wait-for-first-sec",
+        type=float,
+        default=DEFAULT_FIRST_OBSERVATION_WAIT_SEC,
+        help="First sensor sample wait in seconds (0–30, default %(default)s, zero for one read)",
+    )
     state.set_defaults(daemon_handler=_cmd_robot_state)
 
     inventory = subparsers.add_parser("inventory", help="Read the daemon Body capability catalog")
@@ -451,7 +458,8 @@ def _cmd_status(args: argparse.Namespace) -> int:
 
 
 def _cmd_robot_state(args: argparse.Namespace) -> int:
-    return _print_payload(args, _client(args).get_robot_state())
+    state = _client(args).get_robot_state(wait_for_first_sec=args.wait_for_first_sec)
+    return _print_payload(args, state)
 
 
 def _cmd_inventory(args: argparse.Namespace) -> int:

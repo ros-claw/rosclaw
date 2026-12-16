@@ -85,6 +85,7 @@ Run the independent simulation demo with `rosclaw demo run ur5e-reach`.
 For **Limo**, the bundled 0.1.32 Pack supports SHADOW navigation validation only.
 A separate [read-only laser observer](docs/ROBOT_PACKS.md#limo-laser-diagnostics)
 reports scan timestamps and measured ranges through four MCP tools.
+The first read waits for startup. Later reads reject expired samples.
 Check [daemon compatibility and Limo readiness](docs/ROBOT_PACKS.md#limo-navigation-checks)
 before planning a field run.
 

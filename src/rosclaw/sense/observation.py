@@ -35,6 +35,10 @@ def project_robot_state(sense: Any, robot_id: str) -> dict[str, Any]:
         raw_source = body_state.get("source")
         source = raw_source if isinstance(raw_source, str) else ""
         collector = str(getattr(getattr(sense, "config", None), "collector", ""))
+        if latest is None and collector == "ros1:limo_scan":
+            raise SenseObservationError(
+                "OBSERVATION_STARTING", "Waiting for the first diagnostic laser sample."
+            )
         if source.startswith("mock:") or collector == "mock":
             raise SenseObservationError(
                 "SYNTHETIC_SOURCE_NOT_ALLOWED",

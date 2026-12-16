@@ -130,11 +130,16 @@ class SenseRuntime(LifecycleMixin):
 
     def _do_stop(self) -> None:
         self._stop_event.set()
+        self._collector.interrupt()
         if self._thread is not None and self._thread.is_alive():
             self._thread.join(
                 timeout=max(2.0, getattr(self._collector, "worker_timeout_sec", 0.0) + 0.5)
             )
         self._collector.stop()
+        if self._observation_max_age_ms is not None:
+            with self._lock:
+                self._storage.clear_latest()
+                self._observation_clock = None
         logger.info("SenseRuntime stopped")
 
     def _loop(self) -> None:

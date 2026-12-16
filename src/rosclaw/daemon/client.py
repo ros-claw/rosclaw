@@ -22,6 +22,7 @@ from rosclaw.firstboot.workspace import get_rosclaw_home
 from rosclaw.kernel import ActionEnvelope
 
 DEFAULT_DAEMON_TIMEOUT_SEC = 5.0
+DEFAULT_FIRST_OBSERVATION_WAIT_SEC = 16.0
 SYSTEM_DAEMON_SOCKET_PATH = Path("/run/rosclaw/rosclawd.sock")
 
 
@@ -229,11 +230,13 @@ class DaemonClient:
         return result
 
     def _call_required(
-        self, method: str, params: dict[str, Any] | None = None
+        self, method: str, params: dict[str, Any] | None = None, *, timeout_sec: float | None = None
     ) -> dict[str, Any]:
         """Surface version skew only for known methods without a safe fallback."""
         try:
-            return self.call(method, params)
+            if timeout_sec is None:
+                return self.call(method, params)
+            return self.call(method, params, timeout_sec=timeout_sec)
         except DaemonRequestError as exc:
             if exc.code != "METHOD_NOT_ALLOWED":
                 raise
@@ -242,9 +245,29 @@ class DaemonClient:
                 f"Upgrade rosclawd to the same release as the client to use {method}",
             ) from exc
 
-    def get_robot_state(self) -> dict[str, Any]:
-        """Read the configured daemon Sense; unavailable is never synthesized."""
-        return self._call_required("observation.robot_state")
+    def get_robot_state(
+        self, *, wait_for_first_sec: float = DEFAULT_FIRST_OBSERVATION_WAIT_SEC
+    ) -> dict[str, Any]:
+        """Only a collector awaiting its first sample can trigger another cached read."""
+        if (
+            isinstance(wait_for_first_sec, bool)
+            or not isinstance(wait_for_first_sec, (int, float))
+            or not 0 <= wait_for_first_sec <= 30
+        ):
+            raise DaemonClientError("INVALID_ARGUMENT", "First sample wait must be in [0, 30] s")
+        deadline = time.monotonic() + wait_for_first_sec
+        timeout = self.timeout_sec
+        while True:
+            try:
+                return self._call_required("observation.robot_state", timeout_sec=timeout)
+            except DaemonRequestError as exc:
+                remaining = deadline - time.monotonic()
+                if exc.code != "OBSERVATION_STARTING" or remaining <= 0:
+                    raise
+                time.sleep(min(0.2, remaining))
+                timeout = min(self.timeout_sec, deadline - time.monotonic())
+                if timeout <= 0:
+                    raise
 
     def get_capability_inventory(self, status: str = "all") -> dict[str, Any]:
         return self._call_required("capability.inventory", {"status": status})

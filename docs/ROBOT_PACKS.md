@@ -274,6 +274,19 @@ only**. It exposes `get_runtime_status`, `get_robot_state`,
 action executors or stop targets. The control daemon and its independent stop
 path must remain accessible separately. Stop the observer with Ctrl+C.
 
+The observer reuses one isolated Python 2 process for the verified scan worker.
+Each tick runs its original entry point with a fixed laser request and a
+0.5-second topic wait. Startup has a 15-second process deadline. Subsequent
+requests have a 1.5-second deadline. A broken channel is discarded. The next
+tick can start a fresh sensor process. No action worker uses this lifecycle.
+
+CLI and MCP clients wait up to 16 seconds for the first sample only while
+the observer reports `OBSERVATION_STARTING`. The observer continues sampling
+independently. For one immediate cached read, use
+`rosclaw daemon robot-state --wait-for-first-sec 0 --socket "$ROSCLAW_HOME/run/observe.sock" --json`.
+The CLI accepts 0–30 seconds. The per-RPC socket timeout is separate.
+Missing topics, invalid observations and expired data return errors immediately.
+
 Successful responses carry `mode=diagnostic`, `usable_for_real_execution=false`
 and empty readiness. Compare `body_state.raw.source_time` across calls to
 count independent samples. `body_state.raw.scan` reports the frame, angular
@@ -285,8 +298,9 @@ motion readiness or stopping.
 | Result | What to check |
 |---|---|
 | `OBSERVATION_ENDPOINT_UNCONFIGURED_OR_MISMATCHED` in inventory | Match the service master host and explicit port to the instance. |
-| `STATE_PROVENANCE_UNAVAILABLE` | Wait for the first valid scan. If persistent, check the frame, source timestamp and range data. |
-| `OBSERVATION_TIMEOUT` or `OBSERVATION_WORKER_UNAVAILABLE` | Check Python 2 availability and startup load. The scan worker has a four-second process limit. |
+| `OBSERVATION_STARTING` | The first sample is pending. Check startup load and the observer logs. |
+| `STATE_PROVENANCE_UNAVAILABLE` | Check the frame, source timestamp and range data. |
+| `OBSERVATION_TIMEOUT` or `OBSERVATION_WORKER_UNAVAILABLE` | Check Python 2 availability, worker health and system load. |
 | `OBSERVATION_DEPENDENCY_UNAVAILABLE` or `OBSERVATION_TOPIC_UNAVAILABLE` | Check the Melodic message packages and availability of the configured laser stream. |
 | `STALE_OBSERVATION` | The sample exceeded 2.5 seconds or its cached clock became unreliable. Check clock alignment and sample cadence. |
 | `OBSERVATION_ONLY` | The diagnostic socket rejects control operations, including emergency stop. Use the designated control channel. |

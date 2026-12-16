@@ -43,6 +43,10 @@ class BodyStateCollector(ABC):
         """Start any background threads or connections."""
         pass
 
+    def interrupt(self) -> None:  # noqa: B027
+        """Signal a blocked collection to return before the polling thread joins."""
+        pass
+
     def stop(self) -> None:  # noqa: B027
         """Stop background threads or connections gracefully."""
         pass

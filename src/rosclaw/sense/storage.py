@@ -34,6 +34,10 @@ class SenseStorage:
     def latest_sense(self) -> BodySense | None:
         return self._latest_sense
 
+    def clear_latest(self) -> None:
+        """Retain event history across restarts without reusing live telemetry."""
+        self._latest_state = self._latest_sense = None
+
     def update_state(self, state: BodyState) -> None:
         """Store the latest raw BodyState."""
         self._latest_state = state
