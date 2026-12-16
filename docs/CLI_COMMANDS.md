@@ -221,6 +221,11 @@ uses the same command to prove a fixed bound in an abstract numeric model.
 
 ## Practice commands
 
+Event-only Practice recording writes to the configured data root. The Python
+control-cycle recorder keeps its ring buffer exports in `<data-root>/flywheel`.
+Existing `./rosclaw_data` files are left in place. Direct users of the standalone
+`DataFlywheel` class retain their existing storage settings.
+
 | Command | Description | Usage |
 |---------|-------------|-------|
 | `practice list` | List recorded episodes | `rosclaw practice list [-h]` |

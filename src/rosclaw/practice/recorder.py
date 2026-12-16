@@ -20,10 +20,9 @@ import threading
 import time
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Literal, cast
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 from rosclaw.core.event_bus import Event, EventBus, EventPriority
-from rosclaw.data.flywheel import DataFlywheel, EventType
 from rosclaw.practice.artifact_store import ArtifactStore
 from rosclaw.practice.config import (
     PracticeSession,
@@ -45,6 +44,9 @@ from rosclaw.practice.writers.mcap_writer import McapWriter
 from rosclaw.runtime.bus import RuntimeBus
 from rosclaw.runtime.component import RuntimeConsumer
 from rosclaw.runtime.event import RuntimeEvent
+
+if TYPE_CHECKING:
+    from rosclaw.data.flywheel import DataFlywheel, EventType
 
 logger = logging.getLogger("rosclaw.practice.recorder")
 
@@ -156,6 +158,7 @@ class PracticeRecorder(RuntimeConsumer):
         }
 
         # Legacy state.
+        self._legacy_mode = isinstance(runtime_bus_or_robot_id, str)
         self._flywheel: DataFlywheel | None = None
         self._recording = False
         self._failure_context: dict[str, Any] = {
@@ -175,17 +178,23 @@ class PracticeRecorder(RuntimeConsumer):
     # Lifecycle
     # ------------------------------------------------------------------
 
+    def _ensure_flywheel(self) -> None:
+        """Only control-cycle callers need the NumPy ring buffers."""
+        with self._lock:
+            if self._flywheel is None:
+                from rosclaw.data.flywheel import DataFlywheel
+
+                self._flywheel = DataFlywheel(
+                    robot_id=self.robot_id,
+                    joint_dof=self.joint_dof,
+                    storage_path=self.layout.data_root / "flywheel",
+                )
+
     def _do_initialize(self) -> None:
-        """Initialize the file layout and legacy DataFlywheel."""
         self.layout.ensure_directories()
-        try:
-            self._flywheel = DataFlywheel(
-                robot_id=self.robot_id,
-                joint_dof=self.joint_dof,
-            )
-        except Exception as exc:
-            logger.warning("Failed to initialize DataFlywheel: %s", exc)
-            self._flywheel = None
+        self._flywheel = None
+        if self._legacy_mode or self._recording:
+            self._ensure_flywheel()
 
         # Legacy subscriptions on the raw EventBus.
         if self._legacy_event_bus is not None:
@@ -198,7 +207,7 @@ class PracticeRecorder(RuntimeConsumer):
                 ("knowledge.ingest_complete", self._on_knowledge_ingest_complete),
             ]
 
-        logger.info("Recorder initialized for %s (flywheel mode)", self.robot_id)
+        logger.info("Recorder initialized for %s", self.robot_id)
 
     def _do_start(self) -> None:
         """Start runtime subscriptions."""
@@ -1066,6 +1075,8 @@ class PracticeRecorder(RuntimeConsumer):
 
     def start_recording(self) -> None:
         """Start a recording session."""
+        if self.is_ready:
+            self._ensure_flywheel()
         self._recording = True
         logger.info("Recording started")
 
@@ -1092,12 +1103,16 @@ class PracticeRecorder(RuntimeConsumer):
 
     def mark_event(self, event_type: EventType, metadata: dict | None = None) -> str:
         """Mark an event in the recording."""
+        if self.is_ready:
+            self._ensure_flywheel()
         if self._flywheel is None:
             return ""
         return self._flywheel.trigger_event(event_type, metadata)
 
     def export_session(self, output_path: Path) -> Path:
         """Export recorded session to LeRobot format."""
+        if self.is_ready:
+            self._ensure_flywheel()
         if self._flywheel is None:
             raise RuntimeError("Flywheel not initialized")
         return self._flywheel.export_to_lerobot(output_path)

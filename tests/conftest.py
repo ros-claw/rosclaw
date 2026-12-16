@@ -8,7 +8,6 @@ import sys
 import time
 import urllib.error
 import urllib.request
-from functools import partial
 from pathlib import Path
 
 import pytest
@@ -381,17 +380,9 @@ def rosclaw_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 
 
 @pytest.fixture
-def practice_storage(
-    rosclaw_home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Keep recorder state and asynchronous flywheel writes within the test."""
-    from rosclaw.data.flywheel import DataFlywheel
-
+def practice_storage(rosclaw_home: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Exercise the production workspace path for recordings and legacy buffers."""
     monkeypatch.delenv("ROSCLAW_PRACTICE_DATA_ROOT", raising=False)
-    monkeypatch.setattr(
-        "rosclaw.practice.recorder.DataFlywheel",
-        partial(DataFlywheel, storage_path=tmp_path / "flywheel"),
-    )
 
 
 @pytest.fixture
