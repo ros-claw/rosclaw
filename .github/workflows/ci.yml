@@ -314,6 +314,8 @@ jobs:
       - name: Record the test environment
         run: bash scripts/ci/record_test_environment.sh ci-evidence
 
+      - uses: ./.github/actions/menagerie
+
       - name: Run full non-deployment suite
         # 0911 验证：套件已并行安全（collection 确定性 sorted 参数化 +
         # AF_UNIX 短路径修复；本地 -n 8 全量实证 7245 通过零并行噪声）。

@@ -1,0 +1,21 @@
+name: Prepare MuJoCo Menagerie qualification models
+description: Cache archives by registry revision and validate them before the test workers start.
+runs:
+  using: composite
+  steps:
+    - id: registry
+      shell: bash
+      run: |
+        python -c 'import mujoco_menagerie as m; print("id=" + m.__version__ + "-" + m.commit())' >> "$GITHUB_OUTPUT"
+    - uses: actions/cache/restore@v4
+      id: archives
+      with:
+        path: ~/.cache/rosclaw-menagerie-archives
+        key: menagerie-v1-${{ steps.registry.outputs.id }}-${{ hashFiles('.github/actions/menagerie/prepare.py') }}
+    - shell: bash
+      run: python "$GITHUB_ACTION_PATH/prepare.py"
+    - uses: actions/cache/save@v4
+      if: steps.archives.outputs.cache-hit != 'true'
+      with:
+        path: ~/.cache/rosclaw-menagerie-archives
+        key: ${{ steps.archives.outputs.cache-primary-key }}

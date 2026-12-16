@@ -65,6 +65,8 @@ jobs:
           pytest tests/storage tests/memory tests/practice tests/how \
             tests/knowledge tests/darwin tests/evolution -q
 
+      - uses: ./.github/actions/menagerie
+
       - name: Gate C — full regression (no unexpected failures)
         # Mirror ci.yml's regression selector: deployment tests drive
         # scripts/build_release.sh, which requires a repo-local .venv that
