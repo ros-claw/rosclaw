@@ -55,7 +55,6 @@ def test_scan_is_bounded_and_preserves_the_source_stamp():
     "field,value",
     [
         ("header.stamp.secs", 0),
-        ("header.stamp.secs", int(time.time()) + 600),
         ("header.stamp.nsecs", True),
         ("header.frame_id", ""),
         ("ranges", []),
@@ -77,6 +76,13 @@ def test_scan_rejects_unusable_samples(field, value):
         part = part[name]
     part[field.split(".")[-1]] = value
     with pytest.raises((TypeError, ValueError)):
+        LimoScanCollector.decode("limo", sample)
+
+
+def test_scan_rejects_future_source_time():
+    sample = reply()
+    sample["message"]["header"]["stamp"]["secs"] += 600
+    with pytest.raises(ValueError, match="Inconsistent laser timestamp"):
         LimoScanCollector.decode("limo", sample)
 
 
