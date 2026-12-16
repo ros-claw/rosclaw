@@ -1,0 +1,198 @@
+schema_version: rosclaw.robot_pack.v1
+
+pack:
+  namespace: example
+  name: xuanchuang-inspection
+  version: 0.1.0
+  title: Xuanchuang Inspection Robot Pack
+  summary: Permit-gated preset-point navigation, evidence capture, soft stop and return-home for the Xuanchuang inspection robot via its HTTP platform.
+  vendor: Xuanchuang
+  kind: mobile_base
+  aliases: [xuanchuang, xuanchuang-inspection]
+
+compatibility:
+  os: [linux]
+  arch: [x86_64, aarch64]
+  python: ">=3.11,<3.14"
+  ros_distributions: []
+
+components:
+  - kind: body
+    id: xuanchuang-body
+    ref: builtin://eurdf/xuanchuang
+    version: 1.0.0
+  - kind: hardware_adapter
+    id: inspection-adapter
+    ref: https://example.invalid/inspection-adapter
+    version: "0000000000000000000000000000000000000000"
+    required: true
+  - kind: calibration
+    id: xc-site-calibration
+    ref: device://xuanchuang/inspection/site-calibration
+    required: true
+  - kind: capability
+    id: xc-get-status
+    ref: rosclaw://capability/xuanchuang.get_status@1
+    version: "1"
+    path: capabilities/xuanchuang.get_status.yaml
+    digest: sha256:8af88d6979fc83b58cb6c2cb7429110a2d0e4ae601851a6ff2f22a1c25e179de
+  - kind: capability
+    id: xc-capture-image
+    ref: rosclaw://capability/xuanchuang.capture_image@1
+    version: "1"
+    path: capabilities/xuanchuang.capture_image.yaml
+    digest: sha256:c9e29122a70d4a5c000cd837cf2327aadd60b1fecbdf4d77e387e9b48ebd466f
+  - kind: capability
+    id: xc-navigate-preset
+    ref: rosclaw://capability/xuanchuang.navigate_preset_point@1
+    version: "1"
+    path: capabilities/xuanchuang.navigate_preset_point.yaml
+    digest: sha256:a45f530b6295a61009ba03f9b7d4d4e7c13a3294102cfb78b00124de5410683f
+  - kind: capability
+    id: xc-emergency-stop
+    ref: rosclaw://capability/xuanchuang.emergency_stop@1
+    version: "1"
+    path: capabilities/xuanchuang.emergency_stop.yaml
+    digest: sha256:784b90e6a11f4b348a45456e01637578922b437c9faf8361da2264641410ea9f
+  - kind: capability
+    id: xc-return-home
+    ref: rosclaw://capability/xuanchuang.return_home@1
+    version: "1"
+    path: capabilities/xuanchuang.return_home.yaml
+    digest: sha256:535ebe21a09e1e949e41c33cb4c89c20fb1908ed1af3d4fdd6c6a1d8f39faa19
+  - kind: policy
+    id: xc-patrol-actions
+    ref: rosclaw://policy/xuanchuang-patrol@1
+    version: "1"
+    path: policies/patrol-actions.yaml
+    digest: sha256:b9c5a5b32947d228b13eb6721e04c3e8b9b1d0009a2c9568781f07464bd4c6f5
+  - kind: verification
+    id: xc-contract-verification
+    ref: rosclaw://verification/xuanchuang-contract@1
+    version: "1"
+    path: verification/contract.yaml
+    digest: sha256:d58ad49d33c988aaca02c97155ae890905114dca2abcb184fd65276cd57fdd20
+  - kind: example_app
+    id: xc-navigation-example
+    ref: rosclaw://example/xuanchuang-navigation@1
+    version: "1"
+    path: examples/navigation-action.json
+    digest: sha256:30fb4df44a35a5ce38c282cf8ce42a9ecfc91cff39ed5cf6394cfac2a9a3fd17
+  - kind: example_app
+    id: xc-estop-example
+    ref: rosclaw://example/xuanchuang-estop@1
+    version: "1"
+    path: examples/estop-action.json
+    digest: sha256:8e1d2d981915ed7df9b5777b4de0e58172aa649dfa3608119ba1d4f6de1ee744
+  - kind: documentation
+    id: xc-pack-docs
+    ref: docs://robot-pack/xuanchuang-inspection
+    version: "1"
+    path: docs/README.md
+    digest: sha256:4777aefbf58949a9bb343e0743c913a313b290f5880ad0c4bbf32ace31091a76
+
+device:
+  type: mobile_base
+  vendor_ids: ["0000"]
+  variants:
+    - model: Xuanchuang Inspection
+      model_patterns: ["Xuanchuang", "xuanchuang"]
+      product_ids: ["0000"]
+      body_profile: xuanchuang
+
+discovery:
+  backend: manual
+  fallback_backends: [manual]
+  required_identity_fields: [model, serial, stable_uri, backend]
+
+adapter:
+  component_id: inspection-adapter
+  transport: mcp_stdio
+  server_name_patterns: [inspection-adapter]
+  tools:
+    - id: status
+      any_of: [status]
+    - id: capture
+      any_of: [capture]
+    - id: navigation
+      any_of: [navigate]
+    - id: estop
+      any_of: [stop]
+    - id: gohome
+      any_of: [home]
+  direct_driver_access: forbidden
+
+capabilities:
+  - id: xuanchuang.get_status
+    title: Read realtime robot status
+    safety_class: read_only
+    adapter_component_id: inspection-adapter
+    adapter_tools_any_of: [status]
+    execution_modes: [REAL]
+    required_evidence: PHYSICALLY_OBSERVED
+  - id: xuanchuang.capture_image
+    title: Capture an inspection snapshot
+    safety_class: read_only
+    adapter_component_id: inspection-adapter
+    adapter_tools_any_of: [capture]
+    execution_modes: [REAL]
+    required_evidence: PHYSICALLY_OBSERVED
+  - id: xuanchuang.navigate_preset_point
+    title: Navigate to a preset inspection point
+    safety_class: actuation
+    adapter_component_id: inspection-adapter
+    adapter_tools_any_of: [navigate]
+    execution_modes: [SHADOW, REAL]
+    required_evidence: DRIVER_CONFIRMED
+  - id: xuanchuang.emergency_stop
+    title: Platform soft emergency stop
+    safety_class: actuation
+    adapter_component_id: inspection-adapter
+    adapter_tools_any_of: [stop]
+    execution_modes: [SHADOW, REAL]
+    required_evidence: DRIVER_CONFIRMED
+  - id: xuanchuang.return_home
+    title: Return to home point
+    safety_class: actuation
+    adapter_component_id: inspection-adapter
+    adapter_tools_any_of: [home]
+    execution_modes: [SHADOW, REAL]
+    required_evidence: DRIVER_CONFIRMED
+
+safety:
+  perception_only: false
+  actuation: guarded
+  direct_driver_access: forbidden
+  agent_southbound_access: daemon_only
+
+verification:
+  - id: contract
+    target_tier: H1_CONTRACT_VERIFIED
+    checks:
+      - signed-pack-integrity
+      - daemon-loader-contract
+      - executor-contract-unit-tests
+    requires_hardware: false
+  - id: actuation
+    target_tier: H4_HARDWARE_ACTUATION_VERIFIED
+    checks:
+      - exact-action-permit
+      - platform-dispatch-ack
+      - post-dispatch-pose-poll
+      - canonical-execution-receipt
+    requires_hardware: true
+    requires_independent_observer: true
+
+support:
+  baseline_tier: H1_CONTRACT_VERIFIED
+  candidate_tier: H4_HARDWARE_ACTUATION_VERIFIED
+  evidence_ids: [xuanchuang-executor-contract-tests]
+
+integrity:
+  checksums_file: checksums.txt
+  signature:
+    required: true
+    scheme: ed25519
+    key_id: example-xuanchuang-pack-v1
+    file: signatures/manifest.ed25519
+    payload: manifest-and-checksums-v1

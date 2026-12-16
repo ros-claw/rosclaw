@@ -1,0 +1,7 @@
+{
+  "capability_id": "xuanchuang.emergency_stop",
+  "arguments": {
+    "schema_version": "xuanchuang.estop.v1",
+    "reason": "operator halt"
+  }
+}

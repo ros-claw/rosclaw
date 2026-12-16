@@ -1,0 +1,23 @@
+schema_version: rosclaw.capability.v1
+id: xuanchuang.get_status
+title: Read realtime robot status
+input:
+  type: object
+  additionalProperties: false
+  properties:
+    schema_version: {const: xuanchuang.status.v1}
+  required: [schema_version]
+output:
+  required: [status]
+safety:
+  class: read_only
+  direct_driver_access: forbidden
+  gateway: rosclawd
+execution:
+  modes: [REAL]
+  adapter: inspection-adapter
+  operation: GET_STATUS
+evidence:
+  minimum: PHYSICALLY_OBSERVED
+  predicates: [platform-status-readback]
+  limitations: []

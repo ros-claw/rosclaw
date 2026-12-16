@@ -1,0 +1,9 @@
+semantic_version: "1.0"
+functional_regions:
+  - name: chassis
+    link: base_link
+    tags: [body, mobile_base, inspection]
+    description: Inspection robot chassis managed by the Xuanchuang platform.
+    affordances: [navigate_preset_points, patrol, carry_sensors]
+grasp_points: []
+semantic_tags: [mobile, inspection, http_platform, ptz_camera]

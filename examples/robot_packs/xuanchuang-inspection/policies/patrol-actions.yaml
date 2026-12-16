@@ -1,0 +1,9 @@
+schema_version: rosclaw.policy.v1
+id: xuanchuang-patrol-actions
+rules:
+  - id: xc-patrol-01
+    description: Preset-point navigation requires an exact daemon Permit.
+  - id: xc-patrol-02
+    description: Unknown dispatch outcomes are never retried automatically.
+  - id: xc-patrol-03
+    description: Digital-human plan selection never becomes a physical Permit.

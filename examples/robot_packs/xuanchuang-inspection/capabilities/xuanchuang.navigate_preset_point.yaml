@@ -1,0 +1,37 @@
+schema_version: rosclaw.capability.v1
+id: xuanchuang.navigate_preset_point
+title: Navigate to a preset inspection point
+input:
+  type: object
+  additionalProperties: false
+  properties:
+    schema_version: {const: xuanchuang.navigation.v1}
+    point_id: {type: string, minLength: 1}
+    goal_tolerance:
+      type: object
+      additionalProperties: false
+      properties:
+        xy_m: {type: number, minimum: 0.1, maximum: 2.0}
+      required: [xy_m]
+    expected_effect:
+      const: {kind: navigate_preset_point, stop_required: true}
+  required: [schema_version, point_id, goal_tolerance, expected_effect]
+output:
+  required: [dispatch_ack, pose_readback]
+safety:
+  class: actuation
+  actuation: guarded
+  direct_driver_access: forbidden
+  gateway: rosclawd
+execution:
+  modes: [SHADOW, REAL]
+  adapter: inspection-adapter
+  operation: NAVIGATE_PRESET_POINT
+evidence:
+  minimum: DRIVER_CONFIRMED
+  predicates: [platform-dispatch-ack, post-dispatch-pose-poll]
+  limitations:
+    - no-platform-progress-endpoint
+    - no-platform-cancel-endpoint
+    - arrival-verified-by-pose-polling-only
+    - task-verified-not-claimable

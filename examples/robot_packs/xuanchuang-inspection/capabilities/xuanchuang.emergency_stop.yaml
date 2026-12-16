@@ -1,0 +1,27 @@
+schema_version: rosclaw.capability.v1
+id: xuanchuang.emergency_stop
+title: Platform soft emergency stop
+input:
+  type: object
+  additionalProperties: false
+  properties:
+    schema_version: {const: xuanchuang.estop.v1}
+    reason: {type: string, minLength: 1, maxLength: 200}
+  required: [schema_version, reason]
+output:
+  required: [dispatch_ack]
+safety:
+  class: actuation
+  actuation: guarded
+  direct_driver_access: forbidden
+  gateway: rosclawd
+execution:
+  modes: [SHADOW, REAL]
+  adapter: inspection-adapter
+  operation: EMERGENCY_STOP
+evidence:
+  minimum: DRIVER_CONFIRMED
+  predicates: [platform-stop-ack]
+  limitations:
+    - physical-stop-not-observed-by-software
+    - physical-estop-chain-on-site-acceptance

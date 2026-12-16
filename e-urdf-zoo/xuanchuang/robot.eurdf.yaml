@@ -1,0 +1,53 @@
+# Schematic wheel topology only. No calibrated dimensions or mass properties.
+robot_id: xuanchuang
+name: Xuanchuang Inspection Robot
+vendor: Xuanchuang
+version: "1.0"
+description: >
+  Wheeled inspection robot managed through the Xuanchuang visualisation
+  platform HTTP REST API (no ROS layer on the platform side). This profile
+  describes the platform contract; REAL actuation runs only through the
+  rosclawd daemon-side Xuanchuang executors.
+
+dof: 4
+links:
+  - {name: base_link, type: base}
+  - {name: front_left_wheel_link, type: wheel}
+  - {name: front_right_wheel_link, type: wheel}
+  - {name: rear_left_wheel_link, type: wheel}
+  - {name: rear_right_wheel_link, type: wheel}
+
+joints:
+  - {name: front_left_wheel, type: continuous, parent: base_link, child: front_left_wheel_link, axis: [0, 1, 0]}
+  - {name: front_right_wheel, type: continuous, parent: base_link, child: front_right_wheel_link, axis: [0, 1, 0]}
+  - {name: rear_left_wheel, type: continuous, parent: base_link, child: rear_left_wheel_link, axis: [0, 1, 0]}
+  - {name: rear_right_wheel, type: continuous, parent: base_link, child: rear_right_wheel_link, axis: [0, 1, 0]}
+
+sensors:
+  - name: platform_status
+    type: state
+    parent_link: base_link
+    parameters: {source: platform}
+  - name: visible_camera
+    type: camera
+    parent_link: base_link
+    parameters: {source: platform}
+  - name: infrared_camera
+    type: camera
+    parent_link: base_link
+    parameters: {source: platform, optional: true}
+
+actuators:
+  - name: mobile_base
+    type: electric_motor_group
+    joints: [front_left_wheel, front_right_wheel, rear_left_wheel, rear_right_wheel]
+    control_mode: [preset_point_navigation]
+    command_interface: platform_http
+    execution_boundary: rosclawd
+
+capabilities:
+  - xuanchuang.get_status
+  - xuanchuang.capture_image
+  - xuanchuang.navigate_preset_point
+  - xuanchuang.emergency_stop
+  - xuanchuang.return_home
