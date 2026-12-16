@@ -175,6 +175,10 @@ class DaemonControlPlane:
         state_dir: Path | None = None,
     ):
         self.runtime = runtime
+        pack = getattr(runtime, "robot_pack_status", None)
+        self.observe_only = pack.get("observe_only") if isinstance(pack, dict) else None
+        if self.observe_only and ledger is not None:
+            raise ValueError("Observation-only runtime cannot own an action ledger")
         self.ledger = ledger
         self._receipt_feed_scope = receipt_feed_scope
         if permits is None:
@@ -237,6 +241,12 @@ class DaemonControlPlane:
                 raise RuntimeError("DaemonControlPlane cannot restart after close")
             if self._running:
                 return
+            if self.observe_only:
+                if self.runtime.driver_names or self.runtime.action_gateway.registered_executors:
+                    raise ValueError("An observer cannot own drivers or executors")
+                self._running = True
+                self._supervision_state = SupervisionState.DISARMED
+                return
             self._bind_publication_drivers()
             self._recover_incomplete_jobs_locked()
             self._evict_terminal_jobs_locked(reserve_slot=False)
@@ -298,6 +308,8 @@ class DaemonControlPlane:
             )
         except SenseObservationError as exc:
             raise ControlPlaneError(exc.code, str(exc)) from exc
+        if self.observe_only and state["mode"] != "diagnostic":
+            raise ControlPlaneError("STATE_PROVENANCE_UNAVAILABLE", "Expected a diagnostic scan.")
         return {**state, "observation_owner": "rosclawd", "daemon_instance_id": self._instance_id}
 
     def get_capability_inventory(self, status: str, peer: PeerCredentials) -> dict[str, Any]:
@@ -337,7 +349,10 @@ class DaemonControlPlane:
             ]
             if not modes:
                 capability_status = "disabled"
-                evidence = {"status": "unknown", "reason": "EXECUTOR_UNAVAILABLE"}
+                evidence = {
+                    "status": "unknown",
+                    "reason": "OBSERVATION_ONLY" if self.observe_only else "EXECUTOR_UNAVAILABLE",
+                }
             elif observation["state"] != "live":
                 capability_status = "enabled"
                 observation_reason = observation.get("reason")
@@ -398,6 +413,7 @@ class DaemonControlPlane:
             driver_names = list(getattr(self.runtime, "driver_names", ()))
             executors = list(getattr(self.runtime.action_gateway, "registered_executors", ()))
             return {
+                **({"observe_only": self.observe_only} if self.observe_only else {}),
                 "protocol_version": DAEMON_PROTOCOL_VERSION,
                 "running": self._running and not self._closed,
                 "daemon_pid": __import__("os").getpid(),
@@ -1191,6 +1207,7 @@ class DaemonControlPlane:
         return self._arm_core(reason, daemon_self)
 
     def _arm_core(self, reason: str, peer: PeerCredentials) -> dict[str, Any]:
+        self.require_control()
         normalized = self._reason(reason, "arm reason")
         with self._lock:
             if self._recovery_required:
@@ -1275,6 +1292,7 @@ class DaemonControlPlane:
         approval_context: dict[str, Any] | None = None,
         authorization_expires_at: datetime | None = None,
     ) -> dict[str, Any]:
+        self.require_control()
         self._require_running()
         normalized_reason = self._reason(reason, "permit reason")
         normalized_principal = self._identifier(principal_id, "principal_id")
@@ -1643,6 +1661,7 @@ class DaemonControlPlane:
     ) -> dict[str, Any]:
         """Idempotently enqueue an action without executing on the socket thread."""
 
+        self.require_control()
         if len(action.action_id) > 256 or any(
             ord(character) < 0x20 for character in action.action_id
         ):
@@ -2068,12 +2087,13 @@ class DaemonControlPlane:
                     job.action.action_id,
                 )
 
-        with contextlib.suppress(Exception):
-            self.runtime.request_emergency_stop(
-                "rosclawd shutdown",
-                source="rosclawd.shutdown",
-                timeout_sec=1.0,
-            )
+        if not self.observe_only:
+            with contextlib.suppress(Exception):
+                self.runtime.request_emergency_stop(
+                    "rosclawd shutdown",
+                    source="rosclawd.shutdown",
+                    timeout_sec=1.0,
+                )
         self.workers.close()
         self._executor.shutdown(wait=True, cancel_futures=True)
         with contextlib.suppress(Exception):
@@ -2678,6 +2698,13 @@ class DaemonControlPlane:
         except Exception as exc:  # noqa: BLE001
             with self._lock:
                 self._mark_ledger_failure_locked(exc)
+
+    def require_control(self) -> None:
+        if self.observe_only:
+            raise ControlPlaneError(
+                "OBSERVATION_ONLY",
+                "This diagnostic socket has no action or stop targets. Use the control daemon.",
+            )
 
     def _require_running(self) -> None:
         with self._lock:

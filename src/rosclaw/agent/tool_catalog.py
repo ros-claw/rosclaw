@@ -105,11 +105,13 @@ P0_AGENT_MCP_TOOLS: tuple[str, ...] = (
     + P0_SIM_TOOLS
 )
 
-HARNESS_TOOL_NAMES = (
+OBSERVATION_TOOL_NAMES = (
     "get_runtime_status",
     "get_robot_state",
     "list_body_capabilities",
     "describe_capability",
+)
+HARNESS_TOOL_NAMES = OBSERVATION_TOOL_NAMES + (
     "query_memory",
     "request_action",
     "request_guarded_action",

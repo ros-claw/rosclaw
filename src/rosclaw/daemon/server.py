@@ -341,6 +341,13 @@ class RosclawDaemon:
                 "METHOD_NOT_ALLOWED",
                 f"rosclawd does not expose method {method!r}",
             )
+        if method not in {
+            "runtime.status",
+            "runtime.shutdown",
+            "observation.robot_state",
+            "capability.inventory",
+        }:
+            self.service.require_control()
         if method == "observation.robot_state":
             if params:
                 raise ControlPlaneError(

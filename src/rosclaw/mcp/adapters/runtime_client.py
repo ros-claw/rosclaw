@@ -220,11 +220,26 @@ class RuntimeClient:
             or (result.get("mode"), result.get("execution_mode"), result.get("trust_level"))
             not in (
                 ("live", "UNKNOWN", "OBSERVED"),
+                ("diagnostic", "UNKNOWN", "DIAGNOSTIC"),
                 ("stale", "UNKNOWN", "STALE"),
                 ("replay", "REPLAY", "RECORDED"),
             )
             or not isinstance(result.get("body_state"), dict)
             or not isinstance(result.get("readiness"), dict)
+            or (result["body_state"].get("source") == "ros1:limo_scan")
+            != (result["mode"] == "diagnostic")
+            or (
+                result["mode"] == "diagnostic"
+                and (
+                    result.get("is_stale") is not False
+                    or result["readiness"]
+                    or result.get("body_sense") != {}
+                    or set(result["body_state"]) != {"robot_id", "timestamp", "source", "raw"}
+                    or not isinstance(result["body_state"]["raw"], dict)
+                    or result["body_state"]["raw"].get("source_clock") != "ros_unspecified"
+                    or not isinstance(result["body_state"]["raw"].get("scan"), dict)
+                )
+            )
         ):
             self._unavailable(
                 "get_robot_state",

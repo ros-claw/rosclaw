@@ -234,3 +234,33 @@ async def test_history_resource_resolves_only_scoped_verified_hits(tmp_path, mon
         "get_execution_receipt",
         "query_memory",
     ]
+
+
+@pytest.mark.parametrize("transport", ["stdio", "http"])
+async def test_observation_profile_has_no_action_or_history_tools(tmp_path, monkeypatch, transport):
+    from rosclaw.mcp.server import build_server
+
+    monkeypatch.setenv("ROSCLAW_HOME", str(tmp_path))
+    monkeypatch.setenv("ROSCLAW_ROS_EXPERT", "1")
+    server = build_server(
+        transport=transport,
+        host="localhost",
+        port=0,
+        robot_id="limo",
+        profile=None,
+        project_root=str(tmp_path),
+        log_level="ERROR",
+        tool_profile="observe",
+    )
+    tools = await server.list_tools()
+    if transport == "stdio":
+        assert {t.name for t in tools} == {
+            "get_robot_state",
+            "get_runtime_status",
+            "list_body_capabilities",
+            "describe_capability",
+        }
+        assert all(t.annotations.readOnlyHint for t in tools)
+        assert not await server.list_resource_templates()
+    else:
+        assert {t.name for t in tools} == {"get_product_status", "list_product_demos"}

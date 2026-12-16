@@ -2304,11 +2304,17 @@ class LimoSpeechShadowExecutor(_LimoFixedWorkerShadowExecutor):
         super().__init__(LimoSpeechExecutor(instance, adapter_source=adapter_source))
 
 
+# This legacy Pack predates manifest observation declarations. Only its
+# audited worker may provide diagnostics. Future Packs use signed contracts.
+_LIMO_SCAN_PACK_DIGEST = "sha256:a33ea6258d68762110e0c145dbacd023dc311be0083419fdefd362ec332dc77b"
+
+
 def load_daemon_robot_pack(
     runtime: Any,
     *,
     robot_id: str,
     home: str | Path | None = None,
+    observe_only: str | None = None,
 ) -> dict[str, Any] | None:
     """Load exactly one configured Pack instance into a daemon Runtime."""
 
@@ -2318,6 +2324,8 @@ def load_daemon_robot_pack(
     if instances_root.is_symlink() or config_path.is_symlink():
         raise RobotPackRuntimeError("Configured Robot Pack instance cannot be a symbolic link")
     if not config_path.is_file():
+        if observe_only:
+            raise RobotPackRuntimeError("Observation requires a configured instance")
         return None
     try:
         instance = RobotInstanceConfig.from_path(config_path)
@@ -2411,9 +2419,21 @@ def load_daemon_robot_pack(
         for capability_id, guard in preflight.items():
             runtime.action_gateway.require_preflight_evidence(capability_id, guard)
 
+    if observe_only:
+        if observe_only != "limo-scan" or verification.manifest_digest != _LIMO_SCAN_PACK_DIGEST:
+            raise RobotPackRuntimeError("This observation requires the signed Limo 0.1.32 Pack")
+        for descriptor in capabilities.values():
+            descriptor["unavailable_modes"] = {
+                mode: {
+                    "code": "OBSERVATION_ONLY",
+                    "message": "This daemon only reports sensor diagnostics.",
+                }
+                for mode in descriptor["supported_modes"]
+            }
+            descriptor["supported_modes"] = []
     registered: list[str] = []
     navigation_recovery: dict[str, Any] | None = None
-    for capability in manifest.capabilities:
+    for capability in () if observe_only else manifest.capabilities:
         if capability.id == "camera.capture_rgbd" and capability.safety_class == "read_only":
             executor: Any = RealSenseCaptureExecutor(instance, home=resolved_home)
         elif capability.id == "limo.set_initial_pose" and capability.safety_class == "actuation":
@@ -2524,7 +2544,13 @@ def load_daemon_robot_pack(
         status["interrupted_navigation_recovery"] = navigation_recovery
     if preflight:
         status["preflight_calibration_digest"] = calibration_digest
-    if manifest.observation is not None:
+    if observe_only:
+        status["observe_only"] = observe_only
+        status["safety"] = {**instance.safety, "actuation": "forbidden"}
+        status["observation"] = _configure_limo_observation(
+            runtime, instance, manifest, adapter_source, scan=True
+        )
+    elif manifest.observation is not None:
         if not any(capability.id.startswith("limo.") for capability in manifest.capabilities):
             raise RobotPackRuntimeError("Limo observation requires the locked Limo adapter")
         status["observation"] = _configure_limo_observation(
@@ -2587,32 +2613,49 @@ def _configure_limo_observation(
     instance: RobotInstanceConfig,
     manifest: RobotPackManifest,
     source: Path,
+    *,
+    scan: bool = False,
 ) -> dict[str, str]:
-    from rosclaw.robot_pack.limo_observation import LimoPoseCollector, observation_master_uri
+    from rosclaw.robot_pack.limo_observation import (
+        LimoPoseCollector,
+        LimoScanCollector,
+        observation_master_uri,
+    )
 
-    contract = manifest.observation
-    assert contract is not None
+    if scan:
+        collector_class = LimoScanCollector
+        protocol = LimoScanCollector.request["protocol"]
+        max_age_ms = LimoScanCollector.max_age_ms
+    else:
+        contract = manifest.observation
+        assert contract is not None
+        collector_class = LimoPoseCollector
+        protocol, max_age_ms = contract.protocol, contract.max_age_ms
     environment = LimoInitialPoseExecutor._worker_environment()
     environment.pop("ROSCLAW_LIMO_PULSE_SERVER", None)
+    # Keep the Melodic Python 2 modules out of the Python 3 daemon.
+    if environment.get("ROS_DISTRO") == "melodic":
+        environment["PYTHONPATH"] = "/opt/ros/melodic/lib/python2.7/dist-packages"
+        environment["LD_LIBRARY_PATH"] = "/opt/ros/melodic/lib"
     master = observation_master_uri(instance.device.stable_uri, environment.get("ROS_MASTER_URI"))
     if master is None:
-        return {"protocol": contract.protocol, "status": "endpoint_unconfigured_or_mismatched"}
+        return {"protocol": protocol, "status": "endpoint_unconfigured_or_mismatched"}
     revision = manifest.component(manifest.adapter.component_id).version
     if revision is None:
         raise RobotPackRuntimeError("Limo observation has no locked adapter revision")
     try:
-        collector = LimoPoseCollector(
+        collector = collector_class(
             instance.instance_id,
             source,
             revision,
-            max_age_ms=contract.max_age_ms,
+            max_age_ms=max_age_ms,
             python_executable="/usr/bin/python2",
             environment=environment,
         )
-        runtime.configure_read_only_sense(collector, max_age_ms=contract.max_age_ms)
+        runtime.configure_read_only_sense(collector, max_age_ms=max_age_ms)
     except (ValueError, RuntimeError) as exc:
         raise RobotPackRuntimeError(str(exc)) from exc
-    return {"protocol": contract.protocol, "status": "configured"}
+    return {"protocol": protocol, "status": "configured"}
 
 
 def _resolve_rgbd_artifacts(result: dict[str, Any], output_dir: Path) -> dict[str, Path]:

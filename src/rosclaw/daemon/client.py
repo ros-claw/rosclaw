@@ -100,6 +100,8 @@ def project_daemon_status(result: dict[str, Any]) -> dict[str, Any]:
         for key in ("running", "process_separated", "privilege_separated", "emergency_stop_latched")
     }
     blockers: dict[str, Any] = {}
+    observation = {"observe_only": "limo-scan"} if result.get("observe_only") == "limo-scan" else {}
+    blockers.update(observation)
     if instance is None:
         blockers["daemon_instance_id"] = None
     if flags["running"] is not True:
@@ -117,6 +119,7 @@ def project_daemon_status(result: dict[str, Any]) -> dict[str, Any]:
         if value is not expected:
             blockers[name] = value
     return {
+        **observation,
         "southbound_owner": "rosclawd",
         "daemon_instance_id": instance,
         "robot_id": text("robot_id"),

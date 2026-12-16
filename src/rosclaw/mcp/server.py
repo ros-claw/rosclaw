@@ -14,7 +14,12 @@ from typing import Any
 from mcp.server.fastmcp import FastMCP
 from mcp.types import CallToolResult, TextContent, ToolAnnotations
 
-from rosclaw.agent.tool_catalog import MCP_TOOL_SAFETY_LEVELS, READINESS_GUIDE, ROBOT_SKILL_URI
+from rosclaw.agent.tool_catalog import (
+    MCP_TOOL_SAFETY_LEVELS,
+    OBSERVATION_TOOL_NAMES,
+    READINESS_GUIDE,
+    ROBOT_SKILL_URI,
+)
 from rosclaw.mcp.schemas.common import SCHEMA_VERSION, make_error
 
 logger = logging.getLogger("rosclaw.mcp.server")
@@ -87,7 +92,7 @@ def build_server(
 ) -> _RosclawMCP:
     """Build one transport with its own supervision and audit context."""
     _setup_logging(log_level)
-    if tool_profile not in {"compat", "harness"}:
+    if tool_profile not in {"compat", "harness", "observe"}:
         raise ValueError(f"Unknown MCP tool profile {tool_profile!r}")
     if transport not in {"stdio", "http", "sse"}:
         raise ValueError(f"Unknown MCP transport {transport!r}")
@@ -102,13 +107,21 @@ def build_server(
         from rosclaw.agent.detectors import build_project_profile
         from rosclaw.mcp.adapters.runtime_client import RuntimeClient
 
-        tools = HARNESS_TOOLS if tool_profile == "harness" else P0_TOOLS
-        guidance = f"{READINESS_GUIDE}\nFor action requests, check" if tool_profile == "harness" else "Check"
-        instructions = (
-            f"{guidance} get_runtime_status for daemon readiness, then get_robot_state and "
-            "list_body_capabilities for the robot. Use request_guarded_action "
-            "for REAL requests. Keep the original action or approval ID and read its outcome."
-        )
+        if tool_profile == "observe":
+            tools = tuple(tool for tool in HARNESS_TOOLS if tool.__name__ in OBSERVATION_TOOL_NAMES)
+            instructions = (
+                "Read-only telemetry. Report the daemon mode, source, source time and age. "
+                "For a diagnostic scan report measured returns only. Pose, clearance, motion "
+                "readiness and physical stop are unknown. No action or stop channel is connected."
+            )
+        else:
+            tools = HARNESS_TOOLS if tool_profile == "harness" else P0_TOOLS
+            guidance = f"{READINESS_GUIDE}\nFor action requests, check" if tool_profile == "harness" else "Check"
+            instructions = (
+                f"{guidance} get_runtime_status for daemon readiness, then get_robot_state and "
+                "list_body_capabilities for the robot. Use request_guarded_action "
+                "for REAL requests. Keep the original action or approval ID and read its outcome."
+            )
         root = Path(project_root) if project_root else Path.cwd()
         project_profile = build_project_profile(project_root=root, profile=profile, robot=robot_id)
         client = RuntimeClient(
@@ -116,8 +129,8 @@ def build_server(
             robot_id=robot_id or project_profile.robot_id,
             runtime_profile=project_profile.runtime_profile,
             fixture_mode=fixture_mode,
-            supervise_actions=True,
-            tool_profile=tool_profile,
+            supervise_actions=tool_profile != "observe",
+            tool_profile="harness" if tool_profile == "observe" else tool_profile,
         )
         session = ToolSession(
             client=client,
@@ -332,7 +345,7 @@ def configure_serve_parser(parser: argparse.ArgumentParser) -> None:
         default=os.environ.get("ROSCLAW_MCP_FIXTURE", "").lower() in {"1", "true", "yes", "on"},
         help="Explicitly enable synthetic fixture responses; never valid for real execution",
     )
-    parser.add_argument("--tool-profile", choices=("compat", "harness"), default="harness")
+    parser.add_argument("--tool-profile", choices=("compat", "harness", "observe"), default="harness")
 
 
 def _run_serve(args: argparse.Namespace) -> int:

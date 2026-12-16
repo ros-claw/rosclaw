@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from rosclaw.daemon.client import (
+    SYSTEM_DAEMON_SOCKET_PATH,
     DaemonClient,
     DaemonClientError,
     get_daemon_socket_path,
@@ -21,7 +22,7 @@ from rosclaw.daemon.client import (
 from rosclaw.daemon.protocol import CAPABILITY_STATUS_FILTERS
 
 
-def build_daemon_runtime(robot_id: str) -> Any:
+def build_daemon_runtime(robot_id: str, *, observe_only: str | None = None) -> Any:
     """Build the control-plane Runtime without asynchronous knowledge services."""
 
     from rosclaw.core.runtime import Runtime, RuntimeConfig
@@ -47,7 +48,9 @@ def build_daemon_runtime(robot_id: str) -> Any:
     runtime.initialize()
     from rosclaw.robot_pack.runtime_loader import load_daemon_robot_pack
 
-    load_daemon_robot_pack(runtime, robot_id=robot_id)
+    pack = load_daemon_robot_pack(runtime, robot_id=robot_id, observe_only=observe_only)
+    if observe_only and (not pack or pack.get("observe_only") != observe_only):
+        raise ValueError("Missing observation-only Robot Pack configuration")
     runtime.start()
     return runtime
 
@@ -63,6 +66,7 @@ def run_daemon(
     ledger_key_path: str | Path | None = None,
     receipt_feed_dir: Path | None = None,
     receipt_feed_scope: str | None = None,
+    observe_only: str | None = None,
 ) -> int:
     """Run rosclawd in the foreground for systemd or an operator terminal."""
 
@@ -82,21 +86,40 @@ def run_daemon(
     )
     if (receipt_feed_dir is None) != (receipt_feed_scope is None):
         raise ValueError("receipt feed directory and scope must be supplied together")
-    with (
-        DaemonLedger(
-            get_daemon_ledger_path(ledger_path),
-            key_path=get_daemon_ledger_key_path(ledger_key_path),
-        ) as ledger,
-        contextlib.ExitStack() as stack,
-    ):
-        publisher = (
-            stack.enter_context(
-                ReceiptFeedPublisher(ledger, receipt_feed_dir, scope_id=receipt_feed_scope)
+    with contextlib.ExitStack() as stack:
+        ledger = None
+        publisher = None
+        if observe_only is not None:
+            if (
+                observe_only != "limo-scan"
+                or receipt_feed_dir is not None
+                or ledger_path is not None
+                or ledger_key_path is not None
+            ):
+                raise ValueError(
+                    "Observation-only mode cannot use an action ledger or receipt feed"
+                )
+            normal = get_daemon_socket_path()
+            if socket_path is None:
+                socket_path = normal.with_name("observe.sock")
+            if Path(socket_path).resolve() in (
+                normal.resolve(),
+                SYSTEM_DAEMON_SOCKET_PATH.resolve(),
+            ):
+                raise ValueError("Use a separate socket for observation-only mode")
+            runtime = build_daemon_runtime(robot_id, observe_only=observe_only)
+        else:
+            ledger = stack.enter_context(
+                DaemonLedger(
+                    get_daemon_ledger_path(ledger_path),
+                    key_path=get_daemon_ledger_key_path(ledger_key_path),
+                )
             )
-            if receipt_feed_dir is not None and receipt_feed_scope is not None
-            else None
-        )
-        runtime = build_daemon_runtime(robot_id)
+            if receipt_feed_dir is not None and receipt_feed_scope is not None:
+                publisher = stack.enter_context(
+                    ReceiptFeedPublisher(ledger, receipt_feed_dir, scope_id=receipt_feed_scope)
+                )
+            runtime = build_daemon_runtime(robot_id)
         service: DaemonControlPlane | None = None
         try:
             service = DaemonControlPlane(
@@ -149,17 +172,7 @@ def main(argv: list[str] | None = None) -> int:
     _add_serve_arguments(parser)
     args = parser.parse_args(argv)
     try:
-        return run_daemon(
-            socket_path=args.socket,
-            socket_mode=args.socket_mode,
-            socket_group=args.socket_group,
-            robot_id=args.robot_id,
-            log_level=args.log_level,
-            ledger_path=args.ledger,
-            ledger_key_path=args.ledger_key,
-            receipt_feed_dir=args.receipt_feed_dir,
-            receipt_feed_scope=args.receipt_feed_scope,
-        )
+        return _cmd_serve(args)
     except Exception as exc:  # noqa: BLE001
         print(f"[rosclawd] startup failed: {exc}", file=sys.stderr)
         return 1
@@ -210,10 +223,12 @@ def _build_client_parser() -> argparse.ArgumentParser:
     _add_client_arguments(status)
     status.set_defaults(daemon_handler=_cmd_status)
 
+    state = subparsers.add_parser("robot-state", help="Read the cached daemon observation")
+    _add_client_arguments(state)
+    state.set_defaults(daemon_handler=_cmd_robot_state)
+
     inventory = subparsers.add_parser("inventory", help="Read the daemon Body capability catalog")
-    inventory.add_argument(
-        "--status", choices=CAPABILITY_STATUS_FILTERS, default="all"
-    )
+    inventory.add_argument("--status", choices=CAPABILITY_STATUS_FILTERS, default="all")
     _add_client_arguments(inventory)
     inventory.set_defaults(daemon_handler=_cmd_inventory)
 
@@ -394,6 +409,11 @@ def _add_serve_arguments(parser: argparse.ArgumentParser) -> None:
         help="Optional daemon-owned 0750 receipt export directory",
     )
     parser.add_argument("--receipt-feed-scope", help="Scope required for the receipt export")
+    parser.add_argument(
+        "--observe-only",
+        choices=["limo-scan"],
+        help="Use a sensor-only socket with no action executors or action ledger",
+    )
 
 
 def _add_client_arguments(parser: argparse.ArgumentParser) -> None:
@@ -421,12 +441,17 @@ def _cmd_serve(args: argparse.Namespace) -> int:
         ledger_key_path=args.ledger_key,
         receipt_feed_dir=args.receipt_feed_dir,
         receipt_feed_scope=args.receipt_feed_scope,
+        observe_only=args.observe_only,
     )
 
 
 def _cmd_status(args: argparse.Namespace) -> int:
     payload = _client(args).get_runtime_status()
     return _print_payload(args, payload)
+
+
+def _cmd_robot_state(args: argparse.Namespace) -> int:
+    return _print_payload(args, _client(args).get_robot_state())
 
 
 def _cmd_inventory(args: argparse.Namespace) -> int:

@@ -2,6 +2,8 @@
 
 from typing import Any
 
+from rosclaw.sense.collectors.base import ObservationFailure
+
 
 class SenseObservationError(ValueError):
     def __init__(self, code: str, message: str):
@@ -42,12 +44,36 @@ def project_robot_state(sense: Any, robot_id: str) -> dict[str, Any]:
             raise SenseObservationError(
                 "STATE_PROVENANCE_UNAVAILABLE", f"No configured observation (source={source})."
             )
+        if source == "sense:degraded":
+            code = _safe_dict(body_state.get("raw")).get("observation_failure")
+            if any(code == reason.value for reason in ObservationFailure):
+                raise SenseObservationError(code, "Sensor diagnostics unavailable")
         freshness = getattr(sense, "observation_freshness", None)
         if freshness is None:
             stale = getattr(sense, "is_stale", True)
             age_ms = getattr(sense, "state_age_ms", 0)
         else:
             stale, age_ms = freshness(latest)
+        if source == "ros1:limo_scan":
+            # v1 has a header stamp but no clock attestation. Never expose
+            # synthetic BodyState defaults or derive readiness from this scan.
+            if stale:
+                raise SenseObservationError("STALE_OBSERVATION", "Laser diagnostics expired.")
+            return {
+                "robot_id": robot_id,
+                "mode": "diagnostic",
+                "execution_mode": "UNKNOWN",
+                "trust_level": "DIAGNOSTIC",
+                "usable_for_real_execution": False,
+                "body_state": {
+                    k: body_state[k] for k in ("robot_id", "source", "timestamp", "raw")
+                },
+                "body_sense": {},
+                "readiness": {},
+                "is_stale": False,
+                "age_ms": age_ms,
+                "note": "Laser returns only. Clock domain unverified. No pose or motion readiness.",
+            }
         if source.startswith("file_replay:"):
             mode, execution_mode, trust_level = "replay", "REPLAY", "RECORDED"
         elif (

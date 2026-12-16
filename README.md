@@ -83,6 +83,8 @@ With this option, a failed MCP startup blocks the Codex session.
 Use one integration per project. [Project-scoped setup](QUICKSTART.md#path-b-agent-integration) also supports other hosts.
 Run the independent simulation demo with `rosclaw demo run ur5e-reach`.
 For **Limo**, the bundled 0.1.32 Pack supports SHADOW navigation validation only.
+A separate [read-only laser observer](docs/ROBOT_PACKS.md#limo-laser-diagnostics)
+reports scan timestamps and measured ranges through four MCP tools.
 Check [daemon compatibility and Limo readiness](docs/ROBOT_PACKS.md#limo-navigation-checks)
 before planning a field run.
 

@@ -240,6 +240,57 @@ from the authenticated ledger and held for review. An unmatched local journal
 keeps navigation locked. Inspect `robot_pack.publication_recovery` in daemon
 status and the original receipt before any operator recovery decision.
 
+### Limo laser diagnostics
+
+Use a separate observer to check the ROS1 laser stream before commissioning
+navigation. This opt-in path requires the signed bundled Limo 0.1.32 Pack, its
+installed, clean, revision-locked Adapter, and a configured instance. The
+observer verifies the Pack digest and worker source. It rejects a replacement
+Pack even if it has the same version. It does not change the active instance.
+
+For example, on a ROS Melodic host with the standard Python 2 installation
+under `/opt/ros/melodic`, assume the instance is `limo` and its configured
+endpoint is `ros1://localhost/limo`. Use your configured workspace in both
+terminals. Leave control service variables such as `ROSCLAW_DAEMON_SOCKET`,
+ledger paths and receipt feeds unset in the observer's environment.
+
+```bash
+# Terminal 1, operator account with a configured ROSCLAW_HOME
+ROS_DISTRO=melodic ROS_MASTER_URI=http://localhost:11311 ROS_HOSTNAME=localhost \
+  ROS_PACKAGE_PATH=/opt/ros/melodic/share \
+  rosclaw daemon serve --robot-id limo --observe-only limo-scan \
+  --socket "$ROSCLAW_HOME/run/observe.sock"
+
+# Terminal 2, same account for these local diagnostics
+rosclaw daemon inventory --socket "$ROSCLAW_HOME/run/observe.sock" --json
+rosclaw daemon robot-state --socket "$ROSCLAW_HOME/run/observe.sock" --json
+```
+
+For a dedicated local MCP client use `rosclaw mcp serve --transport stdio
+--tool-profile observe` with `ROSCLAW_DAEMON_SOCKET` set to that absolute
+observer path and `ROSCLAW_DAEMON_UID` set to its owner UID **for this client
+only**. It exposes `get_runtime_status`, `get_robot_state`,
+`list_body_capabilities` and `describe_capability`. The observer has no ledger,
+action executors or stop targets. The control daemon and its independent stop
+path must remain accessible separately. Stop the observer with Ctrl+C.
+
+Successful responses carry `mode=diagnostic`, `usable_for_real_execution=false`
+and empty readiness. Compare `body_state.raw.source_time` across calls to
+count independent samples. `body_state.raw.scan` reports the frame, angular
+coverage, sample count, valid return count and nearest in-range return in
+metres. Repeated reads may share a sample. The v1 worker cannot attest the ROS
+clock domain. The nearest return establishes neither free space nor pose,
+motion readiness or stopping.
+
+| Result | What to check |
+|---|---|
+| `OBSERVATION_ENDPOINT_UNCONFIGURED_OR_MISMATCHED` in inventory | Match the service master host and explicit port to the instance. |
+| `STATE_PROVENANCE_UNAVAILABLE` | Wait for the first valid scan. If persistent, check the frame, source timestamp and range data. |
+| `OBSERVATION_TIMEOUT` or `OBSERVATION_WORKER_UNAVAILABLE` | Check Python 2 availability and startup load. The scan worker has a four-second process limit. |
+| `OBSERVATION_DEPENDENCY_UNAVAILABLE` or `OBSERVATION_TOPIC_UNAVAILABLE` | Check the Melodic message packages and availability of the configured laser stream. |
+| `STALE_OBSERVATION` | The sample exceeded 2.5 seconds or its cached clock became unreliable. Check clock alignment and sample cadence. |
+| `OBSERVATION_ONLY` | The diagnostic socket rejects control operations, including emergency stop. Use the designated control channel. |
+
 ### Limo ROS1 pose observations
 
 A signed Limo ROS1 Pack can declare `observation.protocol` as

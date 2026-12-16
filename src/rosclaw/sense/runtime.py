@@ -16,7 +16,7 @@ from rosclaw.sense.collectors import (
     ROS2Collector,
 )
 from rosclaw.sense.collectors.base import BodyStateCollector as BodyStateCollectorABC
-from rosclaw.sense.collectors.base import UnconfiguredCollector
+from rosclaw.sense.collectors.base import ObservationUnavailableError, UnconfiguredCollector
 from rosclaw.sense.config import SenseConfig
 from rosclaw.sense.estimators import (
     HealthEstimator,
@@ -131,18 +131,24 @@ class SenseRuntime(LifecycleMixin):
     def _do_stop(self) -> None:
         self._stop_event.set()
         if self._thread is not None and self._thread.is_alive():
-            self._thread.join(timeout=2.0)
+            self._thread.join(
+                timeout=max(2.0, getattr(self._collector, "worker_timeout_sec", 0.0) + 0.5)
+            )
         self._collector.stop()
         logger.info("SenseRuntime stopped")
 
     def _loop(self) -> None:
         interval = 1.0 / self.config.update_hz
         while not self._stop_event.is_set():
+            started = time.monotonic()
             try:
                 self.tick()
             except Exception as e:  # noqa: BLE001
                 logger.exception("SenseRuntime tick failed: %s", e)
-            self._stop_event.wait(interval)
+            # Include collection in the polling period. Slow one-shot workers
+            # must not spend a second interval asleep after every sample.
+            elapsed = time.monotonic() - started
+            self._stop_event.wait(max(interval * 0.1, interval - elapsed))
 
     def tick(self) -> BodySense:
         """Collect state, evaluate risk/readiness, summarize, store, publish."""
@@ -154,6 +160,8 @@ class SenseRuntime(LifecycleMixin):
             else:
                 logger.exception("Collector failed: %s", e)
             state = self._degraded_state()
+            if isinstance(e, ObservationUnavailableError):
+                state.raw["observation_failure"] = e.failure.value
 
         with self._lock:
             self._storage.update_state(state)

@@ -235,7 +235,7 @@ def _tool_wrapper(name: str, coro_factory: Callable[..., Any]) -> ToolFunc:
 
 @_tool
 async def get_robot_state() -> dict[str, Any]:
-    """Return current body state, readiness, and risk summary."""
+    """Read daemon state. Diagnostic scans provide no pose, readiness or motion authority."""
     return await _client().get_robot_state()
 
 

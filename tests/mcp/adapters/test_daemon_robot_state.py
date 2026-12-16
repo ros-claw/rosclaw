@@ -253,6 +253,8 @@ def test_read_endpoint_rejects_caller_collector_or_body_configuration(daemon_cli
         {"observation_owner": "local"},
         {"daemon_instance_id": ""},
         {"mode": {}},
+        {"mode": "diagnostic", "trust_level": "DIAGNOSTIC"},
+        {"body_state": {"source": "ros1:limo_scan"}},
         {"execution_mode": []},
     ],
 )

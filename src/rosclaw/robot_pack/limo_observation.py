@@ -1,17 +1,22 @@
-"""Daemon-side Limo pose sampling with a revision-bound ROS1 worker."""
+"""Daemon-side Limo sensor sampling with a revision-bound ROS1 worker."""
 
 from __future__ import annotations
 
 import json
 import math
 import subprocess
+import tempfile
 import time
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
 from rosclaw.robot_pack.limo_dispatch import locked_worker_source
-from rosclaw.sense.collectors.base import BodyStateCollector
+from rosclaw.sense.collectors.base import (
+    BodyStateCollector,
+    ObservationFailure,
+    ObservationUnavailableError,
+)
 from rosclaw.sense.schemas import BodyState
 
 _PROTOCOL = "rosclaw.limo.robot-pose-worker.v2"
@@ -93,10 +98,11 @@ def _vector(value: object, fields: tuple[str, ...]) -> dict[str, float]:
     return {field: _finite(value[field]) for field in fields}
 
 
-class LimoPoseCollector(BodyStateCollector):
-    """Background source for a fixed map-to-base transform. It grants no readiness."""
-
-    name = "ros1:limo_tf"
+class _LimoCollector(BodyStateCollector):
+    worker: Path
+    request: dict[str, Any]
+    response_limit: int
+    worker_timeout_sec = 1.5
 
     def __init__(
         self,
@@ -109,33 +115,58 @@ class LimoPoseCollector(BodyStateCollector):
         environment: dict[str, str],
     ) -> None:
         self._robot_id = robot_id
-        self._worker = locked_worker_source(source, revision, _WORKER, 32768)
+        self._worker = locked_worker_source(source, revision, self.worker, 32768)
         self._max_age_ms = max_age_ms
         self._python = python_executable
         self._environment = environment.copy()
 
     def collect(self) -> BodyState:
+        with tempfile.TemporaryDirectory(prefix="rosclaw-sense-") as workdir:
+            return self._sample(workdir)
+
+    def _sample(self, workdir: str) -> BodyState:
         try:
             # Use the verified bytes even if the file is replaced after loading.
             completed = subprocess.run(
                 [self._python, "-B", "-c", self._worker],
-                input=json.dumps({"protocol": _PROTOCOL, "timeout_sec": 0.5}),
+                input=json.dumps(self.request),
                 text=True,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL,
-                env=self._environment,
+                env={**self._environment, "HOME": workdir, "ROS_LOG_DIR": workdir},
                 cwd="/",
-                timeout=1.5,
+                timeout=self.worker_timeout_sec,
                 check=False,
             )
+        except subprocess.TimeoutExpired as exc:
+            raise ObservationUnavailableError(ObservationFailure.TIMEOUT) from exc
         except (OSError, subprocess.SubprocessError, UnicodeError) as exc:
-            raise ValueError("Limo observation worker is unavailable") from exc
-        if completed.returncode != 0 or len(completed.stdout) > 8192:
-            raise ValueError("Limo observation worker did not return a sample")
+            raise ObservationUnavailableError(ObservationFailure.WORKER) from exc
+        if len(completed.stdout) > self.response_limit or not completed.stdout:
+            raise ObservationUnavailableError(ObservationFailure.WORKER)
         reply = json.loads(completed.stdout)
-        if not isinstance(reply, dict) or reply.get("ok") is not True:
-            raise ValueError("Limo pose is unavailable")
+        if completed.returncode != 0 or not isinstance(reply, dict) or reply.get("ok") is not True:
+            error = reply.get("error") if isinstance(reply, dict) else None
+            if isinstance(error, str):
+                if error.startswith("ImportError:"):
+                    raise ObservationUnavailableError(ObservationFailure.DEPENDENCY)
+                if error.startswith("ROSException:"):
+                    raise ObservationUnavailableError(ObservationFailure.TOPIC)
+            raise ValueError("Limo sample is unavailable")
         return self._state_from_reply(reply)
+
+    def _state_from_reply(self, reply: dict[str, Any]) -> BodyState:
+        raise NotImplementedError
+
+
+class LimoPoseCollector(_LimoCollector):
+    """Background source for a fixed map-to-base transform. It grants no readiness."""
+
+    name = "ros1:limo_tf"
+
+    worker = _WORKER
+    request = {"protocol": _PROTOCOL, "timeout_sec": 0.5}
+    response_limit = 8192
 
     def _state_from_reply(self, reply: dict[str, Any]) -> BodyState:
         if set(reply) != _REPLY_FIELDS or reply["protocol"] != _PROTOCOL:
@@ -177,5 +208,96 @@ class LimoPoseCollector(BodyStateCollector):
                 },
                 "source_time": reply["source_time"],
                 "received_wall_time": received_wall,
+            },
+        )
+
+
+class LimoScanCollector(_LimoCollector):
+    """Compact read-only diagnostics. The v1 header cannot attest the ROS clock domain."""
+
+    name = "ros1:limo_scan"
+    worker = Path("worker/limo_readiness_worker.py")
+    request = {
+        "protocol": "rosclaw.limo.readiness-worker.v1",
+        "observation": "laser_scan",
+        "timeout_sec": 0.5,
+    }
+    response_limit = 262144
+    worker_timeout_sec = 4.0
+    max_age_ms = 2500
+
+    def _state_from_reply(self, reply: dict[str, Any]) -> BodyState:
+        return self.decode(self._robot_id, reply)
+
+    @classmethod
+    def decode(cls, robot_id: str, reply: dict[str, Any]) -> BodyState:
+        if (
+            reply.get("ok") is not True
+            or reply.get("protocol") != cls.request["protocol"]
+            or reply.get("observation") != "laser_scan"
+        ):
+            raise ValueError("Unexpected Limo laser protocol")
+        scan = reply.get("message")
+        header = scan.get("header") if isinstance(scan, dict) else None
+        if not isinstance(scan, dict) or not isinstance(header, dict):
+            raise ValueError("Missing laser header")
+        frame = header.get("frame_id")
+        if (
+            not isinstance(frame, str)
+            or not 0 < len(frame) <= 128
+            or not all(c.isascii() and (c.isalnum() or c in "/_-") for c in frame)
+        ):
+            raise ValueError("Invalid laser frame")
+        stamp = _stamp(header.get("stamp")) / _NANOSECONDS
+        received = _finite(reply.get("received_wall_time"))
+        now = time.time()
+        if not stamp <= received <= now:
+            raise ValueError("Inconsistent laser timestamp")
+        if (now - stamp) * 1000 > cls.max_age_ms:
+            raise ObservationUnavailableError(ObservationFailure.STALE)
+        low, high = _finite(scan.get("range_min")), _finite(scan.get("range_max"))
+        start, end, step = (
+            _finite(scan.get(k)) for k in ("angle_min", "angle_max", "angle_increment")
+        )
+        ranges = scan.get("ranges")
+        if (
+            not 0 <= low < high
+            or not isinstance(ranges, list)
+            or not 2 <= len(ranges) <= 8192
+            or not 0 < step <= math.tau
+            or not 0 < end - start <= math.tau + 0.01
+            or abs((end - start) / step - (len(ranges) - 1)) > 1.01
+        ):
+            raise ValueError("Invalid laser scan geometry")
+        valid = 0
+        nearest = high
+        for value in ranges:
+            if value in ("inf", "-inf", "nan"):
+                continue
+            distance = _finite(value)
+            if low <= distance <= high and distance > 0:
+                valid += 1
+                nearest = min(nearest, distance)
+        if not valid:
+            raise ValueError("No usable laser returns")
+        return BodyState(
+            robot_id=robot_id,
+            timestamp=stamp,
+            source=cls.name,
+            raw={
+                "source_time": header["stamp"],
+                "received_wall_time": received,
+                "source_clock": "ros_unspecified",
+                "scan": {
+                    "frame_id": frame,
+                    "nearest_return_m": nearest,
+                    "valid_count": valid,
+                    "sample_count": len(ranges),
+                    "range_min_m": low,
+                    "range_max_m": high,
+                    "angle_min_rad": start,
+                    "angle_max_rad": end,
+                    "angle_increment_rad": step,
+                },
             },
         )
