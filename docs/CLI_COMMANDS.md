@@ -131,7 +131,9 @@
 
 | Command | Description | Usage |
 |---------|-------------|-------|
-| `daemon serve` | Run rosclawd in the foreground | `rosclaw daemon serve [--socket PATH] [--socket-mode MODE] [--socket-group GROUP] [--robot-id ID]` |
+| `daemon serve` | Run rosclawd in the foreground | `rosclaw daemon serve [--socket PATH] [--socket-mode MODE] [--socket-group GROUP] [--robot-id ID] [--observe-only limo-scan]` |
+| `daemon robot-state` | Read a cached observation with its provenance. See [Limo diagnostics](ROBOT_PACKS.md#limo-laser-diagnostics) | `rosclaw daemon robot-state [--socket PATH] --json` |
+| `daemon inventory` | List registered modes and observation status | `rosclaw daemon inventory [--socket PATH] --json` |
 | `daemon status` | Show Runtime supervision, Sessions, workers, ledger, and recovery | `rosclaw daemon status [--json]` |
 | `daemon acknowledge-recovery` | Persist daemon-UID review of interrupted REAL evidence | `rosclaw daemon acknowledge-recovery --reason REASON [--json]` |
 | `daemon arm` | Arm this daemon generation as the service UID | `rosclaw daemon arm --reason REASON [--json]` |
@@ -399,7 +401,7 @@ Standalone evaluations report `robot_pack: null`.
 
 | Command | Description | Usage |
 |---------|-------------|-------|
-| `mcp serve` | Start the P0 MCP server | `rosclaw mcp serve [-h] [--transport {stdio,http,sse}] [--host HOST] [--port PORT] [--robot-id ROBOT_ID] [--project-root PROJECT_ROOT] [--log-level {DEBUG,INFO,WARNING,ERROR,CRITICAL}]` |
+| `mcp serve` | Start the harness or a read-only telemetry client over stdio. HTTP and SSE expose public metadata only | `rosclaw mcp serve [-h] [--tool-profile {harness,observe,compat}] [--transport {stdio,http,sse}] [--host HOST] [--port PORT] [--robot-id ROBOT_ID] [--project-root PROJECT_ROOT] [--log-level {DEBUG,INFO,WARNING,ERROR,CRITICAL}]` |
 | `mcp install` | Install/register a Hardware MCP server | `rosclaw mcp install [-h] [--version VERSION] [--dry-run] [--allow-dangerous] [--conflict {abort,rename,replace}] [--offline] [--skip-body] [--skip-claude] [--json] [--project-root PROJECT_ROOT] [--yes] alias` |
 | `mcp list` | List installed and available Hardware MCP servers | `rosclaw mcp list [-h] [--installed] [--available] [--type TYPE_FILTER] [--bound] [--unbound] [--offline] [--json] [--project-root PROJECT_ROOT]` |
 | `mcp health` | Run health checks for installed Hardware MCP servers | `rosclaw mcp health [-h] [--full] [--json] [--project-root PROJECT_ROOT] [server_name]` |

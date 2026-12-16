@@ -112,7 +112,10 @@ def build_server(
             instructions = (
                 "Read-only telemetry. Report the daemon mode, source, source time and age. "
                 "For a diagnostic scan report measured returns only. Pose, clearance, motion "
-                "readiness and physical stop are unknown. No action or stop channel is connected."
+                "readiness and physical stop are unknown. No action or stop channel is connected. "
+                "For a scan or distance question use get_robot_state once. "
+                "For a single capability use describe_capability. For discovery use list_body_capabilities. "
+                "For daemon health use get_runtime_status. Do not add unrelated checks."
             )
         else:
             tools = HARNESS_TOOLS if tool_profile == "harness" else P0_TOOLS

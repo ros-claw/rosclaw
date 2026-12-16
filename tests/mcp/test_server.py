@@ -261,6 +261,8 @@ async def test_observation_profile_has_no_action_or_history_tools(tmp_path, monk
             "describe_capability",
         }
         assert all(t.annotations.readOnlyHint for t in tools)
+        assert all(t.name in server.instructions for t in tools)
+        assert 'request_guarded_action' not in server.instructions
         assert not await server.list_resource_templates()
     else:
         assert {t.name for t in tools} == {"get_product_status", "list_product_demos"}
