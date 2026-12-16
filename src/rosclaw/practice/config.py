@@ -194,3 +194,4 @@ class PracticeSummary:
     # PR-DF-04: session-close fact-pipeline observation
     # (verify passed/errors/warnings); None = verify did not run.
     fact_verify: dict | None = None
+    end_time_utc: str | None = None

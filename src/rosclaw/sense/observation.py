@@ -4,6 +4,23 @@ from typing import Any
 
 from rosclaw.sense.collectors.base import ObservationFailure
 
+LIMO_SCAN_MAX_AGE_MS = 2500
+
+
+def ros_stamp_ns(value: object) -> int:
+    """Preserve a nonzero ROS1 header stamp without inventing a clock domain."""
+    if not isinstance(value, dict) or set(value) != {"secs", "nsecs"}:
+        raise ValueError("Invalid ROS observation time")
+    secs, nsecs = value["secs"], value["nsecs"]
+    if type(secs) is not int or not 0 <= secs <= 0xFFFFFFFF:
+        raise ValueError("Invalid ROS observation time seconds")
+    if type(nsecs) is not int or not 0 <= nsecs < 1_000_000_000:
+        raise ValueError("Invalid ROS observation time nanoseconds")
+    absolute = secs * 1_000_000_000 + nsecs
+    if absolute == 0:
+        raise ValueError("ROS observation has no source time")
+    return absolute
+
 
 class SenseObservationError(ValueError):
     def __init__(self, code: str, message: str):

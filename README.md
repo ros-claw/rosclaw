@@ -86,6 +86,8 @@ For **Limo**, the bundled 0.1.32 Pack supports SHADOW navigation validation only
 A separate [read-only laser observer](docs/ROBOT_PACKS.md#limo-laser-diagnostics)
 reports scan timestamps and measured ranges through four MCP tools.
 The first read waits for startup. Later reads reject expired samples.
+With the `recording` extra, [save distinct scan summaries to MCAP](docs/ROBOT_PACKS.md#record-limo-scan-summaries)
+for offline replay and optional SeekDB indexing.
 Check [daemon compatibility and Limo readiness](docs/ROBOT_PACKS.md#limo-navigation-checks)
 before planning a field run.
 

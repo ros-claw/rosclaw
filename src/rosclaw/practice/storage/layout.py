@@ -197,7 +197,7 @@ class PracticeLayout:
         if extra:
             manifest.update(extra)
         if summary is not None:
-            manifest["end_time"] = _utc_now_iso()
+            manifest["end_time"] = summary.end_time_utc or _utc_now_iso()
             manifest["duration_ms"] = summary.duration_ms
             manifest["event_count"] = summary.event_count
             manifest["status"]["outcome"] = summary.outcome
@@ -247,7 +247,7 @@ class PracticeLayout:
             },
             "sources": sources or {},
             "start_time": session.start_time_utc,
-            "end_time": _utc_now_iso() if summary else None,
+            "end_time": (summary.end_time_utc or _utc_now_iso()) if summary else None,
             "duration_ms": summary.duration_ms if summary else None,
             "outcome": summary.outcome if summary else "UNKNOWN",
             "reward": summary.reward if summary else None,

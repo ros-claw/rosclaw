@@ -305,6 +305,39 @@ motion readiness or stopping.
 | `STALE_OBSERVATION` | The sample exceeded 2.5 seconds or its cached clock became unreliable. Check clock alignment and sample cadence. |
 | `OBSERVATION_ONLY` | The diagnostic socket rejects control operations, including emergency stop. Use the designated control channel. |
 
+#### Record Limo scan summaries
+
+Install the `recording` extra with the same Core build. With the observer above
+running, choose a **new** directory under an existing parent. The command reads
+cached summaries only. It never opens a ROS connection or starts a controller.
+
+```bash
+rosclaw practice record-scan --socket "$ROSCLAW_HOME/run/observe.sock" \
+  --samples 6 --out ./laser-check --json
+```
+
+The default is five distinct source stamps (allowed range 1–300). The first
+read uses the startup wait above. After each sample the client polls every
+200 ms for up to three seconds for a new stamp. Repeated cache hits are
+skipped. A stale sample, conflicting duplicate, backward timestamp, frame
+change, observer restart or changed Body binding aborts the capture. The
+client buffers the summaries before opening the recording. Use only a
+successful result with `ok=true`. Discard any incomplete directory on error.
+
+Keep the entire output directory together. The JSON result names the
+`practice_id`, MCAP path, SHA-256, sample count and elapsed time between first
+and last receipt (zero for one sample). Each event retains the original
+ROS header stamp, unknown clock domain and Body binding. These historical
+summaries exclude raw beams, pose and motion authorization. For optional
+SeekDB indexing after provisioning, pass the returned ID as `PRACTICE_ID`
+and use your configured memory scope.
+
+```bash
+rosclaw db practice-recordings --data-root ./laser-check \
+  --practice-id "$PRACTICE_ID" --scope "$ROSCLAW_MEMORY_SCOPE" \
+  --outbox "$ROSCLAW_HOME/recording-outbox.db" --index-chunks
+```
+
 ### Limo ROS1 pose observations
 
 A signed Limo ROS1 Pack can declare `observation.protocol` as

@@ -74,6 +74,15 @@ def _dispatch(argv: list[str]) -> int:
 
         return dispatch_physical_memory_argv(argv[1:])
 
+    if argv[:2] == ["practice", "record-scan"]:
+        import argparse
+
+        from rosclaw.practice.diagnostics import configure_scan_parser, run_scan
+
+        parser = argparse.ArgumentParser(prog="rosclaw practice record-scan")
+        configure_scan_parser(parser)
+        return run_scan(parser.parse_args(argv[2:]))
+
     if argv[:2] in (["db", "practice-recordings"], ["db", "practice-recording"]):
         from rosclaw.storage.practice_recording_facts import dispatch_practice_recordings_argv
 

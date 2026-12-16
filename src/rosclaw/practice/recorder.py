@@ -317,6 +317,7 @@ class PracticeRecorder(RuntimeConsumer):
         start_time_utc = _format_utc(event.timestamp)
         start_time_ns = _datetime_to_ns(event.timestamp)
 
+        self._session_start_monotonic_ns = time.monotonic_ns()
         self._session = PracticeSession(
             practice_id=practice_id,
             robot_id=robot_id,
@@ -404,28 +405,12 @@ class PracticeRecorder(RuntimeConsumer):
                 _datetime_to_ns(event.timestamp) - self._session.start_time_ns
             ) / 1_000_000.0
 
-        outcome = payload.get("outcome", "UNKNOWN")
-        reward = payload.get("reward")
-        failure_labels = payload.get("failure_labels", [])
-        # Recorder is the authoritative source for event count because it sees
-        # every event that passed through RuntimeBus, including events emitted
-        # by producers other than the coordinator.
-        event_count = self._event_count
-
-        self._summary = PracticeSummary(
-            practice_id=self._session.practice_id,
-            robot_id=self._session.robot_id,
-            outcome=outcome,
-            reward=reward,
-            duration_ms=duration_ms,
-            event_count=event_count,
-            artifact_dir=self._session.session_dir,
-            mcap_path=self._mcap_path,
-            failure_labels=failure_labels,
-        )
-
         self._finalize_runtime_session(
-            outcome, reward=reward, duration_ms=duration_ms, event_count=event_count
+            payload.get("outcome", "UNKNOWN"),
+            reward=payload.get("reward"),
+            duration_ms=duration_ms,
+            failure_labels=payload.get("failure_labels"),
+            ended_at=_format_utc(event.timestamp),
         )
 
     def _finalize_runtime_session(
@@ -433,16 +418,16 @@ class PracticeRecorder(RuntimeConsumer):
         outcome: str,
         reward: float | None = None,
         duration_ms: float | None = None,
-        event_count: int | None = None,
         failure_labels: list[str] | None = None,
+        ended_at: str | None = None,
     ) -> None:
         if self._session is None:
             return
 
         if duration_ms is None:
-            duration_ms = (time.monotonic_ns() - self._session.start_time_ns) / 1_000_000.0
-        if event_count is None:
-            event_count = self._event_count
+            duration_ms = (time.monotonic_ns() - self._session_start_monotonic_ns) / 1_000_000.0
+        ended_at = ended_at or _utc_now_iso()
+        event_count = self._event_count
 
         # Commit-point barrier: before the manifest declares the session
         # complete, every produced event must be durably committed on each
@@ -472,13 +457,14 @@ class PracticeRecorder(RuntimeConsumer):
             artifact_dir=self._session.session_dir,
             mcap_path=self._mcap_path,
             failure_labels=failure_labels or list(self._failure_labels),
+            end_time_utc=ended_at,
         )
 
         if self._catalog is not None:
             self._catalog.update_practice(
                 self._session.practice_id,
                 {
-                    "end_time": _utc_now_iso(),
+                    "end_time": ended_at,
                     "duration_ms": duration_ms,
                     "outcome": outcome,
                     "reward": reward,
@@ -486,7 +472,9 @@ class PracticeRecorder(RuntimeConsumer):
             )
 
         # Write v2 episode summary artifacts and catalog records.
-        self._write_v2_episode_summary(outcome, reward, duration_ms, event_count, failure_labels)
+        self._write_v2_episode_summary(
+            outcome, reward, duration_ms, event_count, failure_labels, ended_at
+        )
 
         if self._writer is not None:
             self._writer.close()
@@ -618,6 +606,7 @@ class PracticeRecorder(RuntimeConsumer):
         duration_ms: float | None,
         event_count: int,
         failure_labels: list[str] | None,
+        ended_at: str,
     ) -> None:
         """Write episode summary to ArtifactStore and catalog v2 tables."""
         if self._session is None or self._artifact_store is None or self._catalog is None:
@@ -629,7 +618,6 @@ class PracticeRecorder(RuntimeConsumer):
             logger.warning("Cannot write episode summary: missing episode_id")
             return
         started_at = self._session.start_time_utc
-        ended_at = _utc_now_iso()
         labels = failure_labels or list(self._failure_labels)
 
         summary_payload = EpisodeSummaryPayload(

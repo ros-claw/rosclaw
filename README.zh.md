@@ -78,7 +78,7 @@ python -m pip install . ./packages/rosclaw-sandbox-mujoco
 避免重复注册 MCP 服务。其他宿主可参考[项目级集成](QUICKSTART.md#path-b-agent-integration)。
 独立仿真示例使用 `rosclaw demo run ur5e-reach`。
 **Limo** 内置 0.1.32 包的导航仅支持 SHADOW 契约校验。
-通过独立的[只读雷达诊断](docs/ROBOT_PACKS.md#limo-laser-diagnostics)，可从 MCP 查看采样时间与测距摘要。首次读取会等待采样器启动，后续读取使用有时效检查的缓存。诊断连接没有控制或急停能力。
+通过独立的[只读雷达诊断](docs/ROBOT_PACKS.md#limo-laser-diagnostics)，可从 MCP 查看采样时间与测距摘要。首次读取会等待采样器启动，后续读取使用有时效检查的缓存。诊断连接没有控制或急停能力。安装 `recording` 可选依赖后，可[将去重后的雷达摘要录成 MCAP](docs/ROBOT_PACKS.md#record-limo-scan-summaries)，供离线回放或建立 SeekDB 索引。
 现场测试前请先核对[守护进程版本与导航条件](docs/ROBOT_PACKS.md#limo-navigation-checks)。
 
 ### 1.5 预览版

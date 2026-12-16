@@ -8175,6 +8175,13 @@ def _main() -> int:
     )
     practice_init_parser.add_argument("--robot", required=True, help="Robot identifier")
 
+    from rosclaw.practice.diagnostics import configure_scan_parser
+
+    configure_scan_parser(
+        practice_subparsers.add_parser(
+            "record-scan", help="Record distinct diagnostic Limo scan summaries to MCAP"
+        )
+    )
     practice_record_parser = practice_subparsers.add_parser(
         "record", help="Record a practice session from a JSON fixture"
     )
@@ -9070,6 +9077,10 @@ def _main() -> int:
                 return cmd_practice_list(args)
             elif args.practice_command == "init":
                 return cmd_practice_init(args)
+            elif args.practice_command == "record-scan":
+                from rosclaw.practice.diagnostics import run_scan
+
+                return run_scan(args)
             elif args.practice_command == "record":
                 return cmd_practice_record(args)
             elif args.practice_command == "start":

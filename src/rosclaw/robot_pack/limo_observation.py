@@ -19,6 +19,7 @@ from rosclaw.sense.collectors.base import (
     ObservationFailure,
     ObservationUnavailableError,
 )
+from rosclaw.sense.observation import LIMO_SCAN_MAX_AGE_MS, ros_stamp_ns
 from rosclaw.sense.schemas import BodyState
 
 _PROTOCOL = "rosclaw.limo.robot-pose-worker.v2"
@@ -78,20 +79,6 @@ def _finite(value: object) -> float:
     if not math.isfinite(result):
         raise ValueError("Non-finite Limo observation field")
     return result
-
-
-def _stamp(value: object) -> int:
-    if not isinstance(value, dict) or set(value) != {"secs", "nsecs"}:
-        raise ValueError("Invalid Limo observation time")
-    secs, nsecs = value["secs"], value["nsecs"]
-    if type(secs) is not int or not 0 <= secs <= 0xFFFFFFFF:
-        raise ValueError("Invalid Limo observation time seconds")
-    if type(nsecs) is not int or not 0 <= nsecs < _NANOSECONDS:
-        raise ValueError("Invalid Limo observation time nanoseconds")
-    absolute = secs * _NANOSECONDS + nsecs
-    if absolute == 0:
-        raise ValueError("Limo observation has no source time")
-    return absolute
 
 
 def _vector(value: object, fields: tuple[str, ...]) -> dict[str, float]:
@@ -181,8 +168,8 @@ class LimoPoseCollector(_LimoCollector):
         if reply["source_clock"] != "ros_wall":
             raise ValueError("Live Limo observation requires the ROS wall clock")
 
-        source_ns = _stamp(reply["source_time"])
-        received_ns = _stamp(reply["received_ros_time"])
+        source_ns = ros_stamp_ns(reply["source_time"])
+        received_ns = ros_stamp_ns(reply["received_ros_time"])
         received_wall = _finite(reply["received_wall_time"])
         now = time.time()
         if (
@@ -259,7 +246,7 @@ class LimoScanCollector(_LimoCollector):
     # Neither deadline changes the sensor wait or admissible source age.
     startup_timeout_sec = 15.0
     worker_timeout_sec = 1.5
-    max_age_ms = 2500
+    max_age_ms = LIMO_SCAN_MAX_AGE_MS
 
     def start(self) -> None:
         self._interrupted.clear()
@@ -304,8 +291,8 @@ class LimoScanCollector(_LimoCollector):
             )
             self._process = subprocess.Popen(
                 [self._python, "-B", "-u", "-c", script],
-                stdin=child,
-                stdout=child,
+                stdin=child.fileno(),
+                stdout=child.fileno(),
                 stderr=subprocess.DEVNULL,
                 env={**self._environment, "HOME": home, "ROS_LOG_DIR": home},
                 cwd="/",
@@ -386,7 +373,7 @@ class LimoScanCollector(_LimoCollector):
             or not all(c.isascii() and (c.isalnum() or c in "/_-") for c in frame)
         ):
             raise ValueError("Invalid laser frame")
-        stamp = _stamp(header.get("stamp")) / _NANOSECONDS
+        stamp = ros_stamp_ns(header.get("stamp")) / _NANOSECONDS
         received = _finite(reply.get("received_wall_time"))
         now = time.time()
         if not stamp <= received <= now:
