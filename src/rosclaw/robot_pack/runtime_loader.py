@@ -2420,7 +2420,10 @@ def load_daemon_robot_pack(
             runtime.action_gateway.require_preflight_evidence(capability_id, guard)
 
     if observe_only:
-        if observe_only != "limo-scan" or verification.manifest_digest != _LIMO_SCAN_PACK_DIGEST:
+        if observe_only == "limo-diagnostics":
+            if not manifest.observation or not manifest.observation.diagnostics_protocol:
+                raise RobotPackRuntimeError("Missing signed Limo diagnostics protocol")
+        elif observe_only != "limo-scan" or verification.manifest_digest != _LIMO_SCAN_PACK_DIGEST:
             raise RobotPackRuntimeError("This observation requires the signed Limo 0.1.32 Pack")
         for descriptor in capabilities.values():
             descriptor["unavailable_modes"] = {
@@ -2548,7 +2551,7 @@ def load_daemon_robot_pack(
         status["observe_only"] = observe_only
         status["safety"] = {**instance.safety, "actuation": "forbidden"}
         status["observation"] = _configure_limo_observation(
-            runtime, instance, manifest, adapter_source, scan=True
+            runtime, instance, manifest, adapter_source, observer=observe_only
         )
     elif manifest.observation is not None:
         if not any(capability.id.startswith("limo.") for capability in manifest.capabilities):
@@ -2614,23 +2617,31 @@ def _configure_limo_observation(
     manifest: RobotPackManifest,
     source: Path,
     *,
-    scan: bool = False,
+    observer: str | None = None,
 ) -> dict[str, str]:
     from rosclaw.robot_pack.limo_observation import (
+        LimoDiagnosticsCollector,
         LimoPoseCollector,
         LimoScanCollector,
         observation_master_uri,
     )
 
-    if scan:
+    if observer == "limo-scan":
         collector_class = LimoScanCollector
         protocol = LimoScanCollector.request["protocol"]
         max_age_ms = LimoScanCollector.max_age_ms
     else:
         contract = manifest.observation
         assert contract is not None
-        collector_class = LimoPoseCollector
-        protocol, max_age_ms = contract.protocol, contract.max_age_ms
+        max_age_ms = contract.max_age_ms
+        if observer == "limo-diagnostics":
+            assert contract.diagnostics_protocol
+            protocol = contract.diagnostics_protocol
+            collector_class = LimoDiagnosticsCollector
+            max_age_ms = min(max_age_ms, LimoScanCollector.max_age_ms)
+        else:
+            protocol = contract.protocol
+            collector_class = LimoPoseCollector
     environment = LimoInitialPoseExecutor._worker_environment()
     environment.pop("ROSCLAW_LIMO_PULSE_SERVER", None)
     # Keep the Melodic Python 2 modules out of the Python 3 daemon.

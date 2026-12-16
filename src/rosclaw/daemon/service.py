@@ -18,6 +18,7 @@ from math import isfinite
 from pathlib import Path
 from typing import Any
 
+from rosclaw.contracts.observation import OBSERVER_SOURCES
 from rosclaw.contracts.operator.decision import (
     DecisionChallengeV1,
     DecisionReceiptV1,
@@ -308,8 +309,11 @@ class DaemonControlPlane:
             )
         except SenseObservationError as exc:
             raise ControlPlaneError(exc.code, str(exc)) from exc
-        if self.observe_only and state["mode"] != "diagnostic":
-            raise ControlPlaneError("STATE_PROVENANCE_UNAVAILABLE", "Expected a diagnostic scan.")
+        if self.observe_only and (
+            state["mode"] != "diagnostic"
+            or state["body_state"].get("source") != OBSERVER_SOURCES.get(self.observe_only)
+        ):
+            raise ControlPlaneError("STATE_PROVENANCE_UNAVAILABLE", "Unexpected diagnostic source.")
         return {**state, "observation_owner": "rosclawd", "daemon_instance_id": self._instance_id}
 
     def get_capability_inventory(self, status: str, peer: PeerCredentials) -> dict[str, Any]:

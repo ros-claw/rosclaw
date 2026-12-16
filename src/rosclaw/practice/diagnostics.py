@@ -63,7 +63,7 @@ def _binding(client: DaemonClient) -> tuple[str, str, dict[str, Any]]:
 def _collect(
     client: DaemonClient, robot: str, daemon: str, count: int
 ) -> list[tuple[int, dict[str, Any]]]:
-    from rosclaw.sense.observation import LIMO_SCAN_MAX_AGE_MS, ros_stamp_ns
+    from rosclaw.contracts.observation import LIMO_SCAN_MAX_AGE_MS, ros_stamp_ns
 
     samples: list[tuple[int, dict[str, Any]]] = []
     deadline = 0.0

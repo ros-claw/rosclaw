@@ -13,6 +13,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
+from rosclaw.contracts.observation import OBSERVER_SOURCES
 from rosclaw.daemon.client import (
     DEFAULT_FIRST_OBSERVATION_WAIT_SEC,
     SYSTEM_DAEMON_SOCKET_PATH,
@@ -92,7 +93,7 @@ def run_daemon(
         publisher = None
         if observe_only is not None:
             if (
-                observe_only != "limo-scan"
+                observe_only not in OBSERVER_SOURCES
                 or receipt_feed_dir is not None
                 or ledger_path is not None
                 or ledger_key_path is not None
@@ -418,7 +419,7 @@ def _add_serve_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--receipt-feed-scope", help="Scope required for the receipt export")
     parser.add_argument(
         "--observe-only",
-        choices=["limo-scan"],
+        choices=tuple(OBSERVER_SOURCES),
         help="Use a sensor-only socket with no action executors or action ledger",
     )
 

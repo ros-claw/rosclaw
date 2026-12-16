@@ -18,6 +18,7 @@ from typing import TYPE_CHECKING, Any, NoReturn
 
 from rosclaw.body.registry import BodyRegistryManager
 from rosclaw.body.resolver import BodyResolver
+from rosclaw.contracts.observation import DIAGNOSTIC_SOURCES, diagnostic_provenance
 from rosclaw.daemon.client import DaemonClient, DaemonClientError, DaemonRequestError
 from rosclaw.firstboot.workspace import get_rosclaw_home
 from rosclaw.kernel.contracts import action_intent_hash, pack_action_blocker
@@ -226,7 +227,7 @@ class RuntimeClient:
             )
             or not isinstance(result.get("body_state"), dict)
             or not isinstance(result.get("readiness"), dict)
-            or (result["body_state"].get("source") == "ros1:limo_scan")
+            or (result["body_state"].get("source") in DIAGNOSTIC_SOURCES)
             != (result["mode"] == "diagnostic")
             or (
                 result["mode"] == "diagnostic"
@@ -236,7 +237,7 @@ class RuntimeClient:
                     or result.get("body_sense") != {}
                     or set(result["body_state"]) != {"robot_id", "timestamp", "source", "raw"}
                     or not isinstance(result["body_state"]["raw"], dict)
-                    or result["body_state"]["raw"].get("source_clock") != "ros_unspecified"
+                    or not diagnostic_provenance(result["body_state"])
                     or not isinstance(result["body_state"]["raw"].get("scan"), dict)
                 )
             )

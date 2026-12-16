@@ -13,13 +13,17 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
+from rosclaw.contracts.observation import (
+    LIMO_MAX_SOURCE_SPAN_NS,
+    LIMO_SCAN_MAX_AGE_MS,
+    ros_stamp_ns,
+)
 from rosclaw.robot_pack.limo_dispatch import locked_worker_source
 from rosclaw.sense.collectors.base import (
     BodyStateCollector,
     ObservationFailure,
     ObservationUnavailableError,
 )
-from rosclaw.sense.observation import LIMO_SCAN_MAX_AGE_MS, ros_stamp_ns
 from rosclaw.sense.schemas import BodyState
 
 _PROTOCOL = "rosclaw.limo.robot-pose-worker.v2"
@@ -161,7 +165,11 @@ class LimoPoseCollector(_LimoCollector):
     response_limit = 8192
 
     def _state_from_reply(self, reply: dict[str, Any]) -> BodyState:
-        if set(reply) != _REPLY_FIELDS or reply["protocol"] != _PROTOCOL:
+        return self.decode(self._robot_id, reply, max_age_ms=self._max_age_ms)
+
+    @classmethod
+    def decode(cls, robot_id: str, reply: dict[str, Any], *, max_age_ms: int) -> BodyState:
+        if set(reply) != _REPLY_FIELDS or reply["protocol"] != _PROTOCOL or reply["ok"] is not True:
             raise ValueError("Unexpected Limo observation protocol")
         if (reply["parent_frame"], reply["child_frame"]) != ("map", "base_link"):
             raise ValueError("Unexpected Limo pose frames")
@@ -182,15 +190,15 @@ class LimoPoseCollector(_LimoCollector):
         if abs(_finite(reply["source_age_sec"]) - age_in_worker) > 1 / _NANOSECONDS:
             raise ValueError("Inconsistent Limo observation age")
         source_time = source_ns / _NANOSECONDS
-        if (now - source_time) * 1000 > self._max_age_ms:
+        if (now - source_time) * 1000 > max_age_ms:
             raise ValueError("Limo observation is stale")
         rotation = _vector(reply["rotation"], ("x", "y", "z", "w", "yaw_rad"))
         if abs(sum(rotation[key] * rotation[key] for key in ("x", "y", "z", "w")) - 1) > 0.001:
             raise ValueError("Invalid Limo pose quaternion")
         return BodyState(
-            robot_id=self._robot_id,
+            robot_id=robot_id,
             timestamp=source_time,
-            source=self.name,
+            source=cls.name,
             raw={
                 "pose": {
                     "translation": _vector(reply["translation"], ("x", "y", "z")),
@@ -222,16 +230,9 @@ while _control.read(1) == '?':
 """
 
 
-class LimoScanCollector(_LimoCollector):
-    """Compact read-only diagnostics. The v1 header cannot attest the ROS clock domain."""
+class _PersistentObserver(_LimoCollector):
+    """Only for read-only workers with a bounded request/response channel."""
 
-    name = "ros1:limo_scan"
-    worker = Path("worker/limo_readiness_worker.py")
-    request = {
-        "protocol": "rosclaw.limo.readiness-worker.v1",
-        "observation": "laser_scan",
-        "timeout_sec": 0.5,
-    }
     response_limit = 262144
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
@@ -246,7 +247,6 @@ class LimoScanCollector(_LimoCollector):
     # Neither deadline changes the sensor wait or admissible source age.
     startup_timeout_sec = 15.0
     worker_timeout_sec = 1.5
-    max_age_ms = LIMO_SCAN_MAX_AGE_MS
 
     def start(self) -> None:
         self._interrupted.clear()
@@ -279,16 +279,7 @@ class LimoScanCollector(_LimoCollector):
         home = self._directory.name
         self._channel, child = socket.socketpair()
         with child:
-            # Invoke the locked worker's original main once per tick. The
-            # trigger carries no topic, arguments or executable content.
-            script = (
-                "__name__ = 'limo_readiness'\n"
-                + self._worker
-                + "\n_fixed_request = "
-                + repr(json.dumps(self.request))
-                + "\n"
-                + _SCAN_LOOP
-            )
+            script = self._script()
             self._process = subprocess.Popen(
                 [self._python, "-B", "-u", "-c", script],
                 stdin=child.fileno(),
@@ -350,6 +341,32 @@ class LimoScanCollector(_LimoCollector):
             except Exception:
                 self._close()
                 raise
+
+    def _script(self) -> str:
+        raise NotImplementedError
+
+
+class LimoScanCollector(_PersistentObserver):
+    """Compact read-only diagnostics. The v1 header cannot attest the ROS clock domain."""
+
+    name = "ros1:limo_scan"
+    worker = Path("worker/limo_readiness_worker.py")
+    request = {
+        "protocol": "rosclaw.limo.readiness-worker.v1",
+        "observation": "laser_scan",
+        "timeout_sec": 0.5,
+    }
+    max_age_ms = LIMO_SCAN_MAX_AGE_MS
+
+    def _script(self) -> str:
+        return (
+            "__name__ = 'limo_readiness'\n"
+            + self._worker
+            + "\n_fixed_request = "
+            + repr(json.dumps(self.request))
+            + "\n"
+            + _SCAN_LOOP
+        )
 
     def _state_from_reply(self, reply: dict[str, Any]) -> BodyState:
         return self.decode(self._robot_id, reply)
@@ -424,5 +441,91 @@ class LimoScanCollector(_LimoCollector):
                     "angle_max_rad": end,
                     "angle_increment_rad": step,
                 },
+            },
+        )
+
+
+class LimoDiagnosticsCollector(_PersistentObserver):
+    """Use the oldest source stamp for expiry. Never interpolate independent frames."""
+
+    name = "ros1:limo_diagnostics"
+    worker = _WORKER
+    _last_stamps: tuple[int, ...] = ()
+
+    def _script(self) -> str:
+        return "__name__ = 'limo_diagnostics'\n" + self._worker + "\nserve_diagnostics()\n"
+
+    def _state_from_reply(self, reply: dict[str, Any]) -> BodyState:
+        state = self.decode(self._robot_id, reply, max_age_ms=self._max_age_ms)
+        stamps = tuple(
+            ros_stamp_ns(state.raw[k]["source_time"]) for k in ("pose", "odometry", "scan")
+        )
+        if self._last_stamps and any(a < b for a, b in zip(stamps, self._last_stamps, strict=True)):
+            raise ValueError("Diagnostic source time regressed")
+        self._last_stamps = stamps
+        return state
+
+    @classmethod
+    def decode(cls, robot_id: str, reply: dict[str, Any], *, max_age_ms: int) -> BodyState:
+        if (
+            set(reply) != {"protocol", "ok", "pose", "odometry", "scan"}
+            or reply["protocol"] != "rosclaw.limo.diagnostics.v1"
+            or reply["ok"] is not True
+            or not all(isinstance(reply[k], dict) for k in ("pose", "odometry", "scan"))
+        ):
+            raise ValueError("Invalid joint observation")
+        pose = reply["pose"]
+        if set(pose) != _REPLY_FIELDS - {"ok", "protocol"}:
+            raise ValueError("Invalid TF observation")
+        tf = LimoPoseCollector.decode(
+            robot_id, {**pose, "ok": True, "protocol": _PROTOCOL}, max_age_ms=max_age_ms
+        )
+        received = pose["received_wall_time"]
+        laser = LimoScanCollector.decode(
+            robot_id,
+            {
+                "protocol": LimoScanCollector.request["protocol"],
+                "ok": True,
+                "observation": "laser_scan",
+                "message": reply["scan"],
+                "received_wall_time": received,
+            },
+        )
+        odom = reply["odometry"]
+        if set(odom) != {"parent_frame", "child_frame", "source_time", "linear", "angular"} or (
+            odom["parent_frame"],
+            odom["child_frame"],
+        ) != ("odom", "base_link"):
+            raise ValueError("Invalid odometry frames")
+        for field in ("linear", "angular"):
+            if not isinstance(odom[field], list) or len(odom[field]) != 3:
+                raise ValueError("Invalid odometry vector")
+            for value in odom[field]:
+                _finite(value)
+        stamps = [tf.raw["source_time"], odom["source_time"], laser.raw["source_time"]]
+        times = [ros_stamp_ns(stamp) for stamp in stamps]
+        oldest = min(times)
+        newest = max(times)
+        checked = ros_stamp_ns(pose["received_ros_time"])
+        if (
+            newest > checked
+            or newest - oldest > LIMO_MAX_SOURCE_SPAN_NS
+            or abs(checked / _NANOSECONDS - received) > 0.05
+            or (time.time() - oldest / _NANOSECONDS) * 1000 > max_age_ms
+        ):
+            raise ValueError("Stale, future or inconsistent diagnostic times")
+        return BodyState(
+            robot_id=robot_id,
+            timestamp=oldest / _NANOSECONDS,
+            source=cls.name,
+            raw={
+                "source_clock": "ros_wall",
+                "source_time": stamps[times.index(oldest)],
+                "source_span_ns": newest - oldest,
+                "received_ros_time": pose["received_ros_time"],
+                "received_wall_time": received,
+                "pose": {**tf.raw["pose"], "source_time": stamps[0]},
+                "odometry": odom,
+                "scan": {**laser.raw["scan"], "source_time": stamps[2]},
             },
         )

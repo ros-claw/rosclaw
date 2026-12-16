@@ -10,6 +10,7 @@ import time
 from pathlib import Path
 from typing import Any
 
+from rosclaw.contracts.observation import OBSERVER_SOURCES
 from rosclaw.daemon.protocol import (
     DaemonProtocolError,
     decode_response,
@@ -101,7 +102,8 @@ def project_daemon_status(result: dict[str, Any]) -> dict[str, Any]:
         for key in ("running", "process_separated", "privilege_separated", "emergency_stop_latched")
     }
     blockers: dict[str, Any] = {}
-    observation = {"observe_only": "limo-scan"} if result.get("observe_only") == "limo-scan" else {}
+    profile = text("observe_only")
+    observation = {"observe_only": profile} if profile in OBSERVER_SOURCES else {}
     blockers.update(observation)
     if instance is None:
         blockers["daemon_instance_id"] = None

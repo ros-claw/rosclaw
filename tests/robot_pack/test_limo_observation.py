@@ -165,11 +165,13 @@ def test_wall_clock_step_does_not_extend_cached_pose_lifetime(adapter, monkeypat
     assert stale and age_ms > 2500
 
 
-def _sign_test_manifest(root, revision, trust, monkeypatch, protocol):
+def _sign_test_manifest(root, revision, trust, monkeypatch, protocol, diagnostics=None):
     path = root / "robot-pack.yaml"
     manifest = yaml.safe_load(path.read_text())
     manifest["pack"]["version"] = "0.1.99"
     manifest["observation"] = {"protocol": PROTOCOL, "max_age_ms": 2500}
+    if diagnostics:
+        manifest["observation"]["diagnostics_protocol"] = diagnostics
     if protocol:
         navigation = next(
             item for item in manifest["capabilities"] if item["id"] == "limo.navigate_to_pose"
@@ -204,7 +206,9 @@ def _sign_test_manifest(root, revision, trust, monkeypatch, protocol):
     return component["ref"]
 
 
-def install_fixture(adapter, tmp_path, monkeypatch, bound_endpoint="fixture", protocol=None):
+def install_fixture(
+    adapter, tmp_path, monkeypatch, bound_endpoint="fixture", protocol=None, diagnostics=None
+):
     source, revision = adapter
     home = tmp_path / "home"
     stage = tmp_path / "pack"
@@ -212,7 +216,9 @@ def install_fixture(adapter, tmp_path, monkeypatch, bound_endpoint="fixture", pr
     pinned_source.parent.mkdir(parents=True)
     source.rename(pinned_source)
     shutil.copytree(BUILTIN, stage)
-    upstream = _sign_test_manifest(stage, revision, tmp_path / "trust.json", monkeypatch, protocol)
+    upstream = _sign_test_manifest(
+        stage, revision, tmp_path / "trust.json", monkeypatch, protocol, diagnostics
+    )
     InstalledRegistry(home=home).add(
         InstalledRecord(
             server_name="limo-ros-mcp",
@@ -248,7 +254,10 @@ def install_fixture(adapter, tmp_path, monkeypatch, bound_endpoint="fixture", pr
         assert kwargs.pop("python_executable") == "/usr/bin/python2"
         return LimoPoseCollector(*args, python_executable=sys.executable, **kwargs)
 
-    monkeypatch.setattr("rosclaw.robot_pack.limo_observation.LimoPoseCollector", fixture_collector)
+    if diagnostics is None:
+        monkeypatch.setattr(
+            "rosclaw.robot_pack.limo_observation.LimoPoseCollector", fixture_collector
+        )
     return instance
 
 

@@ -172,6 +172,7 @@ class AdapterContract(_StrictModel):
 
 class LimoObservationContract(_StrictModel):
     protocol: Literal["rosclaw.limo.robot-pose-worker.v2"]
+    diagnostics_protocol: Literal["rosclaw.limo.diagnostics.v1"] | None = None
     max_age_ms: int = Field(strict=True, ge=500, le=5000)
 
 

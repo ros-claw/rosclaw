@@ -2,24 +2,8 @@
 
 from typing import Any
 
+from rosclaw.contracts.observation import DIAGNOSTIC_SOURCES
 from rosclaw.sense.collectors.base import ObservationFailure
-
-LIMO_SCAN_MAX_AGE_MS = 2500
-
-
-def ros_stamp_ns(value: object) -> int:
-    """Preserve a nonzero ROS1 header stamp without inventing a clock domain."""
-    if not isinstance(value, dict) or set(value) != {"secs", "nsecs"}:
-        raise ValueError("Invalid ROS observation time")
-    secs, nsecs = value["secs"], value["nsecs"]
-    if type(secs) is not int or not 0 <= secs <= 0xFFFFFFFF:
-        raise ValueError("Invalid ROS observation time seconds")
-    if type(nsecs) is not int or not 0 <= nsecs < 1_000_000_000:
-        raise ValueError("Invalid ROS observation time nanoseconds")
-    absolute = secs * 1_000_000_000 + nsecs
-    if absolute == 0:
-        raise ValueError("ROS observation has no source time")
-    return absolute
 
 
 class SenseObservationError(ValueError):
@@ -52,7 +36,7 @@ def project_robot_state(sense: Any, robot_id: str) -> dict[str, Any]:
         raw_source = body_state.get("source")
         source = raw_source if isinstance(raw_source, str) else ""
         collector = str(getattr(getattr(sense, "config", None), "collector", ""))
-        if latest is None and collector == "ros1:limo_scan":
+        if latest is None and collector in DIAGNOSTIC_SOURCES:
             raise SenseObservationError(
                 "OBSERVATION_STARTING", "Waiting for the first diagnostic laser sample."
             )
@@ -75,11 +59,10 @@ def project_robot_state(sense: Any, robot_id: str) -> dict[str, Any]:
             age_ms = getattr(sense, "state_age_ms", 0)
         else:
             stale, age_ms = freshness(latest)
-        if source == "ros1:limo_scan":
-            # v1 has a header stamp but no clock attestation. Never expose
-            # synthetic BodyState defaults or derive readiness from this scan.
+        if source in DIAGNOSTIC_SOURCES:
+            # Do not project BodyState defaults or derive readiness from diagnostics.
             if stale:
-                raise SenseObservationError("STALE_OBSERVATION", "Laser diagnostics expired.")
+                raise SenseObservationError("STALE_OBSERVATION", "Sensor diagnostics expired.")
             return {
                 "robot_id": robot_id,
                 "mode": "diagnostic",
@@ -93,7 +76,11 @@ def project_robot_state(sense: Any, robot_id: str) -> dict[str, Any]:
                 "readiness": {},
                 "is_stale": False,
                 "age_ms": age_ms,
-                "note": "Laser returns only. Clock domain unverified. No pose or motion readiness.",
+                "note": (
+                    "Laser returns only. Clock domain unverified. No pose or motion readiness."
+                    if source == "ros1:limo_scan"
+                    else "Separate TF, odometry and laser stamps. No motion readiness."
+                ),
             }
         if source.startswith("file_replay:"):
             mode, execution_mode, trust_level = "replay", "REPLAY", "RECORDED"

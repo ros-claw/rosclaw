@@ -358,6 +358,26 @@ limit, it is marked stale. Manual instance binding permits this read-only query.
 The response carries `usable_for_real_execution=false`. Action preflight,
 operator approval, and physical verification use their existing contracts.
 
+### Candidate Limo joint diagnostics
+
+`--observe-only limo-diagnostics` requires a **new signed** Limo Pack declaring
+both the pose protocol above and `observation.diagnostics_protocol` set to
+`rosclaw.limo.diagnostics.v1`. The locked TF worker must implement the fixed
+diagnostic channel. The bundled 0.1.32 Pack cannot open it. Keep using
+`limo-scan` with that Pack. The `record-scan` command only accepts that
+single-stream profile.
+
+The candidate observer reads map → base_link TF, odom → base_link twist and
+laser returns. The MCP observe profile reports each header stamp in its own
+section. It requires ROS wall time, limits the span across the three stamps
+to 500 ms, and rejects a wall/ROS receipt discrepancy above 50 ms. The
+oldest stamp determines expiry under the tighter of the signed limit and
+2.5 seconds. A missing or regressing input invalidates the joint sample.
+These are provisional diagnostic bounds. They do not establish synchronized
+sensing, a calibrated map, stopping, or permission to move. The observer
+registers no actuators and has no command ledger. Qualification requires
+separate hardware evidence from the signed pair.
+
 ## Support Tiers
 
 | Tier | Meaning |
