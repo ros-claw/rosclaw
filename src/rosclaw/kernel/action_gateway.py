@@ -61,6 +61,10 @@ class ActionGateway:
             tracer = get_tracer(event_bus)
         self._tracer = tracer
 
+    def holds_action_resource(self, action: ActionEnvelope) -> bool:
+        lease = self._resources.active_lease(action.body_id)
+        return lease is not None and lease.action_id == action.action_id
+
     def register_executor(
         self,
         capability_id: str,

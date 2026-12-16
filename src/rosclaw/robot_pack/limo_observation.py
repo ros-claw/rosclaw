@@ -4,13 +4,13 @@ from __future__ import annotations
 
 import json
 import math
-import re
 import subprocess
 import time
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
+from rosclaw.robot_pack.limo_dispatch import locked_worker_source
 from rosclaw.sense.collectors.base import BodyStateCollector
 from rosclaw.sense.schemas import BodyState
 
@@ -61,34 +61,6 @@ def observation_master_uri(stable_uri: str, configured_uri: str | None) -> str |
     return configured_uri
 
 
-def _locked_worker(source: Path, revision: str) -> str:
-    if not re.fullmatch(r"[0-9a-f]{40}", revision):
-        raise ValueError("Invalid Limo observation worker revision")
-    path = source / _WORKER
-    if path.resolve() != source.resolve() / _WORKER or path.is_symlink():
-        raise ValueError("Limo observation worker must be a checked-out regular file")
-    try:
-        if not path.is_file():
-            raise ValueError("Limo observation worker is missing from the adapter")
-        blob = subprocess.check_output(
-            [
-                "git",
-                "--no-replace-objects",
-                "-C",
-                str(source),
-                "show",
-                f"{revision}:{_WORKER.as_posix()}",
-            ],
-            stderr=subprocess.DEVNULL,
-            timeout=5,
-        )
-        if not blob or len(blob) > 32768 or path.read_bytes() != blob:
-            raise ValueError("Limo observation worker does not match the locked revision")
-        return blob.decode("utf-8")
-    except (OSError, subprocess.SubprocessError, UnicodeError) as exc:
-        raise ValueError("Limo observation worker could not be verified") from exc
-
-
 def _finite(value: object) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise TypeError("Expected a numeric Limo observation field")
@@ -137,7 +109,7 @@ class LimoPoseCollector(BodyStateCollector):
         environment: dict[str, str],
     ) -> None:
         self._robot_id = robot_id
-        self._worker = _locked_worker(source, revision)
+        self._worker = locked_worker_source(source, revision, _WORKER, 32768)
         self._max_age_ms = max_age_ms
         self._python = python_executable
         self._environment = environment.copy()

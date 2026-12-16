@@ -324,6 +324,18 @@ class PermitAuthority:
             self._consumed_actions[action.action_id] = permit_id
             return self._allow(permit)
 
+    def consumed_action_is_current(self, action: ActionEnvelope) -> bool:
+        """Verify consumed action ownership without reopening the permit time window."""
+        permit_id = action.authorization.approval_id
+        with self._lock:
+            return bool(
+                permit_id
+                and (permit := self._permits.get(permit_id)) is not None
+                and hmac.compare_digest(action_intent_hash(action), permit.action_intent_hash)
+                and self._consumed_actions.get(action.action_id) == permit_id
+                and permit_id not in self._revoked
+            )
+
     def status(self) -> dict[str, int]:
         """Return non-sensitive permit counters."""
 

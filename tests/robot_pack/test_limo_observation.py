@@ -64,6 +64,10 @@ def test_master_matches_operator_binding(instance, configured, expected):
 
 @pytest.fixture
 def adapter(tmp_path):
+    return create_adapter(tmp_path)
+
+
+def create_adapter(tmp_path):
     source = tmp_path / "adapter"
     path = source / WORKER
     path.parent.mkdir(parents=True)
@@ -161,11 +165,16 @@ def test_wall_clock_step_does_not_extend_cached_pose_lifetime(adapter, monkeypat
     assert stale and age_ms > 2500
 
 
-def _sign_test_manifest(root, revision, trust, monkeypatch):
+def _sign_test_manifest(root, revision, trust, monkeypatch, protocol):
     path = root / "robot-pack.yaml"
     manifest = yaml.safe_load(path.read_text())
     manifest["pack"]["version"] = "0.1.99"
     manifest["observation"] = {"protocol": PROTOCOL, "max_age_ms": 2500}
+    if protocol:
+        navigation = next(
+            item for item in manifest["capabilities"] if item["id"] == "limo.navigate_to_pose"
+        )
+        navigation["active_cancel_protocol"] = protocol
     component = next(item for item in manifest["components"] if item["id"] == "limo-ros-mcp")
     component["version"] = revision
     manifest["integrity"]["signature"]["key_id"] = "fixture-limo-observation"
@@ -195,10 +204,7 @@ def _sign_test_manifest(root, revision, trust, monkeypatch):
     return component["ref"]
 
 
-@pytest.mark.parametrize("bound_endpoint", ["fixture", "other"])
-def test_signed_pack_collects_only_its_configured_source(
-    adapter, tmp_path, monkeypatch, bound_endpoint
-):
+def install_fixture(adapter, tmp_path, monkeypatch, bound_endpoint="fixture", protocol=None):
     source, revision = adapter
     home = tmp_path / "home"
     stage = tmp_path / "pack"
@@ -206,7 +212,7 @@ def test_signed_pack_collects_only_its_configured_source(
     pinned_source.parent.mkdir(parents=True)
     source.rename(pinned_source)
     shutil.copytree(BUILTIN, stage)
-    upstream = _sign_test_manifest(stage, revision, tmp_path / "trust.json", monkeypatch)
+    upstream = _sign_test_manifest(stage, revision, tmp_path / "trust.json", monkeypatch, protocol)
     InstalledRegistry(home=home).add(
         InstalledRecord(
             server_name="limo-ros-mcp",
@@ -243,6 +249,14 @@ def test_signed_pack_collects_only_its_configured_source(
         return LimoPoseCollector(*args, python_executable=sys.executable, **kwargs)
 
     monkeypatch.setattr("rosclaw.robot_pack.limo_observation.LimoPoseCollector", fixture_collector)
+    return instance
+
+
+@pytest.mark.parametrize("bound_endpoint", ["fixture", "other"])
+def test_signed_pack_collects_only_its_configured_source(
+    adapter, tmp_path, monkeypatch, bound_endpoint
+):
+    instance = install_fixture(adapter, tmp_path, monkeypatch, bound_endpoint)
     runtime = build_daemon_runtime(instance.instance_id)
     service = DaemonControlPlane(runtime=runtime)
     daemon = RosclawDaemon(service=service, socket_path=tmp_path / "d.sock")

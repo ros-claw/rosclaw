@@ -210,6 +210,33 @@ then use the returned action ID for status and receipt reads. A completed
 checks the contract. Physical goal completion and stopping require separate
 controller and observation evidence.
 
+### Limo navigation publication and recovery
+
+The bundled Pack remains SHADOW-only for navigation. A v1 cancellation
+driver can recover an existing goal. It cannot accept new REAL navigation.
+A signed declaration of `active_cancel_protocol: limo.move_base.cancel.v2`
+also requires an independently qualified Adapter revision. The qualification
+list is empty in this build. The loader checks the navigation worker and
+controller lease module against the pinned Git revision. The daemon supplies
+the publication authority only when it has a durable ledger.
+
+For a qualified worker, an inherited one-shot socket carries the action ID,
+daemon generation and exact ROS goal ID. The worker journals the goal before
+requesting a grant. The daemon records `ACTION_PUBLISH_ADMISSION`, then
+rechecks the live session, consumed permit, resource ownership, cancellation,
+lease, deadline and supervision before sending a short-lived grant.
+The grant is the cancellation boundary. Cancellation before it prevents
+publication. After it, use the original action ID to request cancellation and
+inspect the terminal receipt. Never resubmit an uncertain goal under a new ID.
+
+`get_action_status.publication_attempt` records the attempted grant. It cannot
+establish that the worker published, the controller accepted a goal or the
+base stopped. A missing or contradictory terminal goal triggers recovery
+against the granted ID. On restart, a matching interrupted action is recovered
+from the authenticated ledger and held for review. An unmatched local journal
+keeps navigation locked. Inspect `robot_pack.publication_recovery` in daemon
+status and the original receipt before any operator recovery decision.
+
 ### Limo ROS1 pose observations
 
 A signed Limo ROS1 Pack can declare `observation.protocol` as

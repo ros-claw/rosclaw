@@ -7,6 +7,7 @@ import hashlib
 import json
 import math
 import os
+import socket
 import stat
 import struct
 import subprocess
@@ -14,6 +15,7 @@ import tempfile
 import threading
 import time
 import unicodedata
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -33,6 +35,11 @@ from rosclaw.kernel import (
 )
 from rosclaw.kernel.preflight_evidence import PreflightEvidenceGuard
 from rosclaw.robot_pack.instance import RobotInstanceConfig, resolve_adapter_source
+from rosclaw.robot_pack.limo_dispatch import (
+    LimoDispatchChannel,
+    PublicationAuthority,
+    locked_worker_source,
+)
 from rosclaw.robot_pack.schema import RobotPackManifest
 from rosclaw.robot_pack.store import RobotPackStore
 from rosclaw.robot_pack.verifier import verify_robot_pack
@@ -49,6 +56,11 @@ _DAEMON_EXECUTOR_CONTRACTS: dict[str, tuple[str, frozenset[str]]] = {
     "limo.speak_text": ("actuation", frozenset({"SHADOW", "REAL"})),
     "limo.set_initial_pose": ("actuation", frozenset({"SHADOW", "REAL"})),
 }
+
+
+# Only adapter revisions qualified with the controller and signed pack may
+# publish via v2. A protocol declaration alone cannot grant this capability.
+_QUALIFIED_LIMO_DISPATCH_REVISIONS: frozenset[str] = frozenset()
 
 
 def validate_daemon_loader_contract(
@@ -843,6 +855,7 @@ class LimoNavigationExecutor(_LimoFixedWorkerExecutor):
         python_executable: str = "/usr/bin/python2",
         active_cancel_supported: bool = False,
         recovery_record: Path | None = None,
+        publication_revision: str | None = None,
     ) -> None:
         super().__init__(
             instance, adapter_source=adapter_source, python_executable=python_executable
@@ -852,6 +865,20 @@ class LimoNavigationExecutor(_LimoFixedWorkerExecutor):
         self._stop_latched = False
         self._active_cancel_supported = active_cancel_supported
         self._recovery_record = recovery_record if active_cancel_supported else None
+        if publication_revision is not None and self._recovery_record is None:
+            raise ValueError("LIMO publication admission requires a durable goal journal")
+        self.requires_publication_barrier = publication_revision is not None
+        self._worker_hashes: dict[Path, bytes] = {}
+        if publication_revision is not None:
+            for name in (self.worker_name, "limo_controller_lease.py"):
+                relative = Path("worker") / name
+                code = locked_worker_source(
+                    self.adapter_source, publication_revision, relative, 131072
+                )
+                self._worker_hashes[self.adapter_source / relative] = hashlib.sha256(
+                    code.encode()
+                ).digest()
+        self._publish_admission: tuple[str, PublicationAuthority] | None = None
         if self._recovery_record is not None:
             directory = self._recovery_record.parent
             directory.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -862,6 +889,44 @@ class LimoNavigationExecutor(_LimoFixedWorkerExecutor):
                 or stat.S_IMODE(metadata.st_mode) & 0o077
             ):
                 raise RobotPackRuntimeError("LIMO goal recovery directory must be daemon-private")
+
+    def _trusted_worker_path(self) -> bool:
+        if not super()._trusted_worker_path():
+            return False
+        try:
+            return all(
+                path.is_file()
+                and not path.is_symlink()
+                and path.resolve() == path
+                and path.stat().st_size <= 131072
+                and hashlib.sha256(path.read_bytes()).digest() == digest
+                for path, digest in self._worker_hashes.items()
+            )
+        except OSError:
+            return False
+
+    def bind_publication_authority(self, generation: str, grant: PublicationAuthority) -> None:
+        with self._worker_lock:
+            if not self.requires_publication_barrier or self._publish_admission is not None:
+                raise RuntimeError("Cannot replace LIMO publication authority")
+            self._publish_admission = (generation, grant)
+
+    def reconcile_publications(self, interrupted: dict[str, str]) -> dict[str, Any] | None:
+        """On restart, select a v2 goal only from the authenticated action ledger."""
+        record = self._recovery_record
+        if not self.requires_publication_barrier or record is None:
+            raise RuntimeError("Missing v2 recovery journal")
+        if not interrupted and not os.path.lexists(record):
+            return None
+        with self._worker_lock:
+            self._stop_latched = True
+        if len(interrupted) != 1 or not self._trusted_worker_path():
+            return {
+                "error": "LIMO goal requires manual reconciliation",
+                "physical_stop_observed": False,
+            }
+        action_id, goal_id = next(iter(interrupted.items()))
+        return self._recover_recorded_goal(action_id, goal_id, record)
 
     def reconcile_interrupted_goal(self) -> dict[str, Any] | None:
         """Cancel a previous daemon's exact goal and keep navigation latched for this boot."""
@@ -955,7 +1020,7 @@ class LimoNavigationExecutor(_LimoFixedWorkerExecutor):
         try:
             return self._run_managed_worker(action, goal_record)
         except (OSError, UnicodeError, subprocess.SubprocessError) as exc:
-            if not goal_record.is_file():
+            if self.requires_publication_barrier or not goal_record.is_file():
                 raise
             raise _LimoNavigationStopError(
                 "LIMO_NAVIGATION_STOP_UNVERIFIED",
@@ -987,8 +1052,17 @@ class LimoNavigationExecutor(_LimoFixedWorkerExecutor):
                 raise _LimoNavigationStopError(
                     "LIMO_RECOVERY_REQUIRED", "A previous LIMO goal has not been reconciled"
                 )
+            if self.requires_publication_barrier and self._publish_admission is None:
+                raise _LimoNavigationStopError(
+                    "LIMO_PUBLICATION_NOT_ADMITTED", "No daemon publication authority is bound."
+                )
             progress = os.pipe() if goal_record is not None else None
+            channels = None
             try:
+                if self._publish_admission is not None:
+                    channels = socket.socketpair()
+                    env["ROSCLAW_LIMO_DISPATCH_FD"] = str(channels[1].fileno())
+                    env["ROSCLAW_LIMO_DISPATCH_GENERATION"] = self._publish_admission[0]
                 if progress is not None:
                     read_fd, write_fd = progress
                     os.set_blocking(read_fd, False)
@@ -1002,15 +1076,20 @@ class LimoNavigationExecutor(_LimoFixedWorkerExecutor):
                     text=True,
                     errors="replace",
                     env=env,
-                    pass_fds=(progress[0],) if progress is not None else (),
+                    pass_fds=((progress[0],) if progress is not None else ())
+                    + ((channels[1].fileno(),) if channels is not None else ()),
                 )
             except BaseException:
                 if progress is not None:
                     os.close(progress[1])
+                if channels is not None:
+                    channels[0].close()
                 raise
             finally:
                 if progress is not None:
                     os.close(progress[0])
+                if channels is not None:
+                    channels[1].close()
             worker = _LimoNavigationProcess(
                 action_id=action.action_id,
                 process=process,
@@ -1019,6 +1098,11 @@ class LimoNavigationExecutor(_LimoFixedWorkerExecutor):
             self._active_worker = worker
 
         deadline = time.monotonic() + self._worker_timeout_sec(action)
+        dispatch = None
+        if channels is not None:
+            assert self._publish_admission is not None and goal_record is not None
+            generation, grant = self._publish_admission
+            dispatch = LimoDispatchChannel(channels[0], action.action_id, generation)
         try:
             while True:
                 with self._worker_lock:
@@ -1039,6 +1123,35 @@ class LimoNavigationExecutor(_LimoFixedWorkerExecutor):
                     if goal_record is not None and process.poll() is not None:
                         # Descendants may inherit the pipes even after the action worker dies.
                         break
+                    if (
+                        dispatch is not None
+                        and goal_record is not None
+                        and time.monotonic() < deadline
+                    ):
+
+                        def read_goal(journal: Path = goal_record) -> str:
+                            return self._read_owned_goal(action, journal)
+
+                        def send_if_active(send: Callable[[float], bool], expires: float) -> bool:
+                            with self._worker_lock:
+                                return (
+                                    self._active_worker is worker
+                                    and worker.stop_requested_at is None
+                                    and not self._stop_latched
+                                    and process.poll() is None
+                                    and time.monotonic() < min(deadline, expires)
+                                    and send(min(deadline, expires))
+                                )
+
+                        dispatch.poll(
+                            read_goal,
+                            lambda send, goal: grant(
+                                action.action_id,
+                                goal,
+                                generation,
+                                lambda expires: send_if_active(send, expires),
+                            ),
+                        )
                     request = None
                     continue
                 with self._worker_lock:
@@ -1051,7 +1164,30 @@ class LimoNavigationExecutor(_LimoFixedWorkerExecutor):
                     except ValueError:
                         result = None
                 terminal = isinstance(result, dict) and self._reports_terminal_goal(action, result)
-                if terminal and goal_record is not None and goal_record.is_file():
+                if (
+                    dispatch is not None
+                    and goal_record is not None
+                    and not dispatch.commit_possible
+                ):
+                    if goal_record.is_file():
+                        # The only channel never produced a complete publish grant.
+                        try:
+                            self._read_owned_goal(action, goal_record)
+                        except (ValueError, OSError):
+                            with self._worker_lock:
+                                self._stop_latched = True
+                        else:
+                            self._clear_recovery_record(goal_record)
+                    if scoped_cancel:
+                        raise _LimoNavigationStopError(
+                            "ACTION_CANCELLED_BEFORE_DISPATCH",
+                            "No LIMO publication admission was sent.",
+                        )
+                    raise _LimoNavigationStopError(
+                        "LIMO_PUBLICATION_NOT_ADMITTED", "No LIMO publication admission was sent."
+                    )
+                committed = dispatch.committed_goal if dispatch else None
+                if terminal and goal_record is not None and (committed or goal_record.is_file()):
                     try:
                         recorded_goal = self._read_owned_goal(action, goal_record)
                     except (OSError, ValueError):
@@ -1063,17 +1199,29 @@ class LimoNavigationExecutor(_LimoFixedWorkerExecutor):
                             if isinstance(stop_evidence, dict)
                             else result.get("ros_goal_id")
                         )
-                        terminal = reported_goal == recorded_goal
+                        terminal = reported_goal == recorded_goal and (
+                            committed is None
+                            or (
+                                recorded_goal == committed
+                                and result.get("ros_goal_id", committed) == committed
+                            )
+                        )
                         if terminal:
                             self._clear_recovery_record(goal_record)
-                if not terminal and goal_record is not None and goal_record.is_file():
-                    recovery_stop = self._recover_owned_goal(action, goal_record)
+                if (
+                    not terminal
+                    and goal_record is not None
+                    and (committed or goal_record.is_file())
+                ):
+                    recovery_stop = self._recover_owned_goal(action, goal_record, committed)
                     raise _LimoNavigationStopError(
                         "LIMO_NAVIGATION_STOP_UNVERIFIED",
                         "The worker exited without a terminal goal result. Recovery was requested.",
                         worker_started=True,
                         result=result
-                        if isinstance(result, dict) and self._is_dispatched_failure(action, result)
+                        if committed is None
+                        and isinstance(result, dict)
+                        and self._is_dispatched_failure(action, result)
                         else None,
                         recovery_stop=recovery_stop,
                     )
@@ -1108,12 +1256,24 @@ class LimoNavigationExecutor(_LimoFixedWorkerExecutor):
                 "LIMO navigation worker was interrupted or timed out without verified stop evidence.",
                 worker_started=True,
                 recovery_stop=(
-                    self._recover_owned_goal(action, goal_record)
-                    if goal_record is not None and goal_record.is_file()
+                    self._recover_owned_goal(
+                        action, goal_record, dispatch.committed_goal if dispatch else None
+                    )
+                    if goal_record is not None
+                    and (dispatch.commit_possible if dispatch else goal_record.is_file())
                     else None
                 ),
             )
-        except (OSError, UnicodeError, subprocess.SubprocessError):
+        except (OSError, UnicodeError, subprocess.SubprocessError) as exc:
+            if dispatch and dispatch.committed_goal and goal_record is not None:
+                raise _LimoNavigationStopError(
+                    "LIMO_NAVIGATION_STOP_UNVERIFIED",
+                    "Worker communication failed after publication admission.",
+                    worker_started=True,
+                    recovery_stop=self._recover_owned_goal(
+                        action, goal_record, dispatch.committed_goal
+                    ),
+                ) from exc
             with self._worker_lock:
                 if goal_record is not None and goal_record.is_file():
                     self._stop_latched = True
@@ -1131,6 +1291,8 @@ class LimoNavigationExecutor(_LimoFixedWorkerExecutor):
                         process.kill()
                         process.wait(timeout=1.0)
             finally:
+                if channels is not None:
+                    channels[0].close()
                 for pipe in (process.stdin, process.stdout, process.stderr):
                     if pipe is not None:
                         pipe.close()
@@ -1172,11 +1334,13 @@ class LimoNavigationExecutor(_LimoFixedWorkerExecutor):
             }
         )
 
-    def _recover_owned_goal(self, action: ActionEnvelope, goal_record: Path) -> dict[str, Any]:
+    def _recover_owned_goal(
+        self, action: ActionEnvelope, goal_record: Path, committed: str | None = None
+    ) -> dict[str, Any]:
         with self._worker_lock:
             self._stop_latched = True
         try:
-            goal_id = self._read_owned_goal(action, goal_record)
+            goal_id = committed or self._read_owned_goal(action, goal_record)
         except (OSError, ValueError) as exc:
             return {"error": str(exc)[:256], "physical_stop_observed": False}
         return self._recover_recorded_goal(action.action_id, goal_id, goal_record)
@@ -1205,9 +1369,10 @@ class LimoNavigationExecutor(_LimoFixedWorkerExecutor):
             ):
                 raise ValueError("Recovery reply did not match the owned goal")
             terminal_state = evidence.get("ros_goal_terminal_state")
-            if evidence.get("ros_goal_cancel_confirmed") is True or (
-                type(terminal_state) is int and terminal_state in self._GOAL_TERMINAL_STATES
-            ):
+            if (
+                evidence.get("ros_goal_cancel_confirmed") is True
+                or (type(terminal_state) is int and terminal_state in self._GOAL_TERMINAL_STATES)
+            ) and self._read_goal_scope(goal_record) == (action_id, goal_id):
                 self._clear_recovery_record(goal_record)
             return {**evidence, "physical_stop_observed": False}
         except (
@@ -2273,14 +2438,13 @@ def load_daemon_robot_pack(
             )
             registered.append(f"{capability.id}:SHADOW")
             descriptor = capabilities[capability.id]
-            descriptor["supported_modes"] = ["SHADOW"]
-            descriptor["unavailable_modes"] = {
-                "REAL": {
-                    "code": "LIMO_NAVIGATION_CANCEL_PROTOCOL_REQUIRED",
-                    "message": "REAL navigation requires a qualified atomic goal-publish protocol.",
-                }
-            }
-            if capability.active_cancel_protocol == "limo.move_base.cancel.v1":
+            qualified = (
+                capability.active_cancel_protocol == "limo.move_base.cancel.v2"
+                and manifest.component(manifest.adapter.component_id).version
+                in _QUALIFIED_LIMO_DISPATCH_REVISIONS
+            )
+            driver = None
+            if qualified or capability.active_cancel_protocol == "limo.move_base.cancel.v1":
                 # Preserve stop and exact-goal recovery on upgrades from v1.
                 # Its signal can race the worker's final check before publish.
                 identity = f"{instance.instance_id}\x00{instance.device.stable_uri}".encode()
@@ -2293,10 +2457,23 @@ def load_daemon_robot_pack(
                     adapter_source=adapter_source,
                     active_cancel_supported=True,
                     recovery_record=recovery_record,
+                    publication_revision=manifest.component(manifest.adapter.component_id).version
+                    if qualified
+                    else None,
                 )
                 runtime.register_driver(capability.id, driver)
-                navigation_recovery = driver.reconcile_interrupted_goal()
-            continue
+                if not qualified:
+                    navigation_recovery = driver.reconcile_interrupted_goal()
+            if not qualified or driver is None:
+                descriptor["supported_modes"] = ["SHADOW"]
+                descriptor["unavailable_modes"] = {
+                    "REAL": {
+                        "code": "LIMO_NAVIGATION_CANCEL_PROTOCOL_REQUIRED",
+                        "message": "REAL navigation requires a qualified atomic goal-publish protocol.",
+                    }
+                }
+                continue
+            executor = driver
         elif capability.id == "limo.play_tone" and capability.safety_class == "actuation":
             executor = LimoToneExecutor(instance, adapter_source=adapter_source)
             runtime.action_gateway.register_executor(

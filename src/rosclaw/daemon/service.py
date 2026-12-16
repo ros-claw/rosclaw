@@ -9,9 +9,11 @@ import os
 import threading
 import time
 import uuid
+from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from math import isfinite
 from pathlib import Path
 from typing import Any
@@ -44,6 +46,7 @@ from rosclaw.daemon.session_manager import (
     AgentSession,
     SessionError,
     SessionManager,
+    SessionState,
 )
 from rosclaw.daemon.watchdog import RuntimeWatchdog
 from rosclaw.daemon.worker_manager import WorkerError, WorkerManager
@@ -85,6 +88,12 @@ class ControlPlaneError(RuntimeError):
         self.message = message
 
 
+def _valid_goal_id(value: object) -> bool:
+    return (
+        isinstance(value, str) and 0 < len(value) <= 200 and all(33 <= ord(c) <= 126 for c in value)
+    )
+
+
 @dataclass
 class _ActionJob:
     action: ActionEnvelope
@@ -101,7 +110,13 @@ class _ActionJob:
     session_lost: bool = False
     terminal_override: tuple[ActionState, str, str] | None = None
     executor_dispatch_started: bool = False
+    publication_reserved: bool = False
+    publication_attempt: dict[str, str] | None = None
+    publication_sent: bool = False
     cancel_requested: bool = False
+    cancel_write: threading.Event | None = None
+    cancel_write_failed: bool = False
+    finishing: bool = False
     stop_requested: bool = False
     stop_receipt: dict[str, Any] | None = None
     stop_completed: threading.Event = field(default_factory=threading.Event)
@@ -123,6 +138,11 @@ class _ActionJob:
             "started_at": _iso(self.started_at),
             "finished_at": _iso(self.finished_at),
             "cancel_requested": self.cancel_requested,
+            **(
+                {"publication_attempt": dict(self.publication_attempt)}
+                if self.publication_attempt
+                else {}
+            ),
             "session_id": self.action.session_id,
             "orphan_policy": self.action.orphan_policy.value,
             "action_lease": {
@@ -190,6 +210,7 @@ class DaemonControlPlane:
         self._jobs: dict[str, _ActionJob] = {}
         self._lock = threading.RLock()
         self._started_at = utc_now()
+        self._publication_capabilities: set[str] = set()
         self._instance_id = f"daemon_{uuid.uuid4().hex}"
         self._supervision_state = SupervisionState.STARTING
         self._running = False
@@ -216,12 +237,52 @@ class DaemonControlPlane:
                 raise RuntimeError("DaemonControlPlane cannot restart after close")
             if self._running:
                 return
+            self._bind_publication_drivers()
             self._recover_incomplete_jobs_locked()
             self._evict_terminal_jobs_locked(reserve_slot=False)
             self._running = True
             self._supervision_state = SupervisionState.DISARMED
         self._watchdog.start()
         self.workers.start()
+
+    def _bind_publication_drivers(self) -> None:
+        """Bind only registered drivers with a one-shot publication barrier."""
+        get_driver = getattr(self.runtime, "get_driver", None)
+        if not callable(get_driver):
+            return
+        for capability in getattr(self.runtime, "driver_names", ()):
+            driver = get_driver(capability)
+            if getattr(driver, "requires_publication_barrier", False) is not True:
+                continue
+            if self.ledger is None:
+                raise RuntimeError("Publication requires a durable daemon ledger")
+            driver.bind_publication_authority(
+                self._instance_id, partial(self._admit_publication, capability)
+            )
+            self._publication_capabilities.add(capability)
+            # Match the exact body snapshot before sending recovery to a device.
+            interrupted = {
+                job.action.action_id: job.publication_attempt["ros_goal_id"]
+                for job in self._jobs.values()
+                if job.state == "RUNNING"
+                and job.publication_attempt is not None
+                and job.action.capability_id == capability
+                and job.action.body_id == driver.instance.instance_id
+                and job.action.body_snapshot_hash == driver.instance.body_snapshot_hash
+            }
+            recovery = driver.reconcile_publications(interrupted)
+            if recovery is not None:
+                self.runtime.robot_pack_status.setdefault("publication_recovery", {})[
+                    capability
+                ] = recovery
+                descriptor = self.runtime.robot_pack_capabilities[capability]
+                descriptor["supported_modes"] = [
+                    mode for mode in descriptor["supported_modes"] if mode != "REAL"
+                ]
+                descriptor.setdefault("unavailable_modes", {})["REAL"] = {
+                    "code": "RECOVERY_REQUIRED",
+                    "message": "Check interrupted goal recovery before restarting.",
+                }
 
     def get_robot_state(self, peer: PeerCredentials) -> dict[str, Any]:
         """Project already-configured Sense without action or collector creation."""
@@ -513,7 +574,10 @@ class DaemonControlPlane:
             raise ControlPlaneError(exc.code, exc.message) from exc
         if owns_session is None:
             self._require_proposal_reader(proposal, peer)
-            return {**self._operator_submission_result(proposal), "session_created_by_request": False}
+            return {
+                **self._operator_submission_result(proposal),
+                "session_created_by_request": False,
+            }
         return {
             "proposal": proposal.public_dict(),
             "decision": "APPROVAL_PENDING",
@@ -1807,45 +1871,67 @@ class DaemonControlPlane:
                     "state": job.state,
                     "receipt": job.receipt,
                 }
-            if job.state == "RUNNING" and job.terminal_override is None:
-                if not job.cancel_requested and (
+            persist_cancel = (
+                job.state == "RUNNING"
+                and job.terminal_override is None
+                and not job.cancel_requested
+                and not job.finishing
+                and (
                     not job.executor_dispatch_started
                     or self.runtime.action_gateway.request_executor_cancel(job.action)
-                ):
-                    job.cancel_requested = True
-                    if self.ledger is not None:
-                        try:
-                            self.ledger.append(
-                                "ACTION_CANCEL_REQUESTED",
-                                entity_kind="ACTION",
-                                entity_id=action_id,
-                                payload={},
-                            )
-                        except Exception as exc:  # noqa: BLE001
-                            self._mark_ledger_failure_locked(exc)
-                            raise ControlPlaneError(
-                                "LEDGER_UNAVAILABLE",
-                                "rosclawd could not record the active cancellation request.",
-                            ) from exc
-                if job.cancel_requested:
-                    return {
-                        "action_id": action_id,
-                        "cancel_requested": True,
-                        "cancelled": False,
-                        "state": job.state,
-                        "physical_stop_observed": False,
-                        "message": "Cancellation requested. Read the terminal receipt for evidence.",
-                    }
-            return {
-                "action_id": action_id,
-                "cancelled": False,
-                "state": job.state,
-                "code": "ACTIVE_ACTION_REQUIRES_EMERGENCY_STOP",
-                "message": (
-                    "The action has started. Cancellation is not reported as a physical stop; "
-                    "use emergency_stop when motion may be active."
-                ),
-            }
+                    or (
+                        job.action.capability_id in self._publication_capabilities
+                        and job.action.execution_mode is ExecutionMode.REAL
+                        and not job.publication_sent
+                    )
+                )
+            )
+            if persist_cancel:
+                job.cancel_requested = True
+                job.cancel_write = threading.Event()
+            pending = job.cancel_write
+            if pending is None:
+                return {
+                    "action_id": action_id,
+                    "cancelled": False,
+                    "state": job.state,
+                    "code": "ACTIVE_ACTION_REQUIRES_EMERGENCY_STOP",
+                    "message": (
+                        "The action has started. Cancellation is not reported as a physical stop; "
+                        "use emergency_stop when motion may be active."
+                    ),
+                }
+        # Signal and fence the executor first. A stalled journal must not hold
+        # the scheduler lock or allow the terminal record to overtake cancel.
+        if persist_cancel:
+            try:
+                if self.ledger is not None:
+                    self.ledger.append(
+                        "ACTION_CANCEL_REQUESTED",
+                        entity_kind="ACTION",
+                        entity_id=action_id,
+                        payload={},
+                    )
+            except Exception as exc:  # noqa: BLE001
+                with self._lock:
+                    job.cancel_write_failed = True
+                    self._mark_ledger_failure_locked(exc)
+            finally:
+                pending.set()
+        else:
+            pending.wait()
+        if job.cancel_write_failed:
+            raise ControlPlaneError(
+                "LEDGER_UNAVAILABLE", "rosclawd could not record the active cancellation request."
+            )
+        return {
+            "action_id": action_id,
+            "cancel_requested": True,
+            "cancelled": False,
+            "state": "RUNNING",
+            "physical_stop_observed": False,
+            "message": "Cancellation requested. Read the terminal receipt for evidence.",
+        }
 
     def emergency_stop(
         self,
@@ -2095,6 +2181,8 @@ class DaemonControlPlane:
             )
             receipt_payload = receipt.to_dict()
         with self._lock:
+            job.finishing = True
+            pending_cancel = job.cancel_write
             overridden = job.terminal_override is not None
             unverified_cancel = (
                 job.cancel_requested
@@ -2109,6 +2197,8 @@ class DaemonControlPlane:
                 f"action {action.action_id} active cancellation could not be verified"
             )
             receipt_payload.setdefault("verification_result", {})["emergency_stop"] = stop
+        if pending_cancel is not None:
+            pending_cancel.wait()
         with self._lock:
             if job.terminal_override is not None:
                 receipt_payload = self._apply_terminal_override(job, receipt_payload)
@@ -2175,7 +2265,8 @@ class DaemonControlPlane:
                     "Action deadline expired during preflight; no executor was dispatched.",
                 )
             if time.monotonic() >= job.lease_expires_monotonic and not (
-                job.session_lost and job.action.orphan_policy is OrphanPolicy.CONTINUE_UNTIL_DEADLINE
+                job.session_lost
+                and job.action.orphan_policy is OrphanPolicy.CONTINUE_UNTIL_DEADLINE
             ):
                 return (
                     ActionState.TIMED_OUT,
@@ -2189,9 +2280,8 @@ class DaemonControlPlane:
                         "LEDGER_UNAVAILABLE",
                         "Ledger is unavailable; no REAL executor was dispatched.",
                     )
-                if (
-                    self._supervision_state is not SupervisionState.ARMED
-                    or bool(getattr(self.runtime, "emergency_stop_latched", False))
+                if self._supervision_state is not SupervisionState.ARMED or bool(
+                    getattr(self.runtime, "emergency_stop_latched", False)
                 ):
                     return (
                         ActionState.BLOCKED,
@@ -2200,6 +2290,89 @@ class DaemonControlPlane:
                     )
             job.executor_dispatch_started = True
             return None
+
+    def _publication_expiry_locked(self, job: _ActionJob, generation: str) -> float:
+        action = job.action
+        if (
+            not self._running
+            or self._closed
+            or self._recovery_required
+            or generation != self._instance_id
+            or self._jobs.get(action.action_id) is not job
+            or job.state != "RUNNING"
+            or not job.executor_dispatch_started
+            or job.finishing
+            or action.capability_id not in self._publication_capabilities
+            or action.execution_mode is not ExecutionMode.REAL
+            or job.session_lost
+            or job.stop_requested
+            or action.deadline_at is None
+            or not self.permits.consumed_action_is_current(action)
+            or not self.runtime.action_gateway.holds_action_resource(action)
+            or self._admit_executor_dispatch(job) is not None
+        ):
+            return 0.0
+        try:
+            # Watchdog owns expiry propagation. Do not renew or expire on read.
+            session = self.sessions.get_session(action.session_id, job.peer)
+        except SessionError:
+            return 0.0
+        if session.state is not SessionState.ACTIVE:
+            return 0.0
+        now = time.monotonic()
+        return min(
+            now + 0.75,
+            job.lease_expires_monotonic,
+            session.expires_monotonic,
+            now + (action.deadline_at - utc_now()).total_seconds(),
+        )
+
+    def _admit_publication(
+        self,
+        capability: str,
+        action_id: str,
+        goal_id: str,
+        generation: str,
+        send: Callable[[float], bool],
+    ) -> bool:
+        """Reserve once, persist without the scheduler lock, then arbitrate with cancel."""
+        ledger = self.ledger
+        if ledger is None or not _valid_goal_id(goal_id):
+            return False
+        with self._lock:
+            job = self._jobs.get(action_id)
+            if (
+                job is None
+                or job.action.capability_id != capability
+                or job.publication_reserved
+                or self._publication_expiry_locked(job, generation) <= time.monotonic()
+            ):
+                return False
+            job.publication_reserved = True
+        # A cancellation may be recorded first. This event records only the
+        # attempted publication, never proof of a grant or of physical dispatch.
+        attempt = {
+            "ros_goal_id": goal_id,
+            "daemon_generation": generation,
+            "capability_id": capability,
+        }
+        try:
+            ledger.append(
+                "ACTION_PUBLISH_ADMISSION",
+                entity_kind="ACTION",
+                entity_id=action_id,
+                payload=attempt,
+            )
+        except Exception as exc:  # noqa: BLE001 - even ambiguous writes consume the reservation
+            with self._lock:
+                self._mark_ledger_failure_locked(exc)
+            return False
+        with self._lock:
+            job.publication_attempt = attempt
+            expires = self._publication_expiry_locked(job, generation)
+            # Only a single nonblocking socket write is allowed under this lock.
+            job.publication_sent = expires > time.monotonic() and send(expires)
+            return job.publication_sent
 
     def _watchdog_tick(self) -> None:
         expired_sessions = self.sessions.expire_sessions()
@@ -2268,7 +2441,9 @@ class DaemonControlPlane:
                     or (action.deadline_at is not None and utc_now() >= action.deadline_at)
                 ):
                     continue
-                report = getattr(get_driver(action.capability_id), "report_action_supervision", None)
+                report = getattr(
+                    get_driver(action.capability_id), "report_action_supervision", None
+                )
                 if callable(report):
                     report(action.action_id, checked_at)
 
@@ -2655,6 +2830,25 @@ class DaemonControlPlane:
                     event.payload.get("started_at"),
                     "started_at",
                 )
+                continue
+            if event.event_type == "ACTION_PUBLISH_ADMISSION":
+                generation = event.payload.get("daemon_generation")
+                if (
+                    job.state != "RUNNING"
+                    or job.publication_reserved
+                    or event.entity_id != job.action.action_id
+                    or job.action.execution_mode is not ExecutionMode.REAL
+                    or event.payload.get("capability_id") != job.action.capability_id
+                    or set(event.payload) != {"daemon_generation", "ros_goal_id", "capability_id"}
+                    or not _valid_goal_id(event.payload.get("ros_goal_id"))
+                    or not isinstance(generation, str)
+                    or not generation.startswith("daemon_")
+                    or len(generation) != 39
+                    or any(c not in "0123456789abcdef" for c in generation[7:])
+                ):
+                    raise LedgerIntegrityError("persisted publication attempt is invalid")
+                job.publication_reserved = True
+                job.publication_attempt = dict(event.payload)
                 continue
             if event.event_type == "ACTION_CANCEL_REQUESTED":
                 if job.state != "RUNNING" or job.cancel_requested:
