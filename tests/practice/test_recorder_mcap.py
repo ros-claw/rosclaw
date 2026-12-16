@@ -303,3 +303,53 @@ def test_writer_preserves_zero_log_time(tmp_path):
     with path.open("rb") as source:
         _, _, message = next(make_reader(source).iter_messages())
         assert message.log_time == message.publish_time == json.loads(message.data)["timestamp_ns"]
+
+
+def test_timed_out_stop_callback_owns_finalization_until_it_completes(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    from rosclaw.core.event_bus import EventBus
+
+    events = EventBus(subscriber_timeout=0.1)
+    bus = RuntimeBus(event_bus=events)
+    recorder = PracticeRecorder(bus, data_root=tmp_path, config=RecorderConfig(mcap_enabled=True))
+    recorder.initialize()
+    recorder.start()
+    recorder.on_event(
+        RuntimeEvent(type="practice.start", source="test", payload={"practice_id": "p"})
+    )
+    recorder.on_event(RuntimeEvent(type="dds.imu", source="runtime"))
+    entered, release, duplicate = Event(), Event(), Event()
+    original = recorder._seal_mcap
+
+    def slow_seal(*args):
+        if entered.is_set():
+            duplicate.set()
+        entered.set()
+        assert release.wait(5)
+        return original(*args)
+
+    monkeypatch.setattr(recorder, "_seal_mcap", slow_seal)
+    try:
+        bus.publish(
+            RuntimeEvent(type="practice.stop", source="test", payload={"outcome": "SUCCESS"})
+        )
+        assert entered.wait(2)
+        assert events.get_stats()["metrics"]["subscriber_timeouts"] == 1
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            closing = executor.submit(recorder.stop)
+            try:
+                assert not duplicate.wait(0.2)
+                assert not closing.done()
+            finally:
+                release.set()
+            closing.result(timeout=5)
+    finally:
+        release.set()
+        events._isolation_pool.shutdown()
+    assert recorder.session is None and recorder.summary.outcome == "SUCCESS"
+    assert recorder.last_flush_barrier["ok"]
+    assert _read_message_count(recorder.summary.mcap_path) == 1
+    with PracticeCatalog(PracticeLayout(tmp_path).catalog_db_path, read_only=True) as catalog:
+        assert catalog.sealed_recording("p")["event_count"] == 1

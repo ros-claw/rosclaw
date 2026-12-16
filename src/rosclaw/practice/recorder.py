@@ -138,6 +138,9 @@ class PracticeRecorder(RuntimeConsumer):
         self._source_event_count = 0
         self._failure_labels: list[str] = []
         self._lock = threading.RLock()
+        # A bus timeout stops waiting, but its callback may still own the files.
+        self._session_lock = threading.Lock()
+        self._subscription: object | None = None
         # Durability watermarks: each counts the highest per-session sequence
         # number known to be persisted on that path.  ``_catalog_watermarks``
         # is delegated to PracticeCatalog.flush_until.
@@ -210,8 +213,9 @@ class PracticeRecorder(RuntimeConsumer):
 
     def _do_start(self) -> None:
         """Start runtime subscriptions."""
-        # Runtime Kernel v2: subscribe to all runtime events.
-        super()._do_start()
+        generation = object()
+        self._subscription = generation
+        self.subscribe_prefix("*", lambda event: self._consume(event, generation))
 
     def _do_stop(self) -> None:
         """Stop legacy and runtime subscriptions, finalize any open session."""
@@ -224,11 +228,12 @@ class PracticeRecorder(RuntimeConsumer):
                     logger.debug("Legacy unsubscribe failed: %s", exc)
             self._legacy_subscriptions.clear()
 
-        # Finalize an open runtime session if the stop event was missed.
-        if self._session is not None:
-            self._finalize_runtime_session("UNKNOWN")
-
         super()._do_stop()
+        # Join any in-flight append or seal before deciding if a fallback is needed.
+        with self._session_lock:
+            self._subscription = None
+            if self._session is not None:
+                self._finalize_runtime_session("UNKNOWN")
 
     # ------------------------------------------------------------------
     # Runtime Kernel v2 consumer API
@@ -241,18 +246,42 @@ class PracticeRecorder(RuntimeConsumer):
         ``skill.execution.start`` -> ``skill.invoke``), so the recorder listens
         for both forms.
         """
-        canonical = event.type
-        if canonical == "practice.start":
-            self._on_practice_start(event)
-        elif canonical == "practice.stop":
-            self._on_practice_stop(event)
-        elif canonical in ("skill.execution.start", "skill.invoke"):
-            if self._session is None and self._auto_start_on_skill:
+        self._consume(event, self._subscription)
+
+    def _consume(self, event: RuntimeEvent, generation: object | None) -> None:
+        if event.type == "practice.event" and event.source.startswith("practice_recorder:"):
+            return
+        with self._session_lock:
+            if generation is None or generation is not self._subscription or not self.is_running:
+                return
+            if event.type == "practice.start":
+                self._on_practice_start(event)
+                return
+            if event.type == "practice.stop":
+                self._on_practice_stop(event)
+                return
+            if (
+                self._session is None
+                and self._auto_start_on_skill
+                and event.type in ("skill.execution.start", "skill.invoke")
+            ):
                 self._auto_start_session_from_skill(event)
-            if self._session is not None:
-                self._record_event(event)
-        elif self._session is not None:
-            self._record_event(event)
+            if self._session is None:
+                return
+            envelope = self._record_event(event)
+
+        # Never call external subscribers while holding the recording lock.
+        if self._publish_to_event_bus and self._legacy_event_bus is not None:
+            try:
+                self._legacy_event_bus.publish(
+                    Event(
+                        topic="practice.event",
+                        payload=envelope.model_dump(mode="json"),
+                        source=f"practice_recorder:{envelope.source}",
+                    )
+                )
+            except Exception as e:
+                logger.error("Failed to publish practice.event: %s", e)
 
     def _auto_start_session_from_skill(self, event: RuntimeEvent) -> None:
         """Create a default practice session when a skill starts without one."""
@@ -398,6 +427,9 @@ class PracticeRecorder(RuntimeConsumer):
             return
 
         payload = event.payload or {}
+        if payload.get("practice_id") not in (None, self._session.practice_id):
+            logger.warning("Ignoring practice.stop for a different recording")
+            return
         duration_ms = payload.get("duration_ms")
         if duration_ms is None:
             duration_ms = (
@@ -745,7 +777,7 @@ class PracticeRecorder(RuntimeConsumer):
                 completed.remove(watermark)
             setattr(self, watermark_name, watermark)
 
-    def _record_event(self, event: RuntimeEvent) -> None:
+    def _record_event(self, event: RuntimeEvent) -> PracticeEventEnvelope:
         envelope = self._runtime_to_envelope(event)
 
         # Capture body_id from incoming events so the episode summary can be
@@ -815,17 +847,7 @@ class PracticeRecorder(RuntimeConsumer):
                 if byte_offset is None:
                     self._catalog.advance_event_index_watermark(sequence_id)
 
-        if self._publish_to_event_bus and self._legacy_event_bus is not None:
-            try:
-                self._legacy_event_bus.publish(
-                    Event(
-                        topic="practice.event",
-                        payload=envelope.model_dump(mode="json"),
-                        source=f"practice_recorder:{envelope.source}",
-                    )
-                )
-            except Exception as e:
-                logger.error("Failed to publish practice.event: %s", e)
+        return envelope
 
     def _runtime_to_envelope(self, event: RuntimeEvent) -> PracticeEventEnvelope:
         if self._session is None:

@@ -165,3 +165,48 @@ def test_flush_barrier_called_on_finalize() -> None:
                 catalog.close()
         finally:
             recorder.stop()
+
+
+def test_retired_subscription_cannot_create_session_after_restart(tmp_path):
+    from rosclaw.core.event_bus import EventBus
+
+    events = EventBus()
+    bus = RuntimeBus(event_bus=events)
+    recorder = PracticeRecorder(bus, data_root=tmp_path)
+    recorder.initialize()
+    recorder.start()
+    stale = recorder._subscriptions[0][2]
+    recorder.stop()
+    stale(_make_event("practice.start", {"practice_id": "stale1"}))
+    assert recorder.session is None
+    recorder.initialize()
+    recorder.start()
+    try:
+        stale(_make_event("skill.invoke"))
+        assert recorder.session is None
+        bus.publish(_make_event("practice.start", {"practice_id": "current"}))
+        stale(_make_event("practice.stop"))
+        assert recorder.session.practice_id == "current"
+    finally:
+        recorder.stop()
+    assert events.get_stats()["total_subscribers"] == 0
+
+
+def test_shared_bus_ignores_recorder_echo_and_unrelated_stop(tmp_path: Path) -> None:
+    from rosclaw.core.event_bus import EventBus
+
+    events = EventBus()
+    bus = RuntimeBus(event_bus=events)
+    recorder = PracticeRecorder(bus, event_bus=events, data_root=tmp_path)
+    recorder.initialize()
+    recorder.start()
+    try:
+        bus.publish(_make_event("practice.start", {"practice_id": "active"}))
+        bus.publish(_make_event("observation"))
+        bus.publish(_make_event("practice.stop", {"practice_id": "unrelated"}))
+        assert recorder.session is not None and recorder.session.practice_id == "active"
+        bus.publish(_make_event("practice.stop", {"practice_id": "active", "outcome": "SUCCESS"}))
+    finally:
+        recorder.stop()
+    assert recorder.summary is not None and recorder.summary.event_count == 1
+    assert recorder.last_flush_barrier["ok"]
