@@ -530,7 +530,9 @@ JSON 输出中的 `committed` 表示数据库已确认提交，`replayed` 表示
 测试可显式使用 `MemoryInterface.in_memory(...)`，进程退出后数据不保留。
 
 升级时请移除旧 SQLite 配置，设置 `ROSCLAW_SEEKDB_URL`。上述迁移以只读快照方式将
-`experience_graph` 导入 `memory_items`，其他记录请保留原库。
+`experience_graph` 导入 `memory_items`。相同内容可以共用一条记忆，
+每个来源 ID 都保留在证据中。已导入过的工作区可以用同一份快照重跑来补齐引用。
+请检查 `skipped` 并保留原库，其他表和逐次发生的时间仍需查阅原始记录。
 `sqlite://`、旧测试开关和 `--backend sqlite` 均不能重新启用旧后端。
 
 动作恢复账本、有界待投递队列和 Practice 录制目录仍使用本地 SQLite 事务，

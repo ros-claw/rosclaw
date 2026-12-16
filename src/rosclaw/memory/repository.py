@@ -425,7 +425,13 @@ class MemoryRepository:
         }
 
     def evidence_for(self, memory_id: str) -> list[MemoryEvidence]:
-        rows = self._client.query(EVIDENCE_TABLE, filters={"memory_id": memory_id}, limit=1000)
+        filters = {"memory_id": memory_id}
+        rows = self._client.query(EVIDENCE_TABLE, filters=filters, limit=1000)
+        if len(rows) == 1000:
+            count = self._client.count(EVIDENCE_TABLE, filters)
+            rows = self._client.query(EVIDENCE_TABLE, filters=filters, limit=count + 1)
+            if len(rows) != count:
+                raise RuntimeError("Incomplete evidence snapshot")
         return [MemoryEvidence.from_record(row) for row in rows]
 
     def trace(
@@ -467,8 +473,14 @@ class MemoryRepository:
         reader = self._client if source is None else source
         rows = reader.query("experience_graph", limit=limit)
         stats = {"scanned": len(rows), "migrated": 0, "deduplicated": 0, "skipped": 0}
+        # Collapse repeated instructions, never the source events behind them.
+        groups: dict[str, MemoryItem] = {}
         for row in rows:
             try:
+                if not isinstance(row.get("id"), str) or not row["id"]:
+                    raise ValueError("missing experience identity")
+                if not isinstance(row.get("robot_id"), str) or not row["robot_id"]:
+                    raise ValueError("missing robot identity")
                 outcome = (row.get("outcome") or "").lower()
                 memory_type = (
                     MemoryType.FAILURE.value
@@ -481,25 +493,73 @@ class MemoryRepository:
                     document_parts.append(f"error: {row['error_details']}")
                 item = MemoryItem(
                     memory_type=memory_type,
-                    robot_id=row.get("robot_id", "unknown"),
+                    robot_id=row["robot_id"],
                     title=instruction[:120],
                     document="\n".join(document_parts),
                     outcome=outcome or None,
-                    event_time=float(row.get("timestamp") or time.time()),
-                    evidence_refs=[row.get("id", "")] if row.get("id") else [],
+                    event_time=float(row["timestamp"]),
+                    evidence_refs=[row["id"]],
                     tags=["migrated", "experience_graph"],
                     metadata={"legacy_id": row.get("id"), "event_type": row.get("event_type")},
                 )
-                existing = self.find_duplicate(item)
-                if existing is not None:
-                    stats["deduplicated"] += 1
-                    continue
-                self.store(item)
-                stats["migrated"] += 1
+                group = groups.setdefault(item.content_hash, item)
+                if group is not item:
+                    self._check_scope(group, item)
+                    group.evidence_refs.append(row["id"])
             except Exception as exc:  # noqa: BLE001
                 logger.warning("Failed to migrate experience %s: %s", row.get("id"), exc)
                 stats["skipped"] += 1
+
+        for item in groups.values():
+            count = len(item.evidence_refs)
+            try:
+                created = self._import_experiences(item)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Failed to migrate group %s: %s", item.content_hash, exc)
+                stats["skipped"] += count
+                continue
+            stats["migrated"] += int(created)
+            stats["deduplicated"] += count - int(created)
         return stats
+
+    def _import_experiences(self, item: MemoryItem) -> bool:
+        """Repair earlier imports without editing unrelated or curated memories."""
+        with self._transaction():
+            existing = self.find_duplicate(item)
+            if existing is None:
+                item.memory_id = f"mem_legacy_{item.content_hash}"
+                self._write(item)
+                changed: MemoryItem | None = item
+            else:
+                target = self.get(existing.memory_id)
+                if (
+                    not target
+                    or not target.same_scope(item)
+                    or target.status != MemoryStatus.ACTIVE.value
+                    or target.compute_content_hash() != item.content_hash
+                    or not target.metadata.get("legacy_id")
+                    or not {"migrated", "experience_graph"}.issubset(target.tags)
+                    or target.metadata.get("recording_sha256")
+                ):
+                    raise ValueError("conflicting migration destination")
+                refs = list(dict.fromkeys(target.evidence_refs + item.evidence_refs))
+                changed = None
+                if refs != target.evidence_refs:
+                    target.evidence_refs = refs
+                    target.updated_at = time.time()
+                    if not self._client.update(
+                        ITEMS_TABLE,
+                        target.memory_id,
+                        {"evidence_refs": json.dumps(refs), "updated_at": target.updated_at},
+                    ):
+                        raise ValueError("migration destination disappeared")
+                    changed = target
+                self._write_evidence(
+                    target, self._evidence_from_refs(replace(item, memory_id=target.memory_id))
+                )
+        if changed is not None:
+            self._project(changed.to_record())
+        return existing is None
 
     # ------------------------------------------------------------------
     # Helpers

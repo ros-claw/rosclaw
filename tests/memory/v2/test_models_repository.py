@@ -274,3 +274,52 @@ def test_verify_counts_evidence_rows_not_embedded_references(repo):
         "checked": 10025, "untraceable": 25, "passed": False,
         "untraceable_ids": [f"m{i}" for i in range(10000, 10020)],
     }
+
+
+def test_repeated_experience_migration_repairs_missing_history_once(repo, monkeypatch):
+    client = repo._client
+    row = {"robot_id": "fixture", "instruction": "observe", "timestamp": 0, "event_type": "scan"}
+    client.insert("experience_graph", dict(row, id="first"))
+    assert repo.migrate_experience_graph()["migrated"] == 1
+    original = repo.query()[0]
+    for i in range(1000):
+        client.insert("experience_graph", dict(row, id=f"repeat-{i}", timestamp=i + 1))
+    expected = {"first"} | {f"repeat-{i}" for i in range(1000)}
+
+    def fail_evidence(*args):
+        raise RuntimeError("interrupted evidence write")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(repo, "_write_evidence", fail_evidence)
+        assert repo.migrate_experience_graph()["skipped"] > 0
+        assert repo.query()[0].evidence_refs == ["first"]
+
+    result = repo.migrate_experience_graph()
+    assert result["deduplicated"] == 1001 and result["skipped"] == 0
+    (restored,) = repo.query()
+    assert restored.memory_id == original.memory_id
+    assert restored.event_time == 0
+    assert set(restored.evidence_refs) == expected
+    trace = repo.trace(restored.memory_id)
+    assert trace["evidence_count"] == len(expected)
+    assert {e["source_event_id"] for e in trace["evidence"]} == expected
+    assert repo.migrate_experience_graph() == result
+    assert repo.trace(restored.memory_id) == trace
+
+
+def test_migration_cannot_append_to_recorded_episode(repo):
+    item = _item(
+        "episodic",
+        title="scan",
+        document="scan",
+        tags=["migrated", "experience_graph"],
+        metadata={"legacy_id": "first", "recording_sha256": "abc"},
+    )
+    repo.store(item)
+    repo._client.insert(
+        "experience_graph",
+        {"id": "old", "robot_id": item.robot_id, "instruction": "scan", "timestamp": 1},
+    )
+    before = repo.trace(item.memory_id)
+    assert repo.migrate_experience_graph()["skipped"] == 1
+    assert repo.trace(item.memory_id) == before

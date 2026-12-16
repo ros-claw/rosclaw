@@ -648,8 +648,11 @@ SeekDB connection cannot create a local business database. The SDK's
 `MemoryInterface.in_memory(...)` is an explicit, ephemeral test fixture.
 
 Remove old SQLite settings and set `ROSCLAW_SEEKDB_URL`. The migration
-above reads a snapshot of `experience_graph` into `memory_items`. Retain
-the original archive for other records. SQLite URLs, fixture flags and
+above reads a snapshot of `experience_graph` into `memory_items`. Repeated
+experiences can share a memory. Each source ID remains traceable through
+its evidence. Rerun the same snapshot to repair missing references from an
+earlier import. Check `skipped` and retain the archive for other tables
+and individual event times. SQLite URLs, fixture flags and
 `--backend sqlite` cannot reactivate the retired backend.
 
 Local SQLite transactions remain for action recovery, bounded delivery
