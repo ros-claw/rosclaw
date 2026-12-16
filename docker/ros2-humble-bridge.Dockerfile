@@ -6,7 +6,8 @@
 # This image deliberately installs rosbridge_server and turtlesim only;
 # no ROSClaw code is needed inside the container.
 
-FROM osrf/ros:humble-desktop
+ARG ROSCLAW_HUMBLE_IMAGE=osrf/ros:humble-desktop
+FROM ${ROSCLAW_HUMBLE_IMAGE}
 
 ENV DEBIAN_FRONTEND=noninteractive
 ENV ROS_DISTRO=humble

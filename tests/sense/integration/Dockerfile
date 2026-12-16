@@ -1,4 +1,5 @@
-FROM ros:jazzy-ros-base
+ARG ROSCLAW_JAZZY_IMAGE=ros:jazzy-ros-base
+FROM ${ROSCLAW_JAZZY_IMAGE}
 RUN apt-get update && apt-get install --no-install-recommends -y \
     python3-pytest python3-yaml python3-pydantic \
     ros-jazzy-sensor-msgs ros-jazzy-rmw-cyclonedds-cpp \

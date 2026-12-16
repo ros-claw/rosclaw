@@ -19,6 +19,7 @@ services:
       # proxy only listens on loopback to opt into host networking.
       network: ${ROSCLAW_DOCKER_BUILD_NETWORK:-default}
       args:
+        ROSCLAW_HUMBLE_IMAGE: ${ROSCLAW_HUMBLE_IMAGE:-osrf/ros:humble-desktop}
         http_proxy: ${ROSCLAW_DOCKER_BUILD_HTTP_PROXY:-}
         https_proxy: ${ROSCLAW_DOCKER_BUILD_HTTPS_PROXY:-}
         no_proxy: ${ROSCLAW_DOCKER_BUILD_NO_PROXY:-}
