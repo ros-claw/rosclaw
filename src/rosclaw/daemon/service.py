@@ -264,7 +264,9 @@ class DaemonControlPlane:
             interrupted = {
                 job.action.action_id: job.publication_attempt["ros_goal_id"]
                 for job in self._jobs.values()
-                if job.state == "RUNNING"
+                if (
+                    job.state == "RUNNING" or job.action.action_id in self._recovery_real_action_ids
+                )
                 and job.publication_attempt is not None
                 and job.action.capability_id == capability
                 and job.action.body_id == driver.instance.instance_id
@@ -2184,6 +2186,14 @@ class DaemonControlPlane:
             job.finishing = True
             pending_cancel = job.cancel_write
             overridden = job.terminal_override is not None
+            # A completed socket write can outlive the worker and its journal.
+            # Require operator review until a terminal goal has been verified.
+            uncertain_publication = job.publication_sent and (
+                receipt_payload.get("dispatch_result", {}).get("accepted") is not True
+                or receipt_payload.get("final_state") not in {"COMPLETED", "CANCELLED"}
+            )
+            if uncertain_publication:
+                self._supervision_state = SupervisionState.ESTOPPED
             unverified_cancel = (
                 job.cancel_requested
                 and job.executor_dispatch_started
@@ -2192,10 +2202,13 @@ class DaemonControlPlane:
             )
         if overridden:
             self._stop_overridden_action(job)
-        elif unverified_cancel:
-            stop = self._request_safety_stop(
-                f"action {action.action_id} active cancellation could not be verified"
+        elif unverified_cancel or uncertain_publication:
+            reason = (
+                "publication outcome is uncertain"
+                if uncertain_publication
+                else "active cancellation could not be verified"
             )
+            stop = self._request_safety_stop(f"action {action.action_id} {reason}")
             receipt_payload.setdefault("verification_result", {})["emergency_stop"] = stop
         if pending_cancel is not None:
             pending_cancel.wait()
@@ -2210,6 +2223,10 @@ class DaemonControlPlane:
             job.finished_at = utc_now()
             job.receipt = receipt_payload
             try:
+                if uncertain_publication:
+                    # A crash before this record leaves a RUNNING action.
+                    # After it, even a durable failed receipt retains review.
+                    self._record_recovery_locked([action.action_id])
                 self._persist_terminal_job(job)
             except Exception as exc:  # noqa: BLE001
                 self._mark_ledger_failure_locked(exc)
@@ -2958,6 +2975,28 @@ class DaemonControlPlane:
                 continue
             raise LedgerIntegrityError(f"unsupported recovery ledger event: {event.event_type!r}")
 
+    def _record_recovery_locked(self, newly_unknown: list[str]) -> None:
+        assert self.ledger is not None
+        action_ids = sorted(set(self._recovery_action_ids).union(newly_unknown))
+        real_action_ids = sorted(set(self._recovery_real_action_ids).union(newly_unknown))
+        if (
+            not self._recovery_required
+            or action_ids != self._recovery_action_ids
+            or real_action_ids != self._recovery_real_action_ids
+        ):
+            self.ledger.append(
+                "RECOVERY_REQUIRED",
+                entity_kind="RECOVERY",
+                entity_id="rosclawd",
+                payload={
+                    "action_ids": action_ids,
+                    "real_action_ids": real_action_ids,
+                    "required_at": _iso(utc_now()),
+                    "reason": "interrupted_real_action_outcome_unknown",
+                },
+            )
+        self._merge_recovery_requirement_locked(action_ids, real_action_ids)
+
     def _recover_incomplete_jobs_locked(self) -> None:
         if self.ledger is None:
             return
@@ -2968,26 +3007,7 @@ class DaemonControlPlane:
             if job.state == "RUNNING" and job.action.execution_mode is ExecutionMode.REAL
         ]
         if unknown_real:
-            newly_unknown = sorted(job.action.action_id for job in unknown_real)
-            action_ids = sorted(set(self._recovery_action_ids).union(newly_unknown))
-            real_action_ids = sorted(set(self._recovery_real_action_ids).union(newly_unknown))
-            if (
-                not self._recovery_required
-                or action_ids != self._recovery_action_ids
-                or real_action_ids != self._recovery_real_action_ids
-            ):
-                self.ledger.append(
-                    "RECOVERY_REQUIRED",
-                    entity_kind="RECOVERY",
-                    entity_id="rosclawd",
-                    payload={
-                        "action_ids": action_ids,
-                        "real_action_ids": real_action_ids,
-                        "required_at": _iso(utc_now()),
-                        "reason": "interrupted_real_action_outcome_unknown",
-                    },
-                )
-            self._merge_recovery_requirement_locked(action_ids, real_action_ids)
+            self._record_recovery_locked([job.action.action_id for job in unknown_real])
         if self._recovery_required:
             try:
                 self._emergency_stop_requests += 1

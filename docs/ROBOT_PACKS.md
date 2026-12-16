@@ -232,7 +232,10 @@ inspect the terminal receipt. Never resubmit an uncertain goal under a new ID.
 `get_action_status.publication_attempt` records the attempted grant. It cannot
 establish that the worker published, the controller accepted a goal or the
 base stopped. A missing or contradictory terminal goal triggers recovery
-against the granted ID. On restart, a matching interrupted action is recovered
+against the granted ID. If publication was granted and the outcome remains
+uncertain, the daemon requests a stop and records operator review before
+writing the failure receipt. This review survives a missing goal file and
+a daemon restart. A matching interrupted action is recovered
 from the authenticated ledger and held for review. An unmatched local journal
 keeps navigation locked. Inspect `robot_pack.publication_recovery` in daemon
 status and the original receipt before any operator recovery decision.

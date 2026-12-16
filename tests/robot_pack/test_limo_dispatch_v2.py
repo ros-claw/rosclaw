@@ -351,6 +351,11 @@ print(json.dumps(result))
                     assert status["final_state"] == "FAILED"
                     assert status["receipt"]["dispatch_result"]["accepted"] is None
                     assert recovered == [(action.action_id, "fixture-goal-1")]
+                    assert client.get_runtime_status()["recovery"]["real_action_ids"] == [
+                        action.action_id
+                    ]
+                    assert client.get_runtime_status()["emergency_stop_latched"]
+                    assert client.request_action(authorized)["receipt"] == status["receipt"]
             if interference in {
                 "none",
                 "blocked",
@@ -379,6 +384,8 @@ print(json.dumps(result))
         restored = DaemonControlPlane._decode_persisted_job(events)
         assert restored.publication_attempt == status.get("publication_attempt")
         assert restored.receipt == status["receipt"]
+        if interference == "missing":
+            _restart_after_unknown(tmp_path, instance, ledger, monkeypatch, status)
         if interference == "none":
             assert [event.event_type for event in events] == [
                 "ACTION_SUBMITTED",
@@ -444,3 +451,29 @@ def _restart_before_terminal(tmp_path, instance, events, monkeypatch):
             daemon.stop()
             service.close()
             runtime.stop()
+
+
+def _restart_after_unknown(tmp_path, instance, ledger, monkeypatch, status):
+    runtime = build_daemon_runtime(instance.instance_id)
+    driver = runtime.get_driver("limo.navigate_to_pose")
+    recovered = []
+    monkeypatch.setattr(
+        driver,
+        "_recover_recorded_goal",
+        lambda action, goal, _: recovered.append((action, goal)) or {},
+    )
+    service = DaemonControlPlane(runtime=runtime, ledger=ledger)
+    daemon = RosclawDaemon(service=service, socket_path=tmp_path / "after.sock")
+    try:
+        daemon.start()
+        client = DaemonClient(socket_path=tmp_path / "after.sock", timeout_sec=2)
+        action_id = status["action_id"]
+        assert client.get_runtime_status()["recovery"]["real_action_ids"] == [action_id]
+        assert client.get_runtime_status()["emergency_stop_latched"]
+        assert client.get_action_status(action_id)["receipt"] == status["receipt"]
+        assert recovered == [(action_id, "fixture-goal-1")]
+        assert client.acknowledge_recovery("fixture review")["emergency_stop_latched"]
+    finally:
+        daemon.stop()
+        service.close()
+        runtime.stop()
