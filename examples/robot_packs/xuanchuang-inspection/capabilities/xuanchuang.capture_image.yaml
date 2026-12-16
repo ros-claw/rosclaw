@@ -1,0 +1,24 @@
+schema_version: rosclaw.capability.v1
+id: xuanchuang.capture_image
+title: Capture an inspection snapshot
+input:
+  type: object
+  additionalProperties: false
+  properties:
+    schema_version: {const: xuanchuang.capture.v1}
+    camera: {type: string, enum: [visible, infrared]}
+  required: [schema_version, camera]
+output:
+  required: [image_reference]
+safety:
+  class: read_only
+  direct_driver_access: forbidden
+  gateway: rosclawd
+execution:
+  modes: [REAL]
+  adapter: inspection-adapter
+  operation: CAPTURE_IMAGE
+evidence:
+  minimum: PHYSICALLY_OBSERVED
+  predicates: [snapshot-reference-obtained]
+  limitations: [image-content-not-analysed-by-executor]

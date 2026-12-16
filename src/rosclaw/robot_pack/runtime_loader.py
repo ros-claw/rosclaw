@@ -33,12 +33,56 @@ class RobotPackRuntimeError(RuntimeError):
     """Raised when daemon startup encounters a configured but unsafe Pack."""
 
 
+def _xuanchuang_executor(capability: Any, instance: RobotInstanceConfig) -> Any:
+    """Daemon-side REAL executor for Xuanchuang capabilities (HTTP platform)."""
+    from rosclaw.robot_pack.xuanchuang import (
+        XuanchuangCaptureImageExecutor,
+        XuanchuangEmergencyStopExecutor,
+        XuanchuangNavigatePresetExecutor,
+        XuanchuangReturnHomeExecutor,
+        XuanchuangStatusExecutor,
+    )
+
+    mapping = {
+        "xuanchuang.get_status": XuanchuangStatusExecutor,
+        "xuanchuang.capture_image": XuanchuangCaptureImageExecutor,
+        "xuanchuang.navigate_preset_point": XuanchuangNavigatePresetExecutor,
+        "xuanchuang.emergency_stop": XuanchuangEmergencyStopExecutor,
+        "xuanchuang.return_home": XuanchuangReturnHomeExecutor,
+    }
+    cls = mapping.get(capability.id)
+    return cls(instance) if cls is not None else None
+
+
+def _xuanchuang_shadow_executor(capability: Any, instance: RobotInstanceConfig) -> Any:
+    """SHADOW contract-preview executor for Xuanchuang actuation capabilities."""
+    from rosclaw.robot_pack.xuanchuang import (
+        XuanchuangEmergencyStopShadowExecutor,
+        XuanchuangNavigatePresetShadowExecutor,
+        XuanchuangReturnHomeShadowExecutor,
+    )
+
+    mapping = {
+        "xuanchuang.navigate_preset_point": XuanchuangNavigatePresetShadowExecutor,
+        "xuanchuang.emergency_stop": XuanchuangEmergencyStopShadowExecutor,
+        "xuanchuang.return_home": XuanchuangReturnHomeShadowExecutor,
+    }
+    cls = mapping.get(capability.id)
+    return cls(instance) if cls is not None else None
+
+
 _DAEMON_EXECUTOR_CONTRACTS: dict[str, tuple[str, frozenset[str]]] = {
     "camera.capture_rgbd": ("read_only", frozenset({"REAL"})),
     "limo.navigate_to_pose": ("actuation", frozenset({"SHADOW", "REAL"})),
     "limo.play_tone": ("actuation", frozenset({"SHADOW", "REAL"})),
     "limo.speak_text": ("actuation", frozenset({"SHADOW", "REAL"})),
     "limo.set_initial_pose": ("actuation", frozenset({"SHADOW", "REAL"})),
+    # Xuanchuang (玄创) inspection robot — pure HTTP platform, no ROS layer.
+    "xuanchuang.get_status": ("read_only", frozenset({"REAL"})),
+    "xuanchuang.capture_image": ("read_only", frozenset({"REAL"})),
+    "xuanchuang.navigate_preset_point": ("actuation", frozenset({"SHADOW", "REAL"})),
+    "xuanchuang.emergency_stop": ("actuation", frozenset({"SHADOW", "REAL"})),
+    "xuanchuang.return_home": ("actuation", frozenset({"SHADOW", "REAL"})),
 }
 
 
@@ -1632,9 +1676,19 @@ def load_daemon_robot_pack(
             )
             registered.append(f"{capability.id}:SHADOW")
         else:
-            raise RobotPackRuntimeError(
-                f"No daemon-side executor is implemented for Pack capability {capability.id!r}"
-            )
+            executor = _xuanchuang_executor(capability, instance)
+            if executor is None:
+                raise RobotPackRuntimeError(
+                    f"No daemon-side executor is implemented for Pack capability {capability.id!r}"
+                )
+            shadow = _xuanchuang_shadow_executor(capability, instance)
+            if shadow is not None:
+                runtime.action_gateway.register_executor(
+                    capability.id,
+                    ExecutionMode.SHADOW,
+                    shadow,
+                )
+                registered.append(f"{capability.id}:SHADOW")
         runtime.action_gateway.register_executor(
             capability.id,
             ExecutionMode.REAL,

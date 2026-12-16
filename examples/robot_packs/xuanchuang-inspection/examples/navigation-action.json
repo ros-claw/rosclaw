@@ -1,0 +1,14 @@
+{
+  "capability_id": "xuanchuang.navigate_preset_point",
+  "arguments": {
+    "schema_version": "xuanchuang.navigation.v1",
+    "point_id": "DEMO-14",
+    "goal_tolerance": {
+      "xy_m": 0.5
+    },
+    "expected_effect": {
+      "kind": "navigate_preset_point",
+      "stop_required": true
+    }
+  }
+}

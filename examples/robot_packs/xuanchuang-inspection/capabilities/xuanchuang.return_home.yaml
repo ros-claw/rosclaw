@@ -1,0 +1,24 @@
+schema_version: rosclaw.capability.v1
+id: xuanchuang.return_home
+title: Return to home / charge point
+input:
+  type: object
+  additionalProperties: false
+  properties:
+    schema_version: {const: xuanchuang.gohome.v1}
+  required: [schema_version]
+output:
+  required: [dispatch_ack]
+safety:
+  class: actuation
+  actuation: guarded
+  direct_driver_access: forbidden
+  gateway: rosclawd
+execution:
+  modes: [SHADOW, REAL]
+  adapter: inspection-adapter
+  operation: RETURN_HOME
+evidence:
+  minimum: DRIVER_CONFIRMED
+  predicates: [platform-gohome-ack]
+  limitations: [arrival-verified-by-later-pose-polling]

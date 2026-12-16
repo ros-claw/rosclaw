@@ -1,0 +1,16 @@
+safety_level: HIGH
+collision_detection:
+  method: platform_onboard_controller
+  note: Local obstacle avoidance and protective stop belong to the robot controller, not the Agent.
+emergency_stop:
+  note: Software stop via platform API; independent physical stop verification is required on site.
+workspace_boundaries:
+  type: operator_map
+  require_configured_map: true
+environment:
+  ip_rating: UNKNOWN
+real_execution:
+  status: guarded_daemon_executors_available
+  require_body_snapshot: true
+  require_daemon_permit: true
+  require_execution_receipt: true

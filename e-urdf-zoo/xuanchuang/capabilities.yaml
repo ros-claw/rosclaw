@@ -1,0 +1,53 @@
+capability_version: "2.0"
+robot_id: xuanchuang
+capabilities:
+  - id: xuanchuang_observe_status
+    name: observe_status
+    category: state
+    description: Read realtime robot status (pose, battery, mode) via the platform.
+    skill_type: observation
+    constraints: {read_only: true}
+
+  - id: xuanchuang_capture_image
+    name: capture_image
+    category: perception
+    description: Capture a visible/infrared snapshot as inspection evidence.
+    skill_type: observation
+    inputs:
+      - {name: camera, type: str, enum: [visible, infrared]}
+    constraints: {read_only: true}
+
+  - id: xuanchuang_navigate_preset_point
+    name: navigate_preset_point
+    category: navigation
+    description: Navigate to a preset inspection point through rosclawd (no free coordinates on this platform).
+    skill_type: guarded
+    inputs:
+      - {name: point_id, type: str}
+      - {name: goal_tolerance_xy_m, type: float, unit: m}
+    preconditions:
+      - daemon_exact_action_permit
+      - body_snapshot_hash_matches
+    constraints: {receipt_required: true, platform_progress_api: false, platform_cancel_api: false}
+
+  - id: xuanchuang_emergency_stop
+    name: emergency_stop
+    category: safety
+    description: Platform soft stop; physical E-stop is a separate on-site acceptance item.
+    skill_type: guarded
+    inputs:
+      - {name: reason, type: str}
+    constraints: {receipt_required: true, physical_stop_readback: false}
+
+  - id: xuanchuang_return_home
+    name: return_home
+    category: navigation
+    description: Request return home. Arrival requires separate verification.
+    skill_type: guarded
+    constraints: {receipt_required: true, arrival_observed_by_platform: false}
+
+forbidden_capabilities:
+  - id: xuanchuang_free_coordinate_navigation
+    reason: The platform has no free-coordinate navigation endpoint (audited); offering one would fabricate capability.
+  - id: xuanchuang_direct_platform_writes
+    reason: Direct Agent writes to the platform bypass rosclawd and the Pack safety contract.

@@ -1,0 +1,8 @@
+schema_version: rosclaw.verification.v1
+id: xuanchuang-contract-verification
+stages:
+  - id: contract
+    evidence: [executor-unit-tests-12, loader-contract-entries]
+  - id: actuation
+    requires_hardware: true
+    status: pending_on_site_acceptance
