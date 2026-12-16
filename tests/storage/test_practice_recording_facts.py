@@ -181,7 +181,7 @@ def test_cli_stage_uses_no_database_and_reports_disabled_recording(tmp_path, mon
 
 @pytest.mark.skipif(not McapWriter.is_available(), reason="MCAP is optional")
 @pytest.mark.parametrize("compression", ["zstd", "none"])
-def test_indexed_windows_check_selected_chunks_and_budget(tmp_path, compression):
+def test_indexed_windows_check_selected_chunks_and_budget(tmp_path, compression, monkeypatch):
     from rosclaw.memory.runtime_retrieval.facade import build_retrieval_facade
     from rosclaw.memory.runtime_retrieval.physical import PhysicalMemoryQuery
     from rosclaw.storage.outbox import _canonical_sha256
@@ -210,8 +210,19 @@ def test_indexed_windows_check_selected_chunks_and_budget(tmp_path, compression)
     from rosclaw.storage.practice_recording_facts import read_verified_recording
 
     assert _recording_links(layout.data_root, {"practice_recording_facts": [fact]})
-    with pytest.raises(OverflowError):
-        read_verified_recording(layout.data_root, fact, byte_limit=1, window=(10**9, 9 * 10**9))
+    # Even if only the last chunk exceeds the budget, reject before payload I/O.
+    budget = sum(max(row[3], row[4]) for row in chunks)
+    with monkeypatch.context() as patch:
+        patch.setattr("os.pread", lambda *_: pytest.fail("read before validating window budget"))
+        with pytest.raises(OverflowError):
+            read_verified_recording(
+                layout.data_root, fact, byte_limit=budget - 1, window=(10**9, 9 * 10**9)
+            )
+    assert len(
+        read_verified_recording(
+            layout.data_root, fact, byte_limit=budget, window=(10**9, 9 * 10**9)
+        )
+    ) == len(chunks)
     assert (
         read_verified_recording(layout.data_root, fact, byte_limit=path.stat().st_size)
         == path.read_bytes()

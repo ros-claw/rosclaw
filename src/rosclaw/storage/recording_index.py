@@ -114,13 +114,18 @@ def read_chunks(
     if os.fstat(source.fileno()).st_size != asset["size_bytes"]:
         raise ValueError("recording size changed")
     # The first chunk defines the channel for all following messages.
-    chunks = []
+    selected = []
     for i, (start, end, offset, size, decoded, digest) in enumerate(asset["chunks_v1"]):
         if i and (end < start_ns or start > end_ns):
             continue
         limit -= max(size, decoded)
         if limit < 0:
             raise OverflowError("recording window exceeds budget")
+        selected.append((offset, size, decoded, digest))
+
+    # Check the entire window before loading even its channel definition.
+    chunks = []
+    for offset, size, decoded, digest in selected:
         raw = os.pread(source.fileno(), size, offset)
         if (
             len(raw) != size
