@@ -1,6 +1,7 @@
 ARG ROSCLAW_JAZZY_IMAGE=ros:jazzy-ros-base
 FROM ${ROSCLAW_JAZZY_IMAGE}
-RUN apt-get update && apt-get install --no-install-recommends -y \
+COPY scripts/ci/update_ros_fixture_indexes.sh /tmp/update-indexes.sh
+RUN bash /tmp/update-indexes.sh && apt-get install --no-install-recommends -y \
     python3-pytest python3-yaml python3-pydantic \
     ros-jazzy-sensor-msgs ros-jazzy-rmw-cyclonedds-cpp \
     && dpkg-query -W -f='${Package}\t${Version}\n' > /ros-sense-fixture-packages.tsv \

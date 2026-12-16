@@ -14,16 +14,9 @@ ENV ROS_DISTRO=humble
 # Run Qt applications (e.g. turtlesim) without a real X server.
 ENV QT_QPA_PLATFORM=offscreen
 
-# Keep the signed official repositories. Partial index refresh must fail here,
-# rather than becoming a misleading "package not found" during installation.
-# Give cold CI builders a bounded transport recovery window: the first main
-# deployment failed when the official ROS hostname could not resolve through
-# three short attempts. This retries fetches, never a failed CI workflow, and
-# does not ignore partial indexes or signature/package errors.
-# Preserve signed indexes and installed versions for deployment provenance.
-# Install rosbridge_server and turtlesim packages.
-RUN apt-get -o Acquire::Retries=8 -o Acquire::http::Timeout=30 \
-        -o Acquire::https::Timeout=30 -o APT::Update::Error-Mode=any update \
+# Require complete signed indexes and retain the build provenance below.
+COPY scripts/ci/update_ros_fixture_indexes.sh /tmp/update-indexes.sh
+RUN bash /tmp/update-indexes.sh \
     && apt-get -o Acquire::Retries=8 -o Acquire::http::Timeout=30 \
         -o Acquire::https::Timeout=30 install -y --no-install-recommends \
         ros-${ROS_DISTRO}-rosbridge-server \
