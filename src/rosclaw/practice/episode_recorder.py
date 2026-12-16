@@ -172,7 +172,7 @@ class EpisodeRecorder(LifecycleMixin):
             )
             return
 
-        self._topic_handlers: dict[str, Callable] = {
+        self._topic_handlers: dict[str, Callable[[Event], None]] = {
             "skill.execution.start": self._on_skill_start,
             "skill.execution.complete": self._on_skill_complete,
             "praxis.completed": self._on_praxis_completed,
