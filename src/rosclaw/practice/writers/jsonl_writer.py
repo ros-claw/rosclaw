@@ -9,14 +9,11 @@ from __future__ import annotations
 
 import contextlib
 import json
-import logging
 import os
 import tempfile
 import threading
 from pathlib import Path
 from typing import Any, TextIO
-
-logger = logging.getLogger("rosclaw.practice.jsonl_writer")
 
 
 class JsonlWriter:
@@ -42,27 +39,23 @@ class JsonlWriter:
             return self._bytes_written
 
     def _open(self) -> None:
-        self._file = open(self._path, "a", encoding="utf-8")  # noqa: SIM115
+        self._file = open(self._path, "a", encoding="utf-8", newline="")  # noqa: SIM115
         self._bytes_written = self._path.stat().st_size if self._path.exists() else 0
 
-    def write(self, record: dict[str, Any]) -> None:
-        """Serialize *record* to one JSON line and append."""
-        try:
-            line = json.dumps(record, ensure_ascii=False, default=str)
-        except (TypeError, ValueError) as e:
-            logger.error("Failed to serialize JSONL record: %s", e)
-            return
-
+    def write(self, record: dict[str, Any]) -> int:
+        """Append one JSON line and return its starting byte offset under the write lock."""
+        line = json.dumps(record, ensure_ascii=False, default=str) + "\n"
         with self._lock:
             if self._file is None:
                 self._open()
             assert self._file is not None
-            self._file.write(line + "\n")
+            offset = self._bytes_written
+            self._file.write(line)
             self._file.flush()
-            self._bytes_written += len((line + "\n").encode("utf-8"))
-
-            if self._rotate_bytes and self._path.stat().st_size >= self._rotate_bytes:
+            self._bytes_written += len(line.encode("utf-8"))
+            if self._rotate_bytes and self._bytes_written >= self._rotate_bytes:
                 self._rotate()
+            return offset
 
     def _rotate(self) -> None:
         assert self._file is not None
@@ -85,9 +78,11 @@ class JsonlWriter:
     def close(self) -> None:
         with self._lock:
             if self._file is not None:
-                self.flush()
-                self._file.close()
-                self._file = None
+                try:
+                    self.flush()
+                finally:
+                    self._file.close()
+                    self._file = None
 
     def write_atomic(self, record: dict[str, Any]) -> None:
         """Write a single record atomically using a temp file + rename.

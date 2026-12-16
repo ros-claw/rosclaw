@@ -16,7 +16,9 @@ _CHUNK_HEADER = struct.Struct("<QQQII")
 _MIN_SIZE = _PREFIX.size + _CHUNK_HEADER.size + 8
 
 
-def build_chunk_index(source: BinaryIO, digest: str) -> list[list[Any]]:
+def build_chunk_index(
+    source: BinaryIO, digest: str, *, expected_event_count: int
+) -> list[list[Any]]:
     """Index the single-channel MCAP format emitted by the Practice writer."""
     try:
         from mcap.exceptions import McapError
@@ -29,6 +31,7 @@ def build_chunk_index(source: BinaryIO, digest: str) -> list[list[Any]]:
     from rosclaw.sandbox.replay_analysis import _MAX_CHUNK_BYTES, _chunk_items, _is_practice_channel
 
     rows: list[list[Any]] = []
+    message_count = 0
     channel = None
     before = os.fstat(source.fileno())
     try:
@@ -58,6 +61,7 @@ def build_chunk_index(source: BinaryIO, digest: str) -> list[list[Any]]:
                     times.append(item.log_time)
             if not times:
                 raise ValueError("empty Practice chunk")
+            message_count += len(times)
             rows.append(
                 [
                     min(times),
@@ -70,6 +74,8 @@ def build_chunk_index(source: BinaryIO, digest: str) -> list[list[Any]]:
             )
     except (McapError, ZstdError, struct.error, OverflowError, EOFError) as exc:
         raise ValueError("invalid MCAP recording") from exc
+    if message_count != expected_event_count:
+        raise ValueError("MCAP event count disagrees with recording catalog")
     source.seek(0)
     actual = hashlib.file_digest(source, "sha256").hexdigest()
     after = os.fstat(source.fileno())

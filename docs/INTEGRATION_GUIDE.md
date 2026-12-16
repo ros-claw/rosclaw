@@ -2,7 +2,9 @@
 
 **Author**: ROSClaw Contributors  
 **Date**: 2026-05-29  
-**Status**: ✅ COMPLETE
+> Archived v1.0 examples. For 1.5, follow the [installation guide](../INSTALL.md)
+> and [SeekDB setup](../README.md#persist-practice-to-seekdb).
+> The old backend and fallback settings below have been retired.
 
 ---
 
@@ -300,8 +302,7 @@ if not results:
 
 ### KNOW Query Optimization
 
-- **In-memory backend**: Use for development (fastest)
-- **SQLite backend**: Use for production with large datasets
+- ROSClaw 1.5 uses SeekDB SQL for production queries.
 - **Batch inserts**: Insert multiple records in a single transaction
 
 ### HOW Recovery Optimization

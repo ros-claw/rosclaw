@@ -10,7 +10,6 @@ import re
 import sqlite3
 import stat
 import sys
-from contextlib import closing
 from pathlib import Path
 from typing import Any, BinaryIO
 
@@ -92,6 +91,7 @@ def stage_practice_recording(
     index_chunks: bool = False,
 ) -> dict[str, Any]:
     """Index one finalized snapshot. The caller supplies the operator's scope."""
+    from rosclaw.practice.storage.catalog import PracticeCatalog
     from rosclaw.practice.storage.layout import PracticeLayout
 
     practice_id = _token(practice_id, "practice ID")
@@ -99,36 +99,12 @@ def stage_practice_recording(
     root = data_root.expanduser().resolve(strict=True)
     layout = PracticeLayout(root)
 
-    # Never use the catalog constructor here. It opens the catalog for migration.
     with _file_at(root, layout.catalog_db_path):
         for suffix in ("-wal", "-shm", "-journal"):
             if layout.catalog_db_path.with_name(layout.catalog_db_path.name + suffix).is_symlink():
                 raise ValueError("practice catalog sidecars must be unlinked")
-        catalog_uri = layout.catalog_db_path.as_uri() + "?mode=ro"
-        with closing(sqlite3.connect(catalog_uri, uri=True)) as catalog:
-            catalog.row_factory = sqlite3.Row
-            catalog.execute("BEGIN")
-            row = catalog.execute(
-                """
-                SELECT p.practice_id, p.robot_id, p.session_id, p.episode_id, p.end_time,
-                       s.body_id, e.outcome, s.event_count, m.path AS mcap_path,
-                       m.sha256 AS mcap_sha256, m.size_bytes AS mcap_bytes,
-                       f.sha256 AS manifest_sha256, f.path AS manifest_path
-                FROM practices p
-                JOIN practice_sessions s ON s.session_id = p.session_id
-                     AND s.practice_id = p.practice_id AND s.status = 'closed'
-                JOIN practice_episodes e ON e.episode_id = p.episode_id
-                     AND e.session_id = s.session_id AND e.body_id IS s.body_id
-                JOIN practice_artifacts m ON m.artifact_id = p.practice_id || '_events_mcap'
-                     AND m.session_id = p.session_id AND m.episode_id = p.episode_id
-                     AND m.artifact_type = 'events_mcap'
-                JOIN practice_artifacts f ON f.artifact_id = p.practice_id || '_manifest'
-                     AND f.session_id = p.session_id AND f.episode_id = p.episode_id
-                     AND f.artifact_type = 'manifest'
-                WHERE p.practice_id = ? AND p.end_time IS NOT NULL
-                """,
-                (practice_id,),
-            ).fetchone()
+        with PracticeCatalog(layout.catalog_db_path, read_only=True) as catalog:
+            row = catalog.sealed_recording(practice_id)
     if row is None:
         raise ValueError("practice episode has no sealed MCAP bound to its catalog")
     artifact_path = layout.mcap_path(practice_id)
@@ -174,7 +150,9 @@ def stage_practice_recording(
         from rosclaw.storage.recording_index import build_chunk_index
 
         with _file_at(root, artifact_path) as handle:
-            fact["asset"]["chunks_v1"] = build_chunk_index(handle, row["mcap_sha256"])
+            fact["asset"]["chunks_v1"] = build_chunk_index(
+                handle, row["mcap_sha256"], expected_event_count=row["event_count"]
+            )
     fact["content_hash"] = _canonical_sha256(fact)
     outbox.enqueue(
         TARGET,
@@ -269,7 +247,11 @@ def cmd_practice_recordings(args: argparse.Namespace) -> int:
             if dsn:
                 from rosclaw.memory.seekdb_client import SeekDBSQLStore
 
-                store = SeekDBSQLStore(dsn, initialize_schema=True) if args.provision else SeekDBSQLStore(dsn)
+                store = (
+                    SeekDBSQLStore(dsn, initialize_schema=True)
+                    if args.provision
+                    else SeekDBSQLStore(dsn)
+                )
                 try:
                     if args.provision:
                         store.connect()

@@ -286,3 +286,43 @@ def test_status_rejects_invalid_explicit_configuration(monkeypatch, capsys):
     monkeypatch.setattr(sys, "argv", ["rosclaw", "memory", "status", "--v2"])
     assert main() == 2
     assert "Legacy SQLite" in capsys.readouterr().err
+
+
+def test_sqlite_connection_owners_are_explicit():
+    """Keep new serving paths from silently acquiring a local database."""
+    import ast
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[2] / "src/rosclaw"
+    allowed = {
+        "daemon/ledger.py",  # local control and recovery
+        "storage/outbox.py",  # bounded offline delivery
+        "practice/storage/catalog.py",  # local recordings and reconciliation
+        "storage/legacy_archive.py",
+        "native_archive.py",
+        "task_kernel/artifact_cli.py",
+    }
+    for module in root.rglob("*.py"):
+        if module.relative_to(root).as_posix() in allowed:
+            continue
+        source = module.read_text(encoding="utf-8")
+        if "sqlite3" not in source:
+            continue
+        nodes = list(ast.walk(ast.parse(source)))
+        aliases = {
+            a.asname or a.name
+            for n in nodes
+            if isinstance(n, ast.Import)
+            for a in n.names
+            if a.name == "sqlite3"
+        }
+        for node in nodes:
+            if isinstance(node, ast.ImportFrom) and node.module == "sqlite3":
+                assert all(a.name not in {"connect", "Connection", "*"} for a in node.names), module
+            if (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and isinstance(node.func.value, ast.Name)
+                and node.func.value.id in aliases
+            ):
+                assert node.func.attr not in {"connect", "Connection"}, module

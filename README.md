@@ -656,6 +656,11 @@ Local SQLite transactions remain for action recovery, bounded delivery
 queues and Practice recording catalogs. These must work during a server
 outage. Use `rosclaw practice list` to inspect existing local recordings and
 `rosclaw practice query episodes` for episodes ingested into SeekDB.
+Each recorded event and its JSONL offset share a single catalog transaction.
+[Recording import](INSTALL.md) requires a successful flush and matching event
+and index rows. Keep older captures missing that evidence for offline review.
+A SeekDB outage never switches memory queries to the local catalog.
+
 After upgrading, run `rosclaw hub sync` to rebuild the registry manifest.
 Search matches literal terms in that manifest. Robot inspection reads installed assets.
 

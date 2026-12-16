@@ -3,6 +3,7 @@
 import hashlib
 import json
 import sqlite3
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
@@ -16,10 +17,17 @@ from rosclaw.runtime.event import RuntimeEvent
 from rosclaw.storage.outbox import OutboxStore
 
 
-def _record(root, *, mcap=True, practice_id="practice-a"):
+def _record(root, *, mcap=True, practice_id="practice-a", capture=None, compression="zstd"):
     bus = RuntimeBus()
     recorder = PracticeRecorder(
-        bus, data_root=root, config=RecorderConfig(mcap_enabled=mcap), publish_to_event_bus=False
+        bus,
+        data_root=root,
+        config=RecorderConfig(
+            mcap_enabled=mcap,
+            mcap_compression=compression,
+            mcap_chunk_size_bytes=1 if capture else 4096,
+        ),
+        publish_to_event_bus=False,
     )
     recorder.initialize()
     recorder.start()
@@ -33,15 +41,18 @@ def _record(root, *, mcap=True, practice_id="practice-a"):
                 payload={"practice_id": practice_id},
             )
         )
-        bus.publish(
-            RuntimeEvent(
-                type="observation",
-                source="runtime",
-                robot="robot",
-                body_id="body-a",
-                payload={"frame": 1},
+        for i in range(1, 10 if capture else 2):
+            bus.publish(
+                RuntimeEvent(
+                    type="dds.imu" if capture else "observation",
+                    source="runtime",
+                    timestamp=datetime.fromtimestamp(i, UTC),
+                    robot="robot",
+                    body_id="body-a",
+                    payload={"frame": i},
+                    metadata=dict(capture, source_timestamp_ns=i) if capture else {},
+                )
             )
-        )
         bus.publish(
             RuntimeEvent(type="practice.stop", source="test", payload={"outcome": "SUCCESS"})
         )
@@ -176,8 +187,6 @@ def test_indexed_windows_check_selected_chunks_and_budget(tmp_path, compression)
     from rosclaw.storage.outbox import _canonical_sha256
     from rosclaw.storage.practice_recording_facts import stage_practice_recording
 
-    layout = _record(tmp_path / "practice")
-    path = layout.mcap_path("practice-a")
     capture = {
         "stream_id": "imu",
         "clock_id": "boot",
@@ -186,25 +195,8 @@ def test_indexed_windows_check_selected_chunks_and_budget(tmp_path, compression)
         "tf_revision": "t1",
         "calibration_revision": "c1",
     }
-    with McapWriter(path, compression=compression, chunk_size_bytes=1) as writer:
-        for i in range(1, 10):
-            writer.write(
-                dict(
-                    capture,
-                    robot_id="robot",
-                    practice_id="practice-a",
-                    body_id="body-a",
-                    event_id=f"event-{i}",
-                    event_type="dds.imu",
-                    timestamp_ns=i,
-                    source_timestamp_ns=i,
-                )
-            )
-    with sqlite3.connect(layout.catalog_db_path) as db:
-        db.execute(
-            "UPDATE practice_artifacts SET sha256=?, size_bytes=? WHERE artifact_type='events_mcap'",
-            (hashlib.sha256(path.read_bytes()).hexdigest(), path.stat().st_size),
-        )
+    layout = _record(tmp_path / "practice", capture=capture, compression=compression)
+    path = layout.mcap_path("practice-a")
     queue = OutboxStore(str(tmp_path / "index.db"))
     try:
         fact = stage_practice_recording(
@@ -219,7 +211,7 @@ def test_indexed_windows_check_selected_chunks_and_budget(tmp_path, compression)
 
     assert _recording_links(layout.data_root, {"practice_recording_facts": [fact]})
     with pytest.raises(OverflowError):
-        read_verified_recording(layout.data_root, fact, byte_limit=1, window=(1, 9))
+        read_verified_recording(layout.data_root, fact, byte_limit=1, window=(10**9, 9 * 10**9))
     assert (
         read_verified_recording(layout.data_root, fact, byte_limit=path.stat().st_size)
         == path.read_bytes()
@@ -236,7 +228,9 @@ def test_indexed_windows_check_selected_chunks_and_budget(tmp_path, compression)
                 "body_id": "body-a",
                 "allowed_domains": ["UNKNOWN"],
                 "recording_id": fact["id"],
-                "recording_window": dict(capture, start_ns=start, end_ns=end, clock_epoch=epoch),
+                "recording_window": dict(
+                    capture, start_ns=start * 10**9, end_ns=end * 10**9, clock_epoch=epoch
+                ),
             }
         )
         return build_retrieval_facade().retrieve_physical(
@@ -253,3 +247,85 @@ def test_indexed_windows_check_selected_chunks_and_budget(tmp_path, compression)
     chunks[4][2] = -1
     fact["content_hash"] = _canonical_sha256({k: v for k, v in fact.items() if k != "content_hash"})
     assert not get(5, 5)["hits"]
+
+
+@pytest.mark.skipif(not McapWriter.is_available(), reason="MCAP is optional")
+def test_catalog_failure_cannot_produce_sealed_fact(tmp_path, monkeypatch):
+    from rosclaw.practice.storage.catalog import PracticeCatalog
+    from rosclaw.storage.practice_recording_facts import stage_practice_recording
+
+    def reject(*args, **kwargs):
+        raise OSError("queue unavailable")
+
+    monkeypatch.setattr(PracticeCatalog, "insert_event", reject)
+    layout = _record(tmp_path / "practice")
+    assert layout.mcap_path("practice-a").exists()
+    outbox = OutboxStore(str(tmp_path / "outbox.sqlite"))
+    try:
+        with pytest.raises(ValueError, match="sealed"):
+            stage_practice_recording(
+                layout.data_root, "practice-a", scope_id="site-a", outbox=outbox
+            )
+        assert outbox.stats()["total"] == 0
+    finally:
+        outbox.close()
+
+
+@pytest.mark.skipif(not McapWriter.is_available(), reason="MCAP is optional")
+@pytest.mark.parametrize("fault", ["barrier", "offset", "missing", "watermark", "count"])
+def test_historical_recording_requires_complete_local_evidence(tmp_path, fault):
+    from rosclaw.storage.practice_recording_facts import stage_practice_recording
+
+    layout = _record(tmp_path / "practice")
+    with sqlite3.connect(layout.catalog_db_path) as db:
+        if fault == "offset":
+            db.execute("UPDATE practice_event_index SET event_id = 'unrelated'")
+        elif fault == "count":
+            db.execute("UPDATE practice_sessions SET event_count = 2")
+        else:
+            meta = json.loads(
+                db.execute("SELECT metadata_json FROM practice_sessions").fetchone()[0]
+            )
+            if fault == "missing":
+                meta.pop("flush_barrier")
+            elif fault == "watermark":
+                meta["flush_barrier"]["event_index_watermark"] = 0
+            else:
+                meta["flush_barrier"]["ok"] = False
+            db.execute("UPDATE practice_sessions SET metadata_json = ?", (json.dumps(meta),))
+    outbox = OutboxStore(str(tmp_path / "queue.sqlite"))
+    try:
+        with pytest.raises(ValueError, match="incomplete"):
+            stage_practice_recording(
+                layout.data_root, "practice-a", scope_id="site-a", outbox=outbox
+            )
+        assert outbox.stats()["total"] == 0
+    finally:
+        outbox.close()
+
+
+@pytest.mark.skipif(not McapWriter.is_available(), reason="MCAP is optional")
+def test_indexing_rejects_mcap_count_mismatch_even_with_matching_digest(tmp_path):
+    from rosclaw.storage.practice_recording_facts import stage_practice_recording
+
+    layout = _record(tmp_path / "practice")
+    path = layout.mcap_path("practice-a")
+    with McapWriter(path) as writer:
+        for i in (1, 2):
+            assert writer.write(
+                {"practice_id": "practice-a", "event_type": "observation", "timestamp_ns": i}
+            )
+    with sqlite3.connect(layout.catalog_db_path) as db:
+        db.execute(
+            "UPDATE practice_artifacts SET sha256=?, size_bytes=? WHERE artifact_type='events_mcap'",
+            (hashlib.sha256(path.read_bytes()).hexdigest(), path.stat().st_size),
+        )
+    queue = OutboxStore(str(tmp_path / "index.db"))
+    try:
+        with pytest.raises(ValueError, match="event count"):
+            stage_practice_recording(
+                layout.data_root, "practice-a", scope_id="site-a", outbox=queue, index_chunks=True
+            )
+        assert queue.stats()["total"] == 0
+    finally:
+        queue.close()

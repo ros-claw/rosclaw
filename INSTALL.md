@@ -147,7 +147,11 @@ sources, revisions and access bindings separately.
 ### Index recordings
 
 Index sealed MCAP recordings from stopped Practice workspaces or private
-snapshots. Keep the outbox outside the source workspace. Run
+snapshots. Staging requires a closed session, a successful flush report for all
+recording paths, and matching event counts, IDs, timestamps and types in the
+catalog and offset index. Keep incomplete or older recordings without this
+report for offline inspection. Staging leaves them out of the delivery queue.
+Keep the outbox outside the source workspace. Run
 `rosclaw db practice-recordings --outbox ./queue/outbox.sqlite --provision`
 against the destination as its schema owner. For regular delivery, use
 `ROSCLAW_SEEKDB_URL` with `SELECT` and `INSERT` grants on
@@ -167,7 +171,9 @@ Historical artifacts imported through this command retain `UNKNOWN` provenance.
 
 For random windows in a large recording, install the `recording` extra and add
 `--index-chunks` to the **first** staging command above. Use the same flag on
-retries. Changing an existing immutable fact would conflict with its original
+retries. Chunk indexing also compares the number of decoded MCAP messages
+with the committed event count. Whole-file staging verifies the file size
+and digest without decoding the messages. Changing an existing immutable fact would conflict with its original
 digest. Existing unindexed files retain the 64 MiB whole-file limit.
 
 Offline staging checks the complete file against the catalog, then seals log-time

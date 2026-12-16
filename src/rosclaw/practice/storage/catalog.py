@@ -10,16 +10,12 @@ import sqlite3
 import threading
 import time
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from rosclaw.practice.schemas import PracticeEventEnvelope
 
 logger = logging.getLogger("rosclaw.practice.storage.catalog")
-
-
-def _strip_watermark_key(record: dict[str, Any]) -> dict[str, Any]:
-    """Return a copy of *record* without the internal ``_wm`` sequence key."""
-    if "_wm" not in record:
-        return record
-    return {k: v for k, v in record.items() if k != "_wm"}
 
 
 def _is_transient_flush_error(exc: Exception) -> bool:
@@ -134,10 +130,11 @@ class _BatchWriter:
         batch_size: int = 500,
         flush_interval_ms: float = 300.0,
         max_queue_size: int = 2000,
-        on_watermark: Any | None = None,
         max_flush_retries: int = 10,
+        progress: threading.Condition | None = None,
     ):
         self.name = name
+        self._progress = progress
         self._flush_fn = flush_fn
         self._batch_size = max(1, int(batch_size))
         self._flush_interval_s = max(0.001, float(flush_interval_ms)) / 1000.0
@@ -152,10 +149,6 @@ class _BatchWriter:
         # Transient flush failures (e.g. ``database is locked``) are retried
         # with backoff before the writer gives up and fails loudly.
         self._max_flush_retries = max(0, int(max_flush_retries))
-        # ``on_watermark`` receives every committed ``_wm`` sequence. Callers
-        # can therefore advance a contiguous durability watermark even when a
-        # queue-overflow fallback commits a later sequence first.
-        self._on_watermark = on_watermark
         self._thread = threading.Thread(
             target=self._worker, name=f"catalog-batch-{name}", daemon=True
         )
@@ -171,7 +164,7 @@ class _BatchWriter:
             self._flush([record])
             return
         try:
-            self._queue.put(record, block=False)
+            self._queue.put_nowait(record)
         except queue.Full:
             with self._lock:
                 self._overflow_fallbacks += 1
@@ -214,7 +207,8 @@ class _BatchWriter:
                 timeout,
             )
             return False
-        final = list(self._failed_records)
+        # Retain drained records across failed close attempts.
+        final = self._failed_records
         while not self._queue.empty():
             try:
                 item = self._queue.get_nowait()
@@ -276,6 +270,9 @@ class _BatchWriter:
             with self._lock:
                 self._failed_records.extend(batch)
                 self._flush_error = exc
+            if self._progress is not None:
+                with self._progress:
+                    self._progress.notify_all()
             return False
         return True
 
@@ -315,35 +312,10 @@ class _BatchWriter:
         except Exception:
             logger.exception("Batch writer %s flush failed", self.name)
             raise
-        self._report_watermark(batch)
-
-    def _report_watermark(self, batch: list[dict[str, Any]]) -> None:
-        """Forward committed ``_wm`` sequences to the catalog."""
-        if self._on_watermark is None:
-            return
-        sequences = sorted(
-            {
-                value
-                for record in batch
-                if isinstance((value := record.get("_wm")), int) and value > 0
-            }
-        )
-        if sequences:
-            try:
-                self._on_watermark(sequences)
-            except Exception:  # noqa: BLE001
-                logger.exception("Batch writer %s watermark callback failed", self.name)
 
 
 class PracticeCatalog:
-    """SQLite-backed index of practices, events, and artifacts.
-
-    Version 2 adds ``practice_sessions``, ``practice_episodes``,
-    ``practice_artifacts`` (with schema metadata), and ``practice_event_index``
-    tables. Existing ``practices``, ``events``, ``failures``, and ``artifacts``
-    tables are preserved for backward compatibility, and the new tables are
-    created with ``IF NOT EXISTS`` so old catalogs migrate automatically.
-    """
+    """Local recording metadata. One writer commits event rows and seek offsets together."""
 
     _SCHEMA = """
     CREATE TABLE IF NOT EXISTS practices (
@@ -387,29 +359,6 @@ class PracticeCatalog:
         payload_ref TEXT,
         tags TEXT
     );
-
-    CREATE TABLE IF NOT EXISTS failures (
-        failure_id TEXT PRIMARY KEY,
-        practice_id TEXT,
-        failure_type TEXT,
-        severity TEXT,
-        source TEXT,
-        related_action_id TEXT,
-        description TEXT,
-        timestamp_ns INTEGER
-    );
-
-    CREATE TABLE IF NOT EXISTS artifacts (
-        artifact_id TEXT PRIMARY KEY,
-        practice_id TEXT,
-        artifact_type TEXT,
-        path TEXT,
-        checksum TEXT,
-        size_bytes INTEGER,
-        created_at TEXT
-    );
-
-    -- v2 tables ---------------------------------------------------------
 
     CREATE TABLE IF NOT EXISTS practice_sessions (
         session_id TEXT PRIMARY KEY,
@@ -525,25 +474,22 @@ class PracticeCatalog:
             "payload_ref",
             "tags",
         ],
-        "failures": [
-            "failure_id",
-            "practice_id",
-            "failure_type",
-            "severity",
-            "source",
-            "related_action_id",
-            "description",
-            "timestamp_ns",
-        ],
-        "artifacts": [
-            "artifact_id",
-            "practice_id",
-            "artifact_type",
-            "path",
-            "checksum",
-            "size_bytes",
-            "created_at",
-        ],
+    }
+
+    _INDEX_COLUMNS = (
+        "event_id",
+        "session_id",
+        "episode_id",
+        "timestamp_ns",
+        "event_type",
+        "artifact_id",
+        "byte_offset",
+        "summary_json",
+    )
+
+    _FIELDS = {
+        "events": frozenset((*_LEGACY_TABLES["events"], "_wm")),
+        "event_index": frozenset((*_INDEX_COLUMNS, "_wm")),
     }
 
     def __init__(
@@ -572,13 +518,10 @@ class PracticeCatalog:
         # sequence the recorder attaches to every queued record.  They only
         # advance after the batch containing that sequence has been committed,
         # so ``flush_until`` never confuses "dequeued" with "persisted".
-        self._events_watermark = 0
-        self._event_index_watermark = 0
-        self._events_completed: set[int] = set()
-        self._event_index_completed: set[int] = set()
+        self._watermarks = {"events": 0, "event_index": 0}
+        self._completed: dict[str, set[int]] = {name: set() for name in self._watermarks}
         self._watermark_cond = threading.Condition()
         self._event_writer: _BatchWriter | None = None
-        self._event_index_writer: _BatchWriter | None = None
         self._closed = False
         try:
             if read_only:
@@ -593,52 +536,16 @@ class PracticeCatalog:
             self.close()
             raise
 
-    def _new_event_writer(self) -> _BatchWriter:
-        return _BatchWriter(
-            "events",
-            self._flush_events,
-            batch_size=self._event_batch_size,
-            flush_interval_ms=self._event_flush_ms,
-            max_queue_size=self._event_max_queue,
-            on_watermark=self._on_events_watermark,
-        )
-
-    def _new_event_index_writer(self) -> _BatchWriter:
-        return _BatchWriter(
-            "event_index",
-            self._flush_event_index,
-            batch_size=self._event_batch_size,
-            flush_interval_ms=self._event_flush_ms,
-            max_queue_size=self._event_max_queue,
-            on_watermark=self._on_event_index_watermark,
-        )
-
-    @staticmethod
-    def _sequences(value: int | list[int]) -> list[int]:
-        return [value] if isinstance(value, int) else value
-
-    def _on_events_watermark(self, sequences: int | list[int]) -> None:
+    def _advance(self, path: str, sequences: list[int]) -> None:
+        """Record contiguous progress even when a synchronous overflow commits first."""
         with self._watermark_cond:
-            self._events_completed.update(
-                sequence
-                for sequence in self._sequences(sequences)
-                if sequence > self._events_watermark
-            )
-            while self._events_watermark + 1 in self._events_completed:
-                self._events_watermark += 1
-                self._events_completed.remove(self._events_watermark)
-            self._watermark_cond.notify_all()
-
-    def _on_event_index_watermark(self, sequences: int | list[int]) -> None:
-        with self._watermark_cond:
-            self._event_index_completed.update(
-                sequence
-                for sequence in self._sequences(sequences)
-                if sequence > self._event_index_watermark
-            )
-            while self._event_index_watermark + 1 in self._event_index_completed:
-                self._event_index_watermark += 1
-                self._event_index_completed.remove(self._event_index_watermark)
+            completed = self._completed[path]
+            watermark = self._watermarks[path]
+            completed.update(seq for seq in sequences if seq > watermark)
+            while watermark + 1 in completed:
+                watermark += 1
+                completed.remove(watermark)
+            self._watermarks[path] = watermark
             self._watermark_cond.notify_all()
 
     def _init_schema(self) -> None:
@@ -670,7 +577,7 @@ class PracticeCatalog:
                     self._conn.execute(f"ALTER TABLE {table} ADD COLUMN {column}")
 
     def close(self) -> None:
-        """Drain owned workers before releasing SQLite; safe to repeat."""
+        """Drain the owned writer before releasing SQLite; safe to repeat."""
         if self._closed:
             return
         self.suspend_writers()
@@ -679,50 +586,39 @@ class PracticeCatalog:
             self._closed = True
 
     def suspend_writers(self) -> None:
-        """Drain workers without closing the connection used by read APIs.
+        """Drain the worker without closing the connection used by read APIs.
 
-        The owner must quiesce producers first. Failed writers remain owned
+        The owner must quiesce producers first. A failed writer stays owned
         and SQLite remains open so shutdown can be retried without data loss.
         """
-        failures: list[BaseException] = []
-        for name in ("_event_writer", "_event_index_writer"):
-            writer = getattr(self, name)
-            if writer is None:
-                continue
-            try:
-                if writer.close():
-                    setattr(self, name, None)
-                else:
-                    failures.append(RuntimeError(f"{writer.name} did not drain"))
-            except BaseException as exc:
-                failures.append(exc)
-        if failures:
-            raise RuntimeError(
-                "PracticeCatalog batch writer shutdown failed; SQLite remains open"
-            ) from failures[0]
+        if self._event_writer is not None:
+            if not self._event_writer.close():
+                raise RuntimeError(
+                    "PracticeCatalog batch writer shutdown failed; SQLite remains open"
+                )
+            self._event_writer = None
 
     def resume_writers(self) -> None:
-        """Acquire writers transactionally, including partial-start unwind."""
         if self._read_only:
             raise RuntimeError("PracticeCatalog is read-only")
         if self._closed:
             raise RuntimeError("PracticeCatalog is closed")
-        try:
-            if self._event_writer is None:
-                self._event_writer = self._new_event_writer()
-            if self._event_index_writer is None:
-                self._event_index_writer = self._new_event_index_writer()
-        except BaseException:
-            self.suspend_writers()
-            raise
+        if self._event_writer is None:
+            self._event_writer = _BatchWriter(
+                "events",
+                self._flush_events,
+                batch_size=self._event_batch_size,
+                flush_interval_ms=self._event_flush_ms,
+                max_queue_size=self._event_max_queue,
+                progress=self._watermark_cond,
+            )
 
     def flush(self) -> None:
-        """Flush pending writes, preserving an owner's suspended state."""
+        """Drain pending writes, preserving an owner's suspended state."""
         if self._closed:
             raise RuntimeError("PracticeCatalog is closed")
-        active = self._event_writer is not None or self._event_index_writer is not None
-        self.suspend_writers()
-        if active:
+        if self._event_writer is not None:
+            self.suspend_writers()
             self.resume_writers()
 
     # ------------------------------------------------------------------
@@ -736,7 +632,7 @@ class PracticeCatalog:
         succeeded; for sequences without an index row the watermark must
         still advance so ``flush_until`` does not wait forever.
         """
-        self._on_event_index_watermark(sequence_id)
+        self._advance("event_index", [sequence_id])
 
     def advance_events_watermark(self, sequence_id: int) -> None:
         """Advance the events watermark for sequences that will never queue.
@@ -744,91 +640,147 @@ class PracticeCatalog:
         Called by the recorder when a catalog insert itself failed loudly;
         the gap is reported separately by the flush barrier.
         """
-        self._on_events_watermark(sequence_id)
+        self._advance("events", [sequence_id])
 
     def watermarks(self) -> dict[str, int]:
         """Return current durable-progress watermarks."""
         with self._watermark_cond:
-            return {
-                "events": self._events_watermark,
-                "event_index": self._event_index_watermark,
-            }
+            return self._watermarks.copy()
 
     def flush_until(self, sequence_id: int, timeout_sec: float = 30.0) -> dict[str, Any]:
-        """Wait until both batch writers have persisted up to *sequence_id*.
+        """Wait until both event paths have persisted up to *sequence_id*.
 
         This is the commit-point barrier used before session finalize: it
         returns only when every queued event and event-index record whose
         ``_wm`` sequence is ``<= sequence_id`` has actually been committed to
         SQLite — never merely when the in-memory queue is empty.
         """
-        deadline = time.monotonic() + max(0.0, timeout_sec)
         with self._watermark_cond:
-            while self._events_watermark < sequence_id or self._event_index_watermark < sequence_id:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    break
-                self._watermark_cond.wait(timeout=min(remaining, 0.05))
-            ok = (
-                self._events_watermark >= sequence_id and self._event_index_watermark >= sequence_id
+            writer = self._event_writer
+            self._watermark_cond.wait_for(
+                lambda: (
+                    min(self._watermarks.values()) >= sequence_id
+                    or writer is None
+                    or writer._flush_error is not None
+                ),
+                timeout=max(0.0, timeout_sec),
             )
             return {
-                "ok": ok,
+                "ok": min(self._watermarks.values()) >= sequence_id,
                 "target": sequence_id,
-                "events_watermark": self._events_watermark,
-                "event_index_watermark": self._event_index_watermark,
+                "events_watermark": self._watermarks["events"],
+                "event_index_watermark": self._watermarks["event_index"],
             }
 
     # ------------------------------------------------------------------
     # Legacy compatibility
     # ------------------------------------------------------------------
 
-    def insert_practice(self, record: dict[str, Any]) -> None:
-        cols = ", ".join(record.keys())
-        placeholders = ", ".join("?" for _ in record)
-        values = list(record.values())
-        with self._lock:
+    def _insert(self, table: str, record: dict[str, Any]) -> None:
+        with self._lock, self._conn:
             self._conn.execute(
-                f"INSERT OR REPLACE INTO practices ({cols}) VALUES ({placeholders})",
-                values,
+                f"INSERT OR REPLACE INTO {table} ({', '.join(record)}) "
+                f"VALUES ({', '.join('?' for _ in record)})",
+                tuple(record.values()),
             )
-            self._conn.commit()
 
-    def insert_event(self, record: dict[str, Any]) -> None:
+    def _update(self, table: str, key: str, identity: str, updates: dict[str, Any]) -> bool:
+        if not updates:
+            return False
+        assignments = ", ".join(f"{column} = ?" for column in updates)
+        with self._lock, self._conn:
+            cursor = self._conn.execute(
+                f"UPDATE {table} SET {assignments} WHERE {key} = ?",
+                (*updates.values(), identity),
+            )
+            return cursor.rowcount > 0
+
+    def insert_practice(self, record: dict[str, Any]) -> None:
+        self._insert("practices", record)
+
+    def insert_envelope(
+        self,
+        event: PracticeEventEnvelope,
+        *,
+        sequence: int | None = None,
+        index: dict[str, Any] | None = None,
+    ) -> None:
+        """Use the same event projection for streaming and legacy rotating files."""
+        self.insert_event(
+            {
+                "event_id": event.event_id,
+                "practice_id": event.practice_id,
+                "source": event.source,
+                "event_type": event.event_type,
+                "timestamp_ns": event.timestamp_ns,
+                "timestamp_utc": event.timestamp_utc,
+                "action_id": event.action_id,
+                "task_id": event.task_id,
+                "skill_id": event.skill_id,
+                "payload_ref": json.dumps(event.payload_ref) if event.payload_ref else None,
+                "tags": ",".join(event.tags),
+                "_wm": sequence,
+            },
+            index=index,
+        )
+
+    def insert_event(self, record: dict[str, Any], *, index: dict[str, Any] | None = None) -> None:
+        """Queue a source event and its optional JSONL offset as one unit."""
+        if index is not None:
+            index = self._encode_json_fields(index, ["summary"])
+            for key in ("event_id", "event_type", "timestamp_ns", "_wm"):
+                if key in index and index[key] != record.get(key):
+                    raise ValueError(f"Event index disagrees with source {key}")
+                if key in record:
+                    index[key] = record[key]
+        self._enqueue({"events": dict(record), "event_index": index})
+
+    def insert_event_index(self, record: dict[str, Any]) -> None:
+        """Allow independent index backfill for existing recordings."""
+        self._enqueue({"event_index": self._encode_json_fields(record, ["summary"])})
+
+    def _enqueue(self, item: dict[str, Any]) -> None:
         if self._event_writer is None:
             raise RuntimeError("PracticeCatalog is closed")
-        self._event_writer.put(record)
+        for path, row in item.items():
+            if row is None:
+                continue
+            if not isinstance(row.get("event_id"), str) or not row["event_id"]:
+                raise ValueError(f"{path} requires an event_id")
+            if not row.keys() <= self._FIELDS[path]:
+                raise ValueError(f"Unknown {path} columns: {row.keys() - self._FIELDS[path]}")
+        self._event_writer.put(item)
 
     def _flush_events(self, batch: list[dict[str, Any]]) -> None:
-        if not batch:
-            return
-        clean = [_strip_watermark_key(record) for record in batch]
-        cols = ", ".join(clean[0].keys())
-        placeholders = ", ".join("?" for _ in clean[0])
-        values = [list(record.values()) for record in clean]
-        with self._lock:
-            self._conn.executemany(
-                f"INSERT OR REPLACE INTO events ({cols}) VALUES ({placeholders})",
-                values,
-            )
-            self._conn.commit()
+        progress: dict[str, list[int]] = {}
+        # The connection context rolls back both tables on any failure, including
+        # failures partway through executemany. No other operation can commit a prefix.
+        with self._lock, self._conn:
+            for path, table, columns in (
+                ("events", "events", self._LEGACY_TABLES["events"]),
+                ("event_index", "practice_event_index", self._INDEX_COLUMNS),
+            ):
+                rows = [row for item in batch if (row := item.get(path)) is not None]
+                if not rows:
+                    continue
+                self._conn.executemany(
+                    f"INSERT OR REPLACE INTO {table} ({', '.join(columns)}) "
+                    f"VALUES ({', '.join('?' for _ in columns)})",
+                    (tuple(row.get(column) for column in columns) for row in rows),
+                )
+                progress[path] = [
+                    seq for row in rows if isinstance((seq := row.get("_wm")), int) and seq > 0
+                ]
+        for path, sequences in progress.items():
+            if sequences:
+                self._advance(path, sequences)
 
     def update_practice(
         self,
         practice_id: str,
         updates: dict[str, Any],
     ) -> bool:
-        if not updates:
-            return False
-        set_clause = ", ".join(f"{k} = ?" for k in updates)
-        values = list(updates.values()) + [practice_id]
-        with self._lock:
-            cursor = self._conn.execute(
-                f"UPDATE practices SET {set_clause} WHERE practice_id = ?",
-                values,
-            )
-            self._conn.commit()
-        return cursor.rowcount > 0
+        return self._update("practices", "practice_id", practice_id, updates)
 
     def get_practice(self, practice_id: str) -> dict[str, Any] | None:
         with self._lock:
@@ -857,6 +809,75 @@ class PracticeCatalog:
                 f"SELECT event_id FROM practice_event_index WHERE {column} = ?", (practice[column],)
             )
             return ids, {row[0] for row in index if row[0]}
+
+    def sealed_recording(self, practice_id: str) -> sqlite3.Row | None:
+        """Resolve the closed recording and its commit evidence in one read snapshot."""
+        if not self._read_only:
+            raise RuntimeError("Recording export requires a read-only snapshot")
+        with self._lock:
+            row = self._conn.execute(
+                """
+                SELECT p.practice_id, p.robot_id, p.session_id, p.episode_id, p.end_time,
+                       s.body_id, e.outcome, s.event_count, s.metadata_json,
+                       m.path AS mcap_path,
+                       m.sha256 AS mcap_sha256, m.size_bytes AS mcap_bytes,
+                       f.sha256 AS manifest_sha256, f.path AS manifest_path
+                FROM practices p
+                JOIN practice_sessions s ON s.session_id = p.session_id
+                     AND s.practice_id = p.practice_id AND s.status = 'closed'
+                JOIN practice_episodes e ON e.episode_id = p.episode_id
+                     AND e.session_id = s.session_id AND e.body_id IS s.body_id
+                JOIN practice_artifacts m ON m.artifact_id = p.practice_id || '_events_mcap'
+                     AND m.session_id = p.session_id AND m.episode_id = p.episode_id
+                     AND m.artifact_type = 'events_mcap'
+                JOIN practice_artifacts f ON f.artifact_id = p.practice_id || '_manifest'
+                     AND f.session_id = p.session_id AND f.episode_id = p.episode_id
+                     AND f.artifact_type = 'manifest'
+                WHERE p.practice_id = ? AND p.end_time IS NOT NULL
+                """,
+                (practice_id,),
+            ).fetchone()
+            if row is None:
+                return None
+            count = row["event_count"]
+            metadata = json.loads(row["metadata_json"] or "{}")
+            barrier = metadata.get("flush_barrier") if isinstance(metadata, dict) else None
+            if not (
+                isinstance(barrier, dict)
+                and barrier.get("ok") is True
+                and barrier.get("failed_sequences") == {}
+                and barrier.get("mcap_recording")
+                == {"status": "sealed", "artifact_id": f"{practice_id}_events_mcap"}
+                and type(count) is int
+                and count >= 0
+                and all(
+                    type(barrier.get(key)) is int and barrier[key] == count
+                    for key in (
+                        "target",
+                        "events_watermark",
+                        "event_index_watermark",
+                        "jsonl_watermark",
+                        "mcap_watermark",
+                    )
+                )
+            ):
+                raise ValueError("incomplete recording commit evidence")
+            # Validate the actual row identities without loading an entire session into RAM.
+            matched = self._conn.execute(
+                """SELECT COUNT(*) FROM events e
+                   JOIN practice_event_index i ON i.event_id = e.event_id
+                   WHERE e.practice_id = ? AND i.session_id = ? AND i.episode_id = ?
+                     AND e.event_type = i.event_type AND e.timestamp_ns = i.timestamp_ns
+                     AND i.byte_offset >= 0""",
+                (practice_id, row["session_id"], row["episode_id"]),
+            ).fetchone()[0]
+            indexed = self._conn.execute(
+                "SELECT COUNT(*) FROM practice_event_index WHERE episode_id = ?",
+                (row["episode_id"],),
+            ).fetchone()[0]
+            if count != matched or count != indexed or count != self.count_events(practice_id):
+                raise ValueError("incomplete recording event index")
+            return row
 
     def pending_practices(self) -> list[dict[str, Any]]:
         """Filter recovery work at the recording index, before loading rows."""
@@ -923,19 +944,8 @@ class PracticeCatalog:
     # ------------------------------------------------------------------
 
     def insert_session(self, record: dict[str, Any]) -> None:
-        record = dict(record)
-        if "metadata" in record and not isinstance(record["metadata"], str):
-            record["metadata_json"] = json.dumps(record.pop("metadata"), ensure_ascii=False)
-        elif "metadata_json" in record and not isinstance(record["metadata_json"], str):
-            record["metadata_json"] = json.dumps(record["metadata_json"], ensure_ascii=False)
-        cols = ", ".join(record.keys())
-        placeholders = ", ".join("?" for _ in record)
-        with self._lock:
-            self._conn.execute(
-                f"INSERT OR REPLACE INTO practice_sessions ({cols}) VALUES ({placeholders})",
-                list(record.values()),
-            )
-            self._conn.commit()
+        record = self._encode_json_fields(record, ["metadata"])
+        self._insert("practice_sessions", record)
 
     def get_session(self, session_id: str) -> dict[str, Any] | None:
         with self._lock:
@@ -974,35 +984,17 @@ class PracticeCatalog:
         updates = dict(updates)
         if "metadata" in updates:
             updates["metadata_json"] = json.dumps(updates.pop("metadata"), ensure_ascii=False)
-        if not updates:
-            return False
-        set_clause = ", ".join(f"{k} = ?" for k in updates)
-        values = list(updates.values()) + [session_id]
-        with self._lock:
-            cursor = self._conn.execute(
-                f"UPDATE practice_sessions SET {set_clause} WHERE session_id = ?",
-                values,
-            )
-            self._conn.commit()
-        return cursor.rowcount > 0
+        return self._update("practice_sessions", "session_id", session_id, updates)
 
     # ------------------------------------------------------------------
     # v2: episodes
     # ------------------------------------------------------------------
 
     def insert_episode(self, record: dict[str, Any]) -> None:
-        record = dict(record)
         record = self._encode_json_fields(record, ["failure_labels", "metrics"])
         if "success" in record:
             record["success"] = 1 if record["success"] else 0
-        cols = ", ".join(record.keys())
-        placeholders = ", ".join("?" for _ in record)
-        with self._lock:
-            self._conn.execute(
-                f"INSERT OR REPLACE INTO practice_episodes ({cols}) VALUES ({placeholders})",
-                list(record.values()),
-            )
-            self._conn.commit()
+        self._insert("practice_episodes", record)
 
     def get_episode(self, episode_id: str) -> dict[str, Any] | None:
         with self._lock:
@@ -1051,37 +1043,18 @@ class PracticeCatalog:
         return [self._decode_episode_row(row) for row in rows]
 
     def update_episode(self, episode_id: str, updates: dict[str, Any]) -> bool:
-        updates = dict(updates)
         updates = self._encode_json_fields(updates, ["failure_labels", "metrics"])
         if "success" in updates:
             updates["success"] = 1 if updates["success"] else 0
-        if not updates:
-            return False
-        set_clause = ", ".join(f"{k} = ?" for k in updates)
-        values = list(updates.values()) + [episode_id]
-        with self._lock:
-            cursor = self._conn.execute(
-                f"UPDATE practice_episodes SET {set_clause} WHERE episode_id = ?",
-                values,
-            )
-            self._conn.commit()
-        return cursor.rowcount > 0
+        return self._update("practice_episodes", "episode_id", episode_id, updates)
 
     # ------------------------------------------------------------------
     # v2: artifacts
     # ------------------------------------------------------------------
 
     def insert_artifact_v2(self, record: dict[str, Any]) -> None:
-        record = dict(record)
         record = self._encode_json_fields(record, ["metadata"])
-        cols = ", ".join(record.keys())
-        placeholders = ", ".join("?" for _ in record)
-        with self._lock:
-            self._conn.execute(
-                f"INSERT OR REPLACE INTO practice_artifacts ({cols}) VALUES ({placeholders})",
-                list(record.values()),
-            )
-            self._conn.commit()
+        self._insert("practice_artifacts", record)
 
     def get_artifact_v2(self, artifact_id: str) -> dict[str, Any] | None:
         with self._lock:
@@ -1123,27 +1096,6 @@ class PracticeCatalog:
     # ------------------------------------------------------------------
     # v2: event index
     # ------------------------------------------------------------------
-
-    def insert_event_index(self, record: dict[str, Any]) -> None:
-        record = dict(record)
-        record = self._encode_json_fields(record, ["summary"])
-        if self._event_index_writer is None:
-            raise RuntimeError("PracticeCatalog is closed")
-        self._event_index_writer.put(record)
-
-    def _flush_event_index(self, batch: list[dict[str, Any]]) -> None:
-        if not batch:
-            return
-        clean = [_strip_watermark_key(record) for record in batch]
-        cols = ", ".join(clean[0].keys())
-        placeholders = ", ".join("?" for _ in clean[0])
-        values = [list(record.values()) for record in clean]
-        with self._lock:
-            self._conn.executemany(
-                f"INSERT OR REPLACE INTO practice_event_index ({cols}) VALUES ({placeholders})",
-                values,
-            )
-            self._conn.commit()
 
     def get_event_index(self, event_id: str) -> dict[str, Any] | None:
         with self._lock:
@@ -1191,9 +1143,9 @@ class PracticeCatalog:
         record = dict(record)
         for field_name in fields:
             json_field = f"{field_name}_json"
-            if field_name in record and not isinstance(record[field_name], str):
-                record[json_field] = json.dumps(record.pop(field_name), ensure_ascii=False)
-            elif json_field in record and not isinstance(record[json_field], str):
+            if field_name in record:
+                record[json_field] = record.pop(field_name)
+            if json_field in record and not isinstance(record[json_field], str):
                 record[json_field] = json.dumps(record[json_field], ensure_ascii=False)
         return record
 

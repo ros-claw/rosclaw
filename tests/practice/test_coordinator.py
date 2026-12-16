@@ -101,11 +101,7 @@ def test_coordinator_catalog_indexed():
 
 
 def owned_catalog_workers(catalog):
-    return tuple(
-        writer._thread
-        for writer in (catalog._event_writer, catalog._event_index_writer)
-        if writer is not None
-    )
+    return (catalog._event_writer._thread,) if catalog._event_writer is not None else ()
 
 
 def assert_workers_terminated(workers):
@@ -137,7 +133,7 @@ def test_coordinator_owned_catalog_stop_restart_and_queries(tmp_path):
         for _cycle in range(2):
             coord.initialize()
             workers = owned_catalog_workers(catalog)
-            assert len(workers) == 2
+            assert len(workers) == 1
             assert all(worker.is_alive() for worker in workers)
             assert not any(worker is old for worker in workers for old in generations)
             generations.extend(workers)
@@ -200,7 +196,7 @@ def test_coordinator_stop_before_start_obeys_public_lifecycle(tmp_path):
         coord.stop()
         coord.initialize()
         replacement = owned_catalog_workers(coord.catalog)
-        assert len(replacement) == 2
+        assert len(replacement) == 1
         assert all(worker.is_alive() for worker in replacement)
         assert not any(worker is old for worker in replacement for old in initial)
         coord.stop()
@@ -238,7 +234,7 @@ def test_coordinator_recorder_backend_preserves_separate_ownership(tmp_path):
         assert recorder_catalog is not None
         assert recorder_catalog is not catalog
         recorder_workers = owned_catalog_workers(recorder_catalog)
-        assert len(recorder_workers) == 2
+        assert len(recorder_workers) == 1
         assert all(worker.is_alive() for worker in recorder_workers)
         assert all(worker.is_alive() for worker in workers)
         coord.stop()
@@ -251,7 +247,7 @@ def test_coordinator_recorder_backend_preserves_separate_ownership(tmp_path):
         coord.stop()
         coord.initialize()
         replacement = owned_catalog_workers(catalog)
-        assert len(replacement) == 2
+        assert len(replacement) == 1
         assert not any(worker is old for worker in replacement for old in workers)
         coord.start()
         coord.tick()
@@ -297,7 +293,7 @@ def test_coordinator_constructor_failure_closes_acquired_catalog(tmp_path):
         return result
 
     def fail_bus(*args, **kwargs):
-        assert len(workers) == 2
+        assert len(workers) == 1
         assert all(worker.is_alive() for worker in workers)
         raise OSError("bus assembly injected")
 
@@ -309,7 +305,7 @@ def test_coordinator_constructor_failure_closes_acquired_catalog(tmp_path):
     ):
         PracticeCoordinator(ownership_config(tmp_path))
     assert len(connections) == 1
-    assert len(workers) == 2
+    assert len(workers) == 1
     assert_workers_terminated(workers)
     with pytest.raises(sqlite3.ProgrammingError, match="closed"):
         connections[0].execute("SELECT 1")
@@ -374,7 +370,7 @@ def test_coordinator_initialize_failure_retires_workers_and_can_retry(tmp_path):
         coord.stop()  # ERROR is also a no-op in the existing LifecycleMixin.
         coord.initialize()
         replacement = owned_catalog_workers(coord.catalog)
-        assert len(replacement) == 2
+        assert len(replacement) == 1
         assert all(worker.is_alive() for worker in replacement)
         coord.stop()
         assert_workers_terminated(replacement)
@@ -426,7 +422,7 @@ def test_coordinator_public_stop_can_retry_after_poll_timeout(tmp_path, monkeypa
         assert coord.catalog.count_events(session.practice_id) == coord.summary.event_count
         coord.initialize()
         replacements = owned_catalog_workers(coord.catalog)
-        assert len(replacements) == 2
+        assert len(replacements) == 1
         assert all(worker not in workers and worker.is_alive() for worker in replacements)
         coord.start()
         coord.tick()

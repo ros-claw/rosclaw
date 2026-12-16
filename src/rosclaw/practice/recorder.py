@@ -14,7 +14,6 @@ that EventBus.
 
 from __future__ import annotations
 
-import json
 import logging
 import threading
 import time
@@ -435,6 +434,14 @@ class PracticeRecorder(RuntimeConsumer):
         # not be blocked) but is logged CRITICAL so ``db reconcile`` and the
         # operator see the discrepancy.
         barrier = self.flush_barrier(event_count)
+        writer, self._writer = self._writer, None
+        if writer is not None:
+            try:
+                writer.close()
+            except OSError as exc:
+                logger.error("Failed to commit JSONL recording: %s", exc)
+                barrier["ok"] = False
+                barrier["jsonl_close_failed"] = True
         mcap_recording = self._seal_mcap(barrier, event_count)
         barrier["mcap_recording"] = mcap_recording
         if mcap_recording["status"] not in {"disabled", "sealed"}:
@@ -475,10 +482,6 @@ class PracticeRecorder(RuntimeConsumer):
         self._write_v2_episode_summary(
             outcome, reward, duration_ms, event_count, failure_labels, ended_at
         )
-
-        if self._writer is not None:
-            self._writer.close()
-            self._writer = None
 
         sources = self._session.metadata.get("sources", {}) if self._session.metadata else {}
         seekdb_enabled = (
@@ -525,7 +528,7 @@ class PracticeRecorder(RuntimeConsumer):
         except Exception as exc:
             logger.error("Failed to close MCAP writer: %s", exc)
             return {"status": "close_failed"}
-        if barrier["mcap_watermark"] < event_count or "mcap" in barrier["failed_sequences"]:
+        if not barrier["ok"] or barrier["mcap_watermark"] < event_count:
             return {"status": "incomplete"}
 
         assert self._session is not None and self._catalog is not None
@@ -536,7 +539,9 @@ class PracticeRecorder(RuntimeConsumer):
                 {
                     "artifact_id": artifact_id,
                     "session_id": self._session.session_id or practice_id,
-                    "episode_id": self._session.episode_id or self._session.session_id or practice_id,
+                    "episode_id": self._session.episode_id
+                    or self._session.session_id
+                    or practice_id,
                     "artifact_type": "events_mcap",
                     "path": str(path),
                     "sha256": ArtifactStore._compute_sha256(path),
@@ -567,14 +572,30 @@ class PracticeRecorder(RuntimeConsumer):
         session_id = self._session.session_id or practice_id
         episode_id = self._session.episode_id or session_id
         entries = [
-            (f"{practice_id}_events_jsonl", "events_jsonl",
-             self.layout.events_jsonl_path(practice_id), "jsonl.event.stream"),
-            (f"{practice_id}_timeline_jsonl", "timeline_jsonl",
-             self.layout.timeline_jsonl_path(practice_id), "jsonl.timeline"),
-            (f"{practice_id}_episode_json", "episode_json",
-             self.layout.episode_json_path(practice_id), "json.episode_summary"),
-            (f"{practice_id}_manifest", "manifest",
-             self.layout.manifest_path(practice_id), "yaml.snapshot"),
+            (
+                f"{practice_id}_events_jsonl",
+                "events_jsonl",
+                self.layout.events_jsonl_path(practice_id),
+                "jsonl.event.stream",
+            ),
+            (
+                f"{practice_id}_timeline_jsonl",
+                "timeline_jsonl",
+                self.layout.timeline_jsonl_path(practice_id),
+                "jsonl.timeline",
+            ),
+            (
+                f"{practice_id}_episode_json",
+                "episode_json",
+                self.layout.episode_json_path(practice_id),
+                "json.episode_summary",
+            ),
+            (
+                f"{practice_id}_manifest",
+                "manifest",
+                self.layout.manifest_path(practice_id),
+                "yaml.snapshot",
+            ),
         ]
         for artifact_id, artifact_type, path, schema_name in entries:
             try:
@@ -592,8 +613,7 @@ class PracticeRecorder(RuntimeConsumer):
                         "size_bytes": stat.st_size,
                         "schema_name": schema_name,
                         "created_at": _utc_now_iso(),
-                        "metadata": {"practice_id": practice_id,
-                                     "artifact_type": artifact_type},
+                        "metadata": {"practice_id": practice_id, "artifact_type": artifact_type},
                     }
                 )
             except Exception as exc:  # noqa: BLE001
@@ -740,11 +760,12 @@ class PracticeRecorder(RuntimeConsumer):
             if envelope.event_type not in {"runtime.start", "runtime.stop"}:
                 self._source_event_count += 1
 
+        record = None
         byte_offset: int | None = None
         if self._writer is not None:
             try:
-                byte_offset = self._writer.bytes_written
-                self._writer.write(envelope.model_dump(mode="json"))
+                record = envelope.model_dump(mode="json")
+                byte_offset = self._writer.write(record)
                 self._advance_path_watermark("jsonl", sequence_id)
             except Exception as e:
                 logger.error("Failed to write event to JSONL: %s", e)
@@ -755,7 +776,8 @@ class PracticeRecorder(RuntimeConsumer):
 
         if self._mcap_writer is not None:
             try:
-                self._mcap_writer.write(envelope.model_dump(mode="json"))
+                if not self._mcap_writer.write(record or envelope.model_dump(mode="json")):
+                    raise ValueError("MCAP writer dropped a recording event")
                 self._advance_path_watermark("mcap", sequence_id)
             except Exception as e:
                 logger.error("Failed to write event to MCAP: %s", e)
@@ -765,70 +787,33 @@ class PracticeRecorder(RuntimeConsumer):
 
         if self._catalog is not None:
             try:
-                self._catalog.insert_event(
-                    {
-                        "event_id": envelope.event_id,
-                        "practice_id": envelope.practice_id,
-                        "source": envelope.source,
-                        "event_type": envelope.event_type,
-                        "timestamp_ns": envelope.timestamp_ns,
-                        "timestamp_utc": envelope.timestamp_utc,
-                        "action_id": envelope.action_id,
-                        "task_id": envelope.task_id,
-                        "skill_id": envelope.skill_id,
-                        "payload_ref": json.dumps(envelope.payload_ref)
-                        if envelope.payload_ref
-                        else None,
-                        "tags": ",".join(envelope.tags),
-                        "_wm": sequence_id,
+                index = None
+                if byte_offset is not None:
+                    index = {
+                        "session_id": envelope.session_id,
+                        "episode_id": envelope.episode_id,
+                        "artifact_id": str(self.layout.events_jsonl_path(envelope.practice_id)),
+                        "byte_offset": byte_offset,
+                        "summary": {
+                            "source": envelope.source,
+                            "robot_id": envelope.robot_id,
+                            "body_id": envelope.body_id,
+                            "task_id": envelope.task_id,
+                            "skill_id": envelope.skill_id,
+                        },
                     }
-                )
+                self._catalog.insert_envelope(envelope, sequence=sequence_id, index=index)
             except Exception as e:
-                logger.error("Failed to insert event into catalog: %s", e)
+                logger.error("Failed to queue recording event and offset: %s", e)
                 with self._lock:
                     self._failed_persist_sequences["catalog_events"].add(sequence_id)
-                try:
-                    self._catalog.advance_events_watermark(sequence_id)
-                except Exception:  # noqa: BLE001
-                    logger.debug("Failed to advance events watermark after insert failure")
-
-            if byte_offset is not None:
-                try:
-                    self._catalog.insert_event_index(
-                        {
-                            "event_id": envelope.event_id,
-                            "session_id": envelope.session_id,
-                            "episode_id": envelope.episode_id,
-                            "timestamp_ns": envelope.timestamp_ns,
-                            "event_type": envelope.event_type,
-                            "artifact_id": str(self.layout.events_jsonl_path(envelope.practice_id)),
-                            "byte_offset": byte_offset,
-                            "summary": {
-                                "source": envelope.source,
-                                "robot_id": envelope.robot_id,
-                                "body_id": envelope.body_id,
-                                "task_id": envelope.task_id,
-                                "skill_id": envelope.skill_id,
-                            },
-                            "_wm": sequence_id,
-                        }
-                    )
-                except Exception as e:
-                    logger.error("Failed to insert event index into catalog: %s", e)
-                    with self._lock:
+                    if byte_offset is not None:
                         self._failed_persist_sequences["catalog_event_index"].add(sequence_id)
-                    try:
-                        self._catalog.advance_event_index_watermark(sequence_id)
-                    except Exception:  # noqa: BLE001
-                        logger.debug("Failed to advance index watermark after insert failure")
+                self._catalog.advance_events_watermark(sequence_id)
+                self._catalog.advance_event_index_watermark(sequence_id)
             else:
-                # No index row will be queued for this sequence (e.g. JSONL
-                # write failed); advance the index watermark so flush_until
-                # does not wait for a record that will never arrive.
-                try:
+                if byte_offset is None:
                     self._catalog.advance_event_index_watermark(sequence_id)
-                except Exception as e:
-                    logger.error("Failed to advance event-index watermark: %s", e)
 
         if self._publish_to_event_bus and self._legacy_event_bus is not None:
             try:
@@ -906,7 +891,7 @@ class PracticeRecorder(RuntimeConsumer):
         """Wait until every produced event up to *sequence_id* is persisted.
 
         "Persisted" means actually committed on each storage path — JSONL
-        (synchronous), MCAP (synchronous), and the catalog batch writers —
+        (synchronous), MCAP (synchronous), and the catalog batch writer —
         never merely dequeued from an in-memory queue.  Returns a
         machine-readable barrier report.
         """

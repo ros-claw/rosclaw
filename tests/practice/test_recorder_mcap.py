@@ -161,7 +161,9 @@ def test_recorder_skips_mcap_when_disabled():
         assert manifest["mcap_recording"] == {"status": "disabled"}
 
 
-@pytest.mark.parametrize("failure", ["writer_unavailable", "incomplete", "close_failed", "index_failed"])
+@pytest.mark.parametrize(
+    "failure", ["writer_unavailable", "incomplete", "close_failed", "index_failed"]
+)
 def test_recorder_does_not_seal_failed_mcap(tmp_path, monkeypatch, failure):
     def failed(*_args, **_kwargs):
         raise OSError("recording error")
@@ -195,9 +197,13 @@ def test_recorder_does_not_seal_failed_mcap(tmp_path, monkeypatch, failure):
     recorder.initialize()
     recorder.start()
     try:
-        bus.publish(RuntimeEvent(type="practice.start", source="test", payload={"practice_id": "p"}))
+        bus.publish(
+            RuntimeEvent(type="practice.start", source="test", payload={"practice_id": "p"})
+        )
         bus.publish(RuntimeEvent(type="agent.action", source="agent"))
-        bus.publish(RuntimeEvent(type="practice.stop", source="test", payload={"outcome": "SUCCESS"}))
+        bus.publish(
+            RuntimeEvent(type="practice.stop", source="test", payload={"outcome": "SUCCESS"})
+        )
         assert recorder.summary.mcap_path is None
         assert recorder.summary.outcome == "SUCCESS"
         assert not recorder.last_flush_barrier["ok"]
@@ -256,3 +262,44 @@ def test_recorder_mcap_matches_jsonl_event_count():
         jsonl_count = len(jsonl_path.read_text(encoding="utf-8").strip().splitlines())
         mcap_count = _read_message_count(mcap_path)
         assert jsonl_count == mcap_count == 5
+
+
+@pytest.mark.parametrize("failed_path", ["closed_mcap", "jsonl_fsync", "serialization"])
+def test_recorder_does_not_publish_when_file_commit_failed(tmp_path, monkeypatch, failed_path):
+    recorder = PracticeRecorder(
+        RuntimeBus(), data_root=tmp_path, config=RecorderConfig(mcap_enabled=True)
+    )
+    recorder.initialize()
+    recorder.start()
+    try:
+        recorder.on_event(
+            RuntimeEvent(type="practice.start", source="test", payload={"practice_id": "p"})
+        )
+        if failed_path == "closed_mcap":
+            recorder._mcap_writer.close()
+        elif failed_path == "jsonl_fsync":
+
+            def failed():
+                raise OSError("JSONL flush failed")
+
+            monkeypatch.setattr(recorder._writer, "flush", failed)
+        payload = {"frame": object()} if failed_path == "serialization" else {}
+        recorder.on_event(RuntimeEvent(type="observation", source="runtime", payload=payload))
+        recorder.on_event(RuntimeEvent(type="practice.stop", source="test"))
+        assert not recorder.last_flush_barrier["ok"]
+        assert recorder.summary.mcap_path is None
+        manifest = PracticeLayout(tmp_path).read_manifest("p")
+        assert manifest["mcap_recording"]["status"] == "incomplete"
+    finally:
+        recorder.stop()
+
+
+def test_writer_preserves_zero_log_time(tmp_path):
+    from mcap.reader import make_reader
+
+    path = tmp_path / "epoch.mcap"
+    with McapWriter(path) as writer:
+        assert writer.write({"practice_id": "p", "event_type": "test", "timestamp_ns": 0})
+    with path.open("rb") as source:
+        _, _, message = next(make_reader(source).iter_messages())
+        assert message.log_time == message.publish_time == json.loads(message.data)["timestamp_ns"]

@@ -68,3 +68,21 @@ def test_write_atomic():
         writer.close()
         lines = path.read_text(encoding="utf-8").strip().splitlines()
         assert json.loads(lines[0])["meta"] is True
+
+
+def test_offsets_follow_the_actual_utf8_append(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+
+    path = tmp_path / "events.jsonl"
+    path.write_bytes(b"{}\n")
+    records = [{"frame": f"雷达-{i}"} for i in range(100)]
+    writer = JsonlWriter(path)
+    try:
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            offsets = list(pool.map(writer.write, records))
+    finally:
+        writer.close()
+    with path.open("rb") as raw:
+        for offset, expected in zip(offsets, records, strict=True):
+            raw.seek(offset)
+            assert json.loads(raw.readline()) == expected

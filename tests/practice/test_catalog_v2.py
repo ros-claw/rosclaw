@@ -31,6 +31,7 @@ def test_v2_tables_are_created(catalog: PracticeCatalog):
     assert "practice_episodes" in tables
     assert "practice_artifacts" in tables
     assert "practice_event_index" in tables
+    assert tables.isdisjoint({"failures", "artifacts"})
     # Legacy tables still exist
     assert "practices" in tables
     assert "events" in tables
@@ -137,11 +138,17 @@ def test_migration_preserves_existing_data(tmp_path: Path):
     conn = sqlite3.connect(db_path)
     conn.execute("CREATE TABLE practices (practice_id TEXT PRIMARY KEY, robot_id TEXT)")
     conn.execute("INSERT INTO practices VALUES ('prac_old', 'r1')")
+    conn.execute("CREATE TABLE failures (description TEXT)")
+    conn.execute("INSERT INTO failures VALUES ('preserve archived failure')")
     conn.commit()
     conn.close()
 
     catalog = PracticeCatalog(db_path, event_batch_size=1)
     try:
+        assert (
+            catalog._conn.execute("SELECT description FROM failures").fetchone()[0]
+            == "preserve archived failure"
+        )
         row = catalog.get_practice("prac_old")
         assert row["robot_id"] == "r1"
         assert catalog.get_session("nonexistent") is None

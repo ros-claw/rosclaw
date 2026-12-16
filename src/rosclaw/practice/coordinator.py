@@ -622,21 +622,7 @@ class PracticeCoordinator(LifecycleMixin):
 
             # Local catalog
             try:
-                self.catalog.insert_event(
-                    {
-                        "event_id": event.event_id,
-                        "practice_id": event.practice_id,
-                        "source": event.source,
-                        "event_type": event.event_type,
-                        "timestamp_ns": event.timestamp_ns,
-                        "timestamp_utc": event.timestamp_utc,
-                        "action_id": event.action_id,
-                        "task_id": event.task_id,
-                        "skill_id": event.skill_id,
-                        "payload_ref": json.dumps(event.payload_ref) if event.payload_ref else None,
-                        "tags": ",".join(event.tags),
-                    }
-                )
+                self.catalog.insert_envelope(event)
             except Exception as e:
                 logger.error("Failed to insert event into catalog: %s", e)
 

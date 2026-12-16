@@ -87,7 +87,7 @@ ROSClaw 让具身 Agent 不仅能够行动，还能够把每一次物理行动�
 | Evolution | 自进化编排 | 应该尝试改变什么 |
 | Darwin | 评估压力 | 改变究竟好不好 |
 | Learning | 模型/权重更新 | 真正训练 |
-| Structured Store | 结构化事实来源 | SeekDB SQL，SQLite 仅供显式测试和旧库迁移 |
+| Structured Store | 结构化事实来源 | SeekDB SQL。SQLite 用于本地恢复账本、待投递队列、录制目录、旧库迁移和测试 |
 | Retrieval Store | 检索投影（可重建） | SeekDB Native |
 | rosclawd | 物理执行与授权边界 | 唯一权威，永不等数据库 |
 

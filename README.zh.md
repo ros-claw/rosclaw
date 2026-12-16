@@ -536,6 +536,10 @@ JSON 输出中的 `committed` 表示数据库已确认提交，`replayed` 表示
 动作恢复账本、有界待投递队列和 Practice 录制目录仍使用本地 SQLite 事务，
 以便断库时继续工作。`rosclaw practice list` 只读查看本地录制，
 `rosclaw practice query episodes` 查询已经写入 SeekDB 的记录。
+录制事件和 JSONL 偏移量在同一个本地事务中提交。
+[录制导入](INSTALL.md)要求写入成功，且事件与索引逐条对应。缺少提交证据的
+旧录制请保留作离线核查。SeekDB 断连时，记忆查询不会切换到本地目录。
+
 升级后请运行 `rosclaw hub sync` 重建仓库清单，搜索按字面词匹配。
 本体检查直接读取安装目录中的资产。
 

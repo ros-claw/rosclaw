@@ -155,7 +155,7 @@ def test_catalog_suspended_queries_durability_and_resume(tmp_path):
     import sqlite3
 
     cat = PracticeCatalog(tmp_path / "owned.sqlite", event_flush_ms=300_000)
-    original = (cat._event_writer._thread, cat._event_index_writer._thread)
+    original = (cat._event_writer._thread,)
     try:
         assert all(worker.is_alive() for worker in original)
         event = dict(_event_record(1), _wm=1)
@@ -167,19 +167,17 @@ def test_catalog_suspended_queries_durability_and_resume(tmp_path):
             worker.join(timeout=1.0)
             assert not worker.is_alive()
         assert cat._event_writer is None
-        assert cat._event_index_writer is None
         assert cat.count_events("p1") == 1
         assert cat.get_event_index("e0001")["summary_json"]["seq"] == 1
         assert cat.flush_until(1, timeout_sec=0.1)["ok"]
         cat.flush()
         cat.suspend_writers()
         assert cat._event_writer is None
-        assert cat._event_index_writer is None
         with sqlite3.connect(str(cat._db_path)) as reader:
             assert reader.execute("SELECT COUNT(*) FROM events").fetchone()[0] == 1
             assert reader.execute("SELECT COUNT(*) FROM practice_event_index").fetchone()[0] == 1
         cat.resume_writers()
-        replacement = (cat._event_writer._thread, cat._event_index_writer._thread)
+        replacement = (cat._event_writer._thread,)
         assert all(worker.is_alive() for worker in replacement)
         assert not any(worker is old for worker in replacement for old in original)
         cat.insert_event(dict(_event_record(2), _wm=2))
@@ -198,7 +196,7 @@ def test_catalog_suspended_queries_durability_and_resume(tmp_path):
         cat.close()
 
 
-def test_catalog_second_worker_start_failure_unwinds_real_resources(tmp_path):
+def test_catalog_worker_start_failure_unwinds_real_resources(tmp_path):
     import sqlite3
     from unittest.mock import patch
 
@@ -215,27 +213,155 @@ def test_catalog_second_worker_start_failure_unwinds_real_resources(tmp_path):
         return connection
 
     def start(worker):
-        if worker.name == "catalog-batch-event_index":
-            assert len(started) == 1
-            assert started[0].is_alive()
-            raise OSError("second worker startup injected")
-        result = real_start(worker)
         if worker.name == "catalog-batch-events":
             started.append(worker)
-        return result
+            raise OSError("worker startup injected")
+        return real_start(worker)
 
     with (
         patch.object(module.sqlite3, "connect", side_effect=connect),
         patch.object(threading.Thread, "start", new=start),
-        pytest.raises(OSError, match="second worker startup injected"),
+        pytest.raises(OSError, match="worker startup injected"),
     ):
         PracticeCatalog(tmp_path / "partial.sqlite")
     assert len(started) == 1
     assert len(connections) == 1
-    started[0].join(timeout=1.0)
     assert not started[0].is_alive()
     with pytest.raises(sqlite3.ProgrammingError, match="closed"):
         connections[0].execute("SELECT 1")
     # A new real connection can still read the initialized schema.
     with real_connect(str(tmp_path / "partial.sqlite")) as reader:
         assert reader.execute("SELECT COUNT(*) FROM events").fetchone()[0] == 0
+
+
+def test_catalog_mixed_columns_keep_event_identity(tmp_path):
+    with PracticeCatalog(tmp_path / "catalog.sqlite", event_flush_ms=60_000) as cat:
+        cat.insert_event({"event_id": "one", "practice_id": "p"})
+        cat.insert_event({"practice_id": "p", "event_id": "two", "tags": "extra"})
+        cat.insert_event_index({"session_id": "s", "event_id": "one"})
+        cat.insert_event_index({"event_id": "two", "session_id": "s"})
+        cat.flush()
+        assert cat.count_events("p") == 2
+        assert {row["event_id"] for row in cat.list_event_index(session_id="s")} == {"one", "two"}
+
+
+def test_catalog_rollback_includes_event_when_index_rejected(tmp_path):
+    import sqlite3
+
+    with PracticeCatalog(tmp_path / "catalog.sqlite", event_batch_size=1) as cat:
+        cat._conn.execute(
+            "CREATE TRIGGER reject_index BEFORE INSERT ON practice_event_index "
+            "BEGIN SELECT RAISE(ABORT, 'index rejected'); END"
+        )
+        event = dict(_event_record(1), _wm=1)
+        index = _index_record(1)
+        with pytest.raises(sqlite3.IntegrityError, match="index rejected"):
+            cat.insert_event(event, index=index)
+        assert not cat._conn.in_transaction
+        cat.insert_practice({"practice_id": "p1"})
+        assert cat.count_events("p1") == 0
+        assert cat.get_event_index("e0001") is None
+        assert cat.watermarks() == {"events": 0, "event_index": 0}
+        cat._conn.execute("DROP TRIGGER reject_index")
+        cat.insert_event(event, index=index)
+        assert cat.flush_until(1, timeout_sec=0)["ok"]
+        assert cat.count_events("p1") == 1
+        assert cat.get_event_index("e0001")["session_id"] == "s1"
+
+
+def test_close_retry_retains_work_queued_after_failed_batch():
+    persisted = []
+    failed = threading.Event()
+    release = threading.Event()
+    recovered = threading.Event()
+
+    def write(batch):
+        if not recovered.is_set():
+            failed.set()
+            assert release.wait(timeout=3)
+            raise ValueError("cannot commit")
+        persisted.extend(row["_wm"] for row in batch)
+
+    writer = _BatchWriter("retry", write, batch_size=2, flush_interval_ms=60_000)
+    writer.put({"_wm": 1})
+    writer.put({"_wm": 2})
+    assert failed.wait(timeout=2)
+    writer.put({"_wm": 3})
+    release.set()
+    writer._thread.join(timeout=2)
+    assert not writer._thread.is_alive()
+    assert not writer.close()
+    recovered.set()
+    assert writer.close()
+    assert persisted == [1, 2, 3]
+
+
+def test_catalog_refuses_ambiguous_rows_before_queuing(tmp_path):
+    with PracticeCatalog(tmp_path / "catalog.sqlite") as cat:
+        with pytest.raises(ValueError, match="event_id"):
+            cat.insert_event({"practice_id": "p"})
+        with pytest.raises(ValueError, match="event_id"):
+            cat.insert_event(_event_record(1), index=_index_record(2))
+        with pytest.raises(ValueError, match="columns"):
+            cat.insert_event_index(dict(_index_record(1), byte_offest=2))
+        cat.flush()
+        assert not cat.count_events("p")
+        assert not cat.list_event_index(session_id="s1")
+
+
+def test_worker_failure_wakes_pending_barrier_and_preserves_the_batch(tmp_path):
+    with PracticeCatalog(tmp_path / "catalog.sqlite", event_batch_size=2) as cat:
+        cat._conn.execute(
+            "CREATE TRIGGER fail BEFORE INSERT ON practice_event_index "
+            "BEGIN SELECT RAISE(ABORT, 'unavailable'); END"
+        )
+        for i in (1, 2):
+            cat.insert_event(dict(_event_record(i), _wm=i), index=_index_record(i))
+        started = time.monotonic()
+        try:
+            result = cat.flush_until(2, timeout_sec=4)
+            assert not result["ok"] and time.monotonic() - started < 3
+            assert cat.watermarks() == {"events": 0, "event_index": 0}
+            assert cat.count_events("p1") == 0
+        finally:
+            cat._conn.execute("DROP TRIGGER fail")
+        cat.flush()
+        assert cat.flush_until(2, timeout_sec=0)["ok"]
+        assert cat.count_events("p1") == 2
+
+
+def test_overflow_cannot_advance_past_a_pending_batch(tmp_path):
+    entered, release = threading.Event(), threading.Event()
+    with PracticeCatalog(tmp_path / "catalog.sqlite", event_batch_size=2, event_max_queue=1) as cat:
+        writer = cat._event_writer
+        original = writer._flush_fn
+
+        def pause(batch):
+            if len(batch) == 2:
+                entered.set()
+                assert release.wait(5)
+            original(batch)
+
+        writer._flush_fn = pause
+
+        def emit(seq):
+            cat.insert_event(dict(_event_record(seq), _wm=seq), index=_index_record(seq))
+
+        try:
+            emit(1)
+            # The worker must have dequeued event 1 before event 2 can join its batch.
+            deadline = time.monotonic() + 2
+            while not writer._queue.empty() and time.monotonic() < deadline:
+                time.sleep(0.001)
+            emit(2)
+            assert entered.wait(2)
+            emit(3)
+            emit(4)
+            assert writer._overflow_fallbacks == 1
+            assert cat.count_events("p1") == 1
+            assert not cat.flush_until(1, timeout_sec=0)["ok"]
+        finally:
+            release.set()
+        cat.flush()
+        assert cat.flush_until(4, timeout_sec=0)["ok"]
+        assert cat.count_events("p1") == 4

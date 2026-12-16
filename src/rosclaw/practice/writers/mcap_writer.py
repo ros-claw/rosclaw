@@ -125,27 +125,29 @@ class McapWriter:
         )
         return self._channel_id
 
-    def write(self, record: dict[str, Any]) -> None:
-        """Serialize *record* to JSON and append to the MCAP file."""
+    def write(self, record: dict[str, Any]) -> bool:
+        """Report whether the writer accepted the record. Durability requires close()."""
         if not isinstance(record, dict):
             logger.error(
                 "McapWriter.write expected a dict, got %s; dropping record",
                 type(record).__name__,
             )
-            return
+            return False
         try:
             data = json.dumps(record, ensure_ascii=False, default=str).encode("utf-8")
         except (TypeError, ValueError) as e:
             logger.error("Failed to serialize MCAP record: %s", e)
-            return
+            return False
 
         with self._lock:
             if not self._started:
                 logger.warning("McapWriter is closed; dropping record")
-                return
+                return False
             channel_id = self._ensure_channel()
             self._sequence += 1
-            timestamp_ns = record.get("timestamp_ns") or time.time_ns()
+            timestamp_ns = record.get("timestamp_ns")
+            if timestamp_ns is None:
+                timestamp_ns = time.time_ns()
             self._writer.add_message(
                 channel_id=channel_id,
                 log_time=timestamp_ns,
@@ -153,6 +155,7 @@ class McapWriter:
                 data=data,
                 sequence=self._sequence,
             )
+            return True
 
     def flush(self) -> None:
         """MCAP Writer commits on finish; this is a no-op for API symmetry."""
