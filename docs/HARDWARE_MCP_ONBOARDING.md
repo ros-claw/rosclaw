@@ -42,18 +42,25 @@ rosclaw mcp list --offline --json
 ```bash
 rosclaw mcp health unitree-g1
 rosclaw mcp health unitree-g1 --json
-rosclaw mcp health unitree-g1 --full   # includes hardware/safety checks
+rosclaw mcp health unitree-g1 --full   # handshake and explicit device check results
 rosclaw mcp health                     # check every installed server
 ```
 
-Check categories:
+Manifest checks include the following categories.
 
 - `install` — manifest integrity, runtime config, runner executable, server dir
 - `protocol` — transport command resolvable, optional `--full` MCP handshake
 - `binding` — e-URDF profile installed and `body.yaml` binding key present
 - `permissions` — required permissions granted, forbidden permissions not granted
 - `agent` — managed server present in project `.mcp.json`
-- `hardware` / `safety` — only with `--full`
+- `hardware` / `safety` — listed under `skipped` by default. With `--full` the
+  generic runner reports unsupported device probes as unsuccessful.
+
+A failed required check returns `failed` and exit code 1. Skipped checks,
+missing declarations and unsuccessful optional checks return `degraded` and
+exit code 0 when no required check failed. Git and local-path installations
+report `scope=protocol` for handshake and tool discovery only. Health reports
+cannot establish device readiness or physical stop.
 
 ## State files
 

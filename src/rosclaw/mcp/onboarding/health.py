@@ -81,12 +81,13 @@ class HealthReport:
             "total": total,
             "passed": passed,
             "failed": failed,
+            "skipped": list(self.skipped),
         }
 
     def _calculate_overall(self, checks: list[HealthResult]) -> str:
         if any(not c.passed and c.required for c in checks):
             return "failed"
-        if any(not c.passed for c in checks):
+        if self.skipped or not checks or any(not c.passed for c in checks):
             return "degraded"
         return "ok"
 
@@ -241,12 +242,12 @@ class HealthRunner:
                 HealthResult(
                     check_id="manifest_health",
                     category="install",
-                    passed=True,
+                    passed=False,
                     required=False,
                     message="No health checks declared",
                 )
             )
-            report.overall = "ok"
+            report.overall = report._calculate_overall(report.checks)
             return report
 
         for check in health.checks:
@@ -286,7 +287,7 @@ class HealthRunner:
             elif check.category == "agent":
                 passed, message = self._check_agent(check, manifest)
             elif check.category in {"hardware", "safety"}:
-                passed, message = self._check_hardware(check, manifest, full=full)
+                passed, message = False, f"Unsupported {check.category} check: no device probe"
             else:
                 passed, message = False, f"Unknown check category: {check.category}"
         except Exception as exc:  # noqa: BLE001
@@ -319,7 +320,7 @@ class HealthRunner:
             if record.server_dir and not Path(record.server_dir).exists():
                 return False, f"server directory missing: {record.server_dir}"
             return True, "install integrity OK"
-        return True, f"check '{check.id}' not specialized"
+        return False, f"Unsupported install check: {check.id}"
 
     def _check_protocol(
         self,
@@ -407,14 +408,15 @@ class HealthRunner:
         if permissions is None:
             return True, "no permissions declared"
         state = self.permission_store.get(manifest.server_name)
+        denied = [decl.id for decl in permissions.required if decl.id in state.denied]
+        if denied:
+            return False, f"required permissions denied: {', '.join(denied)}"
         missing_required = [
-            decl.id
-            for decl in permissions.required
-            if decl.id not in state.granted and decl.id not in state.denied
+            decl.id for decl in permissions.required if decl.id not in state.granted
         ]
         forbidden_granted = [
             decl.id
-            for decl in permissions.required
+            for decl in (*permissions.required, *permissions.optional)
             if decl.level == "forbidden_by_default" and decl.id in state.granted
         ]
         if forbidden_granted:
@@ -433,14 +435,3 @@ class HealthRunner:
         if claude_server_name in managed:
             return True, "managed server present in .mcp.json"
         return False, "managed server not found in .mcp.json"
-
-    def _check_hardware(
-        self,
-        check: HealthCheck,
-        manifest: McpManifest,
-        full: bool,
-    ) -> tuple[bool, str]:
-        if not full:
-            return True, "skipped (use --full to run hardware checks)"
-        # P1 placeholder: real hardware checks require device-specific logic.
-        return True, "hardware check skipped (P1 placeholder)"

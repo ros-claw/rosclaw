@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import argparse
+import json
 import sys
 from pathlib import Path
 from typing import Any
@@ -146,11 +148,139 @@ def test_agent_check_passes_when_managed(
     unitree_manifest: McpManifest,
     managed_mcp_json: Path,
 ) -> None:
-    report = health_runner.check(unitree_manifest.server_name)
-    agent = next((c for c in report.checks if c.category == "agent"), None)
-    if agent is None:
-        pytest.skip("manifest has no agent health check")
-    assert agent.passed
+    assert managed_mcp_json.exists()
+    unitree_manifest.health.checks = [HealthCheck(id="managed", category="agent")]
+    report = health_runner.check(unitree_manifest.server_name, manifest=unitree_manifest)
+    assert report.checks[0].passed
+    managed_mcp_json.unlink()
+    report = health_runner.check(unitree_manifest.server_name, manifest=unitree_manifest)
+    assert not report.checks[0].passed
+
+
+@pytest.mark.parametrize("category", ["hardware", "safety"])
+@pytest.mark.parametrize("required", [True, False])
+def test_device_checks_never_report_success_without_a_probe(
+    health_runner: HealthRunner, unitree_manifest: McpManifest, category: str, required: bool
+) -> None:
+    unitree_manifest.health.checks = [HealthCheck("device", category, required)]
+    quick = health_runner.check(unitree_manifest.server_name, manifest=unitree_manifest)
+    assert quick.skipped == ["device"] and not quick.checks
+    assert quick.overall == "degraded"
+    assert quick.summarize()["skipped"] == ["device"]
+
+    full = health_runner.check(unitree_manifest.server_name, manifest=unitree_manifest, full=True)
+    assert full.overall == ("failed" if required else "degraded")
+    assert not full.skipped and not full.checks[0].passed
+    assert "unsupported" in full.checks[0].message.lower()
+    assert full.summarize()["passed"] == 0
+
+
+@pytest.mark.parametrize("as_json", [True, False])
+def test_full_health_cli_fails_unsupported_required_device_check(
+    installed_unitree: None,
+    health_runner: HealthRunner,
+    unitree_manifest: McpManifest,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    as_json: bool,
+) -> None:
+    from rosclaw.mcp.onboarding.cli import dispatch_mcp_health
+
+    unitree_manifest.health.checks = [HealthCheck("proof", "safety")]
+    monkeypatch.setattr(type(health_runner.hub), "fetch_manifest", lambda *_: unitree_manifest)
+    args = argparse.Namespace(server_name=unitree_manifest.server_name, full=True, json=as_json)
+    assert dispatch_mcp_health(args) == 1
+    output = capsys.readouterr().out
+    if as_json:
+        (report,) = json.loads(output)
+        assert report["overall"] == "failed"
+        assert report["checks"][0]["passed"] is False
+        assert report["checks"][0]["check_id"] == "proof"
+    else:
+        assert "[FAIL]" in output and "proof" in output and "[PASS]" not in output
+
+
+def test_health_cli_reads_selected_project(
+    installed_unitree: None,
+    health_runner: HealthRunner,
+    unitree_manifest: McpManifest,
+    managed_mcp_json: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from rosclaw.mcp.onboarding.cli import dispatch_mcp_health
+
+    unitree_manifest.health.checks = [HealthCheck("managed", "agent")]
+    monkeypatch.setattr(type(health_runner.hub), "fetch_manifest", lambda *_: unitree_manifest)
+    args = argparse.Namespace(
+        server_name=unitree_manifest.server_name,
+        full=False,
+        json=True,
+        project_root=managed_mcp_json.parent,
+    )
+    assert dispatch_mcp_health(args) == 0
+    assert json.loads(capsys.readouterr().out)[0]["overall"] == "ok"
+    args.project_root = managed_mcp_json.parent.parent
+    assert dispatch_mcp_health(args) == 1
+
+
+@pytest.mark.parametrize("source_type", ["git", "local_path"])
+def test_source_health_reports_protocol_scope(
+    installed_unitree: None,
+    health_runner: HealthRunner,
+    unitree_manifest: McpManifest,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    source_type: str,
+) -> None:
+    from rosclaw.mcp.onboarding.cli import dispatch_mcp_health
+
+    record = health_runner.registry.get(unitree_manifest.server_name)
+    assert record is not None
+    record.extra["source_type"] = source_type
+    health_runner.registry.add(record)
+    monkeypatch.setattr(
+        "rosclaw.mcp.onboarding.stdio_client.list_server_tools", lambda *a, **kw: []
+    )
+    args = argparse.Namespace(server_name=record.server_name, full=True, json=True)
+    assert dispatch_mcp_health(args) == 0
+    (report,) = json.loads(capsys.readouterr().out)
+    assert report["scope"] == "protocol" and report["healthy"] is True
+    args.json = False
+    assert dispatch_mcp_health(args) == 0
+    assert "tool discovery only" in capsys.readouterr().out
+
+
+def test_missing_checks_and_unknown_install_check_do_not_pass(
+    health_runner: HealthRunner,
+    unitree_manifest: McpManifest,
+) -> None:
+    for checks, expected in [([], "degraded"), ([HealthCheck("new_probe", "install")], "failed")]:
+        unitree_manifest.health.checks = checks
+        report = health_runner.check(unitree_manifest.server_name, manifest=unitree_manifest)
+        assert report.overall == expected
+        assert report.summarize()["passed"] == 0
+
+
+def test_denied_required_permission_is_unhealthy(
+    health_runner: HealthRunner,
+    unitree_manifest: McpManifest,
+) -> None:
+    unitree_manifest.health.checks = [HealthCheck("permissions", "permissions")]
+    server = unitree_manifest.server_name
+    for permission in unitree_manifest.permissions.required:
+        health_runner.permission_store.grant(server, permission.id)
+    assert health_runner.check(server, manifest=unitree_manifest).overall == "ok"
+    optional = unitree_manifest.permissions.optional[0]
+    optional.level = "forbidden_by_default"
+    health_runner.permission_store.grant(server, optional.id)
+    assert health_runner.check(server, manifest=unitree_manifest).overall == "failed"
+    health_runner.permission_store.deny(server, optional.id)
+    assert health_runner.check(server, manifest=unitree_manifest).overall == "ok"
+    health_runner.permission_store.deny(server, "mcp:prompts:read")
+    report = health_runner.check(server, manifest=unitree_manifest)
+    assert report.overall == "failed"
+    assert "denied" in report.checks[0].message
 
 
 def test_health_report_to_dict(unitree_manifest: McpManifest) -> None:

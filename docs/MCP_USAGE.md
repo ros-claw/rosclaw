@@ -110,11 +110,16 @@ rosclaw mcp health
 
 # JSON 输出与完整检查
 rosclaw mcp health unitree-g1 --json
-rosclaw mcp health unitree-g1 --full   # 包含 hardware/safety 检查
+rosclaw mcp health unitree-g1 --full   # 执行清单声明的协议握手，报告不支持的设备检查
 ```
 
-检查类别：`install`、`protocol`、`binding`、`permissions`、`agent`；
-`hardware` / `safety` 仅在 `--full` 时执行。
+清单可声明安装、协议、绑定、权限和宿主配置检查。默认跳过 `hardware` 和 `safety`，
+在 `skipped` 列出，并将结果标为 `degraded`。使用 `--full` 时，通用检查器无法执行的
+设备必检项会返回 `failed` 和退出码 1。可选项未通过或清单未声明检查时返回
+`degraded` 和退出码 0。其他必检项失败时仍以 `failed` 为准。
+
+Git 或本地路径安装的服务器只检查 MCP 握手和工具发现，JSON 标记为
+`scope=protocol`。这些结果不能证明设备已就绪或已经停稳。
 
 ### 相关文件
 

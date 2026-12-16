@@ -112,7 +112,9 @@ def add_mcp_subparser(mcp_subparsers: Any) -> None:
         help="Specific server to check (default: all installed)",
     )
     health_parser.add_argument(
-        "--full", action="store_true", help="Run hardware/safety checks and MCP handshake"
+        "--full",
+        action="store_true",
+        help="Run MCP handshake and flag unsupported hardware or safety checks",
     )
     health_parser.add_argument("--json", action="store_true", help="Output structured JSON")
     health_parser.add_argument("--project-root", default=".", help="Project root path")
@@ -487,6 +489,7 @@ def dispatch_mcp_list(args: argparse.Namespace) -> int:
 
 def dispatch_mcp_health(args: argparse.Namespace) -> int:
     """Handle ``rosclaw mcp health``."""
+    from rosclaw.mcp.onboarding.claude_merge import ClaudeMcpMerge
     from rosclaw.mcp.onboarding.health import HealthRunner
     from rosclaw.mcp.onboarding.installed import InstalledRegistry
 
@@ -496,17 +499,12 @@ def dispatch_mcp_health(args: argparse.Namespace) -> int:
         record = registry.get(server_name)
         source_type = record.extra.get("source_type") if record else None
         if source_type in ("git", "local_path"):
-            return stdio_client.health_smoke(server_name, timeout=20.0)
-        runner = HealthRunner()
-        report = runner.check(server_name, full=args.full)
-        return {
-            "server_name": report.server_name,
-            "overall": report.overall,
-            "manifest_id": report.manifest_id,
-            "version": report.version,
-            "checks": [c.to_dict() for c in report.checks],
-            "skipped": report.skipped,
-        }
+            smoke = stdio_client.health_smoke(server_name, timeout=20.0)
+            return {**smoke, "scope": "protocol"}
+        runner = HealthRunner(
+            registry=registry, claude_merge=ClaudeMcpMerge(project_root=_project_root(args))
+        )
+        return runner.check(server_name, full=args.full).to_dict()
 
     try:
         if args.server_name:
@@ -548,6 +546,8 @@ def dispatch_mcp_health(args: argparse.Namespace) -> int:
             overall = "healthy" if report.get("healthy") else "failed"
         print("=" * 60)
         print(f"{report.get('server_name')} — {overall.upper()}")
+        if report.get("scope") == "protocol":
+            print("  MCP handshake and tool discovery only")
         if report.get("manifest_id"):
             print(f"  manifest: {report['manifest_id']} @ {report.get('version')}")
         if "tools_count" in report:
