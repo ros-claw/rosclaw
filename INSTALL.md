@@ -253,6 +253,30 @@ as `recording_streams.end_ns` for the previous page. Each indexed page verifies
 up to 64 MiB including the channel chunk. An unindexed file must fit in full.
 An omitted map matches only observations without a recorded map revision.
 
+### Sample historical RGB-D
+
+Select the recording and window as above. A visual search lists event IDs,
+dimensions and whether the event carries inline samples. To read exact
+pixels, set `recording_search` or pass the following JSON to `--recording-search`
+after substituting the selected event ID.
+
+```json
+{"modality":"visual","event_id":"cam-0","pixels_uv":[[0,0],[1,1]]}
+```
+
+Each pair is a zero-based column and row. A single event can return up to
+64 RGB8 and raw depth samples with SHA-256 for both complete planes. An
+out-of-range coordinate or missing or invalid plane returns no sample. The
+reader never follows a file path or URL in a camera event.
+
+For capture, `RGBDFramePayload` supports aligned row-major base64 `rgb8` and
+`depth_16uc1_le` fields with encodings `rgb8` and `16UC1`. The latter stores
+little-endian unsigned 16-bit depths. Supply `rectified=true`, pinhole
+`intrinsics=[fx,fy,cx,cy]` in pixels and `depth_unit_m` only when calibrated
+for that frame. The reader derives `camera_xyz_m` in the optical frame for
+nonzero depths with this information. Otherwise the point is null. The
+coordinates are historical estimates and have no implied map transform.
+
 ### Index recordings
 
 Index sealed MCAP recordings from a trusted local Practice workspace or a

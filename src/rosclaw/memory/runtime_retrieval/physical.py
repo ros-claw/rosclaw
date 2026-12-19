@@ -243,7 +243,7 @@ def _load_window(
     value = {**checked.details, "selector": details["match"], "time_basis": "MCAP_LOG_TIME"}
     if matches is not None:
         if not matches.count:
-            return {"status": "RECORDING_MODALITY_MATCH_MISSING"}
+            return {"status": matches.missing}
         if matches.query.event_id is not None and matches.count != 1:
             return {"status": "RECORDING_EVENT_AMBIGUOUS"}
         value.update(matches.summary())

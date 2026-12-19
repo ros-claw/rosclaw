@@ -21,6 +21,7 @@ Identifier = Annotated[str, StringConstraints(min_length=1, max_length=160, patt
 Digest = Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{64}$")]
 Domain = Literal["FIXTURE", "SIMULATION", "REPLAY", "SHADOW", "HARDWARE", "UNKNOWN"]
 Point = Annotated[list[FiniteFloat], Field(min_length=3, max_length=3)]
+Pixel = Annotated[list[Annotated[int, Field(ge=0, lt=65535)]], Field(min_length=2, max_length=2)]
 
 
 def _nanoseconds(value: object) -> object:
@@ -55,15 +56,21 @@ class RecordingSearch(BaseModel):
     modality: Literal["spatial", "visual", "motion-contact"]
     near_xyz_m: Point | None = None
     radius_m: Annotated[FiniteFloat, Field(gt=0)] | None = None
-    event_id: (
-        Annotated[str, StringConstraints(min_length=1, max_length=160, pattern=r"^\S+$")] | None
-    ) = None
+    event_id: Identifier | None = None
+    pixels_uv: list[Pixel] | None = Field(
+        default=None,
+        min_length=1,
+        max_length=64,
+        description="Zero-based [column, row] sample locations for one visual event_id.",
+    )
 
     @model_validator(mode="after")
-    def check_spatial_selector(self) -> RecordingSearch:
+    def check_selector(self) -> RecordingSearch:
         spatial = self.modality == "spatial"
         if any((value is not None) != spatial for value in (self.near_xyz_m, self.radius_m)):
             raise ValueError("spatial search requires a center and radius together")
+        if self.pixels_uv is not None and (self.modality != "visual" or self.event_id is None):
+            raise ValueError("pixel sampling requires a visual event ID")
         return self
 
 

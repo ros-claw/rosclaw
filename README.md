@@ -551,6 +551,9 @@ Matches are ordered by distance within the same map and calibration. The
 `visual` and `motion-contact` selectors return time-ordered event references
 for RGB-D, IMU and foot contact. Each reference carries the MCAP digest, event
 ID and timestamps so the source can be located with authorized recording access.
+For aligned RGB-D stored inside the MCAP, [sample up to 64 pixels](INSTALL.md#sample-historical-rgb-d)
+per event. External frame references alone cannot supply pixels.
+
 For planning, use `--purpose PLAN --domain SIMULATION --skill-id SKILL_ID`
 with `--body-snapshot-hash sha256:DIGEST` and a configured signed release registry.
 The procedural expert returns the active release and its signed provenance.

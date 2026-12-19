@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import hashlib
 import math
+import struct
+import sys
 from bisect import insort
 from typing import Any
 
@@ -10,6 +13,7 @@ from pydantic import ValidationError
 
 from rosclaw.contracts.physical_memory import RecordingSearch as RecordingSearch
 from rosclaw.contracts.physical_memory import RecordingWindow
+from rosclaw.practice.schemas import decode_rgbd_planes
 
 
 class RecordingStreamsPage:
@@ -72,6 +76,7 @@ class RecordingMatches:
         self.digest = digest
         self.limit = limit
         self.count = 0
+        self.missing = "RECORDING_MODALITY_MATCH_MISSING"
         self.matches: list[tuple[tuple[float, int, str], dict[str, Any]]] = []
 
     def add(self, event: dict[str, Any]) -> None:
@@ -104,6 +109,22 @@ class RecordingMatches:
                 if any(type(v) is not int or not 1 <= v <= 65535 for v in dimensions.values()):
                     return
                 detail = dimensions
+                inline = (
+                    payload.get("rgb8") is not None and payload.get("depth_16uc1_le") is not None
+                )
+                detail["pixel_data"] = "INLINE" if inline else "UNAVAILABLE"
+                if self.query.pixels_uv:
+                    if not inline:
+                        self.missing = "RGBD_PLANES_MISSING"
+                        return
+                    try:
+                        detail.update(_sample_pixels(payload, self.query.pixels_uv))
+                    except ValueError:
+                        self.missing = "RGBD_PLANES_INVALID"
+                        return
+                    except IndexError:
+                        self.missing = "RGBD_PIXEL_OUT_OF_BOUNDS"
+                        return
             case "motion-contact":
                 detail = _motion_sample(kind, payload)
                 if not detail:
@@ -135,9 +156,52 @@ class RecordingMatches:
 def _vector(value: Any, dimension: int) -> list[float] | None:
     if not isinstance(value, list) or len(value) != dimension:
         return None
-    if all(type(item) in (int, float) and abs(item) < math.inf for item in value):
+    if all(type(item) in (int, float) and abs(item) <= sys.float_info.max for item in value):
         return value
     return None
+
+
+def _sample_pixels(payload: dict[str, Any], locations: list[list[int]]) -> dict[str, Any]:
+    """Read only sealed MCAP bytes. File paths and URLs are never followed."""
+    width, height = payload["width"], payload["height"]
+    if any(u >= width or v >= height for u, v in locations):
+        raise IndexError("pixel outside frame")
+    rgb, depth = decode_rgbd_planes(payload)
+    unit = payload.get("depth_unit_m")
+    intrinsics = _vector(payload.get("intrinsics"), 4)
+    camera = None
+    if (
+        payload.get("rectified") is True
+        and intrinsics
+        and min(intrinsics[:2]) > 0
+        and type(unit) in (int, float)
+        and 0 < unit <= sys.float_info.max / 65535
+    ):
+        from rosclaw.perception.handcam.calibration import CameraIntrinsics
+
+        camera = CameraIntrinsics(width, height, *intrinsics)
+    pixels = []
+    for u, v in locations:
+        index = v * width + u
+        raw = struct.unpack_from("<H", depth, index * 2)[0]
+        point = None
+        if raw and camera:
+            xyz = camera.deproject(u, v, raw * unit)
+            if all(map(math.isfinite, xyz)):
+                point = list(xyz)
+        pixels.append(
+            {
+                "uv": [u, v],
+                "rgb8": list(rgb[index * 3 : index * 3 + 3]),
+                "depth_raw": raw,
+                "camera_xyz_m": point,
+            }
+        )
+    return {
+        "pixels": pixels,
+        "rgb8_sha256": hashlib.sha256(rgb).hexdigest(),
+        "depth_16uc1_le_sha256": hashlib.sha256(depth).hexdigest(),
+    }
 
 
 def _motion_sample(kind: str, payload: dict[str, Any]) -> dict[str, Any]:

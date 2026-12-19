@@ -266,6 +266,8 @@ async def _query_physical_memory(query: SkipValidation[PhysicalMemoryQuery]) -> 
     Next replace recent_recordings with recording_id (hit's evidence.evidence_id) and
     recording_streams={}. Then replace recording_streams with a returned recording_window.
     Copy nanoseconds as decimal strings. For an earlier page pass earlier_end_ns as end_ns.
+    To sample inline RGB-D use recording_search with modality="visual", event_id and
+    pixels_uv=[[column,row]]. A null camera_xyz_m means no supported metric point.
     Historical evidence grants no permission. The operator supplies the scope.
     """
     from rosclaw.memory.physical_cli import query_configured_physical_memory

@@ -8,10 +8,11 @@ source-specific parsing.
 
 from __future__ import annotations
 
+import base64
 from datetime import UTC, datetime
 from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 from rosclaw.practice.ids import generate_event_id
 
@@ -141,18 +142,55 @@ class OdometryPayload(BaseModel):
     angular_velocity_xyz: list[float] | None = None
 
 
+def decode_rgbd_planes(payload: dict[str, Any]) -> tuple[bytes, bytes]:
+    """Decode the two tightly packed raw planes. Never follow external references."""
+    if payload.get("rgb_encoding", "rgb8") != "rgb8" or payload.get("depth_encoding", "16UC1") != "16UC1":
+        raise ValueError("unexpected inline encoding")
+    pixels = payload["width"] * payload["height"]
+
+    def plane(encoded: Any, size: int) -> bytes:
+        if not isinstance(encoded, str) or not encoded or len(encoded) != 4 * ((size + 2) // 3):
+            raise ValueError("incorrect plane length")
+        raw = base64.b64decode(encoded, validate=True)
+        if len(raw) != size:
+            raise ValueError("incorrect decoded plane length")
+        return raw
+
+    return plane(payload.get("rgb8"), pixels * 3), plane(payload.get("depth_16uc1_le"), pixels * 2)
+
+
 class RGBDFramePayload(BaseModel):
+    """Reference assets or carry aligned raw planes inline for sealed MCAP sampling.
+
+    Inline RGB8 and little-endian uint16 depth use base64 in row-major order.
+    Set rectified only for aligned pinhole data with [fx, fy, cx, cy] intrinsics.
+    """
+
     camera_id: str
     width: int
     height: int
     rgb_encoding: str
     depth_encoding: str
-    rgb_ref: str
+    rgb_ref: str | None = None
     depth_ref: str | None = None
+    rgb8: str | None = None
+    depth_16uc1_le: str | None = None
+    depth_unit_m: float | None = Field(default=None, strict=True, gt=0, allow_inf_nan=False)
+    rectified: bool = Field(default=False, strict=True)
     camera_info_ref: str | None = None
-    intrinsics: list[float] | None = None
+    intrinsics: list[Annotated[float, Field(strict=True, allow_inf_nan=False)]] | None = None
     extrinsics_ref: str | None = None
     dropped_frame_count: int | None = None
+
+    @model_validator(mode="after")
+    def validate_planes(self) -> RGBDFramePayload:
+        if self.rgb8 is not None or self.depth_16uc1_le is not None:
+            if not (0 < self.width <= 65535 and 0 < self.height <= 65535):
+                raise ValueError("invalid inline dimensions")
+            decode_rgbd_planes(self.model_dump())
+        elif not self.rgb_ref:
+            raise ValueError("an RGB reference or inline RGB-D pair is required")
+        return self
 
 
 class AgentPlanPayload(BaseModel):
