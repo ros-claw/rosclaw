@@ -180,7 +180,7 @@ class _BatchWriter:
         )
         self._thread.start()
 
-    def put(self, record: dict[str, Any]) -> None:
+    def put(self, record: dict[str, Any], *, timeout: float | None = None) -> None:
         if self._closed:
             raise RuntimeError(f"Batch writer {self.name} is closed")
         if self._flush_error is not None:
@@ -188,6 +188,10 @@ class _BatchWriter:
         # Synchronous path for unit tests that require read-after-write.
         if self._batch_size == 1:
             self._flush([record])
+            return
+        if timeout is not None:
+            # Live producers can defer the tail to their existing JSONL stream.
+            self._queue.put(record, timeout=timeout)
             return
         try:
             self._queue.put_nowait(record)
@@ -725,7 +729,12 @@ class PracticeCatalog:
         self._insert("practices", record)
 
     def insert_recorded_event(
-        self, event: PracticeEventEnvelope, path: Path, byte_offset: int | None
+        self,
+        event: PracticeEventEnvelope,
+        path: Path,
+        byte_offset: int | None,
+        *,
+        timeout: float | None = None,
     ) -> None:
         """Use identical byte offsets and summaries during recording and recovery."""
         index = None
@@ -743,13 +752,14 @@ class PracticeCatalog:
                     "skill_id": event.skill_id,
                 },
             }
-        self.insert_envelope(event, sequence=event.sequence_id, index=index)
+        self.insert_envelope(event, sequence=event.sequence_id, index=index, timeout=timeout)
 
     def insert_envelope(
         self,
         event: PracticeEventEnvelope,
         *,
         sequence: int | None = None,
+        timeout: float | None = None,
         index: dict[str, Any] | None = None,
     ) -> None:
         """Use the same event projection for streaming and legacy rotating files."""
@@ -769,9 +779,16 @@ class PracticeCatalog:
                 "_wm": sequence,
             },
             index=index,
+            timeout=timeout,
         )
 
-    def insert_event(self, record: dict[str, Any], *, index: dict[str, Any] | None = None) -> None:
+    def insert_event(
+        self,
+        record: dict[str, Any],
+        *,
+        index: dict[str, Any] | None = None,
+        timeout: float | None = None,
+    ) -> None:
         """Queue a source event and its optional JSONL offset as one unit."""
         if index is not None:
             index = self._encode_json_fields(index, ["summary"])
@@ -780,13 +797,13 @@ class PracticeCatalog:
                     raise ValueError(f"Event index disagrees with source {key}")
                 if key in record:
                     index[key] = record[key]
-        self._enqueue({"events": dict(record), "event_index": index})
+        self._enqueue({"events": dict(record), "event_index": index}, timeout=timeout)
 
     def insert_event_index(self, record: dict[str, Any]) -> None:
         """Allow independent index backfill for existing recordings."""
         self._enqueue({"event_index": self._encode_json_fields(record, ["summary"])})
 
-    def _enqueue(self, item: dict[str, Any]) -> None:
+    def _enqueue(self, item: dict[str, Any], *, timeout: float | None = None) -> None:
         if self._event_writer is None:
             raise RuntimeError("PracticeCatalog is closed")
         for path, row in item.items():
@@ -796,7 +813,7 @@ class PracticeCatalog:
                 raise ValueError(f"{path} requires an event_id")
             if not row.keys() <= self._FIELDS[path]:
                 raise ValueError(f"Unknown {path} columns: {row.keys() - self._FIELDS[path]}")
-        self._event_writer.put(item)
+        self._event_writer.put(item, timeout=timeout)
 
     def _flush_events(self, batch: list[dict[str, Any]]) -> None:
         progress: dict[str, list[int]] = {}

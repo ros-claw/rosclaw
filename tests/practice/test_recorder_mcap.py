@@ -468,3 +468,67 @@ def test_next_recording_is_independent_of_prior_async_seal(tmp_path, monkeypatch
             assert PracticeVerifier(tmp_path).verify(pid, strict=True).passed
     finally:
         recorder.stop()
+
+
+@pytest.mark.parametrize("damage", [False, True])
+def test_full_live_queue_defers_contiguous_tail_without_blocking_or_false_seal(tmp_path, damage):
+    import threading
+    import time
+    from queue import Queue
+
+    recorder = PracticeRecorder(
+        RuntimeBus(), data_root=tmp_path, config=RecorderConfig(mcap_enabled=True)
+    )
+    recorder.initialize()
+    recorder.start()
+    entered, release = threading.Event(), threading.Event()
+
+    def emit(kind, **payload):
+        recorder.on_event(RuntimeEvent(type=kind, source="runtime", payload=payload))
+
+    emit("practice.start", practice_id="p")
+    writer = recorder._catalog._event_writer
+    writer._queue.maxsize = 1
+    writer._batch_size = 2
+    original = writer._flush_fn
+    callers = Queue()
+
+    def pause(batch):
+        callers.put(threading.get_ident())
+        if not entered.is_set():
+            entered.set()
+            assert release.wait(5)
+        original(batch)
+
+    writer._flush_fn = pause
+    try:
+        emit("observation", n=1)
+
+        deadline = time.monotonic() + 2
+        while not writer._queue.empty() and time.monotonic() < deadline:
+            time.sleep(0.001)
+        emit("observation", n=2)
+        assert entered.wait(2)
+        for i in range(3, 45):
+            emit("observation", n=i, frame="激光")
+        assert callers.qsize() == 1
+        assert not recorder.flush_barrier(timeout_sec=0)["ok"]
+        if damage:
+            recorder.layout.events_jsonl_path("p").write_bytes(b"broken")
+        emit("practice.stop", outcome="SUCCESS")
+    finally:
+        release.set()
+        recorder.stop()
+    assert recorder.last_flush_barrier["ok"] is not damage
+    if damage:
+        assert recorder.summary.recovery_sha256 is None
+        assert not (recorder.layout.session_dir("p") / "recovery.json").exists()
+    else:
+        assert recorder.summary.recovery_sha256
+        assert recorder.summary.event_count == 44
+        with PracticeCatalog(recorder.layout.catalog_db_path, read_only=True) as catalog:
+            assert catalog.sealed_recording("p")["event_count"] == 44
+            with recorder.layout.events_jsonl_path("p").open("rb") as stream:
+                for row in catalog.list_event_index():
+                    stream.seek(row["byte_offset"])
+                    assert json.loads(stream.readline())["event_id"] == row["event_id"]

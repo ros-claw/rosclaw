@@ -239,8 +239,11 @@ not send facts, restore approvals or execute actions.
 
 ### Large recordings
 
-At 64 MiB of JSONL, `PracticeRecorder` moves finalization off the
-`practice.stop` callback. Call `recorder.wait_for_seal(timeout=...)` after
+When its catalog queue fills, `PracticeRecorder` keeps appending the source
+events to disk. It remembers the first missing JSONL offset and catches up
+the index at the next explicit flush or at close. An incomplete index prevents
+a successful seal. The recorder moves finalization off the `practice.stop`
+callback for a deferred index or at 64 MiB of JSONL. Call `recorder.wait_for_seal(timeout=...)` after
 publishing the stop event, or `recorder.stop()` at shutdown. A timeout
 leaves the same writer running. While `recorder.finalizing` is true, the
 summary and final flush report are unavailable. Check the completed report

@@ -15,6 +15,7 @@ that EventBus.
 from __future__ import annotations
 
 import logging
+import queue
 import threading
 import time
 from concurrent.futures import Future
@@ -139,6 +140,7 @@ class PracticeRecorder(RuntimeConsumer):
         self._mcap_path: Path | None = None
         self._session: PracticeSession | None = None
         self._summary: PracticeSummary | None = None
+        self._deferred_index: tuple[int, int] | None = None
         self._event_count = 0
         self._source_event_count = 0
         self._failure_labels: list[str] = []
@@ -461,7 +463,9 @@ class PracticeRecorder(RuntimeConsumer):
                 ended_at=_format_utc(event.timestamp),
             )
 
-        if self._writer is None or self._writer.bytes_written < self._ASYNC_SEAL_BYTES:
+        if self._deferred_index is None and (
+            self._writer is None or self._writer.bytes_written < self._ASYNC_SEAL_BYTES
+        ):
             finish()
             return
 
@@ -611,6 +615,7 @@ class PracticeRecorder(RuntimeConsumer):
         logger.info("PracticeRecorder stopped session: %s (%s)", self._session.practice_id, outcome)
 
         self._session = None
+        self._deferred_index = None
         if self._catalog is not None:
             self._catalog.close()
             self._catalog = None
@@ -884,11 +889,24 @@ class PracticeRecorder(RuntimeConsumer):
                     self._failed_persist_sequences["mcap"].add(sequence_id)
                 self._advance_path_watermark("mcap", sequence_id)
 
-        if self._catalog is not None:
+        if self._catalog is not None and self._deferred_index is None:
             try:
                 self._catalog.insert_recorded_event(
-                    envelope, self.layout.events_jsonl_path(envelope.practice_id), byte_offset
+                    envelope,
+                    self.layout.events_jsonl_path(envelope.practice_id),
+                    byte_offset,
+                    timeout=0,
                 )
+            except queue.Full:
+                if byte_offset is not None:
+                    # A single cursor covers the whole suffix. No extra payload queue,
+                    # no out-of-order writes and no SQL on the live subscriber.
+                    self._deferred_index = (sequence_id, byte_offset)
+                    logger.warning("Deferring Practice index from sequence %s", sequence_id)
+                else:
+                    self._failed_persist_sequences["catalog_events"].add(sequence_id)
+                    self._catalog.advance_events_watermark(sequence_id)
+                    self._catalog.advance_event_index_watermark(sequence_id)
             except Exception as e:
                 logger.error("Failed to queue recording event and offset: %s", e)
                 with self._lock:
@@ -988,6 +1006,37 @@ class PracticeRecorder(RuntimeConsumer):
                 return self._last_flush_barrier.copy()
             return self._flush_barrier(sequence_id, timeout_sec)
 
+    def _catch_up_index(self, deadline: float) -> None:
+        """Reproject the JSONL suffix only at an explicit barrier or on the seal worker."""
+        if self._deferred_index is None:
+            return
+        assert self._catalog is not None and self._session is not None
+        path = self.layout.events_jsonl_path(self._session.practice_id)
+        sequence, offset = self._deferred_index
+        with path.open("rb") as stream:
+            stream.seek(offset)
+            while sequence <= self._event_count:
+                if time.monotonic() >= deadline:
+                    return
+                raw = stream.readline()
+                if not raw.endswith(b"\n"):
+                    raise ValueError("missing deferred event")
+                event = PracticeEventEnvelope.model_validate_json(raw, strict=True)
+                if (
+                    event.sequence_id != sequence
+                    or event.practice_id != self._session.practice_id
+                    or event.session_id != self._session.session_id
+                    or event.episode_id != self._session.episode_id
+                    or not {"event_id", "timestamp_ns", "timestamp_utc"} <= event.model_fields_set
+                ):
+                    raise ValueError("deferred event identity mismatch")
+                self._catalog.insert_recorded_event(
+                    event, path, offset, timeout=max(0.0, deadline - time.monotonic())
+                )
+                sequence += 1
+                offset = stream.tell()
+                self._deferred_index = (sequence, offset) if sequence <= self._event_count else None
+
     def _flush_barrier(self, sequence_id: int | None, timeout_sec: float | None) -> dict[str, Any]:
         with self._lock:
             target = sequence_id if sequence_id is not None else self._event_count
@@ -1000,6 +1049,23 @@ class PracticeRecorder(RuntimeConsumer):
             "event_index_watermark": target,
         }
         if self._catalog is not None and target > 0:
+            if self._deferred_index is not None and target >= self._deferred_index[0]:
+                deadline = time.monotonic() + timeout_sec
+                try:
+                    self._catch_up_index(deadline)
+                except queue.Full:
+                    pass  # A subsequent barrier can resume at the pending row.
+                except (OSError, ValueError, RuntimeError) as exc:
+                    logger.error(
+                        "Could not rebuild deferred Practice index: %s", type(exc).__name__
+                    )
+                    if self._deferred_index is not None:
+                        self._failed_persist_sequences["catalog_events"].add(
+                            self._deferred_index[0]
+                        )
+                timeout_sec = (
+                    max(0.0, deadline - time.monotonic()) if self._deferred_index is None else 0
+                )
             catalog_report = self._catalog.flush_until(target, timeout_sec)
 
         with self._lock:
