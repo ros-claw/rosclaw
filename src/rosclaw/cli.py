@@ -83,9 +83,6 @@ from rosclaw.storage.cli import (
     cmd_data_lineage,
     cmd_data_reconcile,
     cmd_data_usage,
-    cmd_db_doctor,
-    cmd_db_reconcile,
-    cmd_db_status,
 )
 
 
@@ -9117,15 +9114,8 @@ def _main() -> int:
         elif args.command == "db":
             if getattr(args, "func", None):
                 return args.func(args)
-            if args.db_command == "status":
-                return cmd_db_status(args)
-            elif args.db_command == "doctor":
-                return cmd_db_doctor(args)
-            elif args.db_command == "reconcile":
-                return cmd_db_reconcile(args)
-            else:
-                db_parser.print_help()
-                return 1
+            db_parser.print_help()
+            return 1
         elif args.command == "data":
             if args.data_command == "lineage":
                 return cmd_data_lineage(args)

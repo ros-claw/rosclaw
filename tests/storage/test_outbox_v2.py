@@ -269,10 +269,55 @@ def test_queue_snapshot_has_same_counts_with_inflight_and_backoff(tmp_path, monk
         queue.claim(limit=1, owner="worker", lease_sec=60)
         queue.mark_failed(queue.enqueue("t", {"i": 2}), "later")
         queue.mark_failed(queue.enqueue("t", {"i": 3}), "failed", max_retries=1)
+        monkeypatch.setattr(time, "time", lambda: 1001.5)
         stats = OutboxStore.inspect(path)
         assert stats["total"] == 2 and stats["inflight"] == stats["retry"] == 1
         assert stats["pending"] == 0 and stats["oldest_pending_sec"] is None
+        assert stats["oldest_unacknowledged_sec"] == 1.5
         assert stats["failed"] == stats["dead_letters"] == 1
         assert stats == queue.stats()
     finally:
         queue.close()
+
+
+def test_replaying_staging_cannot_revive_a_quarantined_key(outbox):
+    job = outbox.enqueue("pc", {"i": 1}, idempotency_key="source")
+    outbox.mark_failed(job, "conflict", max_retries=1)
+    outbox.close()
+    assert outbox.enqueue("pc", {"i": 1}, idempotency_key="source") == job
+    with pytest.raises(ValueError, match="different payload"):
+        outbox.enqueue("pc", {"i": 2}, idempotency_key="source")
+    assert not outbox.claim(owner="worker")
+    assert outbox.requeue_dead_letter(job)
+    assert outbox.claim(owner="worker")[0].id == job
+
+
+def test_stale_worker_cannot_block_or_overwrite_recovery(tmp_path):
+    path = str(tmp_path / "queue")
+    first = OutboxStore(path)
+    second = OutboxStore(path)
+    job = first.enqueue("pc", {"id": 1})
+    first.claim(owner="expired", lease_sec=-1)
+    assert second.claim(owner="recovery")[0].id == job
+    first.mark_delivered(job, owner="expired")
+    assert not first._connection.in_transaction
+    second.mark_delivered(job, owner="recovery", remote_revision="7")
+    first.mark_failed(job, owner="expired", max_retries=1)
+    assert first.records()[0].remote_revision == "7"
+    assert first.stats()["dead_letters"] == 0
+    first.close()
+    second.close()
+
+
+def test_dead_letter_requeue_respects_capacity(tmp_path):
+    store = OutboxStore(str(tmp_path / "queue"), max_records=1)
+    original = store.enqueue("pc", {"id": 1})
+    store.mark_failed(original, "conflict", max_retries=1)
+    other = store.enqueue("pc", {"id": 2})
+    with pytest.raises(OverflowError):
+        store.requeue_dead_letter(original)
+    assert store.dead_letters()[0].id == original
+    store.mark_delivered(other)
+    assert store.requeue_dead_letter(original)
+    assert store.pending()[0].id == original
+    store.close()

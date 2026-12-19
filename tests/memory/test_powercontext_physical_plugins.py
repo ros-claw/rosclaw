@@ -49,3 +49,65 @@ def test_source_declines_acknowledgement_when_receipt_store_is_unconfigured(monk
     with pytest.raises(ApiError, match="receipt store is unavailable") as error:
         asyncio.run(definition.resolve(locator))
     assert error.value.status == 424
+
+
+@pytest.mark.parametrize("fault", ["missing", "ref", "content", "lineage", "replay"])
+def test_artifact_generation_checks_the_original_source_and_revision(monkeypatch, fault):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, MagicMock, Mock
+
+    from powercontext.plugins import GenerateRequest, InvalidContent
+
+    from rosclaw.memory.physical_receipt import SOURCE_TYPE, HistoricalReceipt, ReceiptLocator
+
+    monkeypatch.setenv("ROSCLAW_PC_SCOPE", "pc-a")
+    monkeypatch.setenv("ROSCLAW_MEMORY_SCOPE", "lab")
+    _, declaration = load_plugin(ROOT / "rosclaw-physical-memory")
+    memory = asyncio.run(declaration.setup(Mock()))
+    locator = ReceiptLocator(
+        body_id="body", action_id="move", evidence_domain="SHADOW", digest_sha256="a" * 64
+    )
+    receipt = HistoricalReceipt(
+        **locator.model_dump(),
+        scope_id="lab",
+        evidence_id="b" * 64,
+        revision="1",
+        capability_id="motion",
+        recorded_at="2026-01-01T00:00:00Z",
+        final_state="FAILED",
+        acknowledgement_stage="REQUEST_ACCEPTED",
+    )
+    request = GenerateRequest.model_validate(
+        {
+            "scope_id": "pc-a",
+            "reason": "sources",
+            "sources": [
+                {
+                    "ref": {
+                        "source_type": SOURCE_TYPE,
+                        "source_id": "other" if fault == "ref" else locator.source_id,
+                    },
+                    "position": 1,
+                    "projection": locator.model_dump(mode="json"),
+                }
+            ],
+        }
+    )
+    read = Mock(return_value=None if fault == "missing" else receipt)
+    monkeypatch.setitem(declaration.setup.__globals__, "read_confirmed_receipt", read)
+    writer = MagicMock()
+    tx = AsyncMock()
+    writer.transaction.return_value.__aenter__.return_value = tx
+    tx.get.return_value = SimpleNamespace(
+        content=receipt.model_dump(mode="json") | ({"revision": "2"} if fault == "content" else {}),
+        lineage=SimpleNamespace(sources=() if fault == "lineage" else (request.sources[0].ref,)),
+    )
+    if fault == "replay":
+        asyncio.run(memory.generate(request, writer))
+        tx.get.assert_awaited_once()
+    else:
+        with pytest.raises(InvalidContent):
+            asyncio.run(memory.generate(request, writer))
+    tx.put.assert_not_awaited()
+    if fault == "ref":
+        read.assert_not_called()

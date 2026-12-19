@@ -261,3 +261,18 @@ class TestMigrationStatusHelper:
         assert result == {"pending": 1, "versions": ["003"]}
         assert len(captured) == 1
         assert isinstance(captured[0], FakeConnection)
+
+
+def test_db_commands_do_not_boot_the_robot_cli(tmp_path, monkeypatch, capsys):
+    from rosclaw.entrypoint import _dispatch
+
+    monkeypatch.setitem(sys.modules, "rosclaw.cli", None)
+    monkeypatch.setattr(sys, "argv", ["rosclaw"])
+    monkeypatch.setenv("ROSCLAW_HOME", str(tmp_path))
+    assert _dispatch(["db", "receipt-facts", "--outbox", str(tmp_path / "missing")]) == 1
+    assert "existing outbox" in capsys.readouterr().err
+    assert _dispatch(["db", "status", "--backend", "memory", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["backend"] == "memory"
+    monkeypatch.delenv("ROSCLAW_SEEKDB_URL", raising=False)
+    assert _dispatch(["db", "provision"]) == 2
+    assert "ROSCLAW_SEEKDB_URL" in capsys.readouterr().err

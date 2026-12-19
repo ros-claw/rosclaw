@@ -12,7 +12,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from rosclaw.storage.fact_delivery import bind_sql_destination, private_queue
+from rosclaw.storage.fact_delivery import bind_sql_destination, fact_retry_limit, private_queue
 from rosclaw.storage.outbox import OutboxStore, OutboxWorker, _canonical_sha256
 from rosclaw.storage.snapshot_files import _check_reference, _file_at, _file_fingerprint, _token
 
@@ -211,13 +211,6 @@ def cmd_recovery(args: argparse.Namespace) -> int:
         return 1
 
 
-def dispatch_practice_recordings_argv(argv: list[str]) -> int:
-    parser = argparse.ArgumentParser(prog="rosclaw db")
-    add_practice_recordings_parser(parser.add_subparsers(required=True))
-    args = parser.parse_args(argv)
-    return args.func(args)
-
-
 def cmd_practice_recordings(args: argparse.Namespace) -> int:
     source = (args.data_root, args.practice_id, args.scope)
     stage = all(source)
@@ -264,7 +257,9 @@ def cmd_practice_recordings(args: argparse.Namespace) -> int:
                 try:
                     if args.provision:
                         store.connect()
-                    OutboxWorker(outbox, _RecordingWriter(store), target=TARGET).flush()
+                    OutboxWorker(
+                        outbox, _RecordingWriter(store), target=TARGET, retry_limit=fact_retry_limit
+                    ).flush()
                 finally:
                     store.disconnect()
             stats = outbox.stats()

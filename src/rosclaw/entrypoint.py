@@ -83,21 +83,6 @@ def _dispatch(argv: list[str]) -> int:
         configure_scan_parser(parser)
         return run_scan(parser.parse_args(argv[2:]))
 
-    if (
-        argv[:1] == ["db"]
-        and len(argv) > 1
-        and argv[1]
-        in {"practice-recordings", "practice-recording", "practice-recovery", "practice-rebuild"}
-    ):
-        from rosclaw.storage.practice_recording_facts import dispatch_practice_recordings_argv
-
-        return dispatch_practice_recordings_argv(argv[1:])
-
-    if argv[:2] in (["db", "physical-backup"], ["db", "physical-restore"]):
-        from rosclaw.storage.physical_backup import dispatch_physical_backup_argv
-
-        return dispatch_physical_backup_argv(argv[1:])
-
     for module_name, handler_name in _routes(argv):
         result = getattr(import_module(module_name), handler_name)(argv)
         if result is not None:
@@ -114,6 +99,7 @@ _PRODUCT = ("rosclaw.product.cli", "dispatch_product_argv")
 _GOALFORGE = ("rosclaw.simforge.phase4_cli", "dispatch_phase4_argv")
 _SIMFORGE_RESEARCH = ("rosclaw.simforge.phase3_cli", "dispatch_phase3_argv")
 _DOMAIN_HANDLERS = {
+    "db": (("rosclaw.storage.cli", "dispatch_db_argv"),),
     "agent": (("rosclaw.agent.cli", "dispatch_agent_argv"),),
     "inspect": (("rosclaw.cognition.inspect_cli", "dispatch_inspect_argv"),),
     "sim": (("rosclaw.sim.cli", "dispatch_sim_argv"),),

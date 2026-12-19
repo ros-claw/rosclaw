@@ -239,13 +239,6 @@ def add_physical_backup_parsers(subparsers: Any) -> None:
         parser.set_defaults(func=_command, operation=name)
 
 
-def dispatch_physical_backup_argv(argv: list[str]) -> int:
-    parser = argparse.ArgumentParser(prog="rosclaw db")
-    add_physical_backup_parsers(parser.add_subparsers(required=True))
-    args = parser.parse_args(argv)
-    return args.func(args)
-
-
 def _command(args: argparse.Namespace) -> int:
     from pymysql.err import MySQLError
 

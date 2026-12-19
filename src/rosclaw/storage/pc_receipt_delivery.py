@@ -34,8 +34,11 @@ class PowerContextReceiptDelivery:
         locator = ReceiptLocator.model_validate(
             {key: value for key, value in payload.items() if key != "idempotency_key"}
         )
+        source_id = locator.source_id
+        if payload.get("idempotency_key", source_id) != source_id:
+            raise ValueError("PowerContext Source idempotency key differs from locator")
         content = locator.model_dump(mode="json")
-        exact = f"{self._collection}/{SOURCE_TYPE}/{locator.source_id}"
+        exact = f"{self._collection}/{SOURCE_TYPE}/{source_id}"
         status, record = self._request("GET", exact, None)
         if status == 404:
             status, record = self._request(
@@ -44,16 +47,27 @@ class PowerContextReceiptDelivery:
             if status == 409:
                 status, record = self._request("GET", exact, None)
         if status not in {200, 201}:
-            raise RuntimeError(f"PowerContext receipt Source request returned HTTP {status}")
+            message = f"PowerContext receipt Source request returned HTTP {status}"
+            if status in {408, 424, 429} or 500 <= status < 600:
+                raise OSError(message)
+            if status in {401, 403, 422}:
+                raise ValueError(message)
+            raise RuntimeError(message)
         expected = {
             "scope_id": self._scope,
             "source_type": SOURCE_TYPE,
-            "source_id": locator.source_id,
+            "source_id": source_id,
         }
         if not isinstance(record, dict) or any(record.get(k) != v for k, v in expected.items()):
             raise ValueError("PowerContext Source acknowledgement has a different identity")
         try:
-            observed = ReceiptLocator.model_validate(record["content"]["payload"]["locator"])
+            body = record["content"]
+            observed = ReceiptLocator.model_validate(body["payload"]["locator"])
+            projections = body.get("projections", [])
+            if "projections" in body and projections != [
+                {"key": {"name": SOURCE_TYPE, "version": "1"}, "value": content}
+            ]:
+                raise ValueError("Conflicting Source projection")
         except (KeyError, TypeError, ValueError):
             raise ValueError("Invalid PowerContext Source acknowledgement") from None
         if observed != locator or type(record.get("position")) is not int or record["position"] < 1:
@@ -90,10 +104,9 @@ def open_powercontext(
                         )
                     content = bytearray()
                     for chunk in response.iter_raw():
-                        if (
-                            time.monotonic() >= deadline
-                            or len(content) + len(chunk) > _MAX_RESPONSE_BYTES
-                        ):
+                        if time.monotonic() >= deadline:
+                            raise TimeoutError("PowerContext Source acknowledgement timed out")
+                        if len(content) + len(chunk) > _MAX_RESPONSE_BYTES:
                             raise ValueError(
                                 "PowerContext Source acknowledgement exceeded its limit"
                             )

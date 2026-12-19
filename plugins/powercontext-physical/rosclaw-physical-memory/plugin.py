@@ -61,24 +61,28 @@ class PhysicalMemory:
     async def generate(self, request: GenerateRequest, writer: ArtifactWriter) -> None:
         if request.scope_id != self.pc_scope:
             raise InvalidContent("Scope has no physical memory binding")
-        checked = {}
+        checked = []
         for source in request.sources:
             locator = ReceiptLocator.model_validate(source.projection)
+            if source.ref.source_type != SOURCE_TYPE or source.ref.source_id != locator.source_id:
+                raise InvalidContent("Source identity differs from its receipt locator")
             receipt = await asyncio.to_thread(
                 read_confirmed_receipt, self.receipt_scope, self.url, locator
             )
-            if receipt is not None:
-                checked[receipt.evidence_id] = (receipt, source.ref)
+            if receipt is None or receipt.scope_id != self.receipt_scope:
+                raise InvalidContent("Committed receipt no longer matches the Source")
+            checked.append((receipt, source.ref))
         async with writer.transaction() as tx:
-            for receipt, source_ref in checked.values():
+            for receipt, source_ref in checked:
                 artifact_id = writer.stable_id(receipt.evidence_id)
-                if await tx.get(artifact_id) is None:
-                    await tx.put(
-                        artifact_id,
-                        content=receipt.model_dump(mode="json"),
-                        source_refs=[source_ref],
-                    )
-                    await tx.set_tags(artifact_id, [action_tag(receipt.action_id)])
+                content = receipt.model_dump(mode="json")
+                existing = await tx.get(artifact_id)
+                if existing is not None:
+                    if existing.content != content or existing.lineage.sources != (source_ref,):
+                        raise InvalidContent("Artifact revision differs from its physical evidence")
+                    continue
+                await tx.put(artifact_id, content=content, source_refs=[source_ref])
+                await tx.set_tags(artifact_id, [action_tag(receipt.action_id)])
 
     async def render_artifact(self, request: RenderRequest) -> Rendering:
         receipt = HistoricalReceipt.model_validate(request.artifact.content)

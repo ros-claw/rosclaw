@@ -107,6 +107,7 @@ python -m pip install . ./packages/rosclaw-sandbox-mujoco
 
 数据工具可在 SeekDB 索引封存的 MCAP，并按摘要核验原始文件。
 PowerContext 支持按 Scope 召回历史回执，并对已有独立评估的仿真经验发起人工审核。
+投递延迟时，可用 [rosclaw db fact-outbox](INSTALL.md#inspect-a-fact-queue) 离线查看积压和死信。修复原因后，按原记录 ID 单独恢复。
 历史证据和仿真版本均有明确的适用域。
 [安装与恢复指南](INSTALL.md)提供本地安装、可选依赖、归档和回滚命令。
 

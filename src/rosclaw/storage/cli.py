@@ -1462,6 +1462,54 @@ def cmd_db_provision(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_fact_outbox(args: argparse.Namespace) -> int:
+    """Inspect or recover one fact, without any SQL or PowerContext network access."""
+    import sqlite3
+
+    from rosclaw.storage.fact_delivery import destination_binding, private_queue
+    from rosclaw.storage.pc_receipt_delivery import TARGET as PC
+    from rosclaw.storage.practice_recording_facts import TARGET as RECORDING
+    from rosclaw.storage.receipt_facts import TARGET as RECEIPT
+
+    try:
+        path = private_queue(args.outbox, create=False)
+        report = OutboxStore.inspect(path, include_quarantine=True)
+        if args.requeue is not None:
+            binding = destination_binding(path)
+            if (
+                binding.is_symlink()
+                or not binding.is_file()
+                or binding.stat().st_size != 64
+                or any(c not in b"0123456789abcdef" for c in binding.read_bytes())
+            ):
+                raise ValueError("Original destination binding required")
+            with contextlib.closing(OutboxStore(str(path))) as queue:
+                if not queue.requeue_dead_letter(args.requeue, targets=(RECEIPT, RECORDING, PC)):
+                    raise ValueError("No matching quarantined fact or key already active")
+            report = {"requeued": args.requeue}
+        print(json.dumps(report))
+        return 0
+    except (OSError, ValueError, OverflowError, sqlite3.Error) as exc:
+        print(f"fact outbox failed: {exc}", file=sys.stderr)
+        return 1
+
+
+def dispatch_db_argv(argv: list[str]) -> int:
+    from rosclaw.storage.factory import StoreConfigurationError
+
+    parser = argparse.ArgumentParser(prog="rosclaw")
+    db = add_db_subparser(parser.add_subparsers())
+    args = parser.parse_args(argv)
+    if not hasattr(args, "func"):
+        db.print_help()
+        return 1
+    try:
+        return args.func(args)
+    except StoreConfigurationError as exc:
+        print(f"[ROSClaw] {exc}", file=sys.stderr)
+        return 2
+
+
 def add_db_subparser(subparsers: Any) -> Any:
     """Add ``rosclaw db`` subcommands."""
     db_parser = subparsers.add_parser("db", help="Storage backend diagnostics")
@@ -1473,6 +1521,11 @@ def add_db_subparser(subparsers: Any) -> Any:
     add_receipt_facts_parser(db_subparsers)
     add_practice_recordings_parser(db_subparsers)
     add_physical_backup_parsers(db_subparsers)
+
+    queue = db_subparsers.add_parser("fact-outbox", help="Inspect or requeue quarantined facts")
+    queue.add_argument("--outbox", required=True, type=Path, help="Existing private fact queue")
+    queue.add_argument("--requeue", metavar="ID", help="Return one verified dead letter to pending")
+    queue.set_defaults(func=cmd_fact_outbox)
 
     provision = db_subparsers.add_parser("provision", help="Initialize or migrate SeekDB SQL")
     provision.add_argument("--with-index", action="store_true", help="Create the index database")
@@ -1512,6 +1565,9 @@ def add_db_subparser(subparsers: Any) -> Any:
     reconcile_parser.add_argument(
         "--max-missing", type=int, default=20, help="Max missing event ids to list"
     )
+    status_parser.set_defaults(func=cmd_db_status)
+    doctor_parser.set_defaults(func=cmd_db_doctor)
+    reconcile_parser.set_defaults(func=cmd_db_reconcile)
     return db_parser
 
 

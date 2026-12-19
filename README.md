@@ -93,6 +93,7 @@ before planning a field run.
 
 The optional [PowerContext physical memory plugins](plugins/powercontext-physical/README.md)
 make historical SeekDB action receipts available to coding agents by exact action ID.
+Use the [offline queue inspector](INSTALL.md#inspect-a-fact-queue) to diagnose delayed delivery and recover individual records.
 
 ### 1.5 preview
 

@@ -8,6 +8,21 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 
+def fact_retry_limit(error: Exception) -> int | None:
+    """Quarantine identity conflicts immediately. Keep outages recoverable."""
+    from pymysql.err import InterfaceError, OperationalError
+
+    if isinstance(error, ValueError):
+        return 1
+    if isinstance(error, (OSError, InterfaceError)):
+        return None
+    # Server saturation, lock wait/deadlock, connection failure or lost reply.
+    transient = {1040, 1205, 1213, 2002, 2003, 2006, 2013, 2055}
+    if isinstance(error, OperationalError) and error.args and error.args[0] in transient:
+        return None
+    return 10
+
+
 def private_queue(path: Path, *, create: bool) -> Path:
     path = path.expanduser().absolute()
     if path.is_symlink():

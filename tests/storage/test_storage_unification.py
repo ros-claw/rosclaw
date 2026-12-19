@@ -44,6 +44,7 @@ class TestOutboxAndMigrationsTogether:
             "failed": 0,
             "dead_letters": 0,
             "oldest_pending_sec": None,
+            "oldest_unacknowledged_sec": None,
         }
 
     def test_migration_runner_baseline_idempotent(self) -> None:

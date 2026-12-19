@@ -207,6 +207,10 @@ class OutboxStore:
             self._connection.execute(
                 "CREATE INDEX IF NOT EXISTS idx_dead_letters_created_at ON outbox_dead_letters(created_at)"
             )
+            self._connection.execute(
+                "CREATE INDEX IF NOT EXISTS idx_dead_letters_key "
+                "ON outbox_dead_letters(target, idempotency_key)"
+            )
             # Normalize legacy rows that predate the status column.
             self._connection.execute(
                 "UPDATE outbox SET status = CASE WHEN retry_count > 0 THEN 'retry' ELSE 'pending' END "
@@ -242,7 +246,8 @@ class OutboxStore:
 
         Enqueue is idempotent on ``idempotency_key``: enqueueing the same
         payload twice returns the existing record id. A key reused for a
-        different payload raises ValueError. When no key is supplied one is derived as
+        different payload raises ValueError. Dead letters reserve their key
+        until explicitly requeued, even on feed replay. When no key is supplied one is derived as
         ``<entity_type|record>:<entity_id|uuid>:<payload-hash-prefix>``.
         """
         record_id = str(uuid.uuid4())
@@ -253,56 +258,54 @@ class OutboxStore:
             idempotency_key = (
                 f"{entity_type or 'record'}:{entity_id or record_id}:{payload_sha[:16]}"
             )
-        with self._lock:
+        with self._lock, self._connection as db:
+            db.execute("BEGIN IMMEDIATE")
             existing = self._matching_outbox_id(target, idempotency_key, payload_sha)
             if existing is not None:
                 return existing
-            count = self._connection.execute(
-                f"SELECT COUNT(*) FROM outbox WHERE status IN ({_ACTIVE_PLACEHOLDERS})",
-                _ACTIVE_STATUSES,
-            ).fetchone()[0]
-            if count >= self._max_records:
-                raise OverflowError(
-                    f"Outbox capacity exhausted ({self._max_records} records); "
-                    "refusing to discard unacknowledged data"
+            self._check_capacity()
+            db.execute(
+                """
+                INSERT INTO outbox (
+                    id, target, payload_json, created_at, retry_count, next_retry_at,
+                    idempotency_key, entity_type, entity_id, payload_sha256,
+                    status, updated_at
                 )
-            try:
-                self._connection.execute(
-                    """
-                    INSERT INTO outbox (
-                        id, target, payload_json, created_at, retry_count, next_retry_at,
-                        idempotency_key, entity_type, entity_id, payload_sha256,
-                        status, updated_at
-                    )
-                    VALUES (?, ?, ?, ?, 0, ?, ?, ?, ?, ?, 'pending', ?)
-                    """,
-                    (
-                        record_id,
-                        target,
-                        payload_json,
-                        now,
-                        now,
-                        idempotency_key,
-                        entity_type,
-                        entity_id,
-                        payload_sha,
-                        now,
-                    ),
-                )
-                self._connection.commit()
-            except sqlite3.IntegrityError:
-                self._connection.rollback()
-                existing = self._matching_outbox_id(target, idempotency_key, payload_sha)
-                if existing is not None:
-                    return existing
-                raise
+                VALUES (?, ?, ?, ?, 0, ?, ?, ?, ?, ?, 'pending', ?)
+                """,
+                (
+                    record_id,
+                    target,
+                    payload_json,
+                    now,
+                    now,
+                    idempotency_key,
+                    entity_type,
+                    entity_id,
+                    payload_sha,
+                    now,
+                ),
+            )
         return record_id
+
+    def _check_capacity(self) -> None:
+        count = self._connection.execute(
+            f"SELECT COUNT(*) FROM outbox WHERE status IN ({_ACTIVE_PLACEHOLDERS})",
+            _ACTIVE_STATUSES,
+        ).fetchone()[0]
+        if count >= self._max_records:
+            raise OverflowError(
+                f"Outbox capacity exhausted ({self._max_records} records); "
+                "refusing to discard unacknowledged data"
+            )
 
     def _matching_outbox_id(self, target: str, key: str, payload_sha: str) -> str | None:
         existing = self._connection.execute(
             "SELECT id, payload_sha256, payload_json FROM outbox "
-            "WHERE target = ? AND idempotency_key = ?",
-            (target, key),
+            "WHERE target = ? AND idempotency_key = ? "
+            "UNION ALL SELECT id, payload_sha256, payload_json FROM outbox_dead_letters "
+            "WHERE target = ? AND idempotency_key = ? LIMIT 1",
+            (target, key, target, key),
         ).fetchone()
         if existing is None:
             return None
@@ -325,7 +328,7 @@ class OutboxStore:
         *,
         owner: str,
         lease_sec: float = 30.0,
-        max_retries: int = 10,
+        max_retries: int | None = 10,
         target: str | None = None,
     ) -> list[OutboxRecord]:
         """Atomically claim up to *limit* ready records under a lease.
@@ -349,14 +352,14 @@ class OutboxStore:
                 WHERE ((
                         (status IN ('pending', 'retry'))
                         AND (next_retry_at IS NULL OR next_retry_at <= ?)
-                        AND retry_count < ?
+                        AND (? IS NULL OR retry_count < ?)
                       )
                    OR (status = 'inflight' AND lease_expires_at IS NOT NULL AND lease_expires_at < ?))
                   {target_clause}
                 ORDER BY created_at ASC
                 LIMIT ?
                 """,
-                (now, max_retries, now, *target_params, limit),
+                (now, max_retries, max_retries, now, *target_params, limit),
             ).fetchall()
             candidate_ids = [row["id"] for row in candidates]
             if not candidate_ids:
@@ -370,11 +373,11 @@ class OutboxStore:
                   AND (
                         ((status IN ('pending', 'retry'))
                          AND (next_retry_at IS NULL OR next_retry_at <= ?)
-                         AND retry_count < ?)
+                         AND (? IS NULL OR retry_count < ?))
                      OR (status = 'inflight' AND lease_expires_at IS NOT NULL AND lease_expires_at < ?)
                       )
                 """,
-                (owner, lease_expires, now, *candidate_ids, now, max_retries, now),
+                (owner, lease_expires, now, *candidate_ids, now, max_retries, max_retries, now),
             )
             self._connection.commit()
             rows = self._connection.execute(
@@ -449,7 +452,7 @@ class OutboxStore:
             self._connection.execute("DELETE FROM outbox WHERE id = ?", (row["id"],))
             self._connection.commit()
 
-    def pending(self, limit: int = 100, max_retries: int = 10) -> list[OutboxRecord]:
+    def pending(self, limit: int = 100, max_retries: int | None = None) -> list[OutboxRecord]:
         """Return records that are ready for retry (read-only, no lease).
 
         Kept for inspection and backward compatibility; workers use
@@ -462,11 +465,11 @@ class OutboxStore:
                 SELECT * FROM outbox
                 WHERE status IN ('pending', 'retry')
                   AND (next_retry_at IS NULL OR next_retry_at <= ?)
-                  AND retry_count < ?
+                  AND (? IS NULL OR retry_count < ?)
                 ORDER BY created_at ASC
                 LIMIT ?
                 """,
-                (now, max_retries, limit),
+                (now, max_retries, max_retries, limit),
             ).fetchall()
         return [self._row_to_record(row) for row in rows]
 
@@ -484,33 +487,18 @@ class OutboxStore:
         is given, only the lease owner may mark delivery.
         """
         now = time.time()
-        with self._lock:
-            if owner is not None:
-                cursor = self._connection.execute(
-                    """
-                    UPDATE outbox
-                    SET status = 'delivered', lease_owner = NULL, lease_expires_at = NULL,
-                        updated_at = ?, remote_revision = ?
-                    WHERE id = ? AND lease_owner = ?
-                    """,
-                    (now, remote_revision, record_id, owner),
-                )
-                if cursor.rowcount == 0:
-                    logger.warning(
-                        "mark_delivered(%s) ignored: lease not owned by %s", record_id, owner
-                    )
-                    return
-            else:
-                self._connection.execute(
-                    """
-                    UPDATE outbox
-                    SET status = 'delivered', lease_owner = NULL, lease_expires_at = NULL,
-                        updated_at = ?, remote_revision = ?
-                    WHERE id = ?
-                    """,
-                    (now, remote_revision, record_id),
-                )
-            self._connection.commit()
+        with self._lock, self._connection as db:
+            cursor = db.execute(
+                """
+                UPDATE outbox
+                SET status = 'delivered', lease_owner = NULL, lease_expires_at = NULL,
+                    updated_at = ?, remote_revision = ?
+                WHERE id = ? AND (? IS NULL OR lease_owner = ?)
+                """,
+                (now, remote_revision, record_id, owner, owner),
+            )
+            if cursor.rowcount == 0 and owner is not None:
+                logger.warning("mark_delivered(%s) ignored: lease not owned by %s", record_id, owner)
 
     def purge_delivered(self, retention_sec: float | None = None) -> int:
         """Delete delivered rows older than the retention window."""
@@ -530,11 +518,12 @@ class OutboxStore:
         error: str | None = None,
         *,
         owner: str | None = None,
-        max_retries: int = 10,
+        max_retries: int | None = 10,
     ) -> None:
         now = time.time()
-        with self._lock:
-            row = self._connection.execute(
+        with self._lock, self._connection as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute(
                 "SELECT * FROM outbox WHERE id = ?",
                 (record_id,),
             ).fetchone()
@@ -549,14 +538,14 @@ class OutboxStore:
                 )
                 return
             retry_count = row["retry_count"] + 1
-            if retry_count >= max_retries:
+            if max_retries is not None and retry_count >= max_retries:
                 # Exhausted: move to dead letters so the queue does not retry forever.
                 self._move_to_dead_letters(row, retry_count=retry_count, error=error)
             else:
                 # Exponential backoff capped at 5 minutes.
-                backoff = min(2**retry_count, 300)
+                backoff = 2**retry_count if retry_count < 9 else 300
                 next_retry = now + backoff
-                self._connection.execute(
+                db.execute(
                     """
                     UPDATE outbox
                     SET retry_count = ?, next_retry_at = ?, error_log = ?,
@@ -566,53 +555,41 @@ class OutboxStore:
                     """,
                     (retry_count, next_retry, error, now, record_id),
                 )
-                self._connection.commit()
 
-    def requeue_dead_letter(self, record_id: str) -> bool:
-        """Move a dead-letter record back to ``pending`` for another attempt."""
-        now = time.time()
-        with self._lock:
-            row = self._connection.execute(
-                "SELECT * FROM outbox_dead_letters WHERE id = ?",
-                (record_id,),
+    def requeue_dead_letter(
+        self, record_id: str, *, targets: tuple[str, ...] | None = None
+    ) -> bool:
+        """Restore one intact row under the original identity, respecting capacity."""
+        with self._lock, self._connection as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute(
+                "SELECT * FROM outbox_dead_letters WHERE id = ?", (record_id,)
             ).fetchone()
-            if row is None:
+            if row is None or (targets is not None and row["target"] not in targets):
                 return False
-            keys = row.keys()
+            if not row["payload_sha256"] or not self._payload_hash_matches(
+                row["payload_json"], row["payload_sha256"]
+            ):
+                raise ValueError("Cannot requeue a dead letter with missing or invalid checksum")
+            self._check_capacity()
             try:
-                self._connection.execute(
+                db.execute(
                     """
                     INSERT INTO outbox (
                         id, target, payload_json, created_at, retry_count, next_retry_at,
                         idempotency_key, entity_type, entity_id, payload_sha256,
                         status, updated_at
                     )
-                    VALUES (?, ?, ?, ?, 0, ?, ?, ?, ?, ?, 'pending', ?)
+                    SELECT id, target, payload_json, created_at, 0, NULL,
+                           idempotency_key, entity_type, entity_id, payload_sha256,
+                           'pending', ?
+                    FROM outbox_dead_letters WHERE id = ?
                     """,
-                    (
-                        row["id"],
-                        row["target"],
-                        row["payload_json"],
-                        row["created_at"],
-                        now,
-                        row["idempotency_key"] if "idempotency_key" in keys else None,
-                        row["entity_type"] if "entity_type" in keys else None,
-                        row["entity_id"] if "entity_id" in keys else None,
-                        row["payload_sha256"] if "payload_sha256" in keys else None,
-                        now,
-                    ),
+                    (time.time(), record_id),
                 )
             except sqlite3.IntegrityError:
-                self._connection.rollback()
-                logger.warning(
-                    "requeue_dead_letter(%s) skipped: id already present in outbox", record_id
-                )
                 return False
-            self._connection.execute(
-                "DELETE FROM outbox_dead_letters WHERE id = ?",
-                (record_id,),
-            )
-            self._connection.commit()
+            db.execute("DELETE FROM outbox_dead_letters WHERE id = ?", (record_id,))
         return True
 
     # ------------------------------------------------------------------
@@ -620,7 +597,7 @@ class OutboxStore:
     # ------------------------------------------------------------------
 
     @staticmethod
-    def inspect(db_path: str | Path) -> dict[str, Any]:
+    def inspect(db_path: str | Path, *, include_quarantine: bool = False) -> dict[str, Any]:
         """Inspect an existing queue without provisioning or migrating it."""
         path = Path(db_path).expanduser().absolute()
         try:
@@ -635,10 +612,20 @@ class OutboxStore:
                 "failed": 0,
                 "dead_letters": 0,
                 "oldest_pending_sec": None,
+                "oldest_unacknowledged_sec": None,
                 "initialized": False,
             }
         with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as connection:
-            return OutboxStore._stats(connection)
+            connection.execute("BEGIN")
+            stats = OutboxStore._stats(connection)
+            if not include_quarantine:
+                return stats
+            connection.row_factory = sqlite3.Row
+            rows = connection.execute(
+                "SELECT id, target, idempotency_key, payload_sha256, retry_count, failed_at "
+                "FROM outbox_dead_letters ORDER BY failed_at DESC LIMIT 100"
+            )
+            return {"outbox": stats, "quarantined": [dict(row) for row in rows]}
 
     def stats(self) -> dict[str, Any]:
         with self._lock:
@@ -661,14 +648,15 @@ class OutboxStore:
                    COUNT(CASE WHEN status = 'inflight' THEN 1 END),
                    COUNT(CASE WHEN status = 'retry' THEN 1 END),
                    COUNT(CASE WHEN status = 'delivered' THEN 1 END),
-                   COUNT(CASE WHEN retry_count > 0 THEN 1 END),
+                   COUNT(CASE WHEN status != 'delivered' AND retry_count > 0 THEN 1 END),
                    (SELECT COUNT(*) FROM outbox_dead_letters),
-                   MIN(CASE WHEN ready THEN created_at END)
+                   MIN(CASE WHEN ready THEN created_at END),
+                   MIN(CASE WHEN status != 'delivered' THEN created_at END)
             FROM records
             """,
             (now, *_ACTIVE_STATUSES),
         ).fetchone()
-        total, pending, inflight, retry, delivered, failed, dead_letters, oldest = row
+        total, pending, inflight, retry, delivered, failed, dead_letters, oldest, unacked = row
         return {
             "total": total,
             "pending": pending,
@@ -677,6 +665,9 @@ class OutboxStore:
             "delivered": delivered,
             "failed": failed,
             "dead_letters": dead_letters,
+            "oldest_unacknowledged_sec": round(max(0, now - unacked), 3)
+            if unacked is not None
+            else None,
             "oldest_pending_sec": round(now - oldest, 3) if oldest is not None else None,
         }
 
@@ -760,6 +751,7 @@ class OutboxWorker:
         lease_sec: float = 30.0,
         target: str | None = None,
         deliver: Callable[[dict[str, Any]], str] | None = None,
+        retry_limit: Callable[[Exception], int | None] | None = None,
     ):
         self._outbox = outbox
         self._committer = committer
@@ -769,6 +761,7 @@ class OutboxWorker:
         self._interval_sec = interval_sec
         self._batch_size = batch_size
         self._max_retries = max_retries
+        self._retry_limit = retry_limit
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self._name = name
@@ -837,7 +830,9 @@ class OutboxWorker:
             self._batch_size,
             owner=self._owner_id,
             lease_sec=self._lease_sec,
-            max_retries=self._max_retries,
+            # A per-error policy decides exhaustion when marking failure.
+            # A fixed claim cap would strand long-running outage retries.
+            max_retries=None if self._retry_limit else self._max_retries,
             target=self._target,
         )
         try:
@@ -883,7 +878,10 @@ class OutboxWorker:
                     exc,
                 )
                 self._outbox.mark_failed(
-                    record.id, str(exc), owner=self._owner_id, max_retries=self._max_retries
+                    record.id,
+                    str(exc),
+                    owner=self._owner_id,
+                    max_retries=self._retry_limit(exc) if self._retry_limit else self._max_retries,
                 )
         return len(records)
 
@@ -891,6 +889,7 @@ class OutboxWorker:
     def _payload_for_commit(record: OutboxRecord) -> dict[str, Any]:
         """Return the payload with the idempotency key attached for upsert."""
         payload = dict(record.payload)
-        if record.idempotency_key:
-            payload.setdefault("idempotency_key", record.idempotency_key)
+        key = record.idempotency_key
+        if key and payload.setdefault("idempotency_key", key) != key:
+            raise ValueError("Conflicting outbox idempotency key")
         return payload

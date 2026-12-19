@@ -25,7 +25,12 @@ from rosclaw.daemon.receipt_feed import (
     receipt_source_id,
     validate_scope,
 )
-from rosclaw.storage.fact_delivery import bind_sql_destination, destination_binding, private_queue
+from rosclaw.storage.fact_delivery import (
+    bind_sql_destination,
+    destination_binding,
+    fact_retry_limit,
+    private_queue,
+)
 from rosclaw.storage.outbox import OutboxStore, OutboxWorker
 
 TARGET = "daemon_receipt_facts"
@@ -256,13 +261,16 @@ class _ReceiptFactWriter:
             evidence_domain=payload["evidence_domain"],
             digest_sha256=payload["content_hash"],
         )
-        queue.enqueue(
-            PC_TARGET,
-            locator.model_dump(mode="json"),
-            idempotency_key=locator.source_id,
-            entity_type="powercontext_receipt_source",
-            entity_id=locator.action_id,
-        )
+        try:
+            queue.enqueue(
+                PC_TARGET,
+                locator.model_dump(mode="json"),
+                idempotency_key=locator.source_id,
+                entity_type="powercontext_receipt_source",
+                entity_id=locator.action_id,
+            )
+        except OverflowError as exc:
+            raise OSError("PowerContext outbox at capacity") from exc
 
 
 def flush_daemon_receipts(
@@ -277,6 +285,7 @@ def flush_daemon_receipts(
         outbox,
         _ReceiptFactWriter(store, powercontext),
         target=TARGET,
+        retry_limit=fact_retry_limit,
         batch_size=1,
     ).flush(timeout=timeout)
     return outbox.stats()
@@ -367,12 +376,18 @@ def _start_powercontext(args: argparse.Namespace, outbox: Path, resources: ExitS
         raise ValueError("Set ROSCLAW_POWERCONTEXT_TOKEN to an authorized service credential")
     socket = args.powercontext_socket.expanduser().absolute()
     target = private_queue(_powercontext_queue(outbox), create=True)
-    bind_powercontext(target, socket, args.powercontext_scope, args.scope)
     delivery = resources.enter_context(open_powercontext(socket, args.powercontext_scope, token))
+    bind_powercontext(target, socket, args.powercontext_scope, args.scope)
     queue = OutboxStore(str(target))
     resources.callback(queue.close)
+    queue.connect()
     worker = OutboxWorker(
-        queue, deliver=delivery.deliver, target=TARGET, batch_size=1, interval_sec=0.5
+        queue,
+        deliver=delivery.deliver,
+        target=TARGET,
+        batch_size=1,
+        interval_sec=0.5,
+        retry_limit=fact_retry_limit,
     )
     worker.start()
     resources.callback(worker.stop, timeout=15)
@@ -456,14 +471,28 @@ def cmd_receipt_facts(args: argparse.Namespace) -> int:
 def _use_receipt_outbox(
     args: argparse.Namespace, outbox_path: Path, pc_enabled: bool, resources: ExitStack
 ) -> int:
-    pc_binding = destination_binding(_powercontext_queue(outbox_path))
-    if not pc_enabled and not args.stage_only and (pc_binding.exists() or pc_binding.is_symlink()):
+    checkpoint = outbox_path.with_suffix(outbox_path.suffix + ".receipt-cursor")
+    pc_path = _powercontext_queue(outbox_path)
+    pc_binding = destination_binding(pc_path)
+    if checkpoint.exists() and (not outbox_path.is_file() or not outbox_path.stat().st_size):
+        raise ValueError("Receipt outbox is incomplete. Restore it or replay into a fresh queue")
+    if pc_path.exists() != pc_binding.exists() or pc_binding.is_symlink() or pc_path.is_symlink():
+        raise ValueError("PowerContext outbox or destination binding is incomplete")
+    if pc_binding.exists() and (
+        not pc_path.stat().st_size or not destination_binding(outbox_path).is_file()
+    ):
+        raise ValueError("PowerContext delivery state is incomplete")
+    if pc_enabled and checkpoint.exists() and not pc_binding.exists():
+        raise ValueError("Enable PowerContext with a fresh outbox and replay the available feed")
+    if not pc_enabled and not args.stage_only and pc_binding.exists():
         raise ValueError("This receipt outbox requires its configured PowerContext delivery")
     dsn = None
     if not args.stage_only:
         dsn = bind_sql_destination(outbox_path, os.getenv("ROSCLAW_SEEKDB_URL"))
     outbox = OutboxStore(str(outbox_path))
     resources.callback(outbox.close)
+    # Empty pages can also advance the cursor. Create the durable queue first.
+    outbox.connect()
 
     def stage() -> dict[str, Any]:
         if args.feed is not None:
@@ -472,7 +501,7 @@ def _use_receipt_outbox(
                 owner_uid=args.feed_owner_uid,
                 scope_id=args.scope,
                 outbox=outbox,
-                checkpoint=outbox_path.with_suffix(outbox_path.suffix + ".receipt-cursor"),
+                checkpoint=checkpoint,
             )
         if args.ledger is not None:
             return stage_daemon_receipts(

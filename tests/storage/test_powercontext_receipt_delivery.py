@@ -37,7 +37,9 @@ def test_lost_post_ack_recovers_by_exact_get_without_repeat_post(locator):
 
 
 def test_different_scope_or_locator_cannot_acknowledge(locator):
-    for report in (record(locator, "other"), record(locator) | {"content": {}}):
+    mismatch = record(locator)
+    mismatch["content"]["projections"] = [{"value": {"body_id": "wrong"}}]
+    for report in (record(locator, "other"), record(locator) | {"content": {}}, mismatch):
         request = Mock(return_value=(200, report))
         delivery = PowerContextReceiptDelivery("pc-a", request)
         with pytest.raises(ValueError, match="acknowledgement"):
@@ -80,3 +82,195 @@ def test_only_committed_facts_enqueue_a_source(tmp_path, locator):
     [job] = pc_queue.claim(owner="test")
     assert job.target == "powercontext_receipt_sources"
     assert job.payload == locator.model_dump(mode="json")
+
+
+def test_forged_outbox_key_cannot_publish_a_different_locator(locator):
+    request = Mock(return_value=(200, record(locator)))
+    payload = locator.model_dump(mode="json") | {"idempotency_key": "wrong"}
+    with pytest.raises(ValueError, match="idempotency"):
+        PowerContextReceiptDelivery("pc-a", request).deliver(payload)
+    request.assert_not_called()
+
+
+def test_sql_outage_survives_ten_attempts_and_restart(tmp_path, monkeypatch):
+    import time
+
+    from pymysql.err import OperationalError
+
+    now = 1000.0
+    monkeypatch.setattr(time, "time", lambda: now)
+    queue = OutboxStore(str(tmp_path / "sql"))
+    store = Mock()
+    store.write_receipt_fact.side_effect = OperationalError(2013, "SQL timeout")
+    job = queue.enqueue(TARGET, {"id": "one"}, idempotency_key="one")
+    for attempt in range(1, 13):
+        stats = flush_daemon_receipts(queue, store)
+        assert stats["retry"] == 1 and stats["dead_letters"] == 0
+        [row] = queue.records()
+        assert row.retry_count == attempt
+        assert row.next_retry_at == now + min(2**attempt, 300)
+        queue.close()
+        now = row.next_retry_at
+    store.write_receipt_fact.side_effect = None
+    stats = flush_daemon_receipts(queue, store)
+    assert stats["delivered"] == 1 and stats["failed"] == stats["total"] == 0
+    assert queue.records()[0].id == job
+    assert store.write_receipt_fact.call_count == 13
+    queue.close()
+
+
+def test_sql_scope_conflict_is_quarantined_before_commit(tmp_path):
+    queue = OutboxStore(str(tmp_path / "sql"))
+    pc = OutboxStore(str(tmp_path / "pc"))
+    store = Mock()
+    queue.enqueue(TARGET, {"scope_id": "other"}, idempotency_key="one")
+    stats = flush_daemon_receipts(queue, store, powercontext=(pc, "site-a"))
+    assert stats["dead_letters"] == 1 and stats["retry"] == 0
+    store.write_receipt_fact.assert_not_called()
+    assert not pc.records()
+
+
+@pytest.mark.parametrize("status", [408, 424, 429, 500, 502, 503, 504])
+def test_retryable_source_status_is_an_outage(locator, status):
+    request = Mock(return_value=(status, None))
+    with pytest.raises(OSError, match=str(status)):
+        PowerContextReceiptDelivery("pc-a", request).deliver(locator.model_dump(mode="json"))
+    request.assert_called_once()
+
+
+def test_concurrent_creation_must_reconcile_the_exact_source(locator):
+    request = Mock(side_effect=[(404, None), (409, None), (200, record(locator))])
+    delivery = PowerContextReceiptDelivery("pc-a", request)
+    assert delivery.deliver(locator.model_dump(mode="json")) == "1"
+    first, post, last = request.call_args_list
+    assert first == last and first.args[0] == "GET" and post.args[0] == "POST"
+
+
+def test_operator_reviews_and_requeues_only_one_bound_source(tmp_path, locator, capsys):
+    import json
+
+    from rosclaw.entrypoint import _dispatch
+    from rosclaw.storage.pc_receipt_delivery import TARGET as PC_TARGET
+
+    path = tmp_path / "queues" / "pc"
+    path.parent.mkdir(mode=0o700)
+    queue = OutboxStore(str(path))
+    job = queue.enqueue(
+        PC_TARGET, locator.model_dump(mode="json"), idempotency_key=locator.source_id
+    )
+    queue.mark_failed(job, "private diagnostics", max_retries=1)
+    queue.close()
+    command = ["db", "fact-outbox", "--outbox", str(path)]
+    before = path.read_bytes()
+    assert _dispatch(command) == 0
+    output = capsys.readouterr().out
+    assert "private" not in output and locator.action_id not in output
+    report = json.loads(output)
+    assert report["quarantined"][0]["id"] == job
+    assert report["quarantined"][0]["idempotency_key"] == locator.source_id
+    assert report["outbox"]["dead_letters"] == 1
+    assert path.read_bytes() == before
+    retry = [*command, "--requeue", job]
+    assert _dispatch(retry) == 1
+    assert "binding" in capsys.readouterr().err
+    bind_powercontext(path, tmp_path / "pc.sock", "pc-a", "site-a")
+    assert _dispatch(retry) == 0
+    assert json.loads(capsys.readouterr().out)["requeued"] == job
+    assert _dispatch(retry) == 1
+    [row] = queue.pending()
+    assert (
+        row.payload == locator.model_dump(mode="json") and row.idempotency_key == locator.source_id
+    )
+    queue.close()
+
+
+def test_operator_cannot_requeue_damaged_content(tmp_path, capsys):
+    import sqlite3
+
+    from rosclaw.entrypoint import _dispatch
+    from rosclaw.storage.fact_delivery import bind_sql_destination
+
+    path = tmp_path / "outbox"
+    queue = OutboxStore(str(path))
+    job = queue.enqueue(TARGET, {"id": "one"}, idempotency_key="one")
+    queue.mark_failed(job, "failed", max_retries=1)
+    queue.close()
+    bind_sql_destination(path, "seekdb://user@localhost/db")
+    with sqlite3.connect(path) as conn:
+        conn.execute("UPDATE outbox_dead_letters SET payload_json='{}'")
+    assert _dispatch(["db", "fact-outbox", "--outbox", str(path), "--requeue", job]) == 1
+    assert "checksum" in capsys.readouterr().err
+    assert queue.stats()["dead_letters"] == 1 and not queue.records()
+    queue.close()
+
+
+@pytest.mark.parametrize("missing", ["sql", "pc", "destination"])
+def test_follower_does_not_skip_missing_state(tmp_path, monkeypatch, capsys, missing):
+    from rosclaw.entrypoint import _dispatch
+    from rosclaw.storage.fact_delivery import bind_sql_destination, destination_binding
+
+    sql = tmp_path / "sql"
+    pc = tmp_path / "sql.powercontext"
+    sock = tmp_path / "pc.sock"
+    url = "seekdb://writer@localhost/robot"
+    monkeypatch.setenv("ROSCLAW_SEEKDB_URL", url)
+    bind_sql_destination(sql, url)
+    bind_powercontext(pc, sock, "pc-a", "site-a")
+    for path in (sql, pc):
+        queue = OutboxStore(str(path))
+        queue.connect()
+        queue.close()
+    (tmp_path / "sql.receipt-cursor").write_text("{}")
+    lost = {"sql": sql, "pc": pc, "destination": destination_binding(pc)}[missing]
+    lost.unlink()
+    assert (
+        _dispatch(
+            [
+                "db",
+                "receipt-facts",
+                "--feed",
+                str(tmp_path / "feed"),
+                "--feed-owner-uid",
+                "0",
+                "--follow",
+                "--scope",
+                "site-a",
+                "--outbox",
+                str(sql),
+                "--powercontext-scope",
+                "pc-a",
+                "--powercontext-socket",
+                str(sock),
+            ]
+        )
+        == 1
+    )
+    assert "incomplete" in capsys.readouterr().err
+    assert not lost.exists()
+
+
+def test_source_transient_outage_then_permanent_mismatch(tmp_path, monkeypatch, locator):
+    import time
+
+    from rosclaw.storage.fact_delivery import fact_retry_limit
+    from rosclaw.storage.outbox import OutboxWorker
+    from rosclaw.storage.pc_receipt_delivery import TARGET as PC_TARGET
+
+    now = 1000.0
+    monkeypatch.setattr(time, "time", lambda: now)
+    queue = OutboxStore(str(tmp_path / "pc"))
+    job = queue.enqueue(
+        PC_TARGET, locator.model_dump(mode="json"), idempotency_key=locator.source_id
+    )
+    request = Mock(side_effect=[(424, None)] * 12 + [(200, record(locator, "wrong"))])
+    delivery = PowerContextReceiptDelivery("pc-a", request)
+    worker = OutboxWorker(queue, deliver=delivery.deliver, retry_limit=fact_retry_limit)
+    for _ in range(12):
+        assert worker.flush() == 1
+        assert queue.stats()["retry"] == 1
+        now += 300
+    assert worker.flush() == 1
+    assert queue.dead_letters()[0].id == job
+    assert queue.stats()["total"] == queue.stats()["delivered"] == 0
+    assert request.call_count == 13
+    queue.close()

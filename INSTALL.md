@@ -115,6 +115,34 @@ The second command uses the SeekDB SQL DSN in `ROSCLAW_SEEKDB_URL`. It reports
 pending retries and dead letters. After a successful staging run, use the
 reported `last_sequence` with the same source and scope to resume scanning.
 
+### Inspect a fact queue
+
+Use the private queue path from the receipt, recording or PowerContext
+delivery command. Inspection works offline and shows counters and up to
+100 recent dead letters without receipt bodies or raw error logs.
+`failed` counts outstanding records with previous failures.
+`oldest_unacknowledged_sec` includes backoff and in-flight time.
+Check `dead_letters` separately. The feed cursor reports staging progress.
+Confirm the final result through SeekDB and, when configured, the
+[PowerContext artifact search](plugins/powercontext-physical/README.md).
+
+```bash
+rosclaw db fact-outbox --outbox "$QUEUE"
+```
+
+After reviewing the service logs and correcting the cause, select one
+quarantined row by its returned `id`. Keep the original destination binding.
+
+```bash
+rosclaw db fact-outbox --outbox "$QUEUE" --requeue "$RECORD_ID"
+```
+
+This puts one checksum-verified record back into the local pending queue.
+An active follower may pick it up immediately. Otherwise rerun the original
+delivery command. The worker checks the destination binding and reconciles
+the original identity. Damaged rows require recovery from trusted evidence.
+Replaying the feed into the same queue leaves quarantined keys in place.
+
 ### Back up and recover physical facts
 
 Stop writers and keep the destination offline until recovery finishes.

@@ -45,7 +45,33 @@ It checks for an existing Source before retrying a lost acknowledgement and
 records its returned position on delivery. The `powercontext_outbox` counters
 include retries and dead letters alongside the SQL outbox counters. The
 resulting Source and the artifact revision are separate observations. Query
-the artifact search or Prepared Context to confirm indexing.
+the artifact search or Prepared Context to confirm indexing. The generator
+rejects missing receipts and conflicting Source references, content or lineage.
+A matching existing artifact keeps its original revision.
+
+### Recover an interrupted follower
+
+Restart with the same arguments, credentials and private directory. Keep the
+SQL queue, its receipt cursor, both destination bindings and the PowerContext
+queue together. A missing queue next to a saved cursor can hide undelivered
+receipts. Restore the complete set or replay the retained feed into a new
+private directory. Check that the feed still contains the required history.
+
+During an outage, inspect the SQL queue and the Source queue separately.
+
+```sh
+rosclaw db fact-outbox --outbox "$RECEIPT_OUTBOX"
+rosclaw db fact-outbox --outbox "$RECEIPT_OUTBOX.powercontext"
+```
+
+The follower retries transport failures, timeouts, rate limits, HTTP 424 and
+server errors with a delay capped at five minutes. It reconciles by exact
+Source ID before posting again. A full Source queue leaves the SQL job
+outstanding for reconciliation. A mismatched acknowledgement or HTTP 401,
+403 or 422 quarantines that job. Correct the underlying access or data
+problem before [requeuing a single verified fact](../../INSTALL.md#inspect-a-fact-queue).
+A Source response establishes delivery only. An indexing error after that
+point needs investigation in PowerContext's background processing logs.
 
 ## Publish a receipt locator explicitly
 

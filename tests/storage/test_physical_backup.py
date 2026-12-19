@@ -152,11 +152,11 @@ def test_restore_rejects_bundle_with_untrusted_manifest_digest(source, tmp_path)
 
 
 def test_cli_restore_requires_an_external_manifest_digest(tmp_path, capsys):
-    from rosclaw.storage.physical_backup import dispatch_physical_backup_argv
+    from rosclaw.entrypoint import _dispatch
 
     with pytest.raises(SystemExit) as error:
-        dispatch_physical_backup_argv(
-            ["physical-restore", "--bundle", str(tmp_path / "bundle"),
+        _dispatch(
+            ["db", "physical-restore", "--bundle", str(tmp_path / "bundle"),
              "--data-root", str(tmp_path / "restore")]
         )
     assert error.value.code == 2
