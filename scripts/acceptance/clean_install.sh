@@ -167,9 +167,10 @@ if [[ "${DAEMON_READY}" != "1" ]]; then
 fi
 
 "${CLI}" daemon inventory --socket "${SOCKET}" --json >"${WORKSPACE}/daemon-inventory.json"
-"${WORKSPACE}/venv/bin/python" - "${WORKSPACE}" <<'PY'
+"${WORKSPACE}/venv/bin/python" - "${WORKSPACE}" "${DAEMON_PID}" <<'PY'
 import asyncio
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -192,6 +193,12 @@ async def main():
             assert {tool.name for tool in tools.tools} == {tool.__name__ for tool in HARNESS_TOOLS}
             result = await session.call_tool("list_body_capabilities", {})
             envelope = json.loads(result.content[0].text)
+    # Check the CLI's kernel-authenticated peer separately. MCP omits local
+    # process credentials but must preserve every capability and trust field.
+    assert inventory.pop("daemon_peer") == {
+        "pid": int(sys.argv[2]), "uid": os.geteuid(), "gid": os.getegid()
+    }
+    assert envelope["ok"] is True and "daemon_peer" not in envelope["data"]
     assert envelope["data"] == inventory, envelope
     assert inventory["robot_id"] == "clean_install"
     assert inventory["body"]["configured"] is False
