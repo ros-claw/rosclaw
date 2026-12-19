@@ -26,6 +26,8 @@ COPY pyproject.toml README.md LICENSE ./
 COPY plugins/rosclaw-harness ./plugins/rosclaw-harness
 COPY configs ./configs
 COPY benchmarks/memory ./benchmarks/memory
+COPY benchmarks/simforge/schema ./benchmarks/simforge/schema
+COPY benchmarks/simforge/suites/core_v1 ./benchmarks/simforge/suites/core_v1
 COPY worker_plugins/lerobot_policy_rosclaw_rh56 ./worker_plugins/lerobot_policy_rosclaw_rh56
 COPY e-urdf-zoo ./e-urdf-zoo
 COPY src ./src
