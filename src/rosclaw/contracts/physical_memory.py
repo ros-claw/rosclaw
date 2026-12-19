@@ -15,6 +15,7 @@ from pydantic import (
     model_validator,
 )
 
+from rosclaw.contracts.perception import Fraction, RegionLabel
 from rosclaw.practice.schemas import CaptureInteger
 
 Identifier = Annotated[str, StringConstraints(min_length=1, max_length=160, pattern=r"^\S+$")]
@@ -57,6 +58,11 @@ class RecordingSearch(BaseModel):
     near_xyz_m: Point | None = None
     radius_m: Annotated[FiniteFloat, Field(gt=0)] | None = None
     event_id: Identifier | None = None
+    object_label: RegionLabel | None = Field(
+        default=None, description="Exact, case-sensitive label from a historical visual proposal."
+    )
+    model_sha256: Digest | None = None
+    min_confidence: Fraction | None = None
     pixels_uv: list[Pixel] | None = Field(
         default=None,
         min_length=1,
@@ -71,6 +77,12 @@ class RecordingSearch(BaseModel):
             raise ValueError("spatial search requires a center and radius together")
         if self.pixels_uv is not None and (self.modality != "visual" or self.event_id is None):
             raise ValueError("pixel sampling requires a visual event ID")
+        if self.object_label is not None and self.modality != "visual":
+            raise ValueError("region labels require the visual modality")
+        if self.object_label is None and (
+            self.model_sha256 is not None or self.min_confidence is not None
+        ):
+            raise ValueError("model and confidence filters require an object label")
         return self
 
 

@@ -5,16 +5,27 @@ from __future__ import annotations
 import argparse
 import base64
 import hashlib
+import io
 import json
 from pathlib import Path
 from time import monotonic_ns, time_ns
-from typing import Annotated, Literal
+from typing import Literal
 from urllib.parse import urlsplit
 
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator
+from pydantic import Field, field_validator
 from yaml import YAMLError, safe_load
 
 from rosclaw.contracts.common import canonical_json
+from rosclaw.contracts.perception import (
+    Digest,
+    Fraction,
+    ModelContract,
+    ModelIdentity,
+    ModelName,
+    ObservationScope,
+    Region,
+    RegionLabel,
+)
 from rosclaw.core.async_utils import run_sync
 from rosclaw.provider.core.errors import ManifestValidationError, RuntimeAdapterError
 from rosclaw.provider.core.manifest import ProviderManifest
@@ -26,48 +37,25 @@ _MAX_MANIFEST_BYTES = 64 * 1024
 _MAX_IMAGE_CHARS = 4 * 1024 * 1024
 _MAX_REQUEST_BYTES = _MAX_IMAGE_CHARS + 16 * 1024
 _MAX_RESPONSE_BYTES = 64 * 1024
-_Identifier = Annotated[str, StringConstraints(min_length=1, max_length=160)]
-_Digest = Annotated[str, StringConstraints(pattern=r"^[a-f0-9]{64}$")]
-_Label = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=80)]
-_Fraction = Annotated[float, Field(ge=0, le=1)]
 
 
-class _Contract(BaseModel):
-    model_config = ConfigDict(strict=True, extra="forbid", allow_inf_nan=False)
-
-
-class _ModelIdentity(_Contract):
-    id: _Identifier
-    version: _Identifier
-    artifact_sha256: _Digest
-    framework: _Identifier
-    device: _Identifier
-
-
-class _ObservationScope(_Contract):
-    body_revision: _Identifier
-    calibration_revision: _Identifier
-    world_revision: _Identifier
-    frame_id: _Identifier
-
-
-class _ModelDescriptor(_Contract):
-    model: _ModelIdentity
-    scope: _ObservationScope
-    worker_revision: _Identifier | None = None
+class _ModelDescriptor(ModelContract):
+    model: ModelIdentity
+    scope: ObservationScope
+    worker_revision: ModelName | None = None
     timeout_ms: int = Field(ge=1, le=30000)
     max_age_ms: int = Field(ge=1, le=60000)
     output_validity_ms: int | None = Field(default=None, ge=1, le=60000)
-    min_confidence: _Fraction
+    min_confidence: Fraction
 
 
-class _ModelRequest(_Contract):
+class _ModelRequest(ModelContract):
     schema_version: Literal["rosclaw.model-request.v1"]
-    request_id: _Identifier
+    request_id: ModelName
     captured_at_ns: int = Field(gt=0)
-    scope: _ObservationScope
+    scope: ObservationScope
     image_base64: str = Field(min_length=1, max_length=_MAX_IMAGE_CHARS)
-    labels: list[_Label] = Field(min_length=1, max_length=16)
+    labels: list[RegionLabel] = Field(min_length=1, max_length=16)
 
     @field_validator("image_base64")
     @classmethod
@@ -76,27 +64,13 @@ class _ModelRequest(_Contract):
         return image
 
 
-class _Region(_Contract):
-    label: _Label
-    box: list[_Fraction] = Field(min_length=4, max_length=4)
-    confidence: _Fraction
-
-    @field_validator("box")
-    @classmethod
-    def ordered_box(cls, box: list[float]) -> list[float]:
-        left, top, right, bottom = box
-        if left >= right or top >= bottom:
-            raise ValueError("Region must have positive area")
-        return box
-
-
-class _ModelReply(_Contract):
+class _ModelReply(ModelContract):
     schema_version: Literal["rosclaw.model-response.v1"]
-    request_digest: _Digest
-    model: _ModelIdentity
-    worker_revision: _Identifier | None = None
+    request_digest: Digest
+    model: ModelIdentity
+    worker_revision: ModelName | None = None
     status: Literal["ok", "ood"]
-    regions: list[_Region] = Field(max_length=64)
+    regions: list[Region] = Field(max_length=64)
 
 
 async def _evaluate(
@@ -146,20 +120,23 @@ async def _evaluate(
             and raw.get("schema_version") == "rosclaw.model-response.v1"
             and raw.get("request_digest") == request_digest
             and raw.get("model") == descriptor.model.model_dump()
-            and (descriptor.worker_revision is None or raw.get("worker_revision") == descriptor.worker_revision)
+            and (
+                descriptor.worker_revision is None
+                or raw.get("worker_revision") == descriptor.worker_revision
+            )
         )
         return "MODEL_OUTPUT_INVALID", raw if bound else None, None
     if reply.request_digest != request_digest:
         return "MODEL_REQUEST_MISMATCH", None, None
     if reply.model != descriptor.model:
         return "MODEL_IDENTITY_MISMATCH", None, None
-    if descriptor.worker_revision is not None and reply.worker_revision != descriptor.worker_revision:
+    if (
+        descriptor.worker_revision is not None
+        and reply.worker_revision != descriptor.worker_revision
+    ):
         return "MODEL_WORKER_MISMATCH", None, None
     issued_at_ns = time_ns()
-    if (
-        monotonic_ns() >= freshness_deadline_ns
-        or not now_ns <= issued_at_ns < expires_ns
-    ):
+    if monotonic_ns() >= freshness_deadline_ns or not now_ns <= issued_at_ns < expires_ns:
         return "MODEL_OBSERVATION_STALE", raw, None
     if reply.status == "ood":
         return "MODEL_OUT_OF_DISTRIBUTION", raw, None
@@ -188,6 +165,34 @@ async def _evaluate(
             "regions": regions,
         },
     )
+
+
+def _rgb_binding(encoded: str) -> dict | None:
+    """Identify lossless input pixels without changing the v1 endpoint payload."""
+    from PIL import Image
+
+    data = base64.b64decode(encoded, validate=True)
+    # Pillow also exposes 16-bit truecolor PNG as RGB after dropping low bits.
+    if not data.startswith(b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR") or data[24:26] != b"\x08\x02":
+        return None
+    try:
+        with Image.open(io.BytesIO(data), formats=["PNG"]) as image:
+            if (
+                image.mode != "RGB"
+                or image.is_animated
+                or image.width * image.height > 4_194_304
+                or max(image.size) > 65535
+                or image.getexif().get(274, 1) != 1
+            ):
+                return None
+            return {
+                "sha256": hashlib.sha256(data).hexdigest(),
+                "rgb8_sha256": hashlib.sha256(image.tobytes()).hexdigest(),
+                "width": image.width,
+                "height": image.height,
+            }
+    except (OSError, ValueError, SyntaxError, Image.DecompressionBombError):
+        return None
 
 
 def _read_bounded_file(path: str, limit: int) -> bytes:
@@ -272,6 +277,7 @@ def _infer_physical_model(
     result.update(request_id=request.request_id, request_digest=request_digest)
     if args.dry_run:
         return "MODEL_DRY_RUN", None, None
+    image = _rgb_binding(request.image_base64)
     code, raw, proposal = run_sync(
         _evaluate(manifest.runtime.endpoint, descriptor, request, request_digest, timeout_ms)
     )
@@ -283,6 +289,7 @@ def _infer_physical_model(
             "worker_revision": descriptor.worker_revision,
             "response_sha256": hashlib.sha256(canonical_json(raw).encode()).hexdigest(),
             "ood_status": "unknown",
+            **({"image": image} if image else {}),
         }
     return code, raw, proposal
 

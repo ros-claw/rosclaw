@@ -277,6 +277,24 @@ for that frame. The reader derives `camera_xyz_m` in the optical frame for
 nonzero depths with this information. Otherwise the point is null. The
 coordinates are historical estimates and have no implied map transform.
 
+To find detections recorded with the frame, try the following selector.
+The label is case sensitive. Optionally pin the model artifact with
+`model_sha256` and add `event_id` with `pixels_uv` to sample a region.
+
+```json
+{"modality":"visual","object_label":"orange cone","min_confidence":0.8}
+```
+
+Record the successful physical model receipt's `proposal` with the original
+frame, `body_revision` and `world_revision`. The provider binds a single,
+upright 8-bit RGB PNG up to 4,194,304 pixels to its decoded RGB8 digest. The
+event must use `clock_id="utc"` and the original `source_timestamp_ns`.
+Retrieval compares the pixels, dimensions, capture time, frame and revisions.
+A missing or mismatched binding leaves the inference unverified. A match
+reports what the model proposed at capture, including its provenance and
+historical validity limit. It establishes neither current presence nor
+permission to act.
+
 ### Index recordings
 
 Index sealed MCAP recordings from a trusted local Practice workspace or a

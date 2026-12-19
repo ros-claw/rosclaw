@@ -11,6 +11,7 @@ from typing import Any
 
 from pydantic import ValidationError
 
+from rosclaw.contracts.perception import RecordedProposal
 from rosclaw.contracts.physical_memory import RecordingSearch as RecordingSearch
 from rosclaw.contracts.physical_memory import RecordingWindow
 from rosclaw.practice.schemas import decode_rgbd_planes
@@ -77,6 +78,7 @@ class RecordingMatches:
         self.limit = limit
         self.count = 0
         self.missing = "RECORDING_MODALITY_MATCH_MISSING"
+        self.unverified = 0
         self.matches: list[tuple[tuple[float, int, str], dict[str, Any]]] = []
 
     def add(self, event: dict[str, Any]) -> None:
@@ -113,14 +115,24 @@ class RecordingMatches:
                     payload.get("rgb8") is not None and payload.get("depth_16uc1_le") is not None
                 )
                 detail["pixel_data"] = "INLINE" if inline else "UNAVAILABLE"
-                if self.query.pixels_uv:
-                    if not inline:
-                        self.missing = "RGBD_PLANES_MISSING"
-                        return
+                if self.query.object_label is not None or self.query.pixels_uv:
                     try:
-                        detail.update(_sample_pixels(payload, self.query.pixels_uv))
+                        rgb, depth = decode_rgbd_planes(payload)
+                        digest = hashlib.sha256(rgb).hexdigest()
+                        if self.query.object_label is not None:
+                            inference = _recorded_inference(event, payload, self.query, digest)
+                            if not inference:
+                                return
+                            detail["inference"] = inference
+                        if self.query.pixels_uv:
+                            detail.update(_sample_pixels(payload, self.query.pixels_uv, rgb, depth))
+                            detail["rgb8_sha256"] = digest
                     except ValueError:
-                        self.missing = "RGBD_PLANES_INVALID"
+                        if self.query.object_label is not None:
+                            self.unverified += 1
+                            self.missing = "VISUAL_PROPOSAL_UNVERIFIED"
+                        else:
+                            self.missing = "RGBD_PLANES_INVALID" if inline else "RGBD_PLANES_MISSING"
                         return
                     except IndexError:
                         self.missing = "RGBD_PIXEL_OUT_OF_BOUNDS"
@@ -161,12 +173,54 @@ def _vector(value: Any, dimension: int) -> list[float] | None:
     return None
 
 
-def _sample_pixels(payload: dict[str, Any], locations: list[list[int]]) -> dict[str, Any]:
+def _recorded_inference(
+    event: dict[str, Any],
+    payload: dict[str, Any],
+    query: RecordingSearch,
+    digest: str,
+) -> dict[str, Any] | None:
+    proposal = RecordedProposal.model_validate(payload.get("proposal"))
+    source = proposal.provenance
+    scope, image = proposal.scope, source.image
+    if (
+        event["clock_id"] != "utc"
+        or event["source_timestamp_ns"] != proposal.capture_timestamp_ns
+        or event["frame_id"] != scope.frame_id
+        or event["calibration_revision"] != scope.calibration_revision
+        or payload.get("body_revision") != scope.body_revision
+        or payload.get("world_revision") != scope.world_revision
+        or payload["width"] != image.width
+        or payload["height"] != image.height
+        or digest != image.rgb8_sha256
+    ):
+        raise ValueError("proposal context mismatch")
+    if query.model_sha256 is not None and query.model_sha256 != source.model.artifact_sha256:
+        return None
+    regions = [
+        region.model_dump()
+        for region in proposal.regions
+        if region.label == query.object_label and region.confidence >= (query.min_confidence or 0)
+    ]
+    if not regions:
+        return None
+    return {
+        **source.model_dump(exclude={"robot_pack", "image"}),
+        "rgb8_sha256": image.rgb8_sha256,
+        "request_digest": proposal.request_digest,
+        "units": proposal.units,
+        "regions": regions,
+        "scope": scope.model_dump(),
+        "valid_until_ns": str(proposal.valid_until_ns),
+    }
+
+
+def _sample_pixels(
+    payload: dict[str, Any], locations: list[list[int]], rgb: bytes, depth: bytes
+) -> dict[str, Any]:
     """Read only sealed MCAP bytes. File paths and URLs are never followed."""
     width, height = payload["width"], payload["height"]
     if any(u >= width or v >= height for u, v in locations):
         raise IndexError("pixel outside frame")
-    rgb, depth = decode_rgbd_planes(payload)
     unit = payload.get("depth_unit_m")
     intrinsics = _vector(payload.get("intrinsics"), 4)
     camera = None
@@ -199,7 +253,6 @@ def _sample_pixels(payload: dict[str, Any], locations: list[list[int]]) -> dict[
         )
     return {
         "pixels": pixels,
-        "rgb8_sha256": hashlib.sha256(rgb).hexdigest(),
         "depth_16uc1_le_sha256": hashlib.sha256(depth).hexdigest(),
     }
 

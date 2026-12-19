@@ -137,6 +137,7 @@ def _install_fixture_pack(monkeypatch, tmp_path, provider_manifest, *, with_poli
 
 STANDALONE_CASES = [
     (None, None, 1),
+    ("rgb_binding", None, 1),
     ("stale", "MODEL_OBSERVATION_STALE", 0),
     ("clock_reset", "MODEL_OBSERVATION_STALE", 1),
     ("clock_rewind_while_fresh", "MODEL_OBSERVATION_STALE", 1),
@@ -320,7 +321,19 @@ def test_provider_cli_physical_model_contract(
             physical_model, "time_ns", lambda: now + (elapsed_ms * 1_000_000 if requests else 0)
         )
     elif fault == "clock_rewind_while_fresh":
-        monkeypatch.setattr(physical_model, "time_ns", lambda: now + (0 if requests else 250_000_000))
+        monkeypatch.setattr(
+            physical_model, "time_ns", lambda: now + (0 if requests else 250_000_000)
+        )
+    image = b"pixels"
+    if fault == "rgb_binding":
+        import io
+
+        from PIL import Image
+
+        pixels = bytes(range(18))
+        stream = io.BytesIO()
+        Image.frombytes("RGB", (3, 2), pixels).save(stream, format="PNG")
+        image = stream.getvalue()
     source.write_text(
         json.dumps(
             {
@@ -328,7 +341,7 @@ def test_provider_cli_physical_model_contract(
                 "request_id": "fixture-frame",
                 "captured_at_ns": now - (max_age + 1000) * 1_000_000 if fault == "stale" else now,
                 "scope": SCOPE | ({"frame_id": "wrong"} if fault == "wrong_frame" else {}),
-                "image_base64": "cGl4ZWxz",
+                "image_base64": base64.b64encode(image).decode(),
                 "labels": ["red circle"],
             }
         )
@@ -404,14 +417,46 @@ def test_provider_cli_physical_model_contract(
         )
         assert output["request_digest"] == output["proposal"]["request_digest"]
         provenance = output["proposal"]["provenance"]
+        if fault == "rgb_binding":
+            assert provenance["image"] == {
+                "width": 3,
+                "height": 2,
+                "rgb8_sha256": hashlib.sha256(pixels).hexdigest(),
+                "sha256": hashlib.sha256(image).hexdigest(),
+            }
+        else:
+            assert provenance.get("image") is None
         assert (
-            provenance["provider_manifest_sha256"] == hashlib.sha256(manifest.read_bytes()).hexdigest()
+            provenance["provider_manifest_sha256"]
+            == hashlib.sha256(manifest.read_bytes()).hexdigest()
         )
         assert provenance["robot_pack"] == output["robot_pack"]
         assert provenance["model"] == MODEL
-        assert provenance["worker_revision"] == (WORKER_REVISION if fault in HORIZON_CASES else None)
+        assert provenance["worker_revision"] == (
+            WORKER_REVISION if fault in HORIZON_CASES else None
+        )
         canonical_reply = json.dumps(
             output["raw"], ensure_ascii=False, sort_keys=True, separators=(",", ":")
         ).encode()
         assert provenance["response_sha256"] == hashlib.sha256(canonical_reply).hexdigest()
         assert provenance["ood_status"] == "unknown"
+
+
+def test_16bit_png_cannot_claim_lossless_rgb8_binding():
+    import struct
+    import zlib
+
+    from rosclaw.provider.physical_model import _rgb_binding
+
+    def chunk(tag, value):
+        return (
+            struct.pack(">I", len(value)) + tag + value + struct.pack(">I", zlib.crc32(tag + value))
+        )
+
+    png = (
+        b"\x89PNG\r\n\x1a\n"
+        + chunk(b"IHDR", struct.pack(">IIBBBBB", 1, 1, 16, 2, 0, 0, 0))
+        + chunk(b"IDAT", zlib.compress(b"\x00\xff\xfc\x00\x01\x02\x03"))
+        + chunk(b"IEND", b"")
+    )
+    assert _rgb_binding(base64.b64encode(png).decode()) is None

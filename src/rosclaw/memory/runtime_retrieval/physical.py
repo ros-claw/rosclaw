@@ -174,6 +174,8 @@ def _recording_match(
             return window
         if query.recording_streams is None:
             result["value"]["window"] = window["value"]
+            if window["value"].get("unverified_proposals"):
+                result["omission"] = "VISUAL_PROPOSAL_UNVERIFIED"
         else:
             page = window["value"]
             result["value"]["recording_streams"] = page
@@ -247,6 +249,8 @@ def _load_window(
         if matches.query.event_id is not None and matches.count != 1:
             return {"status": "RECORDING_EVENT_AMBIGUOUS"}
         value.update(matches.summary())
+        if matches.unverified:
+            value["unverified_proposals"] = matches.unverified
     return {"status": "FOUND", "value": value}
 
 

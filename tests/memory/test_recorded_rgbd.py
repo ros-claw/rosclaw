@@ -42,14 +42,14 @@ class Images:
         self.root = root
         self.facts = {}
 
-    def seal(self, frames, practice_id="run"):
+    def seal(self, frames, practice_id="run", **context):
         path = PracticeLayout(self.root).mcap_path(practice_id)
         path.parent.mkdir(parents=True, exist_ok=True)
         with McapWriter(path) as writer:
             for idx, payload in enumerate(frames):
                 writer.write(
                     dict(
-                        **CONTEXT,
+                        **(CONTEXT | context),
                         event_id=f"cam-{idx}",
                         timestamp_ns=STAMP + idx,
                         source_timestamp_ns=701 + idx,
@@ -81,6 +81,10 @@ class Images:
 
     def read_practice_recording_fact(self, *, scope_id, fact_id):
         return self.facts.get(fact_id)
+
+    def recent_recordings(self, *, scope_id, body_id, limit):
+        assert scope_id == "team" and body_id == "cam1"
+        return list(reversed(self.facts.values()))[:limit]
 
     def search(self, selector, **params):
         query = PhysicalMemoryQuery.model_validate(
@@ -215,3 +219,156 @@ def test_legacy_reference_or_a_pair_of_encoded_planes_required():
     ):
         with pytest.raises(ValueError):
             RGBDFramePayload(**(base | patch))
+
+
+def _detection(label="orange cone", confidence=0.84, index=0):
+    return {
+        "units": "normalized_xyxy",
+        "request_digest": "1" * 64,
+        "scope": {
+            "body_revision": "rev1",
+            "world_revision": "dock",
+            "frame_id": "rgb_optical",
+            "calibration_revision": "cal1",
+        },
+        "capture_timestamp_ns": 701 + index,
+        "issued_at_ns": 720,
+        "valid_until_ns": 725,
+        "regions": [{"label": label, "confidence": confidence, "box": [0.1, 0.2, 0.5, 0.7]}],
+        "provenance": {
+            "image": {
+                "width": 2,
+                "height": 2,
+                "rgb8_sha256": hashlib.sha256(RGB).hexdigest(),
+                "sha256": "a" * 64,
+            },
+            "response_sha256": "b" * 64,
+            "provider_manifest_sha256": "c" * 64,
+            "model": {
+                "id": "small-detector",
+                "version": "v1",
+                "artifact_sha256": "d" * 64,
+                "framework": "test",
+                "device": "cpu",
+            },
+            "robot_pack": None,
+            "worker_revision": "cpu1",
+            "ood_status": "unknown",
+        },
+    }
+
+
+def _annotated(**kwargs):
+    return DATA | {
+        "body_revision": "rev1",
+        "world_revision": "dock",
+        "proposal": _detection(**kwargs),
+    }
+
+
+def _utc_window(**kwargs):
+    return dict(CONTEXT | {"clock_id": "utc"}, start_ns=str(STAMP), end_ns=str(STAMP + 10)) | kwargs
+
+
+def test_visual_label_reads_only_bound_inference_from_an_expired_historical_proposal(tmp_path):
+    db = Images(tmp_path)
+    db.seal(
+        [_annotated(), _annotated(index=1, label="orange"), _annotated(index=2, confidence=0.5)],
+        clock_id="utc",
+    )
+    selector = {"object_label": "orange cone", "min_confidence": 0.8}
+    report = db.search(selector, recording_window=_utc_window())
+    sample = _sample(report)
+    assert sample["event_id"] == "cam-0"
+    detected = sample["inference"]
+    assert detected["regions"] == _detection()["regions"]
+    assert detected["model"]["artifact_sha256"] == "d" * 64
+    assert detected["request_digest"] == "1" * 64
+    assert detected["response_sha256"] == "b" * 64
+    assert detected["ood_status"] == "unknown"
+    assert detected["rgb8_sha256"] == hashlib.sha256(RGB).hexdigest()
+    assert not report["authorization_granted"]
+    assert not db.search({"object_label": "Orange cone"}, recording_window=_utc_window())["hits"]
+    assert not db.search(selector | {"model_sha256": "0" * 64}, recording_window=_utc_window())[
+        "hits"
+    ]
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "frame_id",
+        "world_revision",
+        "body_revision",
+        "calibration_revision",
+        "bad-geometry",
+        "clock",
+        "capture",
+        "rgb",
+        "wrong-width",
+        "ood",
+        "no-plane",
+        "bad-time",
+        "response",
+    ],
+)
+def test_stale_or_misbound_object_cannot_match_even_when_pixels_and_label_are_similar(
+    tmp_path, fault
+):
+    db = Images(tmp_path)
+    frame = _annotated()
+    proposal = frame["proposal"]
+    if fault in proposal["scope"]:
+        proposal["scope"][fault] = "previous"
+    elif fault == "bad-geometry":
+        proposal["regions"][0]["box"][2] = 0
+    elif fault == "capture":
+        proposal["capture_timestamp_ns"] += 1
+    elif fault == "bad-time":
+        proposal["valid_until_ns"] = proposal["issued_at_ns"]
+    elif fault == "rgb":
+        frame["rgb8"] = base64.b64encode(RGB[::-1]).decode()
+    elif fault == "wrong-width":
+        proposal["provenance"]["image"]["width"] = 3
+    elif fault == "ood":
+        proposal["provenance"]["ood_status"] = "ood"
+    elif fault == "no-plane":
+        frame["rgb8"] = None
+    elif fault == "response":
+        proposal["provenance"]["response_sha256"] = "bad"
+    clock = "cam" if fault == "clock" else "utc"
+    db.seal([frame], clock_id=clock)
+    report = db.search(
+        {"object_label": "orange cone"}, recording_window=_utc_window(clock_id=clock)
+    )
+    assert report["status"] == "ABSTAIN" and report["hits"] == []
+    assert report["expert_status"]["visual"] == "VISUAL_PROPOSAL_UNVERIFIED"
+
+
+def test_unverified_negative_is_not_an_exhaustive_result_and_pixels_share_validation(
+    tmp_path, monkeypatch
+):
+    from rosclaw.memory.runtime_retrieval import recorded_observations
+
+    db = Images(tmp_path)
+    tampered = _annotated(label="fence", index=1)
+    tampered["rgb8"] = base64.b64encode(RGB[::-1]).decode()
+    db.seal([_annotated(), tampered], clock_id="utc")
+    selector = {"object_label": "orange cone"}
+    report = db.search(selector, recording_window=_utc_window())
+    assert report["status"] == "PARTIAL"
+    assert report["omissions"]["visual"] == "VISUAL_PROPOSAL_UNVERIFIED"
+    decoded = []
+    decode = recorded_observations.decode_rgbd_planes
+
+    def track(payload):
+        decoded.append(payload["width"])
+        return decode(payload)
+
+    monkeypatch.setattr(recorded_observations, "decode_rgbd_planes", track)
+    report = db.search(
+        selector | {"event_id": "cam-0", "pixels_uv": [[1, 0]]}, recording_window=_utc_window()
+    )
+    sample = _sample(report)
+    assert sample["rgb8_sha256"] == sample["inference"]["rgb8_sha256"]
+    assert decoded == [2]
