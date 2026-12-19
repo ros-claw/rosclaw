@@ -484,6 +484,11 @@ MCP-aware agent:
 > exact REAL request with operator confirmation. Use the daemon's action ID
 > to check status, cancel eligible work, and read its receipt.
 
+**Binding the body.** With a configured Robot Pack, supply the exact `body_id` to
+either action tool. ROSClaw reads the installed body snapshot from the daemon
+before confirmation. An explicit snapshot stays pinned. A stale value blocks
+the request. Standalone executors need a verified `body_snapshot_hash`.
+
 **Resuming after a context reset.** If the action ID is missing, call
 `get_action_status` with `{"active_for_body":"lab-limo"}` or run
 `rosclaw daemon action-status --active-for-body lab-limo --json`. Replace

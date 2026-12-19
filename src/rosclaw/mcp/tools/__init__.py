@@ -406,6 +406,8 @@ async def request_action(
 ) -> dict[str, Any]:
     """Submit SHADOW work once. Use request_guarded_action for REAL execution.
 
+    Give the exact configured body_id and omit body_snapshot_hash to bind the current Pack.
+    A standalone executor requires a verified snapshot hash.
     Keep TASK_VERIFIED unless explicitly instructed otherwise. Never invent a body hash.
     Acceptance is not completion. Use get_action_status with the returned action_id.
     At FINISHED or CANCELLED stop polling and read receipt.final_state and errors[].code.
@@ -440,10 +442,10 @@ async def request_guarded_action(
     ctx: Context[Any, Any, Any],
     capability_id: str,
     arguments: _CapabilityArguments,
-    body_snapshot_hash: str,
     title: str,
     summary: str,
     physical_effects: list[str],
+    body_snapshot_hash: str = "",
     body_id: str | None = None,
     action_id: str | None = None,
     deadline_at: str | None = None,
@@ -459,13 +461,17 @@ async def request_guarded_action(
     ]
     | None = None,
 ) -> dict[str, Any]:
-    """Confirm and submit one exact REAL action, including any Pack-required evidence."""
+    """Confirm one exact REAL action, including any Pack-required evidence.
+
+    Give the exact configured body_id and omit body_snapshot_hash to bind the current
+    Pack before confirmation. Never supply credentials as capability arguments."""
 
     validate_response_wait(wait_timeout_sec)
+    if _redact_for_audit(arguments) != arguments:
+        raise MCPError("INVALID_PROPOSAL_DISPLAY", "Use bounded, non-secret capability arguments.")
     display = ActionDisplay(
         title=title,
         summary=summary,
-        body={"body_id": body_id or _client().robot_id, "capability_id": capability_id},
         risk_tier=str(risk_tier).upper(),  # type: ignore[arg-type]
         physical_effects=physical_effects,
         constraints=constraints or [],
@@ -473,7 +479,7 @@ async def request_guarded_action(
         abort=abort or [],
     )
     client = _client()
-    prepared = client.prepare_operator_action(
+    prepared = await client.prepare_guarded_action(
         capability_id=capability_id,
         arguments=arguments,
         body_snapshot_hash=body_snapshot_hash,
@@ -485,7 +491,6 @@ async def request_guarded_action(
         display=display.model_dump(mode="json"),
         verification_evidence=verification_evidence,
     )
-    await client.check_operator_action(prepared)
     coordinator = InteractionCoordinator(InteractionClient(client))
     return await coordinator.complete_prepared(
         ctx,

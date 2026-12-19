@@ -70,6 +70,7 @@ historical model labels cannot establish current object identity.
 
 ## Request and supervise work
 
+- For a configured Robot Pack, pass the exact `body_id`. Omit `body_snapshot_hash` to bind the installed snapshot before confirmation. Keep an explicitly requested snapshot unchanged. If it is stale, stop and report the conflict. A standalone executor requires a separately verified snapshot. Never guess a hash.
 - Use `request_action` for SHADOW validation. Submit REAL work through `request_guarded_action` with the exact target, constraints, and expected effect visible to the operator. When confirmation is pending, keep the original proposal ID for `get_approval_status` or `cancel_approval`.
 - Follow the returned action ID with `get_action_status`. A short wait or a lost reply can leave an action active. Read the original action or approval before considering another submission.
 - Keep the ROSClaw MCP transport alive while the host owns the action. The daemon controls authorization, lease deadlines, and behavior on disconnect. Use the MCP boundary for motion and stop requests.

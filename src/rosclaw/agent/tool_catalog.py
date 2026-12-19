@@ -20,6 +20,8 @@ READINESS_GUIDE = (
     "After context loss, use get_action_status with only active_for_body set to the exact body ID "
     "to find unfinished work. Check the original action_id. Empty or truncated results cannot "
     "rule out a dispatch. Never submit a replacement or take over supervision.\n"
+    "Use the exact configured body_id. The daemon's Robot Pack supplies the snapshot before "
+    "confirmation. Keep an explicit snapshot unchanged. Standalone executors require a verified hash. "
     "For an authorized SHADOW task, submit request_action once. Never invent a body hash. "
     "Keep required_evidence at TASK_VERIFIED unless explicitly instructed otherwise. "
     "Use get_action_status with the original action_id. At FINISHED or CANCELLED, stop polling and "

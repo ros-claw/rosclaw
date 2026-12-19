@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -60,6 +61,9 @@ class ActionDisplay(BaseModel):
         lines = [self.title, self.summary, f"Risk: {self.risk_tier}"]
         if self.body:
             lines.append(f"Action: {self.body}")
+        if self.model_extra and "parameters" in self.model_extra:
+            parameters = json.dumps(self.model_extra["parameters"], sort_keys=True, allow_nan=False)
+            lines.append(f"Parameters: {parameters}")
         for label, values in (
             ("Physical effects", self.physical_effects),
             ("Constraints", self.constraints),

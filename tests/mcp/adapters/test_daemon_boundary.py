@@ -458,6 +458,24 @@ async def test_interactive_confirmation_rejects_mismatched_intent(
     assert daemon.arm_reasons == []
 
 
+async def test_snapshot_binding_revalidates_the_displayed_intent_before_broker_call(client) -> None:
+    runtime_client, daemon = client
+    prepared = runtime_client.prepare_operator_action(
+        capability_id="lab.slide", arguments={"target_m": 0.1}, body_snapshot_hash="a" * 64
+    )
+    prepared.action.arguments["target_m"] = 0.2
+    with pytest.raises(MCPError) as error:
+        await runtime_client.confirm_operator_action(
+            prepared, principal_id="operator-1",
+            confirmation={
+                "accepted": True,
+                "action_intent_hash": prepared.approval_request["action_intent_hash"],
+            },
+        )
+    assert error.value.code == "OPERATOR_CONFIRMATION_INVALID"
+    assert not daemon.proposals and not daemon.actions
+
+
 async def test_runtime_status_and_cancel_are_daemon_calls(
     client: tuple[RuntimeClient, _FakeDaemonClient],
 ) -> None:

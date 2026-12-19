@@ -72,7 +72,7 @@ class OperatorProposalStore:
                 "PROPOSAL_BODY_SNAPSHOT_REQUIRED",
                 "REAL/SHADOW operator proposals require a body snapshot hash",
             )
-        normalized_display = self._display(display)
+        normalized_display = self.validate_display(display)
         current = (now or datetime.now(UTC)).astimezone(UTC)
         if action.deadline_at is None or current >= action.deadline_at:
             raise OperatorProposalError(
@@ -228,7 +228,8 @@ class OperatorProposalStore:
         return ttl
 
     @staticmethod
-    def _display(value: dict[str, Any]) -> dict[str, Any]:
+    def validate_display(value: dict[str, Any]) -> dict[str, Any]:
+        """Bound and detach the operator card before presentation or admission."""
         if not isinstance(value, dict):
             raise OperatorProposalError("INVALID_PROPOSAL_DISPLAY", "display must be an object")
         try:

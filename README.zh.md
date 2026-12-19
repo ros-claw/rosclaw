@@ -399,6 +399,11 @@ ROSCLAW_MCP_HUB=https://my-hub.example.com ./rosclaw mcp install ros-claw/g1-mcp
 > REAL 使用 `request_guarded_action` 发起准确的动作请求，交由操作员确认。
 > 保留 daemon 返回的动作 ID，用于查看状态、取消和读取回执。
 
+**绑定本体。** 对已配置 Robot Pack 的设备，两个动作工具都只需要提供准确的
+`body_id` 来选择本体。ROSClaw 会在确认前向 daemon 读取已安装的本体快照。
+显式指定的快照始终保留，有冲突就拒绝执行。独立执行器需要提供已核验的
+`body_snapshot_hash`。
+
 **换会话后如何找回动作。** 如果动作 ID 丢失，给 `get_action_status` 传入
 `{"active_for_body":"lab-limo"}`，或运行
 `rosclaw daemon action-status --active-for-body lab-limo --json`。请将

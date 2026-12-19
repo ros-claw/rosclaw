@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import copy
 import json
 import logging
 import os
+import re
 import uuid
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from math import isfinite
 from pathlib import Path
@@ -787,7 +789,7 @@ class RuntimeClient:
         capability_id: str,
         arguments: dict[str, Any],
         execution_mode: str = "SHADOW",
-        body_snapshot_hash: str,
+        body_snapshot_hash: str = "",
         principal_id: str = "",
         approval_id: str | None = None,
         body_id: str | None = None,
@@ -813,6 +815,8 @@ class RuntimeClient:
             required_evidence=required_evidence,
             timeout_sec=timeout_sec,
         )
+        if mode.value == "SHADOW":
+            action = await self._bind_action_body(action, body_id)
         managed_session = action.session_id == action.action_id
         creation_id = (
             uuid.uuid4().hex
@@ -1047,6 +1051,72 @@ class RuntimeClient:
                 }:
                     logger.warning("Could not close request Session %s: %s", session_id, exc)
 
+    async def _bind_action_body(self, action: Any, explicit_body: str | None) -> Any:
+        """Resolve only an omitted snapshot, before creating a session or asking for consent."""
+        missing = MCPError(
+            "BODY_SNAPSHOT_REQUIRED",
+            "Specify the exact configured body_id or supply the verified body snapshot hash.",
+        )
+        if self._tool_profile != "harness":
+            if not action.body_snapshot_hash.strip():
+                raise missing
+            return action
+        inventory = await self.list_body_capabilities()
+        body = inventory["body"]
+        if body.get("configured") is not True:
+            if body.get("configured") is not False or not action.body_snapshot_hash.strip():
+                raise missing
+            return action
+        if not action.body_snapshot_hash:
+            snapshot = body.get("body_snapshot_hash")
+            if (
+                not explicit_body
+                or inventory.get("inventory_owner") != "rosclawd"
+                or inventory.get("schema_version") != "rosclaw.capability_inventory.v1"
+                or not inventory.get("daemon_instance_id")
+                or not isinstance(snapshot, str)
+                or not re.fullmatch(r"[0-9a-f]{64}", snapshot)
+            ):
+                raise missing
+            action = replace(action, body_snapshot_hash=snapshot)
+        capabilities = inventory["capabilities"]
+        blocker = pack_action_blocker(action, body, capabilities)
+        if blocker:
+            raise MCPError(*blocker)
+        mode = action.execution_mode.value
+        if mode not in capabilities[action.capability_id]["registered_modes"]:
+            raise MCPError(f"{mode}_EXECUTOR_UNAVAILABLE", f"No {mode} executor registered")
+        return action
+
+    async def prepare_guarded_action(
+        self, *, display: dict[str, Any], **kwargs: Any
+    ) -> PreparedOperatorAction:
+        """Build the human-facing card from the same bound action sent to the broker."""
+        from rosclaw.operator.store import OperatorProposalError, OperatorProposalStore
+
+        action, _ = self._build_action(
+            execution_mode="REAL", session_id=kwargs.get("action_id"), **kwargs
+        )
+        action = await self._bind_action_body(action, kwargs.get("body_id"))
+        card = {
+            **display,
+            "body": {
+                "body_id": action.body_id,
+                "body_snapshot_hash": action.body_snapshot_hash,
+                "capability_id": action.capability_id,
+                "execution_mode": action.execution_mode.value,
+                "deadline_at": action.to_dict()["deadline_at"],
+                "required_evidence": action.verification_policy.required_evidence.value,
+                "orphan_policy": action.orphan_policy.value,
+            },
+            "parameters": action.arguments,
+        }
+        try:
+            card = OperatorProposalStore.validate_display(card)
+        except OperatorProposalError as exc:
+            raise MCPError(exc.code, exc.message) from exc
+        return self._operator_card(action, card)
+
     def prepare_operator_action(
         self,
         *,
@@ -1076,6 +1146,10 @@ class RuntimeClient:
             timeout_sec=timeout_sec,
             verification_evidence=verification_evidence,
         )
+        return self._operator_card(action, display)
+
+    @staticmethod
+    def _operator_card(action: Any, display: dict[str, Any] | None) -> PreparedOperatorAction:
         approval_request = {
             "schema_version": "rosclaw.operator_confirmation.v1",
             "action_id": action.action_id,
@@ -1094,24 +1168,6 @@ class RuntimeClient:
             },
         }
         return PreparedOperatorAction(action=action, approval_request=approval_request)
-
-    async def check_operator_action(self, prepared: PreparedOperatorAction) -> None:
-        """Avoid asking for approval when the configured Pack already excludes the action."""
-        if self._tool_profile != "harness":
-            return
-
-        inventory = await self.list_body_capabilities()
-        body = inventory["body"]
-        if body["configured"] is False:
-            # Standalone executors have no Pack descriptor. The daemon checks them at issuance.
-            return
-        action = prepared.action
-        capabilities = inventory["capabilities"]
-        blocker = pack_action_blocker(action, body, capabilities)
-        if blocker:
-            raise MCPError(*blocker)
-        if action.execution_mode.value not in capabilities[action.capability_id]["registered_modes"]:
-            raise MCPError("REAL_EXECUTOR_UNAVAILABLE", "No REAL executor registered for this action")
 
     async def confirm_operator_action(
         self,
@@ -1138,6 +1194,7 @@ class RuntimeClient:
             confirmation.get("accepted") is not True
             or not isinstance(expected_hash, str)
             or supplied_hash != expected_hash
+            or action_intent_hash(action) != expected_hash
         ):
             raise MCPError(
                 "OPERATOR_CONFIRMATION_INVALID",
@@ -1490,7 +1547,7 @@ class RuntimeClient:
             "body_id": body_id or self.robot_id,
             "body_snapshot_hash": body_snapshot_hash,
             "capability_id": capability_id,
-            "arguments": arguments,
+            "arguments": copy.deepcopy(arguments),
             "execution_mode": mode,
             "authorization": AuthorizationContext(
                 principal_id=principal_id,
