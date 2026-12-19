@@ -79,6 +79,13 @@ and independent physical-stop observation remain separate facts. Navigation
 mode retains its stop flag across later requests; it does not automatically
 re-arm itself after a stop or lease fault.
 
+For a dispatched navigation-only goal, `cancel_action` signals its executor
+without waiting for network I/O under the scheduler lock. An acknowledged
+request remains pending. A `CANCELLED` receipt requires the matching Nav2
+`CANCELED` terminal result, successful revocation and fresh post-result
+standstill samples. Missing or conflicting evidence leaves a failed action.
+Cancellation and emergency stop both leave the task unverified.
+
 ## Acceptance boundary
 
 The existing isolated acceptance stack supports `stack.py --navigation-only
@@ -96,6 +103,13 @@ The test explicitly enables the ROS expert SIM profile. After admission the
 MCP client supervises the lease even when nobody polls. Status and receipt
 queries are read-only. The governed lease-loss fixture cancels the heartbeat
 only after checking the original running SIM action, session and intent.
+Inside a disposable, network-isolated stack with `ROS_LOCALHOST_ONLY=1`,
+pass `--stop-during-motion cancel` or `--stop-during-motion emergency`
+to the runner, using a separate fresh world and `ws://127.0.0.1:9090` for
+each. Each test waits for independent evidence of movement and writes
+`stop-request.json` alongside the original action receipt. Compare the
+request timestamp with later truth samples to measure the stopping interval.
+The response time in the file measures only the control request.
 Use a short evidence directory: the encoded `run/rosclawd.sock` path must
 be shorter than 104 bytes. Both journey and navigation daemon preflight this
 before starting execution infrastructure.

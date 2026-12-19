@@ -11,7 +11,12 @@ async def call_simulation_tool(tool, **params):
     if tool is tools.request_action:
         if params.get("execution_mode") != "SIMULATION":
             raise ValueError("Only explicit SIMULATION actions are allowed in this fixture")
-    elif tool not in (tools.get_action_status, tools.get_runtime_status, tools.emergency_stop):
+    elif tool not in (
+        tools.get_action_status,
+        tools.get_runtime_status,
+        tools.emergency_stop,
+        tools.cancel_action,
+    ):
         raise ValueError("Unexpected simulation tool")
     response = json.loads(await tool(**params))
     if response.get("ok") is not True:

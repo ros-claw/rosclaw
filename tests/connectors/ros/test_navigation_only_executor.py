@@ -426,6 +426,143 @@ def test_stop_service_ack_without_measured_stop_cannot_complete(tmp_path):
     assert "stop" in result.errors[0]["message"]
 
 
+@pytest.mark.parametrize(
+    "terminal, sent, observation, expected",
+    [
+        (5, True, "stopped", ActionState.CANCELLED),
+        (4, True, "stopped", ActionState.FAILED),
+        (6, True, "stopped", ActionState.FAILED),
+        (5, False, "stopped", ActionState.FAILED),
+        (5, True, "moving", ActionState.FAILED),
+        (5, True, "stale", ActionState.FAILED),
+        (None, True, "stopped", ActionState.FAILED),
+    ],
+)
+def test_scoped_navigation_cancellation_requires_goal_terminal_and_stop(
+    tmp_path, terminal, sent, observation, expected
+):
+    executor, action, witness, control, client = make_executor(tmp_path)
+    assert not executor.request_cancel(action.action_id)
+    client.fault = "never_finishes"
+    action.verification_policy.timeout_sec = 1.3 if terminal is None else 5
+    results = []
+
+    def cancel(goal_id):
+        client.cancelled.append(goal_id)
+        assert goal_id == action.action_id
+        if observation == "stale":
+            witness.fault = "stale"
+        if observation == "moving":
+            control.ignore_stop = True
+        if terminal is not None:
+            client.sent[0]["on_result"](terminal, {})
+        return sent
+
+    client.cancel_goal = cancel
+    worker = threading.Thread(target=lambda: results.append(executor(action)))
+    worker.start()
+    try:
+        timeout = time.monotonic() + 1
+        while not client.sent:
+            assert time.monotonic() < timeout
+            time.sleep(0.002)
+        assert not executor.request_cancel("another-controller")
+        assert not executor.stopping.is_set()
+        assert executor.request_cancel(action.action_id)
+        assert executor.stopping.is_set()
+    finally:
+        worker.join(8)
+    assert not worker.is_alive()
+    assert not executor.request_cancel(action.action_id)
+    (result,) = results
+    assert result.final_state is expected
+    assert result.evidence_domain.value == "SIMULATION"
+    assert result.evidence_level is EvidenceLevel.REQUESTED
+    assert len(client.sent) == 1 and client.cancelled == [action.action_id]
+    assert control.calls[-1][1] == {"data": False}
+    evidence = result.verification_result
+    assert evidence["cancel_requested"] is True
+    assert evidence["cancel_dispatched"] is sent
+    assert evidence["goal_id"] == action.action_id and evidence["goal_status"] == terminal
+    assert evidence["cancel_confirmed"] is (expected is ActionState.CANCELLED)
+    assert evidence["physical_stop_verified"] is (observation == "stopped")
+    assert executor(action).final_state is ActionState.BLOCKED
+
+
+def test_cancel_after_terminal_callback_does_not_rewrite_success(tmp_path):
+    executor, action, _, _, client = make_executor(tmp_path)
+    returned = threading.Event()
+    original = client.send_goal
+
+    def send(**kwargs):
+        original(**kwargs)
+        returned.set()
+
+    client.send_goal = send
+    results = []
+    worker = threading.Thread(target=lambda: results.append(executor(action)))
+    worker.start()
+    try:
+        assert returned.wait(1)
+        assert not executor.request_cancel(action.action_id)
+    finally:
+        worker.join(5)
+    assert results[0].final_state is ActionState.COMPLETED
+    assert not client.cancelled
+
+
+def test_stop_journey_rejects_ack_only_wrong_goal_and_foreign_receipt(monkeypatch):
+    monkeypatch.syspath_prepend(
+        str(Path(__file__).resolve().parents[3] / "integrations/ros_probe/acceptance")
+    )
+    from navigation_run import check_stop
+
+    ack = {"cancel_requested": True, "cancelled": False, "action_id": "original"}
+    verification = {
+        "physical_stop_verified": True,
+        "cancel_confirmed": True,
+        "cancel_dispatched": True,
+        "goal_id": "original",
+        "goal_status": 5,
+    }
+    receipt = {
+        "action_id": "original",
+        "execution_mode": "SIMULATION",
+        "evidence_domain": "SIMULATION",
+        "verified": False,
+        "usable_for_real_execution": False,
+        "final_state": "CANCELLED",
+        "verification_result": verification,
+    }
+    check_stop("cancel", "original", receipt, ack)
+    for key, value in (
+        ("action_id", "another"),
+        ("final_state", "COMPLETED"),
+        ("execution_mode", "REAL"),
+        ("usable_for_real_execution", True),
+        ("verified", True),
+        ("verification_result", {**verification, "goal_id": "another"}),
+        ("verification_result", {**verification, "goal_status": 4}),
+        ("verification_result", {**verification, "physical_stop_verified": False}),
+    ):
+        with pytest.raises(RuntimeError):
+            check_stop("cancel", "original", {**receipt, key: value}, ack)
+    with pytest.raises(RuntimeError):
+        check_stop("cancel", "original", receipt, {**ack, "cancelled": True})
+    stop = {
+        "execution_mode": "SIMULATION",
+        "driver_acknowledged": True,
+        "physical_stop_observed": True,
+        "final_status": "PHYSICALLY_VERIFIED",
+        "verification_source": "gazebo_ground_truth_and_revoked_sim_lease",
+    }
+    receipt = {**receipt, "final_state": "FAILED"}
+    check_stop("emergency", "original", receipt, stop)
+    for field in ("physical_stop_observed", "driver_acknowledged", "verification_source"):
+        with pytest.raises(RuntimeError):
+            check_stop("emergency", "original", receipt, {**stop, field: False})
+
+
 def test_cancel_transport_failure_still_revokes_bound_lease(tmp_path):
     executor, _, witness, control, client = make_executor(tmp_path)
     executor.goal_id = "active"

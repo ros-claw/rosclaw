@@ -243,6 +243,9 @@ class RosCoverageSimulationExecutor:
         self.stopping = threading.Event()
         self.goal_id = None
         self.lock = threading.Lock()
+        self._cancel_lock = threading.Lock()
+        self._cancellable_goal: tuple[str, threading.Event] | None = None
+        self._cancel_requested = False
         self.execution_lock = threading.Lock()
         self.control_lock = threading.Lock()
         self.lease_enable_lock = threading.RLock()
@@ -810,13 +813,33 @@ class RosCoverageSimulationExecutor:
             )
         return records
 
+    def request_cancel(self, action_id: str) -> bool:
+        """Signal only a dispatched, still active navigation-only SIM goal.
+
+        The daemon calls this while holding the job lock. The executor thread
+        owns transport I/O, lease revocation and verification of the result.
+        """
+        with self._cancel_lock:
+            target = self._cancellable_goal
+            if (
+                target is None
+                or target[0] != action_id
+                or target[1].is_set()
+                or self.stopping.is_set()
+            ):
+                return False
+            self._cancel_requested = True
+            self.stopping.set()
+            return True
+
     def emergency_stop(self):
         self.stopping.set()
         cancel_error = None
+        cancel_dispatched = False
         with self.lease_enable_lock, self.lock:
             if self.goal_id:
                 try:
-                    self.client.cancel_goal(self.goal_id)
+                    cancel_dispatched = self.client.cancel_goal(self.goal_id) is True
                 except Exception as exc:
                     cancel_error = str(exc)
         # Cancellation transport failure must not skip actuator disable or lease
@@ -843,6 +866,7 @@ class RosCoverageSimulationExecutor:
             if physical_stop_verified
             else None,
             "execution_mode": "SIMULATION",
+            "cancel_dispatched": cancel_dispatched,
             "cancel_error": cancel_error,
             "errors": errors,
         }
@@ -1170,12 +1194,16 @@ class RosCoverageSimulationExecutor:
                 ),
             )
             dispatched = True
+            if self.navigation_binding:
+                with self._cancel_lock:
+                    self._cancellable_goal = (goal_id, completed)
             while not completed.wait(0.1):
                 self._check_navigation_supervision()
                 self.witness.fresh()
                 if self.stopping.is_set() or time.monotonic() > deadline:
-                    self.client.cancel_goal(goal_id)
-                    completed.wait(3)
+                    if not self.navigation_binding:
+                        self.client.cancel_goal(goal_id)
+                        completed.wait(3)
                     raise RuntimeError("simulation action interrupted or timed out")
             time.sleep(0.2)
             self._check_navigation_supervision()
@@ -1318,6 +1346,26 @@ class RosCoverageSimulationExecutor:
             physical_stop_verified = bool(
                 failure_cleanup and failure_cleanup["physical_stop_verified"]
             )
+            cancellation = {}
+            cancelled = False
+            if self.navigation_binding and self._cancel_requested:
+                sent = failure_cleanup["cancel_dispatched"]
+                # Disabling the SIM lease takes priority over awaiting Nav2.
+                # A truth sample before the terminal callback cannot verify a cancel.
+                if sent:
+                    completed.wait(max(0.0, min(3.0, deadline - time.monotonic())))
+                terminal = box.get("status") if completed.is_set() else None
+                if sent and terminal == STATUS_CANCELED and physical_stop_verified:
+                    physical_stop_verified = self._observe_navigation_stop(datetime.now(UTC))
+                    cancelled = physical_stop_verified and time.monotonic() <= deadline
+                cancellation = {
+                    "cancel_requested": True,
+                    "cancel_dispatched": sent,
+                    "goal_id": goal_id,
+                    "goal_status": terminal,
+                    "cancel_confirmed": cancelled,
+                }
+                self._audit_event("navigation_cancel_result", cancellation)
             # Preserve failed physical observations for diagnosis; this artifact
             # carries no verification claim and cannot authorize memory success.
             failure_artifact = None
@@ -1332,6 +1380,7 @@ class RosCoverageSimulationExecutor:
                             "action_id": action.action_id,
                             "body_id": action.body_id,
                             "verification_status": "NOT_VERIFIED",
+                            **cancellation,
                             "error": str(exc),
                             "cancel_dispatch_error": cancel_error,
                             "physical_stop_verified": physical_stop_verified,
@@ -1352,9 +1401,10 @@ class RosCoverageSimulationExecutor:
             except Exception:
                 logger.exception("Could not persist failed simulation observations")
             return self._result(
-                ActionState.FAILED,
+                ActionState.CANCELLED if cancelled else ActionState.FAILED,
                 accepted=dispatched,
                 verification={
+                    **cancellation,
                     "failure_artifact": failure_artifact,
                     "cancel_dispatch_error": cancel_error,
                     "physical_stop_verified": physical_stop_verified,
@@ -1363,9 +1413,14 @@ class RosCoverageSimulationExecutor:
                     else "NOT_CONFIRMED",
                     "failure_cleanup": failure_cleanup,
                 },
-                errors=[{"code": "ROS_SIMULATION_FAILED", "message": str(exc)}],
+                errors=[{"code": "ACTION_CANCELLED", "message": "Nav2 cancelled and SIM stopped"}]
+                if cancelled
+                else [{"code": "ROS_SIMULATION_FAILED", "message": str(exc)}],
             )
         finally:
+            with self._cancel_lock:
+                self._cancellable_goal = None
+                self._cancel_requested = False
             heartbeat_stop.set()
             if heartbeat_thread.is_alive():
                 heartbeat_thread.join(timeout=2)

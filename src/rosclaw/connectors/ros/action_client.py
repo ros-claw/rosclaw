@@ -125,9 +125,11 @@ class Ros2ActionClient:
                 continue
             if result is None or not getattr(result, "is_ok", False):
                 continue
-            data = result.data or {}
+            data = result.data
+            if not isinstance(data, dict) or not isinstance(data.get("id"), str):
+                continue
             op = data.get("op", "")
-            goal_id = str(data.get("id", ""))
+            goal_id = data["id"]
             if op == "action_feedback":
                 with self._lock:
                     callback = self._feedback_cbs.get(goal_id)
@@ -147,9 +149,15 @@ class Ros2ActionClient:
                         values = {"error": str(values)}
                     # Current protocol carries status beside values. Older
                     # rosbridge releases wrap the GetResult response in values.
-                    try:
-                        status = int(data.get("status", values.get("status", STATUS_ABORTED)))
-                    except (ValueError, TypeError):
+                    status = data.get("status", values.get("status"))
+                    if (
+                        type(status) is not int
+                        or status not in {STATUS_SUCCEEDED, STATUS_CANCELED, STATUS_ABORTED}
+                        or (
+                            "status" in values
+                            and (type(values["status"]) is not int or values["status"] != status)
+                        )
+                    ):
                         status = STATUS_ABORTED
                     if data.get("result") is False and status == STATUS_SUCCEEDED:
                         status = STATUS_ABORTED

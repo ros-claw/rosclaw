@@ -224,7 +224,7 @@ def test_current_action_envelope_and_malformed_status_keep_listener_alive():
             done.set()
 
     try:
-        for goal_id in ["bad", "good"]:
+        for goal_id in ["bad", "fraction", "conflict", "7", "cancel", "good"]:
             client.send_goal(
                 action="/navigate_to_pose",
                 action_type="nav2_msgs/action/NavigateToPose",
@@ -236,6 +236,16 @@ def test_current_action_envelope_and_malformed_status_keep_listener_alive():
         transport.messages.put(
             {"op": "action_result", "id": "bad", "status": "invalid", "values": {}}
         )
+        for goal_id, status, values in (
+            ("fraction", 5.7, {}),
+            ("conflict", 5, {"status": 6, "result": {}}),
+            (7, 5, {}),  # JSON numbers cannot match a string goal ID.
+            ("7", 6, {}),
+            ("cancel", 5, {}),
+        ):
+            transport.messages.put(
+                {"op": "action_result", "id": goal_id, "status": status, "values": values}
+            )
         transport.messages.put(
             {
                 "op": "action_result",
@@ -246,7 +256,7 @@ def test_current_action_envelope_and_malformed_status_keep_listener_alive():
             }
         )
         assert done.wait(2)
-        assert observed == [(6, {}), (4, {"error_code": 0})]
+        assert observed == [(6, {})] * 4 + [(5, {}), (4, {"error_code": 0})]
         assert all(message["op"] == "send_action_goal" for message in transport.sent)
     finally:
         client.close()
