@@ -5,6 +5,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import signal
 import subprocess
 import threading
@@ -12,6 +13,8 @@ import time
 import uuid
 from pathlib import Path
 
+import rosclaw
+from rosclaw import version_diag
 from rosclaw.body.resolver import BodyResolver
 from rosclaw.connectors.ros.action_client import Ros2ActionClient
 from rosclaw.connectors.ros.mission.executor import RosCoverageSimulationExecutor, SimulationWitness
@@ -28,6 +31,44 @@ from rosclaw.daemon.service import DaemonControlPlane
 from rosclaw.kernel import ExecutionMode
 from rosclaw.runtime.bus import RuntimeBus
 from rosclaw.runtime.event import RuntimeEvent
+
+
+def simulation_config(root, config):
+    """Keep navigation and fault fixtures independent of any data or model service."""
+    record = config.get("record_verified_mission", False)
+    if type(record) is not bool or (record and config.get("executor_kind", "coverage") != "coverage"):
+        raise ValueError("Only explicit coverage runs can record verified missions")
+    dsn = None
+    if record:
+        if not isinstance(config.get("mission_id"), str) or not config["mission_id"].strip():
+            raise ValueError("SIM recording requires a fresh mission ID")
+        if __package__:
+            from .simulation_memory import simulation_dsn
+        else:
+            from simulation_memory import simulation_dsn
+
+        dsn = simulation_dsn()
+    return RuntimeConfig(
+        robot_id=config["body_id"],
+        workspace_home=str(root / "home"),
+        default_eurdf_robot=None,
+        enable_sandbox=False,
+        enable_data_plane=record,
+        enable_firewall=False,
+        enable_memory=record,
+        enable_practice=False,
+        enable_skill_manager=False,
+        enable_knowledge=False,
+        enable_how=False,
+        enable_auto=False,
+        enable_provider=False,
+        enable_sense=False,
+        enable_recovery_loop=False,
+        enable_event_persistence=False,
+        enable_tracing=False,
+        seekdb_url=dsn,
+        seekdb_http_url=None,
+    )
 
 
 def main():
@@ -160,27 +201,14 @@ def main():
         except BaseException:
             governed_facts.close()
             raise
-    runtime = Runtime(
-        RuntimeConfig(
-            robot_id=config["body_id"],
-            workspace_home=str(root / "home"),
-            enable_firewall=False,
-            enable_memory=True,
-            enable_practice=False,
-            enable_skill_manager=False,
-            enable_knowledge=False,
-            enable_how=False,
-            enable_auto=False,
-            enable_provider=False,
-            enable_sense=False,
-            enable_recovery_loop=False,
-            enable_event_persistence=False,
-            enable_tracing=False,
-            seekdb_backend="sqlite",
-            seekdb_path=str(root / "memory.sqlite"),
-        )
-    )
+    runtime = Runtime(simulation_config(root, config))
     runtime.initialize()
+    if runtime.config.enable_memory:
+        memory = runtime.memory
+        if memory is None or not memory.seekdb_client.is_connected():
+            raise RuntimeError("SIM requires a provisioned SeekDB before dispatch")
+        if memory.get_experience(config["mission_id"]) is not None:
+            raise RuntimeError("SIM mission ID already recorded; use a fresh isolated run")
     runtime.start()
     practice = RosPracticeAdapter(runtime.event_bus)
     practice.initialize()
@@ -257,7 +285,7 @@ def main():
     for capability in capabilities:
         runtime.action_gateway.register_executor(capability, ExecutionMode.SIMULATION, executor)
     runtime.register_driver("gazebo_ros_expert", executor)
-    if not navigation_binding:
+    if runtime.config.enable_memory:
         runtime.action_gateway.register_executor(
             "ros.expert.remember",
             ExecutionMode.SIMULATION,
@@ -445,26 +473,7 @@ def serve_passive_observation(root, config, *, persistent_ledger):
     ):
         raise ValueError("passive daemon immutable Body/run mismatch")
     body_raw = resolver.effective_body_path.read_bytes()
-    runtime = Runtime(
-        RuntimeConfig(
-            robot_id=config["body_id"],
-            workspace_home=str(root / "home"),
-            enable_firewall=False,
-            enable_memory=False,
-            enable_practice=False,
-            enable_skill_manager=False,
-            enable_knowledge=False,
-            enable_how=False,
-            enable_auto=False,
-            enable_provider=False,
-            enable_sense=False,
-            enable_recovery_loop=False,
-            enable_event_persistence=False,
-            enable_tracing=False,
-            seekdb_backend="sqlite",
-            seekdb_path=str(root / "memory.sqlite"),
-        )
-    )
+    runtime = Runtime(simulation_config(root, config))
     runtime.initialize()
     runtime.start()
     state = root / "state" / "passive"
@@ -506,17 +515,32 @@ def serve_passive_observation(root, config, *, persistent_ledger):
 def freeze_audit_source(root, config):
     """Freeze only public source/config bytes; never ledger keys or model auth."""
     repository = Path(__file__).resolve().parents[3]
+    core = Path(rosclaw.__file__).resolve().parent
+    checkout = (repository / ".git").exists() and core == repository / "src/rosclaw"
+    if checkout:
+        commit = subprocess.check_output(
+            ["git", "rev-parse", "HEAD"], cwd=repository, text=True
+        ).strip()
+        dirty = bool(subprocess.check_output(["git", "status", "--porcelain"], cwd=repository))
+    else:
+        # A wheel stamp identifies Core only. It proves nothing about the
+        # cleanliness of the fixture scripts or the provenance of their tree.
+        stamp, commit = version_diag.installed_stamp()
+        if not re.fullmatch("[0-9a-f]{40}", commit):
+            raise ValueError("A full Core build stamp is required outside a checkout")
+        dirty = None
     files = [
+        *([] if checkout else [stamp]),
         Path(__file__),
         Path(__file__).parent.parent / "ros2/probe.py",
         Path(__file__).parent.parent / "ros2/graph_reads.py",
-        repository / "src/rosclaw/connectors/ros/probe/transport_codec.py",
-        repository / "src/rosclaw/connectors/ros/mission/executor.py",
-        repository / "src/rosclaw/connectors/ros/mission/navigation_binding.py",
-        repository / "src/rosclaw/connectors/ros/context/navigation_readiness.py",
-        repository / "src/rosclaw/connectors/ros/mission/boundary_pass.py",
-        repository / "src/rosclaw/connectors/ros/diagnosis/coverage_audit.py",
-        repository / "src/rosclaw/connectors/ros/verification/coverage.py",
+        core / "connectors/ros/probe/transport_codec.py",
+        core / "connectors/ros/mission/executor.py",
+        core / "connectors/ros/mission/navigation_binding.py",
+        core / "connectors/ros/context/navigation_readiness.py",
+        core / "connectors/ros/mission/boundary_pass.py",
+        core / "connectors/ros/diagnosis/coverage_audit.py",
+        core / "connectors/ros/verification/coverage.py",
         *[
             Path(__file__).with_name(name)
             for name in [
@@ -528,6 +552,9 @@ def freeze_audit_source(root, config):
                 "experiments.py",
                 "paired_efficiency.py",
                 "cleaning_acceptance.py",
+                "simulation_tools.py",
+                "simulation_memory.py",
+                "navigation_run.py",
                 "simulation_current_facts.py",
                 "simulation_collision_resources.py",
                 "simulation_daemon_startup_trace.py",
@@ -574,15 +601,12 @@ def freeze_audit_source(root, config):
         root / "protocol.json",
     ]
     hashes = {str(p): hashlib.sha256(p.read_bytes()).hexdigest() for p in files if p.exists()}
-    commit = subprocess.check_output(
-        ["git", "rev-parse", "HEAD"], cwd=repository, text=True
-    ).strip()
-    dirty = bool(subprocess.check_output(["git", "status", "--porcelain"], cwd=repository))
     metadata = {
         "run_id": (root / "run_id.txt").read_text().strip()
         if (root / "run_id.txt").exists()
         else root.name,
         "git_sha": commit,
+        "source_kind": "checkout" if checkout else "installed_core",
         "working_tree_dirty": dirty,
         "source_hashes": hashes,
         "map_hash": hashes.get(str(root / "measured_map.json")),

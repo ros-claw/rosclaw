@@ -1,7 +1,7 @@
 """Replay an actual accepted mission into a disposable loopback SeekDB database.
 
 This measures retrieval and persistence, not a new physical execution or a
-causal benefit from Memory. The source SQLite database and verifier are read-only.
+causal benefit from Memory. The single-record export or historical archive and the verifier are read-only.
 """
 
 import argparse
@@ -17,7 +17,6 @@ from rosclaw.connectors.ros.practice import RosPracticeAdapter
 from rosclaw.core.event_bus import Event, EventBus
 from rosclaw.memory.interface import MemoryInterface
 from rosclaw.memory.seekdb_client import SeekDBSQLStore
-from rosclaw.storage.legacy_archive import LegacyArchive
 
 
 @contextmanager
@@ -46,15 +45,30 @@ def run(source: Path, verification_path: Path, output: Path, *, test_port: int):
     receipts = verification["execution_receipts"]
     if not receipts or any(r["final_state"] != "COMPLETED" for r in receipts):
         raise ValueError("completed canonical execution receipts are required")
+    if source.suffix == ".json":
+        row = json.loads(source.read_bytes())
+        if (
+            not isinstance(row, dict)
+            or row.get("id") != verification["mission_id"]
+            or row.get("robot_id") != verification["body_id"]
+            or row.get("outcome") != "success"
+            or row.get("metadata", {}).get("raw", {}).get("verification") != verification
+        ):
+            raise ValueError("verified experience binding failed")
+        rows = [row]
+        count = 1
+    else:
+        from rosclaw.storage.legacy_archive import LegacyArchive
+
+        archive = LegacyArchive(str(source))
+        try:
+            count = archive.count("experience_graph")
+            if not 0 < count <= 100_000:
+                raise ValueError("expected 1 to 100000 historical experiences")
+            rows = archive.query("experience_graph", limit=count)
+        finally:
+            archive.disconnect()
     output.mkdir(parents=True, exist_ok=False)
-    archive = LegacyArchive(str(source))
-    try:
-        count = archive.count("experience_graph")
-        if not 0 < count <= 100_000:
-            raise ValueError("expected 1 to 100000 historical experiences")
-        rows = archive.query("experience_graph", limit=count)
-    finally:
-        archive.disconnect()
     with _scratch_database(test_port) as dsn:
         store = SeekDBSQLStore(dsn, initialize_schema=True)
         store.connect()

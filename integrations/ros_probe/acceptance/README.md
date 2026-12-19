@@ -6,6 +6,23 @@ loopback rosbridge. The runners use registered MCP handlers with an explicit
 SIMULATION mode. The default profile denies these requests. Keep the client
 alive for the duration of its actions. Polling status never renews a lease.
 
+Navigation, observation and fault tests need no database. They use the Body
+compiled from the fixture URDF and start no other simulator. A packaged Core
+must carry its full build commit. The source manifest hashes the loaded Core
+files and fixture scripts. A wheel has no Git worktree, so a wheel-only run
+cannot satisfy a gate requiring a verified clean checkout.
+
+The full cleaning journey records a verified mission. In the isolated SIM
+network, provision a fresh loopback SeekDB database per arm and set
+`ROSCLAW_SIM_SEEKDB_URL` in the operator environment for both `run.py` and
+`cleaning_acceptance.py`. Use a dedicated role and a separate database name.
+The journey never inherits the ordinary workspace database. It fails before
+dispatch if the required store is unavailable. After the daemon exits, the
+verifier reopens SeekDB, checks five retrieval queries and exports only this
+mission to `verified-experience.json`. Use that file as the input to
+`memory_reuse.py --source-memory` for historical replay. Older archives
+remain readable through the migration adapter.
+
 ## External hosts
 
 Use the [ROSClaw Harness plugin](../../../plugins/rosclaw-harness/README.md)

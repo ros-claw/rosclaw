@@ -380,8 +380,20 @@ def test_verified_cleaning_memory_is_searchable_after_reopen(
     finally:
         reopened.stop()
 
+    import json
+
+    from integrations.ros_probe.acceptance.simulation_memory import verified_experience
+
+    monkeypatch.setenv("ROSCLAW_SIM_SEEKDB_URL", store._url)
+    row, queries = verified_experience(verification, 675.39052)
+    assert row["id"] == "verified_cleaning"
+    assert len(queries) == 5 and set(queries.values()) == {row["id"]}
+    with pytest.raises(RuntimeError, match="persistence"):
+        verified_experience({**verification, "body_id": "other"}, 675.39052)
+    with pytest.raises(RuntimeError, match="persistence"):
+        verified_experience(verification, 1.0)
+
     if not keyword_fallback:
-        import json
 
         from integrations.ros_probe.acceptance.memory_reuse import run
         from tests.legacy_archive import seed_archive
@@ -400,6 +412,16 @@ def test_verified_cleaning_memory_is_searchable_after_reopen(
         result = json.loads((output / "acceptance.json").read_text())
         assert result["status"] == "PASS"
         assert result["record_count_after_double_replay"] == 1
+        snapshot = tmp_path / "verified-experience.json"
+        snapshot.write_text(json.dumps(row))
+        replay = tmp_path / "replay"
+        run(
+            snapshot, verifier, replay, test_port=int(os.environ["ROSCLAW_TEST_SEEKDB_RESTORE_PORT"])
+        )
+        assert json.loads((replay / "acceptance.json").read_text())["status"] == "PASS"
+        snapshot.write_text(json.dumps({**row, "robot_id": "other"}))
+        with pytest.raises(ValueError, match="binding"):
+            run(snapshot, verifier, tmp_path / "invalid", test_port=1)
 
 
 def test_episode_scope_precedes_limit_and_survives_reconnect(store, tmp_path):

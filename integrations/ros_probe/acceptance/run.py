@@ -7,6 +7,7 @@ import os
 import subprocess
 import sys
 import time
+import uuid
 from pathlib import Path
 
 from fixture_body import configure_fixture_body
@@ -110,6 +111,9 @@ async def main():
         [origin[0] + (i % width + 0.5) * res, origin[1] + (i // width + 0.5) * res]
         for i in boundary_cells
     ]
+    mission_id = f"gazebo-room-cleaning-{uuid.uuid4().hex}"
+    if not (args.navigation_only or args.reject_smaller_scope or args.prepare_only):
+        config.update(record_verified_mission=True, mission_id=mission_id)
     if (root / "experiment.json").exists():
         config["experiment"] = json.loads((root / "experiment.json").read_text())
     (root / "execution_config.json").write_text(json.dumps(config, indent=2) + "\n")
@@ -161,7 +165,6 @@ async def main():
         (root / "solution.json").write_text(
             json.dumps(resolve_task(model, "完成整个房间清扫。"), indent=2) + "\n"
         )
-        mission_id = "gazebo-room-cleaning"
         (root / "task_graph.json").write_text(
             json.dumps(
                 compile_mission(model, "完成整个房间清扫。", mission_id=mission_id).model_dump(

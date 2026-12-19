@@ -40,11 +40,19 @@ def _git_head(root: Path) -> str:
     return ""
 
 
+def installed_stamp() -> tuple[Path, str]:
+    """Return the packaged revision without consulting any surrounding Git repository."""
+    path = _pkg_root() / _STAMP_NAME
+    stamp = _read_stamp(path)
+    value = stamp.get("commit") if isinstance(stamp, dict) else None
+    return path, value if isinstance(value, str) else ""
+
+
 def wheel_commit() -> str:
     """wheel 构建 commit：stamp（CI 写入）→ git HEAD → unknown。"""
-    stamp = _read_stamp(_pkg_root() / _STAMP_NAME)
-    if stamp.get("commit"):
-        return str(stamp["commit"])
+    _, commit = installed_stamp()
+    if commit:
+        return commit
     head = _git_head(_repo_root())
     return head or "unknown"
 

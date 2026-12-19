@@ -5,42 +5,21 @@ import gzip
 import hashlib
 import json
 import math
-import sqlite3
 import time
 from datetime import UTC, datetime
 from pathlib import Path
 
 from observations import latest_completed_observation
+from simulation_memory import verified_experience
 
 from rosclaw.connectors.ros.verification.mission import verify_mission
-from rosclaw.memory.interface import MemoryInterface
-from rosclaw.storage.legacy_archive import LegacyArchive
 
 
-def main(root, fixture, output, native=False):
-    receipt_export = None
-    if native:
-        receipt_export = root / "canonical-receipts-final.json"
-        rows = json.loads(receipt_export.read_text())
-        names = {
-            "localization.set_initial_pose": "golden-localize",
-            "coverage.execute": "golden-coverage",
-            "ros.expert.remember": "golden-remember",
-        }
-        if len(rows) != 3 or {row["capability_id"] for row in rows} != set(names):
-            raise RuntimeError("exactly three required Native canonical responses expected")
-        receipts = {names[row["capability_id"]]: row for row in rows}
-        with sqlite3.connect(f"file:{root / 'home/agentd/missions.db'}?mode=ro", uri=True) as db:
-            task = db.execute("select state from tasks order by created_at desc limit 1").fetchone()
-            if task != ("SUCCEEDED",):
-                raise RuntimeError("Native TaskKernel did not succeed")
-        if not json.loads((root / "sdk-usage.json").read_text()):
-            raise RuntimeError("actual Native SDK usage required")
-    else:
-        receipts = {
-            name: json.loads((root / f"{name}.receipt.json").read_text())
-            for name in ("golden-localize", "golden-coverage", "golden-remember")
-        }
+def main(root, fixture, output):
+    receipts = {
+        name: json.loads((root / f"{name}.receipt.json").read_text())
+        for name in ("golden-localize", "golden-coverage", "golden-remember")
+    }
     by_action = {row["receipt"]["action_id"]: row for row in receipts.values()}
     if len(by_action) != 3:
         raise RuntimeError("distinct canonical action IDs required")
@@ -66,38 +45,19 @@ def main(root, fixture, output, native=False):
     replay = verify_mission(evidence, daemon=SavedCanonicalReceipts())
     if replay != original or not replay["success"]:
         raise RuntimeError("independent coverage replay or exact receipt binding failed")
-    memory = MemoryInterface(
-        evidence["body_id"], seekdb_client=LegacyArchive(str(root / "memory.sqlite"))
-    )
-    memory.initialize()
-    try:
-        row = memory.get_experience(evidence["mission_id"])
-        canonical = receipts["golden-coverage"]["receipt"]
-        expected_duration = (
-            datetime.fromisoformat(canonical["finished_at"])
-            - datetime.fromisoformat(canonical["started_at"])
-        ).total_seconds()
-        if (
-            row is None
-            or row["outcome"] != "success"
-            or not math.isclose(row["duration_sec"], expected_duration, abs_tol=1e-6)
-            or row["metadata"]["raw"]["verification"] != original
-        ):
-            raise RuntimeError("live Memory semantic/timing/verification persistence failed")
-        queries = {}
-        for query in (
-            "complete room cleaning",
-            "cleaning coverage",
-            "区域清扫",
-            "完成整个房间清扫。",
-            "clean the entire room",
-        ):
-            rows = memory.find_similar_experiences(query, outcome_filter="success")
-            if not rows or rows[0]["id"] != evidence["mission_id"]:
-                raise RuntimeError("live accepted cleaning mission not retrievable")
-            queries[query] = rows[0]["id"]
-    finally:
-        memory.stop()
+    canonical = receipts["golden-coverage"]["receipt"]
+    expected_duration = (
+        datetime.fromisoformat(canonical["finished_at"])
+        - datetime.fromisoformat(canonical["started_at"])
+    ).total_seconds()
+    config = json.loads((root / "execution_config.json").read_text())
+    if (
+        config.get("record_verified_mission") is not True
+        or config.get("mission_id") != evidence["mission_id"]
+        or config.get("body_id") != evidence["body_id"]
+    ):
+        raise RuntimeError("coverage mission or Body differs from the configured SIM run")
+    row, queries = verified_experience(original, expected_duration)
     episode = root / "practice/sessions/gazebo-room-cleaning/episode.json"
     if json.loads(episode.read_text())["outcome"] != "SUCCESS":
         raise RuntimeError("Practice was not closed successfully")
@@ -130,16 +90,10 @@ def main(root, fixture, output, native=False):
     if displacement > 0.01 or rotation > 0.03:
         raise RuntimeError("post-cleaning independent standstill failed")
     output.mkdir(exist_ok=False, parents=True)
-    memory_snapshot = output / "memory.snapshot.sqlite"
-    with (
-        sqlite3.connect(f"file:{root / 'memory.sqlite'}?mode=ro", uri=True) as source,
-        sqlite3.connect(memory_snapshot) as target,
-    ):
-        source.backup(target)
     files = []
 
     def archive(source, name, compressed=False):
-        raw = source.read_bytes()
+        raw = source.read_bytes() if isinstance(source, Path) else source
         target = output / name
         target.write_bytes(gzip.compress(raw, mtime=0) if compressed else raw)
         files.append(
@@ -151,34 +105,19 @@ def main(root, fixture, output, native=False):
             }
         )
 
-    for name, response in receipts.items():
-        if native:
-            raw = (json.dumps(response, indent=2) + "\n").encode()
-            target = output / f"{name}.receipt.json"
-            target.write_bytes(raw)
-            files.append(
-                {
-                    "path": target.name,
-                    "source_sha256": hashlib.sha256(raw).hexdigest(),
-                    "archive_sha256": hashlib.sha256(raw).hexdigest(),
-                    "gzip": False,
-                    "source_kind": "exported saved canonical response; descriptive filename retains original action ID",
-                }
-            )
-        else:
-            archive(root / f"{name}.receipt.json", f"{name}.receipt.json")
-    if native:
-        archive(receipt_export, "canonical-receipts-final.json.gz", True)
-        archive(root / "sdk-usage.json", "sdk-usage.json")
-        archive(root / "usage.json", "core-usage.json")
+    for name in receipts:
+        archive(root / f"{name}.receipt.json", f"{name}.receipt.json")
     archive(artifact_path, artifact_path.name + ".gz", True)
     archive(
         artifact_path.with_suffix(".verification.json"),
         artifact_path.with_suffix(".verification.json").name,
     )
     archive(episode, "practice-episode.json")
-    archive(memory_snapshot, "memory.snapshot.sqlite.gz", True)
-    memory_snapshot.unlink()
+    # Retain only the exact accepted record. The rest of the database is private.
+    archive(
+        (json.dumps(row, sort_keys=True, allow_nan=False) + "\n").encode(),
+        "verified-experience.json",
+    )
     archive(root / "practice/sessions/gazebo-room-cleaning/manifest.yaml", "practice-manifest.yaml")
     for name in (
         "body.json",
@@ -188,18 +127,14 @@ def main(root, fixture, output, native=False):
         "daemon.log",
     ):
         archive(root / name, name + ".gz", True)
-    for name in (
-        ("fixture_profile.json", "coverage_path.json", "navigation_path.json", "probe.log")
-        if native
-        else ("snapshot.json", "task_graph.json", "solution.json")
-    ):
+    for name in ("snapshot.json", "task_graph.json", "solution.json"):
         archive(root / name, name + ".gz", True)
     result = {
         "status": "PASS",
         "source_commit": json.loads((root / "source-freeze.json").read_text())["git_sha"],
         "evidence_domain": "SIMULATION",
-        "autonomous_llm": native,
-        "task_kernel_succeeded": native,
+        "autonomous_llm": False,
+        "memory_store": "SeekDB",
         "hardware_verified": False,
         "causal_memory_benefit_verified": False,
         "mission_id": evidence["mission_id"],
@@ -232,6 +167,5 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     for name in ("root", "fixture", "output"):
         parser.add_argument("--" + name, type=Path, required=True)
-    parser.add_argument("--native", action="store_true")
     args = parser.parse_args()
-    main(args.root, args.fixture, args.output, native=args.native)
+    main(args.root, args.fixture, args.output)
