@@ -104,7 +104,8 @@ python -m pip install . ./packages/rosclaw-sandbox-mujoco
 `daemon_blocker_values` 中的原始观测值。`null` 表示未知。读取失败时应报告
 `error.code`，可在本机运行 `rosclaw status` 检查连接。
 已配置历史查询范围时，本机 stdio 可读取 `rosclaw://history/{body_id}/{domain}/{final_state}`。
-服务在指定身体和证据域最近 20 条已索引记录中找出最新匹配项，再向 daemon 对账。
+SeekDB 先按授权范围、本体、证据域和终态筛选，再取最新匹配项向 daemon 对账。
+需要按[故障码或时间区间](INSTALL.md#find-a-past-action)查询时，使用 `query_memory`。
 没有回执时请检查 `error.code` 和 `error.details`。URI 中的状态仅用于筛选，
 不能证明动作已完成或失败。窗口内没有匹配项也不能证明动作从未发生。
 如需内置看板，可在源码目录运行 `python -m pip install '.[dashboard-lite]'`。

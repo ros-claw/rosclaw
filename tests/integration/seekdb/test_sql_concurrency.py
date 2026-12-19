@@ -837,3 +837,70 @@ def test_receipt_identity_is_case_exact_before_candidate_and_ambiguity_limits(st
     assert store.search_receipt_facts(
         {**filters, "scope_id": "Lab"}, not_before=None, limit=1
     ) == []
+
+
+def test_sparse_episode_filters_precede_window_and_match_exact_case(store):
+    from rosclaw.daemon.receipt_feed import receipt_fact
+    from rosclaw.memory.runtime_retrieval.facade import build_retrieval_facade
+    from rosclaw.memory.runtime_retrieval.physical import PhysicalMemoryQuery
+
+    query = PhysicalMemoryQuery(
+        body_id="lab-body",
+        allowed_domains=["SHADOW"],
+        episode_search={
+            "capability_id": "lab.move", "final_state": "FAILED",
+            "fault_code": "DRIVER_ACK_TIMEOUT", "candidate_limit": 1,
+        },
+    )
+    base = {
+        "body_id": "lab-body", "evidence_domain": "SHADOW", "mode": "SHADOW",
+        "schema_version": "rosclaw.receipt.v1", "capability_id": "lab.move",
+        "final_state": "FAILED", "evidence_level": "REQUESTED", "fault_code": "DRIVER_ACK_TIMEOUT",
+    }
+    variants = [
+        {}, {"body_id": "Lab-body"}, {"capability_id": "lab.MOVE"},
+        {"fault_code": "DAEMON_ACTION_FAILED"}, {"final_state": "TIMED_OUT"},
+        {"fault_code": "driver_ack_timeout"}, {"mode": "FIXTURE", "evidence_domain": "FIXTURE"},
+        {"capability_id": "lab.move "},
+    ]
+    for i, overrides in enumerate(variants, 1):
+        record = dict(base, **overrides, action_id=f"action-{i}")
+        store.write_receipt_fact(
+            receipt_fact("lab", "c" * 64, i, f"2026-12-01T12:00:{i:02}Z", record)
+        )
+    facade = build_retrieval_facade()
+    result = facade.retrieve_physical(query, trusted_scope_id="lab", store=store)
+    assert [hit["value"]["action_id"] for hit in result["hits"]] == ["action-1"]
+    assert result["hits"][0]["value"]["fault_code"] == "DRIVER_ACK_TIMEOUT"
+    assert facade.retrieve_physical(query, trusted_scope_id="Lab", store=store)["hits"] == []
+    for key in ("scope_id", "body_id", "evidence_domain"):
+        filters = {"scope_id": "lab", "body_id": "lab-body", "evidence_domain": "SHADOW"}
+        del filters[key]
+        with pytest.raises(ValueError):
+            store.search_receipt_facts(filters, not_before=None, limit=1)
+
+
+def test_episode_interval_compares_utc_instants_before_limit(store):
+    from rosclaw.daemon.receipt_feed import receipt_fact
+    from rosclaw.memory.runtime_retrieval.facade import build_retrieval_facade
+    from rosclaw.memory.runtime_retrieval.physical import PhysicalMemoryQuery
+
+    filters = {"scope_id": "lab", "body_id": "body-a", "evidence_domain": "SHADOW"}
+    for i, stamp in enumerate(("00Z", "00.000001Z", "00.200000Z", "01Z"), 1):
+        store.write_receipt_fact(receipt_fact(
+            "lab", "c" * 64, i, "2026-12-01T00:00:" + stamp,
+            {"body_id": "body-a", "evidence_domain": "SHADOW", "action_id": f"action-{i}"},
+        ))
+    hits = store.search_receipt_facts(filters, not_before=None, limit=4)
+    assert [row["action_id"] for row in hits] == ["action-4", "action-3", "action-2", "action-1"]
+    query = PhysicalMemoryQuery(
+        body_id="body-a",
+        allowed_domains=["SHADOW"],
+        episode_search={
+            "not_before": "2026-12-01T08:00:00.000001+08:00",
+            "before": "2026-12-01T00:00:00.2Z",
+            "candidate_limit": 1,
+        },
+    )
+    result = build_retrieval_facade().retrieve_physical(query, trusted_scope_id="lab", store=store)
+    assert [hit["value"]["action_id"] for hit in result["hits"]] == ["action-2"]

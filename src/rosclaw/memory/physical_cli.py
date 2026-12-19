@@ -199,10 +199,10 @@ def query_configured_physical_memory(query: PhysicalMemoryQuery) -> dict[str, An
                 return store.read_practice_recording_fact(scope_id=scope_id, fact_id=fact_id)
 
         def search_receipt_facts(
-            self, filters: dict[str, str], *, not_before: str | None, limit: int
+            self, filters: dict[str, str], *, not_before: str | None, limit: int, before: str | None = None
         ) -> list[dict]:
             with self._connection() as store:
-                return store.search_receipt_facts(filters, not_before=not_before, limit=limit)
+                return store.search_receipt_facts(filters, not_before=not_before, before=before, limit=limit)
 
     result = build_retrieval_facade().retrieve_physical(
         query,
@@ -290,7 +290,7 @@ def add_physical_memory_parsers(memory_subparsers: Any) -> None:
         "--include-powercontext", action="store_true",
         help="Verify a PowerContext artifact for --action-id or the first returned --episode-search hit",
     )
-    p.add_argument("--episode-search", help="Bounded JSON search by capability, outcome, and time")
+    p.add_argument("--episode-search", help="JSON search by capability_id, final_state, fault_code and [not_before, before)")
     p.add_argument(
         "--recent-recordings", action="store_true", help="Find recording IDs with --domain UNKNOWN"
     )

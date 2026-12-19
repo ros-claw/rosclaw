@@ -41,6 +41,13 @@ SHADOW results, replace the example body ID with the one from the inventory.
 ```
 
 In `episode_search`, set `capability_id` and `final_state` when specified.
+Use `fault_code` for the requested primary fault. For example, a lost action
+lease maps to `ACTION_LEASE_EXPIRED`, while the execution deadline maps to
+`ACTION_DEADLINE_EXPIRED`. A timeout alone cannot distinguish these causes.
+Use `not_before` (inclusive) and `before` (exclusive) for dated requests,
+including UTC offsets. Preserve the requested body and execution domain.
+Older records may lack a public fault. Never infer an obstacle, map change
+or physical stop from a failure code alone.
 Select the hit for the requested action and cite `evidence.evidence_id`.
 On ABSTAIN, missing links or an unavailable index, report the gap. Keep
 the original scope and filters. For the original daemon receipt or

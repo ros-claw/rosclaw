@@ -70,7 +70,7 @@ class PhysicalFactReader(Protocol):
     def read_practice_recording_fact(self, *, scope_id: str, fact_id: str) -> dict | None: ...
 
     def search_receipt_facts(
-        self, filters: dict[str, str], *, not_before: str | None, limit: int
+        self, filters: dict[str, str], *, not_before: str | None, limit: int, before: str | None = None
     ) -> list[dict]: ...
 
 
@@ -418,7 +418,7 @@ def receipt_match(
         "value": {
             key: receipt.get(key)
             for key in ("action_id", "body_id", "body_snapshot_hash", "capability_id",
-                        "evidence_domain", "final_state")
+                        "evidence_domain", "final_state", "fault_code")
         } if summary else receipt,
     }
 
@@ -443,12 +443,22 @@ def _search_episodes(store: PhysicalFactReader, query: PhysicalMemoryQuery, scop
     assert search is not None
     domain = next(domain for domain in query.allowed_domains if domain != "UNKNOWN")
     filters = {"scope_id": scope, "body_id": query.body_id, "evidence_domain": domain}
-    cutoff = datetime.fromisoformat(search.not_before).astimezone(UTC) if search.not_before else None
-    # Ledger times are UTC ISO strings. Include the start of the cutoff second
-    # in the SQL bound, then compare the exact timestamp of each sealed row.
-    coarse_bound = cutoff.isoformat(timespec="seconds").split("+", 1)[0] if cutoff else None
+    selectors = {
+        key: value
+        for key, value in (
+            ("capability_id", search.capability_id),
+            ("final_state", search.final_state),
+            ("fault_code", search.fault_code),
+        )
+        if value is not None
+    }
+    start = datetime.fromisoformat(search.not_before).astimezone(UTC) if search.not_before else None
+    end = datetime.fromisoformat(search.before).astimezone(UTC) if search.before else None
     candidates = store.search_receipt_facts(
-        filters, not_before=coarse_bound, limit=search.candidate_limit
+        {**filters, **selectors},
+        not_before=search.not_before,
+        before=search.before,
+        limit=search.candidate_limit,
     )
     if any(row.get(key) != value for row in candidates for key, value in filters.items()):
         return {"status": "FACT_SCOPE_MISMATCH"}
@@ -458,11 +468,10 @@ def _search_episodes(store: PhysicalFactReader, query: PhysicalMemoryQuery, scop
         if match["status"] != "FOUND":
             return match
         receipt = match["value"]
-        if search.capability_id is not None and receipt["capability_id"] != search.capability_id:
+        if any(receipt.get(key) != value for key, value in selectors.items()):
             continue
-        if search.final_state is not None and receipt["final_state"] != search.final_state:
-            continue
-        if cutoff is not None and datetime.fromisoformat(match["recorded_at"]) < cutoff:
+        recorded = datetime.fromisoformat(match["recorded_at"])
+        if (start is not None and recorded < start) or (end is not None and recorded >= end):
             continue
         matches.append({**filters, **match})
     return {

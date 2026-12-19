@@ -16,6 +16,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from rosclaw.contracts.receipt_fault import PUBLIC_FAULTS, primary_fault
 from rosclaw.kernel import (
     RECEIPT_SCHEMA_VERSION,
     AcknowledgementStage,
@@ -77,7 +78,7 @@ def committed_fact_digest(ledger: DaemonLedger, scope: str, action_id: str, rece
     if event.payload.get("receipt") != receipt:
         raise ValueError("receipt differs from committed event")
     return str(receipt_fact(
-        scope, receipt_source_id(ledger), event.sequence, event.created_at, project_receipt(receipt, action_id)
+        scope, receipt_source_id(ledger), event.sequence, event.created_at, project_event(event)["receipt"]
     )["content_hash"])
 
 
@@ -155,6 +156,11 @@ def project_receipt(receipt: dict[str, Any], action_id: object) -> dict[str, Any
         ),
         "usable_for_real_execution": False,
     }
+    if "fault_code" in receipt:
+        code = receipt["fault_code"]
+        if not isinstance(code, str) or code not in PUBLIC_FAULTS:
+            raise ValueError("unsupported public receipt fault")
+        projected["fault_code"] = code
     return projected
 
 
@@ -162,9 +168,19 @@ def project_event(event: LedgerEvent) -> dict[str, Any]:
     receipt = event.payload.get("receipt")
     if not isinstance(receipt, dict):
         raise ValueError("terminal ledger event is missing its receipt")
+    # The public decision lives in authenticated event metadata, never in
+    # driver-controlled fields or in a retrospective interpretation of errors.
+    projection = project_receipt(
+        {k: v for k, v in receipt.items() if k != "fault_code"}, event.entity_id
+    )
+    if "fault_code" in event.payload:
+        code = primary_fault(receipt.get("errors"))
+        if not code or event.payload["fault_code"] != code:
+            raise ValueError("inconsistent primary receipt fault")
+        projection["fault_code"] = code
     return {
         "sequence": event.sequence,
-        "receipt": project_receipt(receipt, event.entity_id),
+        "receipt": projection,
         "recorded_at": event.created_at,
     }
 

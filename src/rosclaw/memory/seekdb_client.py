@@ -10,6 +10,7 @@ import time
 import uuid
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterator
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 from urllib.parse import unquote, urlparse
 
@@ -1546,17 +1547,42 @@ class SeekDBSQLStore(StructuredStore):
         return self._query_rows(self._pool.acquire, "daemon_receipt_facts", filters, None, 2)
 
     def search_receipt_facts(
-        self, filters: dict[str, str], *, not_before: str | None, limit: int
+        self, filters: dict[str, str], *, not_before: str | None, limit: int, before: str | None = None
     ) -> list[dict]:
         """Read a bounded candidate window with no schema initialization."""
-        if set(filters) != {"scope_id", "body_id", "evidence_domain"} or not 1 <= limit <= 100:
+        required = {"scope_id", "body_id", "evidence_domain"}
+        optional = ("capability_id", "final_state", "fault_code")
+        if (
+            not required <= filters.keys() <= required.union(optional)
+            or any(not isinstance(v, str) or not v.strip() for v in filters.values())
+            or type(limit) is not int
+            or not 1 <= limit <= 100
+        ):
             raise ValueError("receipt discovery requires scope, body, evidence domain, and a limit")
-        where, params = self._where("daemon_receipt_facts", filters)
+        where, params = self._where("daemon_receipt_facts", {
+            key: value for key, value in filters.items() if key in required
+        })
         sql = "SELECT * FROM daemon_receipt_facts" + where
-        if not_before is not None:
-            sql += " AND recorded_at >= %s"
-            params.append(not_before)
-        sql += " ORDER BY recorded_at DESC, id LIMIT %s"
+        # Only these fixed paths may enter SQL. Compare case and trailing
+        # spaces exactly, before LIMIT, then recheck the hashed fact on read.
+        for key in optional:
+            if key in filters:
+                sql += (
+                    " AND BINARY JSON_UNQUOTE(JSON_EXTRACT(IF(JSON_VALID(receipt), "
+                    f"receipt, '{{}}'), '$.{key}')) = BINARY %s"
+                )
+                params.append(filters[key])
+        # The signed feed uses UTC with optional fractions. String ordering
+        # puts 00Z after 00.001Z and can discard the newest item before LIMIT.
+        instant = "CAST(recorded_at AS DATETIME(6))"
+        for op, boundary in ((">=", not_before), ("<", before)):
+            if boundary is not None:
+                parsed = datetime.fromisoformat(boundary)
+                if parsed.utcoffset() is None:
+                    raise ValueError("receipt search requires UTC offsets")
+                sql += f" AND {instant} {op} CAST(%s AS DATETIME(6))"
+                params.append(parsed.astimezone(UTC).replace(tzinfo=None).isoformat(timespec="microseconds"))
+        sql += f" ORDER BY {instant} DESC, id LIMIT %s"
         params.append(limit)
         with self._pool.acquire() as connection, connection.cursor() as cursor:
             cursor.execute(sql, params)

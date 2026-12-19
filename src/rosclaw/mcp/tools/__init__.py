@@ -280,8 +280,9 @@ async def query_memory(
 async def _query_physical_memory(query: SkipValidation[PhysicalMemoryQuery]) -> dict[str, Any]:
     """Find historical evidence with body_id, allowed_domains and a selector.
 
-    Filter prior actions by the requested episode_search.final_state (e.g. COMPLETED
-    or FAILED). On ABSTAIN report no match. Never broaden the requested filters.
+    For unknown action IDs use episode_search.final_state, capability_id, fault_code
+    or a time range [not_before, before) with UTC offsets. Filters are exact.
+    Use only the criteria given. On ABSTAIN report no match. Never broaden the requested filters.
     Read original errors via get_execution_receipt with the hit's get_execution_receipt
     arguments. Set include_powercontext=true with episode_search to verify the
     first returned episode's PowerContext artifact ID and revision in one call.

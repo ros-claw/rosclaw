@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Annotated, Literal, get_args
 
 from pydantic import (
@@ -16,6 +16,7 @@ from pydantic import (
 )
 
 from rosclaw.contracts.perception import Fraction, RegionLabel
+from rosclaw.contracts.receipt_fault import ReceiptFault
 from rosclaw.practice.schemas import CaptureInteger
 
 Identifier = Annotated[str, StringConstraints(min_length=1, max_length=160, pattern=r"^\S+$")]
@@ -144,19 +145,32 @@ class EpisodeSearch(BaseModel):
     model_config = ConfigDict(strict=True, extra="forbid")
 
     capability_id: Identifier | None = None
+    fault_code: ReceiptFault | None = Field(
+        default=None, description="Exact public primary fault when recorded. Older facts may omit it."
+    )
     final_state: (
         Literal["COMPLETED", "BLOCKED", "FAILED", "CANCELLED", "TIMED_OUT", "ORPHANED", "DEGRADED"]
         | None
     ) = None
-    not_before: str | None = None
+    not_before: str | None = Field(default=None, description="Inclusive ISO time with UTC offset")
+    before: str | None = Field(default=None, description="Exclusive ISO time with UTC offset")
     candidate_limit: int = Field(default=20, ge=1, le=100)
 
     @model_validator(mode="after")
     def check_timestamp(self) -> EpisodeSearch:
-        if self.not_before is not None:
-            timestamp = datetime.fromisoformat(self.not_before)
+        bounds = []
+        for value in (self.not_before, self.before):
+            if value is None:
+                continue
+            timestamp = datetime.fromisoformat(value)
             if timestamp.utcoffset() is None:
                 raise ValueError("episode search requires a timestamp with a UTC offset")
+            try:
+                bounds.append(timestamp.astimezone(UTC))
+            except OverflowError as exc:
+                raise ValueError("episode search time is outside the UTC range") from exc
+        if len(bounds) == 2 and bounds[0] >= bounds[1]:
+            raise ValueError("episode search requires not_before < before")
         return self
 
 

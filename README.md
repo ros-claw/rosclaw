@@ -121,8 +121,9 @@ Ask the agent to quote `daemon_instance_id`, `supervision_state` and
 `daemon_blocker_values`. A null value means unknown. A failed read should
 return `error.code`. Use `rosclaw status` locally for connection diagnostics.
 For scoped history on local stdio, read `rosclaw://history/{body_id}/{domain}/{final_state}`.
-This checks the newest matching episode among 20 indexed records against the daemon
-ledger. When no receipt is available, check `error.code` and `error.details`.
+SeekDB filters by scope, body, domain and terminal state before choosing the
+newest result to reconcile with the daemon ledger. For [fault or time filters](INSTALL.md#find-a-past-action),
+use `query_memory`. When no receipt is available, check `error.code` and `error.details`.
 The state in the URI is a search filter. Only a returned receipt can establish the outcome.
 The optional built-in dashboard requires `python -m pip install '.[dashboard-lite]'`.
 

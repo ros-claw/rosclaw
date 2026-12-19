@@ -2,11 +2,12 @@ from __future__ import annotations
 
 import json
 import os
+from dataclasses import replace
 
 import pytest
 
 from rosclaw.daemon.ledger import DaemonLedger
-from rosclaw.daemon.receipt_feed import ReceiptFeedPublisher
+from rosclaw.daemon.receipt_feed import ReceiptFeedPublisher, project_event
 from rosclaw.storage.outbox import OutboxStore
 from rosclaw.storage.receipt_facts import stage_live_receipt_feed
 
@@ -91,6 +92,27 @@ def test_live_receipts_are_filtered_and_checkpointed_across_restart(tmp_path, fe
     assert "private-" not in serialized and "never-exported" not in serialized
     assert "private-" not in "".join(page.read_text() for page in feed.glob("*.json"))
     outbox.close()
+
+
+def test_legacy_page_hash_is_stable_and_new_faults_require_an_attested_primary_code(tmp_path):
+    from rosclaw.contracts.receipt_fault import primary_fault
+
+    with DaemonLedger(tmp_path / "private" / "ledger") as ledger:
+        event = append_receipt(ledger, "legacy")
+    original = project_event(event)
+    code = "DRIVER_ACK_TIMEOUT"
+    raw = dict(event.payload["receipt"], errors=[{"code": code, "message": "never-exported"}])
+    # Old terminal events had no public fault decision. Field injection in
+    # the raw receipt and newly recognized private errors cannot change them.
+    legacy = replace(event, payload={"receipt": dict(raw, fault_code=code)})
+    assert project_event(legacy) == original
+    tagged = replace(event, payload={"receipt": raw, "fault_code": code})
+    assert project_event(tagged)["receipt"] == {**original["receipt"], "fault_code": code}
+    for value in ("PRIVATE_FAULT", "DAEMON_ACTION_FAILED", None, [], {"code": code}):
+        with pytest.raises(ValueError):
+            project_event(replace(event, payload={"receipt": raw, "fault_code": value}))
+    assert primary_fault([{"code": "PRIVATE_FAULT"}, {"code": code}]) is None
+    assert primary_fault([{"code": [code]}]) is None
 
 
 def test_lost_enqueue_ack_replays_same_fact_and_scope_mismatch_does_not_advance(tmp_path, feed):

@@ -664,9 +664,15 @@ def test_episode_discovery_requires_no_action_id_and_preserves_scope():
         {key: value for key, value in facts.receipt.items() if key != "content_hash"}
     )
 
-    def search(filters, *, not_before, limit):
-        assert filters == {"scope_id": "site-a", "body_id": "limo-a", "evidence_domain": "FIXTURE"}
-        assert not_before is None and limit == 4
+    def search(filters, *, not_before, before, limit):
+        assert filters == {
+            "scope_id": "site-a",
+            "body_id": "limo-a",
+            "evidence_domain": "FIXTURE",
+            "capability_id": "limo.navigate_to_pose",
+            "final_state": "TIMED_OUT",
+        }
+        assert not_before is before is None and limit == 4
         return [facts.receipt]
 
     facts.search_receipt_facts = search
@@ -686,6 +692,40 @@ def test_episode_discovery_requires_no_action_id_and_preserves_scope():
     assert refused["status"] == "ABSTAIN"
     assert refused["hits"] == []
     assert refused["expert_status"]["task-episodic"] == "FACT_SCOPE_MISMATCH"
+
+
+def test_fault_search_rechecks_typed_fields_after_read_and_never_exports_private_errors():
+    facts = Facts()
+    facts.receipt["receipt"].update(
+        schema_version="rosclaw.receipt.v1", capability_id="limo.navigate_to_pose", mode="FIXTURE",
+        final_state="FAILED", evidence_level="REQUESTED", fault_code="LIMO_NAVIGATION_STOP_UNVERIFIED",
+        errors=[{"code": "PRIVATE_DETAIL", "message": "private-note"}],
+    )
+
+    def search(filters, *, not_before, before, limit):
+        assert filters["scope_id"] == "site-a" and filters["evidence_domain"] == "FIXTURE"
+        assert filters["fault_code"] == "LIMO_NAVIGATION_STOP_UNVERIFIED"
+        return [facts.receipt]
+
+    facts.search_receipt_facts = search
+    query = _query(action_id=None, episode_search={"fault_code": "LIMO_NAVIGATION_STOP_UNVERIFIED"})
+    for code in ("LIMO_NAVIGATION_STOP_UNVERIFIED", "DAEMON_ACTION_FAILED", "PRIVATE_DETAIL", None):
+        if code is None:
+            del facts.receipt["receipt"]["fault_code"]
+        else:
+            facts.receipt["receipt"]["fault_code"] = code
+        facts.receipt["content_hash"] = _canonical_sha256(
+            {k: v for k, v in facts.receipt.items() if k != "content_hash"}
+        )
+        report = _retrieve(query, facts)
+        if code == "LIMO_NAVIGATION_STOP_UNVERIFIED":
+            assert report["hits"][0]["value"]["fault_code"] == code
+            assert report["hits"][0]["get_execution_receipt"]["expected_fact_sha256"] == facts.receipt["content_hash"]
+        else:
+            assert report["status"] == "ABSTAIN" and report["hits"] == []
+        assert "PRIVATE_DETAIL" not in json.dumps(report) and "private-note" not in json.dumps(report)
+    with pytest.raises(ValueError):
+        _query(action_id=None, episode_search={"fault_code": "PRIVATE_DETAIL"})
 
 
 @pytest.mark.parametrize("discover", [True, False])
@@ -725,6 +765,29 @@ def test_discovery_and_exact_reads_refuse_same_inconsistent_fact(discover, corru
     report = _retrieve(query, facts)
     assert report["expert_status"] == {"task-episodic": "FACT_INTEGRITY_ERROR"}
     assert report["hits"] == []
+
+
+@pytest.mark.parametrize("bounds", [
+    {"before": "2026-12-01T12:00:00"},
+    {"not_before": "0001-01-01T00:00:00+08:00"},
+    {"not_before": "2026-12-01T12:00:00+08:00", "before": "2026-12-01T04:00:00Z"},
+    {"not_before": "2026-12-01T12:00:00Z", "before": "2026-12-01T00:00:00Z"},
+])
+def test_episode_interval_rejects_unordered_and_ambiguous_bounds(bounds):
+    with pytest.raises(ValueError):
+        _query(action_id=None, episode_search=bounds)
+
+
+def test_episode_interval_rechecks_original_time_when_store_ignores_filters():
+    facts = Facts()
+    facts.search_receipt_facts = lambda *args, **kwargs: [facts.receipt]
+    for field, value, match in [
+        ("before", "2026-12-01T20:00:00+08:00", False),
+        ("not_before", "2026-12-01T12:00:00Z", True),
+        ("not_before", "2026-12-01T12:00:00.000001Z", False),
+    ]:
+        query = _query(action_id=None, episode_search={field: value})
+        assert bool(_retrieve(query, facts)["hits"]) is match
 
 
 def test_exact_lookup_filters_old_raw_snapshot_before_returning_it():

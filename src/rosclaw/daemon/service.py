@@ -26,6 +26,7 @@ from rosclaw.contracts.operator.decision import (
     OperatorDecisionProofV1,
     verify_b64,
 )
+from rosclaw.contracts.receipt_fault import primary_fault
 from rosclaw.daemon.health import SupervisionState
 from rosclaw.daemon.identity import DaemonIdentity
 from rosclaw.daemon.ledger import (
@@ -2834,6 +2835,9 @@ class DaemonControlPlane:
             return
         if job.receipt is None or job.finished_at is None:
             raise LedgerIntegrityError("terminal daemon action is missing receipt metadata")
+        # Bind the decision to export a fault to this event. Re-exporting an
+        # older ledger must not change its immutable fact when the list grows.
+        fault = primary_fault(job.receipt.get("errors"))
         self.ledger.append(
             "ACTION_TERMINAL",
             entity_kind="ACTION",
@@ -2842,6 +2846,7 @@ class DaemonControlPlane:
                 "scheduler_state": job.state,
                 "finished_at": _iso(job.finished_at),
                 "receipt": job.receipt,
+                **({"fault_code": fault} if fault else {}),
             },
         )
 

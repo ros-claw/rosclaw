@@ -150,6 +150,40 @@ project's `rosclaw-home` volume, including the local action ledger and its
 private key. Keep the same project name to reuse it. Older Compose volumes
 are left untouched. The old Alpine placeholder held no running SeekDB service.
 
+### Find a past action
+
+With a read-only SeekDB account and operator-configured `ROSCLAW_MEMORY_SCOPE`
+and `ROSCLAW_MEMORY_SEEKDB_URL`, ask the agent for a historical outcome.
+For example, to find the latest instance of a lost action lease for a specific
+body on a given day, the agent can call `query_memory` with this input.
+
+```json
+{
+  "query": {
+    "body_id": "example-body",
+    "allowed_domains": ["SHADOW"],
+    "episode_search": {
+      "fault_code": "ACTION_LEASE_EXPIRED",
+      "not_before": "2026-12-01T00:00:00+08:00",
+      "before": "2026-12-02T00:00:00+08:00"
+    },
+    "top_k": 1
+  }
+}
+```
+
+SeekDB applies these exact filters before the candidate limit. Time windows
+include the lower bound and exclude the upper bound. Supply `capability_id`
+or `final_state` only when known. For a specific hit, pass both values in
+`get_execution_receipt` unchanged to the tool of that name for an owner check
+and digest comparison. Historical records never authorize a new dispatch.
+
+The daemon exports a reviewed primary fault code on new terminal events.
+Private error text and unrecognized codes stay local. Existing ledger events
+retain their original projections and digests. A missing code or no matching
+record leaves the cause unknown. Upgrade feed readers before writers. Older
+readers may reject pages containing the new optional field.
+
 ### Inspect a fact queue
 
 Use the private queue path from the receipt, recording or PowerContext

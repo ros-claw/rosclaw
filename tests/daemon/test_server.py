@@ -1040,6 +1040,46 @@ def test_unexpected_executor_failure_produces_terminal_failure_receipt(
     assert status["receipt"]["errors"][0]["code"] == "DAEMON_ACTION_FAILED"
 
 
+def test_terminal_fault_survives_reconciliation_without_exporting_private_errors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from rosclaw.daemon.receipt_feed import project_event, receipt_fact, receipt_source_id
+
+    def fail(*_args: Any, **_kwargs: Any) -> None:
+        raise RuntimeError("private-worker-info")
+
+    path = tmp_path / "private" / "ledger"
+    peer = PeerCredentials(pid=101, uid=os.geteuid(), gid=os.getegid())
+    action = _shadow_action(action_id="fault-durable")
+    with DaemonLedger(path) as ledger:
+        runtime = _runtime()
+        monkeypatch.setattr(runtime, "submit_action", fail)
+        service = DaemonControlPlane(runtime=runtime, ledger=ledger, receipt_feed_scope="lab")
+        service.start()
+        try:
+            service.request_action(action, peer)
+            until = time.monotonic() + 3
+            while time.monotonic() < until:
+                if service.get_action_status(action.action_id, peer)["state"] == "FINISHED":
+                    break
+                time.sleep(0.01)
+            result = service.get_execution_receipt(action.action_id, peer)
+            (event,) = ledger.events(entity_kind="ACTION", event_type="ACTION_TERMINAL")
+            public = project_event(event)["receipt"]
+            assert public["fault_code"] == "DAEMON_ACTION_FAILED"
+            assert "errors" not in public and "private-worker-info" not in str(public)
+            fact = receipt_fact("lab", receipt_source_id(ledger), event.sequence, event.created_at, public)
+            assert result["receipt_fact_sha256"] == fact["content_hash"]
+        finally:
+            service.close()
+    with DaemonLedger(path) as ledger:
+        restored = DaemonControlPlane(runtime=_runtime(), ledger=ledger, receipt_feed_scope="lab")
+        try:
+            assert restored.get_execution_receipt(action.action_id, peer) == result
+        finally:
+            restored.close()
+
+
 def test_action_is_not_dispatched_when_started_event_cannot_be_persisted(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
