@@ -234,6 +234,25 @@ Use a hit's `evidence.evidence_id` as `recording_id` for an exact read.
 Discovery returns up to 20 summaries ordered by recording end time.
 A truncated result includes an omission. History grants no execution permission.
 
+To discover streams without guessing the frame, epoch or calibration, use
+the recording reader and trusted asset root on the read side too.
+
+```bash
+rosclaw memory physical --body "$BODY_ID" --domain UNKNOWN \
+  --recording-id "$RECORDING_ID" --recording-streams
+```
+
+For MCP, replace `recent_recordings` with `recording_id` and `recording_streams={}`.
+Choose a row in `hits[0].value.recording_streams.streams`. Use its
+`recording_window` unchanged in place of `recording_streams` for an exact read.
+Window bounds are inclusive MCAP log times. Keep decimal strings for
+nanoseconds to avoid losing precision in JavaScript. Each page lists up to
+32 observation contexts with source time for this body. Check the incomplete
+count and truncation flag. With a non-null `earlier_end_ns`, pass that string
+as `recording_streams.end_ns` for the previous page. Each indexed page verifies
+up to 64 MiB including the channel chunk. An unindexed file must fit in full.
+An omitted map matches only observations without a recorded map revision.
+
 ### Index recordings
 
 Index sealed MCAP recordings from a trusted local Practice workspace or a

@@ -259,7 +259,7 @@ def check_recording(
     details: dict,
     _assumption_digest: str,
     *,
-    summarize_matched_only: bool = False,
+    scoped_body_id: str | None = None,
     on_match: Callable[[dict], None] | None = None,
 ) -> CheckResult:
     try:
@@ -272,7 +272,7 @@ def check_recording(
         verdict, reason, observations = _scan_recording(
             content,
             window,
-            summarize_matched_only=summarize_matched_only,
+            scoped_body_id=scoped_body_id,
             on_match=on_match,
         )
     except _UnsupportedChunkError:
@@ -308,7 +308,7 @@ def _scan_recording(
     content: bytes | list[bytes],
     window: ReplayWindow,
     *,
-    summarize_matched_only: bool = False,
+    scoped_body_id: str | None = None,
     on_match: Callable[[dict], None] | None = None,
 ) -> tuple[Verdict, str, dict]:
     from mcap.records import Channel, Chunk, Message
@@ -335,6 +335,10 @@ def _scan_recording(
     alignment = _AlignmentReport(window.max_source_gap_ns)
     observations_present = False
     match = window.match.model_dump(exclude_none=True) if window.match else {}
+    if scoped_body_id is not None and window.match is not None:
+        # Physical memory windows select one exact context. An unmapped
+        # stream must not silently include observations from any known map.
+        match["map_revision"] = window.match.map_revision
     for record in records:
         items = _chunk_items(record) if isinstance(record, Chunk) else (record,)
         for item in items:
@@ -377,6 +381,8 @@ def _scan_recording(
                     return "FAIL", "RECORDED_EVENT_ID_INVALID", {}
                 event_ids.add(event_id)
                 observation = _RecordedObservation.model_validate(event, strict=True)
+                if scoped_body_id is not None and observation.body_id != scoped_body_id:
+                    continue
                 observations_present = True
                 matches = not match or (
                     observation.capture_time_known
@@ -384,7 +390,7 @@ def _scan_recording(
                         getattr(observation, key) == expected for key, expected in match.items()
                     )
                 )
-                if matches or not summarize_matched_only:
+                if matches or scoped_body_id is None:
                     alignment.observe(observation)
                 if not matches:
                     continue

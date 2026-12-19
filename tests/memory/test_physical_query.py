@@ -544,6 +544,74 @@ def test_spatial_query_refuses_unversioned_map_before_read(mixed_recording):
     assert facts.reads == []
 
 
+def test_discover_verified_streams_then_expand_exact_context(tmp_path, mixed_recording):
+    facts, base, _ = mixed_recording
+    listing = _query(**base, recording_streams={})
+    assert _retrieve(listing, facts)["expert_status"] == {
+        "recording": "RECORDINGS_ROOT_NOT_CONFIGURED"
+    }
+    report = _retrieve(listing, facts, recordings_root=tmp_path)
+    (hit,) = report["hits"]
+    assert not hit["usable_for_real_execution"]
+    assert hit["historical"] and hit["evidence"]["domain"] == "UNKNOWN"
+    assert "/private/" not in json.dumps(report)
+    assert "foreign-body" not in json.dumps(report)
+    page = hit["value"]["recording_streams"]
+    assert page["earlier_end_ns"] is None
+    assert sum(row["event_count"] for row in page["streams"]) == 10
+    rgbd = [row for row in page["streams"] if row["event_type"] == "camera.rgbd_frame"]
+    assert [row["recording_window"]["clock_epoch"] for row in rgbd] == [2, 3]
+    for row in rgbd:
+        query = _query(**base, recording_window=row["recording_window"],
+                       recording_search={"modality": "visual"})
+        (expanded,) = _retrieve(query, facts, recordings_root=tmp_path)["hits"]
+        (frame,) = expanded["value"]["window"]["matches"]
+        assert frame["event_id"] == row["last_event_id"]
+    before = _query(**base, recording_streams={"end_ns": "10"})
+    (early,) = _retrieve(before, facts, recordings_root=tmp_path)["hits"]
+    (stream,) = early["value"]["recording_streams"]["streams"]
+    assert stream["last_event_id"] == "event-10"
+    assert stream["recording_window"]["end_ns"] == "10"
+    for changes in (
+        {"recording_id": None, "recent_recordings": True},
+        {"recording_window": stream["recording_window"]},
+        {"recording_streams": {"end_ns": True}},
+        {"recording_streams": {"end_ns": "1.2"}},
+        {"recording_streams": {"end_ns": str(2**64)}},
+    ):
+        with pytest.raises(ValueError):
+            PhysicalMemoryQuery.model_validate(listing.model_dump() | changes)
+
+
+def test_omitted_map_cannot_mix_visual_revisions(tmp_path, mixed_recording):
+    facts, base, window = mixed_recording
+    window.pop("map_revision")
+    query = _query(**base, recording_window=window | {"stream_id": "camera", "frame_id": "camera_optical"},
+                   recording_search={"modality": "visual"})
+    report = _retrieve(query, facts, recordings_root=tmp_path)
+    assert report["hits"] == []
+    assert report["expert_status"]["visual"] == "RECORDED_OBSERVATION_MATCH_MISSING"
+
+
+def test_cli_verified_stream_pages_are_json(monkeypatch, capsys, mixed_recording, tmp_path):
+    from rosclaw.entrypoint import _dispatch
+    from rosclaw.memory.seekdb_client import SeekDBSQLStore
+
+    facts, base, _ = mixed_recording
+    monkeypatch.setenv("ROSCLAW_MEMORY_SCOPE", "site-a")
+    monkeypatch.setenv("ROSCLAW_MEMORY_SEEKDB_URL", "seekdb://reader@localhost/fixture")
+    monkeypatch.setenv("ROSCLAW_PRACTICE_DATA_ROOT", str(tmp_path))
+    monkeypatch.setattr(
+        SeekDBSQLStore, "read_practice_recording_fact", lambda _, **kw: facts.read_practice_recording_fact(**kw)
+    )
+    args = ["memory", "physical", "--body", "limo-a", "--domain", "UNKNOWN",
+            "--recording-id", base["recording_id"], "--recording-streams", '{"end_ns":"15"}']
+    monkeypatch.setattr("sys.argv", ["rosclaw", *args])
+    assert _dispatch(args) == 0
+    (hit,) = json.loads(capsys.readouterr().out)["hits"]
+    assert hit["value"]["recording_streams"]["streams"][0]["last_event_id"] == "event-15"
+
+
 def test_procedure_requires_planning_and_simulation():
     procedure = {"skill_id": "contact_push_v3", "body_snapshot_hash": "sha256:" + "a" * 64}
     for purpose, domains in (("PLAN", ["HARDWARE"]), ("DIAGNOSIS", ["SIMULATION"])):

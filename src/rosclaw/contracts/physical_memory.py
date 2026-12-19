@@ -5,7 +5,15 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Annotated, Literal, get_args
 
-from pydantic import BaseModel, ConfigDict, Field, FiniteFloat, StringConstraints, model_validator
+from pydantic import (
+    BaseModel,
+    BeforeValidator,
+    ConfigDict,
+    Field,
+    FiniteFloat,
+    StringConstraints,
+    model_validator,
+)
 
 from rosclaw.practice.schemas import CaptureInteger
 
@@ -13,6 +21,30 @@ Identifier = Annotated[str, StringConstraints(min_length=1, max_length=160, patt
 Digest = Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{64}$")]
 Domain = Literal["FIXTURE", "SIMULATION", "REPLAY", "SHADOW", "HARDWARE", "UNKNOWN"]
 Point = Annotated[list[FiniteFloat], Field(min_length=3, max_length=3)]
+
+
+def _nanoseconds(value: object) -> object:
+    # JSON consumers with binary64 numbers cannot round-trip Unix nanoseconds.
+    if isinstance(value, str) and 1 <= len(value) <= 20 and value.isascii() and value.isdecimal():
+        return int(value)
+    return value
+
+
+LogTime = Annotated[
+    CaptureInteger,
+    BeforeValidator(
+        _nanoseconds,
+        json_schema_input_type=CaptureInteger
+        | Annotated[str, StringConstraints(pattern=r"^[0-9]{1,20}$")],
+    ),
+]
+
+
+class RecordingStreams(BaseModel):
+    """Discover exact observation windows in one recording, newest page first."""
+
+    model_config = ConfigDict(strict=True, extra="forbid")
+    end_ns: LogTime | None = None
 
 
 class RecordingSearch(BaseModel):
@@ -38,8 +70,8 @@ class RecordingSearch(BaseModel):
 class RecordingWindow(BaseModel):
     model_config = ConfigDict(strict=True, extra="forbid")
 
-    start_ns: CaptureInteger
-    end_ns: CaptureInteger
+    start_ns: LogTime
+    end_ns: LogTime
     stream_id: Identifier
     clock_id: Identifier
     clock_epoch: CaptureInteger
@@ -89,6 +121,7 @@ class PhysicalMemoryQuery(BaseModel):
     For full errors call get_execution_receipt with the hit's get_execution_receipt fields.
     action_id retrieves a stored fact only. Scope comes from the operator.
     Use recent_recordings with UNKNOWN to discover recording IDs.
+    With recording_id, use recording_streams={} to discover recording_window values.
     A recording_search needs a recording_id and recording_window.
     Historical evidence cannot authorize action."""
 
@@ -102,6 +135,7 @@ class PhysicalMemoryQuery(BaseModel):
     compare_current_body: bool = False
     recent_recordings: bool = False
     recording_id: Digest | None = None
+    recording_streams: RecordingStreams | None = None
     recording_window: RecordingWindow | None = None
     recording_search: RecordingSearch | None = None
     procedure: ProcedureSelector | None = None
@@ -139,6 +173,12 @@ class PhysicalMemoryQuery(BaseModel):
             raise ValueError("recent recordings require UNKNOWN and exclude exact recording IDs")
         if self.recording_window is not None and self.recording_id is None:
             raise ValueError("a recording window requires an indexed recording")
+        if self.recording_streams is not None and (
+            self.recording_id is None
+            or self.recording_window is not None
+            or "UNKNOWN" not in self.allowed_domains
+        ):
+            raise ValueError("stream discovery requires UNKNOWN, an exact recording and no window")
         if self.recording_search is not None:
             if self.recording_window is None:
                 raise ValueError("modality search requires an exact recording window")

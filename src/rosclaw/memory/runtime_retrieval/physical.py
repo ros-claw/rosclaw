@@ -35,7 +35,7 @@ from rosclaw.kernel.contracts import (
 )
 from rosclaw.storage.outbox import _canonical_sha256
 
-from .recorded_observations import RecordingMatches
+from .recorded_observations import RecordingMatches, RecordingStreamsPage
 
 if TYPE_CHECKING:
     from rosclaw.simforge.champion_registry import SimulationChampionRegistry
@@ -168,11 +168,19 @@ def _recording_match(
             "asset": {k: asset[k] for k in ("sha256", "media_type", "size_bytes")},
         },
     }
-    if query.recording_window is not None:
+    if query.recording_window is not None or query.recording_streams is not None:
         window = _load_window(query, fact, root)
         if window["status"] != "FOUND":
             return window
-        result["value"]["window"] = window["value"]
+        if query.recording_streams is None:
+            result["value"]["window"] = window["value"]
+        else:
+            page = window["value"]
+            result["value"]["recording_streams"] = page
+            if page["streams_truncated"] or page["incomplete_observations"]:
+                result["omission"] = "INCOMPLETE_RECORDING_CONTEXTS"
+            elif page["earlier_end_ns"] is not None:
+                result["omission"] = "EARLIER_RECORDING_PAGE"
     return result
 
 
@@ -181,16 +189,25 @@ def _load_window(
 ) -> dict[str, Any]:
     from rosclaw.sandbox.replay_analysis import MAX_RECORDING_BYTES, check_recording
     from rosclaw.storage.practice_recording_facts import read_verified_recording
+    from rosclaw.storage.recording_index import discovery_window
 
     if root is None:
         return {"status": "RECORDINGS_ROOT_NOT_CONFIGURED"}
     window = query.recording_window
-    assert window is not None
+    page = None
     if "chunks_v1" not in fact["asset"] and fact["asset"]["size_bytes"] > MAX_RECORDING_BYTES:
         return {"status": "RECORDING_SIZE_LIMIT"}
     try:
+        if window is None:
+            assert query.recording_streams is not None
+            until = query.recording_streams.end_ns
+            end = 2**64 - 1 if until is None else until
+            start, earlier = discovery_window(fact["asset"], end, MAX_RECORDING_BYTES)
+            page = RecordingStreamsPage(earlier)
+        else:
+            start, end = window.start_ns, window.end_ns
         content = read_verified_recording(
-            root, fact, byte_limit=MAX_RECORDING_BYTES, window=(window.start_ns, window.end_ns)
+            root, fact, byte_limit=MAX_RECORDING_BYTES, window=(start, end)
         )
     except OverflowError:
         return {"status": "RECORDING_SIZE_LIMIT"}
@@ -199,13 +216,14 @@ def _load_window(
     details = {
         "robot_id": fact.get("robot_id"),
         "practice_id": fact["practice_id"],
-        "start_ns": window.start_ns,
-        "end_ns": window.end_ns,
-        "match": {
+        "start_ns": start,
+        "end_ns": end,
+    }
+    if window is not None:
+        details["match"] = {
             **window.model_dump(exclude={"start_ns", "end_ns"}, exclude_none=True),
             "body_id": fact["body_id"],
-        },
-    }
+        }
     matches = None
     if query.recording_search is not None:
         matches = RecordingMatches(query.recording_search, fact["asset"]["sha256"], query.top_k)
@@ -213,9 +231,13 @@ def _load_window(
         content,
         details,
         fact["content_hash"],
-        summarize_matched_only=True,
-        on_match=matches.add if matches is not None else None,
+        scoped_body_id=query.body_id,
+        on_match=page.add if page else matches.add if matches else None,
     )
+    if page and (checked.verdict == "PASS" or (
+        page.earlier_end_ns is not None and checked.reason == "RECORDED_OBSERVATIONS_MISSING"
+    )):
+        return {"status": "FOUND", "value": page.summary()}
     if checked.verdict != "PASS":
         return {"status": checked.reason}
     value = {**checked.details, "selector": details["match"], "time_basis": "MCAP_LOG_TIME"}
@@ -468,6 +490,8 @@ def retrieve_physical(
         report["current_body"] = None
         omissions["body"] = "CONTEXT_BUDGET_INSUFFICIENT"
     for expert, result in results.items():
+        if result.get("omission"):
+            omissions[expert] = result["omission"]
         if expert == "body" or result["status"] != "FOUND":
             if result.get("candidate_window_full"):
                 omissions[expert] = "CANDIDATE_WINDOW_LIMIT"

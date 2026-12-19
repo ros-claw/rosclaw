@@ -6,7 +6,64 @@ import math
 from bisect import insort
 from typing import Any
 
+from pydantic import ValidationError
+
 from rosclaw.contracts.physical_memory import RecordingSearch as RecordingSearch
+from rosclaw.contracts.physical_memory import RecordingWindow
+
+
+class RecordingStreamsPage:
+    """Build reusable selectors from verified observations, never from user paths."""
+
+    def __init__(self, earlier_end_ns: int | None) -> None:
+        self.earlier_end_ns = earlier_end_ns
+        self.streams: dict[tuple, dict[str, Any]] = {}
+        self.incomplete = 0
+        self.truncated = False
+
+    def add(self, event: dict[str, Any]) -> None:
+        stamp = event["timestamp_ns"]
+        if event.get("source_timestamp_ns") is None or len(event["event_id"]) > 160:
+            self.incomplete += 1
+            return
+        context = {
+            name: event.get(name)
+            for name in RecordingWindow.model_fields
+            if name not in ("start_ns", "end_ns")
+        }
+        key = (event["event_type"], *context.values())
+        if key not in self.streams:
+            try:
+                window = RecordingWindow.model_validate(dict(context, start_ns=stamp, end_ns=stamp))
+            except ValidationError:
+                self.incomplete += 1
+                return
+            if len(self.streams) >= 32:
+                self.truncated = True
+                return
+            self.streams[key] = {
+                "event_type": event["event_type"],
+                "event_count": 0,
+                "recording_window": {
+                    **window.model_dump(exclude_none=True),
+                    "start_ns": str(stamp),
+                },
+            }
+        row = self.streams[key]
+        row["event_count"] += 1
+        row["recording_window"]["end_ns"] = str(stamp)
+        row["last_event_id"] = event["event_id"]
+
+    def summary(self) -> dict[str, Any]:
+        return {
+            "streams": sorted(
+                self.streams.values(), key=lambda row: -int(row["recording_window"]["end_ns"])
+            ),
+            "incomplete_observations": self.incomplete,
+            "streams_truncated": self.truncated,
+            "earlier_end_ns": str(self.earlier_end_ns) if self.earlier_end_ns is not None else None,
+            "time_basis": "MCAP_LOG_TIME",
+        }
 
 
 class RecordingMatches:

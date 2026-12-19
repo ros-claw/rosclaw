@@ -441,7 +441,8 @@ rosclaw memory physical --body ROBOT_INSTANCE --domain SHADOW \
 ```
 
 封存录制使用 `--recording-id` 与 `--domain UNKNOWN`。设置受信的
-`ROSCLAW_PRACTICE_DATA_ROOT` 后，可用 `--recording-window` 核验并查询精确
+`ROSCLAW_PRACTICE_DATA_ROOT` 后，加上 [`--recording-streams`](INSTALL.md#follow-sealed-recordings)
+可发现已核验的数据流。将返回的 `recording_window` 原样传给 `--recording-window`，即可查询精确
 MCAP 时间窗。窗口匹配本体、数据流、时钟 epoch、坐标系、TF 和标定版本。
 结果保留录制来源的证据域。`expert_status` 和 `omissions` 标明缺失来源、超时和预算限制。
 查找历史里程计时，在窗口指定 `map_revision`，再用

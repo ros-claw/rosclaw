@@ -38,6 +38,15 @@ Report partial results and abstentions. A dispatch acknowledgement does
 not establish task success. Historical evidence cannot establish current
 readiness or authorize execution.
 
+For sealed recordings, use `query_memory` with the body ID,
+`allowed_domains=["UNKNOWN"]` and `recent_recordings=true`. Replace
+`recent_recordings` with the hit's `evidence.evidence_id` as `recording_id`
+and `recording_streams={}`. Choose the requested stream in
+`value.recording_streams.streams`. Replace `recording_streams` with that
+row's exact `recording_window`. Keep all revisions and decimal time strings.
+An earlier page is available when `earlier_end_ns` is present and non-null.
+Never guess a frame, calibration or map to get a match.
+
 ## Request and supervise work
 
 - Use `request_action` for SHADOW validation. Submit REAL work through `request_guarded_action` with the exact target, constraints, and expected effect visible to the operator. When confirmation is pending, keep the original proposal ID for `get_approval_status` or `cancel_approval`.

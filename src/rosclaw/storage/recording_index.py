@@ -7,6 +7,7 @@ import os
 import re
 import struct
 from collections.abc import Callable
+from itertools import pairwise
 from typing import Any, BinaryIO
 
 _MAX_ENTRIES = 16384
@@ -112,6 +113,34 @@ def validate_chunk_index(asset: dict[str, Any]) -> None:
         ):
             raise ValueError("invalid recording chunk range")
         last = offset + size
+
+
+def discovery_window(asset: dict[str, Any], end_ns: int, limit: int) -> tuple[int, int | None]:
+    """Find a page start and inclusive earlier cursor without reading any payload."""
+    if "chunks_v1" not in asset:
+        if asset["size_bytes"] > limit:
+            raise OverflowError("stream discovery requires an index for large recordings")
+        return 0, None
+    validate_chunk_index(asset)
+    chunks = asset["chunks_v1"]
+    # Include the channel definition once. A timestamp shared by adjacent
+    # chunks must stay on the same page, even if that means a smaller page.
+    remaining = limit - max(chunks[0][3:5])
+    if remaining < 0:
+        raise OverflowError("channel chunk exceeds budget")
+    if any(a[1] > b[0] for a, b in pairwise(chunks)):
+        raise ValueError("recording chunk times regress")
+    latest = -1
+    for start, end, _, size, decoded, _ in reversed(chunks[1:]):
+        if start > end_ns:
+            continue
+        remaining -= max(size, decoded)
+        if remaining < 0:
+            if end >= latest:
+                raise OverflowError("recording timestamp exceeds budget")
+            return end + 1, end
+        latest = max(latest, min(end_ns, end))
+    return 0, None
 
 
 def read_chunks(

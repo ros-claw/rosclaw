@@ -88,6 +88,7 @@ def cmd_memory_physical(args: argparse.Namespace) -> int:
         EpisodeSearch,
         PhysicalMemoryQuery,
         RecordingSearch,
+        RecordingStreams,
         RecordingWindow,
     )
 
@@ -104,6 +105,11 @@ def cmd_memory_physical(args: argparse.Namespace) -> int:
             ),
             recent_recordings=getattr(args, "recent_recordings", False),
             recording_id=args.recording_id,
+            recording_streams=(
+                RecordingStreams.model_validate_json(args.recording_streams)
+                if getattr(args, "recording_streams", None) is not None
+                else None
+            ),
             recording_window=(
                 RecordingWindow.model_validate_json(args.recording_window)
                 if args.recording_window is not None
@@ -273,6 +279,10 @@ def add_physical_memory_parsers(memory_subparsers: Any) -> None:
         "--recent-recordings", action="store_true", help="Find recording IDs with --domain UNKNOWN"
     )
     p.add_argument("--recording-id", help="Sealed Practice fact ID, requiring --domain UNKNOWN")
+    p.add_argument(
+        "--recording-streams", nargs="?", const="{}",
+        help='List verified recording windows. To page backwards supply {"end_ns":"..."}',
+    )
     p.add_argument("--recording-window", help="JSON selector for an exact MCAP window")
     p.add_argument(
         "--recording-search", help="JSON selector for spatial, visual or motion-contact events"

@@ -17,6 +17,30 @@ from rosclaw.runtime.event import RuntimeEvent
 from rosclaw.storage.outbox import OutboxStore
 
 
+def test_stream_pages_keep_equal_timestamps_together():
+    from rosclaw.storage.recording_index import discovery_window
+
+    asset = {
+        "size_bytes": 1000,
+        "chunks_v1": [
+            [start, end, offset, 100, 100, "a" * 64]
+            for offset, (start, end) in enumerate(
+                [(1, 1), (2, 3), (3, 4), (4, 5)], start=1
+            )
+        ],
+    }
+    for chunk in asset["chunks_v1"]:
+        chunk[2] *= 100
+    assert discovery_window(asset, 5, 200) == (5, 4)
+    assert discovery_window(asset, 4, 300) == (4, 3)
+    assert discovery_window(asset, 3, 300) == (0, None)
+    with pytest.raises(OverflowError):
+        discovery_window(asset, 4, 200)
+    asset["chunks_v1"][-1][0] = 3
+    with pytest.raises(ValueError, match="regress"):
+        discovery_window(asset, 5, 400)
+
+
 def _record(root, *, mcap=True, practice_id="practice-a", capture=None, compression="zstd"):
     bus = RuntimeBus()
     recorder = PracticeRecorder(
@@ -248,6 +272,35 @@ def test_indexed_windows_check_selected_chunks_and_budget(tmp_path, compression,
             query, trusted_scope_id="site-a", store=Reader(), recordings_root=layout.data_root
         )
 
+    def streams(**page):
+        query = PhysicalMemoryQuery(
+            body_id="body-a", allowed_domains=["UNKNOWN"],
+            recording_id=fact["id"], recording_streams=page,
+        )
+        return build_retrieval_facade().retrieve_physical(
+            query, trusted_scope_id="site-a", store=Reader(), recordings_root=layout.data_root
+        )
+
+    # Include the channel chunk in the same read budget. Each page must keep
+    # all observations at its boundary timestamp, even across chunk boundaries.
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            "rosclaw.sandbox.replay_analysis.MAX_RECORDING_BYTES",
+            max(chunks[0][3:5]) + sum(max(c[3:5]) for c in chunks[-2:]),
+        )
+        result = streams()
+        page = result["hits"][0]["value"]["recording_streams"]
+        assert result["omissions"]["recording"] == "EARLIER_RECORDING_PAGE"
+        (row,) = page["streams"]
+        assert page["earlier_end_ns"] == "7000000000"
+        assert row["event_count"] == 2
+        assert row["recording_window"] == dict(capture, start_ns="8000000000", end_ns="9000000000")
+        next_page = streams(end_ns=page["earlier_end_ns"])["hits"][0]["value"]["recording_streams"]
+        assert next_page["streams"][0]["recording_window"]["end_ns"] == "7000000000"
+        assert streams(end_ns="0")["status"] == "ABSTAIN"
+        patch.setattr("rosclaw.sandbox.replay_analysis.MAX_RECORDING_BYTES", 1)
+        patch.setattr("os.pread", lambda *_: pytest.fail("discovery read before validating budget"))
+        assert streams()["expert_status"]["recording"] == "RECORDING_SIZE_LIMIT"
     assert get(4, 6)["hits"][0]["value"]["window"]["event_count"] == 3
     assert not get(4, 6, epoch=4)["hits"]
     with path.open("r+b") as f:

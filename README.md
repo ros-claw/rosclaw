@@ -529,7 +529,9 @@ Both revisions and the historical evidence reference are available in the
 response. `expert_status` and `omissions` identify unavailable sources, budget
 limits and timeouts. The same query can use `--recording-id` with `--domain UNKNOWN`
 to retrieve a sealed Practice recording reference. Set `ROSCLAW_PRACTICE_DATA_ROOT`
-to the trusted local asset root to query an exact MCAP window.
+to the trusted local asset root. Add [`--recording-streams`](INSTALL.md#follow-sealed-recordings)
+to get verified windows for that recording. Use the returned window in place
+of the example below, including its map revision when present.
 
 ```bash
 rosclaw memory physical --body ROBOT_INSTANCE --domain UNKNOWN \

@@ -263,7 +263,9 @@ async def _query_physical_memory(query: SkipValidation[PhysicalMemoryQuery]) -> 
     Read original errors via get_execution_receipt with the hit's get_execution_receipt
     arguments. An action_id query reads stored history only.
     For recorded observations use recent_recordings=true with allowed_domains=["UNKNOWN"].
-    Use the hit's evidence.evidence_id as recording_id for an exact recording window.
+    Next replace recent_recordings with recording_id (hit's evidence.evidence_id) and
+    recording_streams={}. Then replace recording_streams with a returned recording_window.
+    Copy nanoseconds as decimal strings. For an earlier page pass earlier_end_ns as end_ns.
     Historical evidence grants no permission. The operator supplies the scope.
     """
     from rosclaw.memory.physical_cli import query_configured_physical_memory
