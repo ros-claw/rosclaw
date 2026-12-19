@@ -263,9 +263,9 @@ async def _query_physical_memory(query: SkipValidation[PhysicalMemoryQuery]) -> 
     Filter prior actions by the requested episode_search.final_state (e.g. COMPLETED
     or FAILED). On ABSTAIN report no match. Never broaden the requested filters.
     Read original errors via get_execution_receipt with the hit's get_execution_receipt
-    arguments. An action_id query reads stored history only. To verify the associated
-    PowerContext artifact ID and revision replace episode_search with query.action_id
-    and set query.include_powercontext=true. Keep body_id and allowed_domains unchanged.
+    arguments. Set include_powercontext=true with episode_search to verify the
+    first returned episode's PowerContext artifact ID and revision in one call.
+    For a specific record use query.action_id in place of episode_search.
     Report missing links from omissions. Historical records grant no authority.
     For a named capture batch, set practice_id to that name, allowed_domains=["UNKNOWN"]
     and recording_streams={}. Only use recording_id for a full SHA-256 evidence ID.
@@ -295,9 +295,9 @@ async def _query_physical_memory(query: SkipValidation[PhysicalMemoryQuery]) -> 
             query.get("episode_search") is not None or not query.get("action_id")
         ):
             hint = (
-                "First discover a historical action with episode_search alone. "
-                "Then replace episode_search with query.action_id and set "
-                "query.include_powercontext=true. Keep body_id and allowed_domains unchanged."
+                "Use either query.episode_search (first returned action) or query.action_id "
+                "(exact action) with query.include_powercontext=true. Keep body_id and "
+                "allowed_domains unchanged."
             )
         raise MCPError(
             "PHYSICAL_MEMORY_QUERY_INVALID",

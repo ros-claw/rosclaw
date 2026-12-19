@@ -288,7 +288,7 @@ def add_physical_memory_parsers(memory_subparsers: Any) -> None:
     p.add_argument("--action-id")
     p.add_argument(
         "--include-powercontext", action="store_true",
-        help="Verify a linked PowerContext artifact for --action-id",
+        help="Verify a PowerContext artifact for --action-id or the first returned --episode-search hit",
     )
     p.add_argument("--episode-search", help="Bounded JSON search by capability, outcome, and time")
     p.add_argument(

@@ -34,8 +34,10 @@ rosclaw memory physical --body ROBOT_INSTANCE --domain SHADOW \
   --action-id ACTION_ID --include-powercontext
 ```
 
-In `query_memory`, use `include_powercontext: true` with an exact action ID.
-When the ID is unknown, select a historical hit with `episode_search` first.
+In `query_memory`, use `include_powercontext: true` with an exact action ID
+or with `episode_search`. A search checks only the first returned action,
+reading back its unique fact and matching all its evidence fields under the
+same deadline. For another hit repeat with that exact action ID.
 The second expert runs only for a verified, returned SeekDB receipt. The
 client checks the artifact content, source lineage, stable ID and revision
 format. The returned link identifies the current matching projection. It

@@ -424,15 +424,15 @@ def receipt_match(
 
 
 def _read_receipt(
-    facade: MemoryRetrievalFacade, store: ReceiptFactReader, query: PhysicalMemoryQuery, scope: str
+    facade: MemoryRetrievalFacade, store: ReceiptFactReader, query: PhysicalMemoryQuery, scope: str,
+    action_id: str,
 ) -> dict[str, Any]:
-    assert query.action_id is not None
     domain = next(domain for domain in query.allowed_domains if domain != "UNKNOWN")
     return facade.retrieve_action_receipt(
         store,
         trusted_scope_id=scope,
         body_id=query.body_id,
-        action_id=query.action_id,
+        action_id=action_id,
         evidence_domain=EvidenceDomain(domain),
         max_bytes=query.max_bytes,
     )
@@ -519,12 +519,13 @@ def retrieve_physical(
     deadline = monotonic() + query.timeout_ms / 1000
     reads: list[_Read] = []
     unavailable = {"status": "HISTORY_CONNECTION_NOT_CONFIGURED"}
-    if query.action_id is not None:
+    action_id = query.action_id
+    if action_id is not None:
         reads.append(
             _Read(
                 "task-episodic",
                 lambda: (
-                    _read_receipt(facade, store, query, trusted_scope_id)
+                    _read_receipt(facade, store, query, trusted_scope_id, action_id)
                     if store is not None
                     else unavailable
                 ),
@@ -617,7 +618,13 @@ def retrieve_physical(
                 report["hits"].pop()
                 omissions.setdefault(expert, "CONTEXT_BUDGET_INSUFFICIENT")
     if query.include_powercontext:
-        _link_artifact(report, query, results["task-episodic"], artifact_lookup, deadline)
+        def exact_fact(selected_id: str) -> dict[str, Any]:
+            if action_id is not None:
+                return results["task-episodic"]
+            assert store is not None
+            return _read_receipt(facade, store, query, trusted_scope_id, selected_id)
+
+        _link_artifact(report, query, exact_fact, artifact_lookup, deadline)
     if report["hits"] or report["current_body"] is not None:
         report["status"] = "PARTIAL" if omissions else "FOUND"
     else:
@@ -643,7 +650,7 @@ def retrieve_physical(
 def _link_artifact(
     report: dict[str, Any],
     query: PhysicalMemoryQuery,
-    fact: dict[str, Any],
+    exact_fact: Callable[[str], dict[str, Any]],
     lookup: ArtifactLookup | None,
     deadline: float,
 ) -> None:
@@ -655,7 +662,7 @@ def _link_artifact(
     if len(report["selected_experts"]) >= query.max_experts:
         omissions[expert] = "EXPERT_BUDGET"
         return
-    hit = next((h for h in report["hits"] if h.get("receipt_kind") == "HISTORICAL_FACT"), None)
+    hit = next((h for h in report["hits"] if "task-episodic" in h["experts"]), None)
     report["selected_experts"].append(expert)
     if hit is None:
         result = {"status": "VERIFIED_FACT_REQUIRED"}
@@ -667,7 +674,18 @@ def _link_artifact(
     elif monotonic() >= deadline:
         result = {"status": "TIMEOUT"}
     else:
-        future = _bounded_read(_Read(expert, lambda: verified_link(fact, lookup, deadline)))
+        # Check exactly one returned episode, never the first SQL candidate
+        # or an item removed by a filter, top_k or the response byte limit.
+        def verify() -> dict[str, Any]:
+            assert hit is not None and lookup is not None
+            fact = exact_fact(hit["value"]["action_id"])
+            if fact.get("status") != "FOUND" or fact["evidence"] != hit["evidence"]:
+                return {"status": "VERIFIED_FACT_REQUIRED"}
+            if monotonic() >= deadline:
+                return {"status": "TIMEOUT"}
+            return verified_link(fact, lookup, deadline)
+
+        future = _bounded_read(_Read(expert, verify))
         try:
             result = future.result(timeout=max(0.0, deadline - monotonic()))
         except TimeoutError:

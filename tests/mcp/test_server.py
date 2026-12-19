@@ -270,7 +270,7 @@ async def test_observation_profile_has_no_action_or_history_tools(tmp_path, monk
 
 @pytest.mark.parametrize("selector", [
     {"episode_search": {"action_id": "private-id"}, "include_powercontext": True},
-    {"episode_search": {}, "include_powercontext": True},
+    {"episode_search": {}, "action_id": "private-id", "include_powercontext": True},
     {"include_powercontext": True},
 ])
 async def test_invalid_powercontext_lookup_explains_top_level_id_without_echoing_the_query(selector):

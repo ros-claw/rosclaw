@@ -34,8 +34,9 @@ Never retry without the digest or repeat the action to recover a receipt.
 
 For indexed history alone, replace `episode_search` with the selected
 `action_id` and keep body and domain fixed. The operator configures scope.
-For a PowerContext reference, add `include_powercontext: true` to this exact
-query. Cite `hits[].powercontext.artifact_id` and its integer `revision`
+For a PowerContext reference, set `include_powercontext: true` in the same
+query as `episode_search` (checks the first returned action) or `action_id`
+(checks that exact action). Cite `hits[].powercontext.artifact_id` and its integer `revision`
 separately from the SeekDB evidence ID and source revision. If the link
 is missing, report `omissions.powercontext`. Do not request credentials.
 Report partial results and abstentions. A dispatch acknowledgement does

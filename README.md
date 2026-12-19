@@ -547,6 +547,8 @@ rosclaw memory physical --action-id ACTION_ID --body ROBOT_INSTANCE \
 
 Add [`--include-powercontext`](plugins/powercontext-physical/README.md#verify-an-artifact-as-a-viewer)
 to verify the corresponding artifact and source lineage using a scoped viewer.
+With `--episode-search`, the same flag checks the first returned action.
+In MCP use `include_powercontext: true` alongside `episode_search` or `action_id`.
 The CLI and `query_memory` return the same evidence references and body revisions. `expert_status` and `omissions` identify unavailable sources, budget
 limits and timeouts. The same query can use `--recording-id` with `--domain UNKNOWN`
 to retrieve a sealed Practice recording reference. Set `ROSCLAW_PRACTICE_DATA_ROOT`

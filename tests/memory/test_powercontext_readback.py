@@ -126,6 +126,97 @@ def test_powercontext_readback_uses_validated_fact_and_only_adds_a_link():
     assert report["selected_experts"] == hit["experts"]
 
 
+def episode_store(monkeypatch):
+    store = Store()
+    other = {**store.row, "id": "c" * 64, "action_id": "slide-1",
+             "receipt": {**store.receipt, "action_id": "slide-1"}}
+    del other["content_hash"]
+    other["content_hash"] = _canonical_sha256(other)
+    monkeypatch.setattr(store, "search_receipt_facts", lambda *a, **kw: [store.row, other], raising=False)
+    return store
+
+
+def search(store, lookup, **options):
+    return retrieve(store, lookup, action_id=None,
+                    episode_search={"capability_id": "lab.slide", "final_state": "COMPLETED"}, **options)
+
+
+def test_episode_links_only_first_returned_match_after_exact_readback(monkeypatch):
+    store = episode_store(monkeypatch)
+    visited = []
+
+    def read(receipt, deadline):
+        visited.append(receipt.action_id)
+        return {"results": [artifact(store)]}
+
+    report = search(store, read)
+    first, other = report["hits"]
+    assert visited == ["slide-2"]
+    assert store.reads == [{"body_id": "sled", "scope_id": "lab", "action_id": "slide-2",
+                            "evidence_domain": "SHADOW"}]
+    assert first["receipt_kind"] == "EPISODE_SUMMARY"
+    assert first["powercontext"]["revision"] == 2
+    assert "powercontext" not in other
+    assert not report["authorization_granted"]
+    assert "untrusted passage" not in str(report)
+
+
+@pytest.mark.parametrize("fault", ["changed", "duplicate", "missing", "scope"])
+def test_episode_link_requires_the_same_unique_fact_after_search(monkeypatch, fault):
+    store = episode_store(monkeypatch)
+    changed = {**store.row, "id": "b" * 64}
+    del changed["content_hash"]
+    changed["content_hash"] = _canonical_sha256(changed)
+    rows = {"changed": [changed], "duplicate": [store.row] * 2, "missing": [],
+            "scope": [{**store.row, "scope_id": "different"}]}[fault]
+    monkeypatch.setattr(store, "read_receipt_facts", lambda filters: rows)
+    visited = threading.Event()
+    report = search(store, lambda *_: visited.set())
+    assert not visited.is_set()
+    assert report["omissions"]["powercontext"] == "VERIFIED_FACT_REQUIRED"
+    assert report["status"] == "PARTIAL"
+    assert report["hits"][0]["evidence"]["evidence_id"] == "a" * 64
+    assert "powercontext" not in report["hits"][0]
+
+
+def test_episode_lookup_never_spends_unavailable_read_budget(monkeypatch):
+    store = episode_store(monkeypatch)
+    touched = threading.Event()
+    for opts in ({"max_experts": 1}, {"include_powercontext": False}):
+        report = search(store, lambda *_: touched.set(), **opts)
+        assert len(report["hits"]) == 2
+    assert not touched.is_set() and not store.reads
+
+
+def test_episode_exact_read_and_artifact_share_one_deadline(monkeypatch):
+    store = episode_store(monkeypatch)
+    entered, release, called = threading.Event(), threading.Event(), threading.Event()
+
+    def slow(filters):
+        entered.set()
+        release.wait(2)
+        return [store.row]
+
+    monkeypatch.setattr(store, "read_receipt_facts", slow)
+    try:
+        result = search(store, lambda *_: called.set(), timeout_ms=150)
+        assert entered.is_set()
+        assert result["omissions"]["powercontext"] == "TIMEOUT"
+        assert result["hits"][0]["value"]["action_id"] == "slide-2"
+    finally:
+        release.set()
+    assert not called.wait(.1)
+
+
+def test_episode_without_a_matching_capability_cannot_reach_artifact(monkeypatch):
+    store = episode_store(monkeypatch)
+    visited = threading.Event()
+    result = retrieve(store, lambda *_: visited.set(), action_id=None,
+                      episode_search={"capability_id": "other"})
+    assert result["status"] == "ABSTAIN"
+    assert not visited.is_set() and not store.reads
+
+
 @pytest.mark.parametrize(
     ("field", "wrong"),
     [
@@ -228,7 +319,8 @@ def test_slow_or_failed_lookup_returns_only_the_original_sql_hit():
 @pytest.mark.parametrize(
     "params",
     [
-        {"action_id": None, "episode_search": {}},
+        {"action_id": None, "episode_search": None, "recent_recordings": True,
+         "allowed_domains": ["UNKNOWN"]},
         {"include_powercontext": 1},
         {"pc_scope": "other"},
         {"pc_socket": "/private"},
