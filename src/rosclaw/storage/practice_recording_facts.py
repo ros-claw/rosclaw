@@ -8,47 +8,15 @@ import json
 import os
 import re
 import sqlite3
-import stat
 import sys
 from pathlib import Path
-from typing import Any, BinaryIO
+from typing import Any
 
 from rosclaw.storage.fact_delivery import bind_sql_destination, private_queue
 from rosclaw.storage.outbox import OutboxStore, OutboxWorker, _canonical_sha256
+from rosclaw.storage.snapshot_files import _check_reference, _file_at, _file_fingerprint, _token
 
 TARGET = "practice_recording_facts"
-_TOKEN = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:@-]{0,127}")
-
-
-def _token(value: str, name: str) -> str:
-    if not isinstance(value, str) or not _TOKEN.fullmatch(value):
-        raise ValueError(f"a bounded {name} is required")
-    return value
-
-
-def _file_at(root: Path, path: Path) -> BinaryIO:
-    if not path.is_relative_to(root) or path.resolve(strict=True) != path:
-        raise ValueError("recording evidence must be an unlinked file under the data root")
-    flags = os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0)
-    source = os.fdopen(os.open(path, flags), "rb")
-    if not stat.S_ISREG(os.fstat(source.fileno()).st_mode):
-        source.close()
-        raise ValueError("recording evidence must be a regular file")
-    return source
-
-
-def _file_fingerprint(root: Path, path: Path) -> tuple[str, int]:
-    with _file_at(root, path) as handle:
-        before = os.fstat(handle.fileno())
-        digest = hashlib.file_digest(handle, "sha256").hexdigest()
-        after = os.fstat(handle.fileno())
-    if (before.st_size, before.st_mtime_ns, before.st_ctime_ns) != (
-        after.st_size,
-        after.st_mtime_ns,
-        after.st_ctime_ns,
-    ):
-        raise ValueError("recording evidence changed during verification")
-    return digest, before.st_size
 
 
 def indexed_recording_path(root: Path, fact: dict[str, Any]) -> Path:
@@ -89,6 +57,8 @@ def stage_practice_recording(
     scope_id: str,
     outbox: OutboxStore,
     index_chunks: bool = False,
+    recovery_sha256: str | None = None,
+    receipt: Path | None = None,
 ) -> dict[str, Any]:
     """Index one finalized snapshot. The caller supplies the operator's scope."""
     from rosclaw.practice.storage.catalog import PracticeCatalog
@@ -99,29 +69,34 @@ def stage_practice_recording(
     root = data_root.expanduser().resolve(strict=True)
     layout = PracticeLayout(root)
 
-    with _file_at(root, layout.catalog_db_path):
-        for suffix in ("-wal", "-shm", "-journal"):
-            if layout.catalog_db_path.with_name(layout.catalog_db_path.name + suffix).is_symlink():
-                raise ValueError("practice catalog sidecars must be unlinked")
-        with PracticeCatalog(layout.catalog_db_path, read_only=True) as catalog:
-            row = catalog.sealed_recording(practice_id)
-    if row is None:
-        raise ValueError("practice episode has no sealed MCAP bound to its catalog")
     artifact_path = layout.mcap_path(practice_id)
-    manifest_path = layout.manifest_path(practice_id)
-    # An old absolute catalog path may refer to a snapshot before relocation.
-    for catalog_path, expected in (
-        (row["mcap_path"], artifact_path),
-        (row["manifest_path"], manifest_path),
-    ):
-        relative = expected.relative_to(root)
-        if not catalog_path or Path(catalog_path).parts[-len(relative.parts) :] != relative.parts:
-            raise ValueError("catalog file reference does not match the sealed episode")
+    chunks = None
+    if recovery_sha256 is not None:
+        from rosclaw.practice.storage.recovery import read_archive
 
-    if _file_fingerprint(root, manifest_path)[0] != row["manifest_sha256"]:
-        raise ValueError("practice manifest digest mismatch")
-    if _file_fingerprint(root, artifact_path) != (row["mcap_sha256"], row["mcap_bytes"]):
-        raise ValueError("practice recording digest or size mismatch")
+        row, chunks = read_archive(layout, practice_id, recovery_sha256, receipt)
+        asset = row["files"]["events_mcap"]
+        row.update(
+            mcap_sha256=asset["sha256"],
+            mcap_bytes=asset["size_bytes"],
+            manifest_sha256=row["files"]["manifest"]["sha256"],
+        )
+    else:
+        if receipt is not None:
+            raise ValueError("--receipt requires --recovery-sha256")
+        with PracticeCatalog.recording_snapshot(root, layout.catalog_db_path) as catalog:
+            bound = catalog.sealed_recording(practice_id)
+        if bound is None:
+            raise ValueError("practice episode has no sealed MCAP bound to its catalog")
+        row = dict(bound)
+        manifest_path = layout.manifest_path(practice_id)
+        _check_reference(root, artifact_path, row["mcap_path"])
+        _check_reference(root, manifest_path, row["manifest_path"])
+
+        if _file_fingerprint(root, manifest_path)[0] != row["manifest_sha256"]:
+            raise ValueError("practice manifest digest mismatch")
+        if _file_fingerprint(root, artifact_path) != (row["mcap_sha256"], row["mcap_bytes"]):
+            raise ValueError("practice recording digest or size mismatch")
 
     identity = {
         "scope_id": scope_id,
@@ -147,12 +122,14 @@ def stage_practice_recording(
         },
     }
     if index_chunks:
-        from rosclaw.storage.recording_index import build_chunk_index
+        if chunks is None:
+            from rosclaw.storage.recording_index import build_chunk_index
 
-        with _file_at(root, artifact_path) as handle:
-            fact["asset"]["chunks_v1"] = build_chunk_index(
-                handle, row["mcap_sha256"], expected_event_count=row["event_count"]
-            )
+            with _file_at(root, artifact_path) as handle:
+                chunks = build_chunk_index(
+                    handle, row["mcap_sha256"], expected_event_count=row["event_count"]
+                )
+        fact["asset"]["chunks_v1"] = chunks
     fact["content_hash"] = _canonical_sha256(fact)
     outbox.enqueue(
         TARGET,
@@ -188,6 +165,11 @@ def add_practice_recordings_parser(subparsers: Any) -> None:
         action="store_true",
         help="Seal per-chunk digests when first importing a Practice MCAP",
     )
+    parser.add_argument(
+        "--recovery-sha256",
+        help="Verify a detached sessions archive using a separately saved recovery digest",
+    )
+    parser.add_argument("--receipt", type=Path, help="Separate exported recovery file")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument(
         "--stage-only", action="store_true", help="Queue facts without connecting to SQL"
@@ -197,12 +179,36 @@ def add_practice_recordings_parser(subparsers: Any) -> None:
     )
     parser.set_defaults(func=cmd_practice_recordings)
 
+    for command, description in (
+        ("practice-recovery", "Export recovery evidence from an intact recording catalog"),
+        ("practice-rebuild", "Rebuild a sealed recording in a new offline workspace"),
+    ):
+        recovery = subparsers.add_parser(command, help=description)
+        recovery.add_argument("--data-root", required=True, type=Path)
+        recovery.add_argument("--practice-id", required=True)
+        recovery.add_argument("--out", required=True, type=Path)
+        if command == "practice-rebuild":
+            recovery.add_argument("--recovery-sha256", required=True)
+            recovery.add_argument("--receipt", type=Path, help="Separate exported recovery file")
+        recovery.set_defaults(func=cmd_recovery)
+
     lookup = subparsers.add_parser("practice-recording", help="Read one Practice recording fact")
     lookup.add_argument("fact_id")
     lookup.add_argument(
         "--verify-data-root", type=Path, help="Verify the corresponding local recording"
     )
     lookup.set_defaults(func=cmd_practice_recording)
+
+
+def cmd_recovery(args: argparse.Namespace) -> int:
+    from rosclaw.practice.storage.recovery import recover
+
+    try:
+        print(json.dumps(recover(args)))
+        return 0
+    except (OSError, RuntimeError, ValueError, TypeError, KeyError, sqlite3.Error) as exc:
+        print(json.dumps({"status": "RECOVERY_FAILED", "reason": str(exc)}))
+        return 1
 
 
 def dispatch_practice_recordings_argv(argv: list[str]) -> int:
@@ -215,7 +221,8 @@ def dispatch_practice_recordings_argv(argv: list[str]) -> int:
 def cmd_practice_recordings(args: argparse.Namespace) -> int:
     source = (args.data_root, args.practice_id, args.scope)
     stage = all(source)
-    if (any(source) or args.stage_only or args.index_chunks) and not stage:
+    archive = args.recovery_sha256 is not None or args.receipt is not None
+    if (any(source) or args.stage_only or args.index_chunks or archive) and not stage:
         print("--data-root, --practice-id and --scope are required together", file=sys.stderr)
         return 2
     if args.provision and stage:
@@ -240,6 +247,8 @@ def cmd_practice_recordings(args: argparse.Namespace) -> int:
                     scope_id=args.scope,
                     outbox=outbox,
                     index_chunks=args.index_chunks,
+                    recovery_sha256=args.recovery_sha256,
+                    receipt=args.receipt,
                 )
                 if stage
                 else {}

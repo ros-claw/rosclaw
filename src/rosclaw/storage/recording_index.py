@@ -6,6 +6,7 @@ import hashlib
 import os
 import re
 import struct
+from collections.abc import Callable
 from typing import Any, BinaryIO
 
 _MAX_ENTRIES = 16384
@@ -17,7 +18,11 @@ _MIN_SIZE = _PREFIX.size + _CHUNK_HEADER.size + 8
 
 
 def build_chunk_index(
-    source: BinaryIO, digest: str, *, expected_event_count: int
+    source: BinaryIO,
+    digest: str,
+    *,
+    expected_event_count: int,
+    on_message: Callable[[bytes, int, int], None] | None = None,
 ) -> list[list[Any]]:
     """Index the single-channel MCAP format emitted by the Practice writer."""
     try:
@@ -58,6 +63,8 @@ def build_chunk_index(
                 if isinstance(item, Message):
                     if not channel or channel.id != item.channel_id:
                         raise ValueError("unknown Practice channel")
+                    if on_message is not None:
+                        on_message(item.data, item.log_time, item.sequence)
                     times.append(item.log_time)
             if not times:
                 raise ValueError("empty Practice chunk")

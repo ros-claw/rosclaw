@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import time
 from copy import deepcopy
@@ -136,6 +137,10 @@ def test_cli_seals_distinct_nanosecond_samples(capture, capsys):
     import yaml
 
     directory = Path(result["mcap_path"]).parent.parent
+    assert (
+        result["recovery_sha256"]
+        == hashlib.sha256((directory / "recovery.json").read_bytes()).hexdigest()
+    )
     end = (
         datetime.fromtimestamp(second["body_state"]["raw"]["received_wall_time"], UTC)
         .isoformat()

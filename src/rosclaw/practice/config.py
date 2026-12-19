@@ -195,3 +195,4 @@ class PracticeSummary:
     # (verify passed/errors/warnings); None = verify did not run.
     fact_verify: dict | None = None
     end_time_utc: str | None = None
+    recovery_sha256: str | None = None

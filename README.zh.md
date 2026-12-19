@@ -541,6 +541,10 @@ JSON 输出中的 `committed` 表示数据库已确认提交，`replayed` 表示
 录制事件和 JSONL 偏移量在同一个本地事务中提交。
 [录制导入](INSTALL.md)要求写入成功，且事件与索引逐条对应。缺少提交证据的
 旧录制请保留作离线核查。SeekDB 断连时，记忆查询不会切换到本地目录。
+
+将录制结束时返回的 `recovery_sha256` 与封存的 `sessions/` 目录分开保存。
+有了这份摘要，可以[从归档直接导入 SeekDB，或重建本地索引和 JSONL](INSTALL.md#recover-a-sealed-practice-recording)。
+
 启用待投递队列后，`rosclaw db status` 和 `rosclaw db doctor` 只读检查队列。
 尚未创建的队列会报告 `initialized: false`，诊断不会创建或升级队列文件。
 

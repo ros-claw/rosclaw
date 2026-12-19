@@ -9,20 +9,25 @@ import os
 import re
 import stat
 import sys
-import tempfile
-from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from collections.abc import Callable
 from pathlib import Path
-from typing import Any, BinaryIO, Protocol
+from typing import Any, Protocol
 from urllib.parse import urlsplit
 
 from rosclaw.memory.seekdb_client import ROSCLAW_STRUCTURED_SCHEMAS
 from rosclaw.practice.storage.layout import PracticeLayout
 from rosclaw.storage.outbox import _canonical_sha256
-from rosclaw.storage.practice_recording_facts import (
-    _file_at,
+from rosclaw.storage.practice_recording_facts import indexed_recording_path
+from rosclaw.storage.snapshot_files import (
+    _copy_asset,
     _file_fingerprint,
-    indexed_recording_path,
+    _json_bytes,
+    _new_root,
+    _private_stage,
+    _publish,
+    _read,
+    _sync_directory,
+    _write,
 )
 
 FACT_TABLES = ("daemon_receipt_facts", "practice_recording_facts")
@@ -106,78 +111,6 @@ def _recording_links(root: Path, rows: dict) -> dict[str, tuple[str, int | None]
             if links.setdefault(relative, (digest, size)) != (digest, size):
                 raise ValueError("physical facts disagree about the same asset")
     return links
-
-
-def _private_file(path: Path) -> BinaryIO:
-    return os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb")
-
-
-def _write(path: Path, data: bytes) -> None:
-    with _private_file(path) as handle:
-        handle.write(data)
-        handle.flush()
-        os.fsync(handle.fileno())
-
-
-def _copy_asset(root: Path, name: str, digest: str, size: int | None, target: Path) -> int:
-    target.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
-    checksum = hashlib.sha256()
-    total = 0
-    with _file_at(root, root / name) as source, _private_file(target) as output:
-        while block := source.read(1024 * 1024):
-            total += len(block)
-            if size is not None and total > size:
-                raise ValueError(f"asset digest or size mismatch: {name}")
-            checksum.update(block)
-            output.write(block)
-        if checksum.hexdigest() != digest or (size is not None and total != size):
-            raise ValueError(f"asset digest or size mismatch: {name}")
-        output.flush()
-        os.fsync(output.fileno())
-    return total
-
-
-def _new_root(path: Path) -> Path:
-    path = path.expanduser().absolute()
-    parent = path.parent.resolve(strict=True)
-    if parent != path.parent or path.is_symlink():
-        raise ValueError("snapshot destination paths must be unlinked")
-    mode = parent.stat()
-    if mode.st_uid != os.geteuid() or mode.st_mode & 0o022:
-        raise ValueError("snapshot destination parent must be owned and protected from writes")
-    return path
-
-
-@contextmanager
-def _private_stage(target: Path) -> Iterator[Path]:
-    with tempfile.TemporaryDirectory(dir=target.parent, prefix=f".{target.name}-") as staging:
-        yield Path(staging)
-
-
-def _sync_directory(path: Path) -> None:
-    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
-    try:
-        os.fsync(fd)
-    finally:
-        os.close(fd)
-
-
-def _publish(stage: Path, target: Path) -> None:
-    for directory, _, _ in os.walk(stage, topdown=False):
-        _sync_directory(Path(directory))
-    if target.exists() or target.is_symlink():
-        raise FileExistsError(f"snapshot destination exists: {target}")
-    os.rename(stage, target)
-    _sync_directory(target.parent)
-
-
-def _json_bytes(value: Any) -> bytes:
-    return json.dumps(value, ensure_ascii=False, separators=(",", ":"), sort_keys=True).encode()
-
-
-def _read(root: Path, name: str) -> bytes:
-    with _file_at(root, root / name) as handle:
-        return handle.read()
 
 
 def _summary(manifest_sha256: str, rows: dict, inventory: dict) -> dict[str, Any]:

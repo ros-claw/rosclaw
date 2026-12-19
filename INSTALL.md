@@ -187,6 +187,58 @@ about untouched chunks. Use `--verify-data-root` for full-file verification.
 Restore indexed snapshots with a version that supports `chunks_v1` in the
 recording asset. Older readers may reject that additional field.
 
+### Recover a sealed Practice recording
+
+For a nonempty single-file MCAP, keep the entire `sessions/` tree, including
+the episode summary under the session ID. Save `recovery_sha256` from
+`practice record-scan --json` or `PracticeRecorder.summary` separately in
+trusted storage. Use it to verify the saved bytes of
+`sessions/PRACTICE_ID/recovery.json` against the earlier digest. The MCAP
+digest alone cannot establish a successful close. Install the `recording`
+extra for both paths below.
+
+To ingest a detached copy containing only `sessions/`, use the same scope
+and chunk indexing choice as the original import. Supply the trusted digest
+via `RECOVERY_SHA256`. This streams the MCAP and checks the original JSONL
+digest even if JSONL was lost. No local recording index is created. The
+delivery queue still needs its own private directory. Omit the digest for
+a normal catalog import. Archive mode rejects a workspace with `indexes/`.
+
+```bash
+rosclaw db practice-recordings --outbox ./queue/outbox.sqlite \
+  --data-root ./archive --practice-id PRACTICE_ID --scope site-a \
+  --recovery-sha256 "$RECOVERY_SHA256" --index-chunks --stage-only
+```
+
+To recover local browsing and event offsets, choose a new output directory
+outside the archive. Reserve space for the MCAP, decoded JSONL and index.
+
+```bash
+mkdir -m 700 ./restore
+rosclaw db practice-rebuild --data-root ./archive --practice-id PRACTICE_ID \
+  --recovery-sha256 "$RECOVERY_SHA256" --out ./restore/workspace
+```
+
+For an older recording with a complete commit report, export the receipt
+**before** retiring the intact catalog and JSONL. Use a stopped, trusted
+snapshot and a private destination. Save the returned digest separately and
+add `--receipt ./restore/legacy.json` to either command above.
+
+```bash
+rosclaw db practice-recovery --data-root ./practice-snapshot \
+  --practice-id PRACTICE_ID --out ./restore/legacy.json
+```
+
+Recovery checks the manifest, episode, summary and commit watermarks. Each
+metadata file is limited to 1 MiB. The chunk limits above apply. Missing
+evidence or changed files cause failure. The new workspace contains only the
+selected core recording. Keep the full backup for external media, custom
+metadata, other episodes and delivery history. Original manifests retain
+historical paths. The rebuilt catalog uses the new paths. Rebuilding does
+not send facts, restore approvals or execute actions.
+
+### Release and rollback
+
 `scripts/build_release.sh` builds the signed Linux offline bundle from a clean
 Git checkout. Set `ROSCLAW_RELEASE_COMMIT` to the full Git commit when using an
 exported source tree. The bundle records the same commit as the installed Core

@@ -183,6 +183,7 @@ def _seal(
         not barrier.get("ok")
         or barrier.get("mcap_recording", {}).get("status") != "sealed"
         or summary is None
+        or not summary.recovery_sha256
         or summary.mcap_path is None
         or summary.event_count != len(samples)
     ):
@@ -200,6 +201,7 @@ def _seal(
         "duration_ms": summary.duration_ms,
         "mcap_path": str(summary.mcap_path),
         "sha256": digest,
+        "recovery_sha256": summary.recovery_sha256,
         "usable_for_real_execution": False,
     }
 

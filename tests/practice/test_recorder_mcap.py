@@ -206,6 +206,8 @@ def test_recorder_does_not_seal_failed_mcap(tmp_path, monkeypatch, failure):
         )
         assert recorder.summary.mcap_path is None
         assert recorder.summary.outcome == "SUCCESS"
+        assert recorder.summary.recovery_sha256 is None
+        assert not (PracticeLayout(tmp_path).session_dir("p") / "recovery.json").exists()
         assert not recorder.last_flush_barrier["ok"]
     finally:
         recorder.stop()
@@ -286,6 +288,8 @@ def test_recorder_does_not_publish_when_file_commit_failed(tmp_path, monkeypatch
         payload = {"frame": object()} if failed_path == "serialization" else {}
         recorder.on_event(RuntimeEvent(type="observation", source="runtime", payload=payload))
         recorder.on_event(RuntimeEvent(type="practice.stop", source="test"))
+        assert recorder.summary.recovery_sha256 is None
+        assert not (PracticeLayout(tmp_path).session_dir("p") / "recovery.json").exists()
         assert not recorder.last_flush_barrier["ok"]
         assert recorder.summary.mcap_path is None
         manifest = PracticeLayout(tmp_path).read_manifest("p")

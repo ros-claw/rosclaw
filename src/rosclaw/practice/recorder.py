@@ -541,6 +541,16 @@ class PracticeRecorder(RuntimeConsumer):
         # and episode metadata.
         self._backfill_core_artifact_records()
 
+        if mcap_recording["status"] == "sealed" and event_count:
+            try:
+                from rosclaw.practice.storage.recovery import save_recovery
+
+                self._summary.recovery_sha256 = save_recovery(
+                    self.layout, self._session.practice_id
+                )
+            except Exception:
+                logger.exception("Could not save Practice recovery evidence")
+
         logger.info("PracticeRecorder stopped session: %s (%s)", self._session.practice_id, outcome)
 
         self._session = None
@@ -819,22 +829,9 @@ class PracticeRecorder(RuntimeConsumer):
 
         if self._catalog is not None:
             try:
-                index = None
-                if byte_offset is not None:
-                    index = {
-                        "session_id": envelope.session_id,
-                        "episode_id": envelope.episode_id,
-                        "artifact_id": str(self.layout.events_jsonl_path(envelope.practice_id)),
-                        "byte_offset": byte_offset,
-                        "summary": {
-                            "source": envelope.source,
-                            "robot_id": envelope.robot_id,
-                            "body_id": envelope.body_id,
-                            "task_id": envelope.task_id,
-                            "skill_id": envelope.skill_id,
-                        },
-                    }
-                self._catalog.insert_envelope(envelope, sequence=sequence_id, index=index)
+                self._catalog.insert_recorded_event(
+                    envelope, self.layout.events_jsonl_path(envelope.practice_id), byte_offset
+                )
             except Exception as e:
                 logger.error("Failed to queue recording event and offset: %s", e)
                 with self._lock:

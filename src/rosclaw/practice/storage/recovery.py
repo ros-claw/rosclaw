@@ -1,0 +1,417 @@
+"""Offline reconstruction of a single Practice recording from its sealed assets."""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+from rosclaw.practice.schemas import SCHEMA_VERSION, PracticeEventEnvelope
+from rosclaw.practice.storage.catalog import PracticeCatalog, validate_recording_commit
+from rosclaw.practice.storage.layout import PracticeLayout
+from rosclaw.storage.snapshot_files import (
+    _check_reference,
+    _copy_asset,
+    _file_at,
+    _file_fingerprint,
+    _json_bytes,
+    _new_root,
+    _private_file,
+    _private_stage,
+    _publish,
+    _publish_file,
+    _token,
+    _write,
+)
+
+_FORMAT = "practice.recovery.v1"
+_MAX_RECEIPT = 1024 * 1024
+
+
+def _paths(layout: PracticeLayout, pid: str, sid: str, eid: str) -> dict[str, Path]:
+    return {
+        "manifest": layout.manifest_path(pid),
+        "episode_json": layout.episode_json_path(pid),
+        "events_mcap": layout.mcap_path(pid),
+        "events_jsonl": layout.events_jsonl_path(pid),
+        "summary": layout.sessions_dir
+        / sid
+        / "episodes"
+        / eid
+        / "artifacts"
+        / "summary"
+        / f"summary_{eid}.yaml",
+    }
+
+
+def _snapshot(layout: PracticeLayout, pid: str, *, verify_files: bool) -> bytes:
+    """Capture only sealed metadata. Never transfer delivery flags or replay actions."""
+    with PracticeCatalog.recording_snapshot(layout.data_root, layout.catalog_db_path) as catalog:
+        bound = catalog.sealed_recording(pid)
+        if not bound or not bound["event_count"]:
+            raise ValueError("expected a nonempty sealed recording")
+        sid = _token(bound["session_id"], "session ID")
+        eid = _token(bound["episode_id"], "episode ID")
+        episode = catalog.get_episode(eid)
+        if episode is None:
+            raise ValueError("missing episode")
+        files = {}
+        for kind, path in _paths(layout, pid, sid, eid).items():
+            key = f"summary_{eid}" if kind == "summary" else f"{pid}_{kind}"
+            row = catalog.get_artifact_v2(key)
+            if not row or (row["artifact_type"], row["session_id"], row["episode_id"]) != (
+                kind,
+                sid,
+                eid,
+            ):
+                raise ValueError(f"missing or mismatched {kind} evidence")
+            _check_reference(layout.data_root, path, row["path"])
+            if verify_files and _file_fingerprint(layout.data_root, path) != (
+                row["sha256"],
+                row["size_bytes"],
+            ):
+                raise ValueError(f"changed recording asset: {kind}")
+            files[kind] = {
+                k: row[k]
+                for k in ("sha256", "size_bytes", "schema_name", "created_at", "metadata_json")
+            }
+        metadata = json.loads(bound["metadata_json"])
+        receipt = _json_bytes(
+            {
+                "format": _FORMAT,
+                "practice_id": pid,
+                "session_id": sid,
+                "episode_id": eid,
+                "robot_id": bound["robot_id"],
+                "body_id": bound["body_id"],
+                "event_count": bound["event_count"],
+                "end_time": bound["end_time"],
+                "metadata": {
+                    k: metadata[k]
+                    for k in ("body_id", "policy_id", "sources", "seekdb_enabled", "flush_barrier")
+                    if k in metadata
+                },
+                "files": files,
+                "outcome": bound["outcome"],
+                "policy_id": episode["policy_id"],
+                "success": episode["success"],
+                "metrics": episode["metrics_json"],
+            }
+        )
+        if len(receipt) > _MAX_RECEIPT:
+            raise ValueError("oversized recovery receipt")
+        return receipt
+
+
+def save_recovery(layout: PracticeLayout, pid: str) -> str:
+    """Use the recorder's already committed hashes without rereading the media."""
+    pid = _token(pid, "practice ID")
+    layout = PracticeLayout(layout.data_root.resolve(strict=True))
+    receipt = _snapshot(layout, pid, verify_files=False)
+    path = layout.session_dir(pid) / "recovery.json"
+    _publish_file(path, receipt)
+    return hashlib.sha256(receipt).hexdigest()
+
+
+def _verify_events(
+    layout: PracticeLayout,
+    data: dict[str, Any],
+    emit: Callable[[PracticeEventEnvelope, bytes, int], None] | None = None,
+) -> list[list[Any]]:
+    """Stream the same checks for archive import and optional local reconstruction."""
+    from rosclaw.storage.recording_index import build_chunk_index
+
+    pid = data["practice_id"]
+    files = data["files"]
+    count = size = 0
+    checksum = hashlib.sha256()
+
+    def record(raw: bytes, log_time: int, sequence: int) -> None:
+        nonlocal count, size
+        count += 1
+        try:
+            event = PracticeEventEnvelope.model_validate_json(raw, strict=True)
+        except ValueError as exc:
+            raise ValueError(f"invalid Practice envelope at sequence {count}") from exc
+        if (
+            event.schema_version != SCHEMA_VERSION
+            or not {"schema_version", "event_id", "timestamp_ns", "timestamp_utc"}
+            <= event.model_fields_set
+            or event.practice_id != pid
+            or event.session_id != data["session_id"]
+            or event.episode_id != data["episode_id"]
+            or event.timestamp_ns != log_time
+            or sequence != count
+            or event.sequence_id != count
+            or b"\n" in raw
+        ):
+            raise ValueError("recording event identity, time or sequence mismatch")
+        if emit:
+            emit(event, raw, size)
+        size += len(raw) + 1
+        checksum.update(raw)
+        checksum.update(b"\n")
+
+    with _file_at(layout.data_root, layout.mcap_path(pid)) as mcap:
+        if os.fstat(mcap.fileno()).st_size != files["events_mcap"]["size_bytes"]:
+            raise ValueError("recording size mismatch")
+        chunks = build_chunk_index(
+            mcap,
+            files["events_mcap"]["sha256"],
+            expected_event_count=data["event_count"],
+            on_message=record,
+        )
+    if (size, checksum.hexdigest()) != (
+        files["events_jsonl"]["size_bytes"],
+        files["events_jsonl"]["sha256"],
+    ):
+        raise ValueError("reconstructed JSONL does not match the original")
+    return chunks
+
+
+def _receipt(layout: PracticeLayout, pid: str, expected: str, path: Path | None) -> bytes:
+    path = path.expanduser().absolute() if path else layout.session_dir(pid) / "recovery.json"
+    with _file_at(path.parent, path) as source:
+        receipt = source.read(_MAX_RECEIPT + 1)
+    if len(receipt) > _MAX_RECEIPT or hashlib.sha256(receipt).hexdigest() != expected:
+        raise ValueError("recovery digest mismatch")
+    return receipt
+
+
+def _verify_metadata(root: Path, receipt: bytes, pid: str) -> tuple[dict[str, Any], dict[str, Any]]:
+    data = json.loads(receipt)
+    if not isinstance(data, dict) or data["format"] != _FORMAT or data["practice_id"] != pid:
+        raise ValueError("recovery identity mismatch")
+    sid = _token(data["session_id"], "session ID")
+    eid = _token(data["episode_id"], "episode ID")
+    validate_recording_commit(pid, data["event_count"], data["metadata"])
+    if data["event_count"] < 1:
+        raise ValueError("expected a nonempty sealed recording")
+    documents = {}
+    for kind, path in _paths(PracticeLayout(root), pid, sid, eid).items():
+        spec = data["files"][kind]
+        fingerprint = spec["sha256"], spec["size_bytes"]
+        if kind == "events_mcap":
+            continue  # Streamed separately, including the original JSONL digest.
+        if kind == "events_jsonl":
+            if (path.exists() or path.is_symlink()) and _file_fingerprint(
+                root, path
+            ) != fingerprint:
+                raise ValueError("original JSONL does not match the receipt")
+            continue
+        with _file_at(root, path) as handle:
+            raw = handle.read(_MAX_RECEIPT + 1)
+        if len(raw) > _MAX_RECEIPT or (hashlib.sha256(raw).hexdigest(), len(raw)) != fingerprint:
+            raise ValueError(f"changed or oversized recording metadata: {kind}")
+        documents[kind] = raw
+    try:
+        manifest = yaml.safe_load(documents["manifest"])
+        summary = yaml.safe_load(documents["summary"])
+    except yaml.YAMLError as exc:
+        raise ValueError("invalid recording metadata") from exc
+    if (
+        not isinstance(manifest, dict)
+        or manifest["schema_version"] != "practice.manifest.v1"
+        or manifest["mcap_recording"] != data["metadata"]["flush_barrier"]["mcap_recording"]
+        or any(
+            manifest[k] != data[k]
+            for k in ("practice_id", "session_id", "robot_id", "body_id", "event_count", "end_time")
+        )
+    ):
+        raise ValueError("manifest identity mismatch")
+    task = manifest["task"]
+    status = manifest["status"]
+    episode = json.loads(documents["episode_json"])
+    if (
+        episode["schema_version"] != "practice.episode.v1"
+        or any(
+            episode[k] != manifest[k]
+            for k in (
+                "practice_id",
+                "session_id",
+                "robot_id",
+                "robot_type",
+                "task",
+                "sources",
+                "start_time",
+                "end_time",
+                "event_count",
+                "duration_ms",
+            )
+        )
+        or any(episode[k] != status[k] for k in ("outcome", "reward", "failure_labels"))
+    ):
+        raise ValueError("episode does not match the sealed manifest")
+    if (
+        not isinstance(summary, dict)
+        or any(
+            summary[k] != data[k]
+            for k in (
+                "session_id",
+                "episode_id",
+                "event_count",
+                "outcome",
+                "success",
+                "body_id",
+                "policy_id",
+                "metrics",
+            )
+        )
+        or summary["failure_labels"] != status["failure_labels"]
+        or summary["skill_id"] != task["skill_id"]
+    ):
+        raise ValueError("episode summary does not match the recovery receipt")
+    return data, manifest
+
+
+def read_archive(
+    layout: PracticeLayout, pid: str, expected: str, path: Path | None
+) -> tuple[dict[str, Any], list[list[Any]]]:
+    """Only a detached sessions archive may substitute externally pinned evidence."""
+    if layout.indexes_dir.exists() or layout.indexes_dir.is_symlink():
+        raise ValueError("archive import requires a sessions-only snapshot without indexes")
+    receipt = _receipt(layout, pid, expected, path)
+    try:
+        data, _ = _verify_metadata(layout.data_root, receipt, pid)
+        chunks = _verify_events(layout, data)
+    except (TypeError, KeyError, OverflowError) as exc:
+        raise ValueError("invalid recovery receipt") from exc
+    return data, chunks
+
+
+def _rebuild(
+    root: Path, stage: PracticeLayout, dest: PracticeLayout, receipt: bytes, pid: str
+) -> int:
+    data, manifest = _verify_metadata(root, receipt, pid)
+    sid, eid = data["session_id"], data["episode_id"]
+    paths = _paths(stage, pid, sid, eid)
+    for kind, path in paths.items():
+        if kind != "events_jsonl":
+            spec = data["files"][kind]
+            relative = path.relative_to(stage.data_root)
+            _copy_asset(root, relative.as_posix(), spec["sha256"], spec["size_bytes"], path)
+    task = manifest["task"]
+    status = manifest["status"]
+    shared = {
+        "session_id": sid,
+        "body_id": data["body_id"],
+        "outcome": data["outcome"],
+        "started_at": manifest["start_time"],
+        "ended_at": data["end_time"],
+    }
+    with PracticeCatalog(stage.catalog_db_path) as catalog:
+        catalog.insert_practice(
+            {
+                "practice_id": pid,
+                "session_id": sid,
+                "episode_id": eid,
+                "robot_id": data["robot_id"],
+                "robot_type": manifest["robot_type"],
+                "task_id": task["task_id"],
+                "task_name": task["task_name"],
+                "skill_id": task["skill_id"],
+                "start_time": manifest["start_time"],
+                "end_time": data["end_time"],
+                "outcome": status["outcome"],
+                "reward": status["reward"],
+                "duration_ms": manifest["duration_ms"],
+                "manifest_path": str(dest.manifest_path(pid)),
+                "events_jsonl_path": str(dest.events_jsonl_path(pid)),
+            }
+        )
+        catalog.insert_session(
+            {
+                **shared,
+                "practice_id": pid,
+                "task_name": task["task_name"],
+                "status": "closed",
+                "event_count": data["event_count"],
+                "artifact_count": 1,
+                "metadata": data["metadata"],
+            }
+        )
+        catalog.insert_episode(
+            {
+                **shared,
+                "episode_id": eid,
+                "skill_id": task["skill_id"],
+                "policy_id": data["policy_id"],
+                "success": data["success"],
+                "failure_labels": status["failure_labels"],
+                "metrics": data["metrics"],
+            }
+        )
+        for kind, path in _paths(dest, pid, sid, eid).items():
+            spec = data["files"][kind]
+            key = f"summary_{eid}" if kind == "summary" else f"{pid}_{kind}"
+            record = {
+                "artifact_id": key,
+                "artifact_type": kind,
+                "session_id": sid,
+                "episode_id": eid,
+                "path": str(path),
+                "metadata": spec["metadata_json"],
+                **{k: spec[k] for k in ("sha256", "size_bytes", "schema_name", "created_at")},
+            }
+            catalog.insert_artifact_v2(record)
+            if kind == "summary":
+                inventory = {
+                    "schema_version": "artifact_manifest.v1",
+                    "session_id": sid,
+                    "episode_id": eid,
+                    "artifacts": {key: record},
+                }
+                _write(
+                    paths[kind].parents[2] / "artifact_manifest.yaml",
+                    yaml.safe_dump(inventory).encode(),
+                )
+        with _private_file(stage.events_jsonl_path(pid)) as output:
+
+            def emit(event: PracticeEventEnvelope, raw: bytes, offset: int) -> None:
+                catalog.insert_recorded_event(event, dest.events_jsonl_path(pid), offset)
+                output.write(raw)
+                output.write(b"\n")
+
+            _verify_events(stage, data, emit)
+            output.flush()
+            os.fsync(output.fileno())
+        if not catalog.flush_until(data["event_count"])["ok"]:
+            raise RuntimeError("rebuilt event index did not commit")
+    if _snapshot(stage, pid, verify_files=False) != receipt:
+        raise ValueError("rebuilt recording does not match the receipt")
+    _write(stage.session_dir(pid) / "recovery.json", receipt)
+    return data["event_count"]
+
+
+def recover(args: argparse.Namespace) -> dict[str, Any]:
+    root = args.data_root.expanduser().resolve(strict=True)
+    pid = _token(args.practice_id, "practice ID")
+    layout = PracticeLayout(root)
+    dest = _new_root(args.out)
+    if dest.exists() or dest.is_relative_to(root):
+        raise ValueError("choose a new path outside the source recording root")
+    expected = getattr(args, "recovery_sha256", None)
+    if expected is None:
+        receipt = _snapshot(layout, pid, verify_files=True)
+        _publish_file(dest, receipt)
+        return {
+            "status": "EXPORTED",
+            "practice_id": pid,
+            "recovery_sha256": hashlib.sha256(receipt).hexdigest(),
+        }
+    receipt = _receipt(layout, pid, expected, args.receipt)
+    with _private_stage(dest) as stage:
+        count = _rebuild(root, PracticeLayout(stage), PracticeLayout(dest), receipt, pid)
+        _publish(stage, dest)
+    return {
+        "status": "REBUILT",
+        "practice_id": pid,
+        "event_count": count,
+        "recovery_sha256": expected,
+    }

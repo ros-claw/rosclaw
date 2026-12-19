@@ -83,7 +83,12 @@ def _dispatch(argv: list[str]) -> int:
         configure_scan_parser(parser)
         return run_scan(parser.parse_args(argv[2:]))
 
-    if argv[:2] in (["db", "practice-recordings"], ["db", "practice-recording"]):
+    if (
+        argv[:1] == ["db"]
+        and len(argv) > 1
+        and argv[1]
+        in {"practice-recordings", "practice-recording", "practice-recovery", "practice-rebuild"}
+    ):
         from rosclaw.storage.practice_recording_facts import dispatch_practice_recordings_argv
 
         return dispatch_practice_recordings_argv(argv[1:])

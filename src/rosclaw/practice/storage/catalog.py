@@ -13,9 +13,35 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator
+
     from rosclaw.practice.schemas import PracticeEventEnvelope
 
 logger = logging.getLogger("rosclaw.practice.storage.catalog")
+
+
+def validate_recording_commit(practice_id: str, count: int, metadata: dict[str, Any]) -> None:
+    barrier = metadata.get("flush_barrier") if isinstance(metadata, dict) else None
+    if not (
+        isinstance(barrier, dict)
+        and barrier.get("ok") is True
+        and barrier.get("failed_sequences") == {}
+        and barrier.get("mcap_recording")
+        == {"status": "sealed", "artifact_id": f"{practice_id}_events_mcap"}
+        and type(count) is int
+        and count >= 0
+        and all(
+            type(barrier.get(key)) is int and barrier[key] == count
+            for key in (
+                "target",
+                "events_watermark",
+                "event_index_watermark",
+                "jsonl_watermark",
+                "mcap_watermark",
+            )
+        )
+    ):
+        raise ValueError("incomplete recording commit evidence")
 
 
 def _is_transient_flush_error(exc: Exception) -> bool:
@@ -698,6 +724,27 @@ class PracticeCatalog:
     def insert_practice(self, record: dict[str, Any]) -> None:
         self._insert("practices", record)
 
+    def insert_recorded_event(
+        self, event: PracticeEventEnvelope, path: Path, byte_offset: int | None
+    ) -> None:
+        """Use identical byte offsets and summaries during recording and recovery."""
+        index = None
+        if byte_offset is not None:
+            index = {
+                "session_id": event.session_id,
+                "episode_id": event.episode_id,
+                "artifact_id": str(path),
+                "byte_offset": byte_offset,
+                "summary": {
+                    "source": event.source,
+                    "robot_id": event.robot_id,
+                    "body_id": event.body_id,
+                    "task_id": event.task_id,
+                    "skill_id": event.skill_id,
+                },
+            }
+        self.insert_envelope(event, sequence=event.sequence_id, index=index)
+
     def insert_envelope(
         self,
         event: PracticeEventEnvelope,
@@ -810,6 +857,19 @@ class PracticeCatalog:
             )
             return ids, {row[0] for row in index if row[0]}
 
+    @classmethod
+    @contextlib.contextmanager
+    def recording_snapshot(cls, root: Path, path: Path) -> Iterator[PracticeCatalog]:
+        """Keep metadata and artifact reads in a single read-only transaction."""
+        from rosclaw.storage.snapshot_files import _file_at
+
+        with _file_at(root, path):
+            for suffix in ("-wal", "-shm", "-journal"):
+                if path.with_name(path.name + suffix).is_symlink():
+                    raise ValueError("practice catalog sidecars must be unlinked")
+            with cls(path, read_only=True) as catalog:
+                yield catalog
+
     def sealed_recording(self, practice_id: str) -> sqlite3.Row | None:
         """Resolve the closed recording and its commit evidence in one read snapshot."""
         if not self._read_only:
@@ -841,27 +901,7 @@ class PracticeCatalog:
                 return None
             count = row["event_count"]
             metadata = json.loads(row["metadata_json"] or "{}")
-            barrier = metadata.get("flush_barrier") if isinstance(metadata, dict) else None
-            if not (
-                isinstance(barrier, dict)
-                and barrier.get("ok") is True
-                and barrier.get("failed_sequences") == {}
-                and barrier.get("mcap_recording")
-                == {"status": "sealed", "artifact_id": f"{practice_id}_events_mcap"}
-                and type(count) is int
-                and count >= 0
-                and all(
-                    type(barrier.get(key)) is int and barrier[key] == count
-                    for key in (
-                        "target",
-                        "events_watermark",
-                        "event_index_watermark",
-                        "jsonl_watermark",
-                        "mcap_watermark",
-                    )
-                )
-            ):
-                raise ValueError("incomplete recording commit evidence")
+            validate_recording_commit(practice_id, count, metadata)
             # Validate the actual row identities without loading an entire session into RAM.
             matched = self._conn.execute(
                 """SELECT COUNT(*) FROM events e
