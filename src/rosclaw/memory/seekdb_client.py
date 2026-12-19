@@ -1551,11 +1551,8 @@ class SeekDBSQLStore(StructuredStore):
         """Read a bounded candidate window with no schema initialization."""
         if set(filters) != {"scope_id", "body_id", "evidence_domain"} or not 1 <= limit <= 100:
             raise ValueError("receipt discovery requires scope, body, evidence domain, and a limit")
-        sql = (
-            "SELECT * FROM daemon_receipt_facts "
-            "WHERE scope_id = %s AND body_id = %s AND evidence_domain = %s"
-        )
-        params: list[Any] = [filters[key] for key in ("scope_id", "body_id", "evidence_domain")]
+        where, params = self._where("daemon_receipt_facts", filters)
+        sql = "SELECT * FROM daemon_receipt_facts" + where
         if not_before is not None:
             sql += " AND recorded_at >= %s"
             params.append(not_before)
@@ -1621,12 +1618,14 @@ class SeekDBSQLStore(StructuredStore):
         """Read one bounded page from the operator's scope, most recently sealed first."""
         if not scope_id or not body_id or not 1 <= limit <= 21:
             raise ValueError("recording discovery requires scope, body and a bounded limit")
+        where, params = self._where(
+            "practice_recording_facts",
+            {"scope_id": scope_id, "body_id": body_id, "evidence_domain": "UNKNOWN"},
+        )
         with self._pool.acquire() as connection, connection.cursor() as cursor:
             cursor.execute(
-                "SELECT * FROM practice_recording_facts "
-                "WHERE scope_id = BINARY %s AND body_id = BINARY %s "
-                "AND evidence_domain = BINARY 'UNKNOWN' ORDER BY recorded_at DESC, id LIMIT %s",
-                (scope_id, body_id, limit),
+                f"SELECT * FROM practice_recording_facts{where} ORDER BY recorded_at DESC, id LIMIT %s",
+                [*params, limit],
             )
             return [self._deserialize_record(dict(row)) for row in cursor.fetchall()]
 
@@ -1767,6 +1766,10 @@ class SeekDBSQLStore(StructuredStore):
                 continue
             # SeekDB databases can default to case-insensitive text comparisons.
             exact = key in {"robot_id", "body_id", "tenant_id", "project_id", "site_id", "memory_id"}
+            if table in {"daemon_receipt_facts", "practice_recording_facts"} and (
+                key.endswith("_id") or key in {"id", "evidence_domain"}
+            ):
+                exact = True
             if table == "memory_items" and key in {"task_id", "skill_id", "outcome", "status"}:
                 exact = True
             conditions.append(f"{column} = BINARY %s" if exact else f"{column} = %s")

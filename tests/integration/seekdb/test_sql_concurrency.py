@@ -786,3 +786,27 @@ def test_recording_discovery_scopes_before_limit_and_reconciles_replay(store):
     (latest,) = store.recent_recordings(scope_id="lab", body_id="body", limit=1)
     assert latest["practice_id"] == "p1" and latest["event_count"] == 3
     assert len(store.recent_recordings(scope_id="lab", body_id="body", limit=21)) == 2
+
+
+def test_receipt_identity_is_case_exact_before_candidate_and_ambiguity_limits(store):
+    from rosclaw.daemon.receipt_feed import receipt_fact
+
+    filters = {"scope_id": "lab", "body_id": "body", "evidence_domain": "SHADOW"}
+    exact = {**filters, "action_id": "job"}
+    original = None
+    for seq, variant in enumerate([{}, {"action_id": "JOB"}, {"scope_id": "LAB"}, {"body_id": "BODY"}], 1):
+        values = {**exact, **variant}
+        fact = receipt_fact(
+            values.pop("scope_id"), "a" * 64, seq, f"2026-12-01T00:00:0{seq}Z", values
+        )
+        store.write_receipt_fact(fact)
+        if not variant:
+            original = fact
+
+    assert store.read_receipt_facts(exact) == [original]
+    assert store.read_receipt_facts({**exact, "evidence_domain": "shadow"}) == []
+    hits = store.search_receipt_facts(filters, not_before=None, limit=1)
+    assert [hit["action_id"] for hit in hits] == ["JOB"]
+    assert store.search_receipt_facts(
+        {**filters, "scope_id": "Lab"}, not_before=None, limit=1
+    ) == []
