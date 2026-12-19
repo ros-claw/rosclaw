@@ -510,6 +510,10 @@ snapshot and deadline. The daemon SDK also exposes the intent digest for exact
 matching. Use the original ID to read the receipt. An empty or
 truncated list cannot rule out earlier dispatch. Never resend to check.
 The original supervisor still owns the lease and disconnect policy.
+The MCP host creates one session per action and ignores the legacy
+`ROSCLAW_AGENT_SESSION` environment variable. A short response wait returns
+the admitted ticket. Keep the host running while the action is active.
+Reading status or recovering a duplicate ticket does not take over renewal.
 
 After a lost confirmation, `OUTCOME_UNKNOWN` means the request may already
 have been submitted. Query `get_approval_status` with the returned `request_id`

@@ -7,6 +7,10 @@ from collections.abc import Mapping
 from typing import Any
 
 _PRIVATE_RESULT_KEYS = {
+    "action_created_by_request",
+    "admission_id",
+    "creation_id",
+    "session_creation_id",
     "action_intent_hash",
     "approval_id",
     "approval_request",

@@ -480,11 +480,16 @@ class RosclawDaemon:
             )
         if method == "daemon.identity":
             return self.service.daemon_identity_dict(), False
-        if method == "action.request":
-            return self.service.request_action(_required_action(params), peer), False
-        if method == "action.reconcile":
+        if method in {"action.request", "action.reconcile"}:
             action = _required_action(params)
-            return self.service.get_action_status(action.action_id, peer, expected=action), False
+            admission_id = (
+                _required_id(params, "admission_id") if "admission_id" in params else None
+            )
+            if method == "action.request":
+                return self.service.request_action(action, peer, admission_id=admission_id), False
+            return self.service.get_action_status(
+                action.action_id, peer, expected=action, admission_id=admission_id
+            ), False
         if method == "action.active":
             if set(params) != {"body_id"}:
                 raise ControlPlaneError("INVALID_ARGUMENT", "Only body_id is accepted")

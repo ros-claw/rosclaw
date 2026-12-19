@@ -420,6 +420,8 @@ ROSCLAW_MCP_HUB=https://my-hub.example.com ./rosclaw mcp install ros-claw/g1-mcp
 `lab-limo` 换成本体的准确 ID。daemon 最多返回当前 Unix 用户的八条排队或运行中动作。
 核对 daemon 实例、能力、意图摘要和执行期限，再按原 ID 查回执。空列表或截断结果都无法排除
 之前已经派发，切勿重发探测。原监督者仍负责续租，原有失联策略保持生效。
+MCP 宿主为每次动作创建独立会话，已停用旧的 `ROSCLAW_AGENT_SESSION` 环境变量。
+工具等待到期会返回已受理的动作凭据。执行期间请保持宿主运行，查询状态或取回已有凭据不会接管续租。
 
 如果你自己手动操作，核心安装命令是：
 

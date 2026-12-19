@@ -7,6 +7,7 @@ import re
 import socket
 import stat
 import time
+import uuid
 from copy import deepcopy
 from pathlib import Path
 from typing import Any
@@ -299,8 +300,10 @@ class DaemonClient:
         ) as exc:
             raise DaemonRequestError("INVALID_ACTION", "Invalid action envelope") from exc
 
+        params = {"action": payload, "admission_id": uuid.uuid4().hex}
+
         def checked(method: str) -> dict[str, Any]:
-            ticket = self.call(method, {"action": payload})
+            ticket = self.call(method, params)
             lease = ticket.get("action_lease")
             if (
                 ticket.get("action_id") != frozen.action_id
@@ -309,6 +312,7 @@ class DaemonClient:
                 or ticket.get("capability_id") != frozen.capability_id
                 or ticket.get("execution_mode") != frozen.execution_mode.value
                 or ticket.get("action_intent_hash") != intent
+                or not isinstance(ticket.get("action_created_by_request", True), bool)
                 or ticket.get("state") not in ("QUEUED", "RUNNING", "FINISHED", "CANCELLED")
                 or not isinstance(lease, dict)
                 or lease.get("ttl_ms") != frozen.lease_ttl_ms
@@ -338,7 +342,8 @@ class DaemonClient:
                         "reconciliation_error": query_error.code,
                     },
                 ) from exc
-        self._remember_action_lease(result)
+        if result.get("action_created_by_request", True):
+            self._remember_action_lease(result)
         return result
 
     def _remember_action_lease(self, result: dict[str, Any]) -> None:

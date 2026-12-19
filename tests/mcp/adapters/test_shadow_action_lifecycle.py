@@ -107,6 +107,114 @@ async def test_short_shadow_wait_returns_same_ticket_and_renews_without_polling(
     await facade.aclose()
 
 
+@pytest.mark.parametrize("reuse_session", [False, True])
+async def test_action_host_renews_only_new_work_and_closes_only_its_own_session(
+    shadow_boundary, monkeypatch, reuse_session
+):
+    host, client, released, dispatched = shadow_boundary
+    action_id = "shared-scope"
+    build = host._build_action
+
+    def short_lease(**kwargs):
+        action, mode = build(**kwargs)
+        action.lease_ttl_ms = 500
+        action.renew_interval_ms = 100
+        return action, mode
+
+    monkeypatch.setattr(host, "_build_action", short_lease)
+    if reuse_session:
+        template, _ = build(
+            action_id=action_id,
+            arguments={},
+            capability_id="fixture.shadow",
+            execution_mode="SHADOW",
+            body_snapshot_hash="sha256:fixture",
+        )
+        client.create_session(
+            session_id=action_id,
+            actor_id=template.actor_id,
+            agent_framework=template.agent_framework,
+            body_scope=[template.body_id],
+            capability_scope=[template.capability_id],
+            ttl_ms=60_000,
+            creation_id="other-owner",
+        )
+    else:
+        monkeypatch.setenv("ROSCLAW_AGENT_SESSION", "stale-environment")
+    seen = []
+    original = client.call
+
+    def record(method, params=None, **kwargs):
+        seen.append(method)
+        result = original(method, params, **kwargs)
+        if method == "action.request":
+            raise DaemonRequestError("TRUNCATED_FRAME", "lost acknowledgement")
+        return result
+
+    monkeypatch.setattr(client, "call", record)
+    try:
+        ticket = await _submit(host, action_id=action_id)
+        assert ticket["session_id"] == action_id
+        await asyncio.sleep(0.8)
+        current = client.get_action_status(action_id)
+        assert current["state"] == "RUNNING"
+        assert (
+            current["action_lease"]["last_renewed_at"] > ticket["action_lease"]["last_renewed_at"]
+        )
+        assert seen.count("action.request") == seen.count("action.reconcile") == 1
+        assert dispatched == [action_id]
+    finally:
+        await host.aclose()
+    session = client.get_session(action_id)["session"]
+    assert session["state"] == ("ACTIVE" if reuse_session else "CLOSED")
+    if reuse_session:
+        assert "session.close_owned" not in seen and "session.close" not in seen
+    final = await asyncio.to_thread(client.wait_for_action, action_id, timeout_sec=2)
+    assert final["receipt"]["final_state"] == ("TIMED_OUT" if reuse_session else "ORPHANED")
+    assert released.is_set()
+
+
+async def test_duplicate_host_does_not_take_over_renewal_or_close_first_host(
+    shadow_boundary, tmp_path, monkeypatch
+):
+    host, client, released, dispatched = shadow_boundary
+    peer = DaemonClient(socket_path=client.socket_path)
+    observer = RuntimeClient(
+        project_root=tmp_path, robot_id="fixture", runtime_profile={}, daemon_client=peer
+    )
+    original = peer.call
+    observer_calls = []
+
+    def replay(method, params=None, **kwargs):
+        observer_calls.append(method)
+        result = original(method, params, **kwargs)
+        if method == "action.request":
+            raise DaemonRequestError("TRUNCATED_FRAME", "lost duplicate reply")
+        return result
+
+    monkeypatch.setattr(peer, "call", replay)
+    ticket = await _submit(host, action_id="single-supervisor")
+    try:
+        duplicate = await _submit(
+            observer, action_id=ticket["action_id"], deadline_at=ticket["deadline_at"]
+        )
+        assert duplicate["action_id"] == ticket["action_id"]
+        assert not observer._action_supervisors and not peer._action_leases
+        await observer.aclose()
+        assert client.get_action_status(ticket["action_id"])["state"] == "RUNNING"
+        assert observer_calls.count("action.reconcile") == 1
+        assert not {"session.close", "session.close_owned", "action.lease.renew"} & set(
+            observer_calls
+        )
+        released.set()
+        final = await asyncio.to_thread(client.wait_for_action, ticket["action_id"], timeout_sec=2)
+        assert final["receipt"]["final_state"] == "COMPLETED"
+        assert dispatched == [ticket["action_id"]]
+    finally:
+        await observer.aclose()
+        await host.aclose()
+
+
 async def test_status_reads_cannot_extend_an_unowned_lease(shadow_boundary, monkeypatch):
     facade, client, released, dispatched = shadow_boundary
     build_action = facade._build_action

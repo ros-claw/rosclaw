@@ -103,6 +103,9 @@ class _ActionJob:
     action: ActionEnvelope
     peer: PeerCredentials
     intent_hash: str
+    # Correlates a lost reply with the one transport that submitted the job.
+    # Never export this handle or restore live ownership from the ledger.
+    admission_id: str | None = field(default=None, repr=False)
     state: str = "QUEUED"
     submitted_at: datetime = field(default_factory=utc_now)
     started_at: datetime | None = None
@@ -142,12 +145,17 @@ class _ActionJob:
             "cancel_requested": self.cancel_requested,
         }
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self, *, admission_id: str | None = None) -> dict[str, Any]:
         receipt = self.receipt if isinstance(self.receipt, dict) else {}
         errors = receipt.get("errors")
         first_error = errors[0] if isinstance(errors, list) and errors else {}
         return {
             **self.summary(),
+            **(
+                {"action_created_by_request": admission_id == self.admission_id}
+                if admission_id is not None
+                else {}
+            ),
             "scheduler_state": self.state,
             "final_state": receipt.get("final_state"),
             "error_code": (first_error.get("code") if isinstance(first_error, dict) else None),
@@ -1675,6 +1683,7 @@ class DaemonControlPlane:
         peer: PeerCredentials,
         *,
         authorization_expires_at: datetime | None = None,
+        admission_id: str | None = None,
     ) -> dict[str, Any]:
         """Idempotently enqueue an action without executing on the socket thread."""
 
@@ -1718,7 +1727,7 @@ class DaemonControlPlane:
                             "different immutable request."
                         ),
                     )
-                return existing.to_dict()
+                return existing.to_dict(admission_id=admission_id)
             if authorization_expires_at is not None and utc_now() >= authorization_expires_at:
                 raise ControlPlaneError(
                     "PROPOSAL_EXPIRED", "Operator proposal expired before admission"
@@ -1758,13 +1767,14 @@ class DaemonControlPlane:
                     action=action,
                     peer=peer,
                     intent_hash=intent_hash,
+                    admission_id=admission_id,
                     last_lease_renewed_at=now,
                     lease_expires_at=now + timedelta(milliseconds=action.lease_ttl_ms),
                     lease_expires_monotonic=time.monotonic() + action.lease_ttl_ms / 1000.0,
                 )
                 # One commit binds the initial lease to its action before scheduling.
                 # Only subsequent renewals require separate lease events.
-                ticket = job.to_dict()
+                ticket = job.to_dict(admission_id=admission_id)
                 if self.ledger is not None:
                     try:
                         self.ledger.append(
@@ -1809,7 +1819,7 @@ class DaemonControlPlane:
                 except Exception as exc:  # noqa: BLE001
                     self._mark_ledger_failure_locked(exc)
                 self._queue_slots.release()
-                return job.to_dict()
+                return job.to_dict(admission_id=admission_id)
             job.future.add_done_callback(lambda _future: self._queue_slots.release())
             return ticket
 
@@ -1864,6 +1874,7 @@ class DaemonControlPlane:
         peer: PeerCredentials | None = None,
         *,
         expected: ActionEnvelope | None = None,
+        admission_id: str | None = None,
     ) -> dict[str, Any]:
         with self._lock:
             job = self._jobs.get(action_id) or self._load_persisted_job(action_id)
@@ -1878,7 +1889,7 @@ class DaemonControlPlane:
                     "ACTION_ID_CONFLICT",
                     f"Action {action_id!r} is already bound to a different immutable request.",
                 )
-            return job.to_dict()
+            return job.to_dict(admission_id=admission_id)
 
     def get_execution_receipt(
         self,

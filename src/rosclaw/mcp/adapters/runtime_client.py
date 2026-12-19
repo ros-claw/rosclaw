@@ -103,7 +103,7 @@ class RuntimeClient:
         self._operator_confirm = operator_confirm
         self._supervise_actions = supervise_actions
         self._action_supervisors: dict[str, _ActionSupervision] = {}
-        self._pending_admissions: set[asyncio.Task[tuple[dict[str, Any], bool]]] = set()
+        self._pending_admissions: set[asyncio.Task[dict[str, Any]]] = set()
         self._closing = False
         self._sim_runtime: Any | None = None
         self._sandbox: Any | None = None
@@ -831,12 +831,7 @@ class RuntimeClient:
         )
         if mode.value == "SHADOW":
             action = await self._bind_action_body(action, body_id)
-        managed_session = action.session_id == action.action_id
-        creation_id = (
-            uuid.uuid4().hex
-            if managed_session and isinstance(self._daemon_client, DaemonClient)
-            else None
-        )
+        creation_id = uuid.uuid4().hex if isinstance(self._daemon_client, DaemonClient) else None
         # The daemon may commit creation before its reply reaches this client.
         cleanup_due = creation_id is not None
         try:
@@ -857,27 +852,25 @@ class RuntimeClient:
             session = await asyncio.to_thread(
                 lambda: self._daemon_client.create_session(**session_options)
             )
-            cleanup_due = managed_session and (
-                creation_id is None or session.get("session_created_by_request") is True
+            cleanup_due = (
+                session.get("session_created_by_request") is True
+                if creation_id is not None
+                else action.session_id == action.action_id
             )
             if (
                 creation_id is not None
-                and cleanup_due
                 and mode.value in {"SHADOW", "SIMULATION"}
                 and self._supervise_actions
             ):
                 if self._closing:
                     raise RuntimeError("The action transport is closing")
-                admission = asyncio.create_task(self._admit_supervised_action(action, creation_id))
+                admission = asyncio.create_task(
+                    self._admit_supervised_action(action, creation_id if cleanup_due else None)
+                )
                 self._pending_admissions.add(admission)
                 admission.add_done_callback(self._finish_admission)
                 cleanup_due = False
-                ticket, supervised = await asyncio.shield(admission)
-            else:
-                ticket = await asyncio.to_thread(self._daemon_client.request_action, action)
-                supervised = False
-            result = ticket
-            if supervised:
+                ticket = await asyncio.shield(admission)
                 try:
                     result = await self._read_admitted_action(
                         action,
@@ -891,10 +884,14 @@ class RuntimeClient:
                         "Action status unavailable. Query the original action_id. Do not resubmit.",
                         details={"action_id": action.action_id, "dispatch_state": "UNKNOWN"},
                     ) from exc
-            elif wait_timeout_sec > 0:
-                result = await asyncio.to_thread(
-                    self._daemon_client.wait_for_action, action.action_id, timeout_sec=wait_timeout_sec
-                )
+            else:
+                result = await asyncio.to_thread(self._daemon_client.request_action, action)
+                if wait_timeout_sec > 0:
+                    result = await asyncio.to_thread(
+                        self._daemon_client.wait_for_action,
+                        action.action_id,
+                        timeout_sec=wait_timeout_sec,
+                    )
         except asyncio.CancelledError:
             if cleanup_due:
                 await self._close_request_session(
@@ -914,20 +911,27 @@ class RuntimeClient:
         return self._action_result_metadata(result, mode.value)
 
     async def _admit_supervised_action(
-        self, action: Any, creation_id: str
-    ) -> tuple[dict[str, Any], bool]:
+        self, action: Any, creation_id: str | None
+    ) -> dict[str, Any]:
+        # A matching Session may predate this transport. Supervise newly
+        # admitted work but never close that Session or adopt another host's job.
         supervised = False
         close_reason = "action_submission_failed"
         try:
             ticket = await asyncio.to_thread(self._daemon_client.request_action, action)
+            if not ticket.get("action_created_by_request", creation_id is not None):
+                if "action_created_by_request" not in ticket:
+                    self._daemon_client.stop_tracking_action_lease(action.action_id)
+                creation_id = None
+                return ticket
             supervised = self._start_action_supervisor(action, creation_id, ticket=ticket)
             close_reason = "action_host_closed" if self._closing else "action_finished"
-            return ticket, supervised
+            return ticket
         finally:
-            if not supervised:
+            if not supervised and creation_id is not None:
                 await self._close_request_session(action.session_id, close_reason, creation_id)
 
-    def _finish_admission(self, admission: asyncio.Task[tuple[dict[str, Any], bool]]) -> None:
+    def _finish_admission(self, admission: asyncio.Task[dict[str, Any]]) -> None:
         self._pending_admissions.discard(admission)
         if not admission.cancelled():
             admission.exception()
@@ -972,7 +976,7 @@ class RuntimeClient:
                 if proposal_id is not None and not await self._wait_for_operator_admission(
                     proposal_id, action.action_id, deadline, interval
                 ):
-                    if loop.time() < deadline:
+                    if creation_id is not None and loop.time() < deadline:
                         await self._close_request_session(
                             action.session_id, "operator_proposal_finished", creation_id
                         )
@@ -995,7 +999,7 @@ class RuntimeClient:
             else:
                 # The daemon owns deadlines and their terminal receipts.
                 return
-            if loop.time() < deadline:
+            if creation_id is not None and loop.time() < deadline:
                 await self._close_request_session(action.session_id, close_reason, creation_id)
         finally:
             if not self._closing:
@@ -1043,6 +1047,7 @@ class RuntimeClient:
                     entry.session_id, "action_host_closed", entry.creation_id
                 )
                 for entry in pending
+                if entry.creation_id is not None
             )
         )
 
@@ -1608,11 +1613,10 @@ class RuntimeClient:
             ) from exc
 
         resolved_action_id = action_id or f"action_{uuid.uuid4().hex}"
-        default_session_id = resolved_action_id
         action_kwargs: dict[str, Any] = {
             "actor_id": os.environ.get("ROSCLAW_AGENT_ACTOR", "rosclaw-mcp"),
             "agent_framework": os.environ.get("ROSCLAW_AGENT_CLIENT", "mcp"),
-            "session_id": session_id or os.environ.get("ROSCLAW_AGENT_SESSION", default_session_id),
+            "session_id": session_id or resolved_action_id,
             "action_id": resolved_action_id,
             "body_id": body_id or self.robot_id,
             "body_snapshot_hash": body_snapshot_hash,
