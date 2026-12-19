@@ -92,6 +92,10 @@ sink and bottom-level controller watchdog still apply.
 
 `navigation_run.py --directory <fresh-evidence> --endpoint <loopback-rosbridge>`
 submits a 0.35 m target through the real MCP wrapper and a separate daemon.
+The test explicitly enables the ROS expert SIM profile. After admission the
+MCP client supervises the lease even when nobody polls. Status and receipt
+queries are read-only. The governed lease-loss fixture cancels the heartbeat
+only after checking the original running SIM action, session and intent.
 Use a short evidence directory: the encoded `run/rosclawd.sock` path must
 be shorter than 104 bytes. Both journey and navigation daemon preflight this
 before starting execution infrastructure.

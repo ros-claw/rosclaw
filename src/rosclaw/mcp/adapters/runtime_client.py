@@ -856,12 +856,12 @@ class RuntimeClient:
             if (
                 creation_id is not None
                 and cleanup_due
-                and mode.value == "SHADOW"
+                and mode.value in {"SHADOW", "SIMULATION"}
                 and self._supervise_actions
             ):
                 if self._closing:
                     raise RuntimeError("The action transport is closing")
-                admission = asyncio.create_task(self._admit_shadow_action(action, creation_id))
+                admission = asyncio.create_task(self._admit_supervised_action(action, creation_id))
                 self._pending_admissions.add(admission)
                 admission.add_done_callback(self._finish_admission)
                 cleanup_due = False
@@ -906,7 +906,7 @@ class RuntimeClient:
             await self._close_request_session(action.session_id, "action_finished", creation_id)
         return self._action_result_metadata(result, mode.value)
 
-    async def _admit_shadow_action(
+    async def _admit_supervised_action(
         self, action: Any, creation_id: str
     ) -> tuple[dict[str, Any], bool]:
         supervised = False
@@ -1809,10 +1809,29 @@ class RuntimeClient:
         action_id: str | None = None,
     ) -> NoReturn:
         code = str(getattr(exc, "code", "ROSCLAWD_UNAVAILABLE"))
+        if (
+            operation == "get_action_status"
+            and isinstance(exc, DaemonUnavailableError)
+            and isinstance(exc.__cause__, TimeoutError)
+        ):
+            # A status read has no dispatch side effect. Preserve a typed timeout
+            # without returning the socket path or an untrusted error body.
+            raise MCPError(
+                "DAEMON_UNAVAILABLE",
+                "rosclawd is unavailable: status read timed out. Query the original ID.",
+                details={
+                    "operation": operation,
+                    "action_id": action_id,
+                    "transport_timeout": True,
+                    "execution_mode": "UNKNOWN",
+                    "trust_level": "UNAVAILABLE",
+                    "usable_for_real_execution": False,
+                },
+            ) from exc
         if self._tool_profile == "harness":
             if not re.fullmatch(r"[A-Z][A-Z0-9_]{1,79}", code):
                 code = "ROSCLAWD_UNAVAILABLE"
-            if action_id and (
+            if operation in {"request_action", "cancel_action"} and action_id and (
                 code == "OUTCOME_UNKNOWN"
                 or isinstance(exc, DaemonClientError) and submission_outcome_unknown(exc)
             ):

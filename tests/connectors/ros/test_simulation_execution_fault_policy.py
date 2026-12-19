@@ -140,3 +140,17 @@ def test_readonly_expiry_observation_never_calls_auto_renewing_status(monkeypatc
         == "RUNNING"
     )
     assert calls == [("action.status", {"action_id": "original-action"})]
+
+
+@pytest.mark.parametrize("driver", ["run", "safety", "navigation_run", "governed_navigation_run"])
+def test_ros_acceptance_drivers_only_call_exported_mcp_tools(driver):
+    import ast
+
+    from rosclaw.mcp import tools
+
+    probe = Path(__file__).resolve().parents[3] / "integrations/ros_probe/acceptance"
+    tree = ast.parse((probe / f"{driver}.py").read_text())
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and node.value.id == "tools":
+            assert not node.attr.startswith("_"), node.attr
+            assert callable(getattr(tools, node.attr))

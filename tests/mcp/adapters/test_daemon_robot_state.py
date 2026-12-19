@@ -279,3 +279,35 @@ async def test_malformed_or_promoted_daemon_projection_is_rejected(tmp_path, cha
     with pytest.raises(MCPError) as error:
         await client.get_robot_state()
     assert error.value.code == "STATE_PROVENANCE_UNAVAILABLE"
+
+
+async def test_harness_mcp_tools_hide_process_identity_while_sdk_retains_socket_provenance(
+    daemon_client, tmp_path, monkeypatch,
+):
+    import json
+
+    from rosclaw.mcp.tools import ToolSession, get_robot_state, list_body_capabilities, tool_session
+
+    rpc, runtime, _, _ = daemon_client
+    runtime._sense = sense()
+    client = RuntimeClient(
+        project_root=tmp_path,
+        robot_id="rh56-test",
+        runtime_profile={},
+        daemon_client=rpc,
+        tool_profile="harness",
+    )
+    monkeypatch.setenv("ROSCLAW_HOME", str(tmp_path))
+    token = tool_session.set(ToolSession(client=client))
+    try:
+        for tool, sdk in (
+            (get_robot_state, rpc.get_robot_state),
+            (list_body_capabilities, rpc.get_capability_inventory),
+        ):
+            original = sdk()
+            assert original["daemon_peer"]["uid"] >= 0
+            result = json.loads(await tool())["data"]
+            assert "daemon_peer" not in result
+            assert result["daemon_instance_id"] == original["daemon_instance_id"]
+    finally:
+        tool_session.reset(token)

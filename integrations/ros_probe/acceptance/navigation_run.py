@@ -13,6 +13,8 @@ import sys
 import time
 from pathlib import Path
 
+from simulation_tools import call_simulation_tool
+
 from rosclaw.daemon.client import DaemonClient
 from rosclaw.mcp import tools
 from rosclaw.mcp.adapters.runtime_client import RuntimeClient
@@ -47,6 +49,7 @@ async def main():
             stdout=log,
             stderr=subprocess.STDOUT,
         )
+        runtime_client = None
         try:
             deadline = time.monotonic() + 45
             while not ready.exists():
@@ -61,8 +64,9 @@ async def main():
                 runtime_profile={},
                 daemon_client=client,
             )
-            tools._client = lambda: runtime_client
-            ticket = await tools._request_action(
+            tools.set_client(runtime_client)
+            ticket = await call_simulation_tool(
+                tools.request_action,
                 capability_id="navigation.navigate_to_pose",
                 arguments={
                     "pose": {
@@ -99,6 +103,9 @@ async def main():
                 await asyncio.sleep(0.2)
             raise TimeoutError("navigation action deadline")
         finally:
+            if runtime_client is not None:
+                await runtime_client.aclose()
+                tools.set_client(None)
             daemon.terminate()
             try:
                 daemon.wait(timeout=15)

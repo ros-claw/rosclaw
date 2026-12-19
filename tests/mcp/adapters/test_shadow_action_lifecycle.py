@@ -40,6 +40,7 @@ def shadow_boundary(tmp_path, monkeypatch):
 
     gateway = ActionGateway()
     gateway.register_executor("fixture.shadow", ExecutionMode.SHADOW, execute)
+    gateway.register_executor("fixture.shadow", ExecutionMode.SIMULATION, execute)
     runtime = SimpleNamespace(
         submit_action=gateway.submit,
         action_gateway=gateway,
@@ -334,3 +335,113 @@ async def test_acknowledged_shadow_wait_recovers_without_replay_or_losing_superv
     assert dispatched == [action_id]
     assert terminal["receipt"]["final_state"] == "COMPLETED"
     await facade.aclose()
+
+
+@pytest.mark.parametrize("loss", [False, True])
+async def test_ros_simulation_ticket_survives_without_polling_and_accepts_bound_lease_fault(
+    shadow_boundary, monkeypatch, loss
+):
+    from pathlib import Path
+
+    facade, daemon, released, dispatched = shadow_boundary
+    monkeypatch.setenv("ROSCLAW_ROS_EXPERT", "1")
+    monkeypatch.syspath_prepend(
+        str(Path(__file__).resolve().parents[3] / "integrations/ros_probe/acceptance")
+    )
+    import governed_navigation_run as probe
+
+    build = facade._build_action
+
+    def short_lease(**kwargs):
+        action, mode = build(**kwargs)
+        action.lease_ttl_ms = 600
+        action.renew_interval_ms = 125
+        return action, mode
+
+    monkeypatch.setattr(facade, "_build_action", short_lease)
+    # The public SIM tool still requires the explicit ROS expert profile.
+    ticket = await _submit(facade, execution_mode="SIMULATION", wait_timeout_sec=0)
+    action_id = ticket["action_id"]
+    try:
+        await asyncio.sleep(0.9)
+        status = daemon.get_action_status(action_id)
+        assert status["state"] == "RUNNING"
+        assert status["action_lease"]["last_renewed_at"] > ticket["action_lease"]["last_renewed_at"]
+        assert status["execution_mode"] == "SIMULATION"
+        if loss:
+            with pytest.raises(ValueError):
+                await probe.stop_simulation_renewal(
+                    facade, daemon, {**ticket, "execution_mode": "REAL"}
+                )
+            baseline = await probe.stop_simulation_renewal(facade, daemon, ticket)
+            assert baseline["action_lease"]["ttl_ms"] == 600
+            async with asyncio.timeout(3):
+                while True:
+                    final = await facade.get_action_status(action_id)
+                    if final["receipt"] is not None:
+                        break
+                    await asyncio.sleep(0.02)
+            assert final["action_lease"]["last_renewed_at"] == baseline["action_lease"]["last_renewed_at"]
+            assert "ACTION_LEASE_EXPIRED" in str(final["receipt"])
+        else:
+            released.set()
+            final = await asyncio.to_thread(daemon.wait_for_action, action_id, timeout_sec=2)
+            assert final["receipt"]["final_state"] == "COMPLETED"
+        assert dispatched == [action_id]
+    finally:
+        await facade.aclose()
+
+
+async def test_ros_simulation_does_not_expand_the_default_action_catalog(shadow_boundary, monkeypatch):
+    from rosclaw.mcp.schemas.common import MCPError
+
+    monkeypatch.delenv("ROSCLAW_ROS_EXPERT", raising=False)
+    facade, _client, _released, dispatched = shadow_boundary
+    with pytest.raises(MCPError) as captured:
+        await _submit(facade, execution_mode="SIMULATION")
+    assert captured.value.code == "INVALID_EXECUTION_MODE"
+    assert not dispatched
+
+
+async def test_external_simulation_journey_uses_registered_tools_and_preserves_errors(
+    shadow_boundary, monkeypatch, tmp_path
+):
+    from pathlib import Path
+
+    from rosclaw.mcp import tools
+    from rosclaw.mcp.schemas.common import MCPError
+
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[3] / "integrations/ros_probe/acceptance"))
+    from simulation_tools import call_simulation_tool
+
+    facade, client, released, dispatched = shadow_boundary
+    monkeypatch.setenv("ROSCLAW_HOME", str(tmp_path))
+    monkeypatch.setenv("ROSCLAW_ROS_EXPERT", "1")
+    token = tools.tool_session.set(tools.ToolSession(client=facade))
+    try:
+        args = {
+            "capability_id": "fixture.shadow",
+            "execution_mode": "SIMULATION",
+            "body_snapshot_hash": "sha256:fixture",
+            "arguments": {},
+            "wait_timeout_sec": 0,
+        }
+        with pytest.raises(ValueError):
+            await call_simulation_tool(tools.request_action, **{**args, "execution_mode": "REAL"})
+        with pytest.raises(MCPError) as unknown:
+            await call_simulation_tool(tools.get_action_status, action_id="not-submitted")
+        assert unknown.value.code == "ACTION_NOT_FOUND"
+        ticket = await call_simulation_tool(tools.request_action, **args)
+        assert ticket["execution_mode"] == "SIMULATION"
+        action_id = ticket["action_id"]
+        assert action_id in facade._action_supervisors
+        status = await call_simulation_tool(tools.get_action_status, action_id=action_id)
+        assert status["action_id"] == action_id
+        released.set()
+        final = await asyncio.to_thread(client.wait_for_action, action_id, timeout_sec=2)
+        assert final["receipt"]["final_state"] == "COMPLETED"
+        assert dispatched == [action_id]
+        assert (tmp_path / "logs/mcp/audit.jsonl").is_file()
+    finally:
+        await facade.aclose()
+        tools.tool_session.reset(token)

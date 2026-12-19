@@ -113,17 +113,63 @@ def test_unbound_or_unconfirmed_fault_cannot_hide_status_errors(module, fault):
     )
 
 
-def test_actual_adapter_preserves_daemon_unavailable_code(module):
+def test_actual_adapter_preserves_daemon_unavailable_code(module, tmp_path):
     from rosclaw.daemon.client import DaemonUnavailableError
     from rosclaw.mcp.adapters.runtime_client import RuntimeClient
 
+    client = RuntimeClient(project_root=tmp_path, robot_id="test", runtime_profile={})
     with pytest.raises(MCPError) as captured:
-        RuntimeClient._raise_daemon_error(
-            None,
+        client._raise_daemon_error(
             "get_action_status",
             DaemonUnavailableError("DAEMON_UNAVAILABLE", "rosclawd is unavailable: timed out"),
         )
     effect, policy, ready = data()
     assert module.permits_unavailable_status_retry(
         effect, policy, ready, policy_sha256="hash", error=captured.value, now_ns=3
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("profile", ["compat", "harness"])
+async def test_real_daemon_status_read_timeout_is_distinct_from_unknown_submission(
+    tmp_path, module, profile
+):
+    import socket
+
+    from rosclaw.daemon.client import DaemonClient
+    from rosclaw.mcp.adapters.runtime_client import RuntimeClient
+
+    path = tmp_path / "private-ros.sock"
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
+        listener.bind(str(path))
+        listener.listen(2)
+        reader = RuntimeClient(
+            project_root=tmp_path, robot_id="test", runtime_profile={},
+            daemon_client=DaemonClient(socket_path=path, timeout_sec=0.03), tool_profile=profile,
+        )
+        with pytest.raises(MCPError) as captured:
+            await reader.get_action_status("action-1")
+        with listener.accept()[0] as connection:
+            assert b"action.status" in connection.recv(2048)
+        with pytest.raises(MCPError) as cancelled:
+            await reader.cancel_action("action-1")
+        with listener.accept()[0] as connection:
+            assert b"action.cancel" in connection.recv(2048)
+    effect, policy, ready = data()
+    assert captured.value.details.get("transport_timeout") is True
+    assert module.permits_unavailable_status_retry(
+        effect, policy, ready, policy_sha256="hash", error=captured.value, now_ns=3
+    )
+    assert not module.permits_unavailable_status_retry(
+        effect, policy, ready, policy_sha256="hash", error=cancelled.value, now_ns=3
+    )
+    if profile == "harness":
+        assert "private-ros.sock" not in str(captured.value.to_envelope())
+        assert cancelled.value.code == "OUTCOME_UNKNOWN"
+        assert cancelled.value.details["action_id"] == "action-1"
+    path.unlink()
+    with pytest.raises(MCPError) as missing:
+        await reader.get_action_status("action-1")
+    assert not module.permits_unavailable_status_retry(
+        effect, policy, ready, policy_sha256="hash", error=missing.value, now_ns=3
     )

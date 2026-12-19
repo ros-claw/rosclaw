@@ -11,6 +11,7 @@ from pathlib import Path
 
 from fixture_body import configure_fixture_body
 from profiles import PROFILES, profile_for_urdf
+from simulation_tools import call_simulation_tool
 
 from rosclaw.connectors.ros.expert import inspect_system
 from rosclaw.connectors.ros.mission import compile_mission
@@ -136,6 +137,7 @@ async def main():
         stdout=log,
         stderr=subprocess.STDOUT,
     )
+    runtime_client = None
     try:
         deadline = time.monotonic() + 30
         while not ready.exists():
@@ -151,7 +153,7 @@ async def main():
             daemon_client=client,
         )
         # Exercise the real tool wrapper, retaining its REAL interaction gate.
-        tools._client = lambda: runtime_client
+        tools.set_client(runtime_client)
         model = inspect_system(
             endpoint=args.endpoint, robot_id=body["body_id"], deep=True, body=body
         )
@@ -171,7 +173,8 @@ async def main():
         )
 
         async def request(capability, arguments, action_id, timeout, expected_state="COMPLETED"):
-            ticket = await tools._request_action(
+            ticket = await call_simulation_tool(
+                tools.request_action,
                 capability_id=capability,
                 arguments=arguments,
                 execution_mode="SIMULATION",
@@ -258,6 +261,9 @@ async def main():
                 30,
             )
     finally:
+        if runtime_client is not None:
+            await runtime_client.aclose()
+            tools.set_client(None)
         daemon.terminate()
         try:
             daemon.wait(timeout=10)

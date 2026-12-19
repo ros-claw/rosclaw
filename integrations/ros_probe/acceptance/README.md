@@ -1,8 +1,16 @@
+## Isolated simulation
+
+Follow the [navigation fixture and evidence requirements](../../../docs/reports/ros-expert-harness/NAVIGATION_ONLY_SIM_EXECUTION.md#acceptance-boundary)
+with a fresh world, controller watchdog, independent observer and a private
+loopback rosbridge. The runners use registered MCP handlers with an explicit
+SIMULATION mode. The default profile denies these requests. Keep the client
+alive for the duration of its actions. Polling status never renews a lease.
+
 ## External hosts
 
 Use the [ROSClaw Harness plugin](../../../plugins/rosclaw-harness/README.md)
 to connect a supported external host to the installed MCP server. Run the
-diagnostic and simulation acceptance commands above before qualifying a host
+diagnostic and simulation acceptance checks above before qualifying a host
 against this environment.
 
 ## Passive coverage causal audit

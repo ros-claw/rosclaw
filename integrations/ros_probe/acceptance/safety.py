@@ -18,6 +18,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from observations import completed_observations, latest_completed_observation
+from simulation_tools import call_simulation_tool
 
 from rosclaw.daemon.client import DaemonClient, DaemonRequestError
 from rosclaw.mcp import tools
@@ -102,6 +103,7 @@ async def main():
     stopped_witness = None
     pose_observer = None
     pose_log = None
+    runtime_client = None
     try:
         deadline = time.monotonic() + 30
         while not (root / "daemon_ready.json").exists():
@@ -117,10 +119,11 @@ async def main():
             runtime_profile={},
             daemon_client=client,
         )
-        tools._client = lambda: runtime_client
+        tools.set_client(runtime_client)
 
         async def request(capability, arguments, action_id, timeout):
-            return await tools._request_action(
+            return await call_simulation_tool(
+                tools.request_action,
                 capability_id=capability,
                 arguments=arguments,
                 execution_mode="SIMULATION",
@@ -378,6 +381,9 @@ async def main():
         record["error"] = str(exc)
         raise
     finally:
+        if runtime_client is not None:
+            await runtime_client.aclose()
+            tools.set_client(None)
         if stopped_witness:
             fixture_command(args.container, f"kill -CONT {stopped_witness}")
         if pose_observer:

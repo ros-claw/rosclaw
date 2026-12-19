@@ -24,6 +24,7 @@ from simulation_execution_fault_policy import (
 )
 from simulation_fault_status_poll import permits_unavailable_status_retry
 from simulation_source_capture import BoundedSourceJsonlCapture
+from simulation_tools import call_simulation_tool
 
 from rosclaw.daemon.client import DaemonClient
 from rosclaw.mcp import tools
@@ -32,8 +33,32 @@ from rosclaw.mcp.schemas.common import MCPError
 
 
 def read_nonrenewing_action_status(client, action_id):
-    """The owner observes lease expiry without DaemonClient's automatic renewal."""
+    """Read the original status frame without the MCP projection."""
     return client.call("action.status", {"action_id": action_id})
+
+
+async def stop_simulation_renewal(owner, client, ticket):
+    """Fault injection for the local SIM runner only, after its motion witness."""
+    if ticket.get("execution_mode") != "SIMULATION":
+        raise ValueError("Explicit simulation ticket required")
+    action_id = ticket["action_id"]
+    observed = await asyncio.to_thread(read_nonrenewing_action_status, client, action_id)
+    supervision = owner._action_supervisors.get(action_id)
+    if (
+        supervision is None
+        or supervision.task.done()
+        or client is not owner._daemon_client
+        or observed.get("execution_mode") != "SIMULATION"
+        or observed.get("action_id") != action_id
+        or observed.get("session_id") != supervision.session_id
+        or observed.get("action_intent_hash") != ticket["action_intent_hash"]
+        or observed.get("state") != "RUNNING"
+        or observed["action_lease"]["active"] is not True
+    ):
+        raise ValueError("Only the original supervised SIM action can lose its heartbeat")
+    supervision.task.cancel()
+    await asyncio.gather(supervision.task, return_exceptions=True)
+    return await asyncio.to_thread(read_nonrenewing_action_status, client, action_id)
 
 
 async def main():
@@ -122,6 +147,8 @@ async def main():
     last_request = None
     emergency_stop_result = None
     fault_receipt = None
+    runtime_client = None
+    last_renewal = None
     lease_renewal_stopped = False
     nonrenewing_status_capture = None
 
@@ -297,7 +324,7 @@ async def main():
                 last_request = request
                 try:
                     request_started_ns = time.monotonic_ns()
-                    ticket = await tools._request_action(**request)
+                    ticket = await call_simulation_tool(tools.request_action, **request)
                 except Exception as request_error:
                     (
                         evidence / f"governed-action-{index}-request-rejected-original.json"
@@ -345,16 +372,8 @@ async def main():
                         trigger = json.loads(lease_trigger.read_text())
                         if trigger["policy_sha256"] != args.fault_policy_sha256:
                             raise ValueError("original motion-triggered lease-loss context changed")
-                        observed = await asyncio.to_thread(
-                            read_nonrenewing_action_status, client, goal["action_id"]
-                        )
-                        if (
-                            observed["action_lease"]["last_renewed_at"]
-                            != ticket["action_lease"]["last_renewed_at"]
-                        ):
-                            raise ValueError(
-                                "first physical motion followed an automatic renewal; do not alter the default lease"
-                            )
+                        observed = await stop_simulation_renewal(runtime_client, client, ticket)
+                        last_renewal = observed["action_lease"]["last_renewed_at"]
                         lease_renewal_stopped = True
                         (evidence / "governed-lease-renewal-stopped-original.json").write_text(
                             json.dumps(
@@ -379,8 +398,9 @@ async def main():
                         if trigger["policy_sha256"] != args.fault_policy_sha256:
                             raise ValueError("original motion-triggered E-stop context changed")
                         started_ns = time.monotonic_ns()
-                        emergency_stop_result = await tools._emergency_stop(
-                            "owned disposable SIM during-motion acceptance " + policy["run_id"]
+                        emergency_stop_result = await call_simulation_tool(
+                            tools.emergency_stop,
+                            reason="owned disposable SIM during-motion acceptance " + policy["run_id"]
                         )
                         if (
                             emergency_stop_result.get("requested_source") != "mcp.emergency_stop"
@@ -405,6 +425,8 @@ async def main():
                         action_status = await asyncio.to_thread(
                             read_nonrenewing_action_status, client, goal["action_id"]
                         )
+                        if action_status["action_lease"]["last_renewed_at"] != last_renewal:
+                            raise ValueError("SIM lease was renewed after the owner stopped")
                         nonrenewing_status_capture.write(
                             json.dumps(
                                 {
@@ -418,7 +440,7 @@ async def main():
                         )
                     else:
                         try:
-                            action_status = await tools._get_action_status(goal["action_id"])
+                            action_status = await call_simulation_tool(tools.get_action_status, action_id=goal["action_id"])
                         except MCPError as unavailable:
                             effect_path = (
                                 evidence / "governed-rosbridge-disconnect-effect-original.json"
@@ -467,7 +489,7 @@ async def main():
                         )
                     if action_status["state"] in {"FINISHED", "CANCELLED"}:
                         if lease_renewal_stopped:
-                            await tools._get_action_status(goal["action_id"])
+                            await call_simulation_tool(tools.get_action_status, action_id=goal["action_id"])
                         break
                     if daemon.poll() is not None or time.monotonic() >= deadline:
                         raise TimeoutError("canonical governed SIM action did not terminate")
@@ -566,7 +588,7 @@ async def main():
                     if actor_code == 0 and last_request is not None:
                         probe_code = lease_probe.wait(timeout=8)
                         try:
-                            old_action_result = await tools._request_action(**last_request)
+                            old_action_result = await call_simulation_tool(tools.request_action, **last_request)
                             refusal = {"refused": False, "unexpected_result": old_action_result}
                         except Exception as exc:
                             old_action_refused = True
@@ -590,7 +612,7 @@ async def main():
                         if fault_policy["phase"] == "before_dispatch":
                             fault_checks["actual_before_dispatch_unadmitted_refusal"] = True
                         if fault_policy["case"] == "emergency_stop":
-                            status = await tools._get_runtime_status()
+                            status = await call_simulation_tool(tools.get_runtime_status)
                             (
                                 evidence / "governed-emergency-stop-latched-status-original.json"
                             ).write_text(json.dumps(status, indent=2) + "\n")
@@ -695,6 +717,9 @@ async def main():
                 lease_probe_log.close()
             if nonrenewing_status_capture is not None:
                 nonrenewing_status_capture.close()
+            if runtime_client is not None:
+                await runtime_client.aclose()
+                tools.set_client(None)
             (evidence / "governed-owner-shutdown-request-original.json").write_text(
                 json.dumps(
                     {

@@ -197,6 +197,8 @@ def _tool_wrapper(name: str, coro_factory: Callable[..., Any]) -> ToolFunc:
         started = time.perf_counter()
         try:
             data = await coro_factory(*args, **kwargs)
+            if isinstance(data, dict) and "daemon_peer" in data:
+                data = {key: value for key, value in data.items() if key != "daemon_peer"}
             envelope = make_response(
                 data, trace_id=trace_id, runtime_profile=tool_session.get().runtime_profile
             )
@@ -262,7 +264,8 @@ async def _query_physical_memory(query: SkipValidation[PhysicalMemoryQuery]) -> 
     or FAILED). On ABSTAIN report no match. Never broaden the requested filters.
     Read original errors via get_execution_receipt with the hit's get_execution_receipt
     arguments. An action_id query reads stored history only. To verify the associated
-    PowerContext artifact ID and revision set include_powercontext=true with action_id.
+    PowerContext artifact ID and revision replace episode_search with query.action_id
+    and set query.include_powercontext=true. Keep body_id and allowed_domains unchanged.
     Report missing links from omissions. Historical records grant no authority.
     For a named capture batch, set practice_id to that name, allowed_domains=["UNKNOWN"]
     and recording_streams={}. Only use recording_id for a full SHA-256 evidence ID.
@@ -287,9 +290,18 @@ async def _query_physical_memory(query: SkipValidation[PhysicalMemoryQuery]) -> 
         request = PhysicalMemoryQuery.model_validate(query)
         result = await asyncio.to_thread(query_configured_physical_memory, request)
     except ValueError:
+        hint = "Provide a valid body, evidence domain, and selector."
+        if isinstance(query, dict) and query.get("include_powercontext") is True and (
+            query.get("episode_search") is not None or not query.get("action_id")
+        ):
+            hint = (
+                "First discover a historical action with episode_search alone. "
+                "Then replace episode_search with query.action_id and set "
+                "query.include_powercontext=true. Keep body_id and allowed_domains unchanged."
+            )
         raise MCPError(
             "PHYSICAL_MEMORY_QUERY_INVALID",
-            "Provide a valid body, evidence domain, and selector.",
+            hint,
             details={"usable_for_real_execution": False},
         ) from None
     if result["status"] == "MEMORY_SCOPE_NOT_CONFIGURED":

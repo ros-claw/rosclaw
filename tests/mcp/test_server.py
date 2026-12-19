@@ -266,3 +266,20 @@ async def test_observation_profile_has_no_action_or_history_tools(tmp_path, monk
         assert not await server.list_resource_templates()
     else:
         assert {t.name for t in tools} == {"get_product_status", "list_product_demos"}
+
+
+@pytest.mark.parametrize("selector", [
+    {"episode_search": {"action_id": "private-id"}, "include_powercontext": True},
+    {"episode_search": {}, "include_powercontext": True},
+    {"include_powercontext": True},
+])
+async def test_invalid_powercontext_lookup_explains_top_level_id_without_echoing_the_query(selector):
+    from rosclaw.mcp.schemas.common import MCPError
+    from rosclaw.mcp.tools import _query_physical_memory
+
+    with pytest.raises(MCPError) as captured:
+        await _query_physical_memory({"body_id": "lab", "allowed_domains": ["SHADOW"], **selector})
+    assert captured.value.code == "PHYSICAL_MEMORY_QUERY_INVALID"
+    assert "query.action_id" in str(captured.value)
+    assert "episode_search" in str(captured.value)
+    assert "private-id" not in str(captured.value.to_envelope())
