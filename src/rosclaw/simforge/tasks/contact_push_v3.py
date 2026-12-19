@@ -159,8 +159,14 @@ class ContactPushPolicy:
             "contact_offset_y_m": (self.contact_offset_y_m, -0.035, 0.035),
             "deceleration_fraction": (self.deceleration_fraction, 0.45, 1.0),
         }
+        if not isinstance(self.micro_push, bool):
+            raise ValueError("micro_push must be boolean")
         for name, (value, minimum, maximum) in bounds.items():
-            if not math.isfinite(value) or not minimum <= value <= maximum:
+            if (
+                isinstance(value, bool)
+                or not isinstance(value, (int, float))
+                or not minimum <= value <= maximum
+            ):
                 raise ValueError(f"{name} must be in [{minimum}, {maximum}]")
         if self.policy_type not in {
             "baseline",

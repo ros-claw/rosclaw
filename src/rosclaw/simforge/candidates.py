@@ -67,7 +67,11 @@ class ParameterBound:
                 and self.maximum is not None
                 and self.minimum <= float(value) <= self.maximum
             )
-        return value in self.choices
+        # JSON booleans must not be accepted as 0/1 or vice versa.
+        return any(
+            isinstance(value, bool) == isinstance(choice, bool) and value == choice
+            for choice in self.choices
+        )
 
 
 @dataclass(frozen=True)
@@ -144,13 +148,7 @@ class CandidatePatch:
 
     @property
     def candidate_hash(self) -> str:
-        canonical = json.dumps(
-            self.to_dict(),
-            sort_keys=True,
-            separators=(",", ":"),
-            allow_nan=False,
-        )
-        return "sha256:" + hashlib.sha256(canonical.encode()).hexdigest()
+        return _policy_hash(self.to_dict())
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -262,6 +260,35 @@ class CandidateCompiler:
             changes=tuple(changes),
             human_involvement=human_involvement or HumanInvolvement(),
         )
+
+    def verify(self, document: dict[str, Any], *, expected_hash: str) -> CandidatePatch:
+        """Recompile data under the evaluator's own bounds and exact parent.
+
+        Bind every submitted field, including old values, provenance, derived
+        constraints and rollback. Checking dict equality would confuse 0/False.
+        A valid patch is still only a proposal, never release authorization.
+        """
+        try:
+            changes = document["changes"]
+            if not isinstance(changes, list) or not 1 <= len(changes) <= 128:
+                raise ValueError("invalid candidate change list")
+            patch = self.compile(
+                {item["path"]: item["new"] for item in changes},
+                failure_signature_id=document["failure_signature_id"],
+                generator=CandidateGenerator(**document["generator"]),
+                human_involvement=HumanInvolvement(**document["human_involvement"]),
+            )
+            submitted = _policy_hash(document)
+        except (KeyError, TypeError, OverflowError) as exc:
+            raise ValueError("invalid candidate document") from exc
+        if patch.candidate_hash != submitted or submitted != expected_hash:
+            raise ValueError("candidate does not match its parent, identity or expected hash")
+        return patch
+
+    def apply(self, patch: CandidatePatch) -> dict[str, JsonScalar]:
+        """Return a new policy. Reject stale, partially applicable or unbound changes."""
+        checked = self.verify(patch.to_dict(), expected_hash=patch.candidate_hash)
+        return {**self._parent_policy, **{c.path: c.new for c in checked.changes}}
 
 
 class TemplateCandidateGenerator:
@@ -437,8 +464,8 @@ def _numeric_candidate_value(value: JsonScalar, path: str) -> float:
     return normalized
 
 
-def _policy_hash(policy: Mapping[str, JsonScalar]) -> str:
-    payload = json.dumps(dict(policy), sort_keys=True, separators=(",", ":"))
+def _policy_hash(policy: Mapping[str, Any]) -> str:
+    payload = json.dumps(dict(policy), sort_keys=True, separators=(",", ":"), allow_nan=False)
     return "sha256:" + hashlib.sha256(payload.encode()).hexdigest()
 
 

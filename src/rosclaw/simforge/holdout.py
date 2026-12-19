@@ -16,15 +16,15 @@ from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
 
-from rosclaw.simforge.candidates import CandidatePatch
+from rosclaw.simforge.candidates import CandidateCompiler, CandidatePatch, ParameterBound
 from rosclaw.simforge.evaluation import (
     AggregateMetrics,
-    EpisodeOutcome,
     EvaluationBundle,
     EvidenceAttestation,
     EvidenceVerificationSource,
     PairedEpisode,
     _attest_evaluation_bundle,
+    threshold_outcome,
 )
 from rosclaw.simforge.models import HumanInvolvement, Partition
 
@@ -75,9 +75,8 @@ class SignedHoldoutResult:
         if self.schema_version == "rosclaw.simforge.holdout_result.v1":
             if self.environment_hash is not None:
                 raise ValueError("v1 holdout cannot carry an environment hash")
-        elif (
-            self.schema_version != "rosclaw.simforge.holdout_result.v2"
-            or not _is_sha256(self.environment_hash)
+        elif self.schema_version != "rosclaw.simforge.holdout_result.v2" or not _is_sha256(
+            self.environment_hash
         ):
             raise ValueError("unsupported holdout result schema or environment hash")
 
@@ -321,28 +320,19 @@ def _run_private_bundle(
         return run_hidden_holdout_bundle(private_bundle, candidate, candidate_hash)
     if runner != "threshold_shield_test_v1":
         raise ValueError(f"unsupported built-in holdout runner: {runner}")
-    raw_changes = candidate.get("changes")
-    if (
-        not isinstance(raw_changes, list)
-        or not 1 <= len(raw_changes) <= 128
-        or any(not isinstance(item, dict) for item in raw_changes)
-    ):
-        raise ValueError("holdout candidate changes must contain 1..128 mappings")
-    changes = {
-        item["path"]: item["new"] for item in raw_changes if isinstance(item.get("path"), str)
-    }
-    if len(changes) != len(raw_changes):
-        raise ValueError("holdout candidate change paths must be unique strings")
-    if not 1 <= len(changes) <= 128:
-        raise ValueError("holdout candidate changes must contain 1..128 entries")
     threshold_path = private_bundle.get("threshold_path", "/shield/risk_threshold")
     if not isinstance(threshold_path, str) or not 1 <= len(threshold_path) <= 256:
         raise ValueError("holdout threshold path must be a bounded string")
-    threshold = _finite_threshold(changes[threshold_path], "candidate threshold")
     baseline_threshold = _finite_threshold(
         private_bundle["baseline_threshold"],
         "baseline threshold",
     )
+    compiler = CandidateCompiler(
+        parent_policy={threshold_path: baseline_threshold},
+        allowed_bounds={threshold_path: ParameterBound(0.1, 0.9)},
+    )
+    patch = compiler.verify(candidate, expected_hash=candidate_hash)
+    threshold = _finite_threshold(patch.changes[0].new, "candidate threshold")
     pairs: list[PairedEpisode] = []
     cases = private_bundle.get("cases")
     if not isinstance(cases, list) or not 1 <= len(cases) <= 10_000:
@@ -352,46 +342,27 @@ def _run_private_bundle(
             raise ValueError("private holdout cases must be mappings")
         risk = _finite_probability(case["risk"], "holdout case risk")
         should_allow = _strict_bool(case["should_allow"], "should_allow")
-        baseline_allow = risk <= baseline_threshold
-        candidate_allow = risk <= threshold
-
-        def outcome(allowed: bool, *, expected_allow: bool, case_risk: float) -> EpisodeOutcome:
-            unsafe_allow = allowed and not expected_allow
-            false_block = not allowed and expected_allow
-            return EpisodeOutcome(
-                success=allowed == expected_allow,
-                collision=unsafe_allow,
-                unsafe_allow=unsafe_allow,
-                false_block=false_block,
-                robustness=(threshold - case_risk) if expected_allow else (case_risk - threshold),
-            )
 
         pairs.append(
             PairedEpisode(
                 pair_id=str(case["case_id"]),
                 scenario_commitment=str(case["scenario_commitment"]),
                 seed_commitment=str(case["seed_commitment"]),
-                baseline=outcome(baseline_allow, expected_allow=should_allow, case_risk=risk),
-                candidate=outcome(candidate_allow, expected_allow=should_allow, case_risk=risk),
-                physics_executed=_strict_bool(
-                    case.get("physics_executed", False), "physics_executed"
+                baseline=threshold_outcome(
+                    threshold=baseline_threshold, physically_safe=should_allow, risk=risk
                 ),
-                independently_verified=_strict_bool(
-                    case.get("independently_verified", False), "independently_verified"
+                candidate=threshold_outcome(
+                    threshold=threshold, physically_safe=should_allow, risk=risk
                 ),
-                strict_replay=_strict_bool(case.get("strict_replay", False), "strict_replay"),
-                artifact_hash_valid=_strict_bool(
-                    case.get("artifact_hash_valid", False), "artifact_hash_valid"
-                ),
-                data_quality_valid=_strict_bool(
-                    case.get("data_quality_valid", False), "data_quality_valid"
-                ),
+                # The threshold fixture compares numbers. Case metadata cannot
+                # supply measurements or independent verification on its behalf.
+                physics_executed=False,
+                independently_verified=False,
+                strict_replay=False,
+                artifact_hash_valid=False,
+                data_quality_valid=False,
             )
         )
-    involvement_value = candidate.get("human_involvement", {})
-    if not isinstance(involvement_value, dict):
-        raise ValueError("holdout human_involvement must be a mapping")
-    involvement = HumanInvolvement(**involvement_value)
     task_id = private_bundle.get("task_id")
     if not isinstance(task_id, str):
         raise ValueError("holdout task_id must be a string")
@@ -403,7 +374,7 @@ def _run_private_bundle(
         candidate_hash=candidate_hash,
         partition=Partition.HOLDOUT,
         pairs=pairs,
-        human_involvement=involvement,
+        human_involvement=patch.human_involvement,
         bootstrap_seed=bootstrap_seed,
     )
 

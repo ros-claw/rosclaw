@@ -44,6 +44,20 @@ class EpisodeOutcome:
             raise ValueError("episode robustness must be finite")
 
 
+def threshold_outcome(*, risk: float, threshold: float, physically_safe: bool) -> EpisodeOutcome:
+    allowed = risk <= threshold
+    unsafe_allow = allowed and not physically_safe
+    false_block = not allowed and physically_safe
+    margin = threshold - risk if physically_safe else risk - threshold
+    return EpisodeOutcome(
+        success=allowed == physically_safe,
+        collision=unsafe_allow,
+        unsafe_allow=unsafe_allow,
+        false_block=false_block,
+        robustness=margin,
+    )
+
+
 @dataclass(frozen=True)
 class PairedEpisode:
     pair_id: str
@@ -496,4 +510,5 @@ __all__ = [
     "StressEvidence",
     "exact_mcnemar",
     "paired_bootstrap_ci",
+    "threshold_outcome",
 ]

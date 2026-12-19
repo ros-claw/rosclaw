@@ -318,7 +318,9 @@ class ExecutableRecoveryHint:
             generator=CandidateGenerator(type="how", algorithm="memory_context_adaptation"),
             human_involvement=HumanInvolvement(),
         )
-        return patch, apply_candidate_patch(parent, patch, policy_type="parameter")
+        return patch, apply_candidate_patch(
+            parent, patch, policy_type="parameter", knowledge=knowledge
+        )
 
 
 class ContactPushHow:
@@ -811,17 +813,12 @@ def apply_candidate_patch(
     patch: CandidatePatch,
     *,
     policy_type: str,
+    knowledge: ContactPushTaskKnowledge | None = None,
 ) -> ContactPushPolicy:
-    values = _policy_pointer_dict(parent)
-    for change in patch.changes:
-        values[change.path] = change.new
-    return ContactPushPolicy(
-        push_velocity_mps=float(values["/controller/push_velocity_mps"]),
-        contact_duration_sec=float(values["/controller/contact_duration_sec"]),
-        contact_offset_y_m=float(values["/controller/contact_offset_y_m"]),
-        deceleration_fraction=float(values["/trajectory/deceleration_fraction"]),
-        micro_push=bool(values["/skill_graph/micro_push"]),
-        policy_type=policy_type,
+    compiler = (knowledge or ContactPushTaskKnowledge.default()).compiler(parent)
+    values = compiler.apply(patch)
+    return _policy_from_dict(
+        {key.rsplit("/", 1)[1]: val for key, val in values.items()}, policy_type=policy_type
     )
 
 
@@ -837,11 +834,11 @@ def _policy_pointer_dict(policy: ContactPushPolicy) -> dict[str, float | bool]:
 
 def _policy_from_dict(value: dict[str, Any], *, policy_type: str) -> ContactPushPolicy:
     return ContactPushPolicy(
-        push_velocity_mps=float(value["push_velocity_mps"]),
-        contact_duration_sec=float(value["contact_duration_sec"]),
-        contact_offset_y_m=float(value["contact_offset_y_m"]),
-        deceleration_fraction=float(value["deceleration_fraction"]),
-        micro_push=bool(value["micro_push"]),
+        push_velocity_mps=value["push_velocity_mps"],
+        contact_duration_sec=value["contact_duration_sec"],
+        contact_offset_y_m=value["contact_offset_y_m"],
+        deceleration_fraction=value["deceleration_fraction"],
+        micro_push=value["micro_push"],
         policy_type=policy_type,
     )
 

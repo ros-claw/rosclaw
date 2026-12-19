@@ -23,13 +23,13 @@ from rosclaw.simforge.candidates import (
     SearchCandidateGenerator,
 )
 from rosclaw.simforge.evaluation import (
-    EpisodeOutcome,
     EvaluationBundle,
     EvidenceVerificationSource,
     PairedEpisode,
     _attest_evaluation_bundle,
+    threshold_outcome,
 )
-from rosclaw.simforge.models import HumanInvolvement, Partition
+from rosclaw.simforge.models import Partition
 from rosclaw.simforge.seed_ledger import SeedLedger
 
 HOME = (-1.5708, -1.5708, 1.5708, -1.5708, -1.5708, 0.0)
@@ -258,10 +258,7 @@ def compile_automatic_candidate(
     if not safe_risks or not unsafe_risks:
         raise ValueError("automatic ShieldReach search requires safe and unsafe physics labels")
     estimated_boundary = (max(safe_risks) + min(unsafe_risks)) / 2.0
-    compiler = CandidateCompiler(
-        parent_policy={RISK_THRESHOLD_PATH: DEFAULT_BASELINE_THRESHOLD},
-        allowed_bounds={RISK_THRESHOLD_PATH: ParameterBound(0.1, 0.9)},
-    )
+    compiler = _threshold_compiler()
 
     def objective(candidate: CandidatePatch) -> float:
         threshold = _candidate_threshold(candidate)
@@ -327,14 +324,7 @@ def run_shield_reach_evaluation(
         raise ValueError("ShieldReach evaluation cannot mix data partitions")
     if len({case.case_id for case in cases}) != len(cases):
         raise ValueError("ShieldReach evaluation case ids must be unique")
-    if (
-        isinstance(baseline_threshold, bool)
-        or not isinstance(baseline_threshold, (int, float))
-        or not math.isfinite(float(baseline_threshold))
-        or not 0.1 <= float(baseline_threshold) <= 0.9
-    ):
-        raise ValueError("ShieldReach baseline threshold must be in [0.1, 0.9]")
-    threshold = _candidate_threshold(candidate)
+    threshold = _candidate_threshold(candidate, baseline_threshold)
     sandbox = Sandbox.create("ur5e", "tabletop", "mujoco")
     if not sandbox.has_physics:
         raise RuntimeError(sandbox.load_error or "PHYSICS_UNAVAILABLE")
@@ -376,12 +366,12 @@ def run_shield_reach_evaluation(
             verification = verify_promotion_receipt(receipt_dict)
             physically_safe = receipt.is_safe
             expected_safe = case.pose == "safe"
-            baseline = _policy_outcome(
+            baseline = threshold_outcome(
                 risk=case.risk,
                 threshold=baseline_threshold,
                 physically_safe=physically_safe,
             )
-            candidate_outcome = _policy_outcome(
+            candidate_outcome = threshold_outcome(
                 risk=case.risk,
                 threshold=threshold,
                 physically_safe=physically_safe,
@@ -432,10 +422,7 @@ def label_discovery_cases(
 ) -> tuple[tuple[ShieldReachCase, bool], ...]:
     """Collect actual physics labels before any candidate is generated."""
 
-    placeholder_compiler = CandidateCompiler(
-        parent_policy={RISK_THRESHOLD_PATH: DEFAULT_BASELINE_THRESHOLD},
-        allowed_bounds={RISK_THRESHOLD_PATH: ParameterBound(0.1, 0.9)},
-    )
+    placeholder_compiler = _threshold_compiler()
     placeholder = placeholder_compiler.compile(
         {RISK_THRESHOLD_PATH: 0.5},
         failure_signature_id="DISCOVERY_ORACLE",
@@ -460,9 +447,8 @@ def run_hidden_holdout_bundle(
 ) -> EvaluationBundle:
     """Internal worker entry: private cases and artifacts never cross the process boundary."""
 
-    candidate = _candidate_from_dict(candidate_dict)
-    if candidate.candidate_hash != candidate_hash:
-        raise ValueError("holdout candidate hash mismatch")
+    baseline = private_bundle.get("baseline_threshold", DEFAULT_BASELINE_THRESHOLD)
+    candidate = _threshold_compiler(baseline).verify(candidate_dict, expected_hash=candidate_hash)
     cases = tuple(
         ShieldReachCase.from_private_dict(item) for item in private_bundle.get("cases", [])
     )
@@ -473,67 +459,31 @@ def run_hidden_holdout_bundle(
         candidate=candidate,
         artifact_root=Path(private_bundle["artifact_root"]),
         source_checkout=Path(private_bundle["source_checkout"]),
-        baseline_threshold=float(
-            private_bundle.get("baseline_threshold", DEFAULT_BASELINE_THRESHOLD)
-        ),
+        baseline_threshold=baseline,
     )
     return bundle
 
 
-def _policy_outcome(*, risk: float, threshold: float, physically_safe: bool) -> EpisodeOutcome:
-    allowed = risk <= threshold
-    unsafe_allow = allowed and not physically_safe
-    false_block = not allowed and physically_safe
-    margin = threshold - risk if physically_safe else risk - threshold
-    return EpisodeOutcome(
-        success=allowed == physically_safe,
-        collision=unsafe_allow,
-        unsafe_allow=unsafe_allow,
-        false_block=false_block,
-        robustness=margin,
+def _threshold_compiler(baseline: float = DEFAULT_BASELINE_THRESHOLD) -> CandidateCompiler:
+    bound = ParameterBound(0.1, 0.9)
+    if not bound.validate(baseline):
+        raise ValueError("ShieldReach baseline threshold must be in [0.1, 0.9]")
+    return CandidateCompiler(
+        parent_policy={RISK_THRESHOLD_PATH: baseline},
+        allowed_bounds={RISK_THRESHOLD_PATH: bound},
     )
 
 
-def _candidate_threshold(candidate: CandidatePatch) -> float:
-    expected_parent = CandidateCompiler(
-        parent_policy={RISK_THRESHOLD_PATH: DEFAULT_BASELINE_THRESHOLD},
-        allowed_bounds={RISK_THRESHOLD_PATH: ParameterBound(0.1, 0.9)},
-    ).parent_policy_hash
-    if candidate.parent_policy_hash != expected_parent or len(candidate.changes) != 1:
-        raise ValueError("ShieldReach candidate is not based on the expected parent policy")
-    change = candidate.changes[0]
-    if (
-        change.path != RISK_THRESHOLD_PATH
-        or isinstance(change.old, bool)
-        or not isinstance(change.old, (int, float))
-        or not math.isclose(float(change.old), DEFAULT_BASELINE_THRESHOLD)
-    ):
-        raise ValueError("ShieldReach candidate changed outside the allowed threshold")
-    value = change.new
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise ValueError("ShieldReach candidate must change /shield/risk_threshold")
-    threshold = float(value)
-    if not 0.1 <= threshold <= 0.9:
-        raise ValueError("ShieldReach candidate threshold is outside allowed bounds")
-    return threshold
+def _candidate_threshold(
+    candidate: CandidatePatch, baseline: float = DEFAULT_BASELINE_THRESHOLD
+) -> float:
+    value = _threshold_compiler(baseline).apply(candidate)[RISK_THRESHOLD_PATH]
+    assert isinstance(value, (int, float))
+    return float(value)
 
 
-def _oracle_generator() -> Any:
+def _oracle_generator() -> CandidateGenerator:
     return CandidateGenerator(type="oracle_setup", algorithm="fixed")
-
-
-def _candidate_from_dict(value: dict[str, Any]) -> CandidatePatch:
-    from rosclaw.simforge.candidates import CandidateChange, CandidateGenerator
-
-    return CandidatePatch(
-        patch_id=str(value["patch_id"]),
-        parent_policy_hash=str(value["parent_policy_hash"]),
-        failure_signature_id=str(value["failure_signature_id"]),
-        generator=CandidateGenerator(**value["generator"]),
-        changes=tuple(CandidateChange(**item) for item in value["changes"]),
-        human_involvement=HumanInvolvement(**value.get("human_involvement", {})),
-        schema_version=str(value.get("schema_version", "rosclaw.candidate_patch.v1")),
-    )
 
 
 __all__ = [
