@@ -7,6 +7,7 @@ requests use the independent rosclawd boundary.
 
 import asyncio
 import json
+import math
 import signal
 import sys
 import threading
@@ -396,13 +397,20 @@ class UR5MCPServer:
                 Tool(
                     name="ur5_validate_trajectory",
                     annotations=ToolAnnotations(readOnlyHint=True),
-                    description="Validate trajectory through Digital Twin without executing",
+                    description="Preview up to 256 six-axis waypoints in simulation only",
                     inputSchema={
                         "type": "object",
                         "properties": {
                             "waypoints": {
                                 "type": "array",
-                                "items": {"type": "array", "items": {"type": "number"}},
+                                "minItems": 1,
+                                "maxItems": 256,
+                                "items": {
+                                    "type": "array",
+                                    "minItems": 6,
+                                    "maxItems": 6,
+                                    "items": {"type": "number"},
+                                },
                                 "description": "List of joint position arrays",
                             },
                         },
@@ -569,6 +577,17 @@ class UR5MCPServer:
             return [TextContent(type="text", text="Error: Digital Twin firewall not available")]
 
         try:
+            if (
+                not isinstance(waypoints, list)
+                or not 1 <= len(waypoints) <= 256
+                or any(
+                    not isinstance(row, list)
+                    or len(row) != 6
+                    or any(type(x) not in (float, int) or not math.isfinite(x) for x in row)
+                    for row in waypoints
+                )
+            ):
+                raise ValueError("expected 1 to 256 complete six-axis waypoints")
             result = self.firewall.validate_trajectory(
                 [np.array(p) for p in waypoints],
                 safety_level=SafetyLevel.STRICT,
@@ -576,15 +595,14 @@ class UR5MCPServer:
 
             response = {
                 "is_safe": result.is_safe,
+                "execution_mode": "SIMULATION",
+                "execution_authorized": False,
+                "no_command_dispatched": True,
+                "message": "Simulation preview only. Hardware execution requires rosclawd.",
                 "validation_result": result.to_dict(),
             }
 
-            if result.is_safe:
-                response["message"] = "Trajectory is SAFE for execution"
-            else:
-                response["message"] = "Trajectory is UNSAFE - DO NOT EXECUTE"
-
-            return [TextContent(type="text", text=json.dumps(response, indent=2))]
+            return [TextContent(type="text", text=json.dumps(response, indent=2, allow_nan=False))]
 
         except Exception as e:
             return [TextContent(type="text", text=f"Validation error: {e}")]

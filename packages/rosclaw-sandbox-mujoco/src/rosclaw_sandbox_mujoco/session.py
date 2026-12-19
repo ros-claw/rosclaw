@@ -237,7 +237,8 @@ class MujocoSession(Sandbox):
 
         Returns a dict with:
         - joint_positions: raw qpos
-        - joint_positions_normalized: mapped to [-1, 1] via jnt_range
+        - joint_positions_normalized: scalar bounded joints scaled by jnt_range
+        - joint_position_normalization_mask: true at scaled qpos coordinates
         - joint_velocities: raw qvel
         - body_positions: named body positions in world frame
         - contacts: active contact pairs with distance
@@ -257,16 +258,20 @@ class MujocoSession(Sandbox):
         qpos = self._data.qpos.copy()
         qvel = self._data.qvel.copy()
 
-        # Joint position normalization using model limits
-        if normalize and self._model.njnt > 0:
+        # A free joint occupies seven qpos coordinates and a ball joint four.
+        # Their quaternion components do not have scalar joint ranges.
+        scaled = np.zeros(len(qpos), dtype=bool)
+        if normalize:
             qpos_norm = np.zeros_like(qpos)
-            jnt_range = self._model.jnt_range
-            for i in range(min(len(qpos), self._model.njnt)):
-                lo, hi = jnt_range[i]
+            for i, address in enumerate(self._model.jnt_qposadr):
+                if not self._model.jnt_limited[i] or int(self._model.jnt_type[i]) not in (
+                    int(mujoco.mjtJoint.mjJNT_HINGE), int(mujoco.mjtJoint.mjJNT_SLIDE)
+                ):
+                    continue
+                lo, hi = self._model.jnt_range[i]
                 if hi > lo:
-                    qpos_norm[i] = 2.0 * (qpos[i] - lo) / (hi - lo) - 1.0
-                else:
-                    qpos_norm[i] = 0.0
+                    qpos_norm[address] = 2.0 * (qpos[address] - lo) / (hi - lo) - 1.0
+                    scaled[address] = True
             # Velocity: tanh clipping for stability
             qvel_norm = np.tanh(qvel)
         else:
@@ -304,6 +309,7 @@ class MujocoSession(Sandbox):
         return {
             "joint_positions": qpos.tolist(),
             "joint_positions_normalized": qpos_norm.tolist(),
+            "joint_position_normalization_mask": scaled.tolist(),
             "joint_velocities": qvel.tolist(),
             "joint_velocities_normalized": qvel_norm.tolist(),
             "body_positions": body_positions,
