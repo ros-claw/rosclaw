@@ -192,10 +192,10 @@ recording asset. Older readers may reject that additional field.
 For a nonempty single-file MCAP, keep the entire `sessions/` tree, including
 the episode summary under the session ID. Save `recovery_sha256` from
 `practice record-scan --json` or `PracticeRecorder.summary` separately in
-trusted storage. Use it to verify the saved bytes of
-`sessions/PRACTICE_ID/recovery.json` against the earlier digest. The MCAP
-digest alone cannot establish a successful close. Install the `recording`
-extra for both paths below.
+trusted storage. ROSClaw uses it to verify the recovery.json file that the
+recorder writes under `sessions/PRACTICE_ID/`. The MCAP digest alone cannot
+establish a successful close. Install the `recording` extra for both paths
+below.
 
 To ingest a detached copy containing only `sessions/`, use the same scope
 and chunk indexing choice as the original import. Supply the trusted digest
@@ -221,12 +221,22 @@ rosclaw db practice-rebuild --data-root ./archive --practice-id PRACTICE_ID \
 
 For an older recording with a complete commit report, export the receipt
 **before** retiring the intact catalog and JSONL. Use a stopped, trusted
-snapshot and a private destination. Save the returned digest separately and
-add `--receipt ./restore/legacy.json` to either command above.
+snapshot and a private destination. Save the returned digest separately.
 
 ```bash
+mkdir -m 700 ./legacy
 rosclaw db practice-recovery --data-root ./practice-snapshot \
-  --practice-id PRACTICE_ID --out ./restore/legacy.json
+  --practice-id PRACTICE_ID --out ./legacy/receipt.json
+```
+
+When recovering this archive, set `RECOVERY_SHA256` to the digest saved at
+export and pass the exported file with `--receipt`. The same flag works
+with the direct import command above.
+
+```bash
+rosclaw db practice-rebuild --data-root ./archive --practice-id PRACTICE_ID \
+  --receipt ./legacy/receipt.json --recovery-sha256 "$RECOVERY_SHA256" \
+  --out ./legacy/workspace
 ```
 
 Recovery checks the manifest, episode, summary and commit watermarks. Each
