@@ -147,7 +147,15 @@ class OutboxStore:
             path.parent.mkdir(parents=True, exist_ok=True)
             self._conn = sqlite3.connect(str(path), check_same_thread=False)
             self._conn.row_factory = sqlite3.Row
-            self._create_tables()
+            try:
+                # Serialize upgrades across processes. SQLite otherwise commits
+                # individual DDL statements before the first DML statement.
+                with self._conn:
+                    self._conn.execute("BEGIN IMMEDIATE")
+                    self._create_tables()
+            except BaseException:
+                self.close()
+                raise
 
     @property
     def _connection(self) -> sqlite3.Connection:
@@ -183,13 +191,18 @@ class OutboxStore:
             )
             # Idempotency is target-scoped: separate upstreams may legitimately
             # use the same logical key without suppressing each other.
-            self._connection.execute("DROP INDEX IF EXISTS idx_outbox_idempotency")
-            self._connection.execute(
-                """
-                CREATE UNIQUE INDEX IF NOT EXISTS idx_outbox_idempotency
-                ON outbox(target, idempotency_key) WHERE idempotency_key IS NOT NULL
-                """
+            # Replace the old globally unique key only during migration.
+            definition = (
+                "CREATE UNIQUE INDEX idx_outbox_idempotency ON outbox(target, idempotency_key) "
+                "WHERE idempotency_key IS NOT NULL"
             )
+            existing = self._connection.execute(
+                "SELECT sql FROM sqlite_master WHERE type='index' AND tbl_name='outbox' "
+                "AND name='idx_outbox_idempotency'"
+            ).fetchone()
+            if existing is None or " ".join(existing[0].split()) != definition:
+                self._connection.execute("DROP INDEX IF EXISTS idx_outbox_idempotency")
+                self._connection.execute(definition)
             self._connection.execute(
                 """
                 CREATE TABLE IF NOT EXISTS outbox_dead_letters (
@@ -216,7 +229,6 @@ class OutboxStore:
                 "UPDATE outbox SET status = CASE WHEN retry_count > 0 THEN 'retry' ELSE 'pending' END "
                 "WHERE status IS NULL"
             )
-            self._connection.commit()
 
     def _migrate_columns(self, table: str, columns: dict[str, str]) -> None:
         existing = {row[1] for row in self._connection.execute(f"PRAGMA table_info({table})")}
@@ -498,7 +510,9 @@ class OutboxStore:
                 (now, remote_revision, record_id, owner, owner),
             )
             if cursor.rowcount == 0 and owner is not None:
-                logger.warning("mark_delivered(%s) ignored: lease not owned by %s", record_id, owner)
+                logger.warning(
+                    "mark_delivered(%s) ignored: lease not owned by %s", record_id, owner
+                )
 
     def purge_delivered(self, retention_sec: float | None = None) -> int:
         """Delete delivered rows older than the retention window."""

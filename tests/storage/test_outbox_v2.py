@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import sqlite3
 import time
+from contextlib import closing
 from pathlib import Path
 from unittest.mock import MagicMock
 
@@ -320,4 +321,52 @@ def test_dead_letter_requeue_respects_capacity(tmp_path):
     store.mark_delivered(other)
     assert store.requeue_dead_letter(original)
     assert store.pending()[0].id == original
+    store.close()
+
+
+def test_reopen_keeps_target_key_index_and_migrates_global_key_once(tmp_path):
+    path = str(tmp_path / "queue")
+    store = OutboxStore(path)
+    first = store.enqueue("sql", {"n": 1}, idempotency_key="key")
+    store.close()
+    with closing(sqlite3.connect(path)) as db:
+        db.execute("DROP INDEX idx_outbox_idempotency")
+        db.execute("CREATE UNIQUE INDEX idx_outbox_idempotency ON outbox(idempotency_key)")
+    store.connect()
+    assert store.enqueue("sql", {"n": 1}, idempotency_key="key") == first
+    assert store.enqueue("pc", {"n": 1}, idempotency_key="key") != first
+    version = store._connection.execute("PRAGMA schema_version").fetchone()[0]
+    store.close()
+    store.connect()
+    assert store._connection.execute("PRAGMA schema_version").fetchone()[0] == version
+    store.close()
+
+
+def test_failed_queue_upgrade_preserves_index_and_allows_reconnect(tmp_path, monkeypatch):
+    path = str(tmp_path / "queue")
+    store = OutboxStore(path)
+    store.enqueue("sql", {"n": 1}, idempotency_key="key")
+    store.close()
+    with closing(sqlite3.connect(path)) as db:
+        db.execute("DROP INDEX idx_outbox_idempotency")
+        db.execute("CREATE UNIQUE INDEX idx_outbox_idempotency ON outbox(idempotency_key)")
+        version = db.execute("PRAGMA schema_version").fetchone()[0]
+    original = store._migrate_columns
+
+    def interrupt(table, columns):
+        if table == "outbox_dead_letters":
+            raise sqlite3.OperationalError("interrupted")
+        original(table, columns)
+
+    with monkeypatch.context() as m:
+        m.setattr(store, "_migrate_columns", interrupt)
+        with pytest.raises(sqlite3.OperationalError, match="interrupted"):
+            store.connect()
+    with closing(sqlite3.connect(path)) as db:
+        assert db.execute("PRAGMA schema_version").fetchone()[0] == version
+        assert [r[2] for r in db.execute("PRAGMA index_info(idx_outbox_idempotency)")] == [
+            "idempotency_key"
+        ]
+    assert store._conn is None
+    assert store.stats()["total"] == 1
     store.close()
