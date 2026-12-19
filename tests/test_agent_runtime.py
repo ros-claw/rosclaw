@@ -12,6 +12,15 @@ class _FakeDaemon:
         self.actions: list[ActionEnvelope] = []
         self.stop_reasons: list[str] = []
 
+    def get_capability_inventory(self, status: str) -> dict[str, Any]:
+        return {"body": {"configured": False}}
+
+    def create_session(self, **options: Any) -> dict[str, Any]:
+        return {"session": options}
+
+    def close_session(self, session_id: str, *, reason: str) -> None:
+        assert session_id != "default" and reason == "action_finished"
+
     def request_action(self, action: ActionEnvelope) -> dict[str, Any]:
         self.actions.append(action)
         return {"action_id": action.action_id, "state": "QUEUED"}

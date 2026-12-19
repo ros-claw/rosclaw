@@ -66,8 +66,15 @@ def test_legacy_agent_runtime_mcp_physical_handlers_also_use_daemon() -> None:
 
     assert "self.runtime.submit_action" not in source
     assert "self.runtime.request_emergency_stop" not in source
-    assert "self._daemon_client.request_action" in source
-    assert "self._daemon_client.emergency_stop" in source
+    assert "RuntimeClient(" in source
+    assert "self._client.request_action" in source
+    assert "self._client.emergency_stop" in source
+    assert "self._daemon_client.request_action" not in source
+    assert "self._daemon_client.wait_for_action" not in source
+    assert "ActionEnvelope(" not in source and "Server(" not in source
+    adapter = (PROJECT_ROOT / "src/rosclaw/mcp/adapters/runtime_client.py").read_text()
+    assert "self._daemon_client.request_action" in adapter
+    assert "SafetyClient(self._daemon_client).emergency_stop" in adapter
 
 
 def test_ros_connector_mcp_emergency_stop_also_uses_daemon() -> None:

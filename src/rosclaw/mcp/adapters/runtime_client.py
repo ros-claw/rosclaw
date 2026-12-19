@@ -1578,6 +1578,15 @@ class RuntimeClient:
             )
         if not isinstance(arguments, dict):
             raise MCPError("INVALID_ARGUMENT", "arguments must be an object")
+        if action_id is not None and (
+            not isinstance(action_id, str)
+            or not action_id.strip()
+            or len(action_id) > 256
+            or not action_id.isprintable()
+        ):
+            raise MCPError("INVALID_ARGUMENT", "Supply a printable action_id or omit it")
+        if not isinstance(body_snapshot_hash, str):
+            raise MCPError("INVALID_ARGUMENT", "body_snapshot_hash must be a string")
         try:
             mode = ExecutionMode(str(execution_mode).upper())
         except ValueError as exc:
@@ -1777,12 +1786,24 @@ class RuntimeClient:
                 }
             )
         try:
-            return await asyncio.to_thread(
+            receipt = await asyncio.to_thread(
                 SafetyClient(self._daemon_client).emergency_stop,
                 reason,
             )
+            return self._visible_action(receipt)
         except Exception as exc:  # noqa: BLE001
             logger.debug("emergency_stop through rosclawd failed: %s", exc)
+            if isinstance(exc, DaemonClientError) and submission_outcome_unknown(exc):
+                raise MCPError(
+                    "OUTCOME_UNKNOWN",
+                    "Stop reply lost. Activate the certified physical E-stop immediately.",
+                    details={
+                        "request_dispatched": None,
+                        "physical_stop_observed": False,
+                        "stopped": False,
+                        "usable_for_real_execution": False,
+                    },
+                ) from exc
             self._raise_daemon_error(
                 "emergency_stop",
                 exc,

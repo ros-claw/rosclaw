@@ -40,7 +40,8 @@ def shadow_boundary(tmp_path, monkeypatch):
         )
 
     gateway = ActionGateway()
-    gateway.register_executor("fixture.shadow", ExecutionMode.SHADOW, execute)
+    for capability in ("fixture.shadow", "robot.move_joints", "robot.grasp"):
+        gateway.register_executor(capability, ExecutionMode.SHADOW, execute)
     gateway.register_executor("fixture.shadow", ExecutionMode.SIMULATION, execute)
     runtime = SimpleNamespace(
         submit_action=gateway.submit,

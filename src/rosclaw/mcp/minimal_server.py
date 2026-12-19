@@ -186,7 +186,7 @@ class ROSClawMinimalMCPServer:
                 "version": __version__,
                 "status": "ready",
                 "modules": {
-                    "mcp_hub": "hub" in self.__dict__ and self.hub._server is not None,
+                    "mcp_hub": "hub" in self.__dict__ and self.hub.is_ready,
                     "event_bus": True,
                 },
             }

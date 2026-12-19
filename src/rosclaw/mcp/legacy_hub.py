@@ -1,27 +1,20 @@
-"""
-ROSClaw MCP Hub - LLM Interface
+"""Compatibility tools for Python callers. The harness owns the MCP transport."""
 
-Provides MCP (Model Context Protocol) server that exposes
-robot control tools to LLMs. This is the primary interface
-between AI agents and the physical world.
-
-The MCP Hub:
-1. Registers semantic capability tools (VLM, Skill, Critic) when provider layer is available
-2. Routes legacy low-level action tools only through rosclawd
-3. Maintains AgentContext with grounding information
-4. Validates all commands through the Digital Twin Firewall
-5. Publishes events to the EventBus for module coordination
-6. Uses command-response pattern (NOT fire-and-forget)
-"""
+from __future__ import annotations
 
 import asyncio
 import logging
 import uuid
+from concurrent.futures import Future
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 from rosclaw.core.event_bus import Event, EventBus, EventPriority
 from rosclaw.core.lifecycle import LifecycleMixin
+from rosclaw.interaction.results import unknown_outcome
+from rosclaw.mcp.adapters.runtime_client import RuntimeClient
+from rosclaw.mcp.schemas.common import MCPError
 
 logger = logging.getLogger("rosclaw.mcp.legacy_hub")
 
@@ -64,18 +57,7 @@ class AgentContext:
 
 
 class MCPHub(LifecycleMixin):
-    """
-    MCP Server Hub for ROSClaw.
-
-    Exposes robot control capabilities to LLMs through the
-    Model Context Protocol. All tool calls are validated
-    and routed through the EventBus using command-response pattern.
-
-    When a Runtime with provider layer is attached, MCPHub exposes
-    semantic capability tools (e.g., locate_object, delegate_skill)
-    that route through the CapabilityRouter. Otherwise, it falls back
-    to low-level control primitives.
-    """
+    """Expose the historical Python catalog and share the harness action lifecycle."""
 
     def __init__(
         self,
@@ -89,17 +71,21 @@ class MCPHub(LifecycleMixin):
         self.event_bus = event_bus
         self.robot_id = robot_id
         self.runtime = runtime
-        if daemon_client is None:
-            from rosclaw.daemon.client import DaemonClient
-
-            daemon_client = DaemonClient()
         self._daemon_client = daemon_client
+        self._client: RuntimeClient
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._shutdown: Future[None] | None = None
+        self._subscriptions = (
+            ("robot.joint_states", self._on_joint_states),
+            ("robot.end_effector_pose", self._on_end_effector_pose),
+            ("agent.response", self._on_agent_response),
+            ("agent.capability.response", self._on_agent_response),
+        )
         self.context = AgentContext(
             session_id="default",
             robot_id=robot_id,
         )
         self._tools: dict[str, dict] = {}
-        self._server: Any | None = None
         self._pending_requests: dict[str, asyncio.Future] = {}
         self._default_timeout: float = 30.0
         if tracer is None:
@@ -110,32 +96,39 @@ class MCPHub(LifecycleMixin):
         self._tracer = tracer
 
     def _do_initialize(self) -> None:
-        """Initialize MCP server and register tools."""
-        try:
-            from mcp.server import Server
+        if self._shutdown is not None and not self._shutdown.done():
+            raise RuntimeError(
+                "Previous host is closing. Await hub.aclose() before reinitializing."
+            )
+        self._client = RuntimeClient(
+            project_root=Path.cwd(),
+            robot_id=self.robot_id,
+            runtime_profile={},
+            daemon_client=self._daemon_client,
+            tool_profile="harness",
+        )
+        self._loop = None
+        self._shutdown = None
+        self._tools.clear()
+        self._register_all_tools()
+        for topic, callback in self._subscriptions:
+            self.event_bus.subscribe(topic, callback)
 
-            self._server = Server("rosclaw-mcp")
-            self._register_all_tools()
-            logger.info("MCP server initialized")
-        except ImportError:
-            logger.warning("MCP library not available, running in mock mode")
-            self._server = None
-
-        # Subscribe to robot state updates
-        self.event_bus.subscribe("robot.joint_states", self._on_joint_states)
-        self.event_bus.subscribe("robot.end_effector_pose", self._on_end_effector_pose)
-        # Subscribe to command responses
-        self.event_bus.subscribe("agent.response", self._on_agent_response)
-        self.event_bus.subscribe("agent.capability.response", self._on_agent_response)
+    async def aclose(self) -> None:
+        """Finish pending admissions and release owned sessions before closing the event loop."""
+        self.stop()
+        if self._shutdown is not None:
+            await asyncio.shield(asyncio.wrap_future(self._shutdown))
 
     def _do_start(self) -> None:
-        """Start the MCP server."""
         logger.info("MCP Hub started")
 
     def _do_stop(self) -> None:
-        """Stop the MCP server."""
+        for topic, callback in self._subscriptions:
+            self.event_bus.unsubscribe(topic, callback)
+        if self._loop is not None and self._loop.is_running():
+            self._shutdown = asyncio.run_coroutine_threadsafe(self._client.aclose(), self._loop)
         logger.info("MCP Hub stopped")
-        # Cancel any pending futures
         for fut in self._pending_requests.values():
             if not fut.done():
                 fut.cancel()
@@ -282,7 +275,7 @@ class MCPHub(LifecycleMixin):
     def _register_move_tool(self) -> None:
         self._tools["move_joints"] = {
             "name": "move_joints",
-            "description": "Move robot joints to target positions",
+            "description": "Preview joint targets in SHADOW. Use request_guarded_action for REAL.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -304,7 +297,7 @@ class MCPHub(LifecycleMixin):
     def _register_grasp_tool(self) -> None:
         self._tools["grasp"] = {
             "name": "grasp",
-            "description": "Control the gripper to grasp or release",
+            "description": "Preview a grasp in SHADOW. Use request_guarded_action for REAL.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -567,13 +560,8 @@ class MCPHub(LifecycleMixin):
             return result
 
     async def _dispatch_tool_call(self, name: str, arguments: dict) -> dict:
-        """
-        Handle an MCP tool call from an LLM.
-
-        All tool calls are converted to EventBus events using
-        command-response pattern for reliable execution feedback.
-        """
-        logger.info("Tool call: %s(%s)", name, arguments)
+        """Dispatch a legacy Python tool by name."""
+        logger.info("Tool call: %s", name)
 
         # Semantic capability tools (provider-aware)
         if name == "observe_scene":
@@ -884,68 +872,47 @@ class MCPHub(LifecycleMixin):
         action_arguments: dict[str, Any],
         request_arguments: dict[str, Any],
     ) -> dict[str, Any]:
-        from rosclaw.kernel import ActionEnvelope, ExecutionMode
-
-        try:
-            mode = ExecutionMode(str(request_arguments.get("execution_mode", "SHADOW")).upper())
-        except ValueError:
-            return {
-                "status": "blocked",
-                "error": "INVALID_EXECUTION_MODE",
-                "execution_mode": str(request_arguments.get("execution_mode", "")),
-                "trust_level": "UNAVAILABLE",
-                "usable_for_real_execution": False,
-            }
-        if mode not in {ExecutionMode.SHADOW, ExecutionMode.REAL}:
-            return {
-                "status": "blocked",
-                "error": "INVALID_EXECUTION_MODE",
-                "message": "Legacy MCP actions accept only SHADOW or REAL through rosclawd.",
-                "execution_mode": mode.value,
-                "trust_level": "UNAVAILABLE",
-                "usable_for_real_execution": False,
-            }
-        envelope = ActionEnvelope(
-            actor_id="mcp-agent",
-            agent_framework="mcp",
-            session_id=self.context.session_id,
-            body_id=self.robot_id,
-            body_snapshot_hash=str(request_arguments.get("body_snapshot_hash", "")),
-            capability_id=capability_id,
-            arguments=action_arguments,
-            execution_mode=mode,
-        )
-        try:
-            ticket = await asyncio.to_thread(self._daemon_client.request_action, envelope)
-            wait_timeout = max(0.0, float(request_arguments.get("wait_timeout_sec", 2.0)))
-            result = ticket
-            if wait_timeout > 0:
-                result = await asyncio.to_thread(
-                    self._daemon_client.wait_for_action,
-                    envelope.action_id,
-                    timeout_sec=wait_timeout,
-                )
-        except Exception as exc:  # noqa: BLE001
-            return {
-                "status": "blocked",
-                "error": str(getattr(exc, "code", "ROSCLAWD_REQUIRED")),
-                "message": f"Physical action through rosclawd failed: {exc}",
-                "execution_mode": mode.value,
-                "trust_level": "UNAVAILABLE",
-                "usable_for_real_execution": False,
-            }
-        receipt = result.get("receipt")
-        receipt_data = receipt if isinstance(receipt, dict) else {}
-        final_state = str(receipt_data.get("final_state", result.get("state", "QUEUED")))
-        return {
-            **result,
-            "status": final_state.lower(),
-            "execution_mode": str(
-                receipt_data.get("execution_mode", result.get("execution_mode", mode.value))
-            ),
-            "trust_level": str(receipt_data.get("trust_level", "UNVERIFIED")),
-            "usable_for_real_execution": bool(receipt_data.get("usable_for_real_execution", False)),
+        mode = str(request_arguments.get("execution_mode", "SHADOW")).upper()
+        blocked: dict[str, Any] = {
+            "status": "blocked",
+            "execution_mode": mode,
+            "trust_level": "UNAVAILABLE",
+            "usable_for_real_execution": False,
         }
+        if mode == "REAL":
+            return {
+                **blocked,
+                "error": "INTERACTION_REQUIRED",
+                "replacement_tool": "request_guarded_action",
+            }
+        if mode != "SHADOW":
+            return {**blocked, "error": "INVALID_EXECUTION_MODE"}
+        loop = asyncio.get_running_loop()
+        if not self.is_ready or self._loop not in (None, loop):
+            return {**blocked, "error": "HOST_UNAVAILABLE"}
+        self._loop = loop
+        try:
+            result = await self._client.request_action(
+                capability_id=capability_id,
+                arguments=action_arguments,
+                body_id=self.robot_id,
+                body_snapshot_hash=request_arguments.get("body_snapshot_hash", ""),
+                action_id=request_arguments.get("action_id"),
+                timeout_sec=request_arguments.get("timeout_sec", 30.0),
+                wait_timeout_sec=request_arguments.get("wait_timeout_sec", 2.0),
+            )
+        except MCPError as exc:
+            if exc.code == "OUTCOME_UNKNOWN":
+                return {
+                    "status": "unknown",
+                    "error": exc.code,
+                    "execution_mode": mode,
+                    **unknown_outcome(exc.details["action_id"], details=exc.details),
+                }
+            return {**blocked, "error": exc.code}
+        receipt = result.get("receipt") or {}
+        state = receipt.get("final_state") or result.get("state") or "unknown"
+        return {**result, "status": str(state).lower()}
 
     def _handle_get_state(self) -> dict:
         """Handle get_robot_state tool call."""
@@ -980,16 +947,12 @@ class MCPHub(LifecycleMixin):
     async def _handle_emergency_stop(self) -> dict:
         """Handle emergency_stop only through the daemon-owned physical path."""
         try:
-            result = await asyncio.to_thread(
-                self._daemon_client.emergency_stop,
-                "LLM emergency stop command",
-                source="mcp_hub",
-            )
-        except Exception as exc:  # noqa: BLE001
+            result = await self._client.emergency_stop("LLM emergency stop command")
+        except MCPError as exc:
             return {
                 "status": "failed",
-                "error": str(getattr(exc, "code", "ROSCLAWD_REQUIRED")),
-                "request_dispatched": False,
+                "error": exc.code,
+                "request_dispatched": None if exc.code == "OUTCOME_UNKNOWN" else False,
                 "driver_acknowledged": False,
                 "physical_stop_observed": False,
                 "stopped": False,
@@ -998,7 +961,7 @@ class MCPHub(LifecycleMixin):
                 "trust_level": "UNAVAILABLE",
                 "usable_for_real_execution": False,
                 "message": (
-                    f"Emergency stop through rosclawd failed: {exc}. "
+                    "Emergency stop through rosclawd could not be confirmed. "
                     "Activate the certified physical E-stop immediately."
                 ),
             }

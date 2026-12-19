@@ -41,18 +41,13 @@ class TestAgentContext:
 
 
 class TestMCPHubLifecycle:
-    def test_initialize_import_error_falls_back(self, caplog):
-        import logging
-
+    def test_initialize_never_constructs_a_second_mcp_server(self):
         bus = EventBus()
         hub = MCPHub(event_bus=bus)
-        with (
-            patch("mcp.server.Server", side_effect=ImportError("no mcp")),
-            caplog.at_level(logging.WARNING, logger="rosclaw.mcp.legacy_hub"),
-        ):
+        with patch("mcp.server.Server", side_effect=AssertionError("duplicate MCP server")) as server:
             hub.initialize()
-        assert "mock mode" in caplog.text
-        assert hub._server is None
+        server.assert_not_called()
+        assert {"move_joints", "grasp", "emergency_stop"} <= {tool["name"] for tool in hub.tools}
         hub.stop()
 
     def test_stop_cancels_pending_futures(self):
