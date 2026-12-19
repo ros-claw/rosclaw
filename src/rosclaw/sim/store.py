@@ -120,6 +120,12 @@ class SimStore:
 
         target.parent.mkdir(parents=True, exist_ok=True)
         self._assert_inside(target)
+        self._publish(target, data)
+        return ref
+
+    @staticmethod
+    def _publish(target: Path, data: bytes) -> None:
+        """Publish complete records atomically, including compatibility API results."""
         directory_fd = os.open(target.parent, os.O_RDONLY | os.O_DIRECTORY)
         try:
             # Serialize the existence check and publication for cooperating puts.
@@ -131,7 +137,7 @@ class SimStore:
                 with os.fdopen(descriptor, "rb") as existing:
                     if existing.read() != data:
                         raise ValueError(
-                            f"STORE_IMMUTABLE_VIOLATION: {ref!r} exists with different content"
+                            f"STORE_IMMUTABLE_VIOLATION: {target.name!r} exists with different content"
                         )
                     # A previous put may have published without acknowledging.
                     os.fsync(existing.fileno())
@@ -149,7 +155,6 @@ class SimStore:
             os.fsync(directory_fd)
         finally:
             os.close(directory_fd)
-        return ref
 
     # -- 读取 ---------------------------------------------------------------
 
@@ -225,6 +230,8 @@ class SimStore:
 
     def _assert_inside(self, path: Path) -> None:
         root_resolved = self._root.resolve()
+        if self._root.is_symlink():
+            raise ValueError("STORE_PATH_ESCAPE: sim store cannot be a symlink")
         resolved = path.resolve(strict=False)
         if resolved != root_resolved and root_resolved not in resolved.parents:
             raise ValueError(f"STORE_PATH_ESCAPE: {path} resolves outside {root_resolved}")

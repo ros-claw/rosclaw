@@ -1163,26 +1163,13 @@ def render_operation(
         raise ValueError(f"RENDER_INPUT_MISSING: {trace_ref} 无 states")
     outputs = outputs or ["gif"]
     home = Path(home)
-    # 模型身份经 trace 记录 → model_ref → models/ 登记解析
-    # （不静默默认机器人）。
-    record_path = home / "models" / f"{trace_ref}.json"
-    model_path = ""
-    if record_path.exists():
-        op_record = _json.loads(record_path.read_text(encoding="utf-8"))
-        model_ref = str(op_record.get("model_ref", ""))
-        model_record_path = home / "models" / f"{model_ref}.json"
-        if model_record_path.exists():
-            model_path = str(
-                _json.loads(model_record_path.read_text(encoding="utf-8")).get("path") or ""
-            )
-    if not model_path or not Path(model_path).exists():
-        raise ValueError(
-            f"RENDER_MODEL_MISSING: {trace_ref} 的模型记录不可用——"
-            "渲染只接受 load_model 登记过的模型（不静默默认）"
-        )
-    import mujoco as _mj
+    from rosclaw.sim.api import _read_operation, _restore_model
 
-    _probe_model = _mj.MjModel.from_xml_path(model_path)
+    record = _read_operation(trace_ref, home)
+    model_ref = record["model_ref"]
+    _probe_model, digest = _restore_model(model_ref, home)
+    if digest != model_digest or digest != record["model_digest"] or states != record["states"]:
+        raise ValueError("CROSS_MODEL_REF: trace does not match the registered model")
     nq = int(_probe_model.nq)
     for s in states:
         if len(s.get("qpos", [])) != nq:
@@ -1205,7 +1192,7 @@ def render_operation(
         )
     spec = {
         "operation_id": op_id,
-        "model_path": model_path,
+        "model_ref": model_ref,
         "model_digest": model_digest,
         "trace_ref": trace_ref,
         "camera": camera,
@@ -1262,7 +1249,11 @@ def _render_operation_child(home: str, spec_path: str) -> None:
     op_dir = home / "renders" / op_id
     import mujoco
 
-    model = mujoco.MjModel.from_xml_path(spec["model_path"])
+    from rosclaw.sim.api import _restore_model
+
+    model, digest = _restore_model(spec["model_ref"], home)
+    if digest != spec["model_digest"]:
+        raise ValueError("CROSS_MODEL_REF: render model changed")
     data = mujoco.MjData(model)
     renderer = mujoco.Renderer(model, height=spec["height"], width=spec["width"])
     cam = mujoco.MjvCamera()

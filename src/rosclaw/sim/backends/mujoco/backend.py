@@ -22,7 +22,6 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
-import posixpath
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -36,6 +35,8 @@ from rosclaw.sim.backends.mujoco import interact as interact_mod
 from rosclaw.sim.backends.mujoco import observe as observe_mod
 from rosclaw.sim.backends.mujoco import rollout as rollout_mod
 from rosclaw.sim.backends.mujoco import state, state_v2
+from rosclaw.sim.backends.mujoco.assets import capture_model, model_digest
+from rosclaw.sim.backends.mujoco.assets import spec_from_assets as _spec_from_xml_assets
 from rosclaw.sim.backends.mujoco.inspect import inspect_model_full
 from rosclaw.sim.backends.mujoco.patch import apply_patches
 from rosclaw.sim.backends.mujoco.rollout import DEFAULT_BUDGETS
@@ -54,7 +55,7 @@ from rosclaw.sim.contracts import (
 from rosclaw.sim.experiment import compare as compare_mod
 from rosclaw.sim.experiment.metrics import MetricCollector
 from rosclaw.sim.experiment.predicates import evaluate_predicates
-from rosclaw.sim.model_inspect import inspect_mjcf
+from rosclaw.sim.model_inspect import describe_compiled_model
 from rosclaw.sim.resolve import resolve_mjcf_source, source_kind_for
 from rosclaw.sim.store import SimStore
 
@@ -81,22 +82,12 @@ class MujocoBackend:
 
     def load_model(self, asset_ref: str) -> ModelReference:
         """加载 task-local / e-URDF zoo MJCF：编译冒烟 + 资产捕获 + 落盘。"""
-        import mujoco  # noqa: F401
-
         path = resolve_mjcf_source(asset_ref, task_root=self._task_root)
-        xml_bytes = path.read_bytes()
-        try:
-            body_description = inspect_mjcf(path).to_dict()
-        except ValueError as exc:
-            raise ValueError(f"MODEL_COMPILE_FAILED: {exc}") from exc
+        xml, assets = capture_model(path)
         ref = self.load_model_xml(
-            xml_bytes.decode("utf-8"),
-            source={
-                "kind": source_kind_for(path, task_root=self._task_root),
-                "ref": str(asset_ref),
-            },
-            assets=self._assets_from_file(path),
-            body_description=body_description,
+            xml,
+            source={"kind": source_kind_for(path, task_root=self._task_root), "ref": str(asset_ref)},
+            assets=assets,
         )
         return ref.model_copy(
             update={"runtime_capabilities": self.capabilities().to_canonical_dict()}
@@ -109,13 +100,16 @@ class MujocoBackend:
         source: dict[str, Any],
         assets: dict[str, bytes] | None = None,
         extra_manifest: dict[str, Any] | None = None,
-        body_description: dict[str, Any] | None = None,
     ) -> ModelReference:
         """从 XML 文本装载模型（WorldSpec 编译产物 / patch 之外的生成源）。"""
         import mujoco  # noqa: F401 —— backend_version 需要
 
         spec = _spec_from_xml_assets(xml_text, assets or {})
-        warnings = self._compile_with_warnings(spec)
+        model, warnings = self._compile_smoke(spec)
+        digest = model_digest(xml_text, assets or {})
+        if extra_manifest and extra_manifest.keys() - {"worldspec"}:
+            raise ValueError("MODEL_COMPILE_FAILED: unsupported manifest override")
+        body_description = describe_compiled_model(model, digest).to_dict()
 
         asset_refs: dict[str, str] = {}
         for key, data in (assets or {}).items():
@@ -139,22 +133,19 @@ class MujocoBackend:
             backend_version=str(mujoco.__version__),
             created_at=self._created_at(ref),
             model_ref=ref,
-            model_digest=self._model_digest(manifest),
+            model_digest=digest,
             source=source,
             compiled=True,
             body_description=body_description or {},
             compile_warnings=warnings,
         )
 
-    def _assets_from_file(self, path: Path) -> dict[str, bytes]:
-        """从磁盘 MJCF 捕获 file 引用资产（containment 校验）。"""
-        import mujoco
-
-        try:
-            spec = mujoco.MjSpec.from_file(str(path))
-        except Exception as exc:
-            raise ValueError(f"MODEL_COMPILE_FAILED: {exc}") from exc
-        return self._capture_assets(spec, path.parent)
+    def restore_model(self, model_ref: str) -> tuple[Any, str]:
+        """Recompile the immutable model and return its full physical digest."""
+        manifest = self._manifest(model_ref)
+        xml, assets = manifest["mjcf_xml"], self._load_assets(manifest)
+        model, _ = self._compile_smoke(_spec_from_xml_assets(xml, assets))
+        return model, model_digest(xml, assets)
 
     def inspect_model(self, model_ref: str) -> ModelInspection:
         """编译 + §12.2 全量检查（summary 仅供理解，结构化字段权威）。"""
@@ -1456,14 +1447,17 @@ class MujocoBackend:
             raise ValueError(f"MODEL_NOT_FOUND: menagerie 无此模型 {model_name!r}") from exc
 
         entry_name = entry or robot.default_model
+        if entry_name not in {entry.name for entry in robot.entry_points}:
+            raise ValueError(f"MODEL_NOT_FOUND: unknown entry point {entry_name!r}")
         xml_path = robot.path() / f"{entry_name}.xml"
         if not xml_path.is_file():
             raise ValueError(
                 f"MODEL_NOT_FOUND: {model_name!r} 无 entry point {entry_name!r}"
                 f"（可用 {[e.name for e in robot.entry_points]}）"
             )
+        xml, assets = capture_model(xml_path)
         ref = self.load_model_xml(
-            xml_path.read_text(encoding="utf-8"),
+            xml,
             source={
                 "kind": "menagerie",
                 "provider": "menagerie",
@@ -1474,7 +1468,7 @@ class MujocoBackend:
                 "license": str(robot.license),
                 "entry_point": entry_name,
             },
-            assets=self._assets_from_file(xml_path),
+            assets=assets,
         )
         return ref.model_copy(
             update={"runtime_capabilities": self.capabilities().to_canonical_dict()}
@@ -1751,41 +1745,8 @@ class MujocoBackend:
                     hook(None)
         return model, warnings
 
-    def _capture_assets(self, spec, base_dir: Path) -> dict[str, bytes]:  # noqa: ANN001
-        """捕获 file 引用的 mesh/texture 资产字节（containment 校验）。"""
-        assets: dict[str, bytes] = {}
-        for dirname, elements in (
-            (getattr(spec, "meshdir", "") or "", getattr(spec, "meshes", [])),
-            (getattr(spec, "texturedir", "") or "", getattr(spec, "textures", [])),
-        ):
-            for element in elements:
-                filename = getattr(element, "file", "") or ""
-                if not filename:
-                    continue
-                key = posixpath.join(dirname, filename) if dirname else filename
-                source = (base_dir / key).resolve()
-                if base_dir.resolve() not in source.parents and source != base_dir.resolve():
-                    raise ValueError(f"MODEL_PATH_ESCAPE: asset {key!r} escapes model directory")
-                if not source.is_file():
-                    raise ValueError(f"MODEL_NOT_FOUND: asset {key!r}")
-                assets[key] = source.read_bytes()
-        return assets
-
     def _model_digest(self, manifest: dict[str, Any]) -> str:
-        """真正的物理模型身份（PR-MH9，0915 文档 §四）：
-        canonical MJCF + 全部资产 blob digest（排序确定性）。
-
-        相同 XML、不同 mesh 字节 → 不同 model_digest → state/trace/
-        replay 绑定全部 fail closed（CROSS_MODEL_REF）。
-        """
-        payload = {
-            "xml": hashlib.sha256(manifest["mjcf_xml"].encode("utf-8")).hexdigest(),
-            "assets": sorted(
-                [name, hashlib.sha256(blob).hexdigest()]
-                for name, blob in self._load_assets(manifest).items()
-            ),
-        }
-        return "sha256:" + hashlib.sha256(canonical_json(payload).encode("utf-8")).hexdigest()
+        return model_digest(manifest["mjcf_xml"], self._load_assets(manifest))
 
     def _created_at(self, ref: str) -> str:
         """不可变 manifest 的落盘 mtime = 首次创建时间（幂等稳定）。"""
@@ -1900,24 +1861,6 @@ frames[0].save(
     append_images=frames[1:], duration=80, loop=0,
 )
 """
-
-
-def _spec_from_xml_assets(xml_text: str, assets: dict[str, bytes]):  # noqa: ANN202
-    """MjSpec 从 XML+资产构建（MH10b 实证结论）。
-
-    3.13.0 绑定实证：`MjSpec.from_file/from_string(vfs=)` 对 meshdir
-    资产**不解析 VFS**（Error opening file）；VFS 仅在
-    `MjModel.from_xml_path(name, vfs=)` 完整工作，`.mjz` 便携工件经
-    `spec.assets` 填充 + `to_zip/from_zip` 往返自包含。因此 MjSpec
-    资产面继续使用 `assets=`（3.13 实测零弃用警告），MjVfs 绑定
-    支持后随版本迁移（ADR-0014 MH10b 段）。
-    """
-    import mujoco
-
-    try:
-        return mujoco.MjSpec.from_string(xml_text, assets=assets or None)
-    except Exception as exc:
-        raise ValueError(f"MODEL_COMPILE_FAILED: {exc}") from exc
 
 
 _CAMERA_WORKER_CODE = r"""

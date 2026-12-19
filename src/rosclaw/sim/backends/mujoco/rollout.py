@@ -43,6 +43,7 @@ def resolve_steps(
     if duration_s is not None:
         if (
             not isinstance(duration_s, (int, float))
+            or isinstance(duration_s, bool)
             or not np.isfinite(duration_s)
             or duration_s <= 0
         ):
@@ -64,6 +65,8 @@ def validate_controller(
     """
     if not isinstance(controller, dict):
         raise ValueError(f"CONTROLLER_INVALID: controller must be a mapping, got {controller!r}")
+    if len(controller.keys() & {"hold", "ctrl_series", "position_targets", "setpoints"}) > 1:
+        raise ValueError("CONTROLLER_INVALID: conflicting control modes")
     if controller.get("hold") is True:
         return {"kind": "hold"}
     series = controller.get("ctrl_series")
@@ -184,7 +187,12 @@ def run_rollout(
         elif plan["kind"] == "hold":
             for i, v in enumerate(hold_ctrl):
                 data.ctrl[i] = v
+        previous_time = data.time
         mujoco.mj_step(model, data)
+        # MuJoCo may reset divergent state or replace a bad command with zeros.
+        # A finite return value alone cannot establish that the step ran.
+        if data.time <= previous_time or np.any(data.warning.number):
+            raise ValueError(f"SIM_DIVERGED: MuJoCo warning or clock reset at step {step + 1}")
         if not (np.isfinite(data.qpos).all() and np.isfinite(data.qvel).all()):
             raise ValueError(f"SIM_DIVERGED: non-finite state at step {step + 1}")
         if visit is not None:

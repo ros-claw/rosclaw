@@ -26,61 +26,73 @@ from __future__ import annotations
 import hashlib
 import json
 import shutil
-import time
 from pathlib import Path
 from typing import Any
 
-from rosclaw.sim.model_inspect import inspect_mjcf
+from rosclaw.sim.backends.mujoco import rollout
+from rosclaw.sim.backends.mujoco.backend import MujocoBackend
+from rosclaw.sim.refs import classify
+from rosclaw.sim.store import SimStore
 
 
 def load_model(
-    asset_ref: str | Path, *, task_root: Path | str,
+    asset_ref: str | Path,
+    *,
+    task_root: Path | str,
 ) -> tuple[str, dict[str, Any]]:
-    """加载模型（asset_ref 为 zoo 内名称或 task_root 内 MJCF 路径）。
-
-    返回 (model_ref, body_description)。task-local 文件复制进
-    task_root/models/（引用可跨进程解析；不执行外部插件）。
-    """
-    task_root = Path(task_root)
-    path = Path(asset_ref)
-    if not path.is_absolute():
-        # zoo 内资产名（e-urdf-zoo/<name>/robot.mjcf.xml）或任务相对路径。
-        from rosclaw.sim.resolve import simulation_zoo_path
-
-        zoo_candidate = simulation_zoo_path() / str(asset_ref) / "robot.mjcf.xml"
-        task_candidate = task_root / str(asset_ref)
-        if zoo_candidate.exists():
-            path = zoo_candidate
-        elif task_candidate.exists():
-            path = task_candidate
-        else:
-            raise ValueError(
-                f"MODEL_NOT_FOUND: {asset_ref!r}（已查 zoo 与 task_root）"
-            )
-    if not path.exists():
-        raise ValueError(f"MODEL_NOT_FOUND: {path}")
-    info = inspect_mjcf(path)
-    models_dir = task_root / "models"
-    models_dir.mkdir(parents=True, exist_ok=True)
-    staged = models_dir / path.name
-    if path.resolve() != staged.resolve():
-        shutil.copy2(path, staged)
-    digest_short = info.model_digest.removeprefix("sha256:")[:16]
-    model_ref = f"model_{digest_short}"
-    (models_dir / f"{model_ref}.json").write_text(json.dumps({
-        "model_ref": model_ref,
-        "path": str(staged),
-        "source_path": str(path),
-        **info.to_dict(),
-    }, ensure_ascii=False, indent=1), encoding="utf-8")
-    return model_ref, info.to_dict()
+    """Load once into the same immutable store used by the simulation backend."""
+    ref = MujocoBackend(task_root).load_model(str(asset_ref))
+    return ref.model_ref, ref.body_description
 
 
-def _load_model_record(model_ref: str, task_root: Path) -> dict[str, Any]:
-    record_path = task_root / "models" / f"{model_ref}.json"
-    if not record_path.exists():
-        raise ValueError(f"REF_NOT_FOUND: model {model_ref!r} 不在 task_root")
-    return json.loads(record_path.read_text(encoding="utf-8"))
+def _restore_model(model_ref: str, task_root: Path) -> tuple[Any, str]:
+    """Read historical single-file records, or restore a captured bundle."""
+    if model_ref.startswith("simmdl_"):
+        return MujocoBackend(task_root).restore_model(model_ref)
+    if classify(model_ref) != "legacy" or not model_ref.startswith("model_"):
+        raise ValueError("REF_INVALID: expected a model reference")
+    from rosclaw.sim.backends.mujoco.assets import capture_model, spec_from_assets
+    from rosclaw.sim.resolve import resolve_mjcf_source
+
+    record = _load_state_record(model_ref, task_root)
+    path = resolve_mjcf_source(record["path"], task_root=task_root)
+    xml, assets = capture_model(path)
+    digest = "sha256:" + hashlib.sha256(xml.encode()).hexdigest()
+    if assets or digest != record["model_digest"] or model_ref != "model_" + digest[7:23]:
+        raise ValueError("STORE_DIGEST_MISMATCH: import the model with all its dependencies")
+    return spec_from_assets(xml, assets).compile(), digest
+
+
+def _start(model_ref: str, task_root: Path, state_ref: str | None) -> tuple[Any, Any, str]:
+    import mujoco
+
+    if state_ref and state_ref.startswith("simsta_"):
+        backend = MujocoBackend(task_root)
+        snapshot = backend.store.get(state_ref)
+        if not isinstance(snapshot, dict):
+            raise ValueError("STATE_INCOMPLETE: expected a simulation snapshot")
+        model, data = backend.restore_state_v2(model_ref, state_ref)
+        return model, data, snapshot["model_digest"]
+    model, digest = _restore_model(model_ref, task_root)
+    data = mujoco.MjData(model)
+    if state_ref:
+        from rosclaw.sim.backends.mujoco import state
+
+        values = _load_state_record(state_ref, task_root)
+        if not all(k in values for k in ("model_digest", "time", *state.STATE_ARRAY_KEYS)):
+            raise ValueError("STATE_INCOMPLETE: restore a full simulation snapshot")
+        if values["model_digest"] != digest or values.get("model_ref", model_ref) != model_ref:
+            raise ValueError("CROSS_MODEL_REF: state belongs to a different model")
+        state.apply_state(model, data, values)
+    return model, data, digest
+
+
+def _records(root: Path) -> Path:
+    path = root / "models"
+    if path.is_symlink():
+        raise ValueError("STORE_PATH_ESCAPE: invalid record directory")
+    path.mkdir(parents=True, exist_ok=True)
+    return path
 
 
 def observe(
@@ -99,17 +111,10 @@ def observe(
     import mujoco
 
     task_root = Path(task_root)
-    record = _load_model_record(model_ref, task_root)
-    model = mujoco.MjModel.from_xml_path(record["path"])
-    data = mujoco.MjData(model)
-    if initial_state_ref:
-        state = _load_state_record(initial_state_ref, task_root)
-        _restore_initial_state(
-            model, data, state, model_digest=str(record["model_digest"]),
-        )
+    model, data, digest = _start(model_ref, task_root, initial_state_ref)
     mujoco.mj_forward(model, data)
 
-    out: dict[str, Any] = {"model_ref": model_ref, "time": float(data.time)}
+    out: dict[str, Any] = {"model_ref": model_ref, "model_digest": digest, "time": float(data.time)}
     if "joint_positions" in channels:
         out["joint_positions"] = [round(float(v), 8) for v in data.qpos]
     if "joint_velocities" in channels:
@@ -133,59 +138,24 @@ def observe(
                 "position": [round(float(v), 8) for v in data.site_xpos[site_id]],
                 "quaternion_xyzw": _mat_to_quat_xyzw(mat),
             }
-    obs_id = "obs_" + hashlib.sha256(
-        json.dumps(out, sort_keys=True).encode()
-    ).hexdigest()[:16]
-    (task_root / "models" / f"{obs_id}.json").write_text(
-        json.dumps(out, ensure_ascii=False, indent=1), encoding="utf-8",
-    )
+    obs_id = "obs_" + hashlib.sha256(json.dumps(out, sort_keys=True).encode()).hexdigest()[:16]
+    _write_record(obs_id, task_root, out)
     return obs_id
 
 
 def _load_state_record(state_ref: str, task_root: Path) -> dict[str, Any]:
-    path = task_root / "models" / f"{state_ref}.json"
-    if not path.exists():
+    if classify(state_ref) != "legacy":
+        raise ValueError("REF_INVALID: expected a local record")
+    path = _records(task_root) / f"{state_ref}.json"
+    if path.is_symlink() or not path.is_file():
         raise ValueError(f"REF_NOT_FOUND: state {state_ref!r}")
-    return json.loads(path.read_text(encoding="utf-8"))
+    return json.loads(path.read_bytes())
 
 
-def _restore_initial_state(
-    model: Any,
-    data: Any,
-    state: dict[str, Any],
-    *,
-    model_digest: str = "",
-) -> None:
-    """W03 §7.2 续仿真检查点：完整状态恢复 + 模型一致性校验。
-
-    - 状态记录声明 model_digest 且与目标模型不符 → CROSS_MODEL_REF；
-    - qpos/qvel 维度不符 → STATE_DIMENSION（绝不截断或补零）。
-    """
-    import numpy as np
-
-    declared_digest = str(state.get("model_digest", ""))
-    if declared_digest and model_digest and declared_digest != model_digest:
-        raise ValueError(
-            f"CROSS_MODEL_REF: 状态记录模型 {declared_digest[:24]}… "
-            f"!= 目标模型 {model_digest[:24]}…"
-        )
-    qpos = state.get("qpos")
-    if not isinstance(qpos, list) or len(qpos) != int(model.nq):
-        raise ValueError(
-            f"STATE_DIMENSION: 状态 qpos 长度 "
-            f"{len(qpos) if isinstance(qpos, list) else '缺失'} != "
-            f"nq={int(model.nq)}（不截断、不补零）"
-        )
-    data.qpos[:] = np.array(qpos, dtype=float)
-    qvel = state.get("qvel")
-    if qvel is not None:
-        if not isinstance(qvel, list) or len(qvel) != int(model.nv):
-            raise ValueError(
-                f"STATE_DIMENSION: 状态 qvel 长度 "
-                f"{len(qvel) if isinstance(qvel, list) else '非数组'} != "
-                f"nv={int(model.nv)}"
-            )
-        data.qvel[:] = np.array(qvel, dtype=float)
+def _write_record(ref: str, task_root: Path, record: dict[str, Any]) -> None:
+    path = _records(task_root) / f"{ref}.json"
+    encoded = json.dumps(record, ensure_ascii=False, allow_nan=False).encode()
+    SimStore._publish(path, encoded)
 
 
 def submit_simulation(
@@ -204,69 +174,62 @@ def submit_simulation(
     不得写权威 metrics——输出标 agent-generated experiment。
     返回 operation_ref（trace 记录可经 read_trace/render 消费）。
     """
-    import mujoco
-    import numpy as np
-
     task_root = Path(task_root)
-    record = _load_model_record(model_ref, task_root)
-    model = mujoco.MjModel.from_xml_path(record["path"])
-    data = mujoco.MjData(model)
-    if initial_state_ref:
-        state = _load_state_record(initial_state_ref, task_root)
-        _restore_initial_state(
-            model, data, state, model_digest=str(record["model_digest"]),
-        )
-
-    ctrl_series = controller_or_trajectory.get("ctrl_series")
-    if ctrl_series is None and not controller_or_trajectory.get("hold"):
-        raise ValueError(
-            "CONTROLLER_INVALID: 需要 ctrl_series 或 hold（动态控制器"
-            "进程是受限能力，见规格 §6.4）"
-        )
-    if ctrl_series:
-        for step_ctrl in ctrl_series:
-            if len(step_ctrl) != int(model.nu):
-                raise ValueError(
-                    f"CTRL_DIMENSION: 控制向量长度 {len(step_ctrl)} != "
-                    f"nu={int(model.nu)}"
-                )
-    steps = max(1, int(round(float(duration) / float(model.opt.timestep))))
-    states: list[dict[str, Any]] = []
-    started = time.monotonic()
-    for step in range(steps):
-        if ctrl_series:
-            data.ctrl[:] = np.array(
-                ctrl_series[min(step, len(ctrl_series) - 1)], dtype=float,
-            )
-        mujoco.mj_step(model, data)
-        states.append({
-            "t": round(float(data.time), 6),
-            "qpos": [round(float(v), 8) for v in data.qpos],
-            "qvel": [round(float(v), 8) for v in data.qvel],
-            "ctrl": [round(float(v), 8) for v in data.ctrl],
-        })
-    digest = hashlib.sha256(
-        json.dumps(states, sort_keys=True).encode()
-    ).hexdigest()[:16]
-    op_id = f"op_{digest}"
+    model, data, digest = _start(model_ref, task_root, initial_state_ref)
+    command = controller_or_trajectory
+    if not isinstance(command, dict) or set(command) not in ({"ctrl_series"}, {"hold"}):
+        raise ValueError("CONTROLLER_INVALID: expected exactly one series or hold")
+    plan = rollout.validate_controller(command, model.nu)
+    steps = rollout.resolve_steps(
+        command, steps=None, duration_s=duration, timestep=model.opt.timestep
+    )
+    # The small experiment API historically records every post-step state.
+    # Keep the full resolution, refusing oversized runs before allocation.
+    max_bytes = rollout.DEFAULT_BUDGETS["max_trace_bytes"]
+    if steps * (96 + 28 * (model.nq + model.nv + model.nu)) > max_bytes:
+        raise ValueError("SIM_BUDGET_EXCEEDED: use a sampled backend rollout")
+    states, _ = rollout.run_rollout(
+        model,
+        data,
+        plan=plan,
+        steps=steps,
+        budgets={"max_record_points": steps},
+    )
+    del states[0]
     payload = {
-        "operation_id": op_id,
         "kind": "agent_generated_experiment",
         "model_ref": model_ref,
-        "model_digest": record["model_digest"],
+        "model_digest": digest,
         "duration_s": float(duration),
         "timestep_s": float(model.opt.timestep),
         "steps": steps,
-        "wall_ms": round((time.monotonic() - started) * 1000, 1),
-        "states_digest": "sha256:" + hashlib.sha256(
-            json.dumps(states, sort_keys=True).encode()
-        ).hexdigest(),
+        "states_digest": rollout.states_digest(states),
         "states": states,
     }
-    (task_root / "models" / f"{op_id}.json").write_text(
-        json.dumps(payload, ensure_ascii=False), encoding="utf-8",
-    )
+    op_id = _operation_id(payload)
+    _write_record(op_id, task_root, {"operation_id": op_id, **payload})
     return op_id
+
+
+def _operation_id(payload: dict[str, Any]) -> str:
+    identity = {k: v for k, v in payload.items() if k not in {"operation_id", "states"}}
+    return "op_" + hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()[:16]
+
+
+def _read_operation(ref: str, root: Path) -> dict[str, Any]:
+    record = _load_state_record(ref, root)
+    states = record.get("states")
+    if not isinstance(states, list) or record.get("operation_id") != ref:
+        raise ValueError("REF_INVALID: expected a simulation trace")
+    if str(record.get("model_ref")).startswith("model_"):
+        # Historical traces used only the (legacy JSON) states digest.
+        sha = hashlib.sha256(json.dumps(states, sort_keys=True).encode()).hexdigest()
+        digest, expected = "sha256:" + sha, "op_" + sha[:16]
+    else:
+        digest, expected = rollout.states_digest(states), _operation_id(record)
+    if record.get("states_digest") != digest or expected != ref:
+        raise ValueError("STORE_DIGEST_MISMATCH: simulation trace or model identity changed")
+    return record
 
 
 def read_trace(
@@ -279,19 +242,21 @@ def read_trace(
 ) -> dict[str, Any]:
     """读取仿真记录（有界——默认 decimate 到 max_points）。"""
     task_root = Path(task_root)
-    payload = _load_state_record(trace_ref, task_root)
+    payload = _read_operation(trace_ref, task_root)
     states = payload.get("states") or []
+    if type(max_points) is not int or max_points < 1:
+        raise ValueError("max_points must be a positive integer")
     if interval:
-        states = [s for s in states if s["t"] % max(float(interval), 1e-9)
-                  < float(payload.get("timestep_s", 0.002))]
+        states = [
+            s
+            for s in states
+            if s["t"] % max(float(interval), 1e-9) < float(payload.get("timestep_s", 0.002))
+        ]
     if len(states) > max_points:
         step = len(states) / max_points
         states = [states[round(i * step)] for i in range(max_points)]
     if fields:
-        states = [
-            {k: v for k, v in s.items() if k == "t" or k in fields}
-            for s in states
-        ]
+        states = [{k: v for k, v in s.items() if k == "t" or k in fields} for s in states]
     return {
         "operation_id": payload.get("operation_id", trace_ref),
         "model_ref": payload.get("model_ref", ""),
@@ -310,14 +275,16 @@ def render(
     """渲染仿真记录（operation 目录独立——同 trace 不同视角/格式
     互不覆盖）。返回 render operation_ref。"""
     task_root = Path(task_root)
-    payload = _load_state_record(trace_ref, task_root)
+    payload = _read_operation(trace_ref, task_root)
     states = payload.get("states") or []
     if not states:
         raise ValueError(f"RENDER_INPUT_MISSING: {trace_ref} 无 states")
     from rosclaw.sim.render import render_operation
 
     return render_operation(
-        task_root, trace_ref, states,
+        task_root,
+        trace_ref,
+        states,
         model_digest=str(payload.get("model_digest", "")),
         camera=str(render_spec.get("camera", "follow")),
         outputs=list(render_spec.get("outputs") or ["gif"]),
@@ -327,12 +294,20 @@ def render(
 
 
 def export(
-    artifact_ref: str, destination: Path | str, *, task_root: Path | str,
+    artifact_ref: str,
+    destination: Path | str,
+    *,
+    task_root: Path | str,
 ) -> Path:
     """导出产物到指定路径（目标存在不静默覆盖）。"""
     task_root = Path(task_root)
     destination = Path(destination)
-    source = task_root / "renders" / artifact_ref
+    if Path(artifact_ref).name != artifact_ref or artifact_ref in ("", ".", ".."):
+        raise ValueError("REF_INVALID: expected an artifact reference")
+    if classify(artifact_ref) == "sim":
+        source = SimStore(task_root).resolve(artifact_ref)
+    else:
+        source = task_root / "renders" / artifact_ref
     if not source.exists():
         source = task_root / "models" / f"{artifact_ref}.json"
     if not source.exists():
@@ -340,11 +315,17 @@ def export(
     if destination.exists():
         raise ValueError(f"EXPORT_TARGET_EXISTS: {destination}（不静默覆盖）")
     destination.parent.mkdir(parents=True, exist_ok=True)
+    if source.is_symlink() or not source.resolve().is_relative_to(task_root.resolve()):
+        raise ValueError("STORE_PATH_ESCAPE: invalid artifact")
     shutil.copy2(source, destination)
     return destination
 
 
 __all__ = [
-    "load_model", "observe", "submit_simulation",
-    "read_trace", "render", "export",
+    "load_model",
+    "observe",
+    "submit_simulation",
+    "read_trace",
+    "render",
+    "export",
 ]

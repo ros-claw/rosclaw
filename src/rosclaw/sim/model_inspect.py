@@ -13,7 +13,6 @@ actuated joint 才为 True，否则恒 False）。
 
 from __future__ import annotations
 
-import hashlib
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -54,16 +53,19 @@ _JOINT_TYPES = {0: "free", 1: "ball", 2: "slide", 3: "hinge"}
 
 def inspect_mjcf(path: Path | str) -> ModelInspection:
     """加载 MJCF 并推出身体档案。加载失败给结构化错误。"""
-    import mujoco
+    from rosclaw.sim.backends.mujoco.assets import capture_model, model_digest, spec_from_assets
 
-    path = Path(path)
-    if not path.exists():
-        raise ValueError(f"MODEL_NOT_FOUND: {path}")
+    xml, assets = capture_model(Path(path))
     try:
-        model = mujoco.MjModel.from_xml_path(str(path))
+        model = spec_from_assets(xml, assets).compile()
     except Exception as exc:
         raise ValueError(f"MODEL_LOAD_ERROR: {path}: {exc}") from exc
-    digest = "sha256:" + hashlib.sha256(path.read_bytes()).hexdigest()
+    return describe_compiled_model(model, model_digest(xml, assets))
+
+
+def describe_compiled_model(model: Any, digest: str) -> ModelInspection:
+    """Derive the body from the same bytes that generated the model identity."""
+    import mujoco
 
     joints: list[dict[str, Any]] = []
     for i in range(model.njnt):
