@@ -6,7 +6,7 @@ import math
 import threading
 import time
 from dataclasses import FrozenInstanceError
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -104,6 +104,9 @@ class Witness:
         return dict(row)
 
     def mark(self):
+        return len(self.samples)
+
+    def cursor(self):
         return len(self.samples)
 
     def since(self, offset):
@@ -426,6 +429,35 @@ def test_stop_service_ack_without_measured_stop_cannot_complete(tmp_path):
     assert "stop" in result.errors[0]["message"]
 
 
+@pytest.mark.parametrize("fault", ["jump", "drift", "spin", "future", "nonmonotonic", "hidden"])
+def test_stop_requires_continuous_pose_and_clock_evidence(tmp_path, monkeypatch, fault):
+    executor, _, witness, _, _ = make_executor(tmp_path)
+    original = witness.fresh
+    requested = datetime.now(UTC)
+
+    def skewed():
+        row = original()
+        index = len(witness.samples)
+        if fault == "drift":
+            row["x"] += index * 0.004
+        elif fault == "spin":
+            row["yaw"] += index * 0.02
+        elif fault == "jump":
+            row["time_sec"] += index
+        elif fault == "nonmonotonic":
+            row["captured_at"] = requested.isoformat()
+        elif fault == "future":
+            row["captured_at"] = (datetime.now(UTC) + timedelta(days=1)).isoformat()
+        elif fault == "hidden":
+            witness.samples[-1]["lease_enabled"] = True
+            return original()
+        witness.samples[-1] = row
+        return row
+
+    monkeypatch.setattr(witness, "fresh", skewed)
+    assert executor._observe_navigation_stop(requested) is False
+
+
 @pytest.mark.parametrize(
     "terminal, sent, observation, expected",
     [
@@ -509,6 +541,55 @@ def test_cancel_after_terminal_callback_does_not_rewrite_success(tmp_path):
         worker.join(5)
     assert results[0].final_state is ActionState.COMPLETED
     assert not client.cancelled
+
+
+def test_stop_journey_measures_from_witness_not_cancel_ack(monkeypatch):
+    monkeypatch.syspath_prepend(
+        str(Path(__file__).resolve().parents[3] / "integrations/ros_probe/acceptance")
+    )
+    from navigation_run import stop_measurement
+
+    binding = SimulationNavigationBinding.from_body(compiled_body())
+    base = Witness(binding).fresh()
+    start = datetime.now(UTC)
+    samples = [
+        {
+            **base, "x": min(i, 2) * 0.005, "time_sec": 10 + i * 0.05,
+            "linear_speed_mps": 0.1 if i < 3 else 0,
+            "lease_enabled": i < 2,
+            "captured_at": (start + timedelta(seconds=i * 0.05)).isoformat(),
+        }
+        for i in range(20)
+    ]
+    trigger = {
+        "motion": samples[1],
+        "requested_at": (start + timedelta(seconds=0.06)).isoformat(),
+        "response_time_sec": 0.001,
+        "case": "cancel",
+        "action_id": "golden-navigation",
+    }
+    result = stop_measurement(binding, trigger, samples)
+    assert result["action_id"] == "golden-navigation"
+    assert result["body_snapshot_hash"] == binding.body_snapshot_hash
+    assert result["evidence_domain"] == "SIMULATION"
+    assert result["response_time_sec"] == 0.001
+    assert result["request_to_observed_stop_sec"] == pytest.approx(0.09)
+    assert result["trigger_to_observed_stop_path_m"] == pytest.approx(0.005)
+    assert result["steady_samples"] == 17
+    with pytest.raises(ValueError):
+        stop_measurement(binding, trigger, samples[:6])
+    with pytest.raises(ValueError):
+        stop_measurement(binding, trigger, samples[2:])
+    with pytest.raises(ValueError):
+        stop_measurement(binding, {**trigger, "requested_at": start.isoformat()}, samples)
+    for fault in (
+        {"lease_enabled": True}, {"time_sec": 0}, {"captured_at": start.isoformat()},
+        {"body_id": "another"}, {"observation_complete": False},
+        {"collision_count": 1}, {"x": 0.5}, {"angular_speed_rps": 0.2},
+    ):
+        bad = [*samples[:14], {**samples[14], **fault}, *samples[15:]]
+        with pytest.raises(ValueError):
+            stop_measurement(binding, trigger, bad)
 
 
 def test_stop_journey_rejects_ack_only_wrong_goal_and_foreign_receipt(monkeypatch):

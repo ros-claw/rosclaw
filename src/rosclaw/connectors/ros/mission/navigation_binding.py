@@ -3,6 +3,7 @@
 import math
 import re
 from dataclasses import dataclass
+from datetime import datetime
 
 from rosclaw.body.schema import EffectiveBody
 
@@ -142,3 +143,20 @@ class SimulationNavigationBinding:
             and abs(sample["linear_speed_mps"]) <= self.stop_speed_mps
             and abs(sample["angular_speed_rps"]) <= self.stop_yaw_rate_rps
         )
+
+    def validate_stop_interval(self, previous, sample):
+        """Check the movement between consecutive Gazebo pose observations."""
+        elapsed = sample["time_sec"] - previous["time_sec"]
+        captured = datetime.fromisoformat(sample["captured_at"])
+        prior = datetime.fromisoformat(previous["captured_at"])
+        if not 0 < elapsed <= 0.3 or not 0 < (captured - prior).total_seconds() <= 0.3:
+            raise ValueError("discontinuous navigation stop observations")
+        distance = math.hypot(sample["x"] - previous["x"], sample["y"] - previous["y"])
+        angle = abs(math.remainder(sample["yaw"] - previous["yaw"], 2 * math.pi))
+        if distance > self.max_speed_mps * elapsed + 1e-9 or angle > self.max_yaw_rate_rps * elapsed + 1e-9:
+            raise ValueError("navigation stop observations exceed motion limits")
+        if self.stopped(previous) and self.stopped(sample) and (
+            distance > self.stop_speed_mps * elapsed + 1e-9
+            or angle > self.stop_yaw_rate_rps * elapsed + 1e-9
+        ):
+            raise ValueError("navigation poses contradict stationary velocity")

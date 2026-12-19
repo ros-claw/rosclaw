@@ -164,6 +164,11 @@ class SimulationWitness:
             self.action_fault = None
             return len(self.samples)
 
+    def cursor(self):
+        """Start observing a stop without clearing a latched action fault."""
+        with self.lock:
+            return len(self.samples)
+
     def since(self, offset):
         with self.lock:
             return [dict(x) for x in self.samples[offset:]]
@@ -1465,18 +1470,43 @@ class RosCoverageSimulationExecutor:
         return args
 
     def _observe_navigation_stop(self, requested_at):
-        deadline, stationary_since = time.monotonic() + 2, None
+        deadline = time.monotonic() + 2
+        cursor = self.witness.cursor()
+        previous = stationary_since = None
+        count = 0
+        revoked = False
+        binding = self.navigation_binding
         while time.monotonic() < deadline:
             try:
-                sample = self.witness.fresh()
-                captured = datetime.fromisoformat(sample["captured_at"])
-                if captured >= requested_at and self.navigation_binding.stopped(sample):
-                    if stationary_since is None:
-                        stationary_since = sample["time_sec"]
-                    elif sample["time_sec"] - stationary_since >= 0.1:
-                        return True
-                else:
-                    stationary_since = None
+                # Check the latched health, then consume every distinct sample.
+                # Looking only at latest can miss a brief re-enable between polls.
+                self.witness.fresh()
+                samples = self.witness.since(cursor)
+                cursor += len(samples)
+                for sample in samples:
+                    captured = datetime.fromisoformat(sample["captured_at"])
+                    if previous is None and captured < requested_at:
+                        continue
+                    stopped = binding.stopped(sample)
+                    if not 0 <= (datetime.now(UTC) - captured).total_seconds() <= 0.3:
+                        return False
+                    if revoked and sample["lease_enabled"]:
+                        return False
+                    revoked = not sample["lease_enabled"]
+                    if previous is not None:
+                        binding.validate_stop_interval(previous, sample)
+                    previous = sample
+                    if stopped:
+                        count += 1
+                        if stationary_since is None:
+                            stationary_since = sample["time_sec"]
+                    else:
+                        stationary_since, count = None, 0
+                if (
+                    count >= 3 and previous["time_sec"] - stationary_since >= 0.1
+                    and time.monotonic() <= deadline
+                ):
+                    return True
             except (RuntimeError, ValueError, KeyError, TypeError):
                 return False
             time.sleep(0.02)
