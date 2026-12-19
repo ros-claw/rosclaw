@@ -311,3 +311,32 @@ async def test_harness_mcp_tools_hide_process_identity_while_sdk_retains_socket_
             assert result["daemon_instance_id"] == original["daemon_instance_id"]
     finally:
         tool_session.reset(token)
+
+
+async def test_emergency_response_keeps_stop_evidence_and_private_socket_identity_separate(
+    daemon_client, tmp_path, monkeypatch
+):
+    import json
+
+    from rosclaw.mcp.tools import ToolSession, emergency_stop, tool_session
+
+    rpc, _, _, _ = daemon_client
+    original = rpc.emergency_stop("offline test", source="mcp.emergency_stop")
+    assert original["authenticated_peer"]["uid"] >= 0
+    assert original["daemon_peer"]["uid"] >= 0
+    monkeypatch.setenv("ROSCLAW_HOME", str(tmp_path))
+    monkeypatch.setattr(rpc, "emergency_stop", Mock(return_value=original))
+    client = RuntimeClient(
+        project_root=tmp_path, robot_id="rh56-test", runtime_profile={},
+        daemon_client=rpc, tool_profile="harness",
+    )
+    token = tool_session.set(ToolSession(client=client))
+    try:
+        result = json.loads(await emergency_stop(reason="offline test"))["data"]
+        assert result == {
+            k: v for k, v in original.items() if k not in {"daemon_peer", "authenticated_peer"}
+        }
+        assert "authenticated_peer" in original
+        assert result["physical_stop_observed"] is False
+    finally:
+        tool_session.reset(token)

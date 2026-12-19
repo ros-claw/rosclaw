@@ -197,8 +197,10 @@ def _tool_wrapper(name: str, coro_factory: Callable[..., Any]) -> ToolFunc:
         started = time.perf_counter()
         try:
             data = await coro_factory(*args, **kwargs)
-            if isinstance(data, dict) and "daemon_peer" in data:
-                data = {key: value for key, value in data.items() if key != "daemon_peer"}
+            if isinstance(data, dict):
+                # Peer credentials authenticate the local IPC exchange. Keep the
+                # original SDK result and nested receipt facts intact.
+                data = {k: v for k, v in data.items() if k not in {"daemon_peer", "authenticated_peer"}}
             envelope = make_response(
                 data, trace_id=trace_id, runtime_profile=tool_session.get().runtime_profile
             )
