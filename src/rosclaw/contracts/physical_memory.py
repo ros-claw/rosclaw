@@ -146,12 +146,19 @@ class EpisodeSearch(BaseModel):
 
     capability_id: Identifier | None = None
     fault_code: ReceiptFault | None = Field(
-        default=None, description="Exact public primary fault when recorded. Older facts may omit it."
+        default=None,
+        description="Exact public primary fault, independent of final_state. Older facts may omit it.",
     )
     final_state: (
         Literal["COMPLETED", "BLOCKED", "FAILED", "CANCELLED", "TIMED_OUT", "ORPHANED", "DEGRADED"]
         | None
-    ) = None
+    ) = Field(
+        default=None,
+        description=(
+            "Filter only when the user explicitly requires this terminal state. "
+            "Omit for a fault search across outcomes. To report a state, read it from the hit."
+        ),
+    )
     not_before: str | None = Field(default=None, description="Inclusive ISO time with UTC offset")
     before: str | None = Field(default=None, description="Exclusive ISO time with UTC offset")
     candidate_limit: int = Field(default=20, ge=1, le=100)

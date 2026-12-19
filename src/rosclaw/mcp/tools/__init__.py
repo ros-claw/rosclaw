@@ -280,9 +280,11 @@ async def query_memory(
 async def _query_physical_memory(query: SkipValidation[PhysicalMemoryQuery]) -> dict[str, Any]:
     """Find historical evidence with body_id, allowed_domains and a selector.
 
-    For unknown action IDs use episode_search.final_state, capability_id, fault_code
-    or a time range [not_before, before) with UTC offsets. Filters are exact.
-    Use only the criteria given. On ABSTAIN report no match. Never broaden the requested filters.
+    Pass query as an object. For unknown IDs use episode_search with the requested
+    capability_id, fault_code or time range [not_before, before) with UTC offsets.
+    Omit episode_search.final_state unless explicitly filtering by that state.
+    A fault can have several outcomes. Read final_state from the hit when reporting it.
+    All filters must match. On ABSTAIN report no match. Never broaden the requested filters.
     Read original errors via get_execution_receipt with the hit's get_execution_receipt
     arguments. Set include_powercontext=true with episode_search to verify the
     first returned episode's PowerContext artifact ID and revision in one call.
@@ -312,8 +314,16 @@ async def _query_physical_memory(query: SkipValidation[PhysicalMemoryQuery]) -> 
         request = PhysicalMemoryQuery.model_validate(query)
         result = await asyncio.to_thread(query_configured_physical_memory, request)
     except ValueError:
-        hint = "Provide a valid body, evidence domain, and selector."
-        if isinstance(query, dict) and query.get("include_powercontext") is True and (
+        hint = (
+            "Pass query as a JSON object containing body_id, allowed_domains and a selector. "
+            "Avoid string encoding. Keep the original filters."
+        )
+        if not isinstance(query, dict):
+            hint = (
+                "Pass query as a JSON object. Remove string encoding around the object. "
+                "Keep the same body, evidence domain and requested filters."
+            )
+        elif query.get("include_powercontext") is True and (
             query.get("episode_search") is not None or not query.get("action_id")
         ):
             hint = (

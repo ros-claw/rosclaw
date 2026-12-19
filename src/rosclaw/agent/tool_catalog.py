@@ -32,8 +32,9 @@ READINESS_GUIDE = (
     "report receipt.final_state and errors[].code. For a missing receipt use "
     "get_execution_receipt with run_reference set to that ID. Never resubmit to recover a result. "
     "REAL requests require request_guarded_action and operator approval.\n"
-    "For indexed action evidence use query_memory with episode_search.capability_id and "
-    "episode_search.final_state when specified. Cite hits[].evidence.evidence_id. "
+    "Call query_memory with a query object. Use episode_search.capability_id and fault_code "
+    "for a named fault. Omit episode_search.final_state unless the user explicitly filters "
+    "by that state. Cite hits[].evidence.evidence_id. "
     "On ABSTAIN or missing links report the gap without retrying with broader filters. "
     "For a named capture batch use query_memory with practice_id, the body_id, "
     'allowed_domains=["UNKNOWN"] and recording_streams={}. For image similarity, '

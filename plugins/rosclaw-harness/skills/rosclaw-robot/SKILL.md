@@ -40,10 +40,19 @@ SHADOW results, replace the example body ID with the one from the inventory.
 {"query":{"body_id":"example-body","allowed_domains":["SHADOW"],"episode_search":{},"top_k":3}}
 ```
 
-In `episode_search`, set `capability_id` and `final_state` when specified.
-Use `fault_code` for the requested primary fault. For example, a lost action
-lease maps to `ACTION_LEASE_EXPIRED`, while the execution deadline maps to
-`ACTION_DEADLINE_EXPIRED`. A timeout alone cannot distinguish these causes.
+Pass `query` as an object. To find a named primary fault, use `fault_code`.
+Omit `final_state` unless the user explicitly asks to filter by a specific
+outcome. To report the outcome, read it from the returned record. Guessing
+`FAILED` would miss blocked, timed-out or orphaned actions.
+
+For example, to look up a lost action lease across all outcomes, use
+
+```json
+{"query":{"body_id":"example-body","allowed_domains":["SHADOW"],"episode_search":{"fault_code":"ACTION_LEASE_EXPIRED"}}}
+```
+
+An expired execution deadline maps to `ACTION_DEADLINE_EXPIRED`.
+A timeout alone cannot distinguish these causes.
 Use `not_before` (inclusive) and `before` (exclusive) for dated requests,
 including UTC offsets. Preserve the requested body and execution domain.
 Older records may lack a public fault. Never infer an obstacle, map change

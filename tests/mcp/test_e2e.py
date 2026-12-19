@@ -21,14 +21,15 @@ from mcp.client.sse import sse_client
 from mcp.client.stdio import StdioServerParameters, stdio_client
 from mcp.client.streamable_http import streamable_http_client
 
+import rosclaw
 from rosclaw.agent.tool_catalog import P0_AGENT_MCP_TOOLS
 from rosclaw.body.service import BodyInstanceService
 from rosclaw.daemon.client import DaemonClient, DaemonUnavailableError
 from rosclaw.daemon.permits import action_intent_hash
 from rosclaw.kernel import ActionEnvelope, EvidenceLevel
 
-# Ensure the subprocess server imports the branch code, not an installed copy.
-_PROJECT_SRC = str(Path(__file__).resolve().parents[2] / "src")
+# The subprocess must exercise the same code as this test, including wheel runs.
+_PROJECT_SRC = str(Path(rosclaw.__file__).resolve().parents[1])
 
 
 def _server_env(rosclaw_home: Path) -> dict[str, str]:
@@ -176,6 +177,10 @@ async def test_harness_profile_advertises_only_robot_tools(tmp_path: Path) -> No
         assert "practice_id" in memory_hint and "practice_id" in selectors
         assert "SHADOW" in selectors["allowed_domains"]["items"]["enum"]
         assert schema["$defs"]["EpisodeSearch"]["properties"]["candidate_limit"]["maximum"] == 100
+        filters = schema["$defs"]["EpisodeSearch"]["properties"]
+        assert "only when" in filters["final_state"]["description"].lower()
+        assert "independent" in filters["fault_code"]["description"].lower()
+        assert "omit episode_search.final_state" in memory_hint.lower()
         invalid = await session.call_tool(
             "query_memory",
             {
@@ -190,6 +195,17 @@ async def test_harness_profile_advertises_only_robot_tools(tmp_path: Path) -> No
         assert invalid.isError
         assert invalid.structuredContent["error"]["code"] == "PHYSICAL_MEMORY_QUERY_INVALID"
         assert invalid.structuredContent == json.loads(invalid.content[0].text)
+        # FastMCP decodes valid JSON strings before validation. A trailing
+        # brace leaves the entire value as a string, as in a real host trace.
+        encoded = json.dumps({"body_id": "private-body-identity"})
+        for value in (encoded, encoded + "}"):
+            quoted = await session.call_tool("query_memory", {"query": value})
+            assert quoted.isError
+            error = quoted.structuredContent["error"]
+            assert error["code"] == "PHYSICAL_MEMORY_QUERY_INVALID"
+            assert "object" in error["message"] and "string" in error["message"]
+            assert "private-body-identity" not in str(quoted.structuredContent)
+            assert error["details"]["usable_for_real_execution"] is False
         state = await session.call_tool("get_runtime_status", {})
         assert state.structuredContent["trust_level"] == "SYNTHETIC"
         assert state.structuredContent["usable_for_real_execution"] is False

@@ -121,6 +121,12 @@ def test_published_memory_example_matches_physical_contract(tmp_path):
     query = PhysicalMemoryQuery.model_validate(json.loads(example)["query"])
     assert query.episode_search is not None
     assert query.allowed_domains == ["SHADOW"]
+    fault_example = skill.split("```json\n", 2)[2].split("\n```", 1)[0]
+    arguments = json.loads(fault_example)["query"]
+    fault = PhysicalMemoryQuery.model_validate(arguments)
+    assert fault.episode_search.fault_code is not None
+    assert fault.episode_search.final_state is None
+    assert "final_state" not in arguments["episode_search"]
 
 
 def test_codex_forwards_memory_configuration_by_name_only(tmp_path, monkeypatch):
