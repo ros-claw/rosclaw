@@ -357,3 +357,114 @@ def test_timed_out_stop_callback_owns_finalization_until_it_completes(tmp_path, 
     assert _read_message_count(recorder.summary.mcap_path) == 1
     with PracticeCatalog(PracticeLayout(tmp_path).catalog_db_path, read_only=True) as catalog:
         assert catalog.sealed_recording("p")["event_count"] == 1
+
+
+def test_large_seal_releases_bus_and_keeps_a_single_owner(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    from rosclaw.core.event_bus import EventBus
+
+    events = EventBus(subscriber_timeout=0.4)
+    bus = RuntimeBus(event_bus=events)
+    recorder = PracticeRecorder(bus, data_root=tmp_path, config=RecorderConfig(mcap_enabled=True))
+    recorder.initialize()
+    recorder.start()
+    entered, release = Event(), Event()
+    calls = []
+    original = recorder._seal_mcap
+
+    def slow_seal(*args):
+        entered.set()
+        calls.append(1)
+        assert release.wait(6)
+        return original(*args)
+
+    def emit(kind, **payload):
+        bus.publish(RuntimeEvent(type=kind, source="runtime", payload=payload))
+
+    monkeypatch.setattr(recorder, "_seal_mcap", slow_seal)
+    monkeypatch.setattr(recorder, "_ASYNC_SEAL_BYTES", 1, raising=False)
+    try:
+        emit("practice.start", practice_id="p")
+        emit("observation")
+        emit("practice.stop", outcome="SUCCESS")
+        assert entered.wait(2)
+        assert events.get_stats()["metrics"]["subscriber_timeouts"] == 0
+        emit("practice.stop", outcome="FAILED")
+        emit("observation")
+        assert events.get_stats()["metrics"]["subscriber_timeouts"] == 0
+        assert recorder.finalizing
+        assert recorder.summary is recorder.last_flush_barrier is None
+        with pytest.raises(TimeoutError):
+            recorder.wait_for_seal(0.01)
+        with pytest.raises(TimeoutError):
+            recorder.flush_barrier(timeout_sec=0.01)
+        assert recorder.finalizing
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            closing = executor.submit(recorder.stop)
+            try:
+                assert not closing.done()
+            finally:
+                release.set()
+            closing.result(timeout=5)
+        assert not recorder.finalizing
+        assert calls == [1]
+        assert recorder.summary.outcome == "SUCCESS" and recorder.summary.event_count == 1
+        assert recorder.summary.recovery_sha256
+    finally:
+        release.set()
+        recorder.stop()
+        events._isolation_pool.shutdown()
+
+
+def test_async_seal_exception_is_not_a_receipt_or_a_retry(tmp_path, monkeypatch):
+    recorder = PracticeRecorder(
+        RuntimeBus(), data_root=tmp_path, config=RecorderConfig(mcap_enabled=True)
+    )
+    recorder.initialize()
+    recorder.start()
+    monkeypatch.setattr(recorder, "_ASYNC_SEAL_BYTES", 1)
+    writes = []
+
+    def fail(*a, **kw):
+        writes.append(1)
+        raise OSError("disk full")
+
+    recorder.on_event(
+        RuntimeEvent(type="practice.start", source="test", payload={"practice_id": "p"})
+    )
+    monkeypatch.setattr(recorder.layout, "write_manifest", fail)
+    recorder.on_event(RuntimeEvent(type="observation", source="test"))
+    recorder.on_event(RuntimeEvent(type="practice.stop", source="test"))
+    with pytest.raises(OSError, match="disk full"):
+        recorder.wait_for_seal(5)
+    with pytest.raises(OSError, match="disk full"):
+        recorder.stop()
+    with pytest.raises(OSError, match="disk full"):
+        _ = recorder.summary
+    assert writes == [1]
+    assert not (recorder.layout.session_dir("p") / "recovery.json").exists()
+
+
+def test_next_recording_is_independent_of_prior_async_seal(tmp_path, monkeypatch):
+    recorder = PracticeRecorder(
+        RuntimeBus(), data_root=tmp_path, config=RecorderConfig(mcap_enabled=True)
+    )
+    recorder.initialize()
+    recorder.start()
+    monkeypatch.setattr(recorder, "_ASYNC_SEAL_BYTES", 1)
+    try:
+        for pid in ("one", "two"):
+            recorder.on_event(
+                RuntimeEvent(type="practice.start", source="test", payload={"practice_id": pid})
+            )
+            recorder.on_event(RuntimeEvent(type="observation", source="test"))
+            recorder.on_event(RuntimeEvent(type="practice.stop", source="test"))
+        recorder.wait_for_seal(5)
+        assert recorder.flush_barrier()["target"] == 1
+        assert recorder.summary.practice_id == "two"
+        for pid in ("one", "two"):
+            assert PracticeVerifier(tmp_path).verify(pid, strict=True).passed
+    finally:
+        recorder.stop()

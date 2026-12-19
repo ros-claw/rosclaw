@@ -17,6 +17,7 @@ from __future__ import annotations
 import logging
 import threading
 import time
+from concurrent.futures import Future
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, cast
@@ -100,6 +101,10 @@ class PracticeRecorder(RuntimeConsumer):
            recorder.initialize(); recorder.start_recording()
     """
 
+    # Large file syncs may outlive a bus callback. Retain one owner until all
+    # writes, hashes and the catalog commit have finished.
+    _ASYNC_SEAL_BYTES = 64 * 1024 * 1024
+
     def __init__(
         self,
         runtime_bus_or_robot_id: RuntimeBus | str,
@@ -141,6 +146,7 @@ class PracticeRecorder(RuntimeConsumer):
         # A bus timeout stops waiting, but its callback may still own the files.
         self._session_lock = threading.Lock()
         self._subscription: object | None = None
+        self._sealing: Future[None] | None = None
         # Durability watermarks: each counts the highest per-session sequence
         # number known to be persisted on that path.  ``_catalog_watermarks``
         # is delegated to PracticeCatalog.flush_until.
@@ -232,6 +238,7 @@ class PracticeRecorder(RuntimeConsumer):
         # Join any in-flight append or seal before deciding if a fallback is needed.
         with self._session_lock:
             self._subscription = None
+            self.wait_for_seal()
             if self._session is not None:
                 self._finalize_runtime_session("UNKNOWN")
 
@@ -254,6 +261,15 @@ class PracticeRecorder(RuntimeConsumer):
         with self._session_lock:
             if generation is None or generation is not self._subscription or not self.is_running:
                 return
+            if self._sealing is not None:
+                if event.type == "practice.start" or (
+                    self._auto_start_on_skill
+                    and event.type in ("skill.execution.start", "skill.invoke")
+                ):
+                    self.wait_for_seal()
+                    self._sealing = None
+                else:
+                    return
             if event.type == "practice.start":
                 self._on_practice_start(event)
                 return
@@ -436,13 +452,54 @@ class PracticeRecorder(RuntimeConsumer):
                 _datetime_to_ns(event.timestamp) - self._session.start_time_ns
             ) / 1_000_000.0
 
-        self._finalize_runtime_session(
-            payload.get("outcome", "UNKNOWN"),
-            reward=payload.get("reward"),
-            duration_ms=duration_ms,
-            failure_labels=payload.get("failure_labels"),
-            ended_at=_format_utc(event.timestamp),
-        )
+        def finish() -> None:
+            self._finalize_runtime_session(
+                payload.get("outcome", "UNKNOWN"),
+                reward=payload.get("reward"),
+                duration_ms=duration_ms,
+                failure_labels=payload.get("failure_labels"),
+                ended_at=_format_utc(event.timestamp),
+            )
+
+        if self._writer is None or self._writer.bytes_written < self._ASYNC_SEAL_BYTES:
+            finish()
+            return
+
+        pending: Future[None] = Future()
+        self._sealing = pending
+
+        def seal() -> None:
+            try:
+                finish()
+            except BaseException as exc:
+                logger.exception("Practice finalization failed")
+                # Do not retry a partial seal as a new UNKNOWN outcome on shutdown.
+                if self._catalog is not None:
+                    try:
+                        self._catalog.close()
+                    except Exception:
+                        logger.exception("Could not close the failed recording catalog")
+                pending.set_exception(exc)
+            else:
+                pending.set_result(None)
+
+        try:
+            threading.Thread(target=seal, name="practice-seal", daemon=False).start()
+        except RuntimeError:
+            # No thread available. Preserve the recording and normal error semantics.
+            self._sealing = None
+            finish()
+
+    @property
+    def finalizing(self) -> bool:
+        pending = self._sealing
+        return pending is not None and not pending.done()
+
+    def wait_for_seal(self, timeout: float | None = None) -> None:
+        """Wait for a large close to finish. A timeout leaves the owner running."""
+        pending = self._sealing
+        if pending is not None:
+            pending.result(timeout=timeout)
 
     def _finalize_runtime_session(
         self,
@@ -465,7 +522,7 @@ class PracticeRecorder(RuntimeConsumer):
         # persistence path.  A failure never aborts finalize (the robot must
         # not be blocked) but is logged CRITICAL so ``db reconcile`` and the
         # operator see the discrepancy.
-        barrier = self.flush_barrier(event_count)
+        barrier = self._flush_barrier(event_count, None)
         writer, self._writer = self._writer, None
         if writer is not None:
             try:
@@ -891,16 +948,24 @@ class PracticeRecorder(RuntimeConsumer):
 
     @property
     def session(self) -> PracticeSession | None:
-        return self._session
+        return None if self._sealing is not None else self._session
 
     @property
     def summary(self) -> PracticeSummary | None:
-        return self._summary
+        with self._session_lock:
+            if self.finalizing:
+                return None
+            self.wait_for_seal()
+            return self._summary
 
     @property
     def last_flush_barrier(self) -> dict[str, Any] | None:
         """Result of the most recent :meth:`flush_barrier` call, if any."""
-        return self._last_flush_barrier
+        with self._session_lock:
+            if self.finalizing:
+                return None
+            self.wait_for_seal()
+            return self._last_flush_barrier
 
     def flush_barrier(
         self,
@@ -914,6 +979,16 @@ class PracticeRecorder(RuntimeConsumer):
         never merely dequeued from an in-memory queue.  Returns a
         machine-readable barrier report.
         """
+        with self._session_lock:
+            if self._sealing is not None:
+                self.wait_for_seal(timeout_sec)
+                assert self._last_flush_barrier is not None
+                if sequence_id is not None and sequence_id > self._last_flush_barrier["target"]:
+                    raise ValueError("sequence exceeds the sealed recording")
+                return self._last_flush_barrier.copy()
+            return self._flush_barrier(sequence_id, timeout_sec)
+
+    def _flush_barrier(self, sequence_id: int | None, timeout_sec: float | None) -> dict[str, Any]:
         with self._lock:
             target = sequence_id if sequence_id is not None else self._event_count
         if timeout_sec is None:

@@ -12,6 +12,7 @@ This implements the "Event Bus" principle from the ROSClaw architecture:
 import asyncio
 import fnmatch
 import logging
+import sys
 import threading
 import time
 import uuid
@@ -117,6 +118,29 @@ def get_global_event_bus() -> "EventBus":
     return _global_event_bus
 
 
+def _history_cost(event: Event, limit: int) -> int:
+    """Estimate retained data without serializing images or walking arbitrary object graphs."""
+    total = 0
+    stack = [event.payload, event.metadata, event.topic]
+    for _ in range(4096):
+        if not stack or total > limit:
+            return total
+        item = stack.pop()
+        if isinstance(item, dict):
+            if 2 * len(item) + len(stack) > 4096:
+                return limit + 1
+            stack.extend(item.keys())
+            stack.extend(item.values())
+        elif isinstance(item, (tuple, list)):
+            if len(item) + len(stack) > 4096:
+                return limit + 1
+            stack.extend(item)
+        elif isinstance(item, memoryview):
+            total += item.nbytes
+        total += sys.getsizeof(item, 0)
+    return limit + 1 if stack else total
+
+
 class EventBus:
     """
     Central publish/subscribe event bus for ROSClaw.
@@ -146,9 +170,15 @@ class EventBus:
         subscriber_timeout: float | None = None,
         max_timeouts_per_subscriber: int = 3,
         priority_history_size: int = 1000,
+        history_byte_limit: int = 64 * 1024 * 1024,
     ):
         self._subscribers: dict[str, list[Callable]] = {}
         self._async_subscribers: dict[str, list[Callable]] = {}
+        if type(history_byte_limit) is not int or history_byte_limit < 0:
+            raise ValueError("history_byte_limit must be a nonnegative integer")
+        self._history_byte_limit = history_byte_limit
+        self._history_bytes = 0
+        self._history_costs: deque[int] = deque()
         self._max_history = 10000
         self._event_history: deque[Event] = deque()
         # High-priority events additionally land in a reserved lane so
@@ -292,27 +322,40 @@ class EventBus:
             if not event.parent_span_id:
                 event.parent_span_id = trace_context.parent_span_id or ""
 
-        # Store in history (manual trim so _max_history stays a live
-        # attribute callers may tune); high-priority events also land in
-        # the reserved lane so safety evidence is never pushed out.
+        # Freeze the payload once: every subscriber sees the same immutable
+        # view, so no subscriber can alter what the others (or history) see.
+        if self._freeze_payloads:
+            event.payload = freeze(event.payload)
+            event.metadata = freeze(event.metadata)
+
+        # History eviction must never suppress live delivery. The reserved priority
+        # lane retains its own count bound, independently of the telemetry budget.
+        try:
+            cost = _history_cost(event, self._history_byte_limit)
+        except Exception:
+            # Some SDK objects expose unavailable buffers or unsupported __sizeof__.
+            cost = self._history_byte_limit + 1
         with self._lock:
-            self._event_history.append(event)
-            while len(self._event_history) > self._max_history:
-                self._event_history.popleft()
-                self._metrics["dropped_events"] += 1
+            if cost <= self._history_byte_limit:
+                self._event_history.append(event)
+                self._history_costs.append(cost)
+                self._history_bytes += cost
+                while (
+                    len(self._event_history) > self._max_history
+                    or self._history_bytes > self._history_byte_limit
+                ):
+                    self._event_history.popleft()
+                    self._history_bytes -= self._history_costs.popleft()
+                    self._dropped_events += 1
+            else:
                 self._dropped_events += 1
+            self._metrics["dropped_events"] = self._dropped_events
             if event.priority in (EventPriority.CRITICAL, EventPriority.HIGH):
                 self._priority_history.append(event)
 
             # Snapshot subscribers under lock to avoid races during iteration
             subscribers_snapshot = {k: list(v) for k, v in self._subscribers.items()}
             async_subscribers_snapshot = {k: list(v) for k, v in self._async_subscribers.items()}
-
-        # Freeze the payload once: every subscriber sees the same immutable
-        # view, so no subscriber can alter what the others (or history) see.
-        if self._freeze_payloads:
-            event.payload = freeze(event.payload)
-            event.metadata = freeze(event.metadata)
 
         self._metrics["published"] += 1
 
@@ -349,7 +392,9 @@ class EventBus:
             self._metrics["subscriber_timeouts"] += 1
             logger.error(
                 "Subscriber %s timed out after %.1fs on %s",
-                name, self._subscriber_timeout or 0, topic,
+                name,
+                self._subscriber_timeout or 0,
+                topic,
             )
             self._circuit_check(callback, topic, name)
             return
@@ -376,7 +421,9 @@ class EventBus:
             self._metrics["circuit_breaks"] += 1
             logger.error(
                 "Subscriber %s circuit-broken off %s after %d consecutive timeouts",
-                name, topic, streak,
+                name,
+                topic,
+                streak,
             )
 
     async def _run_async_callback(
@@ -408,11 +455,18 @@ class EventBus:
         """Clear event history. If topic is given, clear only events for that topic."""
         with self._lock:
             if topic:
-                kept = [e for e in self._event_history if e.topic != topic]
-                self._event_history.clear()
-                self._event_history.extend(kept)
+                for _ in range(len(self._event_history)):
+                    event = self._event_history.popleft()
+                    cost = self._history_costs.popleft()
+                    if event.topic == topic:
+                        self._history_bytes -= cost
+                    else:
+                        self._event_history.append(event)
+                        self._history_costs.append(cost)
             else:
                 self._event_history.clear()
+                self._history_costs.clear()
+                self._history_bytes = 0
 
     @property
     def topics(self) -> list[str]:
@@ -469,6 +523,7 @@ class EventBus:
                 set(list(self._subscribers.keys()) + list(self._async_subscribers.keys()))
             )
             history_size = len(self._event_history)
+            history_bytes = self._history_bytes
             priority_history_size = len(self._priority_history)
             total_subscribers = sum(
                 len(self._subscribers.get(t, [])) + len(self._async_subscribers.get(t, []))
@@ -479,6 +534,8 @@ class EventBus:
             "topics": topics,
             "total_subscribers": total_subscribers,
             "history_size": history_size,
+            "history_bytes": history_bytes,
+            "history_byte_limit": self._history_byte_limit,
             "max_history": self._max_history,
             "priority_history_size": priority_history_size,
             "metrics": {

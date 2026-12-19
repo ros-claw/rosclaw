@@ -237,6 +237,21 @@ metadata, other episodes and delivery history. Original manifests retain
 historical paths. The rebuilt catalog uses the new paths. Rebuilding does
 not send facts, restore approvals or execute actions.
 
+### Large recordings
+
+At 64 MiB of JSONL, `PracticeRecorder` moves finalization off the
+`practice.stop` callback. Call `recorder.wait_for_seal(timeout=...)` after
+publishing the stop event, or `recorder.stop()` at shutdown. A timeout
+leaves the same writer running. While `recorder.finalizing` is true, the
+summary and final flush report are unavailable. Check the completed report
+and saved digest before archiving. A subsequent start waits for that seal.
+
+The regular event history keeps up to 10,000 events within an estimated
+64 MiB by default. Oversized or deeply nested payloads can skip this
+cache while still reaching live subscribers. Use MCAP for complete replay.
+`EventBus.get_stats()` reports `history_bytes` and `history_byte_limit`.
+The reserved priority queue has a separate count limit.
+
 ### Release and rollback
 
 `scripts/build_release.sh` builds the signed Linux offline bundle from a clean
