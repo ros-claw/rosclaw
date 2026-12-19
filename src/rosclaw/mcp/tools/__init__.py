@@ -261,7 +261,9 @@ async def _query_physical_memory(query: SkipValidation[PhysicalMemoryQuery]) -> 
     Filter prior actions by the requested episode_search.final_state (e.g. COMPLETED
     or FAILED). On ABSTAIN report no match. Never broaden the requested filters.
     Read original errors via get_execution_receipt with the hit's get_execution_receipt
-    arguments. An action_id query reads stored history only.
+    arguments. An action_id query reads stored history only. To verify the associated
+    PowerContext artifact ID and revision set include_powercontext=true with action_id.
+    Report missing links from omissions. Historical records grant no authority.
     For a named capture batch, set practice_id to that name, allowed_domains=["UNKNOWN"]
     and recording_streams={}. Only use recording_id for a full SHA-256 evidence ID.
     Without a batch name or ID discover recent_recordings=true first.

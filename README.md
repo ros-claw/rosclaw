@@ -545,8 +545,9 @@ rosclaw memory physical --action-id ACTION_ID --body ROBOT_INSTANCE \
   --domain SHADOW --compare-current-body
 ```
 
-Both revisions and the historical evidence reference are available in the
-response. `expert_status` and `omissions` identify unavailable sources, budget
+Add [`--include-powercontext`](plugins/powercontext-physical/README.md#verify-an-artifact-as-a-viewer)
+to verify the corresponding artifact and source lineage using a scoped viewer.
+The CLI and `query_memory` return the same evidence references and body revisions. `expert_status` and `omissions` identify unavailable sources, budget
 limits and timeouts. The same query can use `--recording-id` with `--domain UNKNOWN`
 to retrieve a sealed Practice recording reference. Set `ROSCLAW_PRACTICE_DATA_ROOT`
 to the trusted local asset root. Add [`--recording-streams`](INSTALL.md#follow-sealed-recordings)

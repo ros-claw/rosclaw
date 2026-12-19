@@ -178,6 +178,10 @@ class PhysicalMemoryQuery(BaseModel):
     allowed_domains: list[Domain] = Field(min_length=1, max_length=len(get_args(Domain)))
     purpose: Literal["DIAGNOSIS", "HISTORY", "PLAN"] = "DIAGNOSIS"
     action_id: Identifier | None = None
+    include_powercontext: bool = Field(
+        default=False,
+        description="Verify the PowerContext artifact for one exact historical action_id.",
+    )
     episode_search: EpisodeSearch | None = None
     compare_current_body: bool = False
     recent_recordings: bool = False
@@ -198,6 +202,8 @@ class PhysicalMemoryQuery(BaseModel):
     def check_selectors(self) -> PhysicalMemoryQuery:
         if len(set(self.allowed_domains)) != len(self.allowed_domains):
             raise ValueError("evidence domains must be unique")
+        if self.include_powercontext and self.action_id is None:
+            raise ValueError("PowerContext verification requires an exact action_id")
         if self.action_id is not None and self.episode_search is not None:
             raise ValueError("select an exact action or an episode search")
         if (self.action_id or self.episode_search) and len(

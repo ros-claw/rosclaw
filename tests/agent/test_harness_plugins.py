@@ -129,7 +129,10 @@ def test_codex_forwards_memory_configuration_by_name_only(tmp_path, monkeypatch)
     from rosclaw.agent.detectors import build_project_profile
     from rosclaw.agent.templates import render_codex_config_toml
 
-    names = {"ROSCLAW_MEMORY_SCOPE", "ROSCLAW_MEMORY_SEEKDB_URL", "ROSCLAW_PRACTICE_DATA_ROOT"}
+    names = {
+        "ROSCLAW_MEMORY_SCOPE", "ROSCLAW_MEMORY_SEEKDB_URL", "ROSCLAW_PRACTICE_DATA_ROOT",
+        "ROSCLAW_PC_SOCKET", "ROSCLAW_PC_SCOPE", "ROSCLAW_PC_READ_TOKEN",
+    }
     for name in names:
         monkeypatch.setenv(name, "fixture-do-not-persist")
     codex, claude = build_harness_plugins(tmp_path, sys.executable, "1.5.0a1", module=True)

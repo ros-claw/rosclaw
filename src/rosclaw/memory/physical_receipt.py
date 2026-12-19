@@ -32,7 +32,9 @@ class ReceiptLocator(BaseModel):
 
     @property
     def source_id(self) -> str:
-        return hashlib.sha256(self.model_dump_json().encode()).hexdigest()
+        # A HistoricalReceipt adds revision metadata to the same four-field locator.
+        data = self.model_dump_json(include=set(ReceiptLocator.model_fields))
+        return hashlib.sha256(data.encode()).hexdigest()
 
 
 class HistoricalReceipt(ReceiptLocator):

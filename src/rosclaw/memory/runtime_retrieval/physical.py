@@ -42,6 +42,7 @@ if TYPE_CHECKING:
     from rosclaw.simforge.champion_registry import SimulationChampionRegistry
 
     from .facade import MemoryRetrievalFacade, ReceiptFactReader
+    from .powercontext import ArtifactLookup
 
 logger = logging.getLogger(__name__)
 
@@ -511,6 +512,7 @@ def retrieve_physical(
     current_body: Callable[[], dict[str, Any]] | None = None,
     recordings_root: Path | None = None,
     procedure_registry: Callable[[], SimulationChampionRegistry | None] | None = None,
+    artifact_lookup: ArtifactLookup | None = None,
 ) -> dict[str, Any]:
     if not re.fullmatch(r"\S{1,160}", trusted_scope_id):
         raise ValueError("a bounded trusted scope is required")
@@ -572,7 +574,7 @@ def retrieve_physical(
         "scope_id": trusted_scope_id,
         "body_id": query.body_id,
         "purpose": query.purpose,
-        "status": "PARTIAL",
+        "status": "PARTIAL" if omissions else "FOUND",
         "authorization_granted": False,
         "selected_experts": list(results),
         "expert_status": statuses,
@@ -614,6 +616,19 @@ def retrieve_physical(
             if _size(report) > query.max_bytes:
                 report["hits"].pop()
                 omissions.setdefault(expert, "CONTEXT_BUDGET_INSUFFICIENT")
+    if query.include_powercontext:
+        _link_artifact(report, query, results["task-episodic"], artifact_lookup, deadline)
+    if report["hits"] or report["current_body"] is not None:
+        report["status"] = "PARTIAL" if omissions else "FOUND"
+    else:
+        report["status"] = "ABSTAIN"
+    if query.include_powercontext and "powercontext" in omissions and report["hits"]:
+        # A link failure must not evict a fact that already fit. Only the routing
+        # summaries are redundant with the hit's experts and explicit omissions.
+        for field in ("selected_experts", "expert_status"):
+            if _size(report) <= query.max_bytes:
+                break
+            del report[field]
     if _size(report) > query.max_bytes:
         return {
             "schema_version": report["schema_version"],
@@ -622,11 +637,52 @@ def retrieve_physical(
             "status": "CONTEXT_BUDGET_INSUFFICIENT",
             "authorization_granted": False,
         }
-    if report["hits"] or report["current_body"] is not None:
-        report["status"] = "PARTIAL" if omissions else "FOUND"
-    else:
-        report["status"] = "ABSTAIN"
     return report
+
+
+def _link_artifact(
+    report: dict[str, Any],
+    query: PhysicalMemoryQuery,
+    fact: dict[str, Any],
+    lookup: ArtifactLookup | None,
+    deadline: float,
+) -> None:
+    """Only spend spare read and context budgets on corroborating a returned SQL hit."""
+    from .powercontext import verified_link
+
+    expert = "powercontext"
+    omissions = report["omissions"]
+    if len(report["selected_experts"]) >= query.max_experts:
+        omissions[expert] = "EXPERT_BUDGET"
+        return
+    hit = next((h for h in report["hits"] if h.get("receipt_kind") == "HISTORICAL_FACT"), None)
+    report["selected_experts"].append(expert)
+    if hit is None:
+        result = {"status": "VERIFIED_FACT_REQUIRED"}
+    elif lookup is None:
+        result = {"status": "POWERCONTEXT_NOT_CONFIGURED"}
+    elif _size(report) + 128 > query.max_bytes:
+        # Two SHA-256 identifiers alone need 128 bytes.
+        result = {"status": "CONTEXT_BUDGET_INSUFFICIENT"}
+    elif monotonic() >= deadline:
+        result = {"status": "TIMEOUT"}
+    else:
+        future = _bounded_read(_Read(expert, lambda: verified_link(fact, lookup, deadline)))
+        try:
+            result = future.result(timeout=max(0.0, deadline - monotonic()))
+        except TimeoutError:
+            result = {"status": "TIMEOUT"}
+    report["expert_status"][expert] = result["status"]
+    if result["status"] != "FOUND":
+        omissions[expert] = result["status"]
+    else:
+        assert hit is not None
+        hit["experts"].append(expert)
+        hit[expert] = result["link"]
+        if _size(report) > query.max_bytes:
+            hit["experts"].remove(expert)
+            del hit[expert]
+            omissions[expert] = "CONTEXT_BUDGET_INSUFFICIENT"
 
 
 def _size(value: dict[str, Any]) -> int:

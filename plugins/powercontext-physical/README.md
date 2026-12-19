@@ -19,6 +19,31 @@ original Source and the digest of the underlying SeekDB receipt.
    Give PowerContext's background processing principal contribution access to
    the mapped Scope so it can create the searchable artifact revision.
 
+## Verify an artifact as a viewer
+
+Install `rosclaw[powercontext]` in the CLI or agent MCP environment. Configure
+the same `ROSCLAW_MEMORY_SCOPE` and read-only `ROSCLAW_MEMORY_SEEKDB_URL` as
+above. Set `ROSCLAW_PC_SOCKET` to the absolute path of the local PowerContext
+Unix socket and `ROSCLAW_PC_SCOPE` to the mapped scope ID. Provide a separate
+`scope.viewer` credential in `ROSCLAW_PC_READ_TOKEN`. Keep contributor and
+database write credentials in the history service. Rebuild the Codex plugin
+after upgrading so it forwards the new variable names at launch.
+
+```sh
+rosclaw memory physical --body ROBOT_INSTANCE --domain SHADOW \
+  --action-id ACTION_ID --include-powercontext
+```
+
+In `query_memory`, use `include_powercontext: true` with an exact action ID.
+When the ID is unknown, select a historical hit with `episode_search` first.
+The second expert runs only for a verified, returned SeekDB receipt. The
+client checks the artifact content, source lineage, stable ID and revision
+format. The returned link identifies the current matching projection. It
+does not grant authority or attest to live conditions. Missing, ambiguous,
+mismatched and timed-out results leave the SQL evidence available and give
+a reason in `omissions.powercontext`. If space is tight the optional
+`selected_experts` and `expert_status` summaries may be omitted.
+
 ## Follow the daemon receipt feed
 
 Install `rosclaw[powercontext]` in the history service environment. Configure a

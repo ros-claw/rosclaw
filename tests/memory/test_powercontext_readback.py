@@ -1,0 +1,383 @@
+"""PowerContext links require a prior trusted SQL fact and exact source lineage."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import threading
+from time import monotonic
+
+import pytest
+
+from rosclaw.contracts.physical_memory import PhysicalMemoryQuery
+from rosclaw.kernel.contracts import RECEIPT_SCHEMA_VERSION
+from rosclaw.memory.physical_receipt import FAMILY, SOURCE_TYPE, ReceiptLocator
+from rosclaw.memory.runtime_retrieval.facade import build_retrieval_facade
+from rosclaw.storage.outbox import _canonical_sha256
+
+
+class Store:
+    def __init__(self):
+        self.reads = []
+        self.receipt = {
+            "schema_version": RECEIPT_SCHEMA_VERSION,
+            "action_id": "slide-2",
+            "body_id": "sled",
+            "capability_id": "lab.slide",
+            "mode": "SHADOW",
+            "evidence_domain": "SHADOW",
+            "evidence_level": "SYNTHETIC",
+            "acknowledgement_stage": "TASK_VERIFIED",
+            "final_state": "COMPLETED",
+        }
+        self.row = {
+            "id": "a" * 64,
+            "action_id": "slide-2",
+            "body_id": "sled",
+            "scope_id": "lab",
+            "evidence_domain": "SHADOW",
+            "source_sequence": 41,
+            "recorded_at": "2026-12-01T12:00:00+00:00",
+            "receipt": self.receipt,
+        }
+        self.row["content_hash"] = _canonical_sha256(self.row)
+
+    def read_receipt_facts(self, filters):
+        self.reads.append(filters)
+        return [self.row]
+
+
+def query(**options):
+    return PhysicalMemoryQuery.model_validate(
+        {
+            "body_id": "sled",
+            "action_id": "slide-2",
+            "allowed_domains": ["SHADOW"],
+            "include_powercontext": True,
+            **options,
+        }
+    )
+
+
+def retrieve(store, lookup=None, **options):
+    return build_retrieval_facade().retrieve_physical(
+        query(**options), store=store, trusted_scope_id="lab", artifact_lookup=lookup
+    )
+
+
+def artifact(store):
+    row = store.row
+    locator = ReceiptLocator(
+        body_id="sled",
+        action_id="slide-2",
+        evidence_domain="SHADOW",
+        digest_sha256=row["content_hash"],
+    )
+    return {
+        "family": FAMILY,
+        "artifact_id": hashlib.sha256(f"physical-memory\0{row['id']}\0".encode()).hexdigest(),
+        "revision": 2,
+        "content": {
+            **locator.model_dump(mode="json"),
+            "schema_version": "rosclaw.physical-receipt-memory.v1",
+            "scope_id": "lab",
+            "evidence_id": row["id"],
+            "revision": "41",
+            "capability_id": "lab.slide",
+            "recorded_at": "2026-12-01T12:00:00Z",
+            "final_state": "COMPLETED",
+            "acknowledgement_stage": "TASK_VERIFIED",
+            "historical": True,
+            "usable_for_real_execution": False,
+        },
+        "lineage": {
+            "sources": [{"source_type": SOURCE_TYPE, "source_id": locator.source_id}],
+            "artifacts": [],
+        },
+        "text": "untrusted passage",
+    }
+
+
+def test_powercontext_readback_uses_validated_fact_and_only_adds_a_link():
+    store = Store()
+    item = artifact(store)
+
+    def read(receipt, deadline):
+        assert len(store.reads) == 1
+        assert receipt.digest_sha256 == store.row["content_hash"]
+        assert receipt.scope_id == "lab"
+        assert 0 < deadline - monotonic() <= 1.5
+        return {"results": [item]}
+
+    report = retrieve(store, read)
+    assert report["status"] == "FOUND"
+    assert report["authorization_granted"] is False
+    (hit,) = report["hits"]
+    assert hit["experts"] == ["task-episodic", "powercontext"]
+    assert hit["usable_for_real_execution"] is False
+    assert hit["powercontext"] == {
+        "family": "physical-memory",
+        "artifact_id": item["artifact_id"],
+        "revision": 2,
+        "source_id": item["lineage"]["sources"][0]["source_id"],
+    }
+    assert hit["evidence"]["revision"] == "41"
+    assert "untrusted passage" not in str(report)
+    assert report["selected_experts"] == hit["experts"]
+
+
+@pytest.mark.parametrize(
+    ("field", "wrong"),
+    [
+        ("body_id", "other"),
+        ("scope_id", "other"),
+        ("action_id", "slide-1"),
+        ("digest_sha256", "1" * 64),
+        ("evidence_id", "a" * 63 + "0"),
+        ("evidence_domain", "REAL"),
+        ("revision", "42"),
+        ("capability_id", "lab.point"),
+        ("final_state", "FAILED"),
+        ("acknowledgement_stage", "REQUEST_ACCEPTED"),
+        ("recorded_at", "2026-12-01T12:00:01Z"),
+        ("historical", 1),
+        ("usable_for_real_execution", 0),
+        ("free_text", "untrusted passage"),
+        ("@lineage", {"sources": [{"source_type": SOURCE_TYPE, "source_id": "a" * 64}]}),
+        ("@family", "different"),
+        ("@artifact_id", "e" * 64),
+        ("@revision", True),
+        ("@revision", 0),
+    ],
+)
+def test_lookup_cannot_change_or_substitute_a_historical_fact(field, wrong):
+    store = Store()
+    item = artifact(store)
+    target = item if field.startswith("@") else item["content"]
+    target[field.lstrip("@")] = wrong
+    report = retrieve(store, lambda *_: {"results": [item]})
+    assert report["status"] == "PARTIAL"
+    assert report["omissions"]["powercontext"] == "ARTIFACT_MISMATCH"
+    (hit,) = report["hits"]
+    assert "powercontext" not in hit
+    assert hit["value"]["action_id"] == "slide-2"
+    assert hit["experts"] == ["task-episodic"]
+    assert "untrusted passage" not in str(report)
+
+
+@pytest.mark.parametrize(
+    ("count", "expected"), [(0, "ARTIFACT_NOT_FOUND"), (2, "ARTIFACT_AMBIGUOUS")]
+)
+def test_duplicate_or_absent_results_are_explicit(count, expected):
+    store = Store()
+    report = retrieve(store, lambda *_: {"results": [artifact(store)] * count})
+    assert report["omissions"]["powercontext"] == expected
+    assert report["hits"][0]["evidence"]["evidence_id"] == store.row["id"]
+
+
+def test_unverified_fact_never_queries_powercontext():
+    store = Store()
+    store.row["scope_id"] = "other"
+    invoked = threading.Event()
+    report = retrieve(store, lambda *_: invoked.set())
+    assert report["status"] == "ABSTAIN"
+    assert not invoked.is_set()
+    assert report["omissions"]["powercontext"] == "VERIFIED_FACT_REQUIRED"
+
+
+def test_opt_in_budget_and_degraded_mode_never_discard_the_sql_hit():
+    store = Store()
+    invoked = threading.Event()
+    for options, reason in [
+        ({"max_experts": 1}, "EXPERT_BUDGET"),
+        ({"include_powercontext": False}, None),
+    ]:
+        report = retrieve(store, lambda *_: invoked.set(), **options)
+        assert not invoked.is_set() and report["hits"]
+        assert report["omissions"].get("powercontext") == reason
+    missing = retrieve(store)
+    assert missing["omissions"]["powercontext"] == "POWERCONTEXT_NOT_CONFIGURED"
+    assert missing["hits"]
+    full = retrieve(store, lambda *_: {"results": [artifact(store)]})
+    cap = len(json.dumps(full, ensure_ascii=False).encode()) - 10
+    small = retrieve(store, lambda *_: {"results": [artifact(store)]}, max_bytes=cap)
+    assert small["hits"] and "powercontext" not in small["hits"][0]
+    assert small["omissions"]["powercontext"] == "CONTEXT_BUDGET_INSUFFICIENT"
+    assert len(json.dumps(small, ensure_ascii=False).encode()) <= cap
+
+
+def test_slow_or_failed_lookup_returns_only_the_original_sql_hit():
+    store = Store()
+    release = threading.Event()
+
+    def fail(*_):
+        raise RuntimeError("private-path")
+
+    try:
+        start = monotonic()
+        report = retrieve(store, lambda *_: release.wait(5), timeout_ms=100)
+        assert monotonic() - start < 1
+        assert report["hits"] and report["omissions"]["powercontext"] == "TIMEOUT"
+    finally:
+        release.set()
+    failure = retrieve(store, fail)
+    assert failure["hits"] and failure["omissions"]["powercontext"] == "SOURCE_UNAVAILABLE"
+    assert "private-path" not in str(failure)
+
+
+@pytest.mark.parametrize(
+    "params",
+    [
+        {"action_id": None, "episode_search": {}},
+        {"include_powercontext": 1},
+        {"pc_scope": "other"},
+        {"pc_socket": "/private"},
+        {"pc_token": "forbidden"},
+    ],
+)
+def test_powercontext_query_cannot_select_credentials_or_omit_identity(params):
+    with pytest.raises(ValueError):
+        query(**params)
+
+
+def test_exact_budget_keeps_an_existing_hit_when_artifact_metadata_will_not_fit():
+    store = Store()
+    report = retrieve(store, include_powercontext=False)
+    cap = len(json.dumps(report, ensure_ascii=False).encode())
+    assert cap >= 1024
+    invoked = threading.Event()
+    result = retrieve(store, lambda *_: invoked.set(), max_bytes=cap)
+    assert not invoked.is_set()
+    assert result["hits"] == report["hits"]
+    assert result["status"] == "PARTIAL"
+    assert result["omissions"]["powercontext"] == "CONTEXT_BUDGET_INSUFFICIENT"
+    assert len(json.dumps(result, ensure_ascii=False).encode()) <= cap
+
+
+@pytest.mark.parametrize("fault", ["none", "permission", "redirect", "large", "encoding", "slow"])
+def test_cli_reads_only_operator_bound_viewer_socket_and_respects_limits(
+    tmp_path, monkeypatch, capsys, fault
+):
+    import socketserver
+    from http.server import BaseHTTPRequestHandler
+    from time import sleep
+
+    pytest.importorskip("httpx2")
+    from rosclaw.entrypoint import _dispatch
+    from rosclaw.memory.seekdb_client import SeekDBSQLStore
+
+    store = Store()
+    requests = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            requests.append((self.path, self.headers["Authorization"], body))
+            payload = json.dumps({"results": [artifact(store)]}).encode()
+            self.send_response({"permission": 403, "redirect": 307}.get(fault, 200))
+            if fault == "large":
+                payload += b" " * 65536
+            if fault == "redirect":
+                self.send_header("Location", "/another-scope")
+            if fault == "encoding":
+                self.send_header("Content-Encoding", "br")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            try:
+                if fault == "slow":
+                    for i in range(0, len(payload), 10):
+                        self.wfile.write(payload[i : i + 10])
+                        sleep(0.045)
+                else:
+                    self.wfile.write(payload)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+
+        def log_message(self, *args):
+            pass
+
+    endpoint = str(tmp_path / "pc.sock")
+    monkeypatch.setenv("ROSCLAW_MEMORY_SCOPE", "lab")
+    monkeypatch.setenv("ROSCLAW_MEMORY_SEEKDB_URL", "seekdb://reader@localhost/lab")
+    monkeypatch.setenv("ROSCLAW_PC_SOCKET", endpoint)
+    monkeypatch.setenv("ROSCLAW_PC_SCOPE", "pc-lab")
+    monkeypatch.setenv("ROSCLAW_PC_READ_TOKEN", "local-viewer")
+    monkeypatch.setenv("ROSCLAW_POWERCONTEXT_TOKEN", "private-writer")
+    monkeypatch.setattr(
+        SeekDBSQLStore, "read_receipt_facts", lambda _, filters: store.read_receipt_facts(filters)
+    )
+    argv = [
+        "memory",
+        "physical",
+        "--body",
+        "sled",
+        "--domain",
+        "SHADOW",
+        "--action-id",
+        "slide-2",
+        "--include-powercontext",
+    ]
+    monkeypatch.setattr("sys.argv", ["rosclaw", *argv])
+    with socketserver.UnixStreamServer(endpoint, Handler) as server:
+        worker = threading.Thread(target=server.serve_forever, args=(0.01,), daemon=True)
+        worker.start()
+        try:
+            start = monotonic()
+            assert _dispatch(argv) == 0
+            duration = monotonic() - start
+        finally:
+            server.shutdown()
+            worker.join(timeout=1)
+    output = capsys.readouterr().out
+    assert "local-viewer" not in output and "private-writer" not in output
+    report = json.loads(output)
+    (hit,) = report["hits"]
+    assert len(requests) == 1
+    path, auth, query_body = requests[0]
+    assert path == "/v1/scopes/pc-lab/artifacts/physical-memory/search"
+    assert auth == "Bearer local-viewer"
+    assert query_body == {
+        "query": "slide-2",
+        "filters": {"body_id": "sled", "evidence_domain": "SHADOW"},
+        "limit": 2,
+    }
+    if fault == "none":
+        assert hit["powercontext"]["revision"] == 2
+    else:
+        assert "powercontext" not in hit
+        assert report["status"] == "PARTIAL"
+        assert report["omissions"]["powercontext"] in ("SOURCE_UNAVAILABLE", "TIMEOUT")
+        if fault == "slow":
+            assert duration < 1.4
+
+
+@pytest.mark.parametrize(
+    ("socket", "scope", "token"),
+    [
+        ("../pc.sock", "alpha", "viewer"),
+        ("/tmp/pc.sock", "alpha/../other", "viewer"),
+        ("/tmp/pc.sock", "alpha", "viewer\r\nunsafe"),
+    ],
+)
+def test_viewer_rejects_invalid_bindings_before_io(monkeypatch, socket, scope, token):
+    from rosclaw.memory.runtime_retrieval import powercontext
+
+    monkeypatch.setenv("ROSCLAW_PC_SOCKET", socket)
+    monkeypatch.setenv("ROSCLAW_PC_SCOPE", scope)
+    monkeypatch.setenv("ROSCLAW_PC_READ_TOKEN", token)
+    monkeypatch.setattr(
+        powercontext, "_search", lambda *_: pytest.fail("invalid IPC configuration")
+    )
+    result = retrieve(Store(), powercontext.configured_lookup())
+    assert result["omissions"]["powercontext"] == "SOURCE_UNAVAILABLE"
+    assert "viewer" not in str(result)
+    assert "pc.sock" not in str(result)
+
+
+def test_verified_receipt_and_locator_use_the_same_powercontext_source_identity():
+    from rosclaw.memory.physical_receipt import HistoricalReceipt
+
+    item = artifact(Store())
+    receipt = HistoricalReceipt.model_validate(item["content"])
+    assert receipt.source_id == item["lineage"]["sources"][0]["source_id"]
+    assert receipt.model_copy(update={"revision": "42"}).source_id == receipt.source_id

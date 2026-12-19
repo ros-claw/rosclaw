@@ -98,6 +98,7 @@ def cmd_memory_physical(args: argparse.Namespace) -> int:
             allowed_domains=args.domain,
             purpose=args.purpose,
             action_id=args.action_id,
+            include_powercontext=args.include_powercontext,
             episode_search=(
                 EpisodeSearch.model_validate_json(args.episode_search)
                 if getattr(args, "episode_search", None) is not None
@@ -147,6 +148,7 @@ def query_configured_physical_memory(query: PhysicalMemoryQuery) -> dict[str, An
     """Use operator-bound scope and read-only sources for CLI and local MCP."""
     from math import ceil
 
+    from rosclaw.memory.runtime_retrieval.powercontext import configured_lookup
     from rosclaw.memory.seekdb_client import SeekDBSQLStore
 
     scope = os.environ.get("ROSCLAW_MEMORY_SCOPE")
@@ -209,6 +211,7 @@ def query_configured_physical_memory(query: PhysicalMemoryQuery) -> dict[str, An
         current_body=lambda: _read_current_body(timeout_sec=query.timeout_ms / 1000),
         recordings_root=Path(recordings_root) if recordings_root else None,
         procedure_registry=_configured_release_registry,
+        artifact_lookup=configured_lookup() if query.include_powercontext else None,
     )
 
     return result
@@ -283,6 +286,10 @@ def add_physical_memory_parsers(memory_subparsers: Any) -> None:
     p.add_argument("--domain", action="append", choices=[*EvidenceDomain, "UNKNOWN"], required=True)
     p.add_argument("--purpose", choices=["DIAGNOSIS", "HISTORY", "PLAN"], default="DIAGNOSIS")
     p.add_argument("--action-id")
+    p.add_argument(
+        "--include-powercontext", action="store_true",
+        help="Verify a linked PowerContext artifact for --action-id",
+    )
     p.add_argument("--episode-search", help="Bounded JSON search by capability, outcome, and time")
     p.add_argument(
         "--recent-recordings", action="store_true", help="Find recording IDs with --domain UNKNOWN"

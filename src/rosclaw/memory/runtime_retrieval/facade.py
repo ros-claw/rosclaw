@@ -50,6 +50,8 @@ from .result import (
 if TYPE_CHECKING:
     from rosclaw.simforge.champion_registry import SimulationChampionRegistry
 
+    from .powercontext import ArtifactLookup
+
 logger = logging.getLogger("rosclaw.memory.v2.runtime_retrieval.facade")
 
 DEFAULT_LOGICAL_NAME = "memory_items"
@@ -90,6 +92,7 @@ class MemoryRetrievalFacade:
         current_body: Callable[[], dict[str, Any]] | None = None,
         recordings_root: Path | None = None,
         procedure_registry: Callable[[], SimulationChampionRegistry | None] | None = None,
+        artifact_lookup: ArtifactLookup | None = None,
     ) -> dict[str, Any]:
         return retrieve_physical(
             self,
@@ -99,6 +102,7 @@ class MemoryRetrievalFacade:
             current_body=current_body,
             recordings_root=recordings_root,
             procedure_registry=procedure_registry,
+            artifact_lookup=artifact_lookup,
         )
 
     def retrieve_action_receipt(
