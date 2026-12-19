@@ -370,3 +370,56 @@ def test_failed_queue_upgrade_preserves_index_and_allows_reconnect(tmp_path, mon
     assert store._conn is None
     assert store.stats()["total"] == 1
     store.close()
+
+
+def test_recovery_wakes_only_transient_retries_after_an_ack(outbox, monkeypatch):
+    from pymysql.err import OperationalError
+
+    from rosclaw.storage.fact_delivery import fact_retry_limit
+
+    now = 1000.0
+    monkeypatch.setattr(time, "time", lambda: now)
+    monkeypatch.setattr(time, "monotonic", lambda: now)
+    attempts = []
+
+    def deliver(payload):
+        attempts.append(payload["id"])
+        if payload["id"] == "flapping" and attempts.count("flapping") == 1:
+            raise OSError("connection lost again")
+        if payload["id"] == "connection" and attempts.count("connection") <= 7:
+            raise OperationalError(2013, "lost connection")
+        if payload["id"] == "schema":
+            raise RuntimeError("schema error")
+        if payload["id"] == "conflict":
+            raise ValueError("conflict")
+
+    worker = OutboxWorker(
+        outbox, deliver=deliver, target="facts", batch_size=1,
+        retry_limit=fact_retry_limit, wake_on_recovery=True,
+    )
+    outbox.enqueue("facts", {"id": "connection"})
+    for attempt in range(1, 8):
+        assert worker.flush() == 1
+        (record,) = outbox.records()
+        assert record.next_retry_at == now + 2**attempt
+        if attempt < 7:
+            now = record.next_retry_at
+
+    outbox.mark_failed(outbox.enqueue("other", {"id": "other"}), max_retries=None)
+    for key in ("schema", "conflict"):
+        outbox.enqueue("facts", {"id": key})
+    assert worker.flush() == 2
+    assert worker.flush() == 0
+    assert outbox.stats()["dead_letters"] == 1
+    outbox.enqueue("facts", {"id": "ok"})
+    assert worker.flush() == 2
+    assert attempts[-2:] == ["ok", "connection"]
+    assert {r.payload["id"] for r in outbox.records() if r.status == "retry"} == {"schema", "other"}
+    assert outbox.stats()["dead_letters"] == 1
+
+    outbox.enqueue("facts", {"id": "flapping"})
+    outbox.enqueue("facts", {"id": "another-success"})
+    assert worker.flush() == 2
+    assert attempts[-2:] == ["flapping", "another-success"]
+    assert worker.flush() == 0
+    assert outbox.stats()["retry"] == 3

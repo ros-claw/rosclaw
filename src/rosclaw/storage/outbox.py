@@ -514,6 +514,16 @@ class OutboxStore:
                     "mark_delivered(%s) ignored: lease not owned by %s", record_id, owner
                 )
 
+    def wake_retries(self, target: str, ids: set[str]) -> None:
+        """Make delayed retries eligible without changing their identity or failure count."""
+        now = time.time()
+        with self._lock, self._connection as db:
+            db.executemany(
+                """UPDATE outbox SET next_retry_at = ?
+                   WHERE target = ? AND id = ? AND status = 'retry' AND next_retry_at > ?""",
+                ((now, target, key, now) for key in ids),
+            )
+
     def purge_delivered(self, retention_sec: float | None = None) -> int:
         """Delete delivered rows older than the retention window."""
         retention = self._delivered_retention_sec if retention_sec is None else retention_sec
@@ -766,6 +776,7 @@ class OutboxWorker:
         target: str | None = None,
         deliver: Callable[[dict[str, Any]], str] | None = None,
         retry_limit: Callable[[Exception], int | None] | None = None,
+        wake_on_recovery: bool = False,
     ):
         self._outbox = outbox
         self._committer = committer
@@ -776,6 +787,11 @@ class OutboxWorker:
         self._batch_size = batch_size
         self._max_retries = max_retries
         self._retry_limit = retry_limit
+        if wake_on_recovery and (not target or batch_size != 1 or not retry_limit):
+            raise ValueError("Recovery requires a single-target, single-record retry policy")
+        self._wake_on_recovery = wake_on_recovery
+        self._delayed: set[str] = set()
+        self._next_wake = 0.0
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self._name = name
@@ -891,12 +907,22 @@ class OutboxWorker:
                     record.target,
                     exc,
                 )
-                self._outbox.mark_failed(
-                    record.id,
-                    str(exc),
-                    owner=self._owner_id,
-                    max_retries=self._retry_limit(exc) if self._retry_limit else self._max_retries,
-                )
+                limit = self._retry_limit(exc) if self._retry_limit else self._max_retries
+                self._outbox.mark_failed(record.id, str(exc), owner=self._owner_id, max_retries=limit)
+                if self._wake_on_recovery:
+                    # Track only transient errors seen by this follower. Bound the hint
+                    # set independently of the durable queue during long outages.
+                    if limit is None and len(self._delayed) < 1024:
+                        self._delayed.add(record.id)
+                    elif limit is not None:
+                        self._delayed.discard(record.id)
+            else:
+                if self._delayed and time.monotonic() >= self._next_wake:
+                    # A successful write is a recovery signal. Throttle flapping links
+                    # and leave pending, leased and quarantined records untouched.
+                    self._outbox.wake_retries(record.target, self._delayed)
+                    self._delayed.clear()
+                    self._next_wake = time.monotonic() + 30
         return len(records)
 
     @staticmethod

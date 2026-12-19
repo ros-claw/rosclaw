@@ -146,6 +146,7 @@ def drain_facts(
                     retry_limit=fact_retry_limit,
                     batch_size=1,
                     interval_sec=0.25,
+                    wake_on_recovery=follow,
                 )
                 if follow:
                     # A socket timeout must not stall local discovery or checkpointing.

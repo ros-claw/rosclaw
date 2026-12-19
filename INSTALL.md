@@ -203,6 +203,13 @@ outstanding or quarantined items. It is null during retries and with
 `outbox.oldest_unacknowledged_sec` for delivery lag. PowerContext has its
 own acknowledgement and retrieval checks.
 
+After a successful delivery, a running SQL follower can wake up to 1,024
+transient retries it observed on that queue. This happens at most once
+per 30 seconds. It does not retry physical actions. Without a successful
+write, or after a restart, the persisted retry schedule still applies
+(exponential backoff up to five minutes). In-flight deliveries from a
+crashed worker must wait for lease expiry.
+
 Restart with the same root, scope, index options, database and queue.
 Keep the queue alongside its cursor and destination binding. After catalog
 replacement, compaction, or loss of queue state, replay the complete
