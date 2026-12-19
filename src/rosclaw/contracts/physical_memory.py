@@ -88,6 +88,7 @@ class PhysicalMemoryQuery(BaseModel):
     Use episode_search with one execution domain to find past actions.
     For full errors call get_execution_receipt with the hit's get_execution_receipt fields.
     action_id retrieves a stored fact only. Scope comes from the operator.
+    Use recent_recordings with UNKNOWN to discover recording IDs.
     A recording_search needs a recording_id and recording_window.
     Historical evidence cannot authorize action."""
 
@@ -99,6 +100,7 @@ class PhysicalMemoryQuery(BaseModel):
     action_id: Identifier | None = None
     episode_search: EpisodeSearch | None = None
     compare_current_body: bool = False
+    recent_recordings: bool = False
     recording_id: Digest | None = None
     recording_window: RecordingWindow | None = None
     recording_search: RecordingSearch | None = None
@@ -125,11 +127,16 @@ class PhysicalMemoryQuery(BaseModel):
         if not (
             self.action_id
             or self.episode_search
+            or self.recent_recordings
             or self.recording_id
             or self.compare_current_body
             or self.procedure
         ):
             raise ValueError("at least one physical selector is required")
+        if self.recent_recordings and (
+            self.recording_id is not None or "UNKNOWN" not in self.allowed_domains
+        ):
+            raise ValueError("recent recordings require UNKNOWN and exclude exact recording IDs")
         if self.recording_window is not None and self.recording_id is None:
             raise ValueError("a recording window requires an indexed recording")
         if self.recording_search is not None:

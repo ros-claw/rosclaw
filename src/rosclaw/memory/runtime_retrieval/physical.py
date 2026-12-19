@@ -59,6 +59,8 @@ _LIVE_FIELDS = {
 class PhysicalFactReader(Protocol):
     def read_receipt_facts(self, filters: dict[str, str]) -> list[dict]: ...
 
+    def recent_recordings(self, *, scope_id: str, body_id: str, limit: int) -> list[dict]: ...
+
     def read_practice_recording_fact(self, *, scope_id: str, fact_id: str) -> dict | None: ...
 
     def search_receipt_facts(
@@ -99,20 +101,40 @@ def _bounded_read(read: _Read) -> Future[dict[str, Any]]:
 def _load_recording(
     store: PhysicalFactReader, query: PhysicalMemoryQuery, scope: str, root: Path | None
 ) -> dict[str, Any]:
-    assert query.recording_id is not None
     if "UNKNOWN" not in query.allowed_domains:
         return {"status": "DOMAIN_NOT_ALLOWED"}
+    if query.recent_recordings:
+        # Fetch one extra candidate to distinguish truncation from an exact fit.
+        limit = min(query.top_k, 20)
+        rows = store.recent_recordings(scope_id=scope, body_id=query.body_id, limit=limit + 1)
+        matches = []
+        for row in rows[:limit]:
+            match = _recording_match(row, query, scope, root)
+            if match["status"] != "FOUND":
+                return match
+            matches.append(match)
+        return {
+            "status": "FOUND" if matches else "FACT_NOT_FOUND",
+            "matches": matches,
+            "candidate_window_full": len(rows) > limit,
+        }
+    assert query.recording_id is not None
     try:
         fact = store.read_practice_recording_fact(scope_id=scope, fact_id=query.recording_id)
     except ValueError:
         return {"status": "FACT_INTEGRITY_ERROR"}
     if fact is None:
         return {"status": "FACT_NOT_FOUND"}
-    if (fact.get("scope_id"), fact.get("id"), fact.get("body_id"), fact.get("evidence_domain")) != (
-        scope,
-        query.recording_id,
-        query.body_id,
-        "UNKNOWN",
+    if fact.get("id") != query.recording_id:
+        return {"status": "FACT_SCOPE_MISMATCH"}
+    return _recording_match(fact, query, scope, root)
+
+
+def _recording_match(
+    fact: dict[str, Any], query: PhysicalMemoryQuery, scope: str, root: Path | None
+) -> dict[str, Any]:
+    if (fact.get("scope_id"), fact.get("body_id"), fact.get("evidence_domain")) != (
+        scope, query.body_id, "UNKNOWN",
     ):
         return {"status": "FACT_SCOPE_MISMATCH"}
     digest = fact.get("content_hash")
@@ -397,7 +419,7 @@ def retrieve_physical(
         ))
     if query.compare_current_body:
         reads.append(_Read("body", lambda: _load_current_body(query, current_body)))
-    if query.recording_id is not None:
+    if query.recent_recordings or query.recording_id is not None:
         reads.append(
             _Read(
                 query.recording_search.modality

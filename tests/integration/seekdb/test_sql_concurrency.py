@@ -754,3 +754,35 @@ def test_scoped_retrieval_filters_before_candidate_window(store):
         result = facade.retrieve(query)
         assert result.fallback is (engine is None)
         assert [hit.memory_id for hit in result.candidates] == ["target"]
+
+
+def test_recording_discovery_scopes_before_limit_and_reconciles_replay(store):
+    from rosclaw.storage.outbox import _canonical_sha256
+
+    for i, (scope, body) in enumerate(
+        [("lab", "body"), ("lab", "body"), ("LAB", "body"), ("lab", "BODY")]
+    ):
+        identity = {"scope_id": scope, "practice_id": f"p{i}", "episode_id": f"e{i}"}
+        row = {
+            **identity,
+            "id": _canonical_sha256(identity),
+            "session_id": f"s{i}",
+            "body_id": body,
+            "robot_id": "fixture",
+            "recorded_at": f"2026-12-01T00:00:0{i}Z",
+            "evidence_domain": "UNKNOWN",
+            "event_count": 3,
+            "manifest_sha256": "a" * 64,
+            "outcome": "SUCCESS",
+            "asset": {"sha256": "b" * 64, "media_type": "application/mcap", "size_bytes": 15},
+        }
+        fact = {**row, "content_hash": _canonical_sha256(row)}
+        for _ in range(2):
+            assert store.write_practice_recording_fact(fact) == fact["id"]
+        changed = {**row, "event_count": 4}
+        with pytest.raises(ValueError, match="IDEMPOTENCY_CONFLICT"):
+            store.write_practice_recording_fact({**changed, "content_hash": _canonical_sha256(changed)})
+
+    (latest,) = store.recent_recordings(scope_id="lab", body_id="body", limit=1)
+    assert latest["practice_id"] == "p1" and latest["event_count"] == 3
+    assert len(store.recent_recordings(scope_id="lab", body_id="body", limit=21)) == 2

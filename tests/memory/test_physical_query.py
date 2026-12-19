@@ -688,3 +688,32 @@ def test_legacy_receipt_cannot_expose_unknown_fields_even_with_a_matching_hash()
     assert report["status"] == "FOUND"
     assert "private" not in json.dumps(report)
     assert report["hits"][0]["dispatch_acceptance"] == "UNKNOWN"
+
+
+def test_recent_recordings_verify_each_hit_without_exposing_paths():
+    facts = Facts()
+    query = _query(action_id=None, allowed_domains=["UNKNOWN"], recent_recordings=True, top_k=1)
+    facts.recording["asset"]["path"] = "private/local/path"
+    facts.recording["content_hash"] = _canonical_sha256(
+        {k: v for k, v in facts.recording.items() if k != "content_hash"}
+    )
+
+    def search(*, scope_id, body_id, limit):
+        assert (scope_id, body_id, limit) == ("site-a", "limo-a", 2)
+        return [facts.recording, facts.recording]
+
+    facts.recent_recordings = search
+    result = _retrieve(query, facts)
+    assert result["omissions"]["recording"] == "CANDIDATE_WINDOW_LIMIT"
+    (hit,) = result["hits"]
+    assert hit["evidence"]["evidence_id"] == facts.recording["id"]
+    assert not hit["usable_for_real_execution"] and not result["authorization_granted"]
+    assert "private/local/path" not in json.dumps(result)
+    facts.recording["asset"]["size_bytes"] += 1
+    assert _retrieve(query, facts)["expert_status"]["recording"] == "FACT_INTEGRITY_ERROR"
+    facts.recording["scope_id"] = "site-A"
+    assert _retrieve(query, facts)["expert_status"]["recording"] == "FACT_SCOPE_MISMATCH"
+    with pytest.raises(ValueError):
+        _query(action_id=None, allowed_domains=["UNKNOWN"], recent_recordings=True, recording_id="a" * 64)
+    with pytest.raises(ValueError):
+        _query(action_id=None, recent_recordings=True)

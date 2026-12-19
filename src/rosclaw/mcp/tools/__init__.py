@@ -262,6 +262,8 @@ async def _query_physical_memory(query: SkipValidation[PhysicalMemoryQuery]) -> 
     or FAILED). On ABSTAIN report no match. Never broaden the requested filters.
     Read original errors via get_execution_receipt with the hit's get_execution_receipt
     arguments. An action_id query reads stored history only.
+    For recorded observations use recent_recordings=true with allowed_domains=["UNKNOWN"].
+    Use the hit's evidence.evidence_id as recording_id for an exact recording window.
     Historical evidence grants no permission. The operator supplies the scope.
     """
     from rosclaw.memory.physical_cli import query_configured_physical_memory

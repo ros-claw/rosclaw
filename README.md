@@ -664,6 +664,9 @@ Each recorded event and its JSONL offset share a single catalog transaction.
 [Recording import](INSTALL.md) requires a successful flush and matching event
 and index rows. Keep older captures missing that evidence for offline review.
 A SeekDB outage never switches memory queries to the local catalog.
+[Follow sealed MCAP recordings](INSTALL.md#follow-sealed-recordings) with
+`rosclaw db practice-recordings --follow`. The harness can discover their IDs
+through `query_memory` using `recent_recordings` and the `UNKNOWN` domain.
 
 Save the returned `recovery_sha256` separately from the sealed `sessions/`
 archive. With that digest you can [import the archive directly into SeekDB or

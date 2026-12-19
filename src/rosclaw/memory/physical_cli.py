@@ -102,6 +102,7 @@ def cmd_memory_physical(args: argparse.Namespace) -> int:
                 if getattr(args, "episode_search", None) is not None
                 else None
             ),
+            recent_recordings=getattr(args, "recent_recordings", False),
             recording_id=args.recording_id,
             recording_window=(
                 RecordingWindow.model_validate_json(args.recording_window)
@@ -171,6 +172,10 @@ def query_configured_physical_memory(query: PhysicalMemoryQuery) -> dict[str, An
         def read_receipt_facts(self, filters: dict[str, str]) -> list[dict]:
             with self._connection() as store:
                 return store.read_receipt_facts(filters)
+
+        def recent_recordings(self, *, scope_id: str, body_id: str, limit: int) -> list[dict]:
+            with self._connection() as store:
+                return store.recent_recordings(scope_id=scope_id, body_id=body_id, limit=limit)
 
         def read_practice_recording_fact(self, *, scope_id: str, fact_id: str) -> dict | None:
             with self._connection() as store:
@@ -264,6 +269,9 @@ def add_physical_memory_parsers(memory_subparsers: Any) -> None:
     p.add_argument("--purpose", choices=["DIAGNOSIS", "HISTORY", "PLAN"], default="DIAGNOSIS")
     p.add_argument("--action-id")
     p.add_argument("--episode-search", help="Bounded JSON search by capability, outcome, and time")
+    p.add_argument(
+        "--recent-recordings", action="store_true", help="Find recording IDs with --domain UNKNOWN"
+    )
     p.add_argument("--recording-id", help="Sealed Practice fact ID, requiring --domain UNKNOWN")
     p.add_argument("--recording-window", help="JSON selector for an exact MCAP window")
     p.add_argument(

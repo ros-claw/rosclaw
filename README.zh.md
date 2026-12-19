@@ -542,6 +542,8 @@ JSON 输出中的 `committed` 表示数据库已确认提交，`replayed` 表示
 录制事件和 JSONL 偏移量在同一个本地事务中提交。
 [录制导入](INSTALL.md)要求写入成功，且事件与索引逐条对应。缺少提交证据的
 旧录制请保留作离线核查。SeekDB 断连时，记忆查询不会切换到本地目录。
+运行 `rosclaw db practice-recordings --follow` 可[持续同步封存的 MCAP 录制](INSTALL.md#follow-sealed-recordings)。
+在 `query_memory` 中指定本体、`UNKNOWN` 域和 `recent_recordings` 即可查到最近录制的 ID。
 
 将录制结束时返回的 `recovery_sha256` 与封存的 `sessions/` 目录分开保存。
 有了这份摘要，可以[从归档直接导入 SeekDB，或重建本地索引和 JSONL](INSTALL.md#recover-a-sealed-practice-recording)。

@@ -172,10 +172,65 @@ Keep old restore clients offline during the upgrade because they use a
 different locking protocol. Back up the daemon ledger and PowerContext
 sources, revisions and access bindings separately.
 
+### Follow sealed recordings
+
+Run one foreground follower per trusted, append-only Practice workspace.
+Use distinct Practice, session and episode IDs for each capture. Install the
+`recording` extra for chunk indexing. Provision the schema as described
+[below](#index-recordings), then give the follower a dedicated private queue
+outside the workspace and a limited `ROSCLAW_SEEKDB_URL` writer account.
+The follower needs local catalog and file access. Keep daemon keys separate.
+
+```bash
+rosclaw db practice-recordings --follow --data-root ./practice \
+  --scope site-a --outbox ./recording-queue/outbox.sqlite --index-chunks
+```
+
+The process waits for catalog creation, then stages existing and newly
+closed, nonempty MCAP recordings in manifest insertion order. A recording
+becomes visible after the recorder closes it and commits the manifest.
+Use bounded sessions for periodic updates. Open sessions, empty sessions
+and sessions without MCAP have no searchable recording. The follower
+checks up to 16 commits per page. A failed integrity check stops the
+follower at that recording. Repair from trusted evidence before restarting.
+
+Both this command and [receipt delivery](docs/ROSCLAWD.md) write newline-delimited
+JSON progress under `--follow`. `last_sequence` counts staged recording commits
+or identifies the last staged ledger sequence, respectively. `indexed_through`
+reports that position only after SQL has acknowledged the queue with no
+outstanding or quarantined items. It is null during retries and with
+`--stage-only`. Check `more` for another recording page and inspect
+`outbox.oldest_unacknowledged_sec` for delivery lag. PowerContext has its
+own acknowledgement and retrieval checks.
+
+Restart with the same root, scope, index options, database and queue.
+Keep the queue alongside its cursor and destination binding. After catalog
+replacement, compaction, or loss of queue state, replay the complete
+retained source into a fresh queue with identical settings. Repeated IDs
+with identical content reconcile. Changed content is rejected. Keep the
+original MCAP files available for window reads.
+
+For discovery, configure `ROSCLAW_MEMORY_SCOPE` and a SELECT-only
+`ROSCLAW_MEMORY_SEEKDB_URL`. Set `ROSCLAW_PRACTICE_DATA_ROOT` for local windows.
+
+```bash
+rosclaw memory physical --body "$BODY_ID" --domain UNKNOWN --recent-recordings --top-k 5
+```
+
+The harness tool `query_memory` takes the same selector as JSON.
+
+```json
+{"query":{"body_id":"body-a","allowed_domains":["UNKNOWN"],"recent_recordings":true,"top_k":5}}
+```
+
+Use a hit's `evidence.evidence_id` as `recording_id` for an exact read.
+Discovery returns up to 20 summaries ordered by recording end time.
+A truncated result includes an omission. History grants no execution permission.
+
 ### Index recordings
 
-Index sealed MCAP recordings from stopped Practice workspaces or private
-snapshots. Staging requires a closed session, a successful flush report for all
+Index sealed MCAP recordings from a trusted local Practice workspace or a
+private snapshot. Staging requires a closed session, a successful flush report for all
 recording paths, and matching event counts, IDs, timestamps and types in the
 catalog and offset index. Keep incomplete or older recordings without this
 report for offline inspection. Staging leaves them out of the delivery queue.
@@ -204,7 +259,7 @@ with the committed event count. Whole-file staging verifies the file size
 and digest without decoding the messages. Changing an existing immutable fact would conflict with its original
 digest. Existing unindexed files retain the 64 MiB whole-file limit.
 
-Offline staging checks the complete file against the catalog, then seals log-time
+Staging checks the complete file against the catalog and seals log-time
 ranges, offsets, sizes and SHA-256 digests inside the scoped SeekDB fact. It
 supports the single-channel Practice writer with uncompressed or Zstandard
 chunks, up to 16,384 chunks of at most 16 MiB decoded each. A window verifies

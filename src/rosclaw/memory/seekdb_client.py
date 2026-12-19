@@ -1617,6 +1617,19 @@ class SeekDBSQLStore(StructuredStore):
             db.commit()
         return str(record["id"])
 
+    def recent_recordings(self, *, scope_id: str, body_id: str, limit: int) -> list[dict]:
+        """Read one bounded page from the operator's scope, most recently sealed first."""
+        if not scope_id or not body_id or not 1 <= limit <= 21:
+            raise ValueError("recording discovery requires scope, body and a bounded limit")
+        with self._pool.acquire() as connection, connection.cursor() as cursor:
+            cursor.execute(
+                "SELECT * FROM practice_recording_facts "
+                "WHERE scope_id = BINARY %s AND body_id = BINARY %s "
+                "AND evidence_domain = BINARY 'UNKNOWN' ORDER BY recorded_at DESC, id LIMIT %s",
+                (scope_id, body_id, limit),
+            )
+            return [self._deserialize_record(dict(row)) for row in cursor.fetchall()]
+
     def read_practice_recording_fact(self, *, scope_id: str, fact_id: str) -> dict | None:
         """Look up one indexed recording in the operator's trusted scope."""
         from rosclaw.storage.outbox import _canonical_sha256
