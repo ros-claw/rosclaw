@@ -79,11 +79,14 @@ historical model labels cannot establish current object identity.
 
 Call `get_action_status` with only `active_for_body` set to the exact body ID.
 This lists up to eight queued or running actions for the same Unix user. Check
-the daemon instance, capability, intent digest and deadline before following
+the daemon instance, capability, body snapshot and deadline before following
 the original `action_id`. If several match, report the ambiguity. An empty
 or truncated result cannot rule out a dispatch. Never issue another action to
 recover state. These reads leave the original owner and lease unchanged.
 Report sensor observations separately from queue state and historical memory.
+When a confirmation returns `OUTCOME_UNKNOWN`, keep both lookup IDs. A null
+`command_dispatched` means the submission is uncertain. A true value confirms
+daemon submission only. Verify the outcome from the receipt and observations.
 
 ## Verify the outcome
 

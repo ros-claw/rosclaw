@@ -5,6 +5,10 @@ from __future__ import annotations
 from typing import Any
 
 
+class ApprovalChannelUnavailableError(RuntimeError):
+    """The host cannot even attempt to create a proposal."""
+
+
 class InteractionClient:
     """Adapt RuntimeClient or a robot MCP gateway to the interaction coordinator."""
 
@@ -25,13 +29,8 @@ class InteractionClient:
 
         defer = getattr(self._backend, "defer_operator_action", None)
         if not callable(defer):
-            raise RuntimeError("ROSClaw backend has no Operator Broker proposal adapter")
+            raise ApprovalChannelUnavailableError("ROSClaw backend has no Operator Broker proposal adapter")
         result = await defer(prepared, **kwargs)
         if not isinstance(result, dict):
             raise RuntimeError("ROSClaw returned a non-object pending proposal result")
         return result
-
-    async def cancel_action(self, action_id: str) -> None:
-        cancel = getattr(self._backend, "cancel_action", None)
-        if callable(cancel):
-            await cancel(action_id)

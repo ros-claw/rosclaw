@@ -445,7 +445,9 @@ def test_operator_broker_supervises_origin_owned_action_lease(tmp_path: Path) ->
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("confirmation_path", ["inline", "deferred", "late_ack", "lost_ack"])
+@pytest.mark.parametrize(
+    "confirmation_path", ["inline", "deferred", "late_ack", "lost_ack", "lost_status"]
+)
 async def test_stdio_owner_renews_confirmed_action_without_model_polls_and_closes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, confirmation_path: str
 ) -> None:
@@ -481,6 +483,22 @@ async def test_stdio_owner_renews_confirmed_action_without_model_polls_and_close
         def decide_and_drop_reply(*args, **kwargs):
             decide(*args, **kwargs)
             raise DaemonRequestError("TRUNCATED_FRAME", "lost daemon decision response")
+
+        if confirmation_path == "lost_status":
+            from rosclaw.daemon.client import DaemonResponseLostError
+
+            read = client.get_action_status
+
+            lost = False
+
+            def lose_first_status(action_id):
+                nonlocal lost
+                if lost:
+                    return read(action_id)
+                lost = True
+                raise DaemonResponseLostError("TRUNCATED_FRAME", "lost status after approval")
+
+            monkeypatch.setattr(client, "get_action_status", lose_first_status)
 
         if confirmation_path == "lost_ack":
             monkeypatch.setattr(broker_client, "decide_operator_proposal", decide_and_drop_reply)

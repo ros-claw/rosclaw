@@ -512,3 +512,156 @@ def test_invalid_fact_digest_rejected_before_lookup(monkeypatch):
         with pytest.raises(DaemonRequestError) as error:
             client.get_execution_receipt("one", expected_fact_sha256=digest)
         assert error.value.code == "INVALID_FACT_DIGEST"
+
+
+@pytest.mark.parametrize("fault", ["receipt", "lost", "wrong_id", "wrong_hash"])
+async def test_admitted_confirmation_preserves_original_identity_on_status_failures(
+    client, monkeypatch, fault
+):
+    from rosclaw.daemon.client import DaemonResponseLostError
+
+    runtime_client, daemon = client
+    prepared = runtime_client.prepare_operator_action(
+        capability_id="limo.play_tone",
+        arguments={"frequency_hz": 660, "duration_sec": 0.6},
+        body_snapshot_hash="sha256:body",
+        action_id="action-admitted",
+        deadline_at="2030-01-02T03:04:05Z",
+    )
+    reads = []
+
+    def read(action_id):
+        reads.append(action_id)
+        if fault == "lost":
+            raise DaemonResponseLostError("TRUNCATED_FRAME", "secret")
+        if fault == "wrong_id":
+            return {"action_id": "different", "state": "QUEUED"}
+        if fault == "wrong_hash":
+            return {"action_id": action_id, "action_intent_hash": "different", "state": "QUEUED"}
+        return {"action_id": action_id, "state": "RUNNING"}
+
+    monkeypatch.setattr(daemon, "get_action_status", read)
+    daemon.wait_error = DaemonResponseLostError("TRUNCATED_FRAME", "lost after admission")
+    confirmation = runtime_client.confirm_operator_action(
+        prepared,
+        principal_id="operator-1",
+        confirmation={
+            "accepted": True,
+            "action_intent_hash": prepared.approval_request["action_intent_hash"],
+        },
+    )
+    if fault == "receipt":
+        ticket = await confirmation
+        assert ticket["action_id"] == "action-admitted"
+        assert ticket["state"] == "RUNNING"
+    else:
+        with pytest.raises(MCPError) as raised:
+            await confirmation
+        assert raised.value.code == "OUTCOME_UNKNOWN"
+        assert raised.value.details["request_id"] == "proposal-action-admitted"
+        assert raised.value.details["action_id"] == "action-admitted"
+    assert reads == ["action-admitted"]
+    assert len(daemon.actions) == 1
+    assert daemon.cancelled_proposals == []
+    assert daemon.closed_sessions == []
+
+
+async def test_harness_results_hide_private_fields_across_action_and_approval_reads(
+    client, monkeypatch
+):
+    runtime_client, daemon = client
+    runtime_client._tool_profile = "harness"
+    public = {"action_id": "action-a", "state": "RUNNING", "body_snapshot_hash": "sha256:body"}
+    private = {
+        "session_id": "secret",
+        "action_intent_hash": "secret",
+        "permit_id": "secret",
+        "daemon_peer": {"uid": "secret"},
+        "decision_receipt": {"signature": "secret"},
+        "operator_confirmation": {"text": "secret"},
+    }
+    raw = {**public, **private}
+    for method in (
+        "get_action_status",
+        "cancel_action",
+        "get_operator_proposal",
+        "cancel_operator_proposal",
+    ):
+        monkeypatch.setattr(daemon, method, lambda _: raw, raising=False)
+    monkeypatch.setattr(daemon, "list_active_actions", lambda _: {"actions": [raw]}, raising=False)
+    monkeypatch.setattr(
+        daemon, "get_execution_receipt", lambda *_, **kw: {"receipt": raw}, raising=False
+    )
+    for result in (
+        await runtime_client.get_action_status("action-a"),
+        await runtime_client.get_action_status(active_for_body="rh56-test"),
+        await runtime_client.get_approval_status("proposal-a"),
+        await runtime_client.cancel_action("action-a"),
+        await runtime_client.cancel_approval("proposal-a"),
+        await runtime_client.read_execution_receipt("action-a"),
+    ):
+        assert "secret" not in str(result)
+        assert "action-a" in str(result)
+        assert "sha256:body" in str(result)
+    assert raw["session_id"] == "secret"
+
+
+async def test_harness_unknown_submission_exposes_only_the_original_lookup_key(client, monkeypatch):
+    runtime_client, daemon = client
+    runtime_client._tool_profile = "harness"
+
+    def lost(_):
+        raise DaemonClientError(
+            "OUTCOME_UNKNOWN",
+            "private-path",
+            details={
+                "action_id": "other-id",
+                "session_id": "private-path",
+                "dispatch_state": "UNKNOWN",
+                "nested": "private-path",
+            },
+        )
+
+    monkeypatch.setattr(daemon, "cancel_action", lost)
+    with pytest.raises(MCPError) as failure:
+        await runtime_client.cancel_action("action-1")
+    envelope = failure.value.to_envelope()
+    assert failure.value.code == "OUTCOME_UNKNOWN"
+    assert failure.value.details["action_id"] == "action-1"
+    assert failure.value.details["dispatch_state"] == "UNKNOWN"
+    assert "private-path" not in str(envelope)
+
+
+async def test_unknown_decision_never_cancels_a_possibly_admitted_proposal(client, monkeypatch):
+    runtime_client, daemon = client
+    prepared = runtime_client.prepare_operator_action(
+        capability_id="limo.play_tone",
+        arguments={"frequency_hz": 660, "duration_sec": 0.6},
+        body_snapshot_hash="sha256:body",
+        action_id="action-unknown",
+        deadline_at="2030-01-02T03:04:05Z",
+    )
+
+    async def confirm(params):
+        await daemon.confirm_mcp_form(params)
+        raise TimeoutError("reply lost")
+
+    def cannot_read(request_id):
+        raise DaemonClientError("UNAVAILABLE", "not available")
+
+    runtime_client._operator_confirm = confirm
+    monkeypatch.setattr(daemon, "get_operator_proposal", cannot_read, raising=False)
+    with pytest.raises(MCPError) as failure:
+        await runtime_client.confirm_operator_action(
+            prepared,
+            principal_id="operator-1",
+            confirmation={
+                "accepted": True,
+                "action_intent_hash": prepared.approval_request["action_intent_hash"],
+            },
+        )
+    assert failure.value.code == "OPERATOR_DECISION_UNKNOWN"
+    assert failure.value.details["action_id"] == "action-unknown"
+    assert len(daemon.actions) == 1
+    assert daemon.cancelled_proposals == []
+    assert daemon.closed_sessions == []

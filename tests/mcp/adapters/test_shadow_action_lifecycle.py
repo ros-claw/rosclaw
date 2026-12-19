@@ -284,3 +284,53 @@ asyncio.run(main())
         if proc.returncode is None:
             proc.kill()
             await proc.wait()
+
+
+@pytest.mark.parametrize("fault", ["lost_read", "offline", "changed_identity"])
+async def test_acknowledged_shadow_wait_recovers_without_replay_or_losing_supervision(
+    shadow_boundary, monkeypatch, fault
+):
+    from rosclaw.daemon.client import DaemonResponseLostError
+    from rosclaw.mcp.schemas.common import MCPError
+
+    facade, client, released, dispatched = shadow_boundary
+    facade._tool_profile = "harness"
+
+    async def standalone():
+        return {"body": {"configured": False}}
+
+    monkeypatch.setattr(facade, "list_body_capabilities", standalone)
+    read = client.get_action_status
+    attempts = []
+
+    def drop_response(action_id):
+        attempts.append(action_id)
+        if len(attempts) == 1 or fault == "offline":
+            raise DaemonResponseLostError("TRUNCATED_FRAME", "lost status response")
+        result = read(action_id)
+        if fault == "changed_identity":
+            result["action_intent_hash"] = "different"
+        return result
+
+    monkeypatch.setattr(client, "get_action_status", drop_response)
+    action_id = "lost-read"
+    if fault == "lost_read":
+        ticket = await _submit(facade, action_id=action_id)
+        assert ticket["action_id"] == action_id
+        assert ticket["state"] in ("QUEUED", "RUNNING")
+        assert "session_id" not in ticket
+        assert "action_intent_hash" not in ticket
+        assert "daemon_peer" not in ticket
+    else:
+        with pytest.raises(MCPError) as failed:
+            await _submit(facade, action_id=action_id)
+        assert failed.value.code == "OUTCOME_UNKNOWN"
+        assert failed.value.details["action_id"] == action_id
+    assert attempts == [action_id, action_id]
+    monkeypatch.setattr(client, "get_action_status", read)
+    assert action_id in facade._action_supervisors
+    released.set()
+    terminal = await asyncio.to_thread(client.wait_for_action, action_id, timeout_sec=2)
+    assert dispatched == [action_id]
+    assert terminal["receipt"]["final_state"] == "COMPLETED"
+    await facade.aclose()

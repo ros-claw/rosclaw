@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 from collections.abc import Mapping
 from typing import Any
 
@@ -11,32 +10,9 @@ from rosclaw.interaction.capability_detection import (
     detect_interaction_capabilities,
     request_identity,
 )
-from rosclaw.interaction.client import InteractionClient
+from rosclaw.interaction.client import ApprovalChannelUnavailableError, InteractionClient
+from rosclaw.interaction.results import deferred_result, public_action_result, unknown_outcome
 from rosclaw.interaction.schemas import ActionDisplay
-
-_PRIVATE_RESULT_KEYS = {
-    "action_intent_hash",
-    "approval_id",
-    "approval_request",
-    "authorization",
-    "authorized_action",
-    "operator_confirmation",
-    "permit",
-    "permit_id",
-    "session_id",
-}
-
-
-def _public_result(value: Any) -> Any:
-    if isinstance(value, dict):
-        return {
-            key: _public_result(item)
-            for key, item in value.items()
-            if str(key).lower() not in _PRIVATE_RESULT_KEYS and "permit" not in str(key).lower()
-        }
-    if isinstance(value, list):
-        return [_public_result(item) for item in value]
-    return value
 
 
 class InteractionCoordinator:
@@ -59,41 +35,40 @@ class InteractionCoordinator:
         )
         capabilities = detect_interaction_capabilities(ctx)
         public_card = display.model_dump(mode="json")
+        action_id = str(approval_request.get("action_id") or "")
         if not capabilities.form_elicitation:
-            await self._progress(ctx, 0.1, "Creating a pending operator proposal")
+            await self._progress(ctx, 0.1, "Checking the exact operator proposal")
             try:
                 pending = await self._client.defer_action(
-                    prepared_action,
-                    display=public_card,
-                    ttl_sec=60.0,
+                    prepared_action, display=public_card, ttl_sec=60.0
                 )
-            except Exception as exc:  # noqa: BLE001 - public interaction boundary
-                return {
+                result = deferred_result(pending, action_id)
+            except ApprovalChannelUnavailableError:
+                result = {
                     "ok": False,
                     "decision": "APPROVAL_CHANNEL_UNAVAILABLE",
-                    "error_code": str(getattr(exc, "code", "APPROVAL_CHANNEL_UNAVAILABLE")),
-                    "message": str(exc),
-                    "action_display": public_card,
+                    "error_code": "APPROVAL_CHANNEL_UNAVAILABLE",
+                    "message": "The host has no Operator Broker proposal adapter.",
                     "command_dispatched": False,
                     "usable_for_real_execution": False,
                 }
-            channel = "mcp_url" if capabilities.url_elicitation else "async_pending"
+            except Exception as exc:  # noqa: BLE001 - unauthenticated error body
+                result = unknown_outcome(
+                    action_id,
+                    details=getattr(exc, "details", None),
+                    code=str(getattr(exc, "code", "OUTCOME_UNKNOWN")),
+                )
             return {
-                **_public_result(pending),
-                "ok": False,
-                "decision": "APPROVAL_PENDING",
-                "error_code": "APPROVAL_PENDING",
-                "message": "The exact action is pending in the trusted Operator Broker.",
+                **result,
                 "action_display": public_card,
-                "command_dispatched": False,
-                "usable_for_real_execution": False,
                 "interaction": {
                     "schema_version": "rosclaw.interaction-result.v1",
-                    "decision": "APPROVAL_PENDING",
-                    "channel": channel,
+                    "decision": result["decision"],
+                    "channel": "mcp_url" if capabilities.url_elicitation else "async_pending",
                 },
             }
 
+        accepted = False
         await self._progress(ctx, 0.1, "Waiting for operator confirmation")
         try:
             decision = await request_form_confirmation(ctx, message=display.render_text())
@@ -108,6 +83,7 @@ class InteractionCoordinator:
                     "usable_for_real_execution": False,
                 }
             await self._progress(ctx, 0.5, "Operator confirmed; submitting to ROSClaw")
+            accepted = True
             result = await self._client.confirm_action(
                 prepared_action,
                 principal_id=request_identity(ctx),
@@ -121,22 +97,28 @@ class InteractionCoordinator:
                 wait_timeout_sec=wait_timeout_sec,
             )
             await self._progress(ctx, 1.0, "ROSClaw accepted the action request")
-        except asyncio.CancelledError:
-            action_id = str(approval_request.get("action_id") or "")
-            if action_id:
-                await self._client.cancel_action(action_id)
-            raise
-        except Exception as exc:  # noqa: BLE001 - public interaction boundary
+        except Exception as exc:  # noqa: BLE001 - never echo broker diagnostics
+            if accepted:
+                return {
+                    **unknown_outcome(
+                        action_id,
+                        details=getattr(exc, "details", None),
+                        code=str(getattr(exc, "code", "OUTCOME_UNKNOWN")),
+                    ),
+                    "action_display": public_card,
+                }
             return {
                 "ok": False,
                 "decision": "FAILED",
-                "error_code": str(getattr(exc, "code", "INTERACTION_FAILED")),
-                "message": str(exc),
+                "error_code": "INTERACTION_FAILED",
+                "message": "The confirmation form failed before submission.",
                 "action_display": public_card,
                 "command_dispatched": False,
                 "usable_for_real_execution": False,
             }
-        public = _public_result(result)
+        public = public_action_result(result)
+        if public.get("action_id") != action_id:
+            return unknown_outcome(action_id)
         return {
             **public,
             "interaction": {

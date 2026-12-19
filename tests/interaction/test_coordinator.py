@@ -136,3 +136,112 @@ async def test_url_capability_returns_pending_without_exposing_approval_request(
     )
     assert result["decision"] == "APPROVAL_PENDING"
     assert "action_intent_hash" not in str(result)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("state", "decision", "dispatched"),
+    [
+        ("PRESENTED", "APPROVAL_PENDING", False),
+        ("SUBMITTED", "SUBMITTED", True),
+        ("TERMINAL", "TERMINAL", True),
+        ("CANCELLED", "CANCELLED", False),
+        ("DECLINED", "DECLINED", False),
+        ("EXPIRED", "EXPIRED", False),
+        ("ACCEPTED", "OUTCOME_UNKNOWN", None),
+        ("PERMIT_ISSUED", "OUTCOME_UNKNOWN", None),
+        ("INVALIDATED", "OUTCOME_UNKNOWN", None),
+        ("unexpected", "OUTCOME_UNKNOWN", None),
+    ],
+)
+async def test_deferred_reconciliation_reports_recorded_state_only(state, decision, dispatched):
+    class Replay(PendingBackend):
+        async def defer_operator_action(self, prepared, **kwargs):
+            record = await super().defer_operator_action(prepared, **kwargs)
+            record["proposal"].update(
+                state=state,
+                decision_receipt={"signed": "secret"},
+                operator_principal="secret",
+                origin={"uid": "secret"},
+                challenge_nonce="secret",
+                action_id="action-1",
+            )
+            if dispatched:
+                record["action"] = {"action_id": "action-1", "session_id": "secret"}
+            return record
+
+    backend = Replay()
+    result = await InteractionCoordinator(InteractionClient(backend)).complete_prepared(
+        FakeContext(form=False), prepared_action=object(), approval_request=_approval()
+    )
+    assert result["decision"] == result["interaction"]["decision"] == decision
+    assert result["command_dispatched"] is dispatched
+    assert result["action_id"] == "action-1"
+    assert result["request_id"] == "proposal-1"
+    assert result["usable_for_real_execution"] is False
+    assert "secret" not in str(result)
+    assert backend.confirmed == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("form", [True, False])
+async def test_confirmation_reply_lost_provides_safe_recovery_ids_only(form):
+    from rosclaw.mcp.schemas.common import MCPError
+
+    class Lost(FakeBackend):
+        async def confirm_operator_action(self, prepared, **kwargs):
+            raise MCPError(
+                "OPERATOR_DECISION_UNKNOWN",
+                "internal secret",
+                details={"action_id": "action-1", "request_id": "proposal-1", "other": "secret"},
+            )
+
+        defer_operator_action = confirm_operator_action
+
+    result = await InteractionCoordinator(InteractionClient(Lost())).complete_prepared(
+        FakeContext(form=form), prepared_action=object(), approval_request=_approval()
+    )
+    assert result["decision"] == "OUTCOME_UNKNOWN"
+    assert result["error_code"] == "OPERATOR_DECISION_UNKNOWN"
+    assert result["command_dispatched"] is None
+    assert result["action_id"] == "action-1"
+    assert result["request_id"] == "proposal-1"
+    assert "get_action_status" in result["message"]
+    assert "secret" not in str(result)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("wrong", ["proposal", "action"])
+async def test_deferred_mismatched_ids_never_adopt_a_different_action(wrong):
+    class Confused(PendingBackend):
+        async def defer_operator_action(self, prepared, **kwargs):
+            record = await super().defer_operator_action(prepared, **kwargs)
+            record["proposal"].update(state="TERMINAL", action_id="action-1")
+            record["action"] = {"action_id": "action-1"}
+            record[wrong]["action_id"] = "wrong-id"
+            return record
+
+    result = await InteractionCoordinator(InteractionClient(Confused())).complete_prepared(
+        FakeContext(form=False), prepared_action=object(), approval_request=_approval()
+    )
+    assert result["command_dispatched"] is None
+    assert result["action_id"] == "action-1"
+    assert "wrong-id" not in str(result)
+    assert "proposal-1" not in str(result)
+
+
+@pytest.mark.asyncio
+async def test_cancelled_form_does_not_cancel_a_preexisting_action_with_the_same_id():
+    import asyncio
+
+    class Interrupted(FakeContext):
+        async def elicit_form(self, **kwargs):
+            raise asyncio.CancelledError
+
+    backend = FakeBackend()
+    with pytest.raises(asyncio.CancelledError):
+        await InteractionCoordinator(InteractionClient(backend)).complete_prepared(
+            Interrupted(), prepared_action=object(), approval_request=_approval()
+        )
+    assert backend.cancelled == []
+    assert backend.confirmed == 0

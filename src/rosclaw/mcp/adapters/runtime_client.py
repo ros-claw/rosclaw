@@ -21,8 +21,15 @@ from typing import TYPE_CHECKING, Any, NoReturn
 from rosclaw.body.registry import BodyRegistryManager
 from rosclaw.body.resolver import BodyResolver
 from rosclaw.contracts.observation import DIAGNOSTIC_SOURCES, diagnostic_provenance
-from rosclaw.daemon.client import DaemonClient, DaemonClientError, DaemonRequestError
+from rosclaw.daemon.client import (
+    DaemonClient,
+    DaemonClientError,
+    DaemonRequestError,
+    DaemonUnavailableError,
+    submission_outcome_unknown,
+)
 from rosclaw.firstboot.workspace import get_rosclaw_home
+from rosclaw.interaction.results import public_action_result
 from rosclaw.kernel.contracts import action_intent_hash, pack_action_blocker
 from rosclaw.mcp.adapters.memory_client import MemoryClient
 from rosclaw.mcp.adapters.practice_client import PracticeClient
@@ -863,16 +870,24 @@ class RuntimeClient:
                 ticket = await asyncio.to_thread(self._daemon_client.request_action, action)
                 supervised = False
             result = ticket
-            if wait_timeout_sec > 0:
+            if supervised:
                 try:
-                    result = await asyncio.to_thread(
-                        self._daemon_client.wait_for_action,
-                        action.action_id,
-                        timeout_sec=wait_timeout_sec,
+                    result = await self._read_admitted_action(
+                        action,
+                        action_intent_hash(action),
+                        ticket=ticket,
+                        wait_timeout_sec=wait_timeout_sec,
                     )
-                except DaemonRequestError as exc:
-                    if not supervised or exc.code != "ACTION_WAIT_TIMEOUT":
-                        raise
+                except Exception as exc:  # noqa: BLE001 - never repeat an admitted request
+                    raise MCPError(
+                        "OUTCOME_UNKNOWN",
+                        "Action status unavailable. Query the original action_id. Do not resubmit.",
+                        details={"action_id": action.action_id, "dispatch_state": "UNKNOWN"},
+                    ) from exc
+            elif wait_timeout_sec > 0:
+                result = await asyncio.to_thread(
+                    self._daemon_client.wait_for_action, action.action_id, timeout_sec=wait_timeout_sec
+                )
         except asyncio.CancelledError:
             if cleanup_due:
                 await self._close_request_session(
@@ -886,7 +901,7 @@ class RuntimeClient:
                 await self._close_request_session(
                     action.session_id, "request_action_failed", creation_id
                 )
-            self._raise_daemon_error("request_action", exc)
+            self._raise_daemon_error("request_action", exc, action_id=action.action_id)
         if cleanup_due and result.get("state") in {"FINISHED", "CANCELLED"}:
             await self._close_request_session(action.session_id, "action_finished", creation_id)
         return self._action_result_metadata(result, mode.value)
@@ -1219,6 +1234,7 @@ class RuntimeClient:
             )
         reason = str(confirmation.get("reason") or "Accepted through MCP elicitation")
         proposal_id = ""
+        admitted = False
         owns_session = creation_id is None
         session_closed = False
         session_cleanup_error: str | None = None
@@ -1269,30 +1285,13 @@ class RuntimeClient:
                 raise RuntimeError(f"rosclaw-operatord rejected MCP confirmation: {detail}")
             if decision.get("approved") is not True:
                 raise RuntimeError("rosclaw-operatord did not approve the exact MCP action")
-            # The broker submitted on behalf of this Unix peer.  Read the owner-checked
-            # status through this DaemonClient and adopt its lease before waiting; otherwise
-            # renewal state would remain stranded in the short-lived operatord RPC handler.
-            status_reader = (
-                daemon_client.get_action_status
-                if supervised or already_submitted
-                else daemon_client.track_action_lease
+            admitted = True
+            result = await self._read_admitted_action(
+                action,
+                expected_hash,
+                adopt_lease=not (supervised or already_submitted),
+                wait_timeout_sec=0.0 if already_submitted else wait_timeout_sec,
             )
-            result = await asyncio.to_thread(status_reader, action.action_id)
-            if wait_timeout_sec > 0 and not already_submitted:
-                try:
-                    result = await asyncio.to_thread(
-                        self._daemon_client.wait_for_action,
-                        action.action_id,
-                        timeout_sec=wait_timeout_sec,
-                    )
-                except Exception as exc:  # noqa: BLE001 - preserve accepted long action
-                    if str(getattr(exc, "code", "")) != "ACTION_WAIT_TIMEOUT":
-                        raise
-                    # Admission has completed. Return the latest daemon ticket.
-                    result = await asyncio.to_thread(
-                        self._daemon_client.get_action_status,
-                        action.action_id,
-                    )
         except asyncio.CancelledError:
             if creation_id is not None and action.action_id not in self._action_supervisors:
                 await self._close_request_session(
@@ -1300,6 +1299,20 @@ class RuntimeClient:
                 )
             raise
         except Exception as exc:  # noqa: BLE001
+            # A missed reply is not evidence of rejection. Only the supervisor and
+            # the daemon's existing disconnect policy may retire an admitted session.
+            if admitted:
+                raise MCPError(
+                    "OUTCOME_UNKNOWN",
+                    "Approved action status unavailable. Query the original action and proposal.",
+                    details={
+                        "action_id": action.action_id,
+                        "request_id": proposal_id,
+                        "dispatch_state": "UNKNOWN",
+                    },
+                ) from exc
+            if isinstance(exc, MCPError) and exc.code == "OPERATOR_DECISION_UNKNOWN":
+                raise
             if proposal_id and owns_session:
                 with contextlib.suppress(Exception):
                     await asyncio.to_thread(
@@ -1349,6 +1362,7 @@ class RuntimeClient:
                 )
         return {
             **self._action_result_metadata(result, "REAL"),
+            "request_id": proposal_id,
             "operator_confirmation": {
                 "schema_version": "rosclaw.operator_confirmation_result.v1",
                 "accepted": True,
@@ -1361,6 +1375,55 @@ class RuntimeClient:
                 "session_cleanup_error": session_cleanup_error,
             },
         }
+
+    async def _read_admitted_action(
+        self,
+        action: Any,
+        expected_hash: str,
+        *,
+        wait_timeout_sec: float,
+        ticket: dict[str, Any] | None = None,
+        adopt_lease: bool = False,
+    ) -> dict[str, Any]:
+        """Read the admitted ticket. Retry a lost read once, never the decision."""
+        client = self._daemon_client
+        reader = client.track_action_lease if adopt_lease else client.get_action_status
+
+        strict = isinstance(client, DaemonClient)
+
+        def checked(ticket: dict[str, Any]) -> dict[str, Any]:
+            if (
+                ticket.get("action_id") != action.action_id
+                or ticket.get("action_intent_hash", None if strict else expected_hash) != expected_hash
+                or ticket.get("session_id", None if strict else action.session_id) != action.session_id
+                or ticket.get("execution_mode", None if strict else action.execution_mode.value)
+                != action.execution_mode.value
+            ):
+                raise ValueError("Confirmed ticket does not match the original action")
+            return ticket
+
+        try:
+            if ticket is None:
+                ticket = await asyncio.to_thread(reader, action.action_id)
+            checked(ticket)
+            if wait_timeout_sec <= 0:
+                return ticket
+            reader = client.get_action_status
+            return checked(
+                await asyncio.to_thread(
+                    client.wait_for_action, action.action_id, timeout_sec=wait_timeout_sec
+                )
+            )
+        except DaemonClientError as exc:
+            if (
+                exc.code != "ACTION_WAIT_TIMEOUT"
+                and not isinstance(exc, DaemonUnavailableError)
+                and not submission_outcome_unknown(exc)
+            ):
+                raise
+        except OSError:
+            pass
+        return checked(await asyncio.to_thread(reader, action.action_id))
 
     def _create_operator_proposal(
         self, action: Any, *, display: dict[str, Any], ttl_sec: float, creation_id: str | None
@@ -1599,14 +1662,18 @@ class RuntimeClient:
                 )
             except Exception as exc:  # noqa: BLE001
                 self._raise_daemon_error("get_action_status", exc)
-            return {**active, "execution_mode": "NONE", "usable_for_real_execution": False}
+            return {
+                **self._visible_action(active),
+                "execution_mode": "NONE",
+                "usable_for_real_execution": False,
+            }
         try:
             result = await asyncio.to_thread(
                 self._daemon_client.get_action_status,
                 action_id,
             )
         except Exception as exc:  # noqa: BLE001
-            self._raise_daemon_error("get_action_status", exc)
+            self._raise_daemon_error("get_action_status", exc, action_id=action_id)
         return self._action_result_metadata(result, "UNKNOWN")
 
     async def read_execution_receipt(
@@ -1626,7 +1693,7 @@ class RuntimeClient:
                     code=exc.code if isinstance(exc, DaemonClientError) else "ROSCLAWD_UNAVAILABLE",
                 )
             return {
-                "receipt": result["receipt"],
+                "receipt": self._visible_action(result["receipt"]),
                 "receipt_owner": "rosclawd",
                 "receipt_fact_sha256": result.get("receipt_fact_sha256"),
                 "receipt_path": None,
@@ -1677,7 +1744,7 @@ class RuntimeClient:
                 action_id,
             )
         except Exception as exc:  # noqa: BLE001
-            self._raise_daemon_error("cancel_action", exc)
+            self._raise_daemon_error("cancel_action", exc, action_id=action_id)
         return self._action_result_metadata(result, "UNKNOWN")
 
     async def emergency_stop(self, reason: str) -> dict[str, Any]:
@@ -1711,11 +1778,17 @@ class RuntimeClient:
                 suffix=" Activate the certified physical E-stop immediately.",
             )
 
-    @staticmethod
+    def _visible_action(self, result: dict[str, Any]) -> dict[str, Any]:
+        if self._tool_profile == "harness":
+            return dict(public_action_result(result))
+        return result
+
     def _action_result_metadata(
+        self,
         result: dict[str, Any],
         fallback_mode: str,
     ) -> dict[str, Any]:
+        result = self._visible_action(result)
         receipt = result.get("receipt")
         receipt_data = receipt if isinstance(receipt, dict) else {}
         return {
@@ -1733,8 +1806,34 @@ class RuntimeClient:
         exc: Exception,
         *,
         suffix: str = "",
+        action_id: str | None = None,
     ) -> NoReturn:
         code = str(getattr(exc, "code", "ROSCLAWD_UNAVAILABLE"))
+        if self._tool_profile == "harness":
+            if not re.fullmatch(r"[A-Z][A-Z0-9_]{1,79}", code):
+                code = "ROSCLAWD_UNAVAILABLE"
+            if action_id and (
+                code == "OUTCOME_UNKNOWN"
+                or isinstance(exc, DaemonClientError) and submission_outcome_unknown(exc)
+            ):
+                raise MCPError(
+                    "OUTCOME_UNKNOWN",
+                    f"{operation} response lost. Read the original action_id. Do not resubmit.",
+                    details={"action_id": action_id, "dispatch_state": "UNKNOWN"},
+                ) from exc
+            message = f"{operation} through rosclawd failed. Check the daemon locally."
+            if code == "DAEMON_UPGRADE_REQUIRED":
+                method = {
+                    "get_robot_state": "observation.robot_state",
+                    "list_body_capabilities": "capability.inventory",
+                    "get_action_status": "action.active",
+                }.get(operation, operation)
+                message = f"Upgrade rosclawd to the same release as the client to use {method}."
+            elif operation == "list_body_capabilities" and code == "INVALID_PARAMS":
+                from rosclaw.daemon.protocol import CAPABILITY_STATUS_FILTERS
+
+                message = f"Choose a status from {', '.join(CAPABILITY_STATUS_FILTERS)}."
+            self._unavailable(operation, message + suffix, code=code)
         details = getattr(exc, "details", {})
         raise MCPError(
             code,

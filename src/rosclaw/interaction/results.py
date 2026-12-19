@@ -1,0 +1,122 @@
+"""Model-visible action results, separate from the daemon's signed control records."""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Mapping
+from typing import Any
+
+_PRIVATE_RESULT_KEYS = {
+    "action_intent_hash",
+    "approval_id",
+    "approval_request",
+    "authorization",
+    "authorized_action",
+    "canonical_args_hash",
+    "challenge_nonce",
+    "client_reference",
+    "daemon_peer",
+    "decision_reason",
+    "decision_receipt",
+    "operator_confirmation",
+    "operator_principal",
+    "session_created_by_request",
+    "session_id",
+}
+
+
+def public_action_result(value: Any) -> Any:
+    """Strip internal handles recursively without modifying the canonical receipt."""
+    if isinstance(value, Mapping):
+        private = _PRIVATE_RESULT_KEYS
+        if "request_id" in value and "state" in value:
+            private = private | {"origin", "transitions"}
+        return {
+            key: public_action_result(item)
+            for key, item in value.items()
+            if str(key).lower() not in private and "permit" not in str(key).lower()
+        }
+    if isinstance(value, (tuple, list)):
+        return [public_action_result(item) for item in value]
+    return value
+
+
+def unknown_outcome(
+    action_id: str,
+    *,
+    details: Any = None,
+    code: str = "OUTCOME_UNKNOWN",
+) -> dict[str, Any]:
+    """Keep the original lookup keys. Never echo raw broker errors or nested payloads."""
+    result = {
+        "ok": False,
+        "action_id": action_id,
+        "decision": "OUTCOME_UNKNOWN",
+        "dispatch_state": "UNKNOWN",
+        "command_dispatched": None,
+        "error_code": code if re.fullmatch(r"[A-Z][A-Z0-9_]{1,79}", code) else "OUTCOME_UNKNOWN",
+        "message": (
+            "Submission is uncertain. Read get_action_status for the original action_id "
+            "and get_approval_status if a request_id is present. Do not resubmit."
+        ),
+        "usable_for_real_execution": False,
+    }
+    if isinstance(details, Mapping) and details.get("action_id") == action_id:
+        request_id = details.get("request_id")
+        if isinstance(request_id, str) and re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", request_id):
+            result["request_id"] = request_id
+    return result
+
+
+def deferred_result(record: dict[str, Any], action_id: str) -> dict[str, Any]:
+    """Present a new proposal or reconcile its existing state without reauthorizing."""
+    proposal = record.get("proposal")
+    ticket = record.get("action")
+    if (
+        not isinstance(proposal, Mapping)
+        or proposal.get("action_id", action_id) != action_id
+        or not isinstance(proposal.get("request_id"), str)
+        or not proposal["request_id"]
+        or ticket is not None
+        and (not isinstance(ticket, Mapping) or ticket.get("action_id") != action_id)
+    ):
+        return unknown_outcome(action_id)
+    state = proposal.get("state")
+    result = {
+        **public_action_result(record),
+        "action_id": action_id,
+        "request_id": proposal["request_id"],
+        "usable_for_real_execution": False,
+    }
+    if state in ("SUBMITTED", "TERMINAL"):
+        return {
+            **result,
+            "ok": True,
+            "decision": state,
+            "command_dispatched": True,
+            "message": (
+                "Already submitted to rosclawd. Check the original action receipt "
+                "for execution and verification."
+            ),
+        }
+    if ticket is None and record.get("command_dispatched") is not True:
+        if state in ("CREATED", "PRESENTED"):
+            return {
+                **result,
+                "ok": False,
+                "decision": "APPROVAL_PENDING",
+                "error_code": "APPROVAL_PENDING",
+                "command_dispatched": False,
+                "message": "The exact action is pending in the trusted Operator Broker.",
+            }
+        if state in ("CANCELLED", "DECLINED", "EXPIRED"):
+            return {
+                **result,
+                "ok": False,
+                "decision": state,
+                "error_code": f"APPROVAL_{state}",
+                "command_dispatched": False,
+                "message": "The proposal closed before submission.",
+            }
+    # Invalidation can follow a submission failure after admission. Never infer no motion.
+    return {**result, **unknown_outcome(action_id)}

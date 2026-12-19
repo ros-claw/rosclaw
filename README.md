@@ -493,10 +493,16 @@ the request. Standalone executors need a verified `body_snapshot_hash`.
 `get_action_status` with `{"active_for_body":"lab-limo"}` or run
 `rosclaw daemon action-status --active-for-body lab-limo --json`. Replace
 `lab-limo` with your body ID. The daemon returns up to eight queued or running
-actions for the same Unix user. Check the daemon instance, capability, intent
-digest and deadline. Use the original ID to read the receipt. An empty or
+actions for the same Unix user. Check the daemon instance, capability, body
+snapshot and deadline. The daemon SDK also exposes the intent digest for exact
+matching. Use the original ID to read the receipt. An empty or
 truncated list cannot rule out earlier dispatch. Never resend to check.
 The original supervisor still owns the lease and disconnect policy.
+
+After a lost confirmation, `OUTCOME_UNKNOWN` means the request may already
+have been submitted. Query `get_approval_status` with the returned `request_id`
+and `get_action_status` with the original `action_id`. A submitted proposal
+confirms daemon admission. Check the receipt for evidence of physical effects.
 
 If you are doing the setup yourself, the core install command is:
 
