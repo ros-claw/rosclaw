@@ -76,6 +76,10 @@ class RecordingStreamsPage:
         }
 
 
+class _DepthUnavailableError(ValueError):
+    pass
+
+
 class VisualComparison:
     """The reference stays local to one scoped read. No vector crosses the tool boundary."""
 
@@ -83,8 +87,11 @@ class VisualComparison:
         self.selector = selector
         self.reference: VisualEmbedding | None = None
         self.asset = ""
+        self.depth: tuple[float, list[float], str] | None = None
 
-    def compare(self, event: dict[str, Any], digest: str, asset: str) -> dict[str, Any] | None:
+    def compare(
+        self, event: dict[str, Any], rgb: bytes, depth: bytes, digest: str, asset: str
+    ) -> dict[str, Any] | None:
         ref = self.selector
         is_reference = (
             event["event_id"] == ref.event_id and event["timestamp_ns"] == ref.log_time_ns
@@ -93,6 +100,34 @@ class VisualComparison:
             return None
         feature = VisualEmbedding.model_validate(event["payload"].get("visual_embedding"))
         _check_frame(event, feature, feature.scope, feature.source_timestamp_ns, digest)
+        evidence: dict[str, Any] = {}
+        if ref.depth_uv is not None and ref.max_depth_delta_m is not None:
+            payload = event["payload"]
+            try:
+                samples = _sample_pixels(payload, [ref.depth_uv], rgb, depth)
+            except IndexError as exc:
+                raise _DepthUnavailableError from exc
+            point = samples["pixels"][0]["camera_xyz_m"]
+            if point is None:
+                raise _DepthUnavailableError
+            z = point[2]
+            plane = samples["depth_16uc1_le_sha256"]
+            if self.reference is None:
+                self.depth = (z, payload["intrinsics"], plane)
+            else:
+                if self.depth is None or self.depth[1] != payload["intrinsics"]:
+                    raise _DepthUnavailableError
+                delta = abs(z - self.depth[0])
+                if delta > ref.max_depth_delta_m:
+                    return None
+                evidence["depth"] = {
+                    "uv": ref.depth_uv,
+                    "reference_z_m": self.depth[0],
+                    "candidate_z_m": z,
+                    "abs_delta_m": delta,
+                    "reference_plane_sha256": self.depth[2],
+                    "candidate_plane_sha256": plane,
+                }
         if self.reference is None:
             self.reference = feature
             self.asset = asset
@@ -113,6 +148,7 @@ class VisualComparison:
         if distance > ref.max_cosine_distance:
             return None
         return {
+            **evidence,
             "cosine_distance": distance,
             "dimensions": len(b),
             "model": feature.model.model_dump(),
@@ -184,7 +220,9 @@ class RecordingMatches:
                         rgb, depth = decode_rgbd_planes(payload)
                         digest = hashlib.sha256(rgb).hexdigest()
                         if self.comparison:
-                            similarity = self.comparison.compare(event, digest, self.digest)
+                            similarity = self.comparison.compare(
+                                event, rgb, depth, digest, self.digest
+                            )
                             if similarity is None:
                                 return
                             detail.update(similarity=similarity, rgb8_sha256=digest)
@@ -196,6 +234,10 @@ class RecordingMatches:
                         if self.query.pixels_uv:
                             detail.update(_sample_pixels(payload, self.query.pixels_uv, rgb, depth))
                             detail["rgb8_sha256"] = digest
+                    except _DepthUnavailableError:
+                        self.unverified += 1
+                        self.missing = "RGBD_DEPTH_UNVERIFIED"
+                        return
                     except ValueError:
                         if self.comparison:
                             self.unverified += 1

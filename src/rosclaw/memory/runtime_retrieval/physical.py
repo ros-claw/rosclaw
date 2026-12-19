@@ -148,7 +148,9 @@ def _load_recording(
             if status == "RECORDING_SIZE_LIMIT":
                 omission = status
                 break
-            if status in {"VISUAL_PROPOSAL_UNVERIFIED", "VISUAL_EMBEDDING_UNVERIFIED"}:
+            if status in {
+                "VISUAL_PROPOSAL_UNVERIFIED", "VISUAL_EMBEDDING_UNVERIFIED", "RGBD_DEPTH_UNVERIFIED"
+            }:
                 omission = status
                 continue
             if status != "FOUND":

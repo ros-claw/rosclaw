@@ -619,3 +619,54 @@ def test_reference_token_roundtrip_uses_decimal_time_and_never_returns_vector(tm
     ):
         with pytest.raises(ValueError):
             db.search({"similar_to": ref} | patch)
+
+
+def test_same_pixel_depth_gate_excludes_bad_geometry_before_similarity_ranking(tmp_path):
+    db = Images(tmp_path)
+    seed = db.seal([_embedded([1, 0])], "source")
+
+    def depth(z):
+        return base64.b64encode(struct.pack("<4H", 0, z, 2000, 1250)).decode()
+
+    db.seal([_embedded([1, 0]) | {"depth_16uc1_le": depth(900)}], "wrong-depth")
+    db.seal([_embedded([1, 0.15]) | {"depth_16uc1_le": depth(457)}], "right-depth")
+    assert _compare(db, seed)["hits"][0]["value"]["practice_id"] == "wrong-depth"
+    gate = {"depth_uv": [1, 0], "max_depth_delta_m": 0.01}
+    result = _compare(db, seed, **gate)
+    assert result["status"] == "FOUND"
+    assert result["hits"][0]["value"]["practice_id"] == "right-depth"
+    m = _sample(result)
+    depth_sample = m["similarity"]["depth"]
+    assert depth_sample["uv"] == [1, 0]
+    assert depth_sample["reference_z_m"] == pytest.approx(0.456)
+    assert depth_sample["candidate_z_m"] == pytest.approx(0.457)
+    assert depth_sample["abs_delta_m"] == pytest.approx(0.001)
+    assert depth_sample["reference_plane_sha256"] == hashlib.sha256(DEPTH).hexdigest()
+    for uv in ([0, 0], [500, 300]):
+        missing = _compare(db, seed, depth_uv=uv, max_depth_delta_m=0.01)
+        assert missing["status"] == "ABSTAIN"
+        assert missing["expert_status"]["visual"] == "RGBD_DEPTH_UNVERIFIED"
+    for patch in (
+        {"depth_uv": [1, 0]},
+        {"max_depth_delta_m": 0.01},
+        gate | {"max_depth_delta_m": -1},
+    ):
+        with pytest.raises(ValueError):
+            _compare(db, seed, **patch)
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        {"depth_unit_m": None},
+        {"rectified": False},
+        {"intrinsics": [3, 4, 0.5, 0.5]},
+        {"depth_16uc1_le": base64.b64encode(bytes(8)).decode()},
+    ],
+)
+def test_depth_failure_cannot_silently_fall_back_to_rgb(tmp_path, bad):
+    db = Images(tmp_path)
+    seed = db.seal([_embedded([1, 0])], "source")
+    db.seal([_embedded([1, 0]) | bad], "other")
+    report = _compare(db, seed, depth_uv=[1, 0], max_depth_delta_m=0.01)
+    assert report["hits"] == [] and report["omissions"] == {"visual": "RGBD_DEPTH_UNVERIFIED"}

@@ -337,6 +337,13 @@ compatible nonzero vectors within the selected evidence. The tool returns
 source references and distances without sending vectors to the host.
 Similarity alone cannot identify an object or establish a safe route.
 
+For a fixed viewpoint with aligned depth, optionally add both
+`"depth_uv": [320,240]` and `"max_depth_delta_m": 0.04` inside `similar_to`.
+This constrains the optical-axis distance at a single corresponding pixel.
+The result includes both depths and plane digests. A missing depth, invalid
+pixel or different intrinsics leaves that comparison unverified. The
+constraint assumes pixel correspondence and does not track a moving target.
+
 ### Index recordings
 
 Index sealed MCAP recordings from a trusted local Practice workspace or a

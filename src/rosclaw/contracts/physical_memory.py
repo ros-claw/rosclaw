@@ -57,6 +57,14 @@ class VisualReference(BaseModel):
     event_id: Identifier
     log_time_ns: LogTime
     max_cosine_distance: float = Field(ge=0, le=2)
+    depth_uv: Pixel | None = None
+    max_depth_delta_m: FiniteFloat | None = Field(default=None, ge=0)
+
+    @model_validator(mode="after")
+    def depth_constraint(self) -> VisualReference:
+        if (self.depth_uv is None) != (self.max_depth_delta_m is None):
+            raise ValueError("a depth constraint needs both a pixel and a tolerance in meters")
+        return self
 
 
 class RecordingSearch(BaseModel):
