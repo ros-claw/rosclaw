@@ -75,6 +75,17 @@ freeze, and rollback are hash-chained after promotion.
 workspace use, and fails closed for recursive or oversized input. Raw physics
 states and private Holdout inputs must be written outside the source checkout.
 
+The installed Core wheel includes the CoreSimBench v1 schemas and all five
+task descriptions. Run `rosclaw simforge suite validate --json` from any
+directory. Missing or misidentified built-in tasks produce a failing exit code.
+Validation checks the task contracts only. Physics execution requires the
+corresponding backend.
+
+Use a directory outside Git worktrees for raw experiment outputs, private
+scenarios, signing keys and release registries. The CLI resolves path aliases
+before creating these files. The installed CLI uses its packaged contracts
+even when the working directory contains a different checkout.
+
 ## ROS command boundary
 
 `GenericMobileBaseSimulationExecutor` is a SHADOW-only executor. A ROS command

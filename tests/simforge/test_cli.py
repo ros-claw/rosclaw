@@ -311,3 +311,69 @@ def test_simforge_key_cli_creates_external_non_overwriting_keys(
                 str(public_key),
             ]
         )
+
+
+@pytest.mark.parametrize("marker_is_file", (True, False))
+@pytest.mark.parametrize("kind", ("scenario", "signing"))
+def test_installed_outputs_refuse_foreign_worktrees_and_aliases(tmp_path, marker_is_file, kind):
+    checkout = tmp_path / "experiment"
+    checkout.mkdir()
+    if marker_is_file:
+        (checkout / ".git").write_text("gitdir: /unavailable")
+    else:
+        (checkout / ".git").mkdir()
+    alias = tmp_path / "alias"
+    alias.symlink_to(checkout, target_is_directory=True)
+    if kind == "scenario":
+        argv = [
+            "scenarios",
+            "generate",
+            "--task",
+            "shield-reach",
+            "--output-dir",
+            str(alias / "raw"),
+        ]
+    else:
+        argv = [
+            "key",
+            "create",
+            "--private-key",
+            str(tmp_path / "outside.pem"),
+            "--public-key",
+            str(alias / "public.pem"),
+        ]
+    with pytest.raises(SystemExit, match="outside the source checkout"):
+        dispatch_simforge_argv(["simforge", *argv])
+    assert list(checkout.iterdir()) == [checkout / ".git"]
+    assert not (tmp_path / "outside.pem").exists()
+
+
+@pytest.mark.parametrize("damage", ["missing", "substitute"])
+def test_default_suite_requires_complete_task_identities(tmp_path, monkeypatch, capsys, damage):
+    import shutil
+
+    from rosclaw.simforge import cli
+
+    source = Path(__file__).resolve().parents[2] / "benchmarks/simforge"
+    shutil.copytree(source, tmp_path / "benchmarks")
+    root = tmp_path / "benchmarks"
+    task = root / "suites/core_v1/guarded_base/task.yaml"
+    if damage == "missing":
+        task.unlink()
+    else:
+        task.write_bytes((root / "suites/core_v1/contact_push/task.yaml").read_bytes())
+    monkeypatch.setattr(cli, "_benchmark_root", lambda: root)
+    assert dispatch_simforge_argv(["simforge", "suite", "validate", "--json"]) == 2
+    report = json.loads(capsys.readouterr().out)
+    assert not report["valid"]
+    assert any(row["task"] == "guarded_base" for row in report["failures"])
+
+
+def test_missing_schema_is_machine_readable(tmp_path, monkeypatch, capsys):
+    from rosclaw.simforge import cli
+
+    monkeypatch.setattr(cli, "_benchmark_root", lambda: tmp_path)
+    assert dispatch_simforge_argv(["simforge", "suite", "validate", "--json"]) == 2
+    result = json.loads(capsys.readouterr().out)
+    assert not result["valid"]
+    assert result["failures"][0]["task"] == "schema"

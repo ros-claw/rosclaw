@@ -38,6 +38,7 @@ from rosclaw.simforge.g1_success_validation import (
     run_nominal_success_validation,
 )
 from rosclaw.simforge.g1_video import render_goalforge_video
+from rosclaw.simforge.paths import external_output, source_checkout
 from rosclaw.simforge.phase4_run import (
     run_goalforge_demo,
     run_goalforge_practice_flywheel,
@@ -128,7 +129,7 @@ def _recovery_validation(argv: list[str]) -> int:
     parser.add_argument("--holdout-evidence", type=Path)
     parser.add_argument("--ilc-evidence", type=Path)
     parser.add_argument("--chaos-evidence", type=Path)
-    parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--output", type=external_output, required=True)
     parser.add_argument("--gpu-epochs", type=int, default=12)
     parser.add_argument("--dagger-generations", type=int, default=3)
     parser.add_argument("--online-updates", type=int, default=8)
@@ -141,7 +142,7 @@ def _recovery_validation(argv: list[str]) -> int:
         result = run_g1_neural_torque_pilot(
             asset_root=args.asset_root,
             output_dir=args.output,
-            source_checkout=_source_checkout(),
+            source_checkout=source_checkout(),
             gpu_epochs=args.gpu_epochs,
             dagger_generations=args.dagger_generations,
             online_updates=args.online_updates,
@@ -152,14 +153,14 @@ def _recovery_validation(argv: list[str]) -> int:
         result = run_g1_continual_physical_foundation(
             asset_root=args.asset_root,
             output_dir=args.output,
-            source_checkout=_source_checkout(),
+            source_checkout=source_checkout(),
         )
         print(json.dumps(result.to_dict(), indent=2, sort_keys=True))
         return 0 if result.passed else 2
     if args.profile == "continual-four-gpu-smoke":
         result = run_g1_continual_four_gpu_smoke(
             output_dir=args.output,
-            source_checkout=_source_checkout(),
+            source_checkout=source_checkout(),
         )
         print(json.dumps(result.to_dict(), indent=2, sort_keys=True))
         return 0 if result.passed else 2
@@ -167,7 +168,7 @@ def _recovery_validation(argv: list[str]) -> int:
         result = run_g1_causal_feedback_validation(
             asset_root=args.asset_root,
             output_path=args.output,
-            source_checkout=_source_checkout(),
+            source_checkout=source_checkout(),
         )
         print(json.dumps(result.to_dict(), indent=2, sort_keys=True))
         return 0 if result.passed else 2
@@ -187,7 +188,7 @@ def _recovery_validation(argv: list[str]) -> int:
             ilc_path=args.ilc_evidence,
             chaos_path=args.chaos_evidence,
             output_path=args.output,
-            source_checkout=_source_checkout(),
+            source_checkout=source_checkout(),
         )
         print(json.dumps(result.to_dict(), indent=2, sort_keys=True))
         return 0 if result.decision.value == "SIM_CHAMPION" else 2
@@ -195,7 +196,7 @@ def _recovery_validation(argv: list[str]) -> int:
         result = run_g1_feedback_holdout(
             asset_root=args.asset_root,
             output_path=args.output,
-            source_checkout=_source_checkout(),
+            source_checkout=source_checkout(),
         )
         print(json.dumps(result.to_dict(), indent=2, sort_keys=True))
         return 0 if result.passed else 2
@@ -203,7 +204,7 @@ def _recovery_validation(argv: list[str]) -> int:
         result = run_g1_ilc_validation(
             asset_root=args.asset_root,
             output_path=args.output,
-            source_checkout=_source_checkout(),
+            source_checkout=source_checkout(),
         )
         print(json.dumps(result.to_dict(), indent=2, sort_keys=True))
         return 0 if result.passed else 2
@@ -211,7 +212,7 @@ def _recovery_validation(argv: list[str]) -> int:
         result = run_g1_feedback_validation(
             asset_root=args.asset_root,
             output_path=args.output,
-            source_checkout=_source_checkout(),
+            source_checkout=source_checkout(),
         )
         print(json.dumps(result.to_dict(), indent=2, sort_keys=True))
         return 0 if result.passed else 2
@@ -219,7 +220,7 @@ def _recovery_validation(argv: list[str]) -> int:
         result = run_nominal_success_validation(
             asset_root=args.asset_root,
             output_path=args.output,
-            source_checkout=_source_checkout(),
+            source_checkout=source_checkout(),
             workers=args.workers,
         )
         print(json.dumps(result.to_dict(), indent=2, sort_keys=True))
@@ -243,12 +244,12 @@ def _demo(argv: list[str]) -> int:
     parser.add_argument("--failure-to-success", action="store_true")
     parser.add_argument("--live-dashboard", action="store_true")
     parser.add_argument("--asset-root", type=Path, default=_default_robonaldo())
-    parser.add_argument("--output-dir", type=Path, required=True)
+    parser.add_argument("--output-dir", type=external_output, required=True)
     args = parser.parse_args(argv)
     result = run_goalforge_demo(
         asset_root=args.asset_root,
         output_dir=args.output_dir,
-        source_checkout=_source_checkout(),
+        source_checkout=source_checkout(),
     )
     value = result.to_dict()
     value["live_dashboard_manifest"] = (
@@ -269,7 +270,7 @@ def _practice(argv: list[str]) -> int:
     )
     parser.add_argument("--generation", type=int, default=3)
     parser.add_argument("--asset-root", type=Path, default=_default_robonaldo())
-    parser.add_argument("--output-dir", type=Path, required=True)
+    parser.add_argument("--output-dir", type=external_output, required=True)
     args = parser.parse_args(argv)
     required = {"dds", "imu", "contact", "ball", "agent", "sandbox", "runtime"}
     if {item.strip() for item in args.sources.split(",")} != required:
@@ -277,7 +278,7 @@ def _practice(argv: list[str]) -> int:
     result = run_goalforge_practice_flywheel(
         asset_root=args.asset_root,
         output_dir=args.output_dir,
-        source_checkout=_source_checkout(),
+        source_checkout=source_checkout(),
         generation=args.generation,
     )
     print(json.dumps(result.to_dict(), indent=2, sort_keys=True))
@@ -292,12 +293,12 @@ def _dataset(argv: list[str]) -> int:
     parser.add_argument("--task", choices=("g1_penalty_kick",), required=True)
     parser.add_argument("--generation", type=int, required=True)
     parser.add_argument("--asset-root", type=Path, default=_default_robonaldo())
-    parser.add_argument("--output-dir", type=Path, required=True)
+    parser.add_argument("--output-dir", type=external_output, required=True)
     args = parser.parse_args(argv)
     result = run_goalforge_practice_flywheel(
         asset_root=args.asset_root,
         output_dir=args.output_dir,
-        source_checkout=_source_checkout(),
+        source_checkout=source_checkout(),
         generation=args.generation,
     )
     print(json.dumps(result.to_dict(), indent=2, sort_keys=True))
@@ -331,14 +332,14 @@ def _evolution(argv: list[str]) -> int:
     parser.add_argument("--gpus", default="0,1,2,3")
     parser.add_argument("--count-per-gpu", type=int, default=250)
     parser.add_argument("--asset-root", type=Path, default=_default_robonaldo())
-    parser.add_argument("--output-dir", type=Path, required=True)
+    parser.add_argument("--output-dir", type=external_output, required=True)
     args = parser.parse_args(argv)
     if args.gpus != "0,1,2,3":
         raise SystemExit("GoalForge acceptance requires physical GPUs 0,1,2,3")
     root = args.output_dir.expanduser().resolve()
     result = run_goalforge_four_gpu(
         output_dir=root,
-        source_checkout=_source_checkout(),
+        source_checkout=source_checkout(),
         count_per_gpu=args.count_per_gpu,
         root_seed=20260723 + args.generation,
     )
@@ -378,7 +379,7 @@ def _chaos(argv: list[str]) -> int:
         "--faults",
         default="agent-kill,worker-crash,dds-loss,state-stale",
     )
-    parser.add_argument("--output-dir", type=Path, required=True)
+    parser.add_argument("--output-dir", type=external_output, required=True)
     _add_reference_arguments(parser)
     parser.add_argument("--domain-id", type=int, default=73)
     args = parser.parse_args(argv)
@@ -392,12 +393,12 @@ def _chaos(argv: list[str]) -> int:
     dds = run_unitree_dds_loopback(
         unitree_mujoco_root=args.unitree_mujoco_root,
         output_dir=root / "dds",
-        source_checkout=_source_checkout(),
+        source_checkout=source_checkout(),
         domain_id=args.domain_id,
     )
     chaos = run_g1_executor_chaos(
         output_dir=root / "executor",
-        source_checkout=_source_checkout(),
+        source_checkout=source_checkout(),
         body_hash=assets.body_hash,
     )
     value = {
@@ -441,7 +442,7 @@ def _proof_build(argv: list[str]) -> int:
     parser.add_argument("--agreement", type=Path, required=True)
     parser.add_argument("--continual", type=Path, required=True)
     parser.add_argument("--chaos", type=Path, required=True)
-    parser.add_argument("--output-dir", type=Path, required=True)
+    parser.add_argument("--output-dir", type=external_output, required=True)
     args = parser.parse_args(argv)
     bundle = build_goalforge_e5_proof_bundle(
         demo_path=args.demo,
@@ -453,7 +454,7 @@ def _proof_build(argv: list[str]) -> int:
         continual_path=args.continual,
         chaos_path=args.chaos,
         output_dir=args.output_dir,
-        source_checkout=_source_checkout(),
+        source_checkout=source_checkout(),
     )
     value = bundle.to_dict()
     print(json.dumps(value, indent=2, sort_keys=True))
@@ -507,7 +508,7 @@ def _export(argv: list[str]) -> int:
             demo_path=demo,
             asset_root=args.asset_root,
             output_path=args.output,
-            source_checkout=_source_checkout(),
+            source_checkout=source_checkout(),
             fps=args.fps,
             width=args.width,
             height=args.height,
@@ -595,10 +596,6 @@ def _default_robonaldo() -> Path:
 def _reference_root() -> Path:
     configured = os.environ.get("ROSCLAW_SIMFORGE_REFERENCE_ROOT")
     return Path(configured) if configured else Path("/code/rosclaw/phase4_references")
-
-
-def _source_checkout() -> Path:
-    return Path(__file__).resolve().parents[3]
 
 
 __all__ = ["dispatch_phase4_argv"]

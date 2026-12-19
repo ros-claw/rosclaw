@@ -8,6 +8,7 @@ from pathlib import Path
 
 from rosclaw.simforge.evolution_arena import export_evolution_showcase
 from rosclaw.simforge.gazebo_guarded_base import run_gazebo_guarded_base
+from rosclaw.simforge.paths import external_output, source_checkout
 from rosclaw.simforge.phase3_run import (
     Phase3RunProfile,
     run_contact_push_phase3,
@@ -55,7 +56,7 @@ def _run_demo(argv: list[str]) -> int:
     parser.add_argument("run")
     parser.add_argument("name")
     parser.add_argument("--task", choices=("contact_push",), required=True)
-    parser.add_argument("--output-dir", type=Path, required=True)
+    parser.add_argument("--output-dir", type=external_output, required=True)
     parser.add_argument("--profile", choices=("full", "smoke"), default="full")
     parser.add_argument("--root-seed", type=int, default=20260723)
     parser.add_argument("--live-dashboard", action="store_true")
@@ -63,7 +64,7 @@ def _run_demo(argv: list[str]) -> int:
     profile = Phase3RunProfile.full() if args.profile == "full" else Phase3RunProfile.smoke()
     result = run_contact_push_phase3(
         output_root=args.output_dir,
-        source_checkout=_source_checkout(),
+        source_checkout=source_checkout(),
         profile=profile,
         root_seed=args.root_seed,
     )
@@ -73,7 +74,7 @@ def _run_demo(argv: list[str]) -> int:
         showcase = export_evolution_showcase(
             run_report=result.output_root / "phase3-run.json",
             output_dir=result.output_root / "showcase",
-            source_checkout=_source_checkout(),
+            source_checkout=source_checkout(),
         )
     print(
         json.dumps(
@@ -115,7 +116,7 @@ def _export_evolution(argv: list[str]) -> int:
     exported = export_evolution_showcase(
         run_report=source,
         output_dir=args.output,
-        source_checkout=_source_checkout(),
+        source_checkout=source_checkout(),
     )
     print(json.dumps(exported, indent=2, sort_keys=True))
     return 0
@@ -130,7 +131,7 @@ def _run_gazebo_chaos(argv: list[str]) -> int:
         "--faults",
         default="agent-kill,rosbridge-loss,odom-stale,worker-crash",
     )
-    parser.add_argument("--output-dir", type=Path, required=True)
+    parser.add_argument("--output-dir", type=external_output, required=True)
     parser.add_argument(
         "--image",
         default="rosclaw/ros2-humble-gazebo:latest",
@@ -149,7 +150,7 @@ def _run_gazebo_chaos(argv: list[str]) -> int:
         )
     result = run_gazebo_guarded_base(
         output_dir=args.output_dir,
-        source_checkout=_source_checkout(),
+        source_checkout=source_checkout(),
         image=args.image,
         rosbridge_port=args.rosbridge_port,
     )
@@ -164,14 +165,14 @@ def _run_proof_suite(argv: list[str]) -> int:
     parser.add_argument("suite")
     parser.add_argument("--modules", default="")
     parser.add_argument("--task", choices=("contact_push",), default="contact_push")
-    parser.add_argument("--output-dir", type=Path, required=True)
+    parser.add_argument("--output-dir", type=external_output, required=True)
     parser.add_argument("--profile", choices=("full", "smoke"), default="full")
     parser.add_argument("--root-seed", type=int, default=20260723)
     args = parser.parse_args(argv)
     requested = tuple(item.strip() for item in args.modules.split(",") if item.strip())
     result = run_contact_push_phase3(
         output_root=args.output_dir,
-        source_checkout=_source_checkout(),
+        source_checkout=source_checkout(),
         profile=(Phase3RunProfile.full() if args.profile == "full" else Phase3RunProfile.smoke()),
         root_seed=args.root_seed,
     )
@@ -226,10 +227,6 @@ def _show_proof(argv: list[str]) -> int:
 
 def _decision_impact_level() -> ModuleEvidenceLevel:
     return ModuleEvidenceLevel.DECISION_IMPACT
-
-
-def _source_checkout() -> Path:
-    return Path(__file__).resolve().parents[3]
 
 
 __all__ = ["dispatch_phase3_argv"]

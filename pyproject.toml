@@ -164,6 +164,8 @@ allow-direct-references = true
 "configs" = "rosclaw/rh56_data/configs"
 "worker_plugins/lerobot_policy_rosclaw_rh56/policies/rh56_reference_policy_v1" = "rosclaw/rh56_data/policies/rh56_reference_policy_v1"
 "benchmarks/memory" = "rosclaw/benchmarks/memory"
+"benchmarks/simforge/schema" = "rosclaw/benchmarks/simforge/schema"
+"benchmarks/simforge/suites/core_v1" = "rosclaw/benchmarks/simforge/suites/core_v1"
 "worker_plugins/lerobot_policy_rosclaw_rh56/src/lerobot_policy_rosclaw_rh56" = "lerobot_policy_rosclaw_rh56"
 
 [tool.hatch.build.targets.sdist]

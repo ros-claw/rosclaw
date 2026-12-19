@@ -392,6 +392,11 @@ jobs:
           uv pip install --python "$RUNNER_TEMP/physics-venv/bin/python" "$RUNNER_TEMP"/physics-dist/*.whl 'pytest>=7' 'pytest-asyncio>=0.21' 'mcap>=1.2.0'
           bash scripts/ci/record_test_environment.sh ci-evidence "$RUNNER_TEMP/physics-venv/bin/python"
 
+      - name: Validate the installed SimForge tasks outside the checkout
+        run: |
+          cd "$RUNNER_TEMP/physics-tests"
+          "$RUNNER_TEMP/physics-venv/bin/rosclaw" simforge suite validate --json > "$GITHUB_WORKSPACE/ci-evidence/simforge-suite.json"
+
       - name: Run installed-worker checks
         run: |
           report="$GITHUB_WORKSPACE/ci-evidence/mujoco-validation.xml"
@@ -714,6 +719,8 @@ jobs:
               "rosclaw/rh56_data/policies/rh56_reference_policy_v1/config.json",
               "rosclaw/rh56_data/policies/rh56_reference_policy_v1/model.safetensors",
               "rosclaw/benchmarks/memory/run_benchmark.py",
+              "rosclaw/benchmarks/simforge/schema/task_spec.schema.json",
+              "rosclaw/benchmarks/simforge/schema/scenario_distribution.schema.json",
               "rosclaw/robot_pack/packs/realsense-d400/robot-pack.yaml",
               "rosclaw/robot_pack/packs/realsense-d400/checksums.txt",
               "rosclaw/robot_pack/packs/realsense-d400/capabilities/camera.capture_rgbd.yaml",
@@ -773,6 +780,8 @@ jobs:
           required_fragments = (
               "src/rosclaw/daemon/cli.py",
               "src/rosclaw/native_archive.py",
+              "benchmarks/simforge/schema/task_spec.schema.json",
+              "benchmarks/simforge/suites/core_v1/guarded_base/task.yaml",
               "plugins/rosclaw-harness/skills/rosclaw-robot/SKILL.md",
           )
           missing = [

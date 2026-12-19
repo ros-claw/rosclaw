@@ -25,6 +25,7 @@ from rosclaw.simforge.holdout import (
     create_holdout_signing_key,
 )
 from rosclaw.simforge.models import Partition, ScenarioDistributionSpec, SimForgeTaskSpec
+from rosclaw.simforge.paths import external_output, source_checkout
 from rosclaw.simforge.promotion_v3 import StatisticalGateV3
 from rosclaw.simforge.reproducibility import write_manifest_json as _atomic_json
 from rosclaw.simforge.seed_ledger import SeedLedger
@@ -65,25 +66,25 @@ def _parser() -> argparse.ArgumentParser:
     suite = commands.add_parser("suite", help="Validate benchmark suite contracts")
     suite_commands = suite.add_subparsers(dest="suite_command")
     validate = suite_commands.add_parser("validate")
-    validate.add_argument("--suite-root", type=Path, default=_benchmark_root() / "suites/core_v1")
+    validate.add_argument("--suite-root", type=Path)
     validate.add_argument("--json", action="store_true")
 
     scenarios = commands.add_parser("scenarios", help="Generate partitioned scenarios")
     scenario_commands = scenarios.add_subparsers(dest="scenario_command")
     generate = scenario_commands.add_parser("generate")
     generate.add_argument("--task", choices=("shield-reach",), required=True)
-    generate.add_argument("--output-dir", type=Path, required=True)
+    generate.add_argument("--output-dir", type=external_output, required=True)
     generate.add_argument("--root-seed", type=int, default=20260723)
 
     key = commands.add_parser("key", help="Create SimForge evidence signing keys")
     key_commands = key.add_subparsers(dest="key_command")
     key_create = key_commands.add_parser("create")
-    key_create.add_argument("--private-key", type=Path, required=True)
-    key_create.add_argument("--public-key", type=Path, required=True)
+    key_create.add_argument("--private-key", type=external_output, required=True)
+    key_create.add_argument("--public-key", type=external_output, required=True)
 
     evolve = commands.add_parser("evolve", help="Run an autonomous candidate/evaluation loop")
     evolve.add_argument("task", choices=("shield-reach",))
-    evolve.add_argument("--output-dir", type=Path, required=True)
+    evolve.add_argument("--output-dir", type=external_output, required=True)
     evolve.add_argument("--scale-curve", type=Path, required=True)
     evolve.add_argument("--scale-curve-public-key", type=Path, required=True)
     evolve.add_argument("--discovery-pairs", type=int, default=20)
@@ -92,7 +93,7 @@ def _parser() -> argparse.ArgumentParser:
     evolve.add_argument("--search-budget", type=int, default=60)
     evolve.add_argument("--root-seed", type=int, default=20260723)
     release = commands.add_parser("release", help="Manage a ContactPush simulation release")
-    release.add_argument("--registry", type=Path, required=True)
+    release.add_argument("--registry", type=external_output, required=True)
     release.add_argument("--reviewer-public-key", type=Path, required=True)
     release.add_argument("--holdout-public-key", type=Path, required=True)
     release.add_argument("--stress-public-key", type=Path, required=True)
@@ -136,7 +137,7 @@ def _simulation_release(args: argparse.Namespace) -> int:
         holdout_public_key = read_release_text(args.holdout_public_key)
         registry = SimulationChampionRegistry(
             root=args.registry,
-            source_checkout=_source_checkout(),
+            source_checkout=source_checkout(),
             reviewer_public_key=read_release_text(args.reviewer_public_key),
             holdout_public_key=holdout_public_key,
             stress_public_key_path=args.stress_public_key,
@@ -200,20 +201,36 @@ def _simulation_signing_request(request: dict[str, Any], payload: bytes) -> dict
 
 
 def _validate_suite(args: argparse.Namespace) -> int:
-    suite_root = args.suite_root.expanduser().resolve()
     benchmark_root = _benchmark_root()
-    task_schema = json.loads((benchmark_root / "schema/task_spec.schema.json").read_text())
-    distribution_schema = json.loads(
-        (benchmark_root / "schema/scenario_distribution.schema.json").read_text()
-    )
+    default = (benchmark_root / "suites/core_v1").resolve()
+    suite_root = args.suite_root.expanduser().resolve() if args.suite_root else default
     failures = []
     validated = []
-    for task_path in sorted(suite_root.glob("*/task.yaml")):
+    # A partial wheel must never qualify by validating only the tasks left on disk.
+    names = {path.parent.name for path in suite_root.glob("*/task.yaml")}
+    if suite_root == default:
+        names.update(
+            ("body_mutation", "contact_push", "guarded_base", "ros2_chaos", "shield_reach")
+        )
+    try:
+        task_schema = json.loads((benchmark_root / "schema/task_spec.schema.json").read_bytes())
+        distribution_schema = json.loads(
+            (benchmark_root / "schema/scenario_distribution.schema.json").read_bytes()
+        )
+    except (OSError, ValueError) as exc:
+        failures.append({"task": "schema", "error": f"{type(exc).__name__}: {exc}"})
+        names.clear()
+    for name in sorted(names):
+        task_path = suite_root / name / "task.yaml"
         distribution_path = task_path.with_name("scenario_distribution.yaml")
         try:
             task_value = _read_yaml(task_path)
             distribution_value = _read_yaml(distribution_path)
-            SimForgeTaskSpec.from_dict(task_value)
+            task = SimForgeTaskSpec.from_dict(task_value)
+            if suite_root == default and (
+                task.suite_id != "core_v1" or task.task_id != f"{name}_v1"
+            ):
+                raise ValueError("core task identity differs from its suite or directory")
             ScenarioDistributionSpec.from_dict(distribution_value)
             _jsonschema_validate(task_schema, task_value)
             _jsonschema_validate(distribution_schema, distribution_value)
@@ -235,7 +252,7 @@ def _validate_suite(args: argparse.Namespace) -> int:
 
 
 def _generate_scenarios(args: argparse.Namespace) -> int:
-    root = _external_output(args.output_dir)
+    root = args.output_dir
     root.mkdir(parents=True, exist_ok=True)
     secret_path = root / "private-seed-ledger.key"
     _write_private(secret_path, secrets.token_bytes(32))
@@ -290,12 +307,12 @@ def _generate_scenarios(args: argparse.Namespace) -> int:
 
 
 def _create_key(args: argparse.Namespace) -> int:
-    private_path = args.private_key.expanduser().resolve()
-    public_path = args.public_key.expanduser().resolve()
+    private_path = args.private_key
+    public_path = args.public_key
     fingerprint = create_simforge_signing_key_pair(
         private_key_path=private_path,
         public_key_path=public_path,
-        source_checkout=_source_checkout(),
+        source_checkout=source_checkout(),
     )
     print(
         json.dumps(
@@ -318,11 +335,8 @@ def _evolve_shield_reach(args: argparse.Namespace) -> int:
         raise SystemExit("--validation-pairs must be in [200, 480]")
     if not 200 <= args.holdout_pairs <= 500:
         raise SystemExit("--holdout-pairs must be in [200, 500]")
-    root = _external_output(args.output_dir)
-    scale_path = args.scale_curve.expanduser().resolve()
-    checkout = _source_checkout()
-    if scale_path == checkout or checkout in scale_path.parents:
-        raise SystemExit("scale-curve evidence must be outside the source checkout")
+    root = args.output_dir
+    scale_path = external_output(args.scale_curve)
     scale = _read_json(scale_path)
     try:
         verify_scale_curve_signature(
@@ -344,7 +358,7 @@ def _evolve_shield_reach(args: argparse.Namespace) -> int:
     labels = label_discovery_cases(
         cases=discovery,
         artifact_root=root / "raw" / "discovery",
-        source_checkout=_source_checkout(),
+        source_checkout=source_checkout(),
     )
     candidate, search_trace = compile_automatic_candidate(
         labels, search_seed=args.root_seed + 1, budget=args.search_budget
@@ -371,7 +385,7 @@ def _evolve_shield_reach(args: argparse.Namespace) -> int:
         cases=validation_cases,
         candidate=candidate,
         artifact_root=root / "raw" / "validation",
-        source_checkout=_source_checkout(),
+        source_checkout=source_checkout(),
     )
     counterexample_cases = generate_shield_reach_cases(
         ledger=ledger,
@@ -384,7 +398,7 @@ def _evolve_shield_reach(args: argparse.Namespace) -> int:
         cases=counterexample_cases,
         candidate=candidate,
         artifact_root=root / "raw" / "counterexample_regression",
-        source_checkout=_source_checkout(),
+        source_checkout=source_checkout(),
     )
     holdout_cases = generate_shield_reach_cases(
         ledger=ledger,
@@ -402,7 +416,7 @@ def _evolve_shield_reach(args: argparse.Namespace) -> int:
                 "baseline_threshold": 0.82,
                 "seed_ledger_manifest_hash": ledger.public_manifest()["manifest_hash"],
                 "artifact_root": str(root / "raw" / "holdout"),
-                "source_checkout": str(_source_checkout()),
+                "source_checkout": str(source_checkout()),
                 "cases": [case.to_private_dict() for case in holdout_cases],
             },
             sort_keys=True,
@@ -413,7 +427,7 @@ def _evolve_shield_reach(args: argparse.Namespace) -> int:
     signed_holdout = HiddenHoldoutService(
         private_bundle_path=private_bundle,
         signing_key_path=signing_key,
-        source_checkout=_source_checkout(),
+        source_checkout=source_checkout(),
         timeout_sec=3600,
     ).evaluate(candidate)
     holdout = signed_holdout.to_evaluation_bundle(expected_public_key=public_key)
@@ -680,7 +694,7 @@ def _verify_scale_curve(
 
 
 def _benchmark_root() -> Path:
-    return _source_checkout() / "benchmarks" / "simforge"
+    return source_checkout() / "benchmarks" / "simforge"
 
 
 def _stress_candidate_passes(
@@ -770,18 +784,6 @@ def _is_sha256(value: Any) -> bool:
         and value.startswith("sha256:")
         and all(character in "0123456789abcdef" for character in value[7:])
     )
-
-
-def _source_checkout() -> Path:
-    return Path(__file__).resolve().parents[3]
-
-
-def _external_output(path: Path) -> Path:
-    resolved = path.expanduser().resolve()
-    checkout = _source_checkout()
-    if resolved == checkout or checkout in resolved.parents:
-        raise SystemExit("SimForge output must be outside the source checkout")
-    return resolved
 
 
 def _write_private(path: Path, payload: bytes) -> None:
