@@ -786,6 +786,11 @@ def test_recording_discovery_scopes_before_limit_and_reconciles_replay(store):
     (latest,) = store.recent_recordings(scope_id="lab", body_id="body", limit=1)
     assert latest["practice_id"] == "p1" and latest["event_count"] == 3
     assert len(store.recent_recordings(scope_id="lab", body_id="body", limit=21)) == 2
+    lookup = {"scope_id": "lab", "body_id": "body", "practice_id": "p0"}
+    (target,) = store.find_practice_recordings(**lookup)
+    assert target["episode_id"] == "e0"
+    for field in lookup:
+        assert not store.find_practice_recordings(**{**lookup, field: lookup[field].upper()})
 
 
 def test_receipt_identity_is_case_exact_before_candidate_and_ambiguity_limits(store):

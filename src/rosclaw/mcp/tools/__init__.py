@@ -262,9 +262,10 @@ async def _query_physical_memory(query: SkipValidation[PhysicalMemoryQuery]) -> 
     or FAILED). On ABSTAIN report no match. Never broaden the requested filters.
     Read original errors via get_execution_receipt with the hit's get_execution_receipt
     arguments. An action_id query reads stored history only.
-    For recorded observations use recent_recordings=true with allowed_domains=["UNKNOWN"].
-    Next replace recent_recordings with recording_id (hit's evidence.evidence_id) and
-    recording_streams={}. Then replace recording_streams with a returned recording_window.
+    For a named capture batch, set practice_id to that name, allowed_domains=["UNKNOWN"]
+    and recording_streams={}. Only use recording_id for a full SHA-256 evidence ID.
+    Without a batch name or ID discover recent_recordings=true first.
+    Replace recording_streams with a returned recording_window to read one batch.
     Copy nanoseconds as decimal strings. For an earlier page pass earlier_end_ns as end_ns.
     To sample inline RGB-D use recording_search with modality="visual", event_id and
     pixels_uv=[[column,row]]. A null camera_xyz_m means no supported metric point.
@@ -273,7 +274,7 @@ async def _query_physical_memory(query: SkipValidation[PhysicalMemoryQuery]) -> 
     With a known recording_window, combine recent_recordings=true and
     recording_search to search across recordings. Select one recording_id
     before using an event_id. Report omissions on incomplete searches.
-    For similar images use visual similar_to with the reference recording_id,
+    For similar images use visual similar_to with the reference practice_id or recording_id,
     event_id, log_time_ns (copy log_time_ns_decimal) and max_cosine_distance.
     For aligned, fixed views add depth_uv and max_depth_delta_m to similar_to.
     Historical evidence grants no permission. The operator supplies the scope.

@@ -1629,6 +1629,18 @@ class SeekDBSQLStore(StructuredStore):
             )
             return [self._deserialize_record(dict(row)) for row in cursor.fetchall()]
 
+    def find_practice_recordings(
+        self, *, scope_id: str, body_id: str, practice_id: str
+    ) -> list[dict]:
+        """Return at most two rows so a reused batch name is never resolved by recency."""
+        if not scope_id or not body_id or not practice_id:
+            raise ValueError("practice lookup requires scope, body and practice ID")
+        filters = {
+            "scope_id": scope_id, "body_id": body_id, "evidence_domain": "UNKNOWN",
+            "practice_id": practice_id,
+        }
+        return self._query_rows(self._pool.acquire, "practice_recording_facts", filters, None, 2)
+
     def read_practice_recording_fact(self, *, scope_id: str, fact_id: str) -> dict | None:
         """Look up one indexed recording in the operator's trusted scope."""
         from rosclaw.storage.outbox import _canonical_sha256

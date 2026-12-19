@@ -23,6 +23,9 @@ READINESS_GUIDE = (
     "report receipt.final_state and errors[].code. For a missing receipt use "
     "get_execution_receipt with run_reference set to that ID. Never resubmit to recover a result. "
     "REAL requests require request_guarded_action and operator approval.\n"
+    "For a named capture batch use query_memory with practice_id, the body_id, "
+    'allowed_domains=["UNKNOWN"] and recording_streams={}. For image similarity, '
+    "use the installed skill's example. Never guess a recording hash.\n"
     "For the latest indexed historical episode with a specified body, domain and terminal state, "
     'call read_mcp_resource with {"server":"rosclaw","uri":"rosclaw://history/{body_id}/{domain}/{final_state}"}. '
     "Substitute the exact body ID, uppercase domain and state. Read once and report receipt.action_id, "

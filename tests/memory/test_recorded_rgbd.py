@@ -670,3 +670,69 @@ def test_depth_failure_cannot_silently_fall_back_to_rgb(tmp_path, bad):
     db.seal([_embedded([1, 0]) | bad], "other")
     report = _compare(db, seed, depth_uv=[1, 0], max_depth_delta_m=0.01)
     assert report["hits"] == [] and report["omissions"] == {"visual": "RGBD_DEPTH_UNVERIFIED"}
+
+
+def test_resolve_practice_on_exact_authorized_body_before_paging(tmp_path):
+    db = Images(tmp_path)
+    target = db.seal([DATA], "known:run")
+    for i in range(25):
+        db.seal([DATA], "miss-" + str(i))
+
+    def by_name(*, scope_id, body_id, practice_id):
+        assert (scope_id, body_id) == ("team", "cam1")
+        return [row for row in db.facts.values() if row["practice_id"] == practice_id]
+
+    db.find_practice_recordings = by_name
+
+    def resolve(name, **changes):
+        return db.search(
+            {},
+            recording_id=None,
+            practice_id=name,
+            recording_search=None,
+            recording_window=None,
+            **changes,
+        )
+
+    report = resolve("known:run", recording_streams={})
+    (hit,) = report["hits"]
+    assert hit["evidence"]["evidence_id"] == target
+    assert hit["value"]["recording_streams"]["streams"][0]["last_event_id"] == "cam-0"
+    assert resolve("KNOWN:RUN")["status"] == "ABSTAIN"
+    for patch in ({"recent_recordings": True}, {"allowed_domains": ["SHADOW"]}):
+        with pytest.raises(ValueError):
+            resolve("known:run", **patch)
+    for value in ("../known", "?", "", "a" * 129):
+        with pytest.raises(ValueError):
+            resolve(value)
+    for patch in ({"recording_id": target}, {"recent_recordings": True}):
+        with pytest.raises(ValueError):
+            PhysicalMemoryQuery.model_validate(
+                dict(body_id="cam1", allowed_domains=["UNKNOWN"], practice_id="known:run", **patch)
+            )
+    db.find_practice_recordings = lambda **_: [db.facts[target]] * 2
+    assert resolve("known:run")["expert_status"]["recording"] == "RECORDING_AMBIGUOUS"
+    db.find_practice_recordings = lambda **_: [db.facts[target]]
+    assert resolve("KNOWN:RUN")["expert_status"]["recording"] == "FACT_SCOPE_MISMATCH"
+    db.facts[target]["body_id"] = "other"
+    assert resolve("known:run")["expert_status"]["recording"] == "FACT_SCOPE_MISMATCH"
+
+
+def test_reference_by_practice_resolves_canonical_id_without_crossing_context(tmp_path):
+    db = Images(tmp_path)
+    key = db.seal([_embedded([1, 0])], "calibration-run")
+    db.seal([_embedded([1, 0.01])], "similar")
+    db.find_practice_recordings = lambda **params: [db.facts[key]]
+    ref = {
+        "practice_id": "calibration-run",
+        "event_id": "cam-0",
+        "log_time_ns": str(STAMP),
+        "max_cosine_distance": 0.05,
+    }
+    report = db.search({"similar_to": ref}, recording_id=None, recent_recordings=True)
+    assert _sample(report)["similarity"]["reference_recording_id"] == key
+    with pytest.raises(ValueError):
+        db.search({"similar_to": ref | {"recording_id": key}})
+    ref.pop("practice_id")
+    with pytest.raises(ValueError):
+        db.search({"similar_to": ref})

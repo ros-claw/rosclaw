@@ -243,6 +243,12 @@ rosclaw memory physical --body "$BODY_ID" --domain UNKNOWN \
 ```
 
 For MCP, replace `recent_recordings` with `recording_id` and `recording_streams={}`.
+If you know the capture batch name, skip listing recent recordings and use
+`practice_id` with `recording_streams={}`. For example, run
+`rosclaw memory physical --body camera-a --domain UNKNOWN --practice-id run-1 --recording-streams '{}'`.
+Names are case sensitive within the operator scope and body. If two episodes
+share a name, select an exact recording ID to disambiguate.
+
 Choose a row in `hits[0].value.recording_streams.streams`. Use its
 `recording_window` unchanged in place of `recording_streams` for an exact read.
 Window bounds are inclusive MCAP log times. Keep decimal strings for
@@ -310,7 +316,8 @@ permission to act.
 For cameras with recorded visual embeddings, select a reference event in
 the same context. Copy its `log_time_ns_decimal` string to `log_time_ns` and
 its hit's `evidence.evidence_id` to `recording_id`. For example, replace the
-sample identifiers in this `recording_search` value.
+sample identifiers in this `recording_search` value. You may replace the
+reference `recording_id` field with the exact `practice_id` if known.
 
 ```json
 {

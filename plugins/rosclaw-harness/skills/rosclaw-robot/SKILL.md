@@ -38,7 +38,9 @@ Report partial results and abstentions. A dispatch acknowledgement does
 not establish task success. Historical evidence cannot establish current
 readiness or authorize execution.
 
-For sealed recordings, use `query_memory` with the body ID,
+For a named batch, call `query_memory` directly with the batch name as
+`practice_id`, the body ID, `allowed_domains=["UNKNOWN"]` and `recording_streams={}`.
+If the name is unknown, use `query_memory` with the body ID,
 `allowed_domains=["UNKNOWN"]` and `recent_recordings=true`. Replace
 `recent_recordings` with the hit's `evidence.evidence_id` as `recording_id`
 and `recording_streams={}`. Choose the requested stream in
@@ -50,6 +52,21 @@ For a known context and time range, combine `recent_recordings=true` with
 For a model detection use modality `visual` and the exact `object_label`.
 Keep the hit's recording ID for event readback. State any limits in `omissions`.
 Never guess a frame, calibration or map to get a match.
+
+For similar views across all recent recordings, copy the reference stream's
+`recording_window`, changing only its start and end to the requested log range.
+For all times use `"0"` and `"18446744073709551615"`. Use `recent_recordings=true`
+without an outer batch ID. Set `recording_search` like this, replacing all example
+values with the requested criteria and reference metadata.
+
+```json
+{"modality":"visual","similar_to":{"practice_id":"run-1","event_id":"cam-0","log_time_ns":"120","max_cosine_distance":0.2,"depth_uv":[120,90],"max_depth_delta_m":0.01}}
+```
+
+For the last frame of a stream use its `last_event_id` and the original
+`end_ns` string for `log_time_ns`. Omit both depth fields unless requested
+for a fixed view. Cite the returned practice and event IDs. Similarity and
+historical model labels cannot establish current object identity.
 
 ## Request and supervise work
 

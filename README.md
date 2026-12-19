@@ -672,6 +672,11 @@ A SeekDB outage never switches memory queries to the local catalog.
 [Follow sealed MCAP recordings](INSTALL.md#follow-sealed-recordings) with
 `rosclaw db practice-recordings --follow`. The harness can discover their IDs
 through `query_memory` using `recent_recordings` and the `UNKNOWN` domain.
+If you know the capture batch name, use `practice_id` and `recording_streams={}`
+to go straight to its sensor streams. You can [sample historical RGB-D
+pixels](INSTALL.md#sample-historical-rgb-d), inspect recorded detections
+or [find similar views](INSTALL.md#find-similar-views) using features produced
+by an external model worker.
 
 Save the returned `recovery_sha256` separately from the sealed `sessions/`
 archive. With that digest you can [import the archive directly into SeekDB or

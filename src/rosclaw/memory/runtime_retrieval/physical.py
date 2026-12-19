@@ -62,6 +62,10 @@ class PhysicalFactReader(Protocol):
 
     def recent_recordings(self, *, scope_id: str, body_id: str, limit: int) -> list[dict]: ...
 
+    def find_practice_recordings(
+        self, *, scope_id: str, body_id: str, practice_id: str
+    ) -> list[dict]: ...
+
     def read_practice_recording_fact(self, *, scope_id: str, fact_id: str) -> dict | None: ...
 
     def search_receipt_facts(
@@ -119,6 +123,7 @@ def _load_recording(
         seed = query.model_copy(update={
             "recent_recordings": False,
             "recording_id": ref.recording_id,
+            "practice_id": ref.practice_id,
             "recording_window": window.model_copy(
                 update={"start_ns": ref.log_time_ns, "end_ns": ref.log_time_ns}
             ),
@@ -128,6 +133,7 @@ def _load_recording(
             return source
         if comparison.reference is None:
             return {"status": "VISUAL_EMBEDDING_UNVERIFIED"}
+        comparison.recording_id = source["evidence"]["evidence_id"]
     if query.recent_recordings:
         # Search a bounded candidate set before applying the result limit.
         limit = 20 if query.recording_search else min(query.top_k, 20)
@@ -176,14 +182,24 @@ def _read_exact_recording(
     budget: RecordingBudget,
     comparison: VisualComparison | None,
 ) -> dict[str, Any]:
-    assert query.recording_id is not None
     try:
-        fact = store.read_practice_recording_fact(scope_id=scope, fact_id=query.recording_id)
+        if query.practice_id:
+            rows = store.find_practice_recordings(
+                scope_id=scope, body_id=query.body_id, practice_id=query.practice_id
+            )
+            if any(row.get("practice_id") != query.practice_id for row in rows):
+                return {"status": "FACT_SCOPE_MISMATCH"}
+            if len(rows) > 1:
+                return {"status": "RECORDING_AMBIGUOUS"}
+            fact = rows[0] if rows else None
+        else:
+            assert query.recording_id is not None
+            fact = store.read_practice_recording_fact(scope_id=scope, fact_id=query.recording_id)
     except ValueError:
         return {"status": "FACT_INTEGRITY_ERROR"}
     if fact is None:
         return {"status": "FACT_NOT_FOUND"}
-    if fact.get("id") != query.recording_id:
+    if query.recording_id and fact.get("id") != query.recording_id:
         return {"status": "FACT_SCOPE_MISMATCH"}
     return _recording_match(fact, query, scope, root, budget, comparison)
 
@@ -519,7 +535,7 @@ def retrieve_physical(
         ))
     if query.compare_current_body:
         reads.append(_Read("body", lambda: _load_current_body(query, current_body)))
-    if query.recent_recordings or query.recording_id is not None:
+    if query.recent_recordings or query.recording_id or query.practice_id:
         reads.append(
             _Read(
                 query.recording_search.modality

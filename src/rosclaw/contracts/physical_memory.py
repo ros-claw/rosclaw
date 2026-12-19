@@ -20,6 +20,7 @@ from rosclaw.practice.schemas import CaptureInteger
 
 Identifier = Annotated[str, StringConstraints(min_length=1, max_length=160, pattern=r"^\S+$")]
 Digest = Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{64}$")]
+PracticeId = Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9][A-Za-z0-9_.:@-]{0,127}$")]
 Domain = Literal["FIXTURE", "SIMULATION", "REPLAY", "SHADOW", "HARDWARE", "UNKNOWN"]
 Point = Annotated[list[FiniteFloat], Field(min_length=3, max_length=3)]
 Pixel = Annotated[list[Annotated[int, Field(ge=0, lt=65535)]], Field(min_length=2, max_length=2)]
@@ -53,7 +54,8 @@ class VisualReference(BaseModel):
     """One sealed event in the same sensor context as the search window."""
 
     model_config = ConfigDict(strict=True, extra="forbid")
-    recording_id: Digest
+    recording_id: Digest | None = None
+    practice_id: PracticeId | None = None
     event_id: Identifier
     log_time_ns: LogTime
     max_cosine_distance: float = Field(ge=0, le=2)
@@ -62,6 +64,8 @@ class VisualReference(BaseModel):
 
     @model_validator(mode="after")
     def depth_constraint(self) -> VisualReference:
+        if (self.recording_id is None) == (self.practice_id is None):
+            raise ValueError("choose the reference recording_id or practice_id")
         if (self.depth_uv is None) != (self.max_depth_delta_m is None):
             raise ValueError("a depth constraint needs both a pixel and a tolerance in meters")
         return self
@@ -163,7 +167,7 @@ class PhysicalMemoryQuery(BaseModel):
     For full errors call get_execution_receipt with the hit's get_execution_receipt fields.
     action_id retrieves a stored fact only. Scope comes from the operator.
     Use recent_recordings with UNKNOWN to discover recording IDs.
-    With recording_id, use recording_streams={} to discover recording_window values.
+    With a known practice_id or recording_id, use recording_streams={} to discover windows.
     Use recording_search with an exact recording_window on one recording_id
     or across recent_recordings. An event_id is local to one recording.
     Historical evidence cannot authorize action."""
@@ -177,6 +181,9 @@ class PhysicalMemoryQuery(BaseModel):
     episode_search: EpisodeSearch | None = None
     compare_current_body: bool = False
     recent_recordings: bool = False
+    practice_id: PracticeId | None = Field(
+        default=None, description="Exact capture batch name within this body and scope. Requires UNKNOWN."
+    )
     recording_id: Digest | None = None
     recording_streams: RecordingStreams | None = None
     recording_window: RecordingWindow | None = None
@@ -205,22 +212,26 @@ class PhysicalMemoryQuery(BaseModel):
             self.action_id
             or self.episode_search
             or self.recent_recordings
+            or self.practice_id
             or self.recording_id
             or self.compare_current_body
             or self.procedure
         ):
             raise ValueError("at least one physical selector is required")
-        if self.recent_recordings and (
-            self.recording_id is not None or "UNKNOWN" not in self.allowed_domains
-        ):
+        if self.practice_id and self.recording_id:
+            raise ValueError("choose practice_id or recording_id")
+        if self.practice_id and "UNKNOWN" not in self.allowed_domains:
+            raise ValueError("practice_id requires UNKNOWN")
+        exact = self.recording_id or self.practice_id
+        if self.recent_recordings and (exact or "UNKNOWN" not in self.allowed_domains):
             raise ValueError("recent recordings require UNKNOWN and exclude exact recording IDs")
-        if self.recording_window is not None and self.recording_id is None:
+        if self.recording_window is not None and not exact:
             if not self.recent_recordings or self.recording_search is None:
                 raise ValueError("a window requires a recording ID or a modality search across recent recordings")
             if self.recording_search.event_id is not None:
                 raise ValueError("an event ID requires one exact recording")
         if self.recording_streams is not None and (
-            self.recording_id is None
+            not exact
             or self.recording_window is not None
             or "UNKNOWN" not in self.allowed_domains
         ):

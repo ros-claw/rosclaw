@@ -785,3 +785,38 @@ def test_recent_recordings_verify_each_hit_without_exposing_paths():
         _query(action_id=None, allowed_domains=["UNKNOWN"], recent_recordings=True, recording_id="a" * 64)
     with pytest.raises(ValueError):
         _query(action_id=None, recent_recordings=True)
+
+
+def test_cli_resolves_practice_before_listing_streams(
+    monkeypatch, capsys, mixed_recording, tmp_path
+):
+    from rosclaw.entrypoint import _dispatch
+    from rosclaw.memory.seekdb_client import SeekDBSQLStore
+
+    facts, base, _ = mixed_recording
+    monkeypatch.setenv("ROSCLAW_MEMORY_SCOPE", "site-a")
+    monkeypatch.setenv("ROSCLAW_MEMORY_SEEKDB_URL", "seekdb://reader@localhost/fixture")
+    monkeypatch.setenv("ROSCLAW_PRACTICE_DATA_ROOT", str(tmp_path))
+
+    def lookup(self, **kw):
+        assert kw == {"scope_id": "site-a", "body_id": "limo-a", "practice_id": "recorded"}
+        return [facts.recording]
+
+    monkeypatch.setattr(SeekDBSQLStore, "find_practice_recordings", lookup, raising=False)
+    args = [
+        "memory",
+        "physical",
+        "--body",
+        "limo-a",
+        "--domain",
+        "UNKNOWN",
+        "--practice-id",
+        "recorded",
+        "--recording-streams",
+        "{}",
+    ]
+    monkeypatch.setattr("sys.argv", ["rosclaw", *args])
+    assert _dispatch(args) == 0
+    (hit,) = json.loads(capsys.readouterr().out)["hits"]
+    assert hit["value"]["recording_streams"]["streams"]
+    assert hit["evidence"]["evidence_id"] == base["recording_id"]

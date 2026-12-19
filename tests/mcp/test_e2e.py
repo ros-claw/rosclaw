@@ -160,6 +160,7 @@ async def test_harness_profile_advertises_only_robot_tools(tmp_path: Path) -> No
         assert "scope_id" not in selectors
         assert {"action_id", "episode_search", "recording_window", "recording_streams", "procedure"} <= selectors.keys()
         assert "recording_streams" in memory_hint
+        assert "practice_id" in memory_hint and "practice_id" in selectors
         assert "SHADOW" in selectors["allowed_domains"]["items"]["enum"]
         assert schema["$defs"]["EpisodeSearch"]["properties"]["candidate_limit"]["maximum"] == 100
         invalid = await session.call_tool(

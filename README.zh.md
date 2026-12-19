@@ -549,6 +549,10 @@ JSON 输出中的 `committed` 表示数据库已确认提交，`replayed` 表示
 旧录制请保留作离线核查。SeekDB 断连时，记忆查询不会切换到本地目录。
 运行 `rosclaw db practice-recordings --follow` 可[持续同步封存的 MCAP 录制](INSTALL.md#follow-sealed-recordings)。
 在 `query_memory` 中指定本体、`UNKNOWN` 域和 `recent_recordings` 即可查到最近录制的 ID。
+已知采集批次名时，可直接用 `practice_id` 和 `recording_streams={}` 查看数据流。
+支持[读取历史 RGB-D 像素](INSTALL.md#sample-historical-rgb-d)、查询记录的物体框和
+[按参考画面寻找相似帧](INSTALL.md#find-similar-views)。特征由外部模型提供，只有原图、
+传感器上下文、模型及预处理信息可核对的帧才参与比较。
 
 将录制结束时返回的 `recovery_sha256` 与封存的 `sessions/` 目录分开保存。
 有了这份摘要，可以[从归档直接导入 SeekDB，或重建本地索引和 JSONL](INSTALL.md#recover-a-sealed-practice-recording)。

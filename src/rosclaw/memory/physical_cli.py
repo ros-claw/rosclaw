@@ -104,6 +104,7 @@ def cmd_memory_physical(args: argparse.Namespace) -> int:
                 else None
             ),
             recent_recordings=getattr(args, "recent_recordings", False),
+            practice_id=getattr(args, "practice_id", None),
             recording_id=args.recording_id,
             recording_streams=(
                 RecordingStreams.model_validate_json(args.recording_streams)
@@ -182,6 +183,14 @@ def query_configured_physical_memory(query: PhysicalMemoryQuery) -> dict[str, An
         def recent_recordings(self, *, scope_id: str, body_id: str, limit: int) -> list[dict]:
             with self._connection() as store:
                 return store.recent_recordings(scope_id=scope_id, body_id=body_id, limit=limit)
+
+        def find_practice_recordings(
+            self, *, scope_id: str, body_id: str, practice_id: str
+        ) -> list[dict]:
+            with self._connection() as store:
+                return store.find_practice_recordings(
+                    scope_id=scope_id, body_id=body_id, practice_id=practice_id
+                )
 
         def read_practice_recording_fact(self, *, scope_id: str, fact_id: str) -> dict | None:
             with self._connection() as store:
@@ -279,6 +288,7 @@ def add_physical_memory_parsers(memory_subparsers: Any) -> None:
         "--recent-recordings", action="store_true", help="Find recording IDs with --domain UNKNOWN"
     )
     p.add_argument("--recording-id", help="Sealed Practice fact ID, requiring --domain UNKNOWN")
+    p.add_argument("--practice-id", help="Exact capture batch name, requiring --domain UNKNOWN")
     p.add_argument(
         "--recording-streams", nargs="?", const="{}",
         help='List verified recording windows. To page backwards supply {"end_ns":"..."}',
