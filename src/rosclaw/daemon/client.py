@@ -23,7 +23,7 @@ from rosclaw.daemon.protocol import (
 )
 from rosclaw.firstboot.workspace import get_rosclaw_home
 from rosclaw.kernel import ActionEnvelope
-from rosclaw.kernel.contracts import action_intent_hash
+from rosclaw.kernel.contracts import TERMINAL_ACTION_STATES, action_intent_hash
 
 DEFAULT_DAEMON_TIMEOUT_SEC = 5.0
 DEFAULT_FIRST_OBSERVATION_WAIT_SEC = 16.0
@@ -63,6 +63,30 @@ def submission_outcome_unknown(exc: DaemonClientError) -> bool:
         "INVALID_RESPONSE_PROTOCOL",
         "RESPONSE_ID_MISMATCH",
     }
+
+
+def _check_ticket(ticket: dict[str, Any], action_id: str) -> None:
+    """A terminal scheduler state must carry a matching execution fact."""
+    state = ticket.get("state")
+    receipt = ticket.get("receipt")
+    if state in ("QUEUED", "RUNNING"):
+        valid = receipt is None and ticket.get("final_state") is None
+    else:
+        valid = (
+            state in ("FINISHED", "CANCELLED")
+            and isinstance(receipt, dict)
+            and receipt.get("action_id") == action_id
+            and isinstance(receipt.get("final_state"), str)
+            and receipt["final_state"] in TERMINAL_ACTION_STATES
+            and (state != "CANCELLED" or receipt["final_state"] == "CANCELLED")
+            and all(
+                ticket[key] == receipt.get(key)
+                for key in ("final_state", "body_id", "execution_mode", "capability_id")
+                if key in ticket
+            )
+        )
+    if ticket.get("action_id") != action_id or not valid:
+        raise DaemonRequestError("INVALID_RESPONSE", "Inconsistent action status or receipt")
 
 
 def get_daemon_socket_path(path: str | Path | None = None) -> Path:
@@ -212,7 +236,11 @@ class DaemonClient:
                 )
             request_may_have_been_sent = True
             send_frame(connection, request)
-            payload = receive_frame(connection)
+            try:
+                payload = receive_frame(connection)
+            except DaemonProtocolError as exc:
+                # The request is on the wire. A malformed response is not a rejection.
+                raise DaemonResponseLostError(exc.code, exc.message) from exc
         except DaemonProtocolError as exc:
             raise DaemonRequestError(exc.code, exc.message) from exc
         except (TimeoutError, ConnectionError, OSError) as exc:
@@ -304,16 +332,15 @@ class DaemonClient:
 
         def checked(method: str) -> dict[str, Any]:
             ticket = self.call(method, params)
+            _check_ticket(ticket, frozen.action_id)
             lease = ticket.get("action_lease")
             if (
-                ticket.get("action_id") != frozen.action_id
-                or ticket.get("session_id") != frozen.session_id
+                ticket.get("session_id") != frozen.session_id
                 or ticket.get("body_id") != frozen.body_id
                 or ticket.get("capability_id") != frozen.capability_id
                 or ticket.get("execution_mode") != frozen.execution_mode.value
                 or ticket.get("action_intent_hash") != intent
                 or not isinstance(ticket.get("action_created_by_request", True), bool)
-                or ticket.get("state") not in ("QUEUED", "RUNNING", "FINISHED", "CANCELLED")
                 or not isinstance(lease, dict)
                 or lease.get("ttl_ms") != frozen.lease_ttl_ms
                 or lease.get("renew_interval_ms") != frozen.renew_interval_ms
@@ -364,7 +391,9 @@ class DaemonClient:
 
     def get_action_status(self, action_id: str) -> dict[str, Any]:
         """Read the daemon's ticket and receipt without extending its lifetime."""
-        return self.call("action.status", {"action_id": action_id})
+        status = self.call("action.status", {"action_id": action_id})
+        _check_ticket(status, action_id)
+        return status
 
     def list_active_actions(self, body_id: str) -> dict[str, Any]:
         """Discover unfinished actions for this UID and body, without acquiring a lease."""
@@ -612,6 +641,7 @@ class DaemonClient:
                 raise DaemonRequestError(
                     "ACTION_WAIT_TIMEOUT",
                     f"Timed out waiting for action {action_id!r}.",
+                    details={"action_id": action_id, "state": status["state"]},
                 )
             time.sleep(max(0.001, poll_interval_sec))
 

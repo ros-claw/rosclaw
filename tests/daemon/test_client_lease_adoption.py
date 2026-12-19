@@ -85,6 +85,7 @@ def test_wait_reads_canonical_status_when_lease_cannot_be_renewed(
             "action_id": params["action_id"],
             "state": "FINISHED",
             "final_state": "FAILED",
+            "receipt": {"action_id": params["action_id"], "final_state": "FAILED"},
         }
 
     monkeypatch.setattr(client, "call", call)

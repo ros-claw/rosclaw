@@ -423,6 +423,10 @@ ROSCLAW_MCP_HUB=https://my-hub.example.com ./rosclaw mcp install ros-claw/g1-mcp
 MCP 宿主为每次动作创建独立会话，已停用旧的 `ROSCLAW_AGENT_SESSION` 环境变量。
 工具等待到期会返回已受理的动作凭据。执行期间请保持宿主运行，查询状态或取回已有凭据不会接管续租。
 
+底层命令 `rosclaw daemon request-action` 仅在同步等待期间续租。`--wait 0` 或等待到期时，
+命令返回原 ID、`wait_status` 和 `client_renews_after_exit: false`。退出码为零可以仅代表
+已受理，执行结果以终态回执为准。需要持续监督的任务请使用保持在线的 stdio 宿主。
+
 如果你自己手动操作，核心安装命令是：
 
 ```bash

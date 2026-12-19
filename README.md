@@ -515,6 +515,12 @@ The MCP host creates one session per action and ignores the legacy
 the admitted ticket. Keep the host running while the action is active.
 Reading status or recovering a duplicate ticket does not take over renewal.
 
+The low-level `rosclaw daemon request-action` command renews during its
+synchronous wait only. With `--wait 0` or an expired wait it returns the
+original ID, `wait_status` and `client_renews_after_exit: false`. Exit code zero
+can mean admission. Check the terminal receipt for the outcome. Use a live
+stdio host when work needs supervision beyond the command's lifetime.
+
 After a lost confirmation, `OUTCOME_UNKNOWN` means the request may already
 have been submitted. Query `get_approval_status` with the returned `request_id`
 and `get_action_status` with the original `action_id`. A submitted proposal

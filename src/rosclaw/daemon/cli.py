@@ -6,6 +6,7 @@ import argparse
 import contextlib
 import json
 import logging
+import math
 import os
 import signal
 import stat
@@ -306,7 +307,7 @@ def _build_client_parser() -> argparse.ArgumentParser:
         "--wait",
         type=float,
         default=5.0,
-        help="Seconds to wait for a terminal receipt; 0 returns the queue ticket",
+        help="Seconds to wait for a receipt. Zero returns a ticket. Renewal ends on CLI exit.",
     )
     _add_client_arguments(request)
     request.set_defaults(daemon_handler=_cmd_request_action)
@@ -527,14 +528,36 @@ def _cmd_session_close(args: argparse.Namespace) -> int:
 
 
 def _cmd_request_action(args: argparse.Namespace) -> int:
+    if not math.isfinite(args.wait) or args.wait < 0:
+        raise DaemonClientError("INVALID_ARGUMENT", "--wait must be finite and nonnegative")
     action = _read_action_payload(args.action_file)
     client = _client(args)
     payload = client.request_action(action)
-    if args.wait > 0:
-        payload = client.wait_for_action(
-            str(payload["action_id"]),
-            timeout_sec=args.wait,
-        )
+    action_id = payload["action_id"]
+    if args.wait > 0 and payload.get("receipt") is None:
+        try:
+            payload = client.wait_for_action(action_id, timeout_sec=args.wait)
+        except DaemonClientError as exc:
+            try:
+                # Re-read the same ticket, including a possible terminal transition.
+                payload = client.get_action_status(action_id)
+            except DaemonClientError as read_error:
+                raise DaemonClientError(
+                    "OUTCOME_UNKNOWN",
+                    f"Action {action_id!r} was admitted. Query its status. Do not resubmit.",
+                    details={
+                        "action_id": action_id,
+                        "wait_error": exc.code,
+                        "status_error": read_error.code,
+                        "client_renews_after_exit": False,
+                    },
+                ) from read_error
+            if exc.code != "ACTION_WAIT_TIMEOUT" and payload.get("receipt") is None:
+                payload = {**payload, "wait_status": "INTERRUPTED", "wait_error": exc.code}
+    payload.pop("action_created_by_request", None)
+    if payload.get("receipt") is None:
+        payload.setdefault("wait_status", "TIMEOUT" if args.wait else "NOT_REQUESTED")
+        payload["client_renews_after_exit"] = False
     result = _print_payload(args, payload)
     receipt = payload.get("receipt")
     if isinstance(receipt, dict) and receipt.get("final_state") not in {
