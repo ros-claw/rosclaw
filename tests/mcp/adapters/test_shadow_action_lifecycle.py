@@ -6,6 +6,7 @@ import asyncio
 import os
 import sys
 import threading
+from copy import deepcopy
 from dataclasses import replace
 from types import SimpleNamespace
 
@@ -161,6 +162,91 @@ async def test_lost_submission_reply_reconciles_original_request(shadow_boundary
     terminal = await asyncio.to_thread(client.wait_for_action, "lost-reply", timeout_sec=2)
     assert terminal["receipt"]["final_state"] == "COMPLETED"
     await facade.aclose()
+
+
+@pytest.mark.parametrize(
+    "omit", [("action_id",), ("deadline_at",), ("action_id", "deadline_at"), ()]
+)
+def test_dictionary_admission_freezes_identity_and_inputs_before_ack_loss(
+    shadow_boundary, monkeypatch, omit
+):
+    facade, client, released, dispatched = shadow_boundary
+    action, _ = facade._build_action(
+        capability_id="fixture.shadow",
+        body_snapshot_hash="sha256:fixture",
+        arguments={"nested": [1]},
+        execution_mode="SHADOW",
+    )
+    payload = action.to_dict()
+    for key in omit:
+        del payload[key]
+    original = client.call
+    attempts = []
+
+    def drop_reply(method, params=None):
+        if method in {"action.request", "action.reconcile"}:
+            attempts.append((method, deepcopy(params["action"])))
+        result = original(method, params)
+        if method == "action.request":
+            assert all(key not in payload for key in omit)
+            if not omit:
+                payload["arguments"]["nested"].append(2)
+            raise DaemonRequestError("TRUNCATED_FRAME", "lost acknowledgement")
+        return result
+
+    monkeypatch.setattr(client, "call", drop_reply)
+    ticket = client.request_action(payload)
+    frozen = attempts[0][1]
+    assert attempts == [("action.request", frozen), ("action.reconcile", frozen)]
+    assert frozen["deadline_at"] and frozen["action_id"] == ticket["action_id"]
+    released.set()
+    result = client.wait_for_action(ticket["action_id"], timeout_sec=2)
+    assert result["receipt"]["final_state"] == "COMPLETED"
+    assert dispatched == [ticket["action_id"]]
+
+
+@pytest.mark.parametrize(
+    "field",
+    [
+        "action_id",
+        "body_id",
+        "session_id",
+        "action_intent_hash",
+        "execution_mode",
+        "capability_id",
+        "action_lease",
+        "state",
+    ],
+)
+def test_corrupt_ticket_never_redirects_supervision(shadow_boundary, monkeypatch, field):
+    facade, client, released, dispatched = shadow_boundary
+    action, _ = facade._build_action(
+        capability_id="fixture.shadow",
+        body_snapshot_hash="sha256:fixture",
+        arguments={},
+        execution_mode="SHADOW",
+    )
+    original = client.call
+    calls = []
+
+    def corrupt(method, params=None):
+        calls.append(method)
+        result = original(method, params)
+        if method in {"action.request", "action.reconcile"}:
+            result[field] = "unrelated"
+        return result
+
+    monkeypatch.setattr(client, "call", corrupt)
+    with pytest.raises(DaemonRequestError) as error:
+        client.request_action(action)
+    assert error.value.code == "OUTCOME_UNKNOWN"
+    assert error.value.details["action_id"] == action.action_id
+    assert calls == ["action.request", "action.reconcile"]
+    assert not client._action_leases
+    released.set()
+    result = client.wait_for_action(action.action_id, timeout_sec=2)
+    assert result["receipt"]["final_state"] == "COMPLETED"
+    assert dispatched == [action.action_id]
 
 
 async def test_host_close_ends_supervision_of_an_accepted_action(shadow_boundary):

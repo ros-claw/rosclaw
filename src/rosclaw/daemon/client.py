@@ -7,6 +7,7 @@ import re
 import socket
 import stat
 import time
+from copy import deepcopy
 from pathlib import Path
 from typing import Any
 
@@ -21,6 +22,7 @@ from rosclaw.daemon.protocol import (
 )
 from rosclaw.firstboot.workspace import get_rosclaw_home
 from rosclaw.kernel import ActionEnvelope
+from rosclaw.kernel.contracts import action_intent_hash
 
 DEFAULT_DAEMON_TIMEOUT_SEC = 5.0
 DEFAULT_FIRST_OBSERVATION_WAIT_SEC = 16.0
@@ -278,18 +280,54 @@ class DaemonClient:
         return self.call("runtime.status")
 
     def request_action(self, action: ActionEnvelope | dict[str, Any]) -> dict[str, Any]:
-        payload = action.to_dict() if isinstance(action, ActionEnvelope) else action
+        # Resolve the UUID and absolute deadline once, including for CLI JSON.
+        # A caller can mutate nested arguments while the socket is blocked.
         try:
-            result = self.call("action.request", {"action": payload})
+            raw = action.to_dict() if isinstance(action, ActionEnvelope) else action
+            if not isinstance(raw, dict):
+                raise TypeError("action must be a JSON object")
+            frozen = ActionEnvelope.from_dict(deepcopy(raw))
+            payload = frozen.to_dict()
+            intent = action_intent_hash(frozen)
+        except (
+            TypeError,
+            ValueError,
+            AttributeError,
+            KeyError,
+            OverflowError,
+            RecursionError,
+        ) as exc:
+            raise DaemonRequestError("INVALID_ACTION", "Invalid action envelope") from exc
+
+        def checked(method: str) -> dict[str, Any]:
+            ticket = self.call(method, {"action": payload})
+            lease = ticket.get("action_lease")
+            if (
+                ticket.get("action_id") != frozen.action_id
+                or ticket.get("session_id") != frozen.session_id
+                or ticket.get("body_id") != frozen.body_id
+                or ticket.get("capability_id") != frozen.capability_id
+                or ticket.get("execution_mode") != frozen.execution_mode.value
+                or ticket.get("action_intent_hash") != intent
+                or ticket.get("state") not in ("QUEUED", "RUNNING", "FINISHED", "CANCELLED")
+                or not isinstance(lease, dict)
+                or lease.get("ttl_ms") != frozen.lease_ttl_ms
+                or lease.get("renew_interval_ms") != frozen.renew_interval_ms
+            ):
+                raise DaemonRequestError("INVALID_RESPONSE", "Action ticket does not match request")
+            return ticket
+
+        try:
+            result = checked("action.request")
         except DaemonClientError as exc:
             if not submission_outcome_unknown(exc):
                 raise
             try:
-                result = self.call("action.reconcile", {"action": payload})
+                result = checked("action.reconcile")
             except DaemonClientError as query_error:
                 if query_error.code == "ACTION_ID_CONFLICT":
                     raise
-                action_id = payload.get("action_id")
+                action_id = frozen.action_id
                 raise DaemonRequestError(
                     "OUTCOME_UNKNOWN",
                     f"Admission for action {action_id!r} could not be verified. Query its status.",
