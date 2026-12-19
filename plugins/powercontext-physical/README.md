@@ -49,6 +49,14 @@ the artifact search or Prepared Context to confirm indexing. The generator
 rejects missing receipts and conflicting Source references, content or lineage.
 A matching existing artifact keeps its original revision.
 
+The generator checks up to 50 Sources per invocation before opening the
+artifact transaction. A missing receipt blocks that window. After an outage,
+compare each expected action ID, evidence digest and Source reference with
+the matching search result. PowerContext 1.6.2 can report
+`family_not_supported` on its processing-status endpoint for this plugin.
+Treat that response as unknown. An empty delivery queue alone cannot tell
+you how many revisions are searchable.
+
 ### Recover an interrupted follower
 
 Restart with the same arguments, credentials and private directory. Keep the

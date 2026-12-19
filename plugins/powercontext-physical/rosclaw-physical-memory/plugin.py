@@ -149,7 +149,7 @@ async def setup(ctx: PluginContext) -> PhysicalMemory:
 plugin = ArtifactPlugin(
     family=FAMILY,
     scopes=(os.environ.get("ROSCLAW_PC_SCOPE") or "rosclaw-unconfigured",),
-    inputs=Inputs(source_types=(SOURCE_TYPE,), projection=PROJECTION, max_sources=10),
+    inputs=Inputs(source_types=(SOURCE_TYPE,), projection=PROJECTION, max_sources=50),
     on_sources=True,
     timeout_seconds=60,
     transaction_timeout_seconds=10,

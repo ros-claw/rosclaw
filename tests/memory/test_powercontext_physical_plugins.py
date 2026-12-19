@@ -18,6 +18,7 @@ def test_powercontext_loads_declarations_and_rejects_claimed_receipt_content():
     memory, _ = load_plugin(ROOT / "rosclaw-physical-memory")
     assert source.source is not None
     assert memory.artifact.family == "physical-memory"
+    assert memory.artifact.inputs.max_sources == 50
     assert memory.artifact.inputs.projection == "rosclaw.physical-receipt@1"
     (definition,) = declaration.definitions
     locator = {
@@ -51,7 +52,9 @@ def test_source_declines_acknowledgement_when_receipt_store_is_unconfigured(monk
     assert error.value.status == 424
 
 
-@pytest.mark.parametrize("fault", ["missing", "ref", "content", "lineage", "replay"])
+@pytest.mark.parametrize(
+    "fault", ["missing", "ref", "content", "lineage", "replay", "last_missing"]
+)
 def test_artifact_generation_checks_the_original_source_and_revision(monkeypatch, fault):
     from types import SimpleNamespace
     from unittest.mock import AsyncMock, MagicMock, Mock
@@ -102,7 +105,31 @@ def test_artifact_generation_checks_the_original_source_and_revision(monkeypatch
         content=receipt.model_dump(mode="json") | ({"revision": "2"} if fault == "content" else {}),
         lineage=SimpleNamespace(sources=() if fault == "lineage" else (request.sources[0].ref,)),
     )
-    if fault == "replay":
+    if fault == "last_missing":
+        batch, results = [], []
+        for pos in range(1, 51):
+            item = locator.model_copy(update={"action_id": f"move-{pos}"})
+            batch.append(
+                {
+                    "position": pos,
+                    "ref": {"source_type": SOURCE_TYPE, "source_id": item.source_id},
+                    "projection": item.model_dump(mode="json"),
+                }
+            )
+            results.append(
+                receipt.model_copy(
+                    update={"action_id": item.action_id, "evidence_id": f"{pos:064x}"}
+                )
+            )
+        request = GenerateRequest.model_validate(
+            {"scope_id": "pc-a", "reason": "sources", "sources": batch}
+        )
+        read.side_effect = [*results[:-1], None]
+        with pytest.raises(InvalidContent):
+            asyncio.run(memory.generate(request, writer))
+        assert read.call_count == 50
+        writer.transaction.assert_not_called()
+    elif fault == "replay":
         asyncio.run(memory.generate(request, writer))
         tx.get.assert_awaited_once()
     else:
