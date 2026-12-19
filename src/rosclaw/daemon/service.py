@@ -1817,7 +1817,7 @@ class DaemonControlPlane:
         self.require_control()
         if not body_id.strip() or len(body_id) > 256 or not body_id.isprintable():
             raise ControlPlaneError("INVALID_ARGUMENT", "An exact body_id is required")
-        items = []
+        items: list[dict[str, Any]] = []
         truncated = False
         with self._lock:
             self._require_running()
