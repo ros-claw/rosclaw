@@ -9,6 +9,20 @@ For runtime readiness, use `get_runtime_status` or read `rosclaw://daemon/status
 
 Use `get_robot_state` and `list_body_capabilities` for the selected robot. Check frame, readiness, and the advertised action contract before preparing a target. Use the catalog's `robot_id` and `body.body_snapshot_hash` for the action. A state error or unavailable capability is a reason to diagnose the connection before submitting motion.
 
+## Read the current sample
+
+Use `get_robot_state` once for the latest sample, including the frame currently
+loaded in REPLAY. Quote `body_state.source` exactly, `is_stale` and the requested
+values in `body_state.raw`. Even a stale frame can answer a question about that
+recording. Replay never establishes live readiness or permission to move.
+
+For a displacement along one recorded axis, pass `replay_offset` to that read.
+For example, `{"replay_offset":{"field":"y_m","offset_mm":-12}}` subtracts
+12 mm in the same frame. Set `round_reference_mm` only when requested.
+Before any authorized SHADOW submission check that `target_m - reference_m`
+equals the signed displacement in metres and that the absolute target is in
+bounds. Compare the final measurement to that target.
+
 ## Inspect historical evidence
 
 For the newest indexed match, read `rosclaw://history/{body_id}/{domain}/{final_state}`
@@ -26,7 +40,10 @@ SHADOW results, replace the example body ID with the one from the inventory.
 {"query":{"body_id":"example-body","allowed_domains":["SHADOW"],"episode_search":{},"top_k":3}}
 ```
 
-Select the hit for the requested action. For the original daemon receipt or
+In `episode_search`, set `capability_id` and `final_state` when specified.
+Select the hit for the requested action and cite `evidence.evidence_id`.
+On ABSTAIN, missing links or an unavailable index, report the gap. Keep
+the original scope and filters. For the original daemon receipt or
 error details, pass **both** fields in that hit's `get_execution_receipt` object
 unchanged to `get_execution_receipt` or `explain_execution`. If the digest
 is unavailable or mismatched, report that the record could not be reconciled.
@@ -45,7 +62,7 @@ readiness or authorize execution.
 
 For a named batch, call `query_memory` directly with the batch name as
 `practice_id`, the body ID, `allowed_domains=["UNKNOWN"]` and `recording_streams={}`.
-If the name is unknown, use `query_memory` with the body ID,
+For an indexed capture of unknown name, use `query_memory` with the body ID,
 `allowed_domains=["UNKNOWN"]` and `recent_recordings=true`. Replace
 `recent_recordings` with the hit's `evidence.evidence_id` as `recording_id`
 and `recording_streams={}`. Choose the requested stream in

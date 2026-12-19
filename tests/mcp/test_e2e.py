@@ -124,6 +124,15 @@ async def test_harness_profile_advertises_only_robot_tools(tmp_path: Path) -> No
         }
         assert len(listed.tools) == len({tool.name for tool in listed.tools})
         tools = {t.name: t for t in listed.tools}
+        state = tools["get_robot_state"]
+        assert state.annotations.readOnlyHint is True
+        assert "replay_offset" in state.inputSchema["properties"]
+        assert "body_state.raw" in state.description and "body_state.source" in state.description
+        assert "replay_offset" in instructions and "replay_offset" in skill.contents[0].text
+        response = await session.call_tool(
+            "get_robot_state", {"replay_offset": {"field": "x_m", "offset_mm": -10}}
+        )
+        assert json.loads(response.content[0].text)["error"]["code"] == "REPLAY_OFFSET_UNAVAILABLE"
         status = tools["get_action_status"]
         assert status.annotations.readOnlyHint is True
         assert set(status.inputSchema["properties"]) == {"action_id", "active_for_body"}

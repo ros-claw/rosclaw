@@ -3,6 +3,7 @@
 All telemetry below is explicitly a software fixture. No ROS/DDS/model/device.
 """
 
+import json
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -42,6 +43,97 @@ def mcp(daemon_client, tmp_path, monkeypatch, observed):
         Mock(side_effect=AssertionError("No Runtime construction during read")),
     )
     return client
+
+
+async def test_replay_offset_uses_one_recorded_sample_and_never_dispatches(
+    daemon_client, tmp_path, monkeypatch
+):
+    from rosclaw.mcp.tools import ToolSession, get_robot_state, tool_session
+
+    observed = sense("file_replay:trajectory", stale=True, collector="file_replay")
+    observed.get_latest_state().raw = {"x_m": 0.119, "y_m": -0.0095, "sample": 94}
+    client = mcp(daemon_client, tmp_path, monkeypatch, observed)
+    token = tool_session.set(ToolSession(client=client))
+    try:
+        initial = json.loads(await get_robot_state())["data"]
+        assert "replay_offset" not in initial
+        from rosclaw.contracts.observation import ReplayOffset
+
+        offset = ReplayOffset(field="x_m", offset_mm=1)
+        for invalid in (True, None, "3.0", float("nan"), float("inf"), 1e30):
+            body = {**initial["body_state"], "raw": {"x_m": invalid}}
+            with pytest.raises((ValueError, ArithmeticError)):
+                offset.project({**initial, "body_state": body})
+        for field, delta, rounded, reference, target in (
+            ("x_m", -99, False, 0.119, 0.020),
+            ("y_m", 15, False, -0.0095, 0.0055),
+            ("y_m", 15, True, -0.010, 0.005),
+        ):
+            args = {"field": field, "offset_mm": delta, "round_reference_mm": rounded}
+            result = json.loads(await get_robot_state(replay_offset=args))["data"]
+            assert result["body_state"] == initial["body_state"]
+            assert result["is_stale"] is True
+            assert result["replay_offset"] == {
+                **args,
+                "source": "file_replay:trajectory",
+                "reference_m": reference,
+                "target_m": target,
+                "usable_for_real_execution": False,
+            }
+        for args in (
+            {"field": "z_m", "offset_mm": 1},
+            {"field": "sample", "offset_mm": -1},
+            {"field": "x_m", "offset_mm": False},
+            {"field": "x_m", "offset_mm": "3"},
+            {"field": "x_m", "offset_mm": 3, "target_m": 0},
+        ):
+            error = json.loads(await get_robot_state(replay_offset=args))["error"]
+            assert error["code"] == "REPLAY_OFFSET_UNAVAILABLE"
+        observed.get_latest_state().source = "hardware:fixture"
+        observed.config.collector = "ros2"
+        observed.is_stale = False
+        args = {"field": "x_m", "offset_mm": 1}
+        result = json.loads(await get_robot_state(replay_offset=args))
+        assert result["error"]["code"] == "REPLAY_OFFSET_UNAVAILABLE"
+        assert daemon_client[0].get_runtime_status()["queue"]["RUNNING"] == 0
+    finally:
+        tool_session.reset(token)
+        await client.aclose()
+
+
+@pytest.mark.parametrize(
+    "source,mode,robot_id",
+    [
+        ("file_replay:demo", "live", "rh56-test"),
+        ("file_replay:demo", "stale", "rh56-test"),
+        ("hardware:demo", "replay", "rh56-test"),
+        ("file_replay:", "replay", "rh56-test"),
+        ("file_replay:empty", "replay", "rh56-test"),
+        ("file_replay:demo", "replay", "other"),
+    ],
+)
+async def test_read_rejects_mislabeled_replay(
+    daemon_client, tmp_path, monkeypatch, source, mode, robot_id
+):
+    observed = sense("file_replay:demo" if mode == "replay" else "hardware:demo", mode == "stale")
+    client = mcp(daemon_client, tmp_path, monkeypatch, observed)
+    reply = await client.get_robot_state()
+    reply["body_state"].update(source=source, robot_id=robot_id)
+    monkeypatch.setattr(client._daemon_client, "get_robot_state", lambda: reply)
+    with pytest.raises(MCPError) as err:
+        await client.get_robot_state()
+    assert err.value.code == "STATE_PROVENANCE_UNAVAILABLE"
+    await client.aclose()
+
+
+async def test_replay_collector_cannot_supply_live_observation(
+    daemon_client, tmp_path, monkeypatch
+):
+    client = mcp(daemon_client, tmp_path, monkeypatch, sense(collector="file_replay"))
+    with pytest.raises(MCPError) as err:
+        await client.get_robot_state()
+    assert err.value.code == "STATE_PROVENANCE_UNAVAILABLE"
+    await client.aclose()
 
 
 async def test_harness_inventory_tracks_daemon_and_rejects_caller_configuration(

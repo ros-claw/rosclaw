@@ -142,7 +142,7 @@ async def test_daemon_projection_refuses_unavailable_collectors_even_if_transpor
 
 async def test_daemon_projection_keeps_real_file_replay_historical(tmp_path):
     from rosclaw.core.event_bus import EventBus
-    from rosclaw.sense.observation import project_robot_state
+    from rosclaw.sense.observation import SenseObservationError, project_robot_state
     from rosclaw.sense.runtime import SenseRuntime
 
     path = tmp_path / "recording.jsonl"
@@ -160,5 +160,7 @@ async def test_daemon_projection_keeps_real_file_replay_historical(tmp_path):
         assert result["trust_level"] == "RECORDED"
         assert result["usable_for_real_execution"] is False
         assert result["body_state"]["timestamp"] == result["readiness"]["timestamp"] == 123.0
+        with pytest.raises(SenseObservationError):
+            project_robot_state(runtime, "another-body")
     finally:
         runtime.stop()

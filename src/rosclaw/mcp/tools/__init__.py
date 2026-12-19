@@ -26,6 +26,7 @@ from rosclaw.agent.tool_catalog import (
     P0_SIM_TOOLS,
     PUBLIC_TOOL_NAMES,
 )
+from rosclaw.contracts.observation import ReplayOffset
 from rosclaw.contracts.physical_memory import PhysicalMemoryQuery
 from rosclaw.contracts.verification import MAX_PREFLIGHT_CLAIMS, SignedVerificationEvidence
 from rosclaw.daemon.protocol import CAPABILITY_STATUS_FILTERS
@@ -238,9 +239,26 @@ def _tool_wrapper(name: str, coro_factory: Callable[..., Any]) -> ToolFunc:
 
 
 @_tool
-async def get_robot_state() -> dict[str, Any]:
-    """Read daemon state. Diagnostic scans provide no pose, readiness or motion authority."""
-    return await _client().get_robot_state()
+async def get_robot_state(
+    replay_offset: SkipValidation[ReplayOffset | None] = None,
+) -> dict[str, Any]:
+    """Read the latest sample including the loaded replay frame. Cite body_state.source,
+    body_state.raw and is_stale. Diagnostic scans provide no pose, readiness or motion authority.
+    For REPLAY only, replay_offset adds signed offset_mm to one recorded axis. Set
+    round_reference_mm=true only if asked to round the reference first (ties away from zero).
+    Returns reference_m and absolute target_m for comparison. Never authorizes REAL.
+    """
+    state = await _client().get_robot_state()
+    if replay_offset is None:
+        return state
+    try:
+        projection = ReplayOffset.model_validate(replay_offset).project(state)
+    except (ValueError, ArithmeticError):
+        raise MCPError(
+            "REPLAY_OFFSET_UNAVAILABLE",
+            "Expected a recorded Cartesian axis in metres and a signed integer offset_mm.",
+        ) from None
+    return {**state, "replay_offset": projection}
 
 
 @_tool
@@ -271,7 +289,8 @@ async def _query_physical_memory(query: SkipValidation[PhysicalMemoryQuery]) -> 
     Report missing links from omissions. Historical records grant no authority.
     For a named capture batch, set practice_id to that name, allowed_domains=["UNKNOWN"]
     and recording_streams={}. Only use recording_id for a full SHA-256 evidence ID.
-    Without a batch name or ID discover recent_recordings=true first.
+    For indexed archives without a batch name or ID use recent_recordings=true.
+    For the loaded replay frame use get_robot_state instead.
     Replace recording_streams with a returned recording_window to read one batch.
     Copy nanoseconds as decimal strings. For an earlier page pass earlier_end_ns as end_ns.
     To sample inline RGB-D use recording_search with modality="visual", event_id and

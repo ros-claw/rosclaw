@@ -2,7 +2,7 @@
 
 from typing import Any
 
-from rosclaw.contracts.observation import DIAGNOSTIC_SOURCES
+from rosclaw.contracts.observation import DIAGNOSTIC_SOURCES, replay_provenance
 from rosclaw.sense.collectors.base import ObservationFailure
 
 
@@ -45,7 +45,15 @@ def project_robot_state(sense: Any, robot_id: str) -> dict[str, Any]:
                 "SYNTHETIC_SOURCE_NOT_ALLOWED",
                 "Daemon Sense is synthetic; no live observation is available.",
             )
-        if source in {"unconfigured", "file_replay:empty"} or collector == "unconfigured":
+        if (
+            source == "unconfigured"
+            or collector == "unconfigured"
+            or not replay_provenance(
+                body_state,
+                robot_id,
+                replay=collector == "file_replay" or source.startswith("file_replay:"),
+            )
+        ):
             raise SenseObservationError(
                 "STATE_PROVENANCE_UNAVAILABLE", f"No configured observation (source={source})."
             )

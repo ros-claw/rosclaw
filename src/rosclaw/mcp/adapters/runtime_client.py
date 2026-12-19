@@ -20,7 +20,11 @@ from typing import TYPE_CHECKING, Any, NoReturn
 
 from rosclaw.body.registry import BodyRegistryManager
 from rosclaw.body.resolver import BodyResolver
-from rosclaw.contracts.observation import DIAGNOSTIC_SOURCES, diagnostic_provenance
+from rosclaw.contracts.observation import (
+    DIAGNOSTIC_SOURCES,
+    diagnostic_provenance,
+    replay_provenance,
+)
 from rosclaw.daemon.client import (
     DaemonClient,
     DaemonClientError,
@@ -236,6 +240,9 @@ class RuntimeClient:
             )
             or not isinstance(result.get("body_state"), dict)
             or not isinstance(result.get("readiness"), dict)
+            or not replay_provenance(
+                result["body_state"], result.get("robot_id"), replay=result["mode"] == "replay"
+            )
             or (result["body_state"].get("source") in DIAGNOSTIC_SOURCES)
             != (result["mode"] == "diagnostic")
             or (

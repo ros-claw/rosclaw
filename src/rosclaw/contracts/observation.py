@@ -1,6 +1,10 @@
 """Sensor provenance shared by the daemon and its read-only clients."""
 
-from typing import Any
+import math
+from decimal import ROUND_HALF_UP, Decimal, Inexact, localcontext
+from typing import Any, Literal
+
+from pydantic import BaseModel, ConfigDict, Field
 
 LIMO_SCAN_MAX_AGE_MS = 2500
 LIMO_MAX_SOURCE_SPAN_NS = 500_000_000
@@ -9,6 +13,67 @@ OBSERVER_SOURCES = {
     "limo-diagnostics": "ros1:limo_diagnostics",
 }
 DIAGNOSTIC_SOURCES = tuple(OBSERVER_SOURCES.values())
+
+
+def replay_provenance(body: dict[str, Any], robot_id: object, *, replay: bool) -> bool:
+    """Prevent a recorded frame being relabelled live or attributed to another body."""
+    source = body.get("source")
+    if not isinstance(source, str) or not source.strip():
+        return False
+    if not replay:
+        return not source.startswith("file_replay:")
+    return (
+        source.startswith("file_replay:")
+        and source.removeprefix("file_replay:").strip() not in {"", "empty"}
+        and isinstance(robot_id, str)
+        and bool(robot_id.strip())
+        and body.get("robot_id") == robot_id
+    )
+
+
+class ReplayOffset(BaseModel):
+    """Read-only translation along one recorded Cartesian axis, in its original frame."""
+
+    model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
+
+    field: Literal["x_m", "y_m", "z_m"]
+    offset_mm: int = Field(ge=-(2**53 - 1), le=2**53 - 1)
+    round_reference_mm: bool = False
+
+    def project(self, state: dict[str, Any]) -> dict[str, Any]:
+        body = state.get("body_state")
+        if (
+            state.get("observation_owner") != "rosclawd"
+            or state.get("mode") != "replay"
+            or state.get("execution_mode") != "REPLAY"
+            or state.get("trust_level") != "RECORDED"
+            or state.get("usable_for_real_execution") is not False
+            or not isinstance(body, dict)
+            or not replay_provenance(body, state.get("robot_id"), replay=True)
+            or not isinstance(body.get("raw"), dict)
+        ):
+            raise ValueError("Expected a recorded observation")
+        value = body["raw"].get(self.field)
+        if type(value) not in (int, float) or not math.isfinite(value):
+            raise ValueError("Missing or nonfinite Cartesian coordinate")
+        # Work with the decimal values sent over JSON. Do not silently lose a
+        # displacement during addition or while converting back to JSON numbers.
+        with localcontext() as ctx:
+            ctx.prec = 34
+            ctx.traps[Inexact] = True
+            reference = Decimal(str(value))
+            if self.round_reference_mm:
+                reference = reference.scaleb(3).to_integral_value(rounding=ROUND_HALF_UP).scaleb(-3)
+            target = reference + Decimal(self.offset_mm).scaleb(-3)
+            if any(Decimal(str(float(x))) != x for x in (reference, target)):
+                raise ValueError("Coordinate cannot be represented exactly")
+        return {
+            **self.model_dump(),
+            "source": body["source"],
+            "reference_m": float(reference),
+            "target_m": float(target),
+            "usable_for_real_execution": False,
+        }
 
 
 def ros_stamp_ns(value: object) -> int:
