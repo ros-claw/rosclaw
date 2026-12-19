@@ -1,8 +1,8 @@
 """Static architecture invariant tests (ADR-0000 .. ADR-0006).
 
 These tests do not exercise runtime behavior. They guard the process and
-trust boundaries frozen by the ADRs: the cognitive plane (agentd, contracts,
-team, operator) must never import hardware/privileged paths, legacy modules
+trust boundaries frozen by the ADRs: the host-facing contracts, MCP adapters
+and operator client must never import hardware/privileged paths, legacy modules
 stay marked, and public contracts never carry secret-like fields.
 """
 
@@ -16,7 +16,7 @@ import pytest
 
 SRC = Path(__file__).resolve().parents[2] / "src" / "rosclaw"
 
-COGNITIVE_PACKAGES = ["contracts", "team", "operator", "console", "mcp/adapters"]
+COGNITIVE_PACKAGES = ["contracts", "team", "operator", "mcp/adapters"]
 
 # Imports the cognitive plane must never make (ADR-0001 §3).
 # NOTE: ``rosclaw.daemon.client`` / ``rosclaw.daemon.protocol`` are the
@@ -48,13 +48,7 @@ def _python_files(package: str) -> list[Path]:
     root = SRC / package
     if not root.exists():
         return []
-    files = sorted(root.rglob("*.py"))
-    if package == "operator":
-        # The daemon-side consent plane (upstream protocol/store/cli) is
-        # trusted code by design — it may sit next to permit material. The
-        # cognitive-plane restriction applies to the agentd-side broker.
-        files = [f for f in files if f.name in ("broker.py", "__init__.py")]
-    return files
+    return sorted(root.rglob("*.py"))
 
 
 def _imports_of(path: Path) -> list[str]:
@@ -71,8 +65,7 @@ def _imports_of(path: Path) -> list[str]:
 @pytest.mark.parametrize("package", COGNITIVE_PACKAGES)
 def test_cognitive_plane_never_imports_hardware_paths(package: str) -> None:
     files = _python_files(package)
-    if not files:
-        pytest.skip(f"{package} not created yet")
+    assert files, f"missing architecture coverage for {package}"
     violations: list[str] = []
     for path in files:
         for mod in _imports_of(path):

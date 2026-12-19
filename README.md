@@ -161,6 +161,13 @@ Add `--include-missions` to capture the committed legacy SQLite mission
 database in the same private archive. The archive is for inspection or
 backup and carries no active authorization.
 
+Keep the original artifact files alongside the old workspace. The mission
+database contains references and hashes. Use `rosclaw artifact list --json`,
+`rosclaw artifact show ID --json` and `rosclaw artifact export ID DEST`
+to inspect and copy the verified bytes before retiring that workspace.
+The old Native task writer, process manager and MissionGrant broker are
+retired. New approvals go through the operator and `rosclawd`.
+
 ## What is ROSClaw?
 
 ROSClaw is the **Physical AI Runtime for Embodied Agents**: a bidirectional

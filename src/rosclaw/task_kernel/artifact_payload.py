@@ -6,7 +6,6 @@ import hashlib
 import json
 import os
 import stat
-import tempfile
 from contextlib import contextmanager, suppress
 from pathlib import Path
 
@@ -124,24 +123,6 @@ def verify_artifact_payload(path: Path, sha256: str, size_bytes: int) -> None:
 def sync_directory(path: Path) -> None:
     with _directory(path) as descriptor:
         os.fsync(descriptor)
-
-
-def write_snapshot(home: Path, name: str, content: bytes) -> Path:
-    directory = Path(tempfile.mkdtemp(prefix="artifact-", dir=home.resolve()))
-    snapshot = directory / name
-    try:
-        with snapshot.open("xb") as handle:
-            handle.write(content)
-            handle.flush()
-            os.fchmod(handle.fileno(), 0o400)
-            os.fsync(handle.fileno())
-        sync_directory(directory)
-        sync_directory(directory.parent)
-    except OSError:
-        snapshot.unlink(missing_ok=True)
-        directory.rmdir()
-        raise
-    return snapshot
 
 
 def publish_copy(path: Path, content: bytes, *, create_parents: bool = False) -> None:

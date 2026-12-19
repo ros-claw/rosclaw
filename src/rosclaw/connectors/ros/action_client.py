@@ -2,8 +2,7 @@
 
 不 import rclpy——rosbridge action 协议（send_goal/cancel_goal +
 action_feedback/action_result 推送）。listener 线程收推送，回调经
-调用方提供的 marshaller 投递（OperationManager 用
-loop.call_soon_threadsafe 回事件循环——sqlite 连接不跨线程）。
+调用方提供的 marshaller 投递到所属事件循环。
 """
 
 from __future__ import annotations

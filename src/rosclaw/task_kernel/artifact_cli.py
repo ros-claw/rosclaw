@@ -8,44 +8,62 @@ import os
 import re
 import sqlite3
 import sys
-from contextlib import closing
 from pathlib import Path
 
 from rosclaw.firstboot.workspace import resolve_home
+from rosclaw.native_archive import LegacyMissionError, open_legacy_missions
 
 
 def _artifact_rows(args: argparse.Namespace, artifact_id: str = "") -> list[dict]:
     home = resolve_home(getattr(args, "home", None))
-    db_path = home / "agentd" / "missions.db"
-    if not db_path.exists():
-        return []
     task_id = str(getattr(args, "task", "") or "")
-    with closing(sqlite3.connect(db_path.as_uri() + "?mode=ro", uri=True)) as connection:
-        connection.row_factory = sqlite3.Row
-        if connection.execute("PRAGMA table_info(artifacts)").fetchone() is None:
-            return []
-        query = "SELECT * FROM artifacts"
-        if artifact_id:
-            rows = connection.execute(query + " WHERE artifact_id = ?", (artifact_id,))
-        elif task_id:
-            rows = connection.execute(
-                query + " WHERE task_id = ? ORDER BY created_at DESC LIMIT 100", (task_id,)
-            )
-        else:
-            rows = connection.execute(query + " ORDER BY created_at DESC LIMIT 100")
-        return [dict(row) for row in rows]
+    try:
+        with open_legacy_missions(home) as connection:
+            return _read_artifacts(connection, task_id, artifact_id)
+    except FileNotFoundError:
+        return []
+    except (OSError, sqlite3.Error) as exc:
+        raise LegacyMissionError("cannot read mission archive") from exc
+
+
+def _read_artifacts(connection: sqlite3.Connection, task_id: str, artifact_id: str) -> list[dict]:
+    connection.row_factory = sqlite3.Row
+    connection.execute("BEGIN")
+    columns = {row["name"] for row in connection.execute("PRAGMA table_info(artifacts)")}
+    if not columns:
+        return []
+    if not {"artifact_id", "task_id", "path", "media_type", "sha256", "size_bytes"} <= columns:
+        raise LegacyMissionError("unrecognized historical artifact table")
+    query = "SELECT * FROM artifacts"
+    if artifact_id:
+        rows = connection.execute(query + " WHERE artifact_id = ?", (artifact_id,))
+    elif task_id:
+        rows = connection.execute(
+            query + " WHERE task_id = ? ORDER BY created_at DESC LIMIT 100", (task_id,)
+        )
+    else:
+        rows = connection.execute(query + " ORDER BY created_at DESC LIMIT 100")
+    result = [dict(row) for row in rows]
+    if any(type(r["size_bytes"]) is not int or r["size_bytes"] < 0 for r in result):
+        raise LegacyMissionError("invalid artifact size")
+    return result
 
 
 def _artifact_view(row: dict) -> dict:
-    from rosclaw.task_kernel.artifact_payload import artifact_provenance, artifact_source_path
-    from rosclaw.task_kernel.deliverables import artifact_delivery_kind
+    from rosclaw.task_kernel.artifact_payload import (
+        artifact_metadata,
+        artifact_provenance,
+        artifact_source_path,
+    )
 
     row = {"revision": 1, "producer": "", **row}
     raw_digest = str(row["sha256"])
+    lineage = artifact_metadata(row).get("lineage")
+    kind = str(lineage.get("kind", "")) if isinstance(lineage, dict) else ""
     return {
         "artifact_id": str(row["artifact_id"]),
         "task_id": str(row["task_id"]),
-        "kind": artifact_delivery_kind(row),
+        "kind": kind or "data",
         "media_type": str(row["media_type"]),
         "path": str(row["path"]),
         "source_path": artifact_source_path(row),
@@ -194,13 +212,7 @@ def cmd_artifact_export(args: argparse.Namespace) -> int:
         if not re.fullmatch(r"[0-9a-f]{64}", schema_digest):
             print("ARTIFACT_SCHEMA_DIGEST_INVALID", file=sys.stderr)
             return 2
-    try:
-        rows = _artifact_rows(args, str(args.artifact_id))
-    except sqlite3.Error:
-        if not typed:
-            raise
-        print("ARTIFACT_LEDGER_UNAVAILABLE", file=sys.stderr)
-        return 3
+    rows = _artifact_rows(args, str(args.artifact_id))
     if not rows:
         print(f"未知交付物 {args.artifact_id!r}（rosclaw artifact list 可查）")
         return 2
@@ -300,4 +312,8 @@ def dispatch_artifact_argv(argv: list[str]) -> int | None:
     p_export = sub.add_parser("export", help="导出交付物到指定路径")
     add_artifact_export_arguments(p_export)
     args = parser.parse_args(argv[1:])
-    return args.func(args)
+    try:
+        return args.func(args)
+    except LegacyMissionError:
+        print("ARTIFACT_LEDGER_UNAVAILABLE", file=sys.stderr)
+        return 3

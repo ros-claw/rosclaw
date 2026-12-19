@@ -30,38 +30,32 @@ def _make_artifact(
     content: bytes = b"rosclaw-0901-artifact-payload" * 8,
     producer: str = "kernel:test",
 ) -> tuple[str, Path, str]:
-    """在 tmp home 建一个真实 artifact（落盘账本——CLI subprocess
-    读的是 home/agentd/missions.db）。"""
+    """Populate the last Native artifact schema without a live task writer."""
     import sqlite3
-
-    from rosclaw.task_kernel.service import TaskKernel
+    from contextlib import closing
+    from uuid import uuid4
 
     db_path = home / "agentd" / "missions.db"
     db_path.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(str(db_path), check_same_thread=False)
-    conn.row_factory = sqlite3.Row
-    schema = Path(__file__).parents[1] / "fixtures" / "legacy_tasks.sql"
-    conn.executescript(schema.read_text())
-    kernel = TaskKernel(conn, home)
-    kernel.persist_input(
-        mission_id="mis_1", session_ref="s1",
-        message_id="msg_1", text="画一个五角星",
-    )
-    bound = kernel.ensure_task_for_effect(
-        mission_id="mis_1", session_ref="s1", backend_native_id="s1",
-        cwd=str(home), body_id="sim/ur5e",
-    )
-    task_id = str(bound["task_id"])
     payload = home / "demo.bin"
     payload.write_bytes(content)
-    record = kernel.register_artifact(
-        task_id=task_id, path=str(payload), media_type="application/octet-stream",
-        producer=producer, metadata={"role": "report"},
-    )
-    conn.commit()
-    conn.close()
-    digest = hashlib.sha256(payload.read_bytes()).hexdigest()
-    return str(record["artifact_id"]), payload, digest
+    digest = hashlib.sha256(content).hexdigest()
+    artifact_id = "art_" + uuid4().hex[:24]
+    snapshot = home / artifact_id / payload.name
+    snapshot.parent.mkdir()
+    snapshot.write_bytes(content)
+    snapshot.chmod(0o400)
+    metadata = {"role": "report", "source_path": str(payload), "payload_storage": "owned_snapshot_v1"}
+    schema = Path(__file__).parents[1] / "fixtures" / "legacy_tasks.sql"
+    with closing(sqlite3.connect(db_path)) as conn, conn:
+        conn.executescript(schema.read_text())
+        conn.execute(
+            "INSERT INTO artifacts (artifact_id,task_id,path,media_type,sha256,size_bytes,"
+            "producer,metadata_json,created_at) VALUES (?,?,?,?,?,?,?,?,?)",
+            (artifact_id, "task_1", str(snapshot), "application/octet-stream", digest,
+             len(content), producer, json.dumps(metadata), "2026-08-21T00:00:00Z"),
+        )
+    return artifact_id, payload, digest
 
 
 def _run(home: Path, *argv: str) -> subprocess.CompletedProcess:
@@ -72,6 +66,73 @@ def _run(home: Path, *argv: str) -> subprocess.CompletedProcess:
         capture_output=True, text=True, timeout=60,
         env={**os.environ, "ROSCLAW_HOME": str(home)},
     )
+
+
+@pytest.mark.parametrize(
+    "link", ["agentd", "missions.db", "missions.db-wal", "missions.db-shm", "missions.db-journal"]
+)
+def test_legacy_artifact_reader_refuses_linked_missions(tmp_path, link):
+    artifact_id, _, _ = _make_artifact(tmp_path)
+    path = tmp_path / "agentd"
+    if link != "agentd":
+        path = path / link
+    original = tmp_path / "other"
+    if path.exists():
+        path.rename(original)
+    else:
+        original.touch()
+    path.symlink_to(original)
+    result = _run(tmp_path, "artifact", "show", artifact_id, "--json")
+    assert result.returncode == 3
+    assert "ARTIFACT_LEDGER_UNAVAILABLE" in result.stderr
+    assert not result.stdout
+
+
+def test_historical_artifacts_only_read_committed_wal(tmp_path):
+    import sqlite3
+    from contextlib import closing
+
+    artifact_id, _, _ = _make_artifact(tmp_path)
+    db = tmp_path / "agentd" / "missions.db"
+    with closing(sqlite3.connect(db)) as con:
+        con.execute("PRAGMA journal_mode=WAL")
+        con.execute("UPDATE artifacts SET producer = 'committed'")
+        con.commit()
+        con.execute("UPDATE artifacts SET producer = 'not-committed'")
+        before = db.read_bytes(), db.with_suffix(".db-wal").read_bytes()
+        result = _run(tmp_path, "artifact", "show", artifact_id, "--json")
+        assert result.returncode == 0
+        assert json.loads(result.stdout)["producer"] == "committed"
+        assert before == (db.read_bytes(), db.with_suffix(".db-wal").read_bytes())
+
+
+def test_absent_or_damaged_mission_archive_cannot_start_a_writer(tmp_path):
+    db = tmp_path / "agentd" / "missions.db"
+    result = _run(tmp_path, "artifact", "list", "--json")
+    assert result.returncode == 0 and not db.parent.exists()
+    db.parent.mkdir()
+    db.write_bytes(b"corrupt archive")
+    result = _run(tmp_path, "artifact", "list", "--json")
+    assert result.returncode == 3 and not result.stdout
+    assert "ARTIFACT_LEDGER_UNAVAILABLE" in result.stderr
+    assert "Traceback" not in result.stderr
+    assert db.read_bytes() == b"corrupt archive"
+
+
+def test_artifact_table_with_unrecognized_columns_is_not_an_empty_result(tmp_path):
+    import sqlite3
+    from contextlib import closing
+
+    db = tmp_path / "agentd" / "missions.db"
+    db.parent.mkdir()
+    with closing(sqlite3.connect(db)) as conn:
+        conn.execute("CREATE TABLE artifacts (artifact_id TEXT, created_at TEXT)")
+        conn.execute("INSERT INTO artifacts VALUES ('art_1', '2026-12-12')")
+        conn.commit()
+    result = _run(tmp_path, "artifact", "list", "--json")
+    assert result.returncode == 3 and not result.stdout
+    assert "ARTIFACT_LEDGER_UNAVAILABLE" in result.stderr
+    assert "Traceback" not in result.stderr
 
 
 @pytest.fixture

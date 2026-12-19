@@ -138,6 +138,11 @@ ROSCLAW_HOME=/path/to/old/workspace rosclaw migrate export-native-sessions \
 
 增加 `--include-missions` 可将旧 SQLite 任务库的已提交版本一并归档。归档可供查看和备份，旧审批不会恢复为有效授权。
 
+旧任务库保存产物路径和摘要。保留旧工作区与原始文件，先用
+`rosclaw artifact list --json` 和 `rosclaw artifact show ID --json` 检查记录，
+再用 `rosclaw artifact export ID DEST` 校验并导出文件。1.5 已移除 Native
+任务写入器、进程管理器和旧 MissionGrant 审批模块。新动作由操作员和 `rosclawd` 审批。
+
 ## ROSClaw 是什么？
 
 ROSClaw 是**面向具身智能体的 Physical AI Runtime**：连接智能与物理世界的双向运行时。它向下把意图变成受控行动，向上把经过验证的实践变成可复用经验。外部 Agent 管理模型与对话，ROSClaw 提供机器人能力发现、执行和证据。

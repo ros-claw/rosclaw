@@ -2,6 +2,8 @@
 
 本目录记录 ROSClaw 的架构级决策。流程、命名规范与成熟度等级见 [ADR-0000](0000-adr-process-naming-maturity.md)。
 
+1.5 的 Native 退役范围与审批边界见 [ADR-0024](0024-native-retirement.md)。下表保留旧版本作出决策时的状态。
+
 | ADR | 标题 | 状态 |
 |---|---|---|
 | [0000](0000-adr-process-naming-maturity.md) | ADR 流程、命名规范与功能成熟度等级 | Accepted |
@@ -36,3 +38,4 @@
 - [0022: Current SIM health and passive daemon generation](0022-current-sim-health-and-daemon-generation.md)
 
 - [0023: Action-scoped observation contracts](0023-action-scoped-observation-contracts.md) — proposed; whole-task acceptance remains separate.
+- [0024 退出 Native 任务编排](0024-native-retirement.md)

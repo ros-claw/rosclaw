@@ -10,12 +10,13 @@ import sqlite3
 import stat
 import sys
 import tempfile
-from contextlib import closing
+from collections.abc import Iterator
+from contextlib import closing, contextmanager
 from pathlib import Path
 from typing import Any
 from zipfile import ZIP_DEFLATED, ZipFile
 
-from rosclaw.continual.services.persistence import fsync_directory
+from rosclaw.task_kernel.artifact_payload import sync_directory
 
 
 def dispatch_migration_argv(argv: list[str]) -> int:
@@ -86,7 +87,7 @@ def export_native_sessions(
             stream.flush()
             os.fsync(stream.fileno())
         os.link(temporary, output)
-        fsync_directory(output.parent)
+        sync_directory(output.parent.resolve())
     finally:
         temporary.unlink(missing_ok=True)
     result: dict[str, Any] = {"archive": str(output), "transcripts": transcript_count}
@@ -95,22 +96,35 @@ def export_native_sessions(
     return result
 
 
-def _archive_mission_snapshot(home: Path, archive: ZipFile, directory: Path) -> dict[str, Any]:
+class LegacyMissionError(ValueError):
+    """Unsafe or unreadable historical mission database."""
+
+
+@contextmanager
+def open_legacy_missions(home: Path) -> Iterator[sqlite3.Connection]:
+    """Read committed rows including WAL pages without creating a mission store."""
     database = home / "agentd" / "missions.db"
     if database.parent.is_symlink() or any(
-        path.is_symlink()
-        for path in (database, database.with_suffix(".db-wal"), database.with_suffix(".db-shm"))
+        database.with_name(database.name + suffix).is_symlink()
+        for suffix in ("", "-wal", "-shm", "-journal")
     ):
-        raise ValueError("legacy Native mission database is linked")
-    if not database.is_file():
-        raise FileNotFoundError("legacy Native mission database is missing")
+        raise LegacyMissionError("legacy Native mission database is linked")
+    if not stat.S_ISREG(database.stat().st_mode):
+        raise LegacyMissionError("legacy Native mission database must be a regular file")
     uri = database.resolve().as_uri() + "?mode=ro"
+    with closing(sqlite3.connect(uri, uri=True, timeout=2)) as source:
+        source.execute("PRAGMA query_only=ON")
+        source.execute("PRAGMA trusted_schema=OFF")
+        yield source
+
+
+def _archive_mission_snapshot(home: Path, archive: ZipFile, directory: Path) -> dict[str, Any]:
     with tempfile.TemporaryDirectory(prefix=".rosclaw-missions-", dir=directory) as work:
-        snapshot = Path(work) / database.name
+        snapshot = Path(work) / "missions.db"
         # The SQLite backup API reads the committed snapshot, including WAL pages.
         # Do not checkpoint, migrate, or open the old database with write access.
         with (
-            closing(sqlite3.connect(uri, uri=True, timeout=2)) as source,
+            open_legacy_missions(home) as source,
             closing(sqlite3.connect(snapshot)) as target,
         ):
             source.backup(target)
@@ -118,7 +132,7 @@ def _archive_mission_snapshot(home: Path, archive: ZipFile, directory: Path) -> 
                 raise ValueError("legacy Native mission snapshot failed integrity check")
         descriptor = os.open(work, os.O_RDONLY | os.O_DIRECTORY)
         try:
-            result = _copy_file(archive, "legacy/missions.db", descriptor, database.name)
+            result = _copy_file(archive, "legacy/missions.db", descriptor, snapshot.name)
         finally:
             os.close(descriptor)
         if result is None:

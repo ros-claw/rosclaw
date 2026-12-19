@@ -774,7 +774,12 @@ jobs:
           missing = sorted(required - names)
           assert not missing, f"wheel missing runtime resources: {missing}"
           assert not any(
-              n.startswith(("rosclaw/agentd/", "rosclaw/agent_runtime/"))
+              n.startswith(("rosclaw/agentd/", "rosclaw/agent_runtime/", "rosclaw/console/"))
+              or n in {
+                  "rosclaw/operator/broker.py",
+                  "rosclaw/task_kernel/service.py",
+                  "rosclaw/task_kernel/operation_manager.py",
+              }
               or "js_stage/" in n or "node_modules/" in n
               for n in names
           )
