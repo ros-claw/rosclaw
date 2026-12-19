@@ -141,7 +141,8 @@ class PhysicalMemoryQuery(BaseModel):
     action_id retrieves a stored fact only. Scope comes from the operator.
     Use recent_recordings with UNKNOWN to discover recording IDs.
     With recording_id, use recording_streams={} to discover recording_window values.
-    A recording_search needs a recording_id and recording_window.
+    Use recording_search with an exact recording_window on one recording_id
+    or across recent_recordings. An event_id is local to one recording.
     Historical evidence cannot authorize action."""
 
     model_config = ConfigDict(strict=True, extra="forbid")
@@ -191,7 +192,10 @@ class PhysicalMemoryQuery(BaseModel):
         ):
             raise ValueError("recent recordings require UNKNOWN and exclude exact recording IDs")
         if self.recording_window is not None and self.recording_id is None:
-            raise ValueError("a recording window requires an indexed recording")
+            if not self.recent_recordings or self.recording_search is None:
+                raise ValueError("a window requires a recording ID or a modality search across recent recordings")
+            if self.recording_search.event_id is not None:
+                raise ValueError("an event ID requires one exact recording")
         if self.recording_streams is not None and (
             self.recording_id is None
             or self.recording_window is not None

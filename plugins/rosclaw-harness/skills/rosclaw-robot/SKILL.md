@@ -45,6 +45,10 @@ and `recording_streams={}`. Choose the requested stream in
 `value.recording_streams.streams`. Replace `recording_streams` with that
 row's exact `recording_window`. Keep all revisions and decimal time strings.
 An earlier page is available when `earlier_end_ns` is present and non-null.
+For a known context and time range, combine `recent_recordings=true` with
+`recording_window` and `recording_search` to search across recordings.
+For a model detection use modality `visual` and the exact `object_label`.
+Keep the hit's recording ID for event readback. State any limits in `omissions`.
 Never guess a frame, calibration or map to get a match.
 
 ## Request and supervise work

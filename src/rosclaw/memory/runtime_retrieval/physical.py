@@ -38,6 +38,7 @@ from rosclaw.storage.outbox import _canonical_sha256
 from .recorded_observations import RecordingMatches, RecordingStreamsPage
 
 if TYPE_CHECKING:
+    from rosclaw.sandbox.replay_analysis import RecordingBudget
     from rosclaw.simforge.champion_registry import SimulationChampionRegistry
 
     from .facade import MemoryRetrievalFacade, ReceiptFactReader
@@ -99,24 +100,48 @@ def _bounded_read(read: _Read) -> Future[dict[str, Any]]:
 
 
 def _load_recording(
-    store: PhysicalFactReader, query: PhysicalMemoryQuery, scope: str, root: Path | None
+    store: PhysicalFactReader, query: PhysicalMemoryQuery, scope: str, root: Path | None,
+    deadline: float,
 ) -> dict[str, Any]:
     if "UNKNOWN" not in query.allowed_domains:
         return {"status": "DOMAIN_NOT_ALLOWED"}
+    from rosclaw.sandbox.replay_analysis import RecordingBudget
+
+    budget = RecordingBudget(deadline=deadline)
     if query.recent_recordings:
-        # Fetch one extra candidate to distinguish truncation from an exact fit.
-        limit = min(query.top_k, 20)
+        # Search a bounded candidate set before applying the result limit.
+        limit = 20 if query.recording_search else min(query.top_k, 20)
         rows = store.recent_recordings(scope_id=scope, body_id=query.body_id, limit=limit + 1)
         matches = []
+        omission = "CANDIDATE_WINDOW_LIMIT" if len(rows) > limit else None
         for row in rows[:limit]:
-            match = _recording_match(row, query, scope, root)
-            if match["status"] != "FOUND":
+            if budget.expired():
+                return {"status": "TIMEOUT"}
+            match = _recording_match(row, query, scope, root, budget)
+            status = match["status"]
+            if status in {
+                "RECORDED_OBSERVATIONS_MISSING",
+                "RECORDED_OBSERVATION_MATCH_MISSING",
+                "RECORDING_MODALITY_MATCH_MISSING",
+            }:
+                continue
+            if status == "RECORDING_SIZE_LIMIT":
+                omission = status
+                break
+            if status == "VISUAL_PROPOSAL_UNVERIFIED":
+                omission = status
+                continue
+            if status != "FOUND":
                 return match
+            omission = match.get("omission", omission)
             matches.append(match)
+        if query.recording_search:
+            matches.sort(key=lambda m: RecordingMatches.rank(m["value"]["window"]["matches"][0]))
+        missing = "RECORDING_MODALITY_MATCH_MISSING" if rows else "FACT_NOT_FOUND"
         return {
-            "status": "FOUND" if matches else "FACT_NOT_FOUND",
+            "status": "FOUND" if matches else (omission or missing),
             "matches": matches,
-            "candidate_window_full": len(rows) > limit,
+            "omission": omission,
         }
     assert query.recording_id is not None
     try:
@@ -127,11 +152,12 @@ def _load_recording(
         return {"status": "FACT_NOT_FOUND"}
     if fact.get("id") != query.recording_id:
         return {"status": "FACT_SCOPE_MISMATCH"}
-    return _recording_match(fact, query, scope, root)
+    return _recording_match(fact, query, scope, root, budget)
 
 
 def _recording_match(
-    fact: dict[str, Any], query: PhysicalMemoryQuery, scope: str, root: Path | None
+    fact: dict[str, Any], query: PhysicalMemoryQuery, scope: str, root: Path | None,
+    budget: RecordingBudget,
 ) -> dict[str, Any]:
     if (fact.get("scope_id"), fact.get("body_id"), fact.get("evidence_domain")) != (
         scope, query.body_id, "UNKNOWN",
@@ -142,7 +168,8 @@ def _recording_match(
     asset = fact.get("asset")
     if (
         _canonical_sha256({k: v for k, v in fact.items() if k != "content_hash"}) != digest
-        or _canonical_sha256(identity) != fact["id"]
+        or not all(isinstance(v, str) and 0 < len(v) <= 160 for v in identity.values())
+        or _canonical_sha256(identity) != fact.get("id")
         or not isinstance(asset, dict)
         or asset.get("media_type") != "application/mcap"
         or not re.fullmatch(r"[0-9a-f]{64}", str(asset.get("sha256")))
@@ -169,7 +196,7 @@ def _recording_match(
         },
     }
     if query.recording_window is not None or query.recording_streams is not None:
-        window = _load_window(query, fact, root)
+        window = _load_window(query, fact, root, budget)
         if window["status"] != "FOUND":
             return window
         if query.recording_streams is None:
@@ -187,9 +214,9 @@ def _recording_match(
 
 
 def _load_window(
-    query: PhysicalMemoryQuery, fact: dict[str, Any], root: Path | None
+    query: PhysicalMemoryQuery, fact: dict[str, Any], root: Path | None, budget: RecordingBudget
 ) -> dict[str, Any]:
-    from rosclaw.sandbox.replay_analysis import MAX_RECORDING_BYTES, check_recording
+    from rosclaw.sandbox.replay_analysis import check_recording
     from rosclaw.storage.practice_recording_facts import read_verified_recording
     from rosclaw.storage.recording_index import discovery_window
 
@@ -197,19 +224,21 @@ def _load_window(
         return {"status": "RECORDINGS_ROOT_NOT_CONFIGURED"}
     window = query.recording_window
     page = None
-    if "chunks_v1" not in fact["asset"] and fact["asset"]["size_bytes"] > MAX_RECORDING_BYTES:
+    if budget.expired():
+        return {"status": "TIMEOUT"}
+    if "chunks_v1" not in fact["asset"] and fact["asset"]["size_bytes"] > budget.remaining:
         return {"status": "RECORDING_SIZE_LIMIT"}
     try:
         if window is None:
             assert query.recording_streams is not None
             until = query.recording_streams.end_ns
             end = 2**64 - 1 if until is None else until
-            start, earlier = discovery_window(fact["asset"], end, MAX_RECORDING_BYTES)
+            start, earlier = discovery_window(fact["asset"], end, budget.remaining)
             page = RecordingStreamsPage(earlier)
         else:
             start, end = window.start_ns, window.end_ns
         content = read_verified_recording(
-            root, fact, byte_limit=MAX_RECORDING_BYTES, window=(start, end)
+            root, fact, byte_limit=budget.remaining, window=(start, end)
         )
     except OverflowError:
         return {"status": "RECORDING_SIZE_LIMIT"}
@@ -234,6 +263,7 @@ def _load_window(
         details,
         fact["content_hash"],
         scoped_body_id=query.body_id,
+        budget=budget,
         on_match=page.add if page else matches.add if matches else None,
     )
     if page and (checked.verdict == "PASS" or (
@@ -452,7 +482,7 @@ def retrieve_physical(
                 if query.recording_search is not None
                 else "recording",
                 lambda: (
-                    _load_recording(store, query, trusted_scope_id, recordings_root)
+                    _load_recording(store, query, trusted_scope_id, recordings_root, deadline)
                     if store is not None
                     else unavailable
                 ),
@@ -518,12 +548,12 @@ def retrieve_physical(
                     hit["experts"].append("body")
                     hit["compatibility"] = facade.body_history_compatibility(match, report["current_body"])
             if len(report["hits"]) >= query.top_k:
-                omissions[expert] = "TOP_K_BUDGET"
+                omissions.setdefault(expert, "TOP_K_BUDGET")
                 break
             report["hits"].append(hit)
             if _size(report) > query.max_bytes:
                 report["hits"].pop()
-                omissions[expert] = "CONTEXT_BUDGET_INSUFFICIENT"
+                omissions.setdefault(expert, "CONTEXT_BUDGET_INSUFFICIENT")
     if _size(report) > query.max_bytes:
         return {
             "schema_version": report["schema_version"],

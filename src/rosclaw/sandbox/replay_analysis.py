@@ -12,6 +12,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from importlib.metadata import version
 from pathlib import Path
+from time import monotonic
 from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
@@ -231,6 +232,17 @@ class _UnsupportedChunkError(ValueError):
     pass
 
 
+@dataclass
+class RecordingBudget:
+    """Bound input and decoded data across all recordings in a single query."""
+
+    remaining: int = field(default_factory=lambda: MAX_RECORDING_BYTES)
+    deadline: float | None = None
+
+    def expired(self) -> bool:
+        return self.deadline is not None and monotonic() >= self.deadline
+
+
 def _chunk_items(record: Any) -> list[Any]:
     from mcap.stream_reader import breakup_chunk
 
@@ -240,7 +252,7 @@ def _chunk_items(record: Any) -> list[Any]:
         from zstandard import ZstdDecompressor
 
         with ZstdDecompressor().stream_reader(io.BytesIO(record.data)) as decompressor:
-            buffer = decompressor.read(_MAX_CHUNK_BYTES + 1)
+            buffer = decompressor.read(record.uncompressed_size + 1)
         if len(buffer) != record.uncompressed_size:
             raise ValueError("MCAP chunk size or CRC mismatch")
         record.compression = ""
@@ -261,6 +273,7 @@ def check_recording(
     *,
     scoped_body_id: str | None = None,
     on_match: Callable[[dict], None] | None = None,
+    budget: RecordingBudget | None = None,
 ) -> CheckResult:
     try:
         from mcap.exceptions import McapError
@@ -274,6 +287,7 @@ def check_recording(
             window,
             scoped_body_id=scoped_body_id,
             on_match=on_match,
+            budget=budget or RecordingBudget(),
         )
     except _UnsupportedChunkError:
         return CheckResult("UNSUPPORTED", "RECORDING_CHUNK_UNSUPPORTED")
@@ -308,12 +322,19 @@ def _scan_recording(
     content: bytes | list[bytes],
     window: ReplayWindow,
     *,
+    budget: RecordingBudget,
     scoped_body_id: str | None = None,
     on_match: Callable[[dict], None] | None = None,
 ) -> tuple[Verdict, str, dict]:
     from mcap.records import Channel, Chunk, Message
     from mcap.stream_reader import StreamReader
 
+    # The index already bounds selected chunks before pread. Legacy unindexed
+    # files need the same aggregate bound before decompressing each chunk.
+    stored = len(content) if isinstance(content, bytes) else sum(map(len, content))
+    budget.remaining -= stored
+    if budget.remaining < 0:
+        return "UNSUPPORTED", "RECORDING_SIZE_LIMIT", {}
     if isinstance(content, bytes):
         records = StreamReader(
             io.BytesIO(content),
@@ -340,6 +361,15 @@ def _scan_recording(
         # stream must not silently include observations from any known map.
         match["map_revision"] = window.match.map_revision
     for record in records:
+        if budget.expired():
+            return "UNSUPPORTED", "TIMEOUT", {}
+        if isinstance(record, (Chunk, Message)):
+            size = record.uncompressed_size if isinstance(record, Chunk) else len(record.data)
+            covered = min(stored, size)
+            stored -= covered
+            budget.remaining -= size - covered
+            if budget.remaining < 0:
+                return "UNSUPPORTED", "RECORDING_SIZE_LIMIT", {}
         items = _chunk_items(record) if isinstance(record, Chunk) else (record,)
         for item in items:
             if isinstance(item, Channel):
@@ -349,6 +379,8 @@ def _scan_recording(
             if not isinstance(item, Message):
                 continue
             decoded += 1
+            if decoded % 256 == 0 and budget.expired():
+                return "UNSUPPORTED", "TIMEOUT", {}
             if decoded > _MAX_EVENTS:
                 return "UNSUPPORTED", "RECORDING_EVENT_BUDGET_EXCEEDED", {}
             channel = channels.get(item.channel_id)

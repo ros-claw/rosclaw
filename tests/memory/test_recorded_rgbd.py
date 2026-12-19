@@ -372,3 +372,92 @@ def test_unverified_negative_is_not_an_exhaustive_result_and_pixels_share_valida
     sample = _sample(report)
     assert sample["rgb8_sha256"] == sample["inference"]["rgb8_sha256"]
     assert decoded == [2]
+
+
+def _across(db, **kwargs):
+    return db.search(
+        {"object_label": "orange cone", "min_confidence": 0.7},
+        recording_window=_utc_window(),
+        recording_id=None,
+        recent_recordings=True,
+        **kwargs,
+    )
+
+
+def test_find_label_across_recordings_without_ids_order_by_score_not_catalog(tmp_path):
+    db = Images(tmp_path)
+    wanted = db.seal([_annotated(confidence=0.99)], "first", clock_id="utc")
+    db.seal([_annotated()], "second", clock_id="utc")
+    db.seal([_annotated(confidence=1)], "previous", clock_id="utc", calibration_revision="old")
+    db.seal([_annotated(confidence=1)], "other", clock_id="utc", map_revision="other")
+    db.seal([_annotated(label="cone")], "new", clock_id="utc")
+    report = _across(db, top_k=1)
+    assert report["status"] == "PARTIAL"
+    assert report["omissions"] == {"visual": "TOP_K_BUDGET"}
+    assert _sample(report)["inference"]["regions"][0]["confidence"] == 0.99
+    assert report["hits"][0]["evidence"]["evidence_id"] == wanted
+    report = _across(db)
+    assert report["status"] == "FOUND"
+    assert [hit["value"]["practice_id"] for hit in report["hits"]] == ["first", "second"]
+    assert not report["authorization_granted"]
+    for i in range(20):
+        db.seal([_annotated(label="other")], "miss-" + str(i), clock_id="utc")
+    report = _across(db)
+    assert not report["hits"] and report["omissions"] == {"visual": "CANDIDATE_WINDOW_LIMIT"}
+
+
+def test_unverified_window_unknown_does_not_erase_valid_hit_or_claim_coverage(tmp_path):
+    db = Images(tmp_path)
+    db.seal([_annotated()], "found", clock_id="utc")
+    db.seal([DATA], "unknown", clock_id="utc")
+    report = _across(db)
+    assert report["status"] == "PARTIAL"
+    assert report["omissions"] == {"visual": "VISUAL_PROPOSAL_UNVERIFIED"}
+    assert _sample(report)["event_id"] == "cam-0"
+    # Metadata corruption is different. A scope error aborts the expert.
+    db.facts[next(iter(db.facts))]["scope_id"] = "Team"
+    result = _across(db)
+    assert result["hits"] == []
+    assert result["expert_status"]["visual"] == "FACT_SCOPE_MISMATCH"
+
+
+def test_sampling_event_ids_remains_specific_to_one_recording(tmp_path):
+    db = Images(tmp_path)
+    db.seal([DATA])
+    for selector in ({"modality": "visual", "event_id": "cam-0"}, None):
+        with pytest.raises(ValueError):
+            _across(db, recording_search=selector)
+
+
+def test_byte_budget_is_shared_even_on_unindexed_files(tmp_path, monkeypatch):
+    from mcap.records import Chunk
+    from mcap.stream_reader import StreamReader
+
+    from rosclaw.sandbox import replay_analysis
+
+    db = Images(tmp_path)
+    db.seal([_annotated()], "one", clock_id="utc")
+    last = db.seal([_annotated()], "two", clock_id="utc")
+    asset = db.facts[last]["asset"]
+    with (tmp_path / asset["path"]).open("rb") as stream:
+        records = StreamReader(stream, emit_chunks=True).records
+        decoded = sum(c.uncompressed_size for c in records if isinstance(c, Chunk))
+    monkeypatch.setattr(replay_analysis, "MAX_RECORDING_BYTES", max(asset["size_bytes"], decoded))
+    report = _across(db)
+    assert report["status"] == "PARTIAL"
+    assert report["hits"][0]["evidence"]["evidence_id"] == last
+    assert report["omissions"] == {"visual": "RECORDING_SIZE_LIMIT"}
+
+
+def test_compressed_unindexed_window_respects_decoded_byte_budget(tmp_path, monkeypatch):
+    from rosclaw.sandbox import replay_analysis
+
+    db = Images(tmp_path)
+    frame = _annotated() | {"padding": "a" * 131072}
+    key = db.seal([frame], clock_id="utc")
+    size = db.facts[key]["asset"]["size_bytes"]
+    assert size < 65536
+    monkeypatch.setattr(replay_analysis, "MAX_RECORDING_BYTES", 65536)
+    report = db.search({"object_label": "orange cone"}, recording_window=_utc_window())
+    assert report["status"] == "ABSTAIN"
+    assert report["omissions"] == {"visual": "RECORDING_SIZE_LIMIT"}

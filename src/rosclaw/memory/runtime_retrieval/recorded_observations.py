@@ -90,7 +90,6 @@ class RecordingMatches:
         if self.query.event_id is not None and self.query.event_id != identity:
             return
         detail: dict[str, Any]
-        distance = 0.0
         match self.query.modality:
             case "spatial":
                 center, radius = self.query.near_xyz_m, self.query.radius_m
@@ -142,7 +141,6 @@ class RecordingMatches:
                 if not detail:
                     return
         time = event["timestamp_ns"]
-        key = (distance, -time, identity)
         result = {
             "event_id": identity,
             "event_type": kind,
@@ -151,11 +149,19 @@ class RecordingMatches:
             "recording_sha256": self.digest,
             **detail,
         }
+        key = self.rank(result)
         self.count += 1
         if len(self.matches) < self.limit or key < self.matches[-1][0]:
             insort(self.matches, (key, result), key=lambda item: item[0])
             if len(self.matches) > self.limit:
                 self.matches.pop()
+
+    @staticmethod
+    def rank(result: dict[str, Any]) -> tuple[float, int, str]:
+        cost = result.get("distance_m", 0.0)
+        if "inference" in result:
+            cost = -max(r["confidence"] for r in result["inference"]["regions"])
+        return cost, -result["log_time_ns"], result["event_id"]
 
     def summary(self) -> dict[str, Any]:
         return {

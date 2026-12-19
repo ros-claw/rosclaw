@@ -270,6 +270,9 @@ async def _query_physical_memory(query: SkipValidation[PhysicalMemoryQuery]) -> 
     pixels_uv=[[column,row]]. A null camera_xyz_m means no supported metric point.
     Filter recorded visual model proposals by exact object_label, optional
     min_confidence and model_sha256. Treat labels as historical model output.
+    With a known recording_window, combine recent_recordings=true and
+    recording_search to search across recordings. Select one recording_id
+    before using an event_id. Report omissions on incomplete searches.
     Historical evidence grants no permission. The operator supplies the scope.
     """
     from rosclaw.memory.physical_cli import query_configured_physical_memory

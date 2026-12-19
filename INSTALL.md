@@ -253,6 +253,16 @@ as `recording_streams.end_ns` for the previous page. Each indexed page verifies
 up to 64 MiB including the channel chunk. An unindexed file must fit in full.
 An omitted map matches only observations without a recorded map revision.
 
+To search a known context across sessions, combine `recent_recordings=true`,
+`recording_window` and `recording_search`. The CLI accepts `--recent-recordings`
+with the two JSON selectors. Set the requested time range and keep the exact
+stream, clock and revisions. Up to 20 recent recordings share one 64 MiB
+budget for stored and decoded bytes. Results rank recordings by their best
+matching observation, using spatial distance, model score or log time.
+Each hit identifies the recording to use for event-level readback.
+Check `omissions` even when hits are present. A limited search cannot
+establish that an event never occurred.
+
 ### Sample historical RGB-D
 
 Select the recording and window as above. A visual search lists event IDs,
