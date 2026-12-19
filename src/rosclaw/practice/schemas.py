@@ -14,7 +14,7 @@ from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, Field, model_validator
 
-from rosclaw.contracts.perception import RecordedProposal
+from rosclaw.contracts.perception import RecordedProposal, VisualEmbedding
 from rosclaw.practice.ids import generate_event_id
 
 SCHEMA_VERSION = "practice.event.v1"
@@ -181,6 +181,7 @@ class RGBDFramePayload(BaseModel):
     body_revision: str | None = None
     world_revision: str | None = None
     proposal: RecordedProposal | None = None
+    visual_embedding: VisualEmbedding | None = None
     camera_info_ref: str | None = None
     intrinsics: list[Annotated[float, Field(strict=True, allow_inf_nan=False)]] | None = None
     extrinsics_ref: str | None = None

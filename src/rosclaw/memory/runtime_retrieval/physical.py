@@ -35,7 +35,7 @@ from rosclaw.kernel.contracts import (
 )
 from rosclaw.storage.outbox import _canonical_sha256
 
-from .recorded_observations import RecordingMatches, RecordingStreamsPage
+from .recorded_observations import RecordingMatches, RecordingStreamsPage, VisualComparison
 
 if TYPE_CHECKING:
     from rosclaw.sandbox.replay_analysis import RecordingBudget
@@ -100,7 +100,10 @@ def _bounded_read(read: _Read) -> Future[dict[str, Any]]:
 
 
 def _load_recording(
-    store: PhysicalFactReader, query: PhysicalMemoryQuery, scope: str, root: Path | None,
+    store: PhysicalFactReader,
+    query: PhysicalMemoryQuery,
+    scope: str,
+    root: Path | None,
     deadline: float,
 ) -> dict[str, Any]:
     if "UNKNOWN" not in query.allowed_domains:
@@ -108,6 +111,23 @@ def _load_recording(
     from rosclaw.sandbox.replay_analysis import RecordingBudget
 
     budget = RecordingBudget(deadline=deadline)
+    comparison = None
+    if query.recording_search and (ref := query.recording_search.similar_to):
+        window = query.recording_window
+        assert window is not None
+        comparison = VisualComparison(ref)
+        seed = query.model_copy(update={
+            "recent_recordings": False,
+            "recording_id": ref.recording_id,
+            "recording_window": window.model_copy(
+                update={"start_ns": ref.log_time_ns, "end_ns": ref.log_time_ns}
+            ),
+        })
+        source = _read_exact_recording(store, seed, scope, root, budget, comparison)
+        if source["status"] != "FOUND":
+            return source
+        if comparison.reference is None:
+            return {"status": "VISUAL_EMBEDDING_UNVERIFIED"}
     if query.recent_recordings:
         # Search a bounded candidate set before applying the result limit.
         limit = 20 if query.recording_search else min(query.top_k, 20)
@@ -117,7 +137,7 @@ def _load_recording(
         for row in rows[:limit]:
             if budget.expired():
                 return {"status": "TIMEOUT"}
-            match = _recording_match(row, query, scope, root, budget)
+            match = _recording_match(row, query, scope, root, budget, comparison)
             status = match["status"]
             if status in {
                 "RECORDED_OBSERVATIONS_MISSING",
@@ -128,7 +148,7 @@ def _load_recording(
             if status == "RECORDING_SIZE_LIMIT":
                 omission = status
                 break
-            if status == "VISUAL_PROPOSAL_UNVERIFIED":
+            if status in {"VISUAL_PROPOSAL_UNVERIFIED", "VISUAL_EMBEDDING_UNVERIFIED"}:
                 omission = status
                 continue
             if status != "FOUND":
@@ -143,6 +163,17 @@ def _load_recording(
             "matches": matches,
             "omission": omission,
         }
+    return _read_exact_recording(store, query, scope, root, budget, comparison)
+
+
+def _read_exact_recording(
+    store: PhysicalFactReader,
+    query: PhysicalMemoryQuery,
+    scope: str,
+    root: Path | None,
+    budget: RecordingBudget,
+    comparison: VisualComparison | None,
+) -> dict[str, Any]:
     assert query.recording_id is not None
     try:
         fact = store.read_practice_recording_fact(scope_id=scope, fact_id=query.recording_id)
@@ -152,12 +183,16 @@ def _load_recording(
         return {"status": "FACT_NOT_FOUND"}
     if fact.get("id") != query.recording_id:
         return {"status": "FACT_SCOPE_MISMATCH"}
-    return _recording_match(fact, query, scope, root, budget)
+    return _recording_match(fact, query, scope, root, budget, comparison)
 
 
 def _recording_match(
-    fact: dict[str, Any], query: PhysicalMemoryQuery, scope: str, root: Path | None,
+    fact: dict[str, Any],
+    query: PhysicalMemoryQuery,
+    scope: str,
+    root: Path | None,
     budget: RecordingBudget,
+    comparison: VisualComparison | None,
 ) -> dict[str, Any]:
     if (fact.get("scope_id"), fact.get("body_id"), fact.get("evidence_domain")) != (
         scope, query.body_id, "UNKNOWN",
@@ -196,13 +231,13 @@ def _recording_match(
         },
     }
     if query.recording_window is not None or query.recording_streams is not None:
-        window = _load_window(query, fact, root, budget)
+        window = _load_window(query, fact, root, budget, comparison)
         if window["status"] != "FOUND":
             return window
         if query.recording_streams is None:
             result["value"]["window"] = window["value"]
-            if window["value"].get("unverified_proposals"):
-                result["omission"] = "VISUAL_PROPOSAL_UNVERIFIED"
+            if window["value"].get("unverified_observations"):
+                result["omission"] = window["value"]["omission"]
         else:
             page = window["value"]
             result["value"]["recording_streams"] = page
@@ -214,7 +249,11 @@ def _recording_match(
 
 
 def _load_window(
-    query: PhysicalMemoryQuery, fact: dict[str, Any], root: Path | None, budget: RecordingBudget
+    query: PhysicalMemoryQuery,
+    fact: dict[str, Any],
+    root: Path | None,
+    budget: RecordingBudget,
+    comparison: VisualComparison | None,
 ) -> dict[str, Any]:
     from rosclaw.sandbox.replay_analysis import check_recording
     from rosclaw.storage.practice_recording_facts import read_verified_recording
@@ -257,7 +296,9 @@ def _load_window(
         }
     matches = None
     if query.recording_search is not None:
-        matches = RecordingMatches(query.recording_search, fact["asset"]["sha256"], query.top_k)
+        matches = RecordingMatches(
+            query.recording_search, fact["asset"]["sha256"], query.top_k, comparison
+        )
     checked = check_recording(
         content,
         details,
@@ -280,7 +321,8 @@ def _load_window(
             return {"status": "RECORDING_EVENT_AMBIGUOUS"}
         value.update(matches.summary())
         if matches.unverified:
-            value["unverified_proposals"] = matches.unverified
+            value["unverified_observations"] = matches.unverified
+            value["omission"] = matches.missing
     return {"status": "FOUND", "value": value}
 
 

@@ -49,6 +49,16 @@ class RecordingStreams(BaseModel):
     end_ns: LogTime | None = None
 
 
+class VisualReference(BaseModel):
+    """One sealed event in the same sensor context as the search window."""
+
+    model_config = ConfigDict(strict=True, extra="forbid")
+    recording_id: Digest
+    event_id: Identifier
+    log_time_ns: LogTime
+    max_cosine_distance: float = Field(ge=0, le=2)
+
+
 class RecordingSearch(BaseModel):
     """Select one observation expert within an exact recording context."""
 
@@ -58,6 +68,7 @@ class RecordingSearch(BaseModel):
     near_xyz_m: Point | None = None
     radius_m: Annotated[FiniteFloat, Field(gt=0)] | None = None
     event_id: Identifier | None = None
+    similar_to: VisualReference | None = None
     object_label: RegionLabel | None = Field(
         default=None, description="Exact, case-sensitive label from a historical visual proposal."
     )
@@ -79,6 +90,10 @@ class RecordingSearch(BaseModel):
             raise ValueError("pixel sampling requires a visual event ID")
         if self.object_label is not None and self.modality != "visual":
             raise ValueError("region labels require the visual modality")
+        if self.similar_to is not None and (
+            self.modality != "visual" or self.object_label is not None or self.event_id is not None
+        ):
+            raise ValueError("search by visual reference separately from labels and event readback")
         if self.object_label is None and (
             self.model_sha256 is not None or self.min_confidence is not None
         ):

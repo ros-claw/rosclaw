@@ -273,6 +273,8 @@ async def _query_physical_memory(query: SkipValidation[PhysicalMemoryQuery]) -> 
     With a known recording_window, combine recent_recordings=true and
     recording_search to search across recordings. Select one recording_id
     before using an event_id. Report omissions on incomplete searches.
+    For similar images use visual similar_to with the reference recording_id,
+    event_id, log_time_ns (copy log_time_ns_decimal) and max_cosine_distance.
     Historical evidence grants no permission. The operator supplies the scope.
     """
     from rosclaw.memory.physical_cli import query_configured_physical_memory

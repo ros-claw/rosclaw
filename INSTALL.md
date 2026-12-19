@@ -305,6 +305,38 @@ reports what the model proposed at capture, including its provenance and
 historical validity limit. It establishes neither current presence nor
 permission to act.
 
+### Find similar views
+
+For cameras with recorded visual embeddings, select a reference event in
+the same context. Copy its `log_time_ns_decimal` string to `log_time_ns` and
+its hit's `evidence.evidence_id` to `recording_id`. For example, replace the
+sample identifiers in this `recording_search` value.
+
+```json
+{
+  "modality": "visual",
+  "similar_to": {
+    "recording_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "event_id": "cam-0",
+    "log_time_ns": "1800000000000000003",
+    "max_cosine_distance": 0.2
+  }
+}
+```
+
+Set the outer `recording_window` to the candidate time range. The reference
+and candidates share the exact sensor context and byte budget. The self
+match is excluded. Shorter cosine distances rank first. Calibrate the
+threshold on representative views before use.
+
+The camera worker supplies `RGBDFramePayload.visual_embedding` as a
+`rosclaw.contracts.perception.VisualEmbedding` with the model identity,
+preprocessing digest, scope, dimensions, RGB8 digest, capture time and up
+to 4096 finite vector components. Retrieval checks each binding and compares
+compatible nonzero vectors within the selected evidence. The tool returns
+source references and distances without sending vectors to the host.
+Similarity alone cannot identify an object or establish a safe route.
+
 ### Index recordings
 
 Index sealed MCAP recordings from a trusted local Practice workspace or a

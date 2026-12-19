@@ -11,9 +11,14 @@ from typing import Any
 
 from pydantic import ValidationError
 
-from rosclaw.contracts.perception import RecordedProposal
+from rosclaw.contracts.perception import (
+    ObservationScope,
+    PixelIdentity,
+    RecordedProposal,
+    VisualEmbedding,
+)
 from rosclaw.contracts.physical_memory import RecordingSearch as RecordingSearch
-from rosclaw.contracts.physical_memory import RecordingWindow
+from rosclaw.contracts.physical_memory import RecordingWindow, VisualReference
 from rosclaw.practice.schemas import decode_rgbd_planes
 
 
@@ -71,10 +76,64 @@ class RecordingStreamsPage:
         }
 
 
+class VisualComparison:
+    """The reference stays local to one scoped read. No vector crosses the tool boundary."""
+
+    def __init__(self, selector: VisualReference) -> None:
+        self.selector = selector
+        self.reference: VisualEmbedding | None = None
+        self.asset = ""
+
+    def compare(self, event: dict[str, Any], digest: str, asset: str) -> dict[str, Any] | None:
+        ref = self.selector
+        is_reference = (
+            event["event_id"] == ref.event_id and event["timestamp_ns"] == ref.log_time_ns
+        )
+        if self.reference is not None and is_reference and asset == self.asset:
+            return None
+        feature = VisualEmbedding.model_validate(event["payload"].get("visual_embedding"))
+        _check_frame(event, feature, feature.scope, feature.source_timestamp_ns, digest)
+        if self.reference is None:
+            self.reference = feature
+            self.asset = asset
+            return {}
+        seed = self.reference
+        if (
+            feature.scope != seed.scope
+            or feature.model != seed.model
+            or feature.preprocessing_sha256 != seed.preprocessing_sha256
+            or (feature.width, feature.height) != (seed.width, seed.height)
+            or len(feature.vector) != len(seed.vector)
+        ):
+            raise ValueError("incompatible image features")
+        a, b = seed.vector, feature.vector
+        na, nb = math.hypot(*a), math.hypot(*b)
+        score = 1.0 if a == b else math.fsum((x / na) * (y / nb) for x, y in zip(a, b, strict=True))
+        distance = min(2.0, max(0.0, 1.0 - score))
+        if distance > ref.max_cosine_distance:
+            return None
+        return {
+            "cosine_distance": distance,
+            "dimensions": len(b),
+            "model": feature.model.model_dump(),
+            "preprocessing_sha256": feature.preprocessing_sha256,
+            "scope": feature.scope.model_dump(),
+            "reference_recording_id": ref.recording_id,
+            "reference_recording_sha256": self.asset,
+            "reference_event_id": ref.event_id,
+            "reference_log_time_ns": str(ref.log_time_ns),
+            "reference_rgb8_sha256": seed.rgb8_sha256,
+        }
+
+
 class RecordingMatches:
-    def __init__(self, query: RecordingSearch, digest: str, limit: int) -> None:
+    def __init__(
+        self, query: RecordingSearch, digest: str, limit: int, comparison: VisualComparison | None
+    ) -> None:
         self.query = query
         self.digest = digest
+        self.comparison = comparison
+        self.loading_reference = comparison is not None and comparison.reference is None
         self.limit = limit
         self.count = 0
         self.missing = "RECORDING_MODALITY_MATCH_MISSING"
@@ -85,9 +144,15 @@ class RecordingMatches:
         kind = event["event_type"]
         payload = event.get("payload")
         identity = event["event_id"]
-        if not isinstance(payload, dict) or len(identity) > 160:
+        if (
+            self.loading_reference
+            and self.comparison
+            and identity != self.comparison.selector.event_id
+        ):
             return
         if self.query.event_id is not None and self.query.event_id != identity:
+            return
+        if not isinstance(payload, dict) or len(identity) > 160:
             return
         detail: dict[str, Any]
         match self.query.modality:
@@ -114,10 +179,15 @@ class RecordingMatches:
                     payload.get("rgb8") is not None and payload.get("depth_16uc1_le") is not None
                 )
                 detail["pixel_data"] = "INLINE" if inline else "UNAVAILABLE"
-                if self.query.object_label is not None or self.query.pixels_uv:
+                if self.comparison or self.query.object_label is not None or self.query.pixels_uv:
                     try:
                         rgb, depth = decode_rgbd_planes(payload)
                         digest = hashlib.sha256(rgb).hexdigest()
+                        if self.comparison:
+                            similarity = self.comparison.compare(event, digest, self.digest)
+                            if similarity is None:
+                                return
+                            detail.update(similarity=similarity, rgb8_sha256=digest)
                         if self.query.object_label is not None:
                             inference = _recorded_inference(event, payload, self.query, digest)
                             if not inference:
@@ -127,11 +197,16 @@ class RecordingMatches:
                             detail.update(_sample_pixels(payload, self.query.pixels_uv, rgb, depth))
                             detail["rgb8_sha256"] = digest
                     except ValueError:
-                        if self.query.object_label is not None:
+                        if self.comparison:
+                            self.unverified += 1
+                            self.missing = "VISUAL_EMBEDDING_UNVERIFIED"
+                        elif self.query.object_label is not None:
                             self.unverified += 1
                             self.missing = "VISUAL_PROPOSAL_UNVERIFIED"
                         else:
-                            self.missing = "RGBD_PLANES_INVALID" if inline else "RGBD_PLANES_MISSING"
+                            self.missing = (
+                                "RGBD_PLANES_INVALID" if inline else "RGBD_PLANES_MISSING"
+                            )
                         return
                     except IndexError:
                         self.missing = "RGBD_PIXEL_OUT_OF_BOUNDS"
@@ -145,6 +220,7 @@ class RecordingMatches:
             "event_id": identity,
             "event_type": kind,
             "log_time_ns": time,
+            "log_time_ns_decimal": str(time),
             "source_timestamp_ns": event.get("source_timestamp_ns"),
             "recording_sha256": self.digest,
             **detail,
@@ -159,6 +235,8 @@ class RecordingMatches:
     @staticmethod
     def rank(result: dict[str, Any]) -> tuple[float, int, str]:
         cost = result.get("distance_m", 0.0)
+        if result.get("similarity"):
+            cost = result["similarity"]["cosine_distance"]
         if "inference" in result:
             cost = -max(r["confidence"] for r in result["inference"]["regions"])
         return cost, -result["log_time_ns"], result["event_id"]
@@ -179,6 +257,27 @@ def _vector(value: Any, dimension: int) -> list[float] | None:
     return None
 
 
+def _check_frame(
+    event: dict[str, Any],
+    image: PixelIdentity,
+    scope: ObservationScope,
+    source_timestamp_ns: int,
+    digest: str,
+) -> None:
+    payload = event["payload"]
+    if (
+        event["source_timestamp_ns"] != source_timestamp_ns
+        or event["frame_id"] != scope.frame_id
+        or event["calibration_revision"] != scope.calibration_revision
+        or payload.get("body_revision") != scope.body_revision
+        or payload.get("world_revision") != scope.world_revision
+        or payload["width"] != image.width
+        or payload["height"] != image.height
+        or digest != image.rgb8_sha256
+    ):
+        raise ValueError("image context mismatch")
+
+
 def _recorded_inference(
     event: dict[str, Any],
     payload: dict[str, Any],
@@ -188,18 +287,9 @@ def _recorded_inference(
     proposal = RecordedProposal.model_validate(payload.get("proposal"))
     source = proposal.provenance
     scope, image = proposal.scope, source.image
-    if (
-        event["clock_id"] != "utc"
-        or event["source_timestamp_ns"] != proposal.capture_timestamp_ns
-        or event["frame_id"] != scope.frame_id
-        or event["calibration_revision"] != scope.calibration_revision
-        or payload.get("body_revision") != scope.body_revision
-        or payload.get("world_revision") != scope.world_revision
-        or payload["width"] != image.width
-        or payload["height"] != image.height
-        or digest != image.rgb8_sha256
-    ):
-        raise ValueError("proposal context mismatch")
+    if event["clock_id"] != "utc":
+        raise ValueError("model capture time requires a UTC clock")
+    _check_frame(event, image, scope, proposal.capture_timestamp_ns, digest)
     if query.model_sha256 is not None and query.model_sha256 != source.model.artifact_sha256:
         return None
     regions = [

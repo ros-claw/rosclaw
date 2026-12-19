@@ -461,3 +461,161 @@ def test_compressed_unindexed_window_respects_decoded_byte_budget(tmp_path, monk
     report = db.search({"object_label": "orange cone"}, recording_window=_utc_window())
     assert report["status"] == "ABSTAIN"
     assert report["omissions"] == {"visual": "RECORDING_SIZE_LIMIT"}
+
+
+def _embedded(vector, *, index=0, **changes):
+    embedding = {
+        "model": _detection()["provenance"]["model"],
+        "scope": _detection()["scope"],
+        "source_timestamp_ns": 701 + index,
+        "width": 2,
+        "height": 2,
+        "rgb8_sha256": hashlib.sha256(RGB).hexdigest(),
+        "preprocessing_sha256": "e" * 64,
+        "vector": vector,
+    }
+    return DATA | {
+        "body_revision": "rev1",
+        "world_revision": "dock",
+        "visual_embedding": embedding | changes,
+    }
+
+
+def _compare(db, key, **changes):
+    seed = {
+        "recording_id": key,
+        "event_id": "cam-0",
+        "log_time_ns": str(STAMP),
+        "max_cosine_distance": 0.2,
+    }
+    return db.search({"similar_to": seed | changes}, recording_id=None, recent_recordings=True)
+
+
+def test_nearby_visual_frames_rank_by_same_embedding_space_without_exposing_vectors(tmp_path):
+    db = Images(tmp_path)
+    seed = db.seal([_embedded([2, 0, 0])], "source")
+    db.seal([_embedded([0, 2, 0]), _embedded([1, 0.1, 0], index=1)], "nearest")
+    db.seal([_embedded([0.5, 0.25, 0])], "other")
+    db.seal([_embedded([-2, 0, 0])], "opposite")
+    db.seal([_embedded([2, 0, 0])], "old", map_revision="floor2")
+    result = _compare(db, seed)
+    assert result["status"] == "FOUND"
+    assert not result["authorization_granted"]
+    assert [r["value"]["practice_id"] for r in result["hits"]] == ["nearest", "other"]
+    assert '"vector"' not in json.dumps(result)
+    (m,) = result["hits"][0]["value"]["window"]["matches"]
+    assert m["event_id"] == "cam-1"
+    info = m["similarity"]
+    assert info["cosine_distance"] == pytest.approx(1 - 1 / 1.01**0.5)
+    assert info["model"]["artifact_sha256"] == "d" * 64
+    assert info["preprocessing_sha256"] == "e" * 64
+    assert info["reference_recording_id"] == seed
+    assert info["reference_event_id"] == "cam-0"
+    assert info["reference_rgb8_sha256"] == hashlib.sha256(RGB).hexdigest()
+    assert info["reference_recording_sha256"] == db.facts[seed]["asset"]["sha256"]
+    assert info["dimensions"] == 3
+    assert _compare(db, seed, max_cosine_distance=0)["status"] == "ABSTAIN"
+    assert _compare(db, seed, event_id="cam-wrong")["status"] == "ABSTAIN"
+    assert _compare(db, seed, log_time_ns=str(STAMP + 1))["status"] == "ABSTAIN"
+    db.facts[seed]["scope_id"] = "outsider"
+    assert _compare(db, seed)["expert_status"]["visual"] == "FACT_SCOPE_MISMATCH"
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "missing",
+        "wrong-rgb",
+        "wrong-size",
+        "wrong-stamp",
+        "other-model",
+        "other-preprocessing",
+        "other-world",
+        "wrong-body",
+        "other-frame",
+        "wrong-dimension",
+        "zero",
+        "nan",
+        "oversized",
+        "bool",
+        "no-planes",
+    ],
+)
+def test_incompatible_or_unverified_embedding_does_not_rank(tmp_path, fault):
+    db = Images(tmp_path)
+    seed = db.seal([_embedded([1, 0])], "seed")
+    frame = _embedded([1, 0])
+    vector = frame["visual_embedding"]
+    if fault == "wrong-rgb":
+        vector["rgb8_sha256"] = "2" * 64
+    if fault == "wrong-size":
+        vector.update(width=1, height=4)
+    if fault == "wrong-stamp":
+        vector["source_timestamp_ns"] = 700
+    if fault == "missing":
+        del frame["visual_embedding"]
+    if fault == "no-planes":
+        del frame["rgb8"]
+    if fault == "other-model":
+        vector["model"]["artifact_sha256"] = "f" * 64
+    if fault == "other-preprocessing":
+        vector["preprocessing_sha256"] = "f" * 64
+    if fault == "other-world":
+        vector["scope"]["world_revision"] = "different"
+        frame["world_revision"] = "different"
+    if fault == "wrong-body":
+        vector["scope"]["body_revision"] = "different"
+    if fault == "other-frame":
+        vector["scope"]["frame_id"] = "different"
+    if fault == "wrong-dimension":
+        vector["vector"] = [1, 0, 0]
+    if fault == "zero":
+        vector["vector"] = [0, 0]
+    if fault == "nan":
+        vector["vector"] = [float("nan"), 0]
+    if fault == "bool":
+        vector["vector"] = [True, 0]
+    if fault == "oversized":
+        vector["vector"] = [1] * 4097
+    db.seal([frame], "unverified")
+    result = _compare(db, seed)
+    assert not result["hits"] and result["status"] == "ABSTAIN"
+    assert result["omissions"]["visual"].startswith("VISUAL_EMBEDDING_")
+    db.seal([_embedded([1, 0])], "valid")
+    report = _compare(db, seed)
+    assert report["status"] == "PARTIAL" and len(report["hits"]) == 1
+
+
+def test_approximate_reference_and_candidates_share_decoded_budget(tmp_path, monkeypatch):
+    from rosclaw.sandbox import replay_analysis
+
+    db = Images(tmp_path)
+    seed = db.seal([_embedded([1, 0])], "seed")
+    db.seal([_embedded([1, 0])], "candidate")
+    monkeypatch.setattr(replay_analysis, "MAX_RECORDING_BYTES", 3300)
+    report = _compare(db, seed)
+    assert report["hits"] == [] and report["omissions"]["visual"] == "RECORDING_SIZE_LIMIT"
+
+
+def test_reference_token_roundtrip_uses_decimal_time_and_never_returns_vector(tmp_path):
+    db = Images(tmp_path)
+    source = db.seal([_embedded([1, 0]), _embedded([1, 0], index=1)], "same")
+    sample = _sample(db.search({"event_id": "cam-0"}))
+    assert sample["log_time_ns_decimal"] == str(STAMP)
+    ref = {
+        "recording_id": source,
+        "event_id": "cam-0",
+        "log_time_ns": str(STAMP),
+        "max_cosine_distance": 0,
+    }
+    found = db.search({"similar_to": ref})
+    assert _sample(found)["event_id"] == "cam-1"
+    assert _sample(found)["similarity"]["cosine_distance"] == 0
+    for patch in (
+        {"event_id": "cam-0"},
+        {"object_label": "red"},
+        {"modality": "motion-contact"},
+        {"similar_to": ref | {"max_cosine_distance": 2.1}},
+    ):
+        with pytest.raises(ValueError):
+            db.search({"similar_to": ref} | patch)

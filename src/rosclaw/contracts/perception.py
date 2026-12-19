@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from typing import Annotated, Literal
 
 from pydantic import (
@@ -52,11 +53,31 @@ class Region(ModelContract):
         return box
 
 
-class InputImage(ModelContract):
+class PixelIdentity(ModelContract):
     width: int = Field(gt=0, le=65535)
     height: int = Field(gt=0, le=65535)
-    sha256: Digest
     rgb8_sha256: Digest
+
+
+class InputImage(PixelIdentity):
+    sha256: Digest
+
+
+class VisualEmbedding(PixelIdentity):
+    """Features attached to one captured frame by an external model worker."""
+
+    model: ModelIdentity
+    preprocessing_sha256: Digest
+    scope: ObservationScope
+    source_timestamp_ns: int = Field(ge=-(2**63), lt=2**64)
+    vector: list[float] = Field(min_length=1, max_length=4096)
+
+    @field_validator("vector")
+    @classmethod
+    def check_norm(cls, vector: list[float]) -> list[float]:
+        if not 0 < math.hypot(*vector) < math.inf:
+            raise ValueError("expected finite nonzero visual features")
+        return vector
 
 
 class ProposalSource(ModelContract):
