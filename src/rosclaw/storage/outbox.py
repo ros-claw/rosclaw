@@ -796,7 +796,7 @@ class OutboxWorker:
         self._thread.start()
         logger.info("Started %s (owner=%s)", self._name, self._owner_id)
 
-    def stop(self, timeout: float = 5.0) -> None:
+    def stop(self, timeout: float | None = 5.0) -> None:
         self._stop.set()
         if self._thread is not None and self._thread.is_alive():
             self._thread.join(timeout=timeout)

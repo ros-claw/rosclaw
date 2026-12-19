@@ -887,6 +887,31 @@ class PracticeCatalog:
             with cls(path, read_only=True) as catalog:
                 yield catalog
 
+    def recording_commits(self, start: int, limit: int) -> list[dict[str, Any]]:
+        """Page the recorder's final manifest inserts in commit order, including the anchor.
+
+        The live catalog is append-only. The follower checks the anchor on
+        resume because rebuilding the catalog can renumber artifact rowids.
+        """
+        if not self._read_only:
+            raise RuntimeError("Recording export requires a read-only snapshot")
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT f.rowid AS position, s.practice_id, f.episode_id,
+                       f.sha256 AS manifest_sha256, m.sha256 AS mcap_sha256
+                FROM practice_artifacts f
+                JOIN practice_sessions s ON s.session_id = f.session_id
+                JOIN practice_artifacts m ON m.artifact_id = s.practice_id || '_events_mcap'
+                WHERE f.artifact_type = 'manifest' AND f.rowid >= ?
+                  AND f.artifact_id = s.practice_id || '_manifest'
+                  AND s.event_count > 0
+                ORDER BY f.rowid LIMIT ?
+                """,
+                (start, limit),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
     def sealed_recording(self, practice_id: str) -> sqlite3.Row | None:
         """Resolve the closed recording and its commit evidence in one read snapshot."""
         if not self._read_only:

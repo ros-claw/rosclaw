@@ -340,3 +340,196 @@ def test_indexing_rejects_mcap_count_mismatch_even_with_matching_digest(tmp_path
         assert queue.stats()["total"] == 0
     finally:
         queue.close()
+
+
+@pytest.mark.skipif(not McapWriter.is_available(), reason="MCAP is optional")
+def test_follow_tracks_seal_order_across_restarts_and_lost_enqueue_ack(tmp_path, monkeypatch):
+    from rosclaw.practice.storage.catalog import PracticeCatalog
+    from rosclaw.storage.practice_recording_facts import stage_recording_feed
+
+    root = tmp_path / "practice"
+    path = tmp_path / "queue" / "recordings"
+    path.parent.mkdir(mode=0o700)
+    outbox = OutboxStore(str(path), max_records=1)
+
+    def page(**kwargs):
+        return stage_recording_feed(
+            root,
+            path,
+            outbox,
+            scope_id=kwargs.get("scope", "site-a"),
+            index_chunks=kwargs.get("chunks", True),
+            limit=1,
+        )
+
+    try:
+        assert page()["staged"] == 0
+        catalog_path = PracticeLayout(root).catalog_db_path
+        catalog_path.parent.mkdir(parents=True)
+        catalog_path.touch()
+        assert page()["staging"] == "WAITING_FOR_CATALOG"
+        _record(root, mcap=False, practice_id="disabled")
+        original = PracticeCatalog.insert_artifact_v2
+        held = []
+
+        def defer(self, record):
+            if record["artifact_id"] == "a_manifest":
+                held.append(record)
+                return
+            original(self, record)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(PracticeCatalog, "insert_artifact_v2", defer)
+            layout = _record(root, practice_id="a")
+        assert page()["staged"] == 0
+        _record(root, practice_id="z")
+        assert held
+        with PracticeCatalog(layout.catalog_db_path) as catalog:
+            catalog.insert_artifact_v2(held[0])
+
+        with monkeypatch.context() as patch:
+            enqueue = outbox.enqueue
+
+            def lost(*args, **kwargs):
+                enqueue(*args, **kwargs)
+                raise OSError("lost enqueue ack")
+
+            patch.setattr(outbox, "enqueue", lost)
+            with pytest.raises(OSError, match="lost enqueue"):
+                page()
+        outbox.close()
+        outbox = OutboxStore(str(path), max_records=1)
+        first = page()
+        assert first["staged"] == first["last_sequence"] == 1
+        assert first["more"] and first["recordings"][0]["practice_id"] == "z"
+        assert outbox.records()[0].payload["asset"]["chunks_v1"]
+        with pytest.raises(OverflowError):
+            page()
+        outbox.mark_delivered(outbox.records()[0].id)
+        second = page()
+        assert second["recordings"][0]["practice_id"] == "a"
+        assert second["last_sequence"] == 2 and not second["more"]
+        assert page()["staged"] == 0
+        with pytest.raises(ValueError, match="checkpoint"):
+            page(scope="site-b")
+        with pytest.raises(ValueError, match="checkpoint"):
+            page(chunks=False)
+        with sqlite3.connect(layout.catalog_db_path) as db:
+            db.execute(
+                "UPDATE practice_artifacts SET sha256='changed' WHERE artifact_id='a_manifest'"
+            )
+        with pytest.raises(ValueError, match="checkpoint"):
+            page()
+    finally:
+        outbox.close()
+
+
+@pytest.mark.skipif(not McapWriter.is_available(), reason="MCAP is optional")
+def test_follow_refuses_damaged_asset_and_incomplete_destination(tmp_path, capsys):
+    from rosclaw.entrypoint import _dispatch
+    from rosclaw.storage.practice_recording_facts import stage_recording_feed
+
+    root = tmp_path / "practice"
+    layout = _record(root)
+    path = tmp_path / "private" / "recordings"
+    path.parent.mkdir(mode=0o700)
+    queue = OutboxStore(str(path))
+    asset = layout.mcap_path("practice-a")
+    before = asset.read_bytes()
+    asset.write_bytes(before + b"extra")
+    try:
+        with pytest.raises(ValueError, match="digest or size"):
+            stage_recording_feed(root, path, queue, scope_id="site-a")
+        assert not queue.records()
+        asset.write_bytes(before)
+        assert stage_recording_feed(root, path, queue, scope_id="site-a")["last_sequence"] == 1
+    finally:
+        queue.close()
+    path.rename(path.with_suffix(".old"))
+    args = [
+        "db",
+        "practice-recordings",
+        "--follow",
+        "--stage-only",
+        "--data-root",
+        str(root),
+        "--scope",
+        "site-a",
+        "--outbox",
+        str(path),
+    ]
+    assert _dispatch(args) == 1
+    assert "incomplete" in capsys.readouterr().err
+    assert not path.exists()
+    replacement = OutboxStore(str(path))
+    replacement.connect()
+    replacement.close()
+    assert _dispatch(args) == 1
+    assert "replaced" in capsys.readouterr().err
+    path.unlink()
+    for extra in (["--practice-id", "practice-a"], ["--recovery-sha256", "a" * 64]):
+        assert _dispatch(args + extra) == 2
+        assert not path.exists()
+
+
+@pytest.mark.skipif(not McapWriter.is_available(), reason="MCAP is optional")
+def test_follow_keeps_staging_during_sql_stall(tmp_path, monkeypatch, capsys):
+    import threading
+
+    from rosclaw.entrypoint import _dispatch
+    from rosclaw.memory.seekdb_client import SeekDBSQLStore
+    from rosclaw.storage import fact_delivery
+
+    path = tmp_path / "private" / "queue"
+    root = tmp_path / "practice"
+    _record(root)
+    writing, release = threading.Event(), threading.Event()
+    delivered = []
+    statuses = []
+
+    def write(self, record):
+        writing.set()
+        if not release.wait(4):
+            raise OSError("blocked SQL")
+        delivered.append(record["practice_id"])
+
+    def emit(line, **kwargs):
+        status = json.loads(line)
+        statuses.append(status)
+        if len(statuses) == 1:
+            assert writing.wait(2)
+            assert status["indexed_through"] is None
+            _record(root, practice_id="practice-b")
+        elif status["last_sequence"] == 2 and not release.is_set():
+            try:
+                assert status["outbox"]["inflight"] == status["outbox"]["pending"] == 1
+                assert status["indexed_through"] is None
+            finally:
+                release.set()
+        elif status["indexed_through"] == 2:
+            raise KeyboardInterrupt
+        assert len(statuses) < 12
+
+    monkeypatch.setenv("ROSCLAW_SEEKDB_URL", "seekdb://writer@localhost/robot")
+    monkeypatch.setattr(SeekDBSQLStore, "write_practice_recording_fact", write)
+    monkeypatch.setattr(fact_delivery, "print", emit, raising=False)
+    args = [
+        "db",
+        "practice-recordings",
+        "--follow",
+        "--data-root",
+        str(root),
+        "--scope",
+        "site-a",
+        "--outbox",
+        str(path),
+    ]
+    assert _dispatch(args) == 0
+    assert delivered == ["practice-a", "practice-b"]
+    assert statuses[-1]["outbox"]["total"] == 0
+    monkeypatch.setenv("ROSCLAW_SEEKDB_URL", "seekdb://writer@localhost/other")
+    assert _dispatch(args) == 1
+    assert "another SeekDB" in capsys.readouterr().err
+    fact_delivery.destination_binding(path).unlink()
+    assert _dispatch(args) == 1
+    assert "destination is incomplete" in capsys.readouterr().err
