@@ -83,6 +83,10 @@ python -m pip install . ./packages/rosclaw-sandbox-mujoco
 
 ### 1.5 预览版
 
+可以先用 [Docker Compose 启动 Core](INSTALL.md#try-core-in-docker-compose) 检查安装。
+默认容器启动未解锁的 `rosclawd`，通过标准输入输出接入 MCP，重建后保留本地控制账本。
+容器不接入设备，也不对外开放端口。
+
 1.5 源码的 Python Core 提供 `rosclawd`、CLI、SDK 和外部 Agent 接入。
 物理仿真需单独安装 MuJoCo。验证 CLI 通过同一证据接口检查历史 MCAP
 和一项固定的 Lean 命题。物理执行由 daemon 独立检查。

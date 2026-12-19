@@ -1,5 +1,9 @@
 # Coverage Cleaning: offline verifier and mission proposals
 
+Install the optional spatial operators from the checkout with
+`python -m pip install '.[ros-coverage]'`. This adds SciPy for distance
+transforms and nearest-neighbour lookups. It requires no simulator.
+
 The Golden Task is **not yet accepted**. Nav2, opennav_coverage, Gazebo, daemon action executors and independent live collision monitoring still need integration.
 
 The separate `connectors.ros.public_coverage` proposal library treats occupied

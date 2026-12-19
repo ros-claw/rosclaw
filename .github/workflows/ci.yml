@@ -89,6 +89,36 @@ jobs:
           export ROSCLAW_E2E_BASE_IMAGE
           bash scripts/e2e/operator_cross_uid/run.sh
 
+  core-container:
+    name: Installed Core container
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7.0.0
+      - name: Start an isolated Core and verify CLI, stdio, and ledger after recreation
+        run: |
+          set -euo pipefail
+          ROSCLAW_PYTHON_IMAGE=$(bash scripts/ci/pull_fixture_image.sh \
+            sha256:2b4f19dae3a777dfc3b76730bda1e82e1f66ab2a2686fa93ca78edbfb4f04ffe \
+            public.ecr.aws/docker/library/python docker.io/library/python)
+          export ROSCLAW_PYTHON_IMAGE
+          echo "ROSCLAW_PYTHON_IMAGE=$ROSCLAW_PYTHON_IMAGE" >> "$GITHUB_ENV"
+          export COMPOSE_PROJECT_NAME="core-ci-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          trap 'docker compose down --volumes' EXIT
+          docker compose build --build-arg ROSCLAW_BUILD_COMMIT="$GITHUB_SHA"
+          docker compose up -d --no-build --wait --wait-timeout 90
+          probe() {
+            docker compose exec -T rosclaw python - "$GITHUB_SHA" "$@" < scripts/ci/verify_core_container.py
+          }
+          initial=$(probe)
+          docker compose up -d --force-recreate --no-build --wait --wait-timeout 90
+          probe "$initial"
+      - name: Run the ROS connector tests without simulator dependencies
+        run: |
+          docker build -f docker/rosclaw-core.Dockerfile --build-arg ROSCLAW_PYTHON_IMAGE \
+            -t rosclaw/connector-tests:ci .
+          docker run --rm --cap-drop=ALL --network none --read-only --tmpfs /tmp rosclaw/connector-tests:ci
+
   type-check:
     name: Type Check
     runs-on: ubuntu-latest
@@ -661,7 +691,7 @@ jobs:
   build:
     name: Build Package
     runs-on: ubuntu-latest
-    needs: [lint, type-check, test, full-regression, installed-physics-validation, core-linux-arm64, product-acceptance, cross-uid-boundary, sense-ros2-dds]
+    needs: [lint, type-check, test, full-regression, installed-physics-validation, core-container, core-linux-arm64, product-acceptance, cross-uid-boundary, cross-uid-operator-e2e, sense-ros2-dds]
     steps:
       - uses: actions/checkout@v7.0.0
 

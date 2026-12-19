@@ -97,6 +97,10 @@ Use the [offline queue inspector](INSTALL.md#inspect-a-fact-queue) to diagnose d
 
 ### 1.5 preview
 
+For a device-free installation check, [start Core in Docker Compose](INSTALL.md#try-core-in-docker-compose).
+It runs a disarmed daemon, includes the stdio MCP server and persists the
+local ledger across container restarts. No network port is published.
+
 The 1.5 source tree installs a Python Core for `rosclawd`, the CLI, SDK and
 external Agent integration. Install MuJoCo separately for physics simulation.
 The validation CLI also checks historical MCAP and a fixed Lean proof through

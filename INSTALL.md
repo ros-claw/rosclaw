@@ -115,6 +115,41 @@ The second command uses the SeekDB SQL DSN in `ROSCLAW_SEEKDB_URL`. It reports
 pending retries and dead letters. After a successful staging run, use the
 reported `last_sequence` with the same source and scope to resume scanning.
 
+### Try Core in Docker Compose
+
+From a clean 1.5 checkout on a Linux Docker host, run the following with
+Docker Compose v2. The build downloads dependencies. The running container
+has no network, device mounts, or published ports.
+
+```bash
+docker compose up --build -d --wait
+docker compose exec -T rosclaw rosclaw daemon status --json
+docker compose exec -T rosclaw rosclaw simforge suite validate
+```
+
+Expect `running: true`, `supervision_state: DISARMED`, a verified ledger
+and zero hardware actions on a new volume. Suite validation checks the five
+built-in task definitions without installing a simulator. A healthy container
+means the daemon answered its socket. It grants no permission to move.
+
+For an external agent's stdio MCP configuration use `docker` as the command,
+the absolute checkout directory as its working directory and these arguments.
+
+```json
+["compose", "exec", "-T", "rosclaw", "rosclaw", "mcp", "serve"]
+```
+
+Ask for `get_runtime_status`. The daemon instance ID should match the CLI.
+The client and daemon share a user here, so keep this profile device-free.
+For hardware follow the [operator and daemon setup](README.md#rosclawd-boundary).
+For domain history use [a provisioned SeekDB](#back-up-and-recover-physical-facts)
+from a separate network-enabled deployment.
+
+Run `docker compose down` to stop this preview. Compose preserves the
+project's `rosclaw-home` volume, including the local action ledger and its
+private key. Keep the same project name to reuse it. Older Compose volumes
+are left untouched. The old Alpine placeholder held no running SeekDB service.
+
 ### Inspect a fact queue
 
 Use the private queue path from the receipt, recording or PowerContext

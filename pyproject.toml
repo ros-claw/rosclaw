@@ -54,6 +54,8 @@ sim = ["rosclaw-sandbox-mujoco[render]==1.5.0a1"]
 # (apt/rosdep), not PyPI. Keeping the marker extra allows install scripts to
 # express intent without making ``pip install rosclaw[all]`` unsatisfiable.
 ros2 = []
+# Offline coverage geometry and spatial lookup, independent of any simulator.
+ros-coverage = ["scipy>=1.10"]
 # PyPI rejects direct Git dependencies in published Core Metadata. Practice is
 # not published on PyPI yet, so keep this marker extra resolvable and install
 # the separately versioned rosclaw-practice checkout through deployment tooling.
@@ -97,7 +99,7 @@ rl = [
     "torch>=2.7,<3",
 ]
 dev = [
-    "rosclaw[provider,recording,sim,dashboard-lite]",
+    "rosclaw[provider,recording,sim,dashboard-lite,ros-coverage]",
     "jieba",
     "pytest>=7.0.0",
     "pytest-asyncio>=0.21.0",
