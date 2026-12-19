@@ -350,16 +350,13 @@ def cmd_memory_v2_index_rebuild(args: argparse.Namespace) -> int:
 def cmd_memory_v2_benchmark(args: argparse.Namespace) -> int:
     import subprocess
 
-    module_path = Path(__file__).resolve()
-    candidates = [
-        module_path.parents[2] / "benchmarks" / "memory" / "run_benchmark.py",
-        module_path.parents[3] / "benchmarks" / "memory" / "run_benchmark.py",
-        module_path.parents[4] / "benchmarks" / "memory" / "run_benchmark.py",
-    ]
-    script = next((candidate for candidate in candidates if candidate.is_file()), None)
-    if script is None:
-        searched = ", ".join(str(candidate) for candidate in candidates)
-        print(f"benchmark harness not found (searched: {searched})", file=sys.stderr)
+    # Avoid running an unrelated benchmarks package from site-packages or cwd.
+    root = Path(__file__).resolve().parents[1]
+    if root.parent.name == "src" and (root.parent.parent / "pyproject.toml").is_file():
+        root = root.parent.parent
+    script = root / "benchmarks" / "memory" / "run_benchmark.py"
+    if not script.is_file():
+        print(f"benchmark harness not found at {script}", file=sys.stderr)
         return 1
     return subprocess.call([sys.executable, str(script)])
 
@@ -562,7 +559,11 @@ def register_memory_v2_commands(memory_subparsers: Any) -> None:
     _add_backend_arguments(pi)
     pi.set_defaults(v2_handler=cmd_memory_v2_index_rollback)
 
-    p = memory_subparsers.add_parser("benchmark", help="Run the retrieval benchmark (v2)")
+    p = memory_subparsers.add_parser(
+        "benchmark",
+        help="Run the retrieval benchmark (requires rosclaw[seekdb])",
+        description="Writes ./benchmark_results.json or the path in ROSCLAW_BENCHMARK_REPORT.",
+    )
     p.set_defaults(v2_handler=cmd_memory_v2_benchmark)
 
 

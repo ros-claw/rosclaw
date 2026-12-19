@@ -4,11 +4,12 @@
 Compare source-only retrieval with a disposable SeekDB ACTIVE generation.
 Any fallback in the hybrid run is a benchmark failure.
 
-Writes ``benchmark_results.json`` next to this script.
+Writes ``benchmark_results.json`` in the working directory by default.
 """
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import os
 import sys
@@ -16,8 +17,9 @@ import tempfile
 import time
 from pathlib import Path
 
-HERE = Path(__file__).parent
-sys.path.insert(0, str(HERE.parent.parent / "src"))
+HERE = Path(__file__).resolve().parent
+if (HERE.parent.parent / "src/rosclaw/__init__.py").is_file():
+    sys.path.insert(0, str(HERE.parent.parent / "src"))
 
 from evaluate import (  # noqa: E402  # noqa: E402
     aggregate,  # noqa: E402
@@ -119,6 +121,9 @@ def _run_queries(
 
 
 def main() -> int:
+    if importlib.util.find_spec("pyseekdb") is None:
+        print("Install rosclaw[seekdb] to run the memory benchmark.", file=sys.stderr)
+        return 2
     dataset = _load_jsonl(HERE / "dataset.jsonl")
     queries = _load_jsonl(HERE / "queries.jsonl")
     labels = {
@@ -144,9 +149,14 @@ def main() -> int:
             native.disconnect()
             source.disconnect()
 
-    out_path = Path(os.environ.get("ROSCLAW_BENCHMARK_REPORT", HERE / "benchmark_results.json"))
-    out_path.write_text(json.dumps(results, indent=2, ensure_ascii=False))
-    print(json.dumps(results, indent=2, ensure_ascii=False))
+    out_path = Path(os.environ.get("ROSCLAW_BENCHMARK_REPORT", "benchmark_results.json"))
+    report = json.dumps(results, indent=2, ensure_ascii=False)
+    try:
+        out_path.write_text(report, encoding="utf-8")
+    except OSError as exc:
+        print(f"Cannot write benchmark report: {exc}", file=sys.stderr)
+        return 1
+    print(report)
     return 0
 
 

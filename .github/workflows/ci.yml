@@ -422,10 +422,14 @@ jobs:
           uv pip install --python "$RUNNER_TEMP/physics-venv/bin/python" "$RUNNER_TEMP"/physics-dist/*.whl 'pytest>=7' 'pytest-asyncio>=0.21' 'mcap>=1.2.0'
           bash scripts/ci/record_test_environment.sh ci-evidence "$RUNNER_TEMP/physics-venv/bin/python"
 
-      - name: Validate the installed SimForge tasks outside the checkout
+      - name: Validate installed benchmark resources outside the checkout
         run: |
           cd "$RUNNER_TEMP/physics-tests"
           "$RUNNER_TEMP/physics-venv/bin/rosclaw" simforge suite validate --json > "$GITHUB_WORKSPACE/ci-evidence/simforge-suite.json"
+          rc=0
+          "$RUNNER_TEMP/physics-venv/bin/rosclaw" memory benchmark 2> benchmark.log || rc=$?
+          test "$rc" -eq 2
+          grep -F 'Install rosclaw[seekdb]' benchmark.log
 
       - name: Run installed-worker checks
         run: |
@@ -749,6 +753,10 @@ jobs:
               "rosclaw/rh56_data/policies/rh56_reference_policy_v1/config.json",
               "rosclaw/rh56_data/policies/rh56_reference_policy_v1/model.safetensors",
               "rosclaw/benchmarks/memory/run_benchmark.py",
+              "rosclaw/benchmarks/memory/evaluate.py",
+              "rosclaw/benchmarks/memory/dataset.jsonl",
+              "rosclaw/benchmarks/memory/queries.jsonl",
+              "rosclaw/benchmarks/memory/relevance_labels.jsonl",
               "rosclaw/benchmarks/simforge/schema/task_spec.schema.json",
               "rosclaw/benchmarks/simforge/schema/scenario_distribution.schema.json",
               "rosclaw/robot_pack/packs/realsense-d400/robot-pack.yaml",
