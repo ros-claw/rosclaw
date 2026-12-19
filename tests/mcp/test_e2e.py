@@ -124,6 +124,10 @@ async def test_harness_profile_advertises_only_robot_tools(tmp_path: Path) -> No
         }
         assert len(listed.tools) == len({tool.name for tool in listed.tools})
         tools = {t.name: t for t in listed.tools}
+        status = tools["get_action_status"]
+        assert status.annotations.readOnlyHint is True
+        assert set(status.inputSchema["properties"]) == {"action_id", "active_for_body"}
+        assert "active_for_body" in skill.contents[0].text
         assert tools["cancel_approval"].annotations.readOnlyHint is False
         assert tools["cancel_approval"].annotations.idempotentHint is False
         assert tools["get_runtime_status"].annotations.readOnlyHint is True

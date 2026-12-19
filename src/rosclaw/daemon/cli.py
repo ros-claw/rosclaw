@@ -311,8 +311,10 @@ def _build_client_parser() -> argparse.ArgumentParser:
     _add_client_arguments(request)
     request.set_defaults(daemon_handler=_cmd_request_action)
 
-    action_status = subparsers.add_parser("action-status", help="Read queued action status")
-    action_status.add_argument("action_id")
+    action_status = subparsers.add_parser("action-status", help="Read an action or find active IDs")
+    selector = action_status.add_mutually_exclusive_group(required=True)
+    selector.add_argument("action_id", nargs="?")
+    selector.add_argument("--active-for-body", metavar="BODY_ID", help="Own queued and running work")
     _add_client_arguments(action_status)
     action_status.set_defaults(daemon_handler=_cmd_action_status)
 
@@ -555,7 +557,10 @@ def _read_action_payload(action_file: str) -> dict[str, Any]:
 
 
 def _cmd_action_status(args: argparse.Namespace) -> int:
-    return _print_payload(args, _client(args).get_action_status(args.action_id))
+    client = _client(args)
+    if args.active_for_body is not None:
+        return _print_payload(args, client.list_active_actions(args.active_for_body))
+    return _print_payload(args, client.get_action_status(args.action_id))
 
 
 def _cmd_receipt(args: argparse.Namespace) -> int:

@@ -399,6 +399,13 @@ ROSCLAW_MCP_HUB=https://my-hub.example.com ./rosclaw mcp install ros-claw/g1-mcp
 > REAL 使用 `request_guarded_action` 发起准确的动作请求，交由操作员确认。
 > 保留 daemon 返回的动作 ID，用于查看状态、取消和读取回执。
 
+**换会话后如何找回动作。** 如果动作 ID 丢失，给 `get_action_status` 传入
+`{"active_for_body":"lab-limo"}`，或运行
+`rosclaw daemon action-status --active-for-body lab-limo --json`。请将
+`lab-limo` 换成本体的准确 ID。daemon 最多返回当前 Unix 用户的八条排队或运行中动作。
+核对 daemon 实例、能力、意图摘要和执行期限，再按原 ID 查回执。空列表或截断结果都无法排除
+之前已经派发，切勿重发探测。原监督者仍负责续租，原有失联策略保持生效。
+
 如果你自己手动操作，核心安装命令是：
 
 ```bash

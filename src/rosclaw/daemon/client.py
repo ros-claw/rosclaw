@@ -323,6 +323,10 @@ class DaemonClient:
         """Read the daemon's ticket and receipt without extending its lifetime."""
         return self.call("action.status", {"action_id": action_id})
 
+    def list_active_actions(self, body_id: str) -> dict[str, Any]:
+        """Discover unfinished actions for this UID and body, without acquiring a lease."""
+        return self._call_required("action.active", {"body_id": body_id})
+
     def _renew_tracked_action_if_due(self, action_id: str) -> None:
         lease = self._action_leases.get(action_id)
         if lease is not None and time.monotonic() >= lease[1]:

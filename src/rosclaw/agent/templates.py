@@ -394,6 +394,8 @@ earlier daemon generation.
 5. Use `get_action_status` for the terminal `ExecutionReceipt`. A supported
    executor can accept active `cancel_action` requests. Verify the physical
    response separately and use `emergency_stop` if the robot must stop immediately.
+   To recover a lost ID use only `active_for_body` with the exact body ID.
+   Empty or truncated results cannot rule out a dispatch. Never resubmit.
 6. On unexpected behavior, call `emergency_stop` and follow local E-stop
    procedures.
 7. Never instantiate `Runtime`, register a driver/executor, publish a command
@@ -649,6 +651,9 @@ Use MCP tools:
 
 Submit through `request_action` with execution mode SHADOW.
 Poll with `get_action_status`.
+To recover an ID after context loss, call `get_action_status` with only
+`active_for_body` set to the exact body ID. Do not resubmit or take over the
+lease. An empty list cannot rule out an earlier dispatch.
 Read the final result with `get_execution_receipt`.
 Explain it with `explain_execution`.
 

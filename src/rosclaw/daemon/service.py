@@ -6,6 +6,7 @@ import contextlib
 import hmac
 import logging
 import os
+import re
 import threading
 import time
 import uuid
@@ -78,6 +79,7 @@ logger = logging.getLogger("rosclaw.daemon.service")
 
 MIN_OPERATOR_PERMIT_TTL_SEC = 1.0
 MAX_OPERATOR_PERMIT_TTL_SEC = 300.0
+MAX_ACTIVE_ACTION_SUMMARIES = 8
 
 
 class ControlPlaneError(RuntimeError):
@@ -99,6 +101,7 @@ def _valid_goal_id(value: object) -> bool:
 class _ActionJob:
     action: ActionEnvelope
     peer: PeerCredentials
+    intent_hash: str
     state: str = "QUEUED"
     submitted_at: datetime = field(default_factory=utc_now)
     started_at: datetime | None = None
@@ -122,30 +125,39 @@ class _ActionJob:
     stop_receipt: dict[str, Any] | None = None
     stop_completed: threading.Event = field(default_factory=threading.Event)
 
+    def summary(self) -> dict[str, Any]:
+        """Read-only action references, without credentials, arguments or session handles."""
+        return {
+            "action_id": self.action.action_id,
+            "state": self.state,
+            "execution_mode": self.action.execution_mode.value,
+            "capability_id": self.action.capability_id,
+            "action_intent_hash": self.intent_hash,
+            "required_evidence": self.action.verification_policy.required_evidence.value,
+            "deadline_at": _iso(self.action.deadline_at),
+            "orphan_policy": self.action.orphan_policy.value,
+            "submitted_at": _iso(self.submitted_at),
+            "started_at": _iso(self.started_at),
+            "cancel_requested": self.cancel_requested,
+        }
+
     def to_dict(self) -> dict[str, Any]:
         receipt = self.receipt if isinstance(self.receipt, dict) else {}
         errors = receipt.get("errors")
         first_error = errors[0] if isinstance(errors, list) and errors else {}
         return {
-            "action_id": self.action.action_id,
-            "state": self.state,
+            **self.summary(),
             "scheduler_state": self.state,
             "final_state": receipt.get("final_state"),
             "error_code": (first_error.get("code") if isinstance(first_error, dict) else None),
-            "execution_mode": self.action.execution_mode.value,
             "body_id": self.action.body_id,
-            "capability_id": self.action.capability_id,
-            "submitted_at": _iso(self.submitted_at),
-            "started_at": _iso(self.started_at),
             "finished_at": _iso(self.finished_at),
-            "cancel_requested": self.cancel_requested,
             **(
                 {"publication_attempt": dict(self.publication_attempt)}
                 if self.publication_attempt
                 else {}
             ),
             "session_id": self.action.session_id,
-            "orphan_policy": self.action.orphan_policy.value,
             "action_lease": {
                 "ttl_ms": self.action.lease_ttl_ms,
                 "renew_interval_ms": self.action.renew_interval_ms,
@@ -1673,6 +1685,12 @@ class DaemonControlPlane:
                 "INVALID_ACTION",
                 "action_id must contain at most 256 characters and no control characters",
             )
+        # Bind the admitted intent once, outside the scheduler lock. Readers
+        # must not re-serialize potentially large arguments while monitoring.
+        try:
+            intent_hash = action_intent_hash(action)
+        except (ValueError, TypeError, RecursionError) as exc:
+            raise ControlPlaneError("INVALID_ACTION", "Cannot bind physical intent") from exc
         try:
             try:
                 self.sessions.require_action(action, peer)
@@ -1738,6 +1756,7 @@ class DaemonControlPlane:
                 job = _ActionJob(
                     action=action,
                     peer=peer,
+                    intent_hash=intent_hash,
                     last_lease_renewed_at=now,
                     lease_expires_at=now + timedelta(milliseconds=action.lease_ttl_ms),
                     lease_expires_monotonic=time.monotonic() + action.lease_ttl_ms / 1000.0,
@@ -1792,6 +1811,51 @@ class DaemonControlPlane:
                 return job.to_dict()
             job.future.add_done_callback(lambda _future: self._queue_slots.release())
             return ticket
+
+    def list_active_actions(self, body_id: str, peer: PeerCredentials) -> dict[str, Any]:
+        """Snapshot this Unix principal's unfinished work. Never adopt or renew it."""
+        self.require_control()
+        if not body_id.strip() or len(body_id) > 256 or not body_id.isprintable():
+            raise ControlPlaneError("INVALID_ARGUMENT", "An exact body_id is required")
+        items = []
+        truncated = False
+        with self._lock:
+            self._require_running()
+            for job in self._jobs.values():
+                action = job.action
+                if (
+                    job.state not in {"QUEUED", "RUNNING"}
+                    or job.peer.uid != peer.uid
+                    or action.body_id != body_id
+                ):
+                    continue
+                if len(items) >= MAX_ACTIVE_ACTION_SUMMARIES:
+                    truncated = True
+                    break
+                if any(
+                    len(value) > 256 or not value.isprintable()
+                    for value in (action.action_id, action.capability_id)
+                ):
+                    truncated = True
+                    continue
+                snapshot = action.body_snapshot_hash
+                items.append({
+                    **job.summary(),
+                    "body_snapshot_hash": (
+                        snapshot if re.fullmatch(r"(?:sha256:)?[0-9a-f]{64}", snapshot) else None
+                    ),
+                    "lease_expires_at": _iso(job.lease_expires_at),
+                    "stop_requested": job.stop_requested,
+                })
+            return {
+                "daemon_instance_id": self._instance_id,
+                "body_id": body_id,
+                "active_actions": items,
+                "truncated": truncated,
+                "execution_mode": "NONE",
+                "trust_level": "DAEMON_REPORTED",
+                "usable_for_real_execution": False,
+            }
 
     def get_action_status(
         self,
@@ -2818,6 +2882,7 @@ class DaemonControlPlane:
                     raise LedgerIntegrityError("persisted action submission is invalid")
                 try:
                     action = ActionEnvelope.from_dict(raw_action)
+                    intent_hash = action_intent_hash(action)
                     peer = PeerCredentials(
                         pid=_persisted_int(raw_peer.get("pid"), "peer.pid"),
                         uid=_persisted_int(raw_peer.get("uid"), "peer.uid"),
@@ -2859,6 +2924,7 @@ class DaemonControlPlane:
                 job = _ActionJob(
                     action=action,
                     peer=peer,
+                    intent_hash=intent_hash,
                     submitted_at=submitted_at,
                     last_lease_renewed_at=last_renewed_at,
                     lease_expires_at=lease_expires_at,

@@ -253,6 +253,8 @@ def test_terminal_action_and_receipt_survive_daemon_restart(tmp_path: Path) -> N
         restored_service = DaemonControlPlane(runtime=_runtime(), ledger=ledger)
         restored_service.start()
         restored_status = restored_service.get_action_status(action.action_id, peer)
+        assert restored_status["action_intent_hash"] == ticket["action_intent_hash"]
+        assert restored_service.list_active_actions(action.body_id, peer)["active_actions"] == []
         repeated_status = restored_service.request_action(action, peer)
         restored_service.close()
 
@@ -648,6 +650,93 @@ def test_action_status_receipt_and_cancel_are_bound_to_authenticated_uid(
         with pytest.raises(ControlPlaneError) as error:
             operation(action_id, other_peer)
         assert error.value.code == "ACTION_OWNERSHIP_MISMATCH"
+
+
+def test_active_handoff_filters_by_peer_and_body_without_adopting_a_lease(
+    daemon_client: tuple[DaemonClient, Runtime, PermitAuthority, RosclawDaemon],
+) -> None:
+    client, runtime, _, daemon = daemon_client
+    running, release = threading.Event(), threading.Event()
+    action = _shadow_action(action_id="handoff-once")
+    action.body_snapshot_hash = "sha256:" + "b" * 64
+    action.arguments = {"private": "controller input"}
+    action.authorization = AuthorizationContext(approval_id="approval-private")
+
+    def execute(envelope: ActionEnvelope) -> ActionExecutionResult:
+        running.set()
+        assert release.wait(5)
+        return ActionExecutionResult(
+            final_state=ActionState.COMPLETED, evidence_level=EvidenceLevel.TASK_VERIFIED
+        )
+
+    runtime.action_gateway.register_executor(action.capability_id, ExecutionMode.SHADOW, execute)
+    ticket = client.request_action(action)
+    fresh = DaemonClient(socket_path=client.socket_path)
+    try:
+        assert running.wait(2)
+        sample = fresh.list_active_actions(action.body_id)
+        assert sample["daemon_instance_id"] == client.get_runtime_status()["daemon_instance_id"]
+        assert sample["body_id"] == action.body_id
+        assert sample["truncated"] is sample["usable_for_real_execution"] is False
+        (item,) = sample["active_actions"]
+        assert item["action_id"] == action.action_id and item["state"] == "RUNNING"
+        assert item["execution_mode"] == "SHADOW"
+        assert item["capability_id"] == action.capability_id
+        assert item["body_snapshot_hash"] == action.body_snapshot_hash
+        assert item["action_intent_hash"] == action_intent_hash(action)
+        assert item["deadline_at"] == action.to_dict()["deadline_at"]
+        assert item["required_evidence"] == "TASK_VERIFIED"
+        assert item["orphan_policy"] == "STOP_ON_CLIENT_LOSS"
+        assert item["cancel_requested"] is False
+        assert item["lease_expires_at"] == ticket["action_lease"]["expires_at"]
+        for private in ("actor_id", "session_id", "arguments", "approval", "controller input"):
+            assert private not in str(sample)
+        assert fresh.list_active_actions("RH56-test")["active_actions"] == []
+        outsider = PeerCredentials(pid=88, uid=os.geteuid() + 1, gid=os.getegid())
+        assert daemon.service.list_active_actions(action.body_id, outsider)["active_actions"] == []
+        assert not fresh._action_leases
+        assert fresh.get_action_status(action.action_id)["action_lease"] == ticket["action_lease"]
+    finally:
+        release.set()
+    assert client.wait_for_action(action.action_id, timeout_sec=2)["state"] == "FINISHED"
+    assert fresh.list_active_actions(action.body_id)["active_actions"] == []
+
+
+def test_active_handoff_is_bounded_and_does_not_inherit_admin_access() -> None:
+    runtime = _runtime()
+    running, release = threading.Event(), threading.Event()
+    owner = PeerCredentials(pid=52, uid=os.geteuid() + 1, gid=os.getegid())
+    admin = PeerCredentials(pid=53, uid=os.geteuid(), gid=os.getegid())
+
+    def wait(action: ActionEnvelope) -> ActionExecutionResult:
+        running.set()
+        assert release.wait(5)
+        return ActionExecutionResult(
+            final_state=ActionState.COMPLETED, evidence_level=EvidenceLevel.TASK_VERIFIED
+        )
+
+    runtime.action_gateway.register_executor("rh56.finger.move", ExecutionMode.SHADOW, wait)
+    service = DaemonControlPlane(runtime=runtime, max_workers=1)
+    service.start()
+    try:
+        for n in range(9):
+            service.request_action(_shadow_action(action_id=f"pending-{n}"), owner)
+        assert running.wait(2)
+        sample = service.list_active_actions("rh56-test", owner)
+        assert sample["truncated"] is True
+        assert [job["state"] for job in sample["active_actions"]] == ["RUNNING"] + ["QUEUED"] * 7
+        empty = service.list_active_actions("rh56-test", admin)
+        assert empty["active_actions"] == [] and empty["truncated"] is False
+    finally:
+        release.set()
+        service.close()
+
+
+@pytest.mark.parametrize("params", [{}, {"body_id": "  "}, {"body_id": "b", "uid": 2}])
+def test_active_handoff_rejects_ambiguous_or_spoofed_scope(daemon_client, params) -> None:
+    with pytest.raises(DaemonRequestError) as error:
+        daemon_client[0].call("action.active", params)
+    assert error.value.code == "INVALID_ARGUMENT"
 
 
 def test_client_rejects_daemon_uid_outside_operator_expectation(
@@ -1398,6 +1487,8 @@ def test_owner_cancel_reports_request_before_active_action_is_terminal(tmp_path:
             assert pending["cancel_requested"] is True
             assert pending["cancelled"] is False
             assert pending["state"] == "RUNNING"
+            active = service.list_active_actions(action.body_id, owner)
+            assert active["active_actions"][0]["cancel_requested"] is True
             assert service.cancel_action(action.action_id, owner) == pending
             assert requested == [action.action_id]
             assert service.get_action_status(action.action_id, owner)["cancel_requested"] is True

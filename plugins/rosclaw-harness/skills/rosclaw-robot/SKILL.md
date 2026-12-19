@@ -74,6 +74,16 @@ historical model labels cannot establish current object identity.
 - Follow the returned action ID with `get_action_status`. A short wait or a lost reply can leave an action active. Read the original action or approval before considering another submission.
 - Keep the ROSClaw MCP transport alive while the host owns the action. The daemon controls authorization, lease deadlines, and behavior on disconnect. Use the MCP boundary for motion and stop requests.
 
+## Recover a lost action ID
+
+Call `get_action_status` with only `active_for_body` set to the exact body ID.
+This lists up to eight queued or running actions for the same Unix user. Check
+the daemon instance, capability, intent digest and deadline before following
+the original `action_id`. If several match, report the ambiguity. An empty
+or truncated result cannot rule out a dispatch. Never issue another action to
+recover state. These reads leave the original owner and lease unchanged.
+Report sensor observations separately from queue state and historical memory.
+
 ## Verify the outcome
 
 Pass the original action ID as `run_reference` to `get_execution_receipt` and `explain_execution` for terminal results. Report the achieved pose or observed effect from those results. For cancellation, distinguish the request, the ROS goal acknowledgement, and the stop observation. Use `emergency_stop` when an immediate stop is requested. If stop evidence is unavailable, report the uncertainty to the operator and keep the original action ID.

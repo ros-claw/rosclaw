@@ -121,6 +121,11 @@ async def test_status_reads_cannot_extend_an_unowned_lease(shadow_boundary, monk
     action_id = ticket["action_id"]
     async with asyncio.timeout(3):
         while True:
+            active = await facade.get_action_status(active_for_body=ticket["body_id"])
+            assert active["usable_for_real_execution"] is False
+            for item in active["active_actions"]:
+                assert item["action_id"] == action_id
+                assert item["lease_expires_at"] == ticket["action_lease"]["expires_at"]
             status = await facade.get_action_status(action_id)
             if status["state"] == "FINISHED":
                 break

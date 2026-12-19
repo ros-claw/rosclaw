@@ -40,6 +40,21 @@ def _runtime() -> Runtime:
     )
 
 
+def test_active_handoff_is_available_from_daemon_cli(tmp_path: Path, capsys) -> None:
+    socket_path = tmp_path / "rosclawd.sock"
+    daemon = RosclawDaemon(service=DaemonControlPlane(runtime=_runtime()), socket_path=socket_path)
+    daemon.start()
+    try:
+        args = ["daemon", "action-status", "--active-for-body", "cli-test"]
+        assert dispatch_daemon_argv([*args, "--socket", str(socket_path), "--json"]) == 0
+        data = json.loads(capsys.readouterr().out)
+        assert data["body_id"] == "cli-test" and data["active_actions"] == []
+        with pytest.raises(SystemExit):
+            dispatch_daemon_argv([*args, "ambiguous-action-id"])
+    finally:
+        daemon.stop()
+
+
 def test_daemon_status_fast_path_returns_json(
     tmp_path: Path,
     capsys,

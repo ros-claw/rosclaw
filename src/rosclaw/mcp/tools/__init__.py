@@ -496,11 +496,16 @@ async def request_guarded_action(
 
 
 @_tool
-async def get_action_status(action_id: str) -> dict[str, Any]:
-    """Read daemon queue state and any terminal ExecutionReceipt.
+async def get_action_status(
+    action_id: str | None = None, active_for_body: str | None = None
+) -> dict[str, Any]:
+    """Use action_id for status and any terminal ExecutionReceipt.
 
+    If the ID was lost, pass only active_for_body with the exact body ID to find
+    this Unix user's queued and running actions. An empty or truncated list
+    cannot rule out prior dispatch. Never resubmit. Reads do not renew leases.
     FINISHED or CANCELLED ends polling. Use receipt.final_state for the outcome, including failures."""
-    return await _client().get_action_status(action_id)
+    return await _client().get_action_status(action_id, active_for_body=active_for_body)
 
 
 @_tool

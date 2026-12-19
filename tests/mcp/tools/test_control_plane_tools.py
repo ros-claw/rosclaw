@@ -68,6 +68,10 @@ class _FakeDaemon:
     def get_action_status(self, action_id: str) -> dict[str, Any]:
         return {"action_id": action_id, "state": "FINISHED", "receipt": None}
 
+    def list_active_actions(self, body_id: str) -> dict[str, Any]:
+        assert body_id == "rh56-test"
+        return {"active_actions": [{"action_id": "pending"}], "truncated": False}
+
     def get_operator_proposal(self, request_id: str) -> dict[str, Any]:
         return {
             "proposal": {"request_id": request_id, "state": "CREATED"},
@@ -156,6 +160,23 @@ async def test_action_defaults_to_shadow_when_mode_is_omitted(
     assert _daemon_client.closed_sessions == [
         ("action-tool-default-mode", "action_finished")
     ]
+
+
+async def test_active_handoff_uses_explicit_body_without_mutation(_daemon_client) -> None:
+    data = _payload(await get_action_status(active_for_body="rh56-test"))
+    assert data["active_actions"] == [{"action_id": "pending"}]
+    assert data["usable_for_real_execution"] is False
+    assert data["execution_mode"] == "NONE"
+    assert _daemon_client.action is None and not _daemon_client.created_sessions
+
+
+@pytest.mark.parametrize(
+    "params",
+    [{}, {"active_for_body": " "}, {"action_id": "id", "active_for_body": "rh56-test"}],
+)
+async def test_active_handoff_needs_exactly_one_selector(params) -> None:
+    envelope = json.loads(await get_action_status(**params))
+    assert not envelope["ok"] and envelope["error"]["code"] == "INVALID_ARGUMENT"
 
 
 async def test_action_status_and_cancel_are_bounded_daemon_calls() -> None:

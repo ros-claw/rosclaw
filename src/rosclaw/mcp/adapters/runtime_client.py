@@ -1527,9 +1527,22 @@ class RuntimeClient:
             action_kwargs["deadline_at"] = parsed_deadline
         return ActionEnvelope(**action_kwargs), mode
 
-    async def get_action_status(self, action_id: str) -> dict[str, Any]:
-        """Read daemon queue state and any terminal ExecutionReceipt."""
-
+    async def get_action_status(
+        self, action_id: str | None = None, *, active_for_body: str | None = None
+    ) -> dict[str, Any]:
+        """Read an owned action or discover active IDs after a context handoff."""
+        if (action_id is None) == (active_for_body is None):
+            raise MCPError("INVALID_ARGUMENT", "Supply exactly one of action_id or active_for_body.")
+        if action_id is None:
+            if not active_for_body or not active_for_body.strip():
+                raise MCPError("INVALID_ARGUMENT", "An exact body ID is required.")
+            try:
+                active = await asyncio.to_thread(
+                    self._daemon_client.list_active_actions, active_for_body
+                )
+            except Exception as exc:  # noqa: BLE001
+                self._raise_daemon_error("get_action_status", exc)
+            return {**active, "execution_mode": "NONE", "usable_for_real_execution": False}
         try:
             result = await asyncio.to_thread(
                 self._daemon_client.get_action_status,

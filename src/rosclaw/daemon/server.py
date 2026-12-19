@@ -48,6 +48,7 @@ _ALLOWED_METHODS = frozenset(
         "daemon.identity",
         "action.request",
         "action.reconcile",
+        "action.active",
         "action.status",
         "action.receipt",
         "action.cancel",
@@ -484,6 +485,10 @@ class RosclawDaemon:
         if method == "action.reconcile":
             action = _required_action(params)
             return self.service.get_action_status(action.action_id, peer, expected=action), False
+        if method == "action.active":
+            if set(params) != {"body_id"}:
+                raise ControlPlaneError("INVALID_ARGUMENT", "Only body_id is accepted")
+            return self.service.list_active_actions(_required_id(params, "body_id"), peer), False
         if method == "action.status":
             return (
                 self.service.get_action_status(

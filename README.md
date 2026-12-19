@@ -484,6 +484,15 @@ MCP-aware agent:
 > exact REAL request with operator confirmation. Use the daemon's action ID
 > to check status, cancel eligible work, and read its receipt.
 
+**Resuming after a context reset.** If the action ID is missing, call
+`get_action_status` with `{"active_for_body":"lab-limo"}` or run
+`rosclaw daemon action-status --active-for-body lab-limo --json`. Replace
+`lab-limo` with your body ID. The daemon returns up to eight queued or running
+actions for the same Unix user. Check the daemon instance, capability, intent
+digest and deadline. Use the original ID to read the receipt. An empty or
+truncated list cannot rule out earlier dispatch. Never resend to check.
+The original supervisor still owns the lease and disconnect policy.
+
 If you are doing the setup yourself, the core install command is:
 
 ```bash
