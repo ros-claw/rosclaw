@@ -161,10 +161,9 @@ def test_compile_t1_world_and_audit(fixture_backend, tmp_path) -> None:
 
 def test_compile_with_robot_attach(fixture_backend, tmp_path) -> None:
     pytest.importorskip("mujoco")
-    from rosclaw.runtime.eurdf_loader import _default_zoo_path
+    from rosclaw.sim.resolve import simulation_zoo_path
 
-    if not (_default_zoo_path() / "ur5e" / "robot.mjcf.xml").exists():
-        pytest.skip("e-urdf-zoo ur5e not available")
+    assert (simulation_zoo_path() / "ur5e" / "robot.mjcf.xml").is_file()
 
     from rosclaw.sim.backends.mujoco.backend import MujocoBackend
 
@@ -196,10 +195,9 @@ def test_grasp_without_gripper_rejected(fixture_backend, tmp_path) -> None:
         }
     )
     backend = MujocoBackend(tmp_path)
-    from rosclaw.runtime.eurdf_loader import _default_zoo_path
+    from rosclaw.sim.resolve import simulation_zoo_path
 
-    if not (_default_zoo_path() / "ur5e" / "robot.mjcf.xml").exists():
-        pytest.skip("e-urdf-zoo ur5e not available")
+    assert (simulation_zoo_path() / "ur5e" / "robot.mjcf.xml").is_file()
     with pytest.raises(ValueError, match="CAPABILITY_UNAVAILABLE"):
         compile_world(backend, spec, name="t1_grasp")
 

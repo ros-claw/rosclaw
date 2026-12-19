@@ -37,10 +37,9 @@ def test_load_idempotent_same_content(tiny_task_root) -> None:
 
 def test_load_ur5e_zoo_integration(tmp_path) -> None:
     pytest.importorskip("mujoco")
-    from rosclaw.runtime.eurdf_loader import _default_zoo_path
+    from rosclaw.sim.resolve import simulation_zoo_path
 
-    if not (_default_zoo_path() / "ur5e" / "robot.mjcf.xml").exists():
-        pytest.skip("e-urdf-zoo ur5e not available")
+    assert (simulation_zoo_path() / "ur5e" / "robot.mjcf.xml").is_file()
 
     backend = MujocoBackend(tmp_path)
     ref = backend.load_model("ur5e")

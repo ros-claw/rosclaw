@@ -6,10 +6,9 @@ from __future__ import annotations
 def test_export_mjz_roundtrip(tmp_path) -> None:
     pytest = __import__("pytest")
     pytest.importorskip("mujoco")
-    from rosclaw.runtime.eurdf_loader import _default_zoo_path
+    from rosclaw.sim.resolve import simulation_zoo_path
 
-    if not (_default_zoo_path() / "ur5e" / "robot.mjcf.xml").exists():
-        pytest.skip("e-urdf-zoo ur5e not available")
+    assert (simulation_zoo_path() / "ur5e" / "robot.mjcf.xml").is_file()
 
     import mujoco
 
