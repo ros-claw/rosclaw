@@ -234,7 +234,7 @@ class DaemonControlPlane:
             max_workers=max(1, max_workers),
             thread_name_prefix="rosclawd-action",
         )
-        self._queue_slots = threading.BoundedSemaphore(queue_capacity)
+        self._queue_capacity = queue_capacity
         self._max_retained_actions = max(
             queue_capacity,
             max(1, max_retained_actions),
@@ -1784,55 +1784,56 @@ class DaemonControlPlane:
                         "operator must review and acknowledge recovery before new REAL work."
                     ),
                 )
-            if not self._queue_slots.acquire(blocking=False):
+            # Count only work owned by the scheduler. The worker may
+            # still be mirroring a receipt after the terminal state is visible.
+            if (
+                len(self._jobs) >= self._queue_capacity
+                and sum(job.state in {"QUEUED", "RUNNING"} for job in self._jobs.values())
+                >= self._queue_capacity
+            ):
                 raise ControlPlaneError("ACTION_QUEUE_FULL", "rosclawd action queue is full")
-            try:
-                self._evict_terminal_jobs_locked()
-                if len(self._jobs) >= self._max_retained_actions:
-                    raise ControlPlaneError(
-                        "ACTION_HISTORY_FULL",
-                        (
-                            "rosclawd retained-action capacity is full. Configure a durable "
-                            "ledger or archive evidence under operator control."
-                        ),
-                    )
-                now = utc_now()
-                job = _ActionJob(
-                    action=action,
-                    peer=peer,
-                    intent_hash=intent_hash,
-                    admission_id=admission_id,
-                    last_lease_renewed_at=now,
-                    lease_expires_at=now + timedelta(milliseconds=action.lease_ttl_ms),
-                    lease_expires_monotonic=time.monotonic() + action.lease_ttl_ms / 1000.0,
+            self._evict_terminal_jobs_locked()
+            if len(self._jobs) >= self._max_retained_actions:
+                raise ControlPlaneError(
+                    "ACTION_HISTORY_FULL",
+                    (
+                        "rosclawd retained-action capacity is full. Configure a durable "
+                        "ledger or archive evidence under operator control."
+                    ),
                 )
-                # One commit binds the initial lease to its action before scheduling.
-                # Only subsequent renewals require separate lease events.
-                ticket = job.to_dict(admission_id=admission_id)
-                if self.ledger is not None:
-                    try:
-                        self.ledger.append(
-                            "ACTION_SUBMITTED",
-                            entity_kind="ACTION",
-                            entity_id=action.action_id,
-                            payload={
-                                "action": action.to_dict(),
-                                "peer": peer.to_dict(),
-                                "submitted_at": _iso(job.submitted_at),
-                                "action_lease": ticket["action_lease"],
-                            },
-                        )
-                    except Exception as exc:  # noqa: BLE001
-                        self._mark_ledger_failure_locked(exc)
-                        raise ControlPlaneError(
-                            "LEDGER_UNAVAILABLE",
-                            "rosclawd could not durably record the action submission",
-                        ) from exc
-                self._jobs[action.action_id] = job
-            except Exception:
-                self._jobs.pop(action.action_id, None)
-                self._queue_slots.release()
-                raise
+            now = utc_now()
+            job = _ActionJob(
+                action=action,
+                peer=peer,
+                intent_hash=intent_hash,
+                admission_id=admission_id,
+                last_lease_renewed_at=now,
+                lease_expires_at=now + timedelta(milliseconds=action.lease_ttl_ms),
+                lease_expires_monotonic=time.monotonic() + action.lease_ttl_ms / 1000.0,
+            )
+            # One commit binds the initial lease to its action before scheduling.
+            # Only subsequent renewals require separate lease events.
+            ticket = job.to_dict(admission_id=admission_id)
+            if self.ledger is not None:
+                try:
+                    self.ledger.append(
+                        "ACTION_SUBMITTED",
+                        entity_kind="ACTION",
+                        entity_id=action.action_id,
+                        payload={
+                            "action": action.to_dict(),
+                            "peer": peer.to_dict(),
+                            "submitted_at": _iso(job.submitted_at),
+                            "action_lease": ticket["action_lease"],
+                        },
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    self._mark_ledger_failure_locked(exc)
+                    raise ControlPlaneError(
+                        "LEDGER_UNAVAILABLE",
+                        "rosclawd could not durably record the action submission",
+                    ) from exc
+            self._jobs[action.action_id] = job
             try:
                 job.future = self._executor.submit(self._run_action, job)
             except Exception:  # noqa: BLE001
@@ -1853,9 +1854,7 @@ class DaemonControlPlane:
                     self._persist_terminal_job(job)
                 except Exception as exc:  # noqa: BLE001
                     self._mark_ledger_failure_locked(exc)
-                self._queue_slots.release()
                 return job.to_dict(admission_id=admission_id)
-            job.future.add_done_callback(lambda _future: self._queue_slots.release())
             return ticket
 
     def list_active_actions(self, body_id: str, peer: PeerCredentials) -> dict[str, Any]:

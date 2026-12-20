@@ -2211,6 +2211,52 @@ def test_real_action_history_fails_closed_instead_of_reusing_action_ids(
         daemon.stop()
 
 
+def test_terminal_action_frees_capacity_before_slow_receipt_mirror(tmp_path, monkeypatch):
+    runtime = _runtime()
+    peer = PeerCredentials(pid=101, uid=os.geteuid(), gid=os.getegid())
+    first = _shadow_action(action_id="slow-mirror")
+    second = _shadow_action(action_id="next-in-line")
+    resume, publishing = threading.Event(), threading.Event()
+    original = runtime.action_gateway.publish_receipt
+
+    def slow(pending, receipt):
+        if receipt.action_id == first.action_id:
+            publishing.set()
+            assert resume.wait(5)
+        original(pending, receipt)
+
+    monkeypatch.setattr(runtime.action_gateway, "publish_receipt", slow)
+    with DaemonLedger(tmp_path / "state" / "ledger") as ledger:
+        service = DaemonControlPlane(
+            runtime=runtime,
+            ledger=ledger,
+            max_workers=1,
+            max_queued_actions=1,
+            max_retained_actions=1,
+        )
+        service.start()
+        try:
+            service.request_action(first, peer)
+            assert publishing.wait(2)
+            terminal = service.get_action_status(first.action_id, peer)
+            assert terminal["state"] == "FINISHED"
+            assert service.request_action(second, peer)["state"] == "QUEUED"
+            assert service.request_action(first, peer) == terminal
+            with pytest.raises(ControlPlaneError) as error:
+                service.request_action(_shadow_action(action_id="overflow"), peer)
+            assert error.value.code == "ACTION_QUEUE_FULL"
+            assert service.cancel_action(second.action_id, peer)["cancelled"]
+            third = _shadow_action(action_id="replacement")
+            assert service.request_action(third, peer)["state"] == "QUEUED"
+            resume.set()
+            service._jobs[third.action_id].future.result(timeout=3)
+            assert service.get_action_status(third.action_id, peer)["state"] == "FINISHED"
+            assert service.request_action(first, peer) == terminal
+        finally:
+            resume.set()
+            service.close()
+
+
 def test_durable_history_allows_memory_eviction_without_action_id_replay(
     tmp_path: Path,
 ) -> None:
