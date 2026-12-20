@@ -254,6 +254,41 @@ def signed_proposal_decision(
     return receipt
 
 
+def checked_acceptance(
+    proposal: dict[str, Any],
+    identity: dict[str, Any],
+    action: ActionEnvelope,
+    *,
+    request_id: str,
+    intent_hash: str,
+    generation: str | None,
+    principal: str,
+) -> DecisionReceiptV1:
+    """Only history under the same daemon key may outlive a generation."""
+    receipt = signed_proposal_decision(
+        proposal, proposal["decision_receipt"], "ACCEPT", principal, identity["public_key_pem"]
+    )
+    if not (
+        generation
+        and proposal["request_id"] == request_id
+        and proposal["action_id"] == action.action_id
+        and proposal["body_id"] == action.body_id
+        and proposal["body_snapshot_hash"] == action.body_snapshot_hash
+        and proposal["deadline_at"] == action.to_dict()["deadline_at"]
+        and receipt.canonical_args_hash == intent_hash
+        and receipt.daemon_instance_id == generation
+        and receipt.capability_id == action.capability_id
+        and receipt.execution_mode == action.execution_mode.value
+        and receipt.daemon_key_id == identity["daemon_key_id"]
+        and (
+            proposal["state"] == "TERMINAL"
+            or (proposal["state"] == "SUBMITTED" and generation == identity["daemon_instance_id"])
+        )
+    ):
+        raise ValueError("Unrelated operator acceptance")
+    return receipt
+
+
 def _iso(value: datetime | None) -> str | None:
     if value is None:
         return None

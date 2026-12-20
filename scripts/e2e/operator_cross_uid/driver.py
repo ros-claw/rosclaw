@@ -135,8 +135,8 @@ def cmd_register_operator(digest: str) -> int:
     )
 
 
-def cmd_review_shadow_fixture(case: str) -> int:
-    """Drive only the two hard-coded, non-actuating PTY fixtures in this isolated test."""
+def cmd_review_shadow_fixture(case: str, suffix: str = "") -> int:
+    """Drive only the hard-coded, non-actuating PTY fixtures in this isolated test."""
     import pty
     import select
     import time
@@ -144,12 +144,13 @@ def cmd_review_shadow_fixture(case: str) -> int:
     from rosclaw.daemon.client import DaemonClient, DaemonRequestError
 
     assert case in {"accept", "decline"} and os.geteuid() == 2003
+    assert suffix in {"", "-sdk"}
     client = DaemonClient(socket_path=_daemon_socket(), expected_daemon_uid=2001)
     proposal_id = (ROOT / "shared" / "fixture-id").read_text()
     snapshot = client.get_operator_challenge(proposal_id)
     pending = snapshot["action"]
     assert pending["execution_mode"] == "SHADOW" and pending["capability_id"] == "e2e.shadow.ping"
-    assert pending["action_id"] == f"act-e2e-shadow-{case}" and pending["arguments"] == {
+    assert pending["action_id"] == f"act-e2e-shadow{suffix}-{case}" and pending["arguments"] == {
         "probe": True
     }
     try:
@@ -461,7 +462,45 @@ def cmd_probe_operator_key() -> int:
     return 1
 
 
+def cmd_guarded_shadow_fixture(case: str) -> int:
+    from rosclaw.daemon.client import DaemonClient, DaemonRequestError
+
+    assert case in {"accept", "decline"} and os.geteuid() == 2002
+    client = DaemonClient(socket_path=_daemon_socket(), expected_daemon_uid=2001)
+    status = client.get_runtime_status()
+    assert client.security_check(status)["boundary_ready"] is True
+    assert status["supervision_state"] == "DISARMED"
+    action = _e2e_action("-sdk-" + case)
+    shared = ROOT / "shared"
+
+    def notify(action_id: str, request_id: str) -> None:
+        assert action_id == action.action_id
+        marker = shared / "sdk-pending"
+        marker.write_text(request_id)
+        marker.replace(shared / "fixture-id")
+
+    try:
+        result = client.request_guarded_action(
+            action, expected_daemon_instance_id=status["daemon_instance_id"], on_pending=notify
+        )
+    except DaemonRequestError as exc:
+        assert case == "decline" and exc.code == "PROPOSAL_DECLINED", exc.code
+    else:
+        assert case == "accept" and result["action_id"] == action.action_id
+        assert (
+            result["final_state"] == "COMPLETED"
+            and result["receipt"]["evidence_domain"] == "SHADOW"
+        )
+        assert result["receipt"]["simulation_result"]["actuated"] is False
+    assert client.get_session(action.session_id)["session"]["state"] == "CLOSED"
+    status = client.get_runtime_status()
+    assert status["hardware_actions_executed"] == 0 and status["supervision_state"] == "DISARMED"
+    assert status["permits"]["consumed_actions"] == status["permits"]["registered"]
+    return 0
+
+
 COMMANDS = {
+    "guarded_shadow_fixture": cmd_guarded_shadow_fixture,
     "daemon": cmd_daemon,
     "enroll": cmd_enroll,
     "review_shadow_fixture": cmd_review_shadow_fixture,

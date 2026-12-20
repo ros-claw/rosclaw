@@ -36,6 +36,8 @@ from rosclaw.daemon.client import STOP_WARNING
 from rosclaw.daemon.protocol import CAPABILITY_STATUS_FILTERS
 from rosclaw.firstboot.workspace import get_rosclaw_home
 from rosclaw.interaction import ActionDisplay, InteractionClient, InteractionCoordinator
+from rosclaw.interaction.results import redact_for_audit as _redact_for_audit
+from rosclaw.interaction.results import safe_arguments
 from rosclaw.kernel.contracts import EvidenceLevel
 from rosclaw.mcp._offload import offload
 from rosclaw.mcp.adapters.runtime_client import RuntimeClient, validate_response_wait
@@ -86,57 +88,6 @@ def _client() -> RuntimeClient:
     if client is None:
         raise MCPError("CLIENT_NOT_INITIALIZED", "RuntimeClient has not been set for MCP tools.")
     return client
-
-
-def _redact_for_audit(arguments: dict[str, Any]) -> dict[str, Any]:
-    """Return a recursively redacted copy of arguments safe for audit logs."""
-
-    sensitive = {
-        "approval_id",
-        "api_key",
-        "apikey",
-        "auth",
-        "authorization",
-        "credential",
-        "credentials",
-        "key",
-        "password",
-        "permit",
-        "permit_id",
-        "private_key",
-        "secret",
-        "token",
-    }
-    sensitive_suffixes = (
-        "_api_key",
-        "_apikey",
-        "_credential",
-        "_password",
-        "_permit",
-        "_private_key",
-        "_secret",
-        "_token",
-    )
-
-    def redact(value: Any, *, depth: int = 0) -> Any:
-        if depth >= 12:
-            return "<REDACTED_DEPTH_LIMIT>"
-        if isinstance(value, dict):
-            redacted: dict[Any, Any] = {}
-            for key, item in value.items():
-                normalized = key.lower().replace("-", "_") if isinstance(key, str) else ""
-                if normalized in sensitive or normalized.endswith(sensitive_suffixes):
-                    redacted[key] = "<REDACTED>"
-                else:
-                    redacted[key] = redact(item, depth=depth + 1)
-            return redacted
-        if isinstance(value, list):
-            return [redact(item, depth=depth + 1) for item in value]
-        if isinstance(value, tuple):
-            return tuple(redact(item, depth=depth + 1) for item in value)
-        return value
-
-    return redact(arguments)
 
 
 def _audit(
@@ -631,7 +582,7 @@ async def request_guarded_action(
     required_evidence="PHYSICALLY_OBSERVED". Never supply credentials as capability arguments."""
 
     validate_response_wait(wait_timeout_sec)
-    if _redact_for_audit(arguments) != arguments:
+    if not safe_arguments(arguments):
         raise MCPError("INVALID_PROPOSAL_DISPLAY", "Use bounded, non-secret capability arguments.")
     display = ActionDisplay(
         title=title,

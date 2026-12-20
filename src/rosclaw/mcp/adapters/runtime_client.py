@@ -1418,42 +1418,22 @@ class RuntimeClient:
         generation: str | None,
         principal: str,
     ) -> None:
-        from rosclaw.operator.protocol import signed_proposal_decision
+        from rosclaw.operator.protocol import checked_acceptance
 
         client = self._daemon_client
         try:
             response = await asyncio.to_thread(client.get_operator_proposal, proposal_id)
-            proposal = response["proposal"]
             identity = await asyncio.to_thread(client.daemon_identity)
-            receipt = signed_proposal_decision(
-                proposal,
-                proposal["decision_receipt"],
-                "ACCEPT",
-                principal,
-                identity["public_key_pem"],
-            )
-            # A different generation may only attest to a terminal record
-            # under the same daemon key. Never resume its lease.
-            if (
-                generation
-                and proposal["request_id"] == proposal_id
-                and proposal["action_id"] == action.action_id
-                and proposal["body_id"] == action.body_id
-                and proposal["body_snapshot_hash"] == action.body_snapshot_hash
-                and proposal["deadline_at"] == action.to_dict()["deadline_at"]
-                and receipt.canonical_args_hash == intent_hash
-                and receipt.daemon_instance_id == generation
-                and receipt.capability_id == action.capability_id
-                and receipt.execution_mode == action.execution_mode.value == "REAL"
-                and receipt.daemon_key_id == identity["daemon_key_id"]
-                and (
-                    proposal["state"] == "TERMINAL"
-                    or (
-                        proposal["state"] == "SUBMITTED"
-                        and generation == identity["daemon_instance_id"]
-                    )
+            if action.execution_mode.value == "REAL":
+                checked_acceptance(
+                    response["proposal"],
+                    identity,
+                    action,
+                    request_id=proposal_id,
+                    intent_hash=intent_hash,
+                    generation=generation,
+                    principal=principal,
                 )
-            ):
                 return
         except (
             DaemonClientError,

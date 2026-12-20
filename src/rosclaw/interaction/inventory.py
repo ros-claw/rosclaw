@@ -13,6 +13,8 @@ from rosclaw.kernel.contracts import ActionEnvelope, PackContractError, pack_act
 class ActionInventory:
     body: dict[str, Any]
     capabilities: dict[str, Any]
+    daemon_instance_id: str = ""
+    observation_state: str = ""
 
     @classmethod
     def select(
@@ -55,7 +57,40 @@ class ActionInventory:
             raise PackContractError("ROBOT_PACK_BODY_SNAPSHOT_MISMATCH", "Body snapshot is stale")
         if not isinstance(capabilities := inventory.get("capabilities"), dict):
             raise PackContractError("ROBOT_PACK_CONTRACT_INVALID", "Missing capability inventory")
-        return cls(body, capabilities)
+        observation = inventory.get("observation")
+        return cls(
+            body,
+            capabilities,
+            inventory.get("daemon_instance_id", ""),
+            observation.get("state", "") if isinstance(observation, dict) else "",
+        )
+
+    def require_ready(self, capability: str) -> None:
+        """Read-only acquisition may be the first observation of a dedicated sensor."""
+        descriptor = self.capabilities.get(capability)
+        if isinstance(descriptor, dict) and descriptor.get("status") == "enabled":
+            kind = descriptor.get("safety_class")
+            readiness = descriptor.get("readiness")
+            if isinstance(readiness, dict):
+                if (
+                    self.observation_state == "live"
+                    and readiness.get("status") == "ready"
+                    and kind in ("read_only", "actuation", "guarded_motion")
+                ):
+                    return
+                if (
+                    kind == "read_only"
+                    and readiness.get("status") == "unknown"
+                    and (
+                        self.observation_state == "live"
+                        or (
+                            self.observation_state == "unavailable"
+                            and readiness.get("reason") == "SENSE_NOT_CONFIGURED"
+                        )
+                    )
+                ):
+                    return
+        raise PackContractError("CAPABILITY_NOT_READY", "Check current capability readiness")
 
     def check_executor(self, capability: str, mode: str) -> None:
         modes = self.capabilities[capability].get("registered_modes")

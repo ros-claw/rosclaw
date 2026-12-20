@@ -198,6 +198,41 @@ def main() -> int:
             if case == "accept":
                 r = as_user("rca", "await_action", extra_groups=[CONTROL_GROUP], env=env)
                 record("reviewed_shadow_terminal", r.returncode == 0 and "TERMINAL_OK" in r.stdout)
+        for case in ("decline", "accept"):
+            marker = ROOT / "shared" / "fixture-id"
+            marker.unlink(missing_ok=True)
+            agent = as_user(
+                "rca",
+                "guarded_shadow_fixture",
+                case,
+                extra_groups=[CONTROL_GROUP],
+                env=env,
+                background=True,
+            )
+            ok = False
+            try:
+                deadline = time.monotonic() + 12
+                while not marker.exists() and agent.poll() is None and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                if marker.exists():
+                    review = as_user(
+                        "rco",
+                        "review_shadow_fixture",
+                        case,
+                        "-sdk",
+                        extra_groups=[CONTROL_GROUP],
+                        env=env,
+                    )
+                    ok = (
+                        review.returncode == 0
+                        and "REVIEW_SHADOW_OK" in review.stdout
+                        and agent.wait(timeout=15) == 0
+                    )
+            finally:
+                if agent.poll() is None:
+                    agent.terminate()
+                    agent.wait(timeout=5)
+            record("foreground_review_" + case, ok)
         # 10. 内部方法经 IPC 直调 → METHOD_NOT_ALLOWED；arm 非管理员 → 拒。
         r = as_user("rca", "probe_internal_methods", extra_groups=[CONTROL_GROUP], env=env)
         record("internal_arm_permit_not_ipc", "INTERNAL_OK" in r.stdout,

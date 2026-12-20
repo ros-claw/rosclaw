@@ -150,6 +150,23 @@ time counts toward the absolute deadline. Neither early approval nor
 renewal increases the execution budget. The original envelope remains
 available for receipt verification.
 
+The synchronous SDK entry is `DaemonClient.request_guarded_action`. Pass
+the generation from `get_capability_inventory()` and an unapproved envelope.
+The optional `on_pending(action_id, request_id)` notification must return
+promptly. Its return value cannot approve anything. An independent
+operator uses the same terminal review command as for MCP. The foreground
+caller verifies the signed decision, waits while renewing the owned lease
+and checks the terminal ticket against the original action. Use a
+dedicated client and a fresh Session ID per invocation.
+
+REAL work requires a pinned daemon UID, privilege separation, a healthy
+watchdog, reviewed arming and the configured Pack. Actuation requires
+live capability readiness. A dedicated read-only camera may acquire the
+first observation without a running Sense collector. A stale or synthetic
+sample cannot stand in for live readiness. If the call returns
+`OPERATOR_DECISION_UNKNOWN`, look up the IDs from the error details before
+continuing. No local callback, retry or cached decision can create a permit.
+
 If the creation response is lost or inconsistent, the client sends one
 `operator.proposal.reconcile` query. The daemon compares the authenticated
 requester, envelope, display, client reference and approval window. Only

@@ -9,6 +9,7 @@ import stat
 import threading
 import time
 import uuid
+from collections.abc import Callable
 from copy import deepcopy
 from pathlib import Path
 from typing import Any
@@ -450,6 +451,27 @@ class DaemonClient:
     def get_runtime_status(self) -> dict[str, Any]:
         return self.call("runtime.status")
 
+    def security_check(self, status: dict[str, Any]) -> dict[str, Any]:
+        from rosclaw.daemon.boundary import security_check
+
+        return security_check(self, status)
+
+    def request_guarded_action(
+        self,
+        action: ActionEnvelope,
+        *,
+        expected_daemon_instance_id: str,
+        on_pending: Callable[[str, str], None] | None = None,
+    ) -> dict[str, Any]:
+        """Await an independent decision and the exact terminal ticket in the foreground.
+
+        The callback receives public action and proposal IDs. It cannot grant
+        consent. A process exit stops renewal. Use a dedicated client per run.
+        """
+        from rosclaw.interaction.guarded import request_guarded_action
+
+        return request_guarded_action(self, action, expected_daemon_instance_id, on_pending)
+
     def request_action(self, action: ActionEnvelope | dict[str, Any]) -> dict[str, Any]:
         # Resolve the UUID and absolute deadline once, including for CLI JSON.
         # A caller can mutate nested arguments while the socket is blocked.
@@ -553,7 +575,9 @@ class DaemonClient:
                     interval_sec,
                 )
 
-    def track_action_lease(self, action_id: str) -> dict[str, Any]:
+    def track_action_lease(
+        self, action_id: str, *, expected: ActionEnvelope | None = None
+    ) -> dict[str, Any]:
         """Adopt renewal responsibility for an action submitted by a trusted broker.
 
         The status read is owner-checked by rosclawd before its lease metadata is remembered,
@@ -561,6 +585,8 @@ class DaemonClient:
         """
 
         status = self.get_action_status(action_id)
+        if expected is not None:
+            check_action_ticket(status, expected)
         self._remember_action_lease(status)
         return status
 

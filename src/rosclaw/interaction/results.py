@@ -125,3 +125,72 @@ def deferred_result(record: dict[str, Any], action_id: str) -> dict[str, Any]:
             }
     # Invalidation can follow a submission failure after admission. Never infer no motion.
     return {**result, **unknown_outcome(action_id)}
+
+
+def redact_for_audit(arguments: dict[str, Any], *, reject: bool = False) -> dict[str, Any]:
+    """Return a recursively redacted copy of arguments safe for audit logs."""
+
+    sensitive = {
+        "approval_id",
+        "principal_id",
+        "challenge_nonce",
+        "decision_receipt",
+        "api_key",
+        "apikey",
+        "auth",
+        "authorization",
+        "credential",
+        "credentials",
+        "key",
+        "password",
+        "permit",
+        "permit_id",
+        "private_key",
+        "secret",
+        "token",
+    }
+    sensitive_suffixes = (
+        "_api_key",
+        "_apikey",
+        "_credential",
+        "_password",
+        "_permit",
+        "_permit_id",
+        "_approval_id",
+        "_private_key",
+        "_secret",
+        "_token",
+    )
+
+    def redact(value: Any, *, depth: int = 0) -> Any:
+        if depth >= 12:
+            if reject:
+                raise ValueError("Argument nesting too deep")
+            return "<REDACTED_DEPTH_LIMIT>"
+        if isinstance(value, dict):
+            redacted: dict[Any, Any] = {}
+            for key, item in value.items():
+                normalized = key.lower().replace("-", "_") if isinstance(key, str) else ""
+                if normalized in sensitive or normalized.endswith(sensitive_suffixes):
+                    if reject:
+                        raise ValueError("Private input field")
+                    redacted[key] = "<REDACTED>"
+                else:
+                    redacted[key] = redact(item, depth=depth + 1)
+            return redacted
+        if isinstance(value, list):
+            return [redact(item, depth=depth + 1) for item in value]
+        if isinstance(value, tuple):
+            return tuple(redact(item, depth=depth + 1) for item in value)
+        return value
+
+    return redact(arguments)
+
+
+def safe_arguments(arguments: dict[str, Any]) -> bool:
+    """Reject sensitive keys even if their values already look redacted."""
+    try:
+        redact_for_audit(arguments, reject=True)
+    except ValueError:
+        return False
+    return True
