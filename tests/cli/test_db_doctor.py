@@ -278,6 +278,59 @@ def test_db_commands_do_not_boot_the_robot_cli(tmp_path, monkeypatch, capsys):
     assert "ROSCLAW_SEEKDB_URL" in capsys.readouterr().err
 
 
+def test_sql_diagnostics_report_driver_code_without_driver_payload(tmp_path, monkeypatch, capsys):
+    from unittest.mock import patch
+
+    import pymysql
+
+    from rosclaw.entrypoint import _dispatch
+    from rosclaw.memory.seekdb_client import SeekDBSQLStore
+
+    monkeypatch.setenv("ROSCLAW_HOME", str(tmp_path))
+    monkeypatch.setenv("ROSCLAW_SEEKDB_URL", "seekdb://writer:CANARY@db/history")
+    failure = pymysql.err.OperationalError(1045, "private CANARY")
+    with patch.object(SeekDBSQLStore, "_open_connection", side_effect=failure):
+        for action in (["status", "--json"], ["doctor", "--json"], ["provision"]):
+            assert _dispatch(["db", *action]) == 1
+            capture = capsys.readouterr()
+            report = capture.out + capture.err
+            assert "1045" in report and "CANARY" not in report
+
+
+def test_db_status_keeps_client_initialization_failure_private(tmp_path, monkeypatch, capsys):
+    from unittest.mock import patch
+
+    import pymysql
+
+    from rosclaw.entrypoint import _dispatch
+
+    monkeypatch.setenv("ROSCLAW_HOME", str(tmp_path))
+    failure = pymysql.err.OperationalError(1045, "private CANARY")
+    with patch("rosclaw.storage.cli._create_client", side_effect=failure):
+        for flags in ([], ["--json"]):
+            assert _dispatch(["db", "status", *flags]) == 1
+            capture = capsys.readouterr()
+            assert "1045" in capture.out + capture.err
+            assert "CANARY" not in capture.out + capture.err
+
+
+def test_db_rejects_invalid_url_without_disclosing_authority(tmp_path, monkeypatch, capsys):
+    from unittest.mock import patch
+
+    from rosclaw.entrypoint import _dispatch
+    from rosclaw.memory.seekdb_client import SeekDBSQLStore
+
+    monkeypatch.setenv("ROSCLAW_HOME", str(tmp_path))
+    with patch.object(SeekDBSQLStore, "_open_connection") as open_conn:
+        for dsn in ("seekdb://sender:CANARY@[db/test", "seekdb://sender@db:CANARY/history"):
+            monkeypatch.setenv("ROSCLAW_SEEKDB_URL", dsn)
+            for action in (["status", "--json"], ["doctor", "--json"], ["provision"]):
+                assert _dispatch(["db", *action]) in (1, 2)
+                capture = capsys.readouterr()
+                assert "CANARY" not in capture.out + capture.err
+        open_conn.assert_not_called()
+
+
 def test_fact_views_fail_closed_before_ddl(tmp_path, monkeypatch, capsys):
     from unittest.mock import patch
 

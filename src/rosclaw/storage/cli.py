@@ -19,7 +19,13 @@ from rosclaw.firstboot.workspace import resolve_home
 from rosclaw.practice.config import get_default_data_root
 from rosclaw.practice.storage.catalog import PracticeCatalog, reconcile_catalog_path
 from rosclaw.practice.storage.events import iter_recording_events, recording_lines
-from rosclaw.storage.factory import StoreFactory, _sanitize_url, resolve_store_config
+from rosclaw.storage.factory import (
+    StoreConfigurationError,
+    StoreFactory,
+    _sanitize_url,
+    resolve_store_config,
+    storage_error,
+)
 from rosclaw.storage.migrations import MigrationRunner
 from rosclaw.storage.outbox import OutboxStore
 
@@ -135,7 +141,7 @@ def _migration_status(client: Any, backend: str) -> dict[str, Any]:
             pending = runner.pending(connection, backend)
         return {"pending": len(pending), "versions": pending}
     except Exception as exc:  # noqa: BLE001
-        return {"pending": None, "error": str(exc)}
+        return {"pending": None, "error": storage_error(exc)}
 
 
 def _outbox_status(cfg: dict[str, Any]) -> dict[str, Any] | None:
@@ -265,15 +271,16 @@ def cmd_db_status(args: argparse.Namespace) -> int:
     try:
         client = _create_client(cfg)
     except Exception as exc:  # noqa: BLE001
+        reason = str(exc) if isinstance(exc, StoreConfigurationError) else storage_error(exc)
         if args.json:
             print(
                 json.dumps(
-                    {"backend": cfg["backend"], "connected": False, "error": str(exc)},
+                    {"backend": cfg["backend"], "connected": False, "error": reason},
                     indent=2,
                 )
             )
         else:
-            print(f"[rosclaw db status] Failed to create backend: {exc}", file=sys.stderr)
+            print(f"[rosclaw db status] Failed to create backend: {reason}", file=sys.stderr)
         return 1
 
     try:
@@ -293,7 +300,7 @@ def cmd_db_status(args: argparse.Namespace) -> int:
     finally:
         _close_client(client)
 
-    display_url = _sanitize_url(str(cfg.get("url") or cfg.get("path") or ""))
+    display_url = _sanitize_url(cfg["url"]) if cfg["url"] else str(cfg.get("path") or "")
     result: dict[str, Any] = {
         "backend": cfg["backend"],
         "url": display_url,
@@ -500,8 +507,8 @@ def _native_seekdb_checks(
         ready_ms = round((time.perf_counter() - t0) * 1000, 1)
         checks.append(("engine ready", f"catalog probe {ready_ms} ms", True))
     except Exception as exc:  # noqa: BLE001
-        checks.append(("engine ready", f"catalog probe failed: {exc}", False))
-        issues.append(f"SeekDB engine not ready: {exc}")
+        checks.append(("engine ready", f"catalog probe failed: {storage_error(exc)}", False))
+        issues.append(f"SeekDB engine not ready: {storage_error(exc)}")
         return
 
     # 2. Collections + 3. counts + 4. embedder model/dimension
@@ -514,7 +521,7 @@ def _native_seekdb_checks(
             counts[name] = client.count(name)
         except Exception as exc:  # noqa: BLE001
             counts[name] = -1
-            issues.append(f"count({name}) failed: {exc}")
+            issues.append(f"count({name}) failed: {storage_error(exc)}")
         try:
             info = client.embedding_info(name)
             dimensions[name] = info.get("dimension")
@@ -522,7 +529,7 @@ def _native_seekdb_checks(
         except Exception as exc:  # noqa: BLE001
             dimensions[name] = None
             models[name] = None
-            issues.append(f"embedding_info({name}) failed: {exc}")
+            issues.append(f"embedding_info({name}) failed: {storage_error(exc)}")
         # Versioned collections carry their profile in the name; the store's
         # global embedder label is stale for them (PR-SDB-2).
         parts = name.split("__")
@@ -612,8 +619,8 @@ def _native_seekdb_checks(
                     f"{sorted(set(collections) - set(after))}"
                 )
         except Exception as exc:  # noqa: BLE001
-            checks.append(("restart persistence", f"reopen failed: {exc}", False))
-            issues.append(f"Embedded engine reopen failed: {exc}")
+            checks.append(("restart persistence", f"reopen failed: {storage_error(exc)}", False))
+            issues.append(f"Embedded engine reopen failed: {storage_error(exc)}")
 
     # 5b. DSN/auth (server): successful connect + catalog listing already
     # proves auth; disclose the DSN with password redacted.
@@ -730,7 +737,7 @@ def cmd_db_doctor(args: argparse.Namespace) -> int:
         client = _create_client(cfg)
         ping = StoreFactory.ping(client)
     except Exception as exc:  # noqa: BLE001
-        ping["error"] = str(exc)
+        ping["error"] = storage_error(exc)
     finally:
         if client is None:
             issues.append(f"Cannot create storage client: {ping['error']}")
@@ -752,7 +759,7 @@ def cmd_db_doctor(args: argparse.Namespace) -> int:
             with client._connection as connection:
                 tables = _mysql_table_names(connection)
         except Exception as exc:  # noqa: BLE001
-            issues.append(f"MySQL table listing failed: {exc}")
+            issues.append(f"MySQL table listing failed: {storage_error(exc)}")
 
     if client is not None and backend in _NATIVE_SEEKDB_BACKENDS:
         _native_seekdb_checks(client, backend, args, checks, issues, result)
@@ -782,7 +789,7 @@ def cmd_db_doctor(args: argparse.Namespace) -> int:
                 if pending:
                     issues.append(f"Pending migrations: {pending}")
         except Exception as exc:  # noqa: BLE001
-            issues.append(f"Migration check failed: {exc}")
+            issues.append(f"Migration check failed: {storage_error(exc)}")
             checks.append(("migrations", "failed", False))
 
     checks.append(
@@ -1094,7 +1101,7 @@ def cmd_db_reconcile(args: argparse.Namespace) -> int:
         try:
             remote_client = _create_client(cfg)
         except Exception as exc:  # noqa: BLE001
-            print(f"[rosclaw db reconcile] Cannot create remote client: {exc}", file=sys.stderr)
+            print(f"[rosclaw db reconcile] Cannot create remote client: {storage_error(exc)}", file=sys.stderr)
             return 1
 
     try:
@@ -1228,7 +1235,7 @@ def cmd_data_lineage(args: argparse.Namespace, *, store: Any = None) -> int:
     try:
         client = store if store is not None else _create_client(_load_storage_config(args))
     except Exception as exc:  # noqa: BLE001
-        print(f"[rosclaw data lineage] Failed to create backend: {exc}", file=sys.stderr)
+        print(f"[rosclaw data lineage] Failed to create backend: {storage_error(exc)}", file=sys.stderr)
         return 1
     try:
         from rosclaw.storage.lineage import LineageRepository
@@ -1241,7 +1248,7 @@ def cmd_data_lineage(args: argparse.Namespace, *, store: Any = None) -> int:
             max_nodes=getattr(args, "max_nodes", 500),
         )
     except Exception as exc:  # noqa: BLE001
-        print(f"[rosclaw data lineage] trace failed: {exc}", file=sys.stderr)
+        print(f"[rosclaw data lineage] trace failed: {storage_error(exc)}", file=sys.stderr)
         return 1
     finally:
         if store is None:
@@ -1263,7 +1270,7 @@ def cmd_data_reconcile(args: argparse.Namespace) -> int:
     try:
         client = _create_client(cfg)
     except Exception as exc:  # noqa: BLE001
-        print(f"[rosclaw data reconcile] Failed to create backend: {exc}", file=sys.stderr)
+        print(f"[rosclaw data reconcile] Failed to create backend: {storage_error(exc)}", file=sys.stderr)
         return 1
 
     retrieval_store = None
@@ -1280,7 +1287,7 @@ def cmd_data_reconcile(args: argparse.Namespace) -> int:
 
             retrieval_store = SeekDBEmbeddedRetrievalStore(path=cfg["retrieval_path"])
         except Exception as exc:  # noqa: BLE001
-            print(f"[rosclaw data reconcile] retrieval store unavailable: {exc}", file=sys.stderr)
+            print(f"[rosclaw data reconcile] retrieval store unavailable: {storage_error(exc)}", file=sys.stderr)
 
     evolution_cache = None
     spool_path = getattr(args, "spool_path", None)
@@ -1289,7 +1296,7 @@ def cmd_data_reconcile(args: argparse.Namespace) -> int:
 
         evolution_cache = LocalStore(spool_path or str(cfg["home"] / "data" / "auto"))
     except Exception as exc:  # noqa: BLE001
-        print(f"[rosclaw data reconcile] evolution spool unavailable: {exc}", file=sys.stderr)
+        print(f"[rosclaw data reconcile] evolution spool unavailable: {storage_error(exc)}", file=sys.stderr)
 
     try:
         from rosclaw.storage.reconciler import DataReconciler
@@ -1305,7 +1312,7 @@ def cmd_data_reconcile(args: argparse.Namespace) -> int:
             dry_run=getattr(args, "dry_run", False),
         )
     except Exception as exc:  # noqa: BLE001
-        print(f"[rosclaw data reconcile] reconcile failed: {exc}", file=sys.stderr)
+        print(f"[rosclaw data reconcile] reconcile failed: {storage_error(exc)}", file=sys.stderr)
         return 1
     finally:
         _close_client(client)
@@ -1358,7 +1365,7 @@ def cmd_data_usage(args: argparse.Namespace) -> int:
     try:
         client = _create_client(cfg)
     except Exception as exc:  # noqa: BLE001
-        print(f"[rosclaw data usage] Failed to create backend: {exc}", file=sys.stderr)
+        print(f"[rosclaw data usage] Failed to create backend: {storage_error(exc)}", file=sys.stderr)
         return 1
     try:
         from rosclaw.knowledge.usage_ledger import KnowledgeUsageLedger
@@ -1367,7 +1374,7 @@ def cmd_data_usage(args: argparse.Namespace) -> int:
             getattr(args, "unit", None) or None
         )
     except Exception as exc:  # noqa: BLE001
-        print(f"[rosclaw data usage] aggregate failed: {exc}", file=sys.stderr)
+        print(f"[rosclaw data usage] aggregate failed: {storage_error(exc)}", file=sys.stderr)
         return 1
     finally:
         _close_client(client)
@@ -1442,20 +1449,26 @@ def add_data_subparser(subparsers: Any) -> Any:
 def cmd_db_provision(args: argparse.Namespace) -> int:
     """Explicit DDL, separate from ordinary application connections."""
     from rosclaw.memory.seekdb_client import SeekDBSQLStore
-    from rosclaw.storage.factory import StoreConfigurationError
 
     cfg = _load_storage_config(args)
     if cfg["backend"] != "mysql" or not cfg["url"]:
         raise StoreConfigurationError("db provision requires ROSCLAW_SEEKDB_URL for SeekDB SQL")
-    from urllib.parse import urlparse
-
-    if not urlparse(cfg["url"]).username:
-        raise StoreConfigurationError("Specify a SeekDB migration user in ROSCLAW_SEEKDB_URL")
-    store = SeekDBSQLStore(cfg["url"], initialize_schema=True)
+    try:
+        store = SeekDBSQLStore(cfg["url"], initialize_schema=True)
+    except ValueError:
+        raise StoreConfigurationError(
+            "Specify a SeekDB migration user, host and database in ROSCLAW_SEEKDB_URL"
+        ) from None
     try:
         store.connect()
         if args.with_index:
             store.open_retrieval(provision=True)
+    except Exception as exc:
+        print(
+            f"Provisioning failed ({storage_error(exc)}). Inspect partial DDL before retrying.",
+            file=sys.stderr,
+        )
+        return 1
     finally:
         store.disconnect()
     print(json.dumps({"provisioned": True, "index_database": args.with_index}))
@@ -1524,8 +1537,6 @@ def cmd_fact_outbox(args: argparse.Namespace) -> int:
 
 
 def dispatch_db_argv(argv: list[str]) -> int:
-    from rosclaw.storage.factory import StoreConfigurationError
-
     parser = argparse.ArgumentParser(prog="rosclaw")
     db = add_db_subparser(parser.add_subparsers())
     args = parser.parse_args(argv)

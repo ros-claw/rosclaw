@@ -29,6 +29,68 @@ class TestStorageFactoryUnification:
         url = "mysql://root:secret@127.0.0.1:2881/rosclaw"
         assert _sanitize_url(url) == "mysql://root:***@127.0.0.1:2881/rosclaw"
 
+    @pytest.mark.parametrize("url", [
+        "seekdb://sender:CANARY@[bad/robot",
+        "seekdb://sender:pw@db/robot?password=CANARY#CANARY",
+        "seekdb://sender:pw@db:CANARY/robot",
+        "seekdb://sender:pw/CANARY@db/robot",
+        "sender:CANARY@db",
+        "seekdb://sender:pa%23ss@host/robot#CANARY",
+    ])
+    def test_invalid_sql_destinations_do_not_echo_or_bind(self, tmp_path, url):
+        from rosclaw.storage.fact_delivery import bind_sql_destination, destination_binding
+
+        assert "CANARY" not in _sanitize_url(url)
+        for backend in ("mysql", "seekdb_server"):
+            with pytest.raises(ValueError) as exc:
+                StorageFactory.create_structured_store(backend=backend, url=url)
+            assert "CANARY" not in str(exc.value)
+        with pytest.raises(ValueError) as exc:
+            bind_sql_destination(tmp_path / "queue", url)
+        assert "CANARY" not in str(exc.value)
+        assert not destination_binding(tmp_path / "queue").exists()
+
+    @pytest.mark.parametrize("url", [
+        "seekdb://sender@/robot", "seekdb://sender@db:0/robot", "mysql://:pw@host/robot",
+        "mysql://sender@db//robot", "seekdb://sender@db:/robot", "seekdb://sender@db/robot/other",
+        "seekdb://sender%00name@db/robot", "seekdb://sender:a%2@db/robot",
+        "seekdb://sender@db/robot\n", "mysql://sender:pw@db/robot;other",
+        "seekdb://sender@[::1]else:2881/robot", "seekdb://sender@db%2fremote/robot",
+        "seekdb://sender@[::1]:0/robot", "seekdb://sender@db", "seekdb://sender@db/",
+    ])
+    def test_reject_ambiguous_sql_destination_before_binding(self, tmp_path, url):
+        from rosclaw.storage.fact_delivery import bind_sql_destination, destination_binding
+
+        for backend in ("mysql", "seekdb_server"):
+            with pytest.raises(ValueError):
+                StorageFactory.create_structured_store(backend=backend, url=url)
+        queue = tmp_path / "queue"
+        with pytest.raises(ValueError):
+            bind_sql_destination(queue, url)
+        assert not destination_binding(queue).exists()
+
+    def test_legacy_config_cannot_override_sql_explicitly_with_padded_url(self, tmp_path):
+        from rosclaw.storage.factory import resolve_store_config
+
+        with pytest.raises(ValueError, match="Legacy SQLite"):
+            resolve_store_config({}, tmp_path, backend="memory", url=" sqlite:///legacy.db")
+
+    def test_sql_and_retrieval_profile_share_one_identity(self, tmp_path):
+        import hashlib
+
+        from rosclaw.storage.fact_delivery import bind_sql_destination, destination_binding
+
+        url = "mysql+pymysql://user%40tenant:pa%3Ass%40%23%2B%3F@[::1]:2882/lab"
+        for backend in ("mysql", "seekdb_server"):
+            store = StorageFactory.create_structured_store(backend=backend, url=url)
+            assert (store._host, store._port, store._database) == ("::1", 2882, "lab")
+            assert (store._user, store._password) == ("user@tenant", "pa:ss@#+?")
+        queue = tmp_path / "queue"
+        assert bind_sql_destination(queue, url) == url
+        assert destination_binding(queue).read_text() == hashlib.sha256(b"::1\0" b"2882\0lab").hexdigest()
+        rotated = "seekdb://user%40tenant:next@[::1]:2882/lab"
+        assert bind_sql_destination(queue, rotated) == rotated
+
 
 class TestOutboxAndMigrationsTogether:
     def test_outbox_migrations_and_stats(self, tmp_path: Path) -> None:

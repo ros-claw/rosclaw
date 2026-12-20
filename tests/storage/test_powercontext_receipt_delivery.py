@@ -92,6 +92,26 @@ def test_forged_outbox_key_cannot_publish_a_different_locator(locator):
     request.assert_not_called()
 
 
+def test_fact_delivery_keeps_diagnostics_out_of_logs_and_queue(tmp_path, caplog):
+    from pymysql.err import OperationalError
+
+    queue = OutboxStore(str(tmp_path / "private"))
+    store = Mock()
+    try:
+        store.write_receipt_fact.side_effect = OperationalError(1045, "private CANARY")
+        queue.enqueue(TARGET, {"id": "one"}, idempotency_key="one")
+        flush_daemon_receipts(queue, store)
+        assert "CANARY" not in caplog.text and "1045" in caplog.text
+        store.write_receipt_fact.side_effect = ValueError("IDEMPOTENCY_CONFLICT: CANARY")
+        queue.enqueue(TARGET, {"id": "two"}, idempotency_key="two")
+        flush_daemon_receipts(queue, store)
+        assert "IDEMPOTENCY_CONFLICT" in queue.dead_letters()[0].error_log
+        assert "CANARY" not in caplog.text
+    finally:
+        queue.close()
+    assert all(b"CANARY" not in file.read_bytes() for file in tmp_path.iterdir() if file.is_file())
+
+
 def test_sql_outage_survives_ten_attempts_and_restart(tmp_path, monkeypatch):
     import time
 

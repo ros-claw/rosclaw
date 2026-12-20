@@ -14,7 +14,6 @@ from collections.abc import Callable, Generator
 from contextlib import closing
 from pathlib import Path
 from typing import Any, BinaryIO, Protocol
-from urllib.parse import urlsplit
 
 from rosclaw.memory.seekdb_client import FACT_TABLES, validate_physical_fact
 from rosclaw.practice.storage.layout import PracticeLayout
@@ -335,10 +334,7 @@ def _command(args: argparse.Namespace) -> int:
     from rosclaw.memory.seekdb_client import SeekDBSQLStore
 
     try:
-        dsn = os.getenv("ROSCLAW_SEEKDB_URL", "")
-        if not urlsplit(dsn).path.strip("/"):
-            raise ValueError("ROSCLAW_SEEKDB_URL must explicitly name a SeekDB database")
-        store = SeekDBSQLStore(dsn)
+        store = SeekDBSQLStore(os.getenv("ROSCLAW_SEEKDB_URL", ""))
         try:
             if args.operation == "physical-backup":
                 report = backup_physical_facts(store, args.data_root, args.bundle)

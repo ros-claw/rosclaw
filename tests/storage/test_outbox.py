@@ -134,6 +134,23 @@ def test_worker_retries_failed_commits(outbox: OutboxStore) -> None:
     assert "upstream down" in (dead[0].error_log or "")
 
 
+def test_sql_driver_message_never_reaches_unfiltered_worker_queue(outbox, caplog):
+    from pymysql.err import OperationalError
+
+    committer = MagicMock()
+    failure = OperationalError(1045, "driver echoed CANARY")
+    committer.save_to_seekdb.side_effect = failure
+    committer.save_to_seekdb_batch.side_effect = failure
+    worker = OutboxWorker(outbox, committer, max_retries=1)
+    for i in range(2):
+        outbox.enqueue("default", {"event": i})
+    worker.flush()
+    dead = outbox.dead_letters()
+    assert len(dead) == 2
+    assert all("1045" in r.error_log and "CANARY" not in r.error_log for r in dead)
+    assert "CANARY" not in caplog.text and "1045" in caplog.text
+
+
 def test_worker_batch_commit_uses_batch_method(outbox: OutboxStore) -> None:
     committer = MagicMock()
     committer.save_to_seekdb_batch = MagicMock()

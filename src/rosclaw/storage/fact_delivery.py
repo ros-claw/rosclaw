@@ -12,8 +12,8 @@ from collections.abc import Callable
 from contextlib import ExitStack, suppress
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlsplit
 
+from rosclaw.memory.seekdb_client import SeekDBAddress
 from rosclaw.storage.outbox import OutboxStore, OutboxWorker
 from rosclaw.storage.snapshot_files import _sync_directory
 
@@ -52,12 +52,8 @@ def private_queue(path: Path, *, create: bool) -> Path:
 def bind_sql_destination(outbox_path: Path, dsn: str | None) -> str:
     if not dsn:
         raise ValueError("ROSCLAW_SEEKDB_URL must name the destination SeekDB database")
-    address = urlsplit(dsn)
-    if address.scheme not in {"seekdb", "mysql", "mysql+pymysql"} or not address.hostname:
-        raise ValueError("fact delivery requires a SeekDB SQL URL")
-    identity = (
-        f"{address.hostname}\0{address.port or 2881}\0{address.path.lstrip('/') or 'rosclaw'}"
-    )
+    address = SeekDBAddress.parse(dsn)
+    identity = f"{address.host}\0{address.port}\0{address.database}"
     bind_destination(outbox_path, identity, "SeekDB")
     return dsn
 

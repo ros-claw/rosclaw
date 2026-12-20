@@ -804,6 +804,14 @@ class OutboxWorker:
     def owner_id(self) -> str:
         return self._owner_id
 
+    def _commit_error(self, exc: Exception) -> str:
+        # A legacy mixed queue may also deliver through a SQL driver.
+        from pymysql.err import MySQLError
+
+        from rosclaw.storage.factory import storage_error
+
+        return storage_error(exc) if self._target or isinstance(exc, MySQLError) else str(exc)
+
     def start(self) -> None:
         if self._thread is not None and self._thread.is_alive():
             return
@@ -835,7 +843,7 @@ class OutboxWorker:
                 with self._drain_lock:
                     drained = self._drain_once()
             except Exception as exc:  # noqa: BLE001
-                logger.exception("%s flush cycle failed: %s", self._name, exc)
+                logger.error("%s flush cycle failed: %s", self._name, self._commit_error(exc))
                 drained = 0
             total += drained
             if drained == 0:
@@ -848,7 +856,7 @@ class OutboxWorker:
                 with self._drain_lock:
                     drained = self._drain_once()
             except Exception as exc:  # noqa: BLE001
-                logger.exception("%s drain cycle failed: %s", self._name, exc)
+                logger.error("%s drain cycle failed: %s", self._name, self._commit_error(exc))
                 drained = 0
             # Sleep longer when idle, but still wake quickly for stop.
             sleep_for = 0.2 if self._stop.is_set() else self._interval_sec
@@ -881,7 +889,7 @@ class OutboxWorker:
                     "Batch commit failed for %s record(s) to %s: %s; falling back to per-record",
                     len(records),
                     records[0].target,
-                    exc,
+                    self._commit_error(exc),
                 )
                 batch_commit = None
             else:
@@ -901,14 +909,15 @@ class OutboxWorker:
                     record.id, owner=self._owner_id, remote_revision=revision
                 )
             except Exception as exc:  # noqa: BLE001
+                reason = self._commit_error(exc)
                 logger.warning(
                     "Failed to commit outbox record %s to %s: %s",
                     record.id,
                     record.target,
-                    exc,
+                    reason,
                 )
                 limit = self._retry_limit(exc) if self._retry_limit else self._max_retries
-                self._outbox.mark_failed(record.id, str(exc), owner=self._owner_id, max_retries=limit)
+                self._outbox.mark_failed(record.id, reason, owner=self._owner_id, max_retries=limit)
                 if self._wake_on_recovery:
                     # Track only transient errors seen by this follower. Bound the hint
                     # set independently of the durable queue during long outages.

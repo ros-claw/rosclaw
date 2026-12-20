@@ -6,10 +6,11 @@ import logging
 import os
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import quote, urlsplit
 
 from rosclaw.memory.seekdb_client import (
     InMemoryStructuredStore,
+    SeekDBAddress,
     SeekDBSQLStore,
     StructuredStore,
 )
@@ -19,15 +20,25 @@ logger = logging.getLogger("rosclaw.storage.factory")
 _SQL_SCHEMES = {"sqlite", "mysql", "mysql+pymysql", "seekdb"}
 
 
+def storage_error(error: Exception) -> str:
+    """Keep classifications and driver codes without displaying server messages."""
+    code = error.args[0] if error.args else None
+    if isinstance(code, str) and code.startswith("IDEMPOTENCY_CONFLICT:"):
+        return "IDEMPOTENCY_CONFLICT"
+    name = type(error).__name__
+    return f"{name} ({code})" if type(code) is int else name
+
+
 def _sanitize_url(url: str) -> str:
-    """Return a display-safe version of a SQL DSN with password redacted."""
+    """Build the display string from parsed fields. Never echo invalid input."""
     try:
-        parsed = urlparse(url)
-        if parsed.password:
-            return url.replace(f":{parsed.password}@", ":***@", 1)
-    except Exception:  # noqa: BLE001
-        pass
-    return url
+        address = SeekDBAddress.parse(url)
+    except ValueError:
+        return "[redacted]"
+    user = quote(address.user, safe="")
+    host = f"[{address.host}]" if ":" in address.host else address.host
+    mask = ":***" if address.password else ""
+    return f"{urlsplit(url).scheme}://{user}{mask}@{host}:{address.port}/{address.database}"
 
 
 def _is_http_url(url: str) -> bool:
@@ -38,8 +49,7 @@ def _detect_backend_from_url(url: str | None) -> str | None:
     """Return a backend short name if *url* is unambiguous, else None."""
     if not url:
         return None
-    parsed = urlparse(str(url))
-    scheme = parsed.scheme.lower()
+    scheme = str(url).strip().partition(":")[0].lower()
     if scheme in _SQL_SCHEMES:
         if scheme == "sqlite":
             return "sqlite"
@@ -227,19 +237,20 @@ class StoreFactory:
                 raise ValueError(
                     "seekdb_backend='seekdb_server' but seekdb_url looks like HTTP (redacted)."
                 )
-            parsed = urlparse(str(url))
-            if not parsed.username:
-                raise StoreConfigurationError("Specify a SeekDB user in ROSCLAW_SEEKDB_URL")
+            try:
+                address = SeekDBAddress.parse(str(url))
+            except ValueError as exc:
+                raise StoreConfigurationError("Invalid ROSCLAW_SEEKDB_URL for the retrieval server") from exc
             logger.info("Knowledge store backend: seekdb_server")
             return SeekDBServerRetrievalStore(
-                host=parsed.hostname or "127.0.0.1",
-                port=parsed.port or 2881,
-                user=parsed.username,
-                password=parsed.password or "",
-                database=parsed.path.lstrip("/") or "rosclaw",
+                host=address.host,
+                port=address.port,
+                user=address.user,
+                password=address.password,
+                database=address.database,
             )
 
-        raise ValueError(
+        raise StoreConfigurationError(
             f"Unknown knowledge-store backend '{chosen}'. "
             "Supported: memory, mysql, seekdb_embedded, seekdb_server."
         )
@@ -281,7 +292,7 @@ class StoreFactory:
             result["latency_ms"] = round((time.perf_counter() - t0) * 1000, 3)
             result["connected"] = True
         except Exception as exc:  # noqa: BLE001
-            result["error"] = str(exc)
+            result["error"] = storage_error(exc)
         return result
 
     @staticmethod

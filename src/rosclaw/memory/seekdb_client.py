@@ -10,11 +10,12 @@ import time
 import uuid
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Generator, Iterator
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from itertools import groupby
 from operator import itemgetter
 from typing import TYPE_CHECKING, Any
-from urllib.parse import unquote, urlparse
+from urllib.parse import unquote, urlsplit
 
 from rosclaw.contracts.common import fact_digest
 
@@ -1171,6 +1172,46 @@ class _ConnectionPool:
             self._created = 0
 
 
+@dataclass(frozen=True)
+class SeekDBAddress:
+    """One endpoint for SQL, the retrieval client and durable destination bindings."""
+
+    host: str
+    port: int
+    user: str
+    password: str = field(repr=False)
+    database: str
+
+    @classmethod
+    def parse(cls, url: str, *, unix_socket: str | None = None) -> "SeekDBAddress":
+        try:
+            parsed = urlsplit(url)
+            port = parsed.port
+            user = unquote(parsed.username or "", errors="strict")
+            password = unquote(parsed.password or "", errors="strict")
+            host = parsed.hostname or ""
+            server = parsed.netloc.rsplit("@", 1)[-1]
+            if (
+                parsed.scheme not in {"mysql", "mysql+pymysql", "seekdb"}
+                or not user.strip()
+                or (not host and not unix_socket)
+                or port == 0
+                or parsed.netloc.count("@") != 1
+                or not re.fullmatch(r"(?:\[[A-Fa-f0-9:.]+\]|[\w.-]*)(?::[0-9]+)?", server)
+                or not re.fullmatch(r"/[A-Za-z_][A-Za-z0-9_]{0,63}", parsed.path)
+                or re.search(r"[\s\x00-\x1f\x7f?#\\]|%(?![a-fA-F0-9]{2})", url)
+                or re.search(r"[\x00-\x1f\x7f]", user + password)
+            ):
+                raise ValueError
+        except (ValueError, AttributeError, TypeError):
+            # urllib can quote an invalid port or address in the exception.
+            raise ValueError(
+                "Invalid SeekDB SQL URL. Use seekdb://user@host:2881/database and "
+                "percent-encode reserved characters in credentials."
+            ) from None
+        return cls(host, port or 2881, user, password, parsed.path.lstrip("/"))
+
+
 class SeekDBSQLStore(StructuredStore):
     """Experimental MySQL-compatible backend (SeekDB/OceanBase SQL port).
 
@@ -1178,8 +1219,6 @@ class SeekDBSQLStore(StructuredStore):
     ``seekdb://rosclaw@127.0.0.1:2881/rosclaw``. Port 2881 is the SeekDB SQL
     protocol, not an HTTP endpoint.
     """
-
-    _SUPPORTED_SCHEMES = {"mysql", "mysql+pymysql", "seekdb"}
 
     def __init__(
         self,
@@ -1193,25 +1232,13 @@ class SeekDBSQLStore(StructuredStore):
         initialize_schema: bool = False,
     ):
         self._row_tx = threading.local()
-        parsed = urlparse(url)
-        if parsed.scheme not in self._SUPPORTED_SCHEMES:
-            raise ValueError(
-                "SeekDB server URL must use mysql://, mysql+pymysql://, or seekdb://; "
-                "port 2881 is not an HTTP API"
-            )
-        if not parsed.hostname and not unix_socket:
-            raise ValueError("SeekDB server URL must include a hostname")
-
-        database = parsed.path.lstrip("/") or "rosclaw"
-        self._validate_identifier(database)
+        address = SeekDBAddress.parse(url, unix_socket=unix_socket)
         self._url = url
-        self._host = parsed.hostname
-        self._port = parsed.port or 2881
-        if not parsed.username:
-            raise ValueError("SeekDB server URL must include an explicit user")
-        self._user = unquote(parsed.username)
-        self._password = unquote(parsed.password or "")
-        self._database = database
+        self._host = address.host
+        self._port = address.port
+        self._user = address.user
+        self._password = address.password
+        self._database = address.database
         # PR-SDB-140-5 (P0-7): 1.4 local-runtime connection_options() may
         # hand back a Unix socket instead of host/port — never drop it and
         # fall through to a default TCP endpoint (that would be an instance
@@ -1287,7 +1314,6 @@ class SeekDBSQLStore(StructuredStore):
             database.lower() == self._database.lower()
             or len(database) > 64
             or self._user.split("@")[0].strip().lower() in {"", "root"}
-            or not urlparse(self._url).path.strip("/")
         ):
             raise ValueError("Require distinct databases and a dedicated view owner")
         # DDL can commit independently. Never reuse or replace a namespace

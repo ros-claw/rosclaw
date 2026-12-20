@@ -152,6 +152,14 @@ are left untouched. The old Alpine placeholder held no running SeekDB service.
 
 ### Isolate site history in SeekDB
 
+Configure SQL credentials in each service's private environment. Use a URL
+like `seekdb://sender@db.internal:2881/history`. The aliases `mysql://` and
+`mysql+pymysql://` are supported. The port defaults to 2881. Include the
+database explicitly, even for `rosclaw`. Percent-encode reserved characters
+in credentials, including the `@` in a tenant-qualified user. Query strings
+and fragments are rejected. Rotating the password leaves the queue bound to
+the same host, port and database.
+
 Use a separate database per site or restrict the two physical fact tables
 using [SeekDB views](https://docs.seekdb.ai/seekdb/create-view/). The
 `ROSCLAW_MEMORY_SCOPE` filter alone cannot restrict direct SQL queries.
