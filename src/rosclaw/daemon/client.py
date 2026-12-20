@@ -12,7 +12,7 @@ from copy import deepcopy
 from pathlib import Path
 from typing import Any
 
-from rosclaw.contracts.observation import OBSERVER_SOURCES
+from rosclaw.contracts.observation import OBSERVER_SOURCES, valid_observation
 from rosclaw.daemon.protocol import (
     DaemonProtocolError,
     decode_response,
@@ -292,7 +292,12 @@ class DaemonClient:
         timeout = self.timeout_sec
         while True:
             try:
-                return self._call_required("observation.robot_state", timeout_sec=timeout)
+                result = self._call_required("observation.robot_state", timeout_sec=timeout)
+                if not valid_observation(result, now=time.time()):
+                    raise DaemonClientError(
+                        "STATE_PROVENANCE_UNAVAILABLE", "Invalid daemon observation"
+                    )
+                return result
             except DaemonRequestError as exc:
                 remaining = deadline - time.monotonic()
                 if exc.code != "OBSERVATION_STARTING" or remaining <= 0:

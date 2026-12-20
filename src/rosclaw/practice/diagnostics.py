@@ -63,7 +63,7 @@ def _binding(client: DaemonClient) -> tuple[str, str, dict[str, Any]]:
 def _collect(
     client: DaemonClient, robot: str, daemon: str, count: int
 ) -> list[tuple[int, dict[str, Any]]]:
-    from rosclaw.contracts.observation import LIMO_SCAN_MAX_AGE_MS, ros_stamp_ns
+    from rosclaw.contracts.observation import ros_stamp_ns, valid_observation
 
     samples: list[tuple[int, dict[str, Any]]] = []
     deadline = 0.0
@@ -77,31 +77,16 @@ def _collect(
                 raise TimeoutError("Late laser sample after 3 seconds")
         else:
             state = client.get_robot_state()
+        if (
+            not valid_observation(state, now=time.time())
+            or state["daemon_instance_id"] != daemon
+            or state["robot_id"] != robot
+            or state["body_state"]["source"] != "ros1:limo_scan"
+        ):
+            raise ValueError("Invalid diagnostic laser sample or observer changed")
         body = state["body_state"]
         raw = body["raw"]
         stamp = ros_stamp_ns(raw["source_time"])
-        now = time.time()
-        scan = raw["scan"]
-        if not (
-            state["observation_owner"] == "rosclawd"
-            and state["daemon_instance_id"] == daemon
-            and state["robot_id"] == body["robot_id"] == robot
-            and state["trust_level"] == "DIAGNOSTIC"
-            and state["mode"] == "diagnostic"
-            and state["is_stale"] is False
-            and state["usable_for_real_execution"] is False
-            and state["readiness"] == state["body_sense"] == {}
-            and body["source"] == "ros1:limo_scan"
-            and raw["source_clock"] == "ros_unspecified"
-            and stamp / 1_000_000_000 == body["timestamp"] <= raw["received_wall_time"] <= now
-            and 0 <= state["age_ms"] <= LIMO_SCAN_MAX_AGE_MS
-            and (now - body["timestamp"]) * 1000 <= LIMO_SCAN_MAX_AGE_MS
-            and isinstance(scan["frame_id"], str)
-            and scan["frame_id"].strip()
-            and 0 < scan["valid_count"] <= scan["sample_count"] <= 8192
-            and 0 <= scan["range_min_m"] <= scan["nearest_return_m"] <= scan["range_max_m"]
-        ):
-            raise ValueError("Invalid diagnostic laser sample or observer changed")
         if samples:
             previous, last = samples[-1]
             if stamp == previous and body == last:

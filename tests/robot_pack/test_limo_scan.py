@@ -367,7 +367,7 @@ def test_wait_is_bounded_and_only_retries_a_first_sample(tmp_path, monkeypatch):
 
     client = DaemonClient(socket_path=tmp_path / "observe.sock")
     starting = DaemonRequestError("OBSERVATION_STARTING", "waiting")
-    read = Mock(side_effect=[starting, {"mode": "diagnostic"}])
+    read = Mock(side_effect=[starting, _diagnostic_reply()])
     monkeypatch.setattr(client, "call", read)
     assert client.get_robot_state()["mode"] == "diagnostic"
     assert read.call_count == 2
@@ -429,3 +429,77 @@ def test_first_sample_budget_rejected_before_read(tmp_path, monkeypatch, value):
     with pytest.raises(DaemonClientError) as exc:
         client.get_robot_state(wait_for_first_sec=value)
     assert exc.value.code == "INVALID_ARGUMENT"
+
+
+def _diagnostic_reply():
+    data = LimoScanCollector.decode("limo", reply()).to_dict()
+    return {
+        "mode": "diagnostic",
+        "execution_mode": "UNKNOWN",
+        "observation_owner": "rosclawd",
+        "daemon_instance_id": "fixture",
+        "robot_id": "limo",
+        "trust_level": "DIAGNOSTIC",
+        "usable_for_real_execution": False,
+        "is_stale": False,
+        "age_ms": 203,
+        "body_sense": {},
+        "readiness": {},
+        "body_state": {key: data[key] for key in ("robot_id", "timestamp", "source", "raw")},
+    }
+
+
+@pytest.mark.parametrize("case", [
+    "missing", "different_body", "timestamp", "zero_scan", "frame", "nan", "bool_time", "old",
+    "delayed", "readiness", "wrong_clock", "stamp", "order", "valid_count", "late_receive",
+])
+def test_sdk_rejects_damaged_or_delayed_diagnostics_without_retry(tmp_path, monkeypatch, case):
+    from unittest.mock import Mock
+
+    from rosclaw.daemon.client import DaemonClientError
+
+    client = DaemonClient(socket_path=tmp_path / "observe.sock")
+    report = _diagnostic_reply()
+    from rosclaw.contracts.observation import valid_observation
+
+    assert valid_observation(report, now=time.time())
+    body = report["body_state"]
+    raw = body["raw"]
+    if case == "missing":
+        del report["robot_id"]
+    elif case == "different_body":
+        body["robot_id"] = "other"
+    elif case == "timestamp":
+        body["timestamp"] -= 0.5
+    elif case == "zero_scan":
+        raw["scan"]["valid_count"] = 0
+    elif case == "frame":
+        raw["scan"]["frame_id"] = " "
+    elif case == "nan":
+        raw["scan"]["nearest_return_m"] = float("nan")
+    elif case == "bool_time":
+        report["age_ms"] = True
+    elif case == "old":
+        report["age_ms"] = 2501
+    elif case == "delayed":
+        raw["source_time"]["secs"] -= 3
+        body["timestamp"] -= 3
+        raw["received_wall_time"] -= 3
+    elif case == "readiness":
+        report["readiness"] = {"overall_status": "ready"}
+    elif case == "wrong_clock":
+        raw["source_clock"] = "ros_wall"
+    elif case == "stamp":
+        raw["source_time"]["nsecs"] = -1
+    elif case == "order":
+        raw["received_wall_time"] = body["timestamp"] - 0.1
+    elif case == "valid_count":
+        raw["scan"]["valid_count"] = True
+    elif case == "late_receive":
+        raw["received_wall_time"] += 3
+    read = Mock(return_value=report)
+    monkeypatch.setattr(client, "call", read)
+    with pytest.raises(DaemonClientError) as error:
+        client.get_robot_state()
+    assert error.value.code == "STATE_PROVENANCE_UNAVAILABLE"
+    read.assert_called_once()

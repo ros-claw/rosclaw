@@ -18,7 +18,12 @@ class _FakeSense:
         self.state_age_ms = 42
 
     def get_latest_state(self) -> dict[str, Any]:
-        return {"joint_positions": [0.1] * 6, "source": "hardware:test_feedback"}
+        return {
+            "joint_positions": [0.1] * 6,
+            "source": "hardware:test_feedback",
+            "robot_id": "test_bot",
+            "timestamp": 123.0,
+        }
 
     def get_body_sense(self) -> dict[str, Any]:
         return {"temperature": "normal"}

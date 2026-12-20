@@ -9,6 +9,7 @@ import json
 import logging
 import os
 import re
+import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
@@ -20,11 +21,7 @@ from typing import TYPE_CHECKING, Any, NoReturn
 
 from rosclaw.body.registry import BodyRegistryManager
 from rosclaw.body.resolver import BodyResolver
-from rosclaw.contracts.observation import (
-    DIAGNOSTIC_SOURCES,
-    diagnostic_provenance,
-    replay_provenance,
-)
+from rosclaw.contracts.observation import valid_observation
 from rosclaw.daemon.client import (
     DaemonClient,
     DaemonClientError,
@@ -225,39 +222,7 @@ class RuntimeClient:
             result = await asyncio.to_thread(self._daemon_client.get_robot_state)
         except Exception as exc:  # noqa: BLE001 - preserve daemon unavailability
             self._raise_daemon_error("get_robot_state", exc)
-        if (
-            not isinstance(result, dict)
-            or result.get("observation_owner") != "rosclawd"
-            or not isinstance(result.get("daemon_instance_id"), str)
-            or not result["daemon_instance_id"]
-            or result.get("usable_for_real_execution") is not False
-            or (result.get("mode"), result.get("execution_mode"), result.get("trust_level"))
-            not in (
-                ("live", "UNKNOWN", "OBSERVED"),
-                ("diagnostic", "UNKNOWN", "DIAGNOSTIC"),
-                ("stale", "UNKNOWN", "STALE"),
-                ("replay", "REPLAY", "RECORDED"),
-            )
-            or not isinstance(result.get("body_state"), dict)
-            or not isinstance(result.get("readiness"), dict)
-            or not replay_provenance(
-                result["body_state"], result.get("robot_id"), replay=result["mode"] == "replay"
-            )
-            or (result["body_state"].get("source") in DIAGNOSTIC_SOURCES)
-            != (result["mode"] == "diagnostic")
-            or (
-                result["mode"] == "diagnostic"
-                and (
-                    result.get("is_stale") is not False
-                    or result["readiness"]
-                    or result.get("body_sense") != {}
-                    or set(result["body_state"]) != {"robot_id", "timestamp", "source", "raw"}
-                    or not isinstance(result["body_state"]["raw"], dict)
-                    or not diagnostic_provenance(result["body_state"])
-                    or not isinstance(result["body_state"]["raw"].get("scan"), dict)
-                )
-            )
-        ):
+        if not valid_observation(result, now=time.time()):
             self._unavailable(
                 "get_robot_state",
                 "Daemon returned no valid read-only Sense provenance.",

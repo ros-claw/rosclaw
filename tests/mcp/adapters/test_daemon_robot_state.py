@@ -303,9 +303,11 @@ async def test_harness_inventory_tracks_daemon_and_rejects_caller_configuration(
         readiness=BodyReadiness(
             "rh56-test",
             123.0,
+            source="hardware:fixture",
             capabilities={"fixture.registered": ReadinessItem("fixture.registered", "not_ready")},
         ),
         source_state_id="state_123.0",
+        evidence={"collector_source": "hardware:fixture"},
     )
     latest = await client.list_body_capabilities(status="disabled")
     assert latest["capabilities"]["fixture.registered"]["readiness"]["status"] == "not_ready"
@@ -492,7 +494,9 @@ async def test_malformed_or_promoted_daemon_projection_is_rejected(tmp_path, cha
 
 
 async def test_harness_mcp_tools_hide_process_identity_while_sdk_retains_socket_provenance(
-    daemon_client, tmp_path, monkeypatch,
+    daemon_client,
+    tmp_path,
+    monkeypatch,
 ):
     import json
 
@@ -537,8 +541,11 @@ async def test_emergency_response_keeps_stop_evidence_and_private_socket_identit
     monkeypatch.setenv("ROSCLAW_HOME", str(tmp_path))
     monkeypatch.setattr(rpc, "emergency_stop", Mock(return_value=original))
     client = RuntimeClient(
-        project_root=tmp_path, robot_id="rh56-test", runtime_profile={},
-        daemon_client=rpc, tool_profile="harness",
+        project_root=tmp_path,
+        robot_id="rh56-test",
+        runtime_profile={},
+        daemon_client=rpc,
+        tool_profile="harness",
     )
     token = tool_session.set(ToolSession(client=client))
     try:
@@ -550,3 +557,140 @@ async def test_emergency_response_keeps_stop_evidence_and_private_socket_identit
         assert result["physical_stop_observed"] is False
     finally:
         tool_session.reset(token)
+
+
+@pytest.mark.parametrize("stage", ["producer", "transport"])
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("robot_id", None),
+        ("robot_id", "another-body"),
+        ("source", "ros2:unavailable"),
+        ("source", "ros2:unconfigured"),
+        ("source", "dds:stub"),
+        ("source", "mock:normal"),
+        ("source", " mock:normal"),
+        ("source", "file_replay"),
+        ("source", "file_replay: "),
+        ("timestamp", False),
+        ("timestamp", None),
+        ("timestamp", -1),
+    ],
+)
+async def test_observation_identity_bound_on_both_sides(
+    daemon_client, tmp_path, monkeypatch, stage, field, value
+):
+    observed = sense()
+    client = mcp(daemon_client, tmp_path, monkeypatch, observed)
+    try:
+        if stage == "producer":
+            setattr(observed.get_latest_state(), field, value)
+        else:
+            reply = await client.get_robot_state()
+            reply["body_state"][field] = value
+            monkeypatch.setattr(client._daemon_client, "get_robot_state", lambda: reply)
+        with pytest.raises(MCPError) as error:
+            await client.get_robot_state()
+        assert error.value.code in {"STATE_PROVENANCE_UNAVAILABLE", "SYNTHETIC_SOURCE_NOT_ALLOWED"}
+    finally:
+        await client.aclose()
+
+
+@pytest.mark.parametrize("stage", ["producer", "transport"])
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("is_stale", "false"),
+        ("is_stale", 0),
+        ("age_ms", False),
+        ("age_ms", -1),
+    ],
+)
+async def test_observation_age_requires_an_explicit_valid_clock(
+    daemon_client, tmp_path, monkeypatch, stage, field, value
+):
+    observed = sense()
+    client = mcp(daemon_client, tmp_path, monkeypatch, observed)
+    try:
+        if stage == "producer":
+            setattr(observed, "state_age_ms" if field == "age_ms" else field, value)
+        else:
+            reply = await client.get_robot_state()
+            reply[field] = value
+            monkeypatch.setattr(client._daemon_client, "get_robot_state", lambda: reply)
+        with pytest.raises(MCPError) as error:
+            await client.get_robot_state()
+        assert error.value.code == "STATE_PROVENANCE_UNAVAILABLE"
+    finally:
+        await client.aclose()
+
+
+@pytest.mark.parametrize("stage", ["producer", "transport"])
+@pytest.mark.parametrize(
+    "target,field,value",
+    [
+        ("summary", "robot_id", "other"),
+        ("summary", "timestamp", 122.0),
+        ("summary", "source_state_id", "state_122.0"),
+        ("readiness", "robot_id", "other"),
+        ("readiness", "timestamp", 124.0),
+        ("readiness", "source", "mock:normal"),
+        ("evidence", "collector_source", "file_replay:other"),
+    ],
+)
+async def test_readiness_must_come_from_the_same_body_sample(
+    daemon_client, tmp_path, monkeypatch, stage, target, field, value
+):
+    observed = sense()
+    summary = BodySense(
+        "rh56-test",
+        123.0,
+        readiness=BodyReadiness(
+            "rh56-test", 123.0, source="hardware:fixture", overall_status="ready"
+        ),
+        source_state_id="state_123.0",
+        evidence={"collector_source": "hardware:fixture"},
+    ).to_dict()
+    observed.get_body_sense = lambda: summary
+    client = mcp(daemon_client, tmp_path, monkeypatch, observed)
+    try:
+        reply = await client.get_robot_state()
+        assert reply["readiness"]["overall_status"] == "ready"
+        if stage == "transport":
+            summary = reply["body_sense"]
+            monkeypatch.setattr(client._daemon_client, "get_robot_state", lambda: reply)
+        (summary if target == "summary" else summary[target])[field] = value
+        if stage == "producer":
+            result = await client.get_robot_state()
+            assert result["body_sense"] == result["readiness"] == {}
+            assert result["body_state"]["energy"]["battery_percent"] == 42
+        else:
+            with pytest.raises(MCPError) as error:
+                await client.get_robot_state()
+            assert error.value.code == "STATE_PROVENANCE_UNAVAILABLE"
+    finally:
+        await client.aclose()
+
+
+@pytest.mark.parametrize(
+    "replacement",
+    [
+        {"readiness": {"overall_status": "ready"}},
+        {"is_stale": True},
+        {"age_ms": None},
+        {"mode": "stale", "trust_level": "STALE"},
+        {"body_sense": []},
+    ],
+)
+async def test_transport_cannot_insert_readiness_or_invert_staleness(
+    daemon_client, tmp_path, monkeypatch, replacement
+):
+    client = mcp(daemon_client, tmp_path, monkeypatch, sense())
+    try:
+        reply = await client.get_robot_state()
+        monkeypatch.setattr(client._daemon_client, "get_robot_state", lambda: reply | replacement)
+        with pytest.raises(MCPError) as error:
+            await client.get_robot_state()
+        assert error.value.code == "STATE_PROVENANCE_UNAVAILABLE"
+    finally:
+        await client.aclose()

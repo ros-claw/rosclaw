@@ -80,6 +80,7 @@ def capture(tmp_path, monkeypatch):
         observation_owner="rosclawd",
         trust_level="DIAGNOSTIC",
         mode="diagnostic",
+        execution_mode="UNKNOWN",
         is_stale=False,
         usable_for_real_execution=False,
         readiness={},

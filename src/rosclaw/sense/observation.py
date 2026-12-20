@@ -2,7 +2,13 @@
 
 from typing import Any
 
-from rosclaw.contracts.observation import DIAGNOSTIC_SOURCES, replay_provenance
+from rosclaw.contracts.observation import (
+    DIAGNOSTIC_SOURCES,
+    observation_age_valid,
+    observation_kind,
+    observation_provenance,
+    summary_matches,
+)
 from rosclaw.sense.collectors.base import ObservationFailure
 
 
@@ -40,33 +46,31 @@ def project_robot_state(sense: Any, robot_id: str) -> dict[str, Any]:
             raise SenseObservationError(
                 "OBSERVATION_STARTING", "Waiting for the first diagnostic laser sample."
             )
-        if source.startswith("mock:") or collector == "mock":
+        if observation_kind(source) == "synthetic" or collector == "mock":
             raise SenseObservationError(
                 "SYNTHETIC_SOURCE_NOT_ALLOWED",
                 "Daemon Sense is synthetic; no live observation is available.",
-            )
-        if (
-            source == "unconfigured"
-            or collector == "unconfigured"
-            or not replay_provenance(
-                body_state,
-                robot_id,
-                replay=collector == "file_replay" or source.startswith("file_replay:"),
-            )
-        ):
-            raise SenseObservationError(
-                "STATE_PROVENANCE_UNAVAILABLE", f"No configured observation (source={source})."
             )
         if source == "sense:degraded":
             code = _safe_dict(body_state.get("raw")).get("observation_failure")
             if any(code == reason.value for reason in ObservationFailure):
                 raise SenseObservationError(code, "Sensor diagnostics unavailable")
+        if collector == "unconfigured" or not observation_provenance(
+            body_state,
+            robot_id,
+            replay=collector == "file_replay" or source.startswith("file_replay:"),
+        ):
+            raise SenseObservationError(
+                "STATE_PROVENANCE_UNAVAILABLE", f"No configured observation (source={source})."
+            )
         freshness = getattr(sense, "observation_freshness", None)
         if freshness is None:
             stale = getattr(sense, "is_stale", True)
             age_ms = getattr(sense, "state_age_ms", 0)
         else:
             stale, age_ms = freshness(latest)
+        if not observation_age_valid(stale, age_ms):
+            raise SenseObservationError("STATE_PROVENANCE_UNAVAILABLE", "Invalid observation age")
         if source in DIAGNOSTIC_SOURCES:
             # Do not project BodyState defaults or derive readiness from diagnostics.
             if stale:
@@ -92,22 +96,12 @@ def project_robot_state(sense: Any, robot_id: str) -> dict[str, Any]:
             }
         if source.startswith("file_replay:"):
             mode, execution_mode, trust_level = "replay", "REPLAY", "RECORDED"
-        elif (
-            not source.strip()
-            or source == "unknown"
-            or source.endswith(":stub")
-            or source == "sense:degraded"
-        ):
-            raise SenseObservationError(
-                "STATE_PROVENANCE_UNAVAILABLE",
-                f"No live provenance (source={source or 'missing'}).",
-            )
         else:
             mode = "stale" if stale else "live"
             execution_mode = "UNKNOWN"
             trust_level = "STALE" if mode == "stale" else "OBSERVED"
         body_sense = _safe_dict(sense.get_body_sense())
-        if body_sense.get("source_state_id") != f"state_{body_state.get('timestamp')}":
+        if not summary_matches(body_state, body_sense):
             body_sense = {}
         return {
             "robot_id": robot_id,

@@ -17,14 +17,20 @@ DIAGNOSTIC_SOURCES = tuple(OBSERVER_SOURCES.values())
 
 def observation_kind(source: str) -> str:
     """Classify the observation label without asserting hardware provenance."""
-    if not source.strip() or source != source.strip() or source in {
-        "unknown",
-        "unconfigured",
-        "file_replay:empty",
-        "sense:degraded",
-        "ros2:unconfigured",
-        "ros2:unavailable",
-    } or source.endswith((":stub", ":unconfigured", ":unavailable", ":")):
+    if (
+        not source.strip()
+        or source != source.strip()
+        or source
+        in {
+            "unknown",
+            "unconfigured",
+            "file_replay:empty",
+            "sense:degraded",
+            "ros2:unconfigured",
+            "ros2:unavailable",
+        }
+        or source.endswith((":stub", ":unconfigured", ":unavailable", ":"))
+    ):
         return "unavailable"
     if source == "mock" or source.startswith("mock:"):
         return "synthetic"
@@ -34,19 +40,46 @@ def observation_kind(source: str) -> str:
     return "unverified"
 
 
-def replay_provenance(body: dict[str, Any], robot_id: object, *, replay: bool) -> bool:
-    """Prevent a recorded frame being relabelled live or attributed to another body."""
-    source = body.get("source")
-    if not isinstance(source, str) or not source.strip():
+def observation_provenance(body: dict[str, Any], robot_id: object, *, replay: bool) -> bool:
+    """Bind the observed body, clock and origin at both ends of the RPC."""
+    source, stamp = body.get("source"), body.get("timestamp")
+    if (
+        not isinstance(source, str)
+        or not isinstance(robot_id, str)
+        or not robot_id.strip()
+        or body.get("robot_id") != robot_id
+        or type(stamp) not in (int, float)
+        or not 0 <= stamp < 2**64
+        or (not replay and stamp == 0)
+    ):
         return False
     if not replay:
-        return not source.startswith("file_replay:")
+        return observation_kind(source) == "unverified"
     return (
-        source.startswith("file_replay:")
+        observation_kind(source) == "historical_replay"
+        and source.startswith("file_replay:")
         and source.removeprefix("file_replay:").strip() not in {"", "empty"}
-        and isinstance(robot_id, str)
-        and bool(robot_id.strip())
-        and body.get("robot_id") == robot_id
+    )
+
+
+def observation_age_valid(stale: object, age_ms: object) -> bool:
+    return type(stale) is bool and type(age_ms) is int and age_ms >= 0
+
+
+def summary_matches(body: dict[str, Any], summary: dict[str, Any]) -> bool:
+    """A concurrent estimator can be behind the cache or belong to a different sample."""
+    stamp = body["timestamp"]
+    readiness = summary.get("readiness")
+    evidence = summary.get("evidence")
+    return (
+        isinstance(readiness, dict)
+        and isinstance(evidence, dict)
+        and summary.get("source_state_id") == f"state_{stamp}"
+        and summary.get("robot_id") == readiness.get("robot_id") == body["robot_id"]
+        and type(summary.get("timestamp")) in (int, float)
+        and type(readiness.get("timestamp")) in (int, float)
+        and summary.get("timestamp") == readiness.get("timestamp") == stamp
+        and readiness.get("source") == evidence.get("collector_source") == body["source"]
     )
 
 
@@ -72,7 +105,7 @@ class ReplayOffset(BaseModel):
             or state.get("trust_level") != "RECORDED"
             or state.get("usable_for_real_execution") is not False
             or not isinstance(body, dict)
-            or not replay_provenance(body, state.get("robot_id"), replay=True)
+            or not observation_provenance(body, state.get("robot_id"), replay=True)
             or not isinstance(body.get("raw"), dict)
         ):
             raise ValueError("Expected a recorded observation")
@@ -119,18 +152,78 @@ def ros_stamp_ns(value: object) -> int:
 
 def diagnostic_provenance(body: dict[str, Any]) -> bool:
     """Validate the stamp selected for cache expiry across the process boundary."""
-    raw = body["raw"]
-    if body["source"] == "ros1:limo_scan":
-        return bool(raw.get("source_clock") == "ros_unspecified")
     try:
+        raw = body["raw"]
+        stamp = ros_stamp_ns(raw["source_time"])
+        received = raw["received_wall_time"]
+        if (
+            type(received) not in (int, float)
+            or not stamp / 1_000_000_000 == body["timestamp"] <= received < 2**64
+        ):
+            return False
+        scan = raw["scan"]
+        low, nearest, high = (scan[k] for k in ("range_min_m", "nearest_return_m", "range_max_m"))
+        if (
+            not isinstance(scan["frame_id"], str)
+            or not scan["frame_id"].strip()
+            or type(scan["valid_count"]) is not int
+            or type(scan["sample_count"]) is not int
+            or not 0 < scan["valid_count"] <= scan["sample_count"] <= 8192
+            or not all(type(v) in (int, float) and math.isfinite(v) for v in (low, nearest, high))
+            or not (0 <= low <= nearest <= high and low < high and nearest > 0)
+        ):
+            return False
+        if body["source"] == "ros1:limo_scan":
+            return bool(raw["source_clock"] == "ros_unspecified")
         times = [ros_stamp_ns(raw[k]["source_time"]) for k in ("pose", "odometry", "scan")]
+        ros_received = ros_stamp_ns(raw["received_ros_time"])
         return bool(
             body["source"] == "ros1:limo_diagnostics"
             and raw["source_clock"] == "ros_wall"
-            and ros_stamp_ns(raw["source_time"]) == min(times)
-            and body["timestamp"] == min(times) / 1_000_000_000
-            and max(times) <= ros_stamp_ns(raw["received_ros_time"])
+            and stamp == min(times)
+            and max(times) <= ros_received
+            and abs(ros_received / 1_000_000_000 - received) <= 0.05
+            and type(raw["source_span_ns"]) is int
             and raw["source_span_ns"] == max(times) - min(times) <= LIMO_MAX_SOURCE_SPAN_NS
         )
-    except (TypeError, KeyError, ValueError):
+    except (TypeError, KeyError, ValueError, OverflowError):
         return False
+
+
+def valid_observation(result: object, *, now: float) -> bool:
+    """Check a daemon projection before displaying or recording a cached observation."""
+    if not isinstance(result, dict):
+        return False
+    mode, body, summary = result.get("mode"), result.get("body_state"), result.get("body_sense")
+    if (
+        result.get("observation_owner") != "rosclawd"
+        or not isinstance(result.get("daemon_instance_id"), str)
+        or not result["daemon_instance_id"].strip()
+        or result.get("usable_for_real_execution") is not False
+        or (mode, result.get("execution_mode"), result.get("trust_level"))
+        not in (
+            ("live", "UNKNOWN", "OBSERVED"),
+            ("diagnostic", "UNKNOWN", "DIAGNOSTIC"),
+            ("stale", "UNKNOWN", "STALE"),
+            ("replay", "REPLAY", "RECORDED"),
+        )
+        or not isinstance(body, dict)
+        or not isinstance(summary, dict)
+        or not observation_age_valid(result.get("is_stale"), result.get("age_ms"))
+        or (mode != "replay" and result["is_stale"] != (mode == "stale"))
+        or not observation_provenance(body, result.get("robot_id"), replay=mode == "replay")
+        or (summary and not summary_matches(body, summary))
+        or result.get("readiness") != summary.get("readiness", {})
+        or (body["source"] in DIAGNOSTIC_SOURCES) != (mode == "diagnostic")
+    ):
+        return False
+    if mode != "diagnostic":
+        return True
+    return bool(
+        not summary
+        and set(body) == {"robot_id", "timestamp", "source", "raw"}
+        and diagnostic_provenance(body)
+        and result["age_ms"] <= LIMO_SCAN_MAX_AGE_MS
+        and body["raw"]["received_wall_time"] <= now
+        and (now - body["timestamp"]) * 1000 <= LIMO_SCAN_MAX_AGE_MS
+    )
