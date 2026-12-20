@@ -238,28 +238,41 @@ def _tool_wrapper(name: str, coro_factory: Callable[..., Any]) -> ToolFunc:
 # ---------------------------------------------------------------------------
 
 
-@_tool
-async def get_robot_state(
-    replay_offset: SkipValidation[ReplayOffset | None] = None,
-) -> dict[str, Any]:
-    """Read the latest sample including the loaded replay frame. Cite body_state.source,
-    body_state.raw and is_stale. Diagnostic scans provide no pose, readiness or motion authority.
-    A position relative to the origin is absolute. Convert signed mm / 1000 to metres
-    directly. Omit replay_offset for positions from the origin. Use it only for a
-    displacement from the recorded position in REPLAY. target_m = reference_m + offset_m.
-    Set round_reference_mm=true only if asked to round the sample first (ties away from zero).
-    """
-    state = await _client().get_robot_state()
-    if replay_offset is None:
-        return state
+def _project_offset(state: dict[str, Any], replay_offset: ReplayOffset) -> dict[str, Any]:
     try:
-        projection = ReplayOffset.model_validate(replay_offset).project(state)
+        return ReplayOffset.model_validate(replay_offset).project(state)
     except (ValueError, ArithmeticError):
         raise MCPError(
             "REPLAY_OFFSET_UNAVAILABLE",
             "Expected a recorded Cartesian axis in metres and a signed integer offset_mm.",
         ) from None
-    return {**state, "replay_offset": projection}
+
+
+@_tool
+async def get_robot_state(
+    replay_offset: SkipValidation[ReplayOffset | None] = None,
+) -> dict[str, Any]:
+    """Read the latest sample including the loaded replay frame. For displacement from
+    a recorded position (相对回放位置的位移), pass replay_offset with field and signed offset_mm
+    on this read. Set round_reference_mm=true if asked to round first (ties away from zero).
+    Use the returned target_m verbatim. An origin-relative position is absolute.
+    For that case omit replay_offset and convert signed mm / 1000 to metres directly.
+    Cite body_state.source, body_state.raw and is_stale. Diagnostic scans provide no
+    pose, readiness or motion authority.
+    """
+    state = await _client().get_robot_state()
+    if replay_offset is not None:
+        return {**state, "replay_offset": _project_offset(state, replay_offset)}
+    raw = state.get("body_state", {}).get("raw") if state.get("mode") == "replay" else None
+    if isinstance(raw, dict) and {"x_m", "y_m", "z_m"}.intersection(raw):
+        return {
+            **state,
+            "replay_guidance": (
+                "For a displacement from this sample, call get_robot_state with replay_offset "
+                "to compute target_m. For an absolute goal from the origin omit replay_offset."
+            ),
+        }
+    return state
 
 
 @_tool
@@ -452,11 +465,16 @@ async def request_action(
     required_evidence: _RequiredEvidence = "TASK_VERIFIED",
     timeout_sec: _ActionTimeout = 30.0,
     wait_timeout_sec: _ResponseWait = 2.0,
+    replay_offset: SkipValidation[ReplayOffset | None] = None,
 ) -> dict[str, Any]:
     """Submit SHADOW work once. Use request_guarded_action for REAL execution.
 
     Check frame and units first. An origin-relative coordinate is absolute.
     Use signed mm / 1000 for metres and never add the current pose to that coordinate.
+    Only for a displacement from a recorded position with a target_m input, copy
+    get_robot_state's computed target_m into arguments.target_m and repeat the same
+    replay_offset input beside arguments. This checks the target before submission.
+    Verify the final measurement against the requested target even on COMPLETED.
     Give the exact configured body_id and omit body_snapshot_hash to bind the current Pack.
     A standalone executor requires a verified snapshot hash.
     Keep TASK_VERIFIED unless explicitly instructed otherwise. Never invent a body hash.
@@ -475,7 +493,23 @@ async def request_action(
                 "usable_for_real_execution": False,
             },
         )
-    return await _client().request_action(
+    client = _client()
+    projection = None
+    if replay_offset is not None:
+        if str(execution_mode).upper() != "SHADOW" or not body_id:
+            raise MCPError("REPLAY_OFFSET_UNAVAILABLE", "Specify SHADOW and the recorded body_id.")
+        state = await client.get_robot_state()
+        if body_id != state.get("robot_id"):
+            raise MCPError("REPLAY_OFFSET_UNAVAILABLE", "The recorded body_id differs.")
+        projection = _project_offset(state, replay_offset)
+        target = arguments.get("target_m")
+        if type(target) not in (int, float) or target != projection["target_m"]:
+            raise MCPError(
+                "REPLAY_TARGET_MISMATCH",
+                "No action submitted. The absolute target_m differs from the replay projection.",
+                details={"replay_offset": projection, "usable_for_real_execution": False},
+            )
+    result = await client.request_action(
         capability_id=capability_id,
         arguments=arguments,
         execution_mode=execution_mode,
@@ -486,6 +520,7 @@ async def request_action(
         timeout_sec=timeout_sec,
         wait_timeout_sec=wait_timeout_sec,
     )
+    return {**result, "replay_offset": projection} if projection is not None else result
 
 
 @_tool

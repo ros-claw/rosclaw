@@ -128,6 +128,12 @@ async def test_harness_profile_advertises_only_robot_tools(tmp_path: Path) -> No
         state = tools["get_robot_state"]
         assert state.annotations.readOnlyHint is True
         assert "replay_offset" in state.inputSchema["properties"]
+        shadow = tools["request_action"]
+        assert "replay_offset" in shadow.inputSchema["properties"]
+        assert "replay_offset" not in shadow.inputSchema["required"]
+        assert "replay_offset" not in tools["request_guarded_action"].inputSchema["properties"]
+        for guide in (shadow.description, state.description, instructions, skill.contents[0].text):
+            assert "replay_offset" in guide and "target_m" in guide
         assert "body_state.raw" in state.description and "body_state.source" in state.description
         assert "replay_offset" in instructions and "replay_offset" in skill.contents[0].text
         for guide in (state.description, instructions, skill.contents[0].text):
@@ -135,6 +141,15 @@ async def test_harness_profile_advertises_only_robot_tools(tmp_path: Path) -> No
             assert "1000" in guide
         response = await session.call_tool(
             "get_robot_state", {"replay_offset": {"field": "x_m", "offset_mm": -10}}
+        )
+        assert json.loads(response.content[0].text)["error"]["code"] == "REPLAY_OFFSET_UNAVAILABLE"
+        response = await session.call_tool(
+            "request_action",
+            {
+                "capability_id": "test.translate",
+                "arguments": {"target_m": 0.012},
+                "replay_offset": {"field": "x_m", "offset_mm": -10},
+            },
         )
         assert json.loads(response.content[0].text)["error"]["code"] == "REPLAY_OFFSET_UNAVAILABLE"
         status = tools["get_action_status"]

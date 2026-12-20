@@ -20,12 +20,17 @@ A coordinate relative to the origin (相对原点) is **absolute**. Divide signe
 millimetres by 1000 to obtain metres directly. Never add the current pose.
 If the reference frame is ambiguous, resolve it before submitting an action.
 
-Only for a displacement from the recorded position, pass `replay_offset` to that read.
+Only for a displacement from the recorded position, pass `replay_offset` on the first read.
 For example, `{"replay_offset":{"field":"y_m","offset_mm":-12}}` subtracts
 12 mm in the same frame. Set `round_reference_mm` only when requested.
 Before any authorized SHADOW submission check that `target_m - reference_m`
 equals the signed displacement in metres and that the absolute target is in
-bounds. Compare the final measurement to that target.
+bounds. If the capability takes `target_m`, copy the returned `replay_offset.target_m`
+verbatim into `arguments.target_m`. Repeat the same `replay_offset` **input**
+beside `arguments` in `request_action`. The tool rechecks the latest recorded
+coordinate for that body before submission. It cannot pin a moving replay.
+On mismatch stop and report the discrepancy. Even with a COMPLETED receipt,
+check the final measurement against the user's target before claiming success.
 
 ## Inspect historical evidence
 

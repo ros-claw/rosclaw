@@ -5,7 +5,7 @@ All telemetry below is explicitly a software fixture. No ROS/DDS/model/device.
 
 import json
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -98,6 +98,72 @@ async def test_replay_offset_uses_one_recorded_sample_and_never_dispatches(
         result = json.loads(await get_robot_state(replay_offset=args))
         assert result["error"]["code"] == "REPLAY_OFFSET_UNAVAILABLE"
         assert daemon_client[0].get_runtime_status()["queue"]["RUNNING"] == 0
+    finally:
+        tool_session.reset(token)
+        await client.aclose()
+
+
+async def test_shadow_displacement_checked_before_session_and_kept_out_of_actions(
+    daemon_client, tmp_path, monkeypatch
+):
+    from rosclaw.mcp.tools import ToolSession, get_robot_state, request_action, tool_session
+
+    observed = sense("file_replay:trajectory", stale=True, collector="file_replay")
+    sample = observed.get_latest_state()
+    sample.raw = {"x_m": -0.0941, "y_m": 0.087}
+    client = mcp(daemon_client, tmp_path, monkeypatch, observed)
+    submit = AsyncMock(return_value={"action_id": "one", "receipt": {"final_state": "COMPLETED"}})
+    monkeypatch.setattr(client, "request_action", submit)
+    token = tool_session.set(ToolSession(client=client))
+    try:
+        offset = {"field": "x_m", "offset_mm": 125, "round_reference_mm": True}
+        projected = json.loads(await get_robot_state(replay_offset=offset))["data"]["replay_offset"]
+        assert projected["target_m"] == 0.031
+        proposal = {
+            "capability_id": "test.translate",
+            "body_id": "rh56-test",
+            "arguments": {"target_m": 0.031},
+            "replay_offset": offset,
+        }
+
+        async def reject(code, **changes):
+            result = json.loads(await request_action(**{**proposal, **changes}))
+            assert result["error"]["code"] == code
+            submit.assert_not_called()
+
+        for value in (-0.031, 0.125, -0.094, True, "0.031", None, float("nan")):
+            await reject("REPLAY_TARGET_MISMATCH", arguments={"target_m": value})
+        await reject("REPLAY_TARGET_MISMATCH", arguments={})
+        await reject(
+            "REPLAY_TARGET_MISMATCH",
+            arguments={"target_m": 0.087},
+            replay_offset={"field": "y_m", "offset_mm": -97},
+        )
+        await reject("REPLAY_OFFSET_UNAVAILABLE", body_id="other")
+        await reject("REPLAY_OFFSET_UNAVAILABLE", body_id=None)
+        await reject("REPLAY_OFFSET_UNAVAILABLE", replay_offset={**offset, "offset_mm": True})
+        await reject("REPLAY_OFFSET_UNAVAILABLE", replay_offset={**offset, "target_m": 0.031})
+        await reject("REPLAY_OFFSET_UNAVAILABLE", execution_mode="REPLAY")
+        await reject("INTERACTION_REQUIRED", execution_mode="REAL")
+        sample.raw["x_m"] = -0.091
+        await reject("REPLAY_TARGET_MISMATCH")
+        sample.raw["x_m"] = -0.0941
+        result = json.loads(await request_action(**proposal))["data"]
+        assert result == {**submit.return_value, "replay_offset": projected}
+        assert submit.return_value == {"action_id": "one", "receipt": {"final_state": "COMPLETED"}}
+        submit.assert_awaited_once()
+        assert "replay_offset" not in submit.await_args.kwargs
+        assert submit.await_args.kwargs["arguments"] == {"target_m": 0.031}
+        submit.reset_mock()
+        observed.config.collector = "ros2"
+        observed.is_stale = False
+        sample.source = "hardware:fixture"
+        await reject("REPLAY_OFFSET_UNAVAILABLE")
+        # No projection or read required for an independently supplied absolute target.
+        monkeypatch.setattr(client, "get_robot_state", AsyncMock(side_effect=AssertionError))
+        del proposal["replay_offset"]
+        assert json.loads(await request_action(**proposal))["data"] == submit.return_value
+        submit.assert_awaited_once()
     finally:
         tool_session.reset(token)
         await client.aclose()
