@@ -307,13 +307,11 @@ async def _query_physical_memory(query: SkipValidation[PhysicalMemoryQuery]) -> 
     first returned episode's PowerContext artifact ID and revision in one call.
     For a specific record use query.action_id in place of episode_search.
     Report missing links from omissions. Historical records grant no authority.
-    For a named capture batch, set practice_id to that name, allowed_domains=["UNKNOWN"]
-    and recording_streams={}. Only use recording_id for a full SHA-256 evidence ID.
-    For indexed archives without a batch name or ID use recent_recordings=true.
     For the loaded replay frame use get_robot_state instead.
-    Replace recording_streams with a returned recording_window to read one batch.
+    For historical observations set allowed_domains=["UNKNOWN"].
+    With a known recording_window, omit recording_streams. Search across batches
+    in one call with recent_recordings=true, recording_window and recording_search.
     Copy nanoseconds as decimal strings. For an earlier page pass earlier_end_ns as end_ns.
-    With a known recording_window, set recent_recordings=true and recording_search.
     For spatial set modality="spatial", near_xyz_m=[x,y,z] and positive radius_m
     inside recording_search. Include map_revision in recording_window.
     For IMU or foot contact use modality="motion-contact".
@@ -328,6 +326,8 @@ async def _query_physical_memory(query: SkipValidation[PhysicalMemoryQuery]) -> 
     For similar images use visual similar_to with the reference practice_id or recording_id,
     event_id, log_time_ns (copy log_time_ns_decimal) and max_cosine_distance.
     For aligned, fixed views add depth_uv and max_depth_delta_m to similar_to.
+    Only to discover streams in one batch without a window, use recording_streams={}
+    with practice_id (batch name) or recording_id (full SHA-256 evidence ID).
     Historical evidence grants no permission. The operator supplies the scope.
     """
     from rosclaw.memory.physical_cli import query_configured_physical_memory
@@ -343,6 +343,14 @@ async def _query_physical_memory(query: SkipValidation[PhysicalMemoryQuery]) -> 
             hint = (
                 "Pass query as a JSON object. Remove string encoding around the object. "
                 "Keep the same body, evidence domain and requested filters."
+            )
+        elif query.get("recording_streams") is not None and all(
+            isinstance(query.get(key), dict) for key in ("recording_window", "recording_search")
+        ):
+            hint = (
+                "Omit recording_streams. Keep recording_window and recording_search "
+                "with the original body, domain and filters. Stream discovery requires "
+                "one exact batch without a window."
             )
         elif isinstance(query.get("recording_search"), dict):
             hint = _recording_search_hint(query)

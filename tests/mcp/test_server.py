@@ -317,6 +317,32 @@ async def test_invalid_observation_search_reports_only_the_selector_contract(sel
     assert "179099292" not in str(error.to_envelope())
 
 
+@pytest.mark.parametrize("modality", ["motion-contact", "spatial", "visual"])
+async def test_window_and_discovery_are_mutually_exclusive(modality):
+    from rosclaw.mcp.schemas.common import MCPError
+    from rosclaw.mcp.tools import _query_physical_memory
+
+    selection = {"modality": modality}
+    if modality == "spatial":
+        selection.update(near_xyz_m=[0, 0, 0], radius_m=3)
+    with pytest.raises(MCPError) as captured:
+        await _query_physical_memory({
+            "body_id": "private-body", "allowed_domains": ["UNKNOWN"], "recent_recordings": True,
+            "recording_streams": {}, "recording_search": selection,
+            "recording_window": {
+                "start_ns": "1790992921999999000", "end_ns": "1790992922000001000",
+                "stream_id": "private-stream", "frame_id": "private-world", "clock_id": "clock",
+                "clock_epoch": 2, "tf_revision": "tf1", "map_revision": "private-map",
+                "calibration_revision": "c1",
+            },
+        })
+    assert captured.value.code == "PHYSICAL_MEMORY_QUERY_INVALID"
+    message = str(captured.value)
+    assert "Omit recording_streams" in message
+    assert "Keep recording_window and recording_search" in message
+    assert "private-" not in str(captured.value.to_envelope())
+
+
 async def test_valid_query_does_not_blame_selector_for_storage_failure(monkeypatch):
     from rosclaw.mcp.schemas.common import MCPError
     from rosclaw.mcp.tools import _query_physical_memory

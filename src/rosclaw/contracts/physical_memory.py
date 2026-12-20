@@ -187,9 +187,9 @@ class PhysicalMemoryQuery(BaseModel):
     receipt only for additional detail explicitly requested.
     action_id retrieves a stored fact only. Scope comes from the operator.
     Use recent_recordings with UNKNOWN to discover recording IDs.
-    With a known practice_id or recording_id, use recording_streams={} to discover windows.
-    Use recording_search with an exact recording_window on one recording_id
-    or across recent_recordings. An event_id is local to one recording.
+    For a known window, omit recording_streams. Use recording_search with an exact
+    recording_window on one recording_id or across recent_recordings.
+    An event_id is local to one recording.
     Historical evidence cannot authorize action."""
 
     model_config = ConfigDict(strict=True, extra="forbid")
@@ -209,8 +209,14 @@ class PhysicalMemoryQuery(BaseModel):
         default=None, description="Exact capture batch name within this body and scope. Requires UNKNOWN."
     )
     recording_id: Digest | None = None
-    recording_streams: RecordingStreams | None = None
-    recording_window: RecordingWindow | None = None
+    recording_streams: RecordingStreams | None = Field(
+        default=None,
+        description="Only to list streams in one practice_id or recording_id. Omit for recording_window, recording_search or recent_recordings.",
+    )
+    recording_window: RecordingWindow | None = Field(
+        default=None,
+        description="Omit recording_streams. To search multiple batches set recent_recordings=true and recording_search.",
+    )
     recording_search: RecordingSearch | None = None
     procedure: ProcedureSelector | None = None
     max_experts: int = Field(default=3, ge=1, le=3)

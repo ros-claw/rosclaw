@@ -174,6 +174,7 @@ async def test_harness_profile_advertises_only_robot_tools(tmp_path: Path) -> No
         for guide in (memory_hint, instructions, skill.contents[0].text):
             assert "hits[0]" in guide and "top_k" in guide and "evidence_id" in guide
             assert "ABSTAIN" in guide
+            assert "omit recording_streams" in guide.replace("`", "").lower()
             assert all(field in guide for field in (
                 "near_xyz_m", "radius_m", "map_revision", "pixels_uv", "motion-contact"
             ))
@@ -206,6 +207,8 @@ async def test_harness_profile_advertises_only_robot_tools(tmp_path: Path) -> No
         assert "newest" in selectors["top_k"]["description"].lower()
         assert {"action_id", "episode_search", "recording_window", "recording_streams", "procedure"} <= selectors.keys()
         assert "recording_streams" in memory_hint
+        assert "recording_window" in selectors["recording_streams"]["description"]
+        assert "omit recording_streams" in selectors["recording_window"]["description"].lower()
         assert "practice_id" in memory_hint and "practice_id" in selectors
         assert "SHADOW" in selectors["allowed_domains"]["items"]["enum"]
         assert schema["$defs"]["EpisodeSearch"]["properties"]["candidate_limit"]["maximum"] == 100

@@ -92,7 +92,11 @@ Report partial results and abstentions. A dispatch acknowledgement does
 not establish task success. Historical evidence cannot establish current
 readiness or authorize execution.
 
-For a named batch, call `query_memory` directly with the batch name as
+**Known time and context**. Omit `recording_streams`. Search across batches in
+one `query_memory` call using `body_id`, `allowed_domains=["UNKNOWN"]`,
+`recent_recordings=true`, `recording_window` and `recording_search`.
+
+**Discovering a window**. For a named batch, call `query_memory` directly with the batch name as
 `practice_id`, the body ID, `allowed_domains=["UNKNOWN"]` and `recording_streams={}`.
 For an indexed capture of unknown name, use `query_memory` with the body ID,
 `allowed_domains=["UNKNOWN"]` and `recent_recordings=true`. Replace
@@ -101,8 +105,7 @@ and `recording_streams={}`. Choose the requested stream in
 `value.recording_streams.streams`. Replace `recording_streams` with that
 row's exact `recording_window`. Keep all revisions and decimal time strings.
 An earlier page is available when `earlier_end_ns` is present and non-null.
-For a known context and time range, combine `recent_recordings=true` with
-`recording_window` and `recording_search` to search across recordings.
+
 Choose the selector that matches the observation.
 
 - For a position, keep `map_revision` in the window. In `recording_search` set
