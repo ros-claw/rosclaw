@@ -197,6 +197,15 @@ alone provides no physical standstill evidence. One-shot action workers such as
 the Limo fixed worker stay outside this restart policy.
 
 `rosclaw daemon worker-status [WORKER_ID] --json` inspects registered workers.
+The daemon fences REAL dispatch and reports `ESTOPPED` as soon as it requests
+an emergency stop. A failed stop channel still leaves that fence in place.
+`emergency_stop_requests` counts daemon requests, including recovery and
+shutdown. `emergency_stop_in_flight` counts calls awaiting a return or error
+from Runtime. A zero count gives no information about driver activity or
+physical motion. `emergency_stop_latched` and `emergency_stop_generation`
+reflect Runtime itself, including stop events sent directly to Runtime. Use
+the individual stop receipt to inspect acknowledgements and observations.
+
 Worker start/stop/restart commands are daemon-UID-only. Worker registration and
 raw protocol access are not Agent RPC operations. RealSense MCP stdio uses the
 same fail-closed process principles with bounded stdout/stderr and strict

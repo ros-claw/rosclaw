@@ -978,6 +978,92 @@ def test_pending_recovery_relatches_estop_on_every_daemon_restart(tmp_path: Path
     assert second_status["recovery"]["required"] is True
     assert second_status["emergency_stop_latched"] is True
     assert second_status["emergency_stop_requests"] == 1
+    assert second_status["supervision_state"] == "ESTOPPED"
+
+
+@pytest.mark.parametrize("phase", ["before_latch", "after_latch", "raised"])
+def test_daemon_fences_arm_and_counts_stop_before_runtime_returns(phase, monkeypatch):
+    runtime = _runtime()
+    service = DaemonControlPlane(runtime=runtime)
+    peer = PeerCredentials(pid=101, uid=os.geteuid(), gid=os.getegid())
+    entered = threading.Barrier(3)
+    release = threading.Event()
+    original = runtime.request_emergency_stop
+
+    def hold(*args, **kwargs):
+        if phase == "raised":
+            raise RuntimeError("stop channel failed")
+        if phase == "after_latch":
+            receipt = original(*args, **kwargs)
+        entered.wait(timeout=2)
+        assert release.wait(4)
+        return receipt if phase == "after_latch" else original(*args, **kwargs)
+
+    service.start()
+    try:
+        service.arm_runtime("test", peer)
+        with monkeypatch.context() as patch, ThreadPoolExecutor(max_workers=2) as pool:
+            patch.setattr(runtime, "request_emergency_stop", hold)
+            futures = [pool.submit(service._request_safety_stop, "fault") for _ in range(2)]
+            try:
+                if phase == "raised":
+                    for future in futures:
+                        assert future.result(timeout=2)["final_status"] == "FAILED"
+                else:
+                    entered.wait(timeout=2)
+                status = service.get_runtime_status(peer)
+                assert status["emergency_stop_requests"] == 2
+                assert status["supervision_state"] == "ESTOPPED"
+                assert status["emergency_stop_latched"] is (phase == "after_latch")
+                with pytest.raises(ControlPlaneError) as denied:
+                    service.arm_runtime("try again", peer)
+                assert denied.value.code == "EMERGENCY_STOP_LATCHED"
+                assert status["emergency_stop_in_flight"] == (0 if phase == "raised" else 2)
+            finally:
+                release.set()
+            for future in futures:
+                assert future.result(timeout=2)["physical_stop_observed"] is False
+        status = service.get_runtime_status(peer)
+        assert status["emergency_stop_requests"] == 2
+        assert status["emergency_stop_in_flight"] == 0
+        assert status["supervision_state"] == "ESTOPPED"
+    finally:
+        service.close()
+
+
+def test_start_cannot_erase_an_early_failed_stop(monkeypatch):
+    service = DaemonControlPlane(runtime=_runtime())
+    peer = PeerCredentials(pid=101, uid=os.geteuid(), gid=os.getegid())
+
+    def failed(*args, **kwargs):
+        raise OSError("stop channel failed")
+
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(service.runtime, "request_emergency_stop", failed)
+            assert service._request_safety_stop("start")["final_status"] == "FAILED"
+        service.start()
+        assert service.get_runtime_status(peer)["supervision_state"] == "ESTOPPED"
+        with pytest.raises(ControlPlaneError) as denied:
+            service.arm_runtime("try again", peer)
+        assert denied.value.code == "EMERGENCY_STOP_LATCHED"
+    finally:
+        service.close()
+
+
+def test_runtime_latch_takes_precedence_over_armed_status():
+    service = DaemonControlPlane(runtime=_runtime())
+    peer = PeerCredentials(pid=101, uid=os.geteuid(), gid=os.getegid())
+    service.start()
+    try:
+        service.arm_runtime("test", peer)
+        service.runtime.request_emergency_stop("runtime event")
+        status = service.get_runtime_status(peer)
+        assert status["supervision_state"] == "ESTOPPED"
+        assert status["emergency_stop_requests"] == 0
+        assert status["emergency_stop_generation"] == 1
+    finally:
+        service.close()
 
 
 def test_repeated_restart_recovery_never_discards_pending_real_actions(

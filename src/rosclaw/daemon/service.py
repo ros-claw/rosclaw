@@ -267,7 +267,10 @@ class DaemonControlPlane:
         self._stop_started = False
         self._closed = False
         self._hardware_actions_executed = 0
+        # Never hold across runtime calls, scheduler locks, callbacks, or I/O.
+        self._stop_lock = threading.Lock()
         self._emergency_stop_requests = 0
+        self._emergency_stop_in_flight = 0
         self._recovery_required = False
         self._recovery_action_ids: list[str] = []
         self._recovery_real_action_ids: list[str] = []
@@ -298,9 +301,11 @@ class DaemonControlPlane:
             if self._check_ownership is not None:
                 self._check_ownership()
             self._gateway_owner = self.runtime.action_gateway.bind_supervisor()
+            with self._stop_lock:
+                if self._supervision_state is SupervisionState.STARTING:
+                    self._supervision_state = SupervisionState.DISARMED
             if self.observe_only:
                 self._started = True
-                self._supervision_state = SupervisionState.DISARMED
                 return
             self._bind_publication_drivers()
             self._recover_incomplete_jobs_locked()
@@ -309,7 +314,6 @@ class DaemonControlPlane:
             self.workers.start()
             self._watchdog.start()
             self._started = True
-            self._supervision_state = SupervisionState.DISARMED
 
     def _bind_publication_drivers(self) -> None:
         """Bind only registered drivers with a one-shot publication barrier."""
@@ -485,6 +489,11 @@ class DaemonControlPlane:
             runtime_state = getattr(getattr(self.runtime, "state", None), "name", "UNKNOWN")
             driver_names = list(getattr(self.runtime, "driver_names", ()))
             executors = list(getattr(self.runtime.action_gateway, "registered_executors", ()))
+            latched = bool(getattr(self.runtime, "emergency_stop_latched", False))
+            with self._stop_lock:
+                supervision = SupervisionState.ESTOPPED if latched else self._supervision_state
+                requests = self._emergency_stop_requests
+                in_flight = self._emergency_stop_in_flight
             return {
                 **({"observe_only": self.observe_only} if self.observe_only else {}),
                 "protocol_version": DAEMON_PROTOCOL_VERSION,
@@ -497,13 +506,11 @@ class DaemonControlPlane:
                 "southbound_owner": "rosclawd",
                 "daemon_instance_id": self._instance_id,
                 "supervision_state": (
-                    SupervisionState.STOPPING if self._stopping else self._supervision_state
+                    SupervisionState.STOPPING if self._stopping else supervision
                 ).value,
                 "runtime_state": runtime_state,
                 "robot_id": str(getattr(getattr(self.runtime, "config", None), "robot_id", "")),
-                "emergency_stop_latched": bool(
-                    getattr(self.runtime, "emergency_stop_latched", False)
-                ),
+                "emergency_stop_latched": latched,
                 "emergency_stop_generation": getattr(
                     self.runtime, "emergency_stop_generation", None
                 ),
@@ -534,7 +541,8 @@ class DaemonControlPlane:
                     "real_action_ids": list(self._recovery_real_action_ids),
                 },
                 "hardware_actions_executed": self._hardware_actions_executed,
-                "emergency_stop_requests": self._emergency_stop_requests,
+                "emergency_stop_requests": requests,
+                "emergency_stop_in_flight": in_flight,
                 "started_at": _iso(self._started_at),
             }
 
@@ -1321,14 +1329,16 @@ class DaemonControlPlane:
                     "RECOVERY_REVIEW_REQUIRED",
                     "Interrupted REAL work must be reviewed before arming",
                 )
-            if bool(getattr(self.runtime, "emergency_stop_latched", False)):
-                raise ControlPlaneError(
-                    "EMERGENCY_STOP_LATCHED",
-                    "Restart rosclawd and complete preflight before re-arming",
-                )
             if not self._running:
                 raise ControlPlaneError("DAEMON_STOPPING", "rosclawd is not running")
-            self._supervision_state = SupervisionState.ARMED
+            latched = bool(getattr(self.runtime, "emergency_stop_latched", False))
+            with self._stop_lock:
+                if latched or self._supervision_state is SupervisionState.ESTOPPED:
+                    raise ControlPlaneError(
+                        "EMERGENCY_STOP_LATCHED",
+                        "Restart rosclawd and complete preflight before re-arming",
+                    )
+                self._supervision_state = SupervisionState.ARMED
         self._append_supervision_event("RUNTIME_ARMED", normalized, peer)
         return {
             "supervision_state": self._supervision_state.value,
@@ -2242,7 +2252,7 @@ class DaemonControlPlane:
                 return
             self._stop_started = True
             try:
-                self.runtime.request_emergency_stop(
+                self._stop_now(
                     "rosclawd shutdown", source="rosclawd.shutdown", timeout_sec=1.0
                 )
             except Exception:
@@ -2486,9 +2496,8 @@ class DaemonControlPlane:
                         [action.action_id],
                         [action.action_id],
                     )
-                    self._emergency_stop_requests += 1
                     try:
-                        self.runtime.request_emergency_stop(
+                        self._stop_now(
                             "rosclawd could not persist a REAL terminal receipt",
                             source="rosclawd.ledger_failure",
                             timeout_sec=1.0,
@@ -2934,16 +2943,19 @@ class DaemonControlPlane:
             job.stop_completed.set()
 
     def _stop_now(self, reason: str, *, source: str, timeout_sec: float) -> Any:
-        # Runtime latches before fan-out. A busy scheduler may delay reporting
-        # but must not delay delivery to the drivers, including on disarm.
+        # Fence REAL before fan-out even if Runtime blocks or fails before
+        # latching. This path never waits on the action queue or journal.
+        with self._stop_lock:
+            self._emergency_stop_requests += 1
+            self._emergency_stop_in_flight += 1
+            self._supervision_state = SupervisionState.ESTOPPED
         try:
             return self.runtime.request_emergency_stop(
                 reason, source=source, timeout_sec=timeout_sec
             )
         finally:
-            with self._lock:
-                self._emergency_stop_requests += 1
-                self._supervision_state = SupervisionState.ESTOPPED
+            with self._stop_lock:
+                self._emergency_stop_in_flight -= 1
 
     def _request_safety_stop(self, reason: str) -> dict[str, Any]:
         try:
@@ -3389,8 +3401,7 @@ class DaemonControlPlane:
             self._record_recovery_locked([job.action.action_id for job in unknown_real])
         if self._recovery_required:
             try:
-                self._emergency_stop_requests += 1
-                self.runtime.request_emergency_stop(
+                self._stop_now(
                     "rosclawd restart has pending interrupted REAL action recovery",
                     source="rosclawd.restart_recovery",
                     timeout_sec=1.0,
