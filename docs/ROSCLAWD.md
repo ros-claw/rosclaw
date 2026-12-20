@@ -182,12 +182,19 @@ Ledger chain. The Agent-side MCP exposes only public status polling and pre-deci
 
 ## Adapter Worker Isolation
 
-Registered Adapter workers use newline-delimited JSON over private pipes. The
-supervisor rejects malformed, oversized, or non-object messages; bounds pending
-requests and output queues; tracks heartbeat health; terminates a failed
-process; and applies a finite restart budget. A new process receives a new
-connection generation. That generation change revokes outstanding permits and
-requests a safety stop before further work.
+Registered long-running Adapter workers use newline-delimited JSON over private
+pipes. Each launch has its own first-ready reply, connection ID and heartbeat
+deadline. The start reply describes the launch at first readiness. Query
+worker status for current health and compare the connection ID. An exit before
+readiness interrupts that launch even if the next process becomes ready.
+
+An explicit degraded report, protocol failure, lost heartbeat, exit or operator
+stop invalidates the connection. The daemon requests a safety stop and revokes
+outstanding permits even if the restart budget is exhausted. Each process is
+monitored independently. A replacement needs confirmed termination and a
+remaining restart allowance. It cannot clear the stop latch. A process exit
+alone provides no physical standstill evidence. One-shot action workers such as
+the Limo fixed worker stay outside this restart policy.
 
 `rosclaw daemon worker-status [WORKER_ID] --json` inspects registered workers.
 Worker start/stop/restart commands are daemon-UID-only. Worker registration and

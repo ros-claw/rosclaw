@@ -253,9 +253,8 @@ class DaemonControlPlane:
         self._recovery_real_action_ids: list[str] = []
         self._ledger_write_failed = False
         self._ledger_failure: str | None = None
-        self.workers = worker_manager or WorkerManager(
-            on_generation_change=self._on_worker_generation_change
-        )
+        self.workers = worker_manager or WorkerManager()
+        self.workers.bind_disconnect(self._on_worker_generation_change)
         self._watchdog = RuntimeWatchdog(self._watchdog_tick)
         if self.ledger is not None:
             self._restore_jobs_from_ledger()
@@ -1681,6 +1680,7 @@ class DaemonControlPlane:
         worker_id: str,
         peer: PeerCredentials,
     ) -> dict[str, Any]:
+        self.require_control()
         self._require_daemon_uid(peer, f"{operation} Adapter workers")
         self._require_running()
         try:
@@ -2804,13 +2804,12 @@ class DaemonControlPlane:
         self,
         worker_id: str,
         old_connection_id: str | None,
-        new_connection_id: str,
+        reason: str,
     ) -> None:
         if old_connection_id is None:
             return
         self._request_safety_stop(
-            f"Adapter worker {worker_id} changed connection generation "
-            f"from {old_connection_id} to {new_connection_id}"
+            f"Adapter worker {worker_id} lost connection {old_connection_id} ({reason})"
         )
         try:
             self.permits.revoke_all(reason=f"worker_generation_changed:{worker_id}")

@@ -12,6 +12,7 @@ import time
 import uuid
 from collections import deque
 from collections.abc import Callable
+from concurrent.futures import Future
 from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
@@ -21,6 +22,11 @@ logger = logging.getLogger("rosclaw.daemon.worker_manager")
 
 WORKER_PROTOCOL_VERSION = "rosclaw.adapter.worker.v1"
 MAX_WORKER_LINE_BYTES = 64 * 1024
+
+
+def _check_timeout(name: str, value: float) -> None:
+    if type(value) not in (float, int) or not 0 < value <= threading.TIMEOUT_MAX:
+        raise ValueError(f"{name} must be a positive finite timeout")
 
 
 class WorkerError(RuntimeError):
@@ -66,8 +72,7 @@ class WorkerSpec:
             "stop_timeout_sec",
             "restart_window_sec",
         ):
-            if float(getattr(self, name)) <= 0:
-                raise ValueError(f"{name} must be positive")
+            _check_timeout(name, getattr(self, name))
         if (
             isinstance(self.restart_limit, bool)
             or not isinstance(self.restart_limit, int)
@@ -88,9 +93,9 @@ class _Worker:
     last_error: str | None = None
     restart_times: deque[float] = field(default_factory=deque)
     desired_running: bool = False
-    ready: threading.Event = field(default_factory=threading.Event)
-    stdout_thread: threading.Thread | None = None
-    stderr_thread: threading.Thread | None = None
+    startup: Future[dict[str, Any]] = field(default_factory=Future)
+    retired: threading.Event = field(default_factory=threading.Event)
+    invalidated: bool = False
     stderr_tail: deque[str] = field(default_factory=lambda: deque(maxlen=20))
 
     def to_dict(self) -> dict[str, Any]:
@@ -127,12 +132,21 @@ class WorkerManager:
         monitor_interval_sec: float = 0.05,
         on_generation_change: Callable[[str, str | None, str], None] | None = None,
     ) -> None:
-        self.monitor_interval_sec = max(0.01, float(monitor_interval_sec))
+        _check_timeout("monitor_interval_sec", monitor_interval_sec)
+        self.monitor_interval_sec = max(0.01, monitor_interval_sec)
         self._on_generation_change = on_generation_change
+        self._on_disconnect: Callable[[str, str, str], None] | None = None
         self._workers: dict[str, _Worker] = {}
         self._lock = threading.RLock()
         self._stop = threading.Event()
-        self._monitor: threading.Thread | None = None
+        self._started = False
+
+    def bind_disconnect(self, callback: Callable[[str, str, str], None]) -> None:
+        """Give one daemon ownership of connection-loss handling before startup."""
+        with self._lock:
+            if self._on_disconnect is not None or self._started:
+                raise WorkerError("WORKER_ALREADY_BOUND", "Worker manager is already in use")
+            self._on_disconnect = callback
 
     def register(self, spec: WorkerSpec) -> None:
         with self._lock:
@@ -142,51 +156,62 @@ class WorkerManager:
 
     def start(self) -> None:
         with self._lock:
-            if self._monitor is not None and self._monitor.is_alive():
-                return
-            self._stop.clear()
-            self._monitor = threading.Thread(
-                target=self._monitor_loop,
-                name="rosclawd-worker-monitor",
-                daemon=True,
-            )
-            self._monitor.start()
+            if self._stop.is_set():
+                raise WorkerError("WORKER_CLOSED", "Worker manager is closed")
+            self._started = True
 
     def start_worker(self, worker_id: str, *, wait_ready: bool = True) -> dict[str, Any]:
-        self.start()
         generation_change: tuple[str, str | None, str] | None = None
         with self._lock:
+            self.start()
             worker = self._get(worker_id)
-            worker.desired_running = True
-            if worker.process is None or worker.process.poll() is not None:
+            if worker.process is None:
                 generation_change = self._spawn_locked(
                     worker,
                     is_restart=worker.generation > 0,
                 )
-            ready = worker.ready
-            timeout = worker.spec.startup_timeout_sec
+            elif (
+                worker.state in (WorkerState.STOPPING, WorkerState.FAILED)
+                or worker.process.poll() is not None
+            ):
+                raise WorkerError("WORKER_STOPPING", "Previous connection is being retired")
+            elif worker.state is not WorkerState.STARTING:
+                return worker.to_dict()
+            process = worker.process
+            startup = worker.startup
+            snapshot = worker.to_dict()
+            deadline = (worker.started_at_monotonic or 0.0) + worker.spec.startup_timeout_sec
         if generation_change is not None:
             self._notify_generation_change(*generation_change)
-        if wait_ready and not ready.wait(timeout):
-            self._fail_and_terminate(worker_id, "worker startup heartbeat timed out")
-            raise WorkerError(
-                "WORKER_START_TIMEOUT",
-                f"Worker {worker_id!r} did not report ready within {timeout:.3f}s",
-            )
-        return self.get_status(worker_id)
+        if not wait_ready:
+            return snapshot
+        # The result belongs to this launch even when the waiting caller is
+        # descheduled through a complete failure and replacement.
+        try:
+            reply = startup.result(timeout=max(0, deadline - time.monotonic()))
+        except TimeoutError:
+            self._retire(worker, process, "worker startup heartbeat timed out", timeout=True)
+            reply = startup.result(timeout=0)
+        return {**reply, "stderr_tail": list(reply["stderr_tail"])}
 
     def stop_worker(self, worker_id: str) -> dict[str, Any]:
         with self._lock:
             worker = self._get(worker_id)
             worker.desired_running = False
             process = worker.process
-            worker.state = WorkerState.STOPPING if process is not None else WorkerState.STOPPED
-        self._terminate(worker, process)
+            retired = worker.retired
+        self._retire(worker, process, "worker stopped by supervisor")
+        if process is not None and not retired.wait(
+            min(threading.TIMEOUT_MAX, 2 * worker.spec.stop_timeout_sec + 1)
+        ):
+            raise WorkerError("WORKER_STOP_PENDING", "Worker termination is still pending")
         with self._lock:
+            if worker.process is not None and worker.process is not process:
+                raise WorkerError("WORKER_REPLACED", "Worker changed while stop was pending")
+            if process is not None and worker.process is process:
+                raise WorkerError("WORKER_STOP_FAILED", "Worker termination is unconfirmed")
             worker.state = WorkerState.STOPPED
-            worker.process = None
             worker.connection_id = None
-            worker.ready.clear()
             return worker.to_dict()
 
     def restart_worker(self, worker_id: str) -> dict[str, Any]:
@@ -208,17 +233,14 @@ class WorkerManager:
         }
 
     def close(self) -> None:
-        self._stop.set()
         with self._lock:
+            self._stop.set()
             worker_ids = list(self._workers)
         for worker_id in worker_ids:
             try:
                 self.stop_worker(worker_id)
             except Exception:  # noqa: BLE001
                 logger.exception("failed to stop Adapter worker %s", worker_id)
-        monitor = self._monitor
-        if monitor is not None and monitor is not threading.current_thread():
-            monitor.join(timeout=2.0)
 
     def _spawn_locked(
         self,
@@ -258,165 +280,190 @@ class WorkerManager:
             )
         except OSError as exc:
             worker.state = WorkerState.FAILED
+            worker.desired_running = False
             worker.last_error = f"spawn failed: {exc}"[:512]
             raise WorkerError("WORKER_SPAWN_FAILED", worker.last_error) from exc
         worker.process = process
+        worker.desired_running = True
         worker.generation += 1
         new_connection_id = f"worker_{uuid.uuid4().hex}"
         worker.connection_id = new_connection_id
-        worker.started_at_monotonic = now
-        worker.last_heartbeat_monotonic = now
+        worker.started_at_monotonic = time.monotonic()
+        worker.last_heartbeat_monotonic = None
         worker.last_error = None
         worker.state = WorkerState.STARTING
-        worker.ready.clear()
-        worker.stdout_thread = threading.Thread(
-            target=self._read_stdout,
-            args=(worker.spec.worker_id, process),
-            name=f"rosclawd-{worker.spec.worker_id}-stdout",
-            daemon=True,
-        )
-        worker.stderr_thread = threading.Thread(
-            target=self._read_stderr,
-            args=(worker.spec.worker_id, process),
-            name=f"rosclawd-{worker.spec.worker_id}-stderr",
-            daemon=True,
-        )
-        worker.stdout_thread.start()
-        worker.stderr_thread.start()
+        worker.startup = Future()
+        worker.retired = threading.Event()
+        worker.invalidated = False
+        worker.stderr_tail.clear()
+        # Independent retirement waits isolate slow process groups.
+        for role, target in (
+            ("stdout", self._read_stdout),
+            ("stderr", self._read_stderr),
+            ("monitor", self._monitor_loop),
+        ):
+            threading.Thread(
+                target=target,
+                args=(worker, process),
+                name=f"rosclawd-{worker.spec.worker_id}-{role}",
+                daemon=True,
+            ).start()
         return worker.spec.worker_id, old_connection_id, new_connection_id
 
-    def _read_stdout(self, worker_id: str, process: subprocess.Popen[str]) -> None:
+    def _read_stdout(self, worker: _Worker, process: subprocess.Popen[str]) -> None:
         stream = process.stdout
-        if stream is None:
-            return
-        while True:
-            line = stream.readline(MAX_WORKER_LINE_BYTES + 1)
-            if not line:
-                return
+        assert stream is not None
+        reason = "worker health channel closed"
+        while line := stream.readline(MAX_WORKER_LINE_BYTES + 1):
             if len(line.encode("utf-8")) > MAX_WORKER_LINE_BYTES or not line.endswith("\n"):
-                self._fail_and_terminate(
-                    worker_id,
-                    "worker protocol line exceeded size limit",
-                    expected_process=process,
-                )
-                return
+                reason = "worker protocol line exceeded size limit"
+                break
             try:
                 message = json.loads(line)
-            except json.JSONDecodeError:
-                self._fail_and_terminate(
-                    worker_id,
-                    "worker emitted invalid JSON protocol message",
-                    expected_process=process,
-                )
-                return
+            except (ValueError, RecursionError):
+                reason = "worker emitted invalid JSON protocol message"
+                break
             if (
                 not isinstance(message, dict)
                 or message.get("protocol_version") != WORKER_PROTOCOL_VERSION
+                or message.get("type") not in ("ready", "heartbeat", "degraded")
             ):
-                self._fail_and_terminate(
-                    worker_id,
-                    "worker emitted unsupported protocol message",
-                    expected_process=process,
-                )
-                return
-            message_type = message.get("type")
-            if message_type not in {"ready", "heartbeat", "degraded"}:
-                self._fail_and_terminate(
-                    worker_id,
-                    f"unsupported worker message type: {message_type!r}",
-                    expected_process=process,
-                )
-                return
+                reason = "worker emitted unsupported protocol message"
+                break
             with self._lock:
-                worker = self._workers.get(worker_id)
-                if worker is None or worker.process is not process:
+                if worker.process is not process or worker.state in (
+                    WorkerState.STOPPING,
+                    WorkerState.FAILED,
+                ):
                     return
-                worker.last_heartbeat_monotonic = time.monotonic()
-                if message_type == "ready":
-                    worker.state = WorkerState.READY
-                    worker.ready.set()
-                elif message_type == "heartbeat":
-                    if worker.state is WorkerState.STARTING:
-                        worker.state = WorkerState.READY
-                        worker.ready.set()
-                elif message_type == "degraded":
+                now = time.monotonic()
+                if now >= self._deadline(worker):
+                    reason = "worker heartbeat timed out"
+                    break
+                worker.last_heartbeat_monotonic = now
+                if worker.invalidated:
+                    continue
+                if message["type"] == "degraded":
                     worker.state = WorkerState.DEGRADED
                     worker.last_error = str(message.get("reason", "worker degraded"))[:512]
+                    reason = worker.last_error
+                    connection = self._invalidate_locked(worker)
+                elif message["type"] == "ready" or worker.state is WorkerState.STARTING:
+                    worker.state = WorkerState.READY
+                    worker.last_error = None
+                    if not worker.startup.done():
+                        worker.startup.set_result(worker.to_dict())
+                    continue
+                else:
+                    continue
+            self._notify_loss(worker, connection, reason)
+            reason = "worker health channel closed"
+        self._retire(worker, process, reason)
 
-    def _read_stderr(self, worker_id: str, process: subprocess.Popen[str]) -> None:
+    def _read_stderr(self, worker: _Worker, process: subprocess.Popen[str]) -> None:
         stream = process.stderr
         if stream is None:
             return
-        for line in stream:
+        while line := stream.readline(512):
             with self._lock:
-                worker = self._workers.get(worker_id)
-                if worker is None or worker.process is not process:
+                if worker.process is not process:
                     return
                 worker.stderr_tail.append(line.rstrip()[:512])
 
-    def _monitor_loop(self) -> None:
+    def _monitor_loop(self, worker: _Worker, process: subprocess.Popen[str]) -> None:
         while not self._stop.wait(self.monitor_interval_sec):
             with self._lock:
-                worker_ids = list(self._workers)
-            for worker_id in worker_ids:
-                self._monitor_worker(worker_id)
-
-    def _monitor_worker(self, worker_id: str) -> None:
-        generation_change: tuple[str, str | None, str] | None = None
-        with self._lock:
-            worker = self._workers.get(worker_id)
-            if worker is None or not worker.desired_running:
-                return
-            process = worker.process
-            if process is None:
-                reason = "worker process is absent"
-            else:
-                return_code = process.poll()
-                heartbeat_age = time.monotonic() - (worker.last_heartbeat_monotonic or 0.0)
-                heartbeat_limit = (
-                    worker.spec.startup_timeout_sec
-                    if worker.state is WorkerState.STARTING
-                    else worker.spec.heartbeat_timeout_sec
-                )
-                if return_code is not None:
-                    reason = f"worker exited with status {return_code}"
-                elif heartbeat_age > heartbeat_limit:
-                    reason = f"worker heartbeat timed out after {heartbeat_age:.3f}s"
-                else:
+                if (
+                    worker.process is not process
+                    or not worker.desired_running
+                    or worker.state is WorkerState.STOPPING
+                ):
                     return
-            worker.last_error = reason
-            worker.state = WorkerState.DEGRADED
-        if process is not None and process.poll() is None:
-            self._terminate(worker, process)
-        with self._lock:
-            if not worker.desired_running or self._stop.is_set():
-                return
-            worker.process = None
-            try:
-                generation_change = self._spawn_locked(worker, is_restart=True)
-            except WorkerError:
-                worker.state = WorkerState.FAILED
-                worker.desired_running = False
-        if generation_change is not None:
-            self._notify_generation_change(*generation_change)
+                code = process.poll()
+                if code is None and time.monotonic() < self._deadline(worker):
+                    continue
+            reason = (
+                f"worker exited with status {code}"
+                if code is not None
+                else "worker heartbeat timed out"
+            )
+            self._retire(worker, process, reason)
+            return
 
-    def _fail_and_terminate(
+    @staticmethod
+    def _deadline(worker: _Worker) -> float:
+        if not worker.startup.done():
+            return (worker.started_at_monotonic or 0.0) + worker.spec.startup_timeout_sec
+        return (worker.last_heartbeat_monotonic or 0.0) + worker.spec.heartbeat_timeout_sec
+
+    def _invalidate_locked(self, worker: _Worker) -> str | None:
+        if worker.invalidated or self._stop.is_set():
+            return None
+        worker.invalidated = True
+        return worker.connection_id
+
+    def _notify_loss(self, worker: _Worker, connection: str | None, reason: str) -> None:
+        if connection is not None and self._on_disconnect is not None:
+            try:
+                self._on_disconnect(worker.spec.worker_id, connection, reason)
+            except Exception:
+                logger.exception("Adapter disconnect callback failed for %s", worker.spec.worker_id)
+                with self._lock:
+                    if worker.connection_id == connection:
+                        worker.desired_running = False
+
+    def _retire(
         self,
-        worker_id: str,
+        worker: _Worker,
+        process: subprocess.Popen[str] | None,
         reason: str,
         *,
-        expected_process: subprocess.Popen[str] | None = None,
+        timeout: bool = False,
     ) -> None:
+        """Claim exactly one generation before callbacks or process I/O."""
         with self._lock:
-            worker = self._get(worker_id)
-            if expected_process is not None and worker.process is not expected_process:
+            if (
+                process is None
+                or worker.process is not process
+                or worker.state is WorkerState.STOPPING
+            ):
                 return
-            if worker.state is WorkerState.FAILED and not worker.desired_running:
+            if timeout and worker.startup.done():
                 return
+            worker.retired.clear()
+            worker.state = WorkerState.STOPPING
             worker.last_error = reason
-            worker.state = WorkerState.DEGRADED
-            process = worker.process
-        self._terminate(worker, process)
+            if not worker.startup.done():
+                expired = time.monotonic() >= self._deadline(worker)
+                code = "WORKER_START_TIMEOUT" if expired else "WORKER_START_INTERRUPTED"
+                worker.startup.set_exception(WorkerError(code, reason))
+            connection = self._invalidate_locked(worker)
+        # Notify on loss even if no replacement can be started. The daemon stop
+        # path must run outside this lock and before potentially blocking reap.
+        self._notify_loss(worker, connection, reason)
+        try:
+            self._terminate(worker, process)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            # Keep the handle for manual stop. A second writer cannot be launched.
+            with self._lock:
+                worker.state = WorkerState.FAILED
+                worker.desired_running = False
+                worker.last_error = f"worker termination not confirmed: {exc}"[:512]
+                worker.retired.set()
+            return
+        with self._lock:
+            worker.retired.set()
+            worker.process = None
+            if not worker.desired_running or self._stop.is_set():
+                worker.desired_running = False
+                worker.state = WorkerState.STOPPED
+                worker.connection_id = None
+                return
+            try:
+                change = self._spawn_locked(worker, is_restart=True)
+            except WorkerError:
+                return
+        self._notify_generation_change(*change)
 
     @staticmethod
     def _terminate(worker: _Worker, process: subprocess.Popen[str] | None) -> None:
