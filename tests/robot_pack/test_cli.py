@@ -164,3 +164,24 @@ def test_offline_configuration_does_not_pass_read_only_verification(
     assert payload["passed"] is False
     assert payload["support_tier"] == "H1_CONTRACT_VERIFIED"
     assert payload["observed_candidate_tier"] is None
+
+
+def test_robot_install_rechecks_the_installed_adapter(tmp_path, monkeypatch, capsys):
+    from types import SimpleNamespace
+
+    from rosclaw.mcp.onboarding import source_installer
+
+    def installed(*args, **kwargs):
+        return SimpleNamespace(
+            success=True, commit=kwargs["revision"], errors=[], to_dict=lambda: {}
+        )
+
+    monkeypatch.setattr(source_installer, "install_from_git", installed)
+    code = dispatch_robot_pack_argv(
+        ["robot", "install", "limo", "--install-adapter", "--home", str(tmp_path), "--json"]
+    )
+    result = json.loads(capsys.readouterr().out)
+    assert code == 2 and not result["ok"]
+    assert result["pack_installed"] and result["status"] == "pack_installed_adapter_failed"
+    assert result["transport_adapter"]["status"] == "not_installed"
+    assert result["transport_adapter"]["error"]

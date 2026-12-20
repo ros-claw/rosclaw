@@ -192,6 +192,8 @@ def cmd_robot_add(args: argparse.Namespace) -> int:
         except Exception as exc:  # noqa: BLE001 - git/native dependency boundary
             adapter_error = str(exc)
     adapter_status = _installed_adapter_status(manifest, store.home)
+    if args.install_adapter and adapter_error is None and adapter_status != "installed":
+        adapter_error = f"Adapter binding could not be verified ({adapter_status})"
     body_profiles = [variant.body_profile for variant in manifest.device.variants]
     real_actuation = "forbidden" if manifest.safety.actuation == "forbidden" else "locked"
     payload = {

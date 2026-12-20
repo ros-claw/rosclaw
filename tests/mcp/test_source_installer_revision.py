@@ -390,3 +390,52 @@ source_installer.install_from_git(sys.argv[1], "sensor", sys.argv[2], revision=s
     backups = list((home / "mcp/installed/sensor").glob(".source-backup-*"))
     assert len(backups) == 1
     assert _git(backups[0], "rev-parse", "HEAD") == first
+
+
+@pytest.mark.parametrize("case", ["ignored", "renamed", "after_pip"])
+def test_pinned_source_is_checked_before_commit(tmp_path, monkeypatch, case):
+    from rosclaw.mcp.onboarding import source_installer
+
+    repo, first, last = _source_repository(tmp_path)
+    home = tmp_path / "home"
+    original = install_from_git(str(repo), "sensor", home, no_install_deps=True, revision=first)
+    assert original.success
+    root = original.local_path
+    if case == "ignored":
+        (root / ".git/info/exclude").write_text("user.data\n")
+        (root / "user.data").write_text("keep")
+    if case == "renamed":
+        (repo / "manifest.json").write_text('{"name":"other"}')
+        _git(repo, "add", ".")
+        _git(repo, "commit", "-m", "rename")
+        last = _git(repo, "rev-parse", "HEAD")
+    if case == "after_pip":
+
+        def drift(source, *_):
+            (source / "mcp_server.py").write_text("unexpected change")
+
+        monkeypatch.setattr(source_installer, "_install_dependencies", drift)
+    changed = install_from_git(str(repo), "sensor", home, revision=last)
+    assert not changed.success
+    if case == "ignored":
+        assert (root / "user.data").read_text() == "keep"
+    assert _git(root, "rev-parse", "HEAD") == first
+    assert (root / "mcp_server.py").read_text() == "print('v1')\n"
+    assert InstalledRegistry(home).get("sensor").extra["repo_commit"] == first
+
+
+def test_git_reinstall_allows_normal_setup_metadata(tmp_path):
+    repo, first, latest = _source_repository(tmp_path)
+    home = tmp_path / "home"
+    item = install_from_git(str(repo), "sensor", home, no_install_deps=True, revision=first)
+    assert item.success
+    for name in (
+        "sensor.egg-info/SOURCES.txt",
+        ".pytest_cache/v/cache/nodeids",
+        "__pycache__/module.cpython-311.pyc",
+    ):
+        dest = item.local_path / name
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_text("metadata")
+    result = install_from_git(str(repo), "sensor", home, no_install_deps=True, revision=latest)
+    assert result.success and result.commit == latest

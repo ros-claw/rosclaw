@@ -64,20 +64,21 @@ rosclaw mcp install librealsense-mcp \
   --revision fdea4c3cfd03e7acf1adb664a9ffca5733d44b59
 ```
 
-Git adapter upgrades are staged beside the active checkout. Clone, exact
-revision checkout, commit comparison, and manifest validation must all pass
-before an atomic source swap; a failed upgrade preserves the prior source,
-runtime config, and registry record.
+Git adapter upgrades are staged beside the active checkout. The installer
+checks the old source before replacing it, then checks the new tree again
+after dependency installation. Failed activation restores the previous source,
+runtime config and registry entry. Follow the interrupted installation
+instructions in [INSTALL.md](../INSTALL.md) if the process dies during activation.
 
-An already installed adapter with no commit provenance or a different commit
-is `version_mismatch`; read-only verification fails closed.
+An installed adapter with missing commit provenance or a different commit
+reports `version_mismatch` and blocks verification.
 
-Configuration and daemon startup do not trust the registry value alone. For a
-production Git install they recheck the source URL, requested revision, actual
-`HEAD`, tracked-file diff, and unknown untracked files. Interpreter/install
-outputs such as `__pycache__`, `.pytest_cache`, and `*.egg-info` are ignored;
-an added source file or changed tracked file makes the binding
-`version_mismatch`.
+Configuration and daemon startup recheck the source URL, requested revision,
+actual `HEAD`, file bytes and executable bits against the pinned Git tree.
+The checkout must contain regular files. Symlinks, submodules, changed files
+and unexpected extras (even ignored files) block the binding. The checker
+recognizes Python bytecode caches and specific pytest and package metadata.
+An extra source file inside a metadata directory still fails the check.
 
 ## Discovery Semantics
 

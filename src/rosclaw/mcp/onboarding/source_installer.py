@@ -21,6 +21,7 @@ from typing import Any
 
 import yaml
 
+from rosclaw.adapter_checkout import checkout_matches
 from rosclaw.adapter_registry import check_server_name, install_lock
 from rosclaw.firstboot.workspace import read_json_mapping, resolve_home
 from rosclaw.mcp.onboarding.installed import InstalledRecord, InstalledRegistry
@@ -411,15 +412,11 @@ def _activate(
             prior is None
             or prior.artifact_type != "git"
             or prior.server_dir != str(source)
-            or not (source / ".git").is_dir()
-            or (source / ".git").is_symlink()
-            or not prior.extra.get("repo_commit")
-            or prior.extra["repo_commit"] != _git_commit(source)
+            or not checkout_matches(source, prior.extra.get("repo_commit", ""), replacing=True)
         ):
-            raise ValueError("Refusing to replace an unowned adapter checkout")
-        changes = _run(["git", "-C", str(source), "status", "--porcelain", "--untracked-files=all"])
-        if changes.returncode or changes.stdout:
-            raise ValueError("Preserve local adapter changes before upgrading")
+            raise ValueError(
+                "Preserve local changes before replacing an unowned or modified adapter checkout"
+            )
     for record in previous.values():
         if record.server_name != name and record.server_dir == str(source):
             raise ValueError("Source already registered under a different server name")
@@ -448,6 +445,8 @@ def _activate(
         _install_dependencies(source, python, no_install_deps, errors)
         if errors:
             raise ValueError(" ".join(errors))
+        if managed and not checkout_matches(source, result.commit or ""):
+            raise ValueError("Installed adapter files no longer match the selected revision")
         py = str(Path(python or sys.executable).expanduser().absolute())
         entrypoint = (manifest.artifact and manifest.artifact.entrypoint) or "mcp_server.py"
         _write_wrapper(source, installed, py, entrypoint)

@@ -5,18 +5,18 @@ from __future__ import annotations
 import os
 import re
 import stat
-import subprocess
 import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import urlparse
 
 import yaml
 from pydantic import BaseModel, ConfigDict, Field
 
+from rosclaw.adapter_checkout import checkout_matches
 from rosclaw.adapter_registry import InstalledRegistry
 from rosclaw.body.registry import BodyRegistryError, BodyRegistryManager
 from rosclaw.body.resolver import BodyResolver
@@ -468,95 +468,11 @@ def _adapter_source_matches_lock(
 
     source = Path(record.server_dir).expanduser()
     expected_path = home / "mcp" / "installed" / record.server_name / "source"
-    if source.is_symlink() or source.absolute() != expected_path.absolute() or not source.is_dir():
-        return False
-    try:
-        head = subprocess.run(
-            ["git", "-C", str(source), "rev-parse", "HEAD"],
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=10,
-        )
-    except (OSError, subprocess.SubprocessError):
-        return False
-    if head.returncode != 0 or head.stdout.strip() != expected_revision:
-        return False
-    try:
-        tracked_diff = subprocess.run(
-            ["git", "-C", str(source), "diff", "--quiet", "--no-ext-diff", "HEAD", "--"],
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=10,
-        )
-    except (OSError, subprocess.SubprocessError):
-        return False
-    if tracked_diff.returncode != 0:
-        return False
-    try:
-        worktree_status = subprocess.run(
-            [
-                "git",
-                "-C",
-                str(source),
-                "status",
-                "--porcelain=v1",
-                "-z",
-                "--untracked-files=all",
-            ],
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=10,
-        )
-    except (OSError, subprocess.SubprocessError):
-        return False
-    if worktree_status.returncode != 0:
-        return False
-    for entry in worktree_status.stdout.split("\0"):
-        if not entry:
-            continue
-        if not entry.startswith("?? "):
-            return False
-        if not _allowed_generated_adapter_path(entry[3:]):
-            return False
-    try:
-        ignored_files = subprocess.run(
-            [
-                "git",
-                "-C",
-                str(source),
-                "ls-files",
-                "--others",
-                "--ignored",
-                "--exclude-standard",
-                "-z",
-            ],
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=10,
-        )
-    except (OSError, subprocess.SubprocessError):
-        return False
-    return ignored_files.returncode == 0 and not any(
-        path and not _allowed_generated_adapter_path(path)
-        for path in ignored_files.stdout.split("\0")
-    )
+    return source == expected_path and checkout_matches(source, expected_revision)
 
 
 def _normalize_git_url(value: str) -> str:
     return value.strip().rstrip("/").removesuffix(".git")
-
-
-def _allowed_generated_adapter_path(value: str) -> bool:
-    path = PurePosixPath(value)
-    return bool(
-        ("__pycache__" in path.parts and path.suffix == ".pyc")
-        or ".pytest_cache" in path.parts
-        or any(part.endswith(".egg-info") for part in path.parts)
-    )
 
 
 def _valid_device_uri(manifest: RobotPackManifest, serial: str, uri: str) -> bool:

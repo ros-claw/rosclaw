@@ -433,3 +433,58 @@ def test_installer_and_robot_pack_share_one_adapter_registry():
 
     assert InstalledRegistry is adapter_registry.InstalledRegistry
     assert InstalledRecord is adapter_registry.InstalledRecord
+
+
+@pytest.mark.parametrize(
+    "drift",
+    ["index", "linked_parent", "linked_cache", "ignored_source", "metadata", "wrong_checkout"],
+)
+def test_adapter_verifies_current_files_independently_of_git_index(tmp_path, monkeypatch, drift):
+    name = "sensor"
+    upstream = "https://example.invalid/sensor"
+    source = tmp_path / "mcp/installed" / name / "source"
+    source.mkdir(parents=True)
+
+    def git(*args):
+        return subprocess.check_output(["git", "-C", source, *args], text=True).strip()
+
+    git("init", "-q")
+    worker = source / "worker.py"
+    worker.write_text("print(1)")
+    git("add", ".")
+    git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "adapter")
+    revision = git("rev-parse", "HEAD")
+    record = InstalledRecord(
+        name,
+        name,
+        name,
+        "1",
+        "now",
+        "git",
+        str(source),
+        extra={"repo_commit": revision, "source_url": upstream, "requested_revision": revision},
+    )
+    assert _adapter_source_matches_lock(record, upstream, revision, tmp_path)
+    if drift == "index":
+        git("update-index", "--assume-unchanged", worker.name)
+        worker.write_text("print(2)")
+    elif drift == "linked_parent":
+        parent = source.parent
+        parent.symlink_to(parent.rename(tmp_path / "moved"))
+    elif drift == "linked_cache":
+        cache = source / "__pycache__"
+        cache.mkdir()
+        (cache / "entry.pyc").symlink_to(worker)
+    elif drift == "ignored_source":
+        metadata = source / "package.egg-info"
+        metadata.mkdir()
+        (metadata / "surprise.py").write_text("pass")
+    elif drift == "metadata":
+        (source / ".pytest_cache").mkdir()
+        (source / ".pytest_cache/helper.py").write_text("pass")
+    else:
+        monkeypatch.setenv("GIT_DIR", str(source / ".git"))
+        monkeypatch.setenv("GIT_WORK_TREE", str(source))
+        (source / ".git").rename(tmp_path / "moved")
+        monkeypatch.setenv("GIT_DIR", str(tmp_path / "moved"))
+    assert not _adapter_source_matches_lock(record, upstream, revision, tmp_path)
