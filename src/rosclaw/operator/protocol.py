@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from copy import deepcopy
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from typing import TYPE_CHECKING, Any
 
@@ -136,6 +136,66 @@ class OperatorProposal:
         if include_operator_challenge:
             result["challenge_nonce"] = self.challenge_nonce
         return result
+
+
+def check_proposal(
+    proposal: dict[str, Any],
+    action: ActionEnvelope,
+    *,
+    uid: int,
+    display: dict[str, Any],
+    reference: dict[str, str],
+    ttl_sec: float | None = None,
+    allow_historical: bool = False,
+) -> None:
+    """Match a public approval status to its exact submitted parameters."""
+    import re
+
+    from rosclaw.contracts.common import fact_json
+    from rosclaw.kernel.contracts import action_intent_hash
+    from rosclaw.operator.store import proposal_id
+
+    expected = {
+        "schema_version": OPERATOR_PROPOSAL_SCHEMA_VERSION,
+        "action_id": action.action_id,
+        "action_intent_hash": action_intent_hash(action),
+        "body_id": action.body_id,
+        "body_snapshot_hash": action.body_snapshot_hash,
+        "capability_id": action.capability_id,
+        "execution_mode": action.execution_mode.value,
+        "risk_class": action.risk_class,
+        "deadline_at": action.to_dict()["deadline_at"],
+        "client_reference": reference,
+    }
+    state = ProposalState(proposal["state"])
+    # UUID proposals predate indexed admission. Only a terminal, unowned
+    # record can use a legacy lookup key. It can never restart supervision.
+    request_id = proposal["request_id"]
+    if request_id != proposal_id(action.action_id) and not (
+        allow_historical
+        and state in _TERMINAL_PROPOSAL_STATES
+        and re.fullmatch(r"proposal_[0-9a-f]{32}", request_id)
+    ):
+        raise ValueError("Unrelated proposal ID")
+    created = datetime.fromisoformat(proposal["created_at"])
+    expires = datetime.fromisoformat(proposal["expires_at"])
+    if (
+        created.tzinfo is None
+        or expires.tzinfo is None
+        or action.deadline_at is None
+        or not created < expires <= action.deadline_at
+        or (
+            ttl_sec is not None
+            and expires != min(created + timedelta(seconds=ttl_sec), action.deadline_at)
+        )
+        or any(proposal[key] != value for key, value in expected.items())
+        or type(proposal["origin"]["uid"]) is not int
+        or proposal["origin"]["uid"] != uid
+        or fact_json(proposal["display"]) != fact_json(display)
+        or not isinstance(proposal["daemon_instance_id"], str)
+        or not proposal["daemon_instance_id"]
+    ):
+        raise ValueError("Mismatched operator proposal")
 
 
 def proposal_challenge(proposal: dict[str, Any], nonce: str) -> DecisionChallengeV1:

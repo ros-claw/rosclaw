@@ -22,7 +22,7 @@ from math import isfinite
 from pathlib import Path
 from typing import Any
 
-from rosclaw.contracts.common import fact_digest
+from rosclaw.contracts.common import fact_digest, fact_json
 from rosclaw.contracts.observation import OBSERVER_SOURCES
 from rosclaw.contracts.operator.decision import (
     DecisionChallengeV1,
@@ -715,13 +715,65 @@ class DaemonControlPlane:
             raise ControlPlaneError(exc.code, exc.message) from exc
         with self._operator_decision_lock:
             self._require_proposal_reader(proposal, peer)
-            self._refresh_pending_proposal(proposal)
-            self._synchronize_operator_proposal(proposal)
-            result = self._operator_submission_result(proposal)
-            if proposal.state in {ProposalState.CREATED, ProposalState.PRESENTED}:
-                result["decision"] = "APPROVAL_PENDING"
-            result["session_created_by_request"] = bool(owns_session)
-            return result
+            return self._proposal_admission(proposal, bool(owns_session))
+
+    def _proposal_admission(self, proposal: OperatorProposal, owns_session: bool) -> dict[str, Any]:
+        self._refresh_pending_proposal(proposal)
+        self._synchronize_operator_proposal(proposal)
+        result = self._operator_submission_result(proposal)
+        if proposal.state in {ProposalState.CREATED, ProposalState.PRESENTED}:
+            result["decision"] = "APPROVAL_PENDING"
+        result["session_created_by_request"] = owns_session
+        return result
+
+    def reconcile_operator_proposal(
+        self,
+        action: ActionEnvelope,
+        *,
+        display: dict[str, Any],
+        client_reference: dict[str, str] | None,
+        ttl_sec: float,
+        session_creation_id: str,
+        peer: PeerCredentials,
+    ) -> dict[str, Any]:
+        """Read a prior admission. Never create, adopt or extend a session."""
+        checked = _validated_action(action)
+        checked.authorization = AuthorizationContext()
+        try:
+            ttl = self.operator_proposals.validate_ttl(ttl_sec)
+        except OperatorProposalError as exc:
+            raise ControlPlaneError(exc.code, exc.message) from exc
+        with self._operator_decision_lock:
+            proposal = self._read_proposal(self._proposal_key(checked.action_id))
+            if proposal.origin_peer.uid != peer.uid:
+                raise ControlPlaneError(
+                    "PROPOSAL_OWNERSHIP_MISMATCH", "Only the original requester may reconcile"
+                )
+            if (
+                fact_json(checked.to_dict()) != fact_json(proposal.action.to_dict())
+                or fact_json(display) != fact_json(proposal.display)
+                or proposal.client_reference != (client_reference or {})
+                or checked.deadline_at is None
+                or min(proposal.created_at + timedelta(seconds=ttl), checked.deadline_at)
+                != proposal.expires_at
+            ):
+                raise ControlPlaneError(
+                    "PROPOSAL_ACTION_ID_CONFLICT", "Proposal does not match original admission"
+                )
+            return self._proposal_admission(
+                proposal,
+                bool(session_creation_id)
+                and proposal.owned_session_creation_id == session_creation_id,
+            )
+
+    def _read_proposal(self, request_id: str) -> OperatorProposal:
+        try:
+            return self.operator_proposals.get(request_id)
+        except OperatorProposalError as exc:
+            prior = self._historical_proposal(request_id, check_live=True)
+            if prior is None:
+                raise ControlPlaneError(exc.code, exc.message) from exc
+            return prior
 
     def get_operator_proposal(
         self,
@@ -729,15 +781,8 @@ class DaemonControlPlane:
         peer: PeerCredentials,
     ) -> dict[str, Any]:
         """Read a proposal as its Agent owner or as the daemon/operator UID."""
-
         with self._operator_decision_lock:
-            try:
-                proposal = self.operator_proposals.get(request_id)
-            except OperatorProposalError as exc:
-                prior = self._historical_proposal(request_id, check_live=True)
-                if prior is None:
-                    raise ControlPlaneError(exc.code, exc.message) from exc
-                proposal = prior
+            proposal = self._read_proposal(request_id)
             if peer.uid not in self._operator_registry.active_operator_uids():
                 self._require_proposal_reader(proposal, peer)
             self._refresh_pending_proposal(proposal)

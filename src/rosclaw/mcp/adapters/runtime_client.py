@@ -1049,7 +1049,7 @@ class RuntimeClient:
                     "SESSION_NOT_FOUND",
                     "SESSION_CREATION_MISMATCH",
                 }:
-                    logger.warning("Could not close request Session %s: %s", session_id, exc)
+                    logger.warning("Could not close request Session (%s)", type(exc).__name__)
 
     async def _bind_action_body(self, action: Any, explicit_body: str | None) -> Any:
         """Resolve only an omitted snapshot, before creating a session or asking for consent."""
@@ -1293,7 +1293,7 @@ class RuntimeClient:
                 )
             if isinstance(exc, MCPError):
                 raise
-            self._raise_daemon_error("confirm_operator_action", exc)
+            self._raise_daemon_error("confirm_operator_action", exc, action_id=action.action_id)
 
         armed_by_confirmation = False
         with contextlib.suppress(Exception):
@@ -1505,7 +1505,7 @@ class RuntimeClient:
         except Exception as exc:  # noqa: BLE001
             if creation_id is not None and getattr(exc, "code", None) != "DAEMON_UPGRADE_REQUIRED":
                 await self._close_request_session(action.session_id, "proposal_failed", creation_id)
-            self._raise_daemon_error("defer_operator_action", exc)
+            self._raise_daemon_error("defer_operator_action", exc, action_id=action.action_id)
         proposal = result.get("proposal")
         if result.get("session_created_by_request") is True and isinstance(proposal, dict):
             self._start_action_supervisor(action, creation_id, proposal_id=proposal["request_id"])
@@ -1917,6 +1917,22 @@ class RuntimeClient:
                     "execution_mode": "UNKNOWN",
                     "trust_level": "UNAVAILABLE",
                     "usable_for_real_execution": False,
+                },
+            ) from exc
+        if (
+            action_id
+            and code == "OPERATOR_DECISION_UNKNOWN"
+            and operation in {"confirm_operator_action", "defer_operator_action"}
+        ):
+            from rosclaw.operator.store import proposal_id
+
+            raise MCPError(
+                code,
+                "Operator admission unknown. Read the original proposal and action IDs.",
+                details={
+                    "action_id": action_id,
+                    "request_id": proposal_id(action_id),
+                    "dispatch_state": "UNKNOWN",
                 },
             ) from exc
         if self._tool_profile == "harness":

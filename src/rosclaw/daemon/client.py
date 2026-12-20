@@ -9,6 +9,7 @@ import stat
 import threading
 import time
 import uuid
+from copy import deepcopy
 from pathlib import Path
 from typing import Any
 
@@ -723,17 +724,86 @@ class DaemonClient:
     ) -> dict[str, Any]:
         """Create an exact pending proposal; this never accepts or dispatches it."""
 
-        payload = action.to_dict() if isinstance(action, ActionEnvelope) else action
-        params: dict[str, Any] = {"action": payload, "display": display, "ttl_sec": ttl_sec}
+        from rosclaw.operator.protocol import check_proposal
+        from rosclaw.operator.store import proposal_id
+
+        if client_reference is not None and not isinstance(client_reference, dict):
+            raise DaemonRequestError("INVALID_ARGUMENT", "client_reference must be an object")
+        try:
+            frozen = (
+                action.detached()
+                if isinstance(action, ActionEnvelope)
+                else ActionEnvelope.from_dict(action)
+            )
+        except (
+            TypeError,
+            ValueError,
+            AttributeError,
+            KeyError,
+            ArithmeticError,
+            RecursionError,
+        ) as exc:
+            raise DaemonRequestError("INVALID_ACTION", "Invalid action envelope") from exc
+        params: dict[str, Any] = {
+            "action": frozen.to_dict(),
+            "display": deepcopy(display),
+            "ttl_sec": ttl_sec,
+        }
         if client_reference is not None:
-            if not isinstance(client_reference, dict):
-                raise DaemonRequestError("INVALID_ARGUMENT", "client_reference must be an object")
             params["client_reference"] = dict(client_reference)
-        if session_creation_id is not None:
-            params["session_creation_id"] = session_creation_id
-            # An older daemon can accept the original method and ignore this field.
-            return self._call_owned("operator.proposal.create_owned", params)
-        return self.call("operator.proposal.create", params)
+        if session_creation_id is None:
+            return self.call("operator.proposal.create", params)
+        params["session_creation_id"] = session_creation_id
+
+        def checked(method: str) -> dict[str, Any]:
+            result = self._call_owned(method, params)
+            try:
+                check_proposal(
+                    result["proposal"],
+                    frozen,
+                    uid=os.geteuid(),
+                    display=params["display"],
+                    reference=params.get("client_reference") or {},
+                    ttl_sec=ttl_sec if result["session_created_by_request"] else None,
+                    allow_historical=not result["session_created_by_request"],
+                )
+                state = result["proposal"]["state"]
+                pending = state in {"CREATED", "PRESENTED"}
+                if (
+                    result["decision"] != ("APPROVAL_PENDING" if pending else state)
+                    or result["command_dispatched"] is not (state in {"SUBMITTED", "TERMINAL"})
+                    or result["permit_exposed"] is not False
+                    or (pending and result["proposal"]["decision_receipt"] is not None)
+                ):
+                    raise ValueError("Inconsistent proposal state")
+            except (
+                TypeError,
+                ValueError,
+                KeyError,
+                AttributeError,
+                ArithmeticError,
+                RecursionError,
+            ) as exc:
+                raise DaemonRequestError("INVALID_RESPONSE", "Unrelated operator proposal") from exc
+            return result
+
+        try:
+            return checked("operator.proposal.create_owned")
+        except DaemonClientError as exc:
+            if not submission_outcome_unknown(exc):
+                raise
+            try:
+                return checked("operator.proposal.reconcile")
+            except DaemonClientError as query_error:
+                raise DaemonRequestError(
+                    "OPERATOR_DECISION_UNKNOWN",
+                    "Check the original proposal and action IDs before continuing.",
+                    details={
+                        "action_id": frozen.action_id,
+                        "request_id": proposal_id(frozen.action_id),
+                        "dispatch_state": "UNKNOWN",
+                    },
+                ) from query_error
 
     def get_operator_proposal(self, request_id: str) -> dict[str, Any]:
         return self.call("operator.proposal.status", {"request_id": request_id})

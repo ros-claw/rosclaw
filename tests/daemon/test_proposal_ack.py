@@ -1,0 +1,335 @@
+"""Lost approval admission responses must never allocate another proposal or transfer a lease."""
+
+from __future__ import annotations
+
+import json
+from copy import deepcopy
+
+import pytest
+
+from rosclaw.daemon.client import DaemonClient, DaemonRequestError, DaemonResponseLostError
+from rosclaw.daemon.ledger import DaemonLedger
+from rosclaw.daemon.server import RosclawDaemon
+from rosclaw.daemon.service import ControlPlaneError, DaemonControlPlane
+from rosclaw.kernel import ExecutionMode
+from rosclaw.operator.store import proposal_id
+from tests.daemon.test_operator_history import OTHER, _shadow
+from tests.daemon.test_operator_proposals import _executor, _runtime
+
+DISPLAY = {"title": "Preview", "parameters": {"counter": 1}}
+CREATE = "operator.proposal.create_owned"
+QUERY = "operator.proposal.reconcile"
+
+
+@pytest.fixture
+def waiting(tmp_path):
+    action = _shadow("admission")
+    runtime = _runtime()
+    runtime.action_gateway.register_executor(action.capability_id, ExecutionMode.SHADOW, _executor)
+    with DaemonLedger(tmp_path / "store" / "history") as ledger:
+        daemon = RosclawDaemon(
+            service=DaemonControlPlane(runtime=runtime, ledger=ledger),
+            socket_path=tmp_path / "run" / "rosclawd.sock",
+        )
+        daemon.start()
+        try:
+            client = DaemonClient(socket_path=daemon.socket_path)
+            yield client, daemon.service, action, ledger
+            status = client.get_runtime_status()
+            assert status["queue"] == {"QUEUED": 0, "RUNNING": 0, "FINISHED": 0, "CANCELLED": 0}
+            assert status["hardware_actions_executed"] == 0
+            assert status["permits"]["registered"] == 0
+        finally:
+            daemon.stop()
+
+
+def _args(action, attempt="my-attempt"):
+    return {
+        "action": action,
+        "display": deepcopy(DISPLAY),
+        "ttl_sec": 60,
+        "session_creation_id": attempt,
+        "client_reference": {"mission_id": "mission"},
+    }
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "truncated",
+        "swapped",
+        "bad_body",
+        "bad_display",
+        "missing_ownership",
+        "corrupt_mode",
+        "corrupt_intent",
+        "corrupt_proposal",
+        "bad_owner",
+    ],
+)
+def test_one_lost_reply_reconciles_the_exact_creation(waiting, monkeypatch, fault):
+    client, _, action, ledger = waiting
+    real = client.call
+    calls = []
+    args = _args(action)
+    frozen = action.detached()
+
+    def receive(method, params=None):
+        calls.append(method)
+        result = real(method, params)
+        if method == CREATE:
+            action.arguments["added"] = True
+            args["display"]["parameters"]["counter"] = True
+            args["client_reference"]["mission_id"] = "changed"
+            if fault == "truncated":
+                raise DaemonResponseLostError("TRUNCATED_FRAME", "original lost")
+            if fault == "missing_ownership":
+                result.pop("session_created_by_request")
+            elif fault == "bad_display":
+                result["proposal"]["display"]["parameters"]["counter"] = True
+            elif fault == "bad_owner":
+                result["proposal"]["origin"]["uid"] += 1
+            else:
+                key = {
+                    "swapped": "action_id",
+                    "bad_body": "body_snapshot_hash",
+                    "corrupt_intent": "action_intent_hash",
+                    "corrupt_mode": "execution_mode",
+                    "corrupt_proposal": "request_id",
+                }[fault]
+                result["proposal"][key] = "different"
+        return result
+
+    monkeypatch.setattr(client, "call", receive)
+    response = client.create_operator_proposal(**args)
+    assert calls == [CREATE, QUERY]
+    proposal = response["proposal"]
+    assert response["session_created_by_request"] is True
+    assert proposal["state"] in {"CREATED", "PRESENTED"}
+    assert proposal["request_id"] == proposal_id(frozen.action_id)
+    assert proposal["action_id"] == frozen.action_id
+    assert proposal["display"]["parameters"]["counter"] is not True
+    assert proposal["client_reference"] == {"mission_id": "mission"}
+    assert "my-attempt" not in json.dumps(response)
+    assert len(ledger.events(entity_kind="OPERATOR_PROPOSAL")) == 1
+    assert len(ledger.events(entity_kind="SESSION")) == 1
+    other = real(QUERY, {**_args(frozen, "other-attempt"), "action": frozen.to_dict()})
+    assert other["session_created_by_request"] is False
+    assert len(ledger.events(entity_kind="SESSION")) == 1
+
+
+def test_ambiguous_second_reply_returns_lookup_ids_and_never_retries(waiting, monkeypatch):
+    client, _, action, ledger = waiting
+    real = client.call
+    calls = []
+
+    def receive(method, params=None):
+        calls.append(method)
+        result = real(method, params)
+        if method == CREATE:
+            raise DaemonResponseLostError("TRUNCATED_FRAME", "lost")
+        result["proposal"]["action_id"] = "incorrect"
+        return result
+
+    monkeypatch.setattr(client, "call", receive)
+    with pytest.raises(DaemonRequestError) as exc:
+        client.create_operator_proposal(**_args(action))
+    assert calls == [CREATE, QUERY] and exc.value.code == "OPERATOR_DECISION_UNKNOWN"
+    assert exc.value.details == {
+        "action_id": action.action_id,
+        "request_id": proposal_id(action.action_id),
+        "dispatch_state": "UNKNOWN",
+    }
+    assert len(ledger.events(entity_kind="OPERATOR_PROPOSAL")) == 1
+
+
+def test_query_cannot_create_sessions_or_rebind_a_prior_attempt(waiting):
+    client, service, action, ledger = waiting
+    args = _args(action)
+    params = {**args, "action": action.to_dict()}
+    before = len(ledger.events())
+    with pytest.raises(DaemonRequestError) as exc:
+        client.call(QUERY, params)
+    assert exc.value.code == "PROPOSAL_NOT_FOUND"
+    assert len(ledger.events()) == before
+    client.create_operator_proposal(**args)
+    before = len(ledger.events())
+    for key, other in [
+        ("action", {**action.to_dict(), "session_id": "wrong"}),
+        ("action", {**action.to_dict(), "arguments": {"foo": 4}}),
+        ("client_reference", {"mission_id": "other"}),
+        ("display", {"title": "Preview", "parameters": {"counter": True}}),
+    ]:
+        with pytest.raises(DaemonRequestError) as exc:
+            client.call(QUERY, {**params, key: other})
+        assert exc.value.code == "PROPOSAL_ACTION_ID_CONFLICT"
+    with pytest.raises(ControlPlaneError) as exc:
+        service.reconcile_operator_proposal(**args, peer=OTHER)
+    assert exc.value.code == "PROPOSAL_OWNERSHIP_MISMATCH"
+    assert len(ledger.events()) == before
+    assert client.get_session(action.session_id)["session"]["state"] == "ACTIVE"
+
+
+def test_ordinary_status_cannot_be_used_as_an_ownership_token(waiting):
+    client, _, action, ledger = waiting
+    client.create_operator_proposal(**_args(action))
+    result = client.get_operator_proposal(proposal_id(action.action_id))
+    assert "session_created_by_request" not in result
+    assert "my-attempt" not in json.dumps(result)
+    assert "my-attempt" not in repr(ledger.events(entity_kind="OPERATOR_PROPOSAL"))
+    with pytest.raises(DaemonRequestError, match="session_creation_id"):
+        params = _args(action)
+        del params["session_creation_id"]
+        client.call(QUERY, {**params, "action": action.to_dict()})
+
+
+@pytest.mark.parametrize(
+    "corrupt", ["expires_at", "created_at", "session_owner", "pending_decision"]
+)
+def test_response_must_match_the_approval_window_and_state(waiting, monkeypatch, corrupt):
+    client, _, action, _ = waiting
+    real = client.call
+    calls = []
+
+    def swap(method, params=None):
+        calls.append(method)
+        result = real(method, params)
+        if method == CREATE:
+            if corrupt == "session_owner":
+                result["proposal"]["origin"]["uid"] = True
+            elif corrupt == "pending_decision":
+                result["decision"] = "TERMINAL"
+            else:
+                result["proposal"][corrupt] = "1900-01-01T00:00:00Z"
+        return result
+
+    monkeypatch.setattr(client, "call", swap)
+    response = client.create_operator_proposal(**_args(action))
+    assert calls == [CREATE, QUERY]
+    assert (
+        response["decision"] == "APPROVAL_PENDING"
+        and response["session_created_by_request"] is True
+    )
+
+
+@pytest.mark.asyncio
+async def test_mcp_deferred_approval_exposes_only_safe_lookup_keys_after_lost_responses(
+    waiting, monkeypatch, tmp_path, caplog
+):
+    from rosclaw.interaction.results import unknown_outcome
+    from rosclaw.mcp.adapters.runtime_client import RuntimeClient
+    from rosclaw.mcp.schemas.common import MCPError
+
+    client, _, _, _ = waiting
+    facade = RuntimeClient(
+        project_root=tmp_path,
+        robot_id="test",
+        runtime_profile={},
+        daemon_client=client,
+        tool_profile="harness",
+    )
+    prepared = facade.prepare_operator_action(
+        capability_id="fixture.run", body_id="test", arguments={}, body_snapshot_hash="a" * 64
+    )
+    action_id = prepared.action.action_id
+    methods = []
+
+    def lose(method, params=None):
+        methods.append(method)
+        raise DaemonResponseLostError("TRUNCATED_FRAME", "sensitive transport text")
+
+    monkeypatch.setattr(client, "call", lose)
+    with pytest.raises(MCPError) as exc:
+        await facade.defer_operator_action(prepared)
+    await facade.aclose()
+    assert methods == [CREATE, QUERY, "session.close_owned"]
+    assert "sensitive" not in str(exc.value)
+    data = unknown_outcome(action_id, details=exc.value.details, code=exc.value.code)
+    assert data["request_id"] == proposal_id(action_id)
+    assert data["error_code"] == "OPERATOR_DECISION_UNKNOWN"
+    assert "sensitive" not in json.dumps(data) and "sensitive" not in caplog.text
+
+
+def test_loss_cannot_reclaim_session_of_an_earlier_creation(waiting, monkeypatch):
+    client, _, action, _ = waiting
+    first = client.create_operator_proposal(**_args(action))
+    real = client.call
+
+    def lose(method, params=None):
+        result = real(method, params)
+        if method == CREATE:
+            raise DaemonResponseLostError("TRUNCATED_FRAME", "lost duplicate")
+        return result
+
+    monkeypatch.setattr(client, "call", lose)
+    second = client.create_operator_proposal(**_args(action, "different"))
+    assert first["proposal"]["request_id"] == second["proposal"]["request_id"]
+    assert first["session_created_by_request"] and not second["session_created_by_request"]
+    with pytest.raises(DaemonRequestError) as exc:
+        real(QUERY, {**_args(action), "action": action.to_dict(), "ttl_sec": 10})
+    assert exc.value.code == "PROPOSAL_ACTION_ID_CONFLICT"
+    assert client.get_session(action.session_id)["session"]["state"] == "ACTIVE"
+
+
+@pytest.mark.parametrize("drop", [True, False])
+def test_historical_uuid_keeps_its_actual_lookup_id_after_restart(tmp_path, monkeypatch, drop):
+    from tests.daemon.test_operator_history import OWNER, _daemon
+
+    action = _shadow("historical")
+    old = "proposal_" + "6" * 32
+    with _daemon(tmp_path) as first, monkeypatch.context() as key:
+        key.setattr("rosclaw.operator.store.proposal_id", lambda _: old)
+        created = first.create_operator_proposal(**_args(action), peer=OWNER)
+        assert created["proposal"]["request_id"] == old
+    with DaemonLedger(tmp_path / "state" / "history") as ledger:
+        daemon = RosclawDaemon(
+            service=DaemonControlPlane(runtime=_runtime(), ledger=ledger),
+            socket_path=tmp_path / "run" / "after.sock",
+        )
+        daemon.start()
+        try:
+            client = DaemonClient(socket_path=daemon.socket_path)
+            original = client.call
+            calls = []
+
+            def maybe_lose(method, params=None):
+                calls.append(method)
+                result = original(method, params)
+                if method == CREATE and drop:
+                    raise DaemonResponseLostError("TRUNCATED_FRAME", "previous generation")
+                return result
+
+            monkeypatch.setattr(client, "call", maybe_lose)
+            before = len(ledger.events())
+            result = client.create_operator_proposal(**_args(action))
+            assert calls == ([CREATE, QUERY] if drop else [CREATE])
+            assert not result["session_created_by_request"]
+            assert result["proposal"]["request_id"] == old
+            assert result["proposal"]["state"] == "INVALIDATED"
+            assert len(ledger.events()) == before
+        finally:
+            daemon.stop()
+
+
+def test_a_malformed_wire_response_after_session_creation_is_recovered(waiting, monkeypatch):
+    from rosclaw.daemon import client as transport
+    from rosclaw.daemon.protocol import DaemonProtocolError
+
+    client, _, action, ledger = waiting
+    read = transport.receive_frame
+    replies = []
+
+    def corrupt(connection):
+        response = read(connection)
+        replies.append(response)
+        if len(replies) == 1:
+            raise DaemonProtocolError("INVALID_JSON", "unreadable reply")
+        return response
+
+    monkeypatch.setattr(transport, "receive_frame", corrupt)
+    result = client.create_operator_proposal(**_args(action))
+    assert len(replies) == 2
+    assert result["session_created_by_request"] is True
+    assert result["proposal"]["request_id"] == proposal_id(action.action_id)
+    assert len(ledger.events(event_type="OPERATOR_PROPOSAL_CREATED")) == 1
+    assert len(ledger.events(event_type="SESSION_CREATED")) == 1

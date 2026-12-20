@@ -136,6 +136,19 @@ Only the exact same proof and principal on the original channel can
 reconcile a completed decision. The Agent's public tools do not return
 private keys, usable challenges or permit material.
 
+If the creation response is lost or inconsistent, the client sends one
+`operator.proposal.reconcile` query. The daemon compares the authenticated
+requester, envelope, display, client reference and approval window. Only
+the original in-memory creation attempt can receive ownership. Reconciliation
+cannot create a session, submit an action, sign a decision or renew a lease.
+The public status query never returns a creation handle. After restart,
+a terminal historical proposal can still be read by its original ID.
+
+`OPERATOR_DECISION_UNKNOWN` preserves the original action and proposal IDs.
+Use `get_approval_status` and `get_action_status` before doing anything else.
+A missing response says nothing about whether a decision has already
+reached the daemon. Never repeat the motion to get a clearer response.
+
 `operator decide` is retired. The interactive review command has no
 noninteractive accept option. It requires a separate operator user.
 `operatord start` is a same-account compatibility service for a trusted

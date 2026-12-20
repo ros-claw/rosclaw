@@ -40,6 +40,7 @@ _ALLOWED_METHODS = frozenset(
         "permit.issue",
         "operator.proposal.create",
         "operator.proposal.create_owned",
+        "operator.proposal.reconcile",
         "operator.proposal.status",
         "operator.proposal.cancel",
         "operator.proposal.pending",
@@ -413,18 +414,36 @@ class RosclawDaemon:
                 ),
                 False,
             )
-        if method in {"operator.proposal.create", "operator.proposal.create_owned"}:
+        if method in {
+            "operator.proposal.create",
+            "operator.proposal.create_owned",
+            "operator.proposal.reconcile",
+        }:
             display = params.get("display")
             if not isinstance(display, dict):
                 raise ControlPlaneError("INVALID_ARGUMENT", "display must be an object")
             reference = params.get("client_reference")
             if reference is not None and not isinstance(reference, dict):
                 raise ControlPlaneError("INVALID_ARGUMENT", "client_reference must be an object")
+            action = _required_action(params)
+            ttl_sec = _required_number(params, "ttl_sec")
+            if method == "operator.proposal.reconcile":
+                return (
+                    self.service.reconcile_operator_proposal(
+                        action,
+                        display=display,
+                        ttl_sec=ttl_sec,
+                        peer=peer,
+                        client_reference=reference,
+                        session_creation_id=_required_id(params, "session_creation_id"),
+                    ),
+                    False,
+                )
             return (
                 self.service.create_operator_proposal(
-                    _required_action(params),
+                    action,
                     display=display,
-                    ttl_sec=_required_number(params, "ttl_sec"),
+                    ttl_sec=ttl_sec,
                     peer=peer,
                     client_reference=reference,
                     session_creation_id=(

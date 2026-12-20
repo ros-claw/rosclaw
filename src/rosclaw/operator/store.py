@@ -66,7 +66,7 @@ class OperatorProposalStore:
     ) -> OperatorProposal:
         """Create one immutable proposal and strip all caller approval claims."""
 
-        ttl = self._ttl(ttl_sec)
+        ttl = self.validate_ttl(ttl_sec)
         if action.execution_mode not in {ExecutionMode.REAL, ExecutionMode.SHADOW}:
             raise OperatorProposalError(
                 "PROPOSAL_REAL_ACTION_REQUIRED",
@@ -260,7 +260,7 @@ class OperatorProposalStore:
             return {"total": len(self._proposals), "capacity": self.capacity, **counts}
 
     @staticmethod
-    def _ttl(value: float) -> float:
+    def validate_ttl(value: float) -> float:
         if isinstance(value, bool) or not isinstance(value, (int, float)):
             raise OperatorProposalError("INVALID_PROPOSAL_TTL", "ttl_sec must be numeric")
         ttl = float(value)
