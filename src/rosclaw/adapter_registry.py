@@ -6,18 +6,18 @@ import fcntl
 import os
 import re
 import stat
+import threading
 from collections.abc import Iterator
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager
 from dataclasses import dataclass, field, fields
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Generic, Protocol, TypeVar
-from uuid import uuid4
 
 import yaml
 
 from rosclaw.firstboot.workspace import resolve_home
-from rosclaw.utils.files import open_directory
+from rosclaw.utils.files import open_directory, publish_bytes
 from rosclaw.utils.yaml import load_unique_yaml
 
 
@@ -44,19 +44,44 @@ def check_text(value: Any) -> str:
     return value
 
 
-def _publish(directory: int, name: str, body: bytes) -> None:
-    temporary = f".{name}.{uuid4().hex}"
-    fd = os.open(temporary, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600, dir_fd=directory)
-    try:
-        with os.fdopen(fd, "wb") as stream:
-            stream.write(body)
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.replace(temporary, name, src_dir_fd=directory, dst_dir_fd=directory)
-        os.fsync(directory)
-    finally:
-        with suppress(FileNotFoundError):
-            os.unlink(temporary, dir_fd=directory)
+_install = threading.local()
+
+
+@contextmanager
+def install_lock(home: Path, *, read: bool = False) -> Iterator[int]:
+    """Serialize publication and rollback across the workspace's metadata files.
+
+    Store methods called inside one install reuse its directory lock. Readers
+    never wait for pip or see a half-activated source tree.
+    """
+    key = (os.getpid(), home)
+    if getattr(_install, "key", None) == key:
+        yield _install.fd
+        return
+    with open_directory(home / "mcp", create=not read) as fd:
+        if read:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise MetadataError("MCP_INSTALL_BUSY retry after the current install") from None
+        else:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+        try:
+            os.stat(".installing", dir_fd=fd, follow_symlinks=False)
+        except FileNotFoundError:
+            pass
+        else:
+            raise MetadataError("MCP_INSTALL_INCOMPLETE restore the last reviewed workspace backup")
+        if read:
+            yield fd
+        else:
+            previous = vars(_install).copy()
+            try:
+                _install.key, _install.fd = key, fd
+                yield fd
+            finally:
+                vars(_install).clear()
+                vars(_install).update(previous)
 
 
 class AdapterMetadata(Generic[T]):
@@ -106,7 +131,7 @@ class AdapterMetadata(Generic[T]):
 
     def load(self) -> dict[str, T]:
         try:
-            with open_directory(self.path.parent) as directory:
+            with install_lock(self.home, read=True) as directory:
                 return self._read(directory)
         except FileNotFoundError:
             return {}
@@ -116,8 +141,7 @@ class AdapterMetadata(Generic[T]):
     @contextmanager
     def edit(self) -> Iterator[dict[str, T]]:
         try:
-            with open_directory(self.path.parent, create=True) as directory:
-                fcntl.flock(directory, fcntl.LOCK_EX)
+            with install_lock(self.home) as directory:
                 records = self._read(directory)
                 yield records
                 payload = {
@@ -127,7 +151,7 @@ class AdapterMetadata(Generic[T]):
                 }
                 body = yaml.safe_dump(payload, sort_keys=False, allow_unicode=True).encode()
                 self._parse(body)
-                _publish(directory, self.FILENAME, body)
+                publish_bytes(directory, self.FILENAME, body)
         except (OSError, yaml.YAMLError):
             raise MetadataError(f"MCP_METADATA_INVALID cannot update {self.path}") from None
 

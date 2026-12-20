@@ -183,3 +183,210 @@ def test_simple_manifest_console_entrypoint_runs_from_selected_python_bin(
     )
 
     assert completed.stdout.strip() == "console:probe"
+
+
+def _local_source(root: Path, version: str) -> Path:
+    path = root / f"server-{version}"
+    path.mkdir()
+    (path / "server.py").write_text("print('HELLO')\n")
+    (path / "manifest.json").write_text(
+        json.dumps(
+            {
+                "name": "sensor",
+                "version": version,
+                "entrypoint": "server.py",
+            }
+        )
+    )
+    return path
+
+
+@pytest.mark.parametrize("failure", ["deps", "registry", "corrupt", "timeout"])
+def test_local_upgrade_preserves_last_good_install(tmp_path, monkeypatch, failure):
+    from rosclaw.mcp.onboarding import source_installer
+
+    home = tmp_path / "home"
+    initial = _local_source(tmp_path, "1")
+    second = _local_source(tmp_path, "2")
+    assert install_from_local_path(initial, "sensor", home, no_install_deps=True).success
+    registry = InstalledRegistry(home)
+    if failure == "corrupt":
+        registry.path.write_text("bad: [")
+    before = {p: p.read_bytes() for p in home.rglob("*") if p.is_file()}
+
+    def fail(*args, **kwargs):
+        raise OSError("registry unavailable")
+
+    def dependencies(source, python, skip, errors):
+        if failure == "corrupt":
+            pytest.fail("must check registry before invoking pip")
+        if failure == "timeout":
+            raise subprocess.TimeoutExpired("pip", 60)
+        if failure == "deps":
+            errors.append("dependency installation failed")
+
+    if failure == "registry":
+        monkeypatch.setattr(InstalledRegistry, "add", fail)
+    monkeypatch.setattr(source_installer, "_install_dependencies", dependencies)
+    result = install_from_local_path(second, "sensor", home)
+    assert not result.success and result.errors
+    assert {p: p.read_bytes() for p in home.rglob("*") if p.is_file()} == before
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        "invalid",
+        "duplicate",
+        "name",
+        "path",
+        "manifest_link",
+        "folder_link",
+        "runtime_link",
+        "wrapper_link",
+    ],
+)
+def test_source_rejected_before_running_dependencies(tmp_path, monkeypatch, bad):
+    from rosclaw.mcp.onboarding import source_installer
+
+    home = tmp_path / "home"
+    source = _local_source(tmp_path, "1")
+    manifest = source / "manifest.json"
+    alias = "sensor"
+    marker = tmp_path / "marker"
+    marker.write_text("private")
+    if bad == "invalid":
+        manifest.write_text("bad: [")
+    if bad == "duplicate":
+        manifest.write_text('{"name":"sensor","name":"sensor"}')
+    if bad == "name":
+        alias = "../escape"
+    if bad == "path":
+        manifest.write_text('{"name":"../escape"}')
+    if bad == "manifest_link":
+        manifest.symlink_to(manifest.rename(tmp_path / "offtree"))
+    if bad == "folder_link":
+        (home / "mcp").mkdir(parents=True)
+        (home / "mcp/installed").symlink_to(tmp_path)
+    if bad in ("runtime_link", "wrapper_link"):
+        path = (
+            home
+            / "mcp"
+            / ("runtime/sensor.yaml" if bad == "runtime_link" else "installed/sensor/run_server.py")
+        )
+        path.parent.mkdir(parents=True)
+        path.symlink_to(marker)
+    monkeypatch.setattr(
+        source_installer,
+        "_install_dependencies",
+        lambda *a, **kw: pytest.fail("must reject before pip"),
+    )
+    result = install_from_local_path(source, alias, home)
+    assert not result.success and result.errors
+    assert not (tmp_path / "sensor").exists()
+    assert not (home / "mcp/escape").exists()
+    assert marker.read_text() == "private"
+
+
+def test_git_bad_manifest_is_not_inferred(tmp_path):
+    repo, _, _ = _source_repository(tmp_path)
+    (repo / "manifest.yaml").write_text("oops: [")
+    _git(repo, "add", "manifest.yaml")
+    _git(repo, "commit", "-m", "broken")
+    home = tmp_path / "home"
+    result = install_from_git(str(repo), "sensor", home, no_install_deps=True)
+    assert not result.success
+    assert InstalledRegistry(home).list() == []
+    assert not result.local_path.exists()
+    assert not list(result.local_path.parent.glob(".source-*"))
+
+
+def test_git_upgrade_failure_cannot_remove_concurrent_registration(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    from rosclaw.adapter_registry import InstalledRecord
+
+    repo, first, latest = _source_repository(tmp_path)
+    home = tmp_path / "home"
+    assert install_from_git(str(repo), "sensor", home, no_install_deps=True, revision=first).success
+    other = InstalledRecord("other", "other", "other", "1", "now", "git", "/opt/other")
+    registry = InstalledRegistry(home)
+    add = InstalledRegistry.add
+    started = Event()
+    completed = Event()
+
+    def writer():
+        started.set()
+        add(registry, other)
+        completed.set()
+
+    with ThreadPoolExecutor(1) as pool:
+        tasks = []
+
+        def fail(*args, **kwargs):
+            tasks.append(pool.submit(writer))
+            assert started.wait(3)
+            completed.wait(0.3)
+            raise OSError("retry later")
+
+        monkeypatch.setattr(InstalledRegistry, "add", fail)
+        failed = install_from_git(str(repo), "sensor", home, no_install_deps=True, revision=latest)
+        assert not failed.success
+        tasks[0].result(timeout=4)
+    assert registry.get("other") == other
+    assert registry.get("sensor").extra["repo_commit"] == first
+
+
+@pytest.mark.parametrize("drift", ["unregistered", "local", "edited", "loose-file"])
+def test_install_preserves_unowned_source(tmp_path, drift):
+    repo, first, latest = _source_repository(tmp_path)
+    home = tmp_path / "home"
+    source = home / "mcp/installed/sensor/source"
+    if drift in {"edited", "loose-file"}:
+        assert install_from_git(
+            str(repo), "sensor", home, no_install_deps=True, revision=first
+        ).success
+    else:
+        source.mkdir(parents=True)
+    preserved = source / ("mcp_server.py" if drift == "edited" else "user.notes")
+    preserved.write_text("keep")
+    if drift == "local":
+        assert install_from_local_path(source, "sensor", home, no_install_deps=True).success
+    result = install_from_git(str(repo), "sensor", home, no_install_deps=True, revision=latest)
+    assert not result.success
+    assert preserved.read_text() == "keep"
+
+
+def test_abort_mid_upgrade_blocks_reader_and_writer_without_replaying(tmp_path):
+    import os
+
+    repo, first, latest = _source_repository(tmp_path)
+    home = tmp_path / "home"
+    assert install_from_git(str(repo), "sensor", home, no_install_deps=True, revision=first).success
+    code = """
+import os
+import sys
+from rosclaw.mcp.onboarding import source_installer
+
+def killed(*args, **kwargs):
+    os._exit(73)
+
+source_installer._install_dependencies = killed
+source_installer.install_from_git(sys.argv[1], "sensor", sys.argv[2], revision=sys.argv[3])
+"""
+    child = subprocess.run(
+        [sys.executable, "-c", code, str(repo), str(home), latest], env=os.environ, timeout=20
+    )
+    assert child.returncode == 73
+    registry = InstalledRegistry(home)
+    with pytest.raises(ValueError, match="MCP_INSTALL_INCOMPLETE"):
+        registry.get("sensor")
+    with pytest.raises(ValueError, match="MCP_INSTALL_INCOMPLETE"):
+        registry.remove("sensor")
+    assert not install_from_git(
+        str(repo), "sensor", home, no_install_deps=True, revision=latest
+    ).success
+    backups = list((home / "mcp/installed/sensor").glob(".source-backup-*"))
+    assert len(backups) == 1
+    assert _git(backups[0], "rev-parse", "HEAD") == first

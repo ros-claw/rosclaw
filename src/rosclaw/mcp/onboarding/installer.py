@@ -17,6 +17,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Protocol
 
+from rosclaw.adapter_registry import install_lock
 from rosclaw.firstboot.workspace import resolve_home
 from rosclaw.mcp.onboarding.binding import BindingResult, BodyBindingManager, binding_patch
 from rosclaw.mcp.onboarding.claude_merge import ClaudeMcpMerge, ClaudeMergeResult
@@ -36,6 +37,7 @@ from rosclaw.mcp.onboarding.resolver import AliasResolver, SolvedVersion, Versio
 from rosclaw.mcp.onboarding.rollback import RollbackContext
 from rosclaw.mcp.onboarding.runner import ensure_runner
 from rosclaw.mcp.onboarding.schema import Artifact, McpManifest
+from rosclaw.utils.files import open_directory
 
 
 @dataclass
@@ -326,6 +328,31 @@ class InstallEngine:
         Returns:
             ``InstallResult`` describing the outcome.
         """
+        from contextlib import nullcontext
+
+        with nullcontext() if dry_run else install_lock(self.home):
+            if not dry_run:
+                self.registry.load()
+                self.lockfile.load()
+                self.permission_store.load()
+                for folder in ("runtime", "bin", ".staging"):
+                    with open_directory(self.home / "mcp" / folder, create=True):
+                        pass
+            return self._install(
+                alias, version, dry_run, allow_dangerous, conflict, offline, skip_body, skip_claude
+            )
+
+    def _install(
+        self,
+        alias: str,
+        version: str | None,
+        dry_run: bool,
+        allow_dangerous: bool,
+        conflict: str,
+        offline: bool,
+        skip_body: bool,
+        skip_claude: bool,
+    ) -> InstallResult:
         if offline:
             self.hub.offline = True
 
@@ -414,7 +441,7 @@ class InstallEngine:
 
         # Staged rollback context.
         staging_dir = self.home / "mcp" / ".staging" / uuid.uuid4().hex
-        rollback = RollbackContext(staging_dir)
+        rollback = RollbackContext(staging_dir, install_root=self.home / "mcp")
 
         try:
             # Artifact installation.
@@ -486,12 +513,13 @@ class InstallEngine:
                 self.body_binding.publish_binding(manifest, binding_result)
                 result.binding_result = binding_result
 
-        except OnboardingError:
+        except (OnboardingError, KeyboardInterrupt):
             _rollback_safe(rollback)
             raise
         except Exception as exc:  # noqa: BLE001
             _rollback_safe(rollback)
             raise InstallationError(f"Installation failed: {exc}") from exc
+        rollback.finish()
         result.success = True
         try:
             rollback.commit()

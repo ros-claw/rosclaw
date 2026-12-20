@@ -53,6 +53,15 @@ and rerun `rosclaw mcp list --installed --offline --json` before checking the
 adapter and its permissions. Deleting a damaged file can lose an explicit
 denial or a version pin.
 
+`MCP_INSTALL_BUSY` means another installer holds the workspace. Retry the
+read when it finishes. If you see `MCP_INSTALL_INCOMPLETE`, preserve the
+workspace, including the marker, staging directory and source backups.
+Restore the last complete reviewed copy in a separate workspace and verify
+the adapter revision, project configuration and Body before use. Clearing
+the marker alone cannot restore the previous files. Use a dedicated
+adapter environment because a failed dependency install can still change
+its Python packages.
+
 Record a fault on the affected instance with
 `rosclaw body fault add --body "$BODY_ID" --component "$COMPONENT" --severity high --summary "$SYMPTOM"`.
 Keep the returned fault ID. After a verified repair, record the outcome with

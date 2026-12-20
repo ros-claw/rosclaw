@@ -234,3 +234,39 @@ def test_select_installer_unsupported_type() -> None:
 
     with pytest.raises(InstallationError):
         _select_installer(Artifact(type="unsupported"))
+
+
+def test_rollback_does_not_erase_concurrent_denial(
+    fake_home, project_root, monkeypatch_registry, patched_select_installer, monkeypatch
+):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    from rosclaw.mcp.onboarding.permissions import PermissionStore
+
+    monkeypatch_registry.install("unitree-g1")
+    engine = InstallEngine(home=fake_home, project_root=project_root)
+    permissions = PermissionStore(fake_home)
+    started = Event()
+    finished = Event()
+
+    def deny():
+        started.set()
+        permissions.deny("camera", "read")
+        finished.set()
+
+    with ThreadPoolExecutor(1) as pool:
+        tasks = []
+
+        def fail(*args, **kwargs):
+            tasks.append(pool.submit(deny))
+            assert started.wait(3)
+            finished.wait(0.3)
+            raise OSError("fail before commit")
+
+        monkeypatch.setattr(engine.registry, "add", fail)
+        with pytest.raises(InstallationError, match="fail before commit"):
+            engine.install("unitree-g1", skip_body=True, skip_claude=True)
+        tasks[0].result(timeout=4)
+    assert permissions.is_denied("camera", "read")
+    assert list(permissions.load()) == ["camera"]

@@ -151,7 +151,7 @@ def dispatch_mcp_command(args: argparse.Namespace) -> int:
     except MetadataError as exc:
         if getattr(args, "json", False):
             _print_json(
-                {"ok": False, "error": {"code": "MCP_METADATA_INVALID", "message": str(exc)}}
+                {"ok": False, "error": {"code": str(exc).split()[0], "message": str(exc)}}
             )
         else:
             print(str(exc), file=sys.stderr)

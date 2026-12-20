@@ -8,6 +8,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager, suppress
 from pathlib import Path
 from tempfile import NamedTemporaryFile
+from uuid import uuid4
 
 
 @contextmanager
@@ -41,3 +42,25 @@ def atomic_write_bytes(path: Path, data: bytes) -> None:
             tmp.replace(path)
         finally:
             tmp.unlink(missing_ok=True)
+
+
+def publish_bytes(directory: int, name: str, body: bytes, *, mode: int = 0o600) -> None:
+    temporary = f".{name}.{uuid4().hex}"
+    fd = os.open(temporary, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600, dir_fd=directory)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(body)
+            stream.flush()
+            os.fchmod(fd, mode)
+            os.fsync(stream.fileno())
+        os.replace(temporary, name, src_dir_fd=directory, dst_dir_fd=directory)
+        os.fsync(directory)
+    finally:
+        with suppress(FileNotFoundError):
+            os.unlink(temporary, dir_fd=directory)
+
+
+def publish_private(path: Path, body: bytes, *, mode: int = 0o600) -> None:
+    """Replace a private file below an unlinked directory tree."""
+    with open_directory(path.absolute().parent, create=True) as directory:
+        publish_bytes(directory, path.name, body, mode=mode)
