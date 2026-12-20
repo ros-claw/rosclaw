@@ -103,6 +103,12 @@ def test_verified_capture_to_sealed_mcap(sample, capsys):
         == summary["recovery_sha256"]
     )
     assert summary["event_id"] == event["event_id"]
+    assert summary["recording_search"] == {
+        "modality": "visual",
+        "event_id": event["event_id"],
+        "log_time_ns": str(event["timestamp_ns"]),
+        "pixels_uv": [[0, 0]],
+    }
     assert "/original/" not in json.dumps(event)
     assert event["event_type"] == "camera.rgbd_frame" and event["source"] == "camera"
     assert event["body_id"] == event["robot_id"] == "cam1"
@@ -136,6 +142,32 @@ def test_verified_capture_to_sealed_mcap(sample, capsys):
         )
         assert fact["asset"]["sha256"] == summary["sha256"]
         assert fact["body_id"] == "cam1" and fact["evidence_domain"] == "UNKNOWN"
+        from rosclaw.contracts.physical_memory import PhysicalMemoryQuery
+        from rosclaw.memory.runtime_retrieval.facade import build_retrieval_facade
+
+        store = Mock()
+        store.find_practice_recordings.return_value = [fact]
+        query = PhysicalMemoryQuery.model_validate(
+            {
+                "body_id": "cam1",
+                "allowed_domains": ["UNKNOWN"],
+                "practice_id": summary["practice_id"],
+                "recording_search": {
+                    "modality": "visual",
+                    "event_id": summary["event_id"],
+                    "log_time_ns": summary["timestamp_ns"],
+                    "pixels_uv": [[1, 0]],
+                },
+            }
+        )
+        result = build_retrieval_facade().retrieve_physical(
+            query, store=store, trusted_scope_id="team", recordings_root=root
+        )
+        (hit,) = result["hits"]
+        assert hit["value"]["window"]["matches"][0]["pixels"] == [
+            {"uv": [1, 0], "rgb8": [231, 7, 1], "depth_raw": 53521, "camera_xyz_m": None}
+        ]
+        assert hit["usable_for_real_execution"] is False
     finally:
         spool.close()
 

@@ -87,6 +87,10 @@ class RecordingSearch(BaseModel):
     event_id: Identifier | None = Field(
         default=None, description="Local to one recording_id or practice_id. Omit during recent_recordings discovery."
     )
+    log_time_ns: LogTime | None = Field(
+        default=None,
+        description="Raw pixels only. Pair this decimal MCAP log time with event_id and pixels_uv in one exact recording. Omit recording_window.",
+    )
     similar_to: VisualReference | None = None
     object_label: RegionLabel | None = Field(
         default=None, description="Exact, case-sensitive label from a historical visual proposal."
@@ -107,6 +111,10 @@ class RecordingSearch(BaseModel):
             raise ValueError("spatial search requires a center and radius together")
         if self.pixels_uv is not None and (self.modality != "visual" or self.event_id is None):
             raise ValueError("pixel sampling requires a visual event ID")
+        if self.log_time_ns is not None and (
+            self.pixels_uv is None or self.object_label is not None or self.similar_to is not None
+        ):
+            raise ValueError("exact MCAP log time is only for raw visual pixel sampling")
         if self.object_label is not None and self.modality != "visual":
             raise ValueError("region labels require the visual modality")
         if self.similar_to is not None and (
@@ -274,7 +282,17 @@ class PhysicalMemoryQuery(BaseModel):
             or not self.recording_domains
         ):
             raise ValueError("stream discovery requires UNKNOWN or FIXTURE, an exact recording and no window")
-        if self.recording_search is not None:
+        if self.recording_search is not None and self.recording_search.log_time_ns is not None:
+            if (
+                not exact
+                or self.recording_streams
+                or self.recording_window
+                or not self.recording_domains
+            ):
+                raise ValueError(
+                    "raw pixels require one recording, UNKNOWN or FIXTURE and no window"
+                )
+        elif self.recording_search is not None:
             if self.recording_window is None:
                 raise ValueError("modality search requires an exact recording window")
             if (

@@ -9,8 +9,6 @@ import sys
 from bisect import insort
 from typing import Any
 
-from pydantic import ValidationError
-
 from rosclaw.contracts.perception import (
     ObservationScope,
     PixelIdentity,
@@ -28,12 +26,15 @@ class RecordingStreamsPage:
     def __init__(self, earlier_end_ns: int | None) -> None:
         self.earlier_end_ns = earlier_end_ns
         self.streams: dict[tuple, dict[str, Any]] = {}
+        self.raw_frames: list[dict[str, str]] = []
+        self.raw_truncated = False
         self.incomplete = 0
         self.truncated = False
 
     def add(self, event: dict[str, Any]) -> None:
         stamp = event["timestamp_ns"]
-        if event.get("source_timestamp_ns") is None or len(event["event_id"]) > 160:
+        event_id = event["event_id"]
+        if len(event_id) > 160 or any(c.isspace() for c in event_id):
             self.incomplete += 1
             return
         context = {
@@ -42,10 +43,23 @@ class RecordingStreamsPage:
             if name not in ("start_ns", "end_ns")
         }
         key = (event["event_type"], *context.values())
-        if key not in self.streams:
+        if key not in self.streams or event.get("source_timestamp_ns") is None:
             try:
+                if event.get("source_timestamp_ns") is None:
+                    raise ValueError
                 window = RecordingWindow.model_validate(dict(context, start_ns=stamp, end_ns=stamp))
-            except ValidationError:
+            except ValueError:
+                payload = event.get("payload")
+                if (
+                    event["event_type"] == "camera.rgbd_frame"
+                    and isinstance(payload, dict)
+                    and isinstance(payload.get("rgb8"), str)
+                    and isinstance(payload.get("depth_16uc1_le"), str)
+                ):
+                    self.raw_frames.append({"event_id": event_id, "log_time_ns": str(stamp)})
+                    if len(self.raw_frames) > 32:
+                        self.raw_truncated = True
+                        self.raw_frames.pop(0)
                 self.incomplete += 1
                 return
             if len(self.streams) >= 32:
@@ -66,6 +80,8 @@ class RecordingStreamsPage:
 
     def summary(self) -> dict[str, Any]:
         return {
+            "raw_frames": list(reversed(self.raw_frames)),
+            "raw_frames_truncated": self.raw_truncated,
             "streams": sorted(
                 self.streams.values(), key=lambda row: -int(row["recording_window"]["end_ns"])
             ),
@@ -233,7 +249,15 @@ class RecordingMatches:
                                 return
                             detail["inference"] = inference
                         if self.query.pixels_uv:
-                            detail.update(_sample_pixels(payload, self.query.pixels_uv, rgb, depth))
+                            detail.update(
+                                _sample_pixels(
+                                    payload,
+                                    self.query.pixels_uv,
+                                    rgb,
+                                    depth,
+                                    raw_only=self.query.log_time_ns is not None,
+                                )
+                            )
                             detail["rgb8_sha256"] = digest
                     except _DepthUnavailableError:
                         self.unverified += 1
@@ -354,7 +378,12 @@ def _recorded_inference(
 
 
 def _sample_pixels(
-    payload: dict[str, Any], locations: list[list[int]], rgb: bytes, depth: bytes
+    payload: dict[str, Any],
+    locations: list[list[int]],
+    rgb: bytes,
+    depth: bytes,
+    *,
+    raw_only: bool = False,
 ) -> dict[str, Any]:
     """Read only sealed MCAP bytes. File paths and URLs are never followed."""
     width, height = payload["width"], payload["height"]
@@ -364,7 +393,8 @@ def _sample_pixels(
     intrinsics = _vector(payload.get("intrinsics"), 4)
     camera = None
     if (
-        payload.get("rectified") is True
+        not raw_only
+        and payload.get("rectified") is True
         and intrinsics
         and min(intrinsics[:2]) > 0
         and type(unit) in (int, float)

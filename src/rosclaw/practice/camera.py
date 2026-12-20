@@ -149,6 +149,12 @@ def _read(args: argparse.Namespace) -> dict[str, Any]:
         "action_id": args.action_id,
         "event_id": summary["event_ids"][0],
         "timestamp_ns": str(sample.metadata["received_timestamp_ns"]),
+        "recording_search": {
+            "modality": "visual",
+            "event_id": summary["event_ids"][0],
+            "log_time_ns": str(sample.metadata["received_timestamp_ns"]),
+            "pixels_uv": [[0, 0]],
+        },
         "receipt_sha256": report["receipt_sha256"],
     }
 

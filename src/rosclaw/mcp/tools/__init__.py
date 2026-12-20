@@ -297,6 +297,8 @@ async def _query_physical_memory(query: SkipValidation[PhysicalMemoryQuery]) -> 
     Omit pixels_uv and event_id until a hit. Then replace recent_recordings
     with recording_id=evidence.evidence_id and keep the exact window.
     Add the matched event_id and pixels_uv=[[column,row]] to recording_search.
+    For an uncalibrated raw_frames entry use its event_id and log_time_ns together
+    with modality="visual" and pixels_uv. Omit recording_window in this case.
     A null camera_xyz_m means no supported metric point.
     Filter recorded visual model proposals by exact object_label, optional
     min_confidence and model_sha256. Treat labels as historical model output.
@@ -375,6 +377,12 @@ def _recording_search_hint(query: dict[str, Any]) -> str:
             "recording_search. Include map_revision in recording_window. " + guidance
         )
     if search.get("modality") == "visual":
+        if "log_time_ns" in search:
+            return (
+                "For raw pixels select one practice_id or recording_id. Copy event_id and "
+                "log_time_ns from raw_frames into the visual recording_search with pixels_uv. "
+                "Omit recording_streams, recording_window, labels and recent_recordings."
+            )
         return (
             "For visual discovery with recent_recordings=true omit pixels_uv and event_id. "
             "Only after a match replace recent_recordings with its recording_id and put "

@@ -780,3 +780,101 @@ def test_asset_headers_cannot_change_frame_domain(tmp_path, quality):
     report = db.search({})
     assert not report["hits"]
     assert report["expert_status"]["visual"] == "RECORDED_DOMAIN_MISMATCH"
+
+
+def test_anchored_read_raw_pixels_without_implying_a_camera_transform(tmp_path):
+    db = Images(tmp_path)
+    db.seal(
+        [DATA],
+        clock_epoch=None,
+        frame_id=None,
+        calibration_revision=None,
+        tf_revision=None,
+        map_revision=None,
+    )
+    discovery = db.search({}, recording_window=None, recording_search=None, recording_streams={})
+    (hit,) = discovery["hits"]
+    page = hit["value"]["recording_streams"]
+    assert page["streams"] == [] and page["incomplete_observations"] == 1
+    assert page["raw_frames"] == [{"event_id": "cam-0", "log_time_ns": str(STAMP)}]
+    event = page["raw_frames"][0]
+    selector = {**event, "pixels_uv": [[1, 1]]}
+    report = db.search(selector, recording_window=None)
+    sample = _sample(report)
+    assert sample["pixels"] == [
+        {"uv": [1, 1], "rgb8": [12, 34, 56], "depth_raw": 1250, "camera_xyz_m": None}
+    ]
+    assert sample["log_time_ns_decimal"] == str(STAMP)
+    assert sample["rgb8_sha256"] == hashlib.sha256(RGB).hexdigest()
+    assert report["hits"][0]["value"]["window"]["raw_pixels_only"] is True
+    assert not db.search(selector | {"log_time_ns": str(STAMP + 1)}, recording_window=None)["hits"]
+    assert not db.search(selector | {"event_id": "other"}, recording_window=None)["hits"]
+    assert not db.search(selector, recording_window=None, body_id="different")["hits"]
+    assert not db.search(selector, recording_window=None, allowed_domains=["FIXTURE"])["hits"]
+    assert not db.search(selector, recording_window=None, max_bytes=1024)["hits"]
+
+
+def test_raw_sample_does_not_leak_unselected_events_or_expose_coordinates(tmp_path):
+    db = Images(tmp_path)
+    db.seal([DATA, DATA])
+    selector = {"event_id": "cam-0", "log_time_ns": str(STAMP), "pixels_uv": [[1, 1]]}
+    result = db.search(selector, recording_window=None)
+    assert "cam-1" not in json.dumps(result)
+    sample = _sample(result)
+    assert sample["pixels"][0]["camera_xyz_m"] is None
+    assert not db.search(selector | {"log_time_ns": str(STAMP + 1)}, recording_window=None)["hits"]
+    assert not db.search(selector | {"pixels_uv": [[3, 0]]}, recording_window=None)["hits"]
+    path = PracticeLayout(db.root).mcap_path("run")
+    path.write_bytes(path.read_bytes()[:-1] + b"!")
+    assert not db.search(selector, recording_window=None)["hits"]
+
+
+@pytest.mark.parametrize(
+    "wrong",
+    [
+        {"event_id": None},
+        {"modality": "motion-contact"},
+        {"object_label": "box"},
+        {"pixels_uv": None},
+        {"log_time_ns": -1},
+        {"log_time_ns": True},
+        {"log_time_ns": "1.0"},
+        {"log_time_ns": "18446744073709551616"},
+        {"pixels_uv": [[0, 0]] * 65},
+    ],
+)
+def test_raw_samples_need_exact_identity_and_never_search_across_windows(tmp_path, wrong):
+    db = Images(tmp_path)
+    db.seal([DATA])
+    selector = {"event_id": "cam-0", "log_time_ns": str(STAMP), "pixels_uv": [[1, 1]]}
+    with pytest.raises(ValueError):
+        db.search(selector | wrong, recording_window=None)
+    with pytest.raises(ValueError):
+        db.search(selector)
+    with pytest.raises(ValueError):
+        db.search(selector, recording_window=None, recording_streams={})
+    with pytest.raises(ValueError):
+        db.search(selector, recording_id=None, recent_recordings=True, recording_window=None)
+
+
+def test_discovery_returns_a_bounded_page_of_unmapped_frames(tmp_path):
+    db = Images(tmp_path)
+    db.seal([DATA] * 61, frame_id=None)
+    report = db.search({}, recording_window=None, recording_search=None, recording_streams={})
+    page = report["hits"][0]["value"]["recording_streams"]
+    assert len(page["raw_frames"]) == 32 and page["incomplete_observations"] == 61
+    assert page["raw_frames"][0] == {"event_id": "cam-60", "log_time_ns": str(STAMP + 60)}
+    assert page["raw_frames_truncated"]
+
+
+def test_known_stream_does_not_lend_a_timestamp_to_a_later_frame():
+    from rosclaw.memory.runtime_retrieval.recorded_observations import RecordingStreamsPage
+
+    page = RecordingStreamsPage(None)
+    frame = {**CONTEXT, "payload": DATA, "timestamp_ns": STAMP, "event_type": "camera.rgbd_frame"}
+    page.add({**frame, "event_id": "first", "source_timestamp_ns": 7})
+    page.add({**frame, "timestamp_ns": STAMP + 1, "event_id": "lost-source"})
+    discovery = page.summary()
+    assert discovery["streams"][0]["last_event_id"] == "first"
+    assert discovery["incomplete_observations"] == 1
+    assert discovery["raw_frames"] == [{"event_id": "lost-source", "log_time_ns": str(STAMP + 1)}]

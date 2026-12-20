@@ -247,7 +247,7 @@ def _recording_match(
             "asset": {k: asset[k] for k in ("sha256", "media_type", "size_bytes")},
         },
     }
-    if query.recording_window is not None or query.recording_streams is not None:
+    if query.recording_window or query.recording_streams or query.recording_search:
         window = _load_window(query, fact, root, budget, comparison)
         if window["status"] != "FOUND":
             return window
@@ -279,13 +279,16 @@ def _load_window(
     if root is None:
         return {"status": "RECORDINGS_ROOT_NOT_CONFIGURED"}
     window = query.recording_window
+    raw_time = query.recording_search.log_time_ns if query.recording_search else None
     page = None
     if budget.expired():
         return {"status": "TIMEOUT"}
     if "chunks_v1" not in fact["asset"] and fact["asset"]["size_bytes"] > budget.remaining:
         return {"status": "RECORDING_SIZE_LIMIT"}
     try:
-        if window is None:
+        if raw_time is not None:
+            start = end = raw_time
+        elif window is None:
             assert query.recording_streams is not None
             until = query.recording_streams.end_ns
             end = 2**64 - 1 if until is None else until
@@ -331,7 +334,11 @@ def _load_window(
         return {"status": "FOUND", "value": page.summary()}
     if checked.verdict != "PASS":
         return {"status": checked.reason}
-    value = {**checked.details, "selector": details["match"], "time_basis": "MCAP_LOG_TIME"}
+    value = (
+        {"raw_pixels_only": True, "time_basis": "MCAP_LOG_TIME"}
+        if raw_time is not None
+        else {**checked.details, "selector": details["match"], "time_basis": "MCAP_LOG_TIME"}
+    )
     if matches is not None:
         if not matches.count:
             return {"status": matches.missing}

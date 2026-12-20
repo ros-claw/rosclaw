@@ -691,7 +691,28 @@ in either mode.
 
 ### Sample historical RGB-D
 
-Select the recording and window as above. A visual search lists event IDs,
+After indexing a single imported frame, use the `practice_id` and
+`recording_search` object returned by `practice run`. Change `pixels_uv`
+to select the pixels you need. For example, with those values saved as
+shell variables, run
+
+```bash
+rosclaw memory physical --body "$BODY_ID" --domain UNKNOWN \
+  --practice-id "$PRACTICE_ID" --recording-search "$RECORDING_SEARCH"
+```
+
+To recover a missing selector, request `--recording-streams '{}'` on the
+same batch. When calibration or timing information is incomplete, the
+response can include up to 32 `raw_frames` and an omission explaining the
+missing context. Copy one `event_id` and its decimal `log_time_ns` into
+`{"modality":"visual","event_id":"EVENT","log_time_ns":"TIME","pixels_uv":[[0,0]]}`.
+This exact lookup accepts a single recording and returns raw pixels only.
+It always leaves `camera_xyz_m` null. Omit `recording_window`, labels and
+similarity filters. A missing or incorrect timestamp cannot select another
+frame.
+
+For a complete sensor context select the recording and window as above.
+A visual search lists event IDs,
 dimensions and whether the event carries inline samples. To read exact
 pixels, set `recording_search` or pass the following JSON to `--recording-search`
 after substituting the selected event ID.
