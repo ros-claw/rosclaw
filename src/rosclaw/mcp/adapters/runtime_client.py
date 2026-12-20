@@ -13,7 +13,7 @@ import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from math import isfinite
 from pathlib import Path
 from threading import BoundedSemaphore
@@ -32,6 +32,7 @@ from rosclaw.daemon.client import (
     submission_outcome_unknown,
 )
 from rosclaw.firstboot.workspace import get_rosclaw_home
+from rosclaw.interaction.guarded import REVIEW_SECONDS, BoundReview, check_guarded_action
 from rosclaw.interaction.inventory import ActionInventory
 from rosclaw.interaction.results import public_action_result
 from rosclaw.kernel.contracts import PackContractError, action_intent_hash
@@ -54,6 +55,7 @@ class PreparedOperatorAction:
 
     action: Any
     approval_request: dict[str, Any]
+    generation: str | None = None
 
 
 @dataclass(frozen=True)
@@ -113,7 +115,7 @@ class RuntimeClient:
     @property
     def independent_review(self) -> bool:
         uid = getattr(self._daemon_client, "expected_daemon_uid", None)
-        return uid is not None and uid != os.geteuid()
+        return self._tool_profile == "harness" or (uid is not None and uid != os.geteuid())
 
     async def _simulate(self, operation: str, *args: Any, **kwargs: Any) -> dict[str, Any]:
         # Mutable simulation sessions require serialization. Cancellation of the
@@ -803,7 +805,7 @@ class RuntimeClient:
             timeout_sec=timeout_sec,
         )
         if mode.value == "SHADOW":
-            action = await self._bind_action_body(action, body_id)
+            action, _ = await self._bind_action_body(action, body_id)
         creation_id = uuid.uuid4().hex if isinstance(self._daemon_client, DaemonClient) else None
         # The daemon may commit creation before its reply reaches this client.
         cleanup_due = creation_id is not None
@@ -915,7 +917,7 @@ class RuntimeClient:
         creation_id: str | None,
         *,
         ticket: dict[str, Any] | None = None,
-        proposal_id: str | None = None,
+        proposal_id: str | BoundReview | None = None,
     ) -> bool:
         client = self._daemon_client
         if not isinstance(client, DaemonClient) or not self._supervise_actions or self._closing:
@@ -937,7 +939,7 @@ class RuntimeClient:
         return True
 
     async def _supervise_action(
-        self, action: Any, creation_id: str | None, proposal_id: str | None
+        self, action: Any, creation_id: str | None, proposal_id: str | BoundReview | None
     ) -> None:
         """Renew an admitted action while this host is alive and its deadline permits."""
         interval = action.renew_interval_ms / 1000.0
@@ -947,7 +949,7 @@ class RuntimeClient:
             close_reason = "action_supervision_ended"
             try:
                 if proposal_id is not None and not await self._wait_for_operator_admission(
-                    proposal_id, action.action_id, deadline, interval
+                    proposal_id, action, deadline, interval
                 ):
                     if creation_id is not None and loop.time() < deadline:
                         await self._close_request_session(
@@ -979,18 +981,25 @@ class RuntimeClient:
                 self._action_supervisors.pop(action.action_id, None)
 
     async def _wait_for_operator_admission(
-        self, proposal_id: str, action_id: str, deadline: float, interval: float
+        self, proposal_id: str | BoundReview, action: Any, deadline: float, interval: float
     ) -> bool:
         loop = asyncio.get_running_loop()
         while loop.time() < deadline:
-            result = await asyncio.to_thread(self._daemon_client.get_operator_proposal, proposal_id)
-            proposal = result["proposal"]
-            if proposal["action_id"] != action_id:
-                return False
-            if proposal["state"] == "SUBMITTED":
-                return True
-            if proposal["state"] not in {"CREATED", "PRESENTED", "ACCEPTED", "PERMIT_ISSUED"}:
-                return False
+            if isinstance(proposal_id, BoundReview):
+                active = await asyncio.to_thread(proposal_id.can_renew, self._daemon_client, action)
+                if active is not None:
+                    return active
+            else:
+                result = await asyncio.to_thread(
+                    self._daemon_client.get_operator_proposal, proposal_id
+                )
+                proposal = result["proposal"]
+                if proposal["action_id"] != action.action_id:
+                    return False
+                if proposal["state"] == "SUBMITTED":
+                    return True
+                if proposal["state"] not in {"CREATED", "PRESENTED", "ACCEPTED", "PERMIT_ISSUED"}:
+                    return False
             await asyncio.sleep(max(0.0, min(interval, 0.25, deadline - loop.time())))
         return False
 
@@ -1051,22 +1060,31 @@ class RuntimeClient:
                 }:
                     logger.warning("Could not close request Session (%s)", type(exc).__name__)
 
-    async def _bind_action_body(self, action: Any, explicit_body: str | None) -> Any:
+    async def _bind_action_body(
+        self, action: Any, explicit_body: str | None, *, bound: bool = False
+    ) -> tuple[Any, ActionInventory | None]:
         """Resolve only an omitted snapshot, before creating a session or asking for consent."""
-        if self._tool_profile != "harness":
+        if self._tool_profile != "harness" and not bound:
             if not action.body_snapshot_hash.strip():
                 raise MCPError(
                     "BODY_SNAPSHOT_REQUIRED",
                     "Specify the exact configured body_id or supply the verified body snapshot hash.",
                 )
-            return action
+            return action, None
         try:
-            binding = ActionInventory.select(
-                await self.list_body_capabilities(), explicit_body, action.body_snapshot_hash
+            inventory = (
+                await asyncio.to_thread(self._daemon_client.get_capability_inventory)
+                if bound
+                else await self.list_body_capabilities()
             )
-            return binding.bind(action) if binding is not None else action
+            binding = ActionInventory.select(
+                inventory, explicit_body, action.body_snapshot_hash, require_configured=bound
+            )
+            return (binding.bind(action) if binding is not None else action), binding
         except PackContractError as exc:
             raise MCPError(exc.code, str(exc)) from exc
+        except DaemonClientError as exc:
+            self._raise_daemon_error("list_body_capabilities", exc)
 
     async def prepare_guarded_action(
         self, *, display: dict[str, Any], **kwargs: Any
@@ -1077,7 +1095,27 @@ class RuntimeClient:
         action, _ = self._build_action(
             execution_mode="REAL", session_id=kwargs.get("action_id"), **kwargs
         )
-        action = await self._bind_action_body(action, kwargs.get("body_id"))
+        bound = self.independent_review and isinstance(self._daemon_client, DaemonClient)
+        if bound:
+            if self._closing or not self._supervise_actions:
+                raise MCPError("GUARDED_BOUNDARY_UNAVAILABLE", "Use a live supervised stdio client")
+            action.risk_class = "high"
+            if kwargs.get("deadline_at") is None:
+                action.deadline_at = datetime.now(UTC) + timedelta(
+                    seconds=REVIEW_SECONDS + action.verification_policy.timeout_sec
+                )
+        action, binding = await self._bind_action_body(action, kwargs.get("body_id"), bound=bound)
+        generation = None
+        if bound:
+            if binding is None:
+                raise MCPError("BODY_SNAPSHOT_REQUIRED", "Select a configured Body")
+            generation = binding.daemon_instance_id
+            try:
+                await asyncio.to_thread(
+                    check_guarded_action, self._daemon_client, action, generation, binding=binding
+                )
+            except (DaemonClientError, OSError, ValueError, TypeError, KeyError) as exc:
+                self._raise_daemon_error("prepare_guarded_action", exc)
         card = {
             **display,
             "body": {
@@ -1095,7 +1133,7 @@ class RuntimeClient:
             card = OperatorProposalStore.validate_display(card)
         except OperatorProposalError as exc:
             raise MCPError(exc.code, exc.message) from exc
-        return self._operator_card(action, card)
+        return self._operator_card(action, card, generation=generation)
 
     def prepare_operator_action(
         self,
@@ -1129,7 +1167,9 @@ class RuntimeClient:
         return self._operator_card(action, display)
 
     @staticmethod
-    def _operator_card(action: Any, display: dict[str, Any] | None) -> PreparedOperatorAction:
+    def _operator_card(
+        action: Any, display: dict[str, Any] | None, *, generation: str | None = None
+    ) -> PreparedOperatorAction:
         approval_request = {
             "schema_version": "rosclaw.operator_confirmation.v1",
             "action_id": action.action_id,
@@ -1147,7 +1187,9 @@ class RuntimeClient:
                 "decline_label": "Cancel",
             },
         }
-        return PreparedOperatorAction(action=action, approval_request=approval_request)
+        return PreparedOperatorAction(
+            action=action, approval_request=approval_request, generation=generation
+        )
 
     async def confirm_operator_action(
         self,
@@ -1167,6 +1209,10 @@ class RuntimeClient:
         """
 
         validate_response_wait(wait_timeout_sec)
+        if prepared.generation is not None or self.independent_review:
+            raise MCPError(
+                "BOUND_REVIEW_REQUIRED", "The operator must review this action independently"
+            )
         action = prepared.action
         expected_hash = prepared.approval_request.get("action_intent_hash")
         supplied_hash = confirmation.get("action_intent_hash")
@@ -1467,6 +1513,30 @@ class RuntimeClient:
                 "Prepared action no longer matches its displayed operator proposal.",
             )
         action = prepared.action
+        if prepared.generation is not None or self.independent_review:
+            if (
+                not prepared.generation
+                or not self.independent_review
+                or not isinstance(self._daemon_client, DaemonClient)
+                or not self._supervise_actions
+                or self._closing
+                or action.action_id != prepared.approval_request["action_id"]
+                or action.session_id != action.action_id
+            ):
+                raise MCPError(
+                    "BOUND_REVIEW_REQUIRED", "Refresh the Body and request an independent review"
+                )
+            admission = asyncio.create_task(
+                self._defer_bound(
+                    action.detached(),
+                    prepared.generation,
+                    copy.deepcopy(display or prepared.approval_request["display"]),
+                    ttl_sec,
+                )
+            )
+            self._pending_admissions.add(admission)
+            admission.add_done_callback(self._finish_admission)
+            return await admission
         creation_id = uuid.uuid4().hex if isinstance(self._daemon_client, DaemonClient) else None
         try:
             result = await asyncio.to_thread(
@@ -1490,6 +1560,42 @@ class RuntimeClient:
         if result.get("session_created_by_request") is True and isinstance(proposal, dict):
             self._start_action_supervisor(action, creation_id, proposal_id=proposal["request_id"])
         return {**self._approval_result(result), "permit_injected": False}
+
+    async def _defer_bound(
+        self, action: Any, generation: str, display: dict[str, Any], ttl_sec: float
+    ) -> dict[str, Any]:
+        """Keep a delayed proposal RPC inside the lifetime of the host."""
+        creation_id = uuid.uuid4().hex
+        cleanup = False
+        try:
+            await asyncio.to_thread(check_guarded_action, self._daemon_client, action, generation)
+            if self._closing:
+                raise MCPError("GUARDED_BOUNDARY_UNAVAILABLE", "The host is closing")
+            cleanup = True
+            result = await asyncio.to_thread(
+                self._daemon_client.create_operator_proposal,
+                action,
+                display=display,
+                ttl_sec=ttl_sec,
+                session_creation_id=creation_id,
+                expected_daemon_instance_id=generation,
+            )
+            cleanup = result["session_created_by_request"]
+            if cleanup:
+                review = BoundReview(generation, display, result["proposal"]["created_at"], ttl_sec)
+                if not self._start_action_supervisor(action, creation_id, proposal_id=review):
+                    raise MCPError(
+                        "OPERATOR_DECISION_UNKNOWN", "The host closed while creating the proposal"
+                    )
+                cleanup = False
+            return {**self._approval_result(result), "permit_injected": False}
+        except (DaemonClientError, OSError, ValueError, TypeError, KeyError) as exc:
+            self._raise_daemon_error("defer_operator_action", exc, action_id=action.action_id)
+        finally:
+            if cleanup:
+                await self._close_request_session(
+                    action.session_id, "proposal_interrupted", creation_id
+                )
 
     def _build_action(
         self,

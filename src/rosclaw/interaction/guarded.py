@@ -7,6 +7,7 @@ import re
 import uuid
 from collections.abc import Callable
 from contextlib import suppress
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from time import monotonic, sleep
 from typing import Any
@@ -37,7 +38,14 @@ _PENDING = {"CREATED", "PRESENTED"}
 _NEGATIVE = {"CANCELLED", "EXPIRED", "DECLINED"}
 
 
-def _preflight(client: DaemonClient, action: ActionEnvelope, generation: str) -> None:
+def check_guarded_action(
+    client: DaemonClient,
+    action: ActionEnvelope,
+    generation: str,
+    *,
+    binding: ActionInventory | None = None,
+) -> None:
+    """Check the peer, supervisor and exact capability before inviting an operator."""
     real = action.execution_mode is ExecutionMode.REAL
     if (
         action.execution_mode not in (ExecutionMode.SHADOW, ExecutionMode.REAL)
@@ -89,10 +97,11 @@ def _preflight(client: DaemonClient, action: ActionEnvelope, generation: str) ->
             "GUARDED_BOUNDARY_UNAVAILABLE", "Check the pinned daemon and operator preflight"
         )
     try:
-        inventory = client.get_capability_inventory()
-        binding = ActionInventory.select(
-            inventory, action.body_id, action.body_snapshot_hash, require_configured=True
-        )
+        if binding is None:
+            inventory = client.get_capability_inventory()
+            binding = ActionInventory.select(
+                inventory, action.body_id, action.body_snapshot_hash, require_configured=True
+            )
         if binding is None or binding.daemon_instance_id != generation:
             raise DaemonRequestError(
                 "PROPOSAL_DAEMON_GENERATION_MISMATCH", "Refresh the Body inventory"
@@ -103,7 +112,7 @@ def _preflight(client: DaemonClient, action: ActionEnvelope, generation: str) ->
         raise DaemonRequestError(exc.code, "Check the configured Body and capability") from exc
 
 
-def _read(fn: Callable[..., dict[str, Any]], *args: str) -> dict[str, Any]:
+def read_response(fn: Callable[..., dict[str, Any]], *args: str) -> dict[str, Any]:
     """One retry of a read only. Creation has its own reconciliation protocol."""
     try:
         return fn(*args)
@@ -111,61 +120,40 @@ def _read(fn: Callable[..., dict[str, Any]], *args: str) -> dict[str, Any]:
         return fn(*args)
 
 
-def _await_review(
-    client: DaemonClient,
-    action: ActionEnvelope,
-    generation: str,
-    display: dict[str, Any],
-    proposal: dict[str, Any],
-    until: float,
-    notify: Callable[[str, str], None] | None,
-) -> str:
-    rid = proposal_id(action.action_id)
-    start = proposal["created_at"]
-    while True:
+@dataclass(frozen=True)
+class BoundReview:
+    """Facts retained by the creator of a proposal while an operator reviews it."""
+
+    generation: str
+    display: dict[str, Any]
+    created_at: str
+    ttl_sec: float
+
+    def check(self, client: DaemonClient, action: ActionEnvelope, proposal: dict[str, Any]) -> str:
+        """Verify ownership and signed decisions before any lease can transfer."""
+        rid = proposal_id(action.action_id)
         check_proposal(
             proposal,
             action,
             uid=os.geteuid(),
-            display=display,
+            display=self.display,
             reference={},
-            ttl_sec=REVIEW_SECONDS,
+            ttl_sec=self.ttl_sec,
         )
         if (
             proposal.get("bound_review") is not True
-            or proposal["daemon_instance_id"] != generation
-            or proposal["created_at"] != start
+            or proposal["daemon_instance_id"] != self.generation
+            or proposal["created_at"] != self.created_at
         ):
             raise ValueError("Mismatched approval record")
         state = str(proposal["state"])
         if state in _PENDING:
             if proposal["decision_receipt"] is not None:
                 raise ValueError("Contradictory decision")
-            if notify is not None:
-                notify(action.action_id, rid)
-                notify = None
-            remaining = until - monotonic()
-            if remaining <= 0:
-                try:
-                    response = client.cancel_operator_proposal(rid)
-                except DaemonClientError as exc:
-                    if exc.code != "PROPOSAL_NOT_PENDING" and not isinstance(
-                        exc, DaemonResponseLostError
-                    ):
-                        raise
-                    response = _read(client.get_operator_proposal, rid)
-                if response["proposal"]["state"] in _PENDING:
-                    raise ValueError("Unconfirmed cancellation")
-            else:
-                sleep(min(0.1, remaining))
-                response = _read(client.get_operator_proposal, rid)
-            proposal = response["proposal"]
-            if response["permit_exposed"] is not False:
-                raise ValueError("Unexpected response")
-            continue
+            return state
         if state in {"EXPIRED", "CANCELLED"} and proposal["decision_receipt"] is None:
             return state
-        identity = _read(client.daemon_identity)
+        identity = read_response(client.daemon_identity)
         principal = proposal["operator_principal"]
         if state == "DECLINED":
             receipt = signed_proposal_decision(
@@ -184,7 +172,7 @@ def _await_review(
                 action,
                 request_id=rid,
                 intent_hash=action_intent_hash(action),
-                generation=generation,
+                generation=self.generation,
                 principal=principal,
             )
         if action.execution_mode is ExecutionMode.REAL and (
@@ -196,6 +184,59 @@ def _await_review(
             raise ValueError("Missing independent review")
         return state
 
+    def can_renew(self, client: DaemonClient, action: ActionEnvelope) -> bool | None:
+        """Return None while pending, True only for a matching active ticket."""
+        response = read_response(client.get_operator_proposal, proposal_id(action.action_id))
+        if response["permit_exposed"] is not False:
+            raise ValueError("Unexpected review response")
+        state = self.check(client, action, response["proposal"])
+        if state in _PENDING:
+            return None
+        if state != "SUBMITTED":
+            return False
+        ticket = read_response(client.get_action_status, action.action_id)
+        check_action_ticket(ticket, action)
+        return ticket["state"] in {"QUEUED", "RUNNING"}
+
+
+def _await_review(
+    client: DaemonClient,
+    action: ActionEnvelope,
+    generation: str,
+    display: dict[str, Any],
+    proposal: dict[str, Any],
+    until: float,
+    notify: Callable[[str, str], None] | None,
+) -> str:
+    rid = proposal_id(action.action_id)
+    review = BoundReview(generation, display, proposal["created_at"], REVIEW_SECONDS)
+    while True:
+        state = review.check(client, action, proposal)
+        if state in _PENDING:
+            if notify is not None:
+                notify(action.action_id, rid)
+                notify = None
+            remaining = until - monotonic()
+            if remaining <= 0:
+                try:
+                    response = client.cancel_operator_proposal(rid)
+                except DaemonClientError as exc:
+                    if exc.code != "PROPOSAL_NOT_PENDING" and not isinstance(
+                        exc, DaemonResponseLostError
+                    ):
+                        raise
+                    response = read_response(client.get_operator_proposal, rid)
+                if response["proposal"]["state"] in _PENDING:
+                    raise ValueError("Unconfirmed cancellation")
+            else:
+                sleep(min(0.1, remaining))
+                response = read_response(client.get_operator_proposal, rid)
+            proposal = response["proposal"]
+            if response["permit_exposed"] is not False:
+                raise ValueError("Unexpected response")
+            continue
+        return state
+
 
 def request_guarded_action(
     client: DaemonClient,
@@ -204,7 +245,7 @@ def request_guarded_action(
     on_pending: Callable[[str, str], None] | None,
 ) -> dict[str, Any]:
     action = action.detached()
-    _preflight(client, action, generation)
+    check_guarded_action(client, action, generation)
     assert action.deadline_at is not None
     aid = action.action_id
     rid = proposal_id(aid)
@@ -240,16 +281,16 @@ def request_guarded_action(
         if state not in _NEGATIVE:
             # Check the entire ticket before adopting a lease. The read is owner-checked.
             if state == "SUBMITTED":
-                status = _read(lambda: client.track_action_lease(aid, expected=action))
+                status = read_response(lambda: client.track_action_lease(aid, expected=action))
                 tracked = True
             else:
-                status = _read(client.get_action_status, aid)
+                status = read_response(client.get_action_status, aid)
             check_action_ticket(status, action)
             if status["state"] in {"QUEUED", "RUNNING"}:
                 if state != "SUBMITTED":
                     raise ValueError("A terminal review cannot transfer a lease")
                 end = monotonic() + action.verification_policy.timeout_sec + 1
-                status = _read(
+                status = read_response(
                     lambda: client.wait_for_action(aid, timeout_sec=max(0.0, end - monotonic()))
                 )
                 check_action_ticket(status, action)

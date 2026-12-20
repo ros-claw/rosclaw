@@ -692,6 +692,14 @@ class DaemonControlPlane:
                 if self._supervision_state is not SupervisionState.ARMED:
                     raise ControlPlaneError("RUNTIME_DISARMED", "Operator preflight required")
         self._check_pack_action(proposal.action)
+        if (
+            proposal.action.execution_mode is ExecutionMode.REAL
+            and not proposal.bound_review
+            and (getattr(self.runtime, "robot_pack_status", None) or {}).get("loaded")
+        ):
+            raise ControlPlaneError(
+                "BOUND_REVIEW_REQUIRED", "Use a generation-bound review for installed hardware"
+            )
         if real:
             blocker = self._bound_real_blocker(proposal.action, proposal.origin_peer)
             if blocker:

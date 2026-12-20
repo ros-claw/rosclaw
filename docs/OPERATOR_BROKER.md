@@ -70,9 +70,11 @@ physical state independently.
 
 ## Review one request
 
-1. The Agent calls `request_guarded_action` with a bounded goal and the
-   exact Body. A pinned cross-UID client defers even if the MCP host can
-   display a form. The result includes `APPROVAL_PENDING`, `request_id`
+1. After the operator has completed the [arming checks](ROSCLAWD.md), the
+   Agent calls `request_guarded_action` with a bounded goal and the exact Body.
+   The default MCP server requires a pinned, separate service UID and uses
+   independent review even if the host can display a form. The result
+   includes `APPROVAL_PENDING`, `request_id`
    and `action_id`. Keep the host and MCP process alive for supervision.
 2. The operator checks the workspace, available stop path and controller
    readiness. Review the proposed command in a separate foreground terminal
@@ -88,8 +90,8 @@ The terminal reconstructs the card from the daemon's frozen action,
 including the actual arguments, Body snapshot, deadline, lease, stop policy,
 risk and verification requirements. Agent display text cannot replace the
 command. Check the requesting UID, action ID, mode and physical parameters.
-A SHADOW review exercises the protocol with actuation blocked. A REAL
-acceptance can immediately arm the daemon and start the exact action.
+A SHADOW review exercises the protocol with actuation blocked. Accepting a
+REAL action can start it immediately. Review cannot arm a loaded Pack.
 
 Enter a single `Y` or `N` followed by Enter. Upper and lower case are
 accepted. Piped stdin cannot approve a request. Invalid input, missing
@@ -127,21 +129,22 @@ For a genuinely new task, create a new request after resolving the old one.
 
 ## Trust and compatibility
 
-`operator.proposal.create_owned` binds the authenticated origin, an immutable
+The daemon binds the authenticated origin, an immutable
 action, snapshot, generation, nonce, intent, expiry and Session creation
 attempt. Publication waits for both durable records. A replay cannot
 transfer Session ownership. The daemon checks the Pack binding before
-issuing a single-use permit and consumes the decision nonce before arming.
+issuing a single-use permit and consumes the decision nonce once.
 Only the exact same proof and principal on the original channel can
 reconcile a completed decision. The Agent's public tools do not return
 private keys, usable challenges or permit material.
 
-Foreground runs can request the stricter `operator.proposal.create_bound`
-contract by providing `expected_daemon_instance_id` and a fresh
+The default MCP server, foreground SDK and REAL Apps use
+`operator.proposal.create_bound` by providing `expected_daemon_instance_id` and a fresh
 `session_creation_id`. This requires the generation that supplied the
 inventory, an exclusive Session and, for REAL work, prior arming. The
 client refuses older daemons that lack this operation. A legacy proposal
-cannot acquire this contract through reconciliation.
+cannot acquire this contract through reconciliation. A loaded Pack refuses
+REAL proposals through `operator.proposal.create` and `operator.proposal.create_owned`.
 
 For this contract the signed verification timeout also limits the entire
 execution, including queue time, from admission. The daemon enforces it
@@ -149,6 +152,11 @@ using a monotonic clock alongside the signed absolute deadline. Review
 time counts toward the absolute deadline. Neither early approval nor
 renewal increases the execution budget. The original envelope remains
 available for receipt verification.
+
+When `deadline_at` is omitted, MCP allows up to 60 seconds for review plus
+`timeout_sec` for execution. An explicit earlier deadline applies to both.
+The MCP supervisor verifies the signed decision, original generation and
+action ticket before renewing the lease. The model can read status at any time.
 
 The synchronous SDK entry is `DaemonClient.request_guarded_action`. Pass
 the generation from `get_capability_inventory()` and an unapproved envelope.

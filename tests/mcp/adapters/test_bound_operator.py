@@ -1,0 +1,376 @@
+"""MCP caller, separate operator and recorded worker. In-process fixtures only."""
+
+from __future__ import annotations
+
+import asyncio
+import threading
+from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
+
+import pytest
+
+from rosclaw.daemon.client import DaemonClient, DaemonRequestError, DaemonResponseLostError
+from rosclaw.daemon.service import ControlPlaneError
+from rosclaw.kernel import ActionEnvelope, EvidenceLevel, ExecutionMode
+from rosclaw.mcp.adapters.runtime_client import RuntimeClient
+from rosclaw.mcp.schemas.common import MCPError
+from rosclaw.operator.store import proposal_id
+from tests.daemon.test_bound_readiness import station as station
+from tests.daemon.test_operator_history import OTHER, OWNER
+from tests.daemon.test_operator_proposals import _executor
+
+CREATE = "operator.proposal.create_bound"
+CARD = {"title": "Test fixture", "summary": "One step", "physical_effects": ["fixture"]}
+pytestmark = pytest.mark.asyncio
+
+
+@pytest.fixture
+def host(station, monkeypatch, tmp_path):
+    s = station
+    control = s.control
+    transport = DaemonClient(socket_path=tmp_path / "unused", expected_daemon_uid=OWNER.uid)
+    client = RuntimeClient(
+        project_root=tmp_path,
+        robot_id="default",
+        daemon_client=transport,
+        runtime_profile={},
+        tool_profile="harness",
+    )
+    caller_os = SimpleNamespace(geteuid=lambda: OTHER.uid, environ={})
+    for module in (
+        "rosclaw.daemon.client",
+        "rosclaw.interaction.guarded",
+        "rosclaw.mcp.adapters.runtime_client",
+    ):
+        monkeypatch.setattr(module + ".os", caller_os)
+
+    release = threading.Event()
+
+    def execute(request):
+        s.calls.append(request.action_id)
+        assert release.wait(5)
+        result = _executor(request)
+        result.evidence_level = EvidenceLevel.PHYSICALLY_OBSERVED
+        result.observations = [{"kind": "fixture"}]
+        return result
+
+    control.runtime.action_gateway.register_executor(
+        s.action.capability_id, ExecutionMode.REAL, execute
+    )
+    methods = []
+
+    def call(method, params=None, **kw):
+        methods.append(method)
+        p = dict(params or {})
+        try:
+            if method == "runtime.status":
+                return control.get_runtime_status(OTHER)
+            if method == "capability.inventory":
+                return control.get_capability_inventory(peer=OTHER, **p)
+            if method in (CREATE, "operator.proposal.create_owned", "operator.proposal.reconcile"):
+                p["action"] = ActionEnvelope.from_dict(p["action"])
+                if method == "operator.proposal.reconcile":
+                    return control.reconcile_operator_proposal(
+                        peer=OTHER, client_reference=None, **p
+                    )
+                return control.create_operator_proposal(peer=OTHER, **p)
+            if method == "daemon.identity":
+                return control.daemon_identity_dict()
+            if method == "operator.proposal.status":
+                return control.get_operator_proposal(peer=OTHER, **p)
+            if method == "session.close_owned":
+                return control.close_session(peer=OTHER, **p)
+            if method == "action.status":
+                return control.get_action_status(peer=OTHER, **p)
+            if method == "action.lease.renew":
+                return control.renew_action_lease(peer=OTHER, **p)
+            pytest.fail(f"Unexpected RPC {method}")
+        except ControlPlaneError as exc:
+            raise DaemonRequestError(exc.code, "test") from exc
+
+    monkeypatch.setattr(transport, "call", call)
+    monkeypatch.setattr(transport, "security_check", lambda status: {"boundary_ready": True})
+
+    async def prepare(**options):
+        return await client.prepare_guarded_action(
+            **{
+                "display": CARD,
+                "capability_id": s.action.capability_id,
+                "arguments": s.action.arguments,
+                "body_id": s.action.body_id,
+                "body_snapshot_hash": "",
+                "action_id": "mcptest",
+                "timeout_sec": 1.5,
+                "required_evidence": "PHYSICALLY_OBSERVED",
+                **options,
+            }
+        )
+
+    yield SimpleNamespace(
+        **vars(s),
+        client=client,
+        transport=transport,
+        methods=methods,
+        prepare=prepare,
+        release=release,
+        call=call,
+        generation=control.get_runtime_status(OTHER)["daemon_instance_id"],
+    )
+    release.set()
+
+
+async def until(test):
+    async with asyncio.timeout(3):
+        while not test():
+            await asyncio.sleep(0.01)
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "no_uid",
+        "same_uid",
+        "wrong_uid",
+        "permissions",
+        "stale",
+        "disarmed",
+        "watchdog",
+        "missing_pack",
+        "observer",
+        "shutdown",
+        "no_supervision",
+        "deadline",
+        "private",
+        "generation",
+    ],
+)
+async def test_unfit_host_sends_no_request(host, monkeypatch, fault):
+    h = host
+    options = {}
+    if fault == "no_uid":
+        h.transport.expected_daemon_uid = None
+    if fault == "same_uid":
+        h.transport.expected_daemon_uid = OTHER.uid
+    if fault == "wrong_uid":
+        h.transport.expected_daemon_uid = OTHER.uid + 3
+    if fault == "permissions":
+        monkeypatch.setattr(h.transport, "security_check", lambda status: {"boundary_ready": False})
+    if fault == "stale":
+        h.state["mode"] = "stale"
+    if fault == "disarmed":
+        h.control.disarm_runtime("test", OWNER)
+    if fault == "watchdog":
+        h.watchdog["healthy"] = False
+    if fault == "missing_pack":
+        h.control.runtime.robot_pack_status = {}
+        options["body_snapshot_hash"] = h.action.body_snapshot_hash
+    if fault == "observer":
+        h.control.observe_only = "limo-scan"
+    if fault == "shutdown":
+        await h.client.aclose()
+    if fault == "no_supervision":
+        h.client._supervise_actions = False
+    if fault == "deadline":
+        options["deadline_at"] = datetime.now(UTC) - timedelta(seconds=30)
+    if fault == "private":
+        options["arguments"] = {"token": "secret"}
+    if fault == "generation":
+        monkeypatch.setattr(
+            h.transport,
+            "get_runtime_status",
+            lambda: {**h.control.get_runtime_status(OTHER), "daemon_instance_id": "later"},
+        )
+    with pytest.raises(MCPError):
+        await h.prepare(**options)
+    assert not h.control.operator_proposals.all()
+    assert not h.calls
+
+
+async def test_deadline_covers_review_without_weakening_user_limit(host):
+    stamp = datetime.now(UTC)
+    prepared = await host.prepare()
+    assert prepared.action.deadline_at >= stamp + timedelta(seconds=61.5)
+    assert prepared.action.verification_policy.timeout_sec == 1.5
+    assert prepared.action.risk_class.lower() == "high"
+    earlier = stamp + timedelta(seconds=12)
+    explicit = await host.prepare(deadline_at=earlier)
+    assert explicit.action.deadline_at == earlier
+
+
+@pytest.mark.parametrize("mode", ["none", "lost", "read"])
+async def test_one_supervised_submission_survives_dropped_replies(host, monkeypatch, mode):
+    h = host
+
+    def lose(method, *args, **kwargs):
+        result = h.call(method, *args, **kwargs)
+        if (
+            method == CREATE
+            and mode == "lost"
+            or method == "operator.proposal.status"
+            and mode == "read"
+        ) and h.methods.count(method) == 1:
+            raise DaemonResponseLostError("TRUNCATED_FRAME", "fixture")
+        return result
+
+    monkeypatch.setattr(h.transport, "call", lose)
+    before = datetime.now(UTC)
+    p = await h.prepare()
+    rid = proposal_id(p.action.action_id)
+    try:
+        result = await h.client.defer_operator_action(p)
+        assert h.methods.count(CREATE) == 1
+        assert "operator.proposal.create_owned" not in h.methods
+        assert result["proposal"]["bound_review"] is True
+        assert result["proposal"]["request_id"] == rid
+        assert not h.calls
+        await until(lambda: "operator.proposal.status" in h.methods)
+        h.decide(rid)
+        await until(lambda: "action.lease.renew" in h.methods)
+        assert "daemon.identity" in h.methods and "action.status" in h.methods
+        assert h.methods.index("daemon.identity") < h.methods.index("action.lease.renew")
+        assert h.methods.index("action.status") < h.methods.index("action.lease.renew")
+        assert (datetime.now(UTC) - before).total_seconds() < 3
+        assert len(h.control.ledger.events(event_type="ACTION_SUBMITTED")) == 1
+        h.release.set()
+        await until(lambda: h.control.get_action_status("mcptest", OTHER)["state"] == "FINISHED")
+        report = await h.client.get_action_status("mcptest")
+        assert report["final_state"] == "COMPLETED"
+        assert h.calls == ["mcptest"]
+    finally:
+        h.release.set()
+        await h.client.aclose()
+    assert not h.transport._action_leases
+    assert not h.client._action_supervisors
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "ticket",
+        "signature",
+        "generation",
+        "display",
+        "creation",
+        "channel",
+        "origin",
+        "binding",
+        "uid",
+    ],
+)
+async def test_altered_decision_never_gets_a_lease(host, monkeypatch, fault):
+    h = host
+
+    def mutate(method, *args, **kwargs):
+        result = h.call(method, *args, **kwargs)
+        if method == "operator.proposal.status" and result["proposal"]["state"] == "SUBMITTED":
+            p = result["proposal"]
+            if fault == "signature":
+                p["decision_receipt"]["signature_b64"] = "test"
+            if fault == "generation":
+                p["daemon_instance_id"] = "foreign"
+            if fault == "display":
+                p["display"] = {}
+            if fault == "creation":
+                p["created_at"] = p["expires_at"]
+            if fault == "channel":
+                p["decision_channel"] = "other"
+            if fault == "origin":
+                p["origin"]["uid"] = OWNER.uid
+            if fault == "binding":
+                p["bound_review"] = False
+            if fault == "uid":
+                p["operator_principal"] = f"user:local:{OTHER.uid}"
+        if method == "action.status" and fault == "ticket":
+            result["session_id"] = "other"
+        return result
+
+    monkeypatch.setattr(h.transport, "call", mutate)
+    p = await h.prepare()
+    try:
+        result = await h.client.defer_operator_action(p)
+        h.decide(result["proposal"]["request_id"])
+        await until(lambda: not h.client._action_supervisors or "action.lease.renew" in h.methods)
+        assert "action.lease.renew" not in h.methods
+        assert h.methods.count("session.close_owned") == 1
+    finally:
+        h.release.set()
+        await h.client.aclose()
+
+
+@pytest.mark.parametrize("change", ["closing", "role", "manual", "transport"])
+async def test_harness_does_not_fall_back_to_legacy(host, change):
+    h = host
+    p = await h.prepare()
+    if change == "closing":
+        await h.client.aclose()
+    if change == "role":
+        h.transport.expected_daemon_uid = None
+    if change == "manual":
+        p = h.client.prepare_operator_action(
+            capability_id=p.action.capability_id,
+            arguments=p.action.arguments,
+            body_id=p.action.body_id,
+            body_snapshot_hash=p.action.body_snapshot_hash,
+            required_evidence="PHYSICALLY_OBSERVED",
+        )
+    try:
+        with pytest.raises(MCPError):
+            if change == "transport":
+                await h.client.confirm_operator_action(
+                    p,
+                    principal_id="operator",
+                    confirmation={"accepted": True, **p.approval_request},
+                )
+            else:
+                await h.client.defer_operator_action(p)
+        assert not h.control.operator_proposals.all()
+        assert "operator.proposal.create_owned" not in h.methods
+    finally:
+        await h.client.aclose()
+
+
+async def test_loaded_pack_refuses_legacy_operator_contract(host):
+    h = host
+    h.control.runtime.robot_pack_status["loaded"] = True
+    with pytest.raises(ControlPlaneError) as failure:
+        h.control.create_operator_proposal(
+            h.action, display=CARD, ttl_sec=60, peer=OTHER, session_creation_id="old"
+        )
+    assert failure.value.code == "BOUND_REVIEW_REQUIRED"
+    assert not h.control.operator_proposals.all()
+
+
+@pytest.mark.parametrize("method", ["cancelled", "shutdown"])
+async def test_disconnection_during_proposal_creation_closes_only_this_session(
+    host, monkeypatch, method
+):
+    h = host
+    committed = threading.Event()
+    reply = threading.Event()
+
+    def pause(name, *args, **kwargs):
+        result = h.call(name, *args, **kwargs)
+        if name in (CREATE, "operator.proposal.create_owned"):
+            committed.set()
+            assert reply.wait(4)
+        return result
+
+    monkeypatch.setattr(h.transport, "call", pause)
+    p = await h.prepare()
+    begin = asyncio.create_task(h.client.defer_operator_action(p))
+    try:
+        await until(committed.is_set)
+        if method == "cancelled":
+            begin.cancel()
+        closing = asyncio.create_task(h.client.aclose())
+        await asyncio.sleep(0.03)
+        reply.set()
+        result, closed = await asyncio.gather(begin, closing, return_exceptions=True)
+        assert isinstance(result, (MCPError, asyncio.CancelledError))
+        assert closed is None
+        assert not h.client._action_supervisors and not h.calls
+        assert h.control.get_session(p.action.session_id, OTHER)["session"]["state"] == "CLOSED"
+        assert h.methods.count("session.close_owned") == 1
+    finally:
+        reply.set()
+        await h.client.aclose()
