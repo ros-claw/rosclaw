@@ -62,15 +62,18 @@ from rosclaw.kernel import (
     ActionEnvelope,
     ActionState,
     AuthorizationContext,
+    EvidenceLevel,
     ExecutionMode,
     OrphanPolicy,
 )
 from rosclaw.kernel.action_gateway import PendingReceipt
 from rosclaw.kernel.contracts import (
     ExecutionReceipt,
+    PackContractError,
     StateTransition,
     action_intent_hash,
     pack_action_blocker,
+    require_ready,
     utc_now,
     valid_goal_id,
 )
@@ -121,6 +124,7 @@ class _ActionJob:
     # Only the daemon's admission path can require an operator permit for a
     # rehearsal. Never infer this from caller-controlled authorization fields.
     reviewed_shadow: bool = False
+    bound_real: bool = False
     execution_expires_monotonic: float = float("inf")
     state: str = "QUEUED"
     submitted_at: datetime = field(default_factory=utc_now)
@@ -137,7 +141,7 @@ class _ActionJob:
     permit_revoked: threading.Event | None = field(default=None, repr=False)
     publication_reserved: bool = False
     publication_attempt: dict[str, str] | None = None
-    publication_binding_changed: bool = False
+    publication_rejection: str | None = None
     publication_sent: bool = False
     cancel_requested: bool = False
     cancel_write: threading.Event | None = None
@@ -403,9 +407,16 @@ class DaemonControlPlane:
             )
         status = status.lower()
         self._require_running()
+        return self._project_inventory(
+            status, peer, current=bool(self.observe_only or self._binding_current())
+        )
+
+    def _project_inventory(
+        self, status: str, peer: PeerCredentials, *, current: bool
+    ) -> dict[str, Any]:
+        """Project cached Sense after the caller has checked the on-disk binding."""
         pack = getattr(self.runtime, "robot_pack_status", None) or {}
         descriptors = getattr(self.runtime, "robot_pack_capabilities", {})
-        current = self.observe_only or self._binding_current()
         registered = set(self.runtime.action_gateway.registered_executors)
         try:
             state = self.get_robot_state(peer)
@@ -634,6 +645,58 @@ class DaemonControlPlane:
                 f"No daemon-side {mode} executor is registered for {action.capability_id!r}",
             )
 
+    def _bound_real_blocker(
+        self, action: ActionEnvelope, peer: PeerCredentials
+    ) -> tuple[str, str] | None:
+        """Check the foreground contract again after every human or worker delay.
+
+        Run outside the scheduler lock. Never start a collector from this path.
+        """
+        if action.orphan_policy is not OrphanPolicy.STOP_ON_CLIENT_LOSS or (
+            action.renew_interval_ms * 2 > action.lease_ttl_ms
+        ):
+            return "INVALID_ARGUMENT", "Foreground execution requires a supervised lease"
+        if not action.verification_policy.required_evidence.meets(
+            EvidenceLevel.PHYSICALLY_OBSERVED
+        ):
+            return "ROBOT_PACK_EVIDENCE_MISMATCH", "Physical evidence required"
+        try:
+            inventory = self._project_inventory("all", peer, current=True)
+            if not inventory["body"]["configured"] or not re.fullmatch(
+                "[0-9a-f]{64}", action.body_snapshot_hash
+            ):
+                return "BODY_SNAPSHOT_REQUIRED", "Configure the exact Body and Pack"
+            require_ready(
+                inventory["capabilities"].get(action.capability_id),
+                inventory["observation"]["state"],
+            )
+        except PackContractError as exc:
+            return exc.code, str(exc)
+        except (ValueError, TypeError, AttributeError, KeyError, RecursionError):
+            return "CAPABILITY_NOT_READY", "Cannot verify current capability readiness"
+        watchdog = self._watchdog.status()
+        if (
+            peer.uid == os.geteuid()
+            or self.observe_only
+            or watchdog["running"] is not True
+            or watchdog["healthy"] is not True
+            or watchdog["failures"] != 0
+        ):
+            return "GUARDED_BOUNDARY_UNAVAILABLE", "Check requester isolation and watchdog health"
+        return None
+
+    def _check_review(self, proposal: OperatorProposal) -> None:
+        real = proposal.bound_review and proposal.action.execution_mode is ExecutionMode.REAL
+        if real:
+            with self._lock:
+                if self._supervision_state is not SupervisionState.ARMED:
+                    raise ControlPlaneError("RUNTIME_DISARMED", "Operator preflight required")
+        self._check_pack_action(proposal.action)
+        if real:
+            blocker = self._bound_real_blocker(proposal.action, proposal.origin_peer)
+            if blocker:
+                raise ControlPlaneError(*blocker)
+
     def create_operator_proposal(
         self,
         action: ActionEnvelope,
@@ -668,12 +731,8 @@ class DaemonControlPlane:
 
         def commit_new(proposal: OperatorProposal) -> None:
             nonlocal owns_session
-            if bound and proposal.action.execution_mode is ExecutionMode.REAL:
-                with self._lock:
-                    if self._supervision_state is not SupervisionState.ARMED:
-                        raise ControlPlaneError("RUNTIME_DISARMED", "Operator preflight required")
             proposal.bound_review = bound
-            self._check_pack_action(proposal.action)
+            self._check_review(proposal)
             session_ttl_ms = min(
                 3_600_000,
                 max(60_000, int(float(ttl_sec) * 1000) + 10_000, action.lease_ttl_ms),
@@ -1182,7 +1241,7 @@ class DaemonControlPlane:
 
             armed_by_decision = False
             try:
-                self._check_pack_action(proposal.action)
+                self._check_review(proposal)
                 self.operator_proposals.transition(
                     proposal,
                     ProposalState.ACCEPTED,
@@ -2148,6 +2207,9 @@ class DaemonControlPlane:
                 admission_id=admission_id,
                 submitted_at=now,
                 execution_expires_monotonic=expires,
+                bound_real=proposal is not None
+                and proposal.bound_review
+                and action.execution_mode is ExecutionMode.REAL,
                 reviewed_shadow=proposal is not None
                 and action.execution_mode is ExecutionMode.SHADOW,
                 last_lease_renewed_at=now,
@@ -2668,6 +2730,13 @@ class DaemonControlPlane:
             # Freeze a JSON snapshot before publishing or journaling anything
             # supplied by a worker. Mutable telemetry must not change history.
             receipt_payload = _receipt_snapshot(raw)
+            if (
+                action.execution_mode is ExecutionMode.REAL
+                and action.capability_id in self._publication_capabilities
+                and not job.publication_sent
+                and receipt_payload.get("dispatch_result", {}).get("accepted") is True
+            ):
+                raise ValueError("Executor claimed dispatch without a publication grant")
             _validate_terminal_receipt(job, receipt_payload, "FINISHED")
             if pending.receipt is not None:
                 # Only use the gateway's detached copy. Even a well-formed
@@ -2751,10 +2820,10 @@ class DaemonControlPlane:
         with self._lock:
             if job.terminal_override is not None:
                 self._apply_terminal_override(job, receipt)
-            if job.publication_binding_changed:
+            if job.publication_rejection:
                 receipt.verification_result = {
                     **(receipt.verification_result or {}),
-                    "publication_gate": {"granted": False, "code": _BINDING_CHANGED[0]},
+                    "publication_gate": {"granted": False, "code": job.publication_rejection},
                 }
             receipt_payload = _receipt_snapshot(receipt.to_dict())
             job.state = (
@@ -2812,6 +2881,8 @@ class DaemonControlPlane:
             if pack
             else None
         )
+        if current and not blocker and job.bound_real:
+            blocker = self._bound_real_blocker(job.action, job.peer)
         with self._lock:
             rejection = self._dispatch_blocker_locked(job)
             if rejection is not None:
@@ -2963,11 +3034,13 @@ class DaemonControlPlane:
             with self._lock:
                 self._mark_ledger_failure_locked(exc)
             return False
-        current = self._binding_current()
+        blocker = None if self._binding_current() else _BINDING_CHANGED
+        if not blocker and job.bound_real:
+            blocker = self._bound_real_blocker(job.action, job.peer)
         with self._lock:
             job.publication_attempt = attempt
-            if not current:
-                job.publication_binding_changed = True
+            if blocker:
+                job.publication_rejection = blocker[0]
                 return False
             expires = self._publication_expiry_locked(job, generation)
             # Only a single nonblocking socket write is allowed under this lock.

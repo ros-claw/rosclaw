@@ -695,6 +695,33 @@ class PackContractError(ValueError):
         super().__init__(message)
 
 
+def require_ready(descriptor: Any, observation_state: str) -> None:
+    """Read-only acquisition may be the first observation of a dedicated sensor."""
+    if isinstance(descriptor, dict) and descriptor.get("status") == "enabled":
+        kind = descriptor.get("safety_class")
+        readiness = descriptor.get("readiness")
+        if isinstance(readiness, dict):
+            if (
+                observation_state == "live"
+                and readiness.get("status") == "ready"
+                and kind in ("read_only", "actuation", "guarded_motion")
+            ):
+                return
+            if (
+                kind == "read_only"
+                and readiness.get("status") == "unknown"
+                and (
+                    observation_state == "live"
+                    or (
+                        observation_state == "unavailable"
+                        and readiness.get("reason") == "SENSE_NOT_CONFIGURED"
+                    )
+                )
+            ):
+                return
+    raise PackContractError("CAPABILITY_NOT_READY", "Check current capability readiness")
+
+
 def pack_input_contract(descriptor: Any, mode: str) -> tuple[EvidenceLevel, Any]:
     """Resolve a signed contract before inputs from earlier steps are known."""
     invalid = ("ROBOT_PACK_CONTRACT_INVALID", "Pack has no usable local capability contract")
@@ -787,6 +814,7 @@ def action_intent_hash(action: ActionEnvelope) -> str:
 __all__ = [
     "action_intent_hash",
     "pack_action_blocker",
+    "require_ready",
     "ACTION_SCHEMA_VERSION",
     "RECEIPT_SCHEMA_VERSION",
     "ActionEnvelope",

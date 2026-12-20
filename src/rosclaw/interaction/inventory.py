@@ -6,7 +6,12 @@ import re
 from dataclasses import dataclass, replace
 from typing import Any
 
-from rosclaw.kernel.contracts import ActionEnvelope, PackContractError, pack_action_blocker
+from rosclaw.kernel.contracts import (
+    ActionEnvelope,
+    PackContractError,
+    pack_action_blocker,
+    require_ready,
+)
 
 
 @dataclass(frozen=True)
@@ -66,31 +71,7 @@ class ActionInventory:
         )
 
     def require_ready(self, capability: str) -> None:
-        """Read-only acquisition may be the first observation of a dedicated sensor."""
-        descriptor = self.capabilities.get(capability)
-        if isinstance(descriptor, dict) and descriptor.get("status") == "enabled":
-            kind = descriptor.get("safety_class")
-            readiness = descriptor.get("readiness")
-            if isinstance(readiness, dict):
-                if (
-                    self.observation_state == "live"
-                    and readiness.get("status") == "ready"
-                    and kind in ("read_only", "actuation", "guarded_motion")
-                ):
-                    return
-                if (
-                    kind == "read_only"
-                    and readiness.get("status") == "unknown"
-                    and (
-                        self.observation_state == "live"
-                        or (
-                            self.observation_state == "unavailable"
-                            and readiness.get("reason") == "SENSE_NOT_CONFIGURED"
-                        )
-                    )
-                ):
-                    return
-        raise PackContractError("CAPABILITY_NOT_READY", "Check current capability readiness")
+        require_ready(self.capabilities.get(capability), self.observation_state)
 
     def check_executor(self, capability: str, mode: str) -> None:
         modes = self.capabilities[capability].get("registered_modes")

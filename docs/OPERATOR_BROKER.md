@@ -159,9 +159,13 @@ caller verifies the signed decision, waits while renewing the owned lease
 and checks the terminal ticket against the original action. Use a
 dedicated client and a fresh Session ID per invocation.
 
-REAL work requires a pinned daemon UID, privilege separation, a healthy
-watchdog, reviewed arming and the configured Pack. Actuation requires
-live capability readiness. A dedicated read-only camera may acquire the
+Foreground REAL work requires a pinned daemon UID, privilege separation,
+a healthy watchdog, reviewed arming and the configured Pack. Actuation
+requires live capability readiness. The daemon checks readiness at
+proposal creation, at approval and just before dispatch. For drivers with
+a separate publication barrier it checks again after recording the attempt.
+An executor that claims dispatch without a grant triggers a failed action
+and emergency stop. A dedicated read-only camera may acquire the
 first observation without a running Sense collector. A stale or synthetic
 sample cannot stand in for live readiness. If the call returns
 `OPERATOR_DECISION_UNKNOWN`, look up the IDs from the error details before
