@@ -119,6 +119,13 @@ def test_cancel_and_failed_durable_admission_produce_only_reject():
         "duplicate_ack",
         "invalid_ok",
         "crash_after_output",
+        "missing_tf",
+        "stale_scan",
+        "foreign_action",
+        "foreign_code",
+        "foreign_sensor",
+        "foreign_phase",
+        "after_grant",
         "missing",
     ],
 )
@@ -133,6 +140,16 @@ request = json.load(sys.stdin)
 action = request['action_id']
 goal = 'fixture-goal-1'
 record = Path(os.environ['ROSCLAW_LIMO_GOAL_RECORD'])
+failure=dict(protocol='rosclaw.limo.worker.v1',ok=False,accepted=False,
+    action_id='foreign' if {case!r}=='foreign_action' else action,
+    operation='NAVIGATE_TO_POSE',ros_goal_id=None,
+    dispatch_phase='ACTIVE' if {case!r}=='foreign_phase' else 'PRE_DISPATCH',
+    sensor={sensor!r},error_code={fault!r},error='test-local-private-diagnostic')
+if {case!r} in ('stale_scan','missing_tf','foreign_action','foreign_code','foreign_sensor','foreign_phase'):
+    Path({ready!r}).touch()
+    while not Path({release!r}).exists(): time.sleep(.01)
+    print(json.dumps(failure))
+    sys.exit(1)
 record.write_text(json.dumps(dict(action_id=action, ros_goal_id=goal)))
 Path({ready!r}).touch()
 while not Path({release!r}).exists(): time.sleep(.01)
@@ -143,6 +160,9 @@ with socket.socket(fileno=int(os.environ['ROSCLAW_LIMO_DISPATCH_FD'])) as channe
 if reply['type'] != 'commit' or time.monotonic() >= reply['expires_monotonic']:
     sys.exit(1)
 Path({published!r}).write_text(goal)
+if {case!r}=='after_grant':
+    print(json.dumps(failure))
+    sys.exit(1)
 if {lost!r}: sys.exit(1)
 if {after!r}:
     end=time.monotonic()+4
@@ -186,6 +206,15 @@ if {crash!r}: sys.exit(2)
         after=interference in {"after_commit", "wrong_stop"},
         wrong=interference == "wrong_stop",
         wrong_position=interference == "wrong_position",
+        case=interference,
+        sensor={
+            "missing_tf": "map_transform",
+            "foreign_sensor": "test-local-private-diagnostic",
+        }.get(interference, "scan"),
+        fault={
+            "missing_tf": "CAPABILITY_READINESS_UNAVAILABLE",
+            "foreign_code": "PERMIT_REVOKED",
+        }.get(interference, "PREFLIGHT_EVIDENCE_STALE"),
         invalid=interference in {"contradictory_stop", "invalid_ok"},
         invalid_ok=interference == "invalid_ok",
         duplicate=interference == "duplicate_ack",
@@ -334,7 +363,19 @@ if {crash!r}: sys.exit(2)
                 assert ack["cancel_requested"] and not ack["physical_stop_observed"]
                 finish.set()
             status = client.wait_for_action(action.action_id, timeout_sec=6)
-            if interference in {
+            if interference.startswith("foreign_") or interference in {"missing_tf", "stale_scan"}:
+                assert not published.exists() and not recovered
+                assert status["final_state"] == "FAILED"
+                assert status["receipt"]["dispatch_result"] == {"accepted": False}
+                assert status["error_code"] == {
+                    "missing_tf": "CAPABILITY_READINESS_UNAVAILABLE",
+                    "stale_scan": "PREFLIGHT_EVIDENCE_STALE",
+                }.get(interference, "LIMO_PUBLICATION_NOT_ADMITTED")
+                assert "test-local-private-diagnostic" not in json.dumps(status)
+                if not interference.startswith("foreign_"):
+                    sensor = "map_transform" if interference == "missing_tf" else "scan"
+                    assert sensor in status["receipt"]["errors"][0]["message"]
+            elif interference in {
                 "cancel",
                 "blocked",
                 "locked",
@@ -416,6 +457,7 @@ if {crash!r}: sys.exit(2)
                 "duplicate_ack",
                 "invalid_ok",
                 "crash_after_output",
+                "after_grant",
                 "changed",
                 "missing",
             }:

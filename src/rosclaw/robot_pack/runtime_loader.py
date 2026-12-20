@@ -1143,6 +1143,8 @@ class LimoNavigationExecutor(_LimoFixedWorkerExecutor):
                             "ACTION_CANCELLED_BEFORE_DISPATCH",
                             "No LIMO publication admission was sent.",
                         )
+                    if not stop_requested and process.returncode == 1:
+                        self._raise_preflight_fault(action, result)
                     raise _LimoNavigationStopError(
                         "LIMO_PUBLICATION_NOT_ADMITTED", "No LIMO publication admission was sent."
                     )
@@ -1277,6 +1279,29 @@ class LimoNavigationExecutor(_LimoFixedWorkerExecutor):
             and isinstance(evidence, dict)
             and limo_evidence.terminal_goal(evidence)
         )
+
+    @staticmethod
+    def _raise_preflight_fault(action: ActionEnvelope, result: object) -> None:
+        """Preserve only known preflight diagnostics before any publish grant."""
+        if (
+            not isinstance(result, dict)
+            or result.get("protocol") != "rosclaw.limo.worker.v1"
+            or result.get("operation") != "NAVIGATE_TO_POSE"
+            or result.get("action_id") != action.action_id
+            or result.get("dispatch_phase") != "PRE_DISPATCH"
+            or result.get("ok") is not False
+            or result.get("accepted") is not False
+            or result.get("ros_goal_id") is not None
+        ):
+            return
+        code, sensor = result.get("error_code"), result.get("sensor")
+        if sensor not in ("scan", "odometry", "map_transform", "chassis"):
+            return
+        if code in ("CAPABILITY_READINESS_UNAVAILABLE", "PREFLIGHT_EVIDENCE_STALE"):
+            reason = "stale" if code == "PREFLIGHT_EVIDENCE_STALE" else "unavailable"
+            raise _LimoNavigationStopError(
+                code, f"LIMO preflight {sensor} is {reason}. No goal was published."
+            )
 
     @staticmethod
     def _reports_preflight_cancellation(result: object) -> bool:
