@@ -150,6 +150,61 @@ project's `rosclaw-home` volume, including the local action ledger and its
 private key. Keep the same project name to reuse it. Older Compose volumes
 are left untouched. The old Alpine placeholder held no running SeekDB service.
 
+### Isolate site history in SeekDB
+
+Use a separate database per site or restrict the two physical fact tables
+using [SeekDB views](https://docs.seekdb.ai/seekdb/create-view/). The
+`ROSCLAW_MEMORY_SCOPE` filter alone cannot restrict direct SQL queries.
+An account with SELECT on the base tables can read every site in them.
+
+1. Run `rosclaw db provision` once as the migration user for the base
+   database. In this example it is named `history`. Keep migration credentials
+   outside the MCP host, recorder and runtime.
+2. Have the DBA prepare separate accounts for the view owner, delivery
+   worker and history reader. Start with accounts that have no inherited
+   access to base tables or other sites. For a site named `Lab`, the view
+   owner needs these [grants](https://docs.seekdb.ai/seekdb/grant/).
+
+   ```sql
+   GRANT SELECT, INSERT ON history.daemon_receipt_facts TO view_owner;
+   GRANT SELECT, INSERT ON history.practice_recording_facts TO view_owner;
+   GRANT CREATE, CREATE VIEW ON labhistory.* TO view_owner;
+   ```
+
+3. Set `ROSCLAW_SEEKDB_URL` privately for the view owner with `history`
+   as the explicit database. Run the following in a trusted operator shell.
+
+   ```bash
+   rosclaw db fact-views --scope Lab --database labhistory
+   ```
+
+   This creates a new database containing two views over the original
+   tables. The views use byte-exact scope comparisons and reject inserts for
+   other scopes. The command assigns no privileges and refuses to replace
+   an existing database. If any step fails, have the DBA inspect partial DDL
+   before granting any access. Use a fresh name for a replacement.
+4. After verifying the returned scope and both views, the DBA can grant
+   access on just those views. Use a separate writer per feed if desired.
+
+   ```sql
+   GRANT SELECT ON labhistory.daemon_receipt_facts TO labreader;
+   GRANT SELECT ON labhistory.practice_recording_facts TO labreader;
+   GRANT SELECT, INSERT ON labhistory.daemon_receipt_facts TO labsender;
+   GRANT SELECT, INSERT ON labhistory.practice_recording_facts TO labsender;
+   ```
+
+5. Point the delivery worker's `ROSCLAW_SEEKDB_URL` at `labhistory` as
+   `labsender`. Use a fresh private queue when changing the SQL destination.
+   Retain the original queue until it has drained successfully. Point
+   `ROSCLAW_MEMORY_SEEKDB_URL` at `labhistory` as `labreader` and set
+   `ROSCLAW_MEMORY_SCOPE=Lab`. Check `SHOW GRANTS` under each account and
+   verify both can read the intended rows, neither can select base tables,
+   and the reader cannot write. Repeat after schema or grant changes.
+
+The views cover execution receipts and sealed recording metadata. Control
+access to raw recordings, PowerContext and other datasets separately. Use
+the base database for complete backups and schema maintenance.
+
 ### Find a past action
 
 With a read-only SeekDB account and operator-configured `ROSCLAW_MEMORY_SCOPE`

@@ -1194,6 +1194,36 @@ class SeekDBSQLStore(StructuredStore):
     def _quoted(cls, identifier: str) -> str:
         return f"`{cls._validate_identifier(identifier)}`"
 
+    def create_fact_views(self, database: str, scope: str) -> tuple[str, ...]:
+        """Create a fresh per-site namespace. Only a DBA can grant its runtime access."""
+        from rosclaw.daemon.receipt_feed import validate_scope
+        from rosclaw.storage.physical_backup import FACT_TABLES
+
+        validate_scope(scope)
+        target = self._quoted(database)
+        if (
+            database.lower() == self._database.lower()
+            or len(database) > 64
+            or self._user.split("@")[0].strip().lower() in {"", "root"}
+            or not urlparse(self._url).path.strip("/")
+        ):
+            raise ValueError("Require distinct databases and a dedicated view owner")
+        # DDL can commit independently. Never reuse or replace a namespace
+        # that could already have grants, even when a previous run failed.
+        with contextlib.closing(self._open_connection(self._database)) as db, db.cursor() as cursor:
+            cursor.execute(f"CREATE DATABASE {target} DEFAULT CHARACTER SET utf8mb4")
+            for table in FACT_TABLES:
+                columns = ", ".join(
+                    self._quoted(c) for c in ROSCLAW_STRUCTURED_SCHEMAS[table]["columns"]
+                )
+                name = self._quoted(table)
+                cursor.execute(
+                    f"CREATE VIEW {target}.{name} AS SELECT {columns} "
+                    f"FROM {self._quoted(self._database)}.{name} "
+                    f"WHERE BINARY scope_id = 0x{scope.encode().hex()} WITH CASCADED CHECK OPTION"
+                )
+        return FACT_TABLES
+
     def connect(self) -> None:
         if self._initialized:
             return

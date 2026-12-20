@@ -1,0 +1,165 @@
+"""Database-enforced site boundaries on a disposable SeekDB instance."""
+
+from __future__ import annotations
+
+import json
+import os
+from secrets import token_hex
+
+import pytest
+
+from rosclaw.daemon.receipt_feed import receipt_fact
+from rosclaw.entrypoint import _dispatch
+from rosclaw.memory.seekdb_client import SeekDBSQLStore
+from rosclaw.storage.outbox import _canonical_sha256
+from rosclaw.storage.physical_backup import FACT_TABLES
+
+pytestmark = pytest.mark.integration
+
+
+@pytest.fixture
+def roles(monkeypatch, tmp_path):
+    port = os.getenv("ROSCLAW_TEST_SEEKDB_RESTORE_PORT")
+    if not port:
+        pytest.skip("requires a disposable SeekDB server")
+    import pymysql
+
+    monkeypatch.setenv("ROSCLAW_HOME", str(tmp_path))
+    nonce = token_hex(6)
+    base, site, migrator, owner, writer, reader = (
+        name + nonce for name in ("raw", "site", "ddl", "views", "send", "read")
+    )
+    accounts = {name: token_hex(24) for name in (migrator, owner, writer, reader)}
+
+    def url(user, database):
+        return f"seekdb://{user}:{accounts[user]}@127.0.0.1:{int(port)}/{database}"
+
+    with (
+        pymysql.connect(host="127.0.0.1", port=int(port), user="root", autocommit=True) as db,
+        db.cursor() as admin,
+    ):
+        try:
+            for user, secret in accounts.items():
+                admin.execute(f"CREATE USER {user} IDENTIFIED BY %s", (secret,))
+            admin.execute(
+                f"GRANT CREATE, ALTER, INDEX, INSERT, SELECT, UPDATE, DELETE, DROP ON {base}.* TO {migrator}"
+            )
+            monkeypatch.setenv("ROSCLAW_SEEKDB_URL", url(migrator, base))
+            assert _dispatch(["db", "provision"]) == 0
+            for table in FACT_TABLES:
+                admin.execute(f"GRANT SELECT, INSERT ON {base}.{table} TO {owner}")
+            admin.execute(f"GRANT CREATE, CREATE VIEW ON {site}.* TO {owner}")
+            monkeypatch.setenv("ROSCLAW_SEEKDB_URL", url(owner, base))
+            yield admin, base, site, owner, writer, reader, url
+        finally:
+            for database in (site, base):
+                admin.execute(f"DROP DATABASE IF EXISTS {database}")
+            for user in accounts:
+                admin.execute(f"DROP USER IF EXISTS {user}")
+
+
+def _facts(scope):
+    receipt = receipt_fact(
+        scope,
+        "a" * 64,
+        1,
+        "2026-12-01T00:00:00Z",
+        {"action_id": "job", "body_id": "body", "evidence_domain": "SHADOW"},
+    )
+    identity = {"scope_id": scope, "practice_id": "p", "episode_id": "e"}
+    recording = {
+        **identity,
+        "id": _canonical_sha256(identity),
+        "session_id": "s",
+        "body_id": "body",
+        "robot_id": "fixture",
+        "recorded_at": receipt["recorded_at"],
+        "evidence_domain": "UNKNOWN",
+        "event_count": 3,
+        "manifest_sha256": "a" * 64,
+        "outcome": "SUCCESS",
+        "asset": {"sha256": "b" * 64, "media_type": "application/mcap", "size_bytes": 15},
+    }
+    return receipt, {**recording, "content_hash": _canonical_sha256(recording)}
+
+
+def test_site_roles_reject_cross_scope_sql_and_cannot_rebind(
+    roles, capsys, monkeypatch, record_testsuite_property
+):
+    import pymysql
+
+    admin, base, site, owner, writer, reader, url = roles
+    admin.execute("SELECT VERSION()")
+    record_testsuite_property("engine", admin.fetchone()[0])
+    capsys.readouterr()
+    command = ["db", "fact-views", "--database", site, "--scope"]
+    assert _dispatch([*command, "Lab"]) == 0
+    assert json.loads(capsys.readouterr().out) == {
+        "database": site,
+        "scope": "Lab",
+        "views": list(FACT_TABLES),
+    }
+    # Never reuse an existing namespace, even after a partial DDL attempt.
+    assert _dispatch([*command, "lab"]) == 1
+    assert not capsys.readouterr().out
+    for table in FACT_TABLES:
+        admin.execute(f"GRANT SELECT, INSERT ON {site}.{table} TO {writer}")
+        admin.execute(f"GRANT SELECT ON {site}.{table} TO {reader}")
+
+    full = SeekDBSQLStore(url(owner, base))
+    send = SeekDBSQLStore(url(writer, site))
+    read = SeekDBSQLStore(url(reader, site))
+    try:
+        for store in (full, send, read):
+            store.connect()
+        for table, row in zip(FACT_TABLES, _facts("lab"), strict=True):
+            full.insert(table, row)
+        for role, store in (("writer", send), ("reader", read)):
+            with store._connection as db, db.cursor() as cursor:
+                cursor.execute("SHOW GRANTS")
+                grants = [next(iter(row.values())) for row in cursor.fetchall()]
+                assert len(grants) >= 2 and all(base not in grant for grant in grants)
+                for grant in grants:
+                    record_testsuite_property(role, grant.split(" TO ")[0])
+                for table in FACT_TABLES:
+                    for sql in (
+                        f"SELECT id FROM {base}.{table}",
+                        f"DELETE FROM {table} WHERE 1=0",
+                        f"UPDATE {table} SET scope_id='lab' WHERE 1=0",
+                        f"CREATE TABLE {site}.unwanted (id INT)",
+                    ):
+                        with pytest.raises(pymysql.Error) as denied:
+                            cursor.execute(sql)
+                        assert denied.value.args[0] in (1044, 1142)
+                        record_testsuite_property(role, f"{sql} denied {denied.value.args[0]}")
+        for scope in ("LAB", "Lab ", "other"):
+            for table, row in zip(FACT_TABLES, _facts(scope), strict=True):
+                with pytest.raises(pymysql.Error) as denied:
+                    send.insert(table, row)
+                assert denied.value.args[0] == 1369
+                record_testsuite_property("writer", f"{table} {scope!r} denied 1369")
+        for table, row in zip(FACT_TABLES, _facts("Lab"), strict=True):
+            with pytest.raises(pymysql.Error) as denied:
+                read.insert(table, row)
+            assert denied.value.args[0] == 1142
+            record_testsuite_property("reader", f"INSERT {table} denied 1142")
+            assert send.insert(table, row) == send.insert(table, row) == row["id"]
+            assert read.query(table) == [row]
+            assert {r["scope_id"] for r in full.query(table)} == {"lab", "Lab"}
+        for scope in ("lab", "LAB", "Lab "):
+            assert not read.recent_recordings(scope_id=scope, body_id="body", limit=1)
+            filters = {"scope_id": scope, "body_id": "body", "evidence_domain": "SHADOW"}
+            assert not read.search_receipt_facts(filters, not_before=None, limit=1)
+        monkeypatch.setenv("ROSCLAW_MEMORY_SEEKDB_URL", url(reader, site))
+        for scope, found in (("lab", False), ("Lab", True)):
+            monkeypatch.setenv("ROSCLAW_MEMORY_SCOPE", scope)
+            result = _dispatch(
+                ["memory", "action-receipt", "job", "--body", "body", "--domain", "SHADOW"]
+            )
+            assert result == (0 if found else 1)
+            assert json.loads(capsys.readouterr().out)["status"] == (
+                "FOUND" if found else "FACT_NOT_FOUND"
+            )
+    finally:
+        for store in (full, send, read):
+            store.disconnect()

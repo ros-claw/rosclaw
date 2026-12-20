@@ -1462,6 +1462,35 @@ def cmd_db_provision(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_fact_views(args: argparse.Namespace) -> int:
+    """Create scoped receipt and recording views without assigning privileges."""
+    import os
+
+    import pymysql
+
+    from rosclaw.memory.seekdb_client import SeekDBSQLStore
+
+    try:
+        store = SeekDBSQLStore(os.environ.get("ROSCLAW_SEEKDB_URL", ""))
+        views = store.create_fact_views(args.database, args.scope)
+    except ValueError:
+        print(
+            "Supply an explicit non-root owner and source database in ROSCLAW_SEEKDB_URL, "
+            "a new database name and a valid receipt scope.",
+            file=sys.stderr,
+        )
+        return 2
+    except (pymysql.Error, OSError) as exc:
+        code = exc.args[0] if exc.args and type(exc.args[0]) is int else "unknown"
+        print(
+            f"Fact views failed ({code}). Inspect any partial DDL before granting access.",
+            file=sys.stderr,
+        )
+        return 1
+    print(json.dumps({"database": args.database, "scope": args.scope, "views": views}))
+    return 0
+
+
 def cmd_fact_outbox(args: argparse.Namespace) -> int:
     """Inspect or recover one fact, without any SQL or PowerContext network access."""
     import sqlite3
@@ -1530,6 +1559,11 @@ def add_db_subparser(subparsers: Any) -> Any:
     provision = db_subparsers.add_parser("provision", help="Initialize or migrate SeekDB SQL")
     provision.add_argument("--with-index", action="store_true", help="Create the index database")
     provision.set_defaults(func=cmd_db_provision)
+
+    views = db_subparsers.add_parser("fact-views", help="Create site-specific SeekDB fact views")
+    views.add_argument("--scope", required=True, help="Exact scope of the receipt and recording feed")
+    views.add_argument("--database", required=True, help="New database for the two views")
+    views.set_defaults(func=cmd_fact_views)
 
     status_parser = db_subparsers.add_parser("status", help="Show storage backend status")
     status_parser.add_argument("--json", action="store_true", help="Output JSON")

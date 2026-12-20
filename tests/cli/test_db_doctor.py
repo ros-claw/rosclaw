@@ -276,3 +276,51 @@ def test_db_commands_do_not_boot_the_robot_cli(tmp_path, monkeypatch, capsys):
     monkeypatch.delenv("ROSCLAW_SEEKDB_URL", raising=False)
     assert _dispatch(["db", "provision"]) == 2
     assert "ROSCLAW_SEEKDB_URL" in capsys.readouterr().err
+
+
+def test_fact_views_fail_closed_before_ddl(tmp_path, monkeypatch, capsys):
+    from unittest.mock import patch
+
+    from rosclaw.entrypoint import _dispatch
+    from rosclaw.memory.seekdb_client import SeekDBSQLStore
+
+    monkeypatch.setenv("ROSCLAW_HOME", str(tmp_path))
+    command = ["db", "fact-views", "--scope"]
+    with patch.object(SeekDBSQLStore, "_open_connection") as connect:
+        for authority, database, scope in (
+            ("owner@db/history", "history", "lab"),
+            ("owner@db/history", "HISTORY", "lab"),
+            ("owner@db/history", "foreign.views", "lab"),
+            ("owner@db/history", "views", "lab'"),
+            ("owner@db/history", "views", "x" * 129),
+            ("owner@db/history", "views", ""),
+            ("owner@db", "views", "lab"),
+            ("owner@db/", "views", "lab"),
+            ("root@db/history", "views", "lab"),
+            ("db/history", "views", "lab"),
+        ):
+            monkeypatch.setenv("ROSCLAW_SEEKDB_URL", "seekdb://" + authority)
+            assert _dispatch([*command, scope, "--database", database]) == 2
+            assert not capsys.readouterr().out
+        connect.assert_not_called()
+
+
+def test_fact_views_report_no_success_or_secret_after_partial_ddl(tmp_path, monkeypatch, capsys):
+    from unittest.mock import patch
+
+    import pymysql
+
+    from rosclaw.entrypoint import _dispatch
+    from rosclaw.memory.seekdb_client import SeekDBSQLStore
+
+    monkeypatch.setenv("ROSCLAW_HOME", str(tmp_path))
+    monkeypatch.setenv("ROSCLAW_SEEKDB_URL", "seekdb://owner:private@db/history")
+    with patch.object(SeekDBSQLStore, "_open_connection") as connect:
+        cursor = connect.return_value.cursor.return_value.__enter__.return_value
+        cursor.execute.side_effect = [0, 0, pymysql.Error(1142, "private server diagnostics")]
+        assert _dispatch(["db", "fact-views", "--scope", "Lab", "--database", "visible"]) == 1
+        output = capsys.readouterr()
+        assert not output.out and "private" not in output.err and "1142" in output.err
+        assert cursor.execute.call_count == 3
+        assert all("DROP" not in str(call) for call in cursor.execute.call_args_list)
+        connect.return_value.close.assert_called_once()

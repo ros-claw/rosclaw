@@ -559,6 +559,8 @@ tool catalog supported by that snapshot.
 ## Read physical memory
 
 Set `ROSCLAW_MEMORY_SCOPE` and a scoped, SELECT-only `ROSCLAW_MEMORY_SEEKDB_URL`.
+If sites share a database, [create scoped views](INSTALL.md#isolate-site-history-in-seekdb)
+before granting access. A table-wide SELECT grant exposes every site to that account.
 The CLI can recover an exact action receipt and compare its Body revision with
 the daemon's current inventory.
 

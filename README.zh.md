@@ -462,6 +462,8 @@ ROSClaw 仍然是独立的 CLI、Python package、MCP server 和机器人基础�
 
 配置受信的 `ROSCLAW_MEMORY_SCOPE` 和仅有 `SELECT` 权限的
 `ROSCLAW_MEMORY_SEEKDB_URL`。可按原动作 ID 读取回执，并核对 daemon 的当前本体版本。
+多个现场共用一个库时，先[按现场建立 SeekDB 视图](INSTALL.md#isolate-site-history-in-seekdb)。
+授予原表的 `SELECT` 权限会让该账号读到所有现场的数据。
 
 ```bash
 rosclaw memory physical --body ROBOT_INSTANCE --domain SHADOW \
