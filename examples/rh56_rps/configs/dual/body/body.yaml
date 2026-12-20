@@ -10,6 +10,11 @@ model_ref:
   profile_id: inspire_rh56_dual
   profile_version: "1.0"
   eurdf_uri: rosclaw://eurdf/inspire_rh56_dual@1.0
+  profile_checksum: sha256:a0134f8cd8fa2ddb43fe2fe371a04e6f7cce2649f3e9fb0d4e2d3d2f114cd7d0
+  lock_file: refs/eurdf.lock
+
+agent_policy:
+  direct_real_robot_execution_allowed: false
 
 calibration:
   status: uncalibrated
@@ -46,4 +51,5 @@ runtime_state:
   health: nominal
 
 metadata:
-  note: Demo body used by the ROSClaw-native RPS launcher.
+  evidence_domain: MOCK
+  note: Software-only demo, no hardware permissions.

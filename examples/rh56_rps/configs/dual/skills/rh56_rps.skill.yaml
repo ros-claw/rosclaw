@@ -4,9 +4,8 @@ skill_version: 1.0.0
 display_name: RH56 Rock-Paper-Scissors demo
 
 description: |
-  Dual-hand RH56 dexterous-hand rock-paper-scissors demo with a left-hand
-  referee.  Requires a RealSense color camera for human gesture recognition
-  and one or two Inspire RH56 hands.  Mock mode runs without hardware.
+  Software-only dual-hand RH56 rock-paper-scissors demo with a left-hand
+  referee. No serial or camera access is required.
 
 requires:
   robot_class: manipulator

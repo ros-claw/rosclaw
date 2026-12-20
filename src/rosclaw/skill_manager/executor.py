@@ -9,7 +9,7 @@ from typing import Any
 from rosclaw.body.resolver import BodyResolver
 from rosclaw.core.event_bus import Event, EventBus, EventPriority
 from rosclaw.core.lifecycle import LifecycleMixin
-from rosclaw.runtime.plugin import get_runtime_plugin
+from rosclaw.runtime.plugin import RuntimeSkillPlugin, get_runtime_plugin
 from rosclaw.skill_manager.registry import SkillEntry, SkillRegistry
 
 logger = logging.getLogger("rosclaw.skill_manager.executor")
@@ -38,6 +38,8 @@ class SkillExecutor(LifecycleMixin):
         sense_interface: Any | None = None,
         body_resolver: BodyResolver | None = None,
         tracer: Any | None = None,
+        *,
+        runtime_plugin: RuntimeSkillPlugin | None = None,
     ):
         super().__init__()
         self.event_bus = event_bus
@@ -58,11 +60,17 @@ class SkillExecutor(LifecycleMixin):
 
             tracer = get_tracer(event_bus)
         self._tracer = tracer
-        # Ensure runtime skill handlers are discovered from entry points.
-        try:
-            get_runtime_plugin().discover_handlers()
-        except Exception:
-            logger.warning("Failed to discover runtime skill handlers", exc_info=True)
+        self._current_skill: str | None = None
+        # A supplied registry is scoped to this executor. Never import global
+        # entry points or dispatch another session's handlers into it.
+        self._runtime_plugin = (
+            runtime_plugin if runtime_plugin is not None else get_runtime_plugin()
+        )
+        if runtime_plugin is None:
+            try:
+                self._runtime_plugin.discover_handlers()
+            except Exception:
+                logger.warning("Failed to discover runtime skill handlers", exc_info=True)
 
     def _do_initialize(self) -> None:
         logger.info("Initialized")
@@ -381,7 +389,7 @@ class SkillExecutor(LifecycleMixin):
             1. Runtime skill plugin registry (new EventBus-native path).
             2. Legacy ``SkillEntry.handler``.
         """
-        runtime_handler = get_runtime_plugin().get_handler(skill.name)
+        runtime_handler = self._runtime_plugin.get_handler(skill.name)
         if runtime_handler is not None:
             return runtime_handler
         return skill.handler

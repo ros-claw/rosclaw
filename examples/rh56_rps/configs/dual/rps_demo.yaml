@@ -54,7 +54,7 @@ referee:
 
 camera:
   source: "ros2"
-  # RealSense device type used by launch_camera.sh / run_rosclaw_rps.sh.
+  # RealSense device type used by the legacy lab camera launcher.
   device_type: "d435i"  # d405 | d435i
   # RealSense launch command:
   #   ./launch_camera.sh [--device d405|d435i]

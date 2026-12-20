@@ -1,30 +1,21 @@
 """ROSClaw-native CLI for the RH56 RPS demo."""
+
 from __future__ import annotations
 
 import argparse
 import logging
 import sys
 from pathlib import Path
-from typing import Any, Dict
+from typing import Any
 
 import yaml
 
-# Importing this module registers the runtime handler.
 from rosclaw_rps.rosclaw_integration import RosclawRpsSession
 
 
-def _load_rosclaw_config(path: Path) -> Dict[str, Any]:
-    with open(path, "r", encoding="utf-8") as f:
+def _load_rosclaw_config(path: Path) -> dict[str, Any]:
+    with open(path, encoding="utf-8") as f:
         data = yaml.safe_load(f) or {}
-    # Resolve ~ in data_root / db_path now so downstream Path handling is simple.
-    for section, key in (("practice", "data_root"), ("practice", "seekdb"), ("memory", "db_path")):
-        if section in data and isinstance(data[section], dict):
-            if key == "seekdb":
-                seekdb = data[section].get("seekdb")
-                if isinstance(seekdb, dict) and "fallback_dir" in seekdb:
-                    seekdb["fallback_dir"] = str(Path(seekdb["fallback_dir"]).expanduser())
-            elif key in data[section]:
-                data[section][key] = str(Path(data[section][key]).expanduser())
     return data
 
 
@@ -32,9 +23,9 @@ def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description="RH56 RPS Demo — ROSClaw runtime version")
     parser.add_argument(
         "--mode",
-        choices=["mock", "hand-test", "full"],
+        choices=["mock"],
         default="mock",
-        help="Demo mode",
+        help="Software only. Real hardware requires the guarded daemon path.",
     )
     parser.add_argument(
         "--config-dir",
@@ -73,22 +64,32 @@ def main(argv=None) -> int:
             "headless": args.headless,
         }
         result = session.run_skill(parameters)
+        practice_id = session.active_practice_id
     finally:
         session.stop()
 
-    practice_id = session.active_practice_id
     # The top-level result comes from SkillExecutor; the actual skill output is
     # nested under handler_result when a runtime handler is invoked.
     skill_result = result.get("handler_result", result)
+    recording = session.recorder.summary if session.recorder else None
+    digest = recording.recovery_sha256 if recording else None
+    needs_evidence = rosclaw_config.get("practice", {}).get("recorder", {}).get("mcap_enabled")
+    verified = bool(recording and recording.practice_id == practice_id and digest)
+    completed = skill_result.get("status") == "success" and (verified or not needs_evidence)
     print("\n=== ROSClaw RPS run result ===")
-    print(f"status: {skill_result.get('status', result.get('status'))}")
+    print(f"skill status: {skill_result.get('status', result.get('status'))}")
     print(f"mode:   {skill_result.get('mode')}")
     if practice_id:
         print(f"practice_id: {practice_id}")
-        data_root = Path(rosclaw_config.get("practice", {}).get("data_root", "~/.rosclaw/practice/runs/rh56_rps")).expanduser()
+        data_root = session.recorder.layout.data_root
         session_dir = data_root / "sessions" / practice_id
         print(f"session_dir: {session_dir}")
         print(f"catalog:     {data_root / 'indexes' / 'practice_catalog.sqlite'}")
+    if needs_evidence:
+        if verified:
+            print(f"recovery_sha256: {digest}")
+        else:
+            print("Recording incomplete. Check MCAP and the session index.", file=sys.stderr)
     print(f"summary: {skill_result.get('summary')}")
     if skill_result.get("status") != "success":
         # Executor-level failures (skill not found, blocked, precondition)
@@ -97,7 +98,7 @@ def main(argv=None) -> int:
             if skill_result.get(key) or result.get(key):
                 print(f"{key}: {skill_result.get(key) or result.get(key)}")
 
-    return 0 if skill_result.get("status") == "success" else 1
+    return 0 if completed else 1
 
 
 if __name__ == "__main__":

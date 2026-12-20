@@ -7,8 +7,8 @@ This module wires the existing RPS game logic into the ROSClaw runtime:
 - SkillRegistry + SkillExecutor so the demo is executed as a ROSClaw skill.
 - Optional SeekDB SQL backend for knowledge-plane persistence.
 
-The legacy ``cli.py`` paths are left untouched; this is an additive ROSClaw
-version of the demo.
+This entrypoint uses software controllers only. Physical RH56 operations
+require a verified Robot Pack, an operator and the guarded daemon path.
 """
 
 from __future__ import annotations
@@ -27,24 +27,25 @@ from rosclaw.practice.config import (
     RecorderConfig,
     SeekDBConfig,
     SourceConfig,
+    resolve_data_root,
 )
 from rosclaw.practice.coordinator import PracticeCoordinator
 from rosclaw.practice.recorder import PracticeRecorder
 from rosclaw.practice.schemas import PracticeEventEnvelope
 from rosclaw.runtime.bus import RuntimeBus
 from rosclaw.runtime.event import RuntimeEvent
-from rosclaw.runtime.plugin import get_runtime_plugin
+from rosclaw.runtime.plugin import RuntimeSkillPlugin
 from rosclaw.skill_manager.executor import SkillExecutor
 from rosclaw.skill_manager.loader import SkillLoader
 from rosclaw.skill_manager.registry import SkillRegistry
 from rosclaw.storage.factory import StoreFactory, workspace_store
 
 # RPS demo modules
-from .cli import _referee_enabled, load_configs
+from .demo_config import _referee_enabled, load_configs
 from .game_engine import GameEngine
 from .gesture_schema import GestureConfig, GestureExecutionResult, RPSRound
 from .hand.gesture_executor import GestureExecutor, GestureVerifier
-from .hand.rh56_controller import MockHandController, build_hand_controller
+from .hand.rh56_controller import MockHandController
 
 logger = logging.getLogger("rosclaw_rps.integration")
 
@@ -144,13 +145,6 @@ def _load_demo_skill_manifest(
     loader.registry.register(entry)
 
 
-def _build_executor(
-    config_section: dict, gestures: dict[str, GestureConfig]
-) -> GestureExecutor:
-    hand = build_hand_controller(config_section)
-    return GestureExecutor(hand, gestures, GestureVerifier())
-
-
 class RosclawRpsSession:
     """Owns the ROSClaw runtime objects for one RPS demo run."""
 
@@ -172,9 +166,7 @@ class RosclawRpsSession:
         self._skill_handler: RpsSkillHandler | None = None
 
     def _load_demo_configs(self) -> None:
-        self.gestures, self.referee_gestures, self.demo_config = load_configs(
-            self.config_dir
-        )
+        self.gestures, self.referee_gestures, self.demo_config = load_configs(self.config_dir)
 
     @property
     def robot_id(self) -> str:
@@ -190,6 +182,12 @@ class RosclawRpsSession:
 
     def initialize(self) -> None:
         """Initialize the full ROSClaw runtime stack."""
+        resolver = BodyResolver(workspace=self.config_dir)
+        body = resolver.get_effective_body(recompile_if_stale=False)
+        pc = self.rosclaw_config.get("practice", {})
+        if pc.get("body_id", body.body_instance_id) != body.body_instance_id:
+            raise ValueError("practice.body_id does not match the demo Body")
+
         mem_cfg = self.rosclaw_config.get("memory", {})
         seekdb_cfg = self.rosclaw_config.get("seekdb", {})
 
@@ -208,13 +206,8 @@ class RosclawRpsSession:
         self.runtime_bus = RuntimeBus(event_bus=self.event_bus)
 
         # Recorder -----------------------------------------------------------
-        data_root = self.rosclaw_config.get("practice", {}).get(
-            "data_root",
-            str(Path.home() / ".rosclaw" / "practice" / "runs" / "rh56_rps"),
-        )
-        recorder_cfg = RecorderConfig(
-            **self.rosclaw_config.get("practice", {}).get("recorder", {})
-        )
+        data_root = str(resolve_data_root(pc.get("data_root")))
+        recorder_cfg = RecorderConfig(**self.rosclaw_config.get("practice", {}).get("recorder", {}))
         self.recorder = PracticeRecorder(
             self.runtime_bus,
             data_root=data_root,
@@ -225,8 +218,9 @@ class RosclawRpsSession:
         self.recorder.initialize()
 
         # Coordinator --------------------------------------------------------
-        pc = self.rosclaw_config.get("practice", {})
         practice_config = PracticeConfig(
+            body_id=body.body_instance_id,
+            mock=True,
             robot_id=pc.get("robot_id", "rh56_rps_robot"),
             robot_type=pc.get("robot_type", "dual_rh56"),
             task_id=pc.get("task_id", "rh56_rps"),
@@ -239,10 +233,6 @@ class RosclawRpsSession:
             seekdb=SeekDBConfig(**pc.get("seekdb", {})),
             publish_to_event_bus=True,
             event_bus=self.event_bus,
-        )
-        # Use the configured Practice identity for SeekDB episode filters.
-        practice_config.body_id = pc.get("body_id") or pc.get(
-            "robot_id", "rh56_rps_robot"
         )
         self.coordinator = PracticeCoordinator(
             config=practice_config,
@@ -270,16 +260,16 @@ class RosclawRpsSession:
 
         # Runtime handler ----------------------------------------------------
         self._skill_handler = RpsSkillHandler(self)
-        get_runtime_plugin().register(self.skill_id, self._skill_handler.run)
+        handlers = RuntimeSkillPlugin()
+        handlers.register(self.skill_id, self._skill_handler.run)
 
         # Skill executor -----------------------------------------------------
-        # Resolve the linked body distributed with the demo configuration.
-        body_resolver = BodyResolver(workspace=self.config_dir)
         self.skill_executor = SkillExecutor(
             event_bus=self.event_bus,
             registry=self.registry,
             seekdb_client=self.seekdb_client,
-            body_resolver=body_resolver,
+            body_resolver=resolver,
+            runtime_plugin=handlers,
         )
         self.skill_executor.initialize()
 
@@ -333,8 +323,7 @@ class RosclawRpsSession:
 class RpsSkillHandler:
     """Runtime handler for the ``rh56_rps`` skill.
 
-    Implements the same game modes as the legacy CLI, but emits ROSClaw
-    RuntimeEvents and PracticeEventEnvelopes at every important milestone.
+    Runs mock rounds with session-local handlers and Practice events.
     """
 
     def __init__(self, session: RosclawRpsSession):
@@ -424,9 +413,7 @@ class RpsSkillHandler:
                 logger.exception("Telemetry sampler iteration failed")
 
     @staticmethod
-    def _read_hand_telemetry(
-        executor: Any | None, label: str
-    ) -> dict[str, Any] | None:
+    def _read_hand_telemetry(executor: Any | None, label: str) -> dict[str, Any] | None:
         if executor is None or not hasattr(executor, "hand"):
             return None
         try:
@@ -473,7 +460,6 @@ class RpsSkillHandler:
         self.coordinator.emit_event(
             PracticeEventEnvelope(
                 practice_id=practice_id,
-                session_id=practice_id,
                 robot_id=self.session.robot_id,
                 source=source,
                 event_type=event_type,
@@ -487,27 +473,23 @@ class RpsSkillHandler:
 
     def run(self, parameters: dict[str, Any]) -> dict[str, Any]:
         mode = parameters.get("mode", "mock")
+        if mode != "mock":
+            return {
+                "status": "blocked",
+                "message": "This example supports mock mode only. Use a verified RH56 Robot Pack through rosclawd for hardware.",
+            }
         rounds = parameters.get("rounds")
         auto = bool(parameters.get("auto", False))
-        headless = bool(parameters.get("headless", False))
 
         self._emit_runtime(
             "rps.run.started",
-            {"mode": mode, "rounds": rounds, "auto": auto, "headless": headless},
+            {"mode": mode, "rounds": rounds, "auto": auto, "headless": True},
             source="rps_demo",
             tags=["rps", "run", "started"],
         )
 
-        summary: dict[str, Any] = {}
         try:
-            if mode == "mock":
-                summary = self._run_mock(rounds=rounds, auto=auto)
-            elif mode == "hand-test":
-                summary = self._run_hand_test()
-            elif mode == "full":
-                summary = self._run_full(rounds=rounds, auto=auto, headless=headless)
-            else:
-                raise ValueError(f"Unknown mode: {mode}")
+            summary = self._run_mock(rounds=rounds, auto=auto)
         except Exception as exc:
             logger.exception("RPS skill run failed")
             self._emit_runtime(
@@ -547,9 +529,9 @@ class RpsSkillHandler:
         executor = GestureExecutor(hand, gestures, GestureVerifier())
         ref_executor: GestureExecutor | None = None
         if _referee_enabled(demo):
-            ref_section = demo.get("referee", {}).copy()
-            ref_section["controller"] = "mock"
-            ref_executor = _build_executor(ref_section, referee_gestures)
+            ref_executor = GestureExecutor(
+                MockHandController(), referee_gestures, GestureVerifier()
+            )
 
         self._start_telemetry(executor, ref_executor)
 
@@ -619,10 +601,7 @@ class RpsSkillHandler:
         if ref_executor:
             self._execute_and_emit(ref_executor, "left_error")
 
-        self._stop_telemetry()
-
-        summary = engine.summary(rounds_played)
-        return summary
+        return engine.summary(rounds_played)
 
     def _wait_for_start(self, auto: bool) -> bool:
         if auto:
@@ -647,478 +626,3 @@ class RpsSkillHandler:
             tags=["rps", "gesture", name],
         )
         return result
-
-    # ------------------------------------------------------------------
-    # Hand-test mode
-    # ------------------------------------------------------------------
-    def _run_hand_test(self) -> dict[str, Any]:
-        demo = self.session.demo_config
-        gestures = self.session.gestures
-        referee_gestures = self.session.referee_gestures
-
-        executor = _build_executor(demo["hand"], gestures)
-        ref_executor: GestureExecutor | None = None
-        if _referee_enabled(demo):
-            ref_executor = _build_executor(demo.get("referee", {}), referee_gestures)
-
-        self._start_telemetry(executor, ref_executor)
-
-        right_sequence = [
-            "ready",
-            "rock",
-            "paper",
-            "scissors",
-            "win",
-            "lose",
-            "draw",
-            "error",
-        ]
-        left_sequence = [
-            "left_ready",
-            "left_thumb_up",
-            "left_pinkie",
-            "left_orchid",
-            "left_error",
-        ]
-
-        self._execute_and_emit(executor, "ready")
-        if ref_executor:
-            self._execute_and_emit(ref_executor, "left_ready")
-
-        for name in right_sequence:
-            self._execute_and_emit(executor, name)
-            if ref_executor and name == "ready":
-                for left_name in left_sequence:
-                    self._execute_and_emit(
-                        ref_executor,
-                        left_name,
-                        event_type="rps.referee.gesture_executed",
-                    )
-                    time.sleep(0.5)
-            time.sleep(0.5)
-
-        self._execute_and_emit(executor, "error")
-        if ref_executor:
-            self._execute_and_emit(ref_executor, "left_error")
-            ref_executor.hand.close()
-        executor.hand.close()
-
-        self._stop_telemetry()
-
-        return {
-            "mode": "hand-test",
-            "gestures_tested": right_sequence + (left_sequence if ref_executor else []),
-        }
-
-    # ------------------------------------------------------------------
-    # Full mode
-    # ------------------------------------------------------------------
-    def _run_full(
-        self,
-        rounds: int | None,
-        auto: bool,
-        headless: bool,
-    ) -> dict[str, Any]:
-        try:
-            from .ui.simple_opencv_ui import SimpleOpenCVUI
-            from .vision.camera_source import build_camera_source
-            from .vision.hand_gesture_recognizer import build_recognizer
-            from .vision.majority_vote import MajorityVoteBuffer
-            from .vision.recognition_worker import RecognitionWorker
-        except Exception as exc:
-            raise RuntimeError(
-                f"Vision/UI imports failed (camera/OpenCV unavailable): {exc}"
-            ) from exc
-
-        demo = self.session.demo_config
-        gestures = self.session.gestures
-        referee_gestures = self.session.referee_gestures
-
-        executor = _build_executor(demo["hand"], gestures)
-        ref_executor: GestureExecutor | None = None
-        if _referee_enabled(demo):
-            ref_executor = _build_executor(demo.get("referee", {}), referee_gestures)
-
-        self._start_telemetry(executor, ref_executor)
-
-        engine = GameEngine()
-        camera = build_camera_source(demo["camera"])
-        recognizer = build_recognizer(demo["camera"])
-        vote = MajorityVoteBuffer(
-            window_size=int(demo["capture"]["vote_window_size"]),
-            min_confidence=float(demo["capture"]["min_confidence"]),
-            majority_ratio=float(demo["capture"]["majority_ratio"]),
-            tail_size=int(demo["capture"].get("vote_tail_size", 0)),
-        )
-
-        # Create the UI *before* starting the recognition worker.  OpenCV's
-        # highgui/Qt backend must be initialized in the main thread; if a worker
-        # thread calls cv2 first, the UI window can open but stay black.
-        ui = None if headless else SimpleOpenCVUI()
-        if ui is not None:
-            import cv2
-            import numpy as np
-
-            cv2.namedWindow(ui.window_name, cv2.WINDOW_NORMAL)
-            startup = np.zeros((480, 640, 3), dtype=np.uint8)
-            cv2.putText(
-                startup,
-                "Starting camera...",
-                (160, 240),
-                cv2.FONT_HERSHEY_SIMPLEX,
-                1.0,
-                (0, 255, 0),
-                2,
-            )
-            cv2.imshow(ui.window_name, startup)
-            cv2.waitKey(1)
-
-        worker = RecognitionWorker(
-            camera,
-            recognizer,
-            vote,
-            process_every_n=int(demo["capture"].get("process_every_n", 1)),
-        )
-        worker.start()
-
-        # Continuous frame recording: tap the worker's 30 Hz stream into the
-        # Practice session as frame_events (+ keyframes) when enabled.
-        frame_recorder = None
-        rec_cfg = (
-            self.session.recorder.config if self.session.recorder is not None else None
-        )
-        if rec_cfg is not None and rec_cfg.frames_enabled:
-            from .vision.frame_recorder import FrameRecorder
-
-            session_dir = None
-            if self.coordinator is not None and self.coordinator.session is not None:
-                session_dir = Path(self.coordinator.session.session_dir)
-            frame_recorder = FrameRecorder(
-                worker,
-                emit=self._emit_practice,
-                frame_hz=rec_cfg.frame_hz,
-                keyframe_hz=rec_cfg.keyframe_hz,
-                keyframe_dir=(session_dir / "keyframes") if session_dir else None,
-            )
-            frame_recorder.start()
-            logger.info(
-                "Frame recorder started at %.0f Hz (keyframes %.1f Hz) -> %s",
-                rec_cfg.frame_hz,
-                rec_cfg.keyframe_hz,
-                session_dir,
-            )
-
-        countdown_labels = demo["countdown"]["labels"]
-        countdown_gestures = demo["countdown"].get("gestures", [])
-        step_s = float(demo["countdown"]["step_s"])
-        total = rounds if rounds is not None else int(demo["demo"]["rounds"])
-        run_auto = auto or headless
-        result_display_s = float(demo.get("ui", {}).get("result_display_s", 2.5))
-        # Keep the live video flowing during result display (30 fps refresh);
-        # the old 500 ms tick turned the result phase into a 2 fps slideshow.
-        result_refresh_ms = int(demo.get("ui", {}).get("result_refresh_ms", 33))
-        result_iterations = max(
-            1, int(round(result_display_s * 1000 / result_refresh_ms))
-        )
-        # Time for the human to settle into their final gesture after the
-        # reveal before the vote is latched (the serial speedup collapsed
-        # the old multi-second window to ~2 s and latched mid-motion).
-        settle_s = float(demo["capture"].get("settle_s", 1.0))
-
-        rounds_played: list[RPSRound] = []
-
-        self._execute_and_emit(executor, "ready")
-        if ref_executor:
-            self._execute_and_emit(ref_executor, "left_ready")
-
-        def render_show(frame, waiting: bool = False, **kwargs):
-            if ui is None:
-                return
-            camera_lost = _camera_lost()
-            canvas = ui.render(
-                frame, waiting_for_start=waiting, camera_lost=camera_lost, **kwargs
-            )
-            ui.show(canvas)
-
-        def wait_or_sleep(delay_ms: int) -> int:
-            if ui is None:
-                time.sleep(delay_ms / 1000.0)
-                return 0xFF
-            return ui.wait_key(delay_ms)
-
-        def latest_state():
-            frame, pred = worker.get_latest()
-            return frame, pred.label if pred else "unknown"
-
-        def _camera_lost() -> bool:
-            health = worker.health()
-            last_age = health.get("last_frame_age_s")
-            return last_age is None or last_age > 2.0
-
-        _exec_result: list[GestureExecutionResult | None] = [None]
-        _exec_thread: list[threading.Thread | None] = [None]
-        _exec_lock = threading.Lock()
-
-        def run_gesture_async(name: str) -> None:
-            if _exec_thread[0] is not None and _exec_thread[0].is_alive():
-                _exec_thread[0].join()
-
-            def target():
-                res = executor.execute(name)
-                with _exec_lock:
-                    _exec_result[0] = res
-
-            t = threading.Thread(target=target)
-            t.start()
-            _exec_thread[0] = t
-
-        def gesture_async_done() -> bool:
-            return _exec_thread[0] is None or not _exec_thread[0].is_alive()
-
-        def last_gesture_result():
-            with _exec_lock:
-                return _exec_result[0]
-
-        def wait_gesture_async(
-            min_wait_s: float = 0.0,
-        ) -> GestureExecutionResult | None:
-            deadline = time.time() + min_wait_s
-            while True:
-                if gesture_async_done() and time.time() >= deadline:
-                    break
-                frame, human_label = latest_state()
-                render_show(
-                    frame,
-                    round_id=round_id,
-                    robot_committed=True,
-                    human_label=human_label,
-                )
-                if wait_or_sleep(20) == ord("q"):
-                    raise KeyboardInterrupt
-            if _exec_thread[0] is not None:
-                _exec_thread[0].join()
-            return last_gesture_result()
-
-        ref_thread: threading.Thread | None = None
-        ref_result: list[GestureExecutionResult | None] = [None]
-
-        def run_referee_async(name: str) -> None:
-            nonlocal ref_thread
-
-            def target():
-                try:
-                    res = ref_executor.execute(name) if ref_executor else None
-                    ref_result[0] = res
-                except Exception as exc:
-                    logger.warning("Referee gesture %s failed: %s", name, exc)
-
-            if ref_thread is not None and ref_thread.is_alive():
-                ref_thread.join()
-            ref_thread = threading.Thread(target=target)
-            ref_thread.start()
-
-        try:
-            for _ in range(total):
-                round_id = engine.new_round_id()
-                if frame_recorder is not None:
-                    frame_recorder.set_round(round_id)
-                self._emit_practice(
-                    "rps.round.started",
-                    {"round_id": round_id},
-                    tags=["rps", "round"],
-                )
-
-                frame, human_label = latest_state()
-                render_show(
-                    frame,
-                    round_id=round_id,
-                    robot_committed=False,
-                    waiting=True,
-                    human_label=human_label,
-                )
-
-                started = False
-                while not started:
-                    frame, human_label = latest_state()
-                    render_show(
-                        frame,
-                        round_id=round_id,
-                        robot_committed=False,
-                        waiting=True,
-                        human_label=human_label,
-                    )
-                    key = wait_or_sleep(16)
-                    if key == ord("q"):
-                        raise KeyboardInterrupt
-                    if key == ord(" ") or run_auto:
-                        started = True
-                    if key == ord("o"):
-                        run_gesture_async("error")
-                        wait_gesture_async(min_wait_s=0.0)
-
-                commit = engine.commit_robot_choice(round_id)
-                self._emit_runtime(
-                    "rps.robot_choice_committed",
-                    {
-                        "round_id": round_id,
-                        "robot_choice": commit.robot_choice,
-                        "commit_hash": commit.commit_hash,
-                    },
-                    tags=["rps", "robot", "commit"],
-                )
-
-                worker.reset_vote()
-                for label, gesture_name in zip(countdown_labels, countdown_gestures, strict=False):
-                    run_gesture_async(gesture_name)
-                    robot_result = wait_gesture_async(min_wait_s=step_s)
-                    self._emit_runtime(
-                        "rps.countdown.gesture_executed",
-                        {
-                            "round_id": round_id,
-                            "countdown_label": label,
-                            "gesture_name": gesture_name,
-                            "verified": robot_result.verified
-                            if robot_result
-                            else False,
-                        },
-                        tags=["rps", "countdown"],
-                    )
-
-                run_gesture_async(commit.robot_choice)
-                robot_result = wait_gesture_async(min_wait_s=0.0)
-                self._emit_runtime(
-                    "rps.robot.revealed",
-                    {
-                        "round_id": round_id,
-                        "robot_choice": commit.robot_choice,
-                        **_gesture_summary(robot_result),
-                    },
-                    tags=["rps", "robot", "reveal"],
-                )
-
-                # Settle window: let the human freeze their final gesture
-                # while the live feed keeps running; voting continues.
-                settle_deadline = time.time() + settle_s
-                while time.time() < settle_deadline:
-                    frame, human_label = latest_state()
-                    render_show(
-                        frame,
-                        round_id=round_id,
-                        robot_committed=True,
-                        robot_choice=commit.robot_choice,
-                        human_label=human_label,
-                    )
-                    if wait_or_sleep(33) == ord("q"):
-                        raise KeyboardInterrupt
-
-                human_pred = worker.final_vote()
-                self._emit_runtime(
-                    "rps.human.gesture_detected",
-                    {
-                        "round_id": round_id,
-                        "label": human_pred.label,
-                        "confidence": human_pred.confidence,
-                    },
-                    tags=["rps", "human"],
-                )
-
-                round_obj = engine.resolve_round(
-                    round_id,
-                    commit,
-                    human_pred,
-                    robot_result or GestureExecutionResult("error", False, False),
-                )
-                if ref_executor:
-                    run_referee_async(round_obj.referee_gesture)
-
-                rounds_played.append(round_obj)
-                self._emit_practice(
-                    "rps.round.resolved",
-                    {"round": round_obj.to_dict()},
-                    tags=["rps", "round", "resolved"],
-                )
-
-                for _ in range(result_iterations):
-                    frame, human_label = latest_state()
-                    render_show(
-                        frame,
-                        round_id=round_id,
-                        robot_committed=True,
-                        robot_choice=commit.robot_choice,
-                        human_label=human_pred.label,
-                        result=round_obj.result,
-                        bodysense="verified"
-                        if robot_result and robot_result.verified
-                        else (robot_result.failure_reason if robot_result else None),
-                        referee=round_obj.referee_gesture if ref_executor else None,
-                    )
-                    if wait_or_sleep(result_refresh_ms) == ord("q"):
-                        raise KeyboardInterrupt
-
-                run_gesture_async("ready")
-                wait_gesture_async(min_wait_s=0.0)
-                if ref_executor:
-                    # Async: a synchronous referee execute froze the UI feed
-                    # at every round boundary.
-                    run_referee_async("left_ready")
-
-        except KeyboardInterrupt:
-            pass
-        finally:
-            self._stop_telemetry()
-
-            if frame_recorder is not None:
-                frame_recorder.stop()
-                try:
-                    self._emit_practice(
-                        "frame_stream_summary",
-                        frame_recorder.stats,
-                        source="camera",
-                        tags=["realsense", "summary"],
-                    )
-                except Exception:
-                    logger.exception("Failed to emit frame_stream_summary")
-
-            if _exec_thread[0] is not None and _exec_thread[0].is_alive():
-                try:
-                    _exec_thread[0].join()
-                except Exception:
-                    logger.exception("Failed to join gesture thread")
-            if ref_thread is not None and ref_thread.is_alive():
-                try:
-                    ref_thread.join()
-                except Exception:
-                    logger.exception("Failed to join referee thread")
-
-            # Return the hands to a safe error pose before tearing down.
-            try:
-                self._execute_and_emit(executor, "error")
-            except Exception:
-                logger.exception("Failed to emit error gesture")
-            if ref_executor:
-                try:
-                    self._execute_and_emit(ref_executor, "left_error")
-                except Exception:
-                    logger.exception("Failed to emit left_error gesture")
-
-            for closeable, label in (
-                (executor.hand, "right hand"),
-                (ref_executor.hand if ref_executor else None, "left hand"),
-                (worker, "recognition worker"),
-                (camera, "camera"),
-                (ui, "UI"),
-            ):
-                if closeable is None:
-                    continue
-                try:
-                    if hasattr(closeable, "close"):
-                        closeable.close()
-                    elif hasattr(closeable, "stop"):
-                        closeable.stop()
-                    elif hasattr(closeable, "release"):
-                        closeable.release()
-                except Exception:
-                    logger.exception("Failed to close %s", label)
-
-        summary = engine.summary(rounds_played)
-        return summary

@@ -18,9 +18,8 @@ metadata:
     - realsense
     - gesture_recognition
   description: |
-    Dual-hand RH56 dexterous-hand rock-paper-scissors demo with a left-hand
-    referee.  Requires a RealSense color camera for human gesture recognition
-    and one or two Inspire RH56 hands.  Mock mode runs without hardware.
+    Software-only dual-hand RH56 rock-paper-scissors demo with a left-hand
+    referee. No serial or camera access is required.
     The robot hand counts down 3-2-1, reveals its move, and records every
     practice episode into the ROSClaw data flywheel for closed-loop learning.
   license: "MIT"

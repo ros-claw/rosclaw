@@ -9,18 +9,16 @@ practice:
   skill_id: rh56_rps
   session_name: rh56_rps_session
 
-  # Explicit body_id for SeekDB querying.  The demo hardware is not yet
-  # modeled as a full rosclaw body, so this defaults to robot_id.
-  body_id: rh56_rps_robot
+  # Must match the pinned Body instance used for this recording.
+  body_id: rh56_rps_body
 
-  # Local data layout: sessions/ + indexes/ under this root.
-  # Use ~/.rosclaw/practice/runs/rh56_rps instead of /tmp.
-  data_root: ~/.rosclaw/practice/runs/rh56_rps
+  # Defaults to ROSCLAW_PRACTICE_DATA_ROOT or ROSCLAW_HOME/data/practice.
+  # Set data_root explicitly to use a separate recording directory.
 
   sources:
     dds: false
     ros2: false
-    camera: true         # 30 Hz frame_event stream via FrameRecorder
+    camera: false        # Software-only RH56 fixture
     agent: true
     provider: false
     sandbox: false
@@ -33,7 +31,7 @@ practice:
     mcap_enabled: true
     mcap_compression: zstd
     mcap_chunk_size_bytes: 4194304
-    frames_enabled: true
+    frames_enabled: false
     frame_hz: 30.0
     keyframe_hz: 1.0
     telemetry_enabled: true
@@ -41,7 +39,6 @@ practice:
 
   seekdb:
     enabled: false
-    fallback_dir: ~/.rosclaw/practice/runs/rh56_rps/fallback
 
 # Body workspace used for skill/body compatibility checks.
 body:

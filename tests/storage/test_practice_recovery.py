@@ -6,6 +6,7 @@ import shutil
 import sqlite3
 
 import pytest
+import yaml
 
 from rosclaw.entrypoint import _dispatch
 from rosclaw.practice.storage.catalog import PracticeCatalog
@@ -14,6 +15,7 @@ from rosclaw.practice.verifier import PracticeVerifier
 from rosclaw.practice.writers.mcap_writer import McapWriter
 from rosclaw.storage.outbox import OutboxStore
 from rosclaw.storage.practice_recording_facts import stage_practice_recording
+from rosclaw.storage.snapshot_files import _json_bytes
 from tests.storage.test_practice_recording_facts import _record
 
 pytestmark = pytest.mark.skipif(not McapWriter.is_available(), reason="MCAP is optional")
@@ -280,3 +282,44 @@ def test_archive_import_verifies_before_enqueue(tmp_path, fault):
         assert queue.stats()["total"] == 0
     finally:
         queue.close()
+
+
+def _reseal_identity(layout, changes):
+    seal = layout.session_dir(PID) / "recovery.json"
+    receipt = json.loads(seal.read_text())
+    for kind, key, value in changes:
+        path = (
+            layout.episode_json_path(PID) if kind == "episode_json" else layout.manifest_path(PID)
+        )
+        doc = yaml.safe_load(path.read_text())
+        if value is None:
+            doc.pop(key)
+        else:
+            doc[key] = value
+        path.write_text(json.dumps(doc))
+        receipt["files"][kind].update(sha256=_digest(path), size_bytes=path.stat().st_size)
+    seal.write_bytes(_json_bytes(receipt))
+    return _digest(seal)
+
+
+_IDENTITY_FIELDS = [
+    ("episode_json", "body_id"),
+    ("manifest", "episode_id"),
+    ("episode_json", "episode_id"),
+]
+
+
+@pytest.mark.parametrize(("kind", "key"), _IDENTITY_FIELDS)
+@pytest.mark.parametrize("value", ["other", None])
+def test_recovery_requires_matching_body_and_episode_references(tmp_path, kind, key, value):
+    layout = _record(tmp_path / "original")
+    digest = _reseal_identity(layout, [(kind, key, value)])
+    dest = tmp_path / "should-not-exist"
+    assert _command(layout.data_root, dest, digest) != 0
+    assert not dest.exists()
+
+
+def test_recovery_accepts_legacy_recording_without_new_references(tmp_path):
+    layout = _record(tmp_path / "original")
+    digest = _reseal_identity(layout, [(kind, key, None) for kind, key in _IDENTITY_FIELDS])
+    assert _command(layout.data_root, tmp_path / "recovered", digest) == 0

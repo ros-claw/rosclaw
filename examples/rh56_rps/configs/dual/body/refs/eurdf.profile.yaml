@@ -57,7 +57,8 @@ safety:
   collision_detection: {}
   emergency_stop: {}
   interaction: {}
-  environment: {}
+  environment:
+    real_robot_execution_allowed: false
 
 provider_interfaces:
   state:

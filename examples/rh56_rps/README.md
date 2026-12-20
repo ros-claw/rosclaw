@@ -59,38 +59,35 @@ PYTHONDONTWRITEBYTECODE=1 ~/.rosclaw-rh56-runtime/.venv/bin/python -B examples/c
 
 ### Rock-Paper-Scissors with left-hand referee
 
-Two launchers are provided:
-
-- `run_ui.sh` — legacy demo path (custom `RoundLogger`, no ROSClaw runtime).
-- `run_rosclaw_rps.sh` — ROSClaw-native path using EventBus / RuntimeBus,
-  `PracticeCoordinator` + `PracticeRecorder`, and `SkillExecutor`.
+From the repository root, activate an environment with ROSClaw Core and
+the recording extra. Provision a disposable SeekDB workspace as described
+in [INSTALL.md](../../INSTALL.md). The ROSClaw example records simulated
+gestures from both hands. It uses the uncalibrated mock Body in
+`configs/dual/body` and never starts a serial guardian or camera node.
 
 ```bash
-cd /home/nvidia/workspace/rosclaw/rosclaw_test/examples/rh56_rps
-
-# Legacy mock mode (no hardware)
-./run_ui.sh --mode mock --auto --rounds 5
-
-# ROSClaw-native mock mode (no hardware)
+cd examples/rh56_rps
 ./run_rosclaw_rps.sh --mode mock --auto --rounds 5
-
-# ROSClaw-native hand-test (requires working serial adapters)
-./run_rosclaw_rps.sh --mode hand-test
-
-# ROSClaw-native full game with camera and left-hand referee
-./run_rosclaw_rps.sh --mode full
 ```
 
-The left-hand referee is controlled by the `referee:` section in `configs/dual/rps_demo.yaml`.
-Set `enabled: true` and `controller: rh56` to enable it; keep it `false` for right-hand-only play.
+The launcher uses the active Python 3 interpreter. Set `RPS_PYTHON` to
+select an installed environment. To use a temporary in-memory metadata
+store, make a copy of `configs/dual/rps_rosclaw.yaml`, set `memory.backend`
+to `memory` and pass `--rosclaw-config` with the path to the copy.
+
+The old `hand-test`, `full` and guardian routes are retired from this
+ROSClaw launcher. Direct lab scripts in this directory are outside the
+guarded execution path. Use a reviewed RH56 Robot Pack and exact operator
+approval through rosclawd for physical work. The mock profile and its
+recordings cannot authorize hardware.
 
 #### Data flywheel (ROSClaw path)
 
-The ROSClaw-native run writes every game event to:
+The mock session uses the active Practice root. With default settings it writes these files. Older runs remain under `~/.rosclaw/practice/runs/rh56_rps`.
 
 ```
-~/.rosclaw/practice/runs/rh56_rps/sessions/<practice_id>/raw/events.jsonl
-~/.rosclaw/practice/runs/rh56_rps/indexes/practice_catalog.sqlite
+~/.rosclaw/data/practice/sessions/<practice_id>/raw/events.jsonl
+~/.rosclaw/data/practice/indexes/practice_catalog.sqlite
 ```
 
 Skill metadata uses the provisioned SeekDB workspace configured by

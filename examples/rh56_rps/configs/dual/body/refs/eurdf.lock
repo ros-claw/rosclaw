@@ -1,0 +1,6 @@
+schema_version: rosclaw.eurdf_lock.v1
+profile_id: inspire_rh56_dual
+profile_version: '1.0'
+uri: rosclaw://eurdf/inspire_rh56_dual@1.0
+checksum: sha256:a0134f8cd8fa2ddb43fe2fe371a04e6f7cce2649f3e9fb0d4e2d3d2f114cd7d0
+source: bundled_mock

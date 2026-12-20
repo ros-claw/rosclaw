@@ -228,8 +228,20 @@ def _verify_metadata(root: Path, receipt: bytes, pid: str) -> tuple[dict[str, An
     task = manifest["task"]
     status = manifest["status"]
     episode = json.loads(documents["episode_json"])
+    # Early v1 writers carried these references only in the session summary.
+    # A newer pair must carry the whole set and agree with the pinned receipt.
+    has_references = "episode_id" in manifest or "episode_id" in episode or "body_id" in episode
     if (
         episode["schema_version"] != "practice.episode.v1"
+        or (
+            has_references
+            and (
+                manifest.get("episode_id") != eid
+                or episode.get("episode_id") != eid
+                or "body_id" not in episode
+                or episode["body_id"] != data["body_id"]
+            )
+        )
         or any(
             episode[k] != manifest[k]
             for k in (

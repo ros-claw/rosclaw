@@ -1,4 +1,5 @@
 """Integration tests for the ROSClaw-native RH56 RPS demo."""
+
 from __future__ import annotations
 
 import json
@@ -6,8 +7,6 @@ import os
 from pathlib import Path
 
 import pytest
-
-# Importing registers the runtime handler side effect.
 from rosclaw_rps.rosclaw_integration import RosclawRpsSession
 
 from rosclaw.body.resolver import BodyResolver
@@ -253,3 +252,106 @@ def test_seekdb_skill_metadata(tmp_path: Path, monkeypatch) -> None:
             conn.cursor() as cursor,
         ):
             cursor.execute(f"DROP DATABASE `{database}`")
+
+
+def test_example_profile_is_bound_for_mock_only(tmp_path: Path) -> None:
+    import shutil
+
+    from rosclaw.body.registry import BodyRegistryError
+
+    shutil.copytree(CONFIG_DIR / "body", tmp_path / "body")
+    resolver = BodyResolver(workspace=tmp_path)
+    body = resolver.get_effective_body(recompile_if_stale=False)
+    assert body.body_instance_id == "rh56_rps_body"
+    assert body.source_trace["profile_checksum"]
+    assert body.source_trace["calibration_checksum"]
+    assert body.effective_body_hash == resolver.get_effective_body_hash()
+    assert (
+        resolver.get_current_body_yaml().agent_policy["direct_real_robot_execution_allowed"]
+        is False
+    )
+    assert resolver.get_calibration().validation["status"] == "uncalibrated"
+    resolver.eurdf_profile_path.write_bytes(resolver.eurdf_profile_path.read_bytes() + b"\n")
+    with pytest.raises(BodyRegistryError, match="checksum"):
+        resolver.get_effective_body(recompile_if_stale=False)
+
+
+def test_two_demo_sessions_do_not_steal_handlers(tmp_path: Path) -> None:
+    from rosclaw.runtime.plugin import get_runtime_plugin
+
+    before = get_runtime_plugin().get_handler("rh56_rps")
+    sessions = [
+        RosclawRpsSession(config_dir=CONFIG_DIR, rosclaw_config=_rosclaw_config(tmp_path / name))
+        for name in ("a", "b")
+    ]
+    try:
+        for demo in sessions:
+            demo.initialize()
+            demo.start()
+        assert get_runtime_plugin().get_handler("rh56_rps") == before
+        for demo in sessions:
+            result = demo.run_skill({"mode": "mock", "rounds": 1, "auto": True})
+            assert result["status"] == "success"
+        for name, demo in zip(("a", "b"), sessions, strict=True):
+            practice = tmp_path / name / "practice" / "sessions" / demo.active_practice_id
+            assert "rps.run.completed" in _event_types(practice / "raw" / "events.jsonl")
+            manifest = (practice / "manifest.yaml").read_text()
+            assert "rh56_rps_body" in manifest
+    finally:
+        for demo in sessions:
+            demo.stop()
+    assert get_runtime_plugin().get_handler("rh56_rps") == before
+
+
+@pytest.mark.parametrize("mode", ["hand-test", "full"])
+def test_demo_cannot_dispatch_hardware_modes(session, monkeypatch, mode):
+    calls = []
+
+    def forbidden(*a, **kw):
+        calls.append(True)
+        return {}
+
+    handler = session._skill_handler
+    for method in ("_run_hand_test", "_run_full"):
+        monkeypatch.setattr(handler, method, forbidden, raising=False)
+    assert handler.run({"mode": mode})["status"] == "blocked"
+    assert not calls
+    assert session.run_skill({"mode": mode})["status"] == "blocked"
+    assert not calls
+
+
+def test_mock_recording_seals_the_exact_practice_session(tmp_path, monkeypatch):
+    import yaml
+
+    pytest.importorskip("mcap")
+    import hashlib
+
+    from rosclaw_rps.rosclaw_cli import _load_rosclaw_config
+
+    home = tmp_path / "workspace"
+    monkeypatch.setenv("ROSCLAW_HOME", str(home))
+    monkeypatch.delenv("ROSCLAW_PRACTICE_DATA_ROOT", raising=False)
+    monkeypatch.delenv("ROSCLAW_SEEKDB_URL", raising=False)
+    monkeypatch.setenv("HOME", str(tmp_path / "other"))
+    cfg = _load_rosclaw_config(CONFIG_DIR / "rps_rosclaw.yaml")
+    cfg["memory"] = {"backend": "memory"}
+    demo = RosclawRpsSession(config_dir=CONFIG_DIR, rosclaw_config=cfg)
+    try:
+        demo.initialize()
+        demo.start()
+        session = demo.coordinator.session
+        assert demo.run_skill({"mode": "mock", "rounds": 1, "auto": True})["status"] == "success"
+    finally:
+        demo.stop()
+    assert demo.recorder.summary.recovery_sha256
+    assert session.session_dir.is_relative_to(home)
+    m = yaml.safe_load((session.session_dir / "manifest.yaml").read_text())
+    assert m["body_id"] == "rh56_rps_body"
+    for line in (session.session_dir / "raw" / "events.jsonl").read_text().splitlines():
+        event = json.loads(line)
+        for key in ("session_id", "episode_id", "body_id", "practice_id"):
+            assert event[key] == m[key]
+    assert (
+        hashlib.sha256((session.session_dir / "recovery.json").read_bytes()).hexdigest()
+        == demo.recorder.summary.recovery_sha256
+    )

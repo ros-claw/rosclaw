@@ -141,6 +141,7 @@ class PracticeConfig:
     event_bus: Any | None = None
     seekdb_bridge: Any | None = None
     sense_runtime: Any | None = None
+    body_id: str | None = None
 
     @property
     def data_root_path(self) -> Path:

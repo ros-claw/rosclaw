@@ -3,69 +3,30 @@
 from __future__ import annotations
 
 import argparse
-import sys
 import threading
 import time
 import uuid
 from pathlib import Path
-from typing import Dict, List, Optional
 
-import yaml
-
-# Ensure demo package is importable when run as module.
-_PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent.parent
-if str(_PROJECT_ROOT / "src") not in sys.path:
-    sys.path.insert(0, str(_PROJECT_ROOT / "src"))
-
+from rosclaw_rps.demo_config import _referee_enabled, load_configs
 from rosclaw_rps.game_engine import GameEngine
 from rosclaw_rps.gesture_schema import GestureConfig, GestureExecutionResult
 from rosclaw_rps.hand.gesture_executor import GestureExecutor, GestureVerifier
-from rosclaw_rps.hand.rh56_controller import build_hand_controller, MockHandController
+from rosclaw_rps.hand.rh56_controller import MockHandController, build_hand_controller
+from rosclaw_rps.logging.round_logger import RoundLogger
+from rosclaw_rps.ui.simple_opencv_ui import SimpleOpenCVUI
 from rosclaw_rps.vision.camera_source import build_camera_source
 from rosclaw_rps.vision.hand_gesture_recognizer import (
-    build_recognizer,
     KeyboardRecognizer,
+    build_recognizer,
 )
 from rosclaw_rps.vision.majority_vote import MajorityVoteBuffer
 from rosclaw_rps.vision.recognition_worker import RecognitionWorker
-from rosclaw_rps.logging.round_logger import RoundLogger
-from rosclaw_rps.ui.simple_opencv_ui import SimpleOpenCVUI
 
 
-def load_configs(
-    config_dir: Path,
-) -> tuple[Dict[str, GestureConfig], Dict[str, GestureConfig], dict]:
-    gestures_path = config_dir / "rh56_gestures.yaml"
-    referee_path = config_dir / "lh56_referee_gestures.yaml"
-    demo_path = config_dir / "rps_demo.yaml"
-    with open(gestures_path, "r", encoding="utf-8") as f:
-        gestures_raw = yaml.safe_load(f)
-    with open(referee_path, "r", encoding="utf-8") as f:
-        referee_raw = yaml.safe_load(f)
-    with open(demo_path, "r", encoding="utf-8") as f:
-        demo_raw = yaml.safe_load(f)
-
-    gestures = {
-        name: GestureConfig.from_dict(name, data)
-        for name, data in gestures_raw["gestures"].items()
-    }
-    referee_gestures = {
-        name: GestureConfig.from_dict(name, data)
-        for name, data in referee_raw["gestures"].items()
-    }
-    return gestures, referee_gestures, demo_raw
-
-
-def build_executor(
-    config_section: dict, gestures: Dict[str, GestureConfig]
-) -> GestureExecutor:
+def build_executor(config_section: dict, gestures: dict[str, GestureConfig]) -> GestureExecutor:
     hand = build_hand_controller(config_section)
     return GestureExecutor(hand, gestures, GestureVerifier())
-
-
-def _referee_enabled(demo_config: dict) -> bool:
-    ref = demo_config.get("referee") or {}
-    return bool(ref.get("enabled", False))
 
 
 def _wait_for_start(auto: bool) -> bool:
@@ -81,13 +42,13 @@ def _wait_for_start(auto: bool) -> bool:
 
 
 def run_mock(
-    gestures: Dict[str, GestureConfig],
-    referee_gestures: Dict[str, GestureConfig],
+    gestures: dict[str, GestureConfig],
+    referee_gestures: dict[str, GestureConfig],
     demo_config: dict,
 ) -> None:
     hand = MockHandController()
     executor = GestureExecutor(hand, gestures, GestureVerifier())
-    ref_executor: Optional[GestureExecutor] = None
+    ref_executor: GestureExecutor | None = None
     if _referee_enabled(demo_config):
         ref_section = demo_config.get("referee", {}).copy()
         ref_section["controller"] = "mock"
@@ -108,7 +69,7 @@ def run_mock(
     if ref_executor:
         ref_executor.execute("left_ready")
 
-    for i in range(rounds_total):
+    for _ in range(rounds_total):
         round_id = engine.new_round_id()
         if not _wait_for_start(auto):
             break
@@ -145,8 +106,8 @@ def run_mock(
 
 
 def run_camera_only(
-    gestures: Dict[str, GestureConfig],
-    referee_gestures: Dict[str, GestureConfig],
+    gestures: dict[str, GestureConfig],
+    referee_gestures: dict[str, GestureConfig],
     demo_config: dict,
 ) -> None:
     camera = build_camera_source(demo_config["camera"])
@@ -200,9 +161,7 @@ def run_camera_only(
             vote.update(pred)
             if time.time() >= capture_deadline:
                 final = vote.final()
-                print(
-                    f"Captured human gesture: {final.label} (conf={final.confidence})"
-                )
+                print(f"Captured human gesture: {final.label} (conf={final.confidence})")
                 capturing = False
 
     executor.execute("error")
@@ -211,13 +170,13 @@ def run_camera_only(
 
 
 def run_hand_test(
-    gestures: Dict[str, GestureConfig],
-    referee_gestures: Dict[str, GestureConfig],
+    gestures: dict[str, GestureConfig],
+    referee_gestures: dict[str, GestureConfig],
     demo_config: dict,
 ) -> None:
     hand = build_hand_controller(demo_config["hand"])
     executor = GestureExecutor(hand, gestures, GestureVerifier())
-    ref_executor: Optional[GestureExecutor] = None
+    ref_executor: GestureExecutor | None = None
     if _referee_enabled(demo_config):
         ref_executor = build_executor(demo_config.get("referee", {}), referee_gestures)
 
@@ -266,14 +225,14 @@ def run_hand_test(
 
 
 def run_full(
-    gestures: Dict[str, GestureConfig],
-    referee_gestures: Dict[str, GestureConfig],
+    gestures: dict[str, GestureConfig],
+    referee_gestures: dict[str, GestureConfig],
     demo_config: dict,
     headless: bool = False,
 ) -> None:
     hand = build_hand_controller(demo_config["hand"])
     executor = GestureExecutor(hand, gestures, GestureVerifier())
-    ref_executor: Optional[GestureExecutor] = None
+    ref_executor: GestureExecutor | None = None
     if _referee_enabled(demo_config):
         ref_executor = build_executor(demo_config.get("referee", {}), referee_gestures)
 
@@ -340,8 +299,8 @@ def run_full(
         return frame, pred.label if pred else "unknown"
 
     # Run hand movements in a background thread so the UI feed never freezes.
-    _exec_result: List[Optional[GestureExecutionResult]] = [None]
-    _exec_thread: List[Optional[threading.Thread]] = [None]
+    _exec_result: list[GestureExecutionResult | None] = [None]
+    _exec_thread: list[threading.Thread | None] = [None]
     _exec_lock = threading.Lock()
 
     def run_gesture_async(name: str) -> None:
@@ -364,15 +323,13 @@ def run_full(
         with _exec_lock:
             return _exec_result[0]
 
-    def wait_gesture_async(min_wait_s: float = 0.0) -> Optional[GestureExecutionResult]:
+    def wait_gesture_async(min_wait_s: float = 0.0) -> GestureExecutionResult | None:
         deadline = time.time() + min_wait_s
         while True:
             if gesture_async_done() and time.time() >= deadline:
                 break
             frame, human_label = latest_state()
-            render_show(
-                frame, round_id=round_id, robot_committed=True, human_label=human_label
-            )
+            render_show(frame, round_id=round_id, robot_committed=True, human_label=human_label)
             if wait_or_sleep(20) == ord("q"):
                 raise KeyboardInterrupt
         if _exec_thread[0] is not None:
@@ -380,8 +337,8 @@ def run_full(
         return last_gesture_result()
 
     # Track the left-hand referee thread across rounds so cleanup can join it.
-    ref_thread: Optional[threading.Thread] = None
-    ref_result: List[Optional[GestureExecutionResult]] = [None]
+    ref_thread: threading.Thread | None = None
+    ref_result: list[GestureExecutionResult | None] = [None]
 
     def run_referee_async(name: str) -> None:
         nonlocal ref_thread
@@ -439,7 +396,7 @@ def run_full(
             # Hand-led countdown: 3, 2, 1, OK.  The recognition worker keeps
             # capturing the human gesture in the background the whole time.
             worker.reset_vote()
-            for label, gesture_name in zip(countdown_labels, countdown_gestures):
+            for label, gesture_name in zip(countdown_labels, countdown_gestures, strict=False):
                 run_gesture_async(gesture_name)
                 robot_result = wait_gesture_async(min_wait_s=step_s)
                 print(
@@ -494,9 +451,7 @@ def run_full(
                     robot_choice=commit.robot_choice,
                     human_label=human_pred.label,
                     result=round_obj.result,
-                    bodysense="verified"
-                    if robot_result.verified
-                    else robot_result.failure_reason,
+                    bodysense="verified" if robot_result.verified else robot_result.failure_reason,
                     referee=round_obj.referee_gesture if ref_executor else None,
                 )
                 if wait_or_sleep(result_refresh_ms) == ord("q"):

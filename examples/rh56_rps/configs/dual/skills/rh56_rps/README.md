@@ -2,7 +2,11 @@
 
 A ROSClaw skill that plays rock-paper-scissors with an **Inspire Robots RH56** dexterous hand. The robot hand counts down **3-2-1**, then reveals rock, paper, or scissors while a RealSense camera reads the human hand over a ROS 2 topic. A left-hand RH56 referee can also show the outcome.
 
-## What it does
+The ROSClaw 1.5 launcher implements the game in mock mode only. Hardware
+requirements below describe the historical lab setup. Physical actions
+require a verified Robot Pack through rosclawd.
+
+## Lab setup
 
 1. Connects to one or two RH56 hands over RS485 / Modbus RTU.
 2. Streams RealSense color frames at 30 Hz for human gesture recognition.
@@ -40,7 +44,7 @@ See `safety.yaml`. Key limits:
 
 ```bash
 cd examples/rh56_rps
-./run_rosclaw_rps.sh --mode full --rounds 5
+./run_rosclaw_rps.sh --mode mock --auto --rounds 5
 ```
 
 Validate the skill package:
@@ -64,7 +68,7 @@ Raw angle space: **0 = closed / bent**, **1000 = open / extended**.
 
 ## Evaluation evidence
 
-- Closed-loop sessions are recorded under `~/.rosclaw/practice/runs/rh56_rps/`.
+- Closed-loop sessions are recorded under `~/.rosclaw/data/practice/`.
 - `rosclaw practice verify --strict` passes for the latest session.
 - Camera stream runs at 30 Hz with p99 frame latency under 50 ms.
 

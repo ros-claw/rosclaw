@@ -227,9 +227,8 @@ class PracticeCoordinator(LifecycleMixin):
             start_time_ns=start_ns,
             start_time_utc=start_utc,
         )
-        # Capture body_id from config so catalog v2 and episode metadata can be
-        # indexed by body even when the caller sets it after constructing config.
-        body_id = getattr(self.config, "body_id", None)
+        # The session owns its instance identity even if the next run is reconfigured.
+        body_id = self.config.body_id
         if body_id:
             self._session.metadata["body_id"] = body_id
         self._event_count = 0
@@ -269,6 +268,7 @@ class PracticeCoordinator(LifecycleMixin):
                     type="practice.start",
                     source="practice_coordinator",
                     robot=self.config.robot_id,
+                    body_id=body_id,
                     payload={
                         "practice_id": practice_id,
                         "robot_id": self.config.robot_id,
@@ -349,7 +349,9 @@ class PracticeCoordinator(LifecycleMixin):
             except Exception as e:
                 if adapter.source_name == "dds":
                     self.record_failure(["dds_stop_failed"])
-                logger.error("Failed to stop adapter %s (%s)", adapter.source_name, type(e).__name__)
+                logger.error(
+                    "Failed to stop adapter %s (%s)", adapter.source_name, type(e).__name__
+                )
 
         duration_ms: float | None = None
         if self._session is not None:
@@ -548,6 +550,7 @@ class PracticeCoordinator(LifecycleMixin):
                         type="practice.stop",
                         source="practice_coordinator",
                         robot=self.config.robot_id,
+                        body_id=self._session.metadata.get("body_id"),
                         payload={
                             "practice_id": self._session.practice_id,
                             "outcome": outcome,
@@ -634,7 +637,7 @@ class PracticeCoordinator(LifecycleMixin):
             if event.trace_id is None:
                 event.trace_id = self._session.practice_id
             if event.body_id is None:
-                event.body_id = getattr(self.config, "body_id", None)
+                event.body_id = self._session.metadata.get("body_id")
         with self._lock:
             self._event_count += 1
             event.sequence_id = self._event_count

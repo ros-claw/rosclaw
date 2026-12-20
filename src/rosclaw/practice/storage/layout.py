@@ -158,6 +158,7 @@ class PracticeLayout:
             "schema_version": "practice.manifest.v1",
             "practice_id": session.practice_id,
             "session_id": session.session_id,
+            "episode_id": session.episode_id,
             "robot_id": session.robot_id,
             "robot_type": session.robot_type,
             "body_id": body_id,
@@ -238,6 +239,8 @@ class PracticeLayout:
             "schema_version": "practice.episode.v1",
             "practice_id": practice_id,
             "session_id": session.session_id,
+            "episode_id": session.episode_id,
+            "body_id": session.metadata.get("body_id"),
             "robot_id": session.robot_id,
             "robot_type": session.robot_type,
             "task": {

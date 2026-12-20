@@ -1,10 +1,10 @@
 {
   "body_instance_id": "rh56_rps_body",
   "eurdf_uri": "rosclaw://eurdf/inspire_rh56_dual@1.0",
-  "effective_body_hash": "e4650d2e098b74a301436c7568bdc7e3e152f14287ff32188d3a2d8ca403cb29",
-  "compiled_at": "2026-07-14T09:37:07.218901+00:00",
+  "effective_body_hash": "0c2e217b09581fa7926e81b6816c73032bfb53248c668ce90a1c29950a927c6a",
+  "compiled_at": "2026-12-20T09:30:07.080517+00:00",
   "schema_version": "rosclaw.effective_body.v1",
-  "generation": 38,
+  "generation": 39,
   "frames": {
     "root": "base_link",
     "world": "world",
@@ -51,12 +51,11 @@
   },
   "capabilities": {
     "enabled": [
-      "dexterous_hand_control",
       "rgb_camera"
     ],
     "degraded": [
-      "hand_gesture_recognition",
-      "precision_grasp"
+      "dexterous_hand_control",
+      "hand_gesture_recognition"
     ],
     "blocked": []
   },
@@ -70,7 +69,9 @@
     "collision_detection": {},
     "emergency_stop": {},
     "interaction": {},
-    "environment": {}
+    "environment": {
+      "real_robot_execution_allowed": false
+    }
   },
   "provider_interfaces": {
     "state": {
@@ -95,7 +96,9 @@
     "body": "body.yaml",
     "calibration": "calibration.yaml",
     "calibration_status": "uncalibrated",
-    "maintenance": "maintenance.log"
+    "maintenance": "maintenance.log",
+    "profile_checksum": "sha256:a0134f8cd8fa2ddb43fe2fe371a04e6f7cce2649f3e9fb0d4e2d3d2f114cd7d0",
+    "calibration_checksum": "sha256:3b67255ef1c4135b69cb105a2590def76fc40f3fb2710cf1c2e27cca8866886d"
   },
   "readiness": {},
   "known_faults": [],

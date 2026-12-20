@@ -78,7 +78,7 @@ jobs:
             tests/integration/seekdb/test_sql_concurrency.py \
             tests/integration/seekdb/test_fact_roles.py -q -m integration
           PYTHONPATH="$PWD/examples/rh56_rps/src${PYTHONPATH:+:$PYTHONPATH}" python -m pytest \
-            examples/rh56_rps/tests/test_rosclaw_integration.py -q -m integration
+            examples/rh56_rps/tests/test_rosclaw_integration.py -q -o addopts=""
 
       - uses: actions/cache@v4
         with:

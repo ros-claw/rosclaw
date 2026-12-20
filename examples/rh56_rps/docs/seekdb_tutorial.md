@@ -8,12 +8,12 @@ SeekDB 的 `skill_metadata` 表。请为工作区配置已建好表的 `ROSCLAW_
 
 ## 查看一次录制
 
-默认录制根目录为 `~/.rosclaw/practice/runs/rh56_rps`。
+默认录制根目录为 `~/.rosclaw/data/practice`。如果用过旧版，历史录制仍在 `~/.rosclaw/practice/runs/rh56_rps`。读取历史时显式指定旧目录。
 `indexes/practice_catalog.sqlite` 是录制器的本地目录。以下命令只读访问目录，
 无需启动 SeekDB。将 `practice_id` 换成列表中的实际 ID。
 
 ```bash
-root="$HOME/.rosclaw/practice/runs/rh56_rps"
+root="${ROSCLAW_PRACTICE_DATA_ROOT:-${ROSCLAW_HOME:-$HOME/.rosclaw}/data/practice}"
 rosclaw practice list --data-root "$root"
 practice_id="prac_..."
 rosclaw practice verify "$practice_id" --data-root "$root" --strict --json

@@ -1,0 +1,18 @@
+body_instance_id: rh56_rps_body
+model_ref: rosclaw://eurdf/inspire_rh56_dual@1.0
+schema_version: rosclaw.calibration.v1
+joint_offsets: {}
+sensor_extrinsics: {}
+sensor_intrinsics: {}
+validation:
+  status: uncalibrated
+schema: rosclaw.calibration.v1
+metadata: {}
+validity:
+  overall_status: uncalibrated
+frames: {}
+joints: {}
+sensors: {}
+time_sync: {}
+calibration_history: []
+agent_policy: {}
