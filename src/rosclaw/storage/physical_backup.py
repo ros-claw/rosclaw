@@ -10,7 +10,7 @@ import os
 import re
 import stat
 import sys
-from collections.abc import Callable, Generator
+from collections.abc import Callable, Generator, Iterator
 from contextlib import closing
 from pathlib import Path
 from typing import Any, BinaryIO, Protocol
@@ -29,6 +29,7 @@ from rosclaw.storage.snapshot_files import (
     _publish,
     _read,
     _sync_directory,
+    _token,
     _write,
 )
 
@@ -41,7 +42,9 @@ _MARKER = ".physical-snapshot.sha256"
 # Keep the v1 encoding stable while bounding each row and the asset inventory.
 _ROW_LIMIT = 16 * 1024 * 1024
 _MANIFEST_LIMIT = 32 * 1024 * 1024
+_ASSET_LIMIT = 100_000
 FactRows = Generator[tuple[str, dict[str, Any]], None, None]
+Links = dict[str, tuple[str | None, int | None]]
 
 
 class PhysicalFactStore(Protocol):
@@ -175,12 +178,66 @@ def _inventory(
                 for path, ref in _recording_links(root, {table: [fact]}).items():
                     if links.setdefault(path, ref) != ref:
                         raise ValueError("physical facts disagree about the same asset")
-                    if len(links) > 100_000:
+                    if len(links) > _ASSET_LIMIT:
                         raise ValueError("physical asset inventory exceeds backup budget")
             item = next(stream, None)
         emit(b"]")
     emit(b"}")
     return counts, links, checksum.hexdigest()
+
+
+def _references(table: str, row: dict) -> Iterator[tuple[str, str | None, int | None]]:
+    """Only typed URI columns can name files. Never search free-form text for paths."""
+    if table in {"memory_items", "execution_receipts"}:
+        raw = row["artifact_refs"]
+        if raw is not None:
+            refs = json.loads(raw)
+            if not isinstance(refs, list):
+                raise ValueError("invalid artifact reference list")
+            for uri in refs:
+                if not isinstance(uri, str):
+                    raise ValueError("invalid artifact reference")
+                yield uri, None, None
+    elif table == "artifacts":
+        meta = row["metadata"]
+        digest = None
+        if row["uri"].startswith("artifact://") and meta and meta.lstrip().startswith("{"):
+            digest = json.loads(meta).get("sha256")
+        yield row["uri"], digest, row["size_bytes"]
+    elif row["artifact_uri"]:
+        yield row["artifact_uri"], row.get("sha256"), None
+
+
+def _domain_links(directory: Path, domain: dict, links: Links) -> int:
+    from rosclaw.storage.migrate import _read_rows
+
+    external = 0
+    for table in ("artifacts", "memory_evidence", "episodes", "memory_items", "execution_receipts"):
+        for row in _read_rows(directory, table, domain["tables"][table]):
+            for uri, digest, size in _references(table, row):
+                if not uri.startswith("artifact://"):
+                    external += 1
+                    continue
+                name = uri.removeprefix("artifact://")
+                parts = name.split("/")
+                if len(parts) > 32 or len(name) > 2048:
+                    raise ValueError("artifact path exceeds backup budget")
+                for part in parts:
+                    _token(part, "artifact path component")
+                path = f"artifacts/{name}"
+                old_digest, old_size = links.get(path, (None, None))
+                if _SHA256.fullmatch(name):
+                    old_digest = name
+                if digest is not None and old_digest not in (None, _digest(digest)):
+                    raise ValueError("conflicting artifact digests")
+                if size is not None and (
+                    type(size) is not int or size < 1 or old_size not in (None, size)
+                ):
+                    raise ValueError("invalid or conflicting artifact size")
+                links[path] = digest or old_digest, size or old_size
+                if len(links) > _ASSET_LIMIT:
+                    raise ValueError("physical asset inventory exceeds backup budget")
+    return external
 
 
 def _export(
@@ -199,31 +256,61 @@ def _export(
             return (*_inventory(root, rows, output), domain)
 
 
-def _report(digest: str, counts: dict, inventory: dict, domain: dict | None) -> dict[str, Any]:
-    report: dict[str, Any] = {
-        "manifest_sha256": digest, "tables": counts, "assets": len(inventory)
-    }
+def _report(
+    digest: str, counts: dict, inventory: dict, domain: dict | None, external: int
+) -> dict[str, Any]:
+    report: dict[str, Any] = {"manifest_sha256": digest, "tables": counts, "assets": len(inventory)}
     if domain is not None:
         report["domain_tables"] = {k: v["rows"] for k, v in domain["tables"].items()}
+        report["external_references"] = external
     return report
 
 
 def backup_physical_facts(
-    store: PhysicalFactStore, data_root: Path, bundle: Path, *, include_domain: bool = False
+    store: PhysicalFactStore,
+    data_root: Path,
+    bundle: Path,
+    *,
+    include_domain: bool = False,
+    artifact_root: Path | None = None,
 ) -> dict[str, Any]:
     root = data_root.expanduser().resolve(strict=True)
     target = _new_root(bundle)
     if target.is_relative_to(root) or target.exists():
         raise ValueError("backup requires an unused bundle path outside the Practice root")
+    if artifact_root is not None:
+        if not include_domain:
+            raise ValueError("--artifact-root requires --include-domain")
+        artifact_root = artifact_root.expanduser().absolute()
+        if (
+            artifact_root.resolve(strict=True) != artifact_root
+            or not artifact_root.is_dir()
+            or target.is_relative_to(artifact_root)
+        ):
+            raise ValueError("use a dedicated unlinked artifact root outside the bundle")
     with _private_stage(target) as stage:
         (stage / "assets").mkdir(mode=0o700)
         inventory = {}
         with _private_file(stage / "facts.json") as output:
-            counts, links, facts_digest, domain = _export(store, root, stage, output, include_domain)
+            counts, links, facts_digest, domain = _export(
+                store, root, stage, output, include_domain
+            )
             output.flush()
             os.fsync(output.fileno())
+        external = _domain_links(stage / "domain", domain, links) if domain else 0
         for name, (digest, size) in links.items():
-            copied = _copy_asset(root, name, digest, size, stage / "assets" / name)
+            source, relative = root, name
+            if name.startswith("artifacts/"):
+                if artifact_root is None:
+                    raise ValueError("local artifact references require --artifact-root")
+                source, relative = artifact_root, name.removeprefix("artifacts/")
+                if digest is None:
+                    digest, _ = _file_fingerprint(source, source / relative)
+            if digest is None:
+                raise ValueError("missing asset digest")
+            copied = _copy_asset(source, relative, digest, size, stage / "assets" / name)
+            if not copied:
+                raise ValueError("empty physical asset")
             inventory[name] = {"sha256": digest, "size_bytes": copied}
         header = {"format": _FORMAT, "facts_sha256": facts_digest, "assets": inventory}
         if domain is not None:
@@ -235,7 +322,7 @@ def backup_physical_facts(
             raise ValueError("physical asset manifest exceeds backup budget")
         _write(stage / "manifest.json", manifest)
         _publish(stage, target)
-    return _report(hashlib.sha256(manifest).hexdigest(), counts, inventory, domain)
+    return _report(hashlib.sha256(manifest).hexdigest(), counts, inventory, domain, external)
 
 
 def restore_physical_facts(
@@ -280,6 +367,7 @@ def restore_physical_facts(
         counts, links, canonical = _inventory(root / "assets", source)
     if canonical != facts_digest:
         raise ValueError("noncanonical physical facts")
+    external = _domain_links(root / "domain", domain, links) if domain else 0
     inventory = manifest["assets"]
     if not isinstance(inventory, dict) or inventory.keys() != links.keys():
         raise ValueError("physical backup asset inventory does not match the facts")
@@ -288,12 +376,13 @@ def restore_physical_facts(
         if (
             not isinstance(asset, dict)
             or asset.keys() != {"sha256", "size_bytes"}
-            or asset["sha256"] != link_digest
+            or (link_digest is not None and asset["sha256"] != link_digest)
             or type(asset["size_bytes"]) is not int
             or asset["size_bytes"] < 1
             or (link_size is not None and asset["size_bytes"] != link_size)
         ):
             raise ValueError("physical backup asset inventory does not match the facts")
+        _digest(asset["sha256"])
 
     with _private_stage(target) as stage:
         for name, asset in inventory.items():
@@ -350,7 +439,7 @@ def restore_physical_facts(
                 migrator._restore(root / "domain", domain, conn, cursor, empty)
 
             store.restore_physical_facts(rows, verify_and_publish, restore_domain=restore_domain)
-    return _report(digest, counts, inventory, domain)
+    return _report(digest, counts, inventory, domain, external)
 
 
 def add_physical_backup_parsers(subparsers: Any) -> None:
@@ -369,6 +458,11 @@ def add_physical_backup_parsers(subparsers: Any) -> None:
             )
         else:
             parser.add_argument(
+                "--artifact-root",
+                type=Path,
+                help="Frozen directory containing local artifact:// files",
+            )
+            parser.add_argument(
                 "--include-domain",
                 action="store_true",
                 help="Include all mutable ROSClaw domain tables in the same SeekDB snapshot",
@@ -384,7 +478,11 @@ def _command(args: argparse.Namespace) -> int:
         try:
             if args.operation == "physical-backup":
                 report = backup_physical_facts(
-                    store, args.data_root, args.bundle, include_domain=args.include_domain
+                    store,
+                    args.data_root,
+                    args.bundle,
+                    include_domain=args.include_domain,
+                    artifact_root=args.artifact_root,
                 )
             else:
                 report = restore_physical_facts(

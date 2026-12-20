@@ -13,6 +13,8 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, BinaryIO
 
+from rosclaw.utils.files import open_directory
+
 _TOKEN = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:@-]{0,127}")
 
 
@@ -32,11 +34,13 @@ def _check_reference(root: Path, path: Path, reference: str) -> None:
 def _file_at(root: Path, path: Path) -> BinaryIO:
     if not path.is_relative_to(root) or path.resolve(strict=True) != path:
         raise ValueError("recording evidence must be an unlinked file under the data root")
-    flags = os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0)
-    source = os.fdopen(os.open(path, flags), "rb")
-    if not stat.S_ISREG(os.fstat(source.fileno()).st_mode):
+    flags = os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW
+    with open_directory(path.parent) as parent:
+        source = os.fdopen(os.open(path.name, flags, dir_fd=parent), "rb")
+    info = os.fstat(source.fileno())
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
         source.close()
-        raise ValueError("recording evidence must be a regular file")
+        raise ValueError("recording evidence must be a regular file with a single link")
     return source
 
 

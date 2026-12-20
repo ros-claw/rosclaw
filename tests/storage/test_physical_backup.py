@@ -159,14 +159,17 @@ def test_backup_streams_one_canonical_snapshot_without_materializing_tables(sour
     assert destination.rows == rows
 
 
-@pytest.mark.parametrize("stamp", [
-    "2026-12-01T00:00:00+00:60",
-    "2026-12-01T00:00:00+00:00:10",
-    "2026-12-01T00:00:00.1111111111Z",
-    "9999-12-31T20:00:00-08:00",
-    "20261201T120559Z",
-    "2026-12-01x00:00:00Z",
-])
+@pytest.mark.parametrize(
+    "stamp",
+    [
+        "2026-12-01T00:00:00+00:60",
+        "2026-12-01T00:00:00+00:00:10",
+        "2026-12-01T00:00:00.1111111111Z",
+        "9999-12-31T20:00:00-08:00",
+        "20261201T120559Z",
+        "2026-12-01x00:00:00Z",
+    ],
+)
 def test_backup_rejects_time_outside_sql_fact_profile(source, tmp_path, stamp):
     from rosclaw.storage.physical_backup import backup_physical_facts
 
@@ -355,6 +358,28 @@ def test_combined_backup_requires_a_transactional_source(source, tmp_path):
     assert not (tmp_path / "bundle").exists()
 
 
+def test_snapshot_does_not_follow_a_swapped_parent(tmp_path, monkeypatch):
+    from rosclaw.storage.snapshot_files import _file_at
+
+    parent, outside = tmp_path / "files", tmp_path / "outside"
+    parent.mkdir()
+    outside.mkdir()
+    path = parent / "frame"
+    path.write_bytes(b"recording")
+    (outside / "frame").write_bytes(b"other file")
+    original = os.open
+
+    def swap(name, *args, **kwargs):
+        if os.path.basename(name) == "frame":
+            parent.rename(tmp_path / "previous")
+            parent.symlink_to(outside, target_is_directory=True)
+        return original(name, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", swap)
+    with _file_at(tmp_path, path) as data:
+        assert data.read() == b"recording"
+
+
 @pytest.mark.parametrize("fault", ["swapped", "missing", "trailing", "truncated", "duplicate"])
 def test_recovery_rejects_malformed_framing_even_with_matching_digest(source, tmp_path, fault):
     from rosclaw.storage import physical_backup as backup
@@ -403,7 +428,9 @@ def test_corrupt_bundle_leaves_no_facts_or_assets(source, tmp_path, filename):
     backup = backup_physical_facts(store, source_data, bundle)
     (bundle / filename).write_bytes(b"modified")
     with pytest.raises(ValueError, match="digest or size mismatch"):
-        restore_physical_facts(destination, bundle, target_data, manifest_sha256=backup["manifest_sha256"])
+        restore_physical_facts(
+            destination, bundle, target_data, manifest_sha256=backup["manifest_sha256"]
+        )
     assert destination.rows == {}
     assert not target_data.exists()
 
@@ -450,8 +477,14 @@ def test_cli_restore_requires_an_external_manifest_digest(tmp_path, capsys):
 
     with pytest.raises(SystemExit) as error:
         _dispatch(
-            ["db", "physical-restore", "--bundle", str(tmp_path / "bundle"),
-             "--data-root", str(tmp_path / "restore")]
+            [
+                "db",
+                "physical-restore",
+                "--bundle",
+                str(tmp_path / "bundle"),
+                "--data-root",
+                str(tmp_path / "restore"),
+            ]
         )
     assert error.value.code == 2
     assert "--manifest-sha256" in capsys.readouterr().err
@@ -596,6 +629,119 @@ def _combined_backup(data, original, dsn, bundle, monkeypatch=None):
 
 
 @pytest.mark.integration
+def test_domain_assets_must_follow_their_sql_references(source, tmp_path, target_db):
+    from rosclaw.memory.seekdb_client import SeekDBSQLStore
+    from rosclaw.storage import physical_backup as backup
+
+    destination, dsn = target_db
+    data, _ = source
+    bundle, target, objects = tmp_path / "bundle", tmp_path / "target", tmp_path / "media"
+    objects.mkdir()
+    (objects / "unrelated").write_bytes(b"private")
+    (objects / "rgb").mkdir()
+    (objects / "rgb/frame.png").write_bytes(b"frame")
+    depth = hashlib.sha256(b"depth").hexdigest()
+    (objects / depth).write_bytes(b"depth")
+    (objects / "calib").write_bytes(b"calibration")
+    (objects / "trajectory").write_bytes(b"path")
+    writer = SeekDBSQLStore(dsn + "_src", initialize_schema=True)
+    writer.connect()
+    try:
+        uri = "artifact://rgb/frame.png"
+        writer.insert(
+            "artifacts", {"id": "a", "artifact_type": "camera", "uri": uri, "size_bytes": 5}
+        )
+        writer.insert(
+            "memory_evidence",
+            {
+                "id": "b",
+                "artifact_uri": uri,
+                "memory_id": "m",
+                "evidence_type": "frame",
+                "sha256": hashlib.sha256(b"frame").hexdigest(),
+            },
+        )
+        writer.insert(
+            "memory_items",
+            {
+                "id": "m",
+                "memory_type": "episodic",
+                "robot_id": "robot",
+                "artifact_refs": [uri, "artifact://" + depth],
+            },
+        )
+        writer.insert("episodes", {"id": "ep", "robot_id": "r", "artifact_uri": "artifact://calib"})
+        writer.insert("execution_receipts", {"id": "r", "artifact_refs": ["artifact://trajectory"]})
+        with pytest.raises(ValueError, match="artifact-root"):
+            backup.backup_physical_facts(writer, data, bundle, include_domain=True)
+        report = backup.backup_physical_facts(
+            writer, data, bundle, include_domain=True, artifact_root=objects
+        )
+        assert report["assets"] == 4
+    finally:
+        writer.disconnect()
+    assert not (bundle / "assets/artifacts/unrelated").exists()
+    expected = report["manifest_sha256"]
+    frame = bundle / "assets/artifacts/rgb/frame.png"
+    frame.write_bytes(b"wrong")
+    with pytest.raises(ValueError, match="digest"):
+        backup.restore_physical_facts(destination, bundle, target, manifest_sha256=expected)
+    assert not target.exists()
+    assert destination.count("artifacts") == 0
+    frame.write_bytes(b"frame")
+    assert (
+        backup.restore_physical_facts(destination, bundle, target, manifest_sha256=expected)
+        == report
+    )
+    for name in ("rgb/frame.png", depth, "calib", "trajectory"):
+        assert (target / "artifacts" / name).read_bytes() == (objects / name).read_bytes()
+    assert not (target / "artifacts/unrelated").exists()
+    (target / "artifacts" / depth).unlink()
+    with pytest.raises(FileNotFoundError):
+        backup.restore_physical_facts(destination, bundle, target, manifest_sha256=expected)
+
+
+@pytest.mark.integration
+def test_domain_assets_reject_unsafe_or_inconsistent_files(source, tmp_path, target_db):
+    from rosclaw.storage.physical_backup import backup_physical_facts
+
+    writer, _ = target_db
+    bundle, objects = tmp_path / "bundle", tmp_path / "media"
+    objects.mkdir()
+    (tmp_path / "outside").write_bytes(b"no")
+    (objects / "link").symlink_to(tmp_path / "outside")
+    (objects / "hard").hardlink_to(tmp_path / "outside")
+    (objects / "frame").write_bytes(b"frame")
+    (objects / ("a" * 64)).write_bytes(b"false identity")
+    for name, size, meta in (
+        ("../outside", None, {}),
+        ("/absolute", None, {}),
+        ("link", None, {}),
+        ("hard", None, {}),
+        ("a" * 64, None, {}),
+        ("missing", None, {}),
+        ("frame", 100, {}),
+        ("frame", 5, {"sha256": "b" * 64}),
+        ("frame", -1, {}),
+    ):
+        writer.insert(
+            "artifacts",
+            {
+                "id": "a",
+                "artifact_type": "camera",
+                "uri": "artifact://" + name,
+                "size_bytes": size,
+                "metadata": meta,
+            },
+        )
+        with pytest.raises((ValueError, FileNotFoundError)):
+            backup_physical_facts(
+                writer, source[0], bundle, include_domain=True, artifact_root=objects
+            )
+        assert not bundle.exists()
+
+
+@pytest.mark.integration
 def test_physical_json_has_stable_sql_bytes_across_restore(source, tmp_path, target_db):
     from rosclaw.memory.seekdb_client import SeekDBSQLStore
     from rosclaw.storage.physical_backup import backup_physical_facts, restore_physical_facts
@@ -642,9 +788,12 @@ def test_combined_backup_uses_one_read_snapshot(source, tmp_path, target_db, mon
     assert report["domain_tables"]["artifacts"] == 1
     assert report["tables"] == {"daemon_receipt_facts": 1, "practice_recording_facts": 0}
     assert report["assets"] == 0
-    assert restore_physical_facts(
-        destination, bundle, target, manifest_sha256=report["manifest_sha256"]
-    ) == report
+    assert (
+        restore_physical_facts(
+            destination, bundle, target, manifest_sha256=report["manifest_sha256"]
+        )
+        == report
+    )
     assert destination.snapshot_physical_facts()["practice_recording_facts"] == []
     assert destination.query("artifacts")[0]["revision"] == 7
 

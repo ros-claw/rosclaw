@@ -6,8 +6,10 @@ import hashlib
 import json
 import os
 import stat
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager
 from pathlib import Path
+
+from rosclaw.utils.files import open_directory
 
 OWNED_SNAPSHOT = "owned_snapshot_v1"
 
@@ -41,26 +43,8 @@ def artifact_source_path(artifact: dict) -> str:
 
 
 @contextmanager
-def _directory(path: Path, *, create: bool = False):
-    if not path.is_absolute() or ".." in path.parts:
-        raise ValueError("ARTIFACT_PATH_UNSAFE")
-    descriptor = os.open(path.anchor, os.O_RDONLY | os.O_DIRECTORY)
-    try:
-        for part in path.parts[1:]:
-            if create:
-                with suppress(FileExistsError):
-                    os.mkdir(part, dir_fd=descriptor)
-            child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=descriptor)
-            os.close(descriptor)
-            descriptor = child
-        yield descriptor
-    finally:
-        os.close(descriptor)
-
-
-@contextmanager
 def _regular_file(path: Path, size_bytes: int | None):
-    with _directory(path.parent) as directory:
+    with open_directory(path.parent) as directory:
         fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
         with os.fdopen(fd, "rb") as handle:
             before = os.fstat(handle.fileno())
@@ -121,7 +105,7 @@ def verify_artifact_payload(path: Path, sha256: str, size_bytes: int) -> None:
 
 
 def sync_directory(path: Path) -> None:
-    with _directory(path) as descriptor:
+    with open_directory(path) as descriptor:
         os.fsync(descriptor)
 
 
@@ -129,7 +113,7 @@ def publish_copy(path: Path, content: bytes, *, create_parents: bool = False) ->
     """Publish an independent complete file into an unoccupied name."""
     from secrets import token_hex
 
-    with _directory(path.parent, create=create_parents) as directory:
+    with open_directory(path.parent, create=create_parents) as directory:
         name = ".artifact-copy-" + token_hex(16)
         fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=directory)
         try:

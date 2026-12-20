@@ -372,14 +372,27 @@ and `schema_migrations`. A scoped fact reader can only export its v1 facts.
 
 ```bash
 rosclaw db physical-backup --include-domain --bundle ./backup/combined \
-  --data-root ./practice-snapshot
+  --data-root ./practice-snapshot --artifact-root ./artifact-snapshot
 ```
 
 This v2 bundle uses one repeatable-read transaction. The trusted digest
-also covers the domain manifest. Save the returned `domain_tables` counts
-and keep external artifact files, model weights and PowerContext archives
-from the same freeze. Only sealed Practice assets referenced by the fact
-tables are copied. A new export has its own timestamp and digest.
+also covers the domain manifest. Save the returned `domain_tables` counts.
+A new export has its own timestamp and digest.
+
+Use a dedicated frozen directory for local `artifact://` files. Omit
+`--artifact-root` only when there are no such references. The exporter
+checks URI fields in artifacts, episodes and memory evidence, plus
+artifact lists in memory items and execution receipts. It copies each
+referenced relative path once. Bare SHA-256 names, recorded sizes and
+declared file hashes are verified when present. Other files get a digest
+at export. Absolute paths, symlinks and multiple hard links are rejected.
+Point consumers at `./recovered/artifacts` after verifying the restore.
+MCAP recordings and Practice manifests retain their session paths.
+
+Inspect the returned `external_references` count. References with other
+schemes and plain paths retain their SQL values only. Back up those files,
+files mentioned only inside recordings or opaque payloads, model weights
+and PowerContext archives separately during the same freeze.
 
 Switch the DSN to a dedicated empty target. Run the provisioning command
 below as its schema owner, including on previously initialized targets.
