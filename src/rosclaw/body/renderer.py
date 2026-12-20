@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from typing import Any
 
+import yaml
+
 from rosclaw.body.schema import (
     BodyYaml,
     CalibrationYaml,
@@ -133,8 +135,8 @@ class EmbodimentRenderer:
             "# EMBODIMENT.md — ROSClaw Body Context\n\n"
             "> This file tells an Agent what physical body it is dealing with.\n"
             "> It is generated from e-URDF, body.yaml, calibration.yaml, and maintenance.log.\n"
-            "> It is an Agent-readable body context, not a permission bypass.\n"
-            "> All physical actions still require sandbox / firewall / policy validation.\n"
+            "> This summary is not a permission bypass. Only rosclawd can admit an action.\n"
+            "> Check live conditions and supply any verification evidence required by the active policy.\n"
         )
 
     def _render_identity(self, body: EffectiveBody, body_yaml: BodyYaml) -> str:
@@ -147,6 +149,7 @@ class EmbodimentRenderer:
             "|---|---|",
             f"| Robot Instance ID | `{body.body_instance_id}` |",
             f"| Robot Model | {identity.get('robot_model') or body_yaml.body_instance.get('robot_model', 'unknown')} |",
+            f"| Robot Class | {body.identity.get('robot_class', 'unknown')} |",
             f"| Vendor | {identity.get('robot_vendor') or 'unknown'} |",
             f"| Nickname | {identity.get('nickname') or body_yaml.body_instance.get('nickname', 'N/A')} |",
             f"| Site / Lab | {identity.get('site') or body_yaml.body_instance.get('deployment_site', 'unknown')} |",
@@ -167,7 +170,7 @@ class EmbodimentRenderer:
             "3. Read **Safety Limits**.",
             "4. Read **Known Faults**.",
             "5. Check current runtime state through `rosclaw body state` or MCP `get_robot_state`.",
-            "6. Run sandbox / firewall validation before execution.",
+            "6. Follow the active runtime policy and its verification requirements.",
             "",
         ]
 
@@ -341,249 +344,70 @@ class EmbodimentRenderer:
         return "\n".join(lines)
 
     def _render_capabilities(self, body: EffectiveBody) -> str:
-        lines = [
-            "## 8. Current Capabilities",
-            "",
-            "Capabilities listed here are **declared capabilities**, not automatic permission to execute.",
-            "",
-            "Every physical action still requires policy, sandbox, and runtime validation.",
-            "",
-            "| Capability ID | Name | Body Parts | Required Sensors | Status | Risk | Validation Required |",
-            "|---|---|---|---|---|---|---|",
-        ]
-        caps = body.capabilities
-        enabled = caps.get("enabled", [])
-        degraded = caps.get("degraded", [])
-        blocked = caps.get("blocked", [])
-
-        all_caps: list[tuple[str, str, str]] = []
-        for cap in enabled:
-            all_caps.append((cap, "enabled", "yes"))
-        for cap in degraded:
-            all_caps.append((cap, "degraded", "yes"))
-        for cap in blocked:
-            all_caps.append((cap, "disabled", "yes"))
-
-        for cap_id, status, validation in sorted(all_caps):
-            lines.append(f"| {cap_id} | {cap_id} | — | — | {status} | medium | {validation} |")
-        if not all_caps:
-            lines.append("| _none_ | | | | | | |")
-        lines.append("")
-
-        # Detailed YAML blocks
-        lines.extend(
+        return "\n".join(
             [
-                "### 8.1 Enabled Capabilities",
+                "## 8. Current Capabilities",
+                "",
+                "These are model and instance declarations. Check runtime availability, risk, "
+                "verification and operator approval with rosclawd before acting.",
                 "",
                 "```yaml",
-                "enabled:",
-            ]
-        )
-        for cap in sorted(enabled):
-            lines.append(f'  - id: "{cap}"')
-            lines.append(f'    name: "{cap}"')
-            lines.append('    scope: "unknown"')
-            lines.append("    preconditions: []")
-            lines.append("    validation:")
-            lines.append("      sandbox_required: true")
-            lines.append("      human_approval_required: false")
-            lines.append('      max_risk: "medium"')
-        if not enabled:
-            lines.append("  []")
-        lines.append("```")
-        lines.append("")
-
-        lines.extend(
-            [
-                "### 8.2 Degraded Capabilities",
+                yaml.safe_dump(body.capabilities, sort_keys=False).rstrip(),
+                "```",
                 "",
-                "```yaml",
-                "degraded:",
             ]
         )
-        for cap in sorted(degraded):
-            lines.append(f'  - id: "{cap}"')
-            lines.append('    reason: "calibration/maintenance/runtime"')
-            lines.append('    allowed_mode: "slow"')
-            lines.append("    blocked_subactions: []")
-        if not degraded:
-            lines.append("  []")
-        lines.append("```")
-        lines.append("")
-
-        lines.extend(
-            [
-                "### 8.3 Disabled Capabilities",
-                "",
-                "```yaml",
-                "disabled:",
-            ]
-        )
-        for cap in sorted(blocked):
-            lines.append(f'  - id: "{cap}"')
-            lines.append('    reason: "prohibited or unavailable"')
-            lines.append('    since: ""')
-            lines.append("    reenable_requires: []")
-        if not blocked:
-            lines.append("  []")
-        lines.append("```")
-        lines.append("")
-        return "\n".join(lines)
 
     def _render_degraded_capabilities(self, body: EffectiveBody) -> str:
-        degraded = body.capabilities.get("degraded", [])
-        lines = [
-            "## 9. Degraded Capabilities",
-            "",
-            "Degraded capabilities are still declared but must be treated conservatively.",
-            "",
-            "```yaml",
-            "degraded:",
-        ]
-        for cap in sorted(degraded):
-            lines.append(f'  - id: "{cap}"')
-            lines.append('    reason: "calibration / maintenance / runtime"')
-            lines.append('    allowed_mode: "slow / constrained"')
-            lines.append("    requires_human_approval: true")
-        if not degraded:
-            lines.append("  []")
-        lines.extend(
-            [
-                "```",
-                "",
-            ]
-        )
-        return "\n".join(lines)
+        lines = ["## 9. Degraded Capabilities", ""]
+        if body.capabilities.get("degraded"):
+            lines.append(
+                "Check faults, calibration and the active execution policy. "
+                "A degraded declaration grants no permission to move at any speed."
+            )
+        else:
+            lines.append("No degraded capabilities recorded.")
+        return "\n".join([*lines, ""])
 
     def _render_forbidden_capabilities(self, body: EffectiveBody, body_yaml: BodyYaml) -> str:
-        lines = [
-            "## 10. Disabled / Forbidden Capabilities",
-            "",
-            "The following actions must not be proposed or executed by an Agent unless a future explicitly approved body update removes them.",
-            "",
-            "```yaml",
-            "forbidden:",
-        ]
         forbidden = body.forbidden_capabilities or body_yaml.forbidden_capabilities or []
-        for item in forbidden:
-            lines.append(f'  - id: "{item.get("id", item.get("capability", "unknown"))}"')
-            lines.append(f'    description: "{item.get("description", item.get("reason", ""))}"')
-            lines.append(f'    reason: "{item.get("reason", "safety")}"')
-            lines.append(f'    severity: "{item.get("severity", "critical")}"')
-            enforcement = item.get("enforcement", {})
-            lines.append("    enforcement:")
-            lines.append(f"      policy_block: {enforcement.get('policy_block', True)}")
-            lines.append(f"      sandbox_block: {enforcement.get('sandbox_block', True)}")
-            lines.append(f"      real_robot_block: {enforcement.get('real_robot_block', True)}")
-        if not forbidden:
-            lines.append("  []")
-        lines.extend(
+        return "\n".join(
             [
+                "## 10. Disabled / Forbidden Capabilities",
+                "",
+                "The runtime enforces the model and instance restrictions. "
+                "Do not attempt blocked actions through other interfaces.",
+                "",
+                "```yaml",
+                yaml.safe_dump(
+                    {"forbidden": forbidden}, sort_keys=False, allow_unicode=True
+                ).rstrip(),
                 "```",
-                "",
-                "Examples of forbidden capability classes:",
-                "",
-                "- Running or jumping without validated locomotion policy.",
-                "- High-speed motion near humans.",
-                "- Forceful manipulation without force feedback.",
-                "- Stair climbing without validated stair profile.",
-                "- Lifting objects above rated payload.",
-                "- Using disabled limbs or known faulty joints.",
-                "- Executing uncalibrated camera-guided grasping.",
-                "- Bypassing sandbox / firewall validation.",
                 "",
             ]
         )
-        return "\n".join(lines)
 
     def _render_safety(self, body: EffectiveBody) -> str:
-        lines = [
-            "## 11. Safety Limits",
-            "",
-            "### 11.1 Global Safety Envelope",
-            "",
-            "```yaml",
-        ]
-        safety = body.safety or {}
-        global_limits = safety.get("global_limits", {}) or {}
-        if not global_limits and safety.get("safety_limits"):
-            global_limits = safety.get("safety_limits", {})
-        defaults = {
-            "max_linear_speed_mps": None,
-            "max_angular_speed_radps": None,
-            "max_joint_speed_scale": 0.5,
-            "max_joint_torque_scale": 0.5,
-            "min_battery_percent_for_motion": 30,
-            "human_distance_min_m": None,
-            "require_estop_ready": True,
-            "require_sandbox_validation": True,
-            "require_runtime_monitor": True,
-        }
-        for key, default in defaults.items():
-            value = global_limits.get(key, default)
-            if value is None:
-                value = "null"
-            elif isinstance(value, bool):
-                value = str(value).lower()
-            lines.append(f"  {key}: {value}")
-        lines.extend(
+        # Include the actual nested bounds and domain rules, including unknown extension keys.
+        limits = yaml.safe_dump(body.safety, sort_keys=True, allow_unicode=True).rstrip()
+        return "\n".join(
             [
+                "## 11. Safety Limits",
+                "",
+                "The effective model declares the following constraints. Missing limits remain unknown.",
+                "",
+                "```yaml",
+                limits,
                 "```",
                 "",
-                "### 11.2 Workspace Limits",
+                "### Safety Gates",
                 "",
-                "| Workspace | Frame | Bounds | Allowed | Notes |",
-                "|---|---|---|---|---|",
-            ]
-        )
-        workspaces = safety.get("workspace_limits", []) or []
-        for ws in workspaces:
-            lines.append(
-                f"| {ws.get('id', 'unknown')} | {ws.get('frame', '')} | {ws.get('bounds', '')} "
-                f"| {ws.get('allowed', 'no')} | {ws.get('notes', '')} |"
-            )
-        if not workspaces:
-            lines.append("| _No workspace limits defined._ | | | | |")
-        lines.append("")
-
-        lines.extend(
-            [
-                "### 11.3 Contact / Force Limits",
-                "",
-                "| Body Part | Max Force | Max Torque | Contact Allowed | Notes |",
-                "|---|--:|--:|---|---|",
-            ]
-        )
-        contacts = safety.get("contact_limits", []) or []
-        for contact in contacts:
-            lines.append(
-                f"| {contact.get('body_part', 'unknown')} | {contact.get('max_force', '')} "
-                f"| {contact.get('max_torque', '')} | {contact.get('contact_allowed', 'no')} "
-                f"| {contact.get('notes', '')} |"
-            )
-        if not contacts:
-            lines.append("| _No contact limits defined._ | | | | |")
-        lines.append("")
-
-        lines.extend(
-            [
-                "### 11.4 Safety Gates",
-                "",
-                "Before physical execution, the Agent must pass:",
-                "",
-                "1. Body capability check.",
-                "2. Forbidden capability check.",
-                "3. Fault check.",
-                "4. Calibration validity check.",
-                "5. Runtime state check.",
-                "6. Sandbox validation.",
-                "7. Firewall / risk policy validation.",
-                "8. Human approval when required.",
-                "9. Practice Timeline logging.",
+                "Check capability restrictions, faults, calibration and fresh observations. "
+                "Use rosclawd for authorization, required verification and operator approval. "
+                "Confirm the outcome with an execution receipt and physical observations.",
                 "",
             ]
         )
-        return "\n".join(lines)
 
     def _render_known_faults(self, body: EffectiveBody) -> str:
         lines = [

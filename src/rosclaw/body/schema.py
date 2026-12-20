@@ -90,17 +90,7 @@ class EurdfProfile:
             actuators=embodiment.actuators,
             capability_hints=capability_hints,
             forbidden_capabilities=forbidden_capabilities,
-            safety={
-                "safety_level": safety.safety_level,
-                "joint_soft_limits": safety.joint_soft_limits,
-                "safety_limits": safety.safety_limits,
-                "workspace_boundaries": safety.workspace_boundaries,
-                "pfl": safety.pfl,
-                "collision_detection": safety.collision_detection,
-                "emergency_stop": safety.emergency_stop,
-                "interaction": safety.interaction,
-                "environment": safety.environment,
-            },
+            safety={k: v for k, v in safety.to_dict().items() if k != "robot_id"},
             provider_interfaces=provider_interfaces,
             sandbox=sandbox,
             metadata=embodiment.metadata or {},
@@ -257,7 +247,9 @@ class BodyYaml:
         """Return overall safety status: nominal|degraded|blocked|unknown."""
         if self.safety:
             return str(self.safety.get("status", "unknown"))
-        return str(self.runtime_state.get("health", "unknown"))
+        # A runtime fault can constrain operation. A health check cannot clear the guards.
+        health = self.runtime_state.get("health")
+        return str(health) if health in ("blocked", "degraded") else "unknown"
 
 
 @dataclass

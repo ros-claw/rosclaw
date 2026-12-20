@@ -18,6 +18,7 @@ from rosclaw.body.patch_validator import apply_nested_update
 from rosclaw.body.references import RosclawURI
 from rosclaw.body.registry import BodyRegistryError, BodyRegistryManager
 from rosclaw.body.renderer import EmbodimentRenderer
+from rosclaw.body.safety import apply_safety_overrides
 from rosclaw.body.schema import (
     BodyYaml,
     CalibrationYaml,
@@ -30,6 +31,7 @@ from rosclaw.body.schema import (
 )
 from rosclaw.eurdf.registry import RobotRegistry
 from rosclaw.firstboot.workspace import get_rosclaw_home
+from rosclaw.utils.files import atomic_write_bytes
 
 
 class BodyResolver:
@@ -212,9 +214,9 @@ class BodyResolver:
             return EffectiveBody.from_dict(data)
         return self._compile_effective_body()
 
-    def _compile_effective_body(self) -> EffectiveBody:
+    def _compile_effective_body(self, body: BodyYaml | None = None) -> EffectiveBody:
         """Evaluate the current inputs without modifying the installed body."""
-        body = self.get_current_body_yaml()
+        body = body or self.get_current_body_yaml()
         eurdf = self.get_current_eurdf_profile()
         calibration = self.get_calibration()
         maintenance = self.get_maintenance_events()
@@ -230,9 +232,10 @@ class BodyResolver:
     def recompile_effective_body(self) -> EffectiveBody:
         """Explicit refresh persists the derived model for later offline reads."""
         effective = self._compile_effective_body()
-        self.effective_body_path.parent.mkdir(parents=True, exist_ok=True)
-        with open(self.effective_body_path, "w", encoding="utf-8") as f:
-            json.dump(effective.to_dict(), f, indent=2, default=str)
+        atomic_write_bytes(
+            self.effective_body_path,
+            json.dumps(effective.to_dict(), indent=2, default=str).encode(),
+        )
         return effective
 
     def get_effective_body_hash(self) -> str:
@@ -379,17 +382,34 @@ class BodyResolver:
                     manifests.append(SkillManifest.from_yaml(path))
         return manifests
 
-    def update_body_yaml(self, patch: dict[str, Any]) -> BodyYaml:
-        """Load body.yaml, apply patch dict, validate, save, return new body."""
+    def update_body_yaml(self, patch: dict[str, Any], *, dry_run: bool = False) -> BodyYaml:
+        """Compile proposed state before atomically replacing the instance record."""
+        if dry_run:
+            return self._prepare_update(patch)
+        with self.registry_manager.publication():
+            new_body = self._prepare_update(patch)
+            payload = yaml.safe_dump(new_body.to_dict(), sort_keys=False, allow_unicode=True)
+            atomic_write_bytes(self.body_yaml_path, payload.encode())
+            return new_body
+
+    def _prepare_update(self, patch: dict[str, Any]) -> BodyYaml:
         body = self.get_current_body_yaml()
         data = body.to_dict()
+        changes: dict[str, Any] = {}
         for key, value in patch.items():
+            if key == "safety_overrides":
+                raise ValueError("Update individual safety_overrides bounds")
+            if key.startswith("safety_overrides."):
+                if isinstance(value, dict):
+                    raise ValueError("Update individual safety_overrides bounds")
+                apply_nested_update(changes, key.partition(".")[2], value)
             apply_nested_update(data, key, value)
+        if changes:
+            apply_safety_overrides(self._compile_effective_body(body).safety, changes)
         # Update timestamps
         data.setdefault("body_instance", {})["updated_at"] = _utc_now()
         new_body = BodyYaml.from_dict(data)
-        with open(self.body_yaml_path, "w", encoding="utf-8") as f:
-            yaml.safe_dump(new_body.to_dict(), f, sort_keys=False, allow_unicode=True)
+        self._compile_effective_body(new_body)
         return new_body
 
     def create_snapshot(self, effective: EffectiveBody) -> Path:

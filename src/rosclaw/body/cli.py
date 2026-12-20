@@ -1183,14 +1183,22 @@ def _record_body_change_events(
     """
     try:
         with workspace_memory(robot_id) as memory:
-            affected = [
-                key for key, result in report.skills.items()
-                if result.status in ("blocked", "degraded", "unknown")
-            ] if report else []
+            affected = (
+                [
+                    key
+                    for key, result in report.skills.items()
+                    if result.status in ("blocked", "degraded", "unknown")
+                ]
+                if report
+                else []
+            )
             writer = BodyMemoryEventWriter(memory_client=memory.seekdb_client)
             writer.write_body_change(
-                body_instance_id=robot_id, old_hash=old_hash, new_hash=new_hash,
-                diff=diff or BodyDiff(), affected_skills=affected,
+                body_instance_id=robot_id,
+                old_hash=old_hash,
+                new_hash=new_hash,
+                diff=diff or BodyDiff(),
+                affected_skills=affected,
             )
             hashes = {"effective_body_hash_before": old_hash, "effective_body_hash_after": new_hash}
             memory.store_experience(
@@ -1315,14 +1323,17 @@ def cmd_body_update_state(args: argparse.Namespace) -> int:
     old_effective = resolver.get_effective_body()
     old_hash = old_effective.effective_body_hash
 
+    try:
+        resolver.update_body_yaml(patch, dry_run=args.dry_run)
+    except ValueError as exc:
+        print(f"[ROSClaw] Invalid body update: {exc}")
+        return 1
+
     if args.dry_run:
         print("[ROSClaw] Dry run. Would apply patch:")
         for key, value in patch.items():
             print(f"  {key}: {value}")
         return 0
-
-    # Apply patch
-    resolver.update_body_yaml(patch)
 
     # Recompile
     new_effective = resolver.recompile_effective_body()

@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
-from typing import Any
+import copy
+import math
+from typing import Any, TypeGuard
 
 from rosclaw.body.schema import BodyYaml, CalibrationYaml, MaintenanceEvent
 
@@ -165,3 +167,87 @@ class SafetyInvariantEngine:
             "ok_gesture",
             "countdown_gesture",
         }
+
+
+def finite_number(value: Any) -> TypeGuard[float | int]:
+    return type(value) is int or (type(value) is float and math.isfinite(value))
+
+
+def _tighten(target: dict[str, Any], patch: dict[str, Any], path: str) -> None:
+    """Only named bounds have a defined ordering. Other policy fields are immutable."""
+    if not isinstance(patch, dict):
+        raise ValueError(f"{path} must be a mapping")
+    for key, value in patch.items():
+        label = f"{path}.{key}"
+        if path == "safety" and key == "source":
+            continue
+        if not isinstance(key, str) or not key or "." in key:
+            raise ValueError(f"Invalid safety key: {label}")
+        current = target.get(key)
+        if isinstance(current, dict):
+            _tighten(current, value, label)
+            continue
+        if not finite_number(value):
+            raise ValueError(f"{label} requires a finite numeric bound")
+        if label == "safety.max_base_speed_mps" and key not in target:
+            if value < 0:
+                raise ValueError(f"{label} cannot be negative")
+            target[key] = value
+            continue
+        if not finite_number(current):
+            raise ValueError(f"Unknown or protected safety field: {label}")
+
+        if key in ("lower", "upper") and (
+            path.startswith("safety.joint_soft_limits.")
+            or path.startswith("safety.safety_limits.position_limits.")
+        ):
+            valid = value >= current if key == "lower" else value <= current
+        elif label == "safety.environment.ambient_temp_min":
+            valid = value >= current
+        elif label == "safety.environment.ambient_temp_max":
+            valid = value <= current
+        elif label == "safety.collision_detection.threshold_distance":
+            valid = value >= current
+        elif (
+            path == "safety.safety_limits.velocity_limits"
+            or label in ("safety.max_base_speed_mps", "safety.interaction.speed_slider_max")
+            or (
+                key.startswith("max_")
+                and path
+                in (
+                    "safety.safety_limits.power_limits",
+                    "safety.safety_limits.force_limits",
+                    "safety.safety_limits.motion",
+                    "safety.flight_envelope",
+                    "safety.pfl",
+                )
+            )
+        ):
+            valid = 0 <= value <= current
+        else:
+            raise ValueError(f"No defined tightening rule for {label}")
+        if not valid:
+            raise ValueError(f"{label} would relax or invalidate the current bound")
+        target[key] = value
+
+    for low, high in (("lower", "upper"), ("ambient_temp_min", "ambient_temp_max")):
+        if low in target and high in target and target[low] > target[high]:
+            raise ValueError(f"Inverted safety interval at {path}.{low}/{high}")
+
+
+def apply_safety_overrides(model: dict[str, Any], overrides: dict[str, Any]) -> dict[str, Any]:
+    """Compile the effective bounds, including the legacy scalar base speed field."""
+    result = copy.deepcopy(model)
+    limits = result.get("safety_limits", {}).get("velocity_limits", {})
+    if "linear_x" in limits:
+        speed = limits["linear_x"]
+        base = result.get("max_base_speed_mps", speed)
+        if not finite_number(speed) or not finite_number(base) or min(speed, base) < 0:
+            raise ValueError("Invalid safety velocity limit linear_x")
+        limits["linear_x"] = result["max_base_speed_mps"] = min(speed, base)
+    _tighten(result, overrides, "safety")
+    if "linear_x" in limits:
+        limits["linear_x"] = result["max_base_speed_mps"] = min(
+            limits["linear_x"], result["max_base_speed_mps"]
+        )
+    return result

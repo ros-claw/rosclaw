@@ -85,10 +85,12 @@ class RobotSafetyProfile:
     workspace_boundaries: dict[str, Any] = field(default_factory=dict)
     interaction: dict[str, Any] = field(default_factory=dict)
     environment: dict[str, Any] = field(default_factory=dict)
+    domain_rules: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "robot_id": self.robot_id,
+            **self.domain_rules,
             "safety_level": self.safety_level,
             "safety_limits": self.safety_limits,
             "joint_soft_limits": self.joint_soft_limits,
@@ -299,17 +301,20 @@ class EURDFLoader:
         )
 
         # Build Safety Profile
+        known = set(RobotSafetyProfile.__dataclass_fields__) - {
+            "domain_rules",
+            "robot_id",
+            "safety_level",
+        }
         safety_profile = RobotSafetyProfile(
             robot_id=embodiment.robot_id,
             safety_level=safety.get("safety_level", "MODERATE"),
-            safety_limits=safety.get("safety_limits", {}),
-            joint_soft_limits=safety.get("joint_soft_limits", {}),
-            pfl=safety.get("pfl", {}),
-            collision_detection=safety.get("collision_detection", {}),
-            emergency_stop=safety.get("emergency_stop", {}),
-            workspace_boundaries=safety.get("workspace_boundaries", {}),
-            interaction=safety.get("interaction", {}),
-            environment=safety.get("environment", {}),
+            **{key: safety[key] for key in known if key in safety},
+            domain_rules={
+                key: value
+                for key, value in safety.items()
+                if key not in known | {"robot_id", "safety_level"}
+            },
         )
 
         # Build Capability Profile

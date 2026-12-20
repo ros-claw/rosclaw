@@ -63,11 +63,29 @@ rosclaw body inspect [--json --agent --capabilities --components --skills]
 rosclaw body diff [--against eurdf|snapshot:PATH] [--format json]
 
 # Update instance state with an audit trail
-rosclaw body update-state --set installed_components.sensors.head_rgb_camera.status=unavailable --reason "cable unplugged"
+rosclaw body update-state --component-status head_camera=unavailable --reason "cable unplugged"
 
 # Append a maintenance/incident note
-rosclaw body note "Right arm overheated" --type incident --severity warning --affects right_arm_actuator_group
+rosclaw body note "Right arm overheated" --type incident --severity warning --affects right_arm
 ```
+
+## Checking a tighter operating limit
+
+On a Limo instance, preview a more restrictive longitudinal limit with
+
+```bash
+rosclaw body update-state --dry-run \
+  --set safety_overrides.safety_limits.velocity_limits.linear_x=0.1 \
+  --reason "review indoor speed limit"
+```
+
+Both preview and write validate the proposed value against the declared
+model and the current instance. Use a single numeric leaf per change.
+Unsupported paths, changes to guard flags, inverted ranges and increases
+to the effective speed cap are rejected. Read the resulting constraints
+and `effective_body_hash` in `refs/generated/safety.summary.json`.
+These bounds inform compatibility checks. Changing an instance file
+grants no hardware permission and cannot reconfigure a running controller.
 
 ## Cross-module rules
 

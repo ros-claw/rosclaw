@@ -112,7 +112,11 @@ class BodySummaryGenerator:
         return {
             "schema": "rosclaw.generated.embodiment_agent.v1",
             "generated_at": _utc_now(),
-            "identity": identity,
+            "effective_body_hash": effective.effective_body_hash,
+            "identity": {
+                **identity,
+                "robot_class": effective.identity.get("robot_class", "unknown"),
+            },
             "capabilities": effective.capabilities,
             "forbidden": forbidden,
             "open_faults": open_faults,
@@ -138,6 +142,8 @@ class BodySummaryGenerator:
             "schema": "rosclaw.generated.safety_summary.v1",
             "generated_at": _utc_now(),
             "safety_status": body.get_safety_status(),
+            "effective_body_hash": effective.effective_body_hash,
+            "constraints": effective.safety,
             "global_limits": effective.safety.get("safety_limits")
             or effective.safety.get("global_limits")
             or {},

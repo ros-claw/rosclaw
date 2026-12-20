@@ -10,7 +10,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from rosclaw.body.safety import SafetyInvariantEngine
+from rosclaw.body.safety import SafetyInvariantEngine, apply_safety_overrides
 from rosclaw.body.schema import (
     BodyYaml,
     CalibrationYaml,
@@ -71,8 +71,7 @@ class EffectiveBodyCompiler:
                     sensors[s_name]["extrinsics"] = extrinsic
 
         # 4. Apply safety overrides (only tighten)
-        safety = copy.deepcopy(eurdf.safety)
-        safety = _apply_safety_overrides(safety, body.safety_overrides)
+        safety = apply_safety_overrides(eurdf.safety, body.safety_overrides)
 
         # 5. Derive capabilities from e-URDF hints + instance state + prohibitions + safety invariants
         capabilities = self._derive_capabilities(
@@ -351,23 +350,6 @@ def _merge_component_status(
             elif record.get("status", "available") != "available":
                 component["status"] = "unavailable"
     return eurdf_components
-
-
-def _apply_safety_overrides(
-    eurdf_safety: dict[str, Any],
-    body_overrides: dict[str, Any],
-) -> dict[str, Any]:
-    """Apply instance safety overrides, only tightening numeric limits."""
-    safety = copy.deepcopy(eurdf_safety)
-    for key, value in body_overrides.items():
-        if key == "source":
-            continue
-        if isinstance(value, (int, float)) and isinstance(safety.get(key), (int, float)):
-            # For limits where lower is safer, tighten; here we assume max limits
-            safety[key] = min(safety[key], value)
-        else:
-            safety[key] = value
-    return safety
 
 
 def _utc_now() -> str:

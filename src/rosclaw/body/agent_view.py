@@ -254,7 +254,7 @@ class BodyAgentView:
         effective = self.resolver.get_effective_body()
         body = self.resolver.get_current_body_yaml()
         caps = effective.capabilities
-        forbidden = body.forbidden_capabilities or effective.forbidden_capabilities or []
+        forbidden = effective.forbidden_capabilities or body.forbidden_capabilities or []
         lines = [
             f"Body: {effective.body_instance_id} ({body.body_instance.get('robot_model', 'unknown')})",
             f"Effective hash: {effective.effective_body_hash}",

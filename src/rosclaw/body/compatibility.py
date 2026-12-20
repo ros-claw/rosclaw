@@ -7,6 +7,7 @@ from pathlib import Path
 
 import yaml
 
+from rosclaw.body.safety import finite_number
 from rosclaw.body.schema import (
     EffectiveBody,
     SkillCompatibilityReport,
@@ -91,7 +92,14 @@ class SkillCompatibilityChecker:
         speed_req = requires.get("safety", {}).get("max_base_speed_mps_at_least")
         if speed_req is not None:
             body_speed = body.safety.get("max_base_speed_mps")
-            if body_speed is not None and body_speed < speed_req:
+            if (
+                not finite_number(speed_req)
+                or speed_req < 0
+                or not finite_number(body_speed)
+                or body_speed < 0
+            ):
+                missing.append("max_base_speed_mps")
+            elif body_speed < speed_req:
                 if skill.degradation_policy.get("allow_lower_speed"):
                     warnings.append("lower max speed; skill execution should be slowed")
                 else:
