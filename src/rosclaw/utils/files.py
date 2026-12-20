@@ -104,6 +104,11 @@ def read_regular_file(
 
 def read_json_object(path: Path, *, max_bytes: int = 8 * 1024 * 1024) -> dict[str, Any]:
     """Read a bounded local record with unique keys, without following links."""
+    return parse_json_object(read_regular_file(path.absolute(), max_bytes=max_bytes))
+
+
+def parse_json_object(raw: bytes | str) -> dict[str, Any]:
+    """Reject duplicate fields and nonstandard JSON numbers at ingestion."""
 
     def unique(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
         fields = dict(pairs)
@@ -115,7 +120,7 @@ def read_json_object(path: Path, *, max_bytes: int = 8 * 1024 * 1024) -> dict[st
         raise ValueError(f"Invalid JSON number: {value}")
 
     result = json.loads(
-        read_regular_file(path.absolute(), max_bytes=max_bytes),
+        raw,
         object_pairs_hook=unique,
         parse_constant=invalid,
     )

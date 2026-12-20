@@ -15,18 +15,17 @@ service — one broken source must never kill the whole catalog.
 
 from __future__ import annotations
 
-import json
 import logging
 import os
-import tempfile
 import urllib.error
 import urllib.request
-from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 from rosclaw.firstboot.workspace import get_rosclaw_home
+from rosclaw.skill.installed import installed_skills
+from rosclaw.utils.files import parse_json_object, publish_private, read_json_object
 
 logger = logging.getLogger("rosclaw.skill.sources")
 
@@ -60,6 +59,7 @@ class CatalogHit:
     compatibility: dict[str, Any] = field(default_factory=dict)
     score: float = 0.0
     raw: dict[str, Any] = field(default_factory=dict)
+    local_registry: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -117,59 +117,27 @@ class InstalledCatalogSource:
         return self._home or get_rosclaw_home()
 
     def entries(self) -> list[CatalogHit]:
-        home = self._resolve_home()
-        hits: list[CatalogHit] = []
-        lockfile = home / "skills" / "installed.lock.json"
-        if lockfile.exists():
-            try:
-                data = json.loads(lockfile.read_text(encoding="utf-8"))
-            except (OSError, json.JSONDecodeError) as exc:
-                logger.warning("installed.lock.json unreadable: %s", exc)
-                data = {}
-            for name, entry in data.items():
-                version = str(entry.get("version", ""))
-                manifest = self._read_manifest(home, name, version)
-                hits.append(
-                    CatalogHit(
-                        name=name,
-                        version=version,
-                        description=manifest.get("description", ""),
-                        source="installed",
-                        official=bool(entry.get("trust", "").startswith("official")),
-                        installable=False,
-                        installed=True,
-                        verification_status=str(entry.get("verification_status", "")),
-                        tags=manifest.get("tags", []),
-                        capability_id=manifest.get("capability_id"),
-                        intents=manifest.get("intents", {}),
-                        compatibility=manifest.get("compatibility", {}),
-                        raw=entry,
-                    )
+        hits = []
+        for name, entry, data in installed_skills(self._resolve_home()):
+            meta = data["metadata"]
+            capability = data.get("capability", {})
+            hits.append(
+                CatalogHit(
+                    name=name,
+                    version=entry["version"],
+                    source="installed",
+                    installed=True,
+                    description=str(meta.get("description", "")),
+                    official=entry.get("trust") == "official",
+                    verification_status=str(entry.get("verification_status", "")),
+                    tags=meta.get("tags") or [],
+                    capability_id=capability.get("id"),
+                    intents=capability.get("intents") or {},
+                    compatibility=data.get("compatibility") or {},
+                    raw=entry,
                 )
+            )
         return hits
-
-    @staticmethod
-    def _read_manifest(home: Path, name: str, version: str) -> dict[str, Any]:
-        """Best-effort manifest read for an installed skill (tolerates v1/v2)."""
-        manifest_path = home / "skills" / name / version / "skill.yaml"
-        if not manifest_path.exists():
-            return {}
-        try:
-            import yaml
-
-            data = yaml.safe_load(manifest_path.read_text(encoding="utf-8")) or {}
-        except Exception as exc:  # noqa: BLE001 — catalog must stay robust
-            logger.warning("installed manifest unreadable %s: %s", manifest_path, exc)
-            return {}
-        metadata = data.get("metadata", {}) or {}
-        capability = data.get("capability", {}) or {}
-        return {
-            "description": str(metadata.get("description", "")),
-            "tags": list(metadata.get("tags", []) or []),
-            "capability_id": capability.get("id"),
-            "intents": capability.get("intents", {}) or {},
-            "compatibility": data.get("compatibility", {}) or {},
-        }
 
 
 class OfficialCatalogSource:
@@ -177,7 +145,7 @@ class OfficialCatalogSource:
 
     First use fetches the registry into ``$ROSCLAW_HOME/cache/skills/
     catalog.json``; when the network is unavailable the cache is used.
-    Registry signature verification lands with the installer (PR-3, doc §13).
+    The registry alone cannot attest to publisher signatures.
     """
 
     name = "official"
@@ -197,9 +165,7 @@ class OfficialCatalogSource:
 
     def _resolve_url(self) -> str:
         return (
-            self._registry_url
-            or os.environ.get(REGISTRY_URL_ENV)
-            or DEFAULT_OFFICIAL_REGISTRY_URL
+            self._registry_url or os.environ.get(REGISTRY_URL_ENV) or DEFAULT_OFFICIAL_REGISTRY_URL
         )
 
     @property
@@ -207,7 +173,7 @@ class OfficialCatalogSource:
         return self._resolve_home() / "cache" / "skills" / "catalog.json"
 
     def entries(self) -> list[CatalogHit]:
-        payload = self._load_payload()
+        payload, fresh = self._load_payload()
         hits = []
         for raw in payload.get("skills", []):
             capability = raw.get("capability", {}) or {}
@@ -218,10 +184,13 @@ class OfficialCatalogSource:
                     description=str(raw.get("description", "")).strip(),
                     display_name=str(raw.get("display_name", "")),
                     source="official",
-                    official=bool(raw.get("official", False)),
-                    installable=bool(raw.get("installable", False)),
+                    official=fresh and raw.get("official") is True,
+                    local_registry=self._resolve_url().startswith("file://"),
+                    installable=fresh and raw.get("installable") is True,
                     installed=False,  # overlay happens in the service merge
-                    verification_status=str(raw.get("verification_status", "")),
+                    verification_status=str(raw.get("verification_status", ""))
+                    if fresh
+                    else "cached",
                     tags=list(raw.get("tags", []) or []),
                     capability_id=capability.get("id"),
                     intents=capability.get("intents", {}) or {},
@@ -231,40 +200,43 @@ class OfficialCatalogSource:
             )
         return [h for h in hits if h.name]
 
-    def _load_payload(self) -> dict[str, Any]:
-        url = self._resolve_url()
+    def _load_payload(self) -> tuple[dict[str, Any], bool]:
         try:
-            text = self._fetch(url)
+            text = self._fetch(self._resolve_url())
         except CatalogSourceError:
-            cache = self.cache_file
-            if cache.exists():
-                logger.info("official registry unreachable; using cache %s", cache)
-                return json.loads(cache.read_text(encoding="utf-8"))
-            raise
-        payload = json.loads(text)
-        self._write_cache(text)
-        return payload
+            # Discovery may use historical metadata. Never acquire from cache.
+            return read_json_object(self.cache_file), False
+        payload = parse_json_object(text)
+        if payload.get("schema_version") != "rosclaw.skills_registry.v1" or not isinstance(
+            payload.get("skills"), list
+        ):
+            raise CatalogSourceError("Invalid skill catalog")
+        names = set()
+        for item in payload["skills"]:
+            if (
+                not isinstance(item, dict)
+                or not isinstance(item.get("name"), str)
+                or item["name"] in names
+                or not all(
+                    isinstance(item.get(field, False), bool)
+                    for field in ("official", "installable")
+                )
+                or not isinstance(item.get("version"), str)
+            ):
+                raise CatalogSourceError("Invalid skill catalog entry")
+            names.add(item["name"])
+        publish_private(self.cache_file, text.encode())
+        return payload, True
 
     def _fetch(self, url: str) -> str:
         try:
             with urllib.request.urlopen(url, timeout=self._fetch_timeout) as resp:
-                return resp.read().decode("utf-8")
+                data = resp.read(8 * 1024 * 1024 + 1)
+                if len(data) > 8 * 1024 * 1024:
+                    raise ValueError("Registry too large")
+                return data.decode("utf-8")
         except (urllib.error.URLError, OSError, ValueError) as exc:
-            raise CatalogSourceError(f"official registry fetch failed: {exc}") from exc
-
-    def _write_cache(self, text: str) -> None:
-        cache = self.cache_file
-        cache.parent.mkdir(parents=True, exist_ok=True)
-        # Atomic write: no half-written cache may be served later.
-        fd, tmp = tempfile.mkstemp(dir=cache.parent, prefix=".catalog-", suffix=".tmp")
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                fh.write(text)
-            os.replace(tmp, cache)
-        except OSError:
-            with suppress(OSError):
-                os.unlink(tmp)
-            raise
+            raise CatalogSourceError("Skill registry unavailable") from exc
 
 
 class WorkspaceCatalogSource:

@@ -66,6 +66,19 @@ class SkillCatalogService:
                 return hit
         return None
 
+    def install_candidate(self, name: str) -> CatalogHit | None:
+        """Select an explicit catalog pin without overlaying local installs."""
+        matches = [
+            hit
+            for source in self._sources
+            if source.name == "official"
+            for hit in source.entries()
+            if hit.name == name
+        ]
+        if len(matches) > 1:
+            raise ValueError(f"Ambiguous catalog entry for {name}")
+        return matches[0] if matches else None
+
     def _collect(self) -> list[CatalogHit]:
         """Gather entries from every source; a broken source is skipped.
 
@@ -85,12 +98,8 @@ class SkillCatalogService:
                     merged[hit.name] = hit
                     continue
                 existing.installed = existing.installed or hit.installed
-                existing.official = existing.official or hit.official
                 if hit.source == "installed":
-                    # Local availability wins as the representative entry,
-                    # but keep official trust/evidence metadata.
-                    hit.official = existing.official
-                    hit.verification_status = hit.verification_status or existing.verification_status
+                    # A remote name match cannot increase trust in local bytes.
                     merged[hit.name] = hit
         return list(merged.values())
 
@@ -109,9 +118,7 @@ class SkillCatalogService:
         if name_tokens and name_tokens <= q_tokens:
             score += 50.0
         # Tag match: token hit or CJK substring.
-        matched_tags = [
-            t for t in hit.tags if t.lower() in q_tokens or (t and t.lower() in q)
-        ]
+        matched_tags = [t for t in hit.tags if t.lower() in q_tokens or (t and t.lower() in q)]
         score += 10.0 * len(matched_tags)
         # Description token overlap.
         desc_tokens = set(re.findall(r"[a-z0-9]+", hit.description.lower()))

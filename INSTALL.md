@@ -930,6 +930,22 @@ archives without this evidence selection and lock binding. Rebuild those
 from a trusted workspace. Verify publisher identity and the archive digest
 separately. A package check grants no permission to control a device.
 
+For explicit catalog installs, `rosclaw skill install NAMESPACE/NAME` checks
+the catalog digest, identity and version before updating the local index.
+The `official` label reports catalog provenance. It does not verify a
+publisher signature. A cached registry can still answer offline searches.
+Installing a new pin requires a fresh catalog. Downloads are limited to
+64 MiB. The installer reads metadata without importing downloaded code.
+
+Reinstalling the same version with identical contents leaves the existing
+directory intact. After interruption, repeat the same command to verify
+and adopt an identical complete directory. If the directory differs or
+the index is damaged, back up your skills directory before restoring from
+a trusted copy. Locate the installation index with
+`ls -l "$ROSCLAW_HOME/skills/installed.lock.json"`.
+Local edits to indexed files hide the affected skill
+from discovery. Previous versions remain on disk.
+
 ## Developer Install from Source
 
 Run `make install` for editable Core, developer dependencies and the local
