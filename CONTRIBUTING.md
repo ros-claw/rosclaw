@@ -6,16 +6,17 @@ Thank you for your interest in contributing to ROSClaw! This document outlines t
 
 ### Prerequisites
 
-- Python >= 3.11
+- Python 3.11–3.13 with venv
 - pip or uv
 - Git
 
 ### Install Dependencies
 
 ```bash
-git clone https://github.com/ros-claw/rosclaw.git
+git clone --branch refactor/1.5-convergence https://github.com/ros-claw/rosclaw.git
 cd rosclaw
-pip install -e ".[dev]"
+bash install.sh --dev
+. .venv/bin/activate
 ```
 
 Or use the Makefile:

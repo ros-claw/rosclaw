@@ -1,40 +1,54 @@
 # ROSClaw Quick Start
 
-## Path A: Local Simulation Only
+## Install Core
 
-In a clean environment with Python 3.11–3.13, `venv`, and Git, install the
-website's pinned Alpha snapshot and run the UR5e demo.
+Use Bash, Git and Python 3.11–3.13 with `venv`. For this preview, work
+from the development branch in a fresh checkout. Keep the virtual
+environment at its original path. Record `wheel_commit` if you need to
+repeat the test.
 
 ```bash
-curl -fsSL https://rosclaw.io/get -o rosclaw-install.sh
-bash rosclaw-install.sh
-export PATH="$HOME/.local/bin:$PATH"
-rosclaw --version
+git clone --branch refactor/1.5-convergence https://github.com/ros-claw/rosclaw.git
+cd rosclaw
+bash install.sh
+. .venv/bin/activate
+rosclaw version --diagnostic --json
 rosclaw firstboot --yes --profile offline --no-telemetry
+rosclaw doctor --level package
+```
+
+The package check works with no daemon or robot. Continue to
+[agent integration](#path-b-agent-integration) or add the optional simulation.
+
+## Path A: Local Simulation Only
+
+Run in the activated checkout. ROS and a display are optional.
+
+```bash
+bash install.sh --sim
 rosclaw demo run ur5e-reach
 rosclaw explain latest
 ```
 
-When installing from this checkout instead of using the pinned installer,
-install the simulator explicitly with
-`python -m pip install . ./packages/rosclaw-sandbox-mujoco` in your virtual
-environment.
-
-The receipt should show `Execution mode: SIMULATION`, `Final state: COMPLETED`,
-and `TASK_VERIFIED`. ROS is optional for this demo. To use a specific Git
-revision or diagnose an install, see [INSTALL.md](INSTALL.md).
-
----
+Check for `SIMULATION`, `COMPLETED` and `TASK_VERIFIED` on the same
+receipt. [INSTALL.md](INSTALL.md) covers offline bundles and fixed revisions.
 
 ## Path B: Agent Integration
 
-Use the project-scoped integration with the installed CLI from Path A. Run the
-following from the root of the Git repository you want to work in.
+Start from the installed Core environment. For Codex and Claude Code
+[generate a host plugin](plugins/rosclaw-harness/README.md) in your project.
+Choose a single integration per project. To use project configuration
+instead, run these commands at the root of the Git repository you want to
+work in.
 
 ```bash
 rosclaw agent install --project-root . --skip-secrets
 rosclaw agent test universal --project-root . --quick --mcp-probe
 ```
+
+Expect 14 tools. `DAEMON_UNAVAILABLE` means the probe reached the server
+but could not connect to `rosclawd`. [Run Core with no device](INSTALL.md#try-core-in-docker-compose)
+to explore a disarmed daemon.
 
 Open the same repository in Codex, accept workspace trust, and run
 `rosclaw agent doctor codex --project-root .` to check the generated config.
@@ -52,66 +66,35 @@ provides the action, approval, and receipt tools in Codex and Claude Code.
 
 ## Path C: Robot Body Setup
 
-Link a real or custom robot body so the runtime knows its physical limits.
+Try a bundled Limo profile in a fresh, offline workspace. These commands
+read the profile and show which skills meet its requirements. They issue
+no motion requests.
 
 ```bash
-# 1. Initialize a body profile
-rosclaw body init --robot unitree-g1
-
-# 2. Link an e-URDF model
-rosclaw body link-eurdf --body unitree-g1 --eurdf e-urdf-zoo/unitree-g1/main.yaml
-
-# 3. Inspect the effective body model
-rosclaw body inspect
-
-# 4. Check skill compatibility
-rosclaw skill check --task pick_cube
+export ROSCLAW_HOME="$(mktemp -d)"
+rosclaw firstboot --yes --profile offline --no-telemetry
+rosclaw body init --robot limo --name dev_limo
+rosclaw body inspect --json
+rosclaw skill check --all --json
 ```
 
-Expected: `rosclaw body inspect` shows the compiled body manual, joints, and limits.
-
-Common failures:
-
-- Body not found — run `rosclaw body init` first.
-- e-URDF link fails — verify the e-URDF path and schema.
-
-Next: read [docs/body/EMBODIMENT_FORMAT.md](docs/body/EMBODIMENT_FORMAT.md).
-
----
+Expect `dev_limo` and an effective Body hash. Blocked skills include their
+reason. The bundled Limo Pack supports SHADOW navigation only.
+[Review Limo prerequisites](docs/ROBOT_PACKS.md#limo-navigation-checks)
+and [Body profiles](docs/body/EMBODIMENT_FORMAT.md) before connecting
+a device. Use a subshell for this example if you already set `ROSCLAW_HOME`.
 
 ## Path D: Developer Setup
 
-Clone the repo and run the test suite.
+From the 1.5 checkout, install the editable packages and run the tests.
 
 ```bash
-git clone https://github.com/ros-claw/rosclaw.git
-cd rosclaw
 make setup
-PYTHONPATH=src pytest tests -q
+make test
 ```
 
-`make setup` is equivalent to:
-
-```bash
-python3 -m venv .venv
-source .venv/bin/activate
-python3 -m pip install --upgrade pip wheel setuptools
-python3 -m pip install -e ".[dev]" -e ./packages/rosclaw-sandbox-mujoco
-rosclaw firstboot --dev --workspace .rosclaw --profile offline --no-telemetry --yes
-rosclaw doctor --full
-```
-
-`rosclaw doctor --full` reports the status of optional dependencies and hardware integrations.
-
-Common failures:
-
-- Python version error — install Python 3.11+ or use `uv`.
-- PEP 668 error — the bootstrapper falls back to a private venv automatically.
-- Doctor reports missing modules — run `pip install -e .` from the repo root.
-
-Next: read [CONTRIBUTING.md](CONTRIBUTING.md).
-
----
+`make setup` includes the simulation plugin and test dependencies.
+See [CONTRIBUTING.md](CONTRIBUTING.md) for the development workflow.
 
 ## Hub Quick Start
 
@@ -143,12 +126,12 @@ See [docs/hub/README.md](docs/hub/README.md) for the full Hub documentation and 
 
 | Symptom | Cause | Solution |
 |---------|-------|----------|
-| `rosclaw: command not found` | PATH not updated | Add `export PATH="$HOME/.local/bin:$PATH"` to shell profile |
+| `rosclaw: command not found` | PATH not updated | Run `. .venv/bin/activate` in the checkout |
 | `Python >= 3.11 is required` | Old Python | Install Python 3.11+ or `uv` |
-| PEP 668 error | Externally-managed environment | Bootstrapper falls back to private venv automatically |
+| PEP 668 error | Externally-managed environment | Use `bash install.sh` in a fresh checkout |
 | Doctor reports missing modules | Dev install incomplete | Run `pip install -e .` from repo root |
 | MuJoCo rendering fails | Missing graphics libs | `sudo apt install libglfw3 libglew2.2` |
-| Firstboot refuses to overwrite | Existing workspace | Use `--force` or backup and remove workspace |
+| Firstboot refuses to overwrite | Existing workspace | Select an empty directory with `ROSCLAW_HOME` and preserve the previous workspace |
 
 ---
 

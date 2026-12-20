@@ -1,14 +1,13 @@
-# ROSClaw v1.0 - Development Makefile
+# ROSClaw - Development Makefile
 
-PYTHON := python3
-PIP := pip
+PYTHON := $(if $(wildcard .venv/bin/python),.venv/bin/python,python3)
 SRC := src/rosclaw
 TESTS := tests/
 
 .PHONY: install test lint format clean help setup
 
 help:
-	@echo "ROSClaw v1.0 - Development Commands"
+	@echo "ROSClaw - Development Commands"
 	@echo ""
 	@echo "  make install    Install package in editable mode with dev dependencies"
 	@echo "  make setup      One-command developer setup (venv + install + firstboot + doctor)"
@@ -19,7 +18,7 @@ help:
 	@echo "  make all        Run lint + test"
 
 install:
-	$(PIP) install -e ".[dev]"
+	bash scripts/install.sh --dev
 
 setup:
 	bash scripts/dev_bootstrap.sh
@@ -28,10 +27,10 @@ test:
 	$(PYTHON) -m pytest $(TESTS) -v
 
 lint:
-	ruff check $(SRC) $(TESTS)
+	$(PYTHON) -m ruff check $(SRC) $(TESTS)
 
 format:
-	ruff format $(SRC) $(TESTS)
+	$(PYTHON) -m ruff format $(SRC) $(TESTS)
 
 clean:
 	find . -type d -name __pycache__ -exec rm -rf {} +

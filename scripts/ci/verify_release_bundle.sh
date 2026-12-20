@@ -56,3 +56,27 @@ HOME="$work" bin/rosclaw skill init bundle_probe --output "$work/probe"
 test -f "$work/probe/.rosclaw/lock.yaml"
 test ! -e unexpected-startup
 echo "Offline install, upgrade and rollback passed"
+
+# Independent of the Linux bundle, try a single checkout in a fresh location.
+if [[ ${2:-} ]]; then
+  mkdir "$work/source trial"
+  tar -xzf "$2" -C "$work/source trial" --strip-components=1
+  cd "$work/source trial"
+  export HOME="$work/developer" ROSCLAW_HOME="$work/developer/.rosclaw"
+  mkdir "$HOME"
+  bash install.sh </dev/null
+  .venv/bin/python -I - <<'PYCORE'
+import importlib.util
+import os
+from rosclaw.version_diag import installed_stamp
+assert installed_stamp()[1] == os.environ["GITHUB_SHA"]
+for module in ("mujoco", "torch", "pyseekdb", "openai", "pytest"):
+    assert importlib.util.find_spec(module) is None, module
+PYCORE
+  export PATH="$PWD/.venv/bin:$PATH"
+  .venv/bin/rosclaw firstboot --yes --profile offline --no-telemetry
+  .venv/bin/rosclaw doctor --level package
+  .venv/bin/rosclaw body init --robot limo --name dev_limo
+  .venv/bin/rosclaw body inspect --json > "$work/profile.json"
+  .venv/bin/rosclaw skill check --all --json > "$work/skills.json"
+fi

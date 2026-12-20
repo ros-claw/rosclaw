@@ -47,33 +47,37 @@ Any Agent → ROSClaw → Any Body
 
 ## Get started
 
-ROSClaw is in **Alpha**. Start with a local MuJoCo simulation, or connect a local
-coding agent over MCP to inspect capabilities and execution receipts. The
-`rosclawd` service owns action authorization, dispatch, cancellation, and stop
-requests. Real robot readiness is tracked per integration.
+**1.5 is a development preview.** Install Core to use your existing coding
+agent. Python 3.11–3.13 with `venv`, Git and Bash are sufficient. The commands
+below use a private environment in the checkout. They leave devices disarmed.
+Save the `wheel_commit` from the diagnostic for reproducible results.
 
 ```bash
-curl -fsSL https://rosclaw.io/get -o rosclaw-install.sh
-bash rosclaw-install.sh
-export PATH="$HOME/.local/bin:$PATH"
+git clone --branch refactor/1.5-convergence https://github.com/ros-claw/rosclaw.git
+cd rosclaw
+bash install.sh
+. .venv/bin/activate
+rosclaw version --diagnostic --json
 rosclaw firstboot --yes --profile offline --no-telemetry
+rosclaw doctor --level package
+```
+
+A successful package check only confirms the software installation.
+`rosclawd` owns authorization, dispatch, cancellation and stop requests.
+[Start a device-free daemon](INSTALL.md#try-core-in-docker-compose)
+to explore the local interface. Real readiness is tracked per integration.
+
+For an optional **UR5e simulation**, run the following in the checkout.
+Look for `SIMULATION` and `TASK_VERIFIED` on the same receipt.
+
+```bash
+bash install.sh --sim
 rosclaw demo run ur5e-reach
 rosclaw explain latest
 ```
 
-Use Python **3.11–3.13** with `venv` and Git. The expected demo receipt is
-`SIMULATION` with `TASK_VERIFIED`. The website installer pins an Alpha snapshot.
-The [v1.3.0 Internal Alpha release](https://github.com/ros-claw/rosclaw/releases/tag/v1.3.0)
-provides a wheel and checksums. [INSTALL.md](INSTALL.md) covers installing the
-wheel and pinning a source revision. The [public PyPI entry](https://pypi.org/project/rosclaw/) currently
-contains a placeholder. Use the installer or the official Git checkout.
-
-In a source checkout, install the optional MuJoCo distribution to run the demo.
-Add `[render]` to the plugin path for video output.
-
-```bash
-python -m pip install . ./packages/rosclaw-sandbox-mujoco
-```
+See [INSTALL.md](INSTALL.md) for a fixed revision, offline rollback and the
+separate [1.3 Internal Alpha](https://github.com/ros-claw/rosclaw/releases/tag/v1.3.0).
 
 For **Codex and Claude Code**, run `rosclaw agent plugins dist/host-plugins --project-root .`
 from your project with Core 1.5 installed. This builds both [host plugins](plugins/rosclaw-harness/README.md)
@@ -81,7 +85,7 @@ and adds status, history and action guidance to `AGENTS.md`. Omit `--project-roo
 For a dedicated Codex environment, add `--require-codex-mcp` to wait for tools on the first turn.
 With this option, a failed MCP startup blocks the Codex session.
 Use one integration per project. [Project-scoped setup](QUICKSTART.md#path-b-agent-integration) also supports other hosts.
-Run the independent simulation demo with `rosclaw demo run ur5e-reach`.
+
 For **Limo**, the bundled 0.1.32 Pack supports SHADOW navigation validation only.
 A separate [read-only laser observer](docs/ROBOT_PACKS.md#limo-laser-diagnostics)
 reports scan timestamps and measured ranges through four MCP tools.

@@ -851,7 +851,7 @@ jobs:
           PY
 
       - name: Exercise offline Core bundle, upgrade and rollback
-        run: bash scripts/ci/verify_release_bundle.sh dist/rosclaw-*.whl
+        run: bash scripts/ci/verify_release_bundle.sh dist/rosclaw-*.whl "$GITHUB_WORKSPACE"/dist/rosclaw-*.tar.gz
 
       - name: Record distribution checksums
         run: (cd dist && sha256sum -- *.whl *.tar.gz > SHA256SUMS)

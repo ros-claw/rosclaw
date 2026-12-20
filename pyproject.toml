@@ -192,6 +192,10 @@ include = [
     "/packages/rosclaw-sandbox-mujoco",
     "/packages/rosclaw-sandbox-lean",
     "/scripts",
+    "/Makefile",
+    "/install.sh",
+    "/QUICKSTART.md",
+    "/INSTALL.md",
 ]
 
 [tool.ruff]

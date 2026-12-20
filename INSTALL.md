@@ -2,26 +2,52 @@
 
 For the fastest path, see [QUICKSTART.md](QUICKSTART.md).
 
+## Install the 1.5 preview
+
+Use Bash, Git and Python 3.11–3.13 with `venv`. Start from a clean checkout.
+The branch moves as development continues. For a reproducible installation,
+run `git checkout --detach COMMIT` with the reviewed full SHA before installing.
+
+```bash
+git clone --branch refactor/1.5-convergence https://github.com/ros-claw/rosclaw.git
+cd rosclaw
+bash install.sh
+. .venv/bin/activate
+rosclaw version --diagnostic --json
+rosclaw firstboot --yes --profile offline --no-telemetry
+rosclaw doctor --level package
+```
+
+`bash scripts/install.sh` is the same installer. It writes to `.venv` in
+the checkout. Set `ROSCLAW_PYTHON` to select the interpreter when creating
+the environment. Existing virtual environments are preserved. Use a separate
+checkout if you want an independent trial. Package installation requires
+a package index or a prepared local wheelhouse with the build backend.
+The offline first boot profile leaves hardware disabled. Inspect
+`rosclaw status --json` once a daemon is configured.
+
+For the optional simulation, run these commands in the same checkout.
+
+```bash
+bash install.sh --sim
+rosclaw demo run ur5e-reach
+rosclaw explain latest
+```
+
+See [Release and rollback](#release-and-rollback) for authenticated bundles.
+
 ## Install the pinned Alpha
 
-The website installer needs Bash, Git, and Python 3.11–3.13 with `venv`. It
-builds the pinned official source snapshot in a private virtual environment.
-The first boot command creates the workspace and leaves hardware disabled in
-the offline profile.
+The website installer selects its own snapshot. Inspect the script and its
+pinned revision before choosing that channel. Check the installed version
+and commit separately from the 1.5 branch.
 
 ```bash
 curl -fsSL https://rosclaw.io/get -o rosclaw-install.sh
 bash rosclaw-install.sh
 export PATH="$HOME/.local/bin:$PATH"
 rosclaw --version
-rosclaw firstboot --yes --profile offline --no-telemetry
-rosclaw demo run ur5e-reach
-rosclaw explain latest
 ```
-
-Read the version and commit printed by the installer to identify the snapshot.
-The [public PyPI entry](https://pypi.org/project/rosclaw/) is a placeholder.
-Use the official installer, a GitHub release wheel, or an official Git checkout.
 
 ### Install the GitHub release wheel
 
@@ -41,22 +67,10 @@ to verify the installed runtime.
 
 ### Install a specific source revision
 
-Use a fresh checkout and virtual environment. Replace `COMMIT` with the full
-Git SHA for the release or candidate you intend to test.
+Follow the [1.5 preview steps](#install-the-15-preview) with a detached
+commit. `bash install.sh --sim` adds the matching MuJoCo verification plugin.
 
-```bash
-git clone https://github.com/ros-claw/rosclaw.git
-cd rosclaw
-git checkout --detach COMMIT
-python3 -m venv .venv
-. .venv/bin/activate
-python -m pip install .
-rosclaw --version
-```
-
-Install the MuJoCo plugin for UR5e simulation from a checkout with
-`python -m pip install . ./packages/rosclaw-sandbox-mujoco`. For rendering and
-system identification, use `./packages/rosclaw-sandbox-mujoco[render]`.
+For rendering and system identification, use `./packages/rosclaw-sandbox-mujoco[render]`.
 From local wheels, pass the Core and plugin wheels to `pip install` together.
 The headless workflow needs no window or video encoder. MuJoCo 3.13 still
 declares Python GL and GLFW bindings. Core can run diagnostics and fixtures
@@ -796,23 +810,14 @@ original registry before repairing it.
 
 ## Developer Install from Source
 
-If you want to modify ROSClaw itself, clone the repository and use the developer bootstrap.
+Run `make install` for editable Core, developer dependencies and the local
+MuJoCo plugin. `make setup` also runs first boot in the checkout's
+`.rosclaw` directory and full diagnostics. Set `ROSCLAW_HOME` explicitly
+if you prefer a separate development workspace.
 
 ```bash
-git clone https://github.com/ros-claw/rosclaw.git
-cd rosclaw
 make setup
-```
-
-`make setup` is equivalent to:
-
-```bash
-python3 -m venv .venv
-source .venv/bin/activate
-python3 -m pip install --upgrade pip wheel setuptools
-python3 -m pip install -e ".[dev]" -e ./packages/rosclaw-sandbox-mujoco
-rosclaw firstboot --dev --workspace .rosclaw --profile offline --no-telemetry --yes
-rosclaw doctor --full
+. .venv/bin/activate
 ```
 
 Run the test suite:
@@ -823,7 +828,7 @@ PYTHONPATH=src pytest tests -q
 
 ---
 
-## Installer options and troubleshooting
+## Website installer options and troubleshooting
 
 | Setting | Default or behavior |
 |---|---|

@@ -46,29 +46,34 @@ ROS 2、MCP、仿真器、厂商 SDK 与机器人在下层接入。
 
 ## 快速开始
 
-ROSClaw 目前处于 **Alpha**。可以先在本地运行 MuJoCo 仿真，也可以通过 MCP
-让 Codex 或 Claude Code 读取能力和执行回执。动作授权、派发、取消和停止请求
-由 `rosclawd` 处理。真机就绪状态按具体设备和集成分别验收。
+**1.5 当前是开发预览版。** 从 Core 开始，用熟悉的编程智能体读取机器人
+能力和执行回执。准备 Python 3.11–3.13、`venv`、Git 和 Bash。以下命令在
+仓库内建立独立环境并初始化离线工作区。保留诊断中的 `wheel_commit`，方便复现。
 
 ```bash
-curl -fsSL https://rosclaw.io/get -o rosclaw-install.sh
-bash rosclaw-install.sh
-export PATH="$HOME/.local/bin:$PATH"
+git clone --branch refactor/1.5-convergence https://github.com/ros-claw/rosclaw.git
+cd rosclaw
+bash install.sh
+. .venv/bin/activate
+rosclaw version --diagnostic --json
 rosclaw firstboot --yes --profile offline --no-telemetry
+rosclaw doctor --level package
+```
+
+软件包检查通过后，可[启动无设备的本地守护进程](INSTALL.md#try-core-in-docker-compose)。
+动作授权、派发、取消和停止请求由 `rosclawd` 处理。真机就绪状态按设备和集成分别验收。
+
+需要 **UR5e 仿真**时，在这个仓库继续执行以下命令。核对同一份回执上的
+`SIMULATION` 和 `TASK_VERIFIED`。
+
+```bash
+bash install.sh --sim
 rosclaw demo run ur5e-reach
 rosclaw explain latest
 ```
 
-需要 Python **3.11–3.13**、`venv` 和 Git。仿真回执应显示 `SIMULATION`
-和 `TASK_VERIFIED`。官网安装脚本固定到 Alpha 快照。[v1.3.0 Internal Alpha](https://github.com/ros-claw/rosclaw/releases/tag/v1.3.0)
-提供 wheel 和校验文件，[安装指南](INSTALL.md)说明如何安装 wheel 或指定源码提交。
-[公共 PyPI 同名条目](https://pypi.org/project/rosclaw/)目前是占位包，请使用官网脚本或官方 Git 仓库。
-
-从源码安装并运行 MuJoCo 示例时，在同一虚拟环境安装 Core 和本地插件。
-
-```bash
-python -m pip install . ./packages/rosclaw-sandbox-mujoco
-```
+[安装指南](INSTALL.md)介绍如何固定提交、离线回滚，以及如何获取历史版本
+[1.3 Internal Alpha](https://github.com/ros-claw/rosclaw/releases/tag/v1.3.0)。
 
 安装 Core 1.5 后，在自己的项目中运行 `rosclaw agent plugins dist/host-plugins --project-root .`，
 即可生成 [Codex 和 Claude Code 插件](plugins/rosclaw-harness/README.md)，并向 `AGENTS.md`
@@ -76,7 +81,7 @@ python -m pip install . ./packages/rosclaw-sandbox-mujoco
 在机器人专用的 Codex 环境中，可加 `--require-codex-mcp` 让首轮等待工具就绪。
 启用后，MCP 启动失败会阻止 Codex 会话启动。每个项目选择一种接入方式，
 避免重复注册 MCP 服务。其他宿主可参考[项目级集成](QUICKSTART.md#path-b-agent-integration)。
-独立仿真示例使用 `rosclaw demo run ur5e-reach`。
+
 **Limo** 内置 0.1.32 包的导航仅支持 SHADOW 契约校验。
 通过独立的[只读雷达诊断](docs/ROBOT_PACKS.md#limo-laser-diagnostics)，可从 MCP 查看采样时间与测距摘要。首次读取会等待采样器启动，后续读取使用有时效检查的缓存。诊断连接没有控制或急停能力。安装 `recording` 可选依赖后，可[将去重后的雷达摘要录成 MCAP](docs/ROBOT_PACKS.md#record-limo-scan-summaries)，供离线回放或建立 SeekDB 索引。
 现场测试前请先核对[守护进程版本与导航条件](docs/ROBOT_PACKS.md#limo-navigation-checks)。
