@@ -15,10 +15,9 @@ from zipfile import ZipFile
 from rosclaw.body.diff import BodyDiffer
 from rosclaw.body.fleet import FleetCompatibilityAggregator, discover_skill_manifests
 from rosclaw.body.notes import MaintenanceLog
-from rosclaw.body.patch_validator import parse_set_expression, validate_update_path
+from rosclaw.body.patch_validator import component_path, edit_path, parse_set_expression
 from rosclaw.body.query import BodyQueryEngine
 from rosclaw.body.registry import BodyRegistryError, BodyRegistryManager
-from rosclaw.body.renderer import EmbodimentRenderer
 from rosclaw.body.resolver import BodyNotLinkedError, BodyResolver
 from rosclaw.body.rh56.calibrate_cli import (
     add_rh56_calibration_parsers,
@@ -949,32 +948,18 @@ def cmd_body_capability(args: argparse.Namespace) -> int:
 
     body_yaml = resolver.get_current_body_yaml()
     body_id = body_yaml.body_instance.get("id", "unknown")
-    cap_id = args.capability_id
-    caps = body_yaml.capabilities
-    enabled = set(caps.get("enabled", []))
-    disabled = set(caps.get("disabled", []))
-    degraded = set(caps.get("degraded", []))
-
-    log = MaintenanceLog(resolver.maintenance_log_path)
-    if args.cap_command == "disable":
-        enabled.discard(cap_id)
-        degraded.discard(cap_id)
-        disabled.add(cap_id)
-        action = "disable"
-    elif args.cap_command == "degrade":
-        enabled.discard(cap_id)
-        disabled.discard(cap_id)
-        degraded.add(cap_id)
-        action = "degrade"
-    elif args.cap_command == "enable":
-        disabled.discard(cap_id)
-        degraded.discard(cap_id)
-        enabled.add(cap_id)
-        action = "enable"
-    else:
+    action = args.cap_command
+    states = {"disable": "disabled", "degrade": "degraded", "enable": "enabled"}
+    if action not in states:
         print("[ROSClaw] capability: expected disable, degrade, or enable")
         return 1
-
+    try:
+        cap_id = args.capability_id
+        resolver.update_body_yaml({}, capability_changes={cap_id: states[action]})
+    except ValueError as exc:
+        print(f"[ROSClaw] Invalid capability update: {exc}")
+        return 1
+    log = MaintenanceLog(resolver.maintenance_log_path)
     reason = getattr(args, "reason", "")
     after_validation = getattr(args, "after_validation", None)
     if after_validation:
@@ -991,16 +976,7 @@ def cmd_body_capability(args: argparse.Namespace) -> int:
         reason=reason or action,
     )
 
-    resolver.update_body_yaml(
-        {
-            "capabilities": {
-                "enabled": sorted(enabled),
-                "disabled": sorted(disabled),
-                "degraded": sorted(degraded),
-            }
-        }
-    )
-    resolver.recompile_effective_body()
+    resolver.refresh_all_artifacts(reason=reason or action)
     print(f"Capability {cap_id} {action}d")
     print(f"Event: {event.event_id}")
     return 0
@@ -1240,63 +1216,44 @@ def cmd_body_update_state(args: argparse.Namespace) -> int:
     patch: dict[str, Any] = {}
     affects: list[str] = []
 
-    for expr in args.set:
-        try:
-            key, value = parse_set_expression(expr)
-        except ValueError as exc:
-            print(f"[ROSClaw] Invalid --set: {exc}")
-            return 1
-        ok, reason = validate_update_path(key)
-        if not ok:
-            print(f"[ROSClaw] Cannot update {key}: {reason}")
-            return 1
+    old_effective = resolver.get_effective_body()
+    old_hash = old_effective.effective_body_hash
+    changes = dict.fromkeys(args.disable_capability, "disabled")
+    if changes.keys() & set(args.enable_capability):
+        print("[ROSClaw] Conflicting capability updates")
+        return 1
+    changes.update(dict.fromkeys(args.enable_capability, "enabled"))
+    affects.extend(changes)
+    affects.extend(args.unset)
+
+    def put(key: str, value: Any) -> None:
+        key = edit_path(old_effective, key, value)
+        if any(p == key or p.startswith(key + ".") or key.startswith(p + ".") for p in patch):
+            raise ValueError(f"Conflicting field: {key}")
         patch[key] = value
         affects.append(key)
 
-    for cap in args.disable_capability:
-        patch["capabilities.disabled"] = patch.get("capabilities.disabled", []) + [
-            {"capability": cap, "reason": args.reason or "disabled via CLI", "source": args.source}
-        ]
-        affects.append(cap)
+    try:
+        for expr in args.set:
+            put(*parse_set_expression(expr))
+        for expr in args.component_status:
+            name, status = parse_set_expression(expr)
+            put(component_path(old_effective, name) + ".status", status)
+        if getattr(args, "from_provider_health", False):
+            from rosclaw.provider.body_binder import ProviderBodyBinder
 
-    for cap in args.enable_capability:
-        # Remove from disabled if present; simple approach
-        patch["capabilities.enabled"] = patch.get("capabilities.enabled", []) + [cap]
-        affects.append(cap)
-
-    for expr in args.component_status:
-        if "=" not in expr:
-            print(f"[ROSClaw] Invalid --component-status (expected id=status): {expr}")
-            return 1
-        comp_id, status = expr.split("=", 1)
-        # Try sensors first, then actuators
-        for category in ("sensors", "actuators"):
-            key = f"installed_components.{category}.{comp_id}.status"
-            ok, reason = validate_update_path(key)
-            if ok:
-                patch[key] = status
-                affects.append(comp_id)
-                break
-
-    if getattr(args, "from_provider_health", False):
-        from rosclaw.provider.body_binder import ProviderBodyBinder
-
-        effective_for_diagnosis = resolver.get_effective_body()
-        binder = ProviderBodyBinder.from_effective_body(effective_for_diagnosis)
-        diagnosis = binder.diagnose()
-        for name, iface in diagnosis.interfaces.items():
-            status = iface.get("status", "unknown")
-            if status in ("available", "unknown"):
-                continue
-            for category in ("sensors", "actuators"):
-                key = f"installed_components.{category}.{name}.status"
-                ok, reason = validate_update_path(key)
-                if ok:
-                    patch[key] = status
-                    affects.append(name)
-                    break
-        if args.source == "human":
-            args.source = "provider"
+            diagnosis = ProviderBodyBinder.from_effective_body(old_effective).diagnose()
+            for name, iface in diagnosis.interfaces.items():
+                if name not in old_effective.sensors and name not in old_effective.actuators:
+                    continue
+                status = iface["status"]
+                if status in ("degraded", "unavailable"):
+                    put(component_path(old_effective, name) + ".status", status)
+            if args.source == "human":
+                args.source = "provider"
+    except ValueError as exc:
+        print(f"[ROSClaw] Invalid body update: {exc}")
+        return 1
 
     if args.from_ros:
         source = args.source if args.source != "human" else "ros"
@@ -1315,29 +1272,31 @@ def cmd_body_update_state(args: argparse.Namespace) -> int:
             print("")
         args.source = source
 
-    if not patch:
+    if not patch and not changes and not args.unset:
         print("[ROSClaw] No updates specified.")
         return 1
 
-    # Load old effective body for diff
-    old_effective = resolver.get_effective_body()
-    old_hash = old_effective.effective_body_hash
-
+    details = {
+        **patch,
+        **{f"capabilities.{k}": v for k, v in changes.items()},
+        **dict.fromkeys(args.unset, "<unset>"),
+    }
     try:
-        resolver.update_body_yaml(patch, dry_run=args.dry_run)
+        resolver.update_body_yaml(
+            patch, dry_run=args.dry_run, capability_changes=changes, unset=tuple(args.unset)
+        )
     except ValueError as exc:
         print(f"[ROSClaw] Invalid body update: {exc}")
         return 1
 
     if args.dry_run:
         print("[ROSClaw] Dry run. Would apply patch:")
-        for key, value in patch.items():
+        for key, value in details.items():
             print(f"  {key}: {value}")
         return 0
 
     # Recompile
-    new_effective = resolver.recompile_effective_body()
-    new_hash = new_effective.effective_body_hash
+    new_effective = resolver.get_effective_body()
 
     # Diff
     differ = BodyDiffer()
@@ -1346,37 +1305,18 @@ def cmd_body_update_state(args: argparse.Namespace) -> int:
     # Maintenance log
     MaintenanceLog(resolver.maintenance_log_path).write_update_event(
         body_instance_id=new_effective.body_instance_id,
-        change_summary="; ".join(f"{k}={v}" for k, v in patch.items()),
+        change_summary="; ".join(f"{k}={v}" for k, v in details.items()),
         affects=affects,
         author=args.source,
         reason=args.reason,
     )
 
-    # Skill recheck
-    report = None
-    if diff.requires_skill_recheck and not args.no_skill_check:
-        affected_ids = set(diff.affected_ids)
-        effective, report = resolver.refresh_all_artifacts(
-            reason=args.reason, affected_only=affected_ids or None
-        )
-    else:
-        # Still render EMBODIMENT.md
-        body_yaml = resolver.get_current_body_yaml()
-        maintenance = resolver.get_maintenance_events()
-        report = resolver.get_skill_compatibility()
-        renderer = EmbodimentRenderer()
-        existing_md = (
-            resolver.embodiment_md_path.read_text(encoding="utf-8")
-            if resolver.embodiment_md_path.exists()
-            else None
-        )
-        if existing_md:
-            md = renderer.render_into_existing(
-                existing_md, new_effective, body_yaml, report, maintenance
-            )
-        else:
-            md = renderer.render(new_effective, body_yaml, report, maintenance)
-        resolver.embodiment_md_path.write_text(md, encoding="utf-8")
+    new_effective, report = resolver.refresh_all_artifacts(
+        reason=args.reason,
+        affected_only=set(diff.affected_ids) or None,
+        skip_skill_check=args.no_skill_check,
+    )
+    new_hash = new_effective.effective_body_hash
 
     # Snapshot
     _record_body_change_events(
@@ -1394,9 +1334,7 @@ def cmd_body_update_state(args: argparse.Namespace) -> int:
     print(
         f"Change category:  {', '.join(diff.affected_categories) if diff.affected_categories else 'none'}"
     )
-    print(
-        f"Skill compatibility recheck:  triggered: {'yes' if diff.requires_skill_recheck and not args.no_skill_check else 'no'}"
-    )
+    print(f"Skill compatibility recheck:  triggered: {'yes' if not args.no_skill_check else 'no'}")
     if report:
         print(f"  affected skills: {list(report.skills.keys())}")
     print("\nUpdated:")
@@ -1453,32 +1391,12 @@ def cmd_body_note(args: argparse.Namespace) -> int:
     )
     MaintenanceLog(resolver.maintenance_log_path).append(event)
 
-    if requires_recheck:
-        affected_ids = set(affects)
-        if args.type == "calibration":
-            affected_ids.add("calibration")
-        if args.type == "safety":
-            affected_ids.add("safety")
-        effective, report = resolver.refresh_all_artifacts(
-            reason=args.message, affected_only=affected_ids or None
-        )
-    else:
-        effective = resolver.recompile_effective_body()
-        report = resolver.get_skill_compatibility()
-        maintenance = resolver.get_maintenance_events()
-        renderer = EmbodimentRenderer()
-        existing_md = (
-            resolver.embodiment_md_path.read_text(encoding="utf-8")
-            if resolver.embodiment_md_path.exists()
-            else None
-        )
-        if existing_md:
-            md = renderer.render_into_existing(
-                existing_md, effective, body_yaml, report, maintenance
-            )
-        else:
-            md = renderer.render(effective, body_yaml, report, maintenance)
-        resolver.embodiment_md_path.write_text(md, encoding="utf-8")
+    affected_ids = set(affects)
+    if args.type in ("calibration", "safety"):
+        affected_ids.add(args.type)
+    effective, report = resolver.refresh_all_artifacts(
+        reason=args.message, affected_only=affected_ids or None
+    )
 
     _record_body_change_events(
         robot_id=effective.body_instance_id or body_yaml.body_instance.get("id", ""),
@@ -1492,7 +1410,7 @@ def cmd_body_note(args: argparse.Namespace) -> int:
     print(f"Type:  {args.type}")
     print(f"Severity:  {args.severity}")
     print(f"Affects:  - {chr(10).join(affects) if affects else 'none'}")
-    print(f"Skill recheck:  triggered: {'yes' if requires_recheck else 'no'}")
+    print("Skill recheck:  triggered: yes")
     print("\nUpdated:")
     print(f"  {resolver.maintenance_log_path}")
     print(f"  {resolver.skill_compatibility_path}")

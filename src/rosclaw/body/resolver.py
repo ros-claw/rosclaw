@@ -14,7 +14,7 @@ from rosclaw.body.compatibility import SkillCompatibilityChecker, SkillCompatibi
 from rosclaw.body.compiler import EffectiveBodyCompiler
 from rosclaw.body.diff import BodyDiffer
 from rosclaw.body.notes import MaintenanceLog
-from rosclaw.body.patch_validator import apply_nested_update
+from rosclaw.body.patch_validator import apply_nested_update, capability_patch
 from rosclaw.body.references import RosclawURI
 from rosclaw.body.registry import BodyRegistryError, BodyRegistryManager
 from rosclaw.body.renderer import EmbodimentRenderer
@@ -242,17 +242,21 @@ class BodyResolver:
         return self.get_effective_body().effective_body_hash
 
     def get_skill_compatibility(self) -> SkillCompatibilityReport:
-        if not self.skill_compatibility_path.exists():
+        effective = self.get_effective_body()
+        report = SkillCompatibilityStore(self.skill_compatibility_path).load()
+        if (
+            report.body_instance_id != effective.body_instance_id
+            or report.effective_body_hash != effective.effective_body_hash
+        ):
             return SkillCompatibilityReport(
-                body_instance_id=self.get_current_body_yaml().body_instance.get("id", ""),
-                effective_body_hash=self.get_effective_body_hash(),
+                body_instance_id=effective.body_instance_id,
+                effective_body_hash=effective.effective_body_hash,
             )
-        with open(self.skill_compatibility_path, encoding="utf-8") as f:
-            data = yaml.safe_load(f) or {}
-        return SkillCompatibilityReport.from_dict(data)
+        return report
 
     def has_sensor(self, sensor_id: str) -> bool:
-        return sensor_id in self.get_effective_body().sensors
+        sensor = self.get_sensor(sensor_id)
+        return bool(sensor and sensor.get("installed", True) is True)
 
     def get_sensor(self, sensor_id: str) -> dict[str, Any] | None:
         return self.get_effective_body().sensors.get(sensor_id)
@@ -316,6 +320,7 @@ class BodyResolver:
         reason: str = "",
         no_body_alias: bool = False,
         affected_only: set[str] | None = None,
+        skip_skill_check: bool = False,
     ) -> tuple[EffectiveBody, SkillCompatibilityReport]:
         """Recompile effective body, run skill checks, render EMBODIMENT.md."""
         effective = self.recompile_effective_body()
@@ -325,7 +330,9 @@ class BodyResolver:
 
         # Skill compatibility check
         checker = SkillCompatibilityChecker()
-        if skill_manifests:
+        if skip_skill_check:
+            manifests = []
+        elif skill_manifests:
             manifests = [SkillManifest.from_yaml(p) for p in skill_manifests]
         else:
             manifests = self._discover_skill_manifests()
@@ -382,19 +389,47 @@ class BodyResolver:
                     manifests.append(SkillManifest.from_yaml(path))
         return manifests
 
-    def update_body_yaml(self, patch: dict[str, Any], *, dry_run: bool = False) -> BodyYaml:
+    def update_body_yaml(
+        self,
+        patch: dict[str, Any],
+        *,
+        dry_run: bool = False,
+        capability_changes: dict[str, str] | None = None,
+        unset: tuple[str, ...] = (),
+    ) -> BodyYaml:
         """Compile proposed state before atomically replacing the instance record."""
         if dry_run:
-            return self._prepare_update(patch)
+            return self._prepare_update(patch, capability_changes or {}, unset)
         with self.registry_manager.publication():
-            new_body = self._prepare_update(patch)
+            new_body = self._prepare_update(patch, capability_changes or {}, unset)
             payload = yaml.safe_dump(new_body.to_dict(), sort_keys=False, allow_unicode=True)
             atomic_write_bytes(self.body_yaml_path, payload.encode())
             return new_body
 
-    def _prepare_update(self, patch: dict[str, Any]) -> BodyYaml:
+    def _prepare_update(
+        self,
+        patch: dict[str, Any],
+        capability_changes: dict[str, str],
+        unset: tuple[str, ...],
+    ) -> BodyYaml:
         body = self.get_current_body_yaml()
         data = body.to_dict()
+        if len(set(unset)) != len(unset):
+            raise ValueError("Duplicate unset field")
+        for key in unset:
+            section, _, field = key.partition(".")
+            if (
+                section != "runtime_state"
+                or field not in body.runtime_state
+                or any(k == key or k.startswith(key + ".") for k in patch)
+            ):
+                raise ValueError(f"Cannot unset {key}")
+            data["runtime_state"].pop(field)
+        if capability_changes:
+            model = self.get_current_eurdf_profile()
+            declared = {name for names in model.capability_hints.values() for name in names}
+            declared.update(body.capabilities.get("enabled", []))
+            data["capabilities"] = capability_patch(body.capabilities, capability_changes, declared)
         changes: dict[str, Any] = {}
         for key, value in patch.items():
             if key == "safety_overrides":
@@ -409,7 +444,10 @@ class BodyResolver:
         # Update timestamps
         data.setdefault("body_instance", {})["updated_at"] = _utc_now()
         new_body = BodyYaml.from_dict(data)
-        self._compile_effective_body(new_body)
+        proposed = self._compile_effective_body(new_body)
+        for name, state in capability_changes.items():
+            if state != "disabled" and name not in proposed.capabilities[state]:
+                raise ValueError(f"Effective restrictions prevent {state} for {name}")
         return new_body
 
     def create_snapshot(self, effective: EffectiveBody) -> Path:

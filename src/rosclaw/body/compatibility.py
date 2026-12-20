@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 from dataclasses import replace
 from pathlib import Path
 
@@ -14,6 +16,7 @@ from rosclaw.body.schema import (
     SkillCompatibilityResult,
     SkillManifest,
 )
+from rosclaw.utils.files import atomic_write_bytes
 
 
 class SkillCompatibilityChecker:
@@ -60,7 +63,9 @@ class SkillCompatibilityChecker:
             sensor = body.sensors.get(sensor_id) if sensor_id else None
             if not sensor or sensor.get("installed", True) is not True:
                 missing.append(f"sensor:{sensor_id}")
-            elif sensor.get("status", "available") != sensor_req.get("status", "available"):
+            elif sensor_req.get("type") and sensor.get("type") != sensor_req["type"]:
+                missing.append(f"sensor:{sensor_id}:type")
+            elif sensor.get("status", "unknown") != sensor_req.get("status", "available"):
                 missing.append(f"sensor:{sensor_id}:{sensor.get('status')}")
 
         # Actuators
@@ -69,7 +74,9 @@ class SkillCompatibilityChecker:
             actuator = body.actuators.get(group) if group else None
             if not actuator or actuator.get("installed", True) is not True:
                 missing.append(f"actuator_group:{group}")
-            elif actuator.get("status", "available") != actuator_req.get("status", "available"):
+            elif actuator_req.get("type") and actuator.get("type") != actuator_req["type"]:
+                missing.append(f"actuator_group:{group}:type")
+            elif actuator.get("status", "unknown") != actuator_req.get("status", "available"):
                 missing.append(f"actuator_group:{group}:{actuator.get('status')}")
 
         # Frames
@@ -116,20 +123,27 @@ class SkillCompatibilityChecker:
         skills: list[SkillManifest],
         body: EffectiveBody,
     ) -> SkillCompatibilityReport:
-        report = SkillCompatibilityReport(
-            body_instance_id=body.body_instance_id,
-            effective_body_hash=body.effective_body_hash,
-        )
-        for skill in skills:
-            result = self.check_one(skill, body)
-            report.skills[f"{skill.skill_id}@{skill.skill_version}"] = result
-        report.summary = {
-            "compatible": sum(1 for r in report.skills.values() if r.status == "compatible"),
-            "degraded": sum(1 for r in report.skills.values() if r.status == "degraded"),
-            "blocked": sum(1 for r in report.skills.values() if r.status == "blocked"),
-            "unknown": sum(1 for r in report.skills.values() if r.status == "unknown"),
-        }
-        return report
+        return self.check_incremental(None, skills, body, set())
+
+    @staticmethod
+    def _inputs(skill: SkillManifest, body: EffectiveBody) -> str:
+        """Bind cache reuse to the manifest and every input read by check_one."""
+        ids = skill.requirement_ids()
+        inputs = [
+            skill.to_dict(),
+            body.body_instance_id,
+            body.eurdf_uri,
+            body.identity,
+            {key: sorted(ids.intersection(values)) for key, values in body.capabilities.items()},
+            {key: body.sensors[key] for key in ids if key in body.sensors},
+            {key: body.actuators[key] for key in ids if key in body.actuators},
+            body.frames if "frames" in skill.requires else None,
+            body.source_trace.get("calibration_status")
+            if "calibration" in skill.requires
+            else None,
+            body.safety if "safety" in skill.requires else None,
+        ]
+        return hashlib.sha256(json.dumps(inputs, sort_keys=True, default=str).encode()).hexdigest()
 
     def check_incremental(
         self,
@@ -147,23 +161,30 @@ class SkillCompatibilityChecker:
             body_instance_id=body.body_instance_id,
             effective_body_hash=body.effective_body_hash,
         )
-        previous_map = previous.skills if previous else {}
+        previous_map = (
+            previous.skills
+            if previous and previous.body_instance_id == body.body_instance_id
+            else {}
+        )
         for skill in skills:
             key = f"{skill.skill_id}@{skill.skill_version}"
-            req_ids = skill.requirement_ids()
-            result: SkillCompatibilityResult | None
-            if req_ids & affected_ids:
+            inputs = self._inputs(skill, body)
+            cached = previous_map.get(key)
+            if (
+                cached is None
+                or skill.requirement_ids() & affected_ids
+                or cached.checked_against.get("input_sha256") != inputs
+            ):
                 result = self.check_one(skill, body)
+                result.checked_against["input_sha256"] = inputs
             else:
-                result = previous_map.get(key)
-                if result is None:
-                    result = self.check_one(skill, body)
-                else:
-                    result = replace(result)
-                    result.checked_against = {
+                result = replace(
+                    cached,
+                    checked_against={
+                        **cached.checked_against,
                         "body_hash": body.effective_body_hash,
-                        "eurdf_uri": body.eurdf_uri,
-                    }
+                    },
+                )
             report.skills[key] = result
         report.summary = {
             "compatible": sum(1 for r in report.skills.values() if r.status == "compatible"),
@@ -230,9 +251,8 @@ class SkillCompatibilityStore:
         return SkillCompatibilityReport.from_dict(data)
 
     def save(self, report: SkillCompatibilityReport) -> None:
-        self.store_path.parent.mkdir(parents=True, exist_ok=True)
-        with open(self.store_path, "w", encoding="utf-8") as f:
-            yaml.safe_dump(report.to_dict(), f, sort_keys=False, allow_unicode=True)
+        payload = yaml.safe_dump(report.to_dict(), sort_keys=False, allow_unicode=True)
+        atomic_write_bytes(self.store_path, payload.encode())
 
     def get(
         self, skill_id: str, skill_version: str, body_hash: str

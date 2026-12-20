@@ -211,7 +211,17 @@ class BodyYaml:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> BodyYaml:
-        return cls(**{k: v for k, v in data.items() if k in cls.__dataclass_fields__})
+        body = cls(**{k: v for k, v in data.items() if k in cls.__dataclass_fields__})
+        # Older update-state wrote objects instead of IDs for disabled capabilities.
+        if "disabled" in body.capabilities:
+            disabled = body.capabilities["disabled"]
+            if not isinstance(disabled, list):
+                raise ValueError("Invalid disabled capability list")
+            ids = [v.get("capability") if isinstance(v, dict) else v for v in disabled]
+            if any(not isinstance(v, str) or not v for v in ids):
+                raise ValueError("Missing disabled capability ID")
+            body.capabilities = {**body.capabilities, "disabled": ids}
+        return body
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
