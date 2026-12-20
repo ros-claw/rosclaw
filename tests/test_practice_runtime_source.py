@@ -116,3 +116,13 @@ def test_practice_default_camera_skill_when_none_provided(practice_home, monkeyp
     episode = json.loads((session_dir / "episode.json").read_text())
     assert episode["outcome"] == "SUCCESS"
     assert episode["event_count"] >= 4
+
+
+@pytest.mark.parametrize(("source", "reason"), [("dds", "SenseRuntime"), ("dsd", "Unknown source")])
+def test_unavailable_or_unknown_source_rejected_before_recording(
+    practice_home, capsys, source, reason
+):
+    args = _start_args(practice_home, sources=f"runtime,{source}")
+    assert cmd_practice_start(args) == 1
+    assert reason in capsys.readouterr().err
+    assert not Path(args.data_root).exists()

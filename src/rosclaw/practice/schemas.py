@@ -13,7 +13,7 @@ from datetime import UTC, datetime
 from time import time_ns
 from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field, FiniteFloat, model_validator
 
 from rosclaw.contracts.common import fact_time_key
 from rosclaw.contracts.perception import RecordedProposal, VisualEmbedding
@@ -131,25 +131,30 @@ class PracticeEventEnvelope(PracticeCaptureMetadata):
 # ---------------------------------------------------------------------------
 
 
-class JointStatePayload(BaseModel):
+class JointStatePayload(BaseModel, strict=True):
     joint_names: list[str]
-    position: list[float]
-    velocity: list[float] | None = None
-    effort: list[float] | None = None
-    temperature: list[float] | None = None
+    position: list[FiniteFloat | None]
+    velocity: list[FiniteFloat | None] | None = None
+    effort: list[FiniteFloat | None] | None = None
+    temperature: list[FiniteFloat | None] | None = None
     control_mode: list[str] | None = None
 
 
-class IMUPayload(BaseModel):
+class AngularVelocityPayload(BaseModel, strict=True):
+    angular_velocity_xyz: list[FiniteFloat] = Field(min_length=3, max_length=3)
+
+
+class IMUPayload(AngularVelocityPayload):
     orientation_xyzw: list[float] | None = None
-    angular_velocity_xyz: list[float]
-    linear_acceleration_xyz: list[float]
+    linear_acceleration_xyz: list[FiniteFloat] = Field(min_length=3, max_length=3)
     covariance: dict[str, list[float]] | None = None
 
 
-class FootContactPayload(BaseModel):
-    left_contact: bool
-    right_contact: bool
+class FootContactPayload(BaseModel, strict=True):
+    left_contact: bool | None = None
+    right_contact: bool | None = None
+    left_confidence: FiniteFloat | None = Field(default=None, ge=0, le=1)
+    right_confidence: FiniteFloat | None = Field(default=None, ge=0, le=1)
     left_force_n: float | None = None
     right_force_n: float | None = None
     contact_confidence: float | None = None

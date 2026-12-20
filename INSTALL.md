@@ -88,6 +88,16 @@ Install `.[recording]` to write MCAP recordings, or `.[practice-export]` for
 MCAP and Parquet exports. A core install can still export JSONL and LeRobot
 datasets, and reports unavailable optional formats in the export result.
 
+For a synthetic practice session, use `rosclaw practice start --robot demo --sources runtime,dds --mock --duration 2s`.
+The CLI has no attached DDS collector. For sensor recording in a Python
+process, provide `PracticeConfig(..., sources=SourceConfig(dds=True, agent=False),
+sense_runtime=runtime)` with a running DDS SenseRuntime for the same robot,
+a configured freshness limit and a collector that produces real observations.
+Alternatively register a DDS adapter before initializing the coordinator.
+The built-in DDS stub supplies no measurements. Only fresh cached samples
+are recorded, with separate sample and receive times. Recording confers
+no motion authorization. Check the session outcome and failure labels.
+
 First boot configures the local workspace. Your coding agent handles model
 login. For legacy data, use the 1.5 CLI in a separate virtual environment
 with `ROSCLAW_HOME` pointing to the old workspace. Run

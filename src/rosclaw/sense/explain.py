@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from rosclaw.contracts.observation import observation_kind as _observation_kind
 from rosclaw.sense.schemas import (
     BodyReadiness,
     BodyRiskSummary,
@@ -156,21 +157,3 @@ class SenseExplainer:
     def _max_joint_temp(self, state: BodyState) -> float | None:
         temps = [j.temperature_c for j in state.joints.values() if j.temperature_c is not None]
         return max(temps) if temps else None
-
-
-def _observation_kind(source: str) -> str:
-    if source in {
-        "unknown",
-        "unconfigured",
-        "file_replay:empty",
-        "sense:degraded",
-        "ros2:unconfigured",
-        "ros2:unavailable",
-    } or source.endswith(":stub"):
-        return "unavailable"
-    if source.startswith("mock:"):
-        return "synthetic"
-    if source.startswith("file_replay:"):
-        return "historical_replay"
-    # A source label alone cannot establish current, verified physical input.
-    return "unverified"

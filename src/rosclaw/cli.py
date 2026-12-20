@@ -2064,8 +2064,9 @@ def _parse_sources(value: str | None) -> SourceConfig:
     if not value or not value.strip():
         return sources
     for name in [p.strip() for p in value.split(",") if p.strip()]:
-        if hasattr(sources, name):
-            setattr(sources, name, True)
+        if name not in vars(sources):
+            raise ValueError(f"Unknown source {name!r}")
+        setattr(sources, name, True)
     return sources
 
 
@@ -2205,7 +2206,18 @@ def cmd_practice_start(args: argparse.Namespace) -> int:
         print(f"[rosclaw-practice] Invalid duration: {exc}", file=sys.stderr)
         return 1
 
-    sources = _parse_sources(args.sources)
+    try:
+        sources = _parse_sources(args.sources)
+    except ValueError as exc:
+        print(f"[rosclaw-practice] {exc}", file=sys.stderr)
+        return 1
+    if sources.dds and not args.mock:
+        print(
+            "[rosclaw-practice] DDS requires a configured SenseRuntime via PracticeConfig "
+            "or a registered DDS adapter. Use --mock only for synthetic recordings.",
+            file=sys.stderr,
+        )
+        return 1
 
     # If a skill is explicitly requested, force the evidence sources it needs.
     if skill_id:
@@ -8205,7 +8217,7 @@ def _main() -> int:
     practice_start_parser.add_argument(
         "--sources",
         default="agent,runtime",
-        help="Comma-separated source list (e.g. agent,runtime,dds)",
+        help="Comma-separated sources (e.g. runtime,camera). CLI dds requires --mock.",
     )
     practice_start_parser.add_argument("--mock", action="store_true", help="Use mock adapters")
     practice_start_parser.add_argument("--duration", default=None, help="Duration like 5s, 2m, 1h")

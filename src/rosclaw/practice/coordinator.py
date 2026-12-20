@@ -9,6 +9,7 @@ import threading
 import time
 from typing import Any
 
+from rosclaw.contracts.observation import observation_kind
 from rosclaw.core.event_bus import Event, EventBus
 from rosclaw.core.lifecycle import LifecycleMixin, LifecycleState
 from rosclaw.memory.seekdb_client import StructuredStore
@@ -69,6 +70,7 @@ class PracticeCoordinator(LifecycleMixin):
         self._poll_hz = 10.0
         self._event_count = 0
         self._source_event_count = 0
+        self._dds_observed = False
         self._failure_labels: list[str] = []
         self._lock = threading.RLock()
 
@@ -155,27 +157,25 @@ class PracticeCoordinator(LifecycleMixin):
                 )
             if sources.runtime:
                 self._adapters.append(MockRuntimeAdapter(self.config.robot_id))
-            if sources.dds:
-                self._adapters.append(
-                    SenseAdapter(
-                        self.config.robot_id,
-                        sense_runtime=getattr(self.config, "sense_runtime", None),
-                        scenario="normal",
-                    )
-                )
-            return
-
-        # Non-mock P0: only DDS via SenseRuntime if available
         if sources.dds:
+            existing = [a for a in self._adapters if a.source_name == "dds"]
+            if existing:
+                if len(existing) != 1 or self.config.sense_runtime is not None or self.config.mock:
+                    raise ValueError("Configure exactly one DDS source")
+                if isinstance(existing[0], SenseAdapter) and existing[0].mock:
+                    raise ValueError("Mock DDS requires explicit mock mode")
+                return
             self._adapters.append(
                 SenseAdapter(
                     self.config.robot_id,
-                    sense_runtime=getattr(self.config, "sense_runtime", None),
-                    scenario="normal",
+                    sense_runtime=self.config.sense_runtime,
+                    mock=self.config.mock,
                 )
             )
 
     def register_adapter(self, adapter: SourceAdapter) -> None:
+        if adapter.source_name == "dds" and (self._adapters_built or not self.config.sources.dds):
+            raise ValueError("Register the requested DDS adapter before initialize()")
         self._adapters.append(adapter)
 
     # ------------------------------------------------------------------
@@ -205,6 +205,7 @@ class PracticeCoordinator(LifecycleMixin):
     def _assemble_session(self) -> None:
         self._stop_session_finalized = False
         self._source_event_count = 0
+        self._dds_observed = False
         self._failure_labels = []
         practice_id = generate_practice_id()
         session_id = generate_session_id()
@@ -289,6 +290,8 @@ class PracticeCoordinator(LifecycleMixin):
             try:
                 adapter.start(self._session)
             except Exception as e:
+                if adapter.source_name == "dds":
+                    raise
                 logger.error("Failed to start adapter %s: %s", adapter.source_name, e)
 
         if self.config.sources.runtime:
@@ -344,7 +347,9 @@ class PracticeCoordinator(LifecycleMixin):
             try:
                 adapter.stop()
             except Exception as e:
-                logger.error("Failed to stop adapter %s: %s", adapter.source_name, e)
+                if adapter.source_name == "dds":
+                    self.record_failure(["dds_stop_failed"])
+                logger.error("Failed to stop adapter %s (%s)", adapter.source_name, type(e).__name__)
 
         duration_ms: float | None = None
         if self._session is not None:
@@ -373,10 +378,13 @@ class PracticeCoordinator(LifecycleMixin):
         requested_sources = self._sources_dict()
         requested_non_runtime = {k: v for k, v in requested_sources.items() if k != "runtime" and v}
 
+        if requested_sources["dds"] and not self._dds_observed:
+            self.record_failure(["dds_observations_missing"])
+
         if self._event_count == 0:
             outcome = "FAILED"
             reward = 0.0
-            failure_labels = ["zero_events"]
+            failure_labels = ["zero_events", *self._failure_labels]
         elif self._failure_labels:
             outcome = "FAILED"
             reward = 0.0
@@ -570,7 +578,7 @@ class PracticeCoordinator(LifecycleMixin):
         interval = 1.0 / self._poll_hz
         while not self._stop_event.is_set():
             self.tick()
-            time.sleep(interval)
+            self._stop_event.wait(interval)
 
     def tick(self) -> None:
         """Poll all adapters once and emit captured events."""
@@ -579,9 +587,32 @@ class PracticeCoordinator(LifecycleMixin):
         for adapter in self._adapters:
             try:
                 for event in adapter.poll():
+                    if adapter.source_name == "dds":
+                        if not self._valid_dds_event(event):
+                            self.record_failure(["dds_invalid_event"])
+                            continue
+                        self._dds_observed = True
                     self._emit(event)
             except Exception as e:
+                if adapter.source_name == "dds":
+                    self.record_failure(["dds_poll_failed"])
+                    continue
                 logger.error("Adapter %s poll failed: %s", adapter.source_name, e)
+
+    def _valid_dds_event(self, event: PracticeEventEnvelope) -> bool:
+        if (
+            self._session is None
+            or event.source != "dds"
+            or event.robot_id != self.config.robot_id
+            or event.practice_id != self._session.practice_id
+            or event.event_type == "dds.collect_error"
+            or not event.payload
+        ):
+            return False
+        source = event.quality.get("source", "dds")
+        kind = observation_kind(source) if isinstance(source, str) else "unavailable"
+        expected = "synthetic" if self.config.mock else "unverified"
+        return kind == expected and event.quality.get("observation_kind", kind) == expected
 
     def emit_event(self, event: PracticeEventEnvelope) -> None:
         """Public entry for external callers to inject events."""
@@ -617,7 +648,8 @@ class PracticeCoordinator(LifecycleMixin):
                 try:
                     self._writer.write(event.model_dump(mode="json"))
                 except Exception as e:
-                    logger.error("Failed to write event to JSONL: %s", e)
+                    self.record_failure(["recording_write_failed"])
+                    logger.error("Failed to write event to JSONL (%s)", type(e).__name__)
 
             # Local catalog
             try:
@@ -663,7 +695,8 @@ class PracticeCoordinator(LifecycleMixin):
                     )
                 )
             except Exception as e:
-                logger.error("Failed to publish runtime event: %s", e)
+                self.record_failure(["recording_publish_failed"])
+                logger.error("Failed to publish runtime event (%s)", type(e).__name__)
 
     # ------------------------------------------------------------------
     # Utilities

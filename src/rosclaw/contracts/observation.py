@@ -15,6 +15,25 @@ OBSERVER_SOURCES = {
 DIAGNOSTIC_SOURCES = tuple(OBSERVER_SOURCES.values())
 
 
+def observation_kind(source: str) -> str:
+    """Classify the observation label without asserting hardware provenance."""
+    if not source.strip() or source != source.strip() or source in {
+        "unknown",
+        "unconfigured",
+        "file_replay:empty",
+        "sense:degraded",
+        "ros2:unconfigured",
+        "ros2:unavailable",
+    } or source.endswith((":stub", ":unconfigured", ":unavailable", ":")):
+        return "unavailable"
+    if source == "mock" or source.startswith("mock:"):
+        return "synthetic"
+    if source == "file_replay" or source.startswith("file_replay:"):
+        return "historical_replay"
+    # A source label alone cannot establish current, verified physical input.
+    return "unverified"
+
+
 def replay_provenance(body: dict[str, Any], robot_id: object, *, replay: bool) -> bool:
     """Prevent a recorded frame being relabelled live or attributed to another body."""
     source = body.get("source")
