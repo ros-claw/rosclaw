@@ -59,24 +59,25 @@ from rosclaw.daemon.session_manager import (
 from rosclaw.daemon.watchdog import RuntimeWatchdog
 from rosclaw.daemon.worker_manager import WorkerError, WorkerManager
 from rosclaw.kernel import (
-    RECEIPT_SCHEMA_VERSION,
     ActionEnvelope,
     ActionState,
     AuthorizationContext,
-    EvidenceLevel,
     ExecutionMode,
     OrphanPolicy,
 )
 from rosclaw.kernel.action_gateway import PendingReceipt
 from rosclaw.kernel.contracts import (
-    TERMINAL_ACTION_STATES,
-    AcknowledgementStage,
     ExecutionReceipt,
     StateTransition,
     action_intent_hash,
     pack_action_blocker,
     utc_now,
     valid_goal_id,
+)
+from rosclaw.kernel.receipt import (
+    parse_record_time,
+    valid_publication_attempt,
+    validate_terminal_receipt,
 )
 from rosclaw.operator import (
     OperatorDecision,
@@ -3352,7 +3353,7 @@ class DaemonControlPlane:
                         uid=_persisted_int(raw_peer.get("uid"), "peer.uid"),
                         gid=_persisted_int(raw_peer.get("gid"), "peer.gid"),
                     )
-                    submitted_at = _parse_persisted_time(
+                    submitted_at = parse_record_time(
                         event.payload.get("submitted_at"),
                         "submitted_at",
                     )
@@ -3365,11 +3366,11 @@ class DaemonControlPlane:
                     else:
                         if not isinstance(raw_lease, dict):
                             raise ValueError("action_lease must be an object")
-                        last_renewed_at = _parse_persisted_time(
+                        last_renewed_at = parse_record_time(
                             raw_lease.get("last_renewed_at"),
                             "action_lease.last_renewed_at",
                         )
-                        lease_expires_at = _parse_persisted_time(
+                        lease_expires_at = parse_record_time(
                             raw_lease.get("expires_at"),
                             "action_lease.expires_at",
                         )
@@ -3401,25 +3402,17 @@ class DaemonControlPlane:
                 if job.state != "QUEUED":
                     raise LedgerIntegrityError("persisted action has an invalid start transition")
                 job.state = "RUNNING"
-                job.started_at = _parse_persisted_time(
+                job.started_at = parse_record_time(
                     event.payload.get("started_at"),
                     "started_at",
                 )
                 continue
             if event.event_type == "ACTION_PUBLISH_ADMISSION":
-                generation = event.payload.get("daemon_generation")
                 if (
                     job.state != "RUNNING"
                     or job.publication_reserved
                     or event.entity_id != job.action.action_id
-                    or job.action.execution_mode is not ExecutionMode.REAL
-                    or event.payload.get("capability_id") != job.action.capability_id
-                    or set(event.payload) != {"daemon_generation", "ros_goal_id", "capability_id"}
-                    or not valid_goal_id(event.payload.get("ros_goal_id"))
-                    or not isinstance(generation, str)
-                    or not generation.startswith("daemon_")
-                    or len(generation) != 39
-                    or any(c not in "0123456789abcdef" for c in generation[7:])
+                    or not valid_publication_attempt(job.action, event.payload)
                 ):
                     raise LedgerIntegrityError("persisted publication attempt is invalid")
                 job.publication_reserved = True
@@ -3441,7 +3434,7 @@ class DaemonControlPlane:
                     raise LedgerIntegrityError("persisted action terminal event is invalid")
                 _validate_terminal_receipt(job, receipt, str(scheduler_state))
                 job.state = str(scheduler_state)
-                job.finished_at = _parse_persisted_time(
+                job.finished_at = parse_record_time(
                     event.payload.get("finished_at"),
                     "finished_at",
                 )
@@ -3465,7 +3458,7 @@ class DaemonControlPlane:
                         event.payload.get("real_action_ids"),
                         "real_action_ids",
                     )
-                    _parse_persisted_time(event.payload.get("required_at"), "required_at")
+                    parse_record_time(event.payload.get("required_at"), "required_at")
                 except (TypeError, ValueError) as exc:
                     raise LedgerIntegrityError("persisted recovery requirement is invalid") from exc
                 if (
@@ -3501,7 +3494,7 @@ class DaemonControlPlane:
                         event.payload.get("real_action_ids"),
                         "real_action_ids",
                     )
-                    _parse_persisted_time(
+                    parse_record_time(
                         event.payload.get("acknowledged_at"),
                         "acknowledged_at",
                     )
@@ -3652,15 +3645,6 @@ def _iso(value: datetime | None) -> str | None:
     return value.isoformat().replace("+00:00", "Z") if value is not None else None
 
 
-def _parse_persisted_time(value: Any, field: str) -> datetime:
-    if not isinstance(value, str):
-        raise ValueError(f"persisted {field} must be an ISO timestamp")
-    parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
-    if parsed.tzinfo is None:
-        raise ValueError(f"persisted {field} must be timezone-aware")
-    return parsed.astimezone(UTC)
-
-
 def _persisted_int(value: Any, field: str) -> int:
     if isinstance(value, bool) or not isinstance(value, int) or value < 0:
         raise ValueError(f"persisted {field} must be a non-negative integer")
@@ -3691,92 +3675,10 @@ def _validate_terminal_receipt(
     receipt: dict[str, Any],
     scheduler_state: str,
 ) -> None:
-    action = job.action
-    expected = {
-        "schema_version": RECEIPT_SCHEMA_VERSION,
-        "action_id": action.action_id,
-        "mode": action.execution_mode.value,
-        "execution_mode": action.execution_mode.value,
-        "body_id": action.body_id,
-        "body_snapshot_hash": action.body_snapshot_hash,
-        "capability_id": action.capability_id,
-    }
-    if any(receipt.get(field) != value for field, value in expected.items()):
-        raise LedgerIntegrityError("persisted receipt does not match its immutable action")
     try:
-        raw_final_state = receipt.get("final_state")
-        raw_evidence_level = receipt.get("evidence_level")
-        if not isinstance(raw_final_state, str) or not isinstance(raw_evidence_level, str):
-            raise ValueError("receipt enum fields must be strings")
-        final_state = ActionState(raw_final_state)
-        evidence_level = EvidenceLevel(raw_evidence_level)
-        AcknowledgementStage(receipt.get("acknowledgement_stage", ""))
-        started_at = _parse_persisted_time(receipt.get("started_at"), "receipt.started_at")
-        finished_at = _parse_persisted_time(receipt.get("finished_at"), "receipt.finished_at")
-    except (TypeError, ValueError) as exc:
-        raise LedgerIntegrityError("persisted receipt has invalid typed fields") from exc
-    if final_state not in TERMINAL_ACTION_STATES:
-        raise LedgerIntegrityError("persisted receipt is not terminal")
-    if scheduler_state == "CANCELLED" and final_state is not ActionState.CANCELLED:
-        raise LedgerIntegrityError("persisted cancellation receipt is inconsistent")
-    if finished_at < started_at:
-        raise LedgerIntegrityError("persisted receipt timestamps are inconsistent")
-    if (
-        not isinstance(receipt.get("trace_id"), str)
-        or not receipt["trace_id"].strip()
-        or (action.parent_trace_id and action.parent_trace_id != receipt["trace_id"])
-        or not isinstance(receipt.get("dispatch_result"), dict)
-        or any(
-            not isinstance(receipt.get(key), list)
-            or not all(isinstance(item, dict) for item in receipt[key])
-            for key in ("observations", "transitions", "errors")
-        )
-        or (
-            receipt.get("verification_result") is not None
-            and not isinstance(receipt["verification_result"], dict)
-        )
-    ):
-        raise LedgerIntegrityError("persisted receipt evidence fields are invalid")
-
-    dispatch = receipt["dispatch_result"]
-    accepted = dispatch.get("accepted")
-    if accepted is not None and not isinstance(accepted, bool):
-        raise LedgerIntegrityError("receipt dispatch acceptance is invalid")
-    if (
-        job.publication_attempt is not None
-        and accepted is True
-        and final_state in {ActionState.COMPLETED, ActionState.CANCELLED}
-        and dispatch.get("ros_goal_id") != job.publication_attempt["ros_goal_id"]
-    ):
-        raise LedgerIntegrityError("terminal receipt does not match the admitted goal")
-    if final_state is ActionState.COMPLETED:
-        try:
-            ExecutionReceipt.check_completion(
-                action,
-                evidence_level,
-                receipt["dispatch_result"],
-                receipt.get("verification_result"),
-            )
-        except ValueError as exc:
-            raise LedgerIntegrityError(str(exc)) from exc
-    canonical = ExecutionReceipt(
-        action_id=action.action_id,
-        trace_id=receipt.get("trace_id", ""),
-        mode=action.execution_mode,
-        body_id=action.body_id,
-        body_snapshot_hash=action.body_snapshot_hash,
-        capability_id=action.capability_id,
-        final_state=final_state,
-        evidence_level=evidence_level,
-    )
-    if (
-        receipt.get("verified") is not canonical.verified
-        or receipt.get("trust_level") != canonical.trust_level
-        or receipt.get("usable_for_real_execution") is not canonical.usable_for_real_execution
-        or receipt.get("valid_for_promotion") is not canonical.valid_for_promotion
-        or receipt.get("evidence_domain") != canonical.evidence_domain
-    ):
-        raise LedgerIntegrityError("persisted receipt trust fields are inconsistent")
+        validate_terminal_receipt(job.action, receipt, scheduler_state, job.publication_attempt)
+    except (ValueError, TypeError, OverflowError, KeyError) as exc:
+        raise LedgerIntegrityError(str(exc)) from exc
 
 
 __all__ = ["ControlPlaneError", "DaemonControlPlane", "SupervisionState"]

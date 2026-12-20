@@ -53,16 +53,32 @@ rosclaw app add camera.capture_rgbd \
 rosclaw app validate my-inspection/app.yaml --json
 ```
 
-An App may depend only on named Capabilities. Schema validation rejects
-southbound details such as `/dev/ttyUSB0`, register numbers, `/cmd_vel`, and
-system device paths. Runtime execution creates one UID-bound Agent Session,
-submits each step as an `ActionEnvelope`, renews its bounded lease while
-waiting, evaluates declared verification conditions, and closes the Session.
+An App may depend only on named Capabilities. Validation rejects driver
+details such as `/dev/ttyUSB0`, register numbers, `/cmd_vel`, and system
+paths in both declared and resolved arguments. Execution submits each step
+as an `ActionEnvelope`, renews its bounded lease while waiting and closes
+the dedicated session on exit.
+
+Use `${input.name}` for an external parameter or
+`${frame.observations.0.artifacts.color}` for data saved by an earlier
+step. A standalone reference preserves the JSON type. A reference inside
+a longer string renders as text. Reference names and all external
+parameters are checked before session creation. Only public receipt data
+flows to subsequent steps.
+
+Each `verification.require` expression starts with a `save_as` name and a
+field path. The runner checks the rules for that name as soon as the
+step finishes. For example, a failed `frame.observations.0.artifacts.depth.exists`
+prevents the assessment step. An absent, null or empty field fails
+`.exists`. Equality uses typed JSON scalars, so `== true` rejects both
+`1` and `"true"`. Bare enum names such as `COMPLETED` and the earlier
+boolean spellings `True` and `False` also work.
 
 ## Bundled Apps
 
 | App | Capabilities | Current boundary |
 |---|---|---|
+| `ros-claw/public-coverage-slice` | `coverage.execute_slice` | A FIXTURE result can verify a finite observed slice. It remains synthetic and cannot establish real coverage. |
 | `ros-claw/realsense-inspect` | `camera.capture_rgbd`, `vlm.risk_assessment` | Manifest/runtime component-tested; no independently verified camera run. |
 | `ros-claw/rh56-rps` | `rh56.single_step` | Manifest/runtime component-tested; production RH56 daemon Worker/Robot Integration migration and Agent hardware acceptance remain pending. |
 
@@ -72,7 +88,17 @@ bundled App; arbitrary path-like registry identifiers fail closed.
 
 ## Evidence Semantics
 
-App success means its declared steps returned terminal receipts and its local
-verification expressions passed. It does not upgrade canonical support status.
+The runner matches each ticket to the original action, body, mode, intent
+and execution budget. It checks terminal receipts against the same rules
+used for ledger recovery. A degraded FIXTURE needs a positive verification
+result. Other modes require completion with the requested evidence and no
+errors. A successful App also passed its local checks. The App report
+cannot authorize another action or upgrade canonical support status.
+
+If the report says `OUTCOME_UNKNOWN`, use the last ID in `action_ids` with
+`rosclaw daemon action-status <ACTION_ID> --json` and
+`rosclaw daemon receipt <ACTION_ID> --json`. Resolve the physical outcome
+before attempting any further work. The runner never replays the step.
+
 Hardware and Agent claims still require the independent evidence defined in
 `src/rosclaw/product/status.yaml`.

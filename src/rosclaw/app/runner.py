@@ -3,14 +3,16 @@
 from __future__ import annotations
 
 import contextlib
-import json
-import re
 import uuid
+from copy import deepcopy
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any, Protocol
 
-from rosclaw.app.schema import AppManifest
+from rosclaw.app.expressions import resolve, verify_rule
+from rosclaw.app.schema import AppManifest, WorkflowStep
+from rosclaw.daemon.client import DaemonClientError, check_action_ticket
+from rosclaw.interaction.results import public_action_result
 from rosclaw.kernel import (
     ActionEnvelope,
     AuthorizationContext,
@@ -18,9 +20,10 @@ from rosclaw.kernel import (
     ExecutionMode,
     VerificationPolicy,
 )
+from rosclaw.kernel.receipt import validate_terminal_receipt
+from rosclaw.utils.files import check_json_fields
 
 APP_RUN_SCHEMA_VERSION = "rosclaw.app.run.v1"
-_TEMPLATE_RE = re.compile(r"\$\{([a-z][a-z0-9_.]*)\}")
 
 
 class AppClient(Protocol):
@@ -45,6 +48,7 @@ class AppRunResult:
     status: str
     session_id: str
     execution_mode: ExecutionMode
+    action_ids: list[str] = field(default_factory=list)
     receipts: list[dict[str, Any]] = field(default_factory=list)
     verification: list[dict[str, Any]] = field(default_factory=list)
     error: dict[str, str] | None = None
@@ -55,12 +59,20 @@ class AppRunResult:
             "schema_version": self.schema_version,
             "app": self.app,
             "status": self.status,
-            "session_id": self.session_id,
+            "action_ids": list(self.action_ids),
+            "usable_for_real_execution": False,
             "execution_mode": self.execution_mode.value,
-            "trust_level": _run_trust(self.execution_mode, self.receipts),
-            "receipts": self.receipts,
+            "trust_level": _run_trust(self.execution_mode, self.receipts, self.status),
+            "receipts": public_action_result(self.receipts),
             "verification": self.verification,
-            "error": self.error,
+            "error": (
+                {
+                    "code": "APP_RUN_FAILED",
+                    "message": "Check App parameters and daemon availability",
+                }
+                if self.error and self.error["code"] == "APP_RUN_FAILED"
+                else self.error
+            ),
         }
 
 
@@ -89,7 +101,22 @@ class AppRunner:
             session_id=session_id,
             execution_mode=mode,
         )
-        context: dict[str, Any] = {"input": dict(inputs or {})}
+        try:
+            # Both the caller and a subsequent action may hold mutable objects.
+            manifest = AppManifest.model_validate(deepcopy(manifest.model_dump(by_alias=True)))
+            parameters = deepcopy(inputs) if inputs is not None else {}
+            if not isinstance(parameters, dict):
+                raise ValueError("Expected an object")
+            check_json_fields(parameters)
+            manifest.check_inputs(parameters)
+        except (TypeError, ValueError, RecursionError):
+            result.status = "failed"
+            result.error = {
+                "code": "APP_INPUT_INVALID",
+                "message": "Check App workflow and input references",
+            }
+            return result
+        context: dict[str, Any] = {"input": parameters}
         permits = permits or {}
         max_timeout = max(step.timeout_sec for step in manifest.workflow)
         try:
@@ -105,7 +132,9 @@ class AppRunner:
                 ttl_ms=min(3_600_000, max(10_000, int(max_timeout * 1000) + 1_000)),
             )
             for index, step in enumerate(manifest.workflow):
-                arguments = _resolve_templates(step.input, context)
+                arguments = WorkflowStep.model_validate(
+                    {"call": step.call, "input": resolve(step.input, context)}
+                ).input
                 permit_id = permits.get(step.call)
                 authorization = AuthorizationContext(
                     principal_id=principal_id,
@@ -138,34 +167,54 @@ class AppRunner:
                         timeout_sec=step.timeout_sec,
                     ),
                 )
-                ticket = self.client.request_action(action)
-                status = self.client.wait_for_action(
-                    str(ticket["action_id"]),
-                    timeout_sec=step.timeout_sec + 1.0,
-                )
-                receipt = status.get("receipt")
-                if not isinstance(receipt, dict):
-                    raise RuntimeError(f"App step {index} returned no ExecutionReceipt")
+                result.action_ids.append(action.action_id)
+                try:
+                    status = self.client.request_action(action.detached())
+                    check_action_ticket(status, action, admission=True)
+                    if not status["action_created_by_request"]:
+                        raise ValueError("Unowned admission")
+                    if status["state"] in {"QUEUED", "RUNNING"}:
+                        status = self.client.wait_for_action(
+                            action.action_id, timeout_sec=step.timeout_sec + 1.0
+                        )
+                        check_action_ticket(status, action)
+                    receipt = deepcopy(status["receipt"])
+                    if not isinstance(receipt, dict):
+                        raise ValueError("Missing terminal receipt")
+                    validate_terminal_receipt(
+                        action, receipt, status["state"], status.get("publication_attempt")
+                    )
+                except (DaemonClientError, OSError, ValueError, KeyError, TypeError, OverflowError):
+                    result.status = "failed"
+                    result.error = {
+                        "code": "OUTCOME_UNKNOWN",
+                        "message": "Check the original action ID before continuing. No step was retried.",
+                    }
+                    return result
                 result.receipts.append(receipt)
-                if step.save_as:
-                    context[step.save_as] = receipt
-                if receipt.get("final_state") not in {"COMPLETED", "DEGRADED"}:
+                if receipt["errors"] or not _completed(mode, receipt):
                     result.status = "failed"
                     result.error = {
                         "code": "APP_STEP_FAILED",
                         "message": f"Capability {step.call!r} did not complete",
                     }
                     return result
-            result.verification = [
-                _verify_rule(rule, context) for rule in manifest.verification.require
-            ]
-            failed = [item for item in result.verification if item["passed"] is not True]
-            result.status = "failed" if failed else "success"
-            if failed:
-                result.error = {
-                    "code": "APP_VERIFICATION_FAILED",
-                    "message": f"{len(failed)} App verification rule(s) failed",
-                }
+                if step.save_as:
+                    context[step.save_as] = public_action_result(receipt)
+                    checks = [
+                        verify_rule(rule, context)
+                        for rule in manifest.verification.require
+                        if rule.startswith(step.save_as + ".")
+                    ]
+                    result.verification.extend(checks)
+                    if any(not check["passed"] for check in checks):
+                        result.status = "failed"
+                        result.error = {
+                            "code": "APP_VERIFICATION_FAILED",
+                            "message": f"Receipt checks failed at step {index + 1} ({step.call})",
+                        }
+                        return result
+            result.status = "success"
             return result
         except Exception as exc:  # noqa: BLE001 - daemon failures become App result
             result.status = "failed"
@@ -179,62 +228,31 @@ class AppRunner:
                 self.client.close_session(session_id, reason="app_run_finished")
 
 
-def _resolve_templates(value: Any, context: dict[str, Any]) -> Any:
-    if isinstance(value, dict):
-        return {key: _resolve_templates(child, context) for key, child in value.items()}
-    if isinstance(value, list):
-        return [_resolve_templates(child, context) for child in value]
-    if not isinstance(value, str):
-        return value
-    exact = _TEMPLATE_RE.fullmatch(value)
-    if exact:
-        return _resolve_path(exact.group(1), context)
-
-    def replace(match: re.Match[str]) -> str:
-        resolved = _resolve_path(match.group(1), context)
-        if isinstance(resolved, (dict, list)):
-            return json.dumps(resolved, sort_keys=True, ensure_ascii=False)
-        return str(resolved)
-
-    return _TEMPLATE_RE.sub(replace, value)
+def _completed(mode: ExecutionMode, receipt: dict[str, Any]) -> bool:
+    if mode is ExecutionMode.FIXTURE:
+        # A fixture can verify its declared slice while remaining degraded.
+        verification = receipt.get("verification_result")
+        return (
+            receipt["final_state"] == "DEGRADED"
+            and isinstance(verification, dict)
+            and verification.get("passed") is True
+            and verification.get("success", True) is True
+        )
+    return receipt["final_state"] == "COMPLETED"
 
 
-def _resolve_path(path: str, context: dict[str, Any]) -> Any:
-    current: Any = context
-    for component in path.split("."):
-        if isinstance(current, dict) and component in current:
-            current = current[component]
-        elif isinstance(current, list) and component.isdigit() and int(component) < len(current):
-            current = current[int(component)]
-        else:
-            raise KeyError(f"App context path does not exist: {path}")
-    return current
-
-
-def _verify_rule(rule: str, context: dict[str, Any]) -> dict[str, Any]:
-    if rule.endswith(".exists"):
-        path = rule.removesuffix(".exists")
-        try:
-            value = _resolve_path(path, context)
-            passed = value is not None and value != "" and value != [] and value != {}
-        except KeyError:
-            passed = False
-        return {"rule": rule, "passed": passed}
-    if "==" in rule:
-        path, expected = (part.strip() for part in rule.split("==", 1))
-        try:
-            actual = _resolve_path(path, context)
-        except KeyError:
-            actual = None
-        return {"rule": rule, "passed": str(actual) == expected, "actual": actual}
-    return {"rule": rule, "passed": False, "error": "unsupported verification rule"}
-
-
-def _run_trust(mode: ExecutionMode, receipts: list[dict[str, Any]]) -> str:
+def _run_trust(mode: ExecutionMode, receipts: list[dict[str, Any]], status: str) -> str:
     if not receipts:
         return "UNAVAILABLE"
-    levels = {str(receipt.get("trust_level", "UNAVAILABLE")) for receipt in receipts}
-    if mode is ExecutionMode.REAL and levels == {"VERIFIED"}:
+    if (
+        mode is ExecutionMode.REAL
+        and status == "success"
+        and all(
+            receipt.get("trust_level") == "VERIFIED"
+            and receipt.get("usable_for_real_execution") is True
+            for receipt in receipts
+        )
+    ):
         return "VERIFIED"
     if mode is ExecutionMode.SIMULATION:
         return "SIMULATED"

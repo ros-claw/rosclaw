@@ -10,6 +10,7 @@ import yaml
 from packaging.version import InvalidVersion, Version
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from rosclaw.app.expressions import parse_rule, resolve
 from rosclaw.utils.files import check_json_fields, read_regular_file
 from rosclaw.utils.yaml import load_unique_yaml
 
@@ -127,7 +128,23 @@ class AppManifest(_StrictModel):
         names = [step.save_as for step in self.workflow if step.save_as is not None]
         if len(names) != len(set(names)):
             raise ValueError("App workflow save_as identifiers must be unique")
+        if any(
+            parse_rule(rule)[0].partition(".")[0] not in names for rule in self.verification.require
+        ):
+            raise ValueError("App verification requires a saved receipt")
+        self.check_inputs()
         return self
+
+    def check_inputs(self, inputs: dict[str, Any] | None = None) -> None:
+        context = {} if inputs is None else {"input": inputs}
+        known = {"input"}
+        for step in self.workflow:
+            bound = resolve(step.input, context, available=known)
+            if inputs is not None:
+                check_json_fields(bound)
+                _reject_southbound_details(bound)
+            if step.save_as:
+                known.add(step.save_as)
 
     @classmethod
     def from_path(cls, path: str | Path) -> AppManifest:

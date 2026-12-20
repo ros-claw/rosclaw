@@ -185,6 +185,36 @@ def _check_ticket(ticket: dict[str, Any], action_id: str) -> None:
         raise DaemonRequestError("INVALID_RESPONSE", "Inconsistent action status or receipt")
 
 
+def check_action_ticket(
+    ticket: dict[str, Any], action: ActionEnvelope, *, admission: bool = False
+) -> None:
+    """Bind the scheduler response to the immutable request, including its budget."""
+    if not isinstance(ticket, dict):
+        raise DaemonRequestError("INVALID_RESPONSE", "Missing action ticket")
+    _check_ticket(ticket, action.action_id)
+    lease = ticket.get("action_lease")
+    if (
+        ticket.get("session_id") != action.session_id
+        or ticket.get("body_id") != action.body_id
+        or ticket.get("capability_id") != action.capability_id
+        or ticket.get("execution_mode") != action.execution_mode.value
+        or ticket.get("action_intent_hash") != action_intent_hash(action)
+        or ticket.get("required_evidence") != action.verification_policy.required_evidence.value
+        or ticket.get("deadline_at") != action.physical_intent()["deadline_at"]
+        or ticket.get("orphan_policy") != action.orphan_policy.value
+        or ticket.get("scheduler_state") != ticket.get("state")
+        or "final_state" not in ticket
+        and ticket.get("receipt") is not None
+        or (admission and not isinstance(ticket.get("action_created_by_request"), bool))
+        or not isinstance(lease, dict)
+        or type(lease.get("ttl_ms")) is not int
+        or lease["ttl_ms"] != action.lease_ttl_ms
+        or type(lease.get("renew_interval_ms")) is not int
+        or lease["renew_interval_ms"] != action.renew_interval_ms
+    ):
+        raise DaemonRequestError("INVALID_RESPONSE", "Action ticket does not match request")
+
+
 def get_daemon_socket_path(path: str | Path | None = None) -> Path:
     """Resolve an explicit, environment, or workspace daemon socket path."""
 
@@ -429,7 +459,6 @@ class DaemonClient:
                 else ActionEnvelope.from_dict(action)
             )
             payload = frozen.to_dict()
-            intent = action_intent_hash(frozen)
         except (
             TypeError,
             ValueError,
@@ -444,25 +473,7 @@ class DaemonClient:
 
         def checked(method: str) -> dict[str, Any]:
             ticket = self.call(method, params)
-            _check_ticket(ticket, frozen.action_id)
-            lease = ticket.get("action_lease")
-            if (
-                ticket.get("session_id") != frozen.session_id
-                or ticket.get("body_id") != frozen.body_id
-                or ticket.get("capability_id") != frozen.capability_id
-                or ticket.get("execution_mode") != frozen.execution_mode.value
-                or ticket.get("action_intent_hash") != intent
-                or ticket.get("required_evidence")
-                != frozen.verification_policy.required_evidence.value
-                or ticket.get("deadline_at") != payload["deadline_at"]
-                or ticket.get("orphan_policy") != frozen.orphan_policy.value
-                or ticket.get("scheduler_state") != ticket.get("state")
-                or not isinstance(ticket.get("action_created_by_request"), bool)
-                or not isinstance(lease, dict)
-                or lease.get("ttl_ms") != frozen.lease_ttl_ms
-                or lease.get("renew_interval_ms") != frozen.renew_interval_ms
-            ):
-                raise DaemonRequestError("INVALID_RESPONSE", "Action ticket does not match request")
+            check_action_ticket(ticket, frozen, admission=True)
             return ticket
 
         try:
@@ -917,6 +928,7 @@ class DaemonClient:
 __all__ = [
     "STOP_WARNING",
     "check_stop",
+    "check_action_ticket",
     "request_stop",
     "stop_failure",
     "DEFAULT_DAEMON_TIMEOUT_SEC",

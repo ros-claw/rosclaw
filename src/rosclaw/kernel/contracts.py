@@ -570,7 +570,9 @@ class ExecutionReceipt:
             dispatch.get("accepted") is not True
         ):
             raise ValueError("Completion requires an accepted dispatch")
-        if verification and "success" in verification and verification["success"] is not True:
+        if verification and any(
+            key in verification and verification[key] is not True for key in ("success", "passed")
+        ):
             raise ValueError("Completion contradicts the verification result")
 
     def to_dict(self) -> dict[str, Any]:

@@ -12,7 +12,9 @@ from rosclaw.app.cli import dispatch_app_argv
 from rosclaw.app.runner import AppRunner
 from rosclaw.app.schema import AppManifest
 from rosclaw.app.store import AppStore
-from rosclaw.kernel import ActionEnvelope, ExecutionMode
+from rosclaw.kernel import ActionEnvelope, ActionState, EvidenceLevel, ExecutionMode
+from rosclaw.kernel.contracts import ExecutionReceipt
+from tests.app.tickets import action_ticket
 
 
 def test_bundled_apps_are_valid_and_only_call_declared_capabilities() -> None:
@@ -84,16 +86,20 @@ class _FakeDaemonClient:
 
     def request_action(self, action: ActionEnvelope) -> dict[str, Any]:
         self.actions.append(action)
-        return {"action_id": action.action_id}
+        return {**action_ticket(action), "action_created_by_request": True}
 
     def wait_for_action(self, action_id: str, *, timeout_sec: float) -> dict[str, Any]:
         action = next(item for item in self.actions if item.action_id == action_id)
-        receipt: dict[str, Any] = {
-            "action_id": action_id,
-            "final_state": "COMPLETED",
-            "trust_level": "UNVERIFIED",
-            "observations": [],
-        }
+        receipt = ExecutionReceipt(
+            action_id=action_id,
+            trace_id="camera-trace",
+            mode=action.execution_mode,
+            body_id=action.body_id,
+            body_snapshot_hash=action.body_snapshot_hash,
+            capability_id=action.capability_id,
+            final_state=ActionState.COMPLETED,
+            evidence_level=EvidenceLevel.REQUESTED,
+        ).to_dict()
         if action.capability_id == "camera.capture_rgbd":
             receipt["observations"] = [
                 {
@@ -103,7 +109,11 @@ class _FakeDaemonClient:
                     }
                 }
             ]
-        return {"state": "FINISHED", "receipt": receipt}
+        return {
+            **action_ticket(action, "FINISHED"),
+            "final_state": receipt["final_state"],
+            "receipt": receipt,
+        }
 
     def close_session(self, session_id: str, *, reason: str) -> dict[str, Any]:
         self.closed.append(session_id)
