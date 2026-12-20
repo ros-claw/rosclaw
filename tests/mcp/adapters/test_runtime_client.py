@@ -35,6 +35,7 @@ class _FakeSense:
 @pytest.fixture
 async def client_with_runtime():
     daemon = MagicMock()
+    daemon.expected_daemon_uid = None
     daemon.emergency_stop.return_value = {
         "request_id": "stop-fake",
         "reason": "integration test",

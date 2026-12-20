@@ -454,3 +454,33 @@ def test_foreground_keeps_lease_until_terminal_without_another_prompt(review_fix
         assert status["state"] == "FINISHED"
         assert status["action_id"] == action.action_id
     check_closed(review_fixture)
+
+
+def test_lost_timeout_cancellation_is_queried_once(review_fixture, monkeypatch):
+    from rosclaw.interaction import guarded
+
+    client, control, _, action, _ = review_fixture
+    methods = []
+    send = client.call
+
+    def lost(method, *args, **kw):
+        methods.append(method)
+        result = send(method, *args, **kw)
+        if method in {"operator.proposal.cancel", "operator.proposal.status"}:
+            raise DaemonResponseLostError("TRUNCATED_FRAME", "fixture")
+        return result
+
+    monkeypatch.setattr(client, "call", lost)
+
+    def late(*args):
+        original = guarded.monotonic
+        monkeypatch.setattr(guarded, "monotonic", lambda: original() + 120)
+
+    with pytest.raises(DaemonRequestError) as error:
+        request(review_fixture, late)
+    assert error.value.code == "OPERATOR_DECISION_UNKNOWN"
+    assert methods.count("operator.proposal.cancel") == 1
+    assert methods.count("operator.proposal.status") == 2
+    assert error.value.details["action_id"] == action.action_id
+    assert not control.ledger.events(event_type="ACTION_SUBMITTED")
+    check_closed(review_fixture)

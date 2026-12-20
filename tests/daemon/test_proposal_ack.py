@@ -213,7 +213,7 @@ def test_response_must_match_the_approval_window_and_state(waiting, monkeypatch,
 
 
 @pytest.mark.asyncio
-async def test_mcp_deferred_approval_exposes_only_safe_lookup_keys_after_lost_responses(
+async def test_compat_deferred_approval_exposes_only_safe_lookup_keys_after_lost_responses(
     waiting, monkeypatch, tmp_path, caplog
 ):
     from rosclaw.interaction.results import unknown_outcome
@@ -226,7 +226,7 @@ async def test_mcp_deferred_approval_exposes_only_safe_lookup_keys_after_lost_re
         robot_id="test",
         runtime_profile={},
         daemon_client=client,
-        tool_profile="harness",
+        tool_profile="compat",
     )
     prepared = facade.prepare_operator_action(
         capability_id="fixture.run", body_id="test", arguments={}, body_snapshot_hash="a" * 64

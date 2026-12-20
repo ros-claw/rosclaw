@@ -1,4 +1,4 @@
-"""Synchronous, independently reviewed requests through the daemon's action queue."""
+"""Generation-bound operator review shared by foreground and MCP clients."""
 
 from __future__ import annotations
 
@@ -214,7 +214,14 @@ def _await_review(
         state = review.check(client, action, proposal)
         if state in _PENDING:
             if notify is not None:
-                notify(action.action_id, rid)
+                try:
+                    notify(action.action_id, rid)
+                except BaseException:
+                    # Local interruption before waiting. Never repeat a withdrawal
+                    # after an ambiguous reply or a signed decision.
+                    with suppress(DaemonClientError, OSError):
+                        client.cancel_operator_proposal(rid)
+                    raise
                 notify = None
             remaining = until - monotonic()
             if remaining <= 0:
@@ -259,7 +266,6 @@ def request_guarded_action(
         REVIEW_SECONDS, (action.deadline_at - datetime.now(UTC)).total_seconds()
     )
     owned = False
-    waiting = False
     tracked = False
     state = ""
     try:
@@ -273,11 +279,9 @@ def request_guarded_action(
         if response["session_created_by_request"] is not True:
             raise ValueError("Another invocation owns this review")
         owned = True
-        waiting = True
         state = _await_review(
             client, action, generation, display, response["proposal"], until, on_pending
         )
-        waiting = False
         if state not in _NEGATIVE:
             # Check the entire ticket before adopting a lease. The read is owner-checked.
             if state == "SUBMITTED":
@@ -320,9 +324,6 @@ def request_guarded_action(
     finally:
         if tracked:
             client.stop_tracking_action_lease(aid)
-        if waiting:
-            with suppress(DaemonClientError, OSError):
-                client.cancel_operator_proposal(rid)
         with suppress(DaemonClientError, OSError):
             client.close_owned_session(
                 action.session_id, creation_id=creation_id, reason="foreground_review_finished"

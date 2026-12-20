@@ -930,12 +930,18 @@ class RuntimeClient:
             or ticket.get("session_id") != action.session_id
         ):
             return False
-        if action.action_id not in self._action_supervisors:
-            client.stop_tracking_action_lease(action.action_id)
-            task = asyncio.create_task(self._supervise_action(action, creation_id, proposal_id))
-            self._action_supervisors[action.action_id] = _ActionSupervision(
-                task, action.session_id, creation_id
+        existing = self._action_supervisors.get(action.action_id)
+        if existing is not None:
+            return (
+                existing.session_id == action.session_id
+                and existing.creation_id == creation_id
+                and not existing.task.done()
             )
+        client.stop_tracking_action_lease(action.action_id)
+        task = asyncio.create_task(self._supervise_action(action, creation_id, proposal_id))
+        self._action_supervisors[action.action_id] = _ActionSupervision(
+            task, action.session_id, creation_id
+        )
         return True
 
     async def _supervise_action(
@@ -1584,7 +1590,7 @@ class RuntimeClient:
             if cleanup:
                 review = BoundReview(generation, display, result["proposal"]["created_at"], ttl_sec)
                 if not self._start_action_supervisor(action, creation_id, proposal_id=review):
-                    raise MCPError(
+                    raise DaemonRequestError(
                         "OPERATOR_DECISION_UNKNOWN", "The host closed while creating the proposal"
                     )
                 cleanup = False

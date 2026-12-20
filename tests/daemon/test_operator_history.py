@@ -459,21 +459,38 @@ def test_legacy_uuid_is_queryable_without_issuing_another_challenge(tmp_path, mo
 
 
 @pytest.mark.parametrize("cache", ["live", "evicted", "restart"])
-def test_late_retry_reconciles_existing_record_even_after_action_deadline(tmp_path, cache):
+def test_late_retry_reconciles_existing_record_even_after_action_deadline(
+    tmp_path, cache, monkeypatch
+):
     action = _shadow()
-    action.deadline_at = datetime.now(UTC) + timedelta(seconds=0.4)
+
+    def retry(service):
+        class AfterDeadline(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return (action.deadline_at + timedelta(seconds=1)).astimezone(tz)
+
+        # Move only the admission clock. A slow daemon boot must not consume
+        # the deadline of the initial request on a loaded CI runner.
+        monkeypatch.setattr("rosclaw.operator.store.datetime", AfterDeadline)
+        assert _create(service, action)["decision"] == "CANCELLED"
+        stale = _shadow("never-admitted")
+        stale.deadline_at = action.deadline_at
+        with pytest.raises(ControlPlaneError) as exc:
+            _create(service, stale)
+        assert exc.value.code == "ACTION_DEADLINE_EXPIRED"
+
     with _daemon(tmp_path) as first:
+        action.deadline_at = datetime.now(UTC) + timedelta(seconds=60)
         rid = _create(first, action)["proposal"]["request_id"]
         first.cancel_operator_proposal(rid, OWNER)
         if cache == "evicted":
             _create(first, _shadow("two"))
         if cache != "restart":
-            time.sleep(0.42)
-            assert _create(first, action)["decision"] == "CANCELLED"
+            retry(first)
             return
     with _daemon(tmp_path) as second:
-        time.sleep(0.42)
-        assert _create(second, action)["decision"] == "CANCELLED"
+        retry(second)
 
 
 def test_stale_record_cannot_be_invalidated_by_a_later_misbound_retry(tmp_path):

@@ -30,16 +30,51 @@ _PRIVATE_RESULT_KEYS = {
 }
 
 
+_SENSITIVE_FIELDS = _PRIVATE_RESULT_KEYS | {
+    "api_key",
+    "apikey",
+    "principal_id",
+    "auth",
+    "authorization_code",
+    "credential",
+    "credentials",
+    "password",
+    "permit",
+    "permit_id",
+    "private_key",
+    "secret",
+    "token",
+    "access_key",
+    "bearer",
+    "passphrase",
+    "cookie",
+    "refresh_token",
+}
+_SENSITIVE_SUFFIXES = tuple("_" + item for item in _SENSITIVE_FIELDS)
+
+
+def _private(name: str) -> bool:
+    return name in _SENSITIVE_FIELDS or name.endswith(_SENSITIVE_SUFFIXES)
+
+
+def _field_name(key: Any) -> str:
+    if not isinstance(key, str):
+        return ""
+    key = re.sub(r"([A-Z])([A-Z][a-z])", r"\1_\2", key)
+    separated = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", key)
+    return re.sub(r"[^a-z0-9]+", "_", separated.casefold()).strip("_")
+
+
 def public_action_result(value: Any) -> Any:
     """Strip internal handles recursively without modifying the canonical receipt."""
     if isinstance(value, Mapping):
-        private = _PRIVATE_RESULT_KEYS
-        if "request_id" in value and "state" in value:
-            private = private | {"origin", "transitions"}
+        proposal = "request_id" in value and "state" in value
         return {
             key: public_action_result(item)
             for key, item in value.items()
-            if str(key).lower() not in private and "permit" not in str(key).lower()
+            if not _private(name := _field_name(key))
+            and "permit" not in name
+            and not (proposal and name in {"origin", "transitions"})
         }
     if isinstance(value, (tuple, list)):
         return [public_action_result(item) for item in value]
@@ -130,38 +165,6 @@ def deferred_result(record: dict[str, Any], action_id: str) -> dict[str, Any]:
 def redact_for_audit(arguments: dict[str, Any], *, reject: bool = False) -> dict[str, Any]:
     """Return a recursively redacted copy of arguments safe for audit logs."""
 
-    sensitive = {
-        "approval_id",
-        "principal_id",
-        "challenge_nonce",
-        "decision_receipt",
-        "api_key",
-        "apikey",
-        "auth",
-        "authorization",
-        "credential",
-        "credentials",
-        "key",
-        "password",
-        "permit",
-        "permit_id",
-        "private_key",
-        "secret",
-        "token",
-    }
-    sensitive_suffixes = (
-        "_api_key",
-        "_apikey",
-        "_credential",
-        "_password",
-        "_permit",
-        "_permit_id",
-        "_approval_id",
-        "_private_key",
-        "_secret",
-        "_token",
-    )
-
     def redact(value: Any, *, depth: int = 0) -> Any:
         if depth >= 12:
             if reject:
@@ -170,8 +173,8 @@ def redact_for_audit(arguments: dict[str, Any], *, reject: bool = False) -> dict
         if isinstance(value, dict):
             redacted: dict[Any, Any] = {}
             for key, item in value.items():
-                normalized = key.lower().replace("-", "_") if isinstance(key, str) else ""
-                if normalized in sensitive or normalized.endswith(sensitive_suffixes):
+                normalized = _field_name(key)
+                if normalized == "key" or _private(normalized):
                     if reject:
                         raise ValueError("Private input field")
                     redacted[key] = "<REDACTED>"

@@ -374,3 +374,122 @@ async def test_disconnection_during_proposal_creation_closes_only_this_session(
     finally:
         reply.set()
         await h.client.aclose()
+
+
+async def test_mcp_deferred_approval_exposes_only_safe_lookup_keys_after_lost_responses(
+    host, monkeypatch, caplog
+):
+    from rosclaw.interaction.results import unknown_outcome
+
+    h = host
+    p = await h.prepare()
+    aid = p.action.action_id
+
+    def lost(method, *args, **kwargs):
+        if method in {CREATE, "operator.proposal.reconcile", "session.close_owned"}:
+            h.methods.append(method)
+            raise DaemonResponseLostError("TRUNCATED_FRAME", "sensitive transport text")
+        return h.call(method, *args, **kwargs)
+
+    monkeypatch.setattr(h.transport, "call", lost)
+    with pytest.raises(MCPError) as exc:
+        await h.client.defer_operator_action(p)
+    await h.client.aclose()
+    assert h.methods[-3:] == [CREATE, "operator.proposal.reconcile", "session.close_owned"]
+    assert "sensitive" not in str(exc.value)
+    data = unknown_outcome(aid, details=exc.value.details, code=exc.value.code)
+    assert data["request_id"] == proposal_id(aid)
+    assert data["error_code"] == "OPERATOR_DECISION_UNKNOWN"
+    assert "sensitive" not in str(data) and "sensitive" not in caplog.text
+    assert not h.calls
+
+
+async def test_approval_id_survives_host_closing_during_submission(host, monkeypatch):
+    h = host
+    p = await h.prepare()
+
+    def close_during_submission(method, *args, **kw):
+        result = h.call(method, *args, **kw)
+        if method == CREATE:
+            h.client._closing = True
+        return result
+
+    monkeypatch.setattr(h.transport, "call", close_during_submission)
+    with pytest.raises(MCPError) as exc:
+        await h.client.defer_operator_action(p)
+    assert exc.value.code == "OPERATOR_DECISION_UNKNOWN"
+    assert exc.value.details["action_id"] == p.action.action_id
+    assert exc.value.details["request_id"] == proposal_id(p.action.action_id)
+    assert not h.calls
+
+
+async def test_borrowed_review_handle_cannot_transfer_to_another_invocation(host):
+    h = host
+    try:
+        p = await h.prepare()
+        first = await h.client.defer_operator_action(p)
+        assert first["proposal"]["state"] == "CREATED"
+        existing = h.client._action_supervisors["mcptest"]
+        second = await h.client.defer_operator_action(p)
+        assert second["proposal"]["request_id"] == first["proposal"]["request_id"]
+        assert h.client._action_supervisors["mcptest"] is existing
+        assert "session.close_owned" not in h.methods
+        assert h.control.sessions.status()["total"] == 1
+    finally:
+        await h.client.aclose()
+    assert h.methods.count("session.close_owned") == 1
+
+
+@pytest.mark.parametrize(
+    "key",
+    [
+        "daemonPeer",
+        "apiKey",
+        "Authorization",
+        "user_Password",
+        "confirmationToken",
+        "secret",
+        "access.token",
+        "stepPermitId",
+        "principalId",
+        "authorizationCode",
+        "password ",
+        " api_key ",
+        "API Key",
+        "private-key",
+        "deviceCredentials",
+        "challengeNonce",
+        "approvalId",
+        "operatorConfirmation",
+        "sessionCreationId",
+        "APIKey",
+        "robotAPIKey",
+        "RPCSessionId",
+        "controller.Passphrase",
+    ],
+)
+async def test_caller_handles_are_not_display_data(key):
+    from rosclaw.interaction.results import public_action_result, redact_for_audit, safe_arguments
+
+    payload = {"config": [{key: "hidden"}]}
+    assert not safe_arguments(payload)
+    assert "hidden" not in str(redact_for_audit(payload))
+    public = {"key": "frame", "body_key": "robot", "frameId": "map", "action_id": "a"}
+    assert public_action_result({**public, **payload}) == {**public, "config": [{}]}
+    assert payload["config"][0][key] == "hidden"
+
+
+async def test_supervisor_cannot_be_replaced_by_different_session(host):
+    h = host
+    try:
+        p = await h.prepare()
+        await h.client.defer_operator_action(p)
+        previous = h.client._action_supervisors["mcptest"]
+        for sid, cid in [("mcptest", "different"), ("other", previous.creation_id)]:
+            new = p.action.detached()
+            new.session_id = sid
+            assert h.client._start_action_supervisor(new, cid, proposal_id="unrelated") is False
+            assert h.client._action_supervisors["mcptest"] is previous
+    finally:
+        await h.client.aclose()
+    assert h.methods.count("session.close_owned") == 1
