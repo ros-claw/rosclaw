@@ -2,7 +2,39 @@
 
 from __future__ import annotations
 
+import pytest
+
 from rosclaw.evolution.hardware.thermal import wait_for_thermal_window
+
+
+@pytest.mark.parametrize(
+    "sample",
+    [
+        {"right": 42.0},
+        {"left": 42.0},
+        {"right": None, "left": 42.0},
+        {"right": True, "left": 42},
+        {"right": 42, "left": float("nan")},
+        {"right": 42, "left": float("-inf")},
+        {"right": 42, "left": 42, "error": "disconnected"},
+        {"right": 42, "left": "43"},
+    ],
+)
+def test_both_hands_need_valid_evidence(sample):
+    result = wait_for_thermal_window(probe=lambda: sample, max_wait_s=0)
+    assert result.ok is False
+
+
+def test_default_probe_never_uses_a_workspace_controller(monkeypatch):
+    import subprocess
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("legacy serial probe launched")
+
+    monkeypatch.setattr(subprocess, "run", unexpected)
+    result = wait_for_thermal_window(max_wait_s=0)
+    assert not result.ok
+    assert "daemon" in result.reason
 
 
 def test_in_window_passes_immediately() -> None:

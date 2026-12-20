@@ -479,7 +479,11 @@ class RpsSkillHandler:
                 "message": "This example supports mock mode only. Use a verified RH56 Robot Pack through rosclawd for hardware.",
             }
         rounds = parameters.get("rounds")
-        auto = bool(parameters.get("auto", False))
+        if rounds is None:
+            rounds = self.session.demo_config["demo"]["rounds"]
+        auto = parameters.get("auto", False)
+        if type(rounds) is not int or rounds <= 0 or type(auto) is not bool:
+            return {"status": "blocked", "message": "Require positive rounds and boolean auto"}
 
         self._emit_runtime(
             "rps.run.started",
@@ -502,6 +506,11 @@ class RpsSkillHandler:
         finally:
             self._stop_telemetry()
 
+        complete = (
+            summary.get("rounds_total") == rounds
+            and summary.get("valid_rounds") == rounds
+            and summary.get("robot_gesture_verified_rate") == 1
+        )
         self._emit_practice(
             "rps.run.summary",
             {"mode": mode, "summary": summary},
@@ -509,21 +518,28 @@ class RpsSkillHandler:
             tags=["rps", "run", "summary"],
         )
         self._emit_runtime(
-            "rps.run.completed",
+            "rps.run.completed" if complete else "rps.run.failed",
             {"mode": mode, "summary": summary},
             source="rps_demo",
             tags=["rps", "run", "completed"],
         )
-        return {"status": "success", "mode": mode, "summary": summary}
+        return {
+            "status": "success" if complete else "error",
+            "mode": mode,
+            "summary": summary,
+            "hardware_actions_executed": 0,
+            "execution_mode": "MOCK",
+            "usable_for_real_execution": False,
+            **({} if complete else {"error": "Incomplete or unverified mock rounds"}),
+        }
 
     # ------------------------------------------------------------------
     # Mock mode
     # ------------------------------------------------------------------
-    def _run_mock(self, rounds: int | None, auto: bool) -> dict[str, Any]:
+    def _run_mock(self, rounds: int, auto: bool) -> dict[str, Any]:
         demo = self.session.demo_config
         gestures = self.session.gestures
         referee_gestures = self.session.referee_gestures
-        total = rounds if rounds is not None else int(demo["demo"]["rounds"])
 
         hand = MockHandController()
         executor = GestureExecutor(hand, gestures, GestureVerifier())
@@ -545,11 +561,11 @@ class RpsSkillHandler:
         if ref_executor:
             self._execute_and_emit(ref_executor, "left_ready")
 
-        for i in range(total):
+        for i in range(rounds):
             round_id = engine.new_round_id()
             self._emit_practice(
                 "rps.round.started",
-                {"round_id": round_id, "sequence": i + 1, "total": total},
+                {"round_id": round_id, "sequence": i + 1, "total": rounds},
                 tags=["rps", "round"],
             )
 
@@ -625,4 +641,6 @@ class RpsSkillHandler:
             source="rps_demo",
             tags=["rps", "gesture", name],
         )
+        if result.command_success is not True or result.verified is not True:
+            raise RuntimeError(f"Mock gesture {name} unverified")
         return result

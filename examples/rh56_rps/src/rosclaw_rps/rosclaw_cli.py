@@ -41,9 +41,16 @@ def main(argv=None) -> int:
     )
     parser.add_argument("--rounds", type=int, default=None, help="Override number of rounds")
     parser.add_argument("--auto", action="store_true", help="Auto-advance rounds")
+    parser.add_argument(
+        "--ephemeral",
+        action="store_true",
+        help="Use in-memory skill statistics. Practice still records locally.",
+    )
     parser.add_argument("--headless", action="store_true", help="Run without OpenCV UI")
     parser.add_argument("--verbose", "-v", action="store_true", help="Enable debug logging")
     args = parser.parse_args(argv)
+    if args.rounds is not None and args.rounds <= 0:
+        parser.error("--rounds must be positive")
 
     logging.basicConfig(
         level=logging.DEBUG if args.verbose else logging.INFO,
@@ -52,6 +59,9 @@ def main(argv=None) -> int:
 
     rosclaw_config_path = args.rosclaw_config or args.config_dir / "rps_rosclaw.yaml"
     rosclaw_config = _load_rosclaw_config(rosclaw_config_path)
+    if args.ephemeral:
+        rosclaw_config.update(memory={"backend": "memory"}, seekdb={"enabled": False})
+        rosclaw_config.setdefault("practice", {})["seekdb"] = {"enabled": False}
 
     session = RosclawRpsSession(config_dir=args.config_dir, rosclaw_config=rosclaw_config)
     try:
@@ -75,7 +85,12 @@ def main(argv=None) -> int:
     digest = recording.recovery_sha256 if recording else None
     needs_evidence = rosclaw_config.get("practice", {}).get("recorder", {}).get("mcap_enabled")
     verified = bool(recording and recording.practice_id == practice_id and digest)
-    completed = skill_result.get("status") == "success" and (verified or not needs_evidence)
+    completed = (
+        result.get("status") == "success"
+        and skill_result.get("status") == "success"
+        and skill_result.get("mode") == "mock"
+        and (verified or not needs_evidence)
+    )
     print("\n=== ROSClaw RPS run result ===")
     print(f"skill status: {skill_result.get('status', result.get('status'))}")
     print(f"mode:   {skill_result.get('mode')}")

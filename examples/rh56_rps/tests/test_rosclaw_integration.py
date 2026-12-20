@@ -320,6 +320,65 @@ def test_demo_cannot_dispatch_hardware_modes(session, monkeypatch, mode):
     assert not calls
 
 
+@pytest.mark.parametrize(
+    "parameters",
+    [
+        {"rounds": 0},
+        {"rounds": -1},
+        {"rounds": True},
+        {"rounds": "1"},
+        {"auto": "false"},
+    ],
+)
+def test_bad_requests_never_start_rounds(session, monkeypatch, parameters):
+    handler = session._skill_handler
+    calls = []
+    monkeypatch.setattr(handler, "_run_mock", lambda **kwargs: calls.append(kwargs) or {})
+    result = handler.run(parameters)
+    assert result["status"] == "blocked"
+    assert calls == []
+
+
+@pytest.mark.parametrize(
+    "summary",
+    [
+        {"rounds_total": 0},
+        {"rounds_total": 1, "valid_rounds": 1, "robot_gesture_verified_rate": 1},
+        {"rounds_total": 2, "valid_rounds": 1, "robot_gesture_verified_rate": 1},
+        {"rounds_total": 2, "valid_rounds": 2, "robot_gesture_verified_rate": 0.5},
+    ],
+)
+def test_incomplete_demo_cannot_count_as_success(session, monkeypatch, summary):
+    handler = session._skill_handler
+    monkeypatch.setattr(handler, "_run_mock", lambda **kwargs: summary)
+    result = session.run_skill({"rounds": 2, "auto": True})
+    assert result["status"] in {"error", "failed", "blocked"}
+
+
+def test_failed_referee_must_end_the_mock_skill(session, monkeypatch):
+    from rosclaw_rps.gesture_schema import GestureExecutionResult
+    from rosclaw_rps.hand.gesture_executor import GestureExecutor
+
+    def execute(self, name):
+        return GestureExecutionResult(name, True, not name.startswith("left_"))
+
+    monkeypatch.setattr(GestureExecutor, "execute", execute)
+    result = session.run_skill({"rounds": 1, "auto": True})
+    assert result["status"] == "error"
+    assert "left_ready" in result["handler_result"]["error"]
+
+
+@pytest.mark.parametrize("mode", ["realsense", "usb", "ros2", "unknown"])
+def test_factory_refuses_camera_and_serial_selection(mode):
+    from rosclaw_rps.hand.rh56_controller import build_hand_controller
+    from rosclaw_rps.vision.camera_source import build_camera_source
+
+    with pytest.raises(ValueError, match="mock"):
+        build_camera_source({"source": mode})
+    with pytest.raises(ValueError, match="mock"):
+        build_hand_controller({"controller": "unknown"})
+
+
 def test_mock_recording_seals_the_exact_practice_session(tmp_path, monkeypatch):
     import yaml
 
