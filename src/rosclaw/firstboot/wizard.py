@@ -17,7 +17,7 @@ from rosclaw.feedback.installation import InstallationManager
 from rosclaw.feedback.telemetry_client import TelemetryClient
 from rosclaw.utils.files import atomic_write_bytes
 
-from .config import FirstbootConfig, generate_rosclaw_yaml, read_setup_config
+from .config import FirstbootConfig, generate_rosclaw_yaml, read_setup_config, validate_config
 from .doctor import FirstbootDoctor
 from .mcp import generate_mcp_config, read_mcp_config
 from .telemetry import check_feedback_settings, generate_feedback_yaml, generate_telemetry_yaml
@@ -470,6 +470,30 @@ def _configure(home: Path, args: argparse.Namespace) -> int:
 # ------------------------------------------------------------------
 # Shared write logic
 # ------------------------------------------------------------------
+
+
+def initialize_config(home: Path, *, force: bool) -> None:
+    """Prepare a locked workspace without running diagnostics or changing consent."""
+    current = _current_settings(home)
+    if (home / "config/rosclaw.yaml").exists() and not force:
+        if not validate_config(home)[0]:
+            raise SetupError(
+                "config/rosclaw.yaml", "Check settings or use --force to fill defaults."
+            )
+        init_workspace(home)
+        return
+    profile = current.get("workspace", {}).get("profile", "offline")
+    config = FirstbootConfig(
+        workspace={"home": str(home), "profile": profile},
+        telemetry=current.get("telemetry", {}),
+    )
+    # Repair never grants new consent or activates a cloud profile.
+    defaults = _module_defaults(current)
+    config.runtime["ros2_enabled"] = defaults["ros2"]
+    for name in ("sandbox", "mcp", "practice", "memory"):
+        getattr(config, name)["enabled"] = defaults[name]
+    init_workspace(home)
+    generate_rosclaw_yaml(home, config, existing=current)
 
 
 def _write_firstboot(

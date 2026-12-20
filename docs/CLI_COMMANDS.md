@@ -14,7 +14,7 @@ offline. Both commands leave camera control with rosclawd.
 | `rosclaw` | ROSClaw - Self-Evolving Runtime Infrastructure for Physical AI & Embodied Agents | `rosclaw [-h] [--version] {init,setup,daemon,app,run,start,status,...} ...` |
 | `daemon` | Inspect or call the local rosclawd control plane | `rosclaw daemon [-h] {serve,status,acknowledge-recovery,arm,permit-issue,disarm,session-create,session-heartbeat,session-status,session-close,request-action,action-status,receipt,cancel,renew-action,worker-status,worker-start,worker-stop,worker-restart,emergency-stop,security-check,stop} ...` |
 | `app` | Install, author, and run Capability Apps | `rosclaw app [-h] {install,list,init,add,validate,run} ...` |
-| `init` | Initialize a ROSClaw workspace | `rosclaw init [-h] [--force] [dir]` |
+| `init` | Prepare the active workspace or DIR. Use --force to back up and fill missing settings. | `rosclaw init [-h] [--force] [DIR]` |
 | `run` | Foreground alias for `daemon serve` | `rosclaw run --help` |
 | `start` | Foreground alias for `daemon serve` | `rosclaw start --help` |
 | `status` | Show runtime status | `rosclaw status [-h] [--json]` |

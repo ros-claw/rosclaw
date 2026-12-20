@@ -78,8 +78,10 @@ def _module_health() -> list[tuple[str, str]]:
 
 
 def cmd_modules(args: argparse.Namespace) -> int:
-    config_path = Path("rosclaw.yaml")
-    has_config = config_path.exists()
+    from rosclaw.firstboot.workspace import get_rosclaw_home
+
+    config_path = get_rosclaw_home() / "config/rosclaw.yaml"
+    has_config = config_path.is_file()
     health = _module_health()
     degraded = [m for m, s in health if s == "DEGRADED"]
     overall = "HEALTHY" if not degraded else "DEGRADED"

@@ -19,7 +19,7 @@ from rosclaw.feedback.telemetry_client import TelemetryClient
 from rosclaw.utils.files import atomic_write_bytes
 
 from .config import PROFILES, read_setup_config, validate_config
-from .wizard import run_firstboot
+from .wizard import initialize_config, run_firstboot
 from .workspace import (
     SetupError,
     backup_file,
@@ -31,6 +31,14 @@ from .workspace import (
 
 
 def add_workspace_parsers(subparsers: Any) -> None:
+    init_parser = subparsers.add_parser("init", help="Initialize a ROSClaw workspace")
+    init_parser.add_argument(
+        "workspace", metavar="DIR", nargs="?", help="Default to ROSCLAW_HOME or ~/.rosclaw"
+    )
+    init_parser.add_argument(
+        "--force", action="store_true", help="Back up the current config and fill missing defaults"
+    )
+
     # doctor
     doctor_parser = subparsers.add_parser(
         "doctor", help="Check Core and optional local devices (--full for workspace diagnostics)"
@@ -146,6 +154,7 @@ def add_workspace_parsers(subparsers: Any) -> None:
     profile_subparsers.add_parser("current", help="Show active profile")
 
     for parser, handler in (
+        (init_parser, cmd_init),
         (doctor_parser, cmd_doctor),
         (firstboot_parser, run_firstboot),
         (config_parser, cmd_config),
@@ -160,6 +169,18 @@ def dispatch_workspace_argv(argv: list[str]) -> int:
     args = parser.parse_args(argv)
     with telemetry_command_hook(args):
         return args.workspace_handler(args)
+
+
+def cmd_init(args: argparse.Namespace) -> int:
+    try:
+        home = setup_home(args.workspace)
+        with setup_lock(home):
+            initialize_config(home, force=args.force)
+    except (OSError, ValueError, RecursionError) as exc:
+        return _config_error(exc)
+    print(f"[ROSClaw] Workspace {home}")
+    print(f"[ROSClaw] Run ROSCLAW_HOME={shlex.quote(str(home))} rosclaw config validate")
+    return 0
 
 
 def _cmd_doctor_ros2() -> int:

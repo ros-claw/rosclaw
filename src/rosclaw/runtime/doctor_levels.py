@@ -103,14 +103,15 @@ class LevelDoctor:
             )
         )
 
-        config_candidates = [Path.cwd() / "rosclaw.yaml", self.home / "config" / "rosclaw.yaml"]
-        config_path = next((path for path in config_candidates if path.is_file()), None)
-        configured = config_path is not None
+        from rosclaw.firstboot.config import validate_config
+
+        config_path = self.home / "config/rosclaw.yaml"
+        configured, errors = validate_config(self.home)
         checks.append(
             ReadinessCheck(
                 id="L1_CONFIGURED",
                 passed=configured,
-                detail=str(config_path) if config_path else "no rosclaw.yaml found",
+                detail=str(config_path) if configured else ", ".join(errors),
                 required=requested(DoctorLevel.CONFIGURED),
             )
         )

@@ -26,6 +26,16 @@ a package index or a prepared local wheelhouse with the build backend.
 The offline first boot profile leaves hardware disabled. Inspect
 `rosclaw status --json` once a daemon is configured.
 
+To prepare just the directory structure and offline defaults, run
+`rosclaw init`. This uses `ROSCLAW_HOME` or `~/.rosclaw`. For a separate
+workspace, run `rosclaw init /path/to/workspace` and set `ROSCLAW_HOME` to that
+directory for subsequent commands. Use `rosclaw config path` and
+`rosclaw config validate` to inspect the active `config/rosclaw.yaml`.
+`init --force` backs up that file and fills missing settings. It preserves
+the workspace identity and existing choices. Legacy project-root
+`rosclaw.yaml` files are ignored. Select a verification backend explicitly
+for simulation tasks.
+
 Preview the first boot choices with `rosclaw firstboot --dry-run --json`.
 Product telemetry is off by default on all profiles. Check the current
 workspace with `rosclaw feedback telemetry status`. See

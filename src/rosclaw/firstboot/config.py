@@ -190,10 +190,8 @@ class FirstbootConfig:
             self.sandbox,
             {
                 "enabled": True,
-                "backend": "mujoco",
                 "firewall_mode": True,
                 "require_sim_before_real": True,
-                "default_world": "tabletop",
             },
         )
 
@@ -464,7 +462,15 @@ def read_setup_config(home: Path) -> dict[str, Any]:
             "Legacy SQLite settings found. Review rosclaw memory migrate --help "
             "and configure SeekDB before repeating setup.",
         )
-    if data.get("workspace", {}).get("profile", "offline") not in PROFILES:
+    workspace = data.get("workspace", {})
+    if "home" in workspace and (
+        not isinstance(workspace["home"], str) or not workspace["home"].strip()
+    ):
+        raise SetupError(file, "workspace.home must be a non-empty string.")
+    for key in ("enabled", "anonymous_install_ping"):
+        if type(data.get("telemetry", {}).get(key, False)) is not bool:
+            raise SetupError(file, f"telemetry.{key} must be a boolean.")
+    if workspace.get("profile", "offline") not in PROFILES:
         raise SetupError(file, "Unknown workspace.profile.")
     if runtime.get("safety_level", "strict") not in ("strict", "moderate", "relaxed"):
         raise SetupError(file, "Unknown runtime.safety_level.")

@@ -31,9 +31,12 @@ def telemetry_command_hook(args: Any) -> Generator[None, None, None]:
         try:
             home = resolve_home(getattr(args, "workspace", None))
             command = getattr(args, "command", None)
-            if command not in ("firstboot", "doctor", "feedback") and is_product_telemetry_enabled(
-                home
-            ):
+            if command not in (
+                "init",
+                "firstboot",
+                "doctor",
+                "feedback",
+            ) and is_product_telemetry_enabled(home):
                 duration_ms = int((time.monotonic() - start) * 1000)
                 status = "failure" if error is not None else "success"
                 client = TelemetryClient(home)

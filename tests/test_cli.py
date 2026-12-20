@@ -47,21 +47,33 @@ class TestVersion:
 
 
 class TestInit:
-    def test_init_creates_workspace(self, tmp_path):
+    def test_init_creates_workspace(self, tmp_path, monkeypatch):
         from rosclaw.cli import main
+
+        monkeypatch.delenv("ROSCLAW_SEEKDB_URL", raising=False)
+        monkeypatch.delenv("ROSCLAW_SEEKDB_BACKEND", raising=False)
 
         ws = tmp_path / "ws"
         sys.argv = ["rosclaw", "init", str(ws)]
         assert main() == 0
 
-        assert (ws / "rosclaw.yaml").exists()
-        assert (ws / "practice_data").is_dir()
-        assert (ws / "skills").is_dir()
-        assert (ws / "models").is_dir()
+        from rosclaw.config.loader import load_typed_configs
+        from rosclaw.firstboot.config import read_setup_config, validate_config
 
-        config = (ws / "rosclaw.yaml").read_text()
-        assert "robot_id: rosclaw_bot" in config
-        assert "safety_level: MODERATE" in config
+        assert not (ws / "rosclaw.yaml").exists()
+        assert (ws / "data/practice").is_dir()
+        assert (ws / "skills/installed").is_dir()
+        assert (ws / "state/install_id").is_file()
+        assert validate_config(ws) == (True, [])
+        config = read_setup_config(ws)
+        assert config["workspace"]["home"] == str(ws)
+        assert config["workspace"]["profile"] == "offline"
+        assert config["runtime"]["safety_level"] == "strict"
+        assert config["telemetry"]["enabled"] is False
+        assert "llm" not in config
+        assert config["memory"]["backend"] == "seekdb"
+        assert load_typed_configs(ws)[0].structured.backend == "mysql"
+        assert not config["memory"]["enabled"] and not config["practice"]["enabled"]
 
     def test_init_refuses_overwrite(self, tmp_path):
         from rosclaw.cli import main

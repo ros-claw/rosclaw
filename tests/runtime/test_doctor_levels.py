@@ -13,7 +13,9 @@ def _configured_home(tmp_path: Path) -> Path:
     home = tmp_path / ".rosclaw"
     config = home / "config" / "rosclaw.yaml"
     config.parent.mkdir(parents=True)
-    config.write_text("runtime:\n  robot_id: sim_ur5e\n", encoding="utf-8")
+    from rosclaw.firstboot.config import FirstbootConfig, generate_rosclaw_yaml
+
+    generate_rosclaw_yaml(home, FirstbootConfig(workspace={"home": str(home)}))
     return home
 
 
@@ -28,11 +30,18 @@ def test_package_level_does_not_claim_runtime_or_robot_readiness(tmp_path: Path)
 
 def test_configured_level_fails_without_configuration(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.chdir(tmp_path)
+    (tmp_path / "rosclaw.yaml").write_text("robot_id: untrusted")
 
     result = LevelDoctor(tmp_path / ".rosclaw").run(DoctorLevel.CONFIGURED)
 
     assert result.passed is False
     assert result.configured is False
+
+    bad = tmp_path / ".rosclaw/config/rosclaw.yaml"
+    bad.parent.mkdir(parents=True)
+    bad.write_text("storage: {structured: {backend: sqlite}}")
+    result = LevelDoctor(tmp_path / ".rosclaw").run(DoctorLevel.CONFIGURED)
+    assert not result.passed and not result.configured
 
 
 def test_verified_level_runs_real_mujoco_and_preserves_hardware_boundary(tmp_path: Path) -> None:

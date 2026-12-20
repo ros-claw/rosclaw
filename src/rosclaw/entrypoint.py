@@ -96,7 +96,7 @@ _SIMFORGE_RESEARCH = ("rosclaw.simforge.phase3_cli", "dispatch_phase3_argv")
 _DOMAIN_HANDLERS = {
     "acceptance": (("rosclaw.evolution.hardware.cli", "dispatch_acceptance_argv"),),
     **dict.fromkeys(
-        ("doctor", "firstboot", "config", "profile"),
+        ("doctor", "firstboot", "config", "profile", "init"),
         (("rosclaw.firstboot.cli", "dispatch_workspace_argv"),),
     ),
     "mcp": (("rosclaw.mcp.cli", "dispatch_mcp_argv"),),
