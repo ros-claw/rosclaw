@@ -365,7 +365,7 @@ def _build_client_parser() -> argparse.ArgumentParser:
         "emergency-stop",
         help="Request acknowledged emergency stop through rosclawd",
     )
-    emergency.add_argument("--reason", required=True)
+    emergency.add_argument("--reason", default="operator emergency stop")
     emergency.add_argument("--stop-timeout", type=float, default=1.0)
     _add_client_arguments(emergency)
     emergency.set_defaults(daemon_handler=_cmd_emergency_stop)

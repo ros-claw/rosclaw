@@ -139,8 +139,8 @@ def test_fleet_status_cli_json_output(tmp_path: Path) -> None:
     assert {b["body_id"] for b in data["bodies"]} == {"g1", "arm"}
 
 
-def test_fleet_stop_cli_broadcasts_events(tmp_path: Path) -> None:
-    """rosclaw fleet stop succeeds and reports an event per body."""
+def test_fleet_stop_cli_cannot_claim_success_without_daemons(tmp_path: Path, capsys) -> None:
+    """An in-process event cannot provide any stop evidence."""
     ws = tmp_path / "ws"
     ws.mkdir()
     assert (
@@ -148,7 +148,9 @@ def test_fleet_stop_cli_broadcasts_events(tmp_path: Path) -> None:
     )
     assert _run("body", "create", "--robot", "ur5e", "--name", "arm", "--workspace", str(ws)) == 0
 
-    captured = _run_with_capture("fleet", "stop", "--workspace", str(ws), "--reason", "test")
-    assert "Emergency stop event published for body 'g1'" in captured
-    assert "Emergency stop event published for body 'arm'" in captured
-    assert "Fleet stop broadcast complete" in captured
+    capsys.readouterr()
+    assert _run("fleet", "stop", "--workspace", str(ws), "--reason", "test") != 0
+    captured = capsys.readouterr().out
+    assert "unconfirmed" in captured.lower()
+    assert "physical E-stop" in captured
+    assert "g1" in captured and "arm" in captured

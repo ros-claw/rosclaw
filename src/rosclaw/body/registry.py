@@ -22,6 +22,7 @@ import yaml
 
 from rosclaw.body.schema import BodyRegistry as BodyRegistrySchema
 from rosclaw.body.schema import BodyRegistryEntry, _utc_now
+from rosclaw.utils.files import read_regular_file
 from rosclaw.utils.yaml import load_unique_yaml
 
 
@@ -78,7 +79,9 @@ class BodyRegistryManager:
                 return self._cache
             try:
                 registry = BodyRegistrySchema.from_dict(
-                    load_unique_yaml(self.registry_path.read_bytes())
+                    load_unique_yaml(
+                        read_regular_file(self.registry_path.absolute(), max_bytes=8 * 1024 * 1024)
+                    )
                 )
                 for key, entry in registry.bodies.items():
                     self._validate_id(key)
@@ -363,8 +366,12 @@ class BodyRegistryManager:
         # Try to infer profile_id from body.yaml if available.
         body_yaml_path = self._legacy_body_dir / "body.yaml"
         if body_yaml_path.exists():
-            with open(body_yaml_path, encoding="utf-8") as f:
-                data = load_unique_yaml(f.read()) or {}
+            data = (
+                load_unique_yaml(
+                    read_regular_file(body_yaml_path.absolute(), max_bytes=8 * 1024 * 1024)
+                )
+                or {}
+            )
             profile_id = data.get("model_ref", {}).get("profile_id", "")
         return BodyRegistryEntry(
             body_id="default",

@@ -10,7 +10,7 @@ All fleet commands are read-only or emergency-only:
 
 - `rosclaw body fleet-compat` — aggregate skill compatibility across bodies
 - `rosclaw fleet status` — list bodies and their readiness
-- `rosclaw fleet stop` — broadcast an emergency-stop event for every body
+- `rosclaw fleet stop` — stop local daemons and check registry coverage
 
 There is no fleet-wide motion or execution tool.
 
@@ -47,17 +47,33 @@ rosclaw fleet status --json
 
 ## Fleet emergency stop
 
-`rosclaw fleet stop` publishes a `robot.emergency_stop` event once per body.
-If the runtime is not running, the command still acknowledges the request and
-advises activating each robot's physical E-stop.
+Use the site's physical emergency procedure immediately if a robot may
+be moving. The software command sends one stop to each distinct local
+socket before reading the registry. It contacts up to 32 daemons at once.
+Supply a socket for every robot. The body registry contains no routing
+authority and cannot cause a connection to another host.
 
 ```bash
-rosclaw fleet stop --reason "maintenance window"
+rosclaw fleet stop --workspace /srv/robots --json \
+  --socket /run/left/rosclawd.sock --socket /run/right/rosclawd.sock
 ```
+
+Without `--socket`, an explicit workspace selects only its
+`run/rosclawd.sock`. Otherwise the usual daemon endpoint applies,
+including `ROSCLAW_DAEMON_SOCKET`. There is no multi-host discovery.
+
+Exit zero requires a nonempty registry and one unique daemon per
+registered body with current, physically observed stop evidence for
+all its targets. Unreachable peers, extra or duplicate identities,
+simulation, lost acknowledgements and missing observations produce a
+nonzero exit. Inspect `confirmed`, `unconfirmed`, `unexpected`,
+`duplicates` and per-socket `results` in request order. These results
+cannot authorize motion or clear the stop latch.
 
 ## MCP tools
 
-The same operations are exposed through the P0 MCP server:
+The default `emergency_stop` tool addresses only the connected daemon.
+The compatibility profile also provides body inventory and skill checks.
 
 - `list_bodies`
 - `get_body`

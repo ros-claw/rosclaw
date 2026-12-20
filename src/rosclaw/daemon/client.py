@@ -69,6 +69,12 @@ def submission_outcome_unknown(exc: DaemonClientError) -> bool:
 STOP_WARNING = "Physical stop unconfirmed. Activate the certified physical E-stop immediately."
 
 
+def _stop_reason(value: str) -> str:
+    # Optional human annotations must fit on the reserved stop path.
+    text = value[:1024].encode("utf-8", "replace").decode() if isinstance(value, str) else ""
+    return text if text.strip() else "emergency stop"
+
+
 def check_stop(
     payload: dict[str, Any],
     *,
@@ -89,7 +95,7 @@ def check_stop(
         and bool(actual.strip())
         and isinstance(result.get("daemon_instance_id"), str)
         and bool(result["daemon_instance_id"].strip())
-        and result.get("reason") == reason
+        and result.get("reason") == _stop_reason(reason)
         and result.get("requested_source") == source[:128]
         and result.get("ok", True) is True
         and not result.get("error_code")
@@ -150,7 +156,7 @@ def request_stop(
     """Always send once before evaluating target identity or receipt evidence."""
     try:
         timeout = {} if timeout_sec is None else {"timeout_sec": timeout_sec}
-        receipt = client.emergency_stop(reason, source=source, **timeout)
+        receipt = client.emergency_stop(_stop_reason(reason), source=source, **timeout)
         if not isinstance(receipt, dict):
             receipt = receipt.to_dict()
         return check_stop(receipt, reason=reason, source=source, robot_id=robot_id)
@@ -813,12 +819,16 @@ class DaemonClient:
 
     def emergency_stop(
         self,
-        reason: str,
+        reason: str = "emergency stop",
         *,
         source: str = "daemon.client",
         timeout_sec: float = 1.0,
     ) -> dict[str, Any]:
         call_id = uuid.uuid4().hex
+        reason = _stop_reason(reason)
+        source = source[:128].encode("utf-8", "replace").decode()
+        if type(timeout_sec) not in (float, int) or not 0 <= timeout_sec <= 10:
+            timeout_sec = 1.0
         result = self.call(
             "safety.emergency_stop",
             {

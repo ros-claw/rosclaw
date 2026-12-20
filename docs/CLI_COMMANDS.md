@@ -152,7 +152,7 @@
 | `daemon worker-start` | Start an Adapter Worker as the service UID | `rosclaw daemon worker-start WORKER_ID [--json]` |
 | `daemon worker-stop` | Stop an Adapter Worker as the service UID | `rosclaw daemon worker-stop WORKER_ID [--json]` |
 | `daemon worker-restart` | Restart an Adapter Worker as the service UID | `rosclaw daemon worker-restart WORKER_ID [--json]` |
-| `daemon emergency-stop` | Request emergency stop outside the action queue | `rosclaw daemon emergency-stop --reason REASON [--json]` |
+| `daemon emergency-stop` | Request emergency stop outside the action queue | `rosclaw daemon emergency-stop [--reason REASON] [--json]` |
 | `daemon security-check` | Check the caller's local least-privilege boundary | `rosclaw daemon security-check [--json]` |
 | `daemon stop` | Request daemon shutdown as the service UID | `rosclaw daemon stop [--json]` |
 
@@ -460,7 +460,7 @@ Numeric comparisons use exact decimal values. Each JSON number may have up to 1,
 | Command | Description | Usage |
 |---------|-------------|-------|
 | `fleet status` | Show fleet status | `rosclaw fleet status [-h] [--workspace WORKSPACE] [--json]` |
-| `fleet stop` | Broadcast emergency stop to all bodies | `rosclaw fleet stop [-h] [--workspace WORKSPACE] [--reason REASON]` |
+| `fleet stop` | Check observed stops across registered bodies | `rosclaw fleet stop [-h] [--workspace WORKSPACE] [--socket SOCKET]... [--reason REASON] [--json]` |
 
 ## Ros commands
 

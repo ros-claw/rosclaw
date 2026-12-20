@@ -474,7 +474,7 @@ async def practice_query(episode_id: str | None = None, limit: int = 10) -> dict
 
 
 @_tool
-async def emergency_stop(reason: str) -> dict[str, Any]:
+async def emergency_stop(reason: str = "MCP emergency stop") -> dict[str, Any]:
     """Stop all drivers on the connected daemon. Check data.robot_id and data.stopped.
 
     Acknowledgement alone leaves physical motion unknown. On error follow the

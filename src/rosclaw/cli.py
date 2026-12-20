@@ -22,7 +22,6 @@ Commands:
 """
 
 import argparse
-import contextlib
 import json
 import os
 import shutil
@@ -35,10 +34,7 @@ from typing import Any
 from rosclaw.agent.cli import configure_agent_parser
 from rosclaw.app.cli import add_app_subparsers, dispatch_app_command
 from rosclaw.body.cli import add_body_subparser, dispatch_body_command
-from rosclaw.body.registry import BodyRegistryManager
-from rosclaw.body.resolver import BodyResolver
 from rosclaw.connectors.ros.cli import add_ros_subparser, dispatch_ros_command
-from rosclaw.core.event_bus import Event, EventPriority
 from rosclaw.darwin.cli import cmd_darwin
 from rosclaw.eurdf.cli import add_eurdf_subparser, dispatch_eurdf_command
 from rosclaw.feedback.cli import add_feedback_subparser, dispatch_feedback_command
@@ -5750,83 +5746,6 @@ def cmd_stop(_args: argparse.Namespace) -> int:
         return 1
 
 
-def cmd_fleet_status(args: argparse.Namespace) -> int:
-    """Show fleet-wide body status and readiness summary."""
-    workspace = Path(args.workspace) if args.workspace else get_rosclaw_home()
-    manager = BodyRegistryManager(workspace)
-    bodies = manager.list_bodies()
-
-    rows: list[dict[str, Any]] = []
-    for entry in bodies:
-        row: dict[str, Any] = {
-            "body_id": entry.body_id,
-            "nickname": entry.nickname,
-            "profile_id": entry.profile_id,
-            "current": entry.body_id == manager.get_current_body_id(),
-            "linked": False,
-            "readiness": "unknown",
-        }
-        with contextlib.suppress(Exception):
-            resolver = BodyResolver(workspace, body_id=entry.body_id)
-            row["linked"] = resolver.is_linked()
-            if resolver.is_linked():
-                effective = resolver.get_effective_body(recompile_if_stale=False)
-                row["readiness"] = effective.readiness.get("overall", "unknown")
-        rows.append(row)
-
-    if args.json:
-        print(
-            json.dumps(
-                {"current": manager.get_current_body_id(), "bodies": rows}, indent=2, default=str
-            )
-        )
-        return 0
-
-    print(f"Fleet status ({len(rows)} bodies, current: {manager.get_current_body_id()})")
-    for row in rows:
-        marker = "*" if row["current"] else " "
-        print(
-            f" {marker} {row['body_id']:<20} {row['profile_id']:<20} "
-            f"linked={row['linked']:<5} readiness={row['readiness']}"
-        )
-    return 0
-
-
-def cmd_fleet_stop(args: argparse.Namespace) -> int:
-    """Broadcast an emergency stop event for every registered body."""
-    workspace = Path(args.workspace) if args.workspace else get_rosclaw_home()
-    manager = BodyRegistryManager(workspace)
-    bodies = manager.list_bodies()
-    if not bodies:
-        print("[ROSClaw] No bodies registered; nothing to stop.")
-        return 0
-
-    # Publish an event for each body. If the runtime is not running, the
-    # global bus will have no subscribers, so we still advise physical E-stop.
-    from rosclaw.core.event_bus import get_global_event_bus
-
-    bus = get_global_event_bus()
-    for entry in bodies:
-        event = Event(
-            topic="robot.emergency_stop",
-            payload={
-                "reason": args.reason,
-                "source": "rosclaw.fleet.stop",
-                "body_id": entry.body_id,
-            },
-            source="rosclaw.cli",
-            priority=EventPriority.CRITICAL,
-        )
-        bus.publish(event)
-        print(f"[ROSClaw] Emergency stop event published for body '{entry.body_id}': {args.reason}")
-
-    print(
-        "[ROSClaw] Fleet stop broadcast complete. If the runtime is not running, "
-        "activate each robot's physical E-stop manually."
-    )
-    return 0
-
-
 def cmd_restart(args: argparse.Namespace) -> int:
     """Restart ROSClaw runtime."""
     print("[ROSClaw] Restarting runtime...")
@@ -7744,19 +7663,10 @@ def _main() -> int:
     )
     sense_explain_parser.add_argument("--robot-id", default="g1_lab_01", help="Robot identifier")
 
-    # fleet subcommand
+    from rosclaw.daemon.fleet_cli import configure_fleet, run_fleet
+
     fleet_parser = subparsers.add_parser("fleet", help="Fleet-wide body operations")
-    fleet_subparsers = fleet_parser.add_subparsers(dest="fleet_command")
-
-    fleet_status_parser = fleet_subparsers.add_parser("status", help="Show fleet status")
-    fleet_status_parser.add_argument("--workspace", default=None, help="ROSClaw workspace")
-    fleet_status_parser.add_argument("--json", action="store_true", help="Output JSON")
-
-    fleet_stop_parser = fleet_subparsers.add_parser(
-        "stop", help="Broadcast emergency stop to all bodies"
-    )
-    fleet_stop_parser.add_argument("--workspace", default=None, help="ROSClaw workspace")
-    fleet_stop_parser.add_argument("--reason", default="fleet emergency stop", help="Stop reason")
+    configure_fleet(fleet_parser)
 
     # demo subcommand
     demo_parser = subparsers.add_parser("demo", help="Run demonstration scenarios")
@@ -8277,13 +8187,7 @@ def _main() -> int:
             mcp_parser.print_help()
             return 1
         elif args.command == "fleet":
-            if args.fleet_command == "status":
-                return cmd_fleet_status(args)
-            elif args.fleet_command == "stop":
-                return cmd_fleet_stop(args)
-            else:
-                fleet_parser.print_help()
-                return 1
+            return run_fleet(args, fleet_parser)
         elif args.command == "feedback":
             return dispatch_feedback_command(args)
         else:

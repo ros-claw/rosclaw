@@ -50,6 +50,40 @@ def live(tmp_path):
         daemon.stop()
 
 
+@pytest.mark.parametrize("reason", ["", "   ", "停" * 2048, "\ud800"])
+def test_human_annotation_cannot_prevent_emergency_dispatch(live, reason):
+    driver, daemon = live
+    receipt = daemon.emergency_stop(reason, timeout_sec=float("nan"))
+    assert receipt["ok"] is True
+    assert 0 < len(receipt["reason"].strip()) <= 1024
+    assert driver.calls == 1
+
+
+async def test_emergency_does_not_require_composing_a_reason(live, capsys):
+    driver, daemon = live
+    client = RuntimeClient(
+        project_root=None,
+        robot_id="cli-test",
+        runtime_profile={},
+        daemon_client=daemon,
+        tool_profile="harness",
+    )
+    token = tool_session.set(ToolSession(client=client))
+    try:
+        assert json.loads(await emergency_stop())["data"]["stopped"] is True
+    finally:
+        tool_session.reset(token)
+        await client.aclose()
+    assert (
+        dispatch_daemon_argv(
+            ["daemon", "emergency-stop", "--socket", str(daemon.socket_path), "--json"]
+        )
+        == 0
+    )
+    assert json.loads(capsys.readouterr().out)["stopped"] is True
+    assert driver.calls == 2
+
+
 async def invoke(daemon, expected="cli-test"):
     client = RuntimeClient(
         project_root=None,
@@ -228,6 +262,7 @@ async def test_past_stop_is_not_the_reply_to_a_new_identical_operation(live, mon
         recorded.pop("robot_id")
     elif fault == "dispatch-failed":
         recorded.update(ok=False, error_code="STOP_UNVERIFIED")
+
     def reply(_method, params, **kwargs):
         if fault != "stale":
             recorded["stop_call_id"] = params["stop_call_id"]
