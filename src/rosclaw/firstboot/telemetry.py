@@ -8,13 +8,46 @@ import yaml
 
 from rosclaw.feedback.config import FeedbackConfig, TelemetryConfig
 from rosclaw.feedback.config import is_product_telemetry_enabled as is_product_telemetry_enabled
+from rosclaw.feedback.installation import InstallationManager
+from rosclaw.utils.files import atomic_write_bytes
+
+from .config import read_yaml_mapping
+from .workspace import SetupError, read_json_mapping
 
 
-def generate_telemetry_yaml(home: Path, enabled: bool = False) -> Path:
+def check_feedback_settings(home: Path) -> dict:
+    """Preflight before setup writes any identity, config or consent records."""
+    manager = InstallationManager(home)
+    if manager.path.exists():
+        read_json_mapping(home, "config/installation.json")
+        if manager.get_installation() is None:
+            raise SetupError("config/installation.json", "Review the installation ID and schema.")
+    read_yaml_mapping(
+        home, "config/feedback.yaml", ("mode", "retention", "collect", "redaction", "upload")
+    )
+    return read_yaml_mapping(
+        home,
+        "config/telemetry.yaml",
+        ("mode", "identity", "product_telemetry", "diagnostics", "rich_feedback", "upload"),
+    )
+
+
+def generate_telemetry_yaml(
+    home: Path, enabled: bool = False, *, existing: dict | None = None
+) -> Path:
     """Generate telemetry.yaml with the full v1 product telemetry spec."""
-    config = TelemetryConfig.load(home)
+    if existing is None:
+        existing = check_feedback_settings(home)
+    config = TelemetryConfig(
+        **{key: existing[key] for key in TelemetryConfig.__dataclass_fields__ if key in existing}
+    )
     config.set_product_consent(enabled)
-    return config.save(home)
+    path = home / "config/telemetry.yaml"
+    atomic_write_bytes(
+        path,
+        yaml.safe_dump(existing | config.to_dict(), sort_keys=False, allow_unicode=True).encode(),
+    )
+    return path
 
 
 def generate_feedback_yaml(home: Path) -> Path:

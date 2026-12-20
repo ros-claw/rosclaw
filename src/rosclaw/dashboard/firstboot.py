@@ -48,8 +48,8 @@ def get_firstboot_state(home: Path | str | None = None) -> dict[str, Any]:
         "telemetry": state["telemetry_yaml_exists"],
         "feedback": state["feedback_yaml_exists"],
         "installation": state["installation_json_exists"],
-        "firstboot": bool(install.get("firstboot_completed")),
-        "doctor": install.get("last_doctor_status") == "ready",
+        "firstboot": install.get("firstboot_completed") is True,
+        "doctor": install.get("last_doctor_status") in ("ready", "READY", "READY_WITH_WARNINGS"),
     }
 
     return state

@@ -15,17 +15,22 @@ from rosclaw import __version__
 from rosclaw.feedback.consent import ConsentManager
 from rosclaw.feedback.installation import InstallationManager
 from rosclaw.feedback.telemetry_client import TelemetryClient
+from rosclaw.utils.files import atomic_write_bytes
 
-from .config import FirstbootConfig, generate_rosclaw_yaml
+from .config import FirstbootConfig, generate_rosclaw_yaml, read_setup_config
 from .doctor import FirstbootDoctor
-from .mcp import generate_mcp_config
-from .telemetry import generate_feedback_yaml, generate_telemetry_yaml
+from .mcp import generate_mcp_config, read_mcp_config
+from .telemetry import check_feedback_settings, generate_feedback_yaml, generate_telemetry_yaml
 from .workspace import (
+    SetupError,
+    check_workspace_paths,
     init_workspace,
     is_workspace_initialized,
     load_install_state,
-    resolve_home,
     save_install_state,
+    setup_home,
+    setup_lock,
+    workspace_state,
 )
 
 WELCOME_MESSAGE = """Welcome to ROSClaw First Boot
@@ -135,10 +140,10 @@ def _interactive_workspace(home: Path) -> Path:
     print("  3. custom path")
     choice = ask_choice("Select:", ["~/.rosclaw", "./.rosclaw", "custom"], "~/.rosclaw")
     if choice == "./.rosclaw":
-        return Path(".rosclaw").resolve()
+        return setup_home(".rosclaw")
     if choice == "custom":
         custom = ask_text("Enter path", str(home))
-        return Path(custom).expanduser().resolve()
+        return setup_home(custom)
     return home
 
 
@@ -150,17 +155,23 @@ def _interactive_profile(default: str = "offline") -> str:
     )
 
 
-def _interactive_use_cases() -> dict[str, bool]:
-    print("\nWhat do you want to use ROSClaw for first?")
-    defaults = {
-        "sandbox": True,
-        "ros2": False,
-        "mcp": True,
-        "practice": False,
-        "memory": False,
-        "auto": False,
+def _module_defaults(current: dict) -> dict[str, bool]:
+    return {
+        "sandbox": current.get("sandbox", {}).get("enabled", True),
+        "ros2": current.get("runtime", {}).get("ros2_enabled", False),
+        "mcp": current.get("mcp", {}).get("enabled", True),
+        "practice": current.get("practice", {}).get("enabled", False),
+        "memory": current.get("memory", {}).get("enabled", False),
+        "auto": current.get("evolution", {}).get(
+            "enabled", current.get("auto", {}).get("enabled", False)
+        ),
         "real_robot": False,
     }
+
+
+def _interactive_use_cases(current: dict) -> dict[str, bool]:
+    print("\nWhat do you want to use ROSClaw for first?")
+    defaults = _module_defaults(current)
     if not _is_tty():
         return defaults
 
@@ -278,11 +289,16 @@ def _print_summary(
     print("=" * 62)
 
 
+def _current_settings(home: Path) -> dict:
+    check_workspace_paths(home)
+    return read_setup_config(home)
+
+
 def run_firstboot_interactive(args: argparse.Namespace) -> int:
     """Run the interactive firstboot wizard."""
     print(WELCOME_MESSAGE)
 
-    home = resolve_home(getattr(args, "workspace", None))
+    home = setup_home(getattr(args, "workspace", None))
     home = _interactive_workspace(home)
 
     if is_workspace_initialized(home) and not args.force:
@@ -292,14 +308,30 @@ def run_firstboot_interactive(args: argparse.Namespace) -> int:
             print("First boot cancelled. Existing configuration kept.")
             return 0
 
-    profile = _interactive_profile(getattr(args, "profile", "offline"))
-    use_cases = _interactive_use_cases()
-    robot = _interactive_robot() if not getattr(args, "robot", None) else args.robot
-    safety = _interactive_safety() if not getattr(args, "safety", None) else args.safety
+    current = _current_settings(home)
+    profile = current.get("workspace", {}).get("profile") or _interactive_profile(
+        getattr(args, "profile", "offline")
+    )
+    use_cases = _interactive_use_cases(current)
+    runtime = current.get("runtime", {})
+    robot = runtime.get("robot_id") or getattr(args, "robot", None) or _interactive_robot()
+    safety = runtime.get("safety_level") or getattr(args, "safety", None) or _interactive_safety()
+    for name in ("ros2", "memory", "practice", "auto"):
+        if getattr(args, f"enable_{name}", False):
+            use_cases[name] = True
 
     enable_mcp = use_cases.get("mcp", True)
-    if enable_mcp:
+    if getattr(args, "disable_mcp", False):
+        enable_mcp = False
+    elif getattr(args, "enable_mcp", False):
+        enable_mcp = True
+    elif enable_mcp:
         enable_mcp = ask_yes_no("Generate MCP config sample", True)
+    use_cases["mcp"] = enable_mcp
+    if getattr(args, "disable_sandbox", False):
+        use_cases["sandbox"] = False
+    elif getattr(args, "enable_sandbox", False):
+        use_cases["sandbox"] = True
 
     telemetry_enabled = _consent_choice(args, "telemetry", _interactive_telemetry)
     diagnostics_enabled = _consent_choice(args, "diagnostics", _interactive_diagnostics)
@@ -321,25 +353,28 @@ def run_firstboot_interactive(args: argparse.Namespace) -> int:
         print("\nFirst boot cancelled. No changes were made.")
         return 0
 
-    if use_cases.get("real_robot", False):
-        safety_path = home / "config" / "REAL_ROBOT_SAFETY.md"
-        safety_path.write_text(SAFETY_NOTICE, encoding="utf-8")
-        print(f"\n{safety_path} written.")
-
-    exit_code = _write_firstboot(
-        home=home,
-        profile=profile,
-        robot=robot,
-        safety=safety,
-        telemetry_enabled=telemetry_enabled,
-        diagnostics_enabled=diagnostics_enabled,
-        rich_feedback_enabled=rich_feedback_enabled,
-        enable_mcp=enable_mcp,
-        use_cases=use_cases,
-        force=args.force,
-        json_output=args.json,
-        dev=args.dev,
-    )
+    with setup_lock(home):
+        if _current_settings(home) != current:
+            raise SetupError(
+                "config/rosclaw.yaml", "Settings changed during setup. Review the new values."
+            )
+        exit_code = _write_firstboot(
+            home=home,
+            existing=current,
+            change_auto=bool(getattr(args, "enable_auto", False))
+            or use_cases.get("auto", False) != _module_defaults(current)["auto"],
+            profile=profile,
+            robot=robot,
+            safety=safety,
+            telemetry_enabled=telemetry_enabled,
+            diagnostics_enabled=diagnostics_enabled,
+            rich_feedback_enabled=rich_feedback_enabled,
+            enable_mcp=enable_mcp,
+            use_cases=use_cases,
+            force=args.force,
+            json_output=args.json,
+            dev=args.dev,
+        )
     if exit_code == 0 and enable_mcp and not args.json:
         print("Connect a coding agent in your project with `rosclaw agent install --skip-secrets`.")
     return exit_code
@@ -352,28 +387,40 @@ def run_firstboot_interactive(args: argparse.Namespace) -> int:
 
 def run_firstboot_noninteractive(args: argparse.Namespace) -> int:
     """Run firstboot with CLI arguments only."""
-    home = resolve_home(getattr(args, "workspace", None))
+    home = setup_home(getattr(args, "workspace", None))
 
-    profile = getattr(args, "profile", "offline")
-    robot = getattr(args, "robot", "sim_ur5e")
-    safety = getattr(args, "safety", "strict")
+    if getattr(args, "dry_run", False):
+        return _configure(home, args)
+    with setup_lock(home):
+        return _configure(home, args)
+
+
+def _configure(home: Path, args: argparse.Namespace) -> int:
+    current = _current_settings(home)
+    runtime = current.get("runtime", {})
+    profile = (
+        current.get("workspace", {}).get("profile") or getattr(args, "profile", None) or "offline"
+    )
+    robot = runtime.get("robot_id") or getattr(args, "robot", None) or "sim_ur5e"
+    safety = runtime.get("safety_level") or getattr(args, "safety", None) or "strict"
 
     telemetry_enabled = _consent_choice(args, "telemetry")
     diagnostics_enabled = _consent_choice(args, "diagnostics")
     rich_feedback_enabled = _consent_choice(args, "rich_feedback")
-    enable_mcp = not getattr(args, "disable_mcp", False)
 
-    use_cases = {
-        "sandbox": not getattr(args, "disable_sandbox", False),
-        "ros2": getattr(args, "enable_ros2", False),
-        "mcp": enable_mcp,
-        "practice": getattr(args, "enable_practice", False),
-        "memory": getattr(args, "enable_memory", False),
-        "auto": getattr(args, "enable_auto", False),
-        "real_robot": False,
-    }
+    use_cases = _module_defaults(current)
+    for name in use_cases:
+        if getattr(args, f"disable_{name}", False):
+            use_cases[name] = False
+        elif getattr(args, f"enable_{name}", False):
+            use_cases[name] = True
+    enable_mcp = use_cases["mcp"]
 
     if getattr(args, "dry_run", False):
+        workspace_state(home)
+        check_feedback_settings(home)
+        if enable_mcp:
+            read_mcp_config(home)
         if args.json:
             preview = {
                 "dry_run": True,
@@ -404,6 +451,8 @@ def run_firstboot_noninteractive(args: argparse.Namespace) -> int:
 
     return _write_firstboot(
         home=home,
+        existing=current,
+        change_auto=getattr(args, "enable_auto", False),
         profile=profile,
         robot=robot,
         safety=safety,
@@ -425,6 +474,8 @@ def run_firstboot_noninteractive(args: argparse.Namespace) -> int:
 
 def _write_firstboot(
     home: Path,
+    existing: dict,
+    change_auto: bool,
     profile: str,
     robot: str,
     safety: str,
@@ -440,7 +491,10 @@ def _write_firstboot(
     """Create workspace, write configs, run doctor, print results."""
     _ = dev  # reserved for future dev-mode path handling
 
-    init_workspace(home, force=force)
+    telemetry = check_feedback_settings(home)
+    if enable_mcp:
+        read_mcp_config(home)
+    workspace = init_workspace(home, force=force)
 
     config = FirstbootConfig(
         workspace={"home": str(home), "profile": profile},
@@ -448,33 +502,32 @@ def _write_firstboot(
     )
     config.apply_profile(profile)
 
-    config.sandbox["enabled"] = use_cases.get("sandbox", True)
-    if use_cases.get("ros2", False):
-        config.runtime["ros2_enabled"] = True
-    if use_cases.get("practice", False):
-        config.practice["enabled"] = True
-    if use_cases.get("memory", False):
-        config.memory["enabled"] = True
-    if use_cases.get("auto", False):
-        config.auto["enabled"] = True
-        config.darwin["enabled"] = True
-
+    for name in ("sandbox", "mcp", "practice", "memory"):
+        existing.setdefault(name, {})["enabled"] = use_cases.get(name, False)
+    existing.setdefault("runtime", {})["ros2_enabled"] = use_cases.get("ros2", False)
+    if change_auto:
+        for name in ("auto", "darwin", "evolution"):
+            existing.setdefault(name, {})["enabled"] = use_cases.get("auto", False)
     config.telemetry["enabled"] = telemetry_enabled
     config.telemetry["anonymous_install_ping"] = telemetry_enabled
-    config.mcp["enabled"] = enable_mcp
-
-    generate_rosclaw_yaml(home, config)
-    generate_telemetry_yaml(home, telemetry_enabled)
+    generate_rosclaw_yaml(home, config, existing=existing)
+    generate_telemetry_yaml(home, telemetry_enabled, existing=telemetry)
     generate_feedback_yaml(home)
     if enable_mcp:
         generate_mcp_config(home)
+    if use_cases.get("real_robot", False):
+        safety_path = home / "config" / "REAL_ROBOT_SAFETY.md"
+        if not safety_path.exists():
+            atomic_write_bytes(safety_path, SAFETY_NOTICE.encode())
 
     install_state = load_install_state(home) or {}
+    install_state["install_id"] = workspace["install_id"]
     install_state.setdefault("installer_version", __version__)
+    install_state.setdefault("installed_at", datetime.now(UTC).isoformat().replace("+00:00", "Z"))
     install_channel = install_state.setdefault(
         "install_channel", config.workspace["install_channel"]
     )
-    install_state["firstboot_completed"] = True
+    install_state["firstboot_completed"] = False
     install_state["firstboot_profile"] = profile
     install_state["firstboot_robot"] = robot
     install_state["firstboot_safety"] = safety
@@ -506,8 +559,13 @@ def _write_firstboot(
                 )
 
     doctor = FirstbootDoctor(home)
-    result = doctor.run_full(fix=False, json_output=json_output)
+    result = doctor.run_setup(json_output=json_output)
 
+    install_state["firstboot_completed"] = result.exit_code == 0
+    install_state["last_doctor_status"] = result.status.value
+    save_install_state(home, install_state)
+    if result.exit_code != 0:
+        return result.exit_code
     if telemetry_enabled and not json_output:
         with contextlib.suppress(Exception):
             client.record_event(
@@ -562,10 +620,21 @@ def _print_success(home: Path, profile: str, status: str, checks: list[Any]) -> 
 
 def run_firstboot(args: argparse.Namespace) -> int:
     """Dispatch to interactive or non-interactive firstboot."""
-    yes_mode = args.yes or getattr(args, "dry_run", False) or not _is_tty()
-    if yes_mode:
-        return run_firstboot_noninteractive(args)
-    return run_firstboot_interactive(args)
+    try:
+        if getattr(args, "dry_run", False) or args.yes or not _is_tty():
+            return run_firstboot_noninteractive(args)
+        return run_firstboot_interactive(args)
+    except (ValueError, OSError, RecursionError) as exc:
+        message = "Check file types, configuration and install IDs."
+        detail = {"status": "FAILED", "error": "WORKSPACE_SETUP_FAILED"}
+        if isinstance(exc, SetupError):
+            detail.update(file=exc.file, message=str(exc))
+            message = f"{exc.file} — {exc}"
+        if getattr(args, "json", False):
+            print(json.dumps(detail))
+        else:
+            print(f"Cannot configure the workspace. {message}", file=sys.stderr)
+        return 1
 
 
 __all__ = [

@@ -370,7 +370,7 @@ def test_interactive_consent_uses_explicit_disable_first(manual, monkeypatch, fl
     home, _, _ = manual
     monkeypatch.setattr(wizard, "_interactive_workspace", lambda _: home)
     monkeypatch.setattr(wizard, "_interactive_profile", lambda _: "offline")
-    monkeypatch.setattr(wizard, "_interactive_use_cases", lambda: {})
+    monkeypatch.setattr(wizard, "_interactive_use_cases", lambda current: {})
     monkeypatch.setattr(wizard, "_interactive_robot", lambda: "sim_ur5e")
     monkeypatch.setattr(wizard, "_interactive_safety", lambda: "strict")
     monkeypatch.setattr(wizard, "ask_yes_no", lambda _, default: True)

@@ -67,7 +67,7 @@ rosclaw firstboot --yes \
 | `--telemetry` / `--no-telemetry` | Opt in to product telemetry or disable it. Disable wins if both are present |
 | `--rich-feedback` / `--no-rich-feedback` | Permit or disable manual feedback to the configured recipient. Disable wins in interactive and scripted setup |
 | `--dev` | Developer mode (reserved) |
-| `--force` | Re-run even if already initialized |
+| `--force` | Skip the prompt to merge an existing workspace. Validation still runs |
 | `--json` | Structured JSON output |
 
 ### Generated files
@@ -87,8 +87,30 @@ After first boot, the workspace contains:
 └── backups/                # Backups of overwritten configs
 ```
 
-First boot backs up an existing `rosclaw.yaml` and merges missing settings.
-The current telemetry choice replaces the two previous telemetry switches.
+### Updating an existing workspace
+
+Run `rosclaw firstboot --yes --dry-run --json` to check the saved settings
+and preview defaults without writing files. First boot keeps the existing
+workspace ID, profile, robot and safety level. It merges missing settings
+and saves private copies of replaced configuration files in `backups/`.
+Use `rosclaw profile use` to change an existing profile.
+
+New workspaces start with the MCP sample and sandbox configuration enabled.
+Practice, memory, ROS 2 and auto evolution require an explicit selection.
+On subsequent runs, `--yes` keeps these choices unless a corresponding
+flag is supplied. Disable wins for MCP and sandbox if both flags are set.
+The MCP sample adds the ROSClaw entry only if missing. Check custom
+registrations reported by `rosclaw doctor --bootstrap` before using them.
+Disabling sample generation leaves the existing file in place.
+
+Setup stops on conflicting install IDs, invalid settings, linked workspace
+paths and concurrent setup. The JSON error includes the affected file when
+available. For a legacy SQLite workspace, preserve the original and review
+`rosclaw memory migrate --help` and the [migration guide](../README.md)
+before configuring SeekDB. First boot never imports the data automatically.
+
+Setup checks the installed Core and workspace before recording completion.
+Run `rosclaw doctor --full` separately for optional environment checks.
 
 ## Product telemetry
 

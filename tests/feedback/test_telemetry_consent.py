@@ -204,7 +204,7 @@ def test_interactive_refuses_by_default(env, monkeypatch, args):
     home, _ = env
     monkeypatch.setattr(wizard, "_is_tty", lambda: True)
     monkeypatch.setattr(wizard, "_interactive_workspace", lambda h: h)
-    monkeypatch.setattr(wizard, "_interactive_use_cases", lambda: {})
+    monkeypatch.setattr(wizard, "_interactive_use_cases", lambda current: {})
     monkeypatch.setattr(wizard, "ask_choice", lambda prompt, answers, default: default)
     monkeypatch.setattr(wizard, "ask_yes_no", lambda prompt, default: default)
     monkeypatch.setattr(sys, "argv", ["rosclaw", "firstboot", *args])

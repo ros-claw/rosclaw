@@ -10,8 +10,10 @@ from typing import Any
 
 import yaml
 
+from rosclaw.utils.files import atomic_write_bytes
+
 from .mcp import MCP_COMMAND
-from .workspace import backup_file, install_channel
+from .workspace import SetupError, backup_file, install_channel
 
 logger = logging.getLogger("rosclaw.firstboot.config")
 
@@ -411,31 +413,104 @@ def merge_config(existing: dict[str, Any], defaults: dict[str, Any]) -> dict[str
     return result
 
 
-def generate_rosclaw_yaml(home: Path, config: FirstbootConfig) -> Path:
+class _SetupLoader(yaml.SafeLoader):
+    """Reject ambiguous keys before PyYAML silently overwrites one."""
+
+    def construct_mapping(self, node: Any, deep: bool = False) -> dict:
+        if isinstance(node, yaml.MappingNode):
+            keys = [
+                self.construct_object(k)
+                for k, _ in node.value
+                if k.tag != "tag:yaml.org,2002:merge"
+            ]
+            if len(keys) != len(set(keys)):
+                raise ValueError("Repeated configuration field")
+        return super().construct_mapping(node, deep)
+
+
+def read_yaml_mapping(home: Path, file: str, sections: tuple[str, ...]) -> dict:
+    path = home / file
+    if not path.exists():
+        return {}
+    try:
+        data = yaml.load(path.read_text(encoding="utf-8"), Loader=_SetupLoader)
+        if not isinstance(data, dict) or any(
+            not isinstance(data.get(name, {}), dict) for name in sections
+        ):
+            raise ValueError("Expected mappings")
+    except (yaml.YAMLError, OSError, TypeError, ValueError, RecursionError, OverflowError) as exc:
+        raise SetupError(file, "Check YAML syntax, duplicate keys and section mappings.") from exc
+    return data
+
+
+def read_setup_config(home: Path) -> dict[str, Any]:
+    """Require a readable mapping before merging. A partial config is valid input."""
+    file = "config/rosclaw.yaml"
+    sections = tuple(
+        k
+        for k in FirstbootConfig.__dataclass_fields__
+        if k
+        not in (
+            "schema_version",
+            "generated_at",
+            "generated_by",
+        )
+    )
+    data = read_yaml_mapping(home, file, sections)
+    runtime = data.get("runtime", {})
+    storage = data.get("storage", {})
+    for key in ("structured", "retrieval", "artifacts", "outbox"):
+        if not isinstance(storage.get(key, {}), dict):
+            raise SetupError(file, f"storage.{key} must be a mapping.")
+    structured = storage.get("structured", {})
+    backends = (
+        data.get("memory", {}).get("backend"),
+        runtime.get("seekdb_backend"),
+        structured.get("backend"),
+    )
+    urls = (structured.get("dsn"), runtime.get("seekdb_url"))
+    if any(str(b).strip().lower() in ("sqlite", "local") for b in backends) or any(
+        str(url).strip().lower().startswith("sqlite:") for url in urls
+    ):
+        raise SetupError(
+            file,
+            "Legacy SQLite settings found. Review rosclaw memory migrate --help "
+            "and configure SeekDB before repeating setup.",
+        )
+    if data.get("workspace", {}).get("profile", "offline") not in ("offline", "cloud", "hybrid"):
+        raise SetupError(file, "Unknown workspace.profile.")
+    if runtime.get("safety_level", "strict") not in ("strict", "moderate", "relaxed"):
+        raise SetupError(file, "Unknown runtime.safety_level.")
+    if "robot_id" in runtime and (
+        not isinstance(runtime["robot_id"], str) or not runtime["robot_id"].strip()
+    ):
+        raise SetupError(file, "runtime.robot_id must be a non-empty string.")
+    if type(runtime.get("ros2_enabled", False)) is not bool:
+        raise SetupError(file, "runtime.ros2_enabled must be a boolean.")
+    for name in ("mcp", "sandbox", "practice", "memory", "auto", "evolution", "darwin"):
+        if type(data.get(name, {}).get("enabled", True)) is not bool:
+            raise SetupError(file, f"{name}.enabled must be a boolean.")
+    return data
+
+
+def generate_rosclaw_yaml(
+    home: Path, config: FirstbootConfig, *, existing: dict | None = None
+) -> Path:
     """Write the main rosclaw.yaml, backing up any existing file."""
     path = home / "config" / "rosclaw.yaml"
-    backup_file(path)
-
-    existing: dict[str, Any] = {}
-    if path.exists():
-        try:
-            existing = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
-        except (yaml.YAMLError, OSError):
-            existing = {}
+    if existing is None:
+        existing = read_setup_config(home)
 
     merged = merge_config(existing, config.to_dict())
     # A previous default-on workspace must not override the new explicit choice.
-    if not isinstance(merged.get("telemetry"), dict):
-        merged["telemetry"] = {}
     for key in ("enabled", "anonymous_install_ping"):
         merged["telemetry"][key] = config.telemetry[key] is True
     merged["generated_by"] = "rosclaw firstboot"
     merged["generated_at"] = datetime.now(UTC).isoformat().replace("+00:00", "Z")
 
-    path.write_text(
-        yaml.safe_dump(merged, default_flow_style=False, sort_keys=False, allow_unicode=True),
-        encoding="utf-8",
-    )
+    data = yaml.safe_dump(merged, default_flow_style=False, sort_keys=False, allow_unicode=True)
+    backup_file(path)
+    atomic_write_bytes(path, data.encode())
     return path
 
 
@@ -463,20 +538,14 @@ def validate_config(home: Path) -> tuple[bool, list[str]]:
         return False, ["rosclaw.yaml not found"]
 
     try:
-        data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
-    except (yaml.YAMLError, OSError, UnicodeError):
+        data = read_setup_config(home)
+    except (OSError, ValueError, RecursionError):
         return False, ["Unreadable or invalid rosclaw.yaml"]
-    if not isinstance(data, dict):
-        return False, ["rosclaw.yaml must contain a mapping"]
 
     required_top_level = {"schema_version", "workspace", "runtime", "sandbox"}
     missing = required_top_level - set(data.keys())
     if missing:
         errors.append(f"Missing top-level keys: {sorted(missing)}")
-    for section in ("workspace", "runtime", "sandbox", "mcp"):
-        if not isinstance(data.get(section, {}), dict):
-            return False, [f"{section} must contain a mapping"]
-
     workspace = data.get("workspace", {})
     if not isinstance(workspace.get("home"), str) or not workspace["home"].strip():
         errors.append("workspace.home is required")

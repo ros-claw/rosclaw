@@ -17,7 +17,7 @@ from pathlib import Path
 from rosclaw import __version__
 
 from .config import FirstbootConfig, generate_rosclaw_yaml, load_rosclaw_yaml
-from .mcp import MCP_COMMAND, generate_mcp_config
+from .mcp import MCP_COMMAND, generate_mcp_config, harness_registration, read_mcp_config
 from .telemetry import generate_telemetry_yaml
 from .workspace import DEFAULT_DIRS, ensure_minimal_workspace, get_rosclaw_home, load_install_state
 
@@ -130,6 +130,18 @@ class FirstbootDoctor:
             self._auto_fix(checks)
         return self._compile(checks, json_output=json_output)
 
+    def _setup_checks(self) -> list[CheckResult]:
+        checks = self._collect_bootstrap_checks()
+        checks.extend(self._check_core_modules())
+        checks.extend(self._check_config_schema())
+        checks.extend(self._check_directories())
+        checks.extend(self._check_eurdf_zoo())
+        return checks
+
+    def run_setup(self, *, json_output: bool) -> DoctorResult:
+        """Validate the installed Core and workspace without optional host probes."""
+        return self._compile(self._setup_checks(), json_output=json_output)
+
     def run_full(
         self,
         *,
@@ -139,11 +151,7 @@ class FirstbootDoctor:
         check_network: bool = False,
     ) -> DoctorResult:
         """L1 core + L2 optional checks."""
-        checks = self._collect_bootstrap_checks()
-        checks.extend(self._check_core_modules())
-        checks.extend(self._check_config_schema())
-        checks.extend(self._check_directories())
-        checks.extend(self._check_eurdf_zoo())
+        checks = self._setup_checks()
         checks.extend(self._check_provider_registry())
         checks.extend(self._check_sandbox())
         checks.extend(self._check_os_isolation())
@@ -316,14 +324,6 @@ class FirstbootDoctor:
         mcp = cfg.get("mcp", {})
         mcp_enabled = isinstance(mcp, dict) and mcp.get("enabled", True)
         path = self.home / "config" / "mcp.json"
-        if path.exists():
-            return CheckResult(
-                "core.mcp_config",
-                "MCP config",
-                CheckStatus.PASS,
-                False,
-                str(path),
-            )
         if not mcp_enabled:
             return CheckResult(
                 "core.mcp_config",
@@ -331,6 +331,20 @@ class FirstbootDoctor:
                 CheckStatus.SKIP,
                 False,
                 "MCP disabled",
+            )
+        if path.exists() or path.is_symlink():
+            try:
+                entry = read_mcp_config(self.home)["mcpServers"].get("rosclaw")
+                current = entry == harness_registration(self.home)
+            except (OSError, ValueError, RecursionError):
+                current = False
+            return CheckResult(
+                "core.mcp_config",
+                "MCP config",
+                CheckStatus.PASS if current else CheckStatus.WARN,
+                False,
+                str(path) if current else "Missing, custom or invalid ROSClaw registration",
+                None if current else "Review config/mcp.json and its workspace settings.",
             )
         return CheckResult(
             "core.mcp_config",

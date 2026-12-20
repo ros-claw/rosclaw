@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import shutil
 import uuid
+from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -13,6 +15,7 @@ from pathlib import Path
 from packaging.version import Version
 
 from rosclaw import __version__
+from rosclaw.utils.files import atomic_write_bytes, open_directory
 
 FEEDBACK_PATHS = (
     "telemetry/events",
@@ -104,54 +107,132 @@ def detect_platform() -> PlatformInfo:
     return PlatformInfo(os=os_name, arch=arch, is_wsl=is_wsl, shell=shell)
 
 
-def init_workspace(home: Path, force: bool = False) -> dict:
-    """Create the full ROSClaw workspace tree idempotently.
+_FILES = (
+    "state/install_id",
+    "state/workspace.json",
+    "state/install.json",
+    "config/rosclaw.yaml",
+    "config/mcp.json",
+    "config/telemetry.yaml",
+    "config/feedback.yaml",
+    "config/installation.json",
+    "config/REAL_ROBOT_SAFETY.md",
+    "telemetry/local_salt",
+    "feedback/consent/consent.json",
+    "feedback/consent/audit.jsonl",
+)
 
-    Args:
-        home: Workspace root path.
-        force: If True, recreate even if already initialized.
 
-    Returns:
-        Workspace state metadata dict.
-    """
-    home.mkdir(parents=True, exist_ok=True)
+class SetupError(ValueError):
+    """A workspace-relative path and a diagnostic safe to display."""
 
-    for rel in DEFAULT_DIRS:
-        (home / rel).mkdir(parents=True, exist_ok=True)
+    def __init__(self, file: str, message: str) -> None:
+        self.file = file
+        super().__init__(message)
 
-    install_id_path = home / "state" / "install_id"
-    if not install_id_path.exists() or force:
-        install_id_path.write_text(str(uuid.uuid4()), encoding="utf-8")
 
-    state = {
-        "schema_version": "1.0",
-        "install_id": install_id_path.read_text(encoding="utf-8").strip(),
-        "updated_at": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
-    }
+def setup_home(path: str | None = None) -> Path:
+    """Keep symlinks visible through setup validation."""
+    raw = path or os.environ.get("ROSCLAW_HOME") or "~/.rosclaw"
+    return Path(raw).expanduser().absolute()
 
-    workspace_state_path = home / "state" / "workspace.json"
-    workspace_state_path.write_text(
-        json.dumps(state, indent=2, ensure_ascii=False),
-        encoding="utf-8",
+
+@contextlib.contextmanager
+def setup_lock(home: Path) -> Iterator[None]:
+    import fcntl
+
+    with open_directory(home, create=True) as fd:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise SetupError(".", "Workspace setup is already in progress.") from exc
+        yield
+
+
+def read_json_mapping(home: Path, name: str) -> dict:
+    def unique(pairs: list[tuple[str, object]]) -> dict:
+        data = dict(pairs)
+        if len(data) != len(pairs):
+            raise ValueError("Duplicate field")
+        return data
+
+    def invalid(_: str) -> None:
+        raise ValueError("Non-finite value")
+
+    path = home / name
+    if not path.exists():
+        return {}
+    try:
+        data = json.loads(path.read_bytes(), object_pairs_hook=unique, parse_constant=invalid)
+        if not isinstance(data, dict):
+            raise ValueError("Expected a mapping")
+    except (OSError, ValueError, RecursionError) as exc:
+        raise SetupError(name, "Check the JSON object and remove duplicate fields.") from exc
+    return data
+
+
+def check_workspace_paths(home: Path) -> None:
+    """Check every output before creating state or appending audit events."""
+    for name in (*DEFAULT_DIRS, "backups", *_FILES):
+        target = home / name
+        if target.is_symlink() or any(p.is_symlink() for p in target.parents):
+            raise SetupError(name, "Review linked workspace path.")
+        if target.exists():
+            if name in _FILES:
+                if not target.is_file() or target.stat().st_nlink != 1:
+                    raise SetupError(name, "Expected an unlinked regular file.")
+            elif not target.is_dir():
+                raise SetupError(name, "Expected a directory.")
+
+
+def workspace_state(home: Path) -> dict:
+    work = home / "state/workspace.json"
+    identity = home / "state/install_id"
+    previous = read_json_mapping(home, "state/workspace.json")
+    installed = read_json_mapping(home, "state/install.json")
+    ids = []
+    if work.exists():
+        ids.append(previous.get("install_id"))
+    if "install_id" in installed:
+        ids.append(installed["install_id"])
+    if identity.exists():
+        ids.append(identity.read_text(encoding="utf-8").strip())
+    if any(not isinstance(i, str) or not i.strip() or i != ids[0] for i in ids):
+        raise SetupError("state", "Review inconsistent workspace and install IDs.")
+    return {**previous, "install_id": ids[0] if ids else str(uuid.uuid4())}
+
+
+def _save_workspace(home: Path, state: dict) -> None:
+    identity = home / "state/install_id"
+    if not identity.exists():
+        atomic_write_bytes(identity, state["install_id"].encode())
+    state.setdefault("schema_version", "1.0")
+    state["updated_at"] = datetime.now(UTC).isoformat().replace("+00:00", "Z")
+    atomic_write_bytes(
+        home / "state/workspace.json", json.dumps(state, indent=2, ensure_ascii=False).encode()
     )
 
+
+def init_workspace(home: Path, force: bool = False) -> dict:
+    """Create workspace directories. Force skips the prompt and retains identity."""
+    check_workspace_paths(home)
+    state = workspace_state(home)
+    for rel in DEFAULT_DIRS:
+        (home / rel).mkdir(parents=True, exist_ok=True)
+    _save_workspace(home, state)
     return state
 
 
 def backup_file(path: Path) -> Path | None:
-    """Backup an existing file to ~/.rosclaw/backups/ with timestamp.
-
-    Returns:
-        Path to backup file, or None if source did not exist.
-    """
+    """Keep private, non-overwriting snapshots even for rapid repeated runs."""
     if not path.exists():
         return None
-
     ts = datetime.now(UTC).strftime("%Y%m%d-%H%M%S")
-    backup_dir = path.parent.parent / "backups"
-    backup_dir.mkdir(parents=True, exist_ok=True)
-    target = backup_dir / f"{path.name}.{ts}.bak"
-    shutil.copy2(path, target)
+    target = path.parent.parent / "backups" / f"{path.name}.{ts}.{uuid.uuid4().hex}.bak"
+    with open_directory(target.parent.absolute(), create=True) as parent, path.open("rb") as source:
+        fd = os.open(target.name, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=parent)
+        with os.fdopen(fd, "wb") as output:
+            shutil.copyfileobj(source, output)
     return target
 
 
@@ -175,7 +256,7 @@ def load_install_state(home: Path) -> dict | None:
 def save_install_state(home: Path, state: dict) -> Path:
     """Write install.json and return its path."""
     path = home / "state" / "install.json"
-    path.write_text(json.dumps(state, indent=2, ensure_ascii=False), encoding="utf-8")
+    atomic_write_bytes(path, json.dumps(state, indent=2, ensure_ascii=False).encode())
     return path
 
 
@@ -186,35 +267,30 @@ def ensure_minimal_workspace(home: Path, platform: PlatformInfo | None = None) -
     and writes install.json without generating the full runtime config.
     It is used by scripts/get.sh.
     """
-    home.mkdir(parents=True, exist_ok=True)
+    check_workspace_paths(home)
+    workspace = workspace_state(home)
     for rel in ("config", "logs", "cache", "state", *FEEDBACK_PATHS):
         (home / rel).mkdir(parents=True, exist_ok=True)
-
-    workspace_state_path = home / "state" / "workspace.json"
-    previous_id = None
-    if workspace_state_path.exists():
-        previous = json.loads(workspace_state_path.read_text(encoding="utf-8"))
-        previous_id = previous.get("install_id") if isinstance(previous, dict) else None
-        if not isinstance(previous_id, str) or not previous_id.strip():
-            raise ValueError("Review workspace.json before regenerating install metadata")
-    install_id_path = home / "state" / "install_id"
-    if not install_id_path.exists():
-        install_id_path.write_text(previous_id or str(uuid.uuid4()), encoding="utf-8")
-    install_id = install_id_path.read_text(encoding="utf-8").strip()
-    if not install_id or (previous_id is not None and previous_id != install_id):
-        raise ValueError("Review inconsistent workspace and install IDs")
+    if not (home / "state/workspace.json").exists():
+        workspace["initialized"] = True
+        _save_workspace(home, workspace)
+    elif not (home / "state/install_id").exists():
+        atomic_write_bytes(home / "state/install_id", workspace["install_id"].encode())
 
     if platform is None:
         platform = detect_platform()
 
     import sys
 
+    previous = read_json_mapping(home, "state/install.json")
     state = {
+        **previous,
         "schema_version": "1.0",
-        "install_id": install_id,
-        "installed_at": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
+        "install_id": workspace["install_id"],
+        "installed_at": previous.get("installed_at")
+        or datetime.now(UTC).isoformat().replace("+00:00", "Z"),
         "installer_version": __version__,
-        "install_backend": "unknown",
+        "install_backend": previous.get("install_backend", "unknown"),
         "install_channel": install_channel(),
         "platform": {
             "os": platform.os,
@@ -226,22 +302,8 @@ def ensure_minimal_workspace(home: Path, platform: PlatformInfo | None = None) -
             "path": sys.executable,
             "version": f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}",
         },
-        "firstboot_completed": False,
-        "last_doctor_status": "pending",
+        "firstboot_completed": previous.get("firstboot_completed") is True,
+        "last_doctor_status": previous.get("last_doctor_status", "pending"),
     }
     save_install_state(home, state)
-    if previous_id is not None:
-        return state
-
-    workspace_state = {
-        "schema_version": "1.0",
-        "install_id": install_id,
-        "updated_at": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
-        "initialized": True,
-    }
-    workspace_state_path.write_text(
-        json.dumps(workspace_state, indent=2, ensure_ascii=False),
-        encoding="utf-8",
-    )
-
     return state
