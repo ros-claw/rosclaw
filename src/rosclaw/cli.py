@@ -8413,7 +8413,9 @@ def _main() -> int:
             return 1
         elif args.command == "mcp":
             if getattr(args, "func", None):
-                return args.func(args)
+                from rosclaw.mcp.onboarding.cli import dispatch_mcp_command
+
+                return dispatch_mcp_command(args)
             mcp_parser.print_help()
             return 1
         elif args.command == "fleet":

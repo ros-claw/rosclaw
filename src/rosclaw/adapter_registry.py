@@ -1,21 +1,144 @@
-"""Installed Hardware MCP registry.
-
-Stores locally installed MCP servers in ``~/.rosclaw/mcp/installed.yaml``.
-Each record tracks the manifest, version, installation path, body binding key,
-and current status so that ``rosclaw mcp list`` and ``health`` can operate
-without re-resolving the hub.
-"""
+"""Local hardware MCP inventory and its shared install metadata format."""
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+import fcntl
+import os
+import re
+import stat
+from collections.abc import Iterator
+from contextlib import contextmanager, suppress
+from dataclasses import dataclass, field, fields
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Generic, Protocol, TypeVar
+from uuid import uuid4
 
 import yaml
 
 from rosclaw.firstboot.workspace import resolve_home
+from rosclaw.utils.files import open_directory
+from rosclaw.utils.yaml import load_unique_yaml
+
+
+class MetadataError(ValueError):
+    """Damaged or ambiguous install records must be repaired before updating."""
+
+
+class _Record(Protocol):
+    def to_dict(self) -> dict[str, Any]: ...
+
+
+T = TypeVar("T", bound=_Record)
+
+
+def check_server_name(value: str) -> str:
+    if not isinstance(value, str) or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]*", value):
+        raise MetadataError("MCP_METADATA_INVALID invalid server name")
+    return value
+
+
+def check_text(value: Any) -> str:
+    if not isinstance(value, str) or not value.strip() or "\0" in value:
+        raise MetadataError("MCP_METADATA_INVALID expected nonempty text")
+    return value
+
+
+def _publish(directory: int, name: str, body: bytes) -> None:
+    temporary = f".{name}.{uuid4().hex}"
+    fd = os.open(temporary, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600, dir_fd=directory)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(body)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, name, src_dir_fd=directory, dst_dir_fd=directory)
+        os.fsync(directory)
+    finally:
+        with suppress(FileNotFoundError):
+            os.unlink(temporary, dir_fd=directory)
+
+
+class AdapterMetadata(Generic[T]):
+    """Update one versioned mapping under an exclusive workspace MCP directory lock."""
+
+    FILENAME: str
+    section = "servers"
+
+    def __init__(self, home: Path | str | None = None) -> None:
+        self.home = resolve_home(str(home) if home else None)
+        self.path = self.home / "mcp" / self.FILENAME
+
+    def decode(self, key: str, entry: dict[str, Any]) -> T:
+        raise NotImplementedError
+
+    def _parse(self, body: bytes) -> dict[str, T]:
+        try:
+            data = load_unique_yaml(body, plain=True)
+            if (
+                not isinstance(data, dict)
+                or data.get("schema_version") != "1.0"
+                or set(data) - {"schema_version", "updated_at", self.section}
+                or not isinstance(data.get(self.section), dict)
+            ):
+                raise ValueError
+            result = {}
+            for key, entry in data[self.section].items():
+                if not isinstance(entry, dict) or not all(isinstance(k, str) for k in entry):
+                    raise ValueError
+                result[key] = self.decode(check_text(key), entry)
+            return result
+        except (KeyError, TypeError, ValueError, RecursionError, yaml.YAMLError):
+            raise MetadataError(f"MCP_METADATA_INVALID check {self.path}") from None
+
+    def _read(self, directory: int) -> dict[str, T]:
+        try:
+            fd = os.open(
+                self.FILENAME, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory
+            )
+        except FileNotFoundError:
+            return {}
+        with os.fdopen(fd, "rb") as stream:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink > 1:
+                raise MetadataError(f"MCP_METADATA_INVALID expected a regular file at {self.path}")
+            return self._parse(stream.read())
+
+    def load(self) -> dict[str, T]:
+        try:
+            with open_directory(self.path.parent) as directory:
+                return self._read(directory)
+        except FileNotFoundError:
+            return {}
+        except OSError:
+            raise MetadataError(f"MCP_METADATA_INVALID cannot read {self.path}") from None
+
+    @contextmanager
+    def edit(self) -> Iterator[dict[str, T]]:
+        try:
+            with open_directory(self.path.parent, create=True) as directory:
+                fcntl.flock(directory, fcntl.LOCK_EX)
+                records = self._read(directory)
+                yield records
+                payload = {
+                    "schema_version": "1.0",
+                    "updated_at": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
+                    self.section: {k: v.to_dict() for k, v in records.items()},
+                }
+                body = yaml.safe_dump(payload, sort_keys=False, allow_unicode=True).encode()
+                self._parse(body)
+                _publish(directory, self.FILENAME, body)
+        except (OSError, yaml.YAMLError):
+            raise MetadataError(f"MCP_METADATA_INVALID cannot update {self.path}") from None
+
+    def save(self, records: dict[str, T]) -> None:
+        with self.edit() as current:
+            current.clear()
+            current.update(records)
+
+    def remove(self, key: str) -> T | None:
+        with self.edit() as records:
+            return records.pop(key, None)
 
 
 @dataclass
@@ -36,135 +159,55 @@ class InstalledRecord:
     extra: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
-        result: dict[str, Any] = {
-            "server_name": self.server_name,
-            "manifest_id": self.manifest_id,
-            "name": self.name,
-            "version": self.version,
-            "installed_at": self.installed_at,
-            "artifact_type": self.artifact_type,
-            "server_dir": self.server_dir,
-        }
-        if self.runtime_config_path:
-            result["runtime_config_path"] = self.runtime_config_path
-        if self.body_binding_key:
-            result["body_binding_key"] = self.body_binding_key
-        if self.eurdf_profile:
-            result["eurdf_profile"] = self.eurdf_profile
-        result["status"] = self.status
-        if self.extra:
-            result.update(self.extra)
-        return result
+        if self.extra.keys() & vars(self).keys():
+            raise MetadataError("MCP_METADATA_INVALID reserved installation field")
+        return {k: v for k, v in vars(self).items() if k != "extra" and v is not None} | self.extra
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> InstalledRecord:
-        extra = {
-            k: v
-            for k, v in data.items()
-            if k
-            not in {
-                "server_name",
-                "manifest_id",
-                "name",
-                "version",
-                "installed_at",
-                "artifact_type",
-                "server_dir",
-                "runtime_config_path",
-                "body_binding_key",
-                "eurdf_profile",
-                "status",
-            }
-        }
+        check_server_name(data["server_name"])
+        for key in ("manifest_id", "name", "version", "installed_at", "artifact_type", "status"):
+            check_text(data[key])
+        if not isinstance(data["server_dir"], str) or "extra" in data:
+            raise ValueError
+        if (
+            data["artifact_type"] in ("git", "local_path")
+            and not Path(data["server_dir"]).is_absolute()
+        ):
+            raise ValueError
+        for key in ("runtime_config_path", "body_binding_key", "eurdf_profile"):
+            if data.get(key) is not None and not isinstance(data[key], str):
+                raise ValueError
+        names = {item.name for item in fields(cls)}
         return cls(
-            server_name=data["server_name"],
-            manifest_id=data["manifest_id"],
-            name=data["name"],
-            version=data["version"],
-            installed_at=data.get(
-                "installed_at", datetime.now(UTC).isoformat().replace("+00:00", "Z")
-            ),
-            artifact_type=data.get("artifact_type", "pypi"),
-            server_dir=data["server_dir"],
-            runtime_config_path=data.get("runtime_config_path"),
-            body_binding_key=data.get("body_binding_key"),
-            eurdf_profile=data.get("eurdf_profile"),
-            status=data.get("status", "installed"),
-            extra=extra,
+            **{k: v for k, v in data.items() if k in names},
+            extra={k: v for k, v in data.items() if k not in names},
         )
 
 
-class InstalledRegistry:
+class InstalledRegistry(AdapterMetadata[InstalledRecord]):
     """Read/write the installed MCP registry."""
 
     FILENAME = "installed.yaml"
 
-    def __init__(self, home: Path | str | None = None) -> None:
-        self.home = resolve_home(str(home) if home else None)
-        self.path = self.home / "mcp" / self.FILENAME
-
-    def _ensure_dir(self) -> None:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-
-    def load(self) -> dict[str, InstalledRecord]:
-        """Load the registry as a mapping keyed by server_name."""
-        if not self.path.exists():
-            return {}
-        try:
-            with open(self.path, encoding="utf-8") as f:
-                data = yaml.safe_load(f) or {}
-        except (yaml.YAMLError, OSError):
-            return {}
-        if not isinstance(data, dict):
-            return {}
-        return {
-            str(k): InstalledRecord.from_dict(v)
-            for k, v in data.get("servers", {}).items()
-            if isinstance(v, dict)
-        }
-
-    def save(self, servers: dict[str, InstalledRecord]) -> None:
-        """Write the registry atomically."""
-        self._ensure_dir()
-        payload = {
-            "schema_version": "1.0",
-            "updated_at": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
-            "servers": {k: v.to_dict() for k, v in servers.items()},
-        }
-        tmp = self.path.with_suffix(".yaml.tmp")
-        tmp.write_text(
-            yaml.safe_dump(payload, sort_keys=False, allow_unicode=True), encoding="utf-8"
-        )
-        tmp.replace(self.path)
+    def decode(self, key: str, entry: dict[str, Any]) -> InstalledRecord:
+        if key != entry["server_name"]:
+            raise ValueError
+        return InstalledRecord.from_dict(entry)
 
     def get(self, server_name: str) -> InstalledRecord | None:
-        """Return one installed record or None."""
         return self.load().get(server_name)
 
     def list(self) -> list[InstalledRecord]:
-        """Return all installed records."""
         return list(self.load().values())
 
     def add(self, record: InstalledRecord) -> None:
-        """Add or update a record keyed by server_name."""
-        servers = self.load()
-        servers[record.server_name] = record
-        self.save(servers)
-
-    def remove(self, server_name: str) -> InstalledRecord | None:
-        """Remove a record and return it if it existed."""
-        servers = self.load()
-        record = servers.pop(server_name, None)
-        if record is not None:
-            self.save(servers)
-        return record
+        with self.edit() as records:
+            records[record.server_name] = record
 
     def update_status(self, server_name: str, status: str) -> InstalledRecord | None:
-        """Update the status field of an existing record."""
-        servers = self.load()
-        record = servers.get(server_name)
-        if record is None:
-            return None
-        record.status = status
-        self.save(servers)
-        return record
+        with self.edit() as records:
+            record = records.get(server_name)
+            if record is not None:
+                record.status = status
+            return record

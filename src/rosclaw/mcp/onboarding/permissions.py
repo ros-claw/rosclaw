@@ -13,13 +13,9 @@ levels: safe, guarded, sensitive, dangerous, forbidden_by_default.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
-from pathlib import Path
 from typing import Any
 
-import yaml
-
-from rosclaw.firstboot.workspace import resolve_home
+from rosclaw.adapter_registry import AdapterMetadata, check_server_name, check_text
 from rosclaw.mcp.onboarding.schema import PermissionDecl, Permissions
 
 AUTO_GRANT_LEVELS = {"safe"}
@@ -53,76 +49,42 @@ class PermissionState:
         )
 
 
-class PermissionStore:
+class PermissionStore(AdapterMetadata[PermissionState]):
     """Read/write the MCP permission store."""
 
     FILENAME = "permissions.yaml"
 
-    def __init__(self, home: Path | None = None) -> None:
-        self.home = resolve_home(str(home) if home else None)
-        self.path = self.home / "mcp" / self.FILENAME
-
-    def _ensure_dir(self) -> None:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-
-    def load(self) -> dict[str, PermissionState]:
-        """Load permission states keyed by server_name."""
-        if not self.path.exists():
-            return {}
-        try:
-            with open(self.path, encoding="utf-8") as f:
-                data = yaml.safe_load(f) or {}
-        except (yaml.YAMLError, OSError):
-            return {}
-        if not isinstance(data, dict):
-            return {}
-        return {
-            str(k): PermissionState.from_dict(v)
-            for k, v in data.get("servers", {}).items()
-            if isinstance(v, dict)
-        }
-
-    def save(self, servers: dict[str, PermissionState]) -> None:
-        """Write the permission store atomically."""
-        self._ensure_dir()
-        payload = {
-            "schema_version": "1.0",
-            "updated_at": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
-            "servers": {k: v.to_dict() for k, v in servers.items()},
-        }
-        tmp = self.path.with_suffix(".yaml.tmp")
-        tmp.write_text(
-            yaml.safe_dump(payload, sort_keys=False, allow_unicode=True), encoding="utf-8"
-        )
-        tmp.replace(self.path)
+    def decode(self, key: str, entry: dict[str, Any]) -> PermissionState:
+        check_server_name(key)
+        if entry.keys() != {"granted", "denied", "pending"}:
+            raise ValueError
+        seen: set[str] = set()
+        for decisions in entry.values():
+            if not isinstance(decisions, list):
+                raise ValueError
+            for value in decisions:
+                if check_text(value) in seen:
+                    raise ValueError
+                seen.add(value)
+        return PermissionState.from_dict(entry)
 
     def get(self, server_name: str) -> PermissionState:
         """Return the permission state for a server (creating if absent)."""
         return self.load().get(server_name, PermissionState())
 
+    def _decide(self, server_name: str, permission_id: str, *, grant: bool) -> None:
+        with self.edit() as servers:
+            state = servers.setdefault(server_name, PermissionState())
+            for decisions in (state.granted, state.denied, state.pending):
+                if permission_id in decisions:
+                    decisions.remove(permission_id)
+            (state.granted if grant else state.denied).append(permission_id)
+
     def grant(self, server_name: str, permission_id: str) -> None:
-        """Grant a permission to a server."""
-        servers = self.load()
-        state = servers.setdefault(server_name, PermissionState())
-        if permission_id in state.denied:
-            state.denied.remove(permission_id)
-        if permission_id not in state.granted:
-            state.granted.append(permission_id)
-        if permission_id in state.pending:
-            state.pending.remove(permission_id)
-        self.save(servers)
+        self._decide(server_name, permission_id, grant=True)
 
     def deny(self, server_name: str, permission_id: str) -> None:
-        """Deny a permission for a server."""
-        servers = self.load()
-        state = servers.setdefault(server_name, PermissionState())
-        if permission_id in state.granted:
-            state.granted.remove(permission_id)
-        if permission_id in state.pending:
-            state.pending.remove(permission_id)
-        if permission_id not in state.denied:
-            state.denied.append(permission_id)
-        self.save(servers)
+        self._decide(server_name, permission_id, grant=False)
 
     def is_granted(self, server_name: str, permission_id: str) -> bool:
         """Check whether a permission is currently granted."""
@@ -154,12 +116,17 @@ class PermissionStore:
         pending: list[str] = []
 
         def classify(decl: PermissionDecl) -> None:
-            if decl.id in granted or decl.id in denied:
+            if decl.level in FORBIDDEN_LEVELS:
+                if decl.id in granted:
+                    granted.remove(decl.id)
+                if decl.id in pending:
+                    pending.remove(decl.id)
+                if decl.id not in denied:
+                    denied.append(decl.id)
+            elif decl.id in granted or decl.id in denied or decl.id in pending:
                 return
-            if decl.level in AUTO_GRANT_LEVELS:
+            elif decl.level in AUTO_GRANT_LEVELS:
                 granted.append(decl.id)
-            elif decl.level in FORBIDDEN_LEVELS:
-                denied.append(decl.id)
             elif decl.level in REQUIRES_EXPLICIT_FLAG_LEVELS:
                 if allow_dangerous:
                     granted.append(decl.id)
@@ -182,11 +149,10 @@ class PermissionStore:
         allow_dangerous: bool = False,
     ) -> PermissionState:
         """Compute and persist the effective permission state."""
-        state = self.compute_effective(server_name, permissions, allow_dangerous)
-        servers = self.load()
-        servers[server_name] = state
-        self.save(servers)
-        return state
+        with self.edit() as servers:
+            state = self.compute_effective(server_name, permissions, allow_dangerous)
+            servers[server_name] = state
+            return state
 
     def list_required_ungranted(
         self,
@@ -199,8 +165,4 @@ class PermissionStore:
         appear in the result unless they were explicitly denied.
         """
         state = self.compute_effective(server_name, permissions)
-        return [
-            decl.id
-            for decl in permissions.required
-            if decl.id not in state.granted and decl.id not in state.denied
-        ]
+        return [decl.id for decl in permissions.required if decl.id not in state.granted]

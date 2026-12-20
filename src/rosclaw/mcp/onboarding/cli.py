@@ -15,6 +15,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any, cast
 
+from rosclaw.adapter_registry import MetadataError
 from rosclaw.mcp.onboarding import source_installer, stdio_client
 
 
@@ -144,14 +145,17 @@ def dispatch_mcp_command(args: argparse.Namespace) -> int:
 
     Falls back to the serve handler when no onboarding subcommand was given.
     """
-    command = getattr(args, "mcp_command", None)
     func = cast(Callable[[argparse.Namespace], int] | None, getattr(args, "func", None))
-    if command == "serve" and func is not None:
-        return func(args)
-    if func is not None:
-        return func(args)
-    # Should not reach here because parse_args will have set func for valid commands.
-    return 1
+    try:
+        return func(args) if func else 1
+    except MetadataError as exc:
+        if getattr(args, "json", False):
+            _print_json(
+                {"ok": False, "error": {"code": "MCP_METADATA_INVALID", "message": str(exc)}}
+            )
+        else:
+            print(str(exc), file=sys.stderr)
+        return 1
 
 
 def dispatch_mcp_install(args: argparse.Namespace) -> int:

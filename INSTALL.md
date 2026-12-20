@@ -44,6 +44,15 @@ The Body snapshot now includes the model, calibration and device binding
 digests. Test a complete private copy with the reviewed Pack and locked
 adapter in a separate workspace. Preserve the full fault and repair journal.
 
+Back up the MCP directory in the active ROSCLAW_HOME. The default paths
+are `~/.rosclaw/mcp/installed.yaml`, `~/.rosclaw/mcp/lock.yaml` and
+`~/.rosclaw/mcp/permissions.yaml`. Each file must be a regular file with one
+link. If a command returns `MCP_METADATA_INVALID`, preserve the affected
+workspace and check the reported file against that backup. Repair the copy
+and rerun `rosclaw mcp list --installed --offline --json` before checking the
+adapter and its permissions. Deleting a damaged file can lose an explicit
+denial or a version pin.
+
 Record a fault on the affected instance with
 `rosclaw body fault add --body "$BODY_ID" --component "$COMPONENT" --severity high --summary "$SYMPTOM"`.
 Keep the returned fault ID. After a verified repair, record the outcome with
