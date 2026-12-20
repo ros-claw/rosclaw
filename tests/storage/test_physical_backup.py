@@ -315,7 +315,8 @@ def test_over_budget_entry_never_publishes_assets_or_metadata(source, tmp_path, 
         assert not (tmp_path / "restored").exists()
 
 
-def test_sql_error_does_not_expose_deployment_details(tmp_path, capsys, monkeypatch):
+@pytest.mark.parametrize("flags", [[], ["--include-domain"]])
+def test_sql_error_does_not_expose_deployment_details(tmp_path, capsys, monkeypatch, flags):
     from pymysql.err import OperationalError
 
     from rosclaw.entrypoint import _dispatch
@@ -332,6 +333,7 @@ def test_sql_error_does_not_expose_deployment_details(tmp_path, capsys, monkeypa
         [
             "db",
             "physical-backup",
+            *flags,
             "--bundle",
             str(tmp_path / "archive"),
             "--data-root",
@@ -342,6 +344,15 @@ def test_sql_error_does_not_expose_deployment_details(tmp_path, capsys, monkeypa
     error = capsys.readouterr().err
     assert "private diagnostic" not in error
     assert "2003" in error
+
+
+def test_combined_backup_requires_a_transactional_source(source, tmp_path):
+    from rosclaw.storage.physical_backup import backup_physical_facts
+
+    data, store = source
+    with pytest.raises(ValueError, match="requires SeekDB SQL"):
+        backup_physical_facts(store, data, tmp_path / "bundle", include_domain=True)
+    assert not (tmp_path / "bundle").exists()
 
 
 @pytest.mark.parametrize("fault", ["swapped", "missing", "trailing", "truncated", "duplicate"])
@@ -547,9 +558,99 @@ def test_recovery_aborts_on_destination_mismatch_and_after_full_disk(
     }
 
 
+def _add_artifact(store):
+    with store._connection as conn, conn.cursor() as cursor:
+        cursor.execute(
+            "INSERT INTO artifacts (id, uri, artifact_type, revision, producer) "
+            "VALUES ('calibration', 'archive/data', 'depth', 7, 'stream')"
+        )
+        conn.commit()
+
+
+def _combined_backup(data, original, dsn, bundle, monkeypatch=None):
+    from rosclaw.memory.seekdb_client import SeekDBSQLStore
+    from rosclaw.storage.migrate import StoreMigrator
+    from rosclaw.storage.physical_backup import backup_physical_facts
+
+    writer = SeekDBSQLStore(dsn + "_src", initialize_schema=True)
+    writer.connect()
+    try:
+        _add_artifact(writer)
+        writer.write_receipt_fact(original.rows["daemon_receipt_facts"][0])
+        if monkeypatch is None:
+            writer.write_practice_recording_fact(original.rows["practice_recording_facts"][0])
+        else:
+            dump = StoreMigrator._dump
+
+            def concurrent(*args, **kwargs):
+                manifest = dump(*args, **kwargs)
+                writer.write_practice_recording_fact(original.rows["practice_recording_facts"][0])
+                return manifest
+
+            monkeypatch.setattr(StoreMigrator, "_dump", concurrent)
+        report = backup_physical_facts(writer, data, bundle, include_domain=True)
+        assert writer.snapshot_physical_facts() == original.rows
+        return report
+    finally:
+        writer.disconnect()
+
+
 @pytest.mark.integration
+def test_combined_backup_uses_one_read_snapshot(source, tmp_path, target_db, monkeypatch):
+    from rosclaw.memory.seekdb_client import DOMAIN_COLUMNS
+    from rosclaw.storage.physical_backup import restore_physical_facts
+
+    destination, dsn = target_db
+    bundle, target = tmp_path / "bundle", tmp_path / "target"
+    report = _combined_backup(*source, dsn, bundle, monkeypatch)
+    assert report["domain_tables"].keys() == DOMAIN_COLUMNS.keys()
+    assert report["domain_tables"]["artifacts"] == 1
+    assert report["tables"] == {"daemon_receipt_facts": 1, "practice_recording_facts": 0}
+    assert report["assets"] == 0
+    assert restore_physical_facts(
+        destination, bundle, target, manifest_sha256=report["manifest_sha256"]
+    ) == report
+    assert destination.snapshot_physical_facts()["practice_recording_facts"] == []
+    assert destination.query("artifacts")[0]["revision"] == 7
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("fault", ["domain_only", "facts_only", "tamper", "during_load"])
+def test_combined_backup_rejects_partial_destinations_and_drift(
+    source, tmp_path, target_db, fault, monkeypatch
+):
+    from rosclaw.storage import physical_backup as backup
+
+    destination, dsn = target_db
+    bundle, target = tmp_path / "bundle", tmp_path / "target"
+    digest = _combined_backup(*source, dsn, bundle)["manifest_sha256"]
+    path = bundle / "domain" / "artifacts.jsonl"
+    if fault == "domain_only":
+        _add_artifact(destination)
+    elif fault == "facts_only":
+        destination.write_receipt_fact(source[1].rows["daemon_receipt_facts"][0])
+        destination.write_practice_recording_fact(source[1].rows["practice_recording_facts"][0])
+    elif fault == "tamper":
+        path.write_bytes(path.read_bytes().replace(b"stream", b"edited"))
+    else:
+        copy = backup._copy_asset
+
+        def substitute(*args):
+            path.write_bytes(path.read_bytes().replace(b"stream", b"edited"))
+            return copy(*args)
+
+        monkeypatch.setattr(backup, "_copy_asset", substitute)
+    with pytest.raises(ValueError):
+        backup.restore_physical_facts(destination, bundle, target, manifest_sha256=digest)
+    assert not target.exists()
+    assert destination.count("artifacts") == int(fault == "domain_only")
+    assert any(destination.snapshot_physical_facts().values()) == (fault == "facts_only")
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("combined", [False, True])
 @pytest.mark.parametrize("phase", ["before_commit", "after_commit"])
-def test_seekdb_restore_lock_dies_with_transaction(source, tmp_path, phase, target_db):
+def test_seekdb_restore_lock_dies_with_transaction(source, tmp_path, phase, target_db, combined):
     """Stop the restorer before SQL commit or after commit with a lost reply."""
     import selectors
     import signal
@@ -561,7 +662,10 @@ def test_seekdb_restore_lock_dies_with_transaction(source, tmp_path, phase, targ
     destination, dsn = target_db
     data, original = source
     bundle, target = tmp_path / "bundle", tmp_path / "target"
-    digest = backup_physical_facts(original, data, bundle)["manifest_sha256"]
+    if combined:
+        digest = _combined_backup(data, original, dsn, bundle)["manifest_sha256"]
+    else:
+        digest = backup_physical_facts(original, data, bundle)["manifest_sha256"]
     child = """
 import sys
 from pathlib import Path
@@ -595,6 +699,7 @@ restore_physical_facts(store, Path(sys.argv[2]), Path(sys.argv[3]), manifest_sha
                 assert process.stdout.readline() == b"published\n"
             assert target.is_dir()
             visible = destination.snapshot_physical_facts()
+            assert destination.count("artifacts") == int(combined and phase == "after_commit")
             if phase == "before_commit":
                 assert not any(visible.values())
                 with pytest.raises(ValueError, match="destination database lock"):
@@ -607,3 +712,4 @@ restore_physical_facts(store, Path(sys.argv[2]), Path(sys.argv[3]), manifest_sha
         assert process.returncode == -signal.SIGKILL
     restore_physical_facts(destination, bundle, target, manifest_sha256=digest)
     assert destination.snapshot_physical_facts() == original.rows
+    assert destination.count("artifacts") == int(combined)

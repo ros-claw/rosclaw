@@ -365,11 +365,32 @@ mkdir -m 700 ./backup
 rosclaw db physical-backup --bundle ./backup/facts --data-root ./practice-snapshot
 ```
 
+For a database with tasks, calibration records, benchmarks or other mutable
+domain data, export the whole ROSClaw SQL domain together with both fact
+tables. Use the base database with SELECT on the domain tables, fact tables
+and `schema_migrations`. A scoped fact reader can only export its v1 facts.
+
+```bash
+rosclaw db physical-backup --include-domain --bundle ./backup/combined \
+  --data-root ./practice-snapshot
+```
+
+This v2 bundle uses one repeatable-read transaction. The trusted digest
+also covers the domain manifest. Save the returned `domain_tables` counts
+and keep external artifact files, model weights and PowerContext archives
+from the same freeze. Only sealed Practice assets referenced by the fact
+tables are copied. A new export has its own timestamp and digest.
+
 Switch the DSN to a dedicated empty target. Run the provisioning command
 below as its schema owner, including on previously initialized targets.
 Migration 041 installs the transaction guard. For restore, use a dedicated
 account with SELECT and INSERT on both fact tables and SELECT and UPDATE on
 `physical_restore_guard`. Keep the asset destination private.
+For a combined restore also grant SELECT on `schema_migrations` and SELECT
+and INSERT on all mutable domain tables. Use `--bundle ./backup/combined`
+and its digest in the command below. Restore detects the format, verifies
+both inventories and commits all tables together. An existing copy must
+match in full. A partially populated database will be rejected.
 
 ```bash
 rosclaw db provision

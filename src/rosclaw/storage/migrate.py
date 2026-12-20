@@ -233,10 +233,8 @@ class StoreMigrator:
                 raise ValueError("incomplete domain schema")
             if not separate_facts:
                 with connection.cursor() as cursor:
-                    for table in FACT_TABLES:
-                        cursor.execute(f"SELECT 1 FROM {store._quoted(table)} LIMIT 1")
-                        if cursor.fetchone():
-                            raise ValueError("sealed facts require a physical backup")
+                    if not store.snapshot_empty(cursor, FACT_TABLES):
+                        raise ValueError("sealed facts require a physical backup")
         elif any(store.count(t) for t in FACT_TABLES):
             raise ValueError("sealed facts require a physical backup")
         return "domain", sorted(DOMAIN_COLUMNS), []
@@ -323,7 +321,8 @@ class StoreMigrator:
         if isinstance(store, SeekDBSQLStore):
             with store._physical_restore_connection() as (conn, cursor):
                 self._tables(conn)
-                self._restore(root, manifest, conn, cursor)
+                empty = store.snapshot_empty(cursor, tuple(DOMAIN_COLUMNS))
+                self._restore(root, manifest, conn, cursor, empty)
                 conn.commit()
         elif self._native or isinstance(store, InMemoryStructuredStore):
             with nullcontext() if self._native else store.row_transaction():
@@ -333,16 +332,15 @@ class StoreMigrator:
             raise ValueError("migration destination must be writable")
         return {k: v["rows"] for k, v in manifest["tables"].items()}
 
-    def _restore(self, root: Path, manifest: dict, conn: Any, cursor: Any) -> None:
-        if self._native:
-            empty = not self._store.list_collections()
-        else:
-            empty = True
-            for table in DOMAIN_COLUMNS:
-                with closing(self._rows(table, conn)) as rows:
-                    if next(rows, None) is not None:
-                        empty = False
-                        break
+    def _restore(
+        self, root: Path, manifest: dict, conn: Any, cursor: Any, empty: bool | None = None
+    ) -> None:
+        if empty is None:
+            empty = (
+                not self._store.list_collections()
+                if self._native
+                else not any(self._store.count(t) for t in DOMAIN_COLUMNS)
+            )
         if empty:
             for table, spec in manifest["tables"].items():
                 with closing(_read_rows(root, table, spec)) as rows:

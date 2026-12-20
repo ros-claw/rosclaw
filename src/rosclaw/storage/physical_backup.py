@@ -15,7 +15,7 @@ from contextlib import closing
 from pathlib import Path
 from typing import Any, BinaryIO, Protocol
 
-from rosclaw.memory.seekdb_client import FACT_TABLES, validate_physical_fact
+from rosclaw.memory.seekdb_client import FACT_TABLES, SeekDBSQLStore, validate_physical_fact
 from rosclaw.practice.storage.layout import PracticeLayout
 from rosclaw.storage.practice_recording_facts import indexed_recording_path
 from rosclaw.storage.snapshot_files import (
@@ -33,6 +33,7 @@ from rosclaw.storage.snapshot_files import (
 )
 
 _FORMAT = "rosclaw.physical-backup.v1"
+_WITH_DOMAIN = "rosclaw.physical-backup.v2"
 _SHA256 = re.compile(r"[0-9a-f]{64}")
 _MARKER = ".physical-snapshot.sha256"
 
@@ -182,8 +183,33 @@ def _inventory(
     return counts, links, checksum.hexdigest()
 
 
+def _export(
+    store: PhysicalFactStore, root: Path, stage: Path, output: BinaryIO, include_domain: bool
+) -> tuple[dict, dict, str, dict | None]:
+    if not include_domain:
+        with closing(store.iter_physical_facts()) as rows:
+            return (*_inventory(root, rows, output), None)
+    if not isinstance(store, SeekDBSQLStore):
+        raise ValueError("combined backup requires SeekDB SQL")
+    from rosclaw.storage.migrate import StoreMigrator
+
+    with store.read_snapshot() as conn:
+        domain = StoreMigrator(store)._dump(stage / "domain", conn, separate_facts=True)
+        with closing(store._physical_fact_rows(conn)) as rows:
+            return (*_inventory(root, rows, output), domain)
+
+
+def _report(digest: str, counts: dict, inventory: dict, domain: dict | None) -> dict[str, Any]:
+    report: dict[str, Any] = {
+        "manifest_sha256": digest, "tables": counts, "assets": len(inventory)
+    }
+    if domain is not None:
+        report["domain_tables"] = {k: v["rows"] for k, v in domain["tables"].items()}
+    return report
+
+
 def backup_physical_facts(
-    store: PhysicalFactStore, data_root: Path, bundle: Path
+    store: PhysicalFactStore, data_root: Path, bundle: Path, *, include_domain: bool = False
 ) -> dict[str, Any]:
     root = data_root.expanduser().resolve(strict=True)
     target = _new_root(bundle)
@@ -192,32 +218,24 @@ def backup_physical_facts(
     with _private_stage(target) as stage:
         (stage / "assets").mkdir(mode=0o700)
         inventory = {}
-        with (
-            _private_file(stage / "facts.json") as output,
-            closing(store.iter_physical_facts()) as rows,
-        ):
-            counts, links, facts_digest = _inventory(root, rows, output)
+        with _private_file(stage / "facts.json") as output:
+            counts, links, facts_digest, domain = _export(store, root, stage, output, include_domain)
             output.flush()
             os.fsync(output.fileno())
         for name, (digest, size) in links.items():
             copied = _copy_asset(root, name, digest, size, stage / "assets" / name)
             inventory[name] = {"sha256": digest, "size_bytes": copied}
-        manifest = _json_bytes(
-            {
-                "format": _FORMAT,
-                "facts_sha256": facts_digest,
-                "assets": inventory,
-            }
-        )
+        header = {"format": _FORMAT, "facts_sha256": facts_digest, "assets": inventory}
+        if domain is not None:
+            from rosclaw.storage.migrate import manifest_digest
+
+            header.update(format=_WITH_DOMAIN, domain_sha256=manifest_digest(domain))
+        manifest = _json_bytes(header)
         if len(manifest) > _MANIFEST_LIMIT:
             raise ValueError("physical asset manifest exceeds backup budget")
         _write(stage / "manifest.json", manifest)
         _publish(stage, target)
-    return {
-        "manifest_sha256": hashlib.sha256(manifest).hexdigest(),
-        "tables": counts,
-        "assets": len(inventory),
-    }
+    return _report(hashlib.sha256(manifest).hexdigest(), counts, inventory, domain)
 
 
 def restore_physical_facts(
@@ -233,13 +251,24 @@ def restore_physical_facts(
     if expected_digest != digest:
         raise ValueError("backup manifest digest mismatch")
     manifest = json.loads(manifest_bytes)
+    combined = isinstance(manifest, dict) and manifest.get("format") == _WITH_DOMAIN
+    fields = {"format", "facts_sha256", "assets"}
+    if combined:
+        fields.add("domain_sha256")
     if (
         not isinstance(manifest, dict)
-        or manifest.keys() != {"format", "facts_sha256", "assets"}
-        or manifest["format"] != _FORMAT
+        or manifest.keys() != fields
+        or manifest["format"] not in (_FORMAT, _WITH_DOMAIN)
         or _json_bytes(manifest) != manifest_bytes
     ):
         raise ValueError("invalid physical backup manifest")
+    domain = None
+    if combined:
+        from rosclaw.storage.migrate import _verify
+
+        domain = _verify(root / "domain", _digest(manifest["domain_sha256"]))
+        if domain["kind"] != "domain" or domain["excluded"]:
+            raise ValueError("combined backup requires the complete domain")
     facts_digest = _digest(manifest["facts_sha256"])
     if _file_fingerprint(root, root / "facts.json")[0] != facts_digest:
         raise ValueError("facts digest or size mismatch")
@@ -307,8 +336,21 @@ def restore_physical_facts(
                     raise ValueError(f"restored asset digest or size mismatch: {name}")
             _sync_directory(target.parent)
 
-        store.restore_physical_facts(rows, verify_and_publish)
-    return {"manifest_sha256": digest, "tables": counts, "assets": len(inventory)}
+        if domain is None:
+            store.restore_physical_facts(rows, verify_and_publish)
+        else:
+            if not isinstance(store, SeekDBSQLStore):
+                raise ValueError("combined restore requires SeekDB SQL")
+            from rosclaw.storage.migrate import StoreMigrator
+
+            migrator = StoreMigrator(store)
+
+            def restore_domain(conn: Any, cursor: Any, empty: bool) -> None:
+                migrator._tables(conn, separate_facts=True)
+                migrator._restore(root / "domain", domain, conn, cursor, empty)
+
+            store.restore_physical_facts(rows, verify_and_publish, restore_domain=restore_domain)
+    return _report(digest, counts, inventory, domain)
 
 
 def add_physical_backup_parsers(subparsers: Any) -> None:
@@ -325,19 +367,25 @@ def add_physical_backup_parsers(subparsers: Any) -> None:
                 required=True,
                 help="Verify the bundle against the digest from a separately trusted backup log",
             )
+        else:
+            parser.add_argument(
+                "--include-domain",
+                action="store_true",
+                help="Include all mutable ROSClaw domain tables in the same SeekDB snapshot",
+            )
         parser.set_defaults(func=_command, operation=name)
 
 
 def _command(args: argparse.Namespace) -> int:
     from pymysql.err import MySQLError
 
-    from rosclaw.memory.seekdb_client import SeekDBSQLStore
-
     try:
         store = SeekDBSQLStore(os.getenv("ROSCLAW_SEEKDB_URL", ""))
         try:
             if args.operation == "physical-backup":
-                report = backup_physical_facts(store, args.data_root, args.bundle)
+                report = backup_physical_facts(
+                    store, args.data_root, args.bundle, include_domain=args.include_domain
+                )
             else:
                 report = restore_physical_facts(
                     store, args.bundle, args.data_root, manifest_sha256=args.manifest_sha256

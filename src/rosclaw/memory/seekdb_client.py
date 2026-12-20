@@ -1911,19 +1911,30 @@ class SeekDBSQLStore(StructuredStore):
                 raise ValueError("destination is missing the physical restore guard")
             yield connection, cursor
 
+    @classmethod
+    def snapshot_empty(cls, cursor: Any, tables: tuple[str, ...]) -> bool:
+        for table in tables:
+            cursor.execute(f"SELECT 1 FROM {cls._quoted(table)} LIMIT 1")
+            if cursor.fetchone() is not None:
+                return False
+        return True
+
     def restore_physical_facts(
         self,
         rows: Callable[[], Generator[tuple[str, dict[str, Any]], None, None]],
         verify_and_publish: Callable[[Generator[tuple[str, dict[str, Any]], None, None]], None],
+        *,
+        restore_domain: Callable[[Any, Any, bool], None] | None = None,
     ) -> None:
         """Reconcile an offline restore inside one guarded transaction."""
 
         with self._physical_restore_connection() as (connection, cursor):
-            for table in FACT_TABLES:
-                cursor.execute(f"SELECT 1 FROM {self._quoted(table)} LIMIT 1")
-                if cursor.fetchone() is not None:
-                    break
-            else:
+            # A replay may verify an exact copy, never fill a partial database.
+            tables = FACT_TABLES if restore_domain is None else (*FACT_TABLES, *DOMAIN_COLUMNS)
+            empty = self.snapshot_empty(cursor, tables)
+            if restore_domain is not None:
+                restore_domain(connection, cursor, empty)
+            if empty:
                 # PyMySQL consumes the iterator in bounded SQL statements.
                 with contextlib.closing(rows()) as source:
                     for table, batch in groupby(source, key=itemgetter(0)):
