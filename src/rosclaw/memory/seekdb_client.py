@@ -9,8 +9,10 @@ import threading
 import time
 import uuid
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Generator, Iterator
 from datetime import UTC, datetime
+from itertools import groupby
+from operator import itemgetter
 from typing import TYPE_CHECKING, Any
 from urllib.parse import unquote, urlparse
 
@@ -1683,30 +1685,42 @@ class SeekDBSQLStore(StructuredStore):
         return row
 
     @classmethod
-    def _physical_fact_rows(cls, cursor: Any) -> dict[str, list[dict[str, Any]]]:
+    def _physical_fact_rows(
+        cls, connection: Any
+    ) -> Generator[tuple[str, dict[str, Any]], None, None]:
+        from pymysql.cursors import SSDictCursor
+
         from rosclaw.storage.physical_backup import FACT_TABLES
 
-        rows = {}
-        for table, json_field in zip(FACT_TABLES, ("receipt", "asset"), strict=True):
-            columns = ROSCLAW_STRUCTURED_SCHEMAS[table]["columns"]
-            cursor.execute(
-                f"SELECT {', '.join(cls._quoted(column) for column in columns)} "
-                f"FROM {cls._quoted(table)} ORDER BY id"
-            )
-            rows[table] = [
-                {**row, json_field: json.loads(row[json_field])} for row in cursor.fetchall()
-            ]
-        return rows
+        with connection.cursor(SSDictCursor) as cursor:
+            for table, field in zip(FACT_TABLES, ("receipt", "asset"), strict=True):
+                columns = ROSCLAW_STRUCTURED_SCHEMAS[table]["columns"]
+                cursor.execute(
+                    f"SELECT {', '.join(cls._quoted(column) for column in columns)} "
+                    f"FROM {cls._quoted(table)} ORDER BY id"
+                )
+                for row in cursor:
+                    row[field] = json.loads(row[field])
+                    yield table, row
 
-    def snapshot_physical_facts(self) -> dict[str, list[dict[str, Any]]]:
-        """Read both immutable tables in one snapshot using a SELECT-only role."""
+    def iter_physical_facts(self) -> Generator[tuple[str, dict[str, Any]], None, None]:
+        """Stream both immutable tables in one SELECT-only snapshot."""
         with (
             contextlib.closing(self._create_raw_connection()) as connection,
             connection.cursor() as cursor,
         ):
             cursor.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
             cursor.execute("START TRANSACTION READ ONLY")
-            return self._physical_fact_rows(cursor)
+            yield from self._physical_fact_rows(connection)
+
+    def snapshot_physical_facts(self) -> dict[str, list[dict[str, Any]]]:
+        """Materialized view for small diagnostic comparisons."""
+        from rosclaw.storage.physical_backup import FACT_TABLES
+
+        rows: dict[str, list[dict[str, Any]]] = {table: [] for table in FACT_TABLES}
+        for table, row in self.iter_physical_facts():
+            rows[table].append(row)
+        return rows
 
     @contextlib.contextmanager
     def _physical_restore_connection(self):
@@ -1731,32 +1745,37 @@ class SeekDBSQLStore(StructuredStore):
             yield connection, cursor
 
     def restore_physical_facts(
-        self, rows: dict[str, list[dict[str, Any]]], prepare_assets: Callable[[], None]
+        self,
+        rows: Callable[[], Generator[tuple[str, dict[str, Any]], None, None]],
+        verify_and_publish: Callable[[Generator[tuple[str, dict[str, Any]], None, None]], None],
     ) -> None:
-        """Install the snapshot in an offline, preprovisioned target atomically."""
-        from rosclaw.storage.physical_backup import _validate_rows
+        """Reconcile an offline restore inside one guarded transaction."""
+        from rosclaw.storage.physical_backup import FACT_TABLES
 
-        _validate_rows(rows)
         with self._physical_restore_connection() as (connection, cursor):
-            current = self._physical_fact_rows(cursor)
-            if any(current.values()) and current != rows:
-                raise ValueError("destination physical fact tables contain different data")
-            if current != rows:
-                for table, facts in rows.items():
-                    columns = ROSCLAW_STRUCTURED_SCHEMAS[table]["columns"]
-                    if facts:
+            for table in FACT_TABLES:
+                cursor.execute(f"SELECT 1 FROM {self._quoted(table)} LIMIT 1")
+                if cursor.fetchone() is not None:
+                    break
+            else:
+                # PyMySQL consumes the iterator in bounded SQL statements.
+                with contextlib.closing(rows()) as source:
+                    for table, batch in groupby(source, key=itemgetter(0)):
+                        if table not in FACT_TABLES:
+                            raise ValueError("unexpected physical fact table")
+                        columns = ROSCLAW_STRUCTURED_SCHEMAS[table]["columns"]
                         cursor.executemany(
                             f"INSERT INTO {self._quoted(table)} "
                             f"({', '.join(self._quoted(column) for column in columns)}) "
                             f"VALUES ({', '.join('%s' for _ in columns)})",
-                            [
-                                tuple(self._serialize(fact[column]) for column in columns)
-                                for fact in facts
-                            ],
+                            (
+                                tuple(self._serialize(fact[key]) for key in columns)
+                                for _, fact in batch
+                            ),
                         )
-                if self._physical_fact_rows(cursor) != rows:
-                    raise ValueError("restored physical fact rows did not match the backup")
-            prepare_assets()
+            # Close the unbuffered cursor before its connection on every failure.
+            with contextlib.closing(self._physical_fact_rows(connection)) as actual:
+                verify_and_publish(actual)
             connection.commit()
 
     def memory_evidence_summary(self) -> tuple[int, int, list[str]]:

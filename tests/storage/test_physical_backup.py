@@ -2,7 +2,9 @@
 
 import hashlib
 import json
+import os
 import stat
+import uuid
 
 import pytest
 
@@ -21,14 +23,19 @@ class FactStore:
         self.rows = rows
         self.fail_commit = False
 
-    def snapshot_physical_facts(self):
-        return self.rows
+    def iter_physical_facts(self):
+        for table, facts in self.rows.items():
+            for fact in facts:
+                yield table, fact
 
-    def restore_physical_facts(self, rows, prepare_assets):
-        prepare_assets()
+    def restore_physical_facts(self, rows, verify_and_publish):
+        staged = FactStore({"daemon_receipt_facts": [], "practice_recording_facts": []})
+        for table, fact in rows():
+            staged.rows[table].append(fact)
+        verify_and_publish(staged.iter_physical_facts())
         if self.fail_commit:
             raise RuntimeError("lost DB connection before commit")
-        self.rows = rows
+        self.rows = staged.rows
 
 
 @pytest.fixture
@@ -86,16 +93,235 @@ def test_retry_restores_same_scoped_rows_and_assets(source, tmp_path):
     destination = FactStore({})
     destination.fail_commit = True
     with pytest.raises(RuntimeError, match="lost DB connection"):
-        restore_physical_facts(destination, bundle, target_data, manifest_sha256=backup["manifest_sha256"])
+        restore_physical_facts(
+            destination, bundle, target_data, manifest_sha256=backup["manifest_sha256"]
+        )
     assert destination.rows == {}
 
     destination.fail_commit = False
-    assert restore_physical_facts(destination, bundle, target_data, manifest_sha256=backup["manifest_sha256"]) == backup
+    assert (
+        restore_physical_facts(
+            destination, bundle, target_data, manifest_sha256=backup["manifest_sha256"]
+        )
+        == backup
+    )
     assert destination.rows == store.rows
     assert stat.S_IMODE(target_data.stat().st_mode) == 0o700
     (recording,) = destination.rows["practice_recording_facts"]
     assert read_verified_recording(target_data, recording, byte_limit=64) == b"sealed MCAP asset"
     assert not (target_data / "ledger.sqlite").exists()
+
+
+def test_backup_streams_one_canonical_snapshot_without_materializing_tables(source, tmp_path):
+    from rosclaw.storage.physical_backup import backup_physical_facts, restore_physical_facts
+    from rosclaw.storage.snapshot_files import _json_bytes
+
+    root, original = source
+    rows = original.rows
+    receipt = rows["daemon_receipt_facts"][0]
+    payload = '世界🌎\\\n},{"data":[1,2]}'
+    items = []
+    for sequence in range(36):
+        identity = {
+            **{k: receipt[k] for k in ("scope_id", "source_id")},
+            "source_sequence": sequence,
+        }
+        item = {**receipt, **identity, "receipt": {**receipt["receipt"], "message": payload * 5000}}
+        del item["content_hash"]
+        items.append(_sealed(item, identity))
+    rows["daemon_receipt_facts"] = sorted(items, key=lambda item: item["id"])
+
+    class StreamingStore:
+        calls = 0
+
+        def iter_physical_facts(self):
+            self.calls += 1
+            for table, facts in rows.items():
+                for fact in facts:
+                    yield table, fact
+
+        def snapshot_physical_facts(self):
+            pytest.fail("backup must not collect all fact rows in memory")
+
+    store = StreamingStore()
+    bundle = tmp_path / "bundle"
+    report = backup_physical_facts(store, root, bundle)
+    assert store.calls == 1
+    assert (bundle / "facts.json").read_bytes() == _json_bytes(rows)
+    assert report["tables"] == {k: len(v) for k, v in rows.items()}
+    destination = FactStore({})
+    assert (
+        restore_physical_facts(
+            destination, bundle, tmp_path / "recovered", manifest_sha256=report["manifest_sha256"]
+        )
+        == report
+    )
+    assert destination.rows == rows
+
+
+def test_restore_never_loads_facts_json_as_one_value(source, tmp_path, monkeypatch):
+    from rosclaw.storage import physical_backup as backup
+
+    root, store = source
+    bundle = tmp_path / "bundle"
+    report = backup.backup_physical_facts(store, root, bundle)
+    read = backup._read
+
+    def bounded(path, name, *, limit):
+        assert name != "facts.json"
+        return read(path, name, limit=limit)
+
+    monkeypatch.setattr(backup, "_read", bounded)
+    destination = FactStore({})
+    backup.restore_physical_facts(
+        destination, bundle, tmp_path / "recovered", manifest_sha256=report["manifest_sha256"]
+    )
+    assert destination.rows == store.rows
+
+
+@pytest.mark.parametrize("fault", ["extra_file", "extra_directory", "late_link", "damaged_file"])
+def test_restore_does_not_adopt_changed_asset_tree(source, tmp_path, fault):
+    from rosclaw.storage import physical_backup as backup
+
+    root, store = source
+    bundle, target = tmp_path / "bundle", tmp_path / "recovered"
+    digest = backup.backup_physical_facts(store, root, bundle)["manifest_sha256"]
+    backup.restore_physical_facts(FactStore({}), bundle, target, manifest_sha256=digest)
+    if fault == "extra_file":
+        (target / "sessions" / "foreign.mcap").write_bytes(b"unexpected")
+    elif fault == "extra_directory":
+        (target / "other").mkdir()
+    elif fault == "late_link":
+        (target / "other").symlink_to(root, target_is_directory=True)
+    else:
+        next(target.rglob("*.mcap")).write_bytes(b"changed")
+    destination = FactStore({})
+    with pytest.raises(ValueError):
+        backup.restore_physical_facts(destination, bundle, target, manifest_sha256=digest)
+    assert destination.rows == {}
+
+
+@pytest.mark.parametrize("empty", ["daemon_receipt_facts", "practice_recording_facts", "both"])
+def test_empty_fact_tables_roundtrip_in_v1_order(source, tmp_path, empty):
+    from rosclaw.storage import physical_backup as backup
+    from rosclaw.storage.snapshot_files import _json_bytes
+
+    root, store = source
+    for table, facts in store.rows.items():
+        if table == empty or empty == "both":
+            facts.clear()
+    bundle = tmp_path / "bundle"
+    report = backup.backup_physical_facts(store, root, bundle)
+    assert (bundle / "facts.json").read_bytes() == _json_bytes(store.rows)
+    destination = FactStore({})
+    backup.restore_physical_facts(
+        destination, bundle, tmp_path / "restored", manifest_sha256=report["manifest_sha256"]
+    )
+    assert destination.rows == store.rows
+
+
+def test_noncanonical_manifest_cannot_shadow_an_asset_or_table(source, tmp_path):
+    from rosclaw.storage import physical_backup as backup
+
+    root, store = source
+    bundle = tmp_path / "bundle"
+    backup.backup_physical_facts(store, root, bundle)
+    manifest = bundle / "manifest.json"
+    data = b'{"assets":{},' + manifest.read_bytes()[1:]
+    manifest.write_bytes(data)
+    with pytest.raises(ValueError):
+        backup.restore_physical_facts(
+            FactStore({}),
+            bundle,
+            tmp_path / "restored",
+            manifest_sha256=hashlib.sha256(data).hexdigest(),
+        )
+    assert not (tmp_path / "restored").exists()
+
+
+def test_over_budget_entry_never_publishes_assets_or_metadata(source, tmp_path, monkeypatch):
+    from rosclaw.storage import physical_backup as backup
+
+    root, store = source
+    bundle = tmp_path / "valid"
+    digest = backup.backup_physical_facts(store, root, bundle)["manifest_sha256"]
+    for name in ("_ROW_LIMIT", "_MANIFEST_LIMIT"):
+        with monkeypatch.context() as patch:
+            patch.setattr(backup, name, 32)
+            with pytest.raises(ValueError):
+                backup.backup_physical_facts(store, root, tmp_path / "oversized")
+            with pytest.raises(ValueError):
+                backup.restore_physical_facts(
+                    FactStore({}), bundle, tmp_path / "restored", manifest_sha256=digest
+                )
+        assert not (tmp_path / "oversized").exists()
+        assert not (tmp_path / "restored").exists()
+
+
+def test_sql_error_does_not_expose_deployment_details(tmp_path, capsys, monkeypatch):
+    from pymysql.err import OperationalError
+
+    from rosclaw.entrypoint import _dispatch
+    from rosclaw.memory.seekdb_client import SeekDBSQLStore
+
+    monkeypatch.setenv("ROSCLAW_SEEKDB_URL", "seekdb://operator@127.0.0.1:2881/records")
+    (tmp_path / "src").mkdir()
+
+    def offline(*_):
+        raise OperationalError(2003, "private diagnostic text")
+
+    monkeypatch.setattr(SeekDBSQLStore, "_create_raw_connection", offline)
+    result = _dispatch(
+        [
+            "db",
+            "physical-backup",
+            "--bundle",
+            str(tmp_path / "archive"),
+            "--data-root",
+            str(tmp_path / "src"),
+        ]
+    )
+    assert result == 1
+    error = capsys.readouterr().err
+    assert "private diagnostic" not in error
+    assert "2003" in error
+
+
+@pytest.mark.parametrize("fault", ["swapped", "missing", "trailing", "truncated", "duplicate"])
+def test_recovery_rejects_malformed_framing_even_with_matching_digest(source, tmp_path, fault):
+    from rosclaw.storage import physical_backup as backup
+    from rosclaw.storage.snapshot_files import _json_bytes
+
+    root, store = source
+    bundle = tmp_path / "bundle"
+    backup.backup_physical_facts(store, root, bundle)
+    facts = (bundle / "facts.json").read_bytes()
+    rows = store.rows
+    altered = {
+        "swapped": json.dumps(dict(reversed(list(rows.items()))), separators=(",", ":")).encode(),
+        "missing": facts.split(b',"practice_recording_facts"')[0] + b"}",
+        "trailing": facts + b"{}",
+        "truncated": facts[:-1],
+        "duplicate": facts[:-1]
+        + b',"practice_recording_facts":'
+        + _json_bytes(rows["practice_recording_facts"])
+        + b"}",
+    }[fault]
+    (bundle / "facts.json").write_bytes(altered)
+    manifest = json.loads((bundle / "manifest.json").read_bytes())
+    manifest["facts_sha256"] = hashlib.sha256(altered).hexdigest()
+    payload = _json_bytes(manifest)
+    (bundle / "manifest.json").write_bytes(payload)
+    destination = FactStore({})
+    with pytest.raises(ValueError):
+        backup.restore_physical_facts(
+            destination,
+            bundle,
+            tmp_path / "recovered",
+            manifest_sha256=hashlib.sha256(payload).hexdigest(),
+        )
+    assert destination.rows == {}
+    assert not (tmp_path / "recovered").exists()
 
 
 @pytest.mark.parametrize("filename", ["facts.json", "assets/sessions/practice-a/raw/events.mcap"])
@@ -126,9 +352,9 @@ def test_restore_rejects_links_created_during_restore(source, tmp_path):
     restore_physical_facts(FactStore({}), bundle, actual_target, manifest_sha256=digest)
 
     class LateLinkStore(FactStore):
-        def restore_physical_facts(self, rows, prepare_assets):
+        def restore_physical_facts(self, rows, verify_and_publish):
             linked_target.symlink_to(actual_target, target_is_directory=True)
-            super().restore_physical_facts(rows, prepare_assets)
+            super().restore_physical_facts(rows, verify_and_publish)
 
     destination = LateLinkStore({})
     with pytest.raises(ValueError, match="outside the private restore"):
@@ -186,29 +412,99 @@ def test_resealed_bundle_cannot_replace_the_trusted_manifest(source, tmp_path):
     assert not target.exists()
 
 
-@pytest.mark.integration
-@pytest.mark.parametrize("phase", ["before_commit", "after_commit"])
-def test_seekdb_restore_lock_dies_with_transaction(source, tmp_path, phase):
-    """Stop the restorer before SQL commit or after commit with a lost reply."""
-    import os
-    import selectors
-    import signal
-    import subprocess
-    import sys
-    import uuid
-
+@pytest.fixture
+def target_db():
     from rosclaw.memory.seekdb_client import SeekDBSQLStore
-    from rosclaw.storage.physical_backup import backup_physical_facts, restore_physical_facts
 
     port = os.environ.get("ROSCLAW_TEST_SEEKDB_RESTORE_PORT")
     if not port:
         pytest.skip("requires a disposable local SeekDB server")
     dsn = f"seekdb://root@127.0.0.1:{int(port)}/restore_{uuid.uuid4().hex}"
+    destination = SeekDBSQLStore(dsn, initialize_schema=True)
+    destination.connect()
+    try:
+        yield destination, dsn
+    finally:
+        destination.disconnect()
+
+
+@pytest.mark.integration
+def test_recovery_rolls_back_if_facts_change_while_loading(
+    source, tmp_path, monkeypatch, target_db
+):
+    from rosclaw.storage import physical_backup as backup
+
+    destination, _ = target_db
+    data, store = source
+    bundle, target = tmp_path / "bundle", tmp_path / "target"
+    digest = backup.backup_physical_facts(store, data, bundle)["manifest_sha256"]
+    original = destination.restore_physical_facts
+
+    def substitute(rows, verify_and_publish):
+        path = bundle / "facts.json"
+        path.write_bytes(path.read_bytes().replace(b"2026-12-11", b"2026-12-12"))
+        original(rows, verify_and_publish)
+
+    monkeypatch.setattr(destination, "restore_physical_facts", substitute)
+    with pytest.raises(ValueError):
+        backup.restore_physical_facts(destination, bundle, target, manifest_sha256=digest)
+    assert not target.exists()
+    assert not any(destination.snapshot_physical_facts().values())
+
+
+@pytest.mark.integration
+def test_recovery_aborts_on_destination_mismatch_and_after_full_disk(
+    source, tmp_path, monkeypatch, target_db
+):
+    import errno
+
+    from rosclaw.storage import physical_backup as backup
+
+    destination, _ = target_db
+    data, store = source
+    bundle, target = tmp_path / "bundle", tmp_path / "target"
+    digest = backup.backup_physical_facts(store, data, bundle)["manifest_sha256"]
+
+    def full_disk(*args):
+        raise OSError(errno.ENOSPC, "out of space")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(backup, "_publish", full_disk)
+        with pytest.raises(OSError) as error:
+            backup.restore_physical_facts(destination, bundle, target, manifest_sha256=digest)
+        assert error.value.errno == errno.ENOSPC
+    assert not target.exists()
+    assert not any(destination.snapshot_physical_facts().values())
+
+    receipt = store.rows["daemon_receipt_facts"][0].copy()
+    receipt.pop("content_hash")
+    receipt["recorded_at"] = "2026-12-12T00:00:00Z"
+    receipt["content_hash"] = _canonical_sha256(receipt)
+    destination.write_receipt_fact(receipt)
+    with pytest.raises(ValueError, match="different data"):
+        backup.restore_physical_facts(destination, bundle, target, manifest_sha256=digest)
+    assert not target.exists()
+    assert destination.snapshot_physical_facts() == {
+        "daemon_receipt_facts": [receipt],
+        "practice_recording_facts": [],
+    }
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("phase", ["before_commit", "after_commit"])
+def test_seekdb_restore_lock_dies_with_transaction(source, tmp_path, phase, target_db):
+    """Stop the restorer before SQL commit or after commit with a lost reply."""
+    import selectors
+    import signal
+    import subprocess
+    import sys
+
+    from rosclaw.storage.physical_backup import backup_physical_facts, restore_physical_facts
+
+    destination, dsn = target_db
     data, original = source
     bundle, target = tmp_path / "bundle", tmp_path / "target"
     digest = backup_physical_facts(original, data, bundle)["manifest_sha256"]
-    destination = SeekDBSQLStore(dsn, initialize_schema=True)
-    destination.connect()
     child = """
 import sys
 from pathlib import Path
@@ -230,29 +526,27 @@ def pause():
 store._create_raw_connection = pause
 restore_physical_facts(store, Path(sys.argv[2]), Path(sys.argv[3]), manifest_sha256=sys.argv[4])
 """
-    try:
-        with subprocess.Popen(
-            [sys.executable, "-c", child, dsn, str(bundle), str(target), digest, phase],
-            stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-        ) as process:
-            try:
-                with selectors.DefaultSelector() as ready:
-                    ready.register(process.stdout, selectors.EVENT_READ)
-                    assert ready.select(30)
-                    assert process.stdout.readline() == b"published\n"
-                assert target.is_dir()
-                visible = destination.snapshot_physical_facts()
-                if phase == "before_commit":
-                    assert not any(visible.values())
-                    with pytest.raises(ValueError, match="destination database lock"):
-                        restore_physical_facts(destination, bundle, target, manifest_sha256=digest)
-                else:
-                    assert visible == original.rows
-            finally:
-                process.kill()
-                process.wait(timeout=10)
-            assert process.returncode == -signal.SIGKILL
-        restore_physical_facts(destination, bundle, target, manifest_sha256=digest)
-        assert destination.snapshot_physical_facts() == original.rows
-    finally:
-        destination.disconnect()
+    with subprocess.Popen(
+        [sys.executable, "-c", child, dsn, str(bundle), str(target), digest, phase],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+    ) as process:
+        try:
+            with selectors.DefaultSelector() as ready:
+                ready.register(process.stdout, selectors.EVENT_READ)
+                assert ready.select(30)
+                assert process.stdout.readline() == b"published\n"
+            assert target.is_dir()
+            visible = destination.snapshot_physical_facts()
+            if phase == "before_commit":
+                assert not any(visible.values())
+                with pytest.raises(ValueError, match="destination database lock"):
+                    restore_physical_facts(destination, bundle, target, manifest_sha256=digest)
+            else:
+                assert visible == original.rows
+        finally:
+            process.kill()
+            process.wait(timeout=10)
+        assert process.returncode == -signal.SIGKILL
+    restore_physical_facts(destination, bundle, target, manifest_sha256=digest)
+    assert destination.snapshot_physical_facts() == original.rows

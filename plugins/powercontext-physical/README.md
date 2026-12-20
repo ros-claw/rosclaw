@@ -46,6 +46,44 @@ mismatched and timed-out results leave the SQL evidence available and give
 a reason in `omissions.powercontext`. If space is tight the optional
 `selected_experts` and `expert_status` summaries may be omitted.
 
+## Recover a frozen deployment
+
+Use a fresh offline target. Keep the original deployment available for
+rollback. Record the freeze time, versions, plugin digests, scope mapping,
+source sequence per feed, outstanding deliveries and asset locations.
+Pause ingestion and plugin generation after draining accepted work. Treat
+the following as separate checkpoints in the same maintenance window.
+
+1. Back up [physical facts and linked recordings](../../INSTALL.md#back-up-and-recover-physical-facts)
+   and any external assets. Preserve their hashes and the scope bindings.
+2. Use PowerContext's [portable archive](https://powercontext.oceanbase.io/en/docs/operate/portable-archive/)
+   for each complete scope. Record the archive hash, record counts and total
+   digest. Export active access bindings separately with the administrative
+   bindings API, including all pages, roles, resource types and expirations.
+   Keep credentials out of these files.
+3. Inventory plugin-owned stores. The two plugins here read immutable facts
+   and use the PowerContext artifact catalog. For plugins that also own
+   private data, use their supported export and restore procedure. For a
+   dedicated SeekDB SQL store, a [logical export](https://docs.seekdb.ai/seekdb/upgrading-via-mysqldump/)
+   can preserve the plugin's tables. Check every table's schema, row count,
+   scope and ordered digest. A private store can span multiple scopes.
+   Never copy unrelated scopes into a less privileged deployment.
+4. Verify the files against hashes retained outside the bundle. Provision a
+   new SeekDB target and restore the physical facts. Run PowerContext
+   `server db-migrate` on the new server, install the matching plugin
+   declarations and run `archive restore --dry-run` before `archive restore
+   --yes`. Check the bundle ID, totals and projection readiness. Restore
+   any private data offline to its matching schema with a separate role.
+5. Confirm a normal reader is denied before reinstating access. Recreate
+   only reviewed, unexpired grants using the bindings API with stable
+   idempotency keys. Compare the active bindings, exact Source IDs,
+   Artifact IDs, revisions, lineage and context with the frozen records.
+   Test both an authorized reader and a principal outside the scope. Verify
+   private-store lookups against the same revisions. Stop on any mismatch.
+6. Resume ingestion from the recorded watermarks and reconcile pending
+   deliveries by identity and digest. Keep hardware control and permits
+   separate throughout recovery. No archive authorizes a new action.
+
 ## Follow the daemon receipt feed
 
 Install `rosclaw[powercontext]` in the history service environment. Configure a

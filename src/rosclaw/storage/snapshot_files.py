@@ -130,6 +130,9 @@ def _json_bytes(value: Any) -> bytes:
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"), sort_keys=True).encode()
 
 
-def _read(root: Path, name: str) -> bytes:
+def _read(root: Path, name: str, *, limit: int) -> bytes:
     with _file_at(root, root / name) as handle:
-        return handle.read()
+        data = handle.read(limit + 1)
+    if len(data) > limit:
+        raise ValueError(f"snapshot metadata exceeds budget: {name}")
+    return data

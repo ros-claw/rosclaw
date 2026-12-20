@@ -214,11 +214,18 @@ Replaying the feed into the same queue leaves quarantined keys in place.
 
 ### Back up and recover physical facts
 
-Stop writers and keep the destination offline until recovery finishes.
-Use a read-only source DSN in `ROSCLAW_SEEKDB_URL` with access to both
-physical fact tables. Save the returned manifest digest separately.
+Freeze the source writers, including projection and recording followers.
+Keep the destination offline until recovery finishes. The transaction guard
+coordinates restore clients only. Ordinary writers must stay disconnected.
+Use a read-only source DSN in `ROSCLAW_SEEKDB_URL` with SELECT on
+`daemon_receipt_facts` and `practice_recording_facts`. Save the returned
+manifest digest in a separately trusted log. The v1 snapshot includes the
+linked MCAP and Practice manifests. It streams facts in ID order with a
+16 MiB limit per encoded row, 100,000 asset paths and a 32 MiB manifest.
+Allow temporary space for one complete copy of the assets.
 
 ```bash
+mkdir -m 700 ./backup
 rosclaw db physical-backup --bundle ./backup/facts --data-root ./practice-snapshot
 ```
 
@@ -229,17 +236,24 @@ account with SELECT and INSERT on both fact tables and SELECT and UPDATE on
 `physical_restore_guard`. Keep the asset destination private.
 
 ```bash
-rosclaw db practice-recordings --outbox ./recovery/provision.sqlite --provision
+rosclaw db provision
+# Switch ROSCLAW_SEEKDB_URL to the dedicated restore account.
 rosclaw db physical-restore --bundle ./backup/facts --data-root ./recovered \
   --manifest-sha256 "$TRUSTED_DIGEST"
 ```
 
 If the process exits after publishing files or the commit response is lost,
 repeat the same restore with the same digest and paths. The transaction
-serializes restores and the retry checks existing rows and asset bytes.
+serializes restores. It compares a fresh canonical digest of the SQL rows
+with the trusted snapshot before publishing the files. The retry checks
+all asset bytes and rejects a destination with unexpected files or links.
+If a retry reports a conflict, keep the original offline and investigate
+the difference in a separate clean destination.
 Keep old restore clients offline during the upgrade because they use a
-different locking protocol. Back up the daemon ledger and PowerContext
-sources, revisions and access bindings separately.
+different locking protocol. Preserve the daemon ledger, keys and anchor
+under separate operator control. See the [PowerContext recovery
+procedure](plugins/powercontext-physical/README.md#recover-a-frozen-deployment)
+for scope history, private plugin data and access bindings.
 
 ### Follow sealed recordings
 
