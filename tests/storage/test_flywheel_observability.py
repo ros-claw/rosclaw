@@ -90,6 +90,21 @@ def test_doctor_survives_dead_store(tmp_path):
 
     checks, issues = [], []
     _flywheel_checks(_make_cfg(tmp_path), _Dead(), checks, issues)  # must not raise
+    assert len(checks) == len(issues) == 2
+    assert all(not check[2] and "ConnectionError" in check[1] for check in checks)
+    assert "down" not in str(issues)
+
+
+def test_doctor_rejects_inline_claims_and_edges_from_other_entities(tmp_path):
+    store = InMemoryStructuredStore()
+    store.connect()
+    store.insert("memory_items", {"id": "m", "status": "active", "evidence_refs": ["claim"]})
+    store.insert("execution_receipts", {"id": "receipt", "action_id": "task"})
+    store.insert("lineage_edges", {"id": "edge", "from_id": "receipt", "from_type": "session"})
+    checks, issues = [], []
+    _flywheel_checks(_make_cfg(tmp_path), store, checks, issues)
+    assert len(checks) == len(issues) == 2
+    assert all(not check[2] for check in checks)
 
 
 def test_dashboard_flywheel_endpoint(tmp_path, monkeypatch, domain_store):
@@ -119,12 +134,14 @@ def test_dashboard_flywheel_endpoint(tmp_path, monkeypatch, domain_store):
 def test_sql_diagnostics_follow_active_index_without_local_fallback(tmp_path):
     from unittest.mock import MagicMock
 
+    from rosclaw.memory.seekdb_client import SeekDBSQLStore
     from rosclaw.storage.cli import _projection_status
     from rosclaw.storage.seekdb_native import REGISTRY_TABLE
 
     cfg = _make_cfg(tmp_path, backend="mysql", retrieval_enabled=True)
-    source = MagicMock()
-    source.query.return_value = []
+    source = MagicMock(spec=SeekDBSQLStore)
+    source.memory_evidence_summary.return_value = (0, 0, [])
+    source.receipt_lineage_summary.return_value = (0, 0)
     source.count.return_value = 3
     native = source.open_retrieval.return_value
     native.list_collections.return_value = [REGISTRY_TABLE, "version2"]

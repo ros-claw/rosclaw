@@ -1914,6 +1914,27 @@ class SeekDBSQLStore(StructuredStore):
             row["id"] for row in rows if row["missing"]
         ]
 
+    def receipt_lineage_summary(self) -> tuple[int, int]:
+        """Count receipts lacking a typed link to their own action in one snapshot."""
+        with self._connection as conn, conn.cursor() as cursor:
+            cursor.execute("""
+                SELECT COUNT(*) AS checked, COUNT(*) - COUNT(linked) AS gaps
+                FROM (
+                    SELECT r.id, MAX(e.id) AS linked
+                    FROM execution_receipts r
+                    LEFT JOIN lineage_edges e
+                        ON e.from_id = r.id AND BINARY e.from_id = BINARY r.id
+                        AND e.from_type = BINARY 'receipt'
+                        AND e.relation = BINARY 'generated_from'
+                        AND e.to_type = BINARY 'action'
+                        AND BINARY e.to_id = BINARY r.action_id
+                        AND LENGTH(r.action_id) > 0
+                    GROUP BY r.id
+                ) links
+            """)
+            row = cursor.fetchone()
+        return int(row["checked"]), int(row["gaps"])
+
     def active_memory_counts(self, robot_id: str | None = None) -> dict[str, int]:
         filters = {"status": "active"}
         if robot_id is not None:
@@ -1942,6 +1963,10 @@ class SeekDBSQLStore(StructuredStore):
             ):
                 exact = True
             if table == "memory_items" and key in {"task_id", "skill_id", "outcome", "status"}:
+                exact = True
+            if table == "lineage_edges" and key in {
+                "from_type", "from_id", "relation", "to_type", "to_id"
+            }:
                 exact = True
             conditions.append(f"{column} = BINARY %s" if exact else f"{column} = %s")
             params.append(value)

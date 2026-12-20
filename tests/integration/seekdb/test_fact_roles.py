@@ -83,6 +83,50 @@ def _facts(scope):
     return receipt, {**recording, "content_hash": _canonical_sha256(recording)}
 
 
+def test_scoped_fact_status_uses_reader_and_checks_sample_integrity(roles, capsys, monkeypatch):
+    admin, base, site, owner, writer, reader, url = roles
+    assert _dispatch(["db", "fact-views", "--database", site, "--scope", "Lab"]) == 0
+    capsys.readouterr()
+    monkeypatch.setenv("ROSCLAW_MEMORY_SCOPE", "Lab")
+    monkeypatch.setenv("ROSCLAW_MEMORY_SEEKDB_URL", url(reader, site))
+    command = ["db", "status", "--facts", "--json"]
+
+    # Site readers have neither the management tables nor migration privileges.
+    admin.execute(f"GRANT SELECT ON {site}.{FACT_TABLES[0]} TO {reader}")
+    assert _dispatch(command) == 1
+    capture = capsys.readouterr()
+    assert reader not in capture.out + capture.err
+    report = json.loads(capture.out)
+    assert report["status"] == "HISTORY_UNAVAILABLE"
+    assert report["table"] == FACT_TABLES[1]
+    admin.execute(f"GRANT SELECT ON {site}.{FACT_TABLES[1]} TO {reader}")
+    assert _dispatch(command) == 0
+    assert json.loads(capsys.readouterr().out)["samples"] == dict.fromkeys(FACT_TABLES, "empty")
+
+    full = SeekDBSQLStore(url(owner, base))
+    try:
+        for table, row in zip(FACT_TABLES, _facts("Lab"), strict=True):
+            full.insert(table, row)
+    finally:
+        full.disconnect()
+    assert _dispatch(command) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report == {"status": "READABLE", "samples": dict.fromkeys(FACT_TABLES, "verified")}
+    assert _dispatch(command[:-1]) == 0
+    assert "READABLE" in capsys.readouterr().out
+    monkeypatch.setenv("ROSCLAW_MEMORY_SCOPE", "lab")
+    assert _dispatch(command) == 0
+    assert json.loads(capsys.readouterr().out)["samples"] == dict.fromkeys(FACT_TABLES, "empty")
+
+    monkeypatch.setenv("ROSCLAW_MEMORY_SCOPE", "Lab")
+    admin.execute(f"UPDATE {base}.{FACT_TABLES[0]} SET body_id='wrong'")
+    assert _dispatch(command) == 1
+    assert json.loads(capsys.readouterr().out) == {
+        "status": "HISTORY_SAMPLE_INVALID",
+        "table": FACT_TABLES[0],
+    }
+
+
 def test_site_roles_reject_cross_scope_sql_and_cannot_rebind(
     roles, capsys, monkeypatch, record_testsuite_property
 ):

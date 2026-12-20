@@ -684,6 +684,79 @@ def test_sql_index_sync_preserves_time_and_rechecks_evidence(store):
             cursor.execute(f"DROP DATABASE `{store._database}_index`")
 
 
+def test_doctor_checks_evidence_and_exact_action_links_in_two_statements(store, monkeypatch):
+    from pymysql.cursors import Cursor
+
+    from rosclaw.storage.cli import _flywheel_checks
+    from rosclaw.storage.lineage import LineageRepository
+
+    with store._row_write() as conn, conn.cursor() as cursor:
+        cursor.executemany(
+            "INSERT INTO memory_items (id, robot_id, memory_type, status, evidence_refs) "
+            "VALUES (%s, 'sim', 'failure', 'active', '[\"claim\"]')",
+            [(f"m{i}",) for i in range(250)],
+        )
+        cursor.executemany(
+            "INSERT INTO memory_evidence (id, memory_id, evidence_type) VALUES (%s, %s, 'event')",
+            [(str(i), f"m{i}") for i in range(249)],
+        )
+    edges = LineageRepository(store)
+    for i, parts in enumerate((
+        ("receipt", "generated_from", "action", "job"),
+        ("Receipt", "generated_from", "action", "job"),
+        ("receipt", "generated_from", "Action", "job"),
+        ("receipt", "generated_from", "action", "Job"),
+        ("receipt", "Generated_from", "action", "job"),
+        ("receipt", "generated_from", "action", "job "),
+    )):
+        store.insert("execution_receipts", {"id": f"r{i}", "action_id": "job"})
+        kind, relation, target, action = parts
+        edges.link(kind, f"r{i}", relation, target, action)
+    edges.link("receipt", "r0", "derived_from", "session", "s")
+    store.insert("execution_receipts", {"id": "r6", "action_id": "job"})
+    edges.link("receipt", "R6", "generated_from", "action", "job")
+    statements = []
+    execute = Cursor.execute
+
+    def record(cursor, sql, *args, **kwargs):
+        statements.append(sql)
+        return execute(cursor, sql, *args, **kwargs)
+
+    checks, issues = [], []
+    with monkeypatch.context() as ctx:
+        ctx.setattr(Cursor, "execute", record)
+        _flywheel_checks({"backend": "mysql"}, store, checks, issues)
+    assert len(statements) == 2
+    assert checks == [
+        ("memory evidence", "1 orphan of 250", False),
+        ("lineage edges", "6 receipt(s) unlinked of 7", False),
+    ]
+    assert len(issues) == 2
+    for i in range(1, 7):
+        edges.link("receipt", f"r{i}", "generated_from", "action", "job")
+    store.insert("memory_evidence", {"id": "249", "memory_id": "m249", "evidence_type": "event"})
+    checks, issues = [], []
+    _flywheel_checks({"backend": "mysql"}, store, checks, issues)
+    assert not issues and len(checks) == 2 and all(ok for _, _, ok in checks)
+
+
+def test_doctor_env_only_detects_missing_evidence_table(store, monkeypatch, tmp_path, capsys):
+    import json
+
+    from rosclaw.entrypoint import _dispatch
+
+    monkeypatch.setenv("ROSCLAW_HOME", str(tmp_path))
+    monkeypatch.setenv("ROSCLAW_SEEKDB_URL", store._url)
+    command = ["db", "doctor", "--json"]
+    assert _dispatch(command) == 0
+    assert not json.loads(capsys.readouterr().out)["issues"]
+    with store._row_write() as conn, conn.cursor() as cursor:
+        cursor.execute("DROP TABLE memory_evidence")
+    assert _dispatch(command) == 1
+    issues = json.loads(capsys.readouterr().out)["issues"]
+    assert len(issues) == 1 and "memory evidence" in issues[0]
+
+
 def test_memory_verify_all_rows_one_statement(store, monkeypatch, capsys):
     import argparse
     import json

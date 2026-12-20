@@ -205,13 +205,24 @@ An account with SELECT on the base tables can read every site in them.
    `labsender`. Use a fresh private queue when changing the SQL destination.
    Retain the original queue until it has drained successfully. Point
    `ROSCLAW_MEMORY_SEEKDB_URL` at `labhistory` as `labreader` and set
-   `ROSCLAW_MEMORY_SCOPE=Lab`. Check `SHOW GRANTS` under each account and
+   `ROSCLAW_MEMORY_SCOPE=Lab`. Run `rosclaw db status --facts` in the
+   reader environment. It uses only those two settings and checks one
+   sample per view for identity and content integrity. An `empty` sample
+   means the reader could query the view but found no matching rows.
+   Confirm the scope against a known record before relying on it.
+   Check `SHOW GRANTS` under each account and
    verify both can read the intended rows, neither can select base tables,
    and the reader cannot write. Repeat after schema or grant changes.
 
 The views cover execution receipts and sealed recording metadata. Control
 access to raw recordings, PowerContext and other datasets separately. Use
 the base database for complete backups and schema maintenance.
+
+For a full database check run `rosclaw db doctor --json` as an operator
+with read access to the base tables. The check counts every active memory
+without a linked evidence row and every projected execution receipt missing
+its link to the original action. A failed probe returns a nonzero exit code.
+Keep the migration account separate for provisioning and schema changes.
 
 ### Find a past action
 

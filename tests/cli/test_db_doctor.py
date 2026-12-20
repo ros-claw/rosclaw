@@ -278,6 +278,62 @@ def test_db_commands_do_not_boot_the_robot_cli(tmp_path, monkeypatch, capsys):
     assert "ROSCLAW_SEEKDB_URL" in capsys.readouterr().err
 
 
+def test_fact_status_never_uses_workspace_or_admin_credentials(tmp_path, monkeypatch, capsys):
+    from unittest.mock import patch
+
+    from rosclaw.entrypoint import _dispatch
+    from rosclaw.memory.seekdb_client import SeekDBSQLStore
+
+    monkeypatch.setenv("ROSCLAW_HOME", str(tmp_path))
+    monkeypatch.setenv("ROSCLAW_SEEKDB_URL", "seekdb://admin:CANARY@db/history")
+    read_dsn = "seekdb://reader:CANARY@db/site"
+    command = ["db", "status", "--facts", "--json"]
+    with (
+        patch("rosclaw.storage.cli._load_storage_config", side_effect=AssertionError),
+        patch.object(SeekDBSQLStore, "_open_connection") as connect,
+    ):
+        for scope, url, flags in (
+            ("lab", "", []),
+            ("", read_dsn, []),
+            ("invalid scope", read_dsn, []),
+            ("lab", "seekdb://reader:CANARY@[broken/db", []),
+            ("lab", read_dsn, ["--backend", "memory"]),
+            ("lab", read_dsn, ["--path", str(tmp_path)]),
+            ("lab", read_dsn, ["--url", read_dsn]),
+        ):
+            monkeypatch.setenv("ROSCLAW_MEMORY_SCOPE", scope)
+            monkeypatch.setenv("ROSCLAW_MEMORY_SEEKDB_URL", url)
+            assert _dispatch([*command, *flags]) == 2
+            capture = capsys.readouterr()
+            assert "CANARY" not in capture.out + capture.err
+            assert json.loads(capture.out)["status"] == "HISTORY_CONFIGURATION_INVALID"
+        connect.assert_not_called()
+
+
+def test_failed_ping_prevents_followup_connections_and_fixes(tmp_path, monkeypatch, capsys):
+    from unittest.mock import MagicMock, patch
+
+    from rosclaw.entrypoint import _dispatch
+    from rosclaw.storage.cli import StoreFactory
+
+    monkeypatch.setenv("ROSCLAW_HOME", str(tmp_path))
+    monkeypatch.setenv("ROSCLAW_SEEKDB_URL", "seekdb://reader@db/history")
+    result = {"connected": False, "error": "connection failed"}
+    for command in (["status"], ["doctor", "--fix"]):
+        client = MagicMock()
+        with (
+            patch("rosclaw.storage.cli._create_client", return_value=client),
+            patch.object(StoreFactory, "ping", return_value=result),
+            patch("rosclaw.storage.cli.MigrationRunner") as runner,
+        ):
+            assert _dispatch(["db", *command, "--json"]) == 1
+            assert "connection failed" in capsys.readouterr().out
+            runner.assert_not_called()
+            client._connection.__enter__.assert_not_called()
+            client.query.assert_not_called()
+            client.disconnect.assert_called_once()
+
+
 def test_sql_diagnostics_report_driver_code_without_driver_payload(tmp_path, monkeypatch, capsys):
     from unittest.mock import patch
 

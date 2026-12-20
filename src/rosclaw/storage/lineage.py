@@ -33,6 +33,32 @@ class LineageRepository:
     def __init__(self, structured_store: Any) -> None:
         self._store = structured_store
 
+    def receipt_coverage(self) -> tuple[int, int]:
+        """Return the number of receipts and missing receipt-to-action links."""
+        from rosclaw.memory.seekdb_client import SeekDBSQLStore
+
+        if isinstance(self._store, SeekDBSQLStore):
+            return self._store.receipt_lineage_summary()
+
+        # Offline fixtures have no join. Reject incomplete reads.
+        def snapshot(table: str) -> list[dict]:
+            count = self._store.count(table)
+            rows = self._store.query(table, limit=count + 1)
+            if len(rows) != count:
+                raise RuntimeError("Incomplete lineage snapshot")
+            return rows
+
+        receipts = snapshot("execution_receipts")
+        links = {
+            (edge["from_id"], edge["to_id"])
+            for edge in snapshot(TABLE)
+            if edge.get("from_type") == "receipt"
+            and edge.get("relation") == "generated_from"
+            and edge.get("to_type") == "action"
+            and edge.get("to_id")
+        }
+        return len(receipts), sum((r["id"], r.get("action_id")) not in links for r in receipts)
+
     # -- write ------------------------------------------------------------
 
     def link(

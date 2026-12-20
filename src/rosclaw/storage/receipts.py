@@ -2,7 +2,7 @@
 
 Async projection of kernel ExecutionReceipts into the data plane's
 ``execution_receipts`` table, plus the first lineage edges
-(``action --generated_from--> receipt``).
+(``receipt --generated_from--> action``).
 
 Safety red line (§22): this table is an *index for learning and audit*.
 rosclawd's permit/action ledgers stay the only authorization authority;

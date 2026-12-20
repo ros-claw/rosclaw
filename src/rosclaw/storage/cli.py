@@ -94,7 +94,7 @@ def _load_storage_config(args: argparse.Namespace) -> dict[str, Any]:
     return {
         "home": home,
         "config_found": bool(cfg),
-        "config_overridden": any(
+        "config_overridden": bool(resolved["url"]) or any(
             getattr(args, name, None) is not None for name in ("backend", "url", "path")
         ),
         **resolved,
@@ -115,20 +115,6 @@ def _create_client(cfg: dict[str, Any]) -> Any:
         path=cfg["path"],
         pool_size=cfg["pool_size"],
     )
-
-
-def _mysql_table_names(connection: Any) -> list[str]:
-    """List table names from a raw MySQL connection."""
-    with connection.cursor() as cursor:
-        cursor.execute("SHOW TABLES")
-        rows = cursor.fetchall()
-    names: list[str] = []
-    for row in rows:
-        if isinstance(row, dict):
-            names.append(next(iter(row.values())))
-        elif isinstance(row, (list, tuple)) and row:
-            names.append(row[0])
-    return names
 
 
 def _migration_status(client: Any, backend: str) -> dict[str, Any]:
@@ -264,9 +250,56 @@ def _projection_status(cfg: dict[str, Any], client: Any) -> dict[str, Any] | Non
         return {"enabled": True, "error": type(exc).__name__}
 
 
+def _fact_reader_status(args: argparse.Namespace) -> int:
+    """Probe exactly the two feeds visible to the configured MCP history reader."""
+    import os
+
+    import pymysql
+
+    from rosclaw.daemon.receipt_feed import validate_scope
+    from rosclaw.memory.seekdb_client import FACT_TABLES, SeekDBSQLStore, validate_physical_fact
+
+    try:
+        if any(value is not None for value in (args.backend, args.url, args.path)):
+            raise ValueError
+        scope = os.environ.get("ROSCLAW_MEMORY_SCOPE", "")
+        validate_scope(scope)
+        store = SeekDBSQLStore(
+            os.environ.get("ROSCLAW_MEMORY_SEEKDB_URL", ""),
+            pool_size=1,
+            connect_timeout=2,
+            read_timeout=2,
+        )
+    except ValueError:
+        print(json.dumps({"status": "HISTORY_CONFIGURATION_INVALID"}))
+        return 2
+
+    samples = {}
+    try:
+        for table in FACT_TABLES:
+            rows = store.query(table, {"scope_id": scope}, limit=1)
+            if rows:
+                validate_physical_fact(table, rows[0])
+            samples[table] = "verified" if rows else "empty"
+    except (pymysql.Error, OSError, RuntimeError) as exc:
+        print(json.dumps({
+            "status": "HISTORY_UNAVAILABLE", "table": table, "error": storage_error(exc)
+        }))
+        return 1
+    except (TypeError, ValueError, OverflowError):
+        print(json.dumps({"status": "HISTORY_SAMPLE_INVALID", "table": table}))
+        return 1
+    finally:
+        store.disconnect()
+    print(json.dumps({"status": "READABLE", "samples": samples}))
+    return 0
+
+
 @_with_stdout_flush
 def cmd_db_status(args: argparse.Namespace) -> int:
     """Show storage backend status and capabilities."""
+    if getattr(args, "facts", False):
+        return _fact_reader_status(args)
     cfg = _load_storage_config(args)
     try:
         client = _create_client(cfg)
@@ -286,17 +319,18 @@ def cmd_db_status(args: argparse.Namespace) -> int:
     try:
         ping = StoreFactory.ping(client)
         extras: dict[str, Any] = {}
-        if cfg["backend"] == "mysql":
+        if ping.get("connected") and cfg["backend"] == "mysql":
             extras["migrations"] = _migration_status(client, cfg["backend"])
         outbox_stats = _outbox_status(cfg)
         if outbox_stats is not None:
             extras["outbox"] = outbox_stats
         extras["practice"] = _practice_status(cfg)
-        projection = _projection_status(cfg, client)
+        projection = _projection_status(cfg, client) if ping.get("connected") else None
         if projection is not None:
             extras["projection"] = projection
         caps = StoreFactory.capabilities(client)
-        extras["vector"] = _vector_status(client)
+        if ping.get("connected"):
+            extras["vector"] = _vector_status(client)
     finally:
         _close_client(client)
 
@@ -636,43 +670,34 @@ def _flywheel_checks(
     checks: list[tuple[str, str, bool]],
     issues: list[str],
 ) -> None:
-    """Data-flywheel integrity checks for db doctor (PR-DF-15 §45-46).
+    """Check the full SQL history and make failed probes visible to the operator."""
+    from rosclaw.memory.repository import MemoryRepository
+    from rosclaw.storage.lineage import LineageRepository
 
-    All best-effort: every probe degrades to a skipped check, never a crash.
-    """
     if client is None:
         return
-
-    # Memory integrity (§46): ACTIVE memory_items must carry evidence.
     try:
-        items = client.query("memory_items", {"status": "active"}, limit=100_000)
-        if items:
-            orphan = 0
-            for item in items:
-                evd = client.query("memory_evidence", {"memory_id": item["id"]}, limit=1)
-                refs = item.get("evidence_refs")
-                if not evd and not refs:
-                    orphan += 1
-            checks.append(("memory evidence", f"{orphan} orphan of {len(items)}", orphan == 0))
+        coverage = MemoryRepository(client).verify_evidence()
+        total, orphan = coverage["checked"], coverage["untraceable"]
+        if total:
+            checks.append(("memory evidence", f"{orphan} orphan of {total}", orphan == 0))
             if orphan:
                 issues.append(f"{orphan} ACTIVE memory_items have no evidence rows.")
-    except Exception:  # noqa: BLE001
-        pass
+    except Exception as exc:
+        checks.append(("memory evidence", storage_error(exc), False))
+        issues.append(f"Cannot verify memory evidence ({storage_error(exc)}).")
 
-    # Lineage (§36/§45): receipts that never got a lineage edge.
     try:
-        receipts = client.query("execution_receipts", limit=100_000)
-        if receipts:
-            edges = client.query("lineage_edges", limit=500_000)
-            linked = {e.get("from_id") for e in edges}
-            missing = sum(1 for r in receipts if r.get("id") not in linked)
+        total, missing = LineageRepository(client).receipt_coverage()
+        if total:
             checks.append(
-                ("lineage edges", f"{missing} receipt(s) unlinked of {len(receipts)}", missing == 0)
+                ("lineage edges", f"{missing} receipt(s) unlinked of {total}", missing == 0)
             )
             if missing:
-                issues.append(f"{missing} execution_receipts have no lineage edges.")
-    except Exception:  # noqa: BLE001
-        pass
+                issues.append(f"{missing} execution_receipts lack lineage to their own action.")
+    except Exception as exc:
+        checks.append(("lineage edges", storage_error(exc), False))
+        issues.append(f"Cannot verify lineage edges ({storage_error(exc)}).")
 
     # Use the same active projection and SQL source as db status.
     projection = _projection_status(cfg, client)
@@ -705,7 +730,7 @@ def cmd_db_doctor(args: argparse.Namespace) -> int:
     checks.append(
         (
             "rosclaw.yaml",
-            "found" if config_ok else ("overridden by CLI" if config_overridden else "missing"),
+            "found" if config_ok else ("configured externally" if config_overridden else "missing"),
             config_ok or config_overridden,
         )
     )
@@ -738,10 +763,6 @@ def cmd_db_doctor(args: argparse.Namespace) -> int:
         ping = StoreFactory.ping(client)
     except Exception as exc:  # noqa: BLE001
         ping["error"] = storage_error(exc)
-    finally:
-        if client is None:
-            issues.append(f"Cannot create storage client: {ping['error']}")
-
     checks.append(
         (
             "connect",
@@ -751,66 +772,30 @@ def cmd_db_doctor(args: argparse.Namespace) -> int:
     )
     if not ping.get("connected"):
         issues.append(f"Storage ping failed: {ping.get('error')}")
-
-    # 4. Backend-specific checks
-    tables: list[str] = []
-    if client is not None and backend == "mysql":
-        try:
-            with client._connection as connection:
-                tables = _mysql_table_names(connection)
-        except Exception as exc:  # noqa: BLE001
-            issues.append(f"MySQL table listing failed: {storage_error(exc)}")
+        _close_client(client)
+        client = None
 
     if client is not None and backend in _NATIVE_SEEKDB_BACKENDS:
         _native_seekdb_checks(client, backend, args, checks, issues, result)
 
-    # 5. Schema migrations
-    if client is not None and backend == "mysql":
+    if backend != "mysql":
+        checks.append(("schema_migrations table", "n/a", True))
+    elif client is not None:
         try:
             runner = MigrationRunner()
             with client._connection as connection:
                 pending = runner.pending(connection, backend)
-            if args.fix:
-                with client._connection as connection:
+                checks.append(("schema_migrations table", "present", True))
+                if args.fix and pending:
                     applied = runner.apply(connection, backend)
-                    pending_after = runner.pending(connection, backend)
-                checks.append(
-                    (
-                        "migrations",
-                        f"{len(applied)} applied / {len(pending_after)} pending",
-                        len(pending_after) == 0,
-                    )
-                )
-                fixes.extend(f"Applied migration {v}." for v in applied)
-                if pending_after:
-                    issues.append(f"Pending migrations after fix: {pending_after}")
-            else:
-                checks.append(("migrations", f"{len(pending)} pending", len(pending) == 0))
-                if pending:
-                    issues.append(f"Pending migrations: {pending}")
-        except Exception as exc:  # noqa: BLE001
+                    fixes.extend(f"Applied migration {v}." for v in applied)
+                    pending = runner.pending(connection, backend)
+            checks.append(("migrations", f"{len(pending)} pending", not pending))
+            if pending:
+                issues.append(f"Pending migrations: {pending}")
+        except Exception as exc:
             issues.append(f"Migration check failed: {storage_error(exc)}")
             checks.append(("migrations", "failed", False))
-
-    checks.append(
-        (
-            "schema_migrations table",
-            "present"
-            if "schema_migrations" in tables
-            else (
-                "n/a" if backend == "memory" or backend in _NATIVE_SEEKDB_BACKENDS else "missing"
-            ),
-            "schema_migrations" in tables
-            or backend == "memory"
-            or backend in _NATIVE_SEEKDB_BACKENDS,
-        )
-    )
-    if (
-        "schema_migrations" not in tables
-        and backend != "memory"
-        and backend not in _NATIVE_SEEKDB_BACKENDS
-    ):
-        issues.append("schema_migrations table is missing.")
 
     # 6. Outbox check
     if cfg["outbox_enabled"]:
@@ -1577,6 +1562,10 @@ def add_db_subparser(subparsers: Any) -> Any:
     views.set_defaults(func=cmd_fact_views)
 
     status_parser = db_subparsers.add_parser("status", help="Show storage backend status")
+    status_parser.add_argument(
+        "--facts", action="store_true",
+        help="Probe ROSCLAW_MEMORY_SEEKDB_URL and ROSCLAW_MEMORY_SCOPE only. Returns JSON.",
+    )
     status_parser.add_argument("--json", action="store_true", help="Output JSON")
     status_parser.add_argument("--backend", default=None, help="Override backend")
     status_parser.add_argument("--url", default=None, help="Override SQL URL")
