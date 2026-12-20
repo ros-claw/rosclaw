@@ -108,6 +108,7 @@ _DOMAIN_HANDLERS = {
     "setup": (("rosclaw.setup_cli", "dispatch_setup_argv"),),
     "daemon": (("rosclaw.daemon.cli", "dispatch_daemon_argv"),),
     "fleet": (("rosclaw.daemon.fleet_cli", "dispatch_fleet_argv"),),
+    "bench": (("rosclaw.bench.realsense", "dispatch_bench_argv"),),
     "operatord": (("rosclaw.operatord.cli", "dispatch_operatord_argv"),),
     "release": (("rosclaw.release_verify", "dispatch_release_argv"),),
     "know": (("rosclaw.knowledge.cli", "dispatch_knowledge_argv"),),

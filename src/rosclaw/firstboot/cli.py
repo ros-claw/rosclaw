@@ -497,7 +497,10 @@ def _collect_realsense_checks(
         checks.append(("pyrealsense2", getattr(rs, "__version__", "installed"), True))
     except (ImportError, OSError, RuntimeError):
         checks.append(("pyrealsense2", "unavailable", False))
-        warnings.append("pyrealsense2 not installed; bench will fall back to rs-data-collect")
+        warnings.append(
+            "Local pyrealsense2 unavailable. Check the managed adapter environment "
+            "for REAL capture. The offline benchmark only reads recorded summaries."
+        )
 
     # 3. ROS2 checks
     ros2_cli = shutil.which("ros2")

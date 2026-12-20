@@ -144,12 +144,11 @@ class RealSenseDoctor(RuntimeDoctorPlugin):
 
         yield DoctorCheck(
             plugin=self.name,
-            check="session_ritual",
+            check="capture_boundary",
             status="ok",
             message=(
-                "Between camera sessions call hardware_reset() before the next "
-                "pipe.start(); repeated starts without a reset wedge this D435i "
-                "(UVC GET_CUR -110 -> USB disconnect). Never retry pipe.start() "
-                "after a UVC timeout — recover by physical re-plug + 10s power drain."
+                "Use camera.capture_rgbd through the configured rosclawd instance. "
+                "After a timeout check the original action ID and have the operator "
+                "inspect the device before attempting a new capture."
             ),
         )

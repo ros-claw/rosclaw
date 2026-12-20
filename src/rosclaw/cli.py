@@ -33,6 +33,8 @@ from typing import Any
 
 from rosclaw.agent.cli import configure_agent_parser
 from rosclaw.app.cli import add_app_subparsers, dispatch_app_command
+from rosclaw.bench.realsense import cmd_bench_realsense
+from rosclaw.bench.realsense import configure as configure_bench
 from rosclaw.body.cli import add_body_subparser, dispatch_body_command
 from rosclaw.connectors.ros.cli import add_ros_subparser, dispatch_ros_command
 from rosclaw.darwin.cli import cmd_darwin
@@ -5374,49 +5376,6 @@ def _print_sandbox_result(args: argparse.Namespace, result: dict[str, Any]) -> i
     return 1 if result["decision"] == "BLOCK" else 0
 
 
-def cmd_bench_realsense(args: argparse.Namespace) -> int:
-    """Benchmark RealSense capture and write report.json."""
-    from rosclaw.bench.realsense import bench_realsense
-
-    duration = args.duration
-    output_dir = args.output
-
-    try:
-        report = bench_realsense(duration_sec=duration, output_dir=output_dir)
-    except Exception as exc:
-        print(f"[ROSClaw] RealSense benchmark failed: {exc}", file=sys.stderr)
-        return 1
-
-    if getattr(args, "json", False):
-        print(json.dumps(report, indent=2, default=str))
-        return 0
-
-    streams = report.get("streams", {})
-    color = streams.get("color", {})
-    depth = streams.get("depth", {})
-    aggregate = report.get("aggregate", {})
-
-    print("=" * 60)
-    print("ROSClaw Bench — RealSense Capture")
-    print("=" * 60)
-    print(f"Duration:      {report.get('duration_requested_sec')}s")
-    print(f"Backend:       {report.get('backend') or 'none'}")
-    print(f"Color frames:  {color.get('frame_count')} @ {color.get('fps')} fps")
-    print(f"Depth frames:  {depth.get('frame_count')} @ {depth.get('fps')} fps")
-    print(f"Total frames:  {aggregate.get('total_frame_count')}")
-    print(f"Average FPS:   {aggregate.get('average_fps')}")
-    print(f"Drops:         {aggregate.get('drop_count')}")
-    print(f"USB mode:      {report.get('usb_mode')}")
-    print(f"Degraded:      {report.get('degraded')}")
-    print(f"Report:        {output_dir}/report.json")
-    if report.get("errors"):
-        print("\nErrors:")
-        for err in report["errors"]:
-            print(f"  • {err}")
-    print("=" * 60)
-    return 0
-
-
 def cmd_runtime_backends(_args: argparse.Namespace) -> int:
     """List available runtime backends and their health."""
     backends = [
@@ -7713,16 +7672,9 @@ def _main() -> int:
     bench_parser = subparsers.add_parser("bench", help="Benchmark runtime subsystems")
     bench_subparsers = bench_parser.add_subparsers(dest="bench_command")
 
-    bench_realsense_parser = bench_subparsers.add_parser(
-        "realsense", help="Benchmark RealSense capture"
+    configure_bench(
+        bench_subparsers.add_parser("realsense", help="Analyze a recorded RGB-D summary offline")
     )
-    bench_realsense_parser.add_argument(
-        "--duration", type=float, default=5.0, help="Capture duration in seconds"
-    )
-    bench_realsense_parser.add_argument(
-        "--output", required=True, help="Output directory for report.json"
-    )
-    bench_realsense_parser.add_argument("--json", action="store_true", help="Output report as JSON")
 
     # agent (P0 onboarding)
     agent_parser = subparsers.add_parser("agent", help="Agent onboarding and diagnostics")

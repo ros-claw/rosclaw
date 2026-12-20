@@ -1,11 +1,13 @@
 # ROSClaw CLI Command Form
 
-> Auto-generated from `src/rosclaw/cli.py` argparse definitions.
-> Generated: 2026-07-21 (supplemental Runtime/App command refresh)
-
-这份表单根据当前 `src/rosclaw/cli.py` 中的 argparse 注册信息，列出所有 `rosclaw` 子命令、说明和用法。
+这份表单列出常用命令和部分兼容命令。请用 `rosclaw commands --json` 查看已安装版本的命令目录，用各子命令的 `--help` 核对参数。
 
 ## Core commands
+
+For RGB-D, `rosclaw test realsense --body BODY --action-id ACTION --json`
+rechecks an existing capture. `rosclaw bench realsense --input FILE --output DIR
+[--duration SECONDS] [--json]` analyzes a [recorded summary](ROBOT_PACKS.md#analyze-a-recorded-rgb-d-summary)
+offline. Both commands leave camera control with rosclawd.
 
 | Command | Description | Usage |
 |---------|-------------|-------|

@@ -82,6 +82,31 @@ and unexpected extras (even ignored files) block the binding. The checker
 recognizes Python bytecode caches and specific pytest and package metadata.
 An extra source file inside a metadata directory still fails the check.
 
+### Analyze a recorded RGB-D summary
+
+`rosclaw bench realsense` now operates offline. It never opens, resets or
+selects a device. Give it a regular UTF-8 file up to 8 MiB containing one
+JSON object. This example describes a short synthetic recording.
+
+```bash
+printf '%s\n' '{"color_frames":3,"depth_frames":3,"elapsed_s":0.1,"target_fps":30,"color_arrivals_s":[0.01,0.04,0.08],"depth_arrivals_s":[0.01,0.04,0.08]}' > sample.json
+rosclaw bench realsense --input sample.json --output ./offline-report --json
+```
+
+Both streams need positive counts. Optional fields include `fps` (reported),
+`usb_mode`, `drops`, `degraded` and the timing fields above. Supply arrival
+times in strictly increasing seconds since recording start, one per frame.
+For labeled text such as `color frames: 15` and `depth frames: 14` on
+separate lines, pass the measured window with `--duration` if `elapsed_s`
+is absent. A recorded duration takes precedence.
+
+The v2 `report.json` records the input hash. It computes stream rates from
+counts and elapsed time. The largest gap includes the start and end of
+the window. P99 and jitter describe intervals between frames. The estimated
+loss against `target_fps` stays separate from the recorded drop count.
+Unknown values remain null. Exit zero means the summary could be analyzed.
+Only the daemon can produce a physical execution receipt.
+
 ## Discovery Semantics
 
 The `pyrealsense2` backend reports model, serial, firmware, USB speed, physical
