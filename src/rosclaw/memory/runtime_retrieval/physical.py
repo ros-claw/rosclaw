@@ -59,10 +59,12 @@ _LIVE_FIELDS = {
 class PhysicalFactReader(Protocol):
     def read_receipt_facts(self, filters: dict[str, str]) -> list[dict]: ...
 
-    def recent_recordings(self, *, scope_id: str, body_id: str, limit: int) -> list[dict]: ...
+    def recent_recordings(
+        self, *, scope_id: str, body_id: str, limit: int, domains: tuple[str, ...]
+    ) -> list[dict]: ...
 
     def find_practice_recordings(
-        self, *, scope_id: str, body_id: str, practice_id: str
+        self, *, scope_id: str, body_id: str, practice_id: str, domains: tuple[str, ...]
     ) -> list[dict]: ...
 
     def read_practice_recording_fact(self, *, scope_id: str, fact_id: str) -> dict | None: ...
@@ -109,7 +111,7 @@ def _load_recording(
     root: Path | None,
     deadline: float,
 ) -> dict[str, Any]:
-    if "UNKNOWN" not in query.allowed_domains:
+    if not query.recording_domains:
         return {"status": "DOMAIN_NOT_ALLOWED"}
     from rosclaw.sandbox.replay_analysis import RecordingBudget
 
@@ -133,10 +135,14 @@ def _load_recording(
         if comparison.reference is None:
             return {"status": "VISUAL_EMBEDDING_UNVERIFIED"}
         comparison.recording_id = source["evidence"]["evidence_id"]
+        # Even when both are allowed, never compare a fixture with an unlabeled capture.
+        query = query.model_copy(update={"allowed_domains": [source["evidence"]["domain"]]})
     if query.recent_recordings:
         # Search a bounded candidate set before applying the result limit.
         limit = 20 if query.recording_search else min(query.top_k, 20)
-        rows = store.recent_recordings(scope_id=scope, body_id=query.body_id, limit=limit + 1)
+        rows = store.recent_recordings(
+            scope_id=scope, body_id=query.body_id, limit=limit + 1, domains=query.recording_domains
+        )
         matches = []
         omission = "CANDIDATE_WINDOW_LIMIT" if len(rows) > limit else None
         for row in rows[:limit]:
@@ -184,7 +190,8 @@ def _read_exact_recording(
     try:
         if query.practice_id:
             rows = store.find_practice_recordings(
-                scope_id=scope, body_id=query.body_id, practice_id=query.practice_id
+                scope_id=scope, body_id=query.body_id, practice_id=query.practice_id,
+                domains=query.recording_domains,
             )
             if any(row.get("practice_id") != query.practice_id for row in rows):
                 return {"status": "FACT_SCOPE_MISMATCH"}
@@ -211,8 +218,9 @@ def _recording_match(
     budget: RecordingBudget,
     comparison: VisualComparison | None,
 ) -> dict[str, Any]:
-    if (fact.get("scope_id"), fact.get("body_id"), fact.get("evidence_domain")) != (
-        scope, query.body_id, "UNKNOWN",
+    if (
+        fact.get("scope_id") != scope or fact.get("body_id") != query.body_id
+        or fact.get("evidence_domain") not in query.recording_domains
     ):
         return {"status": "FACT_SCOPE_MISMATCH"}
     try:
@@ -228,7 +236,7 @@ def _recording_match(
             "scope_id": scope,
             "evidence_id": fact["id"],
             "revision": digest,
-            "domain": "UNKNOWN",
+            "domain": fact["evidence_domain"],
             "digest_sha256": digest,
             "ref": f"seekdb:practice-recording:{fact['id']}",
         },
@@ -313,6 +321,7 @@ def _load_window(
         details,
         fact["content_hash"],
         scoped_body_id=query.body_id,
+        scoped_domain=fact["evidence_domain"],
         budget=budget,
         on_match=page.add if page else matches.add if matches else None,
     )

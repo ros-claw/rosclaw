@@ -383,6 +383,10 @@ class PracticeRecorder(RuntimeConsumer):
         if event.body_id:
             self._session.metadata["body_id"] = event.body_id
         self._session.metadata["sources"] = payload.get("sources", {})
+        # Do not take claims of real execution from a producer-supplied envelope.
+        self._session.metadata["evidence_domain"] = (
+            "FIXTURE" if self._session.metadata.get("evidence_domain") == "FIXTURE" else "UNKNOWN"
+        )
         self._session.metadata["seekdb_enabled"] = payload.get("seekdb_enabled", False)
 
         self._event_count = 0
@@ -852,6 +856,8 @@ class PracticeRecorder(RuntimeConsumer):
 
     def _record_event(self, event: RuntimeEvent) -> PracticeEventEnvelope:
         envelope = self._runtime_to_envelope(event)
+        assert self._session is not None
+        envelope.quality["evidence_domain"] = self._session.metadata["evidence_domain"]
 
         # Capture body_id from incoming events so the episode summary can be
         # indexed by body even when the session was started without one.

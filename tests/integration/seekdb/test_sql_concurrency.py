@@ -887,6 +887,29 @@ def test_recording_discovery_scopes_before_limit_and_reconciles_replay(store):
     for field in lookup:
         assert not store.find_practice_recordings(**{**lookup, field: lookup[field].upper()})
 
+    # A newer fixture with the same batch name must not displace an older unknown recording.
+    fixture = dict(
+        target, episode_id="fixture", evidence_domain="FIXTURE", recorded_at="2026-12-02T00:00:00Z"
+    )
+    fixture.pop("content_hash")
+    fixture["id"] = _canonical_sha256(
+        {key: fixture[key] for key in ("scope_id", "practice_id", "episode_id")}
+    )
+    fixture["content_hash"] = _canonical_sha256(fixture)
+    store.write_practice_recording_fact(fixture)
+    for domains, expected, count in (
+        (("UNKNOWN",), "p1", 1),
+        (("FIXTURE",), "p0", 1),
+        (("UNKNOWN", "FIXTURE"), "p0", 2),
+    ):
+        (hit,) = store.recent_recordings(scope_id="lab", body_id="body", domains=domains, limit=1)
+        assert hit["practice_id"] == expected
+        assert hit["evidence_domain"] in domains
+        assert len(store.find_practice_recordings(**lookup, domains=domains)) == count
+    for bad in ((), ("unknown",), ("HARDWARE",), ("FIXTURE", "SHADOW")):
+        with pytest.raises(ValueError):
+            store.find_practice_recordings(**lookup, domains=bad)
+
 
 def test_receipt_identity_is_case_exact_before_candidate_and_ambiguity_limits(store):
     from rosclaw.daemon.receipt_feed import receipt_fact

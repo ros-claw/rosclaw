@@ -39,6 +39,21 @@ rosclaw practice ingest-seekdb "$practice_id" --data-root "$root" --json
 rosclaw practice query episodes --skill-id rh56_rps --limit 10 --json
 ```
 
+若已启用 MCAP，先确认清单中的 `mcap_recording.status` 为 `sealed`。
+用同一个数据库、作用域和录制根目录建立帧索引，再按录制 ID 查询。
+
+```bash
+export ROSCLAW_MEMORY_SCOPE=lab-rh56
+export ROSCLAW_MEMORY_SEEKDB_URL="${ROSCLAW_SEEKDB_URL:?请先设置 SeekDB 连接}"
+export ROSCLAW_PRACTICE_DATA_ROOT="$root"
+rosclaw db practice-recordings --outbox "${ROSCLAW_HOME:-$HOME/.rosclaw}/queue/index" \
+  --scope "$ROSCLAW_MEMORY_SCOPE" --data-root "$root" --practice-id "$practice_id" --index-chunks
+rosclaw memory physical --domain FIXTURE --body rh56_rps_body --practice-id "$practice_id"
+```
+
+本示例新生成的模拟录制带有 `FIXTURE` 标记。没有来源标记的旧录制用 `UNKNOWN` 查询。
+两种记录都不能证明真机执行，也不能授权动作。
+
 业务查询从 SeekDB 返回已入库的记录。若本地有录制而查询为空，先核对
 `ROSCLAW_SEEKDB_URL` 指向的数据库和入库回执，再核对技能 ID。
 也可以在连接到相同数据库的 SQL 客户端中只读核验。

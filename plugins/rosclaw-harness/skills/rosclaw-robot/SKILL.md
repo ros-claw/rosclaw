@@ -92,6 +92,11 @@ Report partial results and abstentions. A dispatch acknowledgement does
 not establish task success. Historical evidence cannot establish current
 readiness or authorize execution.
 
+The recording examples below use `UNKNOWN` for captures without verified
+provenance. For a mock session or an imported test fixture, substitute
+`allowed_domains=["FIXTURE"]` throughout. Keep the requested domain on
+every page. Neither domain can demonstrate physical execution.
+
 **Known time and context**. Omit `recording_streams`. Search across batches in
 one `query_memory` call using `body_id`, `allowed_domains=["UNKNOWN"]`,
 `recent_recordings=true`, `recording_window` and `recording_search`.

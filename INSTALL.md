@@ -541,6 +541,11 @@ The harness tool `query_memory` takes the same selector as JSON.
 ```
 
 Use a hit's `evidence.evidence_id` as `recording_id` for an exact read.
+For a mock or fixture import use `--domain FIXTURE` and
+`allowed_domains=["FIXTURE"]` throughout. `UNKNOWN` selects unlabeled
+recordings, including older sessions with no domain marker. The SQL
+reader filters by scope, body and domain before limiting results.
+Neither category can attest a hardware action.
 Discovery returns up to 20 summaries ordered by recording end time.
 A truncated result includes an omission. History grants no execution permission.
 
@@ -684,13 +689,15 @@ rosclaw db practice-recording FACT_ID --verify-data-root ./practice-snapshot
 The read command uses `ROSCLAW_MEMORY_SCOPE` and a `ROSCLAW_MEMORY_SEEKDB_URL`
 credential with `SELECT` access. The index stores a workspace-relative file
 reference, its size and digest. The MCAP stays in the Practice workspace.
-Historical artifacts imported through this command retain `UNKNOWN` provenance.
+Import preserves `FIXTURE` for labeled mock recordings. Older recordings
+without a domain remain `UNKNOWN`. Neither can establish hardware execution.
 
 For random windows in a large recording, install the `recording` extra and add
 `--index-chunks` to the **first** staging command above. Use the same flag on
-retries. Chunk indexing also compares the number of decoded MCAP messages
-with the committed event count. Whole-file staging verifies the file size
-and digest without decoding the messages. Changing an existing immutable fact would conflict with its original
+retries. Chunk indexing verifies the envelope identities, timestamps, sequence,
+provenance, event count and reconstructed JSONL digest against the sealed
+recording. Whole-file staging verifies metadata, size and file digests
+without decoding the messages. Changing an existing immutable fact would conflict with its original
 digest. Existing unindexed files retain the 64 MiB whole-file limit.
 
 Staging checks the complete file against the catalog and seals log-time

@@ -7,14 +7,17 @@ consistent, and ready for distillation/export. It checks both the catalog
 
 from __future__ import annotations
 
+import json
 import logging
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from rosclaw.contracts.common import recording_domain
 from rosclaw.practice.artifact_store import ArtifactStore
 from rosclaw.practice.storage.catalog import PracticeCatalog
 from rosclaw.practice.storage.events import iter_recording_events
 from rosclaw.practice.storage.layout import PracticeLayout
+from rosclaw.storage.snapshot_files import _read
 
 logger = logging.getLogger("rosclaw.practice.verifier")
 
@@ -81,7 +84,6 @@ class PracticeVerifier:
         catalog = PracticeCatalog(catalog_path, read_only=True)
         try:
             self._verify_practice(catalog, practice_id, report, required_event_types)
-            self._verify_session(catalog, practice_id, report)
             self._verify_episodes(catalog, practice_id, report)
             self._verify_artifacts(catalog, practice_id, report)
             self._verify_episode_artifact_manifests(catalog, practice_id, report)
@@ -104,6 +106,7 @@ class PracticeVerifier:
             report.add("error", "practice", f"practice {practice_id} not found in catalog")
             return
 
+        metadata = self._verify_session(catalog, practice_id, practice.get("session_id"), report)
         manifest_path = Path(practice.get("manifest_path", ""))
         if not self._expect_manifest:
             report.checked.append("manifest_deferred")
@@ -111,7 +114,20 @@ class PracticeVerifier:
             report.add("error", "manifest", f"manifest missing: {manifest_path}")
         else:
             report.checked.append("manifest_exists")
-            manifest = self._layout.read_manifest(practice_id) or {}
+            manifest = self._layout.read_manifest(practice_id)
+            if not isinstance(manifest, dict):
+                report.add("error", "manifest", "invalid recording manifest")
+                manifest = {}
+            try:
+                documents = [metadata, manifest]
+                episode = self._layout.episode_json_path(practice_id)
+                if episode.exists():
+                    root = self._layout.data_root
+                    raw = _read(root, episode.relative_to(root).as_posix(), limit=1024 * 1024)
+                    documents.append(json.loads(raw))
+                recording_domain(*documents)
+            except (OSError, ValueError, RecursionError) as exc:
+                report.add("error", "evidence_domain", f"cannot verify recording domain: {exc}")
             recording = manifest.get("mcap_recording")
             if isinstance(recording, dict) and recording.get("status") != "disabled":
                 artifact = catalog.get_artifact_v2(f"{practice_id}_events_mcap")
@@ -137,20 +153,21 @@ class PracticeVerifier:
                 report,
                 required_event_types or [],
                 catalog.count_source_events(practice_id),
+                metadata,
             )
 
     def _verify_session(
-        self, catalog: PracticeCatalog, practice_id: str, report: VerificationReport
-    ) -> None:
-        practice = catalog.get_practice(practice_id)
-        if practice is None:
-            return
-        session_id = practice.get("session_id")
+        self,
+        catalog: PracticeCatalog,
+        practice_id: str,
+        session_id: str | None,
+        report: VerificationReport,
+    ) -> dict:
         if not session_id:
             report.add(
                 "warning" if not report.strict else "error", "session", "practice has no session_id"
             )
-            return
+            return {}
 
         session = catalog.get_session(session_id)
         report.checked.append("session_record")
@@ -160,16 +177,18 @@ class PracticeVerifier:
                 "session",
                 f"session {session_id} not found in catalog v2",
             )
-            return
+            return {}
 
-        # The filesystem layout names the session directory by practice_id,
-        # not by the catalog v2 session_id, so resolve it from the practice record.
-        practice = catalog.get_practice(practice_id)
+        if session.get("practice_id") != practice_id:
+            report.add("error", "session", "session belongs to a different practice")
         session_dir = self._layout.session_dir(practice_id)
-        if practice is not None and practice.get("session_id") == session_id:
-            pass
         if not session_dir.exists():
             report.add("error", "session_dir", f"session directory missing: {session_dir}")
+        metadata = session.get("metadata_json")
+        if metadata is not None and not isinstance(metadata, dict):
+            report.add("error", "evidence_domain", "invalid session domain metadata")
+            return {}
+        return metadata or {}
 
     def _verify_episodes(
         self,
@@ -306,13 +325,21 @@ class PracticeVerifier:
 
     @staticmethod
     def _verify_jsonl(
-        path: Path, report: VerificationReport, required: list[str], catalog_count: int
+        path: Path,
+        report: VerificationReport,
+        required: list[str],
+        catalog_count: int,
+        metadata: dict,
     ) -> None:
         level = "error" if report.strict else "warning"
         kinds: set[str] = set()
         count = 0
         try:
             for i, event in enumerate(iter_recording_events(path), 1):
+                try:
+                    recording_domain(metadata, event.get("quality", {}))
+                except ValueError as exc:
+                    report.add("error", "evidence_domain", f"line {i}: {exc}")
                 for field_name in (
                     "event_id",
                     "event_type",

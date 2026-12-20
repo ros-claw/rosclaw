@@ -272,6 +272,7 @@ def check_recording(
     _assumption_digest: str,
     *,
     scoped_body_id: str | None = None,
+    scoped_domain: str | None = None,
     on_match: Callable[[dict], None] | None = None,
     budget: RecordingBudget | None = None,
 ) -> CheckResult:
@@ -286,6 +287,7 @@ def check_recording(
             content,
             window,
             scoped_body_id=scoped_body_id,
+            scoped_domain=scoped_domain,
             on_match=on_match,
             budget=budget or RecordingBudget(),
         )
@@ -324,6 +326,7 @@ def _scan_recording(
     *,
     budget: RecordingBudget,
     scoped_body_id: str | None = None,
+    scoped_domain: str | None = None,
     on_match: Callable[[dict], None] | None = None,
 ) -> tuple[Verdict, str, dict]:
     from mcap.records import Channel, Chunk, Message
@@ -403,6 +406,13 @@ def _scan_recording(
                 or event.get("practice_id") != window.practice_id
             ):
                 return "FAIL", "RECORDED_IDENTITY_MISMATCH", {}
+            if scoped_domain is not None:
+                quality = event.get("quality", {})
+                if (
+                    not isinstance(quality, dict)
+                    or quality.get("evidence_domain", "UNKNOWN") != scoped_domain
+                ):
+                    return "FAIL", "RECORDED_DOMAIN_MISMATCH", {}
             if previous_time is not None and item.log_time < previous_time:
                 return "FAIL", "RECORDED_CLOCK_REGRESSION", {}
             previous_time = item.log_time

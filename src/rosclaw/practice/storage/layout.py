@@ -9,6 +9,7 @@ from typing import Any
 
 import yaml
 
+from rosclaw.contracts.common import recording_domain
 from rosclaw.practice.config import PracticeSession, PracticeSummary
 from rosclaw.practice.storage.events import iter_recording_events
 
@@ -54,6 +55,12 @@ class PracticeLayout:
                 if session:
                     practice["event_count"] = session.get("event_count")
                     practice["body_id"] = session.get("body_id")
+                    metadata = session.get("metadata_json")
+                    if metadata is not None and not isinstance(metadata, dict):
+                        raise ValueError("invalid session domain metadata")
+                    metadata = metadata or {}
+                    if "evidence_domain" in metadata:
+                        practice["evidence_domain"] = recording_domain(metadata)
             return practice
 
     def recorded_events_path(self, practice_id: str) -> Path:
@@ -197,6 +204,7 @@ class PracticeLayout:
         }
         if extra:
             manifest.update(extra)
+        manifest["evidence_domain"] = recording_domain(session.metadata)
         if summary is not None:
             manifest["end_time"] = summary.end_time_utc or _utc_now_iso()
             manifest["duration_ms"] = summary.duration_ms
@@ -237,6 +245,7 @@ class PracticeLayout:
         path = self.episode_json_path(practice_id)
         payload: dict[str, Any] = {
             "schema_version": "practice.episode.v1",
+            "evidence_domain": recording_domain(session.metadata),
             "practice_id": practice_id,
             "session_id": session.session_id,
             "episode_id": session.episode_id,

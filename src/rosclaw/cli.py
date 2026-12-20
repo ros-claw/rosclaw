@@ -1827,6 +1827,7 @@ def cmd_practice_record(args: argparse.Namespace) -> int:
                     "body_id": body_id,
                     "policy_id": policy_id,
                     "fixture": str(fixture_path),
+                    "evidence_domain": "FIXTURE",
                 },
             },
         )

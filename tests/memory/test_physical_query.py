@@ -908,7 +908,8 @@ def test_recent_recordings_verify_each_hit_without_exposing_paths():
         {k: v for k, v in facts.recording.items() if k != "content_hash"}
     )
 
-    def search(*, scope_id, body_id, limit):
+    def search(*, scope_id, body_id, limit, domains):
+        assert domains == ("UNKNOWN",)
         assert (scope_id, body_id, limit) == ("site-a", "limo-a", 2)
         return [facts.recording, facts.recording]
 
@@ -926,7 +927,7 @@ def test_recent_recordings_verify_each_hit_without_exposing_paths():
     with pytest.raises(ValueError):
         _query(action_id=None, allowed_domains=["UNKNOWN"], recent_recordings=True, recording_id="a" * 64)
     with pytest.raises(ValueError):
-        _query(action_id=None, recent_recordings=True)
+        _query(action_id=None, allowed_domains=["SHADOW"], recent_recordings=True)
 
 
 def test_cli_resolves_practice_before_listing_streams(
@@ -941,7 +942,7 @@ def test_cli_resolves_practice_before_listing_streams(
     monkeypatch.setenv("ROSCLAW_PRACTICE_DATA_ROOT", str(tmp_path))
 
     def lookup(self, **kw):
-        assert kw == {"scope_id": "site-a", "body_id": "limo-a", "practice_id": "recorded"}
+        assert kw == {"scope_id": "site-a", "body_id": "limo-a", "practice_id": "recorded", "domains": ("UNKNOWN",)}
         return [facts.recording]
 
     monkeypatch.setattr(SeekDBSQLStore, "find_practice_recordings", lookup, raising=False)
@@ -962,3 +963,28 @@ def test_cli_resolves_practice_before_listing_streams(
     (hit,) = json.loads(capsys.readouterr().out)["hits"]
     assert hit["value"]["recording_streams"]["streams"]
     assert hit["evidence"]["evidence_id"] == base["recording_id"]
+
+
+@pytest.mark.parametrize("selector", ["recording_id", "practice_id", "recent_recordings"])
+def test_recording_queries_preserve_fixture_domain_and_refuse_other_origins(selector):
+    facts = Facts()
+    record = facts.recording
+    record["evidence_domain"] = "FIXTURE"
+    record.pop("content_hash")
+    record["content_hash"] = _canonical_sha256(record)
+    facts.find_practice_recordings = facts.recent_recordings = lambda **kw: [record]
+    params = {
+        "action_id": None,
+        selector: {
+            "recording_id": record["id"],
+            "practice_id": record["practice_id"],
+            "recent_recordings": True,
+        }[selector],
+    }
+    assert _retrieve(_query(**params, allowed_domains=["UNKNOWN"]), facts)["hits"] == []
+    for domains in (["FIXTURE"], ["FIXTURE", "UNKNOWN"]):
+        report = _retrieve(_query(**params, allowed_domains=domains), facts)
+        (hit,) = report["hits"]
+        assert hit["evidence"]["domain"] == "FIXTURE"
+        assert hit["historical"] and not hit["usable_for_real_execution"]
+        assert report["authorization_granted"] is False

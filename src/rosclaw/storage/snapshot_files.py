@@ -44,10 +44,11 @@ def _file_at(root: Path, path: Path) -> BinaryIO:
     return source
 
 
-def _file_fingerprint(root: Path, path: Path) -> tuple[str, int]:
+@contextmanager
+def _stable_file(root: Path, path: Path) -> Iterator[tuple[BinaryIO, int]]:
     with _file_at(root, path) as handle:
         before = os.fstat(handle.fileno())
-        digest = hashlib.file_digest(handle, "sha256").hexdigest()
+        yield handle, before.st_size
         after = os.fstat(handle.fileno())
     if (before.st_size, before.st_mtime_ns, before.st_ctime_ns) != (
         after.st_size,
@@ -55,7 +56,11 @@ def _file_fingerprint(root: Path, path: Path) -> tuple[str, int]:
         after.st_ctime_ns,
     ):
         raise ValueError("recording evidence changed during verification")
-    return digest, before.st_size
+
+
+def _file_fingerprint(root: Path, path: Path) -> tuple[str, int]:
+    with _stable_file(root, path) as (handle, size):
+        return hashlib.file_digest(handle, "sha256").hexdigest(), size
 
 
 def _private_file(path: Path) -> BinaryIO:
@@ -135,7 +140,7 @@ def _json_bytes(value: Any) -> bytes:
 
 
 def _read(root: Path, name: str, *, limit: int) -> bytes:
-    with _file_at(root, root / name) as handle:
+    with _stable_file(root, root / name) as (handle, _):
         data = handle.read(limit + 1)
     if len(data) > limit:
         raise ValueError(f"snapshot metadata exceeds budget: {name}")

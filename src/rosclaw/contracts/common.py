@@ -20,6 +20,19 @@ from typing import Any, ClassVar
 from pydantic import BaseModel, ConfigDict
 
 SCHEMA_VERSION_RE = re.compile(r"^rosclaw\.[a-z0-9_]+(?:\.[a-z0-9_]+)*\.v(\d+)$")
+RECORDING_DOMAINS = ("UNKNOWN", "FIXTURE")
+
+
+def recording_domain(*documents: dict[str, Any]) -> str:
+    """Practice can label a fixture. Its session metadata cannot attest hardware."""
+    if all(isinstance(doc, dict) and "evidence_domain" not in doc for doc in documents):
+        return "UNKNOWN"  # Pre-label recordings are still readable.
+    domain = documents[0].get("evidence_domain") if isinstance(documents[0], dict) else None
+    if domain not in RECORDING_DOMAINS or any(
+        not isinstance(doc, dict) or doc.get("evidence_domain") != domain for doc in documents
+    ):
+        raise ValueError("invalid or inconsistent Practice evidence domain")
+    return domain
 
 
 class ContractError(Exception):

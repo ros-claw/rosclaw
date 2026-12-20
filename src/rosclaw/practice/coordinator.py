@@ -229,6 +229,7 @@ class PracticeCoordinator(LifecycleMixin):
         )
         # The session owns its instance identity even if the next run is reconfigured.
         body_id = self.config.body_id
+        self._session.metadata["evidence_domain"] = "FIXTURE" if self.config.mock else "UNKNOWN"
         if body_id:
             self._session.metadata["body_id"] = body_id
         self._event_count = 0
@@ -282,7 +283,7 @@ class PracticeCoordinator(LifecycleMixin):
                         "sources": self._sources_dict(),
                         "seekdb_enabled": self.config.seekdb.integration_enabled,
                     },
-                    metadata={"trace_id": practice_id},
+                    metadata={"trace_id": practice_id, "session_metadata": dict(self._session.metadata)},
                 )
             )
 
@@ -638,6 +639,7 @@ class PracticeCoordinator(LifecycleMixin):
                 event.trace_id = self._session.practice_id
             if event.body_id is None:
                 event.body_id = self._session.metadata.get("body_id")
+            event.quality["evidence_domain"] = self._session.metadata["evidence_domain"]
         with self._lock:
             self._event_count += 1
             event.sequence_id = self._event_count

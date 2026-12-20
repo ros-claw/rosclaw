@@ -369,16 +369,24 @@ def test_historical_recording_requires_complete_local_evidence(tmp_path, fault):
 
 
 @pytest.mark.skipif(not McapWriter.is_available(), reason="MCAP is optional")
-def test_indexing_rejects_mcap_count_mismatch_even_with_matching_digest(tmp_path):
+@pytest.mark.parametrize(
+    ("fault", "reason"), [("extra", "event count"), ("invalid", "invalid Practice envelope")]
+)
+def test_indexing_rejects_mcap_count_mismatch_even_with_matching_digest(tmp_path, fault, reason):
     from rosclaw.storage.practice_recording_facts import stage_practice_recording
 
     layout = _record(tmp_path / "practice")
     path = layout.mcap_path("practice-a")
+    (event,) = layout.load_export_events("practice-a")
     with McapWriter(path) as writer:
         for i in (1, 2):
-            assert writer.write(
-                {"practice_id": "practice-a", "event_type": "observation", "timestamp_ns": i}
-            )
+            if fault == "extra":
+                # Keep both envelopes valid to exercise the independent count check.
+                assert writer.write(dict(event, sequence_id=i, event_id=f"extra-{i}"))
+            else:
+                assert writer.write(
+                    {"practice_id": "practice-a", "event_type": "observation", "timestamp_ns": i}
+                )
     with sqlite3.connect(layout.catalog_db_path) as db:
         db.execute(
             "UPDATE practice_artifacts SET sha256=?, size_bytes=? WHERE artifact_type='events_mcap'",
@@ -386,7 +394,7 @@ def test_indexing_rejects_mcap_count_mismatch_even_with_matching_digest(tmp_path
         )
     queue = OutboxStore(str(tmp_path / "index.db"))
     try:
-        with pytest.raises(ValueError, match="event count"):
+        with pytest.raises(ValueError, match=reason):
             stage_practice_recording(
                 layout.data_root, "practice-a", scope_id="site-a", outbox=queue, index_chunks=True
             )

@@ -13,7 +13,7 @@ from contextlib import ExitStack
 from pathlib import Path
 from typing import Any
 
-from rosclaw.contracts.common import fact_digest
+from rosclaw.contracts.common import fact_digest, recording_domain
 from rosclaw.storage.fact_delivery import (
     bind_sql_destination,
     destination_binding,
@@ -23,7 +23,7 @@ from rosclaw.storage.fact_delivery import (
     save_cursor,
 )
 from rosclaw.storage.outbox import OutboxStore, _canonical_sha256
-from rosclaw.storage.snapshot_files import _check_reference, _file_at, _file_fingerprint, _token
+from rosclaw.storage.snapshot_files import _file_at, _file_fingerprint, _token
 
 TARGET = "practice_recording_facts"
 
@@ -71,8 +71,8 @@ def stage_practice_recording(
     commit: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Index one finalized snapshot. The caller supplies the operator's scope."""
-    from rosclaw.practice.storage.catalog import PracticeCatalog
     from rosclaw.practice.storage.layout import PracticeLayout
+    from rosclaw.practice.storage.recovery import read_recording
 
     practice_id = _token(practice_id, "practice ID")
     scope_id = _token(scope_id, "scope")
@@ -80,39 +80,10 @@ def stage_practice_recording(
     layout = PracticeLayout(root)
 
     artifact_path = layout.mcap_path(practice_id)
-    chunks = None
-    if recovery_sha256 is not None:
-        from rosclaw.practice.storage.recovery import read_archive
-
-        row, chunks = read_archive(layout, practice_id, recovery_sha256, receipt)
-        asset = row["files"]["events_mcap"]
-        row.update(
-            mcap_sha256=asset["sha256"],
-            mcap_bytes=asset["size_bytes"],
-            manifest_sha256=row["files"]["manifest"]["sha256"],
-        )
-    else:
-        if receipt is not None:
-            raise ValueError("--receipt requires --recovery-sha256")
-        with PracticeCatalog.recording_snapshot(root, layout.catalog_db_path) as catalog:
-            bound = catalog.sealed_recording(practice_id)
-        if bound is None:
-            raise ValueError("practice episode has no sealed MCAP bound to its catalog")
-        row = dict(bound)
-        manifest_path = layout.manifest_path(practice_id)
-        _check_reference(root, artifact_path, row["mcap_path"])
-        _check_reference(root, manifest_path, row["manifest_path"])
-
-        if _file_fingerprint(root, manifest_path)[0] != row["manifest_sha256"]:
-            raise ValueError("practice manifest digest mismatch")
-        # Chunk indexing already hashes the entire open MCAP and checks its
-        # change time. Avoid a second full pass over the asset.
-        if not index_chunks and _file_fingerprint(root, artifact_path) != (
-            row["mcap_sha256"],
-            row["mcap_bytes"],
-        ):
-            raise ValueError("practice recording digest or size mismatch")
-
+    row, chunks = read_recording(
+        layout, practice_id, recovery_sha256, receipt, index_chunks=index_chunks
+    )
+    asset = row["files"]["events_mcap"]
     identity = {
         "scope_id": scope_id,
         "practice_id": practice_id,
@@ -124,15 +95,15 @@ def stage_practice_recording(
         "session_id": row["session_id"],
         "robot_id": row["robot_id"],
         "body_id": row["body_id"],
-        "evidence_domain": "UNKNOWN",
+        "evidence_domain": recording_domain(row["metadata"]),
         "recorded_at": row["end_time"],
         "outcome": row["outcome"],
         "event_count": row["event_count"],
-        "manifest_sha256": row["manifest_sha256"],
+        "manifest_sha256": row["files"]["manifest"]["sha256"],
         "asset": {
             "path": artifact_path.relative_to(root).as_posix(),
-            "sha256": row["mcap_sha256"],
-            "size_bytes": row["mcap_bytes"],
+            "sha256": asset["sha256"],
+            "size_bytes": asset["size_bytes"],
             "media_type": "application/mcap",
         },
     }
@@ -143,15 +114,7 @@ def stage_practice_recording(
     ):
         raise ValueError("recording changed after discovery")
     if index_chunks:
-        if chunks is None:
-            from rosclaw.storage.recording_index import build_chunk_index
-
-            with _file_at(root, artifact_path) as handle:
-                if os.fstat(handle.fileno()).st_size != row["mcap_bytes"]:
-                    raise ValueError("practice recording digest or size mismatch")
-                chunks = build_chunk_index(
-                    handle, row["mcap_sha256"], expected_event_count=row["event_count"]
-                )
+        assert chunks is not None
         fact["asset"]["chunks_v1"] = chunks
     fact["content_hash"] = fact_digest(fact)
     outbox.enqueue(

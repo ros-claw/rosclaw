@@ -182,16 +182,18 @@ def query_configured_physical_memory(query: PhysicalMemoryQuery) -> dict[str, An
             with self._connection() as store:
                 return store.read_receipt_facts(filters)
 
-        def recent_recordings(self, *, scope_id: str, body_id: str, limit: int) -> list[dict]:
+        def recent_recordings(
+            self, *, scope_id: str, body_id: str, limit: int, domains: tuple[str, ...]
+        ) -> list[dict]:
             with self._connection() as store:
-                return store.recent_recordings(scope_id=scope_id, body_id=body_id, limit=limit)
+                return store.recent_recordings(scope_id=scope_id, body_id=body_id, limit=limit, domains=domains)
 
         def find_practice_recordings(
-            self, *, scope_id: str, body_id: str, practice_id: str
+            self, *, scope_id: str, body_id: str, practice_id: str, domains: tuple[str, ...]
         ) -> list[dict]:
             with self._connection() as store:
                 return store.find_practice_recordings(
-                    scope_id=scope_id, body_id=body_id, practice_id=practice_id
+                    scope_id=scope_id, body_id=body_id, practice_id=practice_id, domains=domains
                 )
 
         def read_practice_recording_fact(self, *, scope_id: str, fact_id: str) -> dict | None:
@@ -292,10 +294,10 @@ def add_physical_memory_parsers(memory_subparsers: Any) -> None:
     )
     p.add_argument("--episode-search", help="JSON search by capability_id, final_state, fault_code and [not_before, before)")
     p.add_argument(
-        "--recent-recordings", action="store_true", help="Find recording IDs with --domain UNKNOWN"
+        "--recent-recordings", action="store_true", help="Find recording IDs with --domain UNKNOWN or FIXTURE"
     )
-    p.add_argument("--recording-id", help="Sealed Practice fact ID, requiring --domain UNKNOWN")
-    p.add_argument("--practice-id", help="Exact capture batch name, requiring --domain UNKNOWN")
+    p.add_argument("--recording-id", help="Sealed Practice fact ID, requiring --domain UNKNOWN or FIXTURE")
+    p.add_argument("--practice-id", help="Exact capture batch name, requiring --domain UNKNOWN or FIXTURE")
     p.add_argument(
         "--recording-streams", nargs="?", const="{}",
         help='List verified recording windows. To page backwards supply {"end_ns":"..."}',

@@ -13,6 +13,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from rosclaw.contracts.common import recording_domain
 from rosclaw.practice.artifact_store import ArtifactStore
 from rosclaw.practice.ids import generate_asset_id, generate_candidate_id
 from rosclaw.practice.storage.events import iter_recording_events
@@ -98,6 +99,7 @@ class EpisodeFactExtractor:
         }
         for ev in iter_recording_events(Path(practice["events_jsonl_path"]), on_line=digest.update):
             result.event_count += 1
+            recording_domain(practice, ev.get("quality", {}))
             if any(
                 ev.get(k) and practice.get(k) and ev[k] != practice[k]
                 for k in ("robot_id", "session_id", "episode_id")

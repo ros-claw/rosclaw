@@ -87,9 +87,9 @@ class Images:
     def read_practice_recording_fact(self, *, scope_id, fact_id):
         return self.facts.get(fact_id)
 
-    def recent_recordings(self, *, scope_id, body_id, limit):
+    def recent_recordings(self, *, scope_id, body_id, limit, domains):
         assert scope_id == "team" and body_id == "cam1"
-        return list(reversed(self.facts.values()))[:limit]
+        return [f for f in reversed(self.facts.values()) if f["evidence_domain"] in domains][:limit]
 
     def search(self, selector, **params):
         query = PhysicalMemoryQuery.model_validate(
@@ -683,7 +683,8 @@ def test_resolve_practice_on_exact_authorized_body_before_paging(tmp_path):
     for i in range(25):
         db.seal([DATA], "miss-" + str(i))
 
-    def by_name(*, scope_id, body_id, practice_id):
+    def by_name(*, scope_id, body_id, practice_id, domains):
+        assert domains == ("UNKNOWN",)
         assert (scope_id, body_id) == ("team", "cam1")
         return [row for row in db.facts.values() if row["practice_id"] == practice_id]
 
@@ -741,3 +742,41 @@ def test_reference_by_practice_resolves_canonical_id_without_crossing_context(tm
     ref.pop("practice_id")
     with pytest.raises(ValueError):
         db.search({"similar_to": ref})
+
+
+def test_visual_reference_does_not_mix_unlabeled_and_fixture_frames(tmp_path):
+    db = Images(tmp_path)
+    quality = {"evidence_domain": "FIXTURE"}
+    seed = db.seal([_embedded([1, 0])], "source", quality=quality)
+    match = db.seal([_embedded([1, 0.1])], "nearest", quality=quality)
+    other = db.seal([_embedded([1, 0])], "unlabeled")
+    for key in (seed, match):
+        fact = db.facts[key]
+        fact["evidence_domain"] = "FIXTURE"
+        fact.pop("content_hash")
+        fact["content_hash"] = _canonical_sha256(fact)
+    selector = {
+        "similar_to": {
+            "recording_id": seed,
+            "event_id": "cam-0",
+            "log_time_ns": str(STAMP),
+            "max_cosine_distance": 0.2,
+        }
+    }
+    result = db.search(
+        selector, recording_id=None, recent_recordings=True, allowed_domains=["UNKNOWN", "FIXTURE"]
+    )
+    assert [h["evidence"]["evidence_id"] for h in result["hits"]] == [match]
+    result = db.search(selector, recording_id=other, allowed_domains=["UNKNOWN", "FIXTURE"])
+    assert not result["hits"]
+
+
+@pytest.mark.parametrize(
+    "quality", [{"evidence_domain": "FIXTURE"}, {"evidence_domain": "HARDWARE"}]
+)
+def test_asset_headers_cannot_change_frame_domain(tmp_path, quality):
+    db = Images(tmp_path)
+    db.seal([DATA], "unlabeled", quality=quality)
+    report = db.search({})
+    assert not report["hits"]
+    assert report["expert_status"]["visual"] == "RECORDED_DOMAIN_MISMATCH"

@@ -16,7 +16,7 @@ from operator import itemgetter
 from typing import TYPE_CHECKING, Any
 from urllib.parse import unquote, urlsplit
 
-from rosclaw.contracts.common import fact_digest, fact_json, fact_time_key
+from rosclaw.contracts.common import RECORDING_DOMAINS, fact_digest, fact_json, fact_time_key
 
 if TYPE_CHECKING:
     from rosclaw.memory.retrieval import MemoryQuery
@@ -814,7 +814,7 @@ def validate_physical_fact(table: str, row: dict[str, Any]) -> None:
     else:
         keys = ("scope_id", "practice_id", "episode_id")
         if (
-            row["evidence_domain"] != "UNKNOWN"
+            row["evidence_domain"] not in RECORDING_DOMAINS
             or not re.fullmatch("[0-9a-f]{64}", row["manifest_sha256"])
             or type(row["event_count"]) is not int
             or not 0 <= row["event_count"] < 2**63
@@ -1780,32 +1780,46 @@ class SeekDBSQLStore(StructuredStore):
             db.commit()
         return str(record["id"])
 
-    def recent_recordings(self, *, scope_id: str, body_id: str, limit: int) -> list[dict]:
+    def recent_recordings(
+        self, *, scope_id: str, body_id: str, limit: int,
+        domains: tuple[str, ...] = ("UNKNOWN",),
+    ) -> list[dict]:
         """Read one bounded page from the operator's scope, most recently sealed first."""
         if not scope_id or not body_id or not 1 <= limit <= 21:
             raise ValueError("recording discovery requires scope, body and a bounded limit")
-        where, params = self._where(
-            "practice_recording_facts",
-            {"scope_id": scope_id, "body_id": body_id, "evidence_domain": "UNKNOWN"},
+        return self._recording_rows(
+            {"scope_id": scope_id, "body_id": body_id}, domains, limit,
         )
-        with self._pool.acquire() as connection, connection.cursor() as cursor:
-            cursor.execute(
-                f"SELECT * FROM practice_recording_facts{where} ORDER BY {_FACT_TIME_KEY} DESC, id LIMIT %s",
-                [*params, limit],
-            )
-            return [_decode_fact("practice_recording_facts", row) for row in cursor.fetchall()]
 
     def find_practice_recordings(
-        self, *, scope_id: str, body_id: str, practice_id: str
+        self, *, scope_id: str, body_id: str, practice_id: str,
+        domains: tuple[str, ...] = ("UNKNOWN",),
     ) -> list[dict]:
         """Return at most two rows so a reused batch name is never resolved by recency."""
         if not scope_id or not body_id or not practice_id:
             raise ValueError("practice lookup requires scope, body and practice ID")
         filters = {
-            "scope_id": scope_id, "body_id": body_id, "evidence_domain": "UNKNOWN",
+            "scope_id": scope_id, "body_id": body_id,
             "practice_id": practice_id,
         }
-        return self._query_rows(self._pool.acquire, "practice_recording_facts", filters, None, 2)
+        return self._recording_rows(filters, domains, 2)
+
+    def _recording_rows(
+        self, filters: dict[str, str], domains: tuple[str, ...], limit: int
+    ) -> list[dict]:
+        if not domains or len(domains) > len(RECORDING_DOMAINS) or any(
+            d not in RECORDING_DOMAINS for d in domains
+        ):
+            raise ValueError("invalid recording domains")
+        where, params = self._where("practice_recording_facts", filters)
+        selected = " OR ".join("evidence_domain = BINARY %s" for _ in domains)
+        with self._pool.acquire() as connection, connection.cursor() as cursor:
+            cursor.execute(
+                f"SELECT * FROM practice_recording_facts{where} AND ({selected}) "
+                f"ORDER BY {_FACT_TIME_KEY} DESC, id LIMIT %s",
+                [*params, *domains, limit],
+            )
+            return [_decode_fact("practice_recording_facts", row) for row in cursor.fetchall()]
 
     def read_practice_recording_fact(self, *, scope_id: str, fact_id: str) -> dict | None:
         """Look up one indexed recording in the operator's trusted scope."""

@@ -12,6 +12,7 @@ from typing import Any
 
 import yaml
 
+from rosclaw.contracts.common import recording_domain
 from rosclaw.practice.schemas import SCHEMA_VERSION, PracticeEventEnvelope
 from rosclaw.practice.storage.catalog import PracticeCatalog, validate_recording_commit
 from rosclaw.practice.storage.layout import PracticeLayout
@@ -26,6 +27,7 @@ from rosclaw.storage.snapshot_files import (
     _private_stage,
     _publish,
     _publish_file,
+    _read,
     _token,
     _write,
 )
@@ -55,7 +57,7 @@ def _snapshot(layout: PracticeLayout, pid: str, *, verify_files: bool) -> bytes:
     with PracticeCatalog.recording_snapshot(layout.data_root, layout.catalog_db_path) as catalog:
         bound = catalog.sealed_recording(pid)
         if not bound or not bound["event_count"]:
-            raise ValueError("expected a nonempty sealed recording")
+            raise ValueError("expected a nonempty sealed MCAP recording")
         sid = _token(bound["session_id"], "session ID")
         eid = _token(bound["episode_id"], "episode ID")
         episode = catalog.get_episode(eid)
@@ -94,7 +96,14 @@ def _snapshot(layout: PracticeLayout, pid: str, *, verify_files: bool) -> bytes:
                 "end_time": bound["end_time"],
                 "metadata": {
                     k: metadata[k]
-                    for k in ("body_id", "policy_id", "sources", "seekdb_enabled", "flush_barrier")
+                    for k in (
+                        "body_id",
+                        "policy_id",
+                        "sources",
+                        "seekdb_enabled",
+                        "flush_barrier",
+                        "evidence_domain",
+                    )
                     if k in metadata
                 },
                 "files": files,
@@ -152,6 +161,7 @@ def _verify_events(
             or b"\n" in raw
         ):
             raise ValueError("recording event identity, time or sequence mismatch")
+        recording_domain(data["metadata"], event.quality)
         if emit:
             emit(event, raw, size)
         size += len(raw) + 1
@@ -160,7 +170,7 @@ def _verify_events(
 
     with _file_at(layout.data_root, layout.mcap_path(pid)) as mcap:
         if os.fstat(mcap.fileno()).st_size != files["events_mcap"]["size_bytes"]:
-            raise ValueError("recording size mismatch")
+            raise ValueError("practice recording digest or size mismatch")
         chunks = build_chunk_index(
             mcap,
             files["events_mcap"]["sha256"],
@@ -205,9 +215,8 @@ def _verify_metadata(root: Path, receipt: bytes, pid: str) -> tuple[dict[str, An
             ) != fingerprint:
                 raise ValueError("original JSONL does not match the receipt")
             continue
-        with _file_at(root, path) as handle:
-            raw = handle.read(_MAX_RECEIPT + 1)
-        if len(raw) > _MAX_RECEIPT or (hashlib.sha256(raw).hexdigest(), len(raw)) != fingerprint:
+        raw = _read(root, path.relative_to(root).as_posix(), limit=_MAX_RECEIPT)
+        if (hashlib.sha256(raw).hexdigest(), len(raw)) != fingerprint:
             raise ValueError(f"changed or oversized recording metadata: {kind}")
         documents[kind] = raw
     try:
@@ -228,6 +237,7 @@ def _verify_metadata(root: Path, receipt: bytes, pid: str) -> tuple[dict[str, An
     task = manifest["task"]
     status = manifest["status"]
     episode = json.loads(documents["episode_json"])
+    recording_domain(data["metadata"], manifest, episode)
     # Early v1 writers carried these references only in the session summary.
     # A newer pair must carry the whole set and agree with the pinned receipt.
     has_references = "episode_id" in manifest or "episode_id" in episode or "body_id" in episode
@@ -282,19 +292,32 @@ def _verify_metadata(root: Path, receipt: bytes, pid: str) -> tuple[dict[str, An
     return data, manifest
 
 
-def read_archive(
-    layout: PracticeLayout, pid: str, expected: str, path: Path | None
-) -> tuple[dict[str, Any], list[list[Any]]]:
-    """Only a detached sessions archive may substitute externally pinned evidence."""
-    if layout.indexes_dir.exists() or layout.indexes_dir.is_symlink():
-        raise ValueError("archive import requires a sessions-only snapshot without indexes")
-    receipt = _receipt(layout, pid, expected, path)
+def read_recording(
+    layout: PracticeLayout, pid: str, expected: str | None, path: Path | None, *, index_chunks: bool
+) -> tuple[dict[str, Any], list[list[Any]] | None]:
+    """Bind facts to the same evidence used for local recovery and archive import."""
+    if expected is None:
+        if path is not None:
+            raise ValueError("--receipt requires --recovery-sha256")
+        receipt = _snapshot(layout, pid, verify_files=False)
+    else:
+        if layout.indexes_dir.exists() or layout.indexes_dir.is_symlink():
+            raise ValueError("archive import requires a sessions-only snapshot without indexes")
+        receipt = _receipt(layout, pid, expected, path)
     try:
         data, _ = _verify_metadata(layout.data_root, receipt, pid)
-        chunks = _verify_events(layout, data)
-    except (TypeError, KeyError, OverflowError) as exc:
-        raise ValueError("invalid recovery receipt") from exc
-    return data, chunks
+        if index_chunks or expected is not None:
+            return data, _verify_events(layout, data)
+        # Whole-file staging on Core does not require the optional MCAP reader.
+        asset = data["files"]["events_mcap"]
+        if _file_fingerprint(layout.data_root, layout.mcap_path(pid)) != (
+            asset["sha256"],
+            asset["size_bytes"],
+        ):
+            raise ValueError("practice recording digest or size mismatch")
+        return data, None
+    except (TypeError, KeyError, OverflowError, RecursionError) as exc:
+        raise ValueError("invalid recording evidence") from exc
 
 
 def _rebuild(

@@ -595,7 +595,8 @@ recording](INSTALL.md). The reader verifies selected chunks within a 64 MiB
 budget. Unindexed recordings must fit entirely in that budget.
 
 The window uses MCAP log time. Matches require the recorded Body, stream, clock
-epoch, frame and revisions. Evidence retains the source's `UNKNOWN` provenance.
+epoch, frame and revisions. Use `UNKNOWN` for unlabeled recordings and
+`FIXTURE` for labeled mock recordings.
 For historical odometry, include `map_revision` in the window and pass
 `--recording-search '{"modality":"spatial","near_xyz_m":[1,2,0],"radius_m":0.5}'`.
 Matches are ordered by distance within the same map and calibration. The
@@ -722,7 +723,9 @@ and index rows. Keep older captures missing that evidence for offline review.
 A SeekDB outage never switches memory queries to the local catalog.
 [Follow sealed MCAP recordings](INSTALL.md#follow-sealed-recordings) with
 `rosclaw db practice-recordings --follow`. The harness can discover their IDs
-through `query_memory` using `recent_recordings` and the `UNKNOWN` domain.
+through `query_memory` using `recent_recordings` and the `UNKNOWN` domain
+for unlabeled captures. Use `FIXTURE` for new mock sessions and fixture
+imports. A successful mock episode cannot establish hardware success.
 If you know the capture batch name, use `practice_id` and `recording_streams={}`
 to go straight to its sensor streams. You can [sample historical RGB-D
 pixels](INSTALL.md#sample-historical-rgb-d), inspect recorded detections

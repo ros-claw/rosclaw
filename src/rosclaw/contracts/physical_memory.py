@@ -14,7 +14,7 @@ from pydantic import (
     model_validator,
 )
 
-from rosclaw.contracts.common import fact_time_key
+from rosclaw.contracts.common import RECORDING_DOMAINS, fact_time_key
 from rosclaw.contracts.perception import Fraction, RegionLabel
 from rosclaw.contracts.receipt_fault import ReceiptFault
 from rosclaw.practice.schemas import CaptureInteger
@@ -186,7 +186,7 @@ class PhysicalMemoryQuery(BaseModel):
     The summary provides IDs, public fault_code and final_state. Read the original
     receipt only for additional detail explicitly requested.
     action_id retrieves a stored fact only. Scope comes from the operator.
-    Use recent_recordings with UNKNOWN to discover recording IDs.
+    Discover recording IDs with UNKNOWN for unlabeled captures, FIXTURE for mocks.
     For a known window, omit recording_streams. Use recording_search with an exact
     recording_window on one recording_id or across recent_recordings.
     An event_id is local to one recording.
@@ -206,7 +206,7 @@ class PhysicalMemoryQuery(BaseModel):
     compare_current_body: bool = False
     recent_recordings: bool = False
     practice_id: PracticeId | None = Field(
-        default=None, description="Exact capture batch name within this body and scope. Requires UNKNOWN."
+        default=None, description="Exact capture batch name within this body and scope. Use UNKNOWN or FIXTURE."
     )
     recording_id: Digest | None = None
     recording_streams: RecordingStreams | None = Field(
@@ -225,6 +225,10 @@ class PhysicalMemoryQuery(BaseModel):
     )
     max_bytes: int = Field(default=16000, ge=1024, le=262144)
     timeout_ms: int = Field(default=1500, ge=1, le=5000)
+
+    @property
+    def recording_domains(self) -> tuple[str, ...]:
+        return tuple(d for d in RECORDING_DOMAINS if d in self.allowed_domains)
 
     @model_validator(mode="after")
     def check_selectors(self) -> PhysicalMemoryQuery:
@@ -254,11 +258,11 @@ class PhysicalMemoryQuery(BaseModel):
             raise ValueError("at least one physical selector is required")
         if self.practice_id and self.recording_id:
             raise ValueError("choose practice_id or recording_id")
-        if self.practice_id and "UNKNOWN" not in self.allowed_domains:
-            raise ValueError("practice_id requires UNKNOWN")
+        if self.practice_id and not self.recording_domains:
+            raise ValueError("practice_id requires UNKNOWN or FIXTURE")
         exact = self.recording_id or self.practice_id
-        if self.recent_recordings and (exact or "UNKNOWN" not in self.allowed_domains):
-            raise ValueError("recent recordings require UNKNOWN and exclude exact recording IDs")
+        if self.recent_recordings and (exact or not self.recording_domains):
+            raise ValueError("recent recordings require UNKNOWN or FIXTURE and exclude exact recording IDs")
         if self.recording_window is not None and not exact:
             if not self.recent_recordings or self.recording_search is None:
                 raise ValueError("a window requires a recording ID or a modality search across recent recordings")
@@ -267,9 +271,9 @@ class PhysicalMemoryQuery(BaseModel):
         if self.recording_streams is not None and (
             not exact
             or self.recording_window is not None
-            or "UNKNOWN" not in self.allowed_domains
+            or not self.recording_domains
         ):
-            raise ValueError("stream discovery requires UNKNOWN, an exact recording and no window")
+            raise ValueError("stream discovery requires UNKNOWN or FIXTURE, an exact recording and no window")
         if self.recording_search is not None:
             if self.recording_window is None:
                 raise ValueError("modality search requires an exact recording window")

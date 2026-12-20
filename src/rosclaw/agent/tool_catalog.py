@@ -41,7 +41,7 @@ READINESS_GUIDE = (
     "for a named fault. Omit episode_search.final_state unless the user explicitly filters "
     "by that state. For the newest match set top_k=1. Read hits[0].value and "
     "hits[0].evidence.evidence_id directly. Stop on ABSTAIN. Report gaps and preserve filters. "
-    'For historical streams use body_id and allowed_domains=["UNKNOWN"]. '
+    'For historical streams use body_id and allowed_domains=["UNKNOWN"]. For mocks use ["FIXTURE"]. '
     "With a known recording_window, omit recording_streams. Search across batches with "
     "recent_recordings=true, recording_window and recording_search. "
     "For spatial include near_xyz_m and radius_m in recording_search and map_revision in the window. "

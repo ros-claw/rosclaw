@@ -247,6 +247,13 @@ def _prepare_facts(
         if policy is not None:
             policy["status"] = "promoted" if promotion.get("passed") is True else "rejected"
 
+    # Preserve the idempotency digest of episodes written before domain labels.
+    if "evidence_domain" in practice:
+        from rosclaw.contracts.common import recording_domain
+
+        domain = recording_domain(practice)
+        for row in rows.values():
+            row["metadata"] = {**row.get("metadata", {}), "evidence_domain": domain}
     summary["metadata"]["fact_sha256"] = _digest([bundle.events_sha256, list(rows.items())])
     return rows
 
