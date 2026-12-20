@@ -99,6 +99,10 @@ _PRODUCT = ("rosclaw.product.cli", "dispatch_product_argv")
 _GOALFORGE = ("rosclaw.simforge.phase4_cli", "dispatch_phase4_argv")
 _SIMFORGE_RESEARCH = ("rosclaw.simforge.phase3_cli", "dispatch_phase3_argv")
 _DOMAIN_HANDLERS = {
+    **dict.fromkeys(
+        ("doctor", "firstboot", "config", "profile"),
+        (("rosclaw.firstboot.cli", "dispatch_workspace_argv"),),
+    ),
     "db": (("rosclaw.storage.cli", "dispatch_db_argv"),),
     "agent": (("rosclaw.agent.cli", "dispatch_agent_argv"),),
     "inspect": (("rosclaw.cognition.inspect_cli", "dispatch_inspect_argv"),),

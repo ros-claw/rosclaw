@@ -16,6 +16,7 @@ from .mcp import MCP_COMMAND
 from .workspace import SetupError, backup_file, install_channel
 
 logger = logging.getLogger("rosclaw.firstboot.config")
+PROFILES = ("offline", "cloud", "hybrid", "ros2", "sim")
 
 
 @dataclass
@@ -477,7 +478,7 @@ def read_setup_config(home: Path) -> dict[str, Any]:
             "Legacy SQLite settings found. Review rosclaw memory migrate --help "
             "and configure SeekDB before repeating setup.",
         )
-    if data.get("workspace", {}).get("profile", "offline") not in ("offline", "cloud", "hybrid"):
+    if data.get("workspace", {}).get("profile", "offline") not in PROFILES:
         raise SetupError(file, "Unknown workspace.profile.")
     if runtime.get("safety_level", "strict") not in ("strict", "moderate", "relaxed"):
         raise SetupError(file, "Unknown runtime.safety_level.")

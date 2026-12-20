@@ -260,6 +260,7 @@ _HELP = """rosclaw setup — 统一设置向导
 用法：
   rosclaw setup                    状态总览 + 下一步指引
   rosclaw setup status [--json]    机器可读状态
+  rosclaw setup bootstrap [--json]    初始化工作区和安装记录
   rosclaw setup body               查看/引导 Body 链接
   rosclaw setup operator           登记/启动独立授权进程
   rosclaw setup safety [POLICY]    SIM 审批策略（auto|ask-every-time）
@@ -378,6 +379,31 @@ def dispatch_setup_argv(argv: list[str]) -> int | None:
         parser = argparse.ArgumentParser(prog="rosclaw setup status")
         parser.add_argument("--json", action="store_true")
         return _cmd_status(parser.parse_args(rest))
+    if sub == "bootstrap":
+        from rosclaw.firstboot.workspace import ensure_minimal_workspace, setup_home, setup_lock
+
+        parser = argparse.ArgumentParser(prog="rosclaw setup bootstrap")
+        parser.add_argument("--backend", choices=("uv_tool", "pipx", "venv"))
+        parser.add_argument("--json", action="store_true")
+        args = parser.parse_args(rest)
+        try:
+            home = setup_home()
+            with setup_lock(home):
+                state = ensure_minimal_workspace(home, backend=args.backend)
+        except (ValueError, OSError) as exc:
+            if args.json:
+                print(json.dumps({"error": "WORKSPACE_SETUP_FAILED", "status": "FAILED"}))
+            else:
+                print(f"Cannot initialize workspace ({type(exc).__name__}). Review paths and install IDs.", file=sys.stderr)
+            return 1
+        result = {
+            "status": "READY",
+            "version": state["installer_version"],
+            "backend": state["install_backend"],
+            "channel": state["install_channel"],
+        }
+        print(json.dumps(result) if args.json else f"ROSClaw {result['version']} workspace ready")
+        return 0
     if sub == "body":
         parser = argparse.ArgumentParser(prog="rosclaw setup body")
         parser.add_argument("--json", action="store_true")

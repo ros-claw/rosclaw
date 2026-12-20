@@ -20,6 +20,10 @@ use `rosclaw status --json`. When the daemon is absent it reports
 `UNAVAILABLE` and exits with code 1. See the
 [installation guide](../INSTALL.md) for additional options.
 
+Installers can call `rosclaw setup bootstrap --json` to initialize the
+directory layout and record the installed build. It preserves completed
+setup, creates no runtime profile, and never starts the daemon.
+
 ## First Boot Wizard (`rosclaw firstboot`)
 
 ### Interactive mode (default on a TTY)
@@ -94,6 +98,13 @@ and preview defaults without writing files. First boot keeps the existing
 workspace ID, profile, robot and safety level. It merges missing settings
 and saves private copies of replaced configuration files in `backups/`.
 Use `rosclaw profile use` to change an existing profile.
+
+`rosclaw profile list` shows the supported names, including the existing
+`sim` and `ros2` selections. Switching the saved profile does not start
+a simulator or connect to ROS. `rosclaw config show` hides recognized
+credential fields and omits comments. Review custom settings before sharing
+output. Use `rosclaw config edit` to open the original file. The editor
+accepts a program and arguments, with no shell expansion.
 
 New workspaces start with the MCP sample and sandbox configuration enabled.
 Practice, memory, ROS 2 and auto evolution require an explicit selection.

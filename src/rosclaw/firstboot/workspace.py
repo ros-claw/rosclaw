@@ -260,7 +260,9 @@ def save_install_state(home: Path, state: dict) -> Path:
     return path
 
 
-def ensure_minimal_workspace(home: Path, platform: PlatformInfo | None = None) -> dict:
+def ensure_minimal_workspace(
+    home: Path, platform: PlatformInfo | None = None, *, backend: str | None = None
+) -> dict:
     """Create the minimal workspace skeleton used by the bootstrapper.
 
     This creates config/, logs/, cache/, state/, feedback and telemetry directories
@@ -290,7 +292,7 @@ def ensure_minimal_workspace(home: Path, platform: PlatformInfo | None = None) -
         "installed_at": previous.get("installed_at")
         or datetime.now(UTC).isoformat().replace("+00:00", "Z"),
         "installer_version": __version__,
-        "install_backend": previous.get("install_backend", "unknown"),
+        "install_backend": backend or previous.get("install_backend", "unknown"),
         "install_channel": install_channel(),
         "platform": {
             "os": platform.os,
