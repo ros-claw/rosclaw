@@ -16,6 +16,7 @@ All CLI commands should delegate file generation here instead of reimplementing 
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -114,7 +115,7 @@ class BodyInstanceService:
             nickname: Human-readable nickname. Defaults to ``name``.
             mode: ``single`` for legacy/active body layout, ``registry`` for
                 multi-body registry layout under ``bodies/<id>/``.
-            version: e-URDF profile version. ``latest`` resolves to ``1.0.0``.
+            version: Requested profile version. ``latest`` uses the resolved asset version.
             from_eurdf: Optional path to an external e-URDF file.
             from_zoo: If True, resolve ``robot`` as a manifest-driven zoo asset
                 ID (e.g. ``dexhands/inspire_hand/right``).
@@ -134,8 +135,8 @@ class BodyInstanceService:
                 or if the profile cannot be found.
         """
         robot = (robot or profile or "unknown").strip()
-        profile_id = robot if "/" in robot else RobotRegistry.canonical_id(robot)
-        profile_version = version if version != "latest" else "1.0.0"
+        use_zoo = from_zoo or "/" in robot
+        profile_id = robot if use_zoo else RobotRegistry.canonical_id(robot)
 
         manager = self.registry_manager
         prefix = "" if mode == "registry" else "body-"
@@ -150,10 +151,10 @@ class BodyInstanceService:
         if from_eurdf is not None:
             raise NotImplementedError("External e-URDF file loading is not yet supported.")
 
-        if from_zoo or "/" in profile_id:
+        if use_zoo:
             try:
                 normalized = EurdfZooClient(zoo_path=zoo_path).get_eurdf_profile(
-                    profile_id, version=profile_version
+                    profile_id, version=version
                 )
             except EurdfZooClientError as exc:
                 raise BodyRegistryError(str(exc)) from exc
@@ -163,8 +164,17 @@ class BodyInstanceService:
             if profile_obj is None:
                 raise BodyRegistryError(f"e-URDF profile not found: {robot}")
             normalized = EurdfProfile.from_robot_complete_profile(profile_obj)
+            # Legacy catalog uses major.minor. Keep the patch component in
+            # canonical body URIs and persist the same value in every record.
+            if re.fullmatch(r"[0-9]+\.[0-9]+", normalized.profile_version):
+                normalized.profile_version += ".0"
+            if version not in ("latest", profile_obj.version, normalized.profile_version):
+                raise BodyRegistryError(
+                    f"Profile {profile_id} has version {profile_obj.version}, requested {version!r}"
+                )
             profile_source = source
 
+        profile_version = normalized.profile_version
         now = _utc_now()
         self.workspace.mkdir(parents=True, exist_ok=True)
         with TemporaryDirectory(dir=self.workspace, prefix=".init-") as temp:
@@ -242,6 +252,8 @@ class BodyInstanceService:
         }
         if zoo_path is not None and profile_source == "zoo":
             lock["zoo_path"] = str(zoo_path)
+        if profile_source == "zoo" and "bundle_sha256" in normalized.metadata:
+            lock["bundle_sha256"] = normalized.metadata["bundle_sha256"]
         with open(resolver.eurdf_lock_path, "w", encoding="utf-8") as f:
             yaml.safe_dump(lock, f, sort_keys=False, allow_unicode=True)
 

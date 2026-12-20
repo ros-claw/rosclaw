@@ -451,6 +451,9 @@ jobs:
           cd "$RUNNER_TEMP/physics-tests"
           "$RUNNER_TEMP/physics-venv/bin/python" -I -m pytest -q -c /dev/null --asyncio-mode=auto --junitxml="$report" test_e2e.py
 
+      - name: Verify optional Zoo import and publisher inventories
+        run: bash scripts/ci/verify_optional_zoo.sh "$RUNNER_TEMP/physics-venv/bin/python" ci-evidence
+
       - name: Upload isolated-worker evidence
         if: always()
         uses: actions/upload-artifact@v7.0.1

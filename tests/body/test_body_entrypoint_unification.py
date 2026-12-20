@@ -5,8 +5,9 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
+import yaml
 
-from rosclaw.body.registry import BodyRegistryManager
+from rosclaw.body.registry import BodyRegistryError, BodyRegistryManager
 from rosclaw.body.service import BodyInstanceService
 from rosclaw.cli import main as rosclaw_main
 
@@ -14,6 +15,39 @@ from rosclaw.cli import main as rosclaw_main
 @pytest.fixture
 def tmp_workspace(tmp_path: Path) -> Path:
     return tmp_path / "rosclaw_workspace"
+
+
+@pytest.mark.parametrize(
+    ("name", "version"),
+    [
+        ("unitree-g1", "1.0.0"),
+        ("ur5e", "5.12.0"),
+        ("franka_panda", "4.0.0"),
+        ("unitree_go2", "1.1.0"),
+        ("crazyflie_2", "2.1.0"),
+    ],
+)
+def test_persist_the_version_actually_loaded(tmp_workspace, name, version):
+    from rosclaw.body.resolver import BodyResolver
+
+    service = BodyInstanceService(tmp_workspace)
+    result = service.create_or_init(name, name="pinned", mode="registry", update_registry=True)
+    resolver = BodyResolver(tmp_workspace, "pinned")
+    assert result.profile_version == version
+    assert resolver.get_current_eurdf_profile().profile_version == version
+    assert resolver.get_current_body_yaml().model_ref["profile_version"] == version
+    assert resolver.get_calibration().model_ref == f"rosclaw://eurdf/{name}@{version}"
+    assert yaml.safe_load(resolver.eurdf_lock_path.read_text())["profile_version"] == version
+    assert service.registry_manager.list_bodies()[0].profile_version == version
+
+
+def test_cannot_relabel_a_resolved_model_or_overwrite_existing_instance(tmp_workspace):
+    service = BodyInstanceService(tmp_workspace)
+    result = service.create_or_init("ur5e", name="pinned", version="5.12")
+    files = {path: path.read_bytes() for path in result.body_dir.rglob("*") if path.is_file()}
+    with pytest.raises(BodyRegistryError, match="version"):
+        service.create_or_init("ur5e", name="pinned", force=True, version="1.0.0")
+    assert {path: path.read_bytes() for path in files} == files
 
 
 def test_service_create_or_init_generates_core_files(tmp_workspace: Path):

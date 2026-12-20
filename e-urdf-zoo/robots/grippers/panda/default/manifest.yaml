@@ -65,8 +65,6 @@ runtime_policy:
   calibration_required: true
   low_speed_first_run_required: true
   fault_monitor_required: true
-checksums:
-  file: checksums.json
 tags:
   - gripper
   - panda

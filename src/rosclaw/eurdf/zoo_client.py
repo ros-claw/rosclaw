@@ -12,13 +12,17 @@ Resolution order:
 
 from __future__ import annotations
 
+import hashlib
+import re
 import shutil
 import xml.etree.ElementTree as ET
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any
 
 import yaml
+from filelock import FileLock
 
 from rosclaw.body.schema import EurdfProfile
 from rosclaw.firstboot.workspace import get_rosclaw_home
@@ -31,11 +35,13 @@ from rosclaw.runtime.eurdf_loader import (
     RobotSemanticProfile,
     RobotSimulationProfile,
 )
+from rosclaw.utils.files import atomic_write_bytes
 
 try:
     from e_urdf_zoo import AssetLoader, AssetSummary, EmbodimentAsset
     from e_urdf_zoo.schemas import (
         CapabilitiesSchema,
+        ChecksumsSchema,
         ManifestSchema,
         SafetySchema,
         SandboxSchema,
@@ -58,10 +64,203 @@ class ResolvedAssetSource:
     version: str
     path: Path
     source: str  # explicit, cache, project_root, package
+    sha256: str
+    files: dict[str, str] = field(default_factory=dict, repr=False)
 
 
 class EurdfZooClientError(Exception):
     """Raised when a zoo client operation fails."""
+
+
+_PROVENANCE = ".rosclaw_source.yaml"
+
+
+def _asset_path(root: Path, asset_id: str) -> Path:
+    if not isinstance(asset_id, str) or not re.fullmatch(
+        r"[A-Za-z0-9][A-Za-z0-9_.-]*(?:/[A-Za-z0-9][A-Za-z0-9_.-]*)*", asset_id
+    ):
+        raise EurdfZooClientError(f"Invalid asset ID {asset_id!r}")
+    path = root
+    for part in asset_id.split("/"):
+        if (path / "manifest.yaml").exists() or (path / _PROVENANCE).exists():
+            raise EurdfZooClientError("Asset directories cannot contain another bundle")
+        path /= part
+        if path.is_symlink():
+            raise EurdfZooClientError(f"Linked Zoo path: {path}")
+    return path
+
+
+def _bundle_digest(root: Path) -> tuple[str, dict[str, str]]:
+    """Hash regular files by relative name and content, excluding local provenance."""
+    digest = hashlib.sha256()
+    files = {}
+    if root.is_symlink() or not root.is_dir():
+        raise EurdfZooClientError(f"Expected a local asset directory at {root}")
+    for path in sorted(root.rglob("*")):
+        if path.is_symlink() or not (path.is_dir() or path.is_file()):
+            raise EurdfZooClientError(f"Non-regular Zoo entry: {path}")
+        if path.is_dir() or path == root / _PROVENANCE:
+            continue
+        if path.parent != root and path.name in ("manifest.yaml", _PROVENANCE):
+            raise EurdfZooClientError(f"Nested asset: {path}")
+        name = path.relative_to(root).as_posix()
+        with path.open("rb") as stream:
+            sha = hashlib.file_digest(stream, "sha256")
+        digest.update(name.encode() + b"\0" + sha.digest())
+        files[name] = sha.hexdigest()
+    return digest.hexdigest(), files
+
+
+def _bundle(asset_id: str, path: Path, version: str, source: str) -> ResolvedAssetSource:
+    digest, files = _bundle_digest(path)
+    try:
+        asset = EmbodimentAsset(asset_id, path)
+        manifest = asset.manifest
+        if manifest is None or manifest.asset.id != asset_id:
+            raise EurdfZooClientError(f"Manifest identity does not match {asset_id}")
+        if (
+            manifest.schema_version != "e_urdf.asset.v1"
+            or "schema_version" not in manifest.model_fields_set
+            or "version" not in manifest.asset.model_fields_set
+        ):
+            raise EurdfZooClientError("Expected an explicitly versioned v1 asset")
+        actual = manifest.asset.version
+        if (
+            not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._+-]*", actual)
+            or actual == "latest"
+            or version not in ("latest", actual)
+        ):
+            raise EurdfZooClientError(f"Asset {asset_id} is {actual!r}, requested {version!r}")
+        for block in (manifest.model, manifest.semantics, manifest.license, manifest.checksums):
+            for name, value in block.model_dump().items():
+                if not value or not (
+                    name.endswith(("_dir", "_file", "_urdf", "_mjcf", "_xml", "_path"))
+                    or name in {"urdf", "mjcf", "xml", "file"}
+                ):
+                    continue
+                if (
+                    not isinstance(value, str)
+                    or "\\" in value
+                    or Path(value).is_absolute()
+                    or ".." in Path(value).parts
+                ):
+                    raise EurdfZooClientError(f"Invalid bundle reference {name}")
+        if manifest.license.import_blocking:
+            raise EurdfZooClientError(f"License blocks import for {asset_id}")
+        primary = manifest.model.primary_format
+        if primary not in ("urdf", "xml", "mjcf") or not getattr(manifest.model, primary):
+            raise EurdfZooClientError(f"Missing primary model for {asset_id}")
+        if asset.sandbox is not None:
+            for engine in asset.sandbox.engines.values():
+                name = engine.model_path
+                if name and (
+                    Path(name).is_absolute()
+                    or ".." in Path(name).parts
+                    or "\\" in name
+                    or (engine.supported and not (path / name).is_file())
+                ):
+                    raise EurdfZooClientError("Invalid sandbox model reference")
+        if source == "cache":
+            info = yaml.safe_load((path / _PROVENANCE).read_text(encoding="utf-8"))
+            if not isinstance(info, dict) or (
+                info.get("asset_id"),
+                info.get("version"),
+                info.get("sha256"),
+            ) != (asset_id, actual, digest):
+                raise EurdfZooClientError(f"Cache provenance mismatch for {asset_id}")
+    except (OSError, ValueError, yaml.YAMLError) as exc:
+        raise EurdfZooClientError(f"Malformed asset or missing provenance at {path}") from exc
+    return ResolvedAssetSource(asset_id, actual, path, source, digest, files)
+
+
+def _check_inventory(resolved: ResolvedAssetSource, name: str) -> str:
+    """Match inventory keys against the enumerated tree without opening arbitrary paths."""
+    path = resolved.path / name
+    if not path.exists():
+        return "No publisher checksums. Only the local bundle digest is available."
+    index = ChecksumsSchema.model_validate_json(path.read_bytes())
+    if index.algorithm != "sha256" or index.schema_version != "e_urdf.checksums.v1":
+        raise ValueError("Unsupported checksum format")
+    expected = dict(index.files)
+    actual = dict(resolved.files)
+    del actual[name]
+    # Some Zoo exporters hash a previous copy of the inventory. The outer
+    # bundle digest still pins these bytes, including the self-reference.
+    self_reference = expected.pop(name, None)
+    if expected != actual:
+        changed = sorted(k for k in expected.keys() | actual if expected.get(k) != actual.get(k))
+        raise ValueError("Publisher checksum mismatch: " + ", ".join(changed[:12]))
+    return "Excluded checksum self-reference" if self_reference is not None else ""
+
+
+def _validate(resolved: ResolvedAssetSource) -> dict[str, Any]:
+    # Use the Zoo validator unchanged, pinned to this directory even if
+    # --source is an exported bundle with no category parents.
+    class ResolvedLoader(AssetLoader):
+        def load_asset(self, asset_id: str) -> EmbodimentAsset:
+            return EmbodimentAsset(asset_id, resolved.path)
+
+    loader = ResolvedLoader(zoo_path=resolved.path)
+    report = loader.validate_asset(resolved.asset_id).to_dict()
+    report["bundle_sha256"] = resolved.sha256
+    asset = loader.load_asset(resolved.asset_id)
+    manifest = asset.manifest
+
+    def record(name: str, status: str, message: str = "") -> None:
+        messages = []
+        if message:
+            level = "error" if status == "FAIL" else "warning"
+            messages.append({"file": name, "level": level, "message": message, "path": name})
+            report["messages"].extend(messages)
+        report["results"][name] = {"status": status, "messages": messages}
+        if status == "FAIL" or report["overall"] == "PASS":
+            report["overall"] = status
+
+    inventory = manifest.checksums.file
+    try:
+        if not inventory or inventory != Path(inventory).as_posix():
+            raise ValueError("Invalid inventory name")
+        if "checksums" in manifest.model_fields_set and inventory not in resolved.files:
+            raise ValueError("Missing declared checksum inventory")
+        warning = _check_inventory(resolved, inventory)
+        record(inventory, "PASS_WITH_WARNINGS" if warning else "PASS", warning)
+    except (ValueError, OSError, KeyError) as exc:
+        record(inventory, "FAIL", str(exc))
+    for section in ("safety", "capabilities"):
+        name = getattr(manifest.semantics, section + "_file")
+        if report["results"][section + ".yaml"]["status"] == "FAIL":
+            continue
+        try:
+            policy = getattr(asset, section)
+            if (
+                policy.schema_version != f"e_urdf.{section}.v1"
+                or "schema_version" not in policy.model_fields_set
+            ):
+                raise ValueError(f"Unsupported {section} schema")
+            if section == "capabilities":
+                ids = [c.id for c in policy.capabilities]
+                if any(not key.strip() for key in ids) or len(set(ids)) != len(ids):
+                    raise ValueError("Missing or duplicated capability ID")
+        except (OSError, ValueError, yaml.YAMLError) as exc:
+            record(name, "FAIL", str(exc))
+    for fmt in ("urdf", "xml", "mjcf"):
+        if not (name := getattr(manifest.model, fmt)):
+            continue
+        try:
+            model = ET.parse(resolved.path / name).getroot()
+            if fmt == "urdf" and (model.tag != "robot" or model.find("link") is None):
+                raise ValueError("Expected a URDF robot with at least one link")
+        except (OSError, ValueError, ET.ParseError) as exc:
+            record(name, "FAIL", str(exc))
+    return report
+
+
+def _validated(resolved: ResolvedAssetSource) -> EmbodimentAsset:
+    report = _validate(resolved)
+    if report["overall"] not in ("PASS", "PASS_WITH_WARNINGS"):
+        reason = next((m["message"] for m in report["messages"] if m["level"] == "error"), "")
+        raise EurdfZooClientError(f"Invalid bundle {resolved.asset_id}: {reason}")
+    return EmbodimentAsset(resolved.asset_id, resolved.path)
 
 
 class EurdfZooClient:
@@ -107,33 +306,16 @@ class EurdfZooClient:
         2. ``~/.rosclaw/cache/e-urdf-zoo/<asset_id>/``
         3. Default zoo path (project-root or pip package).
         """
+        cache_path = _asset_path(self.cache_dir, asset_id)
         if source_path is not None:
-            path = Path(source_path)
-            if not path.is_dir():
-                raise EurdfZooClientError(f"Explicit source path not found: {path}")
-            return ResolvedAssetSource(
-                asset_id=asset_id, version=version, path=path, source="explicit"
-            )
-
-        # Cache
-        cache_path = self._cache_path(asset_id)
-        if cache_path.is_dir() and (cache_path / "manifest.yaml").exists():
-            return ResolvedAssetSource(
-                asset_id=asset_id, version=version, path=cache_path, source="cache"
-            )
-
-        # Default loader (project-root / pip package)
-        loader = self._get_loader()
-        try:
-            asset = loader.load_asset(asset_id)
-        except FileNotFoundError as exc:
-            raise EurdfZooClientError(str(exc)) from exc
-
-        return ResolvedAssetSource(
-            asset_id=asset_id,
-            version=version,
-            path=asset.base_path,
-            source="project_root" if self.zoo_path else "package",
+            return _bundle(asset_id, Path(source_path), version, "explicit")
+        if self.cache_dir.is_symlink():
+            raise EurdfZooClientError(f"Linked cache root: {self.cache_dir}")
+        if cache_path.exists():
+            return _bundle(asset_id, cache_path, version, "cache")
+        source = "project_root" if self.zoo_path else "package"
+        return _bundle(
+            asset_id, _asset_path(self._get_loader().zoo_path, asset_id), version, source
         )
 
     def load(
@@ -144,7 +326,7 @@ class EurdfZooClient:
     ) -> EmbodimentAsset:
         """Load a manifest asset bundle."""
         resolved = self.resolve(asset_id, version=version, source_path=source_path)
-        return EmbodimentAsset(asset_id, resolved.path)
+        return _validated(resolved)
 
     def list_assets(
         self,
@@ -172,13 +354,8 @@ class EurdfZooClient:
     ) -> dict[str, Any]:
         """Validate a manifest asset bundle and return a serializable report."""
         resolved = self.resolve(asset_id, version=version, source_path=source_path)
-        loader = self._loader_for_resolved(asset_id, resolved)
-        report = loader.validate_asset(asset_id)
-        return report.to_dict()
+        return _validate(resolved)
 
-    # ------------------------------------------------------------------
-    # Pull / cache
-    # ------------------------------------------------------------------
     def pull(
         self,
         asset_id: str,
@@ -190,84 +367,61 @@ class EurdfZooClient:
         Returns the cached directory path.
         """
         resolved = self.resolve(asset_id, version=version, source_path=source_path)
-        dest = self._cache_path(asset_id)
-
-        if dest.exists():
-            shutil.rmtree(dest)
-        shutil.copytree(resolved.path, dest)
-
-        # Write a small provenance file so consumers know where it came from.
-        provenance = {
-            "asset_id": asset_id,
-            "version": version,
-            "source": resolved.source,
-            "source_path": str(resolved.path),
-        }
-        (dest / ".rosclaw_source.yaml").write_text(
-            yaml.safe_dump(provenance, sort_keys=False, allow_unicode=True),
-            encoding="utf-8",
-        )
+        if resolved.source == "cache":
+            _validated(resolved)
+            return resolved.path
+        root = self.cache_dir
+        if root.is_symlink() or root.absolute().resolve().is_relative_to(resolved.path.resolve()):
+            raise EurdfZooClientError(f"Invalid cache root: {root}")
+        root.mkdir(parents=True, exist_ok=True)
+        with TemporaryDirectory(dir=root, prefix=".pull-") as temp:
+            staged = Path(temp) / "bundle"
+            shutil.copytree(resolved.path, staged, symlinks=True)
+            checked = _bundle(asset_id, staged, resolved.version, "staging")
+            if checked.sha256 != resolved.sha256:
+                raise EurdfZooClientError(f"Asset {asset_id} changed during copy")
+            _validated(checked)
+            info = {
+                "asset_id": asset_id,
+                "version": checked.version,
+                "source": resolved.source,
+                "source_path": str(resolved.path),
+                "sha256": checked.sha256,
+            }
+            atomic_write_bytes(staged / _PROVENANCE, yaml.safe_dump(info, sort_keys=False).encode())
+            with FileLock(str(root / ".publish.lock"), timeout=10):
+                dest = _asset_path(root, asset_id)
+                if dest.exists():
+                    previous = _bundle(asset_id, dest, checked.version, "cache")
+                    if previous.sha256 != checked.sha256:
+                        raise EurdfZooClientError(f"Cached asset conflict: {asset_id}")
+                else:
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    staged.rename(dest)
         return dest
 
     def cache_list(self) -> list[dict[str, Any]]:
-        """List assets currently in the local cache."""
+        """Suppress staging, unverified copies and invalid entries."""
+        if self.cache_dir.is_symlink():
+            return []
         results: list[dict[str, Any]] = []
-        if not self.cache_dir.exists():
-            return results
-
-        def _walk(current: Path, prefix: str) -> None:
-            manifest = current / "manifest.yaml"
-            if manifest.exists():
-                name = current.name
-                version = "unknown"
-                provenance = current / ".rosclaw_source.yaml"
-                if provenance.exists():
-                    try:
-                        prov = yaml.safe_load(provenance.read_text(encoding="utf-8")) or {}
-                        version = prov.get("version", version)
-                    except Exception:
-                        pass
-                try:
-                    data = yaml.safe_load(manifest.read_text(encoding="utf-8")) or {}
-                    name = data.get("asset", {}).get("name", name)
-                except Exception:
-                    pass
+        for path in sorted(self.cache_dir.rglob(_PROVENANCE)):
+            asset_id = path.parent.relative_to(self.cache_dir).as_posix()
+            try:
+                resolved = self.resolve(asset_id)
+                asset = _validated(resolved)
                 results.append(
                     {
-                        "asset_id": prefix,
-                        "version": version,
-                        "path": str(current),
-                        "name": name,
+                        "asset_id": asset_id,
+                        "version": resolved.version,
+                        "path": str(resolved.path),
+                        "name": asset.name,
                     }
                 )
-                return
-            for child in sorted(current.iterdir()):
-                if child.is_dir():
-                    child_prefix = f"{prefix}/{child.name}" if prefix else child.name
-                    _walk(child, child_prefix)
-
-        _walk(self.cache_dir, "")
+            except (EurdfZooClientError, OSError):
+                continue
         return results
 
-    def _cache_path(self, asset_id: str) -> Path:
-        """Return the cache directory for an asset ID.
-
-        Forward slashes in asset IDs create nested directories so the cached
-        layout mirrors the source zoo layout.
-        """
-        return self.cache_dir / asset_id
-
-    def _loader_for_resolved(self, asset_id: str, resolved: ResolvedAssetSource) -> AssetLoader:
-        """Return an AssetLoader that can resolve ``asset_id`` to ``resolved.path``."""
-        if resolved.source == "cache":
-            return AssetLoader(zoo_path=self.cache_dir)
-        parts = asset_id.split("/")
-        root = resolved.path.parent if len(parts) == 1 else resolved.path.parents[len(parts) - 1]
-        return AssetLoader(zoo_path=root)
-
-    # ------------------------------------------------------------------
-    # Conversion to ROSClaw profiles
-    # ------------------------------------------------------------------
     def get_profile(
         self,
         asset_id: str,
@@ -275,18 +429,23 @@ class EurdfZooClient:
         source_path: Path | str | None = None,
     ) -> RobotCompleteProfile:
         """Convert a manifest asset to a ``RobotCompleteProfile``."""
-        asset = self.load(asset_id, version=version, source_path=source_path)
-        if asset.manifest is None:
-            raise EurdfZooClientError(f"Asset '{asset_id}' is not a manifest-driven bundle")
+        resolved = self.resolve(asset_id, version=version, source_path=source_path)
+        asset = _validated(resolved)
         manifest = asset.manifest
-        safety = asset.safety
-        capabilities = asset.capabilities
         semantic = asset.semantic
         sandbox = asset.sandbox
 
         embodiment = self._build_embodiment(asset, manifest)
-        safety_profile = self._build_safety(asset_id, safety)
-        capability_profile = self._build_capability(asset_id, capabilities)
+        embodiment.metadata["bundle_sha256"] = resolved.sha256
+        embodiment.metadata["assets"] = {
+            fmt: path for fmt in ("urdf", "xml", "mjcf") if (path := getattr(manifest.model, fmt))
+        }
+        embodiment.metadata["frames"] = {
+            key: frame
+            for key in ("root", "mounting", "tcp")
+            if (frame := getattr(manifest.robot, f"{key}_frame"))
+        }
+        safety_profile, capability_profile = self.policies(asset)
         simulation_profile = self._build_simulation(asset_id, sandbox)
         semantic_profile = self._build_semantic(asset_id, semantic)
         benchmark_profile = RobotBenchmarkProfile(robot_id=asset_id)
@@ -297,6 +456,11 @@ class EurdfZooClient:
             vendor=manifest.asset.vendor,
             version=manifest.asset.version,
             description=manifest.asset.description,
+            identity={
+                "robot_class": manifest.robot.robot_class,
+                "morphology": manifest.robot.morphology,
+                "side": manifest.robot.side,
+            },
             embodiment=embodiment,
             safety=safety_profile,
             capability=capability_profile,
@@ -304,6 +468,41 @@ class EurdfZooClient:
             semantic=semantic_profile,
             benchmark=benchmark_profile,
         )
+
+    def policies(self, asset: EmbodimentAsset) -> tuple[RobotSafetyProfile, RobotCapabilityProfile]:
+        """Use the intersection of model, safety and per-capability policies for every caller."""
+        asset_id = asset.asset_id
+        manifest = asset.manifest
+        safety = asset.safety
+        capabilities = asset.capabilities
+        if safety is None or capabilities is None:
+            raise EurdfZooClientError(f"Missing policy for {asset_id}")
+        safety_profile = self._build_safety(asset_id, safety)
+        env = safety_profile.environment
+        env["real_robot_execution_allowed"] &= manifest.runtime_policy.real_robot_execution_allowed
+        env["sandbox_required"] |= manifest.runtime_policy.sandbox_required
+        safety_profile.domain_rules = {
+            "runtime_policy": manifest.runtime_policy.model_dump(),
+            "runtime_monitors": safety.runtime_monitors.model_dump(),
+            "trajectory_policy": safety.trajectory_policy.model_dump(),
+        }
+        blocked = {a.id for a in safety.blocked_actions} | {
+            c.id for c in capabilities.forbidden_capabilities
+        }
+        capability_profile = self._build_capability(asset_id, capabilities, env, blocked)
+        safety_profile.domain_rules["capability_policies"] = {
+            c["id"]: c for c in capability_profile.capabilities
+        }
+        capability_profile.forbidden_capabilities = [
+            {
+                "id": action.id,
+                "reason": action.reason,
+                "severity": "critical",
+                "enforcement": {"real_robot_block": True},
+            }
+            for action in safety.blocked_actions
+        ]
+        return safety_profile, capability_profile
 
     def get_eurdf_profile(
         self,
@@ -313,7 +512,10 @@ class EurdfZooClient:
     ) -> EurdfProfile:
         """Convert a manifest asset directly to a normalized ``EurdfProfile``."""
         complete = self.get_profile(asset_id, version=version, source_path=source_path)
-        return EurdfProfile.from_robot_complete_profile(complete)
+        normalized = EurdfProfile.from_robot_complete_profile(complete)
+        normalized.assets = normalized.metadata["assets"]
+        normalized.frames = normalized.metadata["frames"]
+        return normalized
 
     # ------------------------------------------------------------------
     # Builders
@@ -326,15 +528,16 @@ class EurdfZooClient:
         links: list[dict[str, Any]] = []
         joints: list[dict[str, Any]] = []
 
+        if manifest.model.urdf and (not urdf_path or not urdf_path.is_file()):
+            raise EurdfZooClientError(f"Missing declared URDF for {asset.asset_id}")
         if urdf_path and urdf_path.exists():
             try:
                 tree = ET.parse(urdf_path)
                 root = tree.getroot()
                 links = [_parse_urdf_link(el) for el in root.findall("link")]
                 joints = [_parse_urdf_joint(el) for el in root.findall("joint")]
-            except Exception as exc:  # pragma: no cover - defensive
-                links = [{"name": f"parse_error:{exc}", "type": "error"}]
-                joints = []
+            except (OSError, ET.ParseError) as exc:
+                raise EurdfZooClientError(f"Invalid URDF for {asset.asset_id}") from exc
 
         dof = manifest.robot.dof
         if dof is None:
@@ -363,14 +566,8 @@ class EurdfZooClient:
             },
         )
 
-    def _build_safety(self, asset_id: str, safety: SafetySchema | None) -> RobotSafetyProfile:
+    def _build_safety(self, asset_id: str, safety: SafetySchema) -> RobotSafetyProfile:
         """Build safety profile from manifest safety.yaml."""
-        if safety is None:
-            return RobotSafetyProfile(
-                robot_id=asset_id,
-                safety_level="STRICT",
-            )
-
         policy = safety.global_policy
         limits = safety.limits
         trajectory = safety.trajectory_policy
@@ -399,7 +596,6 @@ class EurdfZooClient:
             collision_detection={
                 "require_self_collision_check": trajectory.require_self_collision_check,
             },
-            emergency_stop={"enabled": True},
             workspace_boundaries={},
             interaction={
                 "manual_enable_required_after_validation": policy.manual_enable_required_after_validation,
@@ -411,46 +607,35 @@ class EurdfZooClient:
         )
 
     def _build_capability(
-        self, asset_id: str, capabilities: CapabilitiesSchema | None
+        self,
+        asset_id: str,
+        capabilities: CapabilitiesSchema,
+        environment: dict[str, Any],
+        blocked: set[str],
     ) -> RobotCapabilityProfile:
         """Build capability profile from manifest capabilities.yaml."""
-        caps: list[dict[str, Any]] = []
-        forbidden: list[dict[str, Any]] = []
-        skill_registry: dict[str, Any] = {}
-
-        if capabilities is not None:
-            for cap in capabilities.capabilities:
-                caps.append(
-                    {
-                        "id": cap.id,
-                        "name": cap.name,
-                        "scope": cap.scope,
-                        "risk": cap.risk,
-                        "body_parts": cap.body_parts,
-                        "sandbox_required": cap.sandbox_required,
-                        "real_robot_execution_allowed": cap.real_robot_execution_allowed,
-                        "required_runtime_monitors": cap.required_runtime_monitors,
-                        "required_calibration": cap.required_calibration,
-                        "safety_notes": cap.safety_notes,
-                    }
-                )
-            forbidden = [
-                {
-                    "id": fc.id,
-                    "description": fc.description,
-                    "reason": fc.reason,
-                    "severity": fc.severity,
-                }
-                for fc in capabilities.forbidden_capabilities
-            ]
-            skill_registry["forbidden_capabilities"] = forbidden
-
+        caps = [
+            {
+                **cap.model_dump(),
+                "sandbox_required": environment["sandbox_required"] or cap.sandbox_required,
+                "real_robot_execution_allowed": environment["real_robot_execution_allowed"]
+                and cap.id not in blocked
+                and cap.real_robot_execution_allowed,
+            }
+            for cap in capabilities.capabilities
+        ]
         return RobotCapabilityProfile(
             robot_id=asset_id,
             capabilities=caps,
-            skill_registry=skill_registry,
+            skill_registry={
+                "forbidden_capabilities": [
+                    fc.model_dump() for fc in capabilities.forbidden_capabilities
+                ]
+            },
             precondition_checks={
-                "real_robot_execution_allowed": not bool(forbidden),
+                "real_robot_execution_allowed": any(
+                    c["real_robot_execution_allowed"] for c in caps
+                ),
             },
         )
 
@@ -461,13 +646,13 @@ class EurdfZooClient:
         backends: dict[str, Any] = {}
         if sandbox is not None and sandbox.engines:
             for engine, config in sandbox.engines.items():
+                if not config.supported:
+                    continue
                 backends[engine] = {
                     "supported": config.supported,
                     "model_path": config.model_path,
                     "status": config.status,
                 }
-        if not backends:
-            backends["mock"] = {"supported": True, "status": "fallback"}
         return RobotSimulationProfile(robot_id=asset_id, backends=backends)
 
     def _build_semantic(

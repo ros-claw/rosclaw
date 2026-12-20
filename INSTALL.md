@@ -36,6 +36,30 @@ rosclaw explain latest
 
 See [Release and rollback](#release-and-rollback) for authenticated bundles.
 
+### Optional e-URDF bundles
+
+The built-in Body profiles ship with Core. Importing a manifest bundle
+also requires the [Zoo package](https://github.com/ros-claw/e-urdf-zoo/tree/779b1adaf4a8d3da3e3d286b4bdffa0179ab9ad1),
+which installs MuJoCo. Use a separate environment for this workflow. With
+the preview installed, try a local sample from the ROSClaw checkout.
+
+```bash
+python -m pip install 'e-urdf-zoo @ git+https://github.com/ros-claw/e-urdf-zoo.git@779b1adaf4a8d3da3e3d286b4bdffa0179ab9ad1' 'mujoco>=3.13,<3.14'
+export ROSCLAW_HOME="$(mktemp -d)"
+asset=grippers/panda/default
+rosclaw eurdf validate "$asset" --zoo-path e-urdf-zoo/robots --json
+rosclaw eurdf pull "$asset" --zoo-path e-urdf-zoo/robots --version 1.0.0
+rosclaw body init --robot "$asset" --name panda-test
+```
+
+Review validation warnings. The small samples omit publisher checksums.
+When a checksum inventory is declared it must exist and match the payload.
+A self-reference is excluded with a warning. The local digest covers the
+entire bundle, including the inventory. It records what was imported and
+grants no hardware permissions. The cache keeps one immutable copy per ID.
+Preserve conflicting or pre-digest caches and test a reviewed replacement
+in a fresh workspace before switching.
+
 ## Install the pinned Alpha
 
 The website installer selects its own snapshot. Inspect the script and its

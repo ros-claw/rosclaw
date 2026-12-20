@@ -24,7 +24,9 @@ def add_eurdf_subparser(
         "asset_id", help="Asset identifier (e.g., dexhands/inspire_hand/right)"
     )
     pull_parser.add_argument("--version", default="latest", help="Asset version")
-    pull_parser.add_argument("--source", type=Path, default=None, help="Explicit source zoo path")
+    pull_parser.add_argument(
+        "--source", type=Path, default=None, help="Asset directory with manifest.yaml"
+    )
     pull_parser.add_argument(
         "--zoo-path", type=Path, default=None, help="e-URDF-Zoo robots directory"
     )
@@ -33,7 +35,9 @@ def add_eurdf_subparser(
     info_parser = eurdf_subparsers.add_parser("info", help="Show detailed asset information")
     info_parser.add_argument("asset_id", help="Asset identifier")
     info_parser.add_argument("--version", default="latest", help="Asset version")
-    info_parser.add_argument("--source", type=Path, default=None, help="Explicit source zoo path")
+    info_parser.add_argument(
+        "--source", type=Path, default=None, help="Asset directory with manifest.yaml"
+    )
     info_parser.add_argument(
         "--zoo-path", type=Path, default=None, help="e-URDF-Zoo robots directory"
     )
@@ -52,7 +56,7 @@ def add_eurdf_subparser(
     validate_parser.add_argument("asset_id", help="Asset identifier")
     validate_parser.add_argument("--version", default="latest", help="Asset version")
     validate_parser.add_argument(
-        "--source", type=Path, default=None, help="Explicit source zoo path"
+        "--source", type=Path, default=None, help="Asset directory with manifest.yaml"
     )
     validate_parser.add_argument(
         "--zoo-path", type=Path, default=None, help="e-URDF-Zoo robots directory"
@@ -70,11 +74,8 @@ def add_eurdf_subparser(
 
 def _client(zoo_path: Path | None = None):
     """Create a EurdfZooClient, handling missing dependency gracefully."""
-    try:
-        from rosclaw.eurdf.zoo_client import EurdfZooClient
-    except Exception as exc:
-        print(f"[ROSClaw] e-URDF-Zoo client unavailable: {exc}", file=sys.stderr)
-        sys.exit(1)
+    from rosclaw.eurdf.zoo_client import EurdfZooClient
+
     return EurdfZooClient(zoo_path=zoo_path)
 
 
@@ -109,14 +110,15 @@ def dispatch_eurdf_command(args: argparse.Namespace) -> int:
 
 def cmd_eurdf_pull(args: argparse.Namespace) -> int:
     """Pull an asset into the local cache."""
-    client = _client(zoo_path=args.zoo_path)
     try:
+        client = _client(zoo_path=args.zoo_path)
         cached_path = client.pull(args.asset_id, version=args.version, source_path=args.source)
+        revision = client.resolve(args.asset_id).version
     except Exception as exc:
         print(f"[ROSClaw] eurdf pull failed: {exc}")
         return 1
 
-    print(f"[ROSClaw] Pulled {args.asset_id}@{args.version}")
+    print(f"[ROSClaw] Pulled {args.asset_id}@{revision}")
     print(f"  cache: {cached_path}")
     print(f"\nNext:\n  rosclaw body init --robot {args.asset_id}")
     return 0
@@ -124,9 +126,10 @@ def cmd_eurdf_pull(args: argparse.Namespace) -> int:
 
 def cmd_eurdf_info(args: argparse.Namespace) -> int:
     """Show detailed information about a manifest asset."""
-    client = _client(zoo_path=args.zoo_path)
     try:
+        client = _client(zoo_path=args.zoo_path)
         asset = client.load(args.asset_id, version=args.version, source_path=args.source)
+        safety, capabilities = client.policies(asset)
     except Exception as exc:
         print(f"[ROSClaw] eurdf info failed: {exc}")
         return 1
@@ -148,16 +151,15 @@ def cmd_eurdf_info(args: argparse.Namespace) -> int:
         info["model"] = manifest.asset.model
         info["variant"] = manifest.asset.variant
         info["description"] = manifest.asset.description
-        info["real_robot_execution_allowed"] = manifest.runtime_policy.real_robot_execution_allowed
-        info["sandbox_required"] = manifest.runtime_policy.sandbox_required
-        if asset.capabilities:
-            info["capabilities"] = [
-                {"name": cap.name, "risk": cap.risk} for cap in asset.capabilities.capabilities
-            ]
-            info["forbidden_capabilities"] = [
-                {"id": fc.id, "description": fc.description}
-                for fc in asset.capabilities.forbidden_capabilities
-            ]
+        info["real_robot_execution_allowed"] = capabilities.precondition_checks[
+            "real_robot_execution_allowed"
+        ]
+        info["sandbox_required"] = safety.environment["sandbox_required"]
+        info["capabilities"] = capabilities.capabilities
+        info["forbidden_capabilities"] = [
+            *capabilities.skill_registry["forbidden_capabilities"],
+            *capabilities.forbidden_capabilities,
+        ]
 
     if args.json:
         print(json.dumps(info, indent=2, default=str))
@@ -179,8 +181,8 @@ def cmd_eurdf_info(args: argparse.Namespace) -> int:
 
 def cmd_eurdf_search(args: argparse.Namespace) -> int:
     """Search the zoo for assets matching a query."""
-    client = _client(zoo_path=args.zoo_path)
     try:
+        client = _client(zoo_path=args.zoo_path)
         results = client.search_assets(args.query)
     except Exception as exc:
         print(f"[ROSClaw] eurdf search failed: {exc}")
@@ -219,8 +221,8 @@ def cmd_eurdf_search(args: argparse.Namespace) -> int:
 
 def cmd_eurdf_validate(args: argparse.Namespace) -> int:
     """Validate a manifest asset bundle."""
-    client = _client(zoo_path=args.zoo_path)
     try:
+        client = _client(zoo_path=args.zoo_path)
         report = client.validate(args.asset_id, version=args.version, source_path=args.source)
     except Exception as exc:
         print(f"[ROSClaw] eurdf validate failed: {exc}")
@@ -245,8 +247,11 @@ def cmd_eurdf_validate(args: argparse.Namespace) -> int:
 
 def cmd_eurdf_cache_list(args: argparse.Namespace) -> int:
     """List cached assets."""
-    client = _client()
-    results = client.cache_list()
+    try:
+        results = _client().cache_list()
+    except Exception as exc:
+        print(f"[ROSClaw] eurdf cache list failed: {exc}", file=sys.stderr)
+        return 1
 
     if args.json:
         print(json.dumps(results, indent=2, default=str))

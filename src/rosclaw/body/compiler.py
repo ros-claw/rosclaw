@@ -100,6 +100,8 @@ class EffectiveBodyCompiler:
             "calibration_status": calibration.overall_status(),
             "maintenance": "maintenance.log",
         }
+        if digest := eurdf.metadata.get("bundle_sha256"):
+            source_trace["bundle_sha256"] = digest
 
         # Generation: increment from previous effective body if present.
         generation = self._next_generation(body, source_trace, previous)
@@ -208,7 +210,8 @@ class EffectiveBodyCompiler:
         # capabilities enabled; only motion/actuation capabilities are degraded
         # to simulation-only.
         real_allowed = eurdf.safety.get("environment", {}).get("real_robot_execution_allowed", True)
-        if not real_allowed:
+        policies = eurdf.safety.get("capability_policies")
+        if not real_allowed or policies is not None:
             read_only_caps = {
                 "get_state",
                 "read_state",
@@ -222,10 +225,14 @@ class EffectiveBodyCompiler:
                 "imu",
                 "lidar",
                 "microphone",
-                "speaker",
             }
             for cap in list(enabled):
                 if cap.lower() in read_only_caps:
+                    continue
+                if (
+                    real_allowed
+                    and policies.get(cap, {}).get("real_robot_execution_allowed") is True
+                ):
                     continue
                 degraded.add(cap)
                 enabled.discard(cap)
