@@ -2,6 +2,7 @@
 
 import importlib
 import json
+import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -191,10 +192,13 @@ def test_unready_capture_preserves_missing_body_and_execution_config(
         },
         "model": SimpleNamespace(to_dict=lambda: {"synthetic": True}),
     }
+    process_clock = time.monotonic
     clock = iter([0, 3])
-    monkeypatch.setattr(module.time, "monotonic", lambda: next(clock))
+    # A global patch lets unrelated worker threads consume the capture deadline.
+    monkeypatch.setattr(module, "time", SimpleNamespace(monotonic=lambda: next(clock)))
 
     def spin(condition, _seconds):
+        assert time.monotonic is process_clock
         if (tmp_path / "engineering-capture-ready.json").exists():
             (tmp_path / "host_capture_ack.json").write_text("{}")
         assert condition()

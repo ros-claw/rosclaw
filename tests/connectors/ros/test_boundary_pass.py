@@ -1,6 +1,7 @@
 """Boundary coordination cannot invent legal targets or grant predicted credit."""
 
 import copy
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -125,8 +126,10 @@ def test_sequential_boundary_audits_each_goal_and_stops_on_failure_or_budget(
         calls.append((args, kwargs)) or {"status": 6 if failure is True else 4}
     )
     if failure == "budget":
+        process_clock = time.monotonic
         stamps = iter([0, 0, 181])
-        monkeypatch.setattr(module.time, "monotonic", lambda: next(stamps))
+        monkeypatch.setattr(module, "time", SimpleNamespace(monotonic=lambda: next(stamps)))
+        assert time.monotonic is process_clock
     result = executor._boundary({"status": 4}, "root", 1000)
     assert result["status"] == ("FAILED" if failure else "SUCCEEDED")
     assert result["waypoint_count"] == 9

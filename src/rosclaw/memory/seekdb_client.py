@@ -1184,6 +1184,8 @@ class SeekDBAddress:
 
     @classmethod
     def parse(cls, url: str, *, unix_socket: str | None = None) -> "SeekDBAddress":
+        if isinstance(url, str) and url.lower().startswith(("http://", "https://")):
+            raise ValueError("The SeekDB SQL port is not an HTTP API. Use seekdb://user@host:2881/database.")
         try:
             parsed = urlsplit(url)
             port = parsed.port
