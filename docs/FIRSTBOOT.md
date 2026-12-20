@@ -24,6 +24,31 @@ Installers can call `rosclaw setup bootstrap --json` to initialize the
 directory layout and record the installed build. It preserves completed
 setup, creates no runtime profile, and never starts the daemon.
 
+### Testing a reviewed wheel
+
+For the 1.5 preview, use the checkout instructions above or supply a
+locally verified Core wheel. The repository bootstrapper defaults to
+stable packages in the 1.5 series. Until one is published, specify the
+wheel explicitly. Use a fresh absolute path for a side-by-side trial.
+
+```bash
+export ROSCLAW_HOME="$HOME/.rosclaw-preview"
+export ROSCLAW_INSTALL_BACKEND=venv
+export ROSCLAW_PIP_SPEC=/absolute/path/to/reviewed-core.whl
+ROSCLAW_DRY_RUN=1 bash scripts/get.sh
+bash scripts/get.sh
+export PATH="$ROSCLAW_HOME/bin:$PATH"
+rosclaw version --diagnostic --json
+```
+
+The private venv lives inside the selected workspace. Keep the installation
+environment and existing launcher intact when updating it. By default
+`scripts/get.sh` selects `uv_tool`, then `pipx`, then `venv`. Both tool
+managers use their own installation directories and may update an existing
+global tool. Follow the PATH instructions printed by the script.
+Set `ROSCLAW_PYTHON` for a specific interpreter or `ROSCLAW_VERSION` for
+an exact index version. An explicit wheel takes precedence.
+
 ## First Boot Wizard (`rosclaw firstboot`)
 
 ### Interactive mode (default on a TTY)

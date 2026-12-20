@@ -7,11 +7,16 @@ on:
     branches: [main, develop]
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   acceptance:
     name: First Boot Acceptance
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    env:
+      ROSCLAW_DEV_SOURCE: '1'
     steps:
       - uses: actions/checkout@v7.0.0
 
@@ -19,14 +24,21 @@ jobs:
         with:
           python-version: '3.11'
 
-      - name: Run firstboot acceptance
+      - name: Test private venv, pipx and uv installation
         run: |
-          export ROSCLAW_DEV_SOURCE=1
-          bash scripts/acceptance_firstboot.sh
+          python -m venv "$RUNNER_TEMP/installers"
+          "$RUNNER_TEMP/installers/bin/python" -m pip install 'pipx==1.21.8' 'uv==0.11.12'
+          export PATH="$RUNNER_TEMP/installers/bin:$PATH"
+          for backend in venv pipx uv_tool; do
+            export ROSCLAW_INSTALL_BACKEND="$backend"
+            export ROSCLAW_FIRSTBOOT_REPORT="$RUNNER_TEMP/firstboot/$backend"
+            bash scripts/acceptance_firstboot.sh
+          done
 
-      - name: Upload workspace artifact on failure
-        if: failure()
+      - name: Preserve build identity and diagnostic reports
+        if: always()
         uses: actions/upload-artifact@v7.0.1
         with:
-          name: rosclaw-firstboot-workspace
-          path: /tmp/rosclaw-firstboot-*/
+          name: rosclaw-firstboot-results
+          path: ${{ runner.temp }}/firstboot/
+          if-no-files-found: error
