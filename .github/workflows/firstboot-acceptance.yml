@@ -26,7 +26,21 @@ jobs:
 
       - name: Test private venv, pipx and uv installation
         run: |
-          python -m venv "$RUNNER_TEMP/installers"
+          # pipx validates every ancestor of its saved interpreter on reinstall.
+          # Some hosted images have a world-writable /opt. Leave the host alone.
+          umask 077
+          python_root="$(mktemp -d "$HOME/rosclaw-ci-python.XXXXXXXX")"
+          cp -a "$(python -I -c 'import sys; print(sys.base_prefix)')/." "$python_root/"
+          chmod -R go-w "$python_root"
+          export ROSCLAW_PYTHON="$python_root/bin/python3.11"
+          export PATH="$python_root/bin:$PATH"
+          "$ROSCLAW_PYTHON" -I -c '
+          import os, sys
+          from pathlib import Path
+          root = Path(os.environ["ROSCLAW_PYTHON"]).parents[1].resolve()
+          assert Path(sys.executable).resolve().is_relative_to(root)
+          assert Path(sys.prefix).resolve() == root'
+          "$ROSCLAW_PYTHON" -I -m venv --copies "$RUNNER_TEMP/installers"
           "$RUNNER_TEMP/installers/bin/python" -m pip install 'pipx==1.21.8' 'uv==0.11.12'
           export PATH="$RUNNER_TEMP/installers/bin:$PATH"
           for backend in venv pipx uv_tool; do
