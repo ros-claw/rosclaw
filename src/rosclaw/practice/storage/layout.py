@@ -194,7 +194,7 @@ class PracticeLayout:
             "seekdb": {
                 "enabled": seekdb_enabled,
                 "committed": None,
-                "table": "praxis_events",
+                "table": "episodes" if seekdb_enabled else None,
             },
             "status": {
                 "outcome": "running",
@@ -213,6 +213,8 @@ class PracticeLayout:
             manifest["status"]["reward"] = summary.reward
             manifest["status"]["failure_labels"] = summary.failure_labels
             manifest["seekdb"]["committed"] = summary.seekdb_committed
+            if summary.seekdb_reconciled is not None:
+                manifest["seekdb"]["reconciled"] = summary.seekdb_reconciled
             # PR-DF-04: session-close fact-pipeline observation (verify step)
             if getattr(summary, "fact_verify", None) is not None:
                 manifest["fact_verify"] = summary.fact_verify

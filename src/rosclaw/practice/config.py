@@ -77,10 +77,9 @@ class SeekDBConfig:
     """
 
     enabled: bool = False
-    url: str | None = field(default_factory=lambda: os.environ.get("ROSCLAW_SEEKDB_URL"))
-    http_adapter_url: str | None = field(
-        default_factory=lambda: os.environ.get("ROSCLAW_PRACTICE_HTTP_ADAPTER_URL")
-    )
+    # Constructing a local recorder must never opt in to exporting data.
+    url: str | None = None
+    http_adapter_url: str | None = None
     fallback_dir: str = field(
         default_factory=lambda: os.environ.get(
             "ROSCLAW_SEEKDB_FALLBACK_DIR", str(get_default_data_root() / "fallback")
@@ -198,3 +197,4 @@ class PracticeSummary:
     fact_verify: dict | None = None
     end_time_utc: str | None = None
     recovery_sha256: str | None = None
+    seekdb_reconciled: bool | None = None

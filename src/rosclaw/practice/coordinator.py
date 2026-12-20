@@ -497,10 +497,14 @@ class PracticeCoordinator(LifecycleMixin):
                     try:
                         report = self._ingest_seekdb()
                         self._summary.seekdb_committed = report.committed
+                        self._summary.seekdb_reconciled = report.success
                         if not report.success:
-                            logger.error("Practice ingest needs reconciliation: %s", report.errors)
+                            logger.error(
+                                "Practice ingest needs reconciliation for %s",
+                                self._session.practice_id,
+                            )
                     except Exception as e:
-                        logger.error("Failed to auto-ingest into SeekDB: %s", e)
+                        logger.error("SeekDB commit unconfirmed (%s)", type(e).__name__)
 
                 # Write the final manifest *after* SeekDB ingestion so the
                 # committed flag is stable, then compute artifact hashes from the

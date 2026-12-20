@@ -137,3 +137,13 @@ def test_practice_start_without_skill_records_zero_events(practice_home):
     assert summary["event_count"] == 0
     assert summary["outcome"] == "FAILED"
     assert "zero_events" in summary["failure_labels"]
+
+
+def test_camera_fixture_never_ingests_from_environment(practice_home, monkeypatch):
+    from rosclaw.practice.coordinator import PracticeCoordinator
+
+    calls = []
+    monkeypatch.setenv("ROSCLAW_SEEKDB_URL", "seekdb://user@127.0.0.1/db")
+    monkeypatch.setattr(PracticeCoordinator, "_ingest_seekdb", lambda self: calls.append(self))
+    assert cmd_practice_run(_run_args(practice_home)) == 0
+    assert not calls

@@ -569,6 +569,52 @@ def test_conflicting_first_imports_cannot_mix_frames(store, tmp_path):
     assert store.count("memory_items") == store.count("experience_graph") == 1
 
 
+def test_practice_start_exports_only_explicit_facts(store, tmp_path, monkeypatch):
+    import json
+    import subprocess
+    import sys
+
+    import yaml
+
+    from rosclaw.practice.storage.layout import PracticeLayout
+
+    monkeypatch.setenv("ROSCLAW_HOME", str(tmp_path))
+    monkeypatch.setenv("ROSCLAW_SEEKDB_URL", store._url)
+    practice = [sys.executable, "-m", "rosclaw.entrypoint", "practice"]
+    start = [
+        *practice,
+        "start",
+        "--robot",
+        "demo",
+        "--mock",
+        "--sources",
+        "runtime",
+        "--duration",
+        "220ms",
+    ]
+    subprocess.run(start, check=True, timeout=30)
+    assert not store.query("episodes")
+    result = subprocess.run([*start, "--seekdb"], capture_output=True, text=True, timeout=30)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "committed=true reconciled=true" in result.stdout
+    (episode,) = store.query("episodes")
+    assert episode["metadata"]["evidence_domain"] == "FIXTURE"
+    recording = episode["metadata"]["practice_id"]
+    manifest = PracticeLayout(tmp_path / "data/practice").manifest_path(recording)
+    saved = yaml.safe_load(manifest.read_text())
+    assert saved["seekdb"]["committed"] and saved["seekdb"]["reconciled"]
+    assert saved["seekdb"]["table"] == "episodes"
+    retry = subprocess.run(
+        [*practice, "ingest-seekdb", recording, "--json"],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert retry.returncode == 0, retry.stdout + retry.stderr
+    assert json.loads(retry.stdout)["replayed"]
+    assert store.query("episodes") == [episode]
+
+
 def test_practice_atomic_retry_and_concurrent_replay(store, tmp_path, monkeypatch):
     from concurrent.futures import ThreadPoolExecutor
 

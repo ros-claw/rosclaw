@@ -59,16 +59,12 @@ from rosclaw.integrations import GLOBAL_INTEGRATION_REGISTRY
 from rosclaw.integrations.lerobot.constants import DEFAULT_SMOKE_POLICY
 from rosclaw.mcp.cli import configure_mcp_parser
 from rosclaw.practice.config import (
-    PracticeConfig,
-    SourceConfig,
-)
-from rosclaw.practice.config import (
     get_default_data_root as get_default_practice_data_root,
 )
 from rosclaw.practice.config import (
     resolve_data_root as resolve_practice_data_root,
 )
-from rosclaw.practice.coordinator import PracticeCoordinator
+from rosclaw.practice.control import cmd_practice_init, cmd_practice_start, cmd_practice_stop
 from rosclaw.practice.storage.catalog import PracticeCatalog
 from rosclaw.practice.storage.events import iter_recording_events, recording_lines
 from rosclaw.practice.storage.fallback_sync import FallbackSync
@@ -1377,286 +1373,6 @@ def cmd_practice_record(args: argparse.Namespace) -> int:
     return 0
 
 
-def _parse_duration(value: str | None) -> float | None:
-    """Parse a human-readable duration into seconds."""
-    if value is None:
-        return None
-    value = value.strip()
-    if value.endswith("ms"):
-        seconds = float(value[:-2]) / 1000.0
-    elif value.endswith("s"):
-        seconds = float(value[:-1])
-    elif value.endswith("m"):
-        seconds = float(value[:-1]) * 60.0
-    elif value.endswith("h"):
-        seconds = float(value[:-1]) * 3600.0
-    else:
-        seconds = float(value)
-    if seconds <= 0:
-        raise ValueError(f"duration must be positive, got {value}")
-    return seconds
-
-
-def _parse_sources(value: str | None) -> SourceConfig:
-    """Parse a comma-separated source list into a SourceConfig.
-
-    An empty or whitespace-only string disables all sources.  When a list is
-    provided, only the named sources are enabled; the dataclass defaults are
-    intentionally cleared so ``--sources runtime`` means *only* runtime.
-    """
-    sources = SourceConfig()
-    # Start from all-False so callers get exactly what they asked for.
-    for name in vars(sources):
-        setattr(sources, name, False)
-
-    if not value or not value.strip():
-        return sources
-    for name in [p.strip() for p in value.split(",") if p.strip()]:
-        if name not in vars(sources):
-            raise ValueError(f"Unknown source {name!r}")
-        setattr(sources, name, True)
-    return sources
-
-
-def _resolve_practice_body_id(home: Path, robot: str) -> str:
-    """Resolve ``--robot`` to a registered body id.
-
-    The CLI accepts either a body instance id (e.g. ``d405_latest``) or a
-    robot/profile identifier (e.g. ``realsense-d405``).  When the literal
-    identifier is not a registered body, we fall back to the first workspace
-    body whose profile matches.
-    """
-    from rosclaw.body.registry import BodyRegistryError
-    from rosclaw.body.resolver import BodyResolver
-
-    robot_norm = robot.strip().lower().replace("-", "_")
-
-    # 1. Try literal body id.
-    try:
-        resolver = BodyResolver(workspace=home, body_id=robot)
-        if resolver.is_linked():
-            return robot
-    except BodyRegistryError:
-        pass
-
-    # 2. Fall back to profile id match.
-    for entry in BodyResolver.list_workspace_bodies(home):
-        entry_profile = entry.profile_id.strip().lower().replace("-", "_")
-        if entry_profile == robot_norm:
-            return entry.body_id
-
-    # 3. Return original and let downstream body checks produce a clear error.
-    return robot
-
-
-def cmd_practice_init(args: argparse.Namespace) -> int:
-    """Initialize rosclaw-practice configuration for a robot."""
-    config_root = get_rosclaw_home() / "practice"
-    robot_id = args.robot
-    config_root.mkdir(parents=True, exist_ok=True)
-    (config_root / "robots" / robot_id).mkdir(parents=True, exist_ok=True)
-
-    config_path = config_root / "config.yaml"
-    data_root = get_default_practice_data_root()
-    content = f"""# rosclaw-practice global configuration
-data_root: {data_root}
-seekdb:
-  enabled: false
-  url: ""
-  fallback_dir: {data_root / "fallback"}
-"""
-    config_path.write_text(content, encoding="utf-8")
-
-    robot_config = config_root / "robots" / robot_id / "robot.yaml"
-    robot_config.write_text(
-        f"robot_id: {robot_id}\nrobot_type: unknown\n",
-        encoding="utf-8",
-    )
-    print(f"[rosclaw-practice] Initialized for robot '{robot_id}'")
-    print(f"  config: {config_path}")
-    print(f"  robot:  {robot_config}")
-    return 0
-
-
-def cmd_practice_start(args: argparse.Namespace) -> int:
-    """Run a bounded local recording. Camera loops are offline fixtures only."""
-    import signal
-
-    seekdb_enabled = args.seekdb
-    seekdb_http_url = _practice_http_url()
-    fallback_dir = os.environ.get(
-        "ROSCLAW_SEEKDB_FALLBACK_DIR",
-        str(get_default_practice_data_root() / "fallback"),
-    )
-    skill_id = getattr(args, "skill", None)
-    provider_id = getattr(args, "provider", None)
-    capability = getattr(args, "capability", None)
-    sample_hz = getattr(args, "sample_hz", None) or 1.0
-    sample_hz = float(sample_hz)
-    if sample_hz <= 0:
-        sample_hz = 1.0
-
-    try:
-        duration_sec = _parse_duration(args.duration)
-    except ValueError as exc:
-        print(f"[rosclaw-practice] Invalid duration: {exc}", file=sys.stderr)
-        return 1
-
-    try:
-        sources = _parse_sources(args.sources)
-    except ValueError as exc:
-        print(f"[rosclaw-practice] {exc}", file=sys.stderr)
-        return 1
-    if sources.dds and not args.mock:
-        print(
-            "[rosclaw-practice] DDS requires a configured SenseRuntime via PracticeConfig "
-            "or a registered DDS adapter. Use --mock only for synthetic recordings.",
-            file=sys.stderr,
-        )
-        return 1
-
-    home = get_rosclaw_home()
-    resolved_body_id = _resolve_practice_body_id(home, args.robot)
-    if sources.camera or sources.provider or skill_id or provider_id:
-        from rosclaw.practice.camera import CAMERA_SKILL
-        from rosclaw.practice.camera_fixture import check_options
-
-        if not args.mock:
-            print(
-                "For a camera recording use practice run --action-id with the original "
-                "body and camera skill. Use --mock only for synthetic data.",
-                file=sys.stderr,
-            )
-            return 1
-        skill_id = skill_id or CAMERA_SKILL
-        try:
-            check_options(skill_id, provider_id, capability)
-        except ValueError as exc:
-            print(str(exc), file=sys.stderr)
-            return 1
-        sources.camera = sources.sandbox = sources.runtime = True
-        sources.provider = sources.provider or bool(provider_id)
-        sources.agent = False
-
-    config = PracticeConfig(
-        robot_id=resolved_body_id,
-        robot_type=args.robot_type,
-        task_id=args.task,
-        task_name=args.task,
-        skill_id=skill_id,
-        data_root=args.data_root,
-        sources=sources,
-        mock=args.mock,
-        duration_sec=duration_sec,
-        sample_hz=sample_hz,
-        publish_to_event_bus=True,
-    )
-    config.seekdb.enabled = seekdb_enabled
-    config.seekdb.http_adapter_url = seekdb_http_url if seekdb_enabled else None
-    config.seekdb.fallback_dir = fallback_dir
-    # Only treat ROSCLAW_SEEKDB_URL as a SQL DSN for post-session ingestion.
-    sql_url = os.environ.get("ROSCLAW_SEEKDB_URL")
-    if sql_url and str(sql_url).lower().startswith(("mysql://", "mysql+pymysql://", "seekdb://")):
-        config.seekdb.url = sql_url
-
-    coordinator = PracticeCoordinator(config)
-    coordinator.initialize()
-
-    recorder = None
-    bridge = None
-    if seekdb_enabled:
-        try:
-            from rosclaw.firstboot.config import load_rosclaw_yaml
-            from rosclaw.practice.episode_recorder import EpisodeRecorder
-            from rosclaw.practice.seekdb_bridge import SeekDBBridge
-            from rosclaw.storage.outbox import OutboxStore
-
-            yaml_cfg = load_rosclaw_yaml(home) or {}
-            storage_cfg = yaml_cfg.get("storage", {})
-            outbox_enabled = bool(storage_cfg.get("outbox_enabled", False))
-            outbox_path = storage_cfg.get("outbox_path") or str(home / "storage" / "outbox.sqlite")
-            outbox_max_records = int(storage_cfg.get("outbox_max_records", 100_000))
-            outbox_flush_interval_sec = float(storage_cfg.get("outbox_flush_interval_sec", 5.0))
-            outbox_batch_size = int(storage_cfg.get("outbox_batch_size", 100))
-
-            outbox: OutboxStore | None = None
-            if outbox_enabled:
-                outbox = OutboxStore(
-                    db_path=outbox_path,
-                    max_records=outbox_max_records,
-                )
-
-            bridge = SeekDBBridge(
-                seekdb_url=seekdb_http_url,
-                fallback_dir=fallback_dir,
-                outbox=outbox,
-                outbox_interval_sec=outbox_flush_interval_sec,
-                outbox_batch_size=outbox_batch_size,
-            )
-            recorder = EpisodeRecorder(
-                robot_id=resolved_body_id,
-                event_bus=coordinator.event_bus,
-                seekdb_bridge=bridge,
-            )
-            recorder.initialize()
-        except Exception as exc:
-            print(f"[rosclaw-practice] SeekDB recorder unavailable: {exc}", file=sys.stderr)
-
-    coordinator.start()
-
-    practice_id = coordinator.session.practice_id if coordinator.session else "unknown"
-    pid_file = get_rosclaw_home() / "practice" / "coordinator.pid"
-    pid_file.parent.mkdir(parents=True, exist_ok=True)
-    pid_file.write_text(f"{os.getpid()}\n{practice_id}\n", encoding="utf-8")
-
-    print(f"[rosclaw-practice] Started session {practice_id}")
-
-    stop_requested = False
-
-    def _handle_signal(signum, frame):
-        nonlocal stop_requested
-        stop_requested = True
-
-    signal.signal(signal.SIGTERM, _handle_signal)
-    signal.signal(signal.SIGINT, _handle_signal)
-
-    # Never resubmit real actions on a timer.
-    deadline = time.monotonic() + duration_sec if duration_sec else None
-    iteration = 0
-    next_run = time.monotonic()
-    try:
-        while not stop_requested and (deadline is None or time.monotonic() < deadline):
-            if skill_id and time.monotonic() >= next_run:
-                from rosclaw.practice.camera_fixture import record
-
-                iteration += 1
-                try:
-                    record(coordinator, home, iteration)
-                except Exception as exc:
-                    print(f"Camera fixture failed: {exc}", file=sys.stderr)
-                    break
-                next_run = time.monotonic() + 1.0 / sample_hz
-            time.sleep(0.05)
-    except KeyboardInterrupt:
-        pass
-    coordinator.stop()
-    if recorder is not None:
-        recorder.stop()
-    if bridge is not None:
-        bridge.close()
-    if pid_file.exists():
-        pid_file.unlink()
-
-    summary = coordinator.summary
-    if summary:
-        print(f"[rosclaw-practice] Stopped {summary.practice_id}")
-        print(f"  events:   {summary.event_count}")
-        print(f"  duration:  {summary.duration_ms:.1f} ms")
-        print(f"  outcome:   {summary.outcome}")
-        print(f"  artifacts: {summary.artifact_dir}")
-    return 0 if summary and summary.outcome == "SUCCESS" else 1
-
-
 def cmd_practice_run(args: argparse.Namespace) -> int:
     from rosclaw.practice.camera import run_capture
 
@@ -2129,42 +1845,6 @@ def _print_query_results(results: Any, command: str) -> None:
                 continue
             print(f"    {key}: {value}")
     print("=" * 60)
-
-
-def cmd_practice_stop(args: argparse.Namespace) -> int:
-    """Stop the running practice coordinator."""
-    import os
-    import signal
-
-    pid_file = get_rosclaw_home() / "practice" / "coordinator.pid"
-    if not pid_file.exists():
-        print("[rosclaw-practice] No running coordinator found.", file=sys.stderr)
-        return 1
-
-    lines = pid_file.read_text(encoding="utf-8").strip().splitlines()
-    try:
-        pid = int(lines[0])
-        running_practice_id = lines[1] if len(lines) > 1 else None
-    except (ValueError, IndexError):
-        print("[rosclaw-practice] Invalid PID file.", file=sys.stderr)
-        return 1
-
-    requested_id = getattr(args, "practice_id", None)
-    if requested_id and running_practice_id and requested_id != running_practice_id:
-        print(
-            f"[rosclaw-practice] Running session is {running_practice_id}, not {requested_id}.",
-            file=sys.stderr,
-        )
-        return 1
-
-    try:
-        os.kill(pid, signal.SIGTERM)
-        print(f"[rosclaw-practice] Sent stop signal to coordinator (PID {pid}).")
-    except ProcessLookupError:
-        print(f"[rosclaw-practice] Coordinator PID {pid} not found.", file=sys.stderr)
-        pid_file.unlink()
-        return 1
-    return 0
 
 
 def _practice_http_url() -> str:
@@ -5798,7 +5478,9 @@ def _main() -> int:
         "--json", action="store_true", help="Output summary as JSON"
     )
 
-    practice_start_parser = practice_subparsers.add_parser("start", help="Start a practice session")
+    practice_start_parser = practice_subparsers.add_parser(
+        "start", help="Start a local practice recording", allow_abbrev=False
+    )
     practice_start_parser.add_argument("--robot", required=True, help="Robot identifier")
     practice_start_parser.add_argument("--robot-type", default=None, help="Robot type")
     practice_start_parser.add_argument("--task", default=None, help="Task name / task_id")
@@ -5822,7 +5504,11 @@ def _main() -> int:
         default=1.0,
         help="Synthetic frames per second",
     )
-    practice_start_parser.add_argument("--seekdb", action="store_true", help="Enable SeekDB commit")
+    practice_start_parser.add_argument(
+        "--seekdb",
+        action="store_true",
+        help="Ingest the recording into the configured SeekDB SQL server on close",
+    )
     _add_practice_data_root_argument(practice_start_parser)
 
     from rosclaw.practice.camera import configure_run_parser
@@ -6009,7 +5695,7 @@ def _main() -> int:
     query_explain_failure_parser.add_argument("--json", action="store_true", help="Output as JSON")
 
     practice_stop_parser = practice_subparsers.add_parser(
-        "stop", help="Stop the running practice coordinator"
+        "stop", help="Request the active local recording to finish", allow_abbrev=False
     )
     practice_stop_parser.add_argument(
         "--practice-id", default=None, help="Practice session identifier"

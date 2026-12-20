@@ -202,6 +202,22 @@ MCAP and Parquet exports. A core install can still export JSONL and LeRobot
 datasets, and reports unavailable optional formats in the export result.
 
 For a synthetic practice session, use `rosclaw practice start --robot demo --sources runtime,dds --mock --duration 2s`.
+One foreground recorder owns each workspace. From a second terminal with
+the same `ROSCLAW_HOME`, run `rosclaw practice stop --practice-id ID` using
+the ID printed on startup. This requests recording finalization only.
+Check the recording process for the final result. For a robot emergency,
+use the independent physical stop and follow the device procedure.
+
+Practice recordings stay local by default, even with `ROSCLAW_SEEKDB_URL`
+set. To ingest session facts at close, add `--seekdb` to `practice start`
+and configure a SeekDB SQL server in the workspace or environment.
+SDK callers opt in with `SeekDBConfig(url=dsn)`. The CLI does not start an
+HTTP bridge. Local recording success and SQL commit are reported separately.
+If commit or catalog reconciliation is unconfirmed, the command exits
+nonzero. Check the destination and retry `rosclaw practice ingest-seekdb ID`
+with the same data root and database. This reconciles recorded facts without
+starting a new session or repeating an action.
+
 The CLI has no attached DDS collector. For sensor recording in a Python
 process, provide `PracticeConfig(..., sources=SourceConfig(dds=True, agent=False),
 sense_runtime=runtime)` with a running DDS SenseRuntime for the same robot,
