@@ -67,13 +67,34 @@ class BodyRegistryManager:
         The result is cached in memory based on the registry file's mtime so
         repeated reads in the same manager instance do not re-parse YAML.
         """
+        if any(
+            p.is_symlink() for p in (self.registry_path, self.bodies_root, self._legacy_body_dir)
+        ):
+            raise BodyRegistryError("Linked Body registry or body directory")
         if self.registry_path.exists():
             mtime = self.registry_path.stat().st_mtime_ns
             if self._cache is not None and self._cache_mtime == mtime:
                 return self._cache
-            with open(self.registry_path, encoding="utf-8") as f:
-                data = yaml.safe_load(f) or {}
-            self._cache = BodyRegistrySchema.from_dict(data)
+            try:
+                registry = BodyRegistrySchema.from_dict(
+                    yaml.safe_load(self.registry_path.read_bytes())
+                )
+                for key, entry in registry.bodies.items():
+                    self._validate_id(key)
+                    if (
+                        entry.body_id != key
+                        or key != self._normalize_id(key)
+                        or (
+                            entry.path != f"bodies/{key}"
+                            and not (entry.path == "body" and key == "default")
+                        )
+                    ):
+                        raise BodyRegistryError(f"Invalid registry binding for {key}")
+                    if (self.workspace / entry.path).is_symlink():
+                        raise BodyRegistryError(f"Linked Body directory for {key}")
+            except (AttributeError, TypeError, ValueError, OSError, yaml.YAMLError) as exc:
+                raise BodyRegistryError("Cannot read body_registry.yaml") from exc
+            self._cache = registry
             self._cache_mtime = mtime
             return self._cache
 
@@ -113,7 +134,11 @@ class BodyRegistryManager:
         registry = self.load()
         if registry.current_body_id in registry.bodies:
             return registry.current_body_id
-        return next(iter(registry.bodies), "default")
+        if registry.bodies:
+            raise BodyRegistryError(
+                "Active Body is missing from registry. Select a registered body."
+            )
+        return "default"
 
     def set_current_body_id(self, body_id: str) -> None:
         """Set the active body ID."""
@@ -121,7 +146,16 @@ class BodyRegistryManager:
         with self.publication() as registry:
             if body_id not in registry.bodies:
                 raise BodyRegistryError(f"Body not found: {body_id}")
+            self._validate_target(body_id)
             self.save(replace(registry, current_body_id=body_id))
+
+    def _validate_target(self, body_id: str) -> None:
+        from rosclaw.body.resolver import BodyResolver
+
+        resolver = BodyResolver(self.workspace, body_id)
+        if not resolver.is_linked():
+            raise BodyRegistryError(f"Missing instance record for {body_id}")
+        resolver.get_effective_body()
 
     def get_body(self, body_id: str) -> BodyRegistryEntry | None:
         """Look up a single body entry by ID."""
@@ -187,12 +221,18 @@ class BodyRegistryManager:
             active = registry.current_body_id
             if active == body_id:
                 active = next(iter(remaining), "default")
-            self.save(replace(registry, bodies=remaining, current_body_id=active))
-            if directory.exists():
-                if archive:
-                    return BodyRemoval(body_id, True, self._archive(directory, body_id))
+                if remaining:
+                    self._validate_target(active)
+            archived = self._archive(directory, body_id) if archive and directory.exists() else None
+            try:
+                self.save(replace(registry, bodies=remaining, current_body_id=active))
+            except BaseException:
+                if archived:
+                    archived.rename(directory)
+                raise
+            if not archive and directory.exists():
                 shutil.rmtree(directory)
-            return BodyRemoval(body_id, False)
+            return BodyRemoval(body_id, archived is not None, archived)
 
     def publish_instance(
         self,
@@ -252,6 +292,8 @@ class BodyRegistryManager:
             return directory
 
     def _archive(self, directory: Path, body_id: str) -> Path:
+        if self.archive_root.is_symlink():
+            raise BodyRegistryError("Linked Body archive directory")
         self.archive_root.mkdir(parents=True, exist_ok=True)
         stamp = datetime.now(UTC).strftime("%Y%m%d-%H%M%S")
         target = self.archive_root / f"{body_id}-{stamp}"

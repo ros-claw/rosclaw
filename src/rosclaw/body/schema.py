@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import uuid
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
@@ -72,9 +73,14 @@ class EurdfProfile:
         identity = getattr(profile, "identity", {}) or {}
         robot_class = identity.get("robot_class") or "generic"
 
+        version = str(profile.version)
+        if "bundle_sha256" not in (embodiment.metadata or {}) and re.fullmatch(
+            r"[0-9]+\.[0-9]+", version
+        ):
+            version += ".0"
         return cls(
             profile_id=profile.robot_id,
-            profile_version=str(profile.version),
+            profile_version=version,
             vendor=profile.vendor,
             model=profile.robot_id,
             display_name=profile.name,

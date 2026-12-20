@@ -5,7 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import logging
-import shutil
+import sys
 import tarfile
 import uuid
 from pathlib import Path
@@ -374,6 +374,14 @@ def _resolver_for(args: argparse.Namespace) -> BodyResolver:
 
 def dispatch_body_command(args: argparse.Namespace) -> int:
     """Route body subcommands."""
+    try:
+        return _dispatch_body_command(args)
+    except (BodyRegistryError, BodyNotLinkedError) as exc:
+        print(f"[ROSClaw] {exc}", file=sys.stderr)
+        return 1
+
+
+def _dispatch_body_command(args: argparse.Namespace) -> int:
     command = getattr(args, "body_command", None)
     if command == "init":
         return cmd_body_init(args)
@@ -670,14 +678,16 @@ def cmd_body_show(args: argparse.Namespace) -> int:
         print("[ROSClaw] No body linked. Run: rosclaw body init --robot <profile_id>")
         return 1
 
-    if args.agent:
-        agent_path = resolver.generated_dir / "embodiment.agent.json"
-        if agent_path.exists():
-            print(agent_path.read_text(encoding="utf-8"))
-            return 0
-
     body = resolver.get_effective_body()
     body_yaml = resolver.get_current_body_yaml()
+    if args.agent:
+        from rosclaw.body.summaries import BodySummaryGenerator
+
+        summary = BodySummaryGenerator(resolver=resolver).generate_agent_summary(
+            body, body_yaml, resolver.get_skill_compatibility(body)
+        )
+        print(json.dumps(summary, indent=2, default=str))
+        return 0
     identity = body_yaml.get_identity()
     print("=" * 60)
     print("ROSClaw Body Show")
@@ -875,18 +885,11 @@ def cmd_body_calibration(args: argparse.Namespace) -> int:
         print(f"[ROSClaw] Calibration file not found: {src}")
         return 1
 
-    shutil.copy2(src, resolver.calibration_yaml_path)
-
-    body_yaml = resolver.get_current_body_yaml()
-    body_id = body_yaml.body_instance.get("id", "unknown")
-    log = MaintenanceLog(resolver.maintenance_log_path)
-    event = log.write_calibration_event(
-        body_instance_id=body_id,
-        summary=f"Calibration updated from {src.name}",
-        before={"source": "previous"},
-        after={"source": str(src)},
-    )
-    resolver.recompile_effective_body()
+    try:
+        event = resolver.update_calibration(src)
+    except (BodyRegistryError, ValueError, OSError) as exc:
+        print(f"[ROSClaw] Calibration update failed: {exc}")
+        return 1
     print(f"Calibration updated from {src}")
     print(f"Event: {event.event_id}")
     return 0
@@ -1050,7 +1053,7 @@ def cmd_body_inspect(args: argparse.Namespace) -> int:
     print("\nHealth:")
     print(f"  online: {body_yaml.runtime_state.get('online', False)}")
     print(f"  runtime health: {body_yaml.runtime_state.get('health', 'unknown')}")
-    print(f"  calibration: {body_yaml.calibration.get('status', 'unknown')}")
+    print(f"  calibration: {resolver.get_calibration().overall_status()}")
     print("\nCapabilities:")
     print(f"  enabled: {body.capabilities.get('enabled', [])}")
     print(f"  degraded: {body.capabilities.get('degraded', [])}")

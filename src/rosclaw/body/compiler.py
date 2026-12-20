@@ -32,6 +32,7 @@ class EffectiveBodyCompiler:
         maintenance_events: list[MaintenanceEvent] | None = None,
         runtime: dict[str, Any] | None = None,
         previous: EffectiveBody | None = None,
+        calibration_checksum: str | None = None,
     ) -> EffectiveBody:
         """Compile effective body according to dependency priority."""
         calibration = calibration or CalibrationYaml()
@@ -65,10 +66,13 @@ class EffectiveBodyCompiler:
             for j_name, offset_data in calibration.joint_offsets.items():
                 if j_name in joints:
                     joints[j_name]["calibration"] = offset_data
-        if calibration.sensor_extrinsics:
-            for s_name, extrinsic in calibration.sensor_extrinsics.items():
+        for key, entries in (
+            ("extrinsics", calibration.sensor_extrinsics),
+            ("intrinsics", calibration.sensor_intrinsics),
+        ):
+            for s_name, values in entries.items():
                 if s_name in sensors:
-                    sensors[s_name]["extrinsics"] = extrinsic
+                    sensors[s_name][key] = copy.deepcopy(values)
 
         # 4. Apply safety overrides (only tighten)
         safety = apply_safety_overrides(eurdf.safety, body.safety_overrides)
@@ -102,6 +106,10 @@ class EffectiveBodyCompiler:
         }
         if digest := eurdf.metadata.get("bundle_sha256"):
             source_trace["bundle_sha256"] = digest
+        if checksum := body.model_ref.get("profile_checksum"):
+            source_trace["profile_checksum"] = checksum
+        if calibration_checksum:
+            source_trace["calibration_checksum"] = calibration_checksum
 
         # Generation: increment from previous effective body if present.
         generation = self._next_generation(body, source_trace, previous)
@@ -197,8 +205,7 @@ class EffectiveBodyCompiler:
                         enabled.discard("visual_navigation")
 
         # Calibration status can degrade precision skills and dexterous gestures
-        cal_status = body.calibration.get("status", "uncalibrated")
-        if cal_status != "validated":
+        if calibration.overall_status() not in ("valid", "validated"):
             if "precision_grasp" in enabled:
                 degraded.add("precision_grasp")
             for cap in list(enabled):
@@ -363,13 +370,12 @@ def _utc_now() -> str:
     return datetime.now(UTC).isoformat()
 
 
-def compute_checksum(path: Path) -> str:
-    """Compute SHA-256 checksum of a file."""
-    h = hashlib.sha256()
-    with open(path, "rb") as f:
-        for chunk in iter(lambda: f.read(8192), b""):
-            h.update(chunk)
-    return f"sha256:{h.hexdigest()}"
+def compute_checksum(path: Path | bytes) -> str:
+    """Allow readers to hash and decode the same snapshot."""
+    if isinstance(path, bytes):
+        return f"sha256:{hashlib.sha256(path).hexdigest()}"
+    with path.open("rb") as stream:
+        return f"sha256:{hashlib.file_digest(stream, 'sha256').hexdigest()}"
 
 
 def canonical_json(value: Any) -> str:

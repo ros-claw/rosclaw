@@ -38,12 +38,22 @@ class RosclawURI:
         self.resource_type = parts[0]
         tail = parts[1]
         qualifier = parts[2] if len(parts) > 2 else None
+        if self.resource_type == "eurdf":
+            # Manifest IDs contain '/' and the version belongs to the full ID.
+            tail = rest.partition("/")[2]
+            qualifier = None
+        if not tail or tail.count("@") > 1 or tail.endswith("@"):
+            raise ValueError(f"Invalid rosclaw URI: {self.raw}")
 
         # Split version from tail (e.g., unitree-g1@1.0.0)
         if "@" in tail:
             self.path, self.version = tail.split("@", 1)
         else:
             self.path = tail
+        if not self.path or any(
+            p in ("", ".", "..") or p != p.strip() for p in self.path.split("/")
+        ):
+            raise ValueError(f"Invalid rosclaw URI: {self.raw}")
 
         if qualifier:
             self.qualifier = qualifier
@@ -67,6 +77,21 @@ class RosclawURI:
 def eurdf_uri(profile_id: str, version: str | None = None) -> str:
     version_part = f"@{version}" if version else ""
     return f"rosclaw://eurdf/{profile_id}{version_part}"
+
+
+def profile_key(name: str) -> str:
+    """Canonicalize catalog aliases while keeping case-sensitive Zoo IDs intact."""
+    from rosclaw.runtime.eurdf_loader import RobotRegistry
+
+    return name if "/" in name else RobotRegistry.canonical_id(name)
+
+
+def matches_profile(request: RosclawURI, profile_id: str, version: str | None) -> bool:
+    return (
+        request.resource_type == "eurdf"
+        and profile_key(request.path) == profile_key(profile_id)
+        and request.version in (None, version)
+    )
 
 
 def body_current_uri(qualifier: str | None = None) -> str:

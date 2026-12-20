@@ -2,11 +2,8 @@
 
 from __future__ import annotations
 
-import hashlib
-from dataclasses import asdict
 from typing import Any
 
-from rosclaw.body.compiler import canonical_json, compute_checksum
 from rosclaw.body.renderer import EmbodimentRenderer
 from rosclaw.body.resolver import BodyResolver
 from rosclaw.body.safety import SafetyInvariantEngine
@@ -40,11 +37,11 @@ class BodyValidator:
         # 1. body.yaml loads
         body = self._load_body(checks)
 
-        # 2. e-URDF profile loads and checksum matches (best effort)
-        _ = self._load_eurdf(body, checks)
+        # 2. e-URDF profile loads and checksum matches
+        profile = self._load_eurdf(checks)
 
         # 2a. Detect stale cached profile relative to current e-URDF source.
-        self._check_eurdf_source_stale(body, checks)
+        self._check_eurdf_source_stale(profile, checks)
 
         # 3. calibration.yaml loads
         calibration = self._load_calibration(checks)
@@ -94,41 +91,9 @@ class BodyValidator:
             )
             return None
 
-    def _load_eurdf(self, body: Any, checks: list[ValidationResult]) -> Any:
+    def _load_eurdf(self, checks: list[ValidationResult]) -> EurdfProfile | None:
         try:
-            eurdf = self.resolver.get_current_eurdf_profile()
-            expected_checksum = ""
-            if body is not None:
-                expected_checksum = body.model_ref.get("profile_checksum", "")
-            if expected_checksum and self.resolver.eurdf_profile_path.exists():
-                actual = compute_checksum(self.resolver.eurdf_profile_path)
-                if actual != expected_checksum:
-                    checks.append(
-                        ValidationResult(
-                            check_id="eurdf-checksum",
-                            status="warn",
-                            message=f"e-URDF checksum mismatch: expected {expected_checksum}, got {actual}.",
-                            category="schema",
-                        )
-                    )
-                else:
-                    checks.append(
-                        ValidationResult(
-                            check_id="eurdf-checksum",
-                            status="pass",
-                            message="e-URDF checksum matches.",
-                            category="schema",
-                        )
-                    )
-            checks.append(
-                ValidationResult(
-                    check_id="eurdf-loads",
-                    status="pass",
-                    message="e-URDF profile loads successfully.",
-                    category="schema",
-                )
-            )
-            return eurdf
+            profile = self.resolver.get_current_eurdf_profile()
         except Exception as exc:
             checks.append(
                 ValidationResult(
@@ -139,41 +104,36 @@ class BodyValidator:
                 )
             )
             return None
-
-    def _eurdf_fingerprint(self, eurdf: EurdfProfile) -> str:
-        """Return a stable content fingerprint for an e-URDF profile."""
-        return f"sha256:{hashlib.sha256(canonical_json(asdict(eurdf)).encode('utf-8')).hexdigest()}"
-
-    def _check_eurdf_source_stale(self, body: Any, checks: list[ValidationResult]) -> None:
-        """Compare cached e-URDF profile against the current source profile."""
-        if body is None:
-            return
-        profile_id = body.model_ref.get("profile_id")
-        if not profile_id:
-            return
-        if not self.resolver.eurdf_profile_path.exists():
-            return
-
-        try:
-            cached = EurdfProfile.from_yaml(self.resolver.eurdf_profile_path)
-            cached_fp = self._eurdf_fingerprint(cached)
-        except Exception as exc:
-            checks.append(
-                ValidationResult(
-                    check_id="eurdf-source-stale",
-                    status="warn",
-                    message=f"Could not fingerprint cached e-URDF profile: {exc}",
-                    category="schema",
-                )
+        checks.append(
+            ValidationResult(
+                check_id="eurdf-loads",
+                status="pass",
+                message="Pinned e-URDF profile loads successfully.",
+                category="schema",
             )
-            return
+        )
+        checks.append(
+            ValidationResult(
+                check_id="eurdf-checksum",
+                status="pass",
+                message="e-URDF checksum matches.",
+                category="checksum",
+            )
+        )
+        return profile
 
+    def _check_eurdf_source_stale(
+        self, cached: EurdfProfile | None, checks: list[ValidationResult]
+    ) -> None:
+        """Catalog drift is advisory and never changes an installed binding."""
+        if cached is None or cached.metadata.get("bundle_sha256"):
+            return
+        profile_id = cached.profile_id
         try:
             source_profile = RobotRegistry().get(profile_id)
             if source_profile is None:
                 return
             source_eurdf = EurdfProfile.from_robot_complete_profile(source_profile)
-            source_fp = self._eurdf_fingerprint(source_eurdf)
         except Exception as exc:
             checks.append(
                 ValidationResult(
@@ -185,7 +145,7 @@ class BodyValidator:
             )
             return
 
-        if cached_fp != source_fp:
+        if cached != source_eurdf:
             checks.append(
                 ValidationResult(
                     check_id="eurdf-source-stale",
@@ -193,7 +153,7 @@ class BodyValidator:
                     message=(
                         f"Cached e-URDF profile is stale: source profile '{profile_id}' "
                         "has changed since the body was initialized. "
-                        "Run 'rosclaw body render' or 'rosclaw body init --force' to refresh."
+                        "Review changes in a separate workspace before rebinding."
                     ),
                     category="schema",
                 )

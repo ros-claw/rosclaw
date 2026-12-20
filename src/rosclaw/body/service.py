@@ -16,7 +16,6 @@ All CLI commands should delegate file generation here instead of reimplementing 
 
 from __future__ import annotations
 
-import re
 from dataclasses import dataclass, replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -164,10 +163,6 @@ class BodyInstanceService:
             if profile_obj is None:
                 raise BodyRegistryError(f"e-URDF profile not found: {robot}")
             normalized = EurdfProfile.from_robot_complete_profile(profile_obj)
-            # Legacy catalog uses major.minor. Keep the patch component in
-            # canonical body URIs and persist the same value in every record.
-            if re.fullmatch(r"[0-9]+\.[0-9]+", normalized.profile_version):
-                normalized.profile_version += ".0"
             if version not in ("latest", profile_obj.version, normalized.profile_version):
                 raise BodyRegistryError(
                     f"Profile {profile_id} has version {profile_obj.version}, requested {version!r}"
@@ -294,11 +289,7 @@ class BodyInstanceService:
             safety_overrides={},
             agent_policy={
                 "physical_execution_requires_sandbox": True,
-                "direct_real_robot_execution_allowed": bool(
-                    normalized.safety.get("environment", {}).get(
-                        "real_robot_execution_allowed", False
-                    )
-                ),
+                "direct_real_robot_execution_allowed": False,
                 "human_approval_required_for_high_risk": True,
             },
             metadata=normalized.metadata or {},

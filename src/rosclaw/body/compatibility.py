@@ -9,6 +9,7 @@ from pathlib import Path
 
 import yaml
 
+from rosclaw.body.references import RosclawURI, eurdf_uri, matches_profile
 from rosclaw.body.safety import finite_number
 from rosclaw.body.schema import (
     EffectiveBody,
@@ -43,8 +44,20 @@ class SkillCompatibilityChecker:
         # e-URDF profile compatibility
         eurdf_req = requires.get("eurdf")
         if eurdf_req:
-            profile_id = eurdf_req.get("compatible_profiles", [])
-            if profile_id and body.eurdf_uri.split("/")[-1].split("@")[0] not in profile_id:
+            profiles = (
+                eurdf_req.get("compatible_profiles", []) if isinstance(eurdf_req, dict) else None
+            )
+            if not isinstance(profiles, list) or not all(isinstance(p, str) for p in profiles):
+                return self._blocked(skill, body, "Invalid compatible_profiles list")
+            try:
+                actual = RosclawURI(body.eurdf_uri)
+                candidates = [RosclawURI(eurdf_uri(name)) for name in profiles]
+            except ValueError:
+                return self._blocked(skill, body, "Invalid e-URDF reference")
+            if actual.resource_type != "eurdf" or (
+                candidates
+                and not any(matches_profile(p, actual.path, actual.version) for p in candidates)
+            ):
                 return self._blocked(skill, body, "e-URDF profile not supported")
 
         # Capabilities

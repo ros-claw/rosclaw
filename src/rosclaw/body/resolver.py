@@ -10,12 +10,13 @@ from typing import Any
 
 import yaml
 
+from rosclaw.body.calibration import decode_calibration
 from rosclaw.body.compatibility import SkillCompatibilityChecker, SkillCompatibilityStore
-from rosclaw.body.compiler import EffectiveBodyCompiler
+from rosclaw.body.compiler import EffectiveBodyCompiler, compute_checksum
 from rosclaw.body.diff import BodyDiffer
 from rosclaw.body.notes import MaintenanceLog
 from rosclaw.body.patch_validator import apply_nested_update, capability_patch
-from rosclaw.body.references import RosclawURI
+from rosclaw.body.references import RosclawURI, eurdf_uri, matches_profile, profile_key
 from rosclaw.body.registry import BodyRegistryError, BodyRegistryManager
 from rosclaw.body.renderer import EmbodimentRenderer
 from rosclaw.body.safety import apply_safety_overrides
@@ -29,7 +30,6 @@ from rosclaw.body.schema import (
     SkillManifest,
     _utc_now,
 )
-from rosclaw.eurdf.registry import RobotRegistry
 from rosclaw.firstboot.workspace import get_rosclaw_home
 from rosclaw.utils.files import atomic_write_bytes
 
@@ -46,6 +46,7 @@ class BodyResolver:
     ):
         self.workspace = workspace or get_rosclaw_home()
         self.registry_manager = BodyRegistryManager(self.workspace)
+        self._staging = _staging_dir is not None
         if _staging_dir is None:
             self.body_id, self.body_dir, self.is_legacy_single_body = self._resolve_body(body_id)
         else:
@@ -71,7 +72,7 @@ class BodyResolver:
             entry = registry.bodies.get(normalized)
             if entry is None:
                 # Fallback: legacy single-body workspace whose body.yaml id matches.
-                if has_legacy:
+                if has_legacy and not has_registry:
                     body_yaml_path = self.workspace / "body" / "body.yaml"
                     try:
                         body_data = yaml.safe_load(body_yaml_path.read_text(encoding="utf-8"))
@@ -160,89 +161,264 @@ class BodyResolver:
         """Resolve a rosclaw:// URI to a loaded object."""
         parsed = RosclawURI(uri)
         if parsed.resource_type == "body":
-            if parsed.path == "current":
-                if parsed.qualifier == "effective":
-                    return self.get_effective_body()
-                if parsed.qualifier == "calibration":
-                    return self.get_calibration()
-                if parsed.qualifier == "maintenance":
-                    return self.get_maintenance_events()
-                if parsed.qualifier == "capabilities":
-                    return self.get_effective_body().capabilities
-                return self.get_current_body_yaml()
-            # Named body instance: in P0 only current is supported
-            return self.get_current_body_yaml()
+            if parsed.version is not None:
+                raise ValueError("Body instance URIs are unversioned")
+            target = self
+            if parsed.path not in ("current", self.body_id):
+                try:
+                    target = BodyResolver(self.workspace, parsed.path)
+                except BodyRegistryError as exc:
+                    raise ValueError(str(exc)) from exc
+            if parsed.qualifier == "effective":
+                return target.get_effective_body()
+            if parsed.qualifier == "calibration":
+                return target.get_calibration()
+            if parsed.qualifier == "maintenance":
+                return target.get_maintenance_events()
+            if parsed.qualifier == "capabilities":
+                return target.get_effective_body().capabilities
+            if parsed.qualifier:
+                raise ValueError(f"Unsupported body URI qualifier: {parsed.qualifier}")
+            return target.get_current_body_yaml()
         if parsed.resource_type == "eurdf":
-            return self.get_current_eurdf_profile()
+            model = self.get_current_eurdf_profile()
+            if not matches_profile(parsed, model.profile_id, model.profile_version):
+                raise ValueError("Requested e-URDF does not match the bound model")
+            return model
         raise ValueError(f"Unsupported rosclaw URI resource type: {parsed.resource_type}")
 
     def get_current_body_yaml(self) -> BodyYaml:
+        if (
+            self.body_yaml_path.is_symlink()
+            or self.body_dir.is_symlink()
+            or self.body_dir.parent.is_symlink()
+        ):
+            raise BodyRegistryError("Linked Body paths are not supported")
         if not self.body_yaml_path.exists():
             raise BodyNotLinkedError("No body linked. Run: rosclaw body link-eurdf <profile_id>")
-        with open(self.body_yaml_path, encoding="utf-8") as f:
-            data = yaml.safe_load(f) or {}
-        return BodyYaml.from_dict(data)
+        try:
+            data = yaml.safe_load(self.body_yaml_path.read_bytes())
+            if not isinstance(data, dict) or not isinstance(data.get("body_instance"), dict):
+                raise BodyRegistryError("Missing Body identity in body.yaml")
+            return BodyYaml.from_dict(data)
+        except (OSError, ValueError, TypeError, yaml.YAMLError) as exc:
+            raise BodyRegistryError("Cannot read body.yaml") from exc
 
     def get_current_eurdf_profile(self) -> EurdfProfile:
-        if self.eurdf_profile_path.exists():
-            return EurdfProfile.from_yaml(self.eurdf_profile_path)
-        # Fallback: derive from RobotRegistry if lock exists
-        if self.eurdf_lock_path.exists():
-            with open(self.eurdf_lock_path, encoding="utf-8") as f:
-                lock = yaml.safe_load(f) or {}
-            profile_id = lock.get("profile_id")
-            if profile_id:
-                profile = RobotRegistry().get(profile_id)
-                if profile:
-                    return EurdfProfile.from_robot_complete_profile(profile)
-        raise BodyNotLinkedError("No e-URDF profile linked.")
+        return self._bound_profile(self.get_current_body_yaml())
+
+    def _bound_profile(self, body: BodyYaml) -> EurdfProfile:
+        """Match the local snapshot to both pins. Never replace it from a live catalog."""
+        model, lock_path = self.eurdf_profile_path, self.eurdf_lock_path
+        if model.parent.is_symlink() or any(
+            p.is_symlink() or not p.is_file() for p in (model, lock_path)
+        ):
+            raise BodyRegistryError("Missing or linked e-URDF snapshot or lock in refs/")
+        try:
+            ref = body.model_ref
+            lock = yaml.safe_load(lock_path.read_bytes())
+            raw = model.read_bytes()
+            checksum = compute_checksum(raw)
+            if (
+                lock["checksum"] != checksum
+                or ref.get("profile_checksum", ref.get("checksum")) != checksum
+            ):
+                raise BodyRegistryError("e-URDF checksum mismatch between snapshot, lock and Body")
+            profile = EurdfProfile.from_dict(yaml.safe_load(raw))
+            profile_id = ref.get("profile_id", body.body_instance["robot_model"])
+            version = profile.profile_version
+            uri = eurdf_uri(profile_id, version)
+            if (
+                lock["schema_version"] != "rosclaw.eurdf_lock.v1"
+                or profile.schema_version != "eurdf.profile.v1"
+                or not version
+                or not profile_id
+                or profile_key(profile.profile_id) != profile_key(profile_id)
+                or lock["profile_id"] != profile_key(profile_id)
+                or lock["profile_version"] != version
+                or lock["uri"] != uri
+                or ref["eurdf_uri"] != uri
+                or body.body_instance["robot_model"] != profile_id
+                or lock.get("bundle_sha256") != profile.metadata.get("bundle_sha256")
+            ):
+                raise BodyRegistryError("e-URDF model, bundle or version mismatch")
+            if lock.get("source") in (
+                "observed_navigation_SIM_fixture",
+                "pinned_vendor_simulation",
+            ):
+                if (
+                    ref != {"checksum": checksum, "eurdf_uri": uri}
+                    or body.metadata.get("evidence_domain") != "SIMULATION"
+                    or profile.safety.get("environment", {}).get("real_robot_execution_allowed")
+                    is not False
+                    or body.agent_policy.get("direct_real_robot_execution_allowed") is not False
+                ):
+                    raise BodyRegistryError("Invalid simulation model reference")
+            elif (
+                ref["profile_id"] != profile_id
+                or ref["profile_version"] != version
+                or ref["lock_file"] != "refs/eurdf.lock"
+                or ref["profile_checksum"] != checksum
+                or (lock.get("source") == "zoo") != bool(profile.metadata.get("bundle_sha256"))
+            ):
+                raise BodyRegistryError("Invalid pinned e-URDF reference")
+            if not self._staging and self.registry_manager.registry_path.exists():
+                entry = self.registry_manager.get_body(self.body_id)
+                if (
+                    entry is None
+                    or entry.profile_id != profile_id
+                    or (
+                        entry.path != "body"
+                        and (
+                            entry.body_id != body.body_instance["id"]
+                            or entry.profile_version != version
+                            or entry.path != f"bodies/{self.body_id}"
+                        )
+                    )
+                ):
+                    raise BodyRegistryError("Body registry disagrees with pinned instance")
+            return profile
+        except (AttributeError, KeyError, TypeError, ValueError, OSError, yaml.YAMLError) as exc:
+            raise BodyRegistryError("Cannot read pinned e-URDF reference") from exc
 
     def get_calibration(self) -> CalibrationYaml:
-        if not self.calibration_yaml_path.exists():
-            return CalibrationYaml()
-        with open(self.calibration_yaml_path, encoding="utf-8") as f:
-            data = yaml.safe_load(f) or {}
-        return CalibrationYaml.from_dict(data)
+        body = self.get_current_body_yaml()
+        return self._read_calibration(body, self._bound_profile(body))[0]
+
+    def _read_calibration(
+        self, body: BodyYaml, profile: EurdfProfile
+    ) -> tuple[CalibrationYaml, str | None]:
+        path = self.calibration_yaml_path
+        if path.is_symlink() or not path.is_file():
+            raise BodyRegistryError("Missing or linked calibration file")
+        raw = path.read_bytes()
+        if "profile_checksum" not in body.model_ref:
+            # The closed simulation fixture has an empty calibration contract.
+            empty = CalibrationYaml()
+            if yaml.safe_load(raw) != empty.to_dict():
+                raise BodyRegistryError("Unexpected simulation calibration")
+            return empty, None
+        calibration, _ = decode_calibration(raw, body, profile)
+        return calibration, compute_checksum(raw)
+
+    def update_calibration(self, source: Path) -> MaintenanceEvent:
+        """Validate and compile the candidate before publishing the file and its journal entry."""
+        with self.registry_manager.publication():
+            body = self.get_current_body_yaml()
+            model = self._bound_profile(body)
+            if not body.model_ref.get("profile_checksum"):
+                raise BodyRegistryError("Cannot edit the calibration of a simulation fixture")
+            target, snapshot = self.calibration_yaml_path, self.effective_body_path
+            if any(p.is_symlink() for p in (target, snapshot, self.maintenance_log_path)):
+                raise BodyRegistryError("Linked calibration, snapshot or maintenance log")
+            candidate, raw = decode_calibration(source.read_bytes(), body, model, importing=True)
+            digest = compute_checksum(raw)
+            effective = self._compile_effective_body(body, calibration=(candidate, digest))
+            before = target.read_bytes() if target.is_file() else None
+            cached = snapshot.read_bytes() if snapshot.is_file() else None
+            atomic_write_bytes(target, raw)
+            try:
+                self._save_effective_body(effective)
+                return MaintenanceLog(self.maintenance_log_path).write_calibration_event(
+                    body_instance_id=effective.body_instance_id,
+                    summary=f"Calibration updated from {source.name}",
+                    before={"checksum": compute_checksum(before) if before is not None else None},
+                    after={
+                        "checksum": digest,
+                        "source": str(source),
+                        "body_hash": effective.effective_body_hash,
+                    },
+                )
+            except BaseException:
+                for path, old in ((target, before), (snapshot, cached)):
+                    if old is not None:
+                        atomic_write_bytes(path, old)
+                    else:
+                        path.unlink(missing_ok=True)
+                raise
 
     def get_maintenance_events(self) -> list[MaintenanceEvent]:
         return MaintenanceLog(self.maintenance_log_path).read_events()
 
     def get_effective_body(self, recompile_if_stale: bool = True) -> EffectiveBody:
         if not recompile_if_stale and self.effective_body_path.exists():
-            with open(self.effective_body_path, encoding="utf-8") as f:
-                data = json.load(f)
-            return EffectiveBody.from_dict(data)
+            if (
+                self.effective_body_path.is_symlink()
+                or self.effective_body_path.parent.is_symlink()
+            ):
+                raise BodyRegistryError("Linked compiled Body snapshot")
+            body = self.get_current_body_yaml()
+            try:
+                cached = EffectiveBody.from_dict(json.loads(self.effective_body_path.read_bytes()))
+            except (OSError, AttributeError, TypeError, ValueError) as exc:
+                raise BodyRegistryError("Unreadable compiled Body snapshot") from exc
+            if (
+                cached.body_instance_id != body.body_instance.get("id")
+                or cached.compute_hash() != cached.effective_body_hash
+            ):
+                if not body.model_ref:
+                    raise ValueError("compiled Body hash mismatch")
+                raise BodyRegistryError("compiled Body hash mismatch")
+            # Standalone compiled fixtures carry no model reference. Pinned
+            # workspaces must also match the currently installed inputs.
+            pinned = (
+                body.model_ref
+                or "profile_checksum" in cached.source_trace
+                or self.eurdf_lock_path.exists()
+                or self.eurdf_profile_path.exists()
+            )
+            if (
+                pinned
+                and self._compile_effective_body(body).effective_body_hash
+                != cached.effective_body_hash
+            ):
+                raise BodyRegistryError("Stale compiled Body snapshot. Run rosclaw body render.")
+            return cached
         return self._compile_effective_body()
 
-    def _compile_effective_body(self, body: BodyYaml | None = None) -> EffectiveBody:
+    def _compile_effective_body(
+        self,
+        body: BodyYaml | None = None,
+        *,
+        calibration: tuple[CalibrationYaml, str | None] | None = None,
+    ) -> EffectiveBody:
         """Evaluate the current inputs without modifying the installed body."""
         body = body or self.get_current_body_yaml()
-        eurdf = self.get_current_eurdf_profile()
-        calibration = self.get_calibration()
+        eurdf = self._bound_profile(body)
+        cal, checksum = calibration or self._read_calibration(body, eurdf)
         maintenance = self.get_maintenance_events()
         previous = None
-        if self.effective_body_path.exists():
+        if self.effective_body_path.is_symlink():
+            raise BodyRegistryError("Linked compiled Body snapshot")
+        if self.effective_body_path.is_file():
             try:
                 with open(self.effective_body_path, encoding="utf-8") as f:
                     previous = EffectiveBody.from_dict(json.load(f))
-            except Exception:
+            except (OSError, AttributeError, TypeError, ValueError):
                 previous = None
-        return self.compiler.compile(eurdf, body, calibration, maintenance, previous=previous)
+        return self.compiler.compile(
+            eurdf, body, cal, maintenance, previous=previous, calibration_checksum=checksum
+        )
 
     def recompile_effective_body(self) -> EffectiveBody:
         """Explicit refresh persists the derived model for later offline reads."""
         effective = self._compile_effective_body()
+        self._save_effective_body(effective)
+        return effective
+
+    def _save_effective_body(self, effective: EffectiveBody) -> None:
         atomic_write_bytes(
             self.effective_body_path,
             json.dumps(effective.to_dict(), indent=2, default=str).encode(),
         )
-        return effective
 
     def get_effective_body_hash(self) -> str:
         return self.get_effective_body().effective_body_hash
 
-    def get_skill_compatibility(self) -> SkillCompatibilityReport:
-        effective = self.get_effective_body()
+    def get_skill_compatibility(
+        self, effective: EffectiveBody | None = None
+    ) -> SkillCompatibilityReport:
+        effective = effective or self.get_effective_body()
         report = SkillCompatibilityStore(self.skill_compatibility_path).load()
         if (
             report.body_instance_id != effective.body_instance_id

@@ -2238,11 +2238,10 @@ def cmd_practice_start(args: argparse.Namespace) -> int:
             # Fall back to the registered body's profile id.
             try:
                 from rosclaw.body.resolver import BodyResolver
-                from rosclaw.body.schema import EurdfProfile
 
                 resolver = BodyResolver(workspace=home, body_id=resolved_body_id)
-                if resolver.is_linked() and resolver.eurdf_profile_path.exists():
-                    profile = EurdfProfile.from_yaml(resolver.eurdf_profile_path)
+                if resolver.is_linked():
+                    profile = resolver.get_current_eurdf_profile()
                     profile_norm = profile.profile_id.strip().lower()
                     skill_id = _DEFAULT_CAMERA_SKILL_BY_ROBOT.get(profile_norm)
             except Exception:
@@ -2508,9 +2507,7 @@ def _run_practice_skill_iteration(
         return 1
 
     try:
-        from rosclaw.body.schema import EurdfProfile
-
-        eurdf_profile = EurdfProfile.from_yaml(resolver.eurdf_profile_path)
+        eurdf_profile = resolver.get_current_eurdf_profile()
         profile_id = eurdf_profile.profile_id
     except Exception as exc:
         print(f"[rosclaw-practice] Failed to resolve body profile: {exc}", file=sys.stderr)

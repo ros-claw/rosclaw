@@ -98,6 +98,29 @@ grants no hardware permission and cannot reconfigure a running controller.
 - `SkillExecutor` enforces fail-closed compatibility checks: `unknown` status or
   resolver errors block execution.
 
+## Validating a pinned instance
+
+Run `rosclaw body validate --json` before selecting an existing instance.
+The normalized model, lock, instance and registry must agree. A missing
+snapshot, checksum mismatch or inconsistent revision blocks resolution.
+The installed catalog is used for an advisory drift check. Read-only
+commands leave files untouched. Use `rosclaw body render` to regenerate
+derived files only after verifying the source files.
+
+Every new calibration must identify the target `body_instance_id`. Include
+the complete versioned `model_ref` URI when exporting between workspaces.
+The update command fills this field from the pinned model if omitted,
+validates the data and records the old and new checksums in the maintenance
+log. Refresh generated documentation after a successful update.
+
+Earlier preview hashes may differ because the effective model now records
+the model and calibration checksums. Preserve a copy of the workspace and
+test upgrades separately. Recover missing files from a verified backup.
+An incompatible model or calibration requires a reviewed new instance.
+For a Robot Pack, verify its device identity and snapshot binding again
+before requesting motion. Never edit a hash or reuse an old permit to
+carry approval across a change.
+
 ## Files in the workspace
 
 ```
