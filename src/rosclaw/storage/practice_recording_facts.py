@@ -13,6 +13,7 @@ from contextlib import ExitStack
 from pathlib import Path
 from typing import Any
 
+from rosclaw.contracts.common import fact_digest
 from rosclaw.storage.fact_delivery import (
     bind_sql_destination,
     destination_binding,
@@ -119,7 +120,7 @@ def stage_practice_recording(
     }
     fact = {
         **identity,
-        "id": _canonical_sha256(identity),
+        "id": fact_digest(identity),
         "session_id": row["session_id"],
         "robot_id": row["robot_id"],
         "body_id": row["body_id"],
@@ -152,7 +153,7 @@ def stage_practice_recording(
                     handle, row["mcap_sha256"], expected_event_count=row["event_count"]
                 )
         fact["asset"]["chunks_v1"] = chunks
-    fact["content_hash"] = _canonical_sha256(fact)
+    fact["content_hash"] = fact_digest(fact)
     outbox.enqueue(
         TARGET,
         fact,

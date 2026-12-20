@@ -6,6 +6,7 @@ from time import monotonic
 
 import pytest
 
+from rosclaw.daemon.receipt_feed import receipt_fact
 from rosclaw.memory.runtime_retrieval.facade import build_retrieval_facade
 from rosclaw.memory.runtime_retrieval.physical import PhysicalMemoryQuery
 from rosclaw.storage.outbox import _canonical_sha256
@@ -20,21 +21,16 @@ class Facts:
             "body_snapshot_hash": "revision-old",
             "evidence_domain": "FIXTURE",
         }
-        self.receipt = {
-            "id": "receipt-1",
-            "scope_id": "site-a",
-            "body_id": "limo-a",
-            "action_id": "navigation-1",
-            "evidence_domain": "FIXTURE",
-            "recorded_at": "2026-12-01T12:00:00+00:00",
-            "source_sequence": 2,
-            "receipt": receipt,
-        }
-        self.receipt["content_hash"] = _canonical_sha256(self.receipt)
+        self.receipt = receipt_fact("site-a", "a" * 64, 2, "2026-12-01T12:00:00+00:00", receipt)
         identity = {"scope_id": "site-a", "practice_id": "recorded", "episode_id": "episode-a"}
         self.recording = {
             **identity,
             "id": _canonical_sha256(identity),
+            "session_id": "s",
+            "robot_id": "robot-a",
+            "manifest_sha256": "c" * 64,
+            "outcome": "SUCCESS",
+            "event_count": 2,
             "body_id": "limo-a",
             "evidence_domain": "UNKNOWN",
             "recorded_at": "2026-12-01T12:00:00+00:00",
@@ -110,6 +106,25 @@ def test_backend_cannot_leak_foreign_scope_body_or_domain(scope, body, domain):
     assert report["status"] == "ABSTAIN"
     assert report["hits"] == []
     assert report["expert_status"]["task-episodic"] == "FACT_SCOPE_MISMATCH"
+
+
+@pytest.mark.parametrize("change", ["missing_id", "bad_count", "missing_field"])
+def test_recording_envelope_checks_both_identity_and_schema(change):
+    facts = Facts()
+    record = facts.recording
+    record.pop("content_hash")
+    if change == "missing_id":
+        del record["id"]
+    elif change == "bad_count":
+        record["event_count"] = True
+    else:
+        del record["session_id"]
+    record["content_hash"] = _canonical_sha256(record)
+    facts.recent_recordings = lambda **kw: [record]
+    query = _query(action_id=None, allowed_domains=["UNKNOWN"], recent_recordings=True)
+    report = _retrieve(query, facts)
+    assert report["hits"] == []
+    assert report["expert_status"]["recording"] == "FACT_INTEGRITY_ERROR"
 
 
 def test_recording_unknown_provenance_must_be_explicit_and_never_exposes_paths():
@@ -247,7 +262,7 @@ def test_cli_binds_scope_from_operator_and_does_not_query_embeddings(monkeypatch
     assert _dispatch(argv) == 0
     result = json.loads(capsys.readouterr().out)
     assert result["scope_id"] == "site-a"
-    assert result["hits"][0]["evidence"]["evidence_id"] == "receipt-1"
+    assert result["hits"][0]["evidence"]["evidence_id"] == facts.receipt["id"]
 
 
 @pytest.mark.parametrize(
@@ -750,11 +765,28 @@ def test_memory_marks_summaries_and_points_to_the_same_daemon_fact(discover):
 
 
 @pytest.mark.parametrize("discover", [True, False])
-@pytest.mark.parametrize("corrupt", ["recorded_at", "mode", "source_sequence"])
+@pytest.mark.parametrize("corrupt", [
+    "recorded_at", "mode", "source_sequence", "missing_source", "wrong_sequence", "wrong_id",
+    "wrong_source", "bad_source_format", "bool_sequence", "extra_field",
+])
 def test_discovery_and_exact_reads_refuse_same_inconsistent_fact(discover, corrupt):
     facts = Facts()
     if corrupt == "mode":
         facts.receipt["receipt"]["mode"] = "REAL"
+    elif corrupt == "wrong_id":
+        facts.receipt["id"] = "0" * 64
+    elif corrupt == "missing_source":
+        del facts.receipt["source_id"]
+    elif corrupt == "wrong_sequence":
+        facts.receipt["source_sequence"] += 1
+    elif corrupt == "wrong_source":
+        facts.receipt["source_id"] = "e" * 64
+    elif corrupt in ("bad_source_format", "bool_sequence"):
+        facts.receipt["source_id"] = "bad" if corrupt == "bad_source_format" else "a" * 64
+        facts.receipt["source_sequence"] = True if corrupt == "bool_sequence" else 2
+        facts.receipt["id"] = _canonical_sha256({
+            k: facts.receipt[k] for k in ("scope_id", "source_id", "source_sequence")
+        })
     else:
         facts.receipt[corrupt] = "2026-01-01" if corrupt == "recorded_at" else -1
     facts.receipt["content_hash"] = _canonical_sha256(
@@ -781,16 +813,15 @@ def test_episode_interval_rejects_unordered_and_ambiguous_bounds(bounds):
 def test_newest_episode_orders_by_instant_and_never_substitutes_an_older_short_hit():
     facts = Facts()
 
-    def row(key, when):
-        value = {**facts.receipt, "id": "fact-" + key, "action_id": key, "recorded_at": when}
-        value["receipt"] = {**value["receipt"], "action_id": key}
-        value.pop("content_hash")
-        value["content_hash"] = _canonical_sha256(value)
-        return value
+    def row(seq, key, when):
+        return receipt_fact("site-a", "a" * 64, seq, when, {
+            **facts.receipt["receipt"], "action_id": key,
+        })
 
-    old = row("old", "2026-12-01T12:00:00Z")
-    new = row("new" * 60, "2026-12-01T06:00:00.000001-06:00")
-    tied = row("other", "2026-12-01T12:00:00.000001Z")
+    old = row(1, "old", "2026-12-01T12:00:00Z")
+    new = row(2, "new" * 60, "2026-12-01T06:00:00.000001-06:00")
+    tied = row(4, "other", "2026-12-01T12:00:00.000001Z")
+    assert new["id"] < tied["id"]
     facts.search_receipt_facts = lambda *args, **kwargs: [old, tied, new]
     query = _query(action_id=None, episode_search={}, top_k=1)
     first = _retrieve(query, facts)

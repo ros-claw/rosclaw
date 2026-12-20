@@ -10,10 +10,10 @@ from time import monotonic
 import pytest
 
 from rosclaw.contracts.physical_memory import PhysicalMemoryQuery
+from rosclaw.daemon.receipt_feed import receipt_fact
 from rosclaw.kernel.contracts import RECEIPT_SCHEMA_VERSION
 from rosclaw.memory.physical_receipt import FAMILY, SOURCE_TYPE, ReceiptLocator
 from rosclaw.memory.runtime_retrieval.facade import build_retrieval_facade
-from rosclaw.storage.outbox import _canonical_sha256
 
 
 class Store:
@@ -30,17 +30,7 @@ class Store:
             "acknowledgement_stage": "TASK_VERIFIED",
             "final_state": "COMPLETED",
         }
-        self.row = {
-            "id": "a" * 64,
-            "action_id": "slide-2",
-            "body_id": "sled",
-            "scope_id": "lab",
-            "evidence_domain": "SHADOW",
-            "source_sequence": 41,
-            "recorded_at": "2026-12-01T12:00:00+00:00",
-            "receipt": self.receipt,
-        }
-        self.row["content_hash"] = _canonical_sha256(self.row)
+        self.row = receipt_fact("lab", "a" * 64, 41, "2026-12-01T12:00:00+00:00", self.receipt)
 
     def read_receipt_facts(self, filters):
         self.reads.append(filters)
@@ -128,10 +118,8 @@ def test_powercontext_readback_uses_validated_fact_and_only_adds_a_link():
 
 def episode_store(monkeypatch):
     store = Store()
-    other = {**store.row, "id": "c" * 64, "action_id": "slide-1",
-             "receipt": {**store.receipt, "action_id": "slide-1"}}
-    del other["content_hash"]
-    other["content_hash"] = _canonical_sha256(other)
+    other = receipt_fact("lab", "a" * 64, 40, "2026-12-01T11:00:00Z",
+                         {**store.receipt, "action_id": "slide-1"})
     monkeypatch.setattr(store, "search_receipt_facts", lambda *a, **kw: [store.row, other], raising=False)
     return store
 
@@ -164,9 +152,7 @@ def test_episode_links_only_first_returned_match_after_exact_readback(monkeypatc
 @pytest.mark.parametrize("fault", ["changed", "duplicate", "missing", "scope"])
 def test_episode_link_requires_the_same_unique_fact_after_search(monkeypatch, fault):
     store = episode_store(monkeypatch)
-    changed = {**store.row, "id": "b" * 64}
-    del changed["content_hash"]
-    changed["content_hash"] = _canonical_sha256(changed)
+    changed = receipt_fact("lab", "b" * 64, 41, store.row["recorded_at"], store.receipt)
     rows = {"changed": [changed], "duplicate": [store.row] * 2, "missing": [],
             "scope": [{**store.row, "scope_id": "different"}]}[fault]
     monkeypatch.setattr(store, "read_receipt_facts", lambda filters: rows)
@@ -175,7 +161,7 @@ def test_episode_link_requires_the_same_unique_fact_after_search(monkeypatch, fa
     assert not visited.is_set()
     assert report["omissions"]["powercontext"] == "VERIFIED_FACT_REQUIRED"
     assert report["status"] == "PARTIAL"
-    assert report["hits"][0]["evidence"]["evidence_id"] == "a" * 64
+    assert report["hits"][0]["evidence"]["evidence_id"] == store.row["id"]
     assert "powercontext" not in report["hits"][0]
 
 

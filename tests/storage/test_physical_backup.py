@@ -121,7 +121,7 @@ def test_backup_streams_one_canonical_snapshot_without_materializing_tables(sour
     receipt = rows["daemon_receipt_facts"][0]
     payload = '世界🌎\\\n},{"data":[1,2]}'
     items = []
-    for sequence in range(36):
+    for sequence in range(1, 37):
         identity = {
             **{k: receipt[k] for k in ("scope_id", "source_id")},
             "source_sequence": sequence,
@@ -157,6 +157,42 @@ def test_backup_streams_one_canonical_snapshot_without_materializing_tables(sour
         == report
     )
     assert destination.rows == rows
+
+
+@pytest.mark.parametrize("sequence", [0, -1, True, 2**63])
+def test_backup_rejects_nonledger_sequence_even_with_new_id_and_hash(source, tmp_path, sequence):
+    from rosclaw.storage.physical_backup import backup_physical_facts
+
+    root, store = source
+    row = store.rows["daemon_receipt_facts"][0]
+    row["source_sequence"] = sequence
+    identity = {k: row[k] for k in ("scope_id", "source_id", "source_sequence")}
+    row.pop("content_hash")
+    store.rows["daemon_receipt_facts"] = [_sealed(row, identity)]
+    with pytest.raises(ValueError):
+        backup_physical_facts(store, root, tmp_path / "bad")
+    assert not (tmp_path / "bad").exists()
+
+
+@pytest.mark.parametrize("change", ["mode", "body", "manifest_type"])
+def test_backup_rejects_resealed_incompatible_content(source, tmp_path, change):
+    from rosclaw.storage.physical_backup import backup_physical_facts
+
+    root, store = source
+    if change == "manifest_type":
+        row = store.rows["practice_recording_facts"][0]
+        row["manifest_sha256"] = 1
+    else:
+        row = store.rows["daemon_receipt_facts"][0]
+        if change == "mode":
+            row["receipt"]["mode"] = "REAL"
+        else:
+            row["receipt"]["body_id"] = row["body_id"] = 123
+    row.pop("content_hash")
+    row["content_hash"] = _canonical_sha256(row)
+    with pytest.raises(ValueError):
+        backup_physical_facts(store, root, tmp_path / "bad")
+    assert not (tmp_path / "bad").exists()
 
 
 def test_restore_never_loads_facts_json_as_one_value(source, tmp_path, monkeypatch):

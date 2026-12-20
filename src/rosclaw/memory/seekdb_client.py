@@ -16,6 +16,8 @@ from operator import itemgetter
 from typing import TYPE_CHECKING, Any
 from urllib.parse import unquote, urlparse
 
+from rosclaw.contracts.common import fact_digest
+
 if TYPE_CHECKING:
     from rosclaw.memory.retrieval import MemoryQuery
 
@@ -733,6 +735,87 @@ ROSCLAW_STRUCTURED_SCHEMAS: dict[str, Any] = {
 }
 
 
+_FACT_PAYLOAD = {"daemon_receipt_facts": "receipt", "practice_recording_facts": "asset"}
+FACT_TABLES = tuple(_FACT_PAYLOAD)
+
+
+def _unique_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError("duplicate field in physical evidence")
+    return fields
+
+
+def _decode_fact(table: str, row: dict[str, Any]) -> dict[str, Any]:
+    # Only the designated payload is JSON. Keep malformed payloads opaque so
+    # readers can report integrity failure without returning partial evidence.
+    field = _FACT_PAYLOAD[table]
+    if isinstance(row.get(field), str):
+        with contextlib.suppress(ValueError, RecursionError):
+            row[field] = json.loads(row[field], object_pairs_hook=_unique_fields)
+    return row
+
+
+def validate_physical_fact(table: str, row: dict[str, Any]) -> None:
+    """Apply one identity and content check at ingestion, recovery and retrieval."""
+    if table not in FACT_TABLES or not isinstance(row, dict):
+        raise ValueError("invalid physical fact table or row")
+    columns = ROSCLAW_STRUCTURED_SCHEMAS[table]["columns"]
+    if row.keys() != columns.keys():
+        raise ValueError(f"incomplete {table} fact")
+    field = _FACT_PAYLOAD[table]
+    payload = row[field]
+    # Do not let the SQL driver coerce a signed field and store an unreadable row.
+    if not isinstance(payload, dict) or any(
+        not isinstance(row[k], str)
+        for k, kind in columns.items()
+        if k != field and kind.startswith("TEXT") and not (k == "body_id" and row[k] is None)
+    ):
+        raise ValueError(f"invalid {table} payload")
+    if datetime.fromisoformat(row["recorded_at"]).utcoffset() is None:
+        raise ValueError("physical fact timestamp requires a UTC offset")
+    if table == "daemon_receipt_facts":
+        from rosclaw.kernel.contracts import EvidenceDomain, ExecutionMode, evidence_domain_for_mode
+
+        keys = ("scope_id", "source_id", "source_sequence")
+        if (
+            not re.fullmatch("[0-9a-f]{64}", row["source_id"])
+            or type(row["source_sequence"]) is not int
+            or not 1 <= row["source_sequence"] < 2**63
+            or not row["action_id"].strip()
+            or not row["body_id"]
+            or any(payload.get(k) != row[k] for k in ("action_id", "body_id", "evidence_domain"))
+        ):
+            raise ValueError("receipt does not match its physical fact")
+        domain = EvidenceDomain(row["evidence_domain"])
+        for key in ("mode", "execution_mode"):
+            if key in payload and evidence_domain_for_mode(ExecutionMode(payload[key])) != domain:
+                raise ValueError("receipt execution mode disagrees with its evidence domain")
+    else:
+        keys = ("scope_id", "practice_id", "episode_id")
+        if (
+            row["evidence_domain"] != "UNKNOWN"
+            or not re.fullmatch("[0-9a-f]{64}", row["manifest_sha256"])
+            or type(row["event_count"]) is not int
+            or not 0 <= row["event_count"] < 2**63
+            or payload.get("media_type") != "application/mcap"
+            or not isinstance(payload.get("sha256"), str)
+            or not re.fullmatch("[0-9a-f]{64}", payload["sha256"])
+            or type(payload.get("size_bytes")) is not int
+            or payload["size_bytes"] <= 0
+        ):
+            raise ValueError("invalid Practice recording fact")
+    if any(not 0 < len(row[k]) <= 160 for k in keys if k != "source_sequence"):
+        raise ValueError(f"invalid {table} identity")
+    try:
+        if row["id"] != fact_digest({k: row[k] for k in keys}) or row["content_hash"] != fact_digest(
+            {k: v for k, v in row.items() if k != "content_hash"}
+        ):
+            raise ValueError(f"invalid {table} identity or fact digest")
+    except (TypeError, RecursionError) as exc:
+        raise ValueError(f"invalid {table} JSON") from exc
+
+
 class StructuredStore(ABC):
     """Abstract interface to SeekDB Knowledge Plane."""
 
@@ -1197,7 +1280,6 @@ class SeekDBSQLStore(StructuredStore):
     def create_fact_views(self, database: str, scope: str) -> tuple[str, ...]:
         """Create a fresh per-site namespace. Only a DBA can grant its runtime access."""
         from rosclaw.daemon.receipt_feed import validate_scope
-        from rosclaw.storage.physical_backup import FACT_TABLES
 
         validate_scope(scope)
         target = self._quoted(database)
@@ -1618,18 +1700,10 @@ class SeekDBSQLStore(StructuredStore):
         params.append(limit)
         with self._pool.acquire() as connection, connection.cursor() as cursor:
             cursor.execute(sql, params)
-            return [self._deserialize_record(dict(row)) for row in cursor.fetchall()]
+            return [_decode_fact("daemon_receipt_facts", row) for row in cursor.fetchall()]
 
     def write_practice_recording_fact(self, record: dict) -> str:
         """Insert or reconcile a sealed fact using only INSERT and SELECT privileges."""
-        from rosclaw.storage.outbox import _canonical_sha256
-
-        identity = {key: record.get(key) for key in ("scope_id", "practice_id", "episode_id")}
-        if (
-            record.get("id") != _canonical_sha256(identity)
-            or record.get("evidence_domain") != "UNKNOWN"
-        ):
-            raise ValueError("invalid Practice recording fact identity or evidence domain")
         return self._insert_immutable_fact(
             "practice_recording_facts", record, connection=self._pool.acquire
         )
@@ -1639,16 +1713,8 @@ class SeekDBSQLStore(StructuredStore):
     ) -> str:
         from pymysql.err import IntegrityError
 
-        from rosclaw.storage.outbox import _canonical_sha256
-
-        columns = self._validate_table_and_columns(table, list(record))["columns"]
-        if record.keys() != columns.keys():
-            raise ValueError(f"incomplete {table} fact")
-        expected_digest = record["content_hash"]
-        if expected_digest != _canonical_sha256(
-            {k: v for k, v in record.items() if k != "content_hash"}
-        ):
-            raise ValueError(f"invalid {table} fact digest")
+        validate_physical_fact(table, record)
+        columns = ROSCLAW_STRUCTURED_SCHEMAS[table]["columns"]
         values = [self._serialize(record[column]) for column in columns]
         quoted_table = self._quoted(table)
         with connection() as db, db.cursor() as cursor:
@@ -1661,14 +1727,16 @@ class SeekDBSQLStore(StructuredStore):
             except IntegrityError as exc:
                 if not exc.args or exc.args[0] != 1062:
                     raise
-                cursor.execute(
-                    f"SELECT content_hash FROM {quoted_table} WHERE id = %s", (record["id"],)
-                )
+                cursor.execute(f"SELECT * FROM {quoted_table} WHERE id = BINARY %s", (record["id"],))
                 row = cursor.fetchone()
-                if row is None or row["content_hash"] != expected_digest:
+                try:
+                    if row is None or row.get("content_hash") != record["content_hash"]:
+                        raise ValueError("missing or different digest")
+                    validate_physical_fact(table, _decode_fact(table, row))
+                except ValueError as conflict:
                     raise ValueError(
                         f"IDEMPOTENCY_CONFLICT: {table} has different content"
-                    ) from exc
+                    ) from conflict
             db.commit()
         return str(record["id"])
 
@@ -1685,7 +1753,7 @@ class SeekDBSQLStore(StructuredStore):
                 f"SELECT * FROM practice_recording_facts{where} ORDER BY recorded_at DESC, id LIMIT %s",
                 [*params, limit],
             )
-            return [self._deserialize_record(dict(row)) for row in cursor.fetchall()]
+            return [_decode_fact("practice_recording_facts", row) for row in cursor.fetchall()]
 
     def find_practice_recordings(
         self, *, scope_id: str, body_id: str, practice_id: str
@@ -1701,17 +1769,12 @@ class SeekDBSQLStore(StructuredStore):
 
     def read_practice_recording_fact(self, *, scope_id: str, fact_id: str) -> dict | None:
         """Look up one indexed recording in the operator's trusted scope."""
-        from rosclaw.storage.outbox import _canonical_sha256
-
         filters = {"scope_id": scope_id, "id": fact_id}
         rows = self._query_rows(self._pool.acquire, "practice_recording_facts", filters, None, 1)
         if not rows or any(rows[0].get(key) != value for key, value in filters.items()):
             return None
         (row,) = rows
-        if row["content_hash"] != _canonical_sha256(
-            {k: v for k, v in row.items() if k != "content_hash"}
-        ):
-            raise ValueError("Practice recording fact digest mismatch")
+        validate_physical_fact("practice_recording_facts", row)
         return row
 
     @classmethod
@@ -1720,18 +1783,15 @@ class SeekDBSQLStore(StructuredStore):
     ) -> Generator[tuple[str, dict[str, Any]], None, None]:
         from pymysql.cursors import SSDictCursor
 
-        from rosclaw.storage.physical_backup import FACT_TABLES
-
         with connection.cursor(SSDictCursor) as cursor:
-            for table, field in zip(FACT_TABLES, ("receipt", "asset"), strict=True):
+            for table in FACT_TABLES:
                 columns = ROSCLAW_STRUCTURED_SCHEMAS[table]["columns"]
                 cursor.execute(
                     f"SELECT {', '.join(cls._quoted(column) for column in columns)} "
                     f"FROM {cls._quoted(table)} ORDER BY id"
                 )
                 for row in cursor:
-                    row[field] = json.loads(row[field])
-                    yield table, row
+                    yield table, _decode_fact(table, row)
 
     def iter_physical_facts(self) -> Generator[tuple[str, dict[str, Any]], None, None]:
         """Stream both immutable tables in one SELECT-only snapshot."""
@@ -1745,7 +1805,6 @@ class SeekDBSQLStore(StructuredStore):
 
     def snapshot_physical_facts(self) -> dict[str, list[dict[str, Any]]]:
         """Materialized view for small diagnostic comparisons."""
-        from rosclaw.storage.physical_backup import FACT_TABLES
 
         rows: dict[str, list[dict[str, Any]]] = {table: [] for table in FACT_TABLES}
         for table, row in self.iter_physical_facts():
@@ -1780,7 +1839,6 @@ class SeekDBSQLStore(StructuredStore):
         verify_and_publish: Callable[[Generator[tuple[str, dict[str, Any]], None, None]], None],
     ) -> None:
         """Reconcile an offline restore inside one guarded transaction."""
-        from rosclaw.storage.physical_backup import FACT_TABLES
 
         with self._physical_restore_connection() as (connection, cursor):
             for table in FACT_TABLES:
@@ -1853,7 +1911,7 @@ class SeekDBSQLStore(StructuredStore):
                 continue
             # SeekDB databases can default to case-insensitive text comparisons.
             exact = key in {"robot_id", "body_id", "tenant_id", "project_id", "site_id", "memory_id"}
-            if table in {"daemon_receipt_facts", "practice_recording_facts"} and (
+            if table in FACT_TABLES and (
                 key.endswith("_id") or key in {"id", "evidence_domain"}
             ):
                 exact = True
@@ -1888,12 +1946,14 @@ class SeekDBSQLStore(StructuredStore):
         with connection() as conn, conn.cursor() as cursor:
             cursor.execute(sql, params)
             rows = cursor.fetchall()
+        if table in FACT_TABLES:
+            return [_decode_fact(table, row) for row in rows]
         return [self._deserialize_record(dict(row)) for row in rows]
 
     def update(self, table: str, record_id: str, updates: dict) -> bool:
         if not updates:
             return False
-        if table in {"daemon_receipt_facts", "practice_recording_facts"}:
+        if table in FACT_TABLES:
             raise ValueError(f"{table} are immutable")
         self._validate_table_and_columns(table, list(updates))
         serialized = {key: self._serialize(value) for key, value in updates.items()}
@@ -1917,7 +1977,7 @@ class SeekDBSQLStore(StructuredStore):
         return int(row[0])
 
     def delete(self, table: str, record_id: str) -> bool:
-        if table in {"daemon_receipt_facts", "practice_recording_facts"}:
+        if table in FACT_TABLES:
             raise ValueError(f"{table} are immutable")
         self._validate_table_and_columns(table)
         with self._row_write() as conn, conn.cursor() as cursor:
@@ -1931,7 +1991,7 @@ class SeekDBSQLStore(StructuredStore):
     def delete_where(self, table: str, filters: dict) -> int:
         if not filters:
             return 0
-        if table in {"daemon_receipt_facts", "practice_recording_facts"}:
+        if table in FACT_TABLES:
             raise ValueError(f"{table} are immutable")
         where, params = self._where(table, filters)
         sql = f"DELETE FROM {self._quoted(table)}{where}"

@@ -191,22 +191,19 @@ def test_body_comparison_cli_leaves_live_ros_observation_domain_unknown(monkeypa
     import json
 
     from rosclaw.daemon.client import DaemonClient
+    from rosclaw.daemon.receipt_feed import receipt_fact
     from rosclaw.entrypoint import _dispatch
     from rosclaw.memory.seekdb_client import SeekDBSQLStore
-    from rosclaw.storage.outbox import _canonical_sha256
 
     monkeypatch.setenv("ROSCLAW_MEMORY_SCOPE", "site-a")
     monkeypatch.setenv("ROSCLAW_MEMORY_SEEKDB_URL", "seekdb://reader@fixture/rosclaw")
-    row = {
-        "scope_id": "site-a", "body_id": "limo-fixture", "action_id": "history-1",
-        "evidence_domain": "HARDWARE", "id": "fixture-id",
-        "source_sequence": 1, "recorded_at": "2026-12-10T00:00:00Z",
-        "receipt": {
+    row = receipt_fact(
+        "site-a", "a" * 64, 1, "2026-12-10T00:00:00Z",
+        {
             "body_id": "limo-fixture", "action_id": "history-1",
             "body_snapshot_hash": "revision-1", "evidence_domain": "HARDWARE",
         },
-    }
-    row["content_hash"] = _canonical_sha256(row)
+    )
     monkeypatch.setattr(SeekDBSQLStore, "read_receipt_facts", lambda *_: [row])
     monkeypatch.setattr(
         DaemonClient, "get_capability_inventory",

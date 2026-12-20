@@ -65,6 +65,11 @@ class Images:
         fact = dict(
             **identity,
             id=key,
+            manifest_sha256="c" * 64,
+            recorded_at="2026-12-01T12:00:00Z",
+            outcome="SUCCESS",
+            session_id="s",
+            event_count=idx + 1,
             robot_id="lab",
             body_id="cam1",
             evidence_domain="UNKNOWN",

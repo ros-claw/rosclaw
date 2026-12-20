@@ -16,9 +16,8 @@ from pathlib import Path
 from typing import Any, BinaryIO, Protocol
 from urllib.parse import urlsplit
 
-from rosclaw.memory.seekdb_client import ROSCLAW_STRUCTURED_SCHEMAS
+from rosclaw.memory.seekdb_client import FACT_TABLES, validate_physical_fact
 from rosclaw.practice.storage.layout import PracticeLayout
-from rosclaw.storage.outbox import _canonical_sha256
 from rosclaw.storage.practice_recording_facts import indexed_recording_path
 from rosclaw.storage.snapshot_files import (
     _copy_asset,
@@ -34,7 +33,6 @@ from rosclaw.storage.snapshot_files import (
     _write,
 )
 
-FACT_TABLES = ("daemon_receipt_facts", "practice_recording_facts")
 _FORMAT = "rosclaw.physical-backup.v1"
 _SHA256 = re.compile(r"[0-9a-f]{64}")
 _MARKER = ".physical-snapshot.sha256"
@@ -55,30 +53,12 @@ class PhysicalFactStore(Protocol):
 
 
 def _checked_facts(rows: FactRows) -> FactRows:
-    identities = {
-        "daemon_receipt_facts": ("scope_id", "source_id", "source_sequence"),
-        "practice_recording_facts": ("scope_id", "practice_id", "episode_id"),
-    }
     previous = ("", "")
     for table, fact in rows:
-        if table not in FACT_TABLES or not isinstance(fact, dict):
-            raise ValueError("invalid physical fact table or row")
-        if fact.keys() != ROSCLAW_STRUCTURED_SCHEMAS[table]["columns"].keys():
-            raise ValueError(f"incomplete {table} fact")
-        identity = {key: fact[key] for key in identities[table]}
-        digest = _canonical_sha256({k: v for k, v in fact.items() if k != "content_hash"})
-        fact_id = _canonical_sha256(identity)
-        if fact["id"] != fact_id or fact["content_hash"] != digest or (table, fact_id) <= previous:
-            raise ValueError(f"invalid, unordered or duplicate {table} fact")
-        previous = (table, fact_id)
-        if table == "daemon_receipt_facts":
-            receipt = fact["receipt"]
-            if not isinstance(receipt, dict) or any(
-                receipt.get(key) != fact[key] for key in ("action_id", "body_id", "evidence_domain")
-            ):
-                raise ValueError("receipt does not match its physical fact")
-        elif fact["evidence_domain"] != "UNKNOWN":
-            raise ValueError("invalid Practice recording evidence domain")
+        validate_physical_fact(table, fact)
+        if (table, fact["id"]) <= previous:
+            raise ValueError(f"unordered or duplicate {table} fact")
+        previous = (table, fact["id"])
         yield table, fact
 
 

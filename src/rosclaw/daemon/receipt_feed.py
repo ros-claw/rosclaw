@@ -16,6 +16,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from rosclaw.contracts.common import fact_digest
 from rosclaw.contracts.receipt_fault import PUBLIC_FAULTS, primary_fault
 from rosclaw.kernel import (
     RECEIPT_SCHEMA_VERSION,
@@ -59,14 +60,14 @@ def receipt_fact(
     identity = {"scope_id": scope, "source_id": source, "source_sequence": sequence}
     fact = {
         **identity,
-        "id": _sha(_encode(identity)),
+        "id": fact_digest(identity),
         "action_id": projection["action_id"],
         "body_id": projection["body_id"],
         "evidence_domain": projection["evidence_domain"],
         "recorded_at": recorded_at,
         "receipt": projection,
     }
-    fact["content_hash"] = _sha(_encode(fact))
+    fact["content_hash"] = fact_digest(fact)
     return fact
 
 

@@ -29,11 +29,9 @@ from rosclaw.contracts.physical_memory import (
 from rosclaw.daemon.receipt_feed import project_legacy_identity, project_receipt
 from rosclaw.kernel.contracts import (
     EvidenceDomain,
-    ExecutionMode,
     dispatch_acceptance,
-    evidence_domain_for_mode,
 )
-from rosclaw.storage.outbox import _canonical_sha256
+from rosclaw.memory.seekdb_client import validate_physical_fact
 
 from .recorded_observations import RecordingMatches, RecordingStreamsPage, VisualComparison
 
@@ -217,20 +215,12 @@ def _recording_match(
         scope, query.body_id, "UNKNOWN",
     ):
         return {"status": "FACT_SCOPE_MISMATCH"}
-    digest = fact.get("content_hash")
-    identity = {k: fact.get(k) for k in ("scope_id", "practice_id", "episode_id")}
-    asset = fact.get("asset")
-    if (
-        _canonical_sha256({k: v for k, v in fact.items() if k != "content_hash"}) != digest
-        or not all(isinstance(v, str) and 0 < len(v) <= 160 for v in identity.values())
-        or _canonical_sha256(identity) != fact.get("id")
-        or not isinstance(asset, dict)
-        or asset.get("media_type") != "application/mcap"
-        or not re.fullmatch(r"[0-9a-f]{64}", str(asset.get("sha256")))
-        or type(asset.get("size_bytes")) is not int
-        or asset["size_bytes"] <= 0
-    ):
+    try:
+        validate_physical_fact("practice_recording_facts", fact)
+    except ValueError:
         return {"status": "FACT_INTEGRITY_ERROR"}
+    digest = fact["content_hash"]
+    asset = fact["asset"]
     result: dict[str, Any] = {
         "status": "FOUND",
         "recorded_at": fact.get("recorded_at"),
@@ -370,26 +360,8 @@ def receipt_match(
 ) -> dict[str, Any]:
     """Validate the sealed row before reducing its fields or deriving a readback request."""
     try:
+        validate_physical_fact("daemon_receipt_facts", row)
         receipt = row["receipt"]
-        recorded = datetime.fromisoformat(row["recorded_at"])
-        if (
-            not isinstance(receipt, dict)
-            or recorded.utcoffset() is None
-            or not isinstance(row["id"], str)
-            or not row["id"].strip()
-            or type(row["source_sequence"]) is not int
-            or row["source_sequence"] < 1
-            or not isinstance(row["action_id"], str)
-            or not row["action_id"].strip()
-            or any(receipt.get(k) != row[k] for k in ("action_id", "body_id", "evidence_domain"))
-            or row["content_hash"] != _canonical_sha256(
-                {key: value for key, value in row.items() if key != "content_hash"}
-            )
-        ):
-            return {"status": "FACT_INTEGRITY_ERROR"}
-        for field in ("mode", "execution_mode"):
-            if field in receipt and evidence_domain_for_mode(ExecutionMode(receipt[field])) != row["evidence_domain"]:
-                return {"status": "FACT_INTEGRITY_ERROR"}
         # Older offline imports may contain an entire private ledger receipt.
         if "schema_version" in receipt:
             receipt = project_receipt(receipt, row["action_id"])

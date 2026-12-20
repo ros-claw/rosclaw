@@ -53,6 +53,12 @@ def content_hash(prefix: str, data: Any) -> str:
     return f"{prefix}_{digest}"
 
 
+def fact_digest(row: dict[str, Any]) -> str:
+    """The v1 receipt feed and recording index hash ASCII-escaped JSON."""
+    wire = json.dumps(row, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    return hashlib.sha256(wire.encode()).hexdigest()
+
+
 def new_id(prefix: str) -> str:
     """Fresh object id, e.g. ``mis_01H...`` (uuid4 hex suffix)."""
     return f"{prefix}_{uuid.uuid4().hex[:24]}"

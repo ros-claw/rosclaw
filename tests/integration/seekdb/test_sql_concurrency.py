@@ -839,6 +839,71 @@ def test_receipt_identity_is_case_exact_before_candidate_and_ambiguity_limits(st
     ) == []
 
 
+def test_practice_sql_replay_verifies_the_stored_asset_and_counters(store):
+    from tests.integration.seekdb.test_fact_roles import _facts
+
+    _, fact = _facts("lab")
+    assert store.write_practice_recording_fact(fact) == fact["id"]
+    with store._connection as conn, conn.cursor() as cur:
+        cur.execute("UPDATE practice_recording_facts SET event_count=0 WHERE id=%s", (fact["id"],))
+        assert cur.rowcount == 1
+        conn.commit()
+    with pytest.raises(ValueError, match="IDEMPOTENCY_CONFLICT"):
+        store.write_practice_recording_fact(fact)
+    with pytest.raises(ValueError):
+        store.read_practice_recording_fact(scope_id="lab", fact_id=fact["id"])
+
+
+def test_receipt_sql_rejects_resealed_identity_before_insert(store):
+    from rosclaw.daemon.receipt_feed import receipt_fact
+    from rosclaw.storage.outbox import _canonical_sha256
+
+    receipt = {"action_id": "job", "body_id": "body", "evidence_domain": "SHADOW"}
+    row = receipt_fact("lab", "a" * 64, 3, "2026-12-01T00:00:00Z", receipt)
+    for patch in (
+        {"id": "f" * 64}, {"source_sequence": 4}, {"body_id": "wrong"},
+        {"receipt": {**receipt, "mode": "REAL"}},
+        {"body_id": 123, "receipt": {**receipt, "body_id": 123}},
+        {"receipt": {**receipt, "invalid": float("nan")}},
+    ):
+        bad = {k: v for k, v in {**row, **patch}.items() if k != "content_hash"}
+        bad["content_hash"] = _canonical_sha256(bad)
+        with pytest.raises(ValueError):
+            store.write_receipt_fact(bad)
+        with pytest.raises(ValueError):
+            store.insert("daemon_receipt_facts", bad)
+    assert store.count("daemon_receipt_facts") == 0
+
+
+@pytest.mark.parametrize("payload", [
+    "{}",
+    '{"action_id":"other","action_id":"job","body_id":"body","evidence_domain":"SHADOW"}',
+    "broken",
+])
+def test_receipt_sql_replay_does_not_ack_digest_of_different_stored_content(store, payload):
+    from rosclaw.daemon.receipt_feed import receipt_fact
+
+    receipt = {"action_id": "job", "body_id": "body", "evidence_domain": "SHADOW"}
+    row = receipt_fact("lab", "a" * 64, 3, "2026-12-01T00:00:00Z", receipt)
+    assert store.write_receipt_fact(row) == store.write_receipt_fact(row) == row["id"]
+    # Offline corruption in a disposable DB. The stored digest was left unchanged.
+    with store._connection as conn, conn.cursor() as cur:
+        cur.execute("UPDATE daemon_receipt_facts SET receipt=%s WHERE id=%s", (payload, row["id"]))
+        assert cur.rowcount == 1
+        conn.commit()
+    with pytest.raises(ValueError, match="IDEMPOTENCY_CONFLICT"):
+        store.write_receipt_fact(row)
+    with store._connection as conn, conn.cursor() as cur:
+        cur.execute("SELECT receipt FROM daemon_receipt_facts WHERE id=%s", (row["id"],))
+        assert cur.fetchone()["receipt"] == payload
+    from rosclaw.memory.runtime_retrieval.facade import build_retrieval_facade
+
+    result = build_retrieval_facade().retrieve_action_receipt(
+        store, trusted_scope_id="lab", **receipt
+    )
+    assert result["status"] == "FACT_INTEGRITY_ERROR"
+
+
 def test_sparse_episode_filters_precede_window_and_match_exact_case(store):
     from rosclaw.daemon.receipt_feed import receipt_fact
     from rosclaw.memory.runtime_retrieval.facade import build_retrieval_facade
