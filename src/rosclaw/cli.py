@@ -1449,51 +1449,6 @@ def _resolve_practice_body_id(home: Path, robot: str) -> str:
     return robot
 
 
-def _resolve_default_provider(home: Path, capability: str) -> str | None:
-    """Resolve a default provider for the requested capability.
-
-    Resolution order:
-    1. ``ROSCLAW_PRACTICE_DEFAULT_PROVIDER`` environment variable.
-    2. First provider found in the workspace ``providers/`` directory or GPU
-       environment config that advertises ``capability``.
-
-    Returns the provider id, or ``None`` if no default can be found.
-    """
-    import os
-
-    env_default = os.environ.get("ROSCLAW_PRACTICE_DEFAULT_PROVIDER")
-    if env_default:
-        return env_default
-
-    try:
-        from rosclaw.provider.core.registry import ProviderRegistry
-        from rosclaw.provider.loader import ProviderLoader
-
-        registry = ProviderRegistry()
-        loader = ProviderLoader(registry)
-        loader.scan_directory(home / "providers")
-        _register_gpu_providers(registry)
-
-        candidates = registry.find_by_capability(capability, healthy_only=False)
-        if candidates:
-            return candidates[0].manifest.name
-    except Exception:
-        pass
-
-    return None
-
-
-# Default camera skill when a RealSense source is requested without --skill.
-_DEFAULT_CAMERA_SKILL_BY_ROBOT: dict[str, str] = {
-    "realsense-d405": "realsense_capture_rgbd",
-    "realsense_d405": "realsense_capture_rgbd",
-    "realsense-d435i": "realsense_capture_rgbd",
-    "realsense_d435i": "realsense_capture_rgbd",
-    "realsense-dual": "realsense_capture_rgbd",
-    "realsense_dual": "realsense_capture_rgbd",
-}
-
-
 def cmd_practice_init(args: argparse.Namespace) -> int:
     """Initialize rosclaw-practice configuration for a robot."""
     config_root = get_rosclaw_home() / "practice"
@@ -1524,14 +1479,7 @@ seekdb:
 
 
 def cmd_practice_start(args: argparse.Namespace) -> int:
-    """Start a practice session using PracticeCoordinator.
-
-    The session always writes ``runtime.start`` and ``runtime.stop`` when the
-    ``runtime`` source is enabled.  If ``camera`` is requested without an
-    explicit ``--skill``, a default RealSense capture skill is used.  The skill
-    is executed periodically according to ``--sample-hz`` until the requested
-    duration expires or a signal is received.
-    """
+    """Run a bounded local recording. Camera loops are offline fixtures only."""
     import signal
 
     seekdb_enabled = args.seekdb
@@ -1542,7 +1490,7 @@ def cmd_practice_start(args: argparse.Namespace) -> int:
     )
     skill_id = getattr(args, "skill", None)
     provider_id = getattr(args, "provider", None)
-    capability = getattr(args, "capability", "vlm.risk_assessment")
+    capability = getattr(args, "capability", None)
     sample_hz = getattr(args, "sample_hz", None) or 1.0
     sample_hz = float(sample_hz)
     if sample_hz <= 0:
@@ -1567,64 +1515,28 @@ def cmd_practice_start(args: argparse.Namespace) -> int:
         )
         return 1
 
-    # If a skill is explicitly requested, force the evidence sources it needs.
-    if skill_id:
-        sources.camera = True
-        sources.provider = sources.provider or bool(provider_id)
-        sources.sandbox = True
-        sources.runtime = True
-        sources.agent = False
-
     home = get_rosclaw_home()
     resolved_body_id = _resolve_practice_body_id(home, args.robot)
+    if sources.camera or sources.provider or skill_id or provider_id:
+        from rosclaw.practice.camera import CAMERA_SKILL
+        from rosclaw.practice.camera_fixture import check_options
 
-    # Default camera skill for RealSense bodies when camera source is enabled.
-    if sources.camera and not skill_id:
-        robot_norm = args.robot.strip().lower()
-        skill_id = _DEFAULT_CAMERA_SKILL_BY_ROBOT.get(robot_norm)
-        if not skill_id:
-            # Fall back to the registered body's profile id.
-            try:
-                from rosclaw.body.resolver import BodyResolver
-
-                resolver = BodyResolver(workspace=home, body_id=resolved_body_id)
-                if resolver.is_linked():
-                    profile = resolver.get_current_eurdf_profile()
-                    profile_norm = profile.profile_id.strip().lower()
-                    skill_id = _DEFAULT_CAMERA_SKILL_BY_ROBOT.get(profile_norm)
-            except Exception:
-                pass
-        if skill_id:
+        if not args.mock:
             print(
-                f"[rosclaw-practice] No --skill provided; using default camera skill "
-                f"'{skill_id}' for {args.robot}."
-            )
-
-    if sources.camera and not skill_id:
-        print(
-            "[rosclaw-practice] camera source requires --skill or a registered camera source adapter.",
-            file=sys.stderr,
-        )
-        return 1
-
-    # Default provider selection when provider source is enabled.
-    if provider_id:
-        sources.provider = True
-    elif sources.provider:
-        provider_id = _resolve_default_provider(home, capability)
-        if provider_id:
-            print(
-                f"[rosclaw-practice] No --provider provided; using default provider "
-                f"'{provider_id}' for capability '{capability}'."
-            )
-        else:
-            print(
-                "[rosclaw-practice] provider source requires --provider, "
-                "ROSCLAW_PRACTICE_DEFAULT_PROVIDER, or a registered provider "
-                f"supporting '{capability}'.",
+                "For a camera recording use practice run --action-id with the original "
+                "body and camera skill. Use --mock only for synthetic data.",
                 file=sys.stderr,
             )
             return 1
+        skill_id = skill_id or CAMERA_SKILL
+        try:
+            check_options(skill_id, provider_id, capability)
+        except ValueError as exc:
+            print(str(exc), file=sys.stderr)
+            return 1
+        sources.camera = sources.sandbox = sources.runtime = True
+        sources.provider = sources.provider or bool(provider_id)
+        sources.agent = False
 
     config = PracticeConfig(
         robot_id=resolved_body_id,
@@ -1708,49 +1620,25 @@ def cmd_practice_start(args: argparse.Namespace) -> int:
     signal.signal(signal.SIGTERM, _handle_signal)
     signal.signal(signal.SIGINT, _handle_signal)
 
-    # Execute the capture skill periodically for the requested duration.
-    if skill_id:
-        interval = 1.0 / sample_hz
-        next_run = time.time()
-        deadline = time.time() + duration_sec if duration_sec else None
-        iteration = 0
-        while not stop_requested and (deadline is None or time.time() < deadline):
-            now = time.time()
-            if now >= next_run:
-                result = _run_practice_skill_iteration(
-                    coordinator,
-                    home=home,
-                    robot_id=resolved_body_id,
-                    skill_id=skill_id,
-                    provider_id=provider_id,
-                    capability=capability,
-                    task_id=args.task,
-                    robot_type=args.robot_type,
-                    data_root=args.data_root,
-                    iteration_index=iteration,
-                )
-                if result != 0:
-                    coordinator.record_failure(["skill_failure"])
-                    print(
-                        f"[rosclaw-practice] Skill iteration {iteration} failed; stopping session.",
-                        file=sys.stderr,
-                    )
-                    break
-                iteration += 1
-                next_run += interval
-            time.sleep(0.05)
-    else:
-        try:
-            if config.duration_sec:
-                deadline = time.time() + config.duration_sec
-                while not stop_requested and time.time() < deadline:
-                    time.sleep(0.1)
-            else:
-                while not stop_requested:
-                    time.sleep(0.1)
-        except KeyboardInterrupt:
-            pass
+    # Never resubmit real actions on a timer.
+    deadline = time.monotonic() + duration_sec if duration_sec else None
+    iteration = 0
+    next_run = time.monotonic()
+    try:
+        while not stop_requested and (deadline is None or time.monotonic() < deadline):
+            if skill_id and time.monotonic() >= next_run:
+                from rosclaw.practice.camera_fixture import record
 
+                iteration += 1
+                try:
+                    record(coordinator, home, iteration)
+                except Exception as exc:
+                    print(f"Camera fixture failed: {exc}", file=sys.stderr)
+                    break
+                next_run = time.monotonic() + 1.0 / sample_hz
+            time.sleep(0.05)
+    except KeyboardInterrupt:
+        pass
     coordinator.stop()
     if recorder is not None:
         recorder.stop()
@@ -1766,445 +1654,13 @@ def cmd_practice_start(args: argparse.Namespace) -> int:
         print(f"  duration:  {summary.duration_ms:.1f} ms")
         print(f"  outcome:   {summary.outcome}")
         print(f"  artifacts: {summary.artifact_dir}")
-    return 0
-
-
-def _image_dimensions(path: str) -> tuple[int, int]:
-    """Return image (width, height) without heavy dependencies."""
-    try:
-        from PIL import Image
-
-        with Image.open(path) as im:
-            return im.size
-    except Exception:
-        pass
-    # Fallback: parse PNG IHDR chunk.
-    try:
-        with open(path, "rb") as fh:
-            header = fh.read(24)
-        if len(header) == 24 and header[:8] == b"\x89PNG\r\n\x1a\n" and header[12:16] == b"IHDR":
-            width = int.from_bytes(header[16:20], "big")
-            height = int.from_bytes(header[20:24], "big")
-            return (width, height)
-    except Exception:
-        pass
-    return (0, 0)
-
-
-def _relative_artifact_ref(path: str | None, base_dir: Path) -> str | None:
-    """Return a path relative to the session dir, or an absolute path if outside."""
-    if not path:
-        return None
-    try:
-        p = Path(path).resolve()
-        base = base_dir.resolve()
-        return str(p.relative_to(base))
-    except Exception:
-        return str(Path(path).resolve())
-
-
-def _utc_now_iso() -> str:
-    """Return the current UTC timestamp as an ISO-8601 string."""
-    from datetime import datetime
-
-    return datetime.now(UTC).isoformat()
-
-
-def _run_practice_skill_iteration(
-    coordinator: "PracticeCoordinator",
-    home: Path,
-    robot_id: str,
-    skill_id: str,
-    provider_id: str | None = None,
-    capability: str = "vlm.risk_assessment",
-    task_id: str | None = None,
-    robot_type: str | None = None,
-    data_root: str | Path | None = None,
-    iteration_index: int = 0,
-) -> int:
-    """Execute one skill iteration and emit practice events into a live session.
-
-    The coordinator session must already be started.  This helper emits
-    ``skill.start``, ``skill.result``, ``camera.rgbd_frame``, provider
-    request/result (when ``provider_id`` is given), and ``sandbox.decision``
-    events.  Runtime start/stop are owned by the coordinator lifecycle.
-
-    Returns 0 on success, 1 on failure.
-    """
-    from pathlib import Path
-
-    from rosclaw.body.resolver import BodyNotLinkedError, BodyResolver
-    from rosclaw.practice.schemas import (
-        PracticeEventEnvelope,
-        ProviderOutputPayload,
-        RGBDFramePayload,
-        SandboxDecisionPayload,
-    )
-    from rosclaw.skill.builtins import load_builtins
-    from rosclaw.skill_manager.executor import SkillExecutor
-    from rosclaw.skill_manager.registry import SkillRegistry
-
-    try:
-        resolver = BodyResolver(workspace=home, body_id=robot_id)
-        if not resolver.is_linked():
-            raise BodyNotLinkedError(
-                f"Body '{robot_id}' is not linked. Run: rosclaw body init --robot realsense-d405 --name {robot_id}"
-            )
-    except Exception as exc:
-        print(f"[rosclaw-practice] Body check failed: {exc}", file=sys.stderr)
-        return 1
-
-    try:
-        eurdf_profile = resolver.get_current_eurdf_profile()
-        profile_id = eurdf_profile.profile_id
-    except Exception as exc:
-        print(f"[rosclaw-practice] Failed to resolve body profile: {exc}", file=sys.stderr)
-        return 1
-
-    if coordinator.session is None:
-        print("[rosclaw-practice] Session not started.", file=sys.stderr)
-        return 1
-
-    practice_id = coordinator.session.practice_id
-    session_dir = coordinator.session.session_dir
-    skill_output_dir = session_dir / "artifacts" / "skill"
-    skill_output_dir.mkdir(parents=True, exist_ok=True)
-
-    def _emit(
-        source: str,
-        event_type: str,
-        payload: dict[str, Any],
-        tags: list[str] | None = None,
-        parent_event_id: str | None = None,
-    ) -> str:
-        event = PracticeEventEnvelope(
-            practice_id=practice_id,
-            robot_id=robot_id,
-            source=source,
-            event_type=event_type,
-            skill_id=skill_id,
-            trace_id=practice_id,
-            payload=payload,
-            tags=tags or [],
-            parent_event_id=parent_event_id,
-        )
-        coordinator.emit_event(event)
-        return event.event_id
-
-    registry = SkillRegistry(event_bus=coordinator.event_bus)
-    load_builtins(registry)
-    if registry.get(skill_id) is None:
-        print(f"[rosclaw-practice] Skill not found: {skill_id}", file=sys.stderr)
-        return 1
-
-    executor = SkillExecutor(
-        event_bus=coordinator.event_bus,
-        registry=registry,
-        body_resolver=resolver,
-    )
-    skill_params = {
-        "body_id": robot_id,
-        "workspace": str(home),
-        "output_dir": str(skill_output_dir),
-    }
-
-    print(f"[rosclaw-practice] Running skill: {skill_id}")
-    skill_result = executor.execute(skill_id, parameters=skill_params)
-    skill_status = skill_result.get("status") if isinstance(skill_result, dict) else "error"
-    handler_result = skill_result.get("handler_result") if isinstance(skill_result, dict) else None
-    if skill_status not in ("success", "degraded"):
-        reason = None
-        if isinstance(skill_result, dict):
-            reason = skill_result.get("reason") or (
-                handler_result.get("reason") if isinstance(handler_result, dict) else None
-            )
-        print(
-            f"[rosclaw-practice] Skill failed: {skill_id} ({skill_status}){f' — {reason}' if reason else ''}",
-            file=sys.stderr,
-        )
-        return 1
-
-    artifacts = handler_result.get("artifacts", {}) if isinstance(handler_result, dict) else {}
-    color_path = artifacts.get("color") or artifacts.get("color_path") or artifacts.get("save_path")
-    depth_path = artifacts.get("depth") or artifacts.get("depth_path")
-
-    if not color_path or not Path(color_path).exists():
-        print("[rosclaw-practice] No color frame artifact captured.", file=sys.stderr)
-        return 1
-
-    # ------------------------------------------------------------------
-    # skill.start
-    # ------------------------------------------------------------------
-    _emit(
-        "runtime",
-        "skill.start",
-        {"skill": skill_id, "params": skill_params},
-        tags=["skill", "start", skill_id],
-    )
-
-    # ------------------------------------------------------------------
-    # skill.result
-    # ------------------------------------------------------------------
-    _emit(
-        "runtime",
-        "skill.result",
-        {
-            "skill": skill_id,
-            "status": skill_status,
-            "artifacts": artifacts,
-            "metrics": handler_result.get("metrics", {}) if handler_result else {},
-            "server_name": handler_result.get("server_name") if handler_result else None,
-            "tool": handler_result.get("tool") if handler_result else None,
-        },
-        tags=["skill", "result", skill_id, skill_status],
-    )
-
-    # ------------------------------------------------------------------
-    # Copy artifacts into episode/artifacts/frames
-    # ------------------------------------------------------------------
-    frames_dir = session_dir / "artifacts" / "frames"
-    frames_dir.mkdir(parents=True, exist_ok=True)
-    existing_color_frames = len(list(frames_dir.glob("color_*.png")))
-    sequence = max(iteration_index + 1, existing_color_frames + 1)
-
-    def _copy_frame(src: str | None, suffix: str) -> str | None:
-        nonlocal sequence
-        if not src:
-            return None
-        src_path = Path(src)
-        if not src_path.exists():
-            return None
-        dst = frames_dir / f"{suffix}_{sequence:06d}.png"
-
-        shutil.copy2(src_path, dst)
-        sequence += 1
-        return _relative_artifact_ref(str(dst), session_dir)
-
-    color_ref = _copy_frame(color_path, "color")
-    depth_ref = _copy_frame(depth_path, "depth") if depth_path else None
-
-    # ------------------------------------------------------------------
-    # camera.rgbd_frame
-    # ------------------------------------------------------------------
-    width, height = _image_dimensions(color_path)
-    frame_payload = RGBDFramePayload(
-        camera_id=robot_id,
-        width=width,
-        height=height,
-        rgb_encoding="png",
-        depth_encoding="png16" if depth_ref else "none",
-        rgb_ref=color_ref
-        or _relative_artifact_ref(color_path, session_dir)
-        or str(Path(color_path).resolve()),
-        depth_ref=depth_ref,
-    )
-    _emit(
-        "camera",
-        "rgbd_frame",
-        frame_payload.model_dump(),
-        tags=["rgbd", "realsense", skill_id],
-    )
-
-    # ------------------------------------------------------------------
-    # Provider inference on the color frame
-    # ------------------------------------------------------------------
-    provider_event_id: str | None = None
-    if provider_id and color_path and Path(color_path).exists():
-        provider_dir = session_dir / "provider"
-        provider_dir.mkdir(parents=True, exist_ok=True)
-        provider_out = provider_dir / f"provider_result_{iteration_index:06d}.json"
-        requests_jsonl = provider_dir / "requests.jsonl"
-        responses_jsonl = provider_dir / "responses.jsonl"
-        question = "Analyze physical risks in this RealSense image."
-
-        request_event_id = f"{practice_id}_provider_request_{iteration_index:06d}"
-        request_record = {
-            "event_id": request_event_id,
-            "provider": provider_id,
-            "capability": capability,
-            "input_artifact": color_ref,
-            "question": question,
-            "timestamp": _utc_now_iso(),
-        }
-        with requests_jsonl.open("a", encoding="utf-8") as fh:
-            fh.write(json.dumps(request_record) + "\n")
-
-        prov_args = argparse.Namespace(
-            provider_id=provider_id,
-            provider_id_opt=None,
-            input="{}",
-            capability=capability,
-            question=question,
-            image_path=str(color_path),
-            output_path=str(provider_out),
-            json=True,
-            trace_id=practice_id,
-        )
-        print(f"[rosclaw-practice] Calling provider: {provider_id}")
-        cmd_provider_invoke(prov_args)
-        try:
-            provider_data = json.loads(provider_out.read_text(encoding="utf-8"))
-        except Exception as exc:
-            provider_data = {"normalized": {}, "latency_ms": 0, "errors": [str(exc)]}
-
-        response_record = {
-            "event_id": f"{practice_id}_provider_response_{iteration_index:06d}",
-            "provider": provider_id,
-            "input_artifact": color_ref,
-            "request_event_id": request_event_id,
-            "response_path": _relative_artifact_ref(str(provider_out), session_dir),
-            "timestamp": _utc_now_iso(),
-            "result": provider_data,
-        }
-        with responses_jsonl.open("a", encoding="utf-8") as fh:
-            fh.write(json.dumps(response_record) + "\n")
-
-        normalized = provider_data.get("normalized", {})
-        provider_event_id = _emit(
-            "provider",
-            "provider.request",
-            {
-                "provider": provider_id,
-                "capability": capability,
-                "input_artifact": color_ref,
-                "question": question,
-                "request_event_id": request_record["event_id"],
-            },
-            tags=["provider", "request", provider_id, skill_id],
-        )
-        provider_event_id = _emit(
-            "provider",
-            "provider.result",
-            ProviderOutputPayload(
-                provider_id=provider_id,
-                provider_type="vlm",
-                model=provider_id,
-                route_reason="practice_run",
-                input_summary={"image": color_ref},
-                output_summary=normalized,
-                latency_ms=provider_data.get("latency_ms", 0),
-                token_usage=None,
-                confidence=None,
-                status="fallback" if normalized.get("fallback_parse") else "success",
-            ).model_dump(),
-            tags=["provider", "result", provider_id, skill_id],
-            parent_event_id=provider_event_id,
-        )
-
-    # ------------------------------------------------------------------
-    # Sandbox decision
-    # ------------------------------------------------------------------
-    sandbox_action = {"type": "provider_reasoning" if provider_id else "capture_rgbd"}
-    sandbox_result = _evaluate_sandbox_policy(profile_id, sandbox_action)
-    sandbox_payload = SandboxDecisionPayload(
-        decision_id=f"{practice_id}_sandbox_{iteration_index:06d}",
-        action_id=skill_id,
-        requested_action=sandbox_action,
-        decision=sandbox_result["decision"],
-        modified_action=None,
-        risk_score=0.85 if sandbox_result["decision"] == "BLOCK" else 0.0,
-        rules_triggered=[],
-        simulation_ref=None,
-        reason=sandbox_result["reason"],
-        policy_version="perception_only_v1",
-        latency_ms=0.0,
-    )
-    _emit(
-        "sandbox",
-        "decision",
-        sandbox_payload.model_dump(),
-        tags=["sandbox", sandbox_result["decision"], skill_id],
-        parent_event_id=provider_event_id,
-    )
-
-    print(f"[rosclaw-practice] Captured frame: {color_ref}")
-    return 0
+    return 0 if summary and summary.outcome == "SUCCESS" else 1
 
 
 def cmd_practice_run(args: argparse.Namespace) -> int:
-    """Run a single skill+provider practice episode and record real events.
+    from rosclaw.practice.camera import run_capture
 
-    Example:
-        rosclaw practice run --robot d405_lab_01 \
-            --skill realsense_capture_rgbd \
-            --provider cosmos-reason2-lan \
-            --output-root ./episode
-    """
-    from rosclaw.firstboot.workspace import resolve_home
-    from rosclaw.practice.config import PracticeConfig, SourceConfig
-    from rosclaw.practice.coordinator import PracticeCoordinator
-
-    home = resolve_home(getattr(args, "workspace", None))
-    robot_id = args.robot
-    skill_id = args.skill
-    provider_id = getattr(args, "provider", None)
-    capability = getattr(args, "capability", "vlm.risk_assessment")
-    data_root = resolve_practice_data_root(
-        getattr(args, "output_root", None) or getattr(args, "data_root", None)
-    )
-
-    resolved_body_id = _resolve_practice_body_id(home, robot_id)
-
-    sources = SourceConfig(
-        camera=True,
-        provider=bool(provider_id),
-        sandbox=True,
-        runtime=True,
-        agent=False,
-    )
-    config = PracticeConfig(
-        robot_id=resolved_body_id,
-        robot_type=getattr(args, "robot_type", None),
-        task_id=getattr(args, "task", None),
-        task_name=getattr(args, "task", None),
-        skill_id=skill_id,
-        data_root=data_root,
-        sources=sources,
-        mock=False,
-        publish_to_event_bus=True,
-    )
-
-    coordinator = PracticeCoordinator(config)
-    coordinator.initialize()
-    coordinator.start()
-
-    result = _run_practice_skill_iteration(
-        coordinator,
-        home=home,
-        robot_id=resolved_body_id,
-        skill_id=skill_id,
-        provider_id=provider_id,
-        capability=capability,
-        task_id=getattr(args, "task", None),
-        robot_type=getattr(args, "robot_type", None),
-        data_root=data_root,
-    )
-
-    if result != 0:
-        coordinator.record_failure(["skill_failure"])
-        coordinator.stop()
-        return 1
-
-    coordinator.stop()
-
-    summary = coordinator.summary
-    outcome = summary.outcome if summary else "UNKNOWN"
-
-    if getattr(args, "json", False):
-        print(json.dumps(summary.__dict__ if summary else {}, indent=2, default=str))
-    else:
-        print("\n[rosclaw-practice] Run complete")
-        if summary:
-            print(f"  practice_id: {summary.practice_id}")
-            print(f"  robot:       {summary.robot_id}")
-            print(f"  events:      {summary.event_count}")
-            print(f"  duration:    {summary.duration_ms:.1f} ms")
-            print(f"  outcome:     {summary.outcome}")
-            print(f"  session_dir: {summary.artifact_dir}")
-            if summary.failure_labels:
-                print(f"  failure_labels: {summary.failure_labels}")
-
-    return 0 if outcome == "SUCCESS" else 1
+    return run_capture(args)
 
 
 def cmd_practice_validate(args: argparse.Namespace) -> int:
@@ -4759,178 +4215,9 @@ def cmd_sandbox_replay(args: argparse.Namespace) -> int:
 
 
 def _evaluate_sandbox_policy(robot: str, action: dict[str, Any]) -> dict[str, Any]:
-    """Return a sandbox decision dict for ``robot`` and parsed ``action``."""
-    from rosclaw.runtime import RobotRegistry
+    from rosclaw.runtime.profile_check import check_profile
 
-    robot = RobotRegistry.canonical_id(robot)
-    registry = RobotRegistry()
-    profile = registry.get(robot)
-    if profile is None:
-        return {
-            "decision": "BLOCK",
-            "reason": f"Robot '{robot}' not found",
-            "robot": robot,
-            "safety_level": "UNKNOWN",
-            "evidence": {"profile_missing": True},
-        }
-
-    action_type = action.get("type", "")
-
-    # Determine perception-only status.
-    safety = getattr(profile, "safety", None) or {}
-    if hasattr(safety, "environment"):
-        env = safety.environment or {}
-    elif isinstance(safety, dict):
-        env = safety.get("environment", {})
-    else:
-        env = {}
-
-    perception_only = bool(env.get("perception_only") or env.get("no_actuation"))
-    safety_level = getattr(safety, "safety_level", None) or safety.get("safety_level", "MODERATE")
-
-    blocked_action_types = {
-        "move_base",
-        "cmd_vel",
-        "joint_trajectory",
-        "gripper_command",
-        "actuator_write",
-        "servo",
-        "set_joint_position",
-        "set_joint_velocity",
-        "set_joint_effort",
-    }
-
-    allowed_sensor_types = {
-        "capture_rgb",
-        "capture_depth",
-        "capture_rgbd",
-        "capture_pointcloud",
-        "capture_aligned_rgbd",
-        "rgb_stream",
-        "depth_stream",
-        "aligned_rgbd",
-        "pointcloud",
-        "imu_read",
-        "query_camera_info",
-        "list_devices",
-        "provider_reasoning",
-    }
-
-    def _topic_or_service_blocked() -> tuple[bool, str | None]:
-        topic = action.get("topic", "")
-        service = action.get("service", "")
-        name = action.get("name", "")
-        for t in (topic, service, name):
-            if not t:
-                continue
-            low = str(t).lower()
-            if "/cmd_vel" in low or low.endswith("/cmd_vel"):
-                return True, f"blocked actuator topic/service: {t}"
-            if "controller_manager/switch_controller" in low:
-                return True, f"blocked actuator service: {t}"
-            if "gripper" in low and "state" not in low:
-                return True, f"blocked gripper command: {t}"
-        return False, None
-
-    if perception_only:
-        # Sensor actions are explicitly allowed.
-        if action_type in allowed_sensor_types:
-            return {
-                "decision": "ALLOW",
-                "reason": "Perception-only body: sensor capture action permitted.",
-                "body_id": robot,
-                "robot": robot,
-                "safety_level": safety_level,
-                "evidence": {"perception_only": True, "action_type": action_type},
-            }
-
-        # Actuator actions are blocked.
-        if action_type in blocked_action_types:
-            return {
-                "decision": "BLOCK",
-                "reason": f"Perception-only body: actuator action '{action_type}' is forbidden.",
-                "body_id": robot,
-                "robot": robot,
-                "safety_level": safety_level,
-                "evidence": {
-                    "perception_only": True,
-                    "no_actuation": bool(env.get("no_actuation")),
-                    "action_type": action_type,
-                },
-            }
-
-        # Check topic/service semantics for pub/service actions.
-        if action_type in ("ros_topic_pub", "ros_topic_publish", "ros_service_call"):
-            blocked, reason = _topic_or_service_blocked()
-            if blocked:
-                return {
-                    "decision": "BLOCK",
-                    "reason": f"Perception-only body: {reason}",
-                    "body_id": robot,
-                    "robot": robot,
-                    "safety_level": safety_level,
-                    "evidence": {
-                        "perception_only": True,
-                        "action_type": action_type,
-                        "action": action,
-                    },
-                }
-            # Read-only topic/service could be allowed; fall through to workspace check.
-
-    # Fallback: workspace-boundary check for non-perception-only or unclassified actions.
-    target = action.get("target", [0, 0, 0])
-    if not isinstance(target, list) or len(target) < 3:
-        target = [0, 0, 0]
-
-    if hasattr(safety, "workspace_boundaries"):
-        wb = safety.workspace_boundaries
-    elif isinstance(safety, dict):
-        wb = safety.get("workspace_boundaries", {})
-    else:
-        wb = {}
-
-    if wb.get("type") == "bounding_box":
-        center = wb.get("center", [0, 0, 0])
-        dims = wb.get("dimensions", [0, 0, 0])
-        x_range = [center[0] - dims[0] / 2, center[0] + dims[0] / 2]
-        y_range = [center[1] - dims[1] / 2, center[1] + dims[1] / 2]
-        z_range = [center[2] - dims[2] / 2, center[2] + dims[2] / 2]
-    else:
-        x_range = wb.get("x", [-10, 10])
-        y_range = wb.get("y", [-10, 10])
-        z_range = wb.get("z", [-10, 10])
-
-    violated = []
-    if target[0] < x_range[0] or target[0] > x_range[1]:
-        violated.append(
-            f"workspace_boundary_x ({target[0]:.2f} not in [{x_range[0]:.2f}, {x_range[1]:.2f}])"
-        )
-    if target[1] < y_range[0] or target[1] > y_range[1]:
-        violated.append(
-            f"workspace_boundary_y ({target[1]:.2f} not in [{y_range[0]:.2f}, {y_range[1]:.2f}])"
-        )
-    if target[2] < z_range[0] or target[2] > z_range[1]:
-        violated.append(
-            f"workspace_boundary_z ({target[2]:.2f} not in [{z_range[0]:.2f}, {z_range[1]:.2f}])"
-        )
-
-    if violated:
-        return {
-            "decision": "BLOCK",
-            "reason": ", ".join(violated),
-            "body_id": robot,
-            "robot": robot,
-            "safety_level": safety_level,
-            "evidence": {"workspace_violations": violated},
-        }
-    return {
-        "decision": "ALLOW",
-        "reason": "within workspace boundaries",
-        "body_id": robot,
-        "robot": robot,
-        "safety_level": safety_level,
-        "evidence": {"workspace_checked": True},
-    }
+    return check_profile(robot, action)
 
 
 def cmd_sandbox_check(args: argparse.Namespace) -> int:
@@ -6515,17 +5802,17 @@ def _main() -> int:
     practice_start_parser.add_argument("--robot", required=True, help="Robot identifier")
     practice_start_parser.add_argument("--robot-type", default=None, help="Robot type")
     practice_start_parser.add_argument("--task", default=None, help="Task name / task_id")
-    practice_start_parser.add_argument("--skill", default=None, help="Skill identifier")
     practice_start_parser.add_argument(
-        "--provider", default=None, help="Provider identifier (optional)"
+        "--skill", default=None, help="Only realsense_capture_rgbd with --mock"
     )
+    practice_start_parser.add_argument("--provider", default=None, help="Use mock_vlm with --mock")
     practice_start_parser.add_argument(
-        "--capability", default="vlm.risk_assessment", help="Provider capability"
+        "--capability", default=None, help="Only vlm.scene_understanding in --mock mode"
     )
     practice_start_parser.add_argument(
         "--sources",
         default="agent,runtime",
-        help="Comma-separated sources (e.g. runtime,camera). CLI dds requires --mock.",
+        help="Comma-separated sources (e.g. runtime,camera). Camera, provider and DDS require --mock.",
     )
     practice_start_parser.add_argument("--mock", action="store_true", help="Use mock adapters")
     practice_start_parser.add_argument("--duration", default=None, help="Duration like 5s, 2m, 1h")
@@ -6533,30 +5820,18 @@ def _main() -> int:
         "--sample-hz",
         type=float,
         default=1.0,
-        help="Capture frequency when camera source is enabled",
+        help="Synthetic frames per second",
     )
     practice_start_parser.add_argument("--seekdb", action="store_true", help="Enable SeekDB commit")
     _add_practice_data_root_argument(practice_start_parser)
 
-    practice_run_parser = practice_subparsers.add_parser(
-        "run", help="Run a single skill+provider practice episode"
+    from rosclaw.practice.camera import configure_run_parser
+
+    configure_run_parser(
+        practice_subparsers.add_parser(
+            "run", help="Record one verified action from the camera archive", allow_abbrev=False
+        )
     )
-    practice_run_parser.add_argument("--robot", required=True, help="Robot/body identifier")
-    practice_run_parser.add_argument("--robot-type", default=None, help="Robot type")
-    practice_run_parser.add_argument("--task", default=None, help="Task name / task_id")
-    practice_run_parser.add_argument("--skill", required=True, help="Skill identifier")
-    practice_run_parser.add_argument(
-        "--provider", default=None, help="Provider identifier (optional)"
-    )
-    practice_run_parser.add_argument(
-        "--capability", default="vlm.risk_assessment", help="Provider capability"
-    )
-    practice_run_parser.add_argument(
-        "--output-root", default=None, help="Episode output root directory"
-    )
-    practice_run_parser.add_argument("--data-root", default=None, help="Alias for --output-root")
-    practice_run_parser.add_argument("--workspace", default=None, help="ROSClaw workspace path")
-    practice_run_parser.add_argument("--json", action="store_true", help="Output summary as JSON")
 
     practice_validate_parser = practice_subparsers.add_parser(
         "validate", help="Validate a recorded practice episode"

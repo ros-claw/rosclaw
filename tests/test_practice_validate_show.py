@@ -12,21 +12,6 @@ from rosclaw.cli import cmd_practice_run, cmd_practice_show, cmd_practice_valida
 from rosclaw.firstboot.workspace import init_workspace
 
 
-def _fake_execute(self, skill_name: str, parameters: dict | None = None):
-    """SkillExecutor.execute replacement that writes a fake color frame."""
-    output_dir = Path(parameters.get("output_dir", "/tmp"))
-    output_dir.mkdir(parents=True, exist_ok=True)
-    color_path = output_dir / "color.png"
-    color_path.write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x00" * 20)
-    return {
-        "status": "success",
-        "handler_result": {
-            "artifacts": {"color": str(color_path)},
-            "metrics": {"latency_ms": 12.3},
-        },
-    }
-
-
 @pytest.fixture
 def practice_home(tmp_path, monkeypatch):
     home = tmp_path / "rosclaw_home"
@@ -54,8 +39,9 @@ def _run_episode(practice_home: Path) -> Path:
         robot_type=None,
         task=None,
         skill="realsense_capture_rgbd",
+        mock=True,
         provider=None,
-        capability="vlm.risk_assessment",
+        capability="vlm.scene_understanding",
         output_root=str(practice_home / "practice_output"),
         data_root=None,
         workspace=str(practice_home),
@@ -65,11 +51,7 @@ def _run_episode(practice_home: Path) -> Path:
     return next((practice_home / "practice_output" / "sessions").iterdir())
 
 
-def test_practice_validate_real_realsense_episode(practice_home, monkeypatch):
-    monkeypatch.setattr(
-        "rosclaw.skill_manager.executor.SkillExecutor.execute",
-        _fake_execute,
-    )
+def test_practice_validate_camera_fixture(practice_home):
     session_dir = _run_episode(practice_home)
 
     validate_args = SimpleNamespace(
@@ -81,11 +63,7 @@ def test_practice_validate_real_realsense_episode(practice_home, monkeypatch):
     assert cmd_practice_validate(validate_args) == 0
 
 
-def test_practice_validate_strict_requires_all_sources(practice_home, monkeypatch):
-    monkeypatch.setattr(
-        "rosclaw.skill_manager.executor.SkillExecutor.execute",
-        _fake_execute,
-    )
+def test_practice_validate_strict_requires_all_sources(practice_home):
     session_dir = _run_episode(practice_home)
 
     validate_args = SimpleNamespace(
@@ -98,11 +76,7 @@ def test_practice_validate_strict_requires_all_sources(practice_home, monkeypatc
     assert cmd_practice_validate(validate_args) == 1
 
 
-def test_practice_show_realsense_episode_summary(practice_home, monkeypatch, capsys):
-    monkeypatch.setattr(
-        "rosclaw.skill_manager.executor.SkillExecutor.execute",
-        _fake_execute,
-    )
+def test_practice_show_realsense_episode_summary(practice_home, capsys):
     session_dir = _run_episode(practice_home)
 
     show_args = SimpleNamespace(
@@ -118,11 +92,7 @@ def test_practice_show_realsense_episode_summary(practice_home, monkeypatch, cap
     assert "color:" in captured
 
 
-def test_practice_show_json_outputs_episode(practice_home, monkeypatch, capsys):
-    monkeypatch.setattr(
-        "rosclaw.skill_manager.executor.SkillExecutor.execute",
-        _fake_execute,
-    )
+def test_practice_show_json_outputs_episode(practice_home, capsys):
     session_dir = _run_episode(practice_home)
 
     # Flush stdout from the run command so the JSON output is isolated.

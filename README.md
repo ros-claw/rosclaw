@@ -382,6 +382,10 @@ rosclaw skill invoke realsense_capture_rgbd '{"action_id":"ACTION_ID","body_id":
 compatibility with the current Body and `list_body_capabilities` in MCP for
 the capabilities advertised by the running daemon.
 
+To keep a verified frame for local analysis, see [Save a camera observation](INSTALL.md#save-a-camera-observation).
+Image export requires explicit access on rosclawd. A recording never grants
+permission to repeat the action.
+
 ---
 
 ## Core Runtime Modules

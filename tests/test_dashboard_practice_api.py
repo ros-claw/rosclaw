@@ -16,7 +16,7 @@ def webserver():
 
 
 @pytest.fixture
-def sample_episode(linked_realsense_workspace, fake_realsense_skill, tmp_path):
+def sample_episode(linked_realsense_workspace, tmp_path):
     """Create a recorded practice episode via the CLI."""
     output_root = tmp_path / "episode"
     args = SimpleNamespace(
@@ -24,8 +24,9 @@ def sample_episode(linked_realsense_workspace, fake_realsense_skill, tmp_path):
         robot_type=None,
         task="realsense_inspection",
         skill="realsense_capture_rgbd",
-        provider="cosmos-reason2-lan",
-        capability="vlm.risk_assessment",
+        mock=True,
+        provider="mock_vlm",
+        capability="vlm.scene_understanding",
         output_root=str(output_root),
         data_root=None,
         workspace=str(linked_realsense_workspace),
@@ -103,7 +104,7 @@ class TestDashboardPracticeApi:
         resp = client.get(f"/api/practice/episodes/{practice_id}/provider?data_root={data_root}")
         assert resp.status_code == 200
         data = resp.json()
-        assert data["provider"]["provider_id"] == "cosmos-reason2-lan"
+        assert data["provider"]["provider_id"] == "mock_vlm"
         assert "normalized" in data["provider"]
 
     def test_get_episode_sandbox(self, webserver, sample_episode):

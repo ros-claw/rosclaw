@@ -448,6 +448,49 @@ def test_recheck_by_owner_over_socket_never_restarts_device(stdio_camera, monkey
             assert pair == {
                 name: (directory / f"{name}.png").read_bytes() for name in ("color", "depth")
             }
+            from rosclaw.practice.writers.mcap_writer import McapWriter
+
+            if McapWriter.is_available():
+                from mcap.reader import make_reader
+
+                from rosclaw.practice.schemas import decode_rgbd_planes
+
+                archive = home / "archive"
+                capfd.readouterr()
+                assert (
+                    entrypoint._dispatch(
+                        [
+                            "practice",
+                            "run",
+                            "--robot",
+                            body_id,
+                            "--action-id",
+                            action_id,
+                            "--skill",
+                            "realsense_capture_rgbd",
+                            "--workspace",
+                            str(home),
+                            "--output-root",
+                            str(archive),
+                            "--json",
+                        ]
+                    )
+                    == 0
+                )
+                result = json.loads(capfd.readouterr().out)
+                assert result["receipt_sha256"] == report["receipt_sha256"]
+                assert result["evidence_domain"] == "UNKNOWN"
+                with Path(result["mcap_path"]).open("rb") as stream:
+                    (item,) = [
+                        json.loads(m.data) for _, _, m in make_reader(stream).iter_messages()
+                    ]
+                assert item["quality"]["artifact_hashes"] == report["artifact_hashes"]
+                assert decode_rgbd_planes(item["payload"]) == (
+                    bytes((255, 0, 0)) * (640 * 480),
+                    bytes((123, 0)) * (640 * 480),
+                )
+                assert item["payload"]["depth_unit_m"] == 0.001
+                assert calls(home).count("capture_aligned_rgbd") == 1
             request = {
                 "action_id": action_id,
                 "body_id": body_id,

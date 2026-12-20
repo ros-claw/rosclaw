@@ -1,9 +1,8 @@
-"""Verify that practice start/run record real events when a skill is supplied."""
+"""Verify that practice start/run record offline camera events."""
 
 from __future__ import annotations
 
 import json
-import struct
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -12,22 +11,6 @@ import pytest
 from rosclaw.body.service import BodyInstanceService
 from rosclaw.cli import cmd_practice_run, cmd_practice_start
 from rosclaw.firstboot.workspace import init_workspace
-
-
-def _png_header(width: int = 640, height: int = 480) -> bytes:
-    """Minimal PNG IHDR chunk that satisfies the CLI's dimension parser."""
-    magic = b"\x89PNG\r\n\x1a\n"
-    ihdr_data = struct.pack(">II", width, height) + b"\x08\x02\x00\x00\x00"
-    length = struct.pack(">I", len(ihdr_data))
-    chunk_type = b"IHDR"
-    # CRC isn't validated by the CLI fallback, but include a placeholder.
-    crc = b"\x00\x00\x00\x00"
-    return magic + length + chunk_type + ihdr_data + crc
-
-
-def _make_color_frame(path: Path) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_bytes(_png_header(640, 480))
 
 
 @pytest.fixture
@@ -50,27 +33,13 @@ def practice_home(tmp_path, monkeypatch):
     return home
 
 
-def _fake_execute(self, skill_name: str, parameters: dict | None = None):
-    """SkillExecutor.execute replacement that writes a fake color frame."""
-    output_dir = Path(parameters.get("output_dir", "/tmp"))
-    output_dir.mkdir(parents=True, exist_ok=True)
-    color_path = output_dir / "color.png"
-    _make_color_frame(color_path)
-    return {
-        "status": "success",
-        "handler_result": {
-            "artifacts": {"color": str(color_path)},
-            "metrics": {"latency_ms": 12.3},
-        },
-    }
-
-
 def _run_args(practice_home: Path, **overrides) -> SimpleNamespace:
     defaults = {
         "robot": "d405_lab_01",
         "skill": "realsense_capture_rgbd",
+        "mock": True,
         "provider": None,
-        "capability": "vlm.risk_assessment",
+        "capability": "vlm.scene_understanding",
         "output_root": str(practice_home / "practice_output"),
         "data_root": None,
         "robot_type": None,
@@ -88,10 +57,10 @@ def _start_args(practice_home: Path, **overrides) -> SimpleNamespace:
         "robot_type": None,
         "task": None,
         "skill": "realsense_capture_rgbd",
+        "mock": True,
         "provider": None,
-        "capability": "vlm.risk_assessment",
+        "capability": "vlm.scene_understanding",
         "sources": "agent,runtime",
-        "mock": False,
         "duration": "1s",
         "seekdb": False,
         "data_root": str(practice_home / "practice_output"),
@@ -114,11 +83,7 @@ def _event_types(session_dir: Path) -> list[str]:
     return types
 
 
-def test_practice_run_records_real_events(practice_home, monkeypatch):
-    monkeypatch.setattr(
-        "rosclaw.skill_manager.executor.SkillExecutor.execute",
-        _fake_execute,
-    )
+def test_practice_run_records_fixture_events(practice_home):
 
     args = _run_args(practice_home)
     assert cmd_practice_run(args) == 0
@@ -138,11 +103,7 @@ def test_practice_run_records_real_events(practice_home, monkeypatch):
     assert (session_dir / "artifacts" / "frames" / "color_000001.png").exists()
 
 
-def test_practice_start_records_real_events(practice_home, monkeypatch):
-    monkeypatch.setattr(
-        "rosclaw.skill_manager.executor.SkillExecutor.execute",
-        _fake_execute,
-    )
+def test_practice_start_records_fixture_events(practice_home):
 
     args = _start_args(practice_home)
     assert cmd_practice_start(args) == 0
@@ -165,8 +126,8 @@ def test_practice_start_records_real_events(practice_home, monkeypatch):
 
 
 def test_practice_start_without_skill_records_zero_events(practice_home):
-    args = _start_args(practice_home, skill=None, sources="", duration="1s")
-    assert cmd_practice_start(args) == 0
+    args = _start_args(practice_home, skill=None, sources="", duration="1s", mock=False)
+    assert cmd_practice_start(args) == 1
 
     session_dir = next((practice_home / "practice_output" / "sessions").iterdir())
     types = _event_types(session_dir)

@@ -19,11 +19,15 @@ _PNG = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR"
 _IEND = b"\x00\x00\x00\x00IEND\xaeB\x60\x82"
 
 
-def _check_png(data: bytes, name: str, size: tuple[int, int]) -> None:
+def decode_png(data: bytes, name: str, size: tuple[int, int], *, pixels: bool = False) -> bytes:
+    """Check one bounded RGB or depth plane, optionally returning RGB8 or uint16 LE."""
     from PIL import Image
 
     if (
-        not data.startswith(_PNG)
+        name not in ("color", "depth")
+        or len(data) > MAX_PNG_BYTES
+        or rgbd_dimensions({"width": size[0], "height": size[1], "aligned": True}) is None
+        or not data.startswith(_PNG)
         or not data.endswith(_IEND)
         or data[24:26] != (b"\x08\x02" if name == "color" else b"\x10\x00")
         or (int.from_bytes(data[16:20], "big"), int.from_bytes(data[20:24], "big")) != size
@@ -42,6 +46,14 @@ def _check_png(data: bytes, name: str, size: tuple[int, int]) -> None:
             image.load()
             if name == "depth" and image.getbbox() is None:
                 raise ValueError("No depth samples")
+            if not pixels:
+                return b""
+            if name == "depth" and image.mode == "I":
+                # Pillow 10 may expose 16-bit grayscale PNGs as 32-bit integer images.
+                return image.convert("I;16").tobytes()
+            if image.mode != ("I;16" if name == "depth" else "RGB"):
+                raise ValueError(f"Unexpected {name} channel layout")
+            return image.tobytes()
     except (OSError, SyntaxError, EOFError, RuntimeError, IndexError, TypeError) as exc:
         raise ValueError(f"Undecodable RGB-D {name} PNG") from exc
 
@@ -99,7 +111,7 @@ def verify_rgbd(
             data = handle.read(size + 1)
             if len(data) != size:
                 raise ValueError(f"Incomplete RGB-D {name} file")
-            _check_png(data, name, dimensions)
+            decode_png(data, name, dimensions)
             hashes[name] = "sha256:" + hashlib.sha256(data).hexdigest()
             if planes is not None:
                 planes[name] = data

@@ -656,6 +656,39 @@ Each hit identifies the recording to use for event-level readback.
 Check `omissions` even when hits are present. A limited search cannot
 establish that an event never occurred.
 
+### Save a camera observation
+
+Install the recording extra. The operator must first enable
+[image export for the owning account](docs/ROSCLAWD.md#reading-a-previously-captured-rgb-d-image).
+Use the exact instance and action ID from a completed camera capture.
+Choose a new directory in a private parent. It will contain raw image data.
+
+```bash
+rosclaw practice run --robot "$BODY_ID" --skill realsense_capture_rgbd \
+  --action-id "$ACTION_ID" --output-root ./frame-01 --json
+rosclaw practice verify "$PRACTICE_ID" --data-root ./frame-01 --strict --json
+```
+
+Set `PRACTICE_ID` from the first result. Keep the event ID, timestamp and
+receipt digest with the recording. The command retrieves two verified PNGs
+from the original daemon. It never opens a device, calls a model or uploads
+the data. Supply `--socket` or `--workspace` if you use a separate daemon.
+The recording contains one aligned RGB-D observation in MCAP and JSONL, up
+to 2,400,000 pixels to fit the archive reader's 16 MiB chunk limit. Protect
+both files. The depth scale is the adapter's reported value. The source
+time is the host's capture completion time. The log time is the import time.
+The copied recording has domain `UNKNOWN`. It cannot establish device
+timestamps, calibration, exposure synchronization or physical qualification.
+The original receipt stays in rosclawd. Index the recording separately
+using the [recording workflow](#index-recordings).
+
+For an offline demo with a linked RealSense profile, replace
+`--action-id "$ACTION_ID"` with `--mock`. This writes a synthetic
+Practice episode with domain `FIXTURE`. Add `--provider mock_vlm` for a
+local brightness classification. Periodic camera recording with
+`practice start` also requires `--mock`. External providers cannot be used
+in either mode.
+
 ### Sample historical RGB-D
 
 Select the recording and window as above. A visual search lists event IDs,

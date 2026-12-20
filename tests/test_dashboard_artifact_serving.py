@@ -16,7 +16,7 @@ def webserver():
 
 
 @pytest.fixture
-def sample_episode(linked_realsense_workspace, fake_realsense_skill, tmp_path):
+def sample_episode(linked_realsense_workspace, tmp_path):
     """Create a recorded practice episode via the CLI."""
     output_root = tmp_path / "episode"
     args = SimpleNamespace(
@@ -24,8 +24,9 @@ def sample_episode(linked_realsense_workspace, fake_realsense_skill, tmp_path):
         robot_type=None,
         task=None,
         skill="realsense_capture_rgbd",
+        mock=True,
         provider=None,
-        capability="vlm.risk_assessment",
+        capability="vlm.scene_understanding",
         output_root=str(output_root),
         data_root=None,
         workspace=str(linked_realsense_workspace),

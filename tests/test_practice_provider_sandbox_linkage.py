@@ -14,7 +14,6 @@ class TestPracticeProviderSandboxLinkage:
     def test_provider_event_references_captured_frame(
         self,
         linked_realsense_workspace,
-        fake_realsense_skill,
         tmp_path,
     ):
         output_root = tmp_path / "episode"
@@ -23,8 +22,9 @@ class TestPracticeProviderSandboxLinkage:
             robot_type=None,
             task=None,
             skill="realsense_capture_rgbd",
-            provider="cosmos-reason2-lan",
-            capability="vlm.risk_assessment",
+            mock=True,
+            provider="mock_vlm",
+            capability="vlm.scene_understanding",
             output_root=str(output_root),
             data_root=None,
             workspace=str(linked_realsense_workspace),
@@ -50,7 +50,7 @@ class TestPracticeProviderSandboxLinkage:
             if ev["source"] == "provider" and ev["event_type"] == "provider.result"
         )
         assert provider["payload"]["input_summary"]["image"] == rgb_ref
-        assert provider["payload"]["provider_id"] == "cosmos-reason2-lan"
+        assert provider["payload"]["provider_id"] == "mock_vlm"
 
         # Sandbox must allow the perception-only action and reference the skill.
         assert sandbox["payload"]["decision"] == "ALLOW"

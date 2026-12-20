@@ -1,4 +1,4 @@
-"""Bounded capture of an existing observer's scan summaries. No southbound access."""
+"""Seal read-only daemon observations as local, unprivileged Practice recordings."""
 
 from __future__ import annotations
 
@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from rosclaw.daemon.client import DaemonClient
+    from rosclaw.runtime.event import RuntimeEvent
 
 
 def configure_scan_parser(parser: argparse.ArgumentParser) -> None:
@@ -102,13 +103,52 @@ def _collect(
     return samples
 
 
-def _seal(
-    root: Path,
+def _scan_events(
     robot: str,
     daemon: str,
     binding: dict[str, Any],
     samples: list[tuple[int, dict[str, Any]]],
-) -> dict[str, Any]:
+) -> list[RuntimeEvent]:
+    from rosclaw.runtime.event import RuntimeEvent
+
+    return [
+        RuntimeEvent(
+            type="observation",
+            source="runtime",
+            robot=robot,
+            body_id=binding["instance_id"],
+            timestamp=datetime.fromtimestamp(body["raw"]["received_wall_time"], UTC),
+            metadata={
+                "source_timestamp_ns": stamp,
+                "received_timestamp_ns": int(body["raw"]["received_wall_time"] * 1e9),
+                "frame_id": body["raw"]["scan"]["frame_id"],
+                "stream_id": body["source"],
+            },
+            payload={
+                "observation": body,
+                "mode": "diagnostic",
+                "binding": binding,
+                "daemon_instance_id": daemon,
+                "usable_for_real_execution": False,
+            },
+        )
+        for stamp, body in samples
+    ]
+
+
+def check_destination(path: Path) -> Path:
+    from rosclaw.practice.writers.mcap_writer import McapWriter
+
+    if not McapWriter.is_available():
+        raise RuntimeError("Install rosclaw[recording] for MCAP capture")
+    root = path.expanduser().absolute()
+    if root.exists() or root.is_symlink() or not root.parent.is_dir():
+        raise ValueError("Choose a new directory under an existing parent")
+    return root
+
+
+def seal_observations(root: Path, samples: list[RuntimeEvent]) -> dict[str, Any]:
+    """Write one homogeneous stream, then verify the completed recording and catalog."""
     from rosclaw.practice.config import RecorderConfig
     from rosclaw.practice.recorder import PracticeRecorder
     from rosclaw.practice.storage.layout import generate_practice_id
@@ -116,25 +156,24 @@ def _seal(
     from rosclaw.runtime.bus import RuntimeBus
     from rosclaw.runtime.event import RuntimeEvent
 
+    first = samples[0]
     root.mkdir(mode=0o700)
     pid = generate_practice_id()
     recorder = PracticeRecorder(
         RuntimeBus(),
         data_root=root,
-        config=RecorderConfig(mcap_enabled=True),
+        config=RecorderConfig(mcap_enabled=True, telemetry_enabled=False),
         publish_to_event_bus=False,
     )
 
-    def emit(kind: str, body: dict[str, Any], payload: dict[str, Any], **metadata: Any) -> None:
-        received = body["raw"]["received_wall_time"]
+    def boundary(kind: str, sample: RuntimeEvent, **payload: Any) -> None:
         recorder.on_event(
             RuntimeEvent(
                 type=kind,
                 source="runtime",
-                robot=robot,
-                body_id=binding["instance_id"],
-                timestamp=datetime.fromtimestamp(received, UTC),
-                metadata=metadata,
+                robot=sample.robot,
+                body_id=sample.body_id,
+                timestamp=sample.timestamp,
                 payload=payload,
             )
         )
@@ -142,24 +181,9 @@ def _seal(
     recorder.initialize()
     recorder.start()
     try:
-        emit("practice.start", samples[0][1], {"practice_id": pid})
-        for stamp, body in samples:
-            emit(
-                "observation",
-                body,
-                {
-                    "observation": body,
-                    "mode": "diagnostic",
-                    "binding": binding,
-                    "daemon_instance_id": daemon,
-                    "usable_for_real_execution": False,
-                },
-                source_timestamp_ns=stamp,
-                received_timestamp_ns=int(body["raw"]["received_wall_time"] * 1e9),
-                frame_id=body["raw"]["scan"]["frame_id"],
-                stream_id=body["source"],
-            )
-        emit("practice.stop", samples[-1][1], {"outcome": "UNKNOWN"})
+        boundary("practice.start", first, practice_id=pid, skill_id=first.metadata.get("skill_id"))
+        event_ids = [recorder.record_sample(sample) for sample in samples]
+        boundary("practice.stop", samples[-1], outcome="UNKNOWN")
     finally:
         recorder.stop()
     summary = recorder.summary
@@ -173,7 +197,7 @@ def _seal(
         or summary.event_count != len(samples)
     ):
         raise RuntimeError("Recording failed verification. Do not ingest this directory")
-    report = PracticeVerifier(root).verify(pid, strict=True, required_event_types=["observation"])
+    report = PracticeVerifier(root).verify(pid, strict=True, required_event_types=[first.type])
     if not report.passed:
         raise RuntimeError("Practice artifacts failed strict verification")
     with summary.mcap_path.open("rb") as stream:
@@ -181,7 +205,9 @@ def _seal(
     return {
         "ok": True,
         "practice_id": pid,
-        "robot_id": robot,
+        "event_ids": event_ids,
+        "robot_id": first.robot,
+        "evidence_domain": "UNKNOWN",
         "samples": len(samples),
         "duration_ms": summary.duration_ms,
         "mcap_path": str(summary.mcap_path),
@@ -193,24 +219,19 @@ def _seal(
 
 def run_scan(args: argparse.Namespace) -> int:
     from rosclaw.daemon.client import DaemonClient
-    from rosclaw.practice.writers.mcap_writer import McapWriter
 
     try:
         if not args.socket.strip():
             raise ValueError("--socket requires the observer path")
         if not 1 <= args.samples <= 300:
             raise ValueError("--samples must be in [1, 300]")
-        if not McapWriter.is_available():
-            raise RuntimeError("Install rosclaw[recording] for MCAP capture")
-        root = args.out.expanduser().absolute()
-        if root.exists() or root.is_symlink() or not root.parent.is_dir():
-            raise ValueError("--out must be a new directory under an existing parent")
+        root = check_destination(args.out)
         client = DaemonClient(socket_path=args.socket)
         robot, daemon, binding = _binding(client)
         samples = _collect(client, robot, daemon, args.samples)
         if _binding(client) != (robot, daemon, binding):
             raise ValueError("Observer or Body binding changed during capture")
-        result = _seal(root, robot, daemon, binding, samples)
+        result = seal_observations(root, _scan_events(robot, daemon, binding, samples))
     except (KeyError, TypeError, ValueError, OSError, RuntimeError, OverflowError) as exc:
         result = {"ok": False, "error": str(exc), "usable_for_real_execution": False}
     print(json.dumps(result) if args.json else result.get("error") or result["mcap_path"])

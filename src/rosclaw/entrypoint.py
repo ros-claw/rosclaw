@@ -69,6 +69,15 @@ def _dispatch(argv: list[str]) -> int:
 
         return dispatch_physical_memory_argv(argv[1:])
 
+    if argv[:2] == ["practice", "run"]:
+        import argparse
+
+        from rosclaw.practice.camera import configure_run_parser, run_capture
+
+        parser = argparse.ArgumentParser(prog="rosclaw practice run", allow_abbrev=False)
+        configure_run_parser(parser)
+        return run_capture(parser.parse_args(argv[2:]))
+
     if argv[:2] == ["practice", "record-scan"]:
         import argparse
 

@@ -13,7 +13,6 @@ class TestPracticeNonDefaultDataRoot:
     def test_run_uses_output_root_and_validate_finds_it(
         self,
         linked_realsense_workspace,
-        fake_realsense_skill,
         tmp_path,
     ):
         custom_root = tmp_path / "custom_practice"
@@ -22,8 +21,9 @@ class TestPracticeNonDefaultDataRoot:
             robot_type=None,
             task="test_task",
             skill="realsense_capture_rgbd",
+            mock=True,
             provider=None,
-            capability="vlm.risk_assessment",
+            capability="vlm.scene_understanding",
             output_root=str(custom_root),
             data_root=None,
             workspace=str(linked_realsense_workspace),
@@ -51,7 +51,6 @@ class TestPracticeNonDefaultDataRoot:
     def test_run_ignores_default_root_when_output_root_given(
         self,
         linked_realsense_workspace,
-        fake_realsense_skill,
         tmp_path,
     ):
         default_root = tmp_path / "default_root"
@@ -64,8 +63,9 @@ class TestPracticeNonDefaultDataRoot:
             robot_type=None,
             task=None,
             skill="realsense_capture_rgbd",
+            mock=True,
             provider=None,
-            capability="vlm.risk_assessment",
+            capability="vlm.scene_understanding",
             output_root=str(custom_root),
             data_root=str(default_root),
             workspace=str(linked_realsense_workspace),

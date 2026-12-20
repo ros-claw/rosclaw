@@ -49,66 +49,43 @@ class TestPracticeZeroEventsNotSuccess:
         assert manifest["status"]["outcome"] == "FAILED"
         assert manifest["status"]["failure_labels"] == ["zero_events"]
 
-    def test_cli_run_skill_failure_records_zero_events_and_fails(
-        self,
-        linked_realsense_workspace,
-        tmp_path,
+    def test_cli_run_skill_failure_records_failure_and_stops(
+        self, linked_realsense_workspace, tmp_path, monkeypatch
     ):
-        """If the skill handler returns an error, the episode must fail with zero events."""
-        from rosclaw.skill_manager.registry import SkillEntry, SkillRegistry
+        """A camera writer failure still leaves inspectable evidence of the failed session."""
 
-        def _failing_load_builtins(registry=None):
-            if registry is None:
-                registry = SkillRegistry()
-            registry.register(
-                SkillEntry(
-                    name="realsense_capture_rgbd",
-                    description="Failing RealSense skill stub",
-                    skill_type="programmed",
-                    handler=lambda _params: {
-                        "status": "error",
-                        "reason": "No RealSense MCP server installed or healthy",
-                    },
-                    metadata={"builtin": True},
-                    version="1.0.0",
-                )
-            )
-            return registry, []
+        def fail(*args):
+            raise OSError("fixture disk full")
 
-        import rosclaw.skill.builtins as builtins_module
+        monkeypatch.setattr("rosclaw.practice.camera_fixture._write_images", fail)
+        output_root = tmp_path / "episode"
+        args = SimpleNamespace(
+            robot="d405_lab_01",
+            robot_type=None,
+            task=None,
+            skill="realsense_capture_rgbd",
+            mock=True,
+            provider=None,
+            capability="vlm.scene_understanding",
+            output_root=str(output_root),
+            data_root=None,
+            workspace=str(linked_realsense_workspace),
+            json=False,
+        )
 
-        original_load_builtins = builtins_module.load_builtins
-        builtins_module.load_builtins = _failing_load_builtins
-        try:
-            output_root = tmp_path / "episode"
-            args = SimpleNamespace(
-                robot="d405_lab_01",
-                robot_type=None,
-                task=None,
-                skill="realsense_capture_rgbd",
-                provider=None,
-                capability="vlm.risk_assessment",
-                output_root=str(output_root),
-                data_root=None,
-                workspace=str(linked_realsense_workspace),
-                json=False,
-            )
+        assert cmd_practice_run(args) == 1
 
-            assert cmd_practice_run(args) == 1
+        session_dir = next((output_root / "sessions").iterdir())
+        episode = json.loads((session_dir / "episode.json").read_text())
+        assert episode["outcome"] == "FAILED"
+        assert "skill_failure" in episode["failure_labels"]
+        # Runtime lifecycle events are still recorded even when the skill fails.
+        assert episode["event_count"] >= 2
 
-            session_dir = next((output_root / "sessions").iterdir())
-            episode = json.loads((session_dir / "episode.json").read_text())
-            assert episode["outcome"] == "FAILED"
-            assert "skill_failure" in episode["failure_labels"]
-            # Runtime lifecycle events are still recorded even when the skill fails.
-            assert episode["event_count"] >= 2
-
-            validate_args = SimpleNamespace(
-                episode_id=session_dir.name,
-                data_root=str(output_root),
-                strict=False,
-                json=False,
-            )
-            assert cmd_practice_validate(validate_args) == 1
-        finally:
-            builtins_module.load_builtins = original_load_builtins
+        validate_args = SimpleNamespace(
+            episode_id=session_dir.name,
+            data_root=str(output_root),
+            strict=False,
+            json=False,
+        )
+        assert cmd_practice_validate(validate_args) == 1

@@ -1,4 +1,4 @@
-"""Tests that ``rosclaw practice run`` records MCP skill artifacts and events."""
+"""Tests that ``rosclaw practice run`` records offline camera artifacts and events."""
 
 from __future__ import annotations
 
@@ -14,7 +14,6 @@ class TestPracticeRecordsMcpArtifacts:
     def test_run_records_camera_provider_and_sandbox_events(
         self,
         linked_realsense_workspace,
-        fake_realsense_skill,
         tmp_path,
     ):
         output_root = tmp_path / "episode"
@@ -23,8 +22,9 @@ class TestPracticeRecordsMcpArtifacts:
             robot_type=None,
             task="realsense_inspection",
             skill="realsense_capture_rgbd",
-            provider="cosmos-reason2-lan",
-            capability="vlm.risk_assessment",
+            mock=True,
+            provider="mock_vlm",
+            capability="vlm.scene_understanding",
             output_root=str(output_root),
             data_root=None,
             workspace=str(linked_realsense_workspace),
@@ -67,7 +67,7 @@ class TestPracticeRecordsMcpArtifacts:
         provider_result = provider_files[-1]
         assert provider_result.exists()
         provider_data = json.loads(provider_result.read_text())
-        assert provider_data["provider_id"] == "cosmos-reason2-lan"
+        assert provider_data["provider_id"] == "mock_vlm"
         assert "normalized" in provider_data
 
         # timeline.jsonl is deprecated; the canonical event stream is events.jsonl.
@@ -77,7 +77,6 @@ class TestPracticeRecordsMcpArtifacts:
     def test_run_without_provider_records_camera_and_sandbox(
         self,
         linked_realsense_workspace,
-        fake_realsense_skill,
         tmp_path,
     ):
         output_root = tmp_path / "episode"
@@ -86,8 +85,9 @@ class TestPracticeRecordsMcpArtifacts:
             robot_type=None,
             task=None,
             skill="realsense_capture_rgbd",
+            mock=True,
             provider=None,
-            capability="vlm.risk_assessment",
+            capability="vlm.scene_understanding",
             output_root=str(output_root),
             data_root=None,
             workspace=str(linked_realsense_workspace),

@@ -19,7 +19,7 @@ def _start_args(practice_home: Path, **overrides) -> SimpleNamespace:
         "task": None,
         "skill": None,
         "provider": None,
-        "capability": "vlm.risk_assessment",
+        "capability": "vlm.scene_understanding",
         "sources": "runtime",
         "mock": False,
         "duration": "1s",
@@ -83,28 +83,10 @@ def test_practice_runtime_source_writes_lifecycle_events(practice_home):
     assert episode["outcome"] == "SUCCESS"
 
 
-def test_practice_default_camera_skill_when_none_provided(practice_home, monkeypatch):
-    """If camera source is enabled without --skill, default to realsense_capture_rgbd."""
-
-    def _fake_execute(self, skill_name: str, parameters: dict | None = None):
-        output_dir = Path(parameters.get("output_dir", "/tmp"))
-        output_dir.mkdir(parents=True, exist_ok=True)
-        color_path = output_dir / "color.png"
-        color_path.write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x00" * 20)
-        return {
-            "status": "success",
-            "handler_result": {
-                "artifacts": {"color": str(color_path)},
-                "metrics": {"latency_ms": 10.0},
-            },
-        }
-
-    monkeypatch.setattr(
-        "rosclaw.skill_manager.executor.SkillExecutor.execute",
-        _fake_execute,
+def test_practice_mock_camera_default(practice_home):
+    args = _start_args(
+        practice_home, skill=None, sources="camera,runtime", duration="1s", mock=True
     )
-
-    args = _start_args(practice_home, skill=None, sources="camera,runtime", duration="1s")
     assert cmd_practice_start(args) == 0
 
     session_dir = next((practice_home / "practice_output" / "sessions").iterdir())

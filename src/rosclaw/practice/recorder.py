@@ -258,12 +258,24 @@ class PracticeRecorder(RuntimeConsumer):
         """
         self._consume(event, self._subscription)
 
-    def _consume(self, event: RuntimeEvent, generation: object | None) -> None:
+    def record_sample(self, event: RuntimeEvent) -> str:
+        """Return the assigned Practice ID for a directly supplied observation.
+
+        The caller must still check the session's final flush barrier.
+        """
+        if event.type in ("practice.start", "practice.stop"):
+            raise ValueError("Expected an observation")
+        identity = self._consume(event, self._subscription)
+        if identity is None:
+            raise RuntimeError("No active recording accepted this observation")
+        return identity
+
+    def _consume(self, event: RuntimeEvent, generation: object | None) -> str | None:
         if event.type == "practice.event" and event.source.startswith("practice_recorder:"):
-            return
+            return None
         with self._session_lock:
             if generation is None or generation is not self._subscription or not self.is_running:
-                return
+                return None
             if self._sealing is not None:
                 if event.type == "practice.start" or (
                     self._auto_start_on_skill
@@ -272,13 +284,13 @@ class PracticeRecorder(RuntimeConsumer):
                     self.wait_for_seal()
                     self._sealing = None
                 else:
-                    return
+                    return None
             if event.type == "practice.start":
                 self._on_practice_start(event)
-                return
+                return None
             if event.type == "practice.stop":
                 self._on_practice_stop(event)
-                return
+                return None
             if (
                 self._session is None
                 and self._auto_start_on_skill
@@ -286,7 +298,7 @@ class PracticeRecorder(RuntimeConsumer):
             ):
                 self._auto_start_session_from_skill(event)
             if self._session is None:
-                return
+                return None
             envelope = self._record_event(event)
 
         # Never call external subscribers while holding the recording lock.
@@ -301,6 +313,7 @@ class PracticeRecorder(RuntimeConsumer):
                 )
             except Exception as e:
                 logger.error("Failed to publish practice.event: %s", e)
+        return envelope.event_id
 
     def _auto_start_session_from_skill(self, event: RuntimeEvent) -> None:
         """Create a default practice session when a skill starts without one."""
