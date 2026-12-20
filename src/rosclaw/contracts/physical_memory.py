@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
 from typing import Annotated, Literal, get_args
 
 from pydantic import (
@@ -15,6 +14,7 @@ from pydantic import (
     model_validator,
 )
 
+from rosclaw.contracts.common import fact_time_key
 from rosclaw.contracts.perception import Fraction, RegionLabel
 from rosclaw.contracts.receipt_fault import ReceiptFault
 from rosclaw.practice.schemas import CaptureInteger
@@ -165,17 +165,7 @@ class EpisodeSearch(BaseModel):
 
     @model_validator(mode="after")
     def check_timestamp(self) -> EpisodeSearch:
-        bounds = []
-        for value in (self.not_before, self.before):
-            if value is None:
-                continue
-            timestamp = datetime.fromisoformat(value)
-            if timestamp.utcoffset() is None:
-                raise ValueError("episode search requires a timestamp with a UTC offset")
-            try:
-                bounds.append(timestamp.astimezone(UTC))
-            except OverflowError as exc:
-                raise ValueError("episode search time is outside the UTC range") from exc
+        bounds = [fact_time_key(v) for v in (self.not_before, self.before) if v is not None]
         if len(bounds) == 2 and bounds[0] >= bounds[1]:
             raise ValueError("episode search requires not_before < before")
         return self

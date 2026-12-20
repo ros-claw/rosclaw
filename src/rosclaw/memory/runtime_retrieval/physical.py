@@ -8,12 +8,12 @@ import re
 from collections.abc import Callable
 from concurrent.futures import Future, wait
 from dataclasses import dataclass
-from datetime import UTC, datetime
 from pathlib import Path
 from threading import BoundedSemaphore, Thread
 from time import monotonic
 from typing import TYPE_CHECKING, Any, Protocol
 
+from rosclaw.contracts.common import fact_time_key
 from rosclaw.contracts.physical_memory import (
     EpisodeSearch as EpisodeSearch,
 )
@@ -426,8 +426,8 @@ def _search_episodes(store: PhysicalFactReader, query: PhysicalMemoryQuery, scop
         )
         if value is not None
     }
-    start = datetime.fromisoformat(search.not_before).astimezone(UTC) if search.not_before else None
-    end = datetime.fromisoformat(search.before).astimezone(UTC) if search.before else None
+    start = fact_time_key(search.not_before) if search.not_before else None
+    end = fact_time_key(search.before) if search.before else None
     candidates = store.search_receipt_facts(
         {**filters, **selectors},
         not_before=search.not_before,
@@ -444,14 +444,14 @@ def _search_episodes(store: PhysicalFactReader, query: PhysicalMemoryQuery, scop
         receipt = match["value"]
         if any(receipt.get(key) != value for key, value in selectors.items()):
             continue
-        recorded = datetime.fromisoformat(match["recorded_at"])
+        recorded = fact_time_key(match["recorded_at"])
         if (start is not None and recorded < start) or (end is not None and recorded >= end):
             continue
         matches.append({**filters, **match})
     # Preserve the SQL order even when reading through an external fact reader.
     # UTC timestamps can use different offsets or omit trailing fractions.
     matches.sort(key=lambda match: match["evidence"]["evidence_id"])
-    matches.sort(key=lambda match: datetime.fromisoformat(match["recorded_at"]), reverse=True)
+    matches.sort(key=lambda match: fact_time_key(match["recorded_at"]), reverse=True)
     return {
         "status": "FOUND" if matches else "FACT_NOT_FOUND",
         "matches": matches,

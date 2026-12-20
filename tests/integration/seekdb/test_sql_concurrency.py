@@ -1018,6 +1018,48 @@ def test_sparse_episode_filters_precede_window_and_match_exact_case(store):
             store.search_receipt_facts(filters, not_before=None, limit=1)
 
 
+def test_fact_discovery_compares_offsets_and_subseconds_before_limit(store):
+    from rosclaw.contracts.common import fact_digest
+    from rosclaw.daemon.receipt_feed import receipt_fact
+
+    # Ascending instants, including different local dates and an exact second.
+    stamps = [
+        "2026-12-02T04:45:00+05:45",
+        "2026-12-02T00:00:00Z",
+        "2026-12-02T00:00:00.000001Z",
+        "2026-12-01T18:30:00.005-0530",
+        "2026-12-01T19:00:00.123456788-05:00",
+        "2026-12-02T05:45:00.123456789+05:45",
+        "2026-12-01T16:00:00.123457-08:00",
+    ]
+    for i, stamp in enumerate(stamps, 1):
+        store.write_receipt_fact(receipt_fact(
+            "lab", "a" * 64, i, stamp,
+            {"body_id": "b", "action_id": f"action-{i}", "evidence_domain": "SHADOW"},
+        ))
+        identity = {"scope_id": "lab", "practice_id": f"p{i}", "episode_id": f"e{i}"}
+        row = {
+            **identity, "id": fact_digest(identity), "body_id": "b", "session_id": "s",
+            "robot_id": "robot", "recorded_at": stamp, "evidence_domain": "UNKNOWN",
+            "event_count": 1, "manifest_sha256": "a" * 64, "outcome": "SUCCESS",
+            "asset": {"sha256": "b" * 64, "media_type": "application/mcap", "size_bytes": 30},
+        }
+        store.write_practice_recording_fact({**row, "content_hash": fact_digest(row)})
+    filters = {"scope_id": "lab", "body_id": "b"}
+    assert [
+        r["recorded_at"] for r in store.recent_recordings(**filters, limit=5)
+    ] == stamps[:-6:-1]
+    filters["evidence_domain"] = "SHADOW"
+    assert [
+        r["recorded_at"] for r in store.search_receipt_facts(filters, not_before=None, limit=3)
+    ] == stamps[:-4:-1]
+    rows = store.search_receipt_facts(
+        filters, not_before="2026-12-02T05:30:00.123456789+05:30",
+        before="2026-12-02T00:00:00.123457Z", limit=2,
+    )
+    assert [r["recorded_at"] for r in rows] == [stamps[5]]
+
+
 def test_episode_interval_compares_utc_instants_before_limit(store):
     from rosclaw.daemon.receipt_feed import receipt_fact
     from rosclaw.memory.runtime_retrieval.facade import build_retrieval_facade

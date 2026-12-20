@@ -159,6 +159,27 @@ def test_backup_streams_one_canonical_snapshot_without_materializing_tables(sour
     assert destination.rows == rows
 
 
+@pytest.mark.parametrize("stamp", [
+    "2026-12-01T00:00:00+00:60",
+    "2026-12-01T00:00:00+00:00:10",
+    "2026-12-01T00:00:00.1111111111Z",
+    "9999-12-31T20:00:00-08:00",
+    "20261201T120559Z",
+    "2026-12-01x00:00:00Z",
+])
+def test_backup_rejects_time_outside_sql_fact_profile(source, tmp_path, stamp):
+    from rosclaw.storage.physical_backup import backup_physical_facts
+
+    root, store = source
+    row = store.rows["daemon_receipt_facts"][0]
+    row.pop("content_hash")
+    row["recorded_at"] = stamp
+    row["content_hash"] = _canonical_sha256(row)
+    with pytest.raises(ValueError):
+        backup_physical_facts(store, root, tmp_path / "bad")
+    assert not (tmp_path / "bad").exists()
+
+
 @pytest.mark.parametrize("sequence", [0, -1, True, 2**63])
 def test_backup_rejects_nonledger_sequence_even_with_new_id_and_hash(source, tmp_path, sequence):
     from rosclaw.storage.physical_backup import backup_physical_facts

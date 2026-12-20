@@ -834,6 +834,29 @@ def test_newest_episode_orders_by_instant_and_never_substitutes_an_older_short_h
     assert _retrieve(query.model_copy(update={"max_bytes": 1400}), facts)["hits"]
 
 
+def test_episode_interval_keeps_nanoseconds_on_offset_rollover():
+    facts = Facts()
+    old, current = [
+        receipt_fact("site-a", "a" * 64, seq, stamp, {
+            **facts.receipt["receipt"], "action_id": label,
+        })
+        for label, seq, stamp in (
+            ("old", 2, "2026-12-01T19:00:00.123456777-05:00"),
+            ("current", 4, "2026-12-02T05:30:00.123456778+05:30"),
+        )
+    ]
+    facts.search_receipt_facts = lambda *args, **kwargs: [old, current]
+    for search in (
+        {},
+        {"not_before": "2026-12-02T00:00:00.123456778Z",
+         "before": "2026-12-02T00:00:00.123456779Z"},
+    ):
+        query = _query(action_id=None, episode_search=search, top_k=1)
+        hits = _retrieve(query, facts)["hits"]
+        assert [h["value"]["action_id"] for h in hits] == ["current"]
+        assert hits[0]["evidence"]["evidence_id"] == current["id"]
+
+
 def test_episode_interval_rechecks_original_time_when_store_ignores_filters():
     facts = Facts()
     facts.search_receipt_facts = lambda *args, **kwargs: [facts.receipt]

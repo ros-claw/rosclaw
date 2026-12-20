@@ -11,13 +11,12 @@ import uuid
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Generator, Iterator
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
 from itertools import groupby
 from operator import itemgetter
 from typing import TYPE_CHECKING, Any
 from urllib.parse import unquote, urlsplit
 
-from rosclaw.contracts.common import fact_digest
+from rosclaw.contracts.common import fact_digest, fact_time_key
 
 if TYPE_CHECKING:
     from rosclaw.memory.retrieval import MemoryQuery
@@ -739,6 +738,19 @@ ROSCLAW_STRUCTURED_SCHEMAS: dict[str, Any] = {
 _FACT_PAYLOAD = {"daemon_receipt_facts": "receipt", "practice_recording_facts": "asset"}
 FACT_TABLES = tuple(_FACT_PAYLOAD)
 
+# SQL equivalent of fact_time_key. DATETIME drops zone offsets and rounds
+# beyond six places. Shift only whole seconds, then append the original fraction.
+_FACT_TIME_KEY = """
+CONCAT(TIMESTAMPADD(MINUTE,
+    CASE WHEN RIGHT(recorded_at, 1) = 'Z' THEN 0 ELSE
+        IF(SUBSTRING(REPLACE(RIGHT(recorded_at, 6), ':', ''), -5, 1) = '-', 1, -1)
+        * (CAST(SUBSTRING(REPLACE(RIGHT(recorded_at, 6), ':', ''), -4, 2) AS SIGNED) * 60
+           + CAST(RIGHT(recorded_at, 2) AS SIGNED))
+    END, CAST(LEFT(recorded_at, 19) AS DATETIME)),
+    '.', RPAD(IF(SUBSTRING(recorded_at, 20, 1) = '.',
+        REGEXP_SUBSTR(SUBSTRING(recorded_at, 21), '^[0-9]+'), ''), 9, '0'))
+"""
+
 
 def _unique_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     fields = dict(pairs)
@@ -773,8 +785,7 @@ def validate_physical_fact(table: str, row: dict[str, Any]) -> None:
         if k != field and kind.startswith("TEXT") and not (k == "body_id" and row[k] is None)
     ):
         raise ValueError(f"invalid {table} payload")
-    if datetime.fromisoformat(row["recorded_at"]).utcoffset() is None:
-        raise ValueError("physical fact timestamp requires a UTC offset")
+    fact_time_key(row["recorded_at"])
     if table == "daemon_receipt_facts":
         from rosclaw.kernel.contracts import EvidenceDomain, ExecutionMode, evidence_domain_for_mode
 
@@ -1714,17 +1725,11 @@ class SeekDBSQLStore(StructuredStore):
                     f"receipt, '{{}}'), '$.{key}')) = BINARY %s"
                 )
                 params.append(filters[key])
-        # The signed feed uses UTC with optional fractions. String ordering
-        # puts 00Z after 00.001Z and can discard the newest item before LIMIT.
-        instant = "CAST(recorded_at AS DATETIME(6))"
         for op, boundary in ((">=", not_before), ("<", before)):
             if boundary is not None:
-                parsed = datetime.fromisoformat(boundary)
-                if parsed.utcoffset() is None:
-                    raise ValueError("receipt search requires UTC offsets")
-                sql += f" AND {instant} {op} CAST(%s AS DATETIME(6))"
-                params.append(parsed.astimezone(UTC).replace(tzinfo=None).isoformat(timespec="microseconds"))
-        sql += f" ORDER BY {instant} DESC, id LIMIT %s"
+                sql += f" AND {_FACT_TIME_KEY} {op} %s"
+                params.append(fact_time_key(boundary))
+        sql += f" ORDER BY {_FACT_TIME_KEY} DESC, id LIMIT %s"
         params.append(limit)
         with self._pool.acquire() as connection, connection.cursor() as cursor:
             cursor.execute(sql, params)
@@ -1778,7 +1783,7 @@ class SeekDBSQLStore(StructuredStore):
         )
         with self._pool.acquire() as connection, connection.cursor() as cursor:
             cursor.execute(
-                f"SELECT * FROM practice_recording_facts{where} ORDER BY recorded_at DESC, id LIMIT %s",
+                f"SELECT * FROM practice_recording_facts{where} ORDER BY {_FACT_TIME_KEY} DESC, id LIMIT %s",
                 [*params, limit],
             )
             return [_decode_fact("practice_recording_facts", row) for row in cursor.fetchall()]

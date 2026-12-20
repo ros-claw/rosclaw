@@ -247,7 +247,10 @@ body on a given day, the agent can call `query_memory` with this input.
 ```
 
 SeekDB applies these exact filters before the candidate limit. Time windows
-include the lower bound and exclude the upper bound. Supply `capability_id`
+include the lower bound and exclude the upper bound. Use a date and time
+through seconds, an optional fraction of up to nine digits, and `Z` or a
+numeric offset such as `+05:45`. Receipt and recording queries compare UTC
+instants. They preserve the original timestamp and digest. Supply `capability_id`
 or `final_state` only when known. For a specific hit, pass both values in
 `get_execution_receipt` unchanged to the tool of that name for an owner check
 and digest comparison. Historical records never authorize a new dispatch.

@@ -14,6 +14,7 @@ import hashlib
 import json
 import re
 import uuid
+from datetime import UTC, datetime
 from typing import Any, ClassVar
 
 from pydantic import BaseModel, ConfigDict
@@ -57,6 +58,26 @@ def fact_digest(row: dict[str, Any]) -> str:
     """The v1 receipt feed and recording index hash ASCII-escaped JSON."""
     wire = json.dumps(row, sort_keys=True, separators=(",", ":"), allow_nan=False)
     return hashlib.sha256(wire.encode()).hexdigest()
+
+
+def fact_time_key(value: str) -> str:
+    """UTC sort key for physical facts. Keep the original timestamp in the signed row."""
+    match = re.fullmatch(
+        r"[1-9]\d{3}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.(\d{1,9}))?"
+        r"(?:Z|[+-](?:[01]\d|2[0-3]):?[0-5]\d)",
+        value,
+        re.ASCII,
+    )
+    if not match:
+        raise ValueError("Physical time requires ISO date, seconds and a UTC offset")
+    try:
+        instant = datetime.fromisoformat(value).astimezone(UTC)
+    except OverflowError as exc:
+        raise ValueError("Physical time is outside the UTC range") from exc
+    if instant.year < 1000:
+        raise ValueError("Physical time is outside the SQL range")
+    # datetime only stores six decimal places. Device captures can have nine.
+    return instant.isoformat(" ", timespec="seconds")[:19] + "." + (match[1] or "").ljust(9, "0")
 
 
 def new_id(prefix: str) -> str:
