@@ -14,13 +14,19 @@
 from __future__ import annotations
 
 import json
-import os
-import stat
-from dataclasses import asdict, dataclass
+from collections.abc import Callable, Iterable
+from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 
-from rosclaw.contracts.operator.decision import key_fingerprint, public_key_from_pem
+from rosclaw.contracts.common import fact_digest
+from rosclaw.contracts.operator.decision import (
+    key_fingerprint,
+    public_key_from_pem,
+    public_key_to_pem,
+)
+from rosclaw.daemon.ledger import LedgerEvent
+from rosclaw.utils.files import private_directory, private_json, publish_bytes
 
 REGISTRY_FILE = "operator-enrollments.json"
 
@@ -53,66 +59,118 @@ class EnrollmentRecord:
         data["fingerprint"] = self.fingerprint
         return data
 
+    def validate(self) -> None:
+        if (
+            type(self.operator_uid) is not int
+            or not 0 <= self.operator_uid < 2**32 - 1
+            or type(self.version) is not int
+            or self.version != 1
+            or self.purpose != "operator-decision"
+            or self.status not in ("active", "revoked")
+            or not isinstance(self.enrollment_id, str)
+            or not self.enrollment_id.strip()
+            or self.enrollment_id.strip() != self.enrollment_id
+            or not self.enrollment_id.isprintable()
+            or len(self.enrollment_id) > 256
+            or not isinstance(self.revoked_at, str)
+            or (self.status == "active") != (self.revoked_at == "")
+            or not isinstance(self.created_at, str)
+            or not self.created_at
+            or not isinstance(self.public_key_pem, str)
+            or len(self.public_key_pem) > 1024
+            or public_key_to_pem(public_key_from_pem(self.public_key_pem)) != self.public_key_pem
+        ):
+            raise ValueError("Invalid operator enrollment")
+
 
 class OperatorRegistry:
-    """持久化 enrollment registry。``path=None`` 时纯内存（仅测试）。"""
+    """Single writer under the daemon decision lock. Publish grants after durable commit."""
+
+    MAX_BYTES = 16 * 1024 * 1024
 
     def __init__(self, path: Path | None) -> None:
         self._path = path
         self._records: dict[str, EnrollmentRecord] = {}
         self._burned_nonces: set[str] = set()
-        if path is not None and path.exists():
+        self._retired: set[str] = set()
+        if path is not None:
             self._load(path)
 
     def _load(self, path: Path) -> None:
-        mode = stat.S_IMODE(path.stat().st_mode)
-        if mode & 0o077:
-            raise RegistryError(
-                "REGISTRY_PERMISSIONS", f"registry {path} must be 0600 (found {mode:o})"
-            )
         try:
-            data = json.loads(path.read_text(encoding="utf-8"))
-            for raw in data.get("enrollments", []):
+            with private_directory(path.parent, create=True) as directory:
+                try:
+                    data = private_json(directory, path.name, max_bytes=self.MAX_BYTES)
+                except FileNotFoundError:
+                    return
+            if set(data) != {"enrollments", "burned_nonces"} or not all(
+                isinstance(v, list) for v in data.values()
+            ):
+                raise ValueError
+            for raw in data["enrollments"]:
                 record = EnrollmentRecord(**raw)
-                public_key_from_pem(record.public_key_pem)  # validate
+                record.validate()
+                if record.enrollment_id in self._records:
+                    raise ValueError
                 self._records[record.enrollment_id] = record
-            self._burned_nonces = set(data.get("burned_nonces", []))
-        except (json.JSONDecodeError, TypeError, KeyError, ValueError) as exc:
-            raise RegistryError("REGISTRY_CORRUPT", f"registry corrupt: {exc}") from exc
+            for nonce in data["burned_nonces"]:
+                if not isinstance(nonce, str) or not nonce or nonce in self._burned_nonces:
+                    raise ValueError
+                self._burned_nonces.add(nonce)
+        except (OSError, TypeError, KeyError, ValueError, RecursionError) as exc:
+            raise RegistryError(
+                "REGISTRY_CORRUPT", "Operator registry is invalid or unsafe"
+            ) from exc
 
-    def _save(self) -> None:
+    def reconcile(self, events: Iterable[LedgerEvent]) -> None:
+        """Never take a grant from just one side of an interrupted snapshot update."""
+        grants: dict[str, dict] = {}
+        for event in events:
+            if event.event_type == "OPERATOR_ENROLLMENT_REVOKED":
+                self._retired.add(event.entity_id)
+            elif event.event_type == "OPERATOR_ENROLLMENT_REGISTERED":
+                grants[event.entity_id] = event.payload
+        self._retired.update(grants.keys() - self._records.keys())
+        for key, record in self._records.items():
+            if record.status != "active":
+                continue
+            event_data = grants.get(key, {})
+            # Early v1 records stored only public metadata (including the fingerprint).
+            if (
+                key in self._retired
+                or event_data.get("enrollment") != record.public_dict()
+                or (
+                    "record_sha256" in event_data
+                    and event_data["record_sha256"] != fact_digest(asdict(record))
+                )
+            ):
+                self._retired.add(key)
+                self._records[key] = replace(
+                    record, status="revoked", revoked_at=datetime.now(UTC).isoformat()
+                )
+
+    def _save(self, records: dict[str, EnrollmentRecord]) -> None:
         if self._path is None:
             return
-        self._path.parent.mkdir(parents=True, exist_ok=True)
-        os.chmod(self._path.parent, 0o700)
         payload = json.dumps(
             {
-                "enrollments": [asdict(r) for r in self._records.values()],
+                "enrollments": [asdict(r) for r in records.values()],
                 "burned_nonces": sorted(self._burned_nonces),
             },
-            indent=2,
-        )
-        tmp = self._path.with_name(self._path.name + ".tmp")
-        flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
-        if hasattr(os, "O_NOFOLLOW"):
-            flags |= os.O_NOFOLLOW
-        fd = os.open(tmp, flags, 0o600)
-        try:
-            os.fchmod(fd, 0o600)
-            os.write(fd, payload.encode())
-            os.fsync(fd)
-        finally:
-            os.close(fd)
-        if os.path.islink(self._path):
-            raise RegistryError("REGISTRY_SYMLINK", f"refusing to replace symlink {self._path}")
-        os.rename(tmp, self._path)
-        dir_fd = os.open(self._path.parent, os.O_RDONLY)
-        try:
-            os.fsync(dir_fd)
-        finally:
-            os.close(dir_fd)
+            separators=(",", ":"),
+        ).encode()
+        if len(payload) > self.MAX_BYTES:
+            raise ValueError("Operator registry capacity exhausted")
+        with private_directory(self._path.parent) as directory:
+            publish_bytes(directory, self._path.name, payload)
 
-    # -- mutations（调用方负责 ACL：仅 daemon 服务 UID） -----------------------
+    def _persist(self, records: dict[str, EnrollmentRecord]) -> None:
+        try:
+            self._save(records)
+        except (OSError, ValueError) as exc:
+            raise RegistryError(
+                "REGISTRY_UNAVAILABLE", "Could not persist operator registry"
+            ) from exc
 
     def register(
         self,
@@ -121,42 +179,48 @@ class OperatorRegistry:
         public_key_pem: str,
         operator_uid: int,
         purpose: str = "operator-decision",
+        audit: Callable[[EnrollmentRecord], None] | None = None,
     ) -> EnrollmentRecord:
-        public_key_from_pem(public_key_pem)  # 必须是合法 Ed25519 公钥
+        record = EnrollmentRecord(
+            enrollment_id, public_key_pem, operator_uid, purpose, datetime.now(UTC).isoformat()
+        )
+        try:
+            record.validate()
+        except (ValueError, TypeError) as exc:
+            raise RegistryError("INVALID_ENROLLMENT", "Invalid operator enrollment") from exc
         existing = self._records.get(enrollment_id)
-        if existing is not None:
-            if existing.public_key_pem != public_key_pem:
+        if enrollment_id in self._retired or (existing and existing.status != "active"):
+            raise RegistryError("ENROLLMENT_REVOKED", "Use a new operator enrollment ID")
+        if existing:
+            if replace(record, created_at=existing.created_at) != existing:
                 raise RegistryError(
-                    "ENROLLMENT_KEY_CONFLICT",
-                    f"enrollment {enrollment_id} already registered with a different key; "
-                    "revoke it first (no silent rotation)",
-                )
-            if existing.status == "revoked":
-                raise RegistryError(
-                    "ENROLLMENT_REVOKED",
-                    f"enrollment {enrollment_id} was revoked; use a new enrollment id",
+                    "ENROLLMENT_KEY_CONFLICT", "Enrollment ID bound to another key, purpose or UID"
                 )
             return existing
-        record = EnrollmentRecord(
-            enrollment_id=enrollment_id,
-            public_key_pem=public_key_pem,
-            operator_uid=operator_uid,
-            purpose=purpose,
-            created_at=datetime.now(UTC).isoformat(),
-        )
-        self._records[enrollment_id] = record
-        self._save()
+        staged = {**self._records, enrollment_id: record}
+        self._persist(staged)
+        if audit is not None:
+            audit(record)
+        self._records = staged
         return record
 
-    def revoke(self, enrollment_id: str) -> EnrollmentRecord:
+    def revoke(
+        self, enrollment_id: str, *, audit: Callable[[EnrollmentRecord], None] | None = None
+    ) -> EnrollmentRecord:
         record = self._records.get(enrollment_id)
         if record is None:
             raise RegistryError("ENROLLMENT_UNKNOWN", f"unknown enrollment {enrollment_id}")
-        revoked = EnrollmentRecord(
-            **{**asdict(record), "status": "revoked", "revoked_at": datetime.now(UTC).isoformat()}
+        revoked = replace(
+            record, status="revoked", revoked_at=record.revoked_at or datetime.now(UTC).isoformat()
         )
-        self._records[enrollment_id] = revoked
-        self._save()
+        self._records = {**self._records, enrollment_id: revoked}
+        self._retired.add(enrollment_id)
+        # Close immediately, including on failure of either persistence path.
+        try:
+            if audit is not None:
+                audit(revoked)
+        finally:
+            self._persist(self._records)
         return revoked
 
     # -- queries --------------------------------------------------------------
@@ -182,4 +246,4 @@ class OperatorRegistry:
         if nonce in self._burned_nonces:
             raise RegistryError("NONCE_REPLAY", "challenge nonce already used")
         self._burned_nonces.add(nonce)
-        self._save()
+        self._persist(self._records)

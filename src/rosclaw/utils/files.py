@@ -172,3 +172,40 @@ def check_json_fields(value: Any, depth: int = 0) -> None:
         raise ValueError("Non-finite JSON number")
     elif value is not None and not isinstance(value, (int, float)):
         raise ValueError("Non-JSON value")
+
+
+@contextmanager
+def private_directory(path: Path, *, create: bool = False) -> Iterator[int]:
+    """Open a process-owned 0700 leaf. Never change an existing directory's mode."""
+    path = path.absolute()
+    if create:
+        with open_directory(path.parent, create=True) as parent, suppress(FileExistsError):
+            os.mkdir(path.name, mode=0o700, dir_fd=parent)
+            os.fsync(parent)
+    with open_directory(path) as directory:
+        meta = os.fstat(directory)
+        if meta.st_uid != os.geteuid() or stat.S_IMODE(meta.st_mode) != 0o700:
+            raise ValueError("Private directory must be owned by this UID and mode 0700")
+        yield directory
+
+
+def private_json(directory: int, name: str, *, max_bytes: int = 16384) -> dict[str, Any]:
+    """Read a bounded, single-link document from an already verified directory."""
+    if not name or name in (".", "..") or name != Path(name).name:
+        raise ValueError("Invalid private file name")
+    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+    with os.fdopen(fd, "rb") as handle:
+        meta = os.fstat(fd)
+        if (
+            not stat.S_ISREG(meta.st_mode)
+            or meta.st_nlink != 1
+            or meta.st_uid != os.geteuid()
+            or stat.S_IMODE(meta.st_mode) != 0o600
+            or meta.st_size > max_bytes
+        ):
+            raise ValueError("Unsafe private file")
+        data = handle.read(meta.st_size + 1)
+        after = os.fstat(fd)
+        if len(data) != meta.st_size or meta.st_ctime_ns != after.st_ctime_ns:
+            raise ValueError("Private file changed during read")
+        return parse_json_object(data)

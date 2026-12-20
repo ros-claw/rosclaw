@@ -109,6 +109,11 @@ class RuntimeClient:
         self._simulation_slot = BoundedSemaphore(1)
         self._simulation_worker: ThreadPoolExecutor | None = None
 
+    @property
+    def independent_review(self) -> bool:
+        uid = getattr(self._daemon_client, "expected_daemon_uid", None)
+        return uid is not None and uid != os.geteuid()
+
     async def _simulate(self, operation: str, *args: Any, **kwargs: Any) -> dict[str, Any]:
         # Mutable simulation sessions require serialization. Cancellation of the
         # awaiter cannot release ownership while the underlying work still runs.

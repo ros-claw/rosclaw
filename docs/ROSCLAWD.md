@@ -126,12 +126,10 @@ sudo -u rosclaw-hw rosclaw daemon arm \
   --reason "operator preflight and controller deadman verified" --json
 ```
 
-For MCP clients that support form elicitation, accepting the exact REAL action
-also performs this arm step just in time when the current daemon generation is
-still `DISARMED`. The accepted form, action-intent hash, arm event, and
-single-use Permit remain separately audited, but the operator does not need to
-run a second CLI command or handle a `permit_id`. Declining the form or changing
-the action intent never arms the daemon.
+For cross-UID MCP clients, an enrolled operator reviews the exact action
+in an independent terminal. On acceptance the daemon can arm internally
+after rechecking the challenge and runtime prerequisites. The decision,
+arm and exact permit have separate audit records.
 
 Arming is not a Permit and does not bypass per-action authorization. Disarm,
 Session loss, Action Lease expiry, Adapter generation change, and daemon close
@@ -185,33 +183,21 @@ Do not paste Permit IDs into prompts, manifests, source control, or chat logs.
 The Agent submits `authorized_action` with `request-action` or the guarded MCP
 tool and cannot issue or widen its own Permit.
 
-### Interactive host confirmation
-
-`RuntimeClient.prepare_operator_action()` builds an exact REAL proposal and a
-non-secret `rosclaw.operator_confirmation.v1` card containing its intent hash.
-A trusted MCP host may render that card to the operator. After an explicit
-accept response, `confirm_operator_action()` asks rosclawd to issue the exact
-one-shot permit, injects the returned `authorized_action`, and submits it. Its
-public result contains only `permit_injected=true` and
-`permit_exposed=false`; the permit identifier and authorized envelope are not
-returned to the Agent.
-
-The confirmation must carry the same action-intent hash. Decline, cancellation,
-missing elicitation support, hash mismatch, missing operator principal, or any
-daemon precondition fails before submission. This convenience path does not
-weaken the deployment boundary: in production, the MCP/operator host must run
-as the daemon service UID or use an equivalent authenticated operator broker,
-while the Agent remains a different UID. Same-UID development validates only
-the protocol and audit flow.
-
 ### Operator Broker pending confirmation
 
-For cross-UID deployments and MCP clients without a trusted form-elicitation host, use the
-daemon-owned Operator Broker proposal flow. The Agent may create and query its UID-bound proposal;
-only the daemon service UID can read decision challenges or decide it. Acceptance, Permit issuance,
-submission, terminal status, principal, channel, and exact action-intent hash share the durable
-Ledger chain. The Agent-side MCP exposes only public status polling and pre-decision withdrawal via
-`get_approval_status` and `cancel_approval`. See [OPERATOR_BROKER.md](OPERATOR_BROKER.md).
+Use the [operator enrollment and review instructions](OPERATOR_BROKER.md).
+Pin the daemon UID on the Agent and operator accounts. A pinned cross-UID
+client uses a daemon-owned proposal even on a host supporting elicitation.
+The operator runs `rosclaw operatord review PROPOSAL_ID` in an independent
+foreground terminal. Keep the Agent's MCP process alive to supervise the
+originating action. Operator authority comes from the enrolled UID and
+the signed challenge. A verified decision receipt establishes the decision
+only. Check the action and execution receipt separately.
+
+The Agent can use `get_approval_status` and `cancel_approval` on its own
+proposal. `operatord start` supports trusted same-account development with
+a form-capable host. Never grant that socket or signing identity to an Agent
+in a hardware deployment.
 
 ## Adapter Worker Isolation
 

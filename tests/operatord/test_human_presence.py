@@ -103,7 +103,7 @@ class TestConfirmOnTty:
 
     def test_garbage_denies(self) -> None:
         result = _run_confirm_in_pty(b"maybe\n")
-        assert result.decision is False
+        assert result.decision is None
 
     def test_no_input_times_out_as_deny(self) -> None:
         # 子进程 timeout_sec=2.0；父进程不写任何东西。
@@ -178,3 +178,24 @@ class TestForegroundCheck:
         assert os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0, (
             "PTY 前台进程应通过前台校验"
         )
+
+
+@pytest.mark.parametrize(
+    "answer", [b"YES\n", b"Y no\n", b"y\t\n", b" Y\n", b"Y" + b" " * 80 + b"X\n"]
+)
+def test_only_a_single_explicit_letter_can_approve(answer):
+    assert _run_confirm_in_pty(answer, delay=0.12).decision is not True
+
+
+def test_pending_input_from_before_the_prompt_does_not_confirm_a_decision():
+    from rosclaw.operatord.human import _confirm_on_fd
+
+    master, slave = pty.openpty()
+    try:
+        os.write(master, b"Y\n")
+        assert select.select([slave], [], [], 1)[0]
+        result = _confirm_on_fd(slave, CARD, timeout_sec=0.02, method="tty-yn")
+        assert result.decision is None
+    finally:
+        os.close(slave)
+        os.close(master)

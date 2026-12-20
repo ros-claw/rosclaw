@@ -109,7 +109,11 @@ def confirm_on_tty(card: str, *, timeout_sec: float = CONFIRM_TIMEOUT_SEC) -> Hu
             None, "tty-yn", f"no controlling terminal ({exc}) — decision refused"
         )
     try:
+        if os.tcgetpgrp(tty_fd) != os.getpgrp():
+            return HumanPromptResult(None, "tty-yn", "foreground terminal required")
         return _confirm_on_fd(tty_fd, card, timeout_sec=timeout_sec, method="tty-yn")
+    except OSError:
+        return HumanPromptResult(None, "tty-yn", "foreground terminal unavailable")
     finally:
         os.close(tty_fd)
 
@@ -166,8 +170,18 @@ def _confirm_on_fd(
     timeout_sec: float,
     method: str,
 ) -> HumanPromptResult:
+    import termios
+
     try:
-        os.write(tty_fd, (card + "\n").encode())
+        if not termios.tcgetattr(tty_fd)[3] & termios.ICANON:
+            return HumanPromptResult(None, method, "canonical terminal required")
+        termios.tcflush(tty_fd, termios.TCIFLUSH)
+        pending = memoryview((card + "\n").encode())
+        while pending:
+            written = os.write(tty_fd, pending)
+            if written <= 0:
+                return HumanPromptResult(None, method, "incomplete terminal write")
+            pending = pending[written:]
         ready, _, _ = select.select([tty_fd], [], [], timeout_sec)
         if not ready:
             os.write(tty_fd, b"\n[timeout - treated as DENY]\n")
@@ -176,10 +190,11 @@ def _confirm_on_fd(
         if not data:
             os.write(tty_fd, b"\n[EOF - treated as DENY]\n")
             return HumanPromptResult(None, method, "tty EOF — denied")
-        answer = data.decode(errors="replace").strip().upper()
         os.write(tty_fd, b"\n")
-        if answer.startswith("Y"):
+        if data in (b"Y\n", b"y\n"):
             return HumanPromptResult(True, method, "operator approved on foreground tty")
-        return HumanPromptResult(False, method, f"operator denied ({answer or 'empty'})")
-    except OSError as exc:
-        return HumanPromptResult(None, method, f"tty I/O failed ({exc}) — decision refused")
+        if data in (b"n\n", b"N\n"):
+            return HumanPromptResult(False, method, "operator declined on foreground tty")
+        return HumanPromptResult(None, method, "expected a single Y or N")
+    except (OSError, termios.error):
+        return HumanPromptResult(None, method, "tty I/O failed")

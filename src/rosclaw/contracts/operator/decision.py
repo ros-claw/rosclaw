@@ -106,15 +106,22 @@ def compute_display_hash(
 
 def generate_ed25519_keypair() -> tuple[Ed25519PrivateKey, str]:
     private = Ed25519PrivateKey.generate()
-    pem = (
-        private.public_key()
-        .public_bytes(
-            serialization.Encoding.PEM,
-            serialization.PublicFormat.SubjectPublicKeyInfo,
-        )
-        .decode()
-    )
-    return private, pem
+    return private, public_key_to_pem(private.public_key())
+
+
+def public_key_to_pem(key: Ed25519PublicKey) -> str:
+    return key.public_bytes(
+        serialization.Encoding.PEM,
+        serialization.PublicFormat.SubjectPublicKeyInfo,
+    ).decode()
+
+
+def matching_keypair(document: dict[str, Any]) -> tuple[Ed25519PrivateKey, str]:
+    private = private_key_from_pem(document["private_key_pem"])
+    public = public_key_to_pem(private.public_key())
+    if document["public_key_pem"] != public:
+        raise ValueError("Mismatched signing identity")
+    return private, public
 
 
 def private_key_to_pem(private: Ed25519PrivateKey) -> str:
@@ -314,6 +321,31 @@ class DecisionReceiptV1:
     display_hash: str = ""
     signature_b64: str = field(default="")
     protocol_version: str = PROTOCOL_VERSION_RECEIPT
+
+    @classmethod
+    def for_proof(
+        cls, proof: OperatorDecisionProofV1, principal: str, daemon_key_id: str
+    ) -> DecisionReceiptV1:
+        """Construct the unsigned receipt from the exact decision and authenticated peer."""
+        challenge = proof.challenge
+        return cls(
+            proposal_id=challenge.proposal_id,
+            decision=proof.decision,
+            operator_enrollment_id=proof.enrollment_id,
+            operator_principal=principal,
+            human_confirmation_method=proof.human_confirmation_method,
+            challenge_nonce=challenge.challenge_nonce,
+            decided_at=proof.decided_at,
+            expires_at=challenge.expires_at,
+            daemon_instance_id=challenge.daemon_instance_id,
+            daemon_key_id=daemon_key_id,
+            agent_request_id=challenge.agent_request_id,
+            mission_id=challenge.mission_id,
+            execution_mode=challenge.execution_mode,
+            capability_id=challenge.capability_id,
+            canonical_args_hash=challenge.canonical_args_hash,
+            display_hash=challenge.display_hash,
+        )
 
     @property
     def receipt_id(self) -> str:

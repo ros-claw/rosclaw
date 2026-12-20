@@ -17,7 +17,6 @@ from rosclaw.operatord.enrollment import (
     EnrollmentError,
     OperatorIdentity,
     load_identity,
-    load_or_create_identity,
 )
 
 __all__ = [
@@ -25,5 +24,4 @@ __all__ = [
     "EnrollmentError",
     "OperatorIdentity",
     "load_identity",
-    "load_or_create_identity",
 ]

@@ -3,20 +3,24 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import os
-from dataclasses import replace
-from datetime import UTC, datetime
+import socket
+import stat
 from pathlib import Path
 from typing import Any
 
 from rosclaw.contracts.operator.decision import (
     ACCEPT,
     DecisionChallengeV1,
-    OperatorDecisionProofV1,
+    key_fingerprint,
 )
+from rosclaw.daemon.client import request_stop
 from rosclaw.operator.transport import MAX_REQUEST_BYTES, peer_credentials
 from rosclaw.operatord.enrollment import OperatorIdentity, load_identity
+from rosclaw.operatord.review import sign_decision, verify_decision
+from rosclaw.utils.files import parse_json_object, private_directory
 
 
 def default_operatord_socket(home: Path | None = None) -> Path:
@@ -38,8 +42,11 @@ class OperatorDaemon:
         self._server: _OperatordSocketServer | None = None
 
     async def start(self) -> None:
-        self._server = _OperatordSocketServer(self, self._path)
-        await self._server.start()
+        if self._server is not None:
+            raise RuntimeError("Operator service already running")
+        server = _OperatordSocketServer(self, self._path)
+        await server.start()
+        self._server = server
 
     async def stop(self) -> None:
         if self._server is not None:
@@ -60,9 +67,7 @@ class OperatorDaemon:
             return await self._estop(principal, params)
         return {"ok": False, "error": f"unknown method {method!r}"}
 
-    async def _confirm_mcp_form(
-        self, principal: str, params: dict[str, Any]
-    ) -> dict[str, Any]:
+    async def _confirm_mcp_form(self, principal: str, params: dict[str, Any]) -> dict[str, Any]:
         """Sign one exact decision already accepted through MCP form elicitation.
 
         This keeps the enrollment private key inside operatord.  The daemon-owned proposal
@@ -89,9 +94,7 @@ class OperatorDaemon:
                 return {"ok": False, "error": "action_intent_hash_mismatch"}
             if str(proposal.get("execution_mode", "")) != "REAL":
                 return {"ok": False, "error": "MCP form confirmation requires REAL mode"}
-            challenge_raw = await asyncio.to_thread(
-                self._daemon.get_operator_challenge, request_id
-            )
+            challenge_raw = await asyncio.to_thread(self._daemon.get_operator_challenge, request_id)
             challenge = DecisionChallengeV1.from_dict(dict(challenge_raw["challenge"]))
         except (DaemonClientError, ValueError, KeyError) as exc:
             return {"ok": False, "error": f"daemon challenge unavailable: {exc}"}
@@ -100,14 +103,22 @@ class OperatorDaemon:
         if challenge.canonical_args_hash != expected_intent:
             return {"ok": False, "error": "canonical_args_hash_mismatch"}
 
-        proof = OperatorDecisionProofV1(
-            enrollment_id=self._identity.enrollment_id,
-            challenge=challenge,
-            decision=ACCEPT,
-            decided_at=datetime.now(UTC).isoformat(),
-            human_confirmation_method="mcp-form-elicitation",
-        )
-        proof = replace(proof, signature_b64=self._identity.sign(proof.signing_payload()))
+        try:
+            if (
+                challenge.execution_mode != "REAL"
+                or challenge.payload() != challenge_raw["challenge"]
+                or getattr(self._daemon, "expected_daemon_uid", None) not in {None, os.geteuid()}
+            ):
+                raise ValueError("separate operator review required")
+            daemon = await asyncio.to_thread(self._daemon.daemon_identity)
+            public = daemon["public_key_pem"]
+            if daemon["daemon_instance_id"] != challenge.daemon_instance_id or daemon[
+                "daemon_key_id"
+            ] != key_fingerprint(public):
+                raise ValueError("daemon identity mismatch")
+            proof = sign_decision(self._identity, challenge, ACCEPT, "mcp-form-elicitation")
+        except (DaemonClientError, ValueError, TypeError, KeyError, AttributeError):
+            return {"ok": False, "error": "daemon challenge cannot be verified"}
         reason = str(params.get("reason") or "operator accepted exact MCP form")
         requested_principal = str(params.get("requested_principal") or principal)
         try:
@@ -128,18 +139,32 @@ class OperatorDaemon:
                     "error": "Decision response was lost. Query the original proposal.",
                 }
             return {"ok": False, "error": f"daemon decide failed: {exc.code}: {exc}"}
-        receipt = submission.get("decision_receipt")
-        if not isinstance(receipt, dict) or not receipt.get("signature_b64"):
-            return {"ok": False, "error": "daemon returned no signed decision receipt"}
-        action = submission.get("action")
+        try:
+            receipt = verify_decision(
+                submission["decision_receipt"], proof, requested_principal, public
+            )
+            action = submission["action"]
+            if (
+                not proposal.get("action_id")
+                or action["action_id"] != proposal["action_id"]
+                or action["action_intent_hash"] != expected_intent
+                or action["execution_mode"] != "REAL"
+                or action["capability_id"] != challenge.capability_id
+            ):
+                raise ValueError
+        except (ValueError, TypeError, KeyError, AttributeError):
+            return {
+                "ok": False,
+                "error_code": "OPERATOR_DECISION_UNKNOWN",
+                "error": "Decision not verified. Query the original proposal.",
+            }
         return {
             "ok": True,
             "approved": True,
             "principal": requested_principal,
             "daemon_decided": True,
-            "receipt_id": receipt.get("proposal_id", ""),
-            "submission": submission,
-            "action": action if isinstance(action, dict) else None,
+            "receipt_id": receipt.receipt_id,
+            "action": {"action_id": action["action_id"], "state": action.get("state")},
         }
 
     async def _estop(self, principal: str, params: dict[str, Any]) -> dict[str, Any]:
@@ -149,11 +174,12 @@ class OperatorDaemon:
                 "error": "estop unavailable: rosclawd not connected; nothing was stopped (honest)",
             }
         result = await asyncio.to_thread(
-            self._daemon.emergency_stop,
-            str(params.get("reason", "operator estop")),
+            request_stop,
+            self._daemon,
+            params.get("reason", "operator estop"),
             source=f"operatord:{principal}",
         )
-        return {"ok": True, "estop": result, "principal": principal}
+        return {"ok": result["ok"] is True, "estop": result, "principal": principal}
 
 
 class _OperatordSocketServer:
@@ -164,52 +190,81 @@ class _OperatordSocketServer:
         self._path = socket_path
         self._server: asyncio.AbstractServer | None = None
 
+        self._owned: os.stat_result | None = None
+        self._clients: set[asyncio.StreamWriter] = set()
+
     async def start(self) -> None:
-        self._path.parent.mkdir(parents=True, exist_ok=True)
-        os.chmod(self._path.parent, 0o700)
-        self._path.unlink(missing_ok=True)
-        self._server = await asyncio.start_unix_server(self._handle, path=str(self._path))
-        os.chmod(self._path, 0o600)
+        # Passing a prebound socket prevents asyncio from automatically unlinking
+        # a live service or replacing an existing object at a configured path.
+        listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            with private_directory(self._path.parent, create=True):
+                listener.bind(str(self._path))
+                self._owned = self._path.lstat()
+                os.chmod(self._path, 0o600)
+            self._server = await asyncio.start_unix_server(
+                self._handle, sock=listener, limit=MAX_REQUEST_BYTES
+            )
+        except BaseException:
+            listener.close()
+            self._unlink()
+            raise
+
+    def _unlink(self) -> None:
+        if self._owned is None:
+            return
+        with contextlib.suppress(FileNotFoundError):
+            current = self._path.lstat()
+            if stat.S_ISSOCK(current.st_mode) and os.path.samestat(self._owned, current):
+                self._path.unlink()
+        self._owned = None
 
     async def stop(self) -> None:
         if self._server is not None:
             self._server.close()
+            for client in tuple(self._clients):
+                client.close()
             await self._server.wait_closed()
             self._server = None
-        self._path.unlink(missing_ok=True)
+        self._unlink()
 
-    async def _handle(
-        self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
-    ) -> None:
+    async def _handle(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        self._clients.add(writer)
         try:
-            principal, _peer_pid = peer_credentials(writer)
-        except Exception as exc:  # noqa: BLE001
-            writer.write(json.dumps({"ok": False, "error": str(exc)}).encode() + b"\n")
-            await writer.drain()
-            writer.close()
-            return
-        try:
-            while not reader.at_eof():
-                line = await reader.readline()
-                if not line:
-                    break
-                if len(line) > MAX_REQUEST_BYTES:
-                    writer.write(b'{"ok": false, "error": "request too large"}\n')
-                    await writer.drain()
-                    break
+            try:
+                principal, _ = peer_credentials(writer)
+                if principal != f"user:local:{os.geteuid()}":
+                    raise PermissionError
+                line = await asyncio.wait_for(reader.readline(), timeout=5)
+                if not line.endswith(b"\n") or len(line) > MAX_REQUEST_BYTES:
+                    raise ValueError
+                request = parse_json_object(line)
+                if (
+                    set(request) != {"method", "params"}
+                    or not isinstance(request["method"], str)
+                    or not isinstance(request["params"], dict)
+                ):
+                    raise ValueError
+            except Exception:
+                reply = {"ok": False, "error": "Invalid operator request"}
+            else:
                 try:
-                    request = json.loads(line)
-                    response = await self._daemon.handle(
-                        principal,
-                        str(request.get("method", "")),
-                        request.get("params") or {},
+                    reply = await self._daemon.handle(
+                        principal, request["method"], request["params"]
                     )
-                except Exception as exc:  # noqa: BLE001
-                    response = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
-                writer.write(json.dumps(response, ensure_ascii=False).encode() + b"\n")
-                await writer.drain()
+                except Exception:
+                    reply = {
+                        "ok": False,
+                        "error_code": "OPERATOR_DECISION_UNKNOWN",
+                        "error": "Operator response unavailable",
+                    }
+            writer.write(json.dumps(reply, allow_nan=False).encode() + b"\n")
+            await asyncio.wait_for(writer.drain(), timeout=2)
+        except (ConnectionError, TimeoutError):
+            pass
         finally:
             writer.close()
+            self._clients.discard(writer)
 
 
 async def run_operatord(

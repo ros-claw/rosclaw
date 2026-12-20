@@ -1,90 +1,135 @@
 # ROSClaw Operator Broker
 
-The Operator Broker is ROSClaw's trusted consent plane for exact REAL actions. It separates an
-Agent's proposal from the decision that may authorize physical execution. The Agent may create and
-read its own proposal, but only the `rosclawd` service UID may list decision challenges or accept or
-decline a proposal.
+Use three separate local Unix accounts for the Agent, the hardware service
+and the operator. The operator needs control socket access, a private
+workspace and an independent foreground terminal. Keep the Agent out of the
+operator account, its terminal emulator, its session manager and its home.
+The signature identifies an enrolled account. A process that can read that
+account's private key or drive its terminal can act as that operator.
 
-## Core flow
+## Set up the accounts
 
-1. A robot MCP prepares an immutable REAL `ActionEnvelope` and an `ActionDisplay`.
-   Before prompting, the harness checks the configured Pack's Body, snapshot,
-   supported mode and registered executor. The daemon repeats these checks for
-   new proposals, before arming and at permit issuance.
-2. `operator.proposal.create_owned` strips caller approval claims, binds the proposal to the authenticated
-   Unix peer UID, Body Snapshot, action-intent hash, daemon generation, nonce, and TTL, and writes
-   `OPERATOR_PROPOSAL_CREATED` to the daemon Ledger.
-3. A trusted broker process lists pending proposals. This is the only RPC view containing the
-   one-time challenge nonce.
-4. A decision must match the request ID, nonce, action-intent hash, operator principal, channel, and
-   live daemon generation.
-5. Acceptance creates the exact daemon Permit, injects it internally, submits the action as the
-   originating Agent UID, and supervises its Action Lease until a terminal Receipt. Permit material
-   and the decision challenge are never returned through the Agent MCP result.
-6. The Receipt authorization decision includes bounded provenance: proposal request ID, operator
-   principal, decision channel, decision time, and action-intent hash.
-
-The harness supplies a per-attempt Session creation ID and checks the daemon's
-boolean ownership acknowledgement. A daemon missing the owned method returns
-`DAEMON_UPGRADE_REQUIRED` through the client. Never retry via the legacy
-`operator.proposal.create` method, which can ignore ownership on older services.
-
-While Session and proposal creation records are being written, a concurrent
-request for the same action returns `PROPOSAL_CREATION_PENDING`. Only committed
-proposals appear in the operator queue. Reconcile using the original action ID
-and unchanged intent. Replays return the original proposal without transferring
-Session ownership. Failure to write either record prevents publication.
-
-The durable lifecycle is:
-
-```text
-CREATED -> PRESENTED -> ACCEPTED -> PERMIT_ISSUED -> SUBMITTED -> TERMINAL
-                    \-> DECLINED
-                    \-> CANCELLED
-                    \-> EXPIRED
-                    \-> INVALIDATED
-```
-
-Pending proposals are invalidated on daemon restart. Argument mutation, challenge mismatch, intent
-hash mismatch, expired deadline, lost Agent Session, unavailable REAL executor, or a failed Ledger
-write fails closed before physical dispatch.
-
-## Trusted local reference client
-
-The initial broker client is deliberately small and contains no chat or Agent runtime:
+Install the same ROSClaw release for all three users. Follow the
+[daemon deployment guide](ROSCLAWD.md) to isolate devices and the control
+socket. On the Agent and operator accounts, set the socket and pin the actual
+service UID. The following example assumes the service user is named
+`rosclaw-hw`.
 
 ```bash
-.venv/bin/python -m rosclaw.entrypoint operator pending --json
-.venv/bin/python -m rosclaw.entrypoint operator status PROPOSAL_ID --json
-.venv/bin/python -m rosclaw.entrypoint operator decide PROPOSAL_ID \
-  --accept \
-  --principal-id operator-shift-a \
-  --reason "Reviewed the exact action and physical workspace" \
-  --json
+export ROSCLAW_DAEMON_SOCKET=/run/rosclaw/rosclawd.sock
+export ROSCLAW_DAEMON_UID="$(id -u rosclaw-hw)"
+rosclaw daemon security-check --json
 ```
 
-`operator decide` defaults to supervising the accepted action for up to 300 seconds and renews its
-lease until a terminal Receipt. Exiting the broker or losing its connection does not turn an
-unverified action into success; the daemon lease and orphan policy remain fail closed.
+Check the reported service identity and privilege boundary before proceeding.
+On the **operator** account, run this once in a private directory.
 
-This command must run as the `rosclawd` service UID. In a production deployment, the Agent and
-daemon UIDs must differ, the socket may be group-readable for proposal creation, and privileged
-RPCs remain daemon-UID-only. Same-UID development validates the protocol but does not prove an
-unbypassable consent boundary.
+```bash
+umask 077
+rosclaw operatord enroll > operator-public.json
+cat operator-public.json
+```
 
-## MCP behavior
+The command creates an Ed25519 identity under the operator's
+`$ROSCLAW_HOME/operatord` (default `~/.rosclaw/operatord`). The directory
+requires mode 0700. Keep the private identity file mode 0600. For an existing
+identity, run `rosclaw operatord export-public` to export the public record.
+`operatord status` checks this local identity only.
 
-When native form elicitation is unavailable, the Interaction SDK now creates a real daemon proposal
-and returns its public request ID with `APPROVAL_PENDING`. A missing broker/ledger returns
-`APPROVAL_CHANNEL_UNAVAILABLE`; it never falls back to a chat phrase, manual Permit copy, or Agent
-self-approval.
+Give the administrator **only** the exported JSON. Separately communicate
+the operator UID and the full `record_sha256` printed at enrollment over
+an authenticated channel. This digest covers the canonical public record
+without the digest field. Verify it independently of the received file.
 
-The Agent can poll that public lifecycle through the read-only `get_approval_status` MCP tool and
-can withdraw a still-pending request through `cancel_approval`. Neither tool exposes the decision
-challenge, creates a Permit, or grants Operator decision authority. Cancellation fails once a
-trusted decision has begun.
+On the **service administrator** account, use the same control socket and the
+two values verified with the operator. The administrator never needs access
+to the operator home.
 
-Native MCP form confirmation remains a trusted-host compatibility path. Cross-UID installations
-must use the Operator Broker until an authenticated host-decision adapter is configured. Planned
-follow-ups are a protected local Web console, URL elicitation callback, SSE events, authenticated
-remote channels, and bounded Mission Grants.
+```bash
+rosclaw operatord register-daemon --public-record operator-public.json \
+  --operator-uid "$VERIFIED_OPERATOR_UID" --record-sha256 "$VERIFIED_RECORD_SHA256"
+rosclaw operatord list-daemon
+```
+
+The daemon checks the administrative peer UID, records the enrollment in its
+private registry and writes the corresponding ledger event before publishing
+a grant. On startup a usable grant requires matching active enrollment
+metadata in both stores. An interrupted update or a restored stale file
+can disable an enrollment. Inspect the daemon ledger and service logs.
+For a compromised account, revoke every affected enrollment as the service
+administrator and follow the site's incident response procedure.
+
+```bash
+rosclaw operatord revoke-daemon ENROLLMENT_ID
+```
+
+A revoked ID cannot be reused. Use a fresh identity in a clean operator
+workspace for replacement. Revocation blocks later decisions. For an action
+already admitted, use the [stop procedure](ROSCLAWD.md) and verify the
+physical state independently.
+
+## Review one request
+
+1. The Agent calls `request_guarded_action` with a bounded goal and the
+   exact Body. A pinned cross-UID client defers even if the MCP host can
+   display a form. The result includes `APPROVAL_PENDING`, `request_id`
+   and `action_id`. Keep the host and MCP process alive for supervision.
+2. The operator checks the workspace, available stop path and controller
+   readiness. Review the proposed command in a separate foreground terminal
+   using the request ID from the pending queue.
+
+```bash
+rosclaw operator pending --json
+rosclaw operatord review PROPOSAL_ID
+rosclaw operator status PROPOSAL_ID --json
+```
+
+The terminal reconstructs the card from the daemon's frozen action,
+including the actual arguments, Body snapshot, deadline, lease, stop policy,
+risk and verification requirements. Agent display text cannot replace the
+command. Check the requesting UID, action ID, mode and physical parameters.
+A SHADOW review exercises the protocol with actuation blocked. A REAL
+acceptance can immediately arm the daemon and start the exact action.
+
+Enter a single `Y` or `N` followed by Enter. Upper and lower case are
+accepted. Piped stdin cannot approve a request. Invalid input, missing
+foreground control, EOF or timeout produces no signature. An undecided
+proposal remains pending until withdrawal or expiry. The terminal waits
+at most 60 seconds and rechecks the original challenge and daemon identity.
+A verified decline is a successful *decision* and returns
+`action_submitted=false`. A verified acceptance records submission.
+Both cases return `execution_verified=false`.
+
+3. The Agent can read `get_approval_status`, withdraw via `cancel_approval`
+   before a decision, then use `get_action_status` and
+   `get_execution_receipt` for the original action. Inspect the outcome
+   and physical evidence. For cancellation or stop, verify goal and
+   controller state separately. The operator can close the review process
+   after it returns. The originating MCP process supervises the lease.
+
+If a response is lost, the review command queries the same proposal once
+and checks the signed decision. A late receipt describes an earlier decision.
+It grants no new authority. For `OPERATOR_DECISION_UNKNOWN` check the
+original proposal and action IDs. Never resubmit movement to find out.
+A daemon restart invalidates pending decisions. Look up the original action
+in the durable control ledger and follow the recovery procedure for any
+interrupted operation.
+
+## Trust and compatibility
+
+`operator.proposal.create_owned` binds the authenticated origin, an immutable
+action, snapshot, generation, nonce, intent, expiry and Session creation
+attempt. Publication waits for both durable records. A replay cannot
+transfer Session ownership. The daemon checks the Pack binding before
+issuing a single-use permit and consumes the decision nonce before arming.
+Only the exact same proof and principal on the original channel can
+reconcile a completed decision. The Agent's public tools do not return
+private keys, usable challenges or permit material.
+
+`operator decide` is retired. The interactive review command has no
+noninteractive accept option. It requires a separate operator user.
+`operatord start` is a same-account compatibility service for a trusted
+development host with MCP form elicitation. Any process in that account
+can request this service. Keep it outside hardware deployments. Production
+Agent, operator and daemon accounts must remain separate. An independent
+terminal review does not require this service.

@@ -19,4 +19,4 @@ if ! docker image inspect "$IMAGE" >/dev/null 2>&1; then
         -t "$IMAGE" -f "$REPO_ROOT/scripts/e2e/operator_cross_uid/Dockerfile" "$REPO_ROOT"
 fi
 
-exec docker run --rm "$IMAGE"
+exec docker run --rm --network none "$IMAGE"

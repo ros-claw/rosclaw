@@ -15,6 +15,11 @@ class InteractionClient:
     def __init__(self, backend: Any) -> None:
         self._backend = backend
 
+    @property
+    def independent_review(self) -> bool:
+        """An operator in a separate OS account owns the consent UI."""
+        return getattr(self._backend, "independent_review", False) is True
+
     def prepare_action(self, **kwargs: Any) -> Any:
         return self._backend.prepare_operator_action(**kwargs)
 

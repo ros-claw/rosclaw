@@ -13,6 +13,9 @@ def test_start_uses_configured_daemon_socket(monkeypatch, tmp_path: Path) -> Non
     captured: dict[str, object] = {}
 
     class Server:
+        async def stop(self):
+            pass
+
         _path = tmp_path / "operatord.sock"
 
     async def fake_run_operatord(**kwargs):

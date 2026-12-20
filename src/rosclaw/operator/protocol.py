@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+from copy import deepcopy
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from enum import StrEnum
 from typing import TYPE_CHECKING, Any
 
+from rosclaw.contracts.operator.decision import DecisionChallengeV1, compute_display_hash
 from rosclaw.kernel import ActionEnvelope
 
 if TYPE_CHECKING:
@@ -103,7 +105,7 @@ class OperatorProposal:
             "execution_mode": self.action.execution_mode.value,
             "risk_class": self.action.risk_class,
             "deadline_at": self.action.to_dict()["deadline_at"],
-            "display": dict(self.display),
+            "display": deepcopy(self.display),
             "origin": {
                 "uid": self.origin_peer.uid,
                 "pid": self.origin_peer.pid,
@@ -123,13 +125,39 @@ class OperatorProposal:
             ),
             "transitions": [dict(item) for item in self.transitions],
             "client_reference": dict(self.client_reference),
-            "decision_receipt": (
-                dict(self.decision_receipt) if self.decision_receipt else None
-            ),
+            "decision_receipt": (dict(self.decision_receipt) if self.decision_receipt else None),
         }
         if include_operator_challenge:
             result["challenge_nonce"] = self.challenge_nonce
         return result
+
+
+def proposal_challenge(proposal: dict[str, Any], nonce: str) -> DecisionChallengeV1:
+    """Reconstruct the bound display and physical intent from public proposal fields."""
+    reference = proposal["client_reference"]
+    display = proposal["display"]
+    digest = compute_display_hash(
+        request_id=reference.get("agent_request_id") or proposal["request_id"],
+        title=str(display.get("title", "")),
+        summary=str(display.get("summary", "")),
+        risk_tier=str(display.get("risk_tier", "")),
+        parameters=dict(display.get("parameters", {})),
+        body_hash=proposal["body_snapshot_hash"],
+        expires_at=proposal["expires_at"],
+    )
+    return DecisionChallengeV1(
+        proposal_id=proposal["request_id"],
+        challenge_nonce=nonce,
+        display_hash=digest,
+        execution_mode=proposal["execution_mode"],
+        capability_id=proposal["capability_id"],
+        canonical_args_hash=proposal["action_intent_hash"],
+        issued_at=proposal["created_at"],
+        expires_at=proposal["expires_at"],
+        daemon_instance_id=proposal["daemon_instance_id"],
+        agent_request_id=reference.get("agent_request_id", ""),
+        mission_id=reference.get("mission_id", ""),
+    )
 
 
 def _iso(value: datetime | None) -> str | None:

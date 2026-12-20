@@ -96,7 +96,10 @@ def setup_users() -> None:
 
 def main() -> int:
     setup_users()
-    env = {"PYTHONPATH": str(REPO)}
+    env = {
+        "ROSCLAW_DAEMON_UID": "2001",
+        "ROSCLAW_DAEMON_SOCKET": str(ROOT / "runtime" / "rosclawd" / "rosclawd.sock"),
+    }
     # 1. 启动 rosclawd（uid rcd，控制组 socket）。
     daemon_proc = as_user(
         "rcd", "daemon", extra_groups=[CONTROL_GROUP], env=env, background=True
@@ -127,6 +130,12 @@ def main() -> int:
         r = as_user("rco", "enroll", extra_groups=[CONTROL_GROUP], env=env)
         record("operator_enroll", r.returncode == 0 and "enrollment_id" in r.stdout,
                r.stderr.strip()[-120:])
+        if r.returncode:
+            return finish(1)
+        digest = json.loads(r.stdout)["record_sha256"]
+        for account in ("rca", "rcd"):
+            probe = as_user(account, "probe_operator_key", extra_groups=[CONTROL_GROUP], env=env)
+            record(account + "_operator_key_eacces", "EACCES" in probe.stdout)
         # worker 读 operator 私钥 → EACCES（0700 私有 home）。
         r = as_user("rcw", "probe_operator_key", env=env)
         record("worker_operator_key_eacces", "EACCES" in r.stdout, r.stdout.strip()[-80:])
@@ -137,7 +146,7 @@ def main() -> int:
                r.stdout.strip()[-120:])
 
         # 5. daemon 管理员（rcd）登记 operator 公钥。
-        r = as_user("rcd", "register_operator", extra_groups=[CONTROL_GROUP], env=env)
+        r = as_user("rcd", "register_operator", digest, extra_groups=[CONTROL_GROUP], env=env)
         record("admin_registers_operator", r.returncode == 0 and '"registered": true' in r.stdout,
                (r.stdout + r.stderr).strip()[-160:])
 
@@ -175,6 +184,20 @@ def main() -> int:
             record("action_terminal_shadow", r.returncode == 0 and "TERMINAL_OK" in r.stdout,
                    (r.stdout + r.stderr).strip()[-200:])
 
+        for case in ("decline", "accept"):
+            r = as_user("rca", "create_proposal", "-" + case, extra_groups=[CONTROL_GROUP], env=env)
+            if r.returncode == 0:
+                r = as_user(
+                    "rco", "review_shadow_fixture", case, extra_groups=[CONTROL_GROUP], env=env
+                )
+            record(
+                "installed_tty_" + case,
+                r.returncode == 0 and "REVIEW_SHADOW_OK" in r.stdout,
+                (r.stdout + r.stderr).strip()[-400:],
+            )
+            if case == "accept":
+                r = as_user("rca", "await_action", extra_groups=[CONTROL_GROUP], env=env)
+                record("reviewed_shadow_terminal", r.returncode == 0 and "TERMINAL_OK" in r.stdout)
         # 10. 内部方法经 IPC 直调 → METHOD_NOT_ALLOWED；arm 非管理员 → 拒。
         r = as_user("rca", "probe_internal_methods", extra_groups=[CONTROL_GROUP], env=env)
         record("internal_arm_permit_not_ipc", "INTERNAL_OK" in r.stdout,

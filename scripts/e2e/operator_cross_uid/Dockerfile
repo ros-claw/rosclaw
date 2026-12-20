@@ -13,7 +13,7 @@ COPY e-urdf-zoo ./e-urdf-zoo
 COPY configs ./configs
 COPY worker_plugins ./worker_plugins
 COPY benchmarks ./benchmarks
-RUN pip install --no-cache-dir -e . && \
+RUN pip install --no-cache-dir . && \
     rm -rf /root/.cache
 
 ENV ROSCLAW_REPO=/repo

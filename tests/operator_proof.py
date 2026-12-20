@@ -20,7 +20,6 @@ TEST_PRINCIPAL = "user:local:test-operator"
 
 
 def make_identity(home: Path, *, uid: int | None = None) -> OperatorIdentity:
-    home.mkdir(parents=True, exist_ok=True)
     return enroll(home, uid=uid)
 
 

@@ -284,9 +284,14 @@ orphan policy. The daemon owns the queue, isolated Adapter workers, physical
 Runtime, E-Stop latch, watchdogs, and receipts. An authenticated local ledger
 persists permit consumption and action transitions, restores terminal receipts
 after restart, and fails closed for interrupted REAL actions pending daemon-UID
-operator review. A daemon-UID-only CLI can issue one audited, short-lived
-Permit for an exact Agent proposal; the Agent cannot self-approve it. Every
-daemon generation starts `DISARMED` and never resumes an old physical action.
+operator review. Each generation starts `DISARMED` and never resumes an old
+physical action.
+
+For cross-UID MCP requests, [enroll a separate operator](docs/OPERATOR_BROKER.md)
+and pin the daemon UID on both client accounts. Keep the Agent host running
+when it receives `APPROVAL_PENDING`. The operator reviews the exact action in a
+separate terminal with `rosclaw operatord review PROPOSAL_ID`. Check the
+original action and execution receipt after acceptance.
 
 ```bash
 # Development/process-boundary smoke test only

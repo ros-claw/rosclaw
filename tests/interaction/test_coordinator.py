@@ -245,3 +245,31 @@ async def test_cancelled_form_does_not_cancel_a_preexisting_action_with_the_same
         )
     assert backend.cancelled == []
     assert backend.confirmed == 0
+
+
+@pytest.mark.asyncio
+async def test_cross_uid_uses_independent_review_even_on_host_with_elicitation(
+    tmp_path, monkeypatch
+):
+    import os
+
+    from rosclaw.daemon.client import DaemonClient
+    from rosclaw.mcp.adapters.runtime_client import RuntimeClient
+
+    daemon = DaemonClient(expected_daemon_uid=os.geteuid() + 1)
+    backend = RuntimeClient(
+        project_root=tmp_path, robot_id=None, runtime_profile={}, daemon_client=daemon
+    )
+    recorder = PendingBackend()
+    monkeypatch.setattr(backend, "defer_operator_action", recorder.defer_operator_action)
+    monkeypatch.setattr(backend, "confirm_operator_action", recorder.confirm_operator_action)
+    ctx = FakeContext(form=True, url=True)
+    result = await InteractionCoordinator(InteractionClient(backend)).complete_prepared(
+        ctx, prepared_action=object(), approval_request=_approval()
+    )
+    assert ctx.messages == []
+    assert recorder.confirmed == 0
+    assert result["decision"] == "APPROVAL_PENDING"
+    assert result["request_id"] == "proposal-1"
+    assert result["interaction"]["channel"] == "async_pending"
+    assert result["command_dispatched"] is False

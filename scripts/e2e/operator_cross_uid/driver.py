@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
 """T1 角色驱动：每个子命令以特定 UID 运行（由 entrypoint.py 编排）。
 
-环境：ROSCLAW_REPO 指向仓库根（pip install -e 已装 rosclaw）。
+环境：ROSCLAW_REPO 指向仓库根（使用安装包中的 rosclaw）。
 所有状态在 /tmp/e2e/<user>/。
 """
 
 from __future__ import annotations
 
 import json
+import os
+import subprocess
 import sys
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -91,32 +93,114 @@ def signal_pause() -> None:
         time.sleep(0.1)
 
 
-def cmd_enroll() -> int:
-    """operatord 侧：生成 Ed25519 身份并导出公钥到共享目录。"""
-    from rosclaw.operatord.enrollment import enroll
+def _cli(account: str, *args: str) -> list[str]:
+    return [
+        sys.executable,
+        "-m",
+        "rosclaw.entrypoint",
+        "operatord",
+        *args,
+        "--home",
+        str(ROOT / account),
+    ]
 
-    identity = enroll(ROOT / "rco" / "operatord")
-    shared = ROOT / "shared" / "operator-pubkey.pem"
-    shared.write_text(identity.public_key_pem, encoding="utf-8")
-    (ROOT / "shared" / "operator-enrollment-id").write_text(identity.enrollment_id)
-    print(json.dumps({"enrollment_id": identity.enrollment_id, "fingerprint": identity.fingerprint}))
+
+def cmd_enroll() -> int:
+    response = subprocess.check_output(_cli("rco", "enroll"), timeout=10)
+    record = json.loads(response)
+    assert record["operator_uid"] == 2003 and b"PRIVATE" not in response
+    (ROOT / "shared" / "operator.json").write_bytes(response)
+    (ROOT / "shared" / "operator-enrollment-id").write_text(record["enrollment_id"])
+    print(
+        json.dumps(
+            {"enrollment_id": record["enrollment_id"], "record_sha256": record["record_sha256"]}
+        )
+    )
     return 0
 
 
-def cmd_register_operator() -> int:
-    """daemon 管理员：从共享目录登记 operator 公钥。"""
-    from rosclaw.daemon.client import DaemonClient
-
-    client = DaemonClient(socket_path=_daemon_socket())
-    pubkey = (ROOT / "shared" / "operator-pubkey.pem").read_text(encoding="utf-8")
-    enrollment_id = (ROOT / "shared" / "operator-enrollment-id").read_text().strip()
-    operator_uid = 2003
-    result = client.register_operator_enrollment(
-        enrollment_id,
-        public_key_pem=pubkey,
-        operator_uid=operator_uid,
+def cmd_register_operator(digest: str) -> int:
+    return subprocess.call(
+        _cli(
+            "rcd",
+            "register-daemon",
+            "--public-record",
+            str(ROOT / "shared" / "operator.json"),
+            "--operator-uid",
+            "2003",
+            "--record-sha256",
+            digest,
+        ),
+        timeout=10,
     )
-    print(json.dumps(result))
+
+
+def cmd_review_shadow_fixture(case: str) -> int:
+    """Drive only the two hard-coded, non-actuating PTY fixtures in this isolated test."""
+    import pty
+    import select
+    import time
+
+    from rosclaw.daemon.client import DaemonClient, DaemonRequestError
+
+    assert case in {"accept", "decline"} and os.geteuid() == 2003
+    client = DaemonClient(socket_path=_daemon_socket(), expected_daemon_uid=2001)
+    proposal_id = (ROOT / "shared" / "fixture-id").read_text()
+    snapshot = client.get_operator_challenge(proposal_id)
+    pending = snapshot["action"]
+    assert pending["execution_mode"] == "SHADOW" and pending["capability_id"] == "e2e.shadow.ping"
+    assert pending["action_id"] == f"act-e2e-shadow-{case}" and pending["arguments"] == {
+        "probe": True
+    }
+    try:
+        client.cancel_operator_proposal(proposal_id)
+    except DaemonRequestError as exc:
+        assert exc.code == "PROPOSAL_OWNERSHIP_MISMATCH"
+    else:
+        raise AssertionError("operator withdrew another UID's proposal")
+    cmd = _cli("rco", "review", proposal_id)
+    assert subprocess.run(cmd, input=b"Y\n", capture_output=True, timeout=10).returncode != 0
+    assert client.get_operator_challenge(proposal_id)["challenge"] == snapshot["challenge"]
+    pid, master = pty.fork()
+    if pid == 0:
+        os.execv(sys.executable, cmd)
+    transcript = b""
+    sent = False
+    try:
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline:
+            if select.select([master], [], [], 0.1)[0]:
+                try:
+                    part = os.read(master, 4096)
+                except OSError:
+                    break
+                if not part:
+                    break
+                transcript += part
+                if b"Enter Y or N" in transcript and not sent:
+                    assert b"SHADOW" in transcript and b"e2e.shadow.ping" in transcript
+                    assert (
+                        pending["action_id"].encode() in transcript
+                        and b'"probe": true' in transcript
+                    )
+                    os.write(master, b"Y\n" if case == "accept" else b"N\n")
+                    sent = True
+    finally:
+        os.close(master)
+        _, status = os.waitpid(pid, 0)
+    assert sent and os.waitstatus_to_exitcode(status) == 0, transcript[-220:]
+    assert (
+        b'"decision_receipt_verified": true' in transcript
+        and b'"execution_verified": false' in transcript
+    )
+    assert b"signature_b64" not in transcript and b"challenge_nonce" not in transcript
+    assert subprocess.run(cmd, input=b"Y\n", capture_output=True, timeout=10).returncode != 0
+    proposal = client.get_operator_proposal(proposal_id)["proposal"]
+    receipt = proposal["decision_receipt"]
+    assert receipt["decision"] == case.upper() and receipt["human_confirmation_method"] == "tty-yn"
+    assert receipt["operator_principal"] == "user:local:2003"
+    assert proposal["state"] in ({"SUBMITTED", "TERMINAL"} if case == "accept" else {"DECLINED"})
+    print("REVIEW_SHADOW_OK")
     return 0
 
 
@@ -138,7 +222,7 @@ def cmd_register_attacker() -> int:
     return 1
 
 
-def _e2e_action():
+def _e2e_action(suffix: str = ""):
     from rosclaw.kernel.contracts import (
         ActionEnvelope,
         AuthorizationContext,
@@ -148,10 +232,10 @@ def _e2e_action():
     )
 
     return ActionEnvelope(
-        action_id="act-e2e-shadow",
+        action_id="act-e2e-shadow" + suffix,
         actor_id="e2e-agent",
-        agent_framework="rosclaw-native",
-        session_id="sess-e2e",
+        agent_framework="e2e",
+        session_id="sess-e2e" + suffix,
         body_id="e2e-body",
         body_snapshot_hash="sha256:e2e-body",
         capability_id="e2e.shadow.ping",
@@ -165,18 +249,19 @@ def _e2e_action():
     )
 
 
-def cmd_create_proposal() -> int:
+def cmd_create_proposal(suffix: str = "") -> int:
     from rosclaw.daemon.client import DaemonClient
 
     client = DaemonClient(socket_path=_daemon_socket())
     created = client.create_operator_proposal(
-        _e2e_action(),
+        _e2e_action(suffix),
         display={"title": "E2E SHADOW ping", "risk_tier": "LOW"},
         ttl_sec=60.0,
         client_reference={"agent_request_id": "req-e2e-1", "mission_id": "mis-e2e-1"},
     )
     proposal = created["proposal"]
     assert "challenge_nonce" not in proposal, "challenge leaked to agent view"
+    (ROOT / "shared" / "fixture-id").write_text(str(proposal["request_id"]))
     (ROOT / "shared" / "action-id").write_text(str(proposal["action_id"]))
     print(json.dumps({"request_id": proposal["request_id"], "action_id": proposal["action_id"]}))
     return 0
@@ -374,6 +459,7 @@ def cmd_probe_operator_key() -> int:
 COMMANDS = {
     "daemon": cmd_daemon,
     "enroll": cmd_enroll,
+    "review_shadow_fixture": cmd_review_shadow_fixture,
     "register_operator": cmd_register_operator,
     "register_attacker": cmd_register_attacker,
     "create_proposal": cmd_create_proposal,

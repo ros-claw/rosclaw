@@ -36,7 +36,7 @@ class InteractionCoordinator:
         capabilities = detect_interaction_capabilities(ctx)
         public_card = display.model_dump(mode="json")
         action_id = str(approval_request.get("action_id") or "")
-        if not capabilities.form_elicitation:
+        if self._client.independent_review or not capabilities.form_elicitation:
             await self._progress(ctx, 0.1, "Checking the exact operator proposal")
             try:
                 pending = await self._client.defer_action(
@@ -64,7 +64,7 @@ class InteractionCoordinator:
                 "interaction": {
                     "schema_version": "rosclaw.interaction-result.v1",
                     "decision": result["decision"],
-                    "channel": "mcp_url" if capabilities.url_elicitation else "async_pending",
+                    "channel": "async_pending",
                 },
             }
 

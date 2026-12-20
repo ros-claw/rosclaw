@@ -5,7 +5,10 @@ from typing import Any
 
 from rosclaw.contracts.operator.decision import (
     DecisionChallengeV1,
+    DecisionReceiptV1,
+    OperatorDecisionProofV1,
     generate_ed25519_keypair,
+    key_fingerprint,
 )
 from rosclaw.operatord.server import OperatorDaemon
 
@@ -24,11 +27,21 @@ class _Identity:
 class _Daemon:
     def __init__(self) -> None:
         self.decisions: list[dict[str, Any]] = []
+        self.private, self.public = generate_ed25519_keypair()
+        self.invalid_signature = False
+
+    def daemon_identity(self):
+        return {
+            "daemon_instance_id": "daemon-test",
+            "daemon_key_id": key_fingerprint(self.public),
+            "public_key_pem": self.public,
+        }
 
     def get_operator_proposal(self, request_id: str) -> dict[str, Any]:
         return {
             "proposal": {
                 "request_id": request_id,
+                "action_id": "action-mcp-form",
                 "action_intent_hash": "sha256:exact",
                 "execution_mode": "REAL",
             }
@@ -51,12 +64,23 @@ class _Daemon:
 
     def decide_operator_proposal(self, request_id: str, **kwargs: Any) -> dict[str, Any]:
         self.decisions.append({"request_id": request_id, **kwargs})
+        proof = OperatorDecisionProofV1.from_dict(kwargs["proof"])
+        receipt = (
+            DecisionReceiptV1.for_proof(proof, kwargs["principal_id"], key_fingerprint(self.public))
+            .sign(self.private)
+            .to_dict()
+        )
+        if self.invalid_signature:
+            receipt["signature_b64"] = "daemon-signature"
         return {
-            "decision_receipt": {
-                "proposal_id": request_id,
-                "signature_b64": "daemon-signature",
+            "decision_receipt": receipt,
+            "action": {
+                "action_id": "action-mcp-form",
+                "state": "QUEUED",
+                "execution_mode": "REAL",
+                "action_intent_hash": "sha256:exact",
+                "capability_id": "limo.navigate_to_pose",
             },
-            "action": {"action_id": "action-mcp-form", "state": "QUEUED"},
         }
 
 
@@ -116,3 +140,23 @@ async def test_retired_projection_methods_cannot_route_to_native_socket(tmp_path
     for method in ("approvals.get", "approvals.list", "approvals.decide", "grants.revoke"):
         result = await broker.handle("user:fixture", method, {})
         assert result == {"ok": False, "error": f"unknown method {method!r}"}
+
+
+async def test_bad_daemon_receipt_can_never_be_reported_as_approval(tmp_path):
+    daemon = _Daemon()
+    daemon.invalid_signature = True
+    broker = OperatorDaemon(
+        identity=_Identity(), socket_path=tmp_path / "operatord.sock", daemon_client=daemon
+    )
+    result = await broker.handle(
+        "uid:1000",
+        "approvals.confirm_mcp_form",
+        {
+            "request_id": "proposal-mcp-form",
+            "action_intent_hash": "sha256:exact",
+            "approve": True,
+            "requested_principal": "mcp:test-client",
+        },
+    )
+    assert result["ok"] is False
+    assert not result.get("approved")

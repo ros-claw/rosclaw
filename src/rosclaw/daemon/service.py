@@ -15,7 +15,7 @@ from collections import deque
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
 from copy import deepcopy
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime, timedelta
 from functools import partial
 from math import isfinite
@@ -84,6 +84,7 @@ from rosclaw.operator import (
     OperatorProposalStore,
     ProposalState,
 )
+from rosclaw.operator.protocol import proposal_challenge
 
 logger = logging.getLogger("rosclaw.daemon.service")
 
@@ -282,6 +283,7 @@ class DaemonControlPlane:
         self.workers.bind_disconnect(self._on_worker_generation_change)
         self._watchdog = RuntimeWatchdog(self._watchdog_tick)
         if self.ledger is not None:
+            self._operator_registry.reconcile(self.ledger.events(entity_kind="OPERATOR_ENROLLMENT"))
             self._restore_jobs_from_ledger()
             self._restore_recovery_from_ledger()
             self._invalidate_previous_generation_operator_proposals()
@@ -726,14 +728,16 @@ class DaemonControlPlane:
     ) -> dict[str, Any]:
         """Read a proposal as its Agent owner or as the daemon/operator UID."""
 
-        try:
-            proposal = self.operator_proposals.get(request_id)
-        except OperatorProposalError as exc:
-            raise ControlPlaneError(exc.code, exc.message) from exc
-        self._require_proposal_reader(proposal, peer)
-        self._audit_expired_operator_proposal(proposal)
-        self._synchronize_operator_proposal(proposal)
-        return {"proposal": proposal.public_dict(), "permit_exposed": False}
+        with self._operator_decision_lock:
+            try:
+                proposal = self.operator_proposals.get(request_id)
+            except OperatorProposalError as exc:
+                raise ControlPlaneError(exc.code, exc.message) from exc
+            if peer.uid not in self._operator_registry.active_operator_uids():
+                self._require_proposal_reader(proposal, peer)
+            self._audit_expired_operator_proposal(proposal)
+            self._synchronize_operator_proposal(proposal)
+            return {"proposal": proposal.public_dict(), "permit_exposed": False}
 
     def cancel_operator_proposal(
         self,
@@ -771,19 +775,20 @@ class DaemonControlPlane:
     def list_pending_operator_proposals(self, peer: PeerCredentials) -> dict[str, Any]:
         """Return trusted broker views（P0-4.1：管理员或已登记 operator UID）。"""
 
-        self._require_operator_reader(peer, "read pending operator proposals")
-        proposals = self.operator_proposals.pending()
-        for proposal in self.operator_proposals.all():
-            self._audit_expired_operator_proposal(proposal)
-        for proposal in proposals:
-            if proposal.state is ProposalState.CREATED:
-                self.operator_proposals.transition(proposal, ProposalState.PRESENTED)
-                self._append_operator_event("OPERATOR_PROPOSAL_PRESENTED", proposal)
-        return {
-            "schema_version": "rosclaw.operator.pending-list.v1",
-            "proposals": [proposal.operator_dict() for proposal in proposals],
-            "count": len(proposals),
-        }
+        with self._operator_decision_lock:
+            self._require_operator_reader(peer, "read pending operator proposals")
+            proposals = self.operator_proposals.pending()
+            for proposal in self.operator_proposals.all():
+                self._audit_expired_operator_proposal(proposal)
+            for proposal in proposals:
+                if proposal.state is ProposalState.CREATED:
+                    self.operator_proposals.transition(proposal, ProposalState.PRESENTED)
+                    self._append_operator_event("OPERATOR_PROPOSAL_PRESENTED", proposal)
+            return {
+                "schema_version": "rosclaw.operator.pending-list.v1",
+                "proposals": [proposal.operator_dict() for proposal in proposals],
+                "count": len(proposals),
+            }
 
     def register_operator_enrollment(
         self,
@@ -807,15 +812,18 @@ class DaemonControlPlane:
                 "INVALID_ARGUMENT", "operator_uid must be a non-negative integer"
             )
         try:
-            record = self._operator_registry.register(
-                normalized_id,
-                public_key_pem=public_key_pem,
-                operator_uid=operator_uid,
-                purpose=purpose,
-            )
+            with self._operator_decision_lock:
+                record = self._operator_registry.register(
+                    normalized_id,
+                    public_key_pem=public_key_pem,
+                    operator_uid=operator_uid,
+                    purpose=purpose,
+                    audit=partial(
+                        self._append_operator_enrollment_event, "OPERATOR_ENROLLMENT_REGISTERED"
+                    ),
+                )
         except RegistryError as exc:
             raise ControlPlaneError(exc.code, exc.message) from exc
-        self._append_operator_enrollment_event("OPERATOR_ENROLLMENT_REGISTERED", record)
         return {
             "schema_version": "rosclaw.operator.enrollment.v2",
             **record.public_dict(),
@@ -832,10 +840,15 @@ class DaemonControlPlane:
         self._require_daemon_uid(peer, "revoke operator enrollments")
         normalized_id = self._identifier(enrollment_id, "enrollment_id")
         try:
-            record = self._operator_registry.revoke(normalized_id)
+            with self._operator_decision_lock:
+                record = self._operator_registry.revoke(
+                    normalized_id,
+                    audit=partial(
+                        self._append_operator_enrollment_event, "OPERATOR_ENROLLMENT_REVOKED"
+                    ),
+                )
         except RegistryError as exc:
             raise ControlPlaneError(exc.code, exc.message) from exc
-        self._append_operator_enrollment_event("OPERATOR_ENROLLMENT_REVOKED", record)
         return {"schema_version": "rosclaw.operator.enrollment.v2", **record.public_dict()}
 
     def list_operator_enrollments(self, *, peer: PeerCredentials) -> dict[str, Any]:
@@ -854,7 +867,10 @@ class DaemonControlPlane:
                 kind,
                 entity_kind="OPERATOR_ENROLLMENT",
                 entity_id=record.enrollment_id,
-                payload={"enrollment": record.public_dict()},
+                payload={
+                    "enrollment": record.public_dict(),
+                    "record_sha256": fact_digest(asdict(record)),
+                },
             )
         except Exception as exc:  # noqa: BLE001
             with self._lock:
@@ -872,43 +888,8 @@ class DaemonControlPlane:
             "public_key_pem": self._daemon_identity.public_key_pem,
         }
 
-    def _proposal_display_hash(self, proposal: OperatorProposal) -> str:
-        """与 agentd 共用同一公式的展示指纹（P0-6 字段绑定）。"""
-        from rosclaw.contracts.operator.decision import compute_display_hash
-
-        display = proposal.display
-        # Daemon-backed approval cards have two identifiers: the daemon-owned
-        # proposal id and the agentd approval request id projected to the
-        # operator.  The human-visible card is hashed by agentd with the latter,
-        # so the challenge must use that same id or every legitimate REAL
-        # decision fails closed with a deterministic hash mismatch.
-        display_request_id = (
-            proposal.client_reference.get("agent_request_id") or proposal.request_id
-        )
-        return compute_display_hash(
-            request_id=display_request_id,
-            title=str(display.get("title", "")),
-            summary=str(display.get("summary", "")),
-            risk_tier=str(display.get("risk_tier", "")),
-            parameters=dict(display.get("parameters", {})),
-            body_hash=proposal.action.body_snapshot_hash,
-            expires_at=_iso(proposal.expires_at) or "",
-        )
-
     def _operator_challenge_for(self, proposal: OperatorProposal) -> DecisionChallengeV1:
-        return DecisionChallengeV1(
-            proposal_id=proposal.request_id,
-            challenge_nonce=proposal.challenge_nonce,
-            display_hash=self._proposal_display_hash(proposal),
-            execution_mode=proposal.action.execution_mode.value,
-            capability_id=proposal.action.capability_id,
-            canonical_args_hash=proposal.action_intent_hash,
-            issued_at=_iso(proposal.created_at) or "",
-            expires_at=_iso(proposal.expires_at) or "",
-            daemon_instance_id=self._instance_id,
-            agent_request_id=proposal.client_reference.get("agent_request_id", ""),
-            mission_id=proposal.client_reference.get("mission_id", ""),
-        )
+        return proposal_challenge(proposal.public_dict(), proposal.challenge_nonce)
 
     def get_operator_challenge(
         self,
@@ -916,18 +897,23 @@ class DaemonControlPlane:
         peer: PeerCredentials,
     ) -> dict[str, Any]:
         """operatord 取一次性挑战（P0-3：nonce 与 daemon 存储同源）。"""
-        self._require_operator_reader(peer, "read operator challenge")
-        try:
-            proposal = self.operator_proposals.get(request_id)
-        except OperatorProposalError as exc:
-            raise ControlPlaneError(exc.code, exc.message) from exc
-        self._audit_expired_operator_proposal(proposal)
-        if proposal.state not in {ProposalState.CREATED, ProposalState.PRESENTED}:
-            raise ControlPlaneError(
-                "PROPOSAL_NOT_PENDING",
-                f"Proposal is no longer pending ({proposal.state.value})",
-            )
-        return {"challenge": self._operator_challenge_for(proposal).payload()}
+        with self._operator_decision_lock:
+            self._require_operator_reader(peer, "read operator challenge")
+            try:
+                proposal = self.operator_proposals.get(request_id)
+            except OperatorProposalError as exc:
+                raise ControlPlaneError(exc.code, exc.message) from exc
+            self._audit_expired_operator_proposal(proposal)
+            if proposal.state not in {ProposalState.CREATED, ProposalState.PRESENTED}:
+                raise ControlPlaneError(
+                    "PROPOSAL_NOT_PENDING",
+                    f"Proposal is no longer pending ({proposal.state.value})",
+                )
+            return {
+                "challenge": self._operator_challenge_for(proposal).payload(),
+                "action": proposal.action.detached().to_dict(),
+                "proposal": proposal.public_dict(),
+            }
 
     def _require_operator_reader(self, peer: PeerCredentials, operation: str) -> None:
         """daemon 管理员或已登记且 active 的 operator UID（P0-4.1）。"""
@@ -970,7 +956,12 @@ class DaemonControlPlane:
             ) from exc
         try:
             parsed_proof = OperatorDecisionProofV1.from_dict(proof)
-        except (ValueError, KeyError, TypeError) as exc:
+            if (
+                parsed_proof.to_dict() != proof
+                or not parsed_proof.human_confirmation_method.strip()
+            ):
+                raise ValueError("noncanonical operator proof")
+        except (ValueError, KeyError, TypeError, AttributeError) as exc:
             raise ControlPlaneError(
                 "INVALID_OPERATOR_PROOF", f"invalid operator proof: {exc}"
             ) from exc
@@ -1002,6 +993,8 @@ class DaemonControlPlane:
                 "PERMISSION_DENIED", "operator proof signature verification failed"
             )
         with self._operator_decision_lock:
+            if self._operator_registry.active(enrollment.enrollment_id) != enrollment:
+                raise ControlPlaneError("PERMISSION_DENIED", "Operator enrollment was revoked")
             try:
                 proposal = self.operator_proposals.get(request_id)
             except OperatorProposalError as exc:
@@ -1011,45 +1004,52 @@ class DaemonControlPlane:
                     "PROPOSAL_DAEMON_GENERATION_MISMATCH",
                     "Proposal belongs to a previous daemon generation",
                 )
-            if proposal.state in {ProposalState.SUBMITTED, ProposalState.TERMINAL}:
-                if normalized_decision is not OperatorDecision.ACCEPT:
+            if proposal.origin_peer.uid != os.geteuid() and (
+                peer.uid in {proposal.origin_peer.uid, os.geteuid()}
+                or normalized_principal != f"user:local:{peer.uid}"
+                or (
+                    proposal.action.execution_mode.value == "REAL"
+                    and (
+                        parsed_proof.human_confirmation_method != "tty-yn"
+                        or normalized_channel != "tty"
+                    )
+                )
+            ):
+                raise ControlPlaneError(
+                    "PERMISSION_DENIED", "Independent operator decision required"
+                )
+            expected = self._operator_challenge_for(proposal)
+            if parsed_proof.challenge != expected:
+                raise ControlPlaneError(
+                    "OPERATOR_PROOF_CHALLENGE_MISMATCH",
+                    "proof challenge fields do not match the live proposal",
+                )
+            if proposal.state in {
+                ProposalState.SUBMITTED,
+                ProposalState.TERMINAL,
+                ProposalState.DECLINED,
+            }:
+                expected_receipt = DecisionReceiptV1.for_proof(
+                    parsed_proof, normalized_principal, self._daemon_identity.key_id
+                )
+                if (
+                    proposal.decision_channel != normalized_channel
+                    or not proposal.decision_receipt
+                    or expected_receipt.to_dict(include_signature=False)
+                    != {k: v for k, v in proposal.decision_receipt.items() if k != "signature_b64"}
+                ):
                     raise ControlPlaneError(
-                        "PROPOSAL_ALREADY_DECIDED", "Accepted proposal cannot be declined"
+                        "PROPOSAL_ALREADY_DECIDED", "Use the original decision to reconcile"
                     )
                 self._synchronize_operator_proposal(proposal)
-                return self._operator_submission_result(proposal)
-            if proposal.state is ProposalState.DECLINED:
-                if normalized_decision is OperatorDecision.DECLINE:
-                    return self._operator_submission_result(proposal)
-                raise ControlPlaneError(
-                    "PROPOSAL_ALREADY_DECIDED", "Declined proposal cannot be accepted"
-                )
+                return {
+                    **self._operator_submission_result(proposal),
+                    "decision_receipt": dict(proposal.decision_receipt),
+                }
             if proposal.state not in {ProposalState.CREATED, ProposalState.PRESENTED}:
                 raise ControlPlaneError(
                     "PROPOSAL_NOT_PENDING",
                     f"Proposal is no longer pending ({proposal.state.value})",
-                )
-            # P0-3/P0-6：proof 的 challenge 必须与 daemon 持有的 proposal
-            # 逐字段一致（含同一个 challenge_nonce）。
-            expected = self._operator_challenge_for(proposal).payload()
-            got = parsed_proof.challenge.payload()
-            mismatched = sorted(
-                key
-                for key in expected
-                if key != "protocol_version" and str(got.get(key, "")) != str(expected[key])
-            )
-            if mismatched:
-                raise ControlPlaneError(
-                    "OPERATOR_PROOF_CHALLENGE_MISMATCH",
-                    "proof challenge fields do not match the live proposal: "
-                    + ", ".join(mismatched),
-                )
-            if not hmac.compare_digest(
-                parsed_proof.challenge.challenge_nonce, proposal.challenge_nonce
-            ):
-                raise ControlPlaneError(
-                    "PROPOSAL_CHALLENGE_MISMATCH",
-                    "Operator challenge does not match the live proposal",
                 )
             self._require_decided_within_window(parsed_proof, proposal)
             if action_intent_hash(proposal.action) != proposal.action_intent_hash:
@@ -1059,6 +1059,13 @@ class DaemonControlPlane:
                     message="Stored action changed after proposal creation",
                 )
                 raise ControlPlaneError("PROPOSAL_MUTATED", "Stored proposal action changed")
+
+            # An unrecordable or replayed nonce must never reach arm or permit issuance.
+            try:
+                self._operator_registry.burn_nonce(proposal.challenge_nonce)
+            except RegistryError as exc:
+                self._invalidate_operator_proposal(proposal, code=exc.code, message=exc.message)
+                raise ControlPlaneError(exc.code, exc.message) from exc
 
             if normalized_decision is OperatorDecision.DECLINE:
                 self.operator_proposals.transition(
@@ -1177,20 +1184,18 @@ class DaemonControlPlane:
     def _require_decided_within_window(
         self, proof: OperatorDecisionProofV1, proposal: OperatorProposal
     ) -> None:
-        """decided_at 必须落在 [issued_at-60s, expires_at] 窗口内。"""
+        """Check local operator time only on first admission. Late receipts remain historical."""
         try:
             decided = datetime.fromisoformat(proof.decided_at.replace("Z", "+00:00"))
         except ValueError as exc:
             raise ControlPlaneError(
                 "INVALID_OPERATOR_PROOF", f"decided_at is not ISO-8601: {exc}"
             ) from exc
-        if decided.tzinfo is None:
-            decided = decided.replace(tzinfo=UTC)
-        if decided < proposal.created_at - timedelta(seconds=60):
+        if decided.tzinfo is None or decided < proposal.created_at or decided > datetime.now(UTC):
             raise ControlPlaneError(
-                "INVALID_OPERATOR_PROOF", "decided_at predates the challenge (clock replay?)"
+                "INVALID_OPERATOR_PROOF", "decided_at outside the live challenge"
             )
-        if decided > proposal.expires_at:
+        if decided >= proposal.expires_at or datetime.now(UTC) >= proposal.expires_at:
             raise ControlPlaneError(
                 "PROPOSAL_EXPIRED", "decision was made after the proposal expired"
             )
@@ -1201,35 +1206,19 @@ class DaemonControlPlane:
         proof: OperatorDecisionProofV1,
         principal: str,
     ) -> DecisionReceiptV1:
-        """焚毁 nonce（持久化、跨重启防重放）并签发 DecisionReceiptV1。"""
-        try:
-            self._operator_registry.burn_nonce(proposal.challenge_nonce)
-        except RegistryError as exc:
-            raise ControlPlaneError(exc.code, exc.message) from exc
-        receipt = DecisionReceiptV1(
-            proposal_id=proposal.request_id,
-            decision=proof.decision,
-            operator_enrollment_id=proof.enrollment_id,
-            operator_principal=principal,
-            human_confirmation_method=proof.human_confirmation_method,
-            challenge_nonce=proposal.challenge_nonce,
-            decided_at=proof.decided_at,
-            expires_at=_iso(proposal.expires_at) or "",
-            daemon_instance_id=self._instance_id,
-            daemon_key_id=self._daemon_identity.key_id,
-            agent_request_id=proposal.client_reference.get("agent_request_id", ""),
-            mission_id=proposal.client_reference.get("mission_id", ""),
-            execution_mode=proposal.action.execution_mode.value,
-            capability_id=proposal.action.capability_id,
-            canonical_args_hash=proposal.action_intent_hash,
-            display_hash=self._proposal_display_hash(proposal),
-        ).sign(self._daemon_identity.private_key)
-        proposal.decision_receipt = receipt.to_dict()
+        receipt = DecisionReceiptV1.for_proof(proof, principal, self._daemon_identity.key_id).sign(
+            self._daemon_identity.private_key
+        )
         self._append_operator_event(
             "OPERATOR_DECISION_RECEIPT_ISSUED",
             proposal,
-            extra={"receipt_id": receipt.receipt_id, "decision": proof.decision},
+            extra={
+                "receipt_id": receipt.receipt_id,
+                "decision": proof.decision,
+                "decision_receipt": receipt.to_dict(),
+            },
         )
+        proposal.decision_receipt = receipt.to_dict()
         return receipt
 
     def heartbeat_session(self, session_id: str, peer: PeerCredentials) -> dict[str, Any]:

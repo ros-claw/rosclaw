@@ -1,12 +1,54 @@
-"""`rosclaw operatord enroll|start|status` — operatord CLI（审计 P0-01）。"""
+"""Separate operator terminal, public enrollment handoff and local compatibility service."""
 
 from __future__ import annotations
 
+import argparse
 import asyncio
+import contextlib
 import json
 import os
 import sys
 from pathlib import Path
+from typing import Any
+
+from rosclaw.operatord.enrollment import EnrollmentError
+
+
+def _parse(argv: list[str]) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(prog="rosclaw operatord", allow_abbrev=False)
+    commands = parser.add_subparsers(dest="command", required=True)
+    for command in (
+        "enroll",
+        "export-public",
+        "status",
+        "review",
+        "start",
+        "register-daemon",
+        "list-daemon",
+        "revoke-daemon",
+    ):
+        sub = commands.add_parser(command, allow_abbrev=False)
+        sub.add_argument(
+            "--home",
+            type=Path,
+            default=Path(os.environ.get("ROSCLAW_HOME", Path.home() / ".rosclaw")),
+        )
+        if command == "register-daemon":
+            sub.add_argument("--public-record", type=Path, required=True)
+            sub.add_argument("--operator-uid", type=int, required=True)
+            sub.add_argument("--record-sha256", required=True)
+        if command == "revoke-daemon":
+            sub.add_argument("enrollment_id")
+        if command == "review":
+            sub.add_argument("proposal_id")
+    seen: set[str] = set()
+    for item in argv:
+        name = item.partition("=")[0]
+        if name.startswith("--"):
+            if name in seen:
+                parser.error("duplicate option")
+            seen.add(name)
+    return parser.parse_args(argv)
 
 
 def dispatch_operatord_argv(argv: list[str]) -> int | None:
@@ -14,178 +56,102 @@ def dispatch_operatord_argv(argv: list[str]) -> int | None:
         return None
     if "--help" in argv or "-h" in argv:
         print(
-            "用法: rosclaw operatord <enroll|register-daemon|list-daemon|revoke-daemon|start|status> "
-            "[--home DIR]\n"
-            "enroll: create an operator identity; register-daemon: register its public key; "
-            "start: run the independent operator service."
+            "用法: rosclaw operatord <command> [--home DIR]\n"
+            "Operator account: enroll | export-public | review PROPOSAL_ID | status\n"
+            "Administrator: register-daemon --public-record FILE --operator-uid UID "
+            "--record-sha256 DIGEST | list-daemon | revoke-daemon ENROLLMENT_ID\n"
+            "review requires ROSCLAW_DAEMON_UID and an independent foreground terminal.\n"
+            "start runs the trusted-host MCP compatibility service."
         )
         return 0
-    if len(argv) < 2:
+    from rosclaw.daemon.client import DaemonClientError
+
+    try:
+        args = _parse(argv[1:])
+    except SystemExit:
+        return 2
+    try:
+        result = _dispatch(args)
+    except (OSError, ValueError, EnrollmentError, DaemonClientError) as exc:
         print(
-            "用法: rosclaw operatord <enroll|register-daemon|list-daemon|revoke-daemon|start|status> [--home DIR]",
+            json.dumps(
+                {"error": getattr(exc, "code", "OPERATOR_UNAVAILABLE"), "message": str(exc)}
+            ),
             file=sys.stderr,
         )
         return 2
-    command = argv[1]
-    home = Path(
-        argv[argv.index("--home") + 1]
-        if "--home" in argv
-        else os.environ.get("ROSCLAW_HOME", Path.home() / ".rosclaw")
-    )
+    except KeyboardInterrupt:
+        return 0 if args.command == "start" else 130
+    if result is not None:
+        print(json.dumps(result, indent=2, allow_nan=False))
+    return 0
 
-    if command == "enroll":
-        from rosclaw.operatord.enrollment import EnrollmentError, enroll
 
+def _dispatch(args: argparse.Namespace) -> dict[str, Any] | None:
+    from rosclaw.daemon.client import DaemonClient
+    from rosclaw.operatord.enrollment import enroll, load_identity, read_public_record
+
+    home: Path = args.home.expanduser().absolute()
+    keys = home / "operatord"
+    if args.command == "enroll":
+        return enroll(keys).public_record()
+    if args.command == "export-public":
+        return load_identity(keys).public_record()
+    if args.command == "status":
         try:
-            enrollment = enroll(home / "operatord")
-        except EnrollmentError as exc:
-            print(str(exc), file=sys.stderr)
-            return 2
-        print(
-            json.dumps(
-                {
-                    "enrollment_id": enrollment.enrollment_id,
-                    "fingerprint": enrollment.fingerprint,
-                    "uid": enrollment.uid,
-                    "note": "Ed25519 私钥仅存于 operatord home（0600）；"
-                    "公钥经 `rosclaw operatord register-daemon`（需 daemon "
-                    "管理员身份）登记进 rosclawd 持久化 registry。",
-                },
-                ensure_ascii=False,
-                indent=2,
-            )
-        )
-        return 0
-
-    if command == "register-daemon":
-        from rosclaw.daemon.client import (
-            DaemonClient,
-            DaemonClientError,
-            get_daemon_socket_path,
-        )
-        from rosclaw.operatord.enrollment import (
-            EnrollmentError,
-            load_identity,
-            read_public_key_pem,
-        )
-
-        daemon_socket = get_daemon_socket_path()
-        if not daemon_socket.exists():
-            print(f"rosclawd socket 不存在：{daemon_socket}", file=sys.stderr)
-            return 2
-        try:
-            identity = load_identity(home / "operatord")
-            pubkey_pem = read_public_key_pem(home / "operatord")
-        except EnrollmentError as exc:
-            print(str(exc), file=sys.stderr)
-            return 2
-        client = DaemonClient(socket_path=daemon_socket)
-        try:
-            result = client.register_operator_enrollment(
-                identity.enrollment_id,
-                public_key_pem=pubkey_pem,
-                operator_uid=identity.uid,
-            )
-        except DaemonClientError as exc:
-            print(
-                f"daemon 登记失败：{exc.code}: {exc}\n"
-                "（登记需要 rosclawd 服务 UID——请以 daemon 管理员身份运行）",
-                file=sys.stderr,
-            )
-            return 2
-        print(json.dumps(result, ensure_ascii=False, indent=2))
-        return 0
-
-    if command == "list-daemon":
-        from rosclaw.daemon.client import (
-            DaemonClient,
-            DaemonClientError,
-            get_daemon_socket_path,
-        )
-
-        daemon_socket = get_daemon_socket_path()
-        if not daemon_socket.exists():
-            print(f"rosclawd socket 不存在：{daemon_socket}", file=sys.stderr)
-            return 2
-        try:
-            result = DaemonClient(socket_path=daemon_socket).list_operator_enrollments()
-        except DaemonClientError as exc:
-            print(f"查询失败：{exc.code}: {exc}", file=sys.stderr)
-            return 2
-        print(json.dumps(result, ensure_ascii=False, indent=2))
-        return 0
-
-    if command == "revoke-daemon":
-        if len(argv) < 3:
-            print("用法: rosclaw operatord revoke-daemon <enrollment_id>", file=sys.stderr)
-            return 2
-        from rosclaw.daemon.client import (
-            DaemonClient,
-            DaemonClientError,
-            get_daemon_socket_path,
-        )
-
-        daemon_socket = get_daemon_socket_path()
-        if not daemon_socket.exists():
-            print(f"rosclawd socket 不存在：{daemon_socket}", file=sys.stderr)
-            return 2
-        try:
-            result = DaemonClient(socket_path=daemon_socket).revoke_operator_enrollment(argv[2])
-        except DaemonClientError as exc:
-            print(f"吊销失败：{exc.code}: {exc}", file=sys.stderr)
-            return 2
-        print(json.dumps(result, ensure_ascii=False, indent=2))
-        return 0
-
-    if command == "start":
-        import contextlib
-
-        from rosclaw.daemon.client import get_daemon_socket_path
-        from rosclaw.operatord.enrollment import EnrollmentError
-        from rosclaw.operatord.server import run_operatord
-
-        async def _serve() -> None:
-            daemon = await run_operatord(
-                home=home,
-                daemon_socket=get_daemon_socket_path(),
-            )
-            print(f"rosclaw-operatord listening on {daemon._path}")
-            with contextlib.suppress(asyncio.CancelledError):
-                await asyncio.Event().wait()
-
-        try:
-            asyncio.run(_serve())
-        except EnrollmentError as exc:
-            print(str(exc), file=sys.stderr)
-            return 2
-        except KeyboardInterrupt:
-            return 0
-        return 0
-
-    if command == "status":
-        from rosclaw.operatord.enrollment import EnrollmentError, load_identity
-
-        try:
-            identity = load_identity(home / "operatord")
-            enrolled = True
+            identity = load_identity(keys)
         except EnrollmentError:
-            enrolled = False
             identity = None
         sock = home / "run" / "operatord.sock"
-        print(
-            json.dumps(
-                {
-                    "enrolled": enrolled,
-                    "enrollment_id": identity.enrollment_id if identity else None,
-                    "fingerprint": identity.fingerprint if identity else None,
-                    "socket": str(sock),
-                    "socket_present": sock.exists(),
-                },
-                ensure_ascii=False,
-                indent=2,
-            )
-        )
-        return 0
+        return {
+            "enrolled": identity is not None,
+            "enrollment_id": identity.enrollment_id if identity else None,
+            "fingerprint": identity.fingerprint if identity else None,
+            "socket": str(sock),
+            "socket_present": sock.is_socket(),
+        }
+    if args.command == "start":
+        asyncio.run(_serve(home))
+        return None
+    if args.command == "review":
+        from rosclaw.operatord.review import review
 
-    print(f"未知 operatord 命令 {command!r}", file=sys.stderr)
-    return 2
+        return review(DaemonClient(), load_identity(keys), args.proposal_id)
+
+    admin = DaemonClient(expected_daemon_uid=os.geteuid())
+    if args.command == "register-daemon":
+        record = read_public_record(args.public_record, args.operator_uid, args.record_sha256)
+        reply = admin.register_operator_enrollment(
+            record["enrollment_id"],
+            public_key_pem=record["public_key_pem"],
+            operator_uid=args.operator_uid,
+        )
+        if (
+            reply.get("registered") is not True
+            or reply.get("status") != "active"
+            or type(reply.get("operator_uid")) is not int
+            or any(
+                reply.get(key) != record[key]
+                for key in ("enrollment_id", "operator_uid", "fingerprint")
+            )
+        ):
+            raise EnrollmentError("Registration acknowledgement mismatch. Check list-daemon")
+        return reply
+    if args.command == "list-daemon":
+        return admin.list_operator_enrollments()
+    if args.command == "revoke-daemon":
+        return admin.revoke_operator_enrollment(args.enrollment_id)
+    raise ValueError("Unknown operator command")
+
+
+async def _serve(home: Path) -> None:
+    from rosclaw.daemon.client import get_daemon_socket_path
+    from rosclaw.operatord.server import run_operatord
+
+    daemon = await run_operatord(home=home, daemon_socket=get_daemon_socket_path())
+    try:
+        print(f"rosclaw-operatord listening on {daemon._path}")
+        with contextlib.suppress(asyncio.CancelledError):
+            await asyncio.Event().wait()
+    finally:
+        await daemon.stop()

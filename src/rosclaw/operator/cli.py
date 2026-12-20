@@ -87,7 +87,7 @@ def _cmd_pending(args: argparse.Namespace) -> int:
 
 
 def _cmd_status(args: argparse.Namespace) -> int:
-    return _print(args, _client(args).get_operator_proposal(args.request_id))
+    return _print(args, _redact_challenges(_client(args).get_operator_proposal(args.request_id)))
 
 
 def _cmd_decide(args: argparse.Namespace) -> int:
@@ -100,8 +100,7 @@ def _cmd_decide(args: argparse.Namespace) -> int:
     raise DaemonClientError(
         "DECISION_CHANNEL_MOVED",
         "proposal decisions belong to rosclaw-operatord (R1): "
-        "`rosclaw operatord enroll && rosclaw operatord register-daemon && "
-        "rosclaw operatord start`, then use the approval form from your MCP host. "
+        "Use rosclaw operatord review PROPOSAL_ID on the enrolled operator terminal. "
         "This admin CLI is read-only (pending/status).",
     )
 
@@ -111,7 +110,7 @@ def _redact_challenges(value: Any) -> Any:
         return {
             key: _redact_challenges(item)
             for key, item in value.items()
-            if key != "challenge_nonce" and "permit" not in key.lower()
+            if key not in {"challenge_nonce","signature_b64"} and "permit" not in key.lower()
         }
     if isinstance(value, list):
         return [_redact_challenges(item) for item in value]
