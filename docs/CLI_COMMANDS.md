@@ -15,11 +15,11 @@ offline. Both commands leave camera control with rosclawd.
 | `daemon` | Inspect or call the local rosclawd control plane | `rosclaw daemon [-h] {serve,status,acknowledge-recovery,arm,permit-issue,disarm,session-create,session-heartbeat,session-status,session-close,request-action,action-status,receipt,cancel,renew-action,worker-status,worker-start,worker-stop,worker-restart,emergency-stop,security-check,stop} ...` |
 | `app` | Install, author, and run Capability Apps | `rosclaw app [-h] {install,list,init,add,validate,run} ...` |
 | `init` | Initialize a ROSClaw workspace | `rosclaw init [-h] [--force] [dir]` |
-| `run` | Start ROSClaw runtime | `rosclaw run [-h] [--robot-id ROBOT_ID] [--model-path MODEL_PATH] [--firewall] [--memory] [--practice] [--swarm]` |
-| `start` | Start ROSClaw runtime | `rosclaw start [-h] [--robot-id ROBOT_ID] [--model-path MODEL_PATH] [--firewall] [--memory] [--practice] [--swarm]` |
+| `run` | Foreground alias for `daemon serve` | `rosclaw run --help` |
+| `start` | Foreground alias for `daemon serve` | `rosclaw start --help` |
 | `status` | Show runtime status | `rosclaw status [-h] [--json]` |
-| `stop` | Stop ROSClaw runtime | `rosclaw stop [-h]` |
-| `restart` | Restart ROSClaw runtime | `rosclaw restart [-h] [--robot-id ROBOT_ID] [--model-path MODEL_PATH] [--firewall] [--memory] [--practice] [--swarm]` |
+| `stop` | Request daemon shutdown as the service UID | `rosclaw stop [--socket PATH] [--json]` |
+| `runtime` | Inspect backends, run diagnostics or manage rosclawd | `rosclaw runtime {backends,doctor,start,status,stop} ...` |
 | `dashboard` | Open/show dashboard | `rosclaw dashboard [-h] [--open]` |
 | `doctor` | Run health diagnosis | `rosclaw doctor [-h] [--ros2] [--ros] [--endpoint ENDPOINT] [--bootstrap] [--full] [--fix] [--json] [--gpu] [--network]` |
 | `firstboot` | Run ROSClaw first boot wizard | `rosclaw firstboot [-h] [--yes] [--workspace WORKSPACE] [--profile {offline,cloud,hybrid}] [--robot ROBOT] [--safety {strict,moderate,relaxed}] [--enable-sandbox] [--disable-sandbox] [--enable-mcp] [--disable-mcp] [--enable-ros2] [--enable-memory] [--enable-practice] [--enable-auto] [--telemetry] [--no-telemetry] [--dev] [--force] [--dry-run] [--json]` |

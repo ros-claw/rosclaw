@@ -9,7 +9,6 @@ from rosclaw.runtime import (
     RuntimeBus,
     RuntimeConsumer,
     RuntimeEvent,
-    RuntimeKernelService,
     RuntimeProducer,
     RuntimeReplay,
     SchemaValidationError,
@@ -141,19 +140,6 @@ def test_registry_lifecycle():
     # Producer published one event; consumer should have received it.
     assert any(e.type == "camera.rgbd_frame" for e in consumer.events)
     registry.stop_all()
-
-
-# ---------------------------------------------------------------------------
-# Service lifecycle
-# ---------------------------------------------------------------------------
-
-
-def test_kernel_service_lifecycle(tmp_path):
-    service = RuntimeKernelService(home=str(tmp_path))
-    service.initialize()
-    service.start()
-    service.bus.publish(RuntimeEvent(type="runtime.start", source="test"))
-    service.stop()
 
 
 # ---------------------------------------------------------------------------

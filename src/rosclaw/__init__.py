@@ -36,7 +36,6 @@ _EXPORTS = {
     "SkillExecutor": ("skill_manager", "SkillExecutor"),
     "SkillLoader": ("skill_manager", "SkillLoader"),
     "SkillRegistry": ("skill_manager", "SkillRegistry"),
-    "SwarmRuntimeManager": ("swarm", "SwarmRuntimeManager"),
     "GenericProvider": ("provider.adapters.generic", "GenericProvider"),
     "CapabilityClient": ("provider.client", "CapabilityClient"),
     "ProviderManifest": ("provider.core.manifest", "ProviderManifest"),

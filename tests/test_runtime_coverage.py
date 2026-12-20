@@ -50,7 +50,6 @@ def fresh_runtime():
         enable_firewall=False,
         enable_memory=False,
         enable_practice=False,
-        enable_swarm=False,
         enable_skill_manager=False,
         enable_knowledge=False,
         enable_how=False,
@@ -98,7 +97,6 @@ class TestRuntimeConfig:
         assert cfg.enable_firewall is True
         assert cfg.enable_memory is True
         assert cfg.enable_practice is True
-        assert cfg.enable_swarm is False
         assert cfg.enable_skill_manager is True
         assert cfg.enable_knowledge is True
         assert cfg.enable_how is True
@@ -128,7 +126,6 @@ class TestRuntimeConfig:
             enable_firewall=False,
             enable_memory=False,
             enable_practice=False,
-            enable_swarm=True,
             enable_skill_manager=False,
             enable_knowledge=False,
             enable_how=False,
@@ -155,7 +152,6 @@ class TestRuntimeConfig:
         assert cfg.enable_firewall is False
         assert cfg.enable_memory is False
         assert cfg.enable_practice is False
-        assert cfg.enable_swarm is True
         assert cfg.enable_skill_manager is False
         assert cfg.enable_knowledge is False
         assert cfg.enable_how is False
@@ -242,7 +238,6 @@ class TestRuntimeInit:
             enable_firewall=False,
             enable_memory=False,
             enable_practice=True,
-            enable_swarm=False,
             enable_skill_manager=False,
             enable_knowledge=False,
             enable_how=False,
@@ -269,7 +264,6 @@ class TestRuntimeInit:
         assert rt._firewall is None
         assert rt._memory is None
         assert rt._practice is None
-        assert rt._swarm is None
         assert rt._skill_manager is None
         assert rt._knowledge is None
         assert rt._how is None
@@ -317,7 +311,6 @@ class TestRuntimeInitializeDisabledModules:
         assert rt._firewall is None
         assert rt._memory is None
         assert rt._practice is None
-        assert rt._swarm is None
         assert rt._skill_manager is None
         assert rt._knowledge is None
         assert rt._how is None
@@ -331,7 +324,6 @@ class TestRuntimeInitializeDisabledModules:
             enable_firewall=True,
             enable_memory=False,
             enable_practice=False,
-            enable_swarm=False,
             enable_skill_manager=False,
             enable_knowledge=False,
             enable_how=False,
@@ -349,7 +341,6 @@ class TestRuntimeInitializeDisabledModules:
             enable_firewall=False,
             enable_memory=False,
             enable_practice=False,
-            enable_swarm=False,
             enable_skill_manager=False,
             enable_knowledge=False,
             enable_how=False,
@@ -365,7 +356,6 @@ class TestRuntimeInitializeDisabledModules:
             enable_firewall=False,
             enable_memory=False,
             enable_practice=False,
-            enable_swarm=False,
             enable_skill_manager=False,
             enable_knowledge=False,
             enable_how=False,
@@ -376,21 +366,9 @@ class TestRuntimeInitializeDisabledModules:
         assert rt._practice is None
         assert rt._episode_recorder is None
 
-    def test_initialize_swarm_disabled(self):
-        cfg = RuntimeConfig(
-            robot_zoo_path="/nonexistent/zoo",
-            enable_firewall=False,
-            enable_memory=False,
-            enable_practice=False,
-            enable_swarm=False,
-            enable_skill_manager=False,
-            enable_knowledge=False,
-            enable_how=False,
-            enable_provider=False,
-        )
-        rt = Runtime(config=cfg)
-        rt.initialize()
-        assert rt._swarm is None
+    def test_legacy_swarm_cannot_be_enabled(self):
+        with pytest.raises(TypeError):
+            RuntimeConfig(**{"enable_swarm": True})
 
     def test_initialize_skill_manager_disabled(self):
         cfg = RuntimeConfig(
@@ -398,7 +376,6 @@ class TestRuntimeInitializeDisabledModules:
             enable_firewall=False,
             enable_memory=False,
             enable_practice=False,
-            enable_swarm=False,
             enable_skill_manager=False,
             enable_knowledge=False,
             enable_how=False,
@@ -414,7 +391,6 @@ class TestRuntimeInitializeDisabledModules:
             enable_firewall=False,
             enable_memory=False,
             enable_practice=False,
-            enable_swarm=False,
             enable_skill_manager=False,
             enable_knowledge=False,
             enable_how=False,
@@ -430,7 +406,6 @@ class TestRuntimeInitializeDisabledModules:
             enable_firewall=False,
             enable_memory=False,
             enable_practice=False,
-            enable_swarm=False,
             enable_skill_manager=False,
             enable_knowledge=False,
             enable_how=False,
@@ -446,7 +421,6 @@ class TestRuntimeInitializeDisabledModules:
             enable_firewall=False,
             enable_memory=False,
             enable_practice=False,
-            enable_swarm=False,
             enable_skill_manager=False,
             enable_knowledge=False,
             enable_how=False,
@@ -472,7 +446,6 @@ class TestRuntimeInitializeImportErrors:
             enable_firewall=False,
             enable_memory=False,
             enable_practice=False,
-            enable_swarm=False,
             enable_skill_manager=False,
             enable_knowledge=False,
             enable_how=False,
@@ -491,7 +464,6 @@ class TestRuntimeInitializeImportErrors:
             enable_firewall=False,
             enable_memory=False,
             enable_practice=False,
-            enable_swarm=False,
             enable_skill_manager=False,
             enable_knowledge=False,
             enable_how=False,
@@ -515,7 +487,6 @@ class TestRuntimeInitializeImportErrors:
             enable_firewall=False,
             enable_memory=False,
             enable_practice=False,
-            enable_swarm=False,
             enable_skill_manager=False,
             enable_knowledge=False,
             enable_how=False,
@@ -547,7 +518,6 @@ class TestRuntimeInitializeImportErrors:
             enable_firewall=False,
             enable_memory=False,
             enable_practice=False,
-            enable_swarm=False,
             enable_skill_manager=False,
             enable_knowledge=False,
             enable_how=False,
@@ -577,7 +547,6 @@ class TestRuntimeInitializeImportErrors:
             enable_firewall=False,
             enable_memory=False,
             enable_practice=False,
-            enable_swarm=False,
             enable_skill_manager=False,
             enable_knowledge=False,
             enable_how=False,
@@ -605,7 +574,6 @@ class TestRuntimeInitializeImportErrors:
             enable_firewall=False,
             enable_memory=False,
             enable_practice=False,
-            enable_swarm=False,
             enable_skill_manager=False,
             enable_knowledge=False,
             enable_how=False,
@@ -980,7 +948,7 @@ class TestGetStatus:
         assert status["modules"]["firewall"] is False
         assert status["modules"]["memory"] is False
         assert status["modules"]["practice"] is False
-        assert status["modules"]["swarm"] is False
+        assert "swarm" not in status["modules"]
         assert status["modules"]["skill_manager"] is False
         assert status["modules"]["e_urdf"] is False
         assert status["modules"]["provider_layer"] is False
@@ -999,7 +967,6 @@ class TestGetStatus:
             enable_firewall=False,
             enable_memory=False,
             enable_practice=False,
-            enable_swarm=False,
             enable_skill_manager=False,
             enable_knowledge=False,
             enable_how=False,
@@ -1038,7 +1005,6 @@ class TestLoadEURDF:
             enable_firewall=False,
             enable_memory=False,
             enable_practice=False,
-            enable_swarm=False,
             enable_skill_manager=False,
             enable_knowledge=False,
             enable_how=False,
@@ -1072,7 +1038,6 @@ class TestLoadEURDF:
             enable_firewall=False,
             enable_memory=False,
             enable_practice=False,
-            enable_swarm=False,
             enable_skill_manager=False,
             enable_knowledge=False,
             enable_how=False,
@@ -1107,7 +1072,6 @@ class TestLoadEURDF:
             enable_firewall=False,
             enable_memory=False,
             enable_practice=False,
-            enable_swarm=False,
             enable_skill_manager=False,
             enable_knowledge=False,
             enable_how=False,
@@ -1132,7 +1096,6 @@ class TestLoadEURDF:
             enable_firewall=False,
             enable_memory=False,
             enable_practice=False,
-            enable_swarm=False,
             enable_skill_manager=False,
             enable_knowledge=False,
             enable_how=False,
@@ -1169,13 +1132,6 @@ class TestModuleProperties:
         mock_practice = MagicMock()
         rt._practice = mock_practice
         assert rt.practice is mock_practice
-
-    def test_swarm_property(self):
-        rt = Runtime()
-        assert rt.swarm is None
-        mock_swarm = MagicMock()
-        rt._swarm = mock_swarm
-        assert rt.swarm is mock_swarm
 
     def test_skill_manager_property(self):
         rt = Runtime()
@@ -2244,7 +2200,6 @@ class TestHowInitialization:
             enable_firewall=False,
             enable_memory=True,
             enable_practice=False,
-            enable_swarm=False,
             enable_skill_manager=False,
             enable_knowledge=False,
             enable_how=True,
@@ -2280,7 +2235,6 @@ class TestKnowledgeInitialization:
             enable_firewall=False,
             enable_memory=True,
             enable_practice=False,
-            enable_swarm=False,
             enable_skill_manager=False,
             enable_knowledge=True,
             enable_how=False,
@@ -2308,7 +2262,6 @@ class TestKnowledgeInitialization:
             enable_firewall=False,
             enable_memory=True,
             enable_practice=False,
-            enable_swarm=False,
             enable_skill_manager=False,
             enable_knowledge=True,
             enable_how=False,
@@ -2382,7 +2335,6 @@ class TestMemorySeekDB:
             enable_firewall=False,
             enable_memory=True,
             enable_practice=False,
-            enable_swarm=False,
             enable_skill_manager=False,
             enable_knowledge=False,
             enable_how=False,
@@ -2418,7 +2370,6 @@ class TestPracticeSubmodules:
             enable_firewall=False,
             enable_memory=False,
             enable_practice=True,
-            enable_swarm=False,
             enable_skill_manager=False,
             enable_knowledge=False,
             enable_how=False,
@@ -2439,7 +2390,6 @@ class TestPracticeSubmodules:
             enable_firewall=False,
             enable_memory=False,
             enable_practice=True,
-            enable_swarm=False,
             enable_skill_manager=False,
             enable_knowledge=False,
             enable_how=False,
@@ -2471,7 +2421,6 @@ class TestFirewallImportError:
             enable_firewall=True,
             enable_memory=False,
             enable_practice=False,
-            enable_swarm=False,
             enable_skill_manager=False,
             enable_knowledge=False,
             enable_how=False,

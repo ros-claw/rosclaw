@@ -21,7 +21,6 @@ from rosclaw.runtime.event import RuntimeEvent
 from rosclaw.runtime.query import RuntimeQueryAPI
 from rosclaw.runtime.registry import RuntimeComponentRegistry
 from rosclaw.runtime.replay import RuntimeReplay
-from rosclaw.runtime.service import RuntimeKernelService
 
 __all__ = [
     # Runtime Kernel v2
@@ -31,7 +30,6 @@ __all__ = [
     "RuntimeProducer",
     "RuntimeConsumer",
     "RuntimeComponentRegistry",
-    "RuntimeKernelService",
     "RuntimeReplay",
     "RuntimeQueryAPI",
     "SchemaValidationError",

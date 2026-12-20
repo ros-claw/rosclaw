@@ -15,7 +15,6 @@ enable_auto: true
 enable_darwin: true
 enable_know: true
 enable_how: true
-enable_swarm: false
 
 # LLM Provider
 llm:

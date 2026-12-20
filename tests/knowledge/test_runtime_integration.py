@@ -12,7 +12,6 @@ def test_runtime_v2_service_does_not_reuse_memory_store():
             enable_firewall=False,
             enable_memory=True,
             enable_practice=False,
-            enable_swarm=False,
             enable_skill_manager=False,
             enable_knowledge=True,
             enable_how=True,

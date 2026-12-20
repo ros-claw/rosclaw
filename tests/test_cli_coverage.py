@@ -192,32 +192,25 @@ class TestStatusEdgeCases:
 
 
 # ------------------------------------------------------------------
-# cmd_stop edge cases
-# ------------------------------------------------------------------
+# A leftover PID may belong to any user process
 
 
 class TestStopEdgeCases:
-    def test_stop_process_lookup_error(self, capsys, tmp_path):
+    @pytest.mark.parametrize("alias", [["stop"], ["runtime", "stop"], ["runtime", "status"]])
+    def test_stale_pid_is_never_signalled(self, capsys, tmp_path, monkeypatch, alias):
         import os
 
         from rosclaw.cli import main
 
         pid_file = tmp_path / "runtime.pid"
         pid_file.write_text("99999")
-
-        old_home = os.environ.get("HOME")
-        try:
-            os.environ["HOME"] = str(tmp_path)
-            sys.argv = ["rosclaw", "stop"]
-            code = main()
-            captured = capsys.readouterr()
-            assert "not found" in captured.out or "PID" in captured.out
-            assert code == 1
-        finally:
-            if old_home is not None:
-                os.environ["HOME"] = old_home
-            else:
-                os.environ.pop("HOME", None)
+        monkeypatch.setenv("ROSCLAW_HOME", str(tmp_path))
+        monkeypatch.setenv("ROSCLAW_DAEMON_SOCKET", str(tmp_path / "d"))
+        monkeypatch.setattr(os, "kill", lambda *a: pytest.fail("PID signal"))
+        monkeypatch.setattr(sys, "argv", ["rosclaw", *alias])
+        assert main() == 2
+        assert "DAEMON_UNAVAILABLE" in capsys.readouterr().err
+        assert pid_file.read_text() == "99999"
 
 
 # ------------------------------------------------------------------

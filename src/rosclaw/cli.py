@@ -6,7 +6,7 @@ Entry point for the `rosclaw` command.
 Commands:
     rosclaw --version          Show version
     rosclaw init [DIR]         Initialize a ROSClaw workspace
-    rosclaw run                Start the ROSClaw runtime
+    rosclaw run                Run rosclawd in the foreground
     rosclaw start              Alias for run (legacy)
     rosclaw status             Show runtime status
     rosclaw doctor             Run health diagnosis
@@ -138,7 +138,6 @@ robot_model_path: ""
 enable_firewall: true
 enable_memory: true
 enable_practice: true
-enable_swarm: false
 
 # LLM Provider
 llm:
@@ -166,54 +165,6 @@ storage:
     print(f"[ROSClaw] Initialized workspace: {target}")
     print(f"[ROSClaw] Config: {config_path}")
     print("[ROSClaw] Next: edit rosclaw.yaml, then run `rosclaw run`")
-    return 0
-
-
-def cmd_run(args: argparse.Namespace) -> int:
-    """Start the ROSClaw runtime."""
-    from rosclaw.config import load_typed_configs
-    from rosclaw.core import Runtime, RuntimeConfig
-
-    storage, _, _, _ = load_typed_configs(get_rosclaw_home())
-    config = RuntimeConfig(
-        storage=storage,
-        robot_id=args.robot_id,
-        robot_model_path=args.model_path,
-        enable_firewall=args.firewall,
-        enable_memory=args.memory,
-        enable_practice=args.practice,
-        enable_swarm=args.swarm,
-    )
-
-    runtime = Runtime(config)
-
-    # PID file for daemon management
-    pid_file = get_rosclaw_home() / "runtime.pid"
-    pid_file.parent.mkdir(parents=True, exist_ok=True)
-
-    try:
-        runtime.initialize()
-        runtime.start()
-
-        # Write PID file so `rosclaw stop` can find us
-        pid_file.write_text(str(os.getpid()), encoding="utf-8")
-
-        print(f"\n[ROSClaw] Runtime started for robot: {args.robot_id}")
-        print(f"[ROSClaw] PID {os.getpid()} written to {pid_file}")
-        print("[ROSClaw] Press Ctrl+C to stop\n")
-
-        import time
-
-        while runtime.is_running:
-            time.sleep(1)
-
-    except KeyboardInterrupt:
-        print("\n[ROSClaw] Shutdown requested...")
-    finally:
-        runtime.stop()
-        if pid_file.exists():
-            pid_file.unlink()
-
     return 0
 
 
@@ -5434,107 +5385,6 @@ def cmd_runtime_doctor(args: argparse.Namespace) -> int:
     return 0 if summary["error"] == 0 else 1
 
 
-def _runtime_pid_file() -> Path:
-    from rosclaw.firstboot.workspace import resolve_home
-
-    return Path(resolve_home()) / "runtime.pid"
-
-
-def _is_process_alive(pid: int) -> bool:
-    try:
-        import os
-
-        os.kill(pid, 0)
-        return True
-    except Exception:
-        return False
-
-
-def cmd_runtime_start(args: argparse.Namespace) -> int:
-    """Start the ROSClaw Runtime Kernel in the foreground."""
-    import signal
-
-    from rosclaw.runtime.service import RuntimeKernelService
-
-    pid_file = _runtime_pid_file()
-    pid_file.parent.mkdir(parents=True, exist_ok=True)
-    if pid_file.exists():
-        try:
-            old_pid = int(pid_file.read_text(encoding="utf-8").strip() or "0")
-        except Exception:
-            old_pid = 0
-        if old_pid and _is_process_alive(old_pid):
-            print(f"[ROSClaw] Runtime already running (pid {old_pid}).")
-            return 0
-
-    service = RuntimeKernelService(home=getattr(args, "home", None))
-    service.initialize()
-    service.start()
-    pid_file.write_text(str(os.getpid()), encoding="utf-8")
-    print("[ROSClaw] Runtime Kernel started.")
-    print(f"[ROSClaw] Components: {service.registry.names()}")
-
-    def _shutdown(signum: int, frame: Any) -> None:
-        print("\n[ROSClaw] Stopping Runtime Kernel...")
-        service.stop()
-        pid_file.unlink(missing_ok=True)
-        raise SystemExit(0)
-
-    signal.signal(signal.SIGINT, _shutdown)
-    signal.signal(signal.SIGTERM, _shutdown)
-
-    try:
-        while True:
-            import time
-
-            time.sleep(1)
-    except KeyboardInterrupt:
-        pass
-    finally:
-        service.stop()
-        pid_file.unlink(missing_ok=True)
-    return 0
-
-
-def cmd_runtime_stop(_args: argparse.Namespace) -> int:
-    """Stop the ROSClaw Runtime Kernel."""
-    pid_file = _runtime_pid_file()
-    if not pid_file.exists():
-        print("[ROSClaw] Runtime is not running.")
-        return 0
-    try:
-        pid = int(pid_file.read_text(encoding="utf-8").strip() or "0")
-    except Exception:
-        pid = 0
-    pid_file.unlink(missing_ok=True)
-    if pid and _is_process_alive(pid):
-        import os
-        import signal
-
-        os.kill(pid, signal.SIGTERM)
-        print(f"[ROSClaw] Sent stop signal to runtime (pid {pid}).")
-    else:
-        print("[ROSClaw] Runtime stopped.")
-    return 0
-
-
-def cmd_runtime_status(_args: argparse.Namespace) -> int:
-    """Show the ROSClaw Runtime Kernel status."""
-    pid_file = _runtime_pid_file()
-    if pid_file.exists():
-        try:
-            pid = int(pid_file.read_text(encoding="utf-8").strip() or "0")
-        except Exception:
-            pid = 0
-        if pid and _is_process_alive(pid):
-            print(f"[ROSClaw] Runtime is running (pid {pid}).")
-            return 0
-        print("[ROSClaw] Runtime pid file exists but process is not alive.")
-        return 1
-    print("[ROSClaw] Runtime is stopped.")
-    return 0
-
-
 def cmd_forge_sdk_to_mcp(args: argparse.Namespace) -> int:
     """Convert an SDK description to an MCP bundle."""
     from rosclaw.forge.bundle_compiler import BundleCompiler
@@ -5683,38 +5533,6 @@ def cmd_forge_install(args: argparse.Namespace) -> int:
         return 1
 
 
-def cmd_stop(_args: argparse.Namespace) -> int:
-    """Stop ROSClaw runtime."""
-    import os
-    import signal
-
-    pid_file = get_rosclaw_home() / "runtime.pid"
-    if pid_file.exists():
-        pid = int(pid_file.read_text().strip())
-        try:
-            os.kill(pid, signal.SIGTERM)
-            print(f"[ROSClaw] Stopped runtime (PID {pid})")
-            pid_file.unlink()
-            return 0
-        except ProcessLookupError:
-            print(f"[ROSClaw] Runtime PID {pid} not found")
-            pid_file.unlink()
-            return 1
-    else:
-        print("[ROSClaw] No runtime PID file found. Runtime may not be running.")
-        return 1
-
-
-def cmd_restart(args: argparse.Namespace) -> int:
-    """Restart ROSClaw runtime."""
-    print("[ROSClaw] Restarting runtime...")
-    cmd_stop(args)
-    import time
-
-    time.sleep(1)
-    return cmd_run(args)
-
-
 def main() -> int:
     from rosclaw.storage.factory import StoreConfigurationError
 
@@ -5726,6 +5544,12 @@ def main() -> int:
 
 
 def _main() -> int:
+    if sys.argv[1:2] and sys.argv[1] in {"daemon", "start", "run", "stop", "restart", "runtime"}:
+        from rosclaw.daemon.cli import dispatch_daemon_argv
+
+        result = dispatch_daemon_argv(sys.argv[1:])
+        if result is not None:
+            return result
     if len(sys.argv) > 1 and sys.argv[1] == "simforge":
         from rosclaw.simforge.cli import dispatch_simforge_argv
 
@@ -5838,28 +5662,13 @@ def _main() -> int:
     app_subparsers = app_parser.add_subparsers(dest="app_command")
     add_app_subparsers(app_subparsers)
 
-    # run / start
     for name in ("run", "start"):
-        run_parser = subparsers.add_parser(name, help="Start ROSClaw runtime")
-        run_parser.add_argument("--robot-id", default="rosclaw_default", help="Robot identifier")
-        run_parser.add_argument("--model-path", default=None, help="Path to robot model file")
-        run_parser.add_argument(
-            "--firewall", action="store_true", default=True, help="Enable Digital Twin Firewall"
-        )
-        run_parser.add_argument(
-            "--memory", action="store_true", default=True, help="Enable Memory module"
-        )
-        run_parser.add_argument(
-            "--practice", action="store_true", default=True, help="Enable Practice recorder"
-        )
-        run_parser.add_argument(
-            "--swarm", action="store_true", default=False, help="Enable Swarm coordination"
-        )
+        subparsers.add_parser(name, help="Run rosclawd in the foreground (daemon serve)")
 
     from rosclaw.product.cli import add_status_parser
 
     add_status_parser(subparsers)
-    subparsers.add_parser("stop", help="Stop ROSClaw runtime")
+    subparsers.add_parser("stop", help="Ask rosclawd to shut down (service UID only)")
 
     explain_parser = subparsers.add_parser("explain", help="Explain an evidence-bearing run")
     explain_parser.add_argument(
@@ -5870,23 +5679,6 @@ def _main() -> int:
     )
     explain_parser.add_argument("--home", default=None, help="ROSCLAW_HOME override")
     explain_parser.add_argument("--json", action="store_true", help="Output JSON")
-
-    # restart (uses same args as run)
-    restart_parser = subparsers.add_parser("restart", help="Restart ROSClaw runtime")
-    restart_parser.add_argument("--robot-id", default="rosclaw_default", help="Robot identifier")
-    restart_parser.add_argument("--model-path", default=None, help="Path to robot model file")
-    restart_parser.add_argument(
-        "--firewall", action="store_true", default=True, help="Enable Digital Twin Firewall"
-    )
-    restart_parser.add_argument(
-        "--memory", action="store_true", default=True, help="Enable Memory module"
-    )
-    restart_parser.add_argument(
-        "--practice", action="store_true", default=True, help="Enable Practice recorder"
-    )
-    restart_parser.add_argument(
-        "--swarm", action="store_true", default=False, help="Enable Swarm coordination"
-    )
 
     # dashboard
     dashboard_parser = subparsers.add_parser(
@@ -6955,10 +6747,9 @@ def _main() -> int:
     runtime_parser = subparsers.add_parser("runtime", help="Runtime backend commands")
     runtime_subparsers = runtime_parser.add_subparsers(dest="runtime_command")
     runtime_subparsers.add_parser("backends", help="List available runtime backends")
-    runtime_start_parser = runtime_subparsers.add_parser("start", help="Start the Runtime Kernel")
-    runtime_start_parser.add_argument("--home", default=None, help="ROSClaw workspace home")
-    runtime_subparsers.add_parser("stop", help="Stop the Runtime Kernel")
-    runtime_subparsers.add_parser("status", help="Show Runtime Kernel status")
+    runtime_subparsers.add_parser("start", help="Alias for daemon serve")
+    runtime_subparsers.add_parser("stop", help="Alias for daemon stop")
+    runtime_subparsers.add_parser("status", help="Alias for daemon status")
     doctor_parser = runtime_subparsers.add_parser("doctor", help="Run runtime health checks")
     doctor_parser.add_argument("--json", action="store_true", help="Output as JSON")
 
@@ -7621,8 +7412,6 @@ def _main() -> int:
             )
         if args.command == "init":
             return cmd_init(args)
-        elif args.command in ("run", "start"):
-            return cmd_run(args)
         elif args.command == "status":
             return args.product_handler(args)
         elif args.command == "explain":
@@ -7919,12 +7708,6 @@ def _main() -> int:
                 return cmd_runtime_backends(args)
             elif args.runtime_command == "doctor":
                 return cmd_runtime_doctor(args)
-            elif args.runtime_command == "start":
-                return cmd_runtime_start(args)
-            elif args.runtime_command == "stop":
-                return cmd_runtime_stop(args)
-            elif args.runtime_command == "status":
-                return cmd_runtime_status(args)
             else:
                 runtime_parser.print_help()
                 return 1
@@ -7934,10 +7717,6 @@ def _main() -> int:
             else:
                 test_parser.print_help()
                 return 1
-        elif args.command == "stop":
-            return cmd_stop(args)
-        elif args.command == "restart":
-            return cmd_restart(args)
         elif args.command == "darwin":
             return cmd_darwin(args)
         elif args.command == "practice":

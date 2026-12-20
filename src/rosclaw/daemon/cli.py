@@ -37,7 +37,6 @@ def build_daemon_runtime(robot_id: str, *, observe_only: str | None = None) -> A
             default_eurdf_robot=RobotRegistry().zoo_id(robot_id),
             enable_memory=False,
             enable_practice=False,
-            enable_swarm=False,
             enable_skill_manager=False,
             enable_knowledge=False,
             enable_how=False,
@@ -179,17 +178,23 @@ def main(argv: list[str] | None = None) -> int:
         description="ROSClaw least-privilege physical execution daemon",
     )
     _add_serve_arguments(parser)
-    args = parser.parse_args(argv)
-    try:
-        return _cmd_serve(args)
-    except Exception as exc:  # noqa: BLE001
-        print(f"[rosclawd] startup failed: {exc}", file=sys.stderr)
-        return 1
+    return _cmd_serve(parser.parse_args(argv))
 
 
 def dispatch_daemon_argv(argv: list[str]) -> int | None:
     """Handle ``rosclaw daemon`` without importing the large legacy CLI."""
 
+    if argv[:1] == ["restart"]:
+        print(
+            "Automatic restart was retired. Check the active daemon and its stop state. "
+            "After shutdown, use rosclaw daemon serve with the original service configuration.",
+            file=sys.stderr,
+        )
+        return 2
+    if argv[:1] in (["run"], ["start"], ["stop"]):
+        argv = ["daemon", "stop" if argv[0] == "stop" else "serve", *argv[1:]]
+    elif len(argv) >= 2 and argv[0] == "runtime" and argv[1] in {"start", "status", "stop"}:
+        argv = ["daemon", "serve" if argv[1] == "start" else argv[1], *argv[2:]]
     if not argv or argv[0] != "daemon":
         return None
     parser = _build_client_parser()
@@ -450,18 +455,22 @@ def _client(args: argparse.Namespace) -> DaemonClient:
 
 
 def _cmd_serve(args: argparse.Namespace) -> int:
-    return run_daemon(
-        socket_path=args.socket,
-        socket_mode=args.socket_mode,
-        socket_group=args.socket_group,
-        robot_id=args.robot_id,
-        log_level=args.log_level,
-        ledger_path=args.ledger,
-        ledger_key_path=args.ledger_key,
-        receipt_feed_dir=args.receipt_feed_dir,
-        receipt_feed_scope=args.receipt_feed_scope,
-        observe_only=args.observe_only,
-    )
+    try:
+        return run_daemon(
+            socket_path=args.socket,
+            socket_mode=args.socket_mode,
+            socket_group=args.socket_group,
+            robot_id=args.robot_id,
+            log_level=args.log_level,
+            ledger_path=args.ledger,
+            ledger_key_path=args.ledger_key,
+            receipt_feed_dir=args.receipt_feed_dir,
+            receipt_feed_scope=args.receipt_feed_scope,
+            observe_only=args.observe_only,
+        )
+    except Exception as exc:  # noqa: BLE001
+        print(f"[rosclawd] startup failed: {exc}", file=sys.stderr)
+        return 1
 
 
 def _cmd_status(args: argparse.Namespace) -> int:
@@ -626,11 +635,18 @@ def _cmd_worker_control(args: argparse.Namespace) -> int:
 
 
 def _cmd_emergency_stop(args: argparse.Namespace) -> int:
-    from rosclaw.daemon.client import request_stop
+    from rosclaw.daemon.client import DEFAULT_DAEMON_TIMEOUT_SEC, request_stop, stop_failure
 
-    payload = request_stop(
-        _client(args), args.reason, source="rosclaw.daemon.cli", timeout_sec=args.stop_timeout
-    )
+    if not 0 < args.timeout <= 10:
+        args.timeout = DEFAULT_DAEMON_TIMEOUT_SEC
+    try:
+        client = _client(args)
+    except DaemonClientError as exc:
+        payload = stop_failure(exc)
+    else:
+        payload = request_stop(
+            client, args.reason, source="rosclaw.daemon.cli", timeout_sec=args.stop_timeout
+        )
     _print_payload(args, payload)
     return 0 if payload["ok"] else 3
 
@@ -702,6 +718,14 @@ def _cmd_security_check(args: argparse.Namespace) -> int:
     socket_mode = stat.S_IMODE(socket_metadata.st_mode)
     runtime_mode = stat.S_IMODE(runtime_metadata.st_mode)
     daemon_peer_uid = daemon_peer.get("uid") if isinstance(daemon_peer, dict) else None
+    daemon_peer_pid = daemon_peer.get("pid") if isinstance(daemon_peer, dict) else None
+    identified = (
+        type(daemon_uid) is int
+        and daemon_uid == daemon_peer_uid
+        and type(status.get("daemon_pid")) is int
+        and status["daemon_pid"] == daemon_peer_pid
+        and status["daemon_pid"] > 0
+    )
     observed_client = isinstance(client_peer, dict) and (
         client_peer.get("pid") == os.getpid()
         and client_peer.get("uid") == os.geteuid()
@@ -715,11 +739,12 @@ def _cmd_security_check(args: argparse.Namespace) -> int:
         "daemon_pid": status.get("daemon_pid"),
         "daemon_uid": daemon_uid,
         "daemon_peer_uid": daemon_peer_uid,
+        "daemon_peer_pid": daemon_peer_pid,
         "expected_daemon_uid": expected_daemon_uid,
-        "process_separated": status.get("daemon_pid") != os.getpid(),
-        "privilege_separated": daemon_uid != os.geteuid(),
+        "process_separated": identified and daemon_peer_pid != os.getpid(),
+        "privilege_separated": identified and daemon_peer_uid != os.geteuid(),
         "daemon_observed_client": observed_client,
-        "daemon_peer_matches_status": daemon_peer_uid == daemon_uid,
+        "daemon_peer_matches_status": identified,
         "daemon_uid_pinned": expected_daemon_uid is not None,
         "daemon_uid_pin_matches": expected_daemon_uid == daemon_uid,
         "socket_path": str(socket_path),

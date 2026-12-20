@@ -1,6 +1,6 @@
 # ADR-0004：Team Fabric 控制/数据平面分离与 legacy swarm 冻结
 
-- 状态：Accepted
+- 状态：1.5 已取代下文的运行时方案。移除 Swarm 和 Team 编排器，保留历史 contracts/team 数据契约。多机器人查询由 fleet 读取各自的 rosclawd，执行权仍归各设备。
 - 日期：2026-08-01
 - 依据：实施总纲 §2.2、§10
 

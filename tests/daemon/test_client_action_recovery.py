@@ -162,3 +162,38 @@ def test_status_refuses_misdirected_or_inconsistent_receipt(monkeypatch, corrupt
         client.track_action_lease("test")
     assert error.value.code == "INVALID_RESPONSE"
     assert not client._action_leases
+
+
+def test_report_only_kernel_observed_daemon_identity(shadow_boundary, monkeypatch):
+    _, client, _, _ = shadow_boundary
+    receive = transport.receive_frame
+    expected = client.get_runtime_status()["daemon_peer"]
+
+    def with_extra_field(connection):
+        reply = receive(connection)
+        reply["result"]["daemon_peer"] = {"uid": -2, "pid": -2}
+        return reply
+
+    monkeypatch.setattr(transport, "receive_frame", with_extra_field)
+    assert client.get_runtime_status()["daemon_peer"] == expected
+
+
+def test_security_check_rejects_wrong_daemon_pid(shadow_boundary, monkeypatch, capsys):
+    _, client, _, _ = shadow_boundary
+    receive = transport.receive_frame
+
+    def wrong_process(connection):
+        reply = receive(connection)
+        reply["result"]["daemon_pid"] += 1
+        return reply
+
+    monkeypatch.setattr(transport, "receive_frame", wrong_process)
+    assert (
+        dispatch_daemon_argv(
+            ["daemon", "security-check", "--socket", str(client.socket_path), "--json"]
+        )
+        == 3
+    )
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["daemon_peer_matches_status"] is False
+    assert payload["process_separated"] is False

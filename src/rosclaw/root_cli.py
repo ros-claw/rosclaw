@@ -21,9 +21,8 @@ Get started
   doctor      Diagnose installation and safety readiness
 
 Runtime
-  start       Start ROSClaw services
-  stop        Stop ROSClaw services
-  restart     Restart services
+  start       Run rosclawd in the foreground (alias: run)
+  stop        Request daemon shutdown as the service user
   dashboard   Open the dashboard
 
 Domains
@@ -65,9 +64,9 @@ COMMAND_REGISTRY: dict[str, tuple[str, str]] = {
     "setup": ("setup", "Configure a robot body and integrations"),
     "status": ("core", "Show runtime and embodiment status"),
     "doctor": ("core", "Diagnose installation and safety readiness"),
-    "start": ("runtime", "Start ROSClaw services"),
-    "stop": ("runtime", "Stop ROSClaw services"),
-    "restart": ("runtime", "Restart services"),
+    "run": ("runtime", "Alias for daemon serve"),
+    "start": ("runtime", "Run rosclawd in the foreground"),
+    "stop": ("runtime", "Request daemon shutdown as the service user"),
     "dashboard": ("runtime", "Open the dashboard"),
     "agent": ("core", "Configure external hosts"),
     "mcp": ("core", "Serve the ROSClaw MCP tools"),

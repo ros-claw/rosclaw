@@ -3,7 +3,7 @@
 import json
 import sys
 from pathlib import Path
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 import pytest
 
@@ -85,29 +85,15 @@ class TestInit:
 
 
 class TestRun:
-    @patch("rosclaw.core.Runtime")
-    def test_run_starts_runtime(self, mock_runtime_cls):
+    @pytest.mark.parametrize("alias", [["run"], ["start"], ["runtime", "start"]])
+    def test_run_starts_daemon(self, alias, monkeypatch):
         from rosclaw.cli import main
 
-        mock_runtime = MagicMock()
-        mock_runtime.is_running = True
-        mock_runtime_cls.return_value = mock_runtime
-
-        call_count = 0
-
-        def fake_sleep(t):
-            nonlocal call_count
-            call_count += 1
-            if call_count >= 1:
-                mock_runtime.is_running = False
-
-        with patch("time.sleep", fake_sleep):
-            sys.argv = ["rosclaw", "run", "--robot-id", "test_bot"]
+        monkeypatch.setattr(sys, "argv", ["rosclaw", *alias, "--robot-id", "test_bot"])
+        with patch("rosclaw.daemon.cli.run_daemon", return_value=0) as serve:
             assert main() == 0
-
-        mock_runtime.initialize.assert_called_once()
-        mock_runtime.start.assert_called_once()
-        mock_runtime.stop.assert_called_once()
+            serve.assert_called_once()
+            assert serve.call_args.kwargs["robot_id"] == "test_bot"
 
 
 class TestStatus:
@@ -639,34 +625,16 @@ class TestEventsCommand:
 
 
 class TestStopCommand:
-    def test_stop_no_pid_file(self, capsys):
-        from pathlib import Path
-
+    @pytest.mark.parametrize("alias", [["stop"], ["runtime", "stop"], ["daemon", "stop"]])
+    def test_stop_no_pid_file(self, capsys, monkeypatch, tmp_path, alias):
         from rosclaw.cli import main
 
-        pid_file = Path.home() / ".rosclaw" / "runtime.pid"
-        # Ensure no PID file
-        if pid_file.exists():
-            pid_file.unlink()
-
-        sys.argv = ["rosclaw", "stop"]
-        code = main()
-        captured = capsys.readouterr()
-        assert "No runtime PID" in captured.out or "not running" in captured.out
-        assert code == 1
-
-    def test_stop_with_pid_file(self, capsys, tmp_path):
-        from rosclaw.cli import main
-
-        pid_file = tmp_path / "runtime.pid"
-        pid_file.write_text("99999")
-
-        with patch("rosclaw.cli.Path.home", return_value=tmp_path):
-            sys.argv = ["rosclaw", "stop"]
-            code = main()
-            captured = capsys.readouterr()
-            # 99999 won't exist so it should be ProcessLookupError
-            assert "not found" in captured.out or code == 1
+        monkeypatch.setenv("ROSCLAW_HOME", str(tmp_path))
+        monkeypatch.setattr(
+            sys, "argv", ["rosclaw", *alias, "--socket", str(tmp_path / "d"), "--json"]
+        )
+        assert main() == 2
+        assert json.loads(capsys.readouterr().out)["error"]["code"] == "DAEMON_UNAVAILABLE"
 
 
 class TestProviderDiagnose:

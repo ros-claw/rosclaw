@@ -6,6 +6,7 @@ import os
 import re
 import socket
 import stat
+import threading
 import time
 import uuid
 from copy import deepcopy
@@ -277,15 +278,24 @@ class DaemonClient:
         expected_daemon_uid: int | None = None,
     ):
         self.socket_path = get_daemon_socket_path(socket_path)
+        if type(timeout_sec) not in (int, float) or not 0 < timeout_sec <= threading.TIMEOUT_MAX:
+            raise DaemonClientError("INVALID_DAEMON_CONFIGURATION", "Invalid daemon RPC timeout")
         self.timeout_sec = max(0.01, float(timeout_sec))
         configured_uid = os.environ.get("ROSCLAW_DAEMON_UID")
         if expected_daemon_uid is None and configured_uid:
             try:
                 expected_daemon_uid = int(configured_uid)
             except ValueError as exc:
-                raise ValueError("ROSCLAW_DAEMON_UID must be a non-negative integer") from exc
-        if expected_daemon_uid is not None and expected_daemon_uid < 0:
-            raise ValueError("expected_daemon_uid must be non-negative")
+                raise DaemonClientError(
+                    "INVALID_DAEMON_CONFIGURATION",
+                    "ROSCLAW_DAEMON_UID must be a non-negative integer",
+                ) from exc
+        if expected_daemon_uid is not None and (
+            type(expected_daemon_uid) is not int or expected_daemon_uid < 0
+        ):
+            raise DaemonClientError(
+                "INVALID_DAEMON_CONFIGURATION", "expected_daemon_uid must be non-negative"
+            )
         self.expected_daemon_uid = expected_daemon_uid
         self._action_leases: dict[str, tuple[str, float, float]] = {}
 
@@ -358,7 +368,8 @@ class DaemonClient:
             result = decode_response(payload, request_id=request_id)
         except DaemonProtocolError as exc:
             raise DaemonRequestError(exc.code, exc.message) from exc
-        result.setdefault("daemon_peer", daemon_peer.to_dict())
+        # Transport identity never comes from a response document.
+        result["daemon_peer"] = daemon_peer.to_dict()
         return result
 
     def _call_required(
@@ -849,7 +860,10 @@ class DaemonClient:
     def shutdown(self) -> dict[str, Any]:
         """Request shutdown; rosclawd permits this only to its own service UID."""
 
-        return self.call("runtime.shutdown")
+        reply = self.call("runtime.shutdown")
+        if reply.get("shutdown_requested") is not True:
+            raise DaemonRequestError("INVALID_RESPONSE", "Missing daemon shutdown acknowledgment")
+        return reply
 
     def _validate_socket_path(self) -> os.stat_result:
         encoded_length = len(os.fsencode(self.socket_path))

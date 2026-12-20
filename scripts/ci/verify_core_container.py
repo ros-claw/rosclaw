@@ -6,6 +6,7 @@ import json
 import os
 import subprocess
 import sys
+from importlib.metadata import distribution
 from importlib.util import find_spec
 
 from mcp import ClientSession, StdioServerParameters
@@ -40,20 +41,64 @@ async def verify(expected_commit: str, previous: str | None) -> None:
         assert ledger["head_sequence"] == prior["sequence"]
         assert fingerprint == prior["fingerprint"]
 
-    server = StdioServerParameters(command="rosclaw", args=["mcp", "serve"])
-    async with (
-        asyncio.timeout(30),
-        stdio_client(server) as (read, write),
-        ClientSession(read, write) as client,
+    scripts = {
+        e.name: e.value
+        for e in distribution("rosclaw").entry_points
+        if e.group == "console_scripts"
+    }
+    assert scripts == {
+        "rosclaw": "rosclaw.entrypoint:main",
+        "rosclaw-mcp": "rosclaw.mcp.server:main",
+        "rosclaw-mcp-serve": "rosclaw.mcp.server:main",
+        "rosclawd": "rosclaw.daemon.cli:main",
+    }
+    assert status["daemon_peer"]["pid"] == status["daemon_pid"] != os.getpid()
+    assert status["daemon_peer"]["uid"] == status["daemon_uid"]
+    check = cli("runtime", "status", "--json")
+    assert check["daemon_instance_id"] == status["daemon_instance_id"]
+    assert check["daemon_peer"] == status["daemon_peer"]
+    catalog_digests = {}
+    for command, args in (
+        ("rosclaw", ["mcp", "serve"]),
+        ("rosclaw-mcp", []),
+        ("rosclaw-mcp-serve", []),
     ):
-        await client.initialize()
-        tools = await client.list_tools()
-        assert sorted(t.name for t in tools.tools) == sorted(HARNESS_TOOL_NAMES)
-        reply = await client.call_tool("get_runtime_status", {})
-        data = json.loads(reply.content[0].text)["data"]
-        assert data["usable_for_real_execution"] is False
-        for name in ("daemon_instance_id", "supervision_state", "hardware_actions_executed"):
-            assert data[name] == status[name]
+        server = StdioServerParameters(
+            command=command,
+            args=args,
+            env={
+                key: os.environ[key]
+                for key in ("ROSCLAW_HOME", "ROSCLAW_ROBOT_ID", "ROSCLAW_DAEMON_SOCKET")
+                if key in os.environ
+            },
+        )
+        async with (
+            asyncio.timeout(30),
+            stdio_client(server) as (read, write),
+            ClientSession(read, write) as client,
+        ):
+            await client.initialize()
+            tools = await client.list_tools()
+            assert sorted(t.name for t in tools.tools) == sorted(HARNESS_TOOL_NAMES)
+            catalog = json.dumps([t.model_dump(mode="json") for t in tools.tools], sort_keys=True)
+            catalog_digests[command] = hashlib.sha256(catalog.encode()).hexdigest()
+            reply = await client.call_tool("get_runtime_status", {})
+            assert not reply.isError
+            data = json.loads(reply.content[0].text)["data"]
+            assert data["usable_for_real_execution"] is False
+            for name in ("daemon_instance_id", "supervision_state", "hardware_actions_executed"):
+                assert data[name] == status[name]
+            denied = await client.call_tool(
+                "request_action",
+                {"capability_id": "fixture.unavailable", "arguments": {}, "execution_mode": "REAL"},
+            )
+            assert denied.isError
+            assert json.loads(denied.content[0].text)["error"]["code"] == "INTERACTION_REQUIRED"
+    assert len(set(catalog_digests.values())) == 1
+    after = cli("daemon", "status", "--json")
+    assert after["daemon_instance_id"] == status["daemon_instance_id"]
+    assert after["hardware_actions_executed"] == 0
+    assert after["ledger"]["head_mac"] == ledger["head_mac"]
     print(
         json.dumps(
             {
@@ -64,6 +109,8 @@ async def verify(expected_commit: str, previous: str | None) -> None:
                 "fingerprint": fingerprint,
                 "state": status["supervision_state"],
                 "tool_count": len(tools.tools),
+                "daemon_peer": status["daemon_peer"],
+                "catalog_digests": catalog_digests,
                 "verified_tasks": suite["validated_tasks"],
             }
         )

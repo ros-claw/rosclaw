@@ -528,7 +528,6 @@ client.query(table, filters)
 | `memory.experience.stored` | MemoryInterface | (monitoring) | LOW |
 | `skill.execution.start` | SkillExecutor | UnifiedTimeline | NORMAL |
 | `skill.execution.complete` | SkillExecutor | UnifiedTimeline, SkillRegistry | NORMAL |
-| `swarm.message` | SwarmRuntimeManager | UnifiedTimeline | NORMAL |
 | `robot.joint_states` | MCPDrivers | MCPHub | NORMAL |
 | `robot.end_effector_pose` | MCPDrivers | MCPHub | NORMAL |
 | `robot.emergency_stop` | Runtime | All drivers | CRITICAL |

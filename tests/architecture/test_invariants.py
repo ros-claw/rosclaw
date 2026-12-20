@@ -16,7 +16,7 @@ import pytest
 
 SRC = Path(__file__).resolve().parents[2] / "src" / "rosclaw"
 
-COGNITIVE_PACKAGES = ["contracts", "team", "operator", "mcp/adapters"]
+COGNITIVE_PACKAGES = ["contracts", "operator", "mcp/adapters"]
 
 # Imports the cognitive plane must never make (ADR-0001 §3).
 # NOTE: ``rosclaw.daemon.client`` / ``rosclaw.daemon.protocol`` are the
@@ -116,9 +116,10 @@ def test_public_contracts_have_no_secret_like_fields() -> None:
     )
 
 
-def test_legacy_modules_carry_maturity_marker() -> None:
-    swarm_init = (SRC / "swarm" / "__init__.py").read_text(encoding="utf-8")
-    assert "experimental_legacy" in swarm_init
+def test_legacy_orchestrators_retired_with_versioned_contracts_preserved() -> None:
+    for path in ("team", "swarm", "runtime/service.py"):
+        assert not (SRC / path).exists()
+    assert (SRC / "contracts/team/member.py").is_file()
 
 
 def test_adr_index_covers_all_adr_files() -> None:

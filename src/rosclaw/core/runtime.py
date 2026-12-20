@@ -2,7 +2,7 @@
 
 The Runtime is the OS kernel of ROSClaw. It:
 1. Owns the EventBus (all communication flows through it)
-2. Manages all grounding engines (firewall, memory, practice, swarm, skill)
+2. Manages all grounding engines (firewall, memory, practice, skill)
 3. Provides the AgentRuntime with a unified interface to the physical world
 4. Handles lifecycle coordination across all modules
 
@@ -15,7 +15,6 @@ Architecture:
     |-- FirewallValidator (Action Grounding)
     |-- MemoryInterface (Experience Grounding)
     |-- UnifiedTimeline (Timeline Grounding)
-    |-- SwarmRuntimeManager (Collaboration Grounding)
     |-- SkillManager (Skill Grounding)
     |-- EURDFParser (Physical Grounding)
     |-- MCPDrivers (Hardware abstraction)
@@ -68,7 +67,6 @@ class RuntimeConfig:
     enable_firewall: bool = True
     enable_memory: bool = True
     enable_practice: bool = True
-    enable_swarm: bool = False
     enable_skill_manager: bool = True
     enable_knowledge: bool = True  # KnowledgeInterface (KNOW module)
     enable_how: bool = True  # HeuristicEngine (HOW module)
@@ -233,7 +231,6 @@ class Runtime(LifecycleMixin):
         self._firewall: Any | None = None
         self._memory: Any | None = None
         self._practice: Any | None = None
-        self._swarm: Any | None = None
         self._skill_manager: Any | None = None
         self._knowledge: Any | None = None
         self._knowledge_v2: Any | None = None
@@ -523,17 +520,6 @@ class Runtime(LifecycleMixin):
                 logger.info("Critic (BasicCritic) initialized")
             except ImportError as e:
                 logger.info(f"Critic not available: {e}")
-
-        # Initialize Collaboration Grounding (Swarm)
-        if self.config.enable_swarm:
-            try:
-                from rosclaw.swarm.manager import SwarmRuntimeManager
-
-                self._swarm = SwarmRuntimeManager(event_bus=self.event_bus)
-                self._modules.append(self._swarm)
-                logger.info("Collaboration Grounding (Swarm) initialized")
-            except ImportError as e:
-                logger.info(f"Swarm module not available: {e}")
 
         # Initialize Skill Grounding (SkillManager)
         if self.config.enable_skill_manager:
@@ -1629,10 +1615,6 @@ class Runtime(LifecycleMixin):
     @property
     def practice(self) -> Any | None:
         return self._practice
-
-    @property
-    def swarm(self) -> Any | None:
-        return self._swarm
 
     @property
     def skill_manager(self) -> Any | None:
@@ -3608,7 +3590,6 @@ class Runtime(LifecycleMixin):
                 "firewall": self._firewall is not None,
                 "memory": self._memory is not None,
                 "practice": self._practice is not None,
-                "swarm": self._swarm is not None,
                 "skill_manager": self._skill_manager is not None,
                 "e_urdf": self._e_urdf is not None,
                 "provider_layer": self._provider_registry is not None,

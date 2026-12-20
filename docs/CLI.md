@@ -51,9 +51,9 @@ This document lists ROSClaw CLI commands and their implementation status.
 | `rosclaw daemon security-check --json` | Experimental | Check pinned daemon identity, socket/runtime ACLs, private ledger state, and client device separation |
 | `rosclaw daemon worker-status [worker-id]` | Experimental | Inspect registered Adapter worker generation and heartbeat health |
 | `rosclaw daemon stop` | Experimental | As daemon UID, request orderly daemon shutdown |
-| `rosclaw run` | Stable | Start the ROSClaw runtime |
-| `rosclaw start` | Stable | Alias for `run` |
-| `rosclaw stop` | Stable | Stop the runtime |
+| `rosclaw run`, `rosclaw start`, `rosclaw runtime start` | Compatibility | Run `daemon serve` in the foreground |
+| `rosclaw runtime status` | Compatibility | Query `daemon status` with the live peer identity |
+| `rosclaw stop`, `rosclaw runtime stop` | Compatibility | Request `daemon stop` as the service UID |
 | `rosclaw logs` | Stable | Show runtime logs |
 
 See [docs/ROSCLAWD.md](ROSCLAWD.md) before using daemon commands with hardware.

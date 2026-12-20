@@ -95,7 +95,26 @@ rosclaw daemon emergency-stop --reason "operator test" --json
 rosclaw daemon stop --json
 ```
 
-This proves process separation, protocol behavior, and fail-closed dispatch.
+### Lifecycle commands in 1.5
+
+`rosclaw run`, `rosclaw start` and `rosclaw runtime start` use the same
+foreground server and arguments as `rosclaw daemon serve`. Use
+`ROSCLAW_HOME` for the workspace and `--socket` for an explicit endpoint.
+Select the robot with `--robot-id` and configure its installed Robot Pack.
+The previous standalone Runtime flags and in-memory Swarm and Team schedulers
+have been retired. Historical team payloads keep their versioned contracts.
+
+`rosclaw runtime status --json` queries the daemon. `rosclaw status` keeps
+its product summary. `rosclaw stop` and `rosclaw runtime stop` use
+`daemon stop`. These commands ignore legacy `runtime.pid` files.
+The service owner alone can request shutdown. A `shutdown_requested`
+acknowledgment means the request was accepted. Check the service supervisor
+for process exit and independent telemetry for physical rest. For an emergency
+use the site's physical stop procedure and the dedicated emergency-stop path.
+`rosclaw restart` exits with a migration message. Check stop and recovery
+state before an explicit start using the original service configuration.
+
+The local example above demonstrates process separation, protocol behavior, and fail-closed dispatch.
 When both processes use the same Unix UID, it is **not** a privilege boundary
 and must not be treated as a non-bypassable real-hardware deployment.
 

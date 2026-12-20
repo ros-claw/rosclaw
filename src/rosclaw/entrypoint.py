@@ -107,7 +107,10 @@ _DOMAIN_HANDLERS = {
     "operator": (("rosclaw.operator.cli", "dispatch_operator_argv"),),
     "artifact": (("rosclaw.task_kernel.artifact_cli", "dispatch_artifact_argv"),),
     "setup": (("rosclaw.setup_cli", "dispatch_setup_argv"),),
-    "daemon": (("rosclaw.daemon.cli", "dispatch_daemon_argv"),),
+    **dict.fromkeys(
+        ("daemon", "run", "start", "stop", "restart", "runtime"),
+        (("rosclaw.daemon.cli", "dispatch_daemon_argv"),),
+    ),
     "fleet": (("rosclaw.daemon.fleet_cli", "dispatch_fleet_argv"),),
     "bench": (("rosclaw.bench.realsense", "dispatch_bench_argv"),),
     "operatord": (("rosclaw.operatord.cli", "dispatch_operatord_argv"),),
