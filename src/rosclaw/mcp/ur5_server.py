@@ -516,12 +516,19 @@ class UR5MCPServer:
 
     async def _handle_emergency_stop(self) -> list[TextContent]:
         """Request E-Stop through rosclawd and preserve evidence semantics."""
-        from rosclaw.daemon.client import request_stop
+        from rosclaw.daemon.client import request_stop, stop_failure
         from rosclaw.interaction.results import public_action_result
+        from rosclaw.mcp.adapters.safety_client import run_stop
 
-        evidence = await asyncio.to_thread(
-            request_stop, self._daemon_client, "Legacy UR5 MCP emergency stop", source="rosclaw-ur5-mcp"
-        )
+        try:
+            evidence = await run_stop(
+                request_stop,
+                self._daemon_client,
+                "Legacy UR5 MCP emergency stop",
+                source="rosclaw-ur5-mcp",
+            )
+        except Exception as exc:
+            evidence = stop_failure(exc)
         response = {
             **public_action_result(evidence),
             "status": str(evidence.get("final_status", "UNVERIFIED")).lower(),

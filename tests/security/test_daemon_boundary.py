@@ -77,13 +77,37 @@ def test_legacy_agent_runtime_mcp_physical_handlers_also_use_daemon() -> None:
     assert "SafetyClient(self._daemon_client).emergency_stop" in adapter
 
 
+def _assert_stop_route(source: str, handler: str, prefix: str) -> None:
+    tree = ast.parse(source)
+    assert any(
+        isinstance(node, ast.ImportFrom)
+        and node.module == "rosclaw.daemon.client"
+        and any(alias.name == "request_stop" for alias in node.names)
+        for node in ast.walk(tree)
+    )
+    function = next(
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == handler
+    )
+    calls = [ast.unparse(node) for node in ast.walk(function) if isinstance(node, ast.Call)]
+    assert len([call for call in calls if call.startswith(prefix)]) == 1
+    sdk = ast.parse((PROJECT_ROOT / "src/rosclaw/daemon/client.py").read_text(encoding="utf-8"))
+    helper = next(
+        n for n in sdk.body if isinstance(n, ast.FunctionDef) and n.name == "request_stop"
+    )
+    methods = [ast.unparse(n.func) for n in ast.walk(helper) if isinstance(n, ast.Call)]
+    assert methods.count("client.emergency_stop") == 1
+    assert "check_stop" in methods
+
+
 def test_ros_connector_mcp_emergency_stop_also_uses_daemon() -> None:
     source = (
         PROJECT_ROOT / "src" / "rosclaw" / "connectors" / "ros" / "mcp" / "tools.py"
     ).read_text(encoding="utf-8")
 
     assert "runtime.request_emergency_stop" not in source
-    assert "daemon.emergency_stop" in source
+    _assert_stop_route(source, "ros_emergency_stop", "request_stop(daemon,")
 
 
 def test_legacy_ur5_mcp_owns_no_ros_command_primitive() -> None:
@@ -94,7 +118,9 @@ def test_legacy_ur5_mcp_owns_no_ros_command_primitive() -> None:
     assert "create_publisher" not in source
     assert "ActionClient(" not in source
     assert ".publish(" not in source
-    assert "self._daemon_client.emergency_stop" in source
+    _assert_stop_route(
+        source, "_handle_emergency_stop", "run_stop(request_stop, self._daemon_client,"
+    )
 
 
 def test_ros_connector_cli_has_no_direct_emergency_publish_fallback() -> None:
@@ -103,4 +129,4 @@ def test_ros_connector_cli_has_no_direct_emergency_publish_fallback() -> None:
     ).read_text(encoding="utf-8")
 
     assert "transport.publish" not in source
-    assert "daemon.emergency_stop" in source
+    _assert_stop_route(source, "cmd_ros_emergency_stop", "request_stop(daemon,")

@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import functools
 import inspect
 import json
 import os
+import stat
+import threading
 import time
 import uuid
 from collections.abc import Callable
@@ -34,10 +37,13 @@ from rosclaw.daemon.protocol import CAPABILITY_STATUS_FILTERS
 from rosclaw.firstboot.workspace import get_rosclaw_home
 from rosclaw.interaction import ActionDisplay, InteractionClient, InteractionCoordinator
 from rosclaw.kernel.contracts import EvidenceLevel
+from rosclaw.mcp._offload import offload
 from rosclaw.mcp.adapters.runtime_client import RuntimeClient, validate_response_wait
 from rosclaw.mcp.schemas.common import MCPError, make_error, make_response
+from rosclaw.utils.files import open_directory
 
 ToolFunc = Callable[..., Any]
+_AUDIT_SLOTS = threading.BoundedSemaphore(4)
 
 
 @dataclass(frozen=True)
@@ -144,8 +150,6 @@ def _audit(
     home = os.environ.get("ROSCLAW_HOME", str(get_rosclaw_home()))
     log_dir = Path(home) / "logs" / "mcp"
     try:
-        log_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-        log_dir.chmod(0o700)
         line = json.dumps(
             {
                 "trace_id": trace_id,
@@ -162,10 +166,16 @@ def _audit(
             ensure_ascii=False,
             default=str,
         )
-        flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_CLOEXEC", 0)
-        flags |= getattr(os, "O_NOFOLLOW", 0)
-        descriptor = os.open(log_dir / "audit.jsonl", flags, 0o600)
+        flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NONBLOCK | os.O_NOFOLLOW
+        with open_directory(log_dir.absolute(), create=True) as directory:
+            if os.fstat(directory).st_uid != os.geteuid():
+                return
+            os.fchmod(directory, 0o700)
+            descriptor = os.open("audit.jsonl", flags, 0o600, dir_fd=directory)
         try:
+            info = os.fstat(descriptor)
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_nlink != 1:
+                return
             os.fchmod(descriptor, 0o600)
             with os.fdopen(descriptor, "a", encoding="utf-8") as file:
                 descriptor = -1
@@ -227,7 +237,13 @@ def _tool_wrapper(name: str, coro_factory: Callable[..., Any]) -> ToolFunc:
                 runtime_profile=tool_session.get().runtime_profile,
             )
         latency_ms = (time.perf_counter() - started) * 1000
-        _audit(trace_id, name, kwargs, envelope, latency_ms)
+        # This redacted diagnostic log is best effort. The execution ledger
+        # and permit consumption remain synchronous inside rosclawd.
+        with contextlib.suppress(Exception):
+            async with asyncio.timeout(0.1):
+                await offload(
+                    _AUDIT_SLOTS, "mcp-audit", _audit, trace_id, name, kwargs, envelope, latency_ms
+                )
         return json.dumps(envelope, ensure_ascii=False, default=str)
 
     # Preserve the original parameter schema for MCP discovery, but force the

@@ -14,6 +14,7 @@ from typing import Any
 
 from rosclaw.daemon.client import get_daemon_socket_path
 from rosclaw.daemon.protocol import (
+    MAX_FRAME_BYTES,
     DaemonProtocolError,
     PeerCredentials,
     decode_request,
@@ -97,6 +98,7 @@ class RosclawDaemon:
         self._accept_thread: threading.Thread | None = None
         self._client_threads: set[threading.Thread] = set()
         self._client_slots = threading.BoundedSemaphore(self.max_clients)
+        self._stop_slots = threading.BoundedSemaphore(4)
         self._shutdown = threading.Event()
         self._shutdown_signal = False
         self._lock = threading.RLock()
@@ -278,13 +280,14 @@ class RosclawDaemon:
                 continue
             except OSError:
                 return
-            if not self._client_slots.acquire(blocking=False):
+            reserved = not self._client_slots.acquire(blocking=False)
+            if reserved and not self._stop_slots.acquire(blocking=False):
                 connection.close()
                 continue
             thread = threading.Thread(
                 target=self._handle_client,
-                args=(connection,),
-                name="rosclawd-client",
+                args=(connection, reserved),
+                name="rosclawd-stop" if reserved else "rosclawd-client",
                 daemon=True,
             )
             try:
@@ -295,16 +298,28 @@ class RosclawDaemon:
                 with self._lock:
                     self._client_threads.discard(thread)
                 connection.close()
-                self._client_slots.release()
+                (self._stop_slots if reserved else self._client_slots).release()
 
-    def _handle_client(self, connection: socket.socket) -> None:
+    def _handle_client(self, connection: socket.socket, reserved: bool) -> None:
+        try:
+            with connection:
+                self._serve_request(connection, reserved)
+        finally:
+            with self._lock:
+                self._client_threads.discard(threading.current_thread())
+            (self._stop_slots if reserved else self._client_slots).release()
+
+    def _serve_request(self, connection: socket.socket, reserved: bool) -> None:
         request_id = "unknown"
         shutdown_after_response = False
         try:
-            connection.settimeout(self.request_timeout_sec)
+            timeout = self.request_timeout_sec
+            connection.settimeout(min(timeout, 0.25) if reserved else timeout)
             peer = get_peer_credentials(connection)
-            payload = receive_frame(connection)
+            payload = receive_frame(connection, max_bytes=16384 if reserved else MAX_FRAME_BYTES)
             request = decode_request(payload)
+            if reserved and request.method != "safety.emergency_stop":
+                return
             request_id = request.request_id
             result, shutdown_after_response = self._dispatch(
                 request.method,
@@ -325,15 +340,8 @@ class RosclawDaemon:
                     "message": "rosclawd failed to process the request",
                 },
             )
-        try:
+        with contextlib.suppress(OSError, DaemonProtocolError):
             send_frame(connection, response)
-        except (BrokenPipeError, ConnectionError, OSError, DaemonProtocolError):
-            pass
-        finally:
-            connection.close()
-            with self._lock:
-                self._client_threads.discard(threading.current_thread())
-            self._client_slots.release()
         if shutdown_after_response:
             self.request_shutdown()
 

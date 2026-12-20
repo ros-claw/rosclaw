@@ -2,7 +2,24 @@
 
 from __future__ import annotations
 
+import threading
+from collections.abc import Callable
 from typing import Any
+
+from rosclaw.daemon.client import DaemonUnavailableError
+from rosclaw.mcp._offload import SlotsBusyError, offload
+
+_STOP_SLOTS = threading.BoundedSemaphore(4)
+
+
+async def run_stop(
+    call: Callable[..., dict[str, Any]], *args: Any, **kwargs: Any
+) -> dict[str, Any]:
+    """Start the RPC independently of ordinary work, without a waiting queue."""
+    try:
+        return await offload(_STOP_SLOTS, "mcp-stop", call, *args, **kwargs)
+    except SlotsBusyError as exc:
+        raise DaemonUnavailableError("STOP_BUSY", "Too many stops in flight") from exc
 
 
 class SafetyClient:

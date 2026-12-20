@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import socket
 import struct
+import time
 import uuid
 from dataclasses import dataclass
 from typing import Any
@@ -199,16 +200,23 @@ def receive_frame(
 ) -> dict[str, Any]:
     """Read one complete frame without accepting unbounded input."""
 
-    header = _receive_exact(connection, _FRAME_HEADER_BYTES)
-    length = struct.unpack("!I", header)[0]
-    if length == 0:
-        raise DaemonProtocolError("INVALID_MESSAGE", "Message body must not be empty")
-    if length > max_bytes:
-        raise DaemonProtocolError(
-            "FRAME_TOO_LARGE",
-            f"Message declares {length} bytes; maximum is {max_bytes}",
-        )
-    body = _receive_exact(connection, length)
+    # A peer sending one byte at a time must not reset a slot's budget.
+    timeout = connection.gettimeout()
+    deadline = time.monotonic() + timeout if timeout else None
+    try:
+        header = _receive_exact(connection, _FRAME_HEADER_BYTES, deadline)
+        length = struct.unpack("!I", header)[0]
+        if length == 0:
+            raise DaemonProtocolError("INVALID_MESSAGE", "Message body must not be empty")
+        if length > max_bytes:
+            raise DaemonProtocolError(
+                "FRAME_TOO_LARGE",
+                f"Message declares {length} bytes; maximum is {max_bytes}",
+            )
+        body = _receive_exact(connection, length, deadline)
+    finally:
+        if deadline is not None:
+            connection.settimeout(timeout)
     try:
         payload = json.loads(
             body.decode("utf-8"),
@@ -235,19 +243,24 @@ def get_peer_credentials(connection: socket.socket) -> PeerCredentials:
     return PeerCredentials(pid=pid, uid=uid, gid=gid)
 
 
-def _receive_exact(connection: socket.socket, length: int) -> bytes:
-    chunks: list[bytes] = []
+def _receive_exact(connection: socket.socket, length: int, deadline: float | None) -> bytes:
+    data = bytearray()
     remaining = length
     while remaining:
+        if deadline is not None:
+            budget = deadline - time.monotonic()
+            if budget <= 0:
+                raise TimeoutError("Frame read timed out")
+            connection.settimeout(budget)
         chunk = connection.recv(remaining)
         if not chunk:
             raise DaemonProtocolError(
                 "TRUNCATED_FRAME",
                 f"Connection closed with {remaining} frame bytes missing",
             )
-        chunks.append(chunk)
+        data.extend(chunk)
         remaining -= len(chunk)
-    return b"".join(chunks)
+    return bytes(data)
 
 
 def _reject_non_finite_json(value: str) -> None:

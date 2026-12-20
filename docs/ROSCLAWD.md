@@ -236,6 +236,17 @@ a physical stop. A lost reply reports `OUTCOME_UNKNOWN`, with
 `request_dispatched` set to null. The MCP tool sets `isError` when physical
 stop is unconfirmed and keeps available observations in `data`.
 
+If ordinary client slots are full, rosclawd accepts up to four extra
+connections on the same protected socket. Only `safety.emergency_stop`
+can dispatch on those connections. Each reserved request must fit in
+16 KiB and arrive within 250 ms or the configured shorter frame timeout.
+MCP gives stops four dedicated RPC slots independent of its default
+worker pool. Cancelling a caller cannot cancel a stop already admitted.
+The separate diagnostic audit sink has a 100 ms wait limit and can skip
+records under pressure. The daemon action ledger remains synchronous.
+All software paths have finite capacity. If a stop is unconfirmed, use
+the site's physical emergency procedure immediately.
+
 Worker start/stop/restart commands are daemon-UID-only. Worker registration and
 raw protocol access are not Agent RPC operations. RealSense MCP stdio uses the
 same fail-closed process principles with bounded stdout/stderr and strict

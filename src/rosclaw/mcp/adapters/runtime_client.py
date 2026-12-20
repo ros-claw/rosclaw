@@ -36,7 +36,7 @@ from rosclaw.interaction.results import public_action_result
 from rosclaw.kernel.contracts import action_intent_hash, pack_action_blocker
 from rosclaw.mcp.adapters.memory_client import MemoryClient
 from rosclaw.mcp.adapters.practice_client import PracticeClient
-from rosclaw.mcp.adapters.safety_client import SafetyClient
+from rosclaw.mcp.adapters.safety_client import SafetyClient, run_stop
 from rosclaw.mcp.adapters.sandbox_client import SandboxClient
 from rosclaw.mcp.adapters.skill_registry_client import SkillRegistryClient
 from rosclaw.mcp.schemas.common import MCPError
@@ -1833,7 +1833,7 @@ class RuntimeClient:
                 }
             )
         try:
-            receipt = await asyncio.to_thread(
+            receipt = await run_stop(
                 SafetyClient(self._daemon_client).emergency_stop,
                 reason,
             )
