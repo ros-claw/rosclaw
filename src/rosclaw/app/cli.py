@@ -111,13 +111,8 @@ def add_app_subparsers(commands: Any) -> None:
         choices=[mode.value for mode in ExecutionMode],
         default=ExecutionMode.SHADOW.value,
     )
-    run.add_argument("--principal", default="")
-    run.add_argument(
-        "--permit",
-        action="append",
-        default=[],
-        help="Capability-bound daemon permit as CAPABILITY=PERMIT_ID",
-    )
+    run.add_argument("--principal", help=argparse.SUPPRESS)
+    run.add_argument("--permit", action="append", help=argparse.SUPPRESS)
     run.add_argument("--input", default="{}", help="App input JSON")
     run.add_argument("--socket", default=None)
     run.add_argument("--timeout", type=float, default=5.0)
@@ -216,23 +211,31 @@ def _cmd_validate(args: argparse.Namespace) -> int:
     return _print(args, payload)
 
 
+def _pending(action_id: str, request_id: str) -> None:
+    print(
+        json.dumps(
+            {"decision": "APPROVAL_PENDING", "action_id": action_id, "request_id": request_id}
+        ),
+        file=sys.stderr,
+        flush=True,
+    )
+
+
 def _cmd_run(args: argparse.Namespace) -> int:
+    if args.principal is not None or args.permit is not None:
+        raise DaemonClientError(
+            "APP_OPERATOR_CLAIMS_FORBIDDEN",
+            "Remove --principal and --permit. Only the operator can approve an exact step.",
+        )
     _record, manifest = AppStore(args.home).resolve(args.name)
     inputs = parse_json_object(args.input)
-    permits: dict[str, str] = {}
-    for item in args.permit:
-        capability, separator, permit_id = item.partition("=")
-        if not separator or not capability or not permit_id:
-            raise ValueError("--permit must use CAPABILITY=PERMIT_ID")
-        permits[capability] = permit_id
     client = DaemonClient(socket_path=args.socket, timeout_sec=args.timeout)
     result = AppRunner(client).run(
         manifest,
         body_id=args.body,
         body_snapshot_hash=args.snapshot,
         execution_mode=ExecutionMode(args.mode),
-        principal_id=args.principal,
-        permits=permits,
+        on_pending=_pending,
         inputs=inputs,
     )
     _print(args, result.to_dict())

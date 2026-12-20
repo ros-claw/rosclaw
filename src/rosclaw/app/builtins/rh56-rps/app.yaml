@@ -2,17 +2,17 @@ apiVersion: rosclaw.io/v1
 kind: App
 metadata:
   name: rh56-rps
-  version: 1.0.0
+  version: 1.1.0
   title: RH56 Single Step
-  summary: Execute one bounded RH56 receding-horizon step through rosclawd.
+  summary: Preview one RH56 step on a Body with a SHADOW executor.
 requires:
+  modes: [SHADOW]
   capabilities:
     - rh56.single_step
 workflow:
   - call: rh56.single_step
     save_as: step
     input:
-      permit_id: ${input.step_permit_id}
       names: ${input.names}
       values: ${input.values}
       representation: joint_position

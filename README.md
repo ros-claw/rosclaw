@@ -364,8 +364,10 @@ the Pack and validates each receipt before proceeding. Expect one action ID,
 `SHADOW` evidence, three passing checks and `hardware_dispatched: false`.
 The preview checks the speaker contract without playing audio.
 
-See [Capability Apps](docs/APPS.md) for authoring, recovery and the support
-limits of the RealSense and RH56 recipes.
+Each REAL step needs an independent operator to review its exact inputs.
+The `realsense-capture` recipe also checks the files against the original
+receipt. Hardware acceptance is pending. See [Capability Apps](docs/APPS.md)
+for setup, recovery and the support limits of the RealSense and RH56 recipes.
 
 ---
 

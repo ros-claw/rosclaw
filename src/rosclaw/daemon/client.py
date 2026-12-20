@@ -217,6 +217,48 @@ def check_action_ticket(
         raise DaemonRequestError("INVALID_RESPONSE", "Action ticket does not match request")
 
 
+def recheck_rgbd(client: DaemonClient, reference: str, receipt: dict[str, Any]) -> dict[str, Any]:
+    """Match a fresh daemon artifact check to the original private camera receipt."""
+    from rosclaw.contracts.common import fact_digest
+
+    body = receipt.get("body_id")
+    frame_fields = ("artifacts", "artifact_hashes", "metrics", "captured_at")
+    frames = receipt.get("observations")
+    if (
+        receipt.get("action_id") != reference
+        or not isinstance(body, str)
+        or not body.strip()
+        or receipt.get("capability_id") != "camera.capture_rgbd"
+        or receipt.get("execution_mode") != "REAL"
+        or receipt.get("evidence_domain") != "HARDWARE"
+        or receipt.get("verified") is not True
+        or receipt.get("final_state") != "COMPLETED"
+        or not isinstance(frames, list)
+        or len(frames) != 1
+        or not isinstance(frames[0], dict)
+        or frames[0].get("kind") != "rgbd_capture"
+        or any(key not in frames[0] for key in frame_fields)
+        or receipt.get("evidence_level") not in ("PHYSICALLY_OBSERVED", "TASK_VERIFIED")
+    ):
+        raise DaemonRequestError("RGBD_NOT_BOUND", "No completed hardware RGB-D receipt")
+    report = client.verify_rgbd(reference, body)
+    expected = {
+        key: receipt[key] for key in ("action_id", "body_id", "capability_id", "evidence_level")
+    }
+    frame = frames[0]
+    expected.update({key: frame[key] for key in frame_fields})
+    if (
+        not isinstance(report, dict)
+        or report.get("verified") is not True
+        or report.get("receipt_sha256") != fact_digest(receipt)
+        or fact_digest({key: report.get(key) for key in expected}) != fact_digest(expected)
+    ):
+        raise DaemonRequestError(
+            "RGBD_EVIDENCE_MISMATCH", "File verification does not match the receipt"
+        )
+    return {**expected, "verified": True}
+
+
 def get_daemon_socket_path(path: str | Path | None = None) -> Path:
     """Resolve an explicit, environment, or workspace daemon socket path."""
 

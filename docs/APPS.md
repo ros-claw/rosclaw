@@ -47,11 +47,35 @@ arrive. A manifest can narrow its execution modes with `requires.modes`,
 for example `[SHADOW]`. These restrictions can only remove options from
 those allowed by the Pack and daemon.
 
-`REAL` additionally requires a capability-bound daemon Permit for every
-physical step, an armed current daemon generation, and a registered verified
-executor. A human operator issues each Permit with
-`rosclaw daemon permit-issue`; the Agent cannot call that operation as itself.
-Use `--permit CAPABILITY=PERMIT_ID`; never place permits in a manifest.
+## Review each REAL step
+
+The requester needs a daemon socket pinned to the service account with
+`ROSCLAW_DAEMON_UID`, a configured Body and an already armed daemon with
+a healthy watchdog. Follow the [operator setup](OPERATOR_BROKER.md) first.
+Only use the following example at an authorized camera station. Replace
+`camera` with the installed Body ID.
+
+```bash
+rosclaw app install ros-claw/realsense-capture
+rosclaw app run realsense-capture --mode REAL --body camera --json
+```
+
+Keep the requester running. Each step writes one `APPROVAL_PENDING` event
+with an `action_id` and a `request_id` to stderr. The independently enrolled
+operator runs `rosclaw operatord review REQUEST_ID` on their own terminal
+and checks the Body, action and exact inputs. The review window is at most
+60 seconds. The execution budget starts at admission. A decline, timeout or
+failed verification ends the workflow. The App cannot arm the daemon,
+provide permits or reuse a previous decision. Credentials are forbidden in
+workflow inputs. Capabilities requiring separate validation evidence are
+unavailable through this path.
+
+Read the final JSON from stdout. For a successful capture, expect one
+action, one entry in `proposal_ids`, a completed hardware receipt and six
+passing checks. The runner also asks the daemon to recheck the stored
+color and depth files against this exact receipt before it reports success
+or uses the result in another step. A missing or changed file produces
+`APP_CAPTURE_UNVERIFIED`. The original action remains in the ledger.
 
 ## Low-code Authoring
 
@@ -90,8 +114,9 @@ boolean spellings `True` and `False` also work.
 |---|---|---|
 | `ros-claw/limo-tone-preview` | `limo.play_tone` | SHADOW only. The daemon validates a bounded tone without launching the hardware worker. |
 | `ros-claw/public-coverage-slice` | `coverage.execute_slice` | A FIXTURE result can verify a finite observed slice. It remains synthetic and cannot establish real coverage. |
+| `ros-claw/realsense-capture` | `camera.capture_rgbd` | REAL only. Single-step camera workflow. Hardware acceptance pending. |
 | `ros-claw/realsense-inspect` | `camera.capture_rgbd`, `vlm.risk_assessment` | Requires both executors on one Body. A camera-only Pack cannot run the full workflow. Independent camera verification is pending. |
-| `ros-claw/rh56-rps` | `rh56.single_step` | Manifest/runtime component-tested; production RH56 daemon Worker/Robot Integration migration and Agent hardware acceptance remain pending. |
+| `ros-claw/rh56-rps` | `rh56.single_step` | SHADOW template only. Requires a matching executor. This release has no bundled RH56 executor for this App. |
 
 The App store currently resolves bundled IDs and local paths. A remote App Hub
 resolver is not implemented. `ros-claw/...` is accepted only for a known
@@ -106,7 +131,7 @@ result. Other modes require completion with the requested evidence and no
 errors. A successful App also passed its local checks. The App report
 cannot authorize another action or upgrade canonical support status.
 
-If the report says `OUTCOME_UNKNOWN`, use the last ID in `action_ids` with
+For `OUTCOME_UNKNOWN` or `OPERATOR_DECISION_UNKNOWN`, use the last ID in `action_ids` with
 `rosclaw daemon action-status <ACTION_ID> --json` and
 `rosclaw daemon receipt <ACTION_ID> --json`. Resolve the physical outcome
 before attempting any further work. The runner never replays the step.

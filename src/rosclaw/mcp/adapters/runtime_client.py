@@ -1646,55 +1646,17 @@ class RuntimeClient:
 
     async def _recheck_rgbd(self, reference: str, receipt: dict[str, Any]) -> dict[str, Any]:
         """Bind a separate artifact check to the full private receipt across two socket reads."""
-        from rosclaw.contracts.common import fact_digest
+        from rosclaw.daemon.client import recheck_rgbd
 
-        body = receipt.get("body_id")
-        frame_fields = ("artifacts", "artifact_hashes", "metrics", "captured_at")
-        frames = receipt.get("observations")
-        if (
-            receipt.get("action_id") != reference
-            or not isinstance(body, str)
-            or not body.strip()
-            or receipt.get("capability_id") != "camera.capture_rgbd"
-            or receipt.get("execution_mode") != "REAL"
-            or receipt.get("evidence_domain") != "HARDWARE"
-            or receipt.get("verified") is not True
-            or receipt.get("final_state") != "COMPLETED"
-            or not isinstance(frames, list)
-            or len(frames) != 1
-            or not isinstance(frames[0], dict)
-            or frames[0].get("kind") != "rgbd_capture"
-            or any(key not in frames[0] for key in frame_fields)
-            or receipt.get("evidence_level") not in ("PHYSICALLY_OBSERVED", "TASK_VERIFIED")
-        ):
-            self._unavailable(
-                "get_execution_receipt", "No completed hardware RGB-D receipt", code="RGBD_NOT_BOUND"
-            )
         try:
-            report = await asyncio.to_thread(self._daemon_client.verify_rgbd, reference, body)
+            result = await asyncio.to_thread(recheck_rgbd, self._daemon_client, reference, receipt)
         except Exception as exc:
             self._unavailable(
                 "get_execution_receipt",
                 "Cannot verify the original RGB-D files. A file check never authorizes a new capture.",
                 code=exc.code if isinstance(exc, DaemonClientError) else "ROSCLAWD_UNAVAILABLE",
             )
-        expected = {
-            key: receipt[key] for key in ("action_id", "body_id", "capability_id", "evidence_level")
-        }
-        frame = frames[0]
-        expected.update({key: frame[key] for key in frame_fields})
-        if (
-            not isinstance(report, dict)
-            or report.get("verified") is not True
-            or report.get("receipt_sha256") != fact_digest(receipt)
-            or fact_digest({key: report.get(key) for key in expected}) != fact_digest(expected)
-        ):
-            self._unavailable(
-                "get_execution_receipt",
-                "The file verification does not match this receipt. Stop here.",
-                code="RGBD_EVIDENCE_MISMATCH",
-            )
-        return self._visible_action({**expected, "verified": True})
+        return self._visible_action(result)
 
     async def read_execution_receipt(
         self, reference: str, *, expected_fact_sha256: str | None = None, verify_rgbd: bool = False

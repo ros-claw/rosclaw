@@ -167,7 +167,7 @@ offline. Both commands leave camera control with rosclawd.
 | `app init` | Create a minimal App manifest | `rosclaw app init NAME [--path PATH] [--force] [--json]` |
 | `app add` | Add a declared Capability step | `rosclaw app add CAPABILITY [--app APP] [--save-as NAME] [--input JSON] [--json]` |
 | `app validate` | Validate a local or installed App | `rosclaw app validate [TARGET] [--json]` |
-| `app run` | Run an App through rosclawd | `rosclaw app run NAME --body BODY [--snapshot HASH] [--mode MODE] [--permit CAPABILITY=ID] [--input JSON] [--json]` |
+| `app run` | Run an App through rosclawd. [REAL steps need independent review](APPS.md#review-each-real-step). | `rosclaw app run NAME --body BODY [--snapshot HASH] [--mode MODE] [--input JSON] [--json]` |
 
 ## Sandbox commands
 

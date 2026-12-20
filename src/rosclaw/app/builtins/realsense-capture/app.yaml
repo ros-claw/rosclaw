@@ -1,0 +1,24 @@
+apiVersion: rosclaw.io/v1
+kind: App
+metadata:
+  name: realsense-capture
+  version: 1.0.0
+  title: RealSense Capture
+  summary: Capture one aligned RGB-D frame and verify both artifacts with rosclawd.
+requires:
+  capabilities:
+    - camera.capture_rgbd
+  modes: [REAL]
+workflow:
+  - call: camera.capture_rgbd
+    save_as: frame
+    input: {}
+    timeout_sec: 30
+verification:
+  require:
+    - frame.final_state == COMPLETED
+    - frame.verified == true
+    - frame.observations.0.artifacts.color.exists
+    - frame.observations.0.artifacts.depth.exists
+    - frame.observations.0.artifact_hashes.color.exists
+    - frame.observations.0.artifact_hashes.depth.exists

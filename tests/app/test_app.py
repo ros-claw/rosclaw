@@ -24,6 +24,7 @@ def test_bundled_apps_are_valid_and_only_call_declared_capabilities() -> None:
     assert [manifest.metadata.name for manifest in manifests] == [
         "limo-tone-preview",
         "public-coverage-slice",
+        "realsense-capture",
         "realsense-inspect",
         "rh56-rps",
     ]
