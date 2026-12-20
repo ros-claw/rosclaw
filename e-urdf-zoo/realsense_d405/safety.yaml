@@ -1,0 +1,31 @@
+robot_id: realsense_d405
+safety_level: STRICT
+safety_limits:
+  perception_only: true
+  depth_for_safety_requires_calibration: true
+  visual_servo_requires_hand_eye_calibration: true
+joint_soft_limits: {}
+pfl:
+  enabled: false
+collision_detection:
+  method: none
+emergency_stop:
+  enabled: false
+workspace_boundaries:
+  type: bounding_box
+  center:
+  - 0
+  - 0
+  - 0
+  dimensions:
+  - 0.1
+  - 0.1
+  - 0.1
+interaction:
+  hand_guiding: false
+  human_collaboration: false
+environment:
+  real_robot_execution_allowed: false
+  sandbox_required: true
+  perception_only: true
+  no_actuation: true

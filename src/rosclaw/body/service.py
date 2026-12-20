@@ -54,26 +54,6 @@ class BodyCreateResult:
     created_files: list[Path]
 
 
-def _resolve_profile_alias(profile_id: str) -> str:
-    """Map common user-facing profile IDs to registry names."""
-    aliases = {
-        "unitree-g1": "g1",
-        "unitree-go2": "unitree_go2",
-        "franka-panda": "franka_panda",
-        "fetch": "fetch_robot",
-        "realsense-d405": "realsense_d405",
-        "realsense_d405": "realsense_d405",
-        "d405": "realsense_d405",
-        "realsense-d435i": "realsense_d435i",
-        "realsense_d435i": "realsense_d435i",
-        "d435i": "realsense_d435i",
-        "realsense-dual": "realsense_dual",
-        "realsense_dual": "realsense_dual",
-        "dual": "realsense_dual",
-    }
-    return aliases.get(profile_id, profile_id)
-
-
 def _default_installed_components(eurdf: EurdfProfile) -> dict[str, Any]:
     """Build default installed_components from e-URDF sensors/actuators."""
     sensors: dict[str, dict[str, Any]] = {}
@@ -154,7 +134,7 @@ class BodyInstanceService:
                 or if the profile cannot be found.
         """
         robot = (robot or profile or "unknown").strip()
-        profile_id = _resolve_profile_alias(robot if "/" in robot else robot.lower())
+        profile_id = robot if "/" in robot else RobotRegistry.canonical_id(robot)
         profile_version = version if version != "latest" else "1.0.0"
 
         manager = self.registry_manager

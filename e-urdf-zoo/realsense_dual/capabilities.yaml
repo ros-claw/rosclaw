@@ -1,0 +1,52 @@
+robot_id: realsense_dual
+capabilities:
+- id: rgb_camera
+  name: rgb_observation
+  category: perception
+  skill_type: programmed
+  risk: low
+- id: depth_camera
+  name: depth_observation
+  category: perception
+  skill_type: programmed
+  risk: medium
+  calibration_required: true
+- id: stereo_infrared
+  name: infrared_observation
+  category: perception
+  skill_type: programmed
+  risk: medium
+- id: imu
+  name: imu_observation
+  category: perception
+  skill_type: programmed
+  risk: low
+- id: dual_rgbd
+  name: dual_rgbd_observation
+  category: perception
+  skill_type: composed
+  risk: medium
+  calibration_required: true
+- id: hand_eye_visual_servo
+  name: hand_eye_visual_servo
+  category: manipulation
+  skill_type: composed
+  risk: high
+  calibration_required: true
+  sandbox_required: true
+skill_registry:
+  forbidden_capabilities:
+  - id: depth_collision_avoidance_without_calibration
+    reason: uncalibrated depth safety risk
+    severity: critical
+  - id: visual_servo_without_hand_eye_calibration
+    reason: unverified camera-to-end-effector transform
+    severity: critical
+precondition_checks:
+  camera_info_available:
+    check: camera_info topics publishing
+    description: Camera intrinsics must be available
+  tf_available:
+    check: camera frames in tf tree
+    description: Camera extrinsics must be resolved
+forbidden_capabilities: []

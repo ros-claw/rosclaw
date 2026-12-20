@@ -1,0 +1,50 @@
+robot_id: realsense_dual
+semantic_version: '1.0'
+functional_regions:
+- name: base
+  link: base_link
+  tags:
+  - base
+  - foundation
+  description: Common reference frame
+  affordances:
+  - attach
+- name: head_camera
+  link: head_camera_link
+  tags:
+  - head
+  - rgbd_camera
+  description: Head-mounted short-range RGB-D camera
+- name: wrist_camera
+  link: wrist_camera_link
+  tags:
+  - wrist
+  - rgbd_camera
+  - imu
+  description: Wrist-mounted RGB-D camera with IMU
+grasp_points: []
+visual_features:
+- name: head_sensor
+  type: rectangular_sensor
+  links:
+  - head_camera_link
+  visual_cues:
+  - black_rectangular_housing
+  llm_description: Head-mounted RealSense D405
+- name: wrist_sensor
+  type: rectangular_sensor
+  links:
+  - wrist_camera_link
+  visual_cues:
+  - black_rectangular_housing
+  llm_description: Wrist-mounted RealSense D435i with IMU
+task_descriptions:
+  head_rgb_observation:
+    relevant_links:
+    - head_camera_color_optical_frame
+    description: Capture head color images
+  wrist_depth_observation:
+    relevant_links:
+    - wrist_camera_depth_optical_frame
+    description: Capture wrist depth images
+    safety: Requires hand-eye calibration

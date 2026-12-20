@@ -1,0 +1,34 @@
+robot_id: realsense_d405
+capabilities:
+- id: rgb_camera
+  name: rgb_observation
+  category: perception
+  skill_type: programmed
+  risk: low
+- id: depth_camera
+  name: depth_observation
+  category: perception
+  skill_type: programmed
+  risk: medium
+  calibration_required: true
+- id: stereo_infrared
+  name: infrared_observation
+  category: perception
+  skill_type: programmed
+  risk: medium
+skill_registry:
+  forbidden_capabilities:
+  - id: depth_collision_avoidance_without_calibration
+    reason: uncalibrated depth safety risk
+    severity: critical
+  - id: visual_servo_without_hand_eye_calibration
+    reason: unverified camera-to-end-effector transform
+    severity: critical
+precondition_checks:
+  camera_info_available:
+    check: camera_info topic publishing
+    description: Camera intrinsics must be available
+  tf_available:
+    check: camera frame in tf tree
+    description: Camera extrinsics must be resolved
+forbidden_capabilities: []

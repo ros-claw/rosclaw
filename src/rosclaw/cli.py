@@ -5651,10 +5651,9 @@ def cmd_sandbox_replay(args: argparse.Namespace) -> int:
 
 def _evaluate_sandbox_policy(robot: str, action: dict[str, Any]) -> dict[str, Any]:
     """Return a sandbox decision dict for ``robot`` and parsed ``action``."""
-    from rosclaw.body.service import _resolve_profile_alias
     from rosclaw.runtime import RobotRegistry
 
-    robot = _resolve_profile_alias(robot)
+    robot = RobotRegistry.canonical_id(robot)
     registry = RobotRegistry()
     profile = registry.get(robot)
     if profile is None:

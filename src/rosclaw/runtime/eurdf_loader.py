@@ -32,15 +32,8 @@ def _packaged_zoo_path() -> Path | None:
 
 
 def _default_zoo_path() -> Path:
-    """Default to project-root zoo; fall back to packaged data when installed."""
-    project_root_zoo = Path(__file__).parent.parent.parent.parent / "e-urdf-zoo"
-    if project_root_zoo.is_dir():
-        return project_root_zoo
-    packaged = _packaged_zoo_path()
-    if packaged is not None:
-        return packaged
-    # No packaged data available; keep the project-root path for error messages.
-    return project_root_zoo
+    """Installed profiles take precedence over stray directories outside a wheel."""
+    return _packaged_zoo_path() or Path(__file__).parents[3] / "e-urdf-zoo"
 
 
 # ── Profile Data Classes ──
@@ -239,7 +232,6 @@ class EURDFLoader:
 
     def __init__(self, zoo_path: str | Path | None = None):
         if zoo_path is None:
-            # Default: project-root zoo when developing, packaged data when installed.
             self.zoo_path = _default_zoo_path()
         else:
             self.zoo_path = Path(zoo_path)
@@ -249,18 +241,35 @@ class EURDFLoader:
         if not self.zoo_path.exists():
             return []
         return sorted(
-            [
-                d.name
-                for d in self.zoo_path.iterdir()
-                if d.is_dir() and (d / "robot.eurdf.yaml").exists()
-            ]
+            d.name
+            for d in self.zoo_path.iterdir()
+            if not d.is_symlink() and (d / "robot.eurdf.yaml").is_file()
         )
+
+    def _directory(self, robot_id: str) -> Path:
+        if not robot_id or robot_id in {".", ".."} or Path(robot_id).name != robot_id:
+            raise FileNotFoundError(f"Invalid e-URDF model ID: {robot_id!r}")
+        directory = self.zoo_path / robot_id
+        if directory.is_symlink() or not directory.is_dir():
+            raise FileNotFoundError(f"Robot '{robot_id}' not found in {self.zoo_path}")
+        if any((directory / file).is_symlink() for file in self.REQUIRED_FILES):
+            raise FileNotFoundError(f"Linked e-URDF files in {robot_id}")
+        return directory
+
+    def _subprofiles(self, directory: Path, model_id: str) -> dict[str, dict[str, Any]]:
+        parts = {}
+        for name in self.REQUIRED_FILES[1:]:
+            data = self._load_yaml(directory / name)
+            if data is None:
+                data = {}
+            if not isinstance(data, dict) or data.get("robot_id", model_id) != model_id:
+                raise ValueError(f"{name} must describe model {model_id}")
+            parts[name] = data
+        return parts
 
     def load(self, robot_id: str) -> RobotCompleteProfile:
         """Load a complete robot profile from the zoo."""
-        robot_dir = self.zoo_path / robot_id
-        if not robot_dir.exists():
-            raise FileNotFoundError(f"Robot '{robot_id}' not found in {self.zoo_path}")
+        robot_dir = self._directory(robot_id)
 
         # Load core e-URDF
         eurdf_path = robot_dir / "robot.eurdf.yaml"
@@ -268,10 +277,11 @@ class EURDFLoader:
             eurdf = yaml.safe_load(f)
 
         # Load sub-profiles
-        safety = self._load_yaml(robot_dir / "safety.yaml") or {}
-        semantic = self._load_yaml(robot_dir / "semantic.yaml") or {}
-        capabilities = self._load_yaml(robot_dir / "capabilities.yaml") or {}
-        benchmark = self._load_yaml(robot_dir / "benchmark.yaml") or {}
+        parts = self._subprofiles(robot_dir, eurdf.get("robot_id", robot_id))
+        safety = parts["safety.yaml"]
+        semantic = parts["semantic.yaml"]
+        capabilities = parts["capabilities.yaml"]
+        benchmark = parts["benchmark.yaml"]
 
         # Build Embodiment Profile
         embodiment = RobotEmbodimentProfile(
@@ -290,7 +300,7 @@ class EURDFLoader:
 
         # Build Safety Profile
         safety_profile = RobotSafetyProfile(
-            robot_id=robot_id,
+            robot_id=embodiment.robot_id,
             safety_level=safety.get("safety_level", "MODERATE"),
             safety_limits=safety.get("safety_limits", {}),
             joint_soft_limits=safety.get("joint_soft_limits", {}),
@@ -304,7 +314,7 @@ class EURDFLoader:
 
         # Build Capability Profile
         capability_profile = RobotCapabilityProfile(
-            robot_id=robot_id,
+            robot_id=embodiment.robot_id,
             capabilities=capabilities.get("capabilities", []),
             skill_registry=capabilities.get("skill_registry", {}),
             precondition_checks=capabilities.get("precondition_checks", {}),
@@ -313,13 +323,13 @@ class EURDFLoader:
 
         # Build Simulation Profile
         simulation_profile = RobotSimulationProfile(
-            robot_id=robot_id,
+            robot_id=embodiment.robot_id,
             backends=eurdf.get("simulation_backends", {}),
         )
 
         # Build Semantic Profile
         semantic_profile = RobotSemanticProfile(
-            robot_id=robot_id,
+            robot_id=embodiment.robot_id,
             semantic_version=semantic.get("semantic_version", "1.0"),
             functional_regions=semantic.get("functional_regions", []),
             grasp_points=semantic.get("grasp_points", []),
@@ -357,7 +367,6 @@ class EURDFLoader:
 
     def validate(self, robot_id: str) -> dict[str, Any]:
         """Validate e-URDF completeness for a robot."""
-        robot_dir = self.zoo_path / robot_id
         result: dict[str, Any] = {
             "robot_id": robot_id,
             "valid": True,
@@ -367,9 +376,11 @@ class EURDFLoader:
             "files_missing": [],
         }
 
-        if not robot_dir.exists():
+        try:
+            robot_dir = self._directory(robot_id)
+        except FileNotFoundError as exc:
             result["valid"] = False
-            result["errors"].append(f"Robot directory not found: {robot_dir}")
+            result["errors"].append(str(exc))
             return result
 
         for req_file in self.REQUIRED_FILES:
@@ -410,6 +421,7 @@ class EURDFLoader:
                     result["warnings"].append("No capabilities defined in robot.eurdf.yaml")
                 if "simulation_backends" not in eurdf:
                     result["warnings"].append("No simulation_backends defined")
+                self._subprofiles(robot_dir, eurdf.get("robot_id", robot_id))
 
             except Exception as exc:
                 result["valid"] = False
@@ -437,11 +449,18 @@ class EURDFLoader:
 
 
 class RobotRegistry:
-    """In-memory registry of loaded robot profiles.
+    """Profiles from one catalog, with the documented built-ins for custom catalogs."""
 
-    Falls back to builtin Python profile modules when a profile is not found in
-    the e-URDF-Zoo directory layout.
-    """
+    _BUILTINS = frozenset(
+        (
+            "franka_panda",
+            "unitree_go2",
+            "fetch_robot",
+            "realsense_d405",
+            "realsense_d435i",
+            "realsense_dual",
+        )
+    )
 
     def __init__(self, loader: EURDFLoader | None = None):
         self.loader = loader or EURDFLoader()
@@ -454,6 +473,12 @@ class RobotRegistry:
             "sim_ur5e": "ur5e",
             "universal_robots_ur5e": "ur5e",
             "unitree-g1": "g1",
+            "unitree_g1": "g1",
+            "franka_emika_panda": "franka_panda",
+            "crazyflie_2_1": "crazyflie_2",
+            "d405": "realsense_d405",
+            "d435i": "realsense_d435i",
+            "dual": "realsense_dual",
             "unitree-go2": "unitree_go2",
             "franka-panda": "franka_panda",
             "fetch": "fetch_robot",
@@ -463,51 +488,29 @@ class RobotRegistry:
         }
 
     @classmethod
-    def _canonical_id(cls, robot_id: str) -> str:
+    def canonical_id(cls, robot_id: str) -> str:
         """Resolve a user-facing alias to the canonical registry ID."""
         normalized = robot_id.strip().lower()
         return cls._profile_aliases().get(normalized, normalized)
 
-    @staticmethod
-    def _builtin_profiles() -> dict[str, RobotCompleteProfile]:
-        """Discover profile constants exported by ``rosclaw.eurdf_zoo.profiles``."""
-        try:
-            from rosclaw.eurdf_zoo import profiles as profile_modules
-        except Exception:  # pragma: no cover - optional fallback
-            return {}
-
-        builtins: dict[str, RobotCompleteProfile] = {}
-        for attr_name in getattr(profile_modules, "__all__", []):
-            if not attr_name.endswith("_PROFILE"):
-                continue
-            try:
-                profile = getattr(profile_modules, attr_name)
-            except AttributeError:
-                continue
-            if isinstance(profile, RobotCompleteProfile):
-                builtins[profile.robot_id] = profile
-                # Also register under the module-level alias name for convenience.
-                builtins[attr_name[:-8].lower()] = profile
-        return builtins
+    def _source(self, canonical: str) -> EURDFLoader:
+        # A broken or partial local override must never silently select another model.
+        if canonical in self._BUILTINS:
+            local = self.loader.zoo_path / canonical
+            if not local.exists() and not local.is_symlink():
+                return EURDFLoader()
+        return self.loader
 
     def zoo_id(self, robot_id: str) -> str | None:
         """Resolve only known directory names. Pack instance IDs need not be zoo IDs."""
-        canonical = self._canonical_id(robot_id)
+        canonical = self.canonical_id(robot_id)
         return canonical if canonical in self.loader.list_robots() else None
 
     def install(self, robot_id: str) -> RobotCompleteProfile:
         """Load and register a robot profile."""
-        canonical = self._canonical_id(robot_id)
+        canonical = self.canonical_id(robot_id)
 
-        # Try directory-based e-URDF first.
-        profile: RobotCompleteProfile | None = None
-        try:
-            profile = self.loader.load(canonical)
-        except FileNotFoundError:
-            builtins = self._builtin_profiles()
-            profile = builtins.get(canonical)
-            if profile is None:
-                raise FileNotFoundError(f"Robot '{robot_id}' not found") from None
+        profile = self._source(canonical).load(canonical)
 
         # Store under both the requested name and the canonical robot_id.
         self._profiles[robot_id] = profile
@@ -518,6 +521,10 @@ class RobotRegistry:
     def get(self, robot_id: str) -> RobotCompleteProfile | None:
         """Get a registered profile (auto-install if not cached)."""
         if robot_id not in self._profiles:
+            canonical = self.canonical_id(robot_id)
+            if canonical in self._profiles:
+                self._profiles[robot_id] = self._profiles[canonical]
+                return self._profiles[canonical]
             try:
                 self.install(robot_id)
             except FileNotFoundError:
@@ -529,10 +536,12 @@ class RobotRegistry:
         return list(self._profiles.keys())
 
     def list_available(self) -> list[str]:
-        """List all available robots in the zoo and builtin Python profiles."""
-        available: set[str] = set(self.loader.list_robots())
-        builtins = self._builtin_profiles()
-        available.update(builtins.keys())
+        """List available IDs without importing or parsing every model."""
+        available = set(self.loader.list_robots())
+        if self.loader.zoo_path != _default_zoo_path():
+            for name in self._BUILTINS.intersection(EURDFLoader().list_robots()):
+                if self._source(name) is not self.loader:
+                    available.add(name)
         # Also expose user-facing aliases.
         aliases = self._profile_aliases()
         for alias, canonical in aliases.items():
@@ -542,7 +551,8 @@ class RobotRegistry:
 
     def validate(self, robot_id: str) -> dict[str, Any]:
         """Validate a robot's e-URDF."""
-        return self.loader.validate(robot_id)
+        canonical = self.canonical_id(robot_id)
+        return self._source(canonical).validate(canonical)
 
     def inspect(self, robot_id: str) -> dict[str, Any]:
         """Return complete profile as a dictionary."""

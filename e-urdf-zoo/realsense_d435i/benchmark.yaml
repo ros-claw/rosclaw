@@ -1,0 +1,7 @@
+robot_id: realsense_d435i
+kinematic_benchmarks: []
+dynamic_benchmarks: []
+simulation_benchmarks: {}
+task_benchmarks: []
+safety_benchmarks: []
+baseline_hardware: {}

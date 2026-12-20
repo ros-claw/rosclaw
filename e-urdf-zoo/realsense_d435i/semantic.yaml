@@ -1,0 +1,70 @@
+robot_id: realsense_d435i
+semantic_version: '1.0'
+functional_regions:
+- name: mount
+  link: realsense_d435i_mount
+  tags:
+  - mount
+  - base
+  - attachment
+  description: Mechanical mount to robot body
+  affordances:
+  - attach
+- name: camera_body
+  link: camera_link
+  tags:
+  - camera_body
+  - sensor_housing
+  description: Main camera housing with integrated IMU
+- name: color_optical
+  link: camera_color_optical_frame
+  tags:
+  - color_sensor
+  - optical_frame
+  description: Color image optical center
+- name: depth_optical
+  link: camera_depth_optical_frame
+  tags:
+  - depth_sensor
+  - optical_frame
+  description: Depth image optical center
+- name: imu
+  link: camera_accel_frame
+  tags:
+  - imu
+  - accelerometer
+  - gyroscope
+  description: Integrated IMU frame
+grasp_points: []
+visual_features:
+- name: camera_housing
+  type: rectangular_sensor
+  links:
+  - camera_link
+  visual_cues:
+  - black_rectangular_housing
+  llm_description: Small rectangular RGB-D camera housing with IMU
+- name: lens_assembly
+  type: lens_cluster
+  links:
+  - camera_color_frame
+  - camera_depth_frame
+  visual_cues:
+  - lenses
+  - infrared_projector
+  llm_description: Cluster of color/depth lenses on the camera face
+task_descriptions:
+  rgb_observation:
+    relevant_links:
+    - camera_color_optical_frame
+    description: Capture color images
+  depth_observation:
+    relevant_links:
+    - camera_depth_optical_frame
+    description: Capture depth images
+    safety: Requires calibration for metric use
+  imu_observation:
+    relevant_links:
+    - camera_accel_frame
+    - camera_gyro_frame
+    description: Capture accelerometer/gyro data

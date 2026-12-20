@@ -1,0 +1,141 @@
+robot_id: realsense_d405
+name: Intel RealSense D405
+vendor: Intel RealSense
+version: '1.0'
+description: Short-range RGB-D camera with nominal extrinsics from realsense-ros.
+dof: 0
+links:
+- name: realsense_d405_mount
+  type: base
+  mass: 0.0
+- name: camera_bottom_screw_frame
+  type: link
+  mass: 0.0
+- name: camera_link
+  type: link
+  mass: 0.05
+- name: camera_depth_frame
+  type: link
+  mass: 0.0
+- name: camera_depth_optical_frame
+  type: optical_frame
+  mass: 0.0
+- name: camera_infra1_frame
+  type: link
+  mass: 0.0
+- name: camera_infra1_optical_frame
+  type: optical_frame
+  mass: 0.0
+- name: camera_infra2_frame
+  type: link
+  mass: 0.0
+- name: camera_infra2_optical_frame
+  type: optical_frame
+  mass: 0.0
+- name: camera_color_frame
+  type: link
+  mass: 0.0
+- name: camera_color_optical_frame
+  type: optical_frame
+  mass: 0.0
+joints:
+- name: camera_joint
+  type: fixed
+  parent: realsense_d405_mount
+  child: camera_bottom_screw_frame
+- name: camera_link_joint
+  type: fixed
+  parent: camera_bottom_screw_frame
+  child: camera_link
+- name: camera_depth_joint
+  type: fixed
+  parent: camera_link
+  child: camera_depth_frame
+- name: camera_depth_optical_joint
+  type: fixed
+  parent: camera_depth_frame
+  child: camera_depth_optical_frame
+- name: camera_infra1_joint
+  type: fixed
+  parent: camera_link
+  child: camera_infra1_frame
+- name: camera_infra1_optical_joint
+  type: fixed
+  parent: camera_infra1_frame
+  child: camera_infra1_optical_frame
+- name: camera_infra2_joint
+  type: fixed
+  parent: camera_link
+  child: camera_infra2_frame
+- name: camera_infra2_optical_joint
+  type: fixed
+  parent: camera_infra2_frame
+  child: camera_infra2_optical_frame
+- name: camera_color_joint
+  type: fixed
+  parent: camera_link
+  child: camera_color_frame
+- name: camera_color_optical_joint
+  type: fixed
+  parent: camera_color_frame
+  child: camera_color_optical_frame
+sensors:
+- name: color_camera
+  type: camera
+  parent_link: camera_color_optical_frame
+  resolution:
+  - 1280
+  - 720
+  fov: 90.0
+  fps: 30
+- name: depth_camera
+  type: depth_camera
+  parent_link: camera_depth_optical_frame
+  resolution:
+  - 1280
+  - 720
+  fov: 90.0
+  fps: 30
+  min_range: 0.05
+  max_range: 6.0
+- name: infrared_left
+  type: camera
+  parent_link: camera_infra1_optical_frame
+  resolution:
+  - 1280
+  - 720
+  fov: 90.0
+  fps: 30
+- name: infrared_right
+  type: camera
+  parent_link: camera_infra2_optical_frame
+  resolution:
+  - 1280
+  - 720
+  fov: 90.0
+  fps: 30
+actuators: []
+metadata:
+  category: rgbd_camera
+  urdf_version: '1.0'
+  ros2_package: realsense2_description
+  asset_id: sensors/realsense/d405/default
+identity:
+  robot_class: perception_only_camera
+semantic_tags:
+- rgbd_camera
+- depth_camera
+- sensor
+- perception
+- intel_realsense
+- experimental
+simulation_backends:
+  mujoco:
+    model_file: model/model_mujoco.urdf
+    status: experimental
+  ros2:
+    model_file: model/model.urdf
+    status: validated
+  rviz:
+    model_file: model/model.urdf
+    status: validated

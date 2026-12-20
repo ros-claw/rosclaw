@@ -1,0 +1,167 @@
+robot_id: realsense_dual
+name: Dual RealSense D405 + D435i
+vendor: Intel RealSense
+version: '1.0'
+description: Composite perception body with head RGB-D (D405) and wrist RGB-D+IMU (D435i).
+dof: 0
+links:
+- name: base_link
+  type: base
+  mass: 0.0
+- name: head_mount
+  type: link
+  mass: 0.0
+- name: head_realsense_d405_mount
+  type: link
+  mass: 0.0
+- name: head_camera_link
+  type: link
+  mass: 0.05
+- name: head_camera_depth_optical_frame
+  type: optical_frame
+  mass: 0.0
+- name: head_camera_color_optical_frame
+  type: optical_frame
+  mass: 0.0
+- name: wrist_mount
+  type: link
+  mass: 0.0
+- name: wrist_realsense_d435i_mount
+  type: link
+  mass: 0.0
+- name: wrist_camera_link
+  type: link
+  mass: 0.05
+- name: wrist_camera_depth_optical_frame
+  type: optical_frame
+  mass: 0.0
+- name: wrist_camera_color_optical_frame
+  type: optical_frame
+  mass: 0.0
+- name: wrist_camera_accel_frame
+  type: link
+  mass: 0.0
+- name: wrist_camera_gyro_frame
+  type: link
+  mass: 0.0
+joints:
+- name: head_mount_joint
+  type: fixed
+  parent: base_link
+  child: head_mount
+- name: head_camera_joint
+  type: fixed
+  parent: head_mount
+  child: head_realsense_d405_mount
+- name: head_camera_optical_joint
+  type: fixed
+  parent: head_realsense_d405_mount
+  child: head_camera_link
+- name: head_depth_optical_joint
+  type: fixed
+  parent: head_camera_link
+  child: head_camera_depth_optical_frame
+- name: head_color_optical_joint
+  type: fixed
+  parent: head_camera_link
+  child: head_camera_color_optical_frame
+- name: wrist_mount_joint
+  type: fixed
+  parent: base_link
+  child: wrist_mount
+- name: wrist_camera_joint
+  type: fixed
+  parent: wrist_mount
+  child: wrist_realsense_d435i_mount
+- name: wrist_camera_optical_joint
+  type: fixed
+  parent: wrist_realsense_d435i_mount
+  child: wrist_camera_link
+- name: wrist_depth_optical_joint
+  type: fixed
+  parent: wrist_camera_link
+  child: wrist_camera_depth_optical_frame
+- name: wrist_color_optical_joint
+  type: fixed
+  parent: wrist_camera_link
+  child: wrist_camera_color_optical_frame
+- name: wrist_accel_joint
+  type: fixed
+  parent: wrist_camera_link
+  child: wrist_camera_accel_frame
+- name: wrist_gyro_joint
+  type: fixed
+  parent: wrist_camera_link
+  child: wrist_camera_gyro_frame
+sensors:
+- name: head_color_camera
+  type: camera
+  parent_link: head_camera_color_optical_frame
+  resolution:
+  - 1280
+  - 720
+  fov: 90.0
+  fps: 30
+- name: head_depth_camera
+  type: depth_camera
+  parent_link: head_camera_depth_optical_frame
+  resolution:
+  - 1280
+  - 720
+  fov: 90.0
+  fps: 30
+  min_range: 0.05
+  max_range: 6.0
+- name: wrist_color_camera
+  type: camera
+  parent_link: wrist_camera_color_optical_frame
+  resolution:
+  - 1280
+  - 720
+  fov: 90.0
+  fps: 30
+- name: wrist_depth_camera
+  type: depth_camera
+  parent_link: wrist_camera_depth_optical_frame
+  resolution:
+  - 1280
+  - 720
+  fov: 90.0
+  fps: 30
+  min_range: 0.1
+  max_range: 10.0
+- name: wrist_imu
+  type: imu
+  parent_link: wrist_camera_link
+  noise_std:
+    accel: 0.01
+    gyro: 0.001
+actuators: []
+metadata:
+  category: rgbd_camera
+  urdf_version: '1.0'
+  ros2_package: realsense2_description
+  composition:
+  - sensors/realsense/d405/default
+  - sensors/realsense/d435i/default
+identity:
+  robot_class: perception_only_camera
+semantic_tags:
+- rgbd_camera
+- depth_camera
+- sensor
+- perception
+- intel_realsense
+- dual_camera
+- hand_eye
+- experimental
+simulation_backends:
+  mujoco:
+    model_file: model/model_mujoco.urdf
+    status: experimental
+  ros2:
+    model_file: model/model.urdf
+    status: validated
+  rviz:
+    model_file: model/model.urdf
+    status: validated

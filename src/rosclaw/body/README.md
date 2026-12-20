@@ -12,6 +12,20 @@ The module is intentionally self-contained under `src/rosclaw/body/`. Other
 parts of the codebase should interact with it only through the public API
 or `rosclaw://` URIs.
 
+## Catalog and inventory
+
+The bundled models live in `e-urdf-zoo/<model>/`. The wheel includes the same
+YAML files. `RobotRegistry` resolves model aliases for the Body and Sandbox
+commands. The existing Python profile constants also read these files.
+Use `RobotRegistry().get(name)` for per-registry state.
+
+Declare the class in `identity.robot_class` and the required and optional
+provider interfaces in `robot.eurdf.yaml`. A component marked optional starts
+uninstalled. A profile describes the equipment expected on a body. Live
+provider observations, calibration, the signed Robot Pack and runtime policy
+determine what can run. Existing instances retain their pinned profile.
+Review their lock, installation records and calibration before relinking.
+
 ## Public API
 
 ```python
