@@ -122,6 +122,7 @@ class _ActionJob:
     session_lost: bool = False
     terminal_override: tuple[ActionState, str, str] | None = None
     executor_dispatch_started: bool = False
+    permit_revoked: threading.Event | None = field(default=None, repr=False)
     publication_reserved: bool = False
     publication_attempt: dict[str, str] | None = None
     publication_sent: bool = False
@@ -511,6 +512,7 @@ class DaemonControlPlane:
                 creation_id=creation_id,
             )
         except SessionError as exc:
+            self._propagate_expired_session(session_id, peer, exc)
             raise ControlPlaneError(exc.code, exc.message) from exc
         self._append_session_event("SESSION_CREATED", session)
         result: dict[str, Any] = {"session": session.to_dict()}
@@ -591,6 +593,8 @@ class DaemonControlPlane:
                     },
                 )
                 proposal.audited_transition_count = len(proposal.transitions)
+                if session.creation_id == attempt_id:
+                    proposal.owned_session_creation_id = attempt_id
                 owns_session = session_creation_id is not None and session.creation_id == attempt_id
             except Exception as exc:  # noqa: BLE001
                 with self._lock:
@@ -618,6 +622,8 @@ class DaemonControlPlane:
                 commit_new=commit_new,
             )
         except (OperatorProposalError, SessionError) as exc:
+            if isinstance(exc, SessionError):
+                self._propagate_expired_session(action.session_id, peer, exc)
             raise ControlPlaneError(exc.code, exc.message) from exc
         if owns_session is None:
             self._require_proposal_reader(proposal, peer)
@@ -673,13 +679,13 @@ class DaemonControlPlane:
                 )
             self.operator_proposals.transition(proposal, ProposalState.CANCELLED)
             self._append_operator_event("OPERATOR_PROPOSAL_CANCELLED", proposal)
-            with contextlib.suppress(SessionError):
-                session = self.sessions.close_session(
+            if proposal.owned_session_creation_id is not None:
+                self.close_session(
                     proposal.action.session_id,
                     proposal.origin_peer,
                     reason="operator_proposal_cancelled",
+                    creation_id=proposal.owned_session_creation_id,
                 )
-                self._append_session_event("SESSION_CLOSED", session)
             return self._operator_submission_result(proposal)
 
     def list_pending_operator_proposals(self, peer: PeerCredentials) -> dict[str, Any]:
@@ -991,6 +997,9 @@ class DaemonControlPlane:
             try:
                 self.sessions.require_action(proposal.action, proposal.origin_peer)
             except SessionError as exc:
+                self._propagate_expired_session(
+                    proposal.action.session_id, proposal.origin_peer, exc
+                )
                 self._invalidate_operator_proposal(
                     proposal,
                     code=exc.code,
@@ -1219,7 +1228,8 @@ class DaemonControlPlane:
     def _propagate_expired_session(
         self, session_id: str, peer: PeerCredentials, error: SessionError
     ) -> None:
-        # Only the heartbeat that transitions an ACTIVE Session to LOST reports expiry.
+        # Only the operation that transitions ACTIVE to LOST reports expiry.
+        # The watchdog cannot rediscover that transition on a later tick.
         if error.code == "SESSION_EXPIRED":
             with contextlib.suppress(SessionError):
                 expired = self.sessions.get_session(session_id, peer)
@@ -1378,6 +1388,7 @@ class DaemonControlPlane:
         try:
             session = self.sessions.require_action(action, target_peer)
         except SessionError as exc:
+            self._propagate_expired_session(action.session_id, target_peer, exc)
             raise ControlPlaneError(exc.code, exc.message) from exc
 
         now = utc_now()
@@ -1634,8 +1645,6 @@ class DaemonControlPlane:
     def _disarm_core(self, reason: str, peer: PeerCredentials) -> dict[str, Any]:
         normalized = self._reason(reason, "disarm reason")
         stop_receipt = self._request_safety_stop(f"runtime disarmed: {normalized}")
-        with self._lock:
-            self._supervision_state = SupervisionState.ESTOPPED
         self._append_supervision_event("RUNTIME_DISARMED", normalized, peer)
         return {
             "supervision_state": self._supervision_state.value,
@@ -1716,6 +1725,7 @@ class DaemonControlPlane:
                 self.sessions.adopt_action(action, peer)
             self.sessions.require_action(action, peer)
         except SessionError as exc:
+            self._propagate_expired_session(action.session_id, peer, exc)
             raise ControlPlaneError(exc.code, exc.message) from exc
         with self._lock:
             if not self._running or self._closed:
@@ -2048,18 +2058,7 @@ class DaemonControlPlane:
         """Call the Runtime stop path directly, independent of the action queue."""
 
         authenticated_source = f"rosclawd.peer.uid{peer.uid}.pid{peer.pid}/{source[:128]}"
-        try:
-            receipt = self.runtime.request_emergency_stop(
-                reason,
-                source=authenticated_source,
-                timeout_sec=timeout_sec,
-            )
-        finally:
-            # The runtime latches before stop fan-out. State and ledger activity
-            # can delay reporting but cannot delay delivery to the stop targets.
-            with self._lock:
-                self._emergency_stop_requests += 1
-                self._supervision_state = SupervisionState.ESTOPPED
+        receipt = self._stop_now(reason, source=authenticated_source, timeout_sec=timeout_sec)
         if isinstance(receipt, dict):
             payload = dict(receipt)
         elif hasattr(receipt, "to_dict"):
@@ -2259,6 +2258,7 @@ class DaemonControlPlane:
                             state=ActionState.BLOCKED,
                         )
                     else:
+                        job.permit_revoked = decision.revoked
                         payload = action.to_dict()
                         payload["authorization"] = decision.authorization.to_dict()
                         receipt = self.runtime.submit_action(
@@ -2295,6 +2295,8 @@ class DaemonControlPlane:
         with self._lock:
             job.finishing = True
             pending_cancel = job.cancel_write
+            if job.executor_dispatch_started and job.terminal_override is None:
+                job.terminal_override = self._interruption(job, utc_now(), time.monotonic())
             overridden = job.terminal_override is not None
             # A completed socket write can outlive the worker and its journal.
             # Require operator review until a terminal goal has been verified.
@@ -2409,22 +2411,31 @@ class DaemonControlPlane:
                     "ACTION_CANCELLED_BEFORE_DISPATCH",
                     "Action was cancelled during preflight; no executor was dispatched.",
                 )
+            if not self._session_live(job):
+                return (
+                    ActionState.ORPHANED,
+                    "AGENT_SESSION_LOST",
+                    "Owning Session ended during preflight; no executor was dispatched.",
+                )
             if job.action.deadline_at is not None and utc_now() >= job.action.deadline_at:
                 return (
                     ActionState.TIMED_OUT,
                     "ACTION_DEADLINE_EXPIRED",
                     "Action deadline expired during preflight; no executor was dispatched.",
                 )
-            if time.monotonic() >= job.lease_expires_monotonic and not (
-                job.session_lost
-                and job.action.orphan_policy is OrphanPolicy.CONTINUE_UNTIL_DEADLINE
-            ):
+            if time.monotonic() >= job.lease_expires_monotonic:
                 return (
                     ActionState.TIMED_OUT,
                     "ACTION_LEASE_EXPIRED",
                     "Action lease expired during preflight; no executor was dispatched.",
                 )
             if job.action.execution_mode is ExecutionMode.REAL:
+                if job.permit_revoked is None or job.permit_revoked.is_set():
+                    return (
+                        ActionState.BLOCKED,
+                        "PERMIT_REVOKED",
+                        "Consumed permit is no longer current; no executor was dispatched.",
+                    )
                 if self._ledger_write_failed:
                     return (
                         ActionState.BLOCKED,
@@ -2442,6 +2453,14 @@ class DaemonControlPlane:
             job.executor_dispatch_started = True
             return None
 
+    def _session_live(self, job: _ActionJob) -> bool:
+        """Read without taking ownership of the watchdog's expiry notification."""
+        try:
+            session = self.sessions.get_session(job.action.session_id, job.peer)
+        except SessionError:
+            return False
+        return session.state is SessionState.ACTIVE and time.monotonic() < session.expires_monotonic
+
     def _publication_expiry_locked(self, job: _ActionJob, generation: str) -> float:
         action = job.action
         if (
@@ -2458,7 +2477,7 @@ class DaemonControlPlane:
             or job.session_lost
             or job.stop_requested
             or action.deadline_at is None
-            or not self.permits.consumed_action_is_current(action)
+            or not hmac.compare_digest(action_intent_hash(action), job.intent_hash)
             or not self.runtime.action_gateway.holds_action_resource(action)
             or self._admit_executor_dispatch(job) is not None
         ):
@@ -2525,6 +2544,32 @@ class DaemonControlPlane:
             job.publication_sent = expires > time.monotonic() and send(expires)
             return job.publication_sent
 
+    def _interruption(
+        self, job: _ActionJob, now: datetime, monotonic_now: float
+    ) -> tuple[ActionState, str, str] | None:
+        """Use identical limits at watchdog ticks and at executor completion."""
+        action = job.action
+        if job.executor_dispatch_started and job.permit_revoked and job.permit_revoked.is_set():
+            return ActionState.FAILED, "PERMIT_REVOKED", "Execution authority was revoked."
+        if action.deadline_at is not None and now >= action.deadline_at:
+            return ActionState.TIMED_OUT, "ACTION_DEADLINE_EXPIRED", "Action deadline passed."
+        if (
+            job.executor_dispatch_started
+            and action.execution_mode is ExecutionMode.REAL
+            and (
+                self._supervision_state is not SupervisionState.ARMED
+                or getattr(self.runtime, "emergency_stop_latched", False)
+            )
+        ):
+            return ActionState.FAILED, "EMERGENCY_STOP_LATCHED", "REAL supervision was interrupted."
+        if job.executor_dispatch_started and (job.session_lost or not self._session_live(job)):
+            if action.orphan_policy is OrphanPolicy.CONTINUE_UNTIL_DEADLINE:
+                return None
+            return ActionState.ORPHANED, "AGENT_SESSION_LOST", "Owning Agent Session was lost."
+        if monotonic_now >= job.lease_expires_monotonic:
+            return ActionState.TIMED_OUT, "ACTION_LEASE_EXPIRED", "Action lease was not renewed."
+        return None
+
     def _watchdog_tick(self) -> None:
         expired_sessions = self.sessions.expire_sessions()
         for session in expired_sessions:
@@ -2540,30 +2585,15 @@ class DaemonControlPlane:
             for job in self._jobs.values():
                 if job.state not in {"QUEUED", "RUNNING"} or job.terminal_override is not None:
                     continue
-                override: tuple[ActionState, str, str] | None = None
-                if job.action.deadline_at is not None and now >= job.action.deadline_at:
-                    override = (
-                        ActionState.TIMED_OUT,
-                        "ACTION_DEADLINE_EXPIRED",
-                        "Action exceeded its immutable deadline; safety stop requested.",
-                    )
-                elif now_monotonic >= job.lease_expires_monotonic and not (
-                    job.session_lost
-                    and job.action.orphan_policy is OrphanPolicy.CONTINUE_UNTIL_DEADLINE
-                ):
-                    override = (
-                        ActionState.TIMED_OUT,
-                        "ACTION_LEASE_EXPIRED",
-                        "Action lease was not renewed; safety stop requested.",
-                    )
+                override = self._interruption(job, now, now_monotonic)
                 if override is None:
                     continue
                 job.terminal_override = override
                 (queued if job.state == "QUEUED" else running).append(job)
-        for job in queued:
-            self._terminalize_queued_override(job)
         for job in running:
             self._stop_overridden_action(job)
+        for job in queued:
+            self._terminalize_queued_override(job)
         self._report_worker_supervision()
 
     def _report_worker_supervision(self) -> None:
@@ -2588,6 +2618,10 @@ class DaemonControlPlane:
                     or job.terminal_override is not None
                     or job.cancel_requested
                     or job.session_lost
+                    or not job.executor_dispatch_started
+                    or job.permit_revoked is None
+                    or job.permit_revoked.is_set()
+                    or not self._session_live(job)
                     or checked_at >= job.lease_expires_monotonic
                     or (action.deadline_at is not None and utc_now() >= action.deadline_at)
                 ):
@@ -2599,16 +2633,6 @@ class DaemonControlPlane:
                     report(action.action_id, checked_at)
 
     def _handle_lost_session(self, session: AgentSession) -> None:
-        try:
-            revoked = self.permits.revoke_session(
-                session.session_id,
-                reason=f"session_{session.state.value.lower()}",
-            )
-        except Exception as exc:  # noqa: BLE001
-            # Session safety is in-memory and must continue even if audit I/O fails.
-            revoked = -1
-            with self._lock:
-                self._mark_ledger_failure_locked(exc)
         queued: list[_ActionJob] = []
         running: list[_ActionJob] = []
         with self._lock:
@@ -2634,10 +2658,20 @@ class DaemonControlPlane:
                         ),
                     )
                 (queued if job.state == "QUEUED" else running).append(job)
-        for job in queued:
-            self._terminalize_queued_override(job)
         for job in running:
             self._stop_overridden_action(job)
+        for job in queued:
+            self._terminalize_queued_override(job)
+        try:
+            revoked = self.permits.revoke_session(
+                session.session_id,
+                reason=f"session_{session.state.value.lower()}",
+            )
+        except Exception as exc:  # noqa: BLE001
+            # Session safety is in-memory and must continue even if audit I/O fails.
+            revoked = -1
+            with self._lock:
+                self._mark_ledger_failure_locked(exc)
         self._append_session_event(
             "SESSION_LOST" if session.state.value == "LOST" else "SESSION_CLOSED",
             session,
@@ -2680,24 +2714,38 @@ class DaemonControlPlane:
             job.stop_completed.wait(timeout=2.0)
             return
         try:
-            receipt = self._request_safety_stop(
-                f"action {job.action.action_id} terminated by rosclawd watchdog"
-            )
+            if getattr(self.runtime, "emergency_stop_latched", False):
+                # A stop may be in flight. Keep the action terminal, never
+                # attribute another request's physical observations to it.
+                receipt = {
+                    "final_status": "UNKNOWN",
+                    "physical_stop_observed": False,
+                    "emergency_stop_latched": True,
+                }
+            else:
+                receipt = self._request_safety_stop(
+                    f"action {job.action.action_id} terminated by rosclawd watchdog"
+                )
             with self._lock:
                 job.stop_receipt = receipt
         finally:
             job.stop_completed.set()
 
-    def _request_safety_stop(self, reason: str) -> dict[str, Any]:
-        with self._lock:
-            self._emergency_stop_requests += 1
-            self._supervision_state = SupervisionState.ESTOPPED
+    def _stop_now(self, reason: str, *, source: str, timeout_sec: float) -> Any:
+        # Runtime latches before fan-out. A busy scheduler may delay reporting
+        # but must not delay delivery to the drivers, including on disarm.
         try:
-            receipt = self.runtime.request_emergency_stop(
-                reason,
-                source="rosclawd.watchdog",
-                timeout_sec=1.0,
+            return self.runtime.request_emergency_stop(
+                reason, source=source, timeout_sec=timeout_sec
             )
+        finally:
+            with self._lock:
+                self._emergency_stop_requests += 1
+                self._supervision_state = SupervisionState.ESTOPPED
+
+    def _request_safety_stop(self, reason: str) -> dict[str, Any]:
+        try:
+            receipt = self._stop_now(reason, source="rosclawd.watchdog", timeout_sec=1.0)
             return _receipt_snapshot(receipt if isinstance(receipt, dict) else receipt.to_dict())
         except Exception as exc:  # noqa: BLE001
             logger.exception("rosclawd watchdog safety stop failed")
@@ -2715,15 +2763,15 @@ class DaemonControlPlane:
     ) -> None:
         if old_connection_id is None:
             return
+        self._request_safety_stop(
+            f"Adapter worker {worker_id} changed connection generation "
+            f"from {old_connection_id} to {new_connection_id}"
+        )
         try:
             self.permits.revoke_all(reason=f"worker_generation_changed:{worker_id}")
         except Exception as exc:  # noqa: BLE001
             with self._lock:
                 self._mark_ledger_failure_locked(exc)
-        self._request_safety_stop(
-            f"Adapter worker {worker_id} changed connection generation "
-            f"from {old_connection_id} to {new_connection_id}"
-        )
 
     @staticmethod
     def _apply_terminal_override(job: _ActionJob, receipt: dict[str, Any]) -> dict[str, Any]:

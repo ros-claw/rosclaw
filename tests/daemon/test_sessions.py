@@ -5,12 +5,14 @@ from __future__ import annotations
 import os
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 
 import pytest
 
 from rosclaw.core.runtime import Runtime, RuntimeConfig
 from rosclaw.daemon import service as daemon_service
+from rosclaw.daemon.ledger import DaemonLedger
 from rosclaw.daemon.protocol import PeerCredentials
 from rosclaw.daemon.service import ControlPlaneError, DaemonControlPlane
 from rosclaw.daemon.session_manager import SessionError, SessionManager
@@ -307,6 +309,58 @@ def test_session_close_orphans_active_action_and_revokes_ownership() -> None:
     assert runtime.emergency_stop_latched is True
 
 
+@pytest.mark.parametrize("trigger", ["session", "lease"])
+def test_active_stop_precedes_blocked_queued_receipt(tmp_path, monkeypatch, trigger):
+    runtime = _runtime()
+    started, release = threading.Event(), threading.Event()
+    writing, resume = threading.Event(), threading.Event()
+    peer = PeerCredentials(pid=11, uid=os.geteuid(), gid=os.getegid())
+    first, second = (_action(key, ttl_ms=10_000) for key in ("active", "waiting"))
+    runtime.action_gateway.register_executor(
+        first.capability_id, first.execution_mode, _blocking_executor(started, release)
+    )
+    with DaemonLedger(tmp_path / "data" / "ledger") as ledger:
+        service = DaemonControlPlane(runtime=runtime, ledger=ledger, max_workers=1)
+        append = ledger.append
+
+        def delayed_append(event_type, **kwargs):
+            if event_type == "ACTION_TERMINAL" and kwargs["entity_id"] == second.action_id:
+                writing.set()
+                assert resume.wait(3)
+            return append(event_type, **kwargs)
+
+        service.start()
+        try:
+            service._watchdog.stop()
+            service.request_action(first, peer)
+            assert started.wait(1)
+            service.request_action(second, peer)
+            monkeypatch.setattr(ledger, "append", delayed_append)
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                if trigger == "session":
+                    result = pool.submit(service.close_session, first.session_id, peer)
+                else:
+                    for job in service._jobs.values():
+                        job.lease_expires_monotonic = time.monotonic() - 1
+                    result = pool.submit(service._watchdog_tick)
+                try:
+                    assert writing.wait(1)
+                    assert runtime.emergency_stop_latched
+                finally:
+                    resume.set()
+                result.result(timeout=2)
+            release.set()
+            for action in (first, second):
+                receipt = _wait_state(service, action.action_id, peer, "FINISHED")["receipt"]
+                assert receipt["final_state"] == (
+                    "ORPHANED" if trigger == "session" else "TIMED_OUT"
+                )
+        finally:
+            resume.set()
+            release.set()
+            service.close()
+
+
 def test_continue_until_deadline_does_not_claim_or_request_stop_on_client_loss() -> None:
     runtime = _runtime()
     started = threading.Event()
@@ -423,14 +477,18 @@ def test_late_renewal_cannot_revive_action_between_watchdog_ticks(monkeypatch, c
         service.close()
 
 
-def test_renewal_that_discovers_session_expiry_applies_orphan_policy(monkeypatch) -> None:
+@pytest.mark.parametrize("operation", ["renew", "request", "permit", "recreate"])
+def test_renewal_that_discovers_session_expiry_applies_orphan_policy(
+    monkeypatch, tmp_path, operation
+) -> None:
     runtime = _runtime()
     started = threading.Event()
     release = threading.Event()
     runtime.action_gateway.register_executor(
         "fixture.long-action", ExecutionMode.SHADOW, _blocking_executor(started, release)
     )
-    service = DaemonControlPlane(runtime=runtime)
+    ledger = DaemonLedger(tmp_path / "ledger", key_path=tmp_path / "ledger-key")
+    service = DaemonControlPlane(runtime=runtime, ledger=ledger)
     daemon_peer = PeerCredentials(pid=11, uid=os.geteuid(), gid=os.getegid())
     owner = PeerCredentials(pid=12, uid=os.geteuid() + 1, gid=os.getegid() + 1)
     action = _action("action-expired-session-renewal", ttl_ms=10_000)
@@ -464,7 +522,29 @@ def test_renewal_that_discovers_session_expiry_applies_orphan_policy(monkeypatch
         session.expires_monotonic = time.monotonic() - 1
 
         with pytest.raises(ControlPlaneError) as expired:
-            service.renew_action_lease(action.action_id, action.session_id, daemon_peer)
+            if operation == "renew":
+                service.renew_action_lease(action.action_id, action.session_id, daemon_peer)
+            elif operation == "request":
+                service.request_action(_action("second"), owner)
+            elif operation == "recreate":
+                service.create_session(
+                    session_id=action.session_id,
+                    actor_id=action.actor_id,
+                    agent_framework=action.agent_framework,
+                    body_scope=[action.body_id],
+                    capability_scope=[action.capability_id],
+                    ttl_ms=session.ttl_ms,
+                    peer=owner,
+                )
+            else:
+                service.issue_execution_permit(
+                    action,
+                    principal_id="fixture",
+                    target_peer_uid=owner.uid,
+                    expires_in_sec=60,
+                    reason="test session loss",
+                    peer=daemon_peer,
+                )
         assert expired.value.code == "SESSION_EXPIRED"
         assert runtime.emergency_stop_latched is True
         assert service.get_session(action.session_id, owner)["session"]["state"] == "LOST"
@@ -479,9 +559,11 @@ def test_renewal_that_discovers_session_expiry_applies_orphan_policy(monkeypatch
         status = _wait_state(service, action.action_id, owner, "FINISHED")
         assert status["final_state"] == "ORPHANED"
         assert status["error_code"] == "AGENT_SESSION_LOST"
+        assert len(ledger.events(entity_kind="SESSION", event_type="SESSION_LOST")) == 1
     finally:
         release.set()
         service.close()
+        ledger.close()
 
 
 def test_daemon_generation_starts_disarmed_and_requires_service_uid_to_arm() -> None:

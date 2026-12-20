@@ -49,6 +49,37 @@ def _action(
     )
 
 
+def test_revocation_invalidates_entire_generation_before_audit_io(tmp_path, monkeypatch):
+    peer = PeerCredentials(pid=1, uid=1000, gid=1000)
+    with DaemonLedger(tmp_path / "ledger", key_path=tmp_path / "key") as ledger:
+        permits = PermitAuthority(ledger=ledger)
+        actions = [_action(action_id=f"act-{i}", approval_id=f"permit-{i}") for i in range(3)]
+        for action in actions:
+            permits.register(
+                ExecutionPermit(
+                    permit_id=action.authorization.approval_id,
+                    principal_id=action.authorization.principal_id,
+                    peer_uid=peer.uid,
+                    body_id=action.body_id,
+                    body_snapshot_hash=action.body_snapshot_hash,
+                    capabilities=(action.capability_id,),
+                    action_intent_hash=action_intent_hash(action),
+                    expires_at=datetime.now(UTC) + timedelta(minutes=1),
+                )
+            )
+        assert all(permits.authorize(a, peer).allowed for a in actions[:2])
+        assert all(permits.consumed_action_is_current(a) for a in actions[:2])
+
+        def audit_failure(*args, **kwargs):
+            raise OSError("test write failure")
+
+        monkeypatch.setattr(ledger, "append", audit_failure)
+        with pytest.raises(OSError, match="test write failure"):
+            permits.revoke_all(reason="fixture generation changed")
+        assert not any(permits.consumed_action_is_current(a) for a in actions)
+        assert permits.authorize(actions[2], peer).code == "PERMIT_REVOKED"
+
+
 def test_forged_caller_approval_is_rejected_without_server_permit() -> None:
     authority = PermitAuthority()
 
@@ -162,7 +193,8 @@ def test_concurrent_single_use_permit_has_one_durable_winner(tmp_path: Path) -> 
     assert restored.status()["consumed_actions"] == 1
 
 
-def test_restore_rejects_authenticated_permit_overconsumption(tmp_path: Path) -> None:
+@pytest.mark.parametrize("revoke", [False, True])
+def test_restore_rejects_authenticated_permit_overconsumption(tmp_path: Path, revoke) -> None:
     database = tmp_path / "state" / "ledger.sqlite3"
     key = tmp_path / "state" / "ledger.key"
     action = _action(action_id="action-legitimate")
@@ -176,12 +208,14 @@ def test_restore_rejects_authenticated_permit_overconsumption(tmp_path: Path) ->
         capabilities=("rh56.finger.move",),
         action_intent_hash=action_intent_hash(action),
         expires_at=datetime.now(UTC) + timedelta(minutes=1),
-        max_uses=1,
+        max_uses=2 if revoke else 1,
     )
     with DaemonLedger(database, key_path=key) as ledger:
         authority = PermitAuthority(ledger=ledger)
         authority.register(permit)
         assert authority.authorize(action, peer).allowed is True
+        if revoke:
+            authority.revoke_all(reason="fixture")
         ledger.append(
             "PERMIT_CONSUMED",
             entity_kind="PERMIT",
@@ -196,7 +230,7 @@ def test_restore_rejects_authenticated_permit_overconsumption(tmp_path: Path) ->
 
     with (
         DaemonLedger(database, key_path=key) as ledger,
-        pytest.raises(LedgerIntegrityError, match="max_uses"),
+        pytest.raises(LedgerIntegrityError, match="consumption is invalid" if revoke else "max_uses"),
     ):
         PermitAuthority(ledger=ledger)
 

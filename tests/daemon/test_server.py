@@ -1804,7 +1804,13 @@ def test_owner_cancel_reports_request_before_active_action_is_terminal(tmp_path:
     assert restored.to_dict()["final_state"] == "CANCELLED"
 
 
-def test_owner_cancel_during_real_preflight_never_dispatches(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    "change",
+    ["cancel", "revoke", "expire_session", "expire_start_window", "revoke_io", "expire_lease"],
+)
+def test_owner_cancel_during_real_preflight_never_dispatches(
+    tmp_path: Path, monkeypatch, change
+) -> None:
     entered = threading.Event()
     release = threading.Event()
     dispatches = []
@@ -1848,24 +1854,160 @@ def test_owner_cancel_during_real_preflight_never_dispatches(tmp_path: Path) -> 
         service.start()
         try:
             service.arm_runtime("test preflight", owner)
+            service._watchdog.stop()
             service.request_action(action, owner)
             assert entered.wait(2)
             with pytest.raises(ControlPlaneError) as denied:
                 service.cancel_action(action.action_id, outsider)
             assert denied.value.code == "ACTION_OWNERSHIP_MISMATCH"
-            pending = service.cancel_action(action.action_id, owner)
-            assert pending.get("cancel_requested") is True
-            assert pending["physical_stop_observed"] is False
-            assert service.cancel_action(action.action_id, owner) == pending
+            if change == "cancel":
+                pending = service.cancel_action(action.action_id, owner)
+                assert pending.get("cancel_requested") is True
+                assert pending["physical_stop_observed"] is False
+                assert service.cancel_action(action.action_id, owner) == pending
+            elif change == "expire_session":
+                session = service.sessions.get_session(action.session_id, owner)
+                session.expires_monotonic = time.monotonic() - 1
+            elif change == "expire_start_window":
+
+                class Later(datetime):
+                    @classmethod
+                    def now(cls, tz=None):
+                        return datetime.now(tz) + timedelta(minutes=2)
+
+                monkeypatch.setattr("rosclaw.daemon.permits.datetime", Later)
+                assert permits.authorize(action, owner).code == "PERMIT_EXPIRED"
+            elif change == "expire_lease":
+                service._jobs[action.action_id].lease_expires_monotonic = time.monotonic() - 1
+            elif change == "revoke_io":
+
+                def fail_revoke(event, **kwargs):
+                    if event == "PERMIT_REVOKED":
+                        raise OSError("test unavailable ledger")
+                    return append(event, **kwargs)
+
+                append = ledger.append
+                monkeypatch.setattr(ledger, "append", fail_revoke)
+                with pytest.raises(OSError):
+                    permits.revoke_all(reason="test")
+            else:
+                assert permits.revoke_all(reason="test") == 1
             release.set()
             receipt = service._jobs[action.action_id].future.result(timeout=3)
-            assert receipt["final_state"] == "CANCELLED"
-            assert receipt["errors"][0]["code"] == "ACTION_CANCELLED_BEFORE_DISPATCH"
-            assert receipt["dispatch_result"] == {}
-            assert dispatches == []
-            assert service.request_action(action, owner)["receipt"] == receipt
+            if change == "expire_start_window":
+                assert dispatches == [action.action_id]
+                assert receipt["final_state"] == "COMPLETED"
+            else:
+                assert dispatches == []
+                state, code = {
+                    "cancel": ("CANCELLED", "ACTION_CANCELLED_BEFORE_DISPATCH"),
+                    "expire_session": ("ORPHANED", "AGENT_SESSION_LOST"),
+                    "expire_lease": ("TIMED_OUT", "ACTION_LEASE_EXPIRED"),
+                    "revoke": ("BLOCKED", "PERMIT_REVOKED"),
+                    "revoke_io": ("BLOCKED", "PERMIT_REVOKED"),
+                }[change]
+                assert receipt["final_state"] == state
+                assert receipt["errors"][0]["code"] == code
+                assert receipt["dispatch_result"] == {}
+            if change != "expire_session":
+                assert service.request_action(action, owner)["receipt"] == receipt
             assert service._load_persisted_job(action.action_id).receipt == receipt
             assert service.get_runtime_status(owner)["emergency_stop_latched"] is False
+        finally:
+            release.set()
+            service.close()
+
+
+@pytest.mark.parametrize(
+    ("change", "expected"),
+    [
+        ("revocation", "PERMIT_REVOKED"),
+        ("epoch", "PERMIT_REVOKED"),
+        ("session", "AGENT_SESSION_LOST"),
+        ("lease", "ACTION_LEASE_EXPIRED"),
+        ("disarm", "EMERGENCY_STOP_LATCHED"),
+        ("stop", "EMERGENCY_STOP_LATCHED"),
+    ],
+)
+def test_late_success_between_ticks_cannot_override_interruption(tmp_path, change, expected):
+    """The executor can return after withdrawal and before the next watchdog tick."""
+    owner = PeerCredentials(pid=101, uid=os.geteuid(), gid=os.getegid())
+    action = _real_action(action_id="late-success", approval_id="permit-inflight")
+    runtime = _runtime()
+    dispatched = []
+    ticks = []
+    stopped = []
+    entered = threading.Event()
+    release = threading.Event()
+
+    def execute(envelope):
+        dispatched.append(envelope.action_id)
+        entered.set()
+        assert release.wait(5)
+        return ActionExecutionResult(
+            final_state=ActionState.COMPLETED,
+            evidence_level=EvidenceLevel.TASK_VERIFIED,
+            dispatch_result={"accepted": True},
+        )
+
+    class Driver:
+        def report_action_supervision(self, action_id, checked_at):
+            ticks.append(action_id)
+
+        def emergency_stop(self):
+            stopped.append(True)
+            return {"acknowledged": True, "physical_stop_observed": False}
+
+    runtime.action_gateway.register_executor(action.capability_id, ExecutionMode.REAL, execute)
+    runtime.register_driver(action.capability_id, Driver())
+    with DaemonLedger(tmp_path / "ledger", key_path=tmp_path / "key") as ledger:
+        service = DaemonControlPlane(runtime=runtime, ledger=ledger)
+        service.permits.register(
+            ExecutionPermit(
+                permit_id=action.authorization.approval_id,
+                principal_id="operator-1",
+                peer_uid=owner.uid,
+                body_id=action.body_id,
+                body_snapshot_hash=action.body_snapshot_hash,
+                capabilities=(action.capability_id,),
+                action_intent_hash=action_intent_hash(action),
+                expires_at=datetime.now(UTC) + timedelta(minutes=1),
+            )
+        )
+        service.start()
+        try:
+            service._watchdog.stop()
+            service.arm_runtime("synthetic late success", owner)
+            service.request_action(action, owner)
+            assert entered.wait(2)
+            service._report_worker_supervision()
+            assert ticks == [action.action_id]
+            if change == "revocation":
+                service.permits.revoke_all(reason="fixture revocation")
+            elif change == "epoch":
+                service._on_worker_generation_change("fixture", "old", "new")
+            elif change == "session":
+                session = service.sessions.get_session(action.session_id, owner)
+                session.expires_monotonic = time.monotonic() - 1
+            elif change == "lease":
+                service._jobs[action.action_id].lease_expires_monotonic = time.monotonic() - 1
+            elif change == "disarm":
+                service.disarm_runtime("test disarm", owner)
+            else:
+                service.emergency_stop("test stop", source="test", timeout_sec=1, peer=owner)
+            service._report_worker_supervision()
+            assert ticks == [action.action_id]
+            release.set()
+            service._jobs[action.action_id].future.result(timeout=2)
+            status = service.get_action_status(action.action_id, owner)
+            assert status["final_state"] in {"FAILED", "ORPHANED", "TIMED_OUT"}
+            assert status["receipt"]["errors"][-1]["code"] == expected
+            assert status["receipt"]["usable_for_real_execution"] is False
+            assert status["receipt"]["dispatch_result"]["accepted"] is True
+            assert status["receipt"]["safety_stop"].get("physical_stop_observed") is not True
+            assert service._load_persisted_job(action.action_id).receipt == status["receipt"]
+            assert dispatched == [action.action_id]
+            assert stopped == [True]
         finally:
             release.set()
             service.close()
@@ -2074,8 +2216,10 @@ def test_daemon_refuses_to_replace_non_socket_paths(tmp_path: Path, kind: str) -
     assert socket_path.exists()
 
 
+@pytest.mark.parametrize("trigger", ["operator", "disarm", "generation"])
 def test_stop_reaches_driver_while_daemon_state_lock_and_event_listener_are_blocked(
     daemon_client: tuple[DaemonClient, Runtime, PermitAuthority, RosclawDaemon],
+    trigger,
 ) -> None:
     from concurrent.futures import ThreadPoolExecutor
 
@@ -2095,11 +2239,24 @@ def test_stop_reaches_driver_while_daemon_state_lock_and_event_listener_are_bloc
     runtime.event_bus.subscribe("robot.emergency_stop", slow_listener)
     with ThreadPoolExecutor(max_workers=1) as pool:
         with daemon.service._lock:
-            response = pool.submit(client.emergency_stop, "operator halt")
+            if trigger == "generation":
+                response = pool.submit(
+                    daemon.service._on_worker_generation_change, "adapter", "old", "new"
+                )
+            elif trigger == "disarm":
+                response = pool.submit(client.disarm_runtime, "operator halt")
+            else:
+                response = pool.submit(client.emergency_stop, "operator halt")
             try:
                 assert stop_delivered.wait(0.6)
             finally:
                 release_listener.set()
         receipt = response.result(timeout=2)
+    assert runtime.emergency_stop_latched
+    if trigger == "generation":
+        assert receipt is None
+        return
+    if trigger == "disarm":
+        receipt = receipt["stop_receipt"]
     assert receipt["driver_acknowledged"] is True
     assert receipt["physical_stop_observed"] is False

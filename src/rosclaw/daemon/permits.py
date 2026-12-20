@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import hmac
 import threading
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
+from weakref import WeakValueDictionary
 
 from rosclaw.daemon.protocol import PeerCredentials
 from rosclaw.kernel import ActionEnvelope, AuthorizationContext
@@ -148,6 +149,8 @@ class PermitDecision:
     code: str
     message: str
     authorization: AuthorizationContext
+    # Private to the live daemon. Never serialized or recreated on restart.
+    revoked: threading.Event | None = field(default=None, repr=False, compare=False)
 
 
 class PermitAuthority:
@@ -158,6 +161,7 @@ class PermitAuthority:
         self._uses: dict[str, int] = {}
         self._consumed_actions: dict[str, str] = {}
         self._revoked: dict[str, str] = {}
+        self._live: WeakValueDictionary[str, threading.Event] = WeakValueDictionary()
         self._lock = threading.RLock()
         self.ledger = ledger
         if ledger is not None:
@@ -365,31 +369,32 @@ class PermitAuthority:
                 and permit_id not in self._revoked
                 and self._uses.get(permit_id, 0) < permit.max_uses
             ]
-            for permit_id in targets:
-                self._revoke_locked(permit_id, reason)
-            return len(targets)
+            return self._revoke_locked(targets, reason)
 
     def revoke_all(self, *, reason: str) -> int:
         """Revoke all permits from the current trust generation."""
 
         with self._lock:
             targets = [permit_id for permit_id in self._permits if permit_id not in self._revoked]
-            for permit_id in targets:
-                self._revoke_locked(permit_id, reason)
-            return len(targets)
+            return self._revoke_locked(targets, reason)
 
-    def _revoke_locked(self, permit_id: str, reason: str) -> None:
-        self._revoked[permit_id] = reason
+    def _revoke_locked(self, targets: list[str], reason: str) -> int:
+        # Fence every affected executor before the first fallible ledger write.
+        for permit_id in targets:
+            self._revoked[permit_id] = reason
+            if (signal := self._live.pop(permit_id, None)) is not None:
+                signal.set()
         if self.ledger is not None:
-            self.ledger.append(
-                "PERMIT_REVOKED",
-                entity_kind="PERMIT",
-                entity_id=permit_id,
-                payload={"permit_id": permit_id, "reason": reason},
-            )
+            for permit_id in targets:
+                self.ledger.append(
+                    "PERMIT_REVOKED",
+                    entity_kind="PERMIT",
+                    entity_id=permit_id,
+                    payload={"permit_id": permit_id, "reason": reason},
+                )
+        return len(targets)
 
-    @staticmethod
-    def _allow(permit: ExecutionPermit) -> PermitDecision:
+    def _allow(self, permit: ExecutionPermit) -> PermitDecision:
         return PermitDecision(
             True,
             "AUTHORIZED",
@@ -404,6 +409,7 @@ class PermitAuthority:
                 scopes=list(permit.capabilities),
                 provenance=dict(permit.authorization_provenance or {}),
             ),
+            revoked=self._live.setdefault(permit.permit_id, threading.Event()),
         )
 
     def _restore_from_ledger(self) -> None:
@@ -440,7 +446,11 @@ class PermitAuthority:
                     )
                 except ValueError as exc:
                     raise LedgerIntegrityError("persisted permit consumption is invalid") from exc
-                if permit_id != event.entity_id or permit_id not in self._permits:
+                if (
+                    permit_id != event.entity_id
+                    or permit_id not in self._permits
+                    or permit_id in self._revoked
+                ):
                     raise LedgerIntegrityError("persisted permit consumption is invalid")
                 existing_permit = self._consumed_actions.get(action_id)
                 if existing_permit is not None:

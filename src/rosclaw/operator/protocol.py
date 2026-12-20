@@ -74,6 +74,8 @@ class OperatorProposal:
     client_reference: dict[str, str] = field(default_factory=dict)
     # daemon 签名的 DecisionReceiptV1（决定后填充，公开可读）。
     decision_receipt: dict[str, Any] | None = None
+    # Ephemeral cleanup authority. Excluded from public views, proofs and recovery.
+    owned_session_creation_id: str | None = field(default=None, repr=False)
 
     @property
     def terminal(self) -> bool:

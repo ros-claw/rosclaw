@@ -128,6 +128,7 @@ class SessionManager:
                     existing.ttl_ms,
                 )
                 if existing.state is SessionState.ACTIVE and actual == expected:
+                    self._require_active(existing)
                     return existing
                 raise SessionError(
                     "SESSION_ID_CONFLICT",
@@ -170,12 +171,7 @@ class SessionManager:
             if session is None:
                 raise SessionError("SESSION_NOT_FOUND", "Agent Session does not exist")
             self._require_owner(session, peer)
-            if session.state is not SessionState.ACTIVE:
-                raise SessionError("SESSION_NOT_ACTIVE", "Agent Session is not active")
-            if time.monotonic() >= session.expires_monotonic:
-                session.state = SessionState.LOST
-                session.loss_reason = "heartbeat_timeout"
-                raise SessionError("SESSION_EXPIRED", "Agent Session heartbeat expired")
+            self._require_active(session)
             if session.actor_id != action.actor_id:
                 raise SessionError("SESSION_ACTOR_MISMATCH", "Action actor does not own Session")
             if action.body_id not in session.body_scope:
@@ -187,16 +183,20 @@ class SessionManager:
                 )
             return session
 
+    @staticmethod
+    def _require_active(session: AgentSession) -> None:
+        if session.state is not SessionState.ACTIVE:
+            raise SessionError("SESSION_NOT_ACTIVE", "Agent Session is not active")
+        if time.monotonic() >= session.expires_monotonic:
+            session.state = SessionState.LOST
+            session.loss_reason = "heartbeat_timeout"
+            raise SessionError("SESSION_EXPIRED", "Agent Session heartbeat expired")
+
     def heartbeat(self, session_id: str, peer: PeerCredentials) -> AgentSession:
         with self._lock:
             session = self._get(session_id)
             self._require_owner(session, peer)
-            if session.state is not SessionState.ACTIVE:
-                raise SessionError("SESSION_NOT_ACTIVE", "Agent Session is not active")
-            if time.monotonic() >= session.expires_monotonic:
-                session.state = SessionState.LOST
-                session.loss_reason = "heartbeat_timeout"
-                raise SessionError("SESSION_EXPIRED", "Agent Session heartbeat expired")
+            self._require_active(session)
             now = datetime.now(UTC)
             session.last_heartbeat = now
             session.expires_at = now + timedelta(milliseconds=session.ttl_ms)

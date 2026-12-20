@@ -352,6 +352,49 @@ def test_agent_can_cancel_only_its_own_pending_proposal(tmp_path: Path) -> None:
     ]
 
 
+@pytest.mark.parametrize("borrowed", [True, False])
+def test_cancel_proposal_releases_only_the_session_created_for_it(tmp_path, borrowed):
+    owner = PeerCredentials(pid=111, uid=os.geteuid(), gid=os.getegid())
+    action = _action("proposal-in-shared-session")
+    with DaemonLedger(tmp_path / "ledger", key_path=tmp_path / "key") as ledger:
+        service = DaemonControlPlane(runtime=_runtime(), ledger=ledger)
+        service.start()
+        try:
+            if borrowed:
+                service.create_session(
+                    session_id=action.session_id,
+                    actor_id=action.actor_id,
+                    agent_framework=action.agent_framework,
+                    body_scope=[action.body_id],
+                    capability_scope=[action.capability_id],
+                    ttl_ms=70_000,
+                    peer=owner,
+                    creation_id="owner-attempt",
+                )
+            result = service.create_operator_proposal(
+                action,
+                display={"title": "Shared session"},
+                ttl_sec=60,
+                peer=owner,
+                session_creation_id="proposal-attempt",
+            )
+            request_id = result["proposal"]["request_id"]
+            assert result["session_created_by_request"] is not borrowed
+            assert "proposal-attempt" not in str(result["proposal"])
+            for _ in range(2):
+                assert (
+                    service.cancel_operator_proposal(request_id, owner)["proposal"]["state"]
+                    == "CANCELLED"
+                )
+                session = service.get_session(action.session_id, owner)["session"]
+                assert session["state"] == ("ACTIVE" if borrowed else "CLOSED")
+            assert len(ledger.events(entity_kind="SESSION", event_type="SESSION_CLOSED")) == int(
+                not borrowed
+            )
+        finally:
+            service.close()
+
+
 def test_daemon_restart_durably_invalidates_pending_proposal(tmp_path: Path) -> None:
     database = tmp_path / "state" / "ledger.sqlite3"
     key = tmp_path / "state" / "ledger.key"
