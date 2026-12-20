@@ -1,0 +1,29 @@
+apiVersion: rosclaw.io/v1
+kind: App
+metadata:
+  name: limo-tone-preview
+  version: 1.0.0
+  title: Preview a Limo tone
+  summary: Check the fixed speaker contract without playing sound.
+requires:
+  capabilities: [limo.play_tone]
+  modes: [SHADOW]
+workflow:
+  - call: limo.play_tone
+    save_as: preview
+    timeout_sec: 10
+    input:
+      schema_version: limo.tone.v1
+      frequency_hz: 660
+      duration_sec: 0.6
+      volume_percent: 18
+      expected_effect:
+        kind: speaker_tone
+        playback_required: true
+        mixer_restore_required: true
+        microphone_loopback_required: true
+verification:
+  require:
+    - preview.evidence_domain == SHADOW
+    - preview.dispatch_result.hardware_dispatched == false
+    - preview.verification_result.success == true

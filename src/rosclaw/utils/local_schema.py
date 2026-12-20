@@ -179,9 +179,12 @@ def input_validator(schema: object) -> Any:
     return local_validator(raw, closed=True)
 
 
-def valid_arguments(validator: Any, arguments: dict[str, Any]) -> bool:
+def argument_value(arguments: dict[str, Any]) -> object:
     raw = json.dumps(arguments, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode()
     if len(raw) > MAX_JSON_BYTES:
-        return False
-    value = parse_bounded(raw, maximum_nodes=8192, error="INVALID_ARGUMENTS")
-    return validator.is_valid(value)
+        raise ValueError("INVALID_ARGUMENTS")
+    return parse_bounded(raw, maximum_nodes=8192, error="INVALID_ARGUMENTS")
+
+
+def valid_arguments(validator: Any, arguments: dict[str, Any]) -> bool:
+    return bool(validator.is_valid(argument_value(arguments)))

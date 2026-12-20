@@ -211,6 +211,7 @@ def _cmd_validate(args: argparse.Namespace) -> int:
         "manifest_digest": digest,
         "capabilities": manifest.requires.capabilities,
         "steps": len(manifest.workflow),
+        "modes": manifest.requires.modes or [mode.value for mode in ExecutionMode],
     }
     return _print(args, payload)
 

@@ -11,6 +11,7 @@ from packaging.version import InvalidVersion, Version
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from rosclaw.app.expressions import parse_rule, resolve
+from rosclaw.kernel import ExecutionMode
 from rosclaw.utils.files import check_json_fields, read_regular_file
 from rosclaw.utils.yaml import load_unique_yaml
 
@@ -65,6 +66,16 @@ class AppMetadata(_StrictModel):
 
 class AppRequirements(_StrictModel):
     capabilities: list[str] = Field(min_length=1)
+    modes: list[str] | None = Field(default=None, min_length=1)
+
+    @field_validator("modes")
+    @classmethod
+    def _limited_modes(cls, modes: list[str] | None) -> list[str] | None:
+        if modes is not None and (
+            len(set(modes)) != len(modes) or not set(modes).issubset(ExecutionMode)
+        ):
+            raise ValueError("Expected unique App execution modes")
+        return modes
 
     @field_validator("capabilities")
     @classmethod

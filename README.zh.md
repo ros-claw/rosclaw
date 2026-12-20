@@ -295,19 +295,21 @@ Receipt，并经过独立物理观察。
 
 ## Capability App
 
-App 是仅依赖 Capability 的轻量任务 Manifest，不得包含设备路径、寄存器、
-ROS 命令 Topic 或 Adapter API；每一步都必须经 `rosclawd` 提交：
+App 用一组具名能力描述任务。已配置 Limo Pack 的 daemon 可以直接运行下面的预览。
+把 `limo` 换成实际的本体实例 ID。这个内置 App 只允许 SHADOW 模式。
 
 ```bash
-rosclaw app install ros-claw/realsense-inspect
-rosclaw app validate realsense-inspect --json
-rosclaw app run realsense-inspect --body lab-d405 --mode SHADOW --json
+rosclaw app install ros-claw/limo-tone-preview
+rosclaw app validate limo-tone-preview --json
+rosclaw app run limo-tone-preview --body limo --mode SHADOW --json
 ```
 
-内置 `realsense-inspect` 与 `rh56-rps` Manifest 已通过组件测试，但这不表示
-相机真机采集或 RH56 Agent 路径已验证：RealSense H3 仍需独立真机证据，
-RH56 的生产 Robot Integration/Worker 迁移仍待完成。详见
-[docs/APPS.md](docs/APPS.md)。
+运行时自动获取当前本体快照，按 Pack 检查工作流，每一步核验回执后才继续。
+预期结果包括一个动作 ID、`SHADOW` 证据、三项检查通过和
+`hardware_dispatched: false`。这个预览只校验扬声器指令参数，不播放声音。
+
+编写 App、恢复查询以及 RealSense 和 RH56 的支持范围见
+[Capability Apps](docs/APPS.md)。
 
 ---
 

@@ -3,15 +3,17 @@
 from __future__ import annotations
 
 import contextlib
+import re
 import uuid
 from copy import deepcopy
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any, Protocol
 
-from rosclaw.app.expressions import resolve, verify_rule
+from rosclaw.app.expressions import resolve, validate_template, verify_rule
 from rosclaw.app.schema import AppManifest, WorkflowStep
 from rosclaw.daemon.client import DaemonClientError, check_action_ticket
+from rosclaw.interaction.inventory import ActionInventory
 from rosclaw.interaction.results import public_action_result
 from rosclaw.kernel import (
     ActionEnvelope,
@@ -20,6 +22,7 @@ from rosclaw.kernel import (
     ExecutionMode,
     VerificationPolicy,
 )
+from rosclaw.kernel.contracts import PackContractError, pack_input_contract
 from rosclaw.kernel.receipt import validate_terminal_receipt
 from rosclaw.utils.files import check_json_fields
 
@@ -85,14 +88,16 @@ class AppRunner:
         manifest: AppManifest,
         *,
         body_id: str,
-        body_snapshot_hash: str,
+        body_snapshot_hash: str = "",
         execution_mode: ExecutionMode,
         principal_id: str = "",
         permits: dict[str, str] | None = None,
         inputs: dict[str, Any] | None = None,
     ) -> AppRunResult:
         mode = ExecutionMode(execution_mode)
-        if mode in {ExecutionMode.SHADOW, ExecutionMode.REAL} and not body_snapshot_hash:
+        inventory = getattr(self.client, "get_capability_inventory", None)
+        physical = mode in {ExecutionMode.SHADOW, ExecutionMode.REAL}
+        if physical and not body_snapshot_hash and not callable(inventory):
             raise ValueError("Shadow and REAL App runs require body_snapshot_hash")
         session_id = f"app_{manifest.metadata.name}_{uuid.uuid4().hex[:16]}"
         result = AppRunResult(
@@ -116,7 +121,36 @@ class AppRunner:
                 "message": "Check App workflow and input references",
             }
             return result
+        if manifest.requires.modes and mode.value not in manifest.requires.modes:
+            result.status = "failed"
+            result.error = {
+                "code": "APP_MODE_FORBIDDEN",
+                "message": "Select a mode allowed by this App",
+            }
+            return result
         context: dict[str, Any] = {"input": parameters}
+        binding = None
+        levels: dict[str, EvidenceLevel] = {}
+        if physical and callable(inventory):
+            try:
+                binding = ActionInventory.select(
+                    inventory(),
+                    body_id,
+                    body_snapshot_hash,
+                    require_configured=mode is ExecutionMode.REAL,
+                )
+                if binding is not None:
+                    levels = _preflight(manifest, context, binding, mode)
+                    body_snapshot_hash = binding.body["body_snapshot_hash"]
+            except PackContractError as exc:
+                return _pack_failure(result, exc)
+            except (DaemonClientError, OSError, ValueError, TypeError, KeyError):
+                result.status = "failed"
+                result.error = {
+                    "code": "APP_INVENTORY_UNAVAILABLE",
+                    "message": "Check rosclawd and the configured Body",
+                }
+                return result
         permits = permits or {}
         max_timeout = max(step.timeout_sec for step in manifest.workflow)
         try:
@@ -159,14 +193,17 @@ class AppRunner:
                         min(3_000, int(step.timeout_sec * 1000 / 3)),
                     ),
                     verification_policy=VerificationPolicy(
-                        required_evidence=(
+                        required_evidence=levels.get(
+                            step.call,
                             EvidenceLevel.PHYSICALLY_OBSERVED
                             if mode is ExecutionMode.REAL
-                            else EvidenceLevel.REQUESTED
+                            else EvidenceLevel.REQUESTED,
                         ),
                         timeout_sec=step.timeout_sec,
                     ),
                 )
+                if binding is not None:
+                    action = binding.bind(action)
                 result.action_ids.append(action.action_id)
                 try:
                     status = self.client.request_action(action.detached())
@@ -216,6 +253,8 @@ class AppRunner:
                         return result
             result.status = "success"
             return result
+        except PackContractError as exc:
+            return _pack_failure(result, exc)
         except Exception as exc:  # noqa: BLE001 - daemon failures become App result
             result.status = "failed"
             result.error = {
@@ -226,6 +265,45 @@ class AppRunner:
         finally:
             with contextlib.suppress(Exception):
                 self.client.close_session(session_id, reason="app_run_finished")
+
+
+def _preflight(
+    manifest: AppManifest, context: dict[str, Any], binding: ActionInventory, mode: ExecutionMode
+) -> dict[str, EvidenceLevel]:
+    levels = {}
+    known = {"input"}
+    for step in manifest.workflow:
+        descriptor = binding.capabilities.get(step.call, {})
+        level, validator = pack_input_contract(descriptor, mode.value)
+        binding.check_executor(step.call, mode.value)
+        if mode is ExecutionMode.REAL and not level.meets(EvidenceLevel.PHYSICALLY_OBSERVED):
+            raise PackContractError(
+                "ROBOT_PACK_EVIDENCE_MISMATCH", "Physical verification required"
+            )
+        levels[step.call] = level
+        try:
+            validate_template(validator, resolve(step.input, context, available=known), step.input)
+        except (ValueError, TypeError, RecursionError, ArithmeticError) as exc:
+            raise PackContractError(
+                "ROBOT_PACK_ARGUMENTS_INVALID", "Invalid App arguments"
+            ) from exc
+        if step.save_as:
+            known.add(step.save_as)
+    return levels
+
+
+def _pack_failure(result: AppRunResult, exc: PackContractError) -> AppRunResult:
+    code = (
+        exc.code
+        if re.fullmatch(r"[A-Z][A-Z0-9_]{1,79}", exc.code)
+        else "ROBOT_PACK_CONTRACT_INVALID"
+    )
+    result.status = "failed"
+    result.error = {
+        "code": code,
+        "message": "Check the configured Body, supported modes, executor and capability input schema",
+    }
+    return result
 
 
 def _completed(mode: ExecutionMode, receipt: dict[str, Any]) -> bool:

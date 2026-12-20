@@ -689,47 +689,65 @@ class EmergencyStopReceipt:
         }
 
 
+class PackContractError(ValueError):
+    def __init__(self, code: str, message: str):
+        self.code = code
+        super().__init__(message)
+
+
+def pack_input_contract(descriptor: Any, mode: str) -> tuple[EvidenceLevel, Any]:
+    """Resolve a signed contract before inputs from earlier steps are known."""
+    invalid = ("ROBOT_PACK_CONTRACT_INVALID", "Pack has no usable local capability contract")
+    if not isinstance(descriptor, dict):
+        raise PackContractError(*invalid)
+    exclusions = descriptor.get("unavailable_modes", {})
+    if not isinstance(exclusions, dict):
+        raise PackContractError(*invalid)
+    reason = exclusions.get(mode)
+    if reason is not None:
+        if not isinstance(reason, dict) or not all(
+            isinstance(reason.get(k), str) and reason[k] for k in ("code", "message")
+        ):
+            raise PackContractError(*invalid)
+        raise PackContractError(reason["code"], reason["message"])
+    modes = descriptor.get("supported_modes", [])
+    if not isinstance(modes, list) or mode not in modes:
+        raise PackContractError(
+            "ROBOT_PACK_CAPABILITY_MISMATCH", "Pack does not support this capability and mode"
+        )
+
+    from rosclaw.utils.local_schema import input_validator
+
+    try:
+        value = descriptor.get("required_evidence")
+        if not isinstance(value, str):
+            raise PackContractError(*invalid)
+        level = EvidenceLevel(value)
+        validator = input_validator(descriptor.get("input_schema"))
+    except (TypeError, ValueError, RecursionError, ArithmeticError) as exc:
+        raise PackContractError(*invalid) from exc
+    if level is EvidenceLevel.SYNTHETIC:
+        raise PackContractError(*invalid)
+    return level, validator
+
+
 def pack_action_blocker(
     action: ActionEnvelope,
     body: dict[str, Any],
     capabilities: dict[str, Any],
 ) -> tuple[str, str] | None:
     """Use the same static Pack exclusions before display and daemon admission."""
+    from rosclaw.utils.local_schema import valid_arguments
+
     if action.body_id != body.get("instance_id"):
         return "ROBOT_PACK_BODY_MISMATCH", "Action Body does not match the configured instance"
     if action.body_snapshot_hash != body.get("body_snapshot_hash"):
         return "ROBOT_PACK_BODY_SNAPSHOT_MISMATCH", "Action Body snapshot is stale"
     descriptor = capabilities.get(action.capability_id, {})
-    mode = action.execution_mode.value
-    invalid = ("ROBOT_PACK_CONTRACT_INVALID", "Pack has no usable local capability contract")
-    if not isinstance(descriptor, dict):
-        return invalid
-    exclusions = descriptor.get("unavailable_modes", {})
-    if not isinstance(exclusions, dict):
-        return invalid
-    reason = exclusions.get(mode)
-    if reason is not None:
-        if not isinstance(reason, dict) or not all(
-            isinstance(reason.get(k), str) and reason[k] for k in ("code", "message")
-        ):
-            return invalid
-        return reason["code"], reason["message"]
-    modes = descriptor.get("supported_modes", [])
-    if not isinstance(modes, list) or mode not in modes:
-        return "ROBOT_PACK_CAPABILITY_MISMATCH", "Pack does not support this capability and mode"
-
-    from rosclaw.utils.local_schema import input_validator, valid_arguments
-
     try:
-        value = descriptor.get("required_evidence")
-        if not isinstance(value, str):
-            return invalid
-        level = EvidenceLevel(value)
-        validator = input_validator(descriptor.get("input_schema"))
-    except (TypeError, ValueError, RecursionError, ArithmeticError):
-        return invalid
-    if level is EvidenceLevel.SYNTHETIC:
-        return invalid
+        level, validator = pack_input_contract(descriptor, action.execution_mode.value)
+    except PackContractError as exc:
+        return exc.code, str(exc)
     policy = action.verification_policy
     if not policy.fail_closed or policy.required_evidence is not level:
         return (

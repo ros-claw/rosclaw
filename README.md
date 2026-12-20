@@ -349,20 +349,23 @@ tiers, and the hardware acceptance procedure.
 
 ## Capability Apps
 
-Apps are small capability-only task manifests. They never name device paths,
-registers, ROS command topics, or Adapter APIs, and every step is submitted
-through `rosclawd`:
+Apps describe a sequence of named capabilities. To try a hardware-free
+preview on a daemon configured for the Limo Pack, substitute its instance
+ID for `limo`. This bundled App accepts SHADOW only.
 
 ```bash
-rosclaw app install ros-claw/realsense-inspect
-rosclaw app validate realsense-inspect --json
-rosclaw app run realsense-inspect --body lab-d405 --mode SHADOW --json
+rosclaw app install ros-claw/limo-tone-preview
+rosclaw app validate limo-tone-preview --json
+rosclaw app run limo-tone-preview --body limo --mode SHADOW --json
 ```
 
-The bundled `realsense-inspect` and `rh56-rps` manifests are component-tested.
-This does not claim a verified camera capture or RH56 Agent run: RealSense H3
-still needs independent hardware evidence, and RH56 production Robot
-Integration/Worker migration is still pending. See [docs/APPS.md](docs/APPS.md).
+The runner retrieves the current Body snapshot, checks the workflow against
+the Pack and validates each receipt before proceeding. Expect one action ID,
+`SHADOW` evidence, three passing checks and `hardware_dispatched: false`.
+The preview checks the speaker contract without playing audio.
+
+See [Capability Apps](docs/APPS.md) for authoring, recovery and the support
+limits of the RealSense and RH56 recipes.
 
 ---
 

@@ -92,3 +92,29 @@ def verify_rule(rule: str, context: dict[str, Any]) -> dict[str, Any]:
     else:
         passed = type(actual) is type(expected) and actual == expected
     return {"rule": rule, "passed": passed}
+
+
+def validate_template(validator: Any, value: dict[str, Any], template: dict[str, Any]) -> None:
+    """Check fixed constraints, deferring only comparisons that need previous receipts."""
+    from rosclaw.utils.local_schema import argument_value
+
+    def deferred(item: Any) -> bool:
+        if isinstance(item, dict):
+            return any(deferred(x) for x in item.values())
+        if isinstance(item, list):
+            return any(deferred(x) for x in item)
+        return isinstance(item, str) and any(
+            not match.group(1).startswith("input.") for match in _TEMPLATE.finditer(item)
+        )
+
+    for error in validator.iter_errors(argument_value(value)):
+        # Validation runs again, without exceptions, after all substitutions.
+        source: Any = template
+        for part in error.absolute_path:
+            if isinstance(source, str):
+                # A container supplied by an App parameter is already known.
+                break
+            source = source[part]
+        if (isinstance(source, str) or error.validator in {"const", "enum"}) and deferred(source):
+            continue
+        raise ValueError("Invalid static arguments")

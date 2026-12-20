@@ -9,9 +9,9 @@ driver, Skill replacement, permission grant, or alternate Runtime.
 Install and inspect a bundled App:
 
 ```bash
-rosclaw app install ros-claw/realsense-inspect
+rosclaw app install ros-claw/limo-tone-preview
 rosclaw app list
-rosclaw app validate realsense-inspect --json
+rosclaw app validate limo-tone-preview --json
 ```
 
 Use `ros-claw/<name>` to select a bundled App. A bare bundled name also
@@ -27,15 +27,25 @@ before switching the active index. A forced update preserves earlier
 directories. Existing single-manifest v1 records remain readable. The
 index and the workspace must be controlled by the installing user.
 
-Run it through a configured daemon Body:
+Use a running daemon configured for the Limo Pack and replace `limo`
+with its exact instance ID. This preview works with the daemon disarmed.
 
 ```bash
-rosclaw app run realsense-inspect \
-  --body lab-d405 \
-  --snapshot sha256:BODY_SNAPSHOT \
-  --mode SHADOW \
-  --json
+rosclaw app run limo-tone-preview --body limo --mode SHADOW --json
 ```
+
+Check `status`, `action_ids` and all three entries in `verification`. The
+receipt should show `evidence_domain=SHADOW` and
+`dispatch_result.hardware_dispatched=false`. No audio is played.
+
+A configured daemon supplies the current Body snapshot and executor modes.
+Use `--snapshot` to require a specific reviewed hash. A mismatch ends the
+run before session creation. Each step inherits the evidence requirement
+from the installed Pack. The runner checks all fixed inputs and registered
+modes up front and validates the complete arguments again as prior results
+arrive. A manifest can narrow its execution modes with `requires.modes`,
+for example `[SHADOW]`. These restrictions can only remove options from
+those allowed by the Pack and daemon.
 
 `REAL` additionally requires a capability-bound daemon Permit for every
 physical step, an armed current daemon generation, and a registered verified
@@ -78,8 +88,9 @@ boolean spellings `True` and `False` also work.
 
 | App | Capabilities | Current boundary |
 |---|---|---|
+| `ros-claw/limo-tone-preview` | `limo.play_tone` | SHADOW only. The daemon validates a bounded tone without launching the hardware worker. |
 | `ros-claw/public-coverage-slice` | `coverage.execute_slice` | A FIXTURE result can verify a finite observed slice. It remains synthetic and cannot establish real coverage. |
-| `ros-claw/realsense-inspect` | `camera.capture_rgbd`, `vlm.risk_assessment` | Manifest/runtime component-tested; no independently verified camera run. |
+| `ros-claw/realsense-inspect` | `camera.capture_rgbd`, `vlm.risk_assessment` | Requires both executors on one Body. A camera-only Pack cannot run the full workflow. Independent camera verification is pending. |
 | `ros-claw/rh56-rps` | `rh56.single_step` | Manifest/runtime component-tested; production RH56 daemon Worker/Robot Integration migration and Agent hardware acceptance remain pending. |
 
 The App store currently resolves bundled IDs and local paths. A remote App Hub

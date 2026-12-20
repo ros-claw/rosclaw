@@ -12,7 +12,7 @@ import re
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from math import isfinite
 from pathlib import Path
@@ -32,8 +32,9 @@ from rosclaw.daemon.client import (
     submission_outcome_unknown,
 )
 from rosclaw.firstboot.workspace import get_rosclaw_home
+from rosclaw.interaction.inventory import ActionInventory
 from rosclaw.interaction.results import public_action_result
-from rosclaw.kernel.contracts import action_intent_hash, pack_action_blocker
+from rosclaw.kernel.contracts import PackContractError, action_intent_hash
 from rosclaw.mcp.adapters.memory_client import MemoryClient
 from rosclaw.mcp.adapters.practice_client import PracticeClient
 from rosclaw.mcp.adapters.safety_client import SafetyClient, run_stop
@@ -1052,40 +1053,20 @@ class RuntimeClient:
 
     async def _bind_action_body(self, action: Any, explicit_body: str | None) -> Any:
         """Resolve only an omitted snapshot, before creating a session or asking for consent."""
-        missing = MCPError(
-            "BODY_SNAPSHOT_REQUIRED",
-            "Specify the exact configured body_id or supply the verified body snapshot hash.",
-        )
         if self._tool_profile != "harness":
             if not action.body_snapshot_hash.strip():
-                raise missing
+                raise MCPError(
+                    "BODY_SNAPSHOT_REQUIRED",
+                    "Specify the exact configured body_id or supply the verified body snapshot hash.",
+                )
             return action
-        inventory = await self.list_body_capabilities()
-        body = inventory["body"]
-        if body.get("configured") is not True:
-            if body.get("configured") is not False or not action.body_snapshot_hash.strip():
-                raise missing
-            return action
-        if not action.body_snapshot_hash:
-            snapshot = body.get("body_snapshot_hash")
-            if (
-                not explicit_body
-                or inventory.get("inventory_owner") != "rosclawd"
-                or inventory.get("schema_version") != "rosclaw.capability_inventory.v1"
-                or not inventory.get("daemon_instance_id")
-                or not isinstance(snapshot, str)
-                or not re.fullmatch(r"[0-9a-f]{64}", snapshot)
-            ):
-                raise missing
-            action = replace(action, body_snapshot_hash=snapshot)
-        capabilities = inventory["capabilities"]
-        blocker = pack_action_blocker(action, body, capabilities)
-        if blocker:
-            raise MCPError(*blocker)
-        mode = action.execution_mode.value
-        if mode not in capabilities[action.capability_id]["registered_modes"]:
-            raise MCPError(f"{mode}_EXECUTOR_UNAVAILABLE", f"No {mode} executor registered")
-        return action
+        try:
+            binding = ActionInventory.select(
+                await self.list_body_capabilities(), explicit_body, action.body_snapshot_hash
+            )
+            return binding.bind(action) if binding is not None else action
+        except PackContractError as exc:
+            raise MCPError(exc.code, str(exc)) from exc
 
     async def prepare_guarded_action(
         self, *, display: dict[str, Any], **kwargs: Any
