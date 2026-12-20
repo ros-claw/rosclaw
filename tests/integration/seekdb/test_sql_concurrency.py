@@ -1166,3 +1166,86 @@ def test_status_reports_new_script_and_doctor_applies_verified_suffix(
     with store._connection as conn, conn.cursor() as cursor:
         cursor.execute("SELECT COUNT(*) AS n FROM physical_restore_guard")
         assert cursor.fetchone()["n"] == 1
+
+
+def test_domain_snapshot_cannot_omit_an_inaccessible_table(store, tmp_path):
+    from rosclaw.storage.migrate import StoreMigrator
+
+    with store._connection as conn, conn.cursor() as cursor:
+        cursor.execute("DROP TABLE skill_metadata")
+    from pymysql.err import MySQLError
+
+    with pytest.raises((ValueError, MySQLError), match="skill_metadata|domain schema"):
+        StoreMigrator(store).dump(tmp_path / "incomplete")
+    assert not (tmp_path / "incomplete").exists()
+
+
+def test_domain_backup_keeps_nondefault_revision_and_plain_text(store, tmp_path):
+    from rosclaw.storage.migrate import StoreMigrator
+
+    with store._connection as conn, conn.cursor() as cursor:
+        cursor.execute(
+            "INSERT INTO artifacts (id, uri, artifact_type, revision, producer) "
+            "VALUES ('file', 'archive/data', 'depth', 7, 'stream')"
+        )
+        cursor.execute("INSERT INTO benchmarks (id, task_id, score) VALUES ('r', '[1, 2]', 0.343)")
+        conn.commit()
+    dump = tmp_path / "dump"
+    manifest = StoreMigrator(store).dump(dump)
+    import json
+
+    row = json.loads((dump / "benchmarks.jsonl").read_text())
+    assert row["task_id"] == "[1, 2]"
+    with store._connection as conn, conn.cursor() as cursor:
+        cursor.execute("DELETE FROM artifacts")
+        cursor.execute("DELETE FROM benchmarks")
+        conn.commit()
+    from rosclaw.storage.migrate import manifest_digest
+
+    StoreMigrator(store).restore(dump, manifest_sha256=manifest_digest(manifest))
+    restored, = store.query("artifacts")
+    assert (restored["revision"], restored["producer"]) == (7, "stream")
+    assert StoreMigrator.parity(manifest, store)["ok"]
+
+
+def test_domain_conflicting_restore_cannot_modify_any_table(store, tmp_path):
+    from rosclaw.storage.migrate import StoreMigrator, manifest_digest
+
+    store.insert("benchmarks", {"id": "run", "score": 0.1})
+    store.insert("robots", {"id": "r", "name": "r"})
+    d = tmp_path / "dump"
+    digest = manifest_digest(StoreMigrator(store).dump(d))
+    with store._connection as conn, conn.cursor() as c:
+        c.execute("DELETE FROM benchmarks")
+        c.execute("UPDATE robots SET name = 'other'")
+        conn.commit()
+    with pytest.raises(ValueError, match="different"):
+        StoreMigrator(store).restore(d, manifest_sha256=digest)
+    assert store.count("benchmarks") == 0 and store.query("robots")[0]["name"] == "other"
+
+
+def test_domain_13_requires_all_historical_tables_and_version_checksums(store, tmp_path):
+    from rosclaw.storage.migrate import StoreMigrator
+
+    with pytest.raises(ValueError):
+        StoreMigrator(store).dump(tmp_path / "current", legacy_sql=True)
+    with store._connection as conn, conn.cursor() as cursor:
+        cursor.execute("DELETE FROM schema_migrations WHERE version = '041'")
+        conn.commit()
+    with pytest.raises(ValueError):
+        StoreMigrator(store).dump(tmp_path / "gap", legacy_sql=True)
+    with store._connection as conn, conn.cursor() as cursor:
+        for name in ("daemon_receipt_facts", "practice_recording_facts", "physical_restore_guard", "body_events"):
+            cursor.execute(f"DROP TABLE {name}")
+    with pytest.raises(ValueError):
+        StoreMigrator(store).dump(tmp_path / "implicit")
+    manifest = StoreMigrator(store).dump(tmp_path / "legacy", legacy_sql=True)
+    assert len(manifest["tables"]) == 37
+    assert manifest["kind"] == "sql-1.3"
+    with store._connection as conn, conn.cursor() as cursor:
+        cursor.execute("UPDATE schema_migrations SET checksum = 'unverified' WHERE version = '037'")
+        conn.commit()
+    from rosclaw.storage.migrations import MigrationIntegrityError
+
+    with pytest.raises(MigrationIntegrityError):
+        StoreMigrator(store).dump(tmp_path / "damaged", legacy_sql=True)

@@ -1,154 +1,364 @@
-"""Cross-instance logical migration for structured stores (PR-SDB-140-2).
-
-seekdb 1.3 -> 1.4 has NO in-place upgrade (upstream): the only supported
-path is a logical dump -> restore -> parity -> cutover.  This module does
-that through the StructuredStore interface. Legacy archives are dump-only.
-
-    dump:    every table -> one JSONL file + a manifest with a
-             deterministic per-table checksum (sorted id + canonical JSON)
-    restore: insert every row into the target (idempotent upsert where the
-             store supports it)
-    parity:  table set, row counts, id sets, per-table checksums, and a
-             fixed set of golden retrieval queries on both sides
-
-Nothing here touches raw engine files — copying data directories between
-engine versions is explicitly forbidden by the outline (§七/八).
-"""
+"""Offline migration of domain rows. Sealed facts travel with their recording assets."""
 
 from __future__ import annotations
 
 import hashlib
 import json
-import logging
+import os
+import re
 import time
+from collections.abc import Iterator
+from contextlib import closing, contextmanager, nullcontext
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
 
-from rosclaw.memory.seekdb_client import ROSCLAW_STRUCTURED_SCHEMAS
-
-logger = logging.getLogger("rosclaw.storage.migrate")
+from rosclaw.memory.seekdb_client import (
+    DOMAIN_COLUMNS,
+    FACT_TABLES,
+    InMemoryStructuredStore,
+    SeekDBSQLStore,
+)
+from rosclaw.storage.legacy_archive import LegacyArchive
+from rosclaw.storage.snapshot_files import (
+    _file_at,
+    _new_root,
+    _private_file,
+    _private_stage,
+    _publish,
+    _read,
+    _write,
+)
 
 MANIFEST = "manifest.json"
+_FORMAT = "rosclaw.store.dump.v2"
+_ROW_LIMIT = 16 * 1024 * 1024
+_HASH = re.compile("[0-9a-f]{64}")
+_OLD_SQL = DOMAIN_COLUMNS.keys() - {"body_events"}
 
 
-# Engine-managed fields, not record content: the embedding vector lives in
-# the index (not the metadata projection a query returns), and score/
-# distance are query-time annotations.  Parity compares CONTENT.
-_ENGINE_MANAGED = frozenset({"embedding", "embeddings", "score", "distance", "distances"})
+def _encode(obj: Any) -> bytes:
+    return json.dumps(
+        obj, sort_keys=True, ensure_ascii=False, separators=(",", ":"), allow_nan=False
+    ).encode()
 
 
-def _content(row: dict[str, Any]) -> dict[str, Any]:
-    return {k: v for k, v in row.items() if k not in _ENGINE_MANAGED}
+def manifest_digest(manifest: dict[str, Any]) -> str:
+    return hashlib.sha256(_encode(manifest)).hexdigest()
 
 
-def _canonical(obj: Any) -> str:
-    return json.dumps(obj, sort_keys=True, ensure_ascii=False, default=str)
+def _columns(table: str, native: bool) -> list[str]:
+    # Collection metadata varies by row. Only the key is mandatory.
+    return ["id"] if native else sorted(DOMAIN_COLUMNS[table])
 
 
-def _table_checksum(rows: list[dict[str, Any]]) -> str:
-    """Deterministic content checksum: sorted-by-id canonical rows."""
-    keyed = sorted(
-        (_content(r) for r in rows),
-        key=lambda r: str(r.get("id") or r.get("memory_id") or ""),
-    )
-    return hashlib.sha256(_canonical(keyed).encode()).hexdigest()
+def _check_manifest(manifest: dict) -> None:
+    if (
+        not isinstance(manifest, dict)
+        or manifest.keys() != {"format", "created_at_ns", "kind", "tables", "excluded"}
+        or manifest["format"] != _FORMAT
+        or type(manifest["created_at_ns"]) is not int
+        or not isinstance(manifest["excluded"], list)
+        or not all(isinstance(k, str) for k in manifest["excluded"])
+        or manifest["kind"] not in ("domain", "legacy", "sql-1.3", "collections")
+        or not isinstance(manifest["tables"], dict)
+        or not manifest["tables"]
+        or not manifest["tables"].keys() <= DOMAIN_COLUMNS.keys()
+        or (manifest["kind"] == "domain" and manifest["tables"].keys() != DOMAIN_COLUMNS.keys())
+        or (manifest["kind"] == "sql-1.3" and manifest["tables"].keys() != _OLD_SQL)
+    ):
+        raise ValueError("invalid domain migration manifest")
+    for table, spec in manifest["tables"].items():
+        if (
+            not isinstance(spec, dict)
+            or spec.keys() != {"rows", "checksum", "columns"}
+            or type(spec["rows"]) is not int
+            or spec["rows"] < 0
+            or not isinstance(spec["checksum"], str)
+            or not _HASH.fullmatch(spec["checksum"])
+            or spec["columns"] != _columns(table, manifest["kind"] == "collections")
+        ):
+            raise ValueError("invalid migration table inventory")
+
+
+def _inventory(
+    table: str,
+    rows: Iterator[dict],
+    *,
+    output: BinaryIO | None = None,
+    native: bool = False,
+) -> dict:
+    """Digest exact ordered rows, including benchmark scores and revision metadata."""
+    count = 0
+    previous = ""
+    checksum = hashlib.sha256()
+    columns = _columns(table, native)
+    for row in rows:
+        key = row.get("id")
+        if not isinstance(key, str) or key <= previous:
+            raise ValueError(f"missing, unordered or duplicate ID in {table}")
+        previous = key
+        if not native and sorted(row) != columns:
+            raise ValueError(f"inconsistent columns in {table}")
+        data = _encode(row) + b"\n"
+        if len(data) > _ROW_LIMIT:
+            raise ValueError("migration row exceeds size budget")
+        if output is not None:
+            output.write(data)
+        checksum.update(data)
+        count += 1
+    return {
+        "rows": count,
+        "checksum": checksum.hexdigest(),
+        "columns": columns,
+    }
+
+
+def _read_rows(root: Path, table: str, spec: dict) -> Iterator[dict]:
+    checksum = hashlib.sha256()
+    previous = ""
+    with _file_at(root, root / f"{table}.jsonl") as data:
+        for _ in range(spec["rows"]):
+            line = data.readline(_ROW_LIMIT + 1)
+            if not line or len(line) > _ROW_LIMIT:
+                raise ValueError("missing or oversized migration row")
+            row = json.loads(line)
+            if (
+                not isinstance(row, dict)
+                or not isinstance(row.get("id"), str)
+                or row["id"] <= previous
+                or _encode(row) + b"\n" != line
+            ):
+                raise ValueError(f"invalid migration row in {table}")
+            previous = row["id"]
+            checksum.update(line)
+            yield row
+        if data.read(1) or checksum.hexdigest() != spec["checksum"]:
+            raise ValueError("migration content mismatch")
+
+
+def _verify(root: Path, expected: str) -> dict:
+    encoded = _read(root, MANIFEST, limit=1048576)
+    if hashlib.sha256(encoded).hexdigest() != expected:
+        raise ValueError("migration manifest digest mismatch")
+    manifest = json.loads(encoded)
+    _check_manifest(manifest)
+    tables = manifest["tables"]
+    if _encode(manifest) != encoded or set(root.iterdir()) != (
+        {root / MANIFEST} | {root / f"{table}.jsonl" for table in tables}
+    ):
+        raise ValueError("invalid migration directory")
+    for table, spec in tables.items():
+        with closing(_read_rows(root, table, spec)) as rows:
+            if _inventory(table, rows, native=manifest["kind"] == "collections") != spec:
+                raise ValueError(f"migration inventory mismatch in {table}")
+    return manifest
 
 
 class StoreMigrator:
-    """Logical dump/restore/parity between two StructuredStore instances."""
+    """Dump from a fixed read snapshot and reconcile an offline destination."""
 
     def __init__(self, store: Any):
         self._store = store
+        self._native = callable(getattr(store, "list_collections", None))
 
-    # -- discovery -------------------------------------------------------
+    @contextmanager
+    def _snapshot(self) -> Iterator[Any]:
+        if isinstance(self._store, SeekDBSQLStore):
+            with self._store.read_snapshot() as connection:
+                yield connection
+        else:
+            yield None
 
-    def list_tables(self) -> list[str]:
-        """Known schema tables that actually exist + any extras the store
-        reports (engine-specific discovery is best-effort)."""
-        tables: set[str] = set()
-        for name in ROSCLAW_STRUCTURED_SCHEMAS:
-            try:
-                self._store.query(name, {}, limit=1)
-                tables.add(name)
-            except Exception:  # noqa: BLE001 — table simply absent
-                continue
-        discover = getattr(self._store, "list_tables", None)
-        if callable(discover):
-            try:
-                tables.update(discover())
-            except Exception as exc:  # noqa: BLE001
-                logger.info("store table discovery unavailable: %s", exc)
-        return sorted(tables)
+    def _rows(self, table: str, connection: Any) -> Iterator[dict]:
+        store = self._store
+        if isinstance(store, SeekDBSQLStore):
+            yield from store.snapshot_rows(connection, table)
+            return
+        if isinstance(store, LegacyArchive):
+            # Bind every destination column explicitly. Keep absent historical
+            # attributes unknown and apply the two documented 037/039 backfills.
+            defaults: dict[str, Any] = dict.fromkeys(DOMAIN_COLUMNS[table])
+            if table == "artifacts":
+                defaults.update(revision=1, producer="model:tool")
+            for raw in store.snapshot_rows(table):
+                yield defaults | raw
+            return
+        if self._native:
+            yield from store.snapshot_rows(table)
+            return
+        if not isinstance(store, InMemoryStructuredStore):
+            raise ValueError("unsupported migration source")
+        size = store.count(table)
+        rows = store.query(table, order_by="id", limit=size)
+        if len(rows) != size:
+            raise ValueError(f"incomplete export of {table}")
+        for row in rows:
+            yield dict.fromkeys(DOMAIN_COLUMNS[table]) | row
 
-    # -- dump -------------------------------------------------------------
-
-    def dump(self, out_dir: str | Path) -> dict[str, Any]:
-        out = Path(out_dir)
-        out.mkdir(parents=True, exist_ok=True)
-        manifest: dict[str, Any] = {
-            "format": "rosclaw.store.dump.v1",
-            "created_at": time.time(),
-            "tables": {},
-        }
-        for table in self.list_tables():
-            rows = self._store.query(table, {}, limit=10_000_000)
-            (out / f"{table}.jsonl").write_text(
-                "".join(_canonical(r) + "\n" for r in rows), encoding="utf-8"
+    def _tables(
+        self, connection: Any, *, separate_facts: bool = False, legacy_sql: bool = False
+    ) -> tuple[str, list[str], list[str]]:
+        store = self._store
+        if legacy_sql and not isinstance(store, SeekDBSQLStore):
+            raise ValueError("the ROSClaw 1.3 SQL profile needs a SeekDB source")
+        if self._native:
+            names = set(store.list_collections())
+            if names - DOMAIN_COLUMNS.keys():
+                raise ValueError(
+                    "export only legacy domain collections, rebuild current indexes from SQL"
+                )
+            return "collections", sorted(names), []
+        if isinstance(store, LegacyArchive):
+            names = set(store.list_tables())
+            if names.intersection(FACT_TABLES):
+                raise ValueError("sealed facts require a physical backup")
+            return (
+                "legacy",
+                sorted(names & DOMAIN_COLUMNS.keys()),
+                sorted(names - DOMAIN_COLUMNS.keys()),
             )
-            manifest["tables"][table] = {
-                "rows": len(rows),
-                "checksum": _table_checksum(rows),
-            }
-        (out / MANIFEST).write_text(json.dumps(manifest, indent=2), encoding="utf-8")
-        logger.info("dumped %d tables to %s", len(manifest["tables"]), out)
+        if isinstance(store, SeekDBSQLStore):
+            from rosclaw.storage.migrations import MigrationRunner
+
+            pending = MigrationRunner().pending(connection, "mysql")
+            if legacy_sql:
+                with connection.cursor() as cursor:
+                    cursor.execute("SHOW TABLES")
+                    present = {next(iter(row.values())) for row in cursor.fetchall()}
+                expected = _OLD_SQL | {"schema_migrations"}
+                if pending != ["041"] or present != expected:
+                    raise ValueError("unexpected ROSClaw 1.3 domain schema")
+                return "sql-1.3", sorted(_OLD_SQL), []
+            if pending:
+                raise ValueError("incomplete domain schema")
+            if not separate_facts:
+                with connection.cursor() as cursor:
+                    for table in FACT_TABLES:
+                        cursor.execute(f"SELECT 1 FROM {store._quoted(table)} LIMIT 1")
+                        if cursor.fetchone():
+                            raise ValueError("sealed facts require a physical backup")
+        elif any(store.count(t) for t in FACT_TABLES):
+            raise ValueError("sealed facts require a physical backup")
+        return "domain", sorted(DOMAIN_COLUMNS), []
+
+    def dump(self, out_dir: str | Path, *, legacy_sql: bool = False) -> dict:
+        with self._snapshot() as conn:
+            return self._dump(Path(out_dir), conn, legacy_sql=legacy_sql)
+
+    def _dump(
+        self, directory: Path, conn: Any, *, separate_facts: bool = False, legacy_sql: bool = False
+    ) -> dict:
+        target = _new_root(directory)
+        if target.exists():
+            raise FileExistsError("use a new migration directory")
+        kind, tables, excluded = self._tables(
+            conn, separate_facts=separate_facts, legacy_sql=legacy_sql
+        )
+        manifest: dict = {
+            "format": _FORMAT,
+            "created_at_ns": time.time_ns(),
+            "kind": kind,
+            "tables": {},
+            "excluded": excluded,
+        }
+        with _private_stage(target) as stage:
+            for table in tables:
+                with (
+                    _private_file(stage / f"{table}.jsonl") as out,
+                    closing(self._rows(table, conn)) as rows,
+                ):
+                    manifest["tables"][table] = _inventory(
+                        table, rows, output=out, native=self._native
+                    )
+                    out.flush()
+                    os.fsync(out.fileno())
+            _check_manifest(manifest)
+            encoded = _encode(manifest)
+            if len(encoded) > 1048576:
+                raise ValueError("migration manifest exceeds size budget")
+            _write(stage / MANIFEST, encoded)
+            _publish(stage, target)
         return manifest
 
-    # -- restore -----------------------------------------------------------
-
-    def restore(self, dump_dir: str | Path) -> dict[str, Any]:
-        src = Path(dump_dir)
-        manifest = json.loads((src / MANIFEST).read_text(encoding="utf-8"))
-        restored: dict[str, int] = {}
-        for table in manifest["tables"]:
-            path = src / f"{table}.jsonl"
-            rows = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
-            if not rows:
-                restored[table] = 0
-                continue
-            # Retrieval-side rows may carry engine-level fields (raw
-            # embeddings etc.) that the SQL schema doesn't declare — keep
-            # only the columns the target schema knows.
-            schema = ROSCLAW_STRUCTURED_SCHEMAS.get(table)
-            if schema is not None:
-                known = set(schema["columns"])
-                rows = [{k: v for k, v in row.items() if k in known} for row in rows]
-            insert_many = getattr(self._store, "insert_many", None)
-            if callable(insert_many):
-                insert_many(table, rows)
-            else:
-                for row in rows:
-                    self._store.insert(table, row)
-            restored[table] = len(rows)
-        logger.info("restored %d tables from %s", len(restored), src)
-        return restored
-
-    # -- parity -------------------------------------------------------------
-
-    @staticmethod
-    def parity(source_manifest: dict[str, Any], target: Any) -> dict[str, Any]:
-        """Compare a dump manifest against a live target store."""
-        report: dict[str, Any] = {"ok": True, "tables": {}}
-        for table, want in source_manifest["tables"].items():
-            rows = target.query(table, {}, limit=10_000_000)
-            got_rows = len(rows)
-            got_checksum = _table_checksum(rows)
-            ok = got_rows == want["rows"] and got_checksum == want["checksum"]
+    def _parity(self, manifest: dict, conn: Any) -> dict:
+        tables = manifest["tables"]
+        report: dict = {"ok": True, "tables": {}}
+        if self._native and set(self._store.list_collections()) != set(tables):
+            return {"ok": False, "tables": {}}
+        for table in sorted(tables if self._native else DOMAIN_COLUMNS):
+            want = tables.get(table)
+            with closing(self._rows(table, conn)) as rows:
+                if want is None:
+                    if next(rows, None) is not None:
+                        report["ok"] = False
+                    continue
+                actual = _inventory(table, rows, native=self._native)
+            ok = actual == want
             report["tables"][table] = {
                 "rows_want": want["rows"],
-                "rows_got": got_rows,
-                "checksum_match": got_checksum == want["checksum"],
+                "rows_got": actual["rows"],
+                "checksum_match": actual["checksum"] == want["checksum"],
                 "ok": ok,
             }
-            if not ok:
-                report["ok"] = False
+            report["ok"] &= ok
         return report
+
+    @classmethod
+    def parity(cls, source_manifest: dict, target: Any) -> dict:
+        try:
+            _check_manifest(source_manifest)
+        except ValueError:
+            return {"ok": False, "tables": {}}
+        reader = cls(target)
+        with reader._snapshot() as conn:
+            reader._tables(conn)
+            return reader._parity(source_manifest, conn)
+
+    def restore(self, dump_dir: str | Path, *, manifest_sha256: str) -> dict[str, int]:
+        root = Path(dump_dir).expanduser().absolute()
+        manifest = _verify(root, manifest_sha256)
+        store = self._store
+        if self._native != (manifest["kind"] == "collections"):
+            raise ValueError("migration source and destination use different storage formats")
+        if isinstance(store, SeekDBSQLStore):
+            with store._physical_restore_connection() as (conn, cursor):
+                self._tables(conn)
+                self._restore(root, manifest, conn, cursor)
+                conn.commit()
+        elif self._native or isinstance(store, InMemoryStructuredStore):
+            with nullcontext() if self._native else store.row_transaction():
+                self._tables(None)
+                self._restore(root, manifest, None, None)
+        else:
+            raise ValueError("migration destination must be writable")
+        return {k: v["rows"] for k, v in manifest["tables"].items()}
+
+    def _restore(self, root: Path, manifest: dict, conn: Any, cursor: Any) -> None:
+        if self._native:
+            empty = not self._store.list_collections()
+        else:
+            empty = True
+            for table in DOMAIN_COLUMNS:
+                with closing(self._rows(table, conn)) as rows:
+                    if next(rows, None) is not None:
+                        empty = False
+                        break
+        if empty:
+            for table, spec in manifest["tables"].items():
+                with closing(_read_rows(root, table, spec)) as rows:
+                    if self._native:
+                        self._store.import_collection(table, rows)
+                    elif not spec["rows"]:
+                        # PyMySQL executes next() unconditionally on a generator.
+                        # Drive the empty file to EOF for a second check instead.
+                        if next(rows, None) is not None:
+                            raise ValueError("nonempty migration table")
+                    elif cursor is not None:
+                        self._store.insert_snapshot_rows(
+                            cursor, table, tuple(spec["columns"]), rows
+                        )
+                    else:
+                        for row in rows:
+                            self._store.insert(table, row)
+        if not self._parity(manifest, conn)["ok"]:
+            raise ValueError("destination contains different domain data")

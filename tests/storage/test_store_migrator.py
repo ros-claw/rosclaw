@@ -7,7 +7,7 @@ import json
 import pytest
 
 from rosclaw.memory.seekdb_client import InMemoryStructuredStore
-from rosclaw.storage.migrate import MANIFEST, StoreMigrator
+from rosclaw.storage.migrate import MANIFEST, StoreMigrator, manifest_digest
 
 
 @pytest.fixture
@@ -25,9 +25,25 @@ def test_dump_restore_parity_roundtrip(pair, tmp_path):
     src, dst = pair
     src.insert(
         "memory_items",
-        {"id": "m1", "title": "故障 一", "document": "关节越界 sandbox 阻断", "outcome": "failure", "memory_type": "failure", "robot_id": "ur5e_00"},
+        {
+            "id": "m1",
+            "title": "故障 一",
+            "document": "关节越界 sandbox 阻断",
+            "outcome": "failure",
+            "memory_type": "failure",
+            "robot_id": "ur5e_00",
+        },
     )
-    src.insert("memory_items", {"id": "m2", "title": "ok", "document": "recovery worked", "memory_type": "intervention", "robot_id": "ur5e_00"})
+    src.insert(
+        "memory_items",
+        {
+            "id": "m2",
+            "title": "ok",
+            "document": "recovery worked",
+            "memory_type": "intervention",
+            "robot_id": "ur5e_00",
+        },
+    )
     src.insert("heuristic_rules", {"id": "r1", "condition": "c", "action": "a", "success_count": 3})
 
     dump_dir = tmp_path / "dump"
@@ -35,7 +51,7 @@ def test_dump_restore_parity_roundtrip(pair, tmp_path):
     assert (dump_dir / MANIFEST).exists()
     assert manifest["tables"]["memory_items"]["rows"] == 2
 
-    restored = StoreMigrator(dst).restore(dump_dir)
+    restored = StoreMigrator(dst).restore(dump_dir, manifest_sha256=manifest_digest(manifest))
     assert restored["memory_items"] == 2
 
     report = StoreMigrator.parity(manifest, dst)
@@ -45,7 +61,10 @@ def test_dump_restore_parity_roundtrip(pair, tmp_path):
 
 def test_parity_detects_drift(pair, tmp_path):
     src, dst = pair
-    src.insert("memory_items", {"id": "m1", "title": "x", "document": "y", "memory_type": "episode", "robot_id": "r"})
+    src.insert(
+        "memory_items",
+        {"id": "m1", "title": "x", "document": "y", "memory_type": "episode", "robot_id": "r"},
+    )
     manifest = StoreMigrator(src).dump(tmp_path / "dump")
     # never restored -> parity fails
     report = StoreMigrator.parity(manifest, dst)
@@ -56,9 +75,272 @@ def test_parity_detects_drift(pair, tmp_path):
 def test_checksum_is_deterministic(pair, tmp_path):
     src, _ = pair
     for i in range(5):
-        src.insert("memory_items", {"id": f"m{i}", "document": f"doc {i}", "memory_type": "episode", "robot_id": "r"})
+        src.insert(
+            "memory_items",
+            {"id": f"m{i}", "document": f"doc {i}", "memory_type": "episode", "robot_id": "r"},
+        )
     m1 = StoreMigrator(src).dump(tmp_path / "d1")
     m2 = StoreMigrator(src).dump(tmp_path / "d2")
     assert m1["tables"]["memory_items"]["checksum"] == m2["tables"]["memory_items"]["checksum"]
     # manifest timestamps differ; checksums must not
     assert json.dumps(m1["tables"], sort_keys=True) == json.dumps(m2["tables"], sort_keys=True)
+
+
+def test_benchmark_score_contributes_to_parity(pair, tmp_path):
+    src, dst = pair
+    src.insert("benchmarks", {"id": "trial", "score": 0.031})
+    dst.insert("benchmarks", {"id": "trial", "score": 0.999})
+    manifest = StoreMigrator(src).dump(tmp_path / "dump")
+    assert not StoreMigrator.parity(manifest, dst)["ok"]
+
+
+def test_source_read_failure_cannot_publish_partial_dump(pair, tmp_path, monkeypatch):
+    src, _ = pair
+    query = src.query
+
+    def missing(table, *args, **kwargs):
+        if table == "artifacts":
+            raise PermissionError("missing SELECT")
+        return query(table, *args, **kwargs)
+
+    monkeypatch.setattr(src, "query", missing)
+    with pytest.raises(PermissionError):
+        StoreMigrator(src).dump(tmp_path / "dump")
+    assert not (tmp_path / "dump").exists()
+
+
+def test_truncated_export_is_not_complete(pair, tmp_path, monkeypatch):
+    src, _ = pair
+    src.insert("robots", {"id": "base"})
+    query = src.query
+
+    def truncated(table, *args, **kwargs):
+        return [] if table == "robots" else query(table, *args, **kwargs)
+
+    monkeypatch.setattr(src, "query", truncated)
+    with pytest.raises(ValueError):
+        StoreMigrator(src).dump(tmp_path / "dump")
+    assert not (tmp_path / "dump").exists()
+
+
+def test_empty_inventory_is_not_success(pair):
+    assert not StoreMigrator.parity({"tables": {}}, pair[1])["ok"]
+
+
+def test_cannot_reuse_or_link_output_directory(pair, tmp_path):
+    src, _ = pair
+    directory = tmp_path / "dump"
+    directory.mkdir()
+    manifest = tmp_path / "previous"
+    manifest.write_text("preserve me")
+    (directory / MANIFEST).symlink_to(manifest)
+    with pytest.raises((FileExistsError, ValueError)):
+        StoreMigrator(src).dump(directory)
+    assert manifest.read_text() == "preserve me"
+
+
+def test_snapshot_is_private(pair, tmp_path):
+    directory = tmp_path / "dump"
+    StoreMigrator(pair[0]).dump(directory)
+    assert directory.stat().st_mode & 0o077 == 0
+    assert all(p.stat().st_mode & 0o077 == 0 for p in directory.iterdir())
+
+
+@pytest.mark.parametrize("bad", [{"opaque": 1}, {"score": float("nan")}, {"id": 24}])
+def test_domain_dump_rejects_destructive_conversion(pair, tmp_path, bad):
+    src, _ = pair
+    src.insert("benchmarks", {"id": "record", **bad})
+    with pytest.raises(ValueError):
+        StoreMigrator(src).dump(tmp_path / "dump")
+
+
+def test_unverified_manifest_cannot_authorize_writes(pair, tmp_path):
+    src, dst = pair
+    src.insert("benchmarks", {"id": "record", "score": 0.1})
+    dump = tmp_path / "dump"
+    StoreMigrator(src).dump(dump)
+    with pytest.raises((TypeError, ValueError)):
+        StoreMigrator(dst).restore(dump)  # type: ignore[call-arg]
+    assert dst.count("benchmarks") == 0
+
+
+def test_migration_refuses_to_separate_sealed_facts_from_assets(pair, tmp_path):
+    src, _ = pair
+    src.insert("practice_recording_facts", {"id": "f", "asset": {}})
+    with pytest.raises(ValueError, match="physical"):
+        StoreMigrator(src).dump(tmp_path / "dump")
+
+
+@pytest.mark.parametrize(
+    "fault", ["file", "reordered", "link", "digest", "manifest", "missing", "extra"]
+)
+def test_archive_must_be_complete_before_first_write(pair, tmp_path, monkeypatch, fault):
+
+    src, dst = pair
+    for i in ("a", "b"):
+        src.insert("robots", {"id": i})
+    src.insert("benchmarks", {"id": "trial", "score": 0.343})
+    dump = tmp_path / "dump"
+    manifest = StoreMigrator(src).dump(dump)
+    expected = manifest_digest(manifest)
+    data = dump / "robots.jsonl"
+    if fault == "file":
+        data.write_bytes(data.read_bytes().replace(b'"b"', b'"c"'))
+    elif fault == "reordered":
+        data.write_bytes(b"".join(data.read_bytes().splitlines(keepends=True)[::-1]))
+    elif fault == "link":
+        moved = data.rename(tmp_path / "copy")
+        data.symlink_to(moved)
+    elif fault == "digest":
+        expected = "0" * 64
+    elif fault == "manifest":
+        (dump / MANIFEST).write_text(json.dumps({"tables": {}}))
+    elif fault == "missing":
+        data.unlink()
+    else:
+        (dump / "leftovers").write_bytes(b"")
+    monkeypatch.setattr(dst, "insert", lambda *a: pytest.fail("unverified write"))
+    with pytest.raises((OSError, ValueError)):
+        StoreMigrator(dst).restore(dump, manifest_sha256=expected)
+
+
+def test_conflict_is_not_an_upsert_and_insert_failure_rolls_back(pair, tmp_path, monkeypatch):
+
+    src, dst = pair
+    src.insert("benchmarks", {"id": "original", "score": 2})
+    src.insert("robots", {"id": "r"})
+    dump = tmp_path / "dump"
+    trusted = manifest_digest(StoreMigrator(src).dump(dump))
+    dst.insert("benchmarks", {"id": "original", "score": 100})
+    with pytest.raises(ValueError):
+        StoreMigrator(dst).restore(dump, manifest_sha256=trusted)
+    assert dst.query("benchmarks")[0]["score"] == 100 and dst.count("robots") == 0
+    dst.delete("benchmarks", "original")
+    insert = dst.insert
+
+    def interrupted(table, row):
+        if table == "robots":
+            raise OSError("full")
+        insert(table, row)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(dst, "insert", interrupted)
+        with pytest.raises(OSError):
+            StoreMigrator(dst).restore(dump, manifest_sha256=trusted)
+    assert not dst.count("benchmarks")
+    result = StoreMigrator(dst).restore(dump, manifest_sha256=trusted)
+    assert result["robots"] == 1
+    assert result == StoreMigrator(dst).restore(dump, manifest_sha256=trusted)
+    assert dst.count("benchmarks") == dst.count("robots") == 1
+
+
+def test_midstream_change_keeps_destination_empty(pair, tmp_path, monkeypatch):
+
+    src, dst = pair
+    src.insert("benchmarks", {"id": "start", "score": 1})
+    src.insert("robots", {"id": "r"})
+    dump = tmp_path / "dump"
+    trusted = manifest_digest(StoreMigrator(src).dump(dump))
+    insert = dst.insert
+
+    def swapped(table, row):
+        if table == "benchmarks":
+            (dump / "robots.jsonl").write_text('{"id":"x"}\n')
+        insert(table, row)
+
+    monkeypatch.setattr(dst, "insert", swapped)
+    with pytest.raises(ValueError):
+        StoreMigrator(dst).restore(dump, manifest_sha256=trusted)
+    assert not dst.count("benchmarks") and not dst.count("robots")
+
+
+def test_read_only_legacy_export_keeps_encoded_cells_and_reports_exclusions(tmp_path):
+    import sqlite3
+    from contextlib import closing
+
+    from rosclaw.storage.legacy_archive import LegacyArchive
+
+    path = tmp_path / "local.db"
+    with closing(sqlite3.connect(path)) as db, db:
+        db.execute("CREATE TABLE benchmarks (id TEXT PRIMARY KEY, metadata TEXT, score REAL)")
+        db.execute("INSERT INTO benchmarks VALUES ('b', '[1,  2]', 0.2)")
+        db.execute("CREATE TABLE other (id TEXT PRIMARY KEY)")
+    frozen = path.read_bytes()
+    store = LegacyArchive(str(path))
+    try:
+        manifest = StoreMigrator(store).dump(tmp_path / "dump")
+    finally:
+        store.disconnect()
+    assert frozen == path.read_bytes()
+    assert set(manifest["tables"]) == {"benchmarks"}
+    assert manifest["excluded"] == ["other"]
+    assert json.loads((tmp_path / "dump/benchmarks.jsonl").read_text())["metadata"] == "[1,  2]"
+
+
+def test_legacy_columns_cannot_hide_extra_target_information(pair, tmp_path):
+    import sqlite3
+    from contextlib import closing
+
+    from rosclaw.storage.legacy_archive import LegacyArchive
+
+    path = tmp_path / "old"
+    with closing(sqlite3.connect(path)) as db, db:
+        db.execute("CREATE TABLE benchmarks (id TEXT PRIMARY KEY, score REAL)")
+        db.execute("INSERT INTO benchmarks VALUES ('r', 0.5)")
+    src = LegacyArchive(str(path))
+    try:
+        manifest = StoreMigrator(src).dump(tmp_path / "dump")
+    finally:
+        src.disconnect()
+    dst = pair[1]
+    dst.insert("benchmarks", {"id": "r", "score": 0.5, "robot_id": "other"})
+    assert not StoreMigrator.parity(manifest, dst)["ok"]
+    with pytest.raises(ValueError):
+        StoreMigrator(dst).restore(tmp_path / "dump", manifest_sha256=manifest_digest(manifest))
+
+
+def test_collection_migration_reads_bounded_pages_and_verifies_real_ids(tmp_path):
+    from rosclaw.storage.seekdb_native import SeekDBServerRetrievalStore
+
+    class Collection:
+        def __init__(self):
+            self.rows = {}
+            self.batch = []
+
+        def count(self):
+            return len(self.rows)
+
+        def get(self, **query):
+            keys = list(self.rows)
+            if query.get("ids") is not None:
+                keys = query["ids"]
+            else:
+                limit = query.get("limit")
+                assert limit and limit <= 512
+                start = query.get("offset", 0)
+                keys = keys[start : start + limit]
+            return {"ids": keys, "metadatas": [self.rows[k] for k in keys]}
+
+        def upsert(self, ids, metadatas, **kw):
+            assert 0 < len(ids) <= 512
+            self.batch.append(len(ids))
+            self.rows.update(zip(ids, metadatas, strict=True))
+
+        def refresh_index(self):
+            pass
+
+    def stub(c):
+        store = SeekDBServerRetrievalStore(user="migrator")
+        store._collections["benchmarks"] = c
+        store.list_collections = lambda: ["benchmarks"] if c.rows else []
+        return store
+
+    source, dest = Collection(), Collection()
+    source.rows = {str(k): {"id": str(k), "score": k / 800} for k in reversed(range(1301))}
+    src, dst = stub(source), stub(dest)
+    m = StoreMigrator(src).dump(tmp_path / "dump")
+    StoreMigrator(dst).restore(tmp_path / "dump", manifest_sha256=manifest_digest(m))
+    assert len(dest.batch) >= 3 and dest.rows == source.rows
+    source.rows["44"]["id"] = "shadow"
+    with pytest.raises(ValueError):
+        StoreMigrator(src).dump(tmp_path / "mismatch")

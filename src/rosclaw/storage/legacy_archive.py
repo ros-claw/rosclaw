@@ -4,6 +4,7 @@ import contextlib
 import json
 import sqlite3
 import threading
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -115,6 +116,21 @@ class LegacyArchive:
         with self._lock:
             cursor = self._connection.execute(sql, params)
             return cursor.fetchone()[0]
+
+    def list_tables(self) -> list[str]:
+        with self._lock:
+            return [row[0] for row in self._connection.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name NOT GLOB 'sqlite_*'"
+            )]
+
+    def snapshot_rows(self, table: str) -> Iterator[dict[str, Any]]:
+        """Export raw cells under the read transaction opened by connect()."""
+        self._validate_table_and_columns(table)
+        with self._lock, contextlib.closing(self._connection.execute(
+            f'SELECT * FROM "{table}" ORDER BY id COLLATE BINARY'
+        )) as cursor:
+            for row in cursor:
+                yield dict(row)
 
     def _where(self, table: str, filters: dict | None) -> tuple[str, list[Any]]:
         self._validate_table_and_columns(table, list(filters or {}))

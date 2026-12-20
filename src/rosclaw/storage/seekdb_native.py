@@ -26,7 +26,9 @@ Two deployments share the class:
 from __future__ import annotations
 
 import logging
+from collections.abc import Iterator
 from contextlib import ExitStack
+from itertools import islice
 from pathlib import Path
 from threading import Lock
 from typing import Any
@@ -447,6 +449,41 @@ class SeekDBRetrievalStore(StructuredStore):
         if table != REGISTRY_TABLE:
             self.refresh_index(table)
         return len(ids)
+
+    def import_collection(self, table: str, rows: Iterator[dict]) -> None:
+        """Only for offline migration to a new collection. Refresh once at the end."""
+        collection = self._collection(table)
+        if collection.count():
+            raise ValueError("collection destination changed")
+        while batch := list(islice(rows, 256)):
+            self._upsert(table, batch)
+        if collection.count():
+            self.refresh_index(table)
+
+    def snapshot_rows(self, table: str) -> Iterator[dict]:
+        """Read a frozen legacy collection in ID order without loading all its metadata."""
+        collection = self._collection(table)
+        count = collection.count()
+        keys: list[str] = []
+        for offset in range(0, count, 512):
+            result = collection.get(offset=offset, limit=512, include=[])
+            keys.extend(result["ids"])
+        if len(keys) != count or len(set(keys)) != count:
+            raise ValueError("incomplete collection ID scan")
+        keys.sort()
+        for start in range(0, count, 256):
+            page = keys[start : start + 256]
+            result = collection.get(ids=page, include=["metadatas"])
+            rows = dict(zip(result["ids"], result["metadatas"], strict=True))
+            if len(result["ids"]) != len(page) or rows.keys() != set(page):
+                raise ValueError("incomplete collection metadata")
+            for key in page:
+                fields = rows[key]
+                if not isinstance(fields, dict) or fields.get("id", key) != key:
+                    raise ValueError("collection metadata identity mismatch")
+                yield {**fields, "id": key}
+        if collection.count() != count:
+            raise ValueError("collection changed during export")
 
     def refresh_index(self, table: str, *, strict: bool = True) -> None:
         """Force the vector index to pick up recent writes.

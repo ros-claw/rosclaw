@@ -737,6 +737,14 @@ ROSCLAW_STRUCTURED_SCHEMAS: dict[str, Any] = {
 
 _FACT_PAYLOAD = {"daemon_receipt_facts": "receipt", "practice_recording_facts": "asset"}
 FACT_TABLES = tuple(_FACT_PAYLOAD)
+# The three columns added by 037/039 must survive an offline copy. Keep
+# their DDL in the original checksummed migrations, outside table creation.
+DOMAIN_COLUMNS = {
+    name: tuple(schema["columns"])
+    + {"artifacts": ("revision", "producer"), "tasks": ("user_accepted_at",)}.get(name, ())
+    for name, schema in ROSCLAW_STRUCTURED_SCHEMAS.items()
+    if name not in FACT_TABLES
+}
 
 # SQL equivalent of fact_time_key. DATETIME drops zone offsets and rounds
 # beyond six places. Shift only whole seconds, then append the original fraction.
@@ -1810,6 +1818,39 @@ class SeekDBSQLStore(StructuredStore):
         return row
 
     @classmethod
+    def snapshot_rows(
+        cls, connection: Any, table: str
+    ) -> Generator[dict[str, Any], None, None]:
+        """Keep SQL text verbatim, including JSON-looking strings."""
+        from pymysql.cursors import SSDictCursor
+
+        columns = DOMAIN_COLUMNS[table]
+        with connection.cursor(SSDictCursor) as cursor:
+            cursor.execute(f"SELECT * FROM {cls._quoted(table)} ORDER BY BINARY id")
+            if {d[0] for d in cursor.description} != set(columns):
+                raise ValueError(f"unexpected domain schema for {table}")
+            yield from cursor
+
+    @classmethod
+    def insert_snapshot_rows(
+        cls, cursor: Any, table: str, columns: tuple[str, ...], rows: Iterator[dict[str, Any]]
+    ) -> None:
+        """Insert bounded batches. A conflict must abort the whole restore."""
+        known = (
+            ROSCLAW_STRUCTURED_SCHEMAS[table]["columns"]
+            if table in FACT_TABLES
+            else DOMAIN_COLUMNS[table]
+        )
+        if not columns or not set(columns) <= set(known):
+            raise ValueError("unexpected snapshot column")
+        cursor.executemany(
+            f"INSERT INTO {cls._quoted(table)} "
+            f"({', '.join(cls._quoted(column) for column in columns)}) "
+            f"VALUES ({', '.join('%s' for _ in columns)})",
+            (tuple(cls._serialize(row[key]) for key in columns) for row in rows),
+        )
+
+    @classmethod
     def _physical_fact_rows(
         cls, connection: Any
     ) -> Generator[tuple[str, dict[str, Any]], None, None]:
@@ -1825,14 +1866,19 @@ class SeekDBSQLStore(StructuredStore):
                 for row in cursor:
                     yield table, _decode_fact(table, row)
 
-    def iter_physical_facts(self) -> Generator[tuple[str, dict[str, Any]], None, None]:
-        """Stream both immutable tables in one SELECT-only snapshot."""
+    @contextlib.contextmanager
+    def read_snapshot(self) -> Iterator[Any]:
+        """Share a single SELECT-only snapshot across all exported tables."""
         with (
             contextlib.closing(self._create_raw_connection()) as connection,
             connection.cursor() as cursor,
         ):
             cursor.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
             cursor.execute("START TRANSACTION READ ONLY")
+            yield connection
+
+    def iter_physical_facts(self) -> Generator[tuple[str, dict[str, Any]], None, None]:
+        with self.read_snapshot() as connection:
             yield from self._physical_fact_rows(connection)
 
     def snapshot_physical_facts(self) -> dict[str, list[dict[str, Any]]]:
@@ -1883,15 +1929,9 @@ class SeekDBSQLStore(StructuredStore):
                     for table, batch in groupby(source, key=itemgetter(0)):
                         if table not in FACT_TABLES:
                             raise ValueError("unexpected physical fact table")
-                        columns = ROSCLAW_STRUCTURED_SCHEMAS[table]["columns"]
-                        cursor.executemany(
-                            f"INSERT INTO {self._quoted(table)} "
-                            f"({', '.join(self._quoted(column) for column in columns)}) "
-                            f"VALUES ({', '.join('%s' for _ in columns)})",
-                            (
-                                tuple(self._serialize(fact[key]) for key in columns)
-                                for _, fact in batch
-                            ),
+                        self.insert_snapshot_rows(
+                            cursor, table, tuple(ROSCLAW_STRUCTURED_SCHEMAS[table]["columns"]),
+                            (fact for _, fact in batch),
                         )
             # Close the unbuffered cursor before its connection on every failure.
             with contextlib.closing(self._physical_fact_rows(connection)) as actual:

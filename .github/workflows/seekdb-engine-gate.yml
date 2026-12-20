@@ -119,6 +119,7 @@ jobs:
           ])
           PY
           sha256sum "$fixture/src.sqlite" > "$fixture/before"
+          ROSCLAW_SEEKDB_URL=mysql://root@127.0.0.1:2881/gate_h1_migrated rosclaw db provision
           bash scripts/seekdb/migrate_1_3_to_1_4.sh \
             --from "sqlite:$fixture/src.sqlite" --to mysql://root@127.0.0.1:2881/gate_h1_migrated \
             --workdir "$fixture/migrate"

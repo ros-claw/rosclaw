@@ -309,6 +309,45 @@ delivery command. The worker checks the destination binding and reconciles
 the original identity. Damaged rows require recovery from trusted evidence.
 Replaying the feed into the same queue leaves quarantined keys in place.
 
+### Migrate a frozen ROSClaw 1.3 database
+
+Keep the original workspace and engine offline and make a separate recovery
+copy. Use a checkout of the target version for the
+[logical migration script](scripts/seekdb/migrate_1_3_to_1_4.sh). Provision
+a fresh database with `rosclaw db provision` as its schema owner. Switch
+to a restore identity with SELECT on the domain tables, the two fact tables
+and `schema_migrations`, INSERT on the domain tables and SELECT and UPDATE on
+`physical_restore_guard`. Disconnect other writers. Supply the destination
+DSN in `ROSCLAW_MIGRATION_TO` through your secret manager.
+
+For an old SQLite copy, keep all its journals together and use the read-only
+archive reader. The output directory must be new or empty, private and owned
+by the migration user.
+
+```bash
+export ROSCLAW_MIGRATION_FROM=sqlite:/offline/knowledge.sqlite
+bash scripts/seekdb/migrate_1_3_to_1_4.sh --workdir ./import-01
+python -m json.tool ./import-01/parity_verdict.json
+```
+
+For a ROSClaw 1.3 SQL source, set `ROSCLAW_MIGRATION_FROM` to the read-only
+DSN instead. Add `--legacy-sql` for the 37 original tables and verified
+001, 037 and 039 history. Use a base database with access to every table.
+Run an engine version compatible with the source files. Never move a live
+engine directory into another engine version.
+
+Check the generated verdict, the independently logged manifest digest and
+the source counts before switching applications. Inspect `excluded` in the
+manifest for archive-only tables. Old approvals, chat sessions, daemon
+keys and queued actions stay outside the restored domain. Keep a separate
+copy of referenced external artifacts. The v2 migration dump requires a
+fresh export from the source. It checks complete rows, including benchmark
+scores, and refuses to overwrite different data on retry. Sealed 1.5 facts
+require the backup path below. Legacy collection migrations use an offline
+copy and a fresh collection database. They rebuild vectors from metadata
+and lack transactional rollback. Discard incomplete **test targets** and
+retry in a fresh namespace.
+
 ### Back up and recover physical facts
 
 Freeze the source writers, including projection and recording followers.
