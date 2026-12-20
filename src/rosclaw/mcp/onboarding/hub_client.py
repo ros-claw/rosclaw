@@ -130,23 +130,6 @@ _BUILTIN_REGISTRY: dict[str, dict[str, Any]] = {
                 {"id": "eurdf_binding", "category": "binding", "required": True},
             ],
         },
-        "claude": {
-            "scopeDefault": "project",
-            "mcpJson": {
-                "mcpServers": {
-                    "rosclaw-unitree-g1": {
-                        "type": "stdio",
-                        "command": "${ROSCLAW_HOME:-${HOME}/.rosclaw}/mcp/bin/rosclaw-mcp-run",
-                        "args": ["unitree-g1"],
-                        "env": {
-                            "ROSCLAW_HOME": "${ROSCLAW_HOME:-${HOME}/.rosclaw}",
-                            "ROS_DOMAIN_ID": "${ROS_DOMAIN_ID:-42}",
-                        },
-                    }
-                }
-            },
-            "claudeMdSnippet": "This project has ROSClaw Hardware MCP enabled for Unitree G1. Use MCP tools for robot state, diagnostics, motion validation, and guarded execution. Never call raw execution tools unless explicitly approved.",
-        },
         "compatibility": {
             "rosDistros": ["humble", "jazzy"],
             "python": ">=3.10",
@@ -237,21 +220,6 @@ _BUILTIN_REGISTRY: dict[str, dict[str, Any]] = {
                 {"id": "protocol_stdio", "category": "protocol", "required": True},
                 {"id": "eurdf_binding", "category": "binding", "required": False},
             ],
-        },
-        "claude": {
-            "scopeDefault": "project",
-            "mcpJson": {
-                "mcpServers": {
-                    "rosclaw-realsense-d455": {
-                        "type": "stdio",
-                        "command": "${ROSCLAW_HOME:-${HOME}/.rosclaw}/mcp/bin/rosclaw-mcp-run",
-                        "args": ["realsense-d455"],
-                        "env": {
-                            "ROSCLAW_HOME": "${ROSCLAW_HOME:-${HOME}/.rosclaw}",
-                        },
-                    }
-                }
-            },
         },
         "compatibility": {
             "rosDistros": ["humble", "jazzy"],

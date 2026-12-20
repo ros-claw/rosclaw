@@ -454,9 +454,6 @@ built-ins.
 # Preview what an install would do (no changes written)
 ./rosclaw mcp install unitree-g1 --dry-run --offline
 
-# Install a built-in hardware MCP without touching the network
-./rosclaw mcp install unitree-g1 --offline
-
 # Preview a public Hub package (remove --offline to fetch from the network)
 ./rosclaw mcp install ros-claw/g1-mcp --dry-run --offline
 
@@ -473,9 +470,11 @@ ROSCLAW_MCP_HUB=https://my-hub.example.com ./rosclaw mcp install ros-claw/g1-mcp
 ./rosclaw mcp health unitree-g1 --full --json
 ```
 
-Use `--dry-run` to inspect the resolved manifest, version, artifact, body patch,
-permissions, and Claude `.mcp.json` merge plan before writing anything. Use
-`--offline` to force local-only resolution (cache + built-ins).
+Use `--dry-run` to inspect the manifest, version, artifact, body patch and
+permissions. `--offline` selects cached and built-in metadata. The example
+manifests do not ship Python adapter wheels. Hardware setup leaves your Agent
+configuration untouched. Expose only the `rosclaw` harness to your host. Review
+and remove any old `rosclaw-mcp-run` entries before upgrading.
 
 See [`docs/HARDWARE_MCP_ONBOARDING.md`](docs/HARDWARE_MCP_ONBOARDING.md) for the
 full lifecycle, state files, permissions, and troubleshooting.

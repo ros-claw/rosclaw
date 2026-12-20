@@ -1,7 +1,7 @@
 """Hardware MCP onboarding CLI commands.
 
 Implements ``rosclaw mcp install``, ``rosclaw mcp list``,
-``rosclaw mcp health``, ``rosclaw mcp inspect``, and ``rosclaw mcp call``
+``rosclaw mcp health``, and ``rosclaw mcp inspect``
 on top of the onboarding engine.
 """
 
@@ -28,7 +28,7 @@ def _print_json(data: dict[str, Any] | list[Any]) -> None:
 
 
 def add_mcp_subparser(mcp_subparsers: Any) -> None:
-    """Register ``install``, ``list``, ``health``, ``inspect``, and ``call`` under ``rosclaw mcp``."""
+    """Register ``install``, ``list``, ``health``, and ``inspect`` under ``rosclaw mcp``."""
     install_parser = mcp_subparsers.add_parser(
         "install", help="Install/register a Hardware MCP server"
     )
@@ -69,18 +69,11 @@ def add_mcp_subparser(mcp_subparsers: Any) -> None:
         "--allow-dangerous", action="store_true", help="Auto-grant dangerous permissions"
     )
     install_parser.add_argument(
-        "--conflict",
-        choices=["abort", "rename", "replace"],
-        default="abort",
-        help="Strategy for unmanaged .mcp.json collisions",
-    )
-    install_parser.add_argument(
         "--offline", action="store_true", help="Prefer cache and built-in registry"
     )
     install_parser.add_argument("--skip-body", action="store_true", help="Skip body.yaml binding")
-    install_parser.add_argument("--skip-claude", action="store_true", help="Skip .mcp.json merge")
     install_parser.add_argument("--json", action="store_true", help="Output structured JSON")
-    install_parser.add_argument("--project-root", default=".", help="Project root path")
+    install_parser.add_argument("--project-root", help=argparse.SUPPRESS)
     install_parser.add_argument("--yes", action="store_true", help="Non-interactive mode (no-op)")
     install_parser.set_defaults(func=lambda args: dispatch_mcp_install(args))
 
@@ -128,16 +121,6 @@ def add_mcp_subparser(mcp_subparsers: Any) -> None:
     inspect_parser.add_argument("--json", action="store_true", help="Output structured JSON")
     inspect_parser.add_argument("--project-root", default=".", help="Project root path")
     inspect_parser.set_defaults(func=lambda args: dispatch_mcp_inspect(args))
-
-    call_parser = mcp_subparsers.add_parser("call", help="Call a tool on an installed MCP server")
-    call_parser.add_argument("server_name", help="Installed server name")
-    call_parser.add_argument("tool_name", help="Tool name to call")
-    call_parser.add_argument(
-        "--args", dest="tool_args", default="{}", help="JSON-encoded tool arguments"
-    )
-    call_parser.add_argument("--json", action="store_true", help="Output structured JSON")
-    call_parser.add_argument("--project-root", default=".", help="Project root path")
-    call_parser.set_defaults(func=lambda args: dispatch_mcp_call(args))
 
 
 def dispatch_mcp_command(args: argparse.Namespace) -> int:
@@ -242,7 +225,7 @@ def dispatch_mcp_install(args: argparse.Namespace) -> int:
         return 1
 
     hub = HubClient(offline=args.offline, cache_writes=not args.dry_run)
-    engine = InstallEngine(project_root=_project_root(args), hub=hub)
+    engine = InstallEngine(hub=hub)
 
     if args.dry_run:
         try:
@@ -250,7 +233,6 @@ def dispatch_mcp_install(args: argparse.Namespace) -> int:
                 args.alias,
                 version=args.version,
                 skip_body=args.skip_body,
-                skip_claude=args.skip_claude,
                 allow_dangerous=args.allow_dangerous,
             )
         except OnboardingError as exc:
@@ -287,7 +269,6 @@ def dispatch_mcp_install(args: argparse.Namespace) -> int:
                 print(f"  denied:  {', '.join(install_plan.permission_state.denied)}")
             if install_plan.permission_state.pending:
                 print(f"  pending: {', '.join(install_plan.permission_state.pending)}")
-        print(f"Claude merge: {install_plan.claude_action}")
         print("-" * 60)
         print("Dry run: no changes will be written.")
         print("=" * 60)
@@ -299,10 +280,8 @@ def dispatch_mcp_install(args: argparse.Namespace) -> int:
             version=args.version,
             dry_run=False,
             allow_dangerous=args.allow_dangerous,
-            conflict=args.conflict,
             offline=args.offline,
             skip_body=args.skip_body,
-            skip_claude=args.skip_claude,
         )
     except OnboardingError as exc:
         print(f"[ROSClaw MCP] ❌ Installation failed: {exc}", file=sys.stderr)
@@ -324,16 +303,12 @@ def dispatch_mcp_install(args: argparse.Namespace) -> int:
         print(f"Version:      {install_result.version}")
         if install_result.runtime_config_path:
             print(f"Runtime config: {install_result.runtime_config_path}")
-        if install_result.runner_script_path:
-            print(f"Runner script:  {install_result.runner_script_path}")
         if install_result.binding_result:
             print(f"Body binding:   {install_result.binding_result.binding_key}")
             if missing := install_result.binding_result.missing_required_fields:
                 print(f"Missing body fields: {', '.join(missing)}")
             if install_result.binding_result.patched_paths:
                 print(f"  paths:        {', '.join(install_result.binding_result.patched_paths)}")
-        if install_result.claude_result:
-            print(f"Claude merge:   {install_result.claude_result.action}")
         print("Status:       installed")
         for warning in install_result.warnings:
             print(warning, file=sys.stderr)
@@ -503,7 +478,6 @@ def dispatch_mcp_list(args: argparse.Namespace) -> int:
 
 def dispatch_mcp_health(args: argparse.Namespace) -> int:
     """Handle ``rosclaw mcp health``."""
-    from rosclaw.mcp.onboarding.claude_merge import ClaudeMcpMerge
     from rosclaw.mcp.onboarding.health import HealthRunner
     from rosclaw.mcp.onboarding.installed import InstalledRegistry
 
@@ -522,9 +496,7 @@ def dispatch_mcp_health(args: argparse.Namespace) -> int:
                 return {**report, "healthy": True}
             smoke = stdio_client.health_smoke(server_name, timeout=20.0)
             return {**smoke, "scope": "protocol"}
-        runner = HealthRunner(
-            registry=registry, claude_merge=ClaudeMcpMerge(project_root=_project_root(args))
-        )
+        runner = HealthRunner(registry=registry, project_root=_project_root(args))
         return runner.check(server_name, full=args.full).to_dict()
 
     try:
@@ -630,36 +602,5 @@ def dispatch_mcp_inspect(args: argparse.Namespace) -> int:
         print("  extra:")
         for key, value in record.extra.items():
             print(f"    {key}: {value}")
-    print("=" * 60)
-    return 0
-
-
-def dispatch_mcp_call(args: argparse.Namespace) -> int:
-    """Handle ``rosclaw mcp call``."""
-    try:
-        tool_args = json.loads(args.tool_args)
-    except json.JSONDecodeError as exc:
-        print(f"[ROSClaw MCP] ❌ Invalid --args JSON: {exc}", file=sys.stderr)
-        return 1
-
-    try:
-        result = stdio_client.call_server_tool(
-            server_name=args.server_name,
-            tool_name=args.tool_name,
-            arguments=tool_args,
-            timeout=30.0,
-        )
-    except Exception as exc:  # noqa: BLE001
-        print(f"[ROSClaw MCP] ❌ Tool call failed: {exc}", file=sys.stderr)
-        return 1
-
-    if args.json:
-        _print_json(result)
-        return 0
-
-    print("=" * 60)
-    print(f"MCP Tool Result: {args.server_name}/{args.tool_name}")
-    print("=" * 60)
-    print(json.dumps(result, indent=2, default=str, ensure_ascii=False))
     print("=" * 60)
     return 0

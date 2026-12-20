@@ -26,7 +26,7 @@ from rosclaw.adapter_registry import check_server_name, install_lock
 from rosclaw.firstboot.workspace import read_json_mapping, resolve_home
 from rosclaw.mcp.onboarding.installed import InstalledRecord, InstalledRegistry
 from rosclaw.mcp.onboarding.rollback import RollbackContext
-from rosclaw.mcp.onboarding.runner import launch_digests, write_runner_script
+from rosclaw.mcp.onboarding.runner import launch_digests
 from rosclaw.mcp.onboarding.schema import (
     McpManifest,
 )
@@ -306,7 +306,7 @@ def _write_runtime_config(
     home: Path,
     wrapper: Path,
 ) -> Path:
-    """Write the runtime YAML used by ``rosclaw-mcp-run``."""
+    """Write the runtime YAML used by the internal stdio client."""
     runtime_dir = home / "mcp" / "runtime"
     runtime_dir.mkdir(parents=True, exist_ok=True)
     path = runtime_dir / f"{manifest.server_name}.yaml"
@@ -430,8 +430,7 @@ def _activate(
         if record.server_name != name and record.server_dir == str(source):
             raise ValueError("Source already registered under a different server name")
     wrapper = installed / "run_server.py"
-    runner = root / "bin/rosclaw-mcp-run"
-    for path in (wrapper, runner, result.runtime_config_path, registry.path):
+    for path in (wrapper, result.runtime_config_path, registry.path):
         with open_directory(path.parent, create=True):
             pass
         if path.is_symlink() or (
@@ -443,7 +442,7 @@ def _activate(
     rollback = RollbackContext(root / ".staging" / tx, install_root=root)
     switched = False
     try:
-        for path in (wrapper, runner, result.runtime_config_path, registry.path):
+        for path in (wrapper, result.runtime_config_path, registry.path):
             rollback.backup(path)
         if managed:
             if source.exists():
@@ -459,7 +458,6 @@ def _activate(
         py = str(Path(python or sys.executable).expanduser().absolute())
         _write_wrapper(source, installed, py, entrypoint)
         _write_runtime_config(manifest, registry.home, wrapper)
-        write_runner_script(runner.parent)
         registry.add(
             InstalledRecord(
                 server_name=name,

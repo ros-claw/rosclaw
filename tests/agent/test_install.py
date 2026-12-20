@@ -317,6 +317,14 @@ def test_checked_in_codex_and_agent_guides_match_the_harness():
         ("CLAUDE.md", "<!-- ROSCLAW-MANAGED-END -->\nkeep\n<!-- ROSCLAW-MANAGED-BEGIN -->"),
         (".codex/config.toml", "[mcp_servers.rosclaw]\ncommand = 'custom'\n"),
         (".mcp.json", '{"mcpServers":'),
+        (".mcp.json", '{"mcpServers":{},"mcpServers":{}}'),
+        (".mcp.json", '{"mcpServers":{"old":{"command":"/bin/rosclaw-mcp-run"}}}'),
+        (".mcp.json", '{"mcpServers":{"duplicate":{"command":"rosclaw","args":["mcp","serve"]}}}'),
+        (".codex/config.toml", "[mcp_servers.old]\ncommand = '/bin/rosclaw-mcp-run'\n"),
+        (
+            ".codex/config.toml",
+            "[mcp_servers.other]\ncommand = 'rosclaw'\nargs = ['mcp','serve']\n",
+        ),
         (".claude/settings.json", '["keep"]'),
     ],
 )

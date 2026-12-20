@@ -10,7 +10,6 @@ from typing import Any
 
 import pytest
 
-from rosclaw.mcp.onboarding.claude_merge import ClaudeMcpMerge
 from rosclaw.mcp.onboarding.health import HealthRunner, _run_handshake_stdio
 from rosclaw.mcp.onboarding.schema import HealthCheck, McpManifest
 
@@ -27,7 +26,7 @@ def health_runner(
     monkeypatch_registry.install("unitree-g1")
     return HealthRunner(
         home=fake_home,
-        claude_merge=ClaudeMcpMerge(project_root=project_root),
+        project_root=project_root,
     )
 
 
@@ -36,22 +35,18 @@ def managed_mcp_json(
     project_root: Path,
     unitree_manifest: McpManifest,
 ) -> Path:
-    merger = ClaudeMcpMerge(project_root=project_root)
-    merger.merge(
-        server_name=unitree_manifest.server_name,
-        manifest_id=unitree_manifest.id,
-        version=unitree_manifest.version,
-        mcp_json_fragment=unitree_manifest.claude.mcp_json,
-        dry_run=False,
-    )
-    return merger.mcp_json_path
+    from rosclaw.firstboot.mcp import harness_registration
+
+    path = project_root / ".mcp.json"
+    path.write_text(json.dumps({"mcpServers": {"rosclaw": harness_registration(project_root)}}))
+    return path
 
 
 def test_check_not_installed_server_returns_failed(
     fake_home: Path,
     project_root: Path,
 ) -> None:
-    runner = HealthRunner(home=fake_home, claude_merge=ClaudeMcpMerge(project_root=project_root))
+    runner = HealthRunner(home=fake_home, project_root=project_root)
     report = runner.check("unitree-g1")
     assert report.overall == "failed"
     assert any(c.check_id == "installed" and not c.passed for c in report.checks)
@@ -61,7 +56,7 @@ def test_check_all_empty_registry_returns_empty(
     fake_home: Path,
     project_root: Path,
 ) -> None:
-    runner = HealthRunner(home=fake_home, claude_merge=ClaudeMcpMerge(project_root=project_root))
+    runner = HealthRunner(home=fake_home, project_root=project_root)
     assert runner.check_all() == []
 
 
@@ -318,7 +313,7 @@ def test_unknown_check_category_fails(
 ) -> None:
     manifest = unitree_manifest
     manifest.health.checks = [HealthCheck(id="weird", category="unknown_category", required=True)]
-    runner = HealthRunner(home=fake_home, claude_merge=ClaudeMcpMerge(project_root=project_root))
+    runner = HealthRunner(home=fake_home, project_root=project_root)
     report = runner.check(unitree_manifest.server_name, manifest=manifest)
     check = report.checks[0]
     assert not check.passed

@@ -8,7 +8,6 @@ from typing import Any
 import pytest
 import yaml
 
-from rosclaw.mcp.onboarding.claude_merge import ClaudeMcpMerge
 from rosclaw.mcp.onboarding.health import HealthRunner
 from rosclaw.mcp.onboarding.schema import McpManifest
 
@@ -22,7 +21,7 @@ def health_runner(
     monkeypatch_registry.install("unitree-g1")
     return HealthRunner(
         home=fake_home,
-        claude_merge=ClaudeMcpMerge(project_root=project_root),
+        project_root=project_root,
     )
 
 
@@ -106,7 +105,7 @@ def test_optional_profile_missing_does_not_fail(
     # realsense e-URDF profile is optional; binding check should pass without it.
     runner = HealthRunner(
         home=fake_home,
-        claude_merge=ClaudeMcpMerge(project_root=project_root),
+        project_root=project_root,
     )
     report = runner.check(realsense_manifest.server_name, manifest=realsense_manifest)
     binding = next(c for c in report.checks if c.category == "binding")
@@ -128,7 +127,7 @@ def test_required_profile_missing_fails(
     manifest = McpManifest.from_dict(data)
     runner = HealthRunner(
         home=fake_home,
-        claude_merge=ClaudeMcpMerge(project_root=project_root),
+        project_root=project_root,
     )
     report = runner.check(manifest.server_name, manifest=manifest)
     binding = next(c for c in report.checks if c.category == "binding")
@@ -145,7 +144,7 @@ def test_no_binding_check_when_manifest_lacks_binding(
     manifest.body_binding = None
     runner = HealthRunner(
         home=fake_home,
-        claude_merge=ClaudeMcpMerge(project_root=project_root),
+        project_root=project_root,
     )
     report = runner.check(unitree_manifest.server_name, manifest=manifest)
     binding = next((c for c in report.checks if c.category == "binding"), None)

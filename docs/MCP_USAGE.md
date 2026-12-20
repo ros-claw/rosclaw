@@ -85,12 +85,15 @@ rosclaw mcp install unitree-g1 --dry-run --offline
 # 以 JSON 输出计划
 rosclaw mcp install unitree-g1 --dry-run --offline --json
 
-# 实际安装
-rosclaw mcp install unitree-g1 --offline
 ```
 
 完整流程：alias 解析 → 版本求解 → 权限生效检查 → preflight → artifact 安装 →
-runtime runner 注册 → `body.yaml` 绑定 → `.mcp.json` 合并。
+运行配置登记 → `body.yaml` 绑定。
+
+1.5 已移除直接调用硬件的 `mcp call` 和通用 `rosclaw-mcp-run` 启动器。硬件安装不会修改 Agent 配置。
+升级前先结束旧会话，备份项目，核对并移除 `.mcp.json` 和 `.codex/config.toml` 里的旧硬件条目及重复的 ROSClaw 注册。
+项目以外的宿主配置需要另行检查。再用 `rosclaw agent install --project-root .` 配置单个 ROSClaw 入口。
+真机动作必须经 `request_guarded_action` 提交给 rosclawd。
 
 ### 列出可用/已安装的服务器
 
@@ -128,8 +131,6 @@ Git 或本地路径安装的服务器默认只核验登记和文件，标记为 
 - `~/.rosclaw/mcp/permissions.yaml`：权限授权状态
 - `~/.rosclaw/mcp/lock.yaml`：版本锁定
 - `~/.rosclaw/mcp/runtime/<server>.yaml`：运行时配置
-- `~/.rosclaw/mcp/bin/rosclaw-mcp-run`：统一启动脚本
-- `<project-root>/.mcp.json`：Claude Code MCP 配置（ROSClaw managed）
 
 ## 故障排除
 
@@ -141,4 +142,4 @@ Git 或本地路径安装的服务器默认只核验登记和文件，标记为 
 | `rosclaw mcp install` 报 preflight 失败 | 确认清单要求的命令在 PATH 中可执行 |
 | `rosclaw mcp health` protocol 失败 | 确认 transport command 可解析，或检查 runtime 配置 |
 | `rosclaw mcp health` binding 失败 | 确认 `body.yaml` 已链接且包含清单要求的 binding key |
-| `.mcp.json` agent 检查失败 | 确认项目根目录 `.mcp.json` 包含对应的 managed server |
+| `.mcp.json` agent 检查失败 | 确认项目中只有一个 ROSClaw stdio 入口且没有旧硬件条目 |

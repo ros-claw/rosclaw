@@ -402,7 +402,7 @@ Standalone evaluations report `robot_pack: null`.
 | Command | Description | Usage |
 |---------|-------------|-------|
 | `mcp serve` | Start the harness or a read-only telemetry client over stdio. HTTP and SSE expose public metadata only | `rosclaw mcp serve [-h] [--tool-profile {harness,observe,compat}] [--transport {stdio,http,sse}] [--host HOST] [--port PORT] [--robot-id ROBOT_ID] [--project-root PROJECT_ROOT] [--log-level {DEBUG,INFO,WARNING,ERROR,CRITICAL}]` |
-| `mcp install` | Install/register a Hardware MCP server | `rosclaw mcp install [-h] [--version VERSION] [--dry-run] [--allow-dangerous] [--conflict {abort,rename,replace}] [--offline] [--skip-body] [--skip-claude] [--json] [--project-root PROJECT_ROOT] [--yes] alias` |
+| `mcp install` | Install/register a Hardware MCP server | `rosclaw mcp install [-h] [--version VERSION] [--dry-run] [--allow-dangerous] [--offline] [--skip-body] [--json] [--from-git URL] [--revision REVISION] [--local-path PATH] [--python PYTHON] [--no-install-deps] [--yes] [alias]` |
 | `mcp list` | List installed and available Hardware MCP servers | `rosclaw mcp list [-h] [--installed] [--available] [--type TYPE_FILTER] [--bound] [--unbound] [--offline] [--json] [--project-root PROJECT_ROOT]` |
 | `mcp health` | Run health checks for installed Hardware MCP servers | `rosclaw mcp health [-h] [--full] [--json] [--project-root PROJECT_ROOT] [server_name]` |
 

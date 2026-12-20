@@ -61,7 +61,7 @@ def test_install_dry_run_does_not_mutate(
     body_path.parent.mkdir(parents=True, exist_ok=True)
     body_path.write_text("schema_version: rosclaw.body.v1\n", encoding="utf-8")
 
-    engine = InstallEngine(home=fake_home, project_root=project_root)
+    engine = InstallEngine(home=fake_home)
     result = engine.install("unitree-g1", dry_run=True)
 
     assert result.success
@@ -82,14 +82,14 @@ def test_install_writes_registry_and_runtime(
     body_path.parent.mkdir(parents=True, exist_ok=True)
     body_path.write_text("schema_version: rosclaw.body.v1\n", encoding="utf-8")
 
-    engine = InstallEngine(home=fake_home, project_root=project_root)
+    engine = InstallEngine(home=fake_home)
     result = engine.install("unitree-g1", dry_run=False)
 
     assert result.success, result.errors
     assert result.runtime_config_path is not None
-    assert result.runner_script_path is not None
+    assert result.runtime_config_path.is_file()
     assert result.installed_record.status == "installed"
-    assert result.claude_result is not None
+    assert not (project_root / ".mcp.json").exists()
 
 
 def test_install_preflight_failure_aborts(
@@ -105,7 +105,6 @@ def test_install_preflight_failure_aborts(
 
     engine = InstallEngine(
         home=fake_home,
-        project_root=project_root,
         preflight_runner=_FailingPreflight(),
     )
     result = engine.install("unitree-g1", dry_run=True)
@@ -129,7 +128,7 @@ def test_install_forbidden_permission_raises(
     )
     monkeypatch.setattr(hub, "fetch_manifest", lambda manifest_id, version=None: manifest)
 
-    engine = InstallEngine(home=fake_home, project_root=project_root, hub=hub)
+    engine = InstallEngine(home=fake_home, hub=hub)
     with pytest.raises(PermissionDeniedError):
         engine.install("unitree-g1", dry_run=False)
 
@@ -150,7 +149,7 @@ def test_failure_preserves_concurrent_body_edit_and_removes_new_records(
     monkeypatch,
 ):
     monkeypatch_registry.install("unitree-g1")
-    engine = InstallEngine(home=fake_home, project_root=project_root)
+    engine = InstallEngine(home=fake_home)
     body = engine.body_binding.resolver.body_yaml_path
     body.parent.mkdir(parents=True, exist_ok=True)
     body.write_text("schema_version: rosclaw.body.v1\n")
@@ -168,7 +167,7 @@ def test_failure_preserves_concurrent_body_edit_and_removes_new_records(
     assert not engine.permission_store.path.exists()
     assert not (fake_home / "mcp/runtime/unitree-g1.yaml").exists()
     assert not (fake_home / "mcp/bin/rosclaw-mcp-run").exists()
-    assert not engine.claude_merge.mcp_json_path.exists()
+    assert not (project_root / ".mcp.json").exists()
 
 
 @pytest.mark.parametrize("operation", ["plan", "install"])
@@ -179,7 +178,7 @@ def test_invalid_binding_rejected_before_install(
     unitree_manifest,
     operation,
 ):
-    engine = InstallEngine(home=fake_home, project_root=project_root)
+    engine = InstallEngine(home=fake_home)
     solved = engine.version_solver.solve(unitree_manifest.id)
     solved.manifest.body_binding.template["installed_components"] = {"sensors": {}}
     monkeypatch.setattr(engine.version_solver, "solve", lambda *a, **kw: solved)
@@ -201,7 +200,7 @@ def test_post_publish_cleanup_cannot_undo_a_committed_connection(
     from rosclaw.mcp.onboarding.rollback import RollbackContext
 
     monkeypatch_registry.install("unitree-g1")
-    engine = InstallEngine(home=fake_home, project_root=project_root)
+    engine = InstallEngine(home=fake_home)
     body = engine.body_binding.resolver.body_yaml_path
     body.parent.mkdir(parents=True, exist_ok=True)
     body.write_text("schema_version: rosclaw.body.v1\n")
@@ -218,14 +217,14 @@ def test_post_publish_cleanup_cannot_undo_a_committed_connection(
 
 
 def test_skip_flags_apply_to_the_preview(fake_home, project_root):
-    engine = InstallEngine(home=fake_home, project_root=project_root)
-    result = engine.install("unitree-g1", dry_run=True, skip_body=True, skip_claude=True)
+    engine = InstallEngine(home=fake_home)
+    result = engine.install("unitree-g1", dry_run=True, skip_body=True)
     assert result.binding_result is None
     assert result.installed_record.body_binding_key is None
-    assert result.claude_result is None
-    plan = engine.plan("unitree-g1", skip_body=True, skip_claude=True)
+    assert "claude_result" not in result.to_dict()
+    plan = engine.plan("unitree-g1", skip_body=True)
     assert not plan.body_patch
-    assert plan.claude_action == "skip"
+    assert "claude_action" not in plan.to_dict()
 
 
 def test_select_installer_unsupported_type() -> None:
@@ -245,7 +244,7 @@ def test_rollback_does_not_erase_concurrent_denial(
     from rosclaw.mcp.onboarding.permissions import PermissionStore
 
     monkeypatch_registry.install("unitree-g1")
-    engine = InstallEngine(home=fake_home, project_root=project_root)
+    engine = InstallEngine(home=fake_home)
     permissions = PermissionStore(fake_home)
     started = Event()
     finished = Event()
@@ -266,7 +265,7 @@ def test_rollback_does_not_erase_concurrent_denial(
 
         monkeypatch.setattr(engine.registry, "add", fail)
         with pytest.raises(InstallationError, match="fail before commit"):
-            engine.install("unitree-g1", skip_body=True, skip_claude=True)
+            engine.install("unitree-g1", skip_body=True)
         tasks[0].result(timeout=4)
     assert permissions.is_denied("camera", "read")
     assert list(permissions.load()) == ["camera"]

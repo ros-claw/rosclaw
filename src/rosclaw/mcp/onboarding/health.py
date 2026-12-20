@@ -17,7 +17,6 @@ from typing import Any
 
 from rosclaw.firstboot.workspace import resolve_home
 from rosclaw.mcp.onboarding.binding import BodyBindingManager
-from rosclaw.mcp.onboarding.claude_merge import ClaudeMcpMerge
 from rosclaw.mcp.onboarding.hub_client import HubClient
 from rosclaw.mcp.onboarding.installed import InstalledRegistry
 from rosclaw.mcp.onboarding.permissions import PermissionStore
@@ -122,14 +121,14 @@ class HealthRunner:
         hub: HubClient | None = None,
         permission_store: PermissionStore | None = None,
         body_binding: BodyBindingManager | None = None,
-        claude_merge: ClaudeMcpMerge | None = None,
+        project_root: Path | None = None,
     ) -> None:
         self.home = resolve_home(str(home) if home else None)
         self.registry = registry or InstalledRegistry(home=self.home)
         self.hub = hub or HubClient(home=self.home)
         self.permission_store = permission_store or PermissionStore(home=self.home)
         self.body_binding = body_binding or BodyBindingManager(workspace=self.home)
-        self.claude_merge = claude_merge or ClaudeMcpMerge()
+        self.project_root = project_root or Path.cwd()
 
     def check(
         self,
@@ -178,7 +177,7 @@ class HealthRunner:
                             required=True,
                             message=(
                                 f"manifest 已下架/缺失（{exc}）——陈旧安装记录："
-                                f"`rosclaw mcp uninstall {server_name}` 卸载"
+                                f"用 `rosclaw mcp inspect {server_name}` 核对安装来源"
                                 "或重装当前可用版本"
                             ),
                         )
@@ -337,8 +336,9 @@ class HealthRunner:
         check: HealthCheck,
         manifest: McpManifest,
     ) -> tuple[bool, str]:
-        managed = self.claude_merge.list_managed_servers()
-        claude_server_name = manifest.claude_server_name
-        if claude_server_name in managed:
-            return True, "managed server present in .mcp.json"
-        return False, "managed server not found in .mcp.json"
+        from rosclaw.agent.validate import validate_mcp_json
+
+        errors = validate_mcp_json(self.project_root / ".mcp.json", require_stdio=True)
+        if errors:
+            return False, " ".join(errors)
+        return True, "ROSClaw stdio harness configured"

@@ -12,6 +12,7 @@ from typing import Any
 from rosclaw.agent.merge import MergeConflictError, json_merge_with_conflict_detection
 from rosclaw.agent.templates import MANAGED_BEGIN, MANAGED_END
 from rosclaw.agent.tool_catalog import default_tool_names
+from rosclaw.utils.files import read_json_object
 
 
 @dataclass
@@ -93,31 +94,50 @@ def _has_rosclaw_stdio_command(server: dict[str, Any]) -> bool:
     )
 
 
-def validate_mcp_json(path: Path) -> list[str]:
-    """Validate .mcp.json structure."""
-    errors: list[str] = []
-    if not path.exists():
-        errors.append(f"Missing {path}")
-        return errors
-    try:
-        with path.open("r", encoding="utf-8") as f:
-            data = json.load(f)
-    except json.JSONDecodeError as e:
-        errors.append(f"Invalid JSON in {path}: {e}")
-        return errors
+def _check_alternate_servers(path: Path, servers: dict[str, Any]) -> list[str]:
+    """Flag old ROSClaw integrations without modifying unrelated project servers."""
+    errors = []
+    for name, item in servers.items():
+        if not isinstance(item, dict):
+            continue
+        command = Path(str(item.get("command", ""))).name
+        if (
+            command == "rosclaw-mcp-run"
+            or "x-rosclaw.managed" in item
+            or (name != "rosclaw" and _has_rosclaw_stdio_command(item))
+        ):
+            errors.append(
+                f"{path} contains an additional or retired ROSClaw server {name!r}. "
+                "Back up the file and remove that entry before installing the harness."
+            )
+    return errors
 
-    if not isinstance(data, dict):
-        errors.append(f"{path} must be a JSON object")
-        return errors
+
+def validate_mcp_json(path: Path, *, require_stdio: bool = False) -> list[str]:
+    """Validate the ROSClaw project registration without starting a server."""
+    errors: list[str] = []
+    try:
+        data = read_json_object(path)
+    except FileNotFoundError:
+        return [f"Missing {path}"]
+    except (OSError, ValueError, RecursionError) as exc:
+        return [f"Invalid JSON in {path}: {exc}"]
     servers = data.get("mcpServers")
     if not isinstance(servers, dict) or not servers:
         errors.append(f"{path} has no mcpServers configured")
     elif "rosclaw" not in servers:
         errors.append(f"{path} is missing the rosclaw server")
     else:
+        errors.extend(_check_alternate_servers(path, servers))
         server = servers["rosclaw"]
         if not isinstance(server, dict):
             errors.append(f"{path} rosclaw server must be a JSON object")
+        elif require_stdio and (
+            not _has_rosclaw_stdio_command(server)
+            or "url" in server
+            or server.get("type", "stdio") != "stdio"
+        ):
+            errors.append(f"{path} requires a ROSClaw stdio harness")
         elif not _has_rosclaw_stdio_command(server) and not isinstance(server.get("url"), str):
             errors.append(f"{path} rosclaw server has no ROSClaw command or URL")
     return errors
@@ -135,6 +155,8 @@ def validate_codex_config(path: Path) -> list[str]:
         return [f"Invalid TOML in {path}: {exc}"]
 
     servers = data.get("mcp_servers")
+    if isinstance(servers, dict):
+        errors.extend(_check_alternate_servers(path, servers))
     server = servers.get("rosclaw") if isinstance(servers, dict) else None
     if not isinstance(server, dict):
         return [f"{path} is missing mcp_servers.rosclaw"]

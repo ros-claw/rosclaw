@@ -374,8 +374,6 @@ ROSClaw 可以从声明式 manifest 自动安装硬件 MCP Server，并持续检
 # 预览安装计划（不写任何文件）
 ./rosclaw mcp install unitree-g1 --dry-run --offline
 
-# 离线安装内置硬件 MCP
-./rosclaw mcp install unitree-g1 --offline
 
 # 预览公共 Hub 包（去掉 --offline 即可从网络获取）
 ./rosclaw mcp install ros-claw/g1-mcp --dry-run --offline
@@ -393,7 +391,7 @@ ROSCLAW_MCP_HUB=https://my-hub.example.com ./rosclaw mcp install ros-claw/g1-mcp
 ./rosclaw mcp health unitree-g1 --full --json
 ```
 
-`--dry-run` 可以在写入前查看解析出的 manifest、版本、artifact、body patch、权限和 Claude `.mcp.json` 合并计划；`--offline` 强制只使用本地缓存和内置 registry。
+`--dry-run` 可预览清单、版本、软件包、本体配置变更和权限。`--offline` 从本地缓存与内置目录读取元数据，示例清单不含适配器安装包。硬件安装不会改写宿主配置。升级前请备份并移除旧的 `rosclaw-mcp-run` 条目，让宿主通过 `rosclaw` 入口使用机器人。
 
 完整生命周期、状态文件、权限和排错指南见 `docs/HARDWARE_MCP_ONBOARDING.md`。
 

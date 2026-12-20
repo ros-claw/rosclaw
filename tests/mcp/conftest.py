@@ -153,9 +153,9 @@ def installed_unitree(
 ) -> None:
     """Record a fake installed unitree-g1 server and runtime artifacts."""
     from rosclaw.mcp.onboarding.installed import InstalledRecord, InstalledRegistry
-    from rosclaw.mcp.onboarding.runner import ensure_runner
+    from rosclaw.mcp.onboarding.runner import write_runtime_config
 
-    runtime_path, runner_path = ensure_runner(unitree_manifest, fake_home)
+    runtime_path = write_runtime_config(unitree_manifest, fake_home / "mcp/runtime")
     server_dir = fake_home / "mcp" / "servers" / unitree_manifest.server_name
     server_dir.mkdir(parents=True, exist_ok=True)
     registry = InstalledRegistry(home=fake_home)

@@ -63,10 +63,6 @@ class EurdfHashMismatchError(BindingError):
     """e-URDF profile hash does not match the manifest declaration."""
 
 
-class ClaudeMergeError(OnboardingError):
-    """Merging into .mcp.json failed or produced an invalid configuration."""
-
-
 class HealthCheckError(OnboardingError):
     """A health check could not be executed."""
 

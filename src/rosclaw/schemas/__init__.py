@@ -11,7 +11,6 @@ from __future__ import annotations
 from rosclaw.mcp.onboarding.schema import (
     Artifact,
     BodyBindingTemplate,
-    ClaudeMcpConfig,
     HealthCheck,
     McpConfig,
     McpManifest,
@@ -93,7 +92,6 @@ __all__ = [
     # hardware MCP onboarding
     "Artifact",
     "BodyBindingTemplate",
-    "ClaudeMcpConfig",
     "HealthCheck",
     "McpConfig",
     "McpManifest",

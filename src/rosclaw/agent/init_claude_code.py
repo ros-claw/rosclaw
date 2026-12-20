@@ -34,6 +34,7 @@ from rosclaw.agent.templates import (
     render_rosclaw_skill_md,
 )
 from rosclaw.agent.validate import agent_target_paths, validate_project
+from rosclaw.utils.files import parse_json_object
 
 
 def _is_rosclaw_managed_mcp_config(data: dict[str, Any]) -> bool:
@@ -56,7 +57,7 @@ def _is_rosclaw_managed_mcp_config(data: dict[str, Any]) -> bool:
 
 def _merge_config(path: Path, existing: str, content: str | dict[str, Any]) -> str:
     if isinstance(content, dict):
-        data = json.loads(existing) if path.exists() else {}
+        data = parse_json_object(existing) if path.exists() else {}
         if not isinstance(data, dict):
             raise AgentConfigConflictError(f"{path} must be a JSON object")
         if path.name == ".mcp.json":

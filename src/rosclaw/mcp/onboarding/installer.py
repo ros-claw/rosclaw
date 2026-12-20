@@ -1,7 +1,7 @@
 """Hardware MCP staged installer.
 
 Orchestrates alias resolution, version solving, preflight, artifact
-installation, runner registration, body binding, Claude ``.mcp.json`` merge,
+installation, runtime registration, body binding,
 and local state updates. Every mutating operation is tracked by a
 ``RollbackContext`` so a failure restores the previous state.
 """
@@ -20,7 +20,6 @@ from typing import Any, Protocol
 from rosclaw.adapter_registry import install_lock
 from rosclaw.firstboot.workspace import resolve_home
 from rosclaw.mcp.onboarding.binding import BindingResult, BodyBindingManager, binding_patch
-from rosclaw.mcp.onboarding.claude_merge import ClaudeMcpMerge, ClaudeMergeResult
 from rosclaw.mcp.onboarding.errors import (
     InstallationError,
     OnboardingError,
@@ -35,7 +34,7 @@ from rosclaw.mcp.onboarding.permissions import PermissionState, PermissionStore
 from rosclaw.mcp.onboarding.preflight import PreflightRunner
 from rosclaw.mcp.onboarding.resolver import AliasResolver, SolvedVersion, VersionSolver
 from rosclaw.mcp.onboarding.rollback import RollbackContext
-from rosclaw.mcp.onboarding.runner import ensure_runner, launch_digests
+from rosclaw.mcp.onboarding.runner import launch_digests, write_runtime_config
 from rosclaw.mcp.onboarding.schema import Artifact, McpManifest
 from rosclaw.utils.files import open_directory
 
@@ -50,7 +49,6 @@ class InstallPlan:
     install_command: str | None
     body_patch: dict[str, Any]
     permission_state: PermissionState
-    claude_action: str = "skip"
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -64,7 +62,6 @@ class InstallPlan:
             "install_command": self.install_command,
             "body_patch": self.body_patch,
             "permission_state": self.permission_state.to_dict(),
-            "claude_action": self.claude_action,
         }
 
 
@@ -77,10 +74,8 @@ class InstallResult:
     manifest_id: str
     version: str
     runtime_config_path: Path | None = None
-    runner_script_path: Path | None = None
     installed_record: InstalledRecord | None = None
     binding_result: BindingResult | None = None
-    claude_result: ClaudeMergeResult | None = None
     permission_state: PermissionState | None = None
     errors: list[str] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
@@ -94,10 +89,8 @@ class InstallResult:
             "runtime_config_path": str(self.runtime_config_path)
             if self.runtime_config_path
             else None,
-            "runner_script_path": str(self.runner_script_path) if self.runner_script_path else None,
             "installed_record": self.installed_record.to_dict() if self.installed_record else None,
             "binding_result": self.binding_result.to_dict() if self.binding_result else None,
-            "claude_result": self.claude_result.to_dict() if self.claude_result else None,
             "permission_state": self.permission_state.to_dict() if self.permission_state else None,
             "errors": list(self.errors),
             "warnings": list(self.warnings),
@@ -238,7 +231,6 @@ class InstallEngine:
     def __init__(
         self,
         home: Path | str | None = None,
-        project_root: Path | str | None = None,
         hub: HubClient | None = None,
         alias_resolver: AliasResolver | None = None,
         version_solver: VersionSolver | None = None,
@@ -247,10 +239,8 @@ class InstallEngine:
         registry: InstalledRegistry | None = None,
         lockfile: Lockfile | None = None,
         body_binding: BodyBindingManager | None = None,
-        claude_merge: ClaudeMcpMerge | None = None,
     ) -> None:
         self.home = resolve_home(str(home) if home else None)
-        self.project_root = Path(project_root) if project_root else Path.cwd()
         self.hub = hub or HubClient(home=self.home)
         self.alias_resolver = alias_resolver or AliasResolver(hub=self.hub, home=self.home)
         self.lockfile = lockfile or Lockfile(home=self.home)
@@ -259,7 +249,6 @@ class InstallEngine:
         self.permission_store = permission_store or PermissionStore(home=self.home)
         self.registry = registry or InstalledRegistry(home=self.home)
         self.body_binding = body_binding or BodyBindingManager(workspace=self.home)
-        self.claude_merge = claude_merge or ClaudeMcpMerge(project_root=self.project_root)
 
     def plan(
         self,
@@ -267,7 +256,6 @@ class InstallEngine:
         version: str | None = None,
         *,
         skip_body: bool = False,
-        skip_claude: bool = False,
         allow_dangerous: bool = False,
     ) -> InstallPlan:
         """Return the installation plan for ``alias`` without mutating state."""
@@ -279,11 +267,7 @@ class InstallEngine:
         installer = _select_installer(artifact)
         install_result = installer.install(manifest, artifact, dry_run=True)
 
-        claude_action = "skip"
-        if not skip_claude and manifest.claude and manifest.claude.mcp_json:
-            claude_action = "merge"
-
-        permissions = manifest.permissions or None
+        permissions = manifest.permissions
         permission_state = (
             self.permission_store.compute_effective(
                 manifest.server_name, permissions, allow_dangerous=allow_dangerous
@@ -299,7 +283,6 @@ class InstallEngine:
             install_command=install_result.get("command"),
             body_patch=body_patch,
             permission_state=permission_state,
-            claude_action=claude_action,
         )
 
     def install(
@@ -308,10 +291,8 @@ class InstallEngine:
         version: str | None = None,
         dry_run: bool = False,
         allow_dangerous: bool = False,
-        conflict: str = "abort",
         offline: bool = False,
         skip_body: bool = False,
-        skip_claude: bool = False,
     ) -> InstallResult:
         """Install a Hardware MCP server.
 
@@ -320,10 +301,8 @@ class InstallEngine:
             version: Optional exact version to install.
             dry_run: If True, do not mutate the filesystem.
             allow_dangerous: Whether to auto-grant dangerous permissions.
-            conflict: Strategy for unmanaged ``.mcp.json`` collisions.
             offline: Prefer cache and built-in registry.
             skip_body: Skip body.yaml binding.
-            skip_claude: Skip ``.mcp.json`` merge.
 
         Returns:
             ``InstallResult`` describing the outcome.
@@ -335,12 +314,10 @@ class InstallEngine:
                 self.registry.load()
                 self.lockfile.load()
                 self.permission_store.load()
-                for folder in ("runtime", "bin", ".staging"):
+                for folder in ("runtime", ".staging"):
                     with open_directory(self.home / "mcp" / folder, create=True):
                         pass
-            return self._install(
-                alias, version, dry_run, allow_dangerous, conflict, offline, skip_body, skip_claude
-            )
+            return self._install(alias, version, dry_run, allow_dangerous, offline, skip_body)
 
     def _install(
         self,
@@ -348,10 +325,8 @@ class InstallEngine:
         version: str | None,
         dry_run: bool,
         allow_dangerous: bool,
-        conflict: str,
         offline: bool,
         skip_body: bool,
-        skip_claude: bool,
     ) -> InstallResult:
         if offline:
             self.hub.offline = True
@@ -370,7 +345,6 @@ class InstallEngine:
         installer = _select_installer(artifact)
         runtime_dir = self.home / "mcp" / "runtime"
         runtime_config_path = runtime_dir / f"{server_name}.yaml"
-        mcp_json_path = self.claude_merge.mcp_json_path
         body_yaml_path = self.body_binding.resolver.body_yaml_path
 
         result = InstallResult(
@@ -406,18 +380,11 @@ class InstallEngine:
             installer.install(manifest, artifact, dry_run=True)
             result.success = True
             result.runtime_config_path = runtime_config_path
-            result.runner_script_path = self.home / "mcp" / "bin" / "rosclaw-mcp-run"
             if patch and manifest.body_binding:
                 result.binding_result = BindingResult(
                     binding_key=manifest.body_binding.binding_key,
                     body_yaml_path=body_yaml_path,
                     patched_paths=list(patch),
-                )
-            if manifest.claude and not skip_claude:
-                result.claude_result = ClaudeMergeResult(
-                    path=mcp_json_path,
-                    server_name=manifest.claude_server_name,
-                    action="dry-run:merge",
                 )
             result.installed_record = InstalledRecord(
                 server_name=server_name,
@@ -457,25 +424,8 @@ class InstallEngine:
                 )
 
             rollback.backup(runtime_config_path)
-            rollback.backup(self.home / "mcp" / "bin" / "rosclaw-mcp-run")
-            runtime_path, runner_path = ensure_runner(manifest, self.home)
+            runtime_path = write_runtime_config(manifest, runtime_dir)
             result.runtime_config_path = runtime_path
-            result.runner_script_path = runner_path
-
-            # Claude .mcp.json merge.
-            claude_result: ClaudeMergeResult | None = None
-            if not skip_claude and manifest.claude and manifest.claude.mcp_json:
-                rollback.backup(mcp_json_path)
-                claude_server_name = manifest.claude_server_name
-                claude_result = self.claude_merge.merge(
-                    server_name=claude_server_name,
-                    manifest_id=manifest_id,
-                    version=solved.version,
-                    mcp_json_fragment=manifest.claude.mcp_json,
-                    conflict=conflict,
-                    dry_run=False,
-                )
-                result.claude_result = claude_result
 
             # Update lockfile.
             rollback.backup(self.lockfile.path)

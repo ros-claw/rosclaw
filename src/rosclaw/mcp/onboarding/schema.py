@@ -1,8 +1,7 @@
 """ROSClaw Hardware MCP manifest schema.
 
 This module defines the dataclass model for the Hardware MCP manifest
-(https://schemas.rosclaw.io/mcp/hardware-manifest.schema.json) and related
-Claude Code configuration fragments.
+(https://schemas.rosclaw.io/mcp/hardware-manifest.schema.json).
 
 All dataclasses provide ``from_dict`` / ``to_dict`` helpers so the layer
 remains serialization-agnostic (JSON in production, dict in tests).
@@ -600,34 +599,6 @@ class HealthDecl:
         )
 
 
-# ── Claude Code merge template ──
-
-
-@dataclass
-class ClaudeMcpConfig:
-    """Fragment written into the project ``.mcp.json``."""
-
-    scope_default: str = "project"
-    mcp_json: dict[str, Any] = field(default_factory=dict)
-    claude_md_snippet: str = ""
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "scopeDefault": self.scope_default,
-            "mcpJson": dict(self.mcp_json),
-            "claudeMdSnippet": self.claude_md_snippet,
-        }
-
-    @classmethod
-    def from_dict(cls, data: dict[str, Any] | None) -> ClaudeMcpConfig:
-        data = data or {}
-        return cls(
-            scope_default=data.get("scopeDefault", "project"),
-            mcp_json=_dict(data.get("mcpJson")),
-            claude_md_snippet=data.get("claudeMdSnippet", ""),
-        )
-
-
 # ── Lifecycle / compatibility / security ──
 
 
@@ -722,7 +693,6 @@ class McpManifest:
     permissions: Permissions | None = None
     install: InstallDecl | None = None
     health: HealthDecl | None = None
-    claude: ClaudeMcpConfig | None = None
     compatibility: CompatibilityDecl | None = None
     security: SecurityDecl | None = None
     lifecycle: LifecycleDecl | None = None
@@ -739,20 +709,6 @@ class McpManifest:
         if self.mcp:
             return self.mcp.server_name
         return f"rosclaw-{self.name}"
-
-    @property
-    def claude_server_name(self) -> str:
-        """Return the server key declared in the Claude ``mcpJson`` fragment.
-
-        The fragment's ``mcpServers`` key is the name Claude Code uses in
-        ``.mcp.json``. It may differ from ``server_name`` (e.g. prefixed with
-        ``rosclaw-``).
-        """
-        if self.claude and self.claude.mcp_json:
-            servers = self.claude.mcp_json.get("mcpServers", {})
-            if servers:
-                return str(next(iter(servers.keys())))
-        return self.server_name
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize to a dict matching the JSON manifest shape."""
@@ -794,8 +750,6 @@ class McpManifest:
             result["install"] = self.install.to_dict()
         if self.health:
             result["health"] = self.health.to_dict()
-        if self.claude:
-            result["claude"] = self.claude.to_dict()
         if self.compatibility:
             result["compatibility"] = self.compatibility.to_dict()
         if self.security:
@@ -864,7 +818,6 @@ class McpManifest:
             permissions=Permissions.from_dict(data.get("permissions")),
             install=InstallDecl.from_dict(data.get("install")),
             health=HealthDecl.from_dict(data.get("health")),
-            claude=ClaudeMcpConfig.from_dict(data.get("claude")),
             compatibility=CompatibilityDecl.from_dict(data.get("compatibility")),
             security=SecurityDecl.from_dict(data.get("security")),
             lifecycle=LifecycleDecl.from_dict(data.get("lifecycle")),

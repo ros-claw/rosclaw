@@ -123,21 +123,10 @@ class TestMcpHealth:
 
     @pytest.fixture
     def _managed_mcp_json(self, project_root: Path) -> None:
-        mcp_json = project_root / ".mcp.json"
-        mcp_json.write_text(
-            json.dumps(
-                {
-                    "mcpServers": {
-                        "rosclaw-unitree-g1": {
-                            "type": "stdio",
-                            "command": "rosclaw-mcp-run",
-                            "args": ["unitree-g1"],
-                            "x-rosclaw.managed": {},
-                        }
-                    }
-                }
-            ),
-            encoding="utf-8",
+        from rosclaw.firstboot.mcp import harness_registration
+
+        (project_root / ".mcp.json").write_text(
+            json.dumps({"mcpServers": {"rosclaw": harness_registration(project_root)}})
         )
 
     def test_cli_health_unitree_ok(
