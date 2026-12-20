@@ -778,6 +778,31 @@ def test_episode_interval_rejects_unordered_and_ambiguous_bounds(bounds):
         _query(action_id=None, episode_search=bounds)
 
 
+def test_newest_episode_orders_by_instant_and_never_substitutes_an_older_short_hit():
+    facts = Facts()
+
+    def row(key, when):
+        value = {**facts.receipt, "id": "fact-" + key, "action_id": key, "recorded_at": when}
+        value["receipt"] = {**value["receipt"], "action_id": key}
+        value.pop("content_hash")
+        value["content_hash"] = _canonical_sha256(value)
+        return value
+
+    old = row("old", "2026-12-01T12:00:00Z")
+    new = row("new" * 60, "2026-12-01T06:00:00.000001-06:00")
+    tied = row("other", "2026-12-01T12:00:00.000001Z")
+    facts.search_receipt_facts = lambda *args, **kwargs: [old, tied, new]
+    query = _query(action_id=None, episode_search={}, top_k=1)
+    first = _retrieve(query, facts)
+    assert [h["value"]["action_id"] for h in first["hits"]] == [new["action_id"]]
+    assert first["omissions"]["task-episodic"] == "TOP_K_BUDGET"
+    small = _retrieve(query.model_copy(update={"max_bytes": 1400}), facts)
+    assert small["hits"] == [] and small["status"] == "ABSTAIN"
+    assert small["omissions"]["task-episodic"] == "CONTEXT_BUDGET_INSUFFICIENT"
+    facts.search_receipt_facts = lambda *args, **kwargs: [old]
+    assert _retrieve(query.model_copy(update={"max_bytes": 1400}), facts)["hits"]
+
+
 def test_episode_interval_rechecks_original_time_when_store_ignores_filters():
     facts = Facts()
     facts.search_receipt_facts = lambda *args, **kwargs: [facts.receipt]

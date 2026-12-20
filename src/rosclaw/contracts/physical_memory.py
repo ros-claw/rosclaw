@@ -185,7 +185,8 @@ class PhysicalMemoryQuery(BaseModel):
     """Supply a body, evidence domains and at least one selector.
 
     Use episode_search with one execution domain to find past actions.
-    For full errors call get_execution_receipt with the hit's get_execution_receipt fields.
+    The summary provides IDs, public fault_code and final_state. Read the original
+    receipt only for additional detail explicitly requested.
     action_id retrieves a stored fact only. Scope comes from the operator.
     Use recent_recordings with UNKNOWN to discover recording IDs.
     With a known practice_id or recording_id, use recording_streams={} to discover windows.
@@ -215,7 +216,9 @@ class PhysicalMemoryQuery(BaseModel):
     recording_search: RecordingSearch | None = None
     procedure: ProcedureSelector | None = None
     max_experts: int = Field(default=3, ge=1, le=3)
-    top_k: int = Field(default=5, ge=1, le=100)
+    top_k: int = Field(
+        default=5, ge=1, le=100, description="Use 1 for the newest episode_search match."
+    )
     max_bytes: int = Field(default=16000, ge=1024, le=262144)
     timeout_ms: int = Field(default=1500, ge=1, le=5000)
 

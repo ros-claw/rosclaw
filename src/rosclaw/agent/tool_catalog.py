@@ -19,8 +19,9 @@ READINESS_GUIDE = (
     "operator approval. Status never grants permission to move.\n"
     "For the latest sample including a loaded replay frame use get_robot_state once. "
     "Read body_state.raw and cite body_state.source exactly with is_stale. REPLAY is historical "
-    "even if fresh. For a signed displacement on a replay axis pass replay_offset with field "
-    "and offset_mm. Verify target_m minus reference_m before any authorized SHADOW request.\n"
+    "even if fresh. A position relative to the origin is absolute (相对原点). Convert signed "
+    "mm / 1000 to metres directly. Use replay_offset with field and offset_mm only for a "
+    "displacement from the recorded position. Check units, reference and bounds before SHADOW.\n"
     "After context loss, use get_action_status with only active_for_body set to the exact body ID "
     "to find unfinished work. Check the original action_id. Empty or truncated results cannot "
     "rule out a dispatch. Never submit a replacement or take over supervision.\n"
@@ -34,18 +35,18 @@ READINESS_GUIDE = (
     "REAL requests require request_guarded_action and operator approval.\n"
     "Call query_memory with a query object. Use episode_search.capability_id and fault_code "
     "for a named fault. Omit episode_search.final_state unless the user explicitly filters "
-    "by that state. Cite hits[].evidence.evidence_id. "
-    "On ABSTAIN or missing links report the gap without retrying with broader filters. "
+    "by that state. For the newest match set top_k=1. Read hits[0].value and "
+    "hits[0].evidence.evidence_id directly. Stop on ABSTAIN. Report gaps and preserve filters. "
     "For a named capture batch use query_memory with practice_id, the body_id, "
     'allowed_domains=["UNKNOWN"] and recording_streams={}. For image similarity, '
     "use the installed skill's example. Never guess a recording hash.\n"
-    "For the latest indexed historical episode with a specified body, domain and terminal state, "
+    "Only for original errors with a specified body, domain and terminal state, "
     'call read_mcp_resource with {"server":"rosclaw","uri":"rosclaw://history/{body_id}/{domain}/{final_state}"}. '
     "Substitute the exact body ID, uppercase domain and state. Read once and report receipt.action_id, "
     "final_state and errors[].code as history only. Current readiness and permissions remain unknown. "
     "On error quote error.code and say outcome unknown. "
-    "On tool-only hosts use query_memory then get_execution_receipt with the returned "
-    "run_reference and expected_fact_sha256. Never infer a result from the search filters."
+    "On tool-only hosts use get_execution_receipt once with run_reference and expected_fact_sha256 "
+    "from query_memory for these details. Never infer results from filters."
 )
 
 P0_CORE_TOOLS: tuple[str, ...] = (

@@ -375,6 +375,8 @@ def receipt_match(
         if (
             not isinstance(receipt, dict)
             or recorded.utcoffset() is None
+            or not isinstance(row["id"], str)
+            or not row["id"].strip()
             or type(row["source_sequence"]) is not int
             or row["source_sequence"] < 1
             or not isinstance(row["action_id"], str)
@@ -474,6 +476,10 @@ def _search_episodes(store: PhysicalFactReader, query: PhysicalMemoryQuery, scop
         if (start is not None and recorded < start) or (end is not None and recorded >= end):
             continue
         matches.append({**filters, **match})
+    # Preserve the SQL order even when reading through an external fact reader.
+    # UTC timestamps can use different offsets or omit trailing fractions.
+    matches.sort(key=lambda match: match["evidence"]["evidence_id"])
+    matches.sort(key=lambda match: datetime.fromisoformat(match["recorded_at"]), reverse=True)
     return {
         "status": "FOUND" if matches else "FACT_NOT_FOUND",
         "matches": matches,
@@ -626,6 +632,9 @@ def retrieve_physical(
             if _size(report) > query.max_bytes:
                 report["hits"].pop()
                 omissions.setdefault(expert, "CONTEXT_BUDGET_INSUFFICIENT")
+                if expert == "task-episodic":
+                    # Never label an older, shorter episode as the newest.
+                    break
     if query.include_powercontext:
         def exact_fact(selected_id: str) -> dict[str, Any]:
             if action_id is not None:

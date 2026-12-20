@@ -130,6 +130,9 @@ async def test_harness_profile_advertises_only_robot_tools(tmp_path: Path) -> No
         assert "replay_offset" in state.inputSchema["properties"]
         assert "body_state.raw" in state.description and "body_state.source" in state.description
         assert "replay_offset" in instructions and "replay_offset" in skill.contents[0].text
+        for guide in (state.description, instructions, skill.contents[0].text):
+            assert "origin" in guide.lower() and "absolute" in guide.lower()
+            assert "1000" in guide
         response = await session.call_tool(
             "get_robot_state", {"replay_offset": {"field": "x_m", "offset_mm": -10}}
         )
@@ -147,6 +150,10 @@ async def test_harness_profile_advertises_only_robot_tools(tmp_path: Path) -> No
             assert tool_hint and field in tool_hint
         memory_hint = tools["query_memory"].description
         assert memory_hint and "episode_search.final_state" in memory_hint and "ABSTAIN" in memory_hint
+        for guide in (memory_hint, instructions, skill.contents[0].text):
+            assert "hits[0]" in guide and "top_k" in guide and "evidence_id" in guide
+            assert "ABSTAIN" in guide
+        assert "only" in tools["get_execution_receipt"].description.lower()
         status_filter = tools["list_body_capabilities"].inputSchema["properties"]["status"]
         assert status_filter["default"] == "all"
         assert status_filter["enum"] == ["all", "enabled", "degraded", "disabled", "forbidden"]
@@ -172,6 +179,7 @@ async def test_harness_profile_advertises_only_robot_tools(tmp_path: Path) -> No
         assert query["additionalProperties"] is False
         selectors = query["properties"]
         assert "scope_id" not in selectors
+        assert "newest" in selectors["top_k"]["description"].lower()
         assert {"action_id", "episode_search", "recording_window", "recording_streams", "procedure"} <= selectors.keys()
         assert "recording_streams" in memory_hint
         assert "practice_id" in memory_hint and "practice_id" in selectors
@@ -351,6 +359,15 @@ async def test_harness_reads_original_daemon_receipt_after_restart(tmp_path):
                 "get_execution_receipt", {"run_reference": "missing-action"}
             )
             assert json.loads(missing.content[0].text)["error"]["code"] == "ACTION_NOT_FOUND"
+            history = await session.call_tool(
+                "get_execution_receipt",
+                {"run_reference": "missing-action", "expected_fact_sha256": digest},
+            )
+            error = json.loads(history.content[0].text)["error"]
+            assert error["code"] == "ACTION_NOT_FOUND"
+            assert error["details"]["retryable"] is False
+            assert "query_memory" in error["message"] and "get_action_status" in error["message"]
+            assert "EXECUTOR_UNAVAILABLE" not in history.content[0].text
         finally:
             await _terminate_process(daemon)
 

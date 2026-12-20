@@ -32,7 +32,7 @@ def replay_provenance(body: dict[str, Any], robot_id: object, *, replay: bool) -
 
 
 class ReplayOffset(BaseModel):
-    """Read-only translation along one recorded Cartesian axis, in its original frame."""
+    """Displacement from a recorded position only. Omit for an absolute position from the origin."""
 
     model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
 
@@ -70,6 +70,8 @@ class ReplayOffset(BaseModel):
         return {
             **self.model_dump(),
             "source": body["source"],
+            "reference": "recorded_position",
+            "offset_m": self.offset_mm / 1000,
             "reference_m": float(reference),
             "target_m": float(target),
             "usable_for_real_execution": False,

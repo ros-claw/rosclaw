@@ -16,7 +16,11 @@ loaded in REPLAY. Quote `body_state.source` exactly, `is_stale` and the requeste
 values in `body_state.raw`. Even a stale frame can answer a question about that
 recording. Replay never establishes live readiness or permission to move.
 
-For a displacement along one recorded axis, pass `replay_offset` to that read.
+A coordinate relative to the origin (相对原点) is **absolute**. Divide signed
+millimetres by 1000 to obtain metres directly. Never add the current pose.
+If the reference frame is ambiguous, resolve it before submitting an action.
+
+Only for a displacement from the recorded position, pass `replay_offset` to that read.
 For example, `{"replay_offset":{"field":"y_m","offset_mm":-12}}` subtracts
 12 mm in the same frame. Set `round_reference_mm` only when requested.
 Before any authorized SHADOW submission check that `target_m - reference_m`
@@ -25,7 +29,8 @@ bounds. Compare the final measurement to that target.
 
 ## Inspect historical evidence
 
-For the newest indexed match, read `rosclaw://history/{body_id}/{domain}/{final_state}`
+For original errors on the newest match by body, domain and terminal state alone,
+read `rosclaw://history/{body_id}/{domain}/{final_state}`
 on local stdio. Substitute the body ID, uppercase domain and terminal state.
 Report the historical action ID, final state, original error codes and any
 omissions. The search covers the newest 20 entries for that body and domain.
@@ -33,7 +38,11 @@ If the receipt is unavailable, quote the error code and report the outcome
 as unknown. A state in a query is only a filter. An empty window cannot
 establish that no such event occurred.
 
-Use `query_memory` to find past actions for a known body. For example, to inspect
+Use `query_memory` to find past actions for a known body. For the newest match set
+`top_k` to 1. Cite `hits[0].evidence.evidence_id` and read `action_id`, `fault_code`
+and `final_state` directly from `hits[0].value`. These fields need no further
+receipt or status call. On ABSTAIN stop and report the gap. Keep the exact
+fault even if a more specific fault name looks similar. For example, to inspect
 SHADOW results, replace the example body ID with the one from the inventory.
 
 ```json
@@ -57,10 +66,8 @@ Use `not_before` (inclusive) and `before` (exclusive) for dated requests,
 including UTC offsets. Preserve the requested body and execution domain.
 Older records may lack a public fault. Never infer an obstacle, map change
 or physical stop from a failure code alone.
-Select the hit for the requested action and cite `evidence.evidence_id`.
-On ABSTAIN, missing links or an unavailable index, report the gap. Keep
-the original scope and filters. For the original daemon receipt or
-error details, pass **both** fields in that hit's `get_execution_receipt` object
+Keep the original scope and filters. Only if asked for the original receipt
+or error details, pass **both** fields in that hit's `get_execution_receipt` object
 unchanged to `get_execution_receipt` or `explain_execution`. If the digest
 is unavailable or mismatched, report that the record could not be reconciled.
 Never retry without the digest or repeat the action to recover a receipt.

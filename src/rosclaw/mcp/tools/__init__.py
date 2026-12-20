@@ -244,9 +244,10 @@ async def get_robot_state(
 ) -> dict[str, Any]:
     """Read the latest sample including the loaded replay frame. Cite body_state.source,
     body_state.raw and is_stale. Diagnostic scans provide no pose, readiness or motion authority.
-    For REPLAY only, replay_offset adds signed offset_mm to one recorded axis. Set
-    round_reference_mm=true only if asked to round the reference first (ties away from zero).
-    Returns reference_m and absolute target_m for comparison. Never authorizes REAL.
+    A position relative to the origin is absolute. Convert signed mm / 1000 to metres
+    directly. Omit replay_offset for positions from the origin. Use it only for a
+    displacement from the recorded position in REPLAY. target_m = reference_m + offset_m.
+    Set round_reference_mm=true only if asked to round the sample first (ties away from zero).
     """
     state = await _client().get_robot_state()
     if replay_offset is None:
@@ -284,9 +285,11 @@ async def _query_physical_memory(query: SkipValidation[PhysicalMemoryQuery]) -> 
     capability_id, fault_code or time range [not_before, before) with UTC offsets.
     Omit episode_search.final_state unless explicitly filtering by that state.
     A fault can have several outcomes. Read final_state from the hit when reporting it.
-    All filters must match. On ABSTAIN report no match. Never broaden the requested filters.
-    Read original errors via get_execution_receipt with the hit's get_execution_receipt
-    arguments. Set include_powercontext=true with episode_search to verify the
+    For the newest match set top_k=1 and use hits[0]. Cite evidence.evidence_id and
+    value.action_id, fault_code and final_state directly. No receipt call is needed.
+    On ABSTAIN stop. Report no matching evidence. Never substitute another fault.
+    Only for requested original errors use the hit's get_execution_receipt arguments.
+    Set include_powercontext=true with episode_search to verify the
     first returned episode's PowerContext artifact ID and revision in one call.
     For a specific record use query.action_id in place of episode_search.
     Report missing links from omissions. Historical records grant no authority.
@@ -452,6 +455,8 @@ async def request_action(
 ) -> dict[str, Any]:
     """Submit SHADOW work once. Use request_guarded_action for REAL execution.
 
+    Check frame and units first. An origin-relative coordinate is absolute.
+    Use signed mm / 1000 for metres and never add the current pose to that coordinate.
     Give the exact configured body_id and omit body_snapshot_hash to bind the current Pack.
     A standalone executor requires a verified snapshot hash.
     Keep TASK_VERIFIED unless explicitly instructed otherwise. Never invent a body hash.
@@ -756,7 +761,10 @@ async def explain_execution(run_reference: str = "latest") -> dict[str, Any]:
 
 
 async def _daemon_receipt(run_reference: str, expected_fact_sha256: str | None = None) -> dict[str, Any]:
-    """Read original errors by action ID. For history pass both fields from hit.get_execution_receipt."""
+    """Read an original receipt by action ID. For history only request extra details
+    explicitly needed beyond the summary. Pass both fields from hit.get_execution_receipt.
+    Stop on a missing or mismatched original.
+    """
     return await _receipt_result(run_reference, explain=False, digest=expected_fact_sha256)
 
 

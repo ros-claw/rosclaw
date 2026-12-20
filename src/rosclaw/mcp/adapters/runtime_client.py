@@ -1707,6 +1707,29 @@ class RuntimeClient:
                     expected_fact_sha256=expected_fact_sha256,
                 )
             except Exception as exc:  # noqa: BLE001 - preserve daemon error codes
+                if (
+                    expected_fact_sha256 is not None
+                    and isinstance(exc, DaemonClientError)
+                    and exc.code in {
+                        "ACTION_NOT_FOUND",
+                        "RECEIPT_FACT_MISMATCH",
+                        "RECEIPT_FACT_UNAVAILABLE",
+                        "RECEIPT_ID_MISMATCH",
+                    }
+                ):
+                    raise MCPError(
+                        exc.code,
+                        "Original receipt unavailable for this historical fact. Stop here. "
+                        "Do not retry, omit the digest, or call get_action_status. Cite only "
+                        "the indexed fields from query_memory and report the missing original.",
+                        details={
+                            "operation": "get_execution_receipt",
+                            "retryable": False,
+                            "execution_mode": "UNKNOWN",
+                            "trust_level": "UNAVAILABLE",
+                            "usable_for_real_execution": False,
+                        },
+                    ) from None
                 self._unavailable(
                     "get_execution_receipt",
                     "Cannot read the bound receipt. Check the local daemon and action owner.",

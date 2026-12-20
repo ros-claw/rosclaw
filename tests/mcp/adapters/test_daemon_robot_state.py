@@ -76,6 +76,8 @@ async def test_replay_offset_uses_one_recorded_sample_and_never_dispatches(
             assert result["replay_offset"] == {
                 **args,
                 "source": "file_replay:trajectory",
+                "reference": "recorded_position",
+                "offset_m": delta / 1000,
                 "reference_m": reference,
                 "target_m": target,
                 "usable_for_real_execution": False,
