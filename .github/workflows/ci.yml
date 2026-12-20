@@ -143,6 +143,7 @@ jobs:
       - name: Run focused mypy
         run: >-
           mypy --config-file .github/mypy-ci.ini
+          src/rosclaw/core/stop.py
           src/rosclaw/kernel
           src/rosclaw/daemon
           src/rosclaw/sandbox

@@ -1,5 +1,6 @@
 """Tests for Runtime event handlers."""
 
+import threading
 import time
 
 from rosclaw.core.event_bus import Event
@@ -156,8 +157,11 @@ def test_runtime_safety_violation_handler():
 
     received = []
 
-    def on_stop(event):  # noqa: E306
+    notified = threading.Event()
+
+    def on_stop(event):
         received.append(event.topic)
+        notified.set()
 
     rt.event_bus.subscribe("robot.emergency_stop", on_stop)
 
@@ -168,6 +172,6 @@ def test_runtime_safety_violation_handler():
             source="test",
         )
     )
-    time.sleep(0.1)
+    assert notified.wait(1)
     assert "robot.emergency_stop" in received
     rt._do_stop()

@@ -543,6 +543,9 @@ class DaemonControlPlane:
                 "hardware_actions_executed": self._hardware_actions_executed,
                 "emergency_stop_requests": requests,
                 "emergency_stop_in_flight": in_flight,
+                "emergency_stop_notifications_dropped": getattr(
+                    self.runtime, "emergency_stop_notifications_dropped", 0
+                ),
                 "started_at": _iso(self._started_at),
             }
 

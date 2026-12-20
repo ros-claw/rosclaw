@@ -162,18 +162,14 @@ class SerialDriver(BaseDriver):
             }
 
         self._serial.write(self._build_stop_packet())
-        observed = self._read_state()
-        velocities = [float(value) for value in observed.get("velocities", [])]
-        max_velocity = max((abs(value) for value in velocities), default=float("inf"))
-        stopped = bool(velocities) and max_velocity <= 1e-3
+        # This byte protocol has no command ID, device timestamp or stop ACK.
+        # Buffered state bytes cannot prove which command the device observed.
         return {
-            "acknowledged": bool(observed),
-            "physical_stop_observed": stopped,
-            "observed_velocity": max_velocity if velocities else None,
-            "observed_joint_velocity": velocities or None,
-            "verification_source": "serial.state_response" if observed else None,
+            "acknowledged": False,
+            "physical_stop_observed": False,
             "execution_mode": "REAL",
-            "trust_level": "OBSERVED" if observed else "UNVERIFIED",
+            "trust_level": "UNVERIFIED",
+            "code": "STOP_UNVERIFIED",
         }
 
     def get_state(self) -> DriverState:

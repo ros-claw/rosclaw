@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
+import threading
 from pathlib import Path
-from typing import Any
 
 import pytest
 
@@ -16,8 +17,8 @@ from rosclaw.mcp.schemas.common import MCPError
 
 
 @pytest.fixture
-def received() -> list[Any]:
-    return []
+def received():
+    return [], threading.Event()
 
 
 @pytest.fixture
@@ -40,7 +41,13 @@ async def live_runtime_client(tmp_path: Path, monkeypatch, received):
     )
     rt = Runtime(config)
     rt.initialize()
-    rt.event_bus.subscribe("robot.emergency_stop", received.append)
+    events, notified = received
+
+    def observe(event):
+        events.append(event)
+        notified.set()
+
+    rt.event_bus.subscribe("robot.emergency_stop", observe)
     socket_path = tmp_path / "run" / "rosclawd.sock"
     daemon = RosclawDaemon(
         service=DaemonControlPlane(runtime=rt),
@@ -135,6 +142,8 @@ async def test_emergency_stop_live(live_runtime_client: RuntimeClient, received)
     assert response["execution_mode"] == "UNKNOWN"
     assert response["final_status"] == "FAILED"
     assert response["reason"] == "integration test halt"
-    assert len(received) == 1
-    assert received[0].topic == "robot.emergency_stop"
-    assert received[0].priority.name == "CRITICAL"
+    events, notified = received
+    assert await asyncio.to_thread(notified.wait, 1)
+    assert len(events) == 1
+    assert events[0].topic == "robot.emergency_stop"
+    assert events[0].priority.name == "CRITICAL"

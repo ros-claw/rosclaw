@@ -29,8 +29,6 @@ import logging
 import os
 import time
 import uuid
-from concurrent.futures import ThreadPoolExecutor
-from concurrent.futures import TimeoutError as FutureTimeoutError
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import SimpleNamespace
@@ -263,9 +261,9 @@ class Runtime(LifecycleMixin):
         self._receipt_projector: Any | None = None
         self._memory_distillation: Any | None = None  # PR-DF-16B
         self._mcp_drivers: dict[str, Any] = {}
-        self._emergency_stop_receipts: dict[str, Any] = {}
-        self._emergency_stop_latched = False
-        self._emergency_stop_generation = 0
+        from rosclaw.core.stop import StopDispatcher
+
+        self._stop_dispatcher = StopDispatcher(self.event_bus)
 
         # Provider layer
         self._provider_registry: Any | None = None
@@ -279,7 +277,6 @@ class Runtime(LifecycleMixin):
         import threading
 
         self._module_lock = threading.RLock()
-        self._emergency_stop_lock = threading.RLock()
 
     def _do_initialize(self) -> None:
         """Initialize all enabled grounding engines."""
@@ -1080,7 +1077,7 @@ class Runtime(LifecycleMixin):
             LifecycleState.STOPPED,
             LifecycleState.ERROR,
         ):
-            self.resources.close()
+            self._stop_dispatcher.retire(self.resources.close)
 
     def _do_stop(self) -> None:
         """Stop all modules gracefully."""
@@ -1489,197 +1486,8 @@ class Runtime(LifecycleMixin):
         source: str = "runtime",
     ) -> Any:
         """Fan out an emergency stop and return evidence without optimistic claims."""
-        from rosclaw.kernel import EmergencyStopReceipt, EmergencyStopStatus
-        from rosclaw.kernel.contracts import utc_now
-
-        stop_id = request_id or f"estop_{uuid.uuid4().hex}"
-        with self._emergency_stop_lock:
-            existing = self._emergency_stop_receipts.get(stop_id)
-            if existing is not None:
-                return existing
-
-            requested_at = utc_now()
-            targets = sorted(
-                name
-                for name, driver in self._mcp_drivers.items()
-                if callable(getattr(driver, "emergency_stop", None))
-            )
-            self._emergency_stop_latched = True
-            self._emergency_stop_generation += 1
-            executor = (
-                ThreadPoolExecutor(max_workers=len(targets), thread_name_prefix="rosclaw-estop")
-                if targets
-                else None
-            )
-            futures = (
-                {name: executor.submit(self._mcp_drivers[name].emergency_stop) for name in targets}
-                if executor is not None
-                else {}
-            )
-            deadline = time.monotonic() + max(0.0, timeout_sec)
-            # Synchronous event consumers must never delay dispatch to a stop target.
-            self.event_bus.publish(
-                Event(
-                    topic="robot.emergency_stop",
-                    payload={
-                        "request_id": stop_id,
-                        "reason": reason,
-                        "source": source,
-                        "targets": targets,
-                        "runtime_managed": True,
-                    },
-                    source="runtime",
-                    priority=EventPriority.CRITICAL,
-                )
-            )
-
-            if not targets:
-                receipt = EmergencyStopReceipt(
-                    request_id=stop_id,
-                    reason=reason,
-                    requested_at=requested_at,
-                    targets=[],
-                    request_dispatched=False,
-                    driver_acknowledged=False,
-                    acknowledged_drivers=[],
-                    unacknowledged_drivers=[],
-                    physical_stop_observed=False,
-                    observed_velocity=None,
-                    observed_joint_velocity=None,
-                    verification_source=None,
-                    timeout=False,
-                    timeout_sec=timeout_sec,
-                    final_status=EmergencyStopStatus.FAILED,
-                    errors=[
-                        {
-                            "code": "NO_STOP_TARGETS",
-                            "message": "No registered driver exposes emergency_stop().",
-                        }
-                    ],
-                )
-                self._record_emergency_stop_receipt(receipt)
-                return receipt
-
-            acknowledged: list[str] = []
-            unacknowledged: list[str] = []
-            driver_results: dict[str, dict[str, Any]] = {}
-            errors: list[dict[str, Any]] = []
-            any_timeout = False
-
-            for name, future in futures.items():
-                remaining = max(0.0, deadline - time.monotonic())
-                try:
-                    raw_result = future.result(timeout=remaining)
-                    if isinstance(raw_result, dict):
-                        result = dict(raw_result)
-                    elif raw_result is not None and hasattr(raw_result, "to_dict"):
-                        result = dict(raw_result.to_dict())
-                    else:
-                        result = {
-                            "acknowledged": False,
-                            "physical_stop_observed": False,
-                            "note": "Driver returned no acknowledgement evidence.",
-                        }
-                except FutureTimeoutError:
-                    any_timeout = True
-                    result = {
-                        "acknowledged": False,
-                        "physical_stop_observed": False,
-                        "timeout": True,
-                    }
-                    errors.append(
-                        {
-                            "code": "DRIVER_ACK_TIMEOUT",
-                            "driver": name,
-                            "message": f"Driver did not answer within {timeout_sec:.3f}s.",
-                        }
-                    )
-                except Exception as exc:  # noqa: BLE001
-                    result = {
-                        "acknowledged": False,
-                        "physical_stop_observed": False,
-                        "error": str(exc),
-                    }
-                    errors.append(
-                        {
-                            "code": "DRIVER_STOP_FAILED",
-                            "driver": name,
-                            "message": str(exc),
-                        }
-                    )
-                driver_results[name] = result
-                if bool(result.get("acknowledged", False)):
-                    acknowledged.append(name)
-                else:
-                    unacknowledged.append(name)
-
-            if executor is not None:
-                executor.shutdown(wait=False, cancel_futures=True)
-            all_acknowledged = len(acknowledged) == len(targets)
-            all_physically_observed = all(
-                bool(driver_results[name].get("physical_stop_observed", False)) for name in targets
-            )
-            observed_velocity: float | None = None
-            observed_joint_velocity: list[float] | None = None
-            verification_sources: list[str] = []
-            execution_modes: set[str] = set()
-            for result in driver_results.values():
-                if result.get("observed_velocity") is not None:
-                    observed_velocity = float(result["observed_velocity"])
-                if isinstance(result.get("observed_joint_velocity"), list):
-                    observed_joint_velocity = [
-                        float(value) for value in result["observed_joint_velocity"]
-                    ]
-                if result.get("verification_source"):
-                    verification_sources.append(str(result["verification_source"]))
-                if result.get("execution_mode"):
-                    execution_modes.add(str(result["execution_mode"]).upper())
-
-            execution_mode = next(iter(execution_modes)) if len(execution_modes) == 1 else "UNKNOWN"
-
-            if all_physically_observed:
-                final_status = EmergencyStopStatus.PHYSICALLY_VERIFIED
-            elif all_acknowledged:
-                final_status = EmergencyStopStatus.ACKNOWLEDGED
-            elif acknowledged:
-                final_status = EmergencyStopStatus.PARTIALLY_ACKNOWLEDGED
-            else:
-                final_status = EmergencyStopStatus.UNVERIFIED
-
-            receipt = EmergencyStopReceipt(
-                request_id=stop_id,
-                reason=reason,
-                requested_at=requested_at,
-                targets=targets,
-                request_dispatched=True,
-                driver_acknowledged=all_acknowledged,
-                acknowledged_drivers=acknowledged,
-                unacknowledged_drivers=unacknowledged,
-                physical_stop_observed=all_physically_observed,
-                observed_velocity=observed_velocity,
-                observed_joint_velocity=observed_joint_velocity,
-                verification_source=(
-                    ",".join(sorted(set(verification_sources))) if verification_sources else None
-                ),
-                timeout=any_timeout,
-                timeout_sec=timeout_sec,
-                final_status=final_status,
-                execution_mode=execution_mode,
-                driver_results=driver_results,
-                errors=errors,
-            )
-            self._record_emergency_stop_receipt(receipt)
-            return receipt
-
-    def _record_emergency_stop_receipt(self, receipt: Any) -> None:
-        self._emergency_stop_receipts[receipt.request_id] = receipt
-        self.event_bus.publish(
-            Event(
-                topic="robot.emergency_stop.receipt",
-                payload=receipt.to_dict(),
-                source="runtime",
-                priority=EventPriority.CRITICAL,
-            )
+        return self._stop_dispatcher.request(
+            self._mcp_drivers, reason, request_id, timeout_sec, source
         )
 
     def _on_capability_request(self, event: Event) -> None:
@@ -1740,7 +1548,7 @@ class Runtime(LifecycleMixin):
 
     def register_driver(self, name: str, driver: Any) -> None:
         """Register an MCP driver with the runtime."""
-        self._mcp_drivers[name] = driver
+        self._stop_dispatcher.register(self._mcp_drivers, name, driver)
         logger.info(f"Driver registered: {name}")
 
     def get_driver(self, name: str) -> Any | None:
@@ -1757,12 +1565,17 @@ class Runtime(LifecycleMixin):
     def emergency_stop_latched(self) -> bool:
         """Report whether the Runtime has latched an emergency stop."""
 
-        return self._emergency_stop_latched
+        return self._stop_dispatcher.generation > 0
+
+    @property
+    def emergency_stop_notifications_dropped(self) -> int:
+        """Number of notification pairs dropped or interrupted in this runtime."""
+        return self._stop_dispatcher.notifications_dropped
 
     @property
     def emergency_stop_generation(self) -> int:
         """Increment before each distinct stop fanout; never a resume token."""
-        return self._emergency_stop_generation
+        return self._stop_dispatcher.generation
 
     def submit_action(
         self,
@@ -1774,7 +1587,7 @@ class Runtime(LifecycleMixin):
         """Submit one canonical ActionEnvelope through the action gateway."""
         from rosclaw.kernel import ActionState, ExecutionMode
 
-        if self._emergency_stop_latched and action.execution_mode in {
+        if self.emergency_stop_latched and action.execution_mode in {
             ExecutionMode.SHADOW,
             ExecutionMode.REAL,
         }:
@@ -3322,7 +3135,6 @@ class Runtime(LifecycleMixin):
 
         Returns execution result dict.
         """
-        import time
         import uuid
 
         request_id = action.get("request_id", str(uuid.uuid4())[:8])

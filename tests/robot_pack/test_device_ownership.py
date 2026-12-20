@@ -192,3 +192,40 @@ def test_partial_registration_never_becomes_a_standalone_executor(configured, mo
             DaemonControlPlane(runtime=runtime)
     finally:
         runtime.stop()
+
+
+def test_pack_remains_exclusive_after_timeout_until_driver_returns(configured, monkeypatch):
+    import threading
+
+    first, duplicate, *_ = configured
+    runtime = build_daemon_runtime(first.instance_id)
+    entered = threading.Event()
+    unblock = threading.Event()
+    released = threading.Event()
+
+    class DelayedStop:
+        def emergency_stop(self):
+            entered.set()
+            unblock.wait(5)
+            return {"acknowledged": True}
+
+    runtime.register_driver("delayed", DelayedStop())
+    close = runtime.resources.close
+
+    def observe_release():
+        close()
+        released.set()
+
+    monkeypatch.setattr(runtime.resources, "close", observe_release)
+    try:
+        stop = runtime.request_emergency_stop("test", timeout_sec=0.02)
+        assert entered.wait(1)
+        assert stop.timeout
+        runtime.stop()
+        with pytest.raises(RobotPackRuntimeError, match="DEVICE_ALREADY_OWNED"):
+            build_daemon_runtime(duplicate.instance_id)
+    finally:
+        unblock.set()
+        runtime.stop()
+    assert released.wait(1)
+    build_daemon_runtime(duplicate.instance_id).stop()

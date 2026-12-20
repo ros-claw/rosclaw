@@ -633,15 +633,18 @@ def test_stop_journey_rejects_ack_only_wrong_goal_and_foreign_receipt(monkeypatc
     stop = {
         "execution_mode": "SIMULATION",
         "driver_acknowledged": True,
-        "physical_stop_observed": True,
-        "final_status": "PHYSICALLY_VERIFIED",
+        "physical_stop_observed": False,
+        "simulation_stop_observed": True,
+        "final_status": "SIMULATION_VERIFIED",
         "verification_source": "gazebo_ground_truth_and_revoked_sim_lease",
     }
     receipt = {**receipt, "final_state": "FAILED"}
     check_stop("emergency", "original", receipt, stop)
-    for field in ("physical_stop_observed", "driver_acknowledged", "verification_source"):
+    for field in ("simulation_stop_observed", "driver_acknowledged", "verification_source"):
         with pytest.raises(RuntimeError):
             check_stop("emergency", "original", receipt, {**stop, field: False})
+    with pytest.raises(RuntimeError):
+        check_stop("emergency", "original", receipt, {**stop, "physical_stop_observed": True})
 
 
 def test_cancel_transport_failure_still_revokes_bound_lease(tmp_path):
@@ -796,8 +799,10 @@ def test_real_runtime_stop_aggregation_preserves_sim_witness_evidence(tmp_path, 
     runtime.register_driver("navigation_sim", executor)
     receipt = runtime.request_emergency_stop("synthetic contract", timeout_sec=3)
     assert receipt.driver_acknowledged is True
-    assert receipt.physical_stop_observed is stop_observed
-    assert receipt.stopped is stop_observed
+    assert receipt.to_dict()["simulation_stop_observed"] is stop_observed
+    assert receipt.physical_stop_observed is False
+    assert receipt.stopped is False
+    assert receipt.to_dict()["trust_level"] == "SIMULATED"
     assert receipt.execution_mode == "SIMULATION"
     assert receipt.verification_source == (
         "gazebo_ground_truth_and_revoked_sim_lease" if stop_observed else None

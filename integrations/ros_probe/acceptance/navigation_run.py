@@ -55,8 +55,9 @@ def check_stop(case, action_id, receipt, acknowledgement):
         or receipt.get("final_state") != "FAILED"
         or acknowledgement.get("execution_mode") != "SIMULATION"
         or acknowledgement.get("driver_acknowledged") is not True
-        or acknowledgement.get("physical_stop_observed") is not True
-        or acknowledgement.get("final_status") != "PHYSICALLY_VERIFIED"
+        or acknowledgement.get("physical_stop_observed") is not False
+        or acknowledgement.get("simulation_stop_observed") is not True
+        or acknowledgement.get("final_status") != "SIMULATION_VERIFIED"
         or acknowledgement.get("verification_source") != "gazebo_ground_truth_and_revoked_sim_lease"
     ):
         raise RuntimeError("emergency SIM stop was not confirmed")

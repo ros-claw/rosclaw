@@ -745,7 +745,13 @@ class TestEventHandlers:
         rt = fresh_runtime
         rt.initialize()
         events = []
-        rt.event_bus.subscribe("robot.emergency_stop", events.append)
+        notified = threading.Event()
+
+        def observe(event):
+            events.append(event)
+            notified.set()
+
+        rt.event_bus.subscribe("robot.emergency_stop", observe)
 
         evt = Event(
             topic="safety.violation",
@@ -753,6 +759,7 @@ class TestEventHandlers:
             source="firewall",
         )
         rt._on_safety_violation(evt)
+        assert notified.wait(1)
         assert len(events) == 1
         assert events[0].payload["reason"] == "{'reason': 'joint_limit_exceeded'}"
         assert events[0].payload["runtime_managed"] is True

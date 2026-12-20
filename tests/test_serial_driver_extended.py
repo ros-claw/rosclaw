@@ -123,3 +123,25 @@ class TestSerialDriverExtended:
         # _serial is None in mock mode
         assert driver._read_state() == {}
         driver.stop()
+
+
+def test_serial_state_response_without_correlation_is_not_a_stop_ack():
+    class StaleSerial:
+        packets = []
+        in_waiting = 13
+
+        def write(self, packet):
+            self.packets.append(packet)
+            return len(packet)
+
+        def read(self, count):
+            return struct.pack("<B3f", 0x10, 0.0, 0.0, 0.0)
+
+    driver = SerialDriver("test", joint_dof=1)
+    wire = StaleSerial()
+    driver._serial = wire
+    receipt = driver.emergency_stop()
+    assert wire.packets[0] == driver._build_stop_packet()
+    assert receipt["acknowledged"] is False
+    assert receipt["physical_stop_observed"] is False
+    assert receipt["trust_level"] == "UNVERIFIED"

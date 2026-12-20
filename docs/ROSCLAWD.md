@@ -206,6 +206,26 @@ physical motion. `emergency_stop_latched` and `emergency_stop_generation`
 reflect Runtime itself, including stop events sent directly to Runtime. Use
 the individual stop receipt to inspect acknowledgements and observations.
 
+Each stop driver has at most one outstanding call. Another request still
+reaches the other drivers. A busy target reports `STOP_IN_FLIGHT`, without
+borrowing any observations. A timeout ends the wait. It cannot kill a
+driver thread. During shutdown the process retains the local device claim
+until the last outstanding call returns or the process exits. The dispatcher
+keeps private snapshots for the last 256 explicit request IDs and a separate
+256 automatically generated IDs in this Runtime. These observations are
+volatile and cannot authorize motion. Event listeners receive ordered,
+best-effort request and receipt pairs after dispatch. The mirror queue holds
+64 pairs. Check `emergency_stop_notifications_dropped` for gaps.
+
+`PHYSICALLY_VERIFIED` requires a REAL acknowledgement and a named witness
+for every target. The generic contract requires finite zero velocity readings
+with an offset-aware `observed_at` after the driver call began and no later
+than its return. Per-device tolerances and sustained standstill assessment
+belong to the qualified adapter. A generic serial state packet has no command
+identity and supplies no such evidence. A SIMULATION witness reports
+`SIMULATION_VERIFIED` and `simulation_stop_observed`, with `stopped` and
+`physical_stop_observed` both false.
+
 Worker start/stop/restart commands are daemon-UID-only. Worker registration and
 raw protocol access are not Agent RPC operations. RealSense MCP stdio uses the
 same fail-closed process principles with bounded stdout/stderr and strict

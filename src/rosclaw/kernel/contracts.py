@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 import json
 import uuid
+from copy import deepcopy
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
@@ -593,6 +594,7 @@ class EmergencyStopStatus(StrEnum):
     DISPATCHED = "DISPATCHED"
     PARTIALLY_ACKNOWLEDGED = "PARTIALLY_ACKNOWLEDGED"
     ACKNOWLEDGED = "ACKNOWLEDGED"
+    SIMULATION_VERIFIED = "SIMULATION_VERIFIED"
     PHYSICALLY_VERIFIED = "PHYSICALLY_VERIFIED"
     UNVERIFIED = "UNVERIFIED"
     FAILED = "FAILED"
@@ -620,10 +622,11 @@ class EmergencyStopReceipt:
     execution_mode: str = "UNKNOWN"
     driver_results: dict[str, dict[str, Any]] = field(default_factory=dict)
     errors: list[dict[str, Any]] = field(default_factory=list)
+    finished_at: datetime | None = None
 
     @property
     def stopped(self) -> bool:
-        return self.final_status is EmergencyStopStatus.PHYSICALLY_VERIFIED
+        return self.execution_mode == "REAL" and self.final_status is EmergencyStopStatus.PHYSICALLY_VERIFIED
 
     def to_dict(self) -> dict[str, Any]:
         mode = self.execution_mode.upper()
@@ -639,6 +642,8 @@ class EmergencyStopReceipt:
             "request_id": self.request_id,
             "reason": self.reason,
             "requested_at": _iso(self.requested_at),
+            "finished_at": _iso(self.finished_at),
+            "simulation_stop_observed": self.final_status is EmergencyStopStatus.SIMULATION_VERIFIED,
             "targets": list(self.targets),
             "request_dispatched": self.request_dispatched,
             "driver_acknowledged": self.driver_acknowledged,
@@ -646,15 +651,15 @@ class EmergencyStopReceipt:
             "unacknowledged_drivers": list(self.unacknowledged_drivers),
             "physical_stop_observed": self.physical_stop_observed,
             "observed_velocity": self.observed_velocity,
-            "observed_joint_velocity": self.observed_joint_velocity,
+            "observed_joint_velocity": deepcopy(self.observed_joint_velocity),
             "verification_source": self.verification_source,
             "timeout": self.timeout,
             "timeout_sec": self.timeout_sec,
             "final_status": self.final_status.value,
             "stopped": self.stopped,
             "mode": mode.lower(),
-            "driver_results": self.driver_results,
-            "errors": self.errors,
+            "driver_results": deepcopy(self.driver_results),
+            "errors": deepcopy(self.errors),
             "execution_mode": mode,
             "trust_level": trust_level,
             "usable_for_real_execution": False,
