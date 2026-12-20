@@ -5,6 +5,7 @@ These tests mock the RealSense MCP server so they can run without hardware.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import sys
 from pathlib import Path
@@ -138,61 +139,38 @@ safety:
     )
 
     registry = InstalledRegistry(home=workspace)
-    record = InstalledRecord(
-        server_name="librealsense-mcp",
-        manifest_id="librealsense-mcp",
-        name="librealsense-mcp",
-        version="1.0.0",
-        installed_at="2026-01-01T00:00:00Z",
-        artifact_type="git",
-        server_dir=str(workspace / "mcp" / "installed" / "librealsense-mcp"),
-        runtime_config_path=str(workspace / "mcp" / "runtime" / "librealsense-mcp.yaml"),
-    )
-    registry.add(record)
-
-    runtime_config = workspace / "mcp" / "runtime" / "librealsense-mcp.yaml"
-    runtime_config.parent.mkdir(parents=True, exist_ok=True)
-    runtime_config.write_text(
-        json.dumps(
-            {
-                "transport": {
-                    "command": sys.executable,
-                    "args": [str(fake_mcp_script)],
-                    "env": {},
-                }
+    for name, script in (
+        ("librealsense-mcp", fake_mcp_script),
+        ("realsense-ros-mcp", fake_ros_mcp_script),
+    ):
+        path = workspace / "mcp" / "runtime" / f"{name}.yaml"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        config = {
+            "id": name,
+            "name": name,
+            "server_name": name,
+            "version": "1.0.0",
+            "transport": {
+                "type": "stdio",
+                "command": sys.executable,
+                "args": [str(script)],
+                "env": {},
             },
-            indent=2,
-        ),
-        encoding="utf-8",
-    )
-
-    ros_record = InstalledRecord(
-        server_name="realsense-ros-mcp",
-        manifest_id="realsense-ros-mcp",
-        name="realsense-ros-mcp",
-        version="1.0.0",
-        installed_at="2026-01-01T00:00:00Z",
-        artifact_type="git",
-        server_dir=str(workspace / "mcp" / "installed" / "realsense-ros-mcp"),
-        runtime_config_path=str(workspace / "mcp" / "runtime" / "realsense-ros-mcp.yaml"),
-    )
-    registry.add(ros_record)
-
-    ros_runtime_config = workspace / "mcp" / "runtime" / "realsense-ros-mcp.yaml"
-    ros_runtime_config.parent.mkdir(parents=True, exist_ok=True)
-    ros_runtime_config.write_text(
-        json.dumps(
-            {
-                "transport": {
-                    "command": sys.executable,
-                    "args": [str(fake_ros_mcp_script)],
-                    "env": {},
-                }
-            },
-            indent=2,
-        ),
-        encoding="utf-8",
-    )
+        }
+        path.write_text(json.dumps(config))
+        registry.add(
+            InstalledRecord(
+                server_name=name,
+                manifest_id=name,
+                name=name,
+                version="1.0.0",
+                installed_at="2026-01-01T00:00:00Z",
+                artifact_type="python",
+                server_dir=str(script.parent),
+                runtime_config_path=str(path),
+                extra={"runtime_sha256": hashlib.sha256(path.read_bytes()).hexdigest()},
+            )
+        )
 
     return workspace
 

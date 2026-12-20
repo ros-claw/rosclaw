@@ -35,7 +35,7 @@ from rosclaw.mcp.onboarding.permissions import PermissionState, PermissionStore
 from rosclaw.mcp.onboarding.preflight import PreflightRunner
 from rosclaw.mcp.onboarding.resolver import AliasResolver, SolvedVersion, VersionSolver
 from rosclaw.mcp.onboarding.rollback import RollbackContext
-from rosclaw.mcp.onboarding.runner import ensure_runner
+from rosclaw.mcp.onboarding.runner import ensure_runner, launch_digests
 from rosclaw.mcp.onboarding.schema import Artifact, McpManifest
 from rosclaw.utils.files import open_directory
 
@@ -499,6 +499,7 @@ class InstallEngine:
                 artifact_type=artifact.type or "pypi",
                 server_dir=server_dir,
                 runtime_config_path=str(runtime_path),
+                extra=launch_digests(runtime_path),
                 body_binding_key=binding_result.binding_key if binding_result else None,
                 eurdf_profile=binding_result.eurdf_profile if binding_result else None,
                 status="installed",

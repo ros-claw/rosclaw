@@ -22,7 +22,9 @@ from rosclaw.mcp.onboarding.claude_merge import ClaudeMcpMerge
 from rosclaw.mcp.onboarding.hub_client import HubClient
 from rosclaw.mcp.onboarding.installed import InstalledRegistry
 from rosclaw.mcp.onboarding.permissions import PermissionStore
+from rosclaw.mcp.onboarding.runner import generate_runtime_config
 from rosclaw.mcp.onboarding.schema import HealthCheck, McpManifest
+from rosclaw.mcp.onboarding.stdio_client import active_runtime
 
 
 @dataclass
@@ -89,25 +91,10 @@ class HealthReport:
         return "ok"
 
 
-def _expand_command(cmd: str, env: dict[str, str] | None = None) -> str:
-    """Expand environment variables in a command string."""
-    merged = dict(os.environ)
-    if env:
-        merged.update(env)
-    return os.path.expandvars(cmd)
-
-
 def _command_resolvable(cmd: str, env: dict[str, str] | None = None) -> tuple[bool, str]:
-    """Return whether ``cmd`` can be resolved on PATH or is absolute."""
-    expanded = _expand_command(cmd, env)
-    if not expanded:
-        return False, "empty command"
-    if os.path.isabs(expanded) and os.path.exists(expanded):
-        return True, expanded
-    resolved = shutil.which(expanded.split()[0])
-    if resolved:
-        return True, resolved
-    return False, f"command not found: {expanded}"
+    """Resolve exactly the executable used by the installed stdio client."""
+    resolved = shutil.which(cmd, path=(env or {}).get("PATH"))
+    return (True, resolved) if resolved else (False, f"command not found: {cmd}")
 
 
 async def _handshake_stdio(
@@ -308,12 +295,12 @@ class HealthRunner:
         if check.id == "install_integrity":
             if record is None:
                 return False, "not installed"
-            runtime_path = Path(record.runtime_config_path) if record.runtime_config_path else None
-            if not runtime_path or not runtime_path.exists():
-                return False, f"runtime config missing: {record.runtime_config_path}"
-            runner_path = self.home / "mcp" / "bin" / "rosclaw-mcp-run"
-            if not runner_path.exists() or not os.access(runner_path, os.X_OK):
-                return False, f"runner script missing or not executable: {runner_path}"
+            with active_runtime(record.server_name, self.home) as (current, config):
+                if current != record or config != generate_runtime_config(manifest):
+                    return (
+                        False,
+                        "Installed configuration differs from manifest. Review and reinstall.",
+                    )
             if record.server_dir and not Path(record.server_dir).exists():
                 return False, f"server directory missing: {record.server_dir}"
             return True, "install integrity OK"
@@ -326,28 +313,20 @@ class HealthRunner:
         record: Any,
         full: bool,
     ) -> tuple[bool, str]:
-        if manifest.mcp is None or manifest.mcp.transport is None:
-            return False, "manifest has no transport"
-        transport = manifest.mcp.transport
-        command = _expand_command(transport.command, transport.env)
-        args = [os.path.expandvars(a) for a in transport.args]
-
-        resolvable, resolved = _command_resolvable(command, transport.env)
-        if not resolvable:
-            return False, resolved
-
-        if not full:
-            return True, f"command resolvable: {resolved}"
-
-        # Full protocol handshake.
-        env = dict(os.environ)
-        env.update({k: os.path.expandvars(v) for k, v in transport.env.items()})
-        timeout = manifest.health.startup_timeout_ms if manifest.health else 5000
-        try:
-            passed, message = _run_handshake_stdio(resolved, args, env, timeout)
-        except Exception as exc:  # noqa: BLE001
-            passed, message = False, f"handshake error: {exc}"
-        return passed, message
+        if record is None:
+            return False, "not installed"
+        with active_runtime(record.server_name, self.home) as (current, config):
+            if current != record or config != generate_runtime_config(manifest):
+                return False, "Installed configuration differs from manifest. Review and reinstall."
+            transport = config["transport"]
+            env = {**os.environ, **transport["env"]}
+            resolvable, resolved = _command_resolvable(transport["command"], env)
+            if not resolvable:
+                return False, resolved
+            if not full:
+                return True, f"command resolvable: {resolved}"
+            timeout = manifest.health.startup_timeout_ms if manifest.health else 5000
+            return _run_handshake_stdio(resolved, transport["args"], env, timeout)
 
     def _check_binding(
         self,

@@ -8,6 +8,7 @@ constraints.
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import json
 import os
 import queue
@@ -16,12 +17,23 @@ import subprocess
 import threading
 import time
 from collections import deque
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any, cast
 
 import yaml
 
-from rosclaw.firstboot.workspace import resolve_home
+from rosclaw.adapter_checkout import checkout_matches
+from rosclaw.adapter_registry import (
+    InstalledRecord,
+    InstalledRegistry,
+    check_server_name,
+    check_text,
+    install_lock,
+)
+from rosclaw.mcp.onboarding.runner import launch_digests
+from rosclaw.utils.files import read_regular_file
+from rosclaw.utils.yaml import load_unique_yaml
 
 
 class McpStdioError(Exception):
@@ -299,14 +311,87 @@ class McpStdioClient:
                 process.wait(timeout=max(0.01, timeout))
 
 
+def _load_transport(
+    registry: InstalledRegistry, name: str
+) -> tuple[InstalledRecord, dict[str, Any]]:
+    record = registry.get(check_server_name(name))
+    if record is None or record.status != "installed":
+        raise McpStdioError(f"MCP_NOT_ACTIVE {name}")
+    root = registry.home / "mcp"
+    path = root / "runtime" / f"{name}.yaml"
+    raw = read_regular_file(path, max_bytes=1 << 20)
+    if (
+        record.runtime_config_path != str(path)
+        or record.extra.get("runtime_sha256") != hashlib.sha256(raw).hexdigest()
+    ):
+        raise McpStdioError(f"MCP_RUNTIME_CHANGED reinstall {name} from the reviewed source")
+    config = load_unique_yaml(raw, plain=True)
+    if not isinstance(config, dict) or any(
+        config.get(k) != value
+        for k, value in (
+            ("server_name", name),
+            ("id", record.manifest_id),
+            ("name", record.name),
+            ("version", record.version),
+        )
+    ):
+        raise ValueError
+    transport = config.get("transport")
+    if not isinstance(transport, dict) or transport.get("type") != "stdio":
+        raise ValueError
+    check_text(transport.get("command"))
+    args, env = transport.get("args", []), transport.get("env", {})
+    if (
+        not isinstance(args, list)
+        or not isinstance(env, dict)
+        or any(not isinstance(x, str) or "\0" in x for x in (*args, *env.values()))
+        or any("=" in check_text(key) for key in env)
+    ):
+        raise ValueError
+    if record.artifact_type in ("git", "local_path"):
+        installed = root / "installed" / name
+        wrapper = installed / "run_server.py"
+        if (
+            args != [str(wrapper)]
+            or env.get("ROSCLAW_HOME") != str(registry.home)
+            or record.extra.get("source_type") != record.artifact_type
+            or record.extra.get("wrapper_sha256") != launch_digests(path, wrapper)["wrapper_sha256"]
+        ):
+            raise McpStdioError(f"MCP_WRAPPER_CHANGED reinstall {name}")
+        source = Path(record.server_dir)
+        if record.artifact_type == "git" and (
+            source != installed / "source"
+            or not checkout_matches(source, record.extra.get("repo_commit", ""))
+        ):
+            raise McpStdioError(f"MCP_CHECKOUT_CHANGED restore the pinned source of {name}")
+        if not source.is_dir():
+            raise ValueError
+    elif record.artifact_type.lower() not in ("python", "pypi", "pip") or record.extra.get(
+        "source_type"
+    ):
+        raise ValueError
+    return record, config
+
+
+@contextlib.contextmanager
+def active_runtime(
+    server_name: str, home: Path | str | None = None
+) -> Iterator[tuple[InstalledRecord, dict[str, Any]]]:
+    """Serialize launch and dispatch with publication, never with model think time."""
+    with contextlib.ExitStack() as stack:
+        try:
+            registry = InstalledRegistry(home)
+            stack.enter_context(install_lock(registry.home, read=True))
+            config = _load_transport(registry, server_name)
+        except (OSError, ValueError, TypeError, RecursionError, yaml.YAMLError) as exc:
+            raise McpStdioError(f"MCP_RUNTIME_INVALID check installation of {server_name}") from exc
+        yield config
+
+
 def load_runtime_config(server_name: str, home: Path | str | None = None) -> dict[str, Any]:
-    """Load the runtime YAML for an installed MCP server."""
-    home_path = resolve_home(str(home) if home else None)
-    path = home_path / "mcp" / "runtime" / f"{server_name}.yaml"
-    if not path.exists():
-        raise McpStdioError(f"Runtime config not found for server: {server_name}")
-    with open(path, encoding="utf-8") as f:
-        return yaml.safe_load(f) or {}
+    """Inspect the verified runtime configuration for an active installation."""
+    with active_runtime(server_name, home) as (_, config):
+        return config
 
 
 def call_server_tool(
@@ -316,52 +401,15 @@ def call_server_tool(
     home: Path | str | None = None,
     timeout: float = 30.0,
 ) -> dict[str, Any]:
-    """Call a tool on an installed MCP server by name."""
-    config = load_runtime_config(server_name, home=home)
-    transport = config.get("transport", {})
-    command = transport.get("command")
-    args = list(transport.get("args", []))
-    env = transport.get("env", {})
-
-    if not command:
-        raise McpStdioError(f"No transport command configured for {server_name}")
-
-    client: McpStdioClient | None = None
-    try:
-        client = McpStdioClient(command, args, env=env)
-        client.start(timeout=min(timeout, 20.0))
-        response = client.call_tool(tool_name, arguments or {}, timeout=timeout)
-        if "error" in response:
-            raise McpStdioError(f"Tool error: {response['error']}")
-        return cast(dict[str, Any], response.get("result", {}))
-    finally:
-        if client is not None:
-            client.stop()
+    with McpServerSession(server_name, home, min(timeout, 20.0)) as session:
+        return session.call(tool_name, arguments, timeout)
 
 
 def list_server_tools(
-    server_name: str,
-    home: Path | str | None = None,
-    timeout: float = 20.0,
+    server_name: str, home: Path | str | None = None, timeout: float = 20.0
 ) -> list[dict[str, Any]]:
-    """List tools advertised by an installed MCP server."""
-    config = load_runtime_config(server_name, home=home)
-    transport = config.get("transport", {})
-    command = transport.get("command")
-    args = list(transport.get("args", []))
-    env = transport.get("env", {})
-
-    if not command:
-        raise McpStdioError(f"No transport command configured for {server_name}")
-
-    client: McpStdioClient | None = None
-    try:
-        client = McpStdioClient(command, args, env=env)
-        client.start(timeout=timeout)
-        return client.list_tools(timeout=timeout)
-    finally:
-        if client is not None:
-            client.stop()
+    with McpServerSession(server_name, home, timeout) as session:
+        return session.list_tools(timeout)
 
 
 def health_smoke(
@@ -395,20 +443,33 @@ class McpServerSession:
     def __init__(
         self, server_name: str, home: Path | str | None = None, start_timeout: float = 10.0
     ):
-        config = load_runtime_config(server_name, home=home)
-        transport = config.get("transport", {})
-        self.command = transport.get("command")
-        self.args = list(transport.get("args", []))
-        self.env = transport.get("env", {})
+        self.home = InstalledRegistry(home).home
+        self.server_name = server_name
         self.start_timeout = start_timeout
         self._client: McpStdioClient | None = None
+        self._record: InstalledRecord | None = None
 
     def __enter__(self) -> McpServerSession:
-        if not self.command:
-            raise McpStdioError("No transport command configured")
-        self._client = McpStdioClient(self.command, self.args, env=self.env)
-        self._client.start(timeout=self.start_timeout)
+        if self._client is not None:
+            raise McpStdioError("Session already started")
+        with active_runtime(self.server_name, self.home) as (record, config):
+            transport = config["transport"]
+            client = McpStdioClient(
+                transport["command"], transport.get("args", []), env=transport.get("env", {})
+            )
+            client.start(timeout=self.start_timeout)
+            self._client = client
+            self._record = record
         return self
+
+    @contextlib.contextmanager
+    def _active(self) -> Iterator[McpStdioClient]:
+        if self._client is None:
+            raise McpStdioError("Session not started")
+        with active_runtime(self.server_name, self.home) as (record, _):
+            if record != self._record:
+                raise McpStdioError("MCP_RUNTIME_CHANGED restart session")
+            yield self._client
 
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
         if self._client is not None:
@@ -418,14 +479,12 @@ class McpServerSession:
     def call(
         self, tool_name: str, arguments: dict[str, Any] | None = None, timeout: float = 30.0
     ) -> dict[str, Any]:
-        if self._client is None:
-            raise McpStdioError("Session not started")
-        response = self._client.call_tool(tool_name, arguments or {}, timeout=timeout)
+        with self._active() as client:
+            response = client.call_tool(tool_name, arguments or {}, timeout=timeout)
         if "error" in response:
             raise McpStdioError(f"Tool error: {response['error']}")
         return cast(dict[str, Any], response.get("result", {}))
 
     def list_tools(self, timeout: float = 10.0) -> list[dict[str, Any]]:
-        if self._client is None:
-            raise McpStdioError("Session not started")
-        return self._client.list_tools(timeout=timeout)
+        with self._active() as client:
+            return client.list_tools(timeout=timeout)

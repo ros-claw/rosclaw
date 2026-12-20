@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import shutil
 from pathlib import Path
@@ -168,6 +169,7 @@ def installed_unitree(
             artifact_type="python",
             server_dir=str(fake_home / "mcp" / "servers" / unitree_manifest.server_name),
             runtime_config_path=str(runtime_path),
+            extra={"runtime_sha256": hashlib.sha256(runtime_path.read_bytes()).hexdigest()},
             body_binding_key="unitree_g1",
             eurdf_profile="unitree-g1",
         )

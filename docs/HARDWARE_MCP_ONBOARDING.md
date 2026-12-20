@@ -113,3 +113,19 @@ Expected result: `103 passed, 1 skipped`.
 - `docs/MCP_USAGE.md` — Chinese-language MCP usage guide
 - `src/rosclaw/mcp/onboarding/` — implementation
 - `tests/mcp/test_cli.py` — CLI-level contract tests
+
+### Checking an installation before launch
+
+The installation record binds the exact runtime file. Source installations also bind
+the generated wrapper, and managed Git installations recheck the selected commit and
+checkout. The stdio client checks these bindings when opening a session and again
+for each call. Reopen the session after any reinstall. A disabled or unregistered
+adapter cannot receive new calls. Keep the workspace, local source directory and
+Python environment under trusted operator control. These consistency checks do
+not authenticate a publisher or approve physical execution.
+
+For a record created before the runtime hashes were introduced, review the source
+and reinstall the adapter with the same name and pinned revision before using
+stdio. Do not copy a digest from a modified file into the registry. Preserve local
+changes and investigate discrepancies before reinstalling. Robot Pack workers
+verify their signed manifest, instance and source bindings separately.
