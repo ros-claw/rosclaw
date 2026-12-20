@@ -23,7 +23,7 @@ from rosclaw.mcp.onboarding.errors import (
     ManifestNotFoundError,
     VersionResolutionError,
 )
-from rosclaw.mcp.onboarding.hub_client import HubClient
+from rosclaw.mcp.onboarding.hub_client import REMOTE_CANONICAL_PREFIX, HubClient
 from rosclaw.mcp.onboarding.lockfile import Lockfile
 from rosclaw.mcp.onboarding.schema import CompatibilityDecl, McpManifest
 
@@ -48,7 +48,7 @@ class AliasResolver:
         self.hub = hub or HubClient(home=home)
 
     def _is_canonical(self, value: str) -> bool:
-        return value.startswith(CANONICAL_PREFIX)
+        return value.startswith((CANONICAL_PREFIX, REMOTE_CANONICAL_PREFIX))
 
     def _canonicalize(self, value: str) -> str:
         return f"{CANONICAL_PREFIX}{value}"
@@ -67,28 +67,31 @@ class AliasResolver:
 
         if cleaned in self.BUILTIN_ALIASES:
             return self.BUILTIN_ALIASES[cleaned]
+        local = self._canonicalize(cleaned)
+        if local in HubClient.get_builtin_manifest_ids():
+            return local
 
-        # Try hub index by exact name/id match.
-        try:
-            index = self.hub.fetch_index()
-            for manifest_id, meta in index.items():
-                if manifest_id.lower() == cleaned:
-                    return manifest_id
-                name = manifest_id.replace(CANONICAL_PREFIX, "")
-                if name == cleaned:
-                    return manifest_id
-                for alt in meta.get("aliases", []):
-                    if alt.lower() == cleaned:
-                        return manifest_id
-        except Exception:
-            pass
+        matches = {
+            mid
+            for mid, meta in self.hub.fetch_index().items()
+            if cleaned
+            in {
+                mid.lower(),
+                mid.removeprefix(CANONICAL_PREFIX).lower(),
+                *(entry.lower() for entry in meta.get("aliases", [])),
+            }
+        }
+        if len(matches) > 1:
+            raise AliasResolutionError(f"Ambiguous adapter {alias}. Specify owner/repository.")
+        if matches:
+            return matches.pop()
 
         # Public Hub packages use owner/repository names. A package may be
         # queryable from /api/registry before it appears in the list index.
         if re.fullmatch(r"[a-z0-9_.-]+/[a-z0-9_.-]+", cleaned):
             try:
-                return self.hub.fetch_manifest(cleaned).id
-            except Exception:
+                return self.hub.fetch_manifest(alias.strip()).id
+            except ManifestNotFoundError:
                 pass
 
         # Last resort: assume the alias is the short name under our namespace.
@@ -179,12 +182,21 @@ class VersionSolver:
         channel: str = "stable",
     ) -> McpManifest:
         """Find the latest stable-compatible version."""
-        index = self.hub.fetch_index()
-        entry = index.get(manifest_id)
+        if manifest_id in HubClient.get_builtin_manifest_ids():
+            builtin = self.hub.fetch_manifest(manifest_id)
+            if builtin.channel == channel and self._is_compatible(builtin.compatibility):
+                return builtin
+            raise VersionResolutionError(f"No compatible {channel} version found for {manifest_id}")
+        entry = self.hub.fetch_index().get(manifest_id)
         if entry is None:
             # Fallback: fetch without version (built-in default).
             try:
-                return self.hub.fetch_manifest(manifest_id)
+                manifest = self.hub.fetch_manifest(manifest_id)
+                if manifest.channel == channel and self._is_compatible(manifest.compatibility):
+                    return manifest
+                raise VersionResolutionError(
+                    f"No compatible {channel} version found for {manifest_id}"
+                )
             except ManifestNotFoundError as exc:
                 raise VersionResolutionError(str(exc)) from exc
 
@@ -205,8 +217,8 @@ class VersionSolver:
         if not candidates:
             raise VersionResolutionError(f"No {channel} versions found for {manifest_id}")
 
-        for parsed, _v in candidates:
-            manifest = self._fetch(manifest_id, str(parsed))
+        for _, candidate in candidates:
+            manifest = self._fetch(manifest_id, candidate["version"])
             if self._is_compatible(manifest.compatibility):
                 return manifest
 

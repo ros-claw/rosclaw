@@ -360,13 +360,8 @@ rosclaw hub install tests/fixtures/hub_assets/hardware_mcp_valid --dry-run \
 
 ## 硬件 MCP 自动接入
 
-ROSClaw 可以从声明式 manifest 自动安装硬件 MCP Server，并持续检查其健康状态。Manifest 按以下顺序解析：
-
-1. 本地缓存 `~/.rosclaw/mcp/cache/`。
-2. 内置离线 registry（`unitree-g1`、`realsense-d455` 等）。
-3. 远程 ROSClaw Hub：`https://www.rosclaw.io/api/registry`。
-
-网络不可用时自动回退到本地缓存和内置 registry。
+可离线预览内置适配器（例如 `unitree-g1` 和 `realsense-d455`）。Hub 只提供发现与预览所需的元数据。不同发布者的适配器同名时，请指定 `owner/repository`。
+每个 Hub 使用独立缓存，切换地址后需要重新获取元数据。旧的共享缓存不再使用，预览也不会写入缓存。
 
 ### 快速开始
 
@@ -375,11 +370,11 @@ ROSClaw 可以从声明式 manifest 自动安装硬件 MCP Server，并持续检
 ./rosclaw mcp install unitree-g1 --dry-run --offline
 
 
-# 预览公共 Hub 包（去掉 --offline 即可从网络获取）
-./rosclaw mcp install ros-claw/g1-mcp --dry-run --offline
+# 在线预览公共 Hub 包（需要网络和目录中存在该包）
+./rosclaw mcp install ros-claw/g1-mcp --dry-run
 
 # 使用自定义/私有 Hub 端点
-ROSCLAW_MCP_HUB=https://my-hub.example.com ./rosclaw mcp install ros-claw/g1-mcp --dry-run --offline
+ROSCLAW_MCP_HUB=https://my-hub.example.com ./rosclaw mcp install ros-claw/g1-mcp --dry-run
 
 # 列出已安装/可用 Server
 ./rosclaw mcp list --offline

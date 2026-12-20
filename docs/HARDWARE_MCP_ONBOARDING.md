@@ -1,8 +1,11 @@
 # Hardware MCP Onboarding
 
-ROSClaw can automatically install, bind, and health-check hardware MCP servers from
-a declarative manifest. A built-in offline registry ships with `unitree-g1` and
-`realsense-d455` examples; a remote Hub client can be plugged in later.
+Use `--offline` to discover built-in examples and cached metadata for the
+selected Hub. Set `ROSCLAW_MCP_HUB` to include that Hub in `mcp list` online.
+Each Hub has a separate cache under `~/.rosclaw/mcp/cache/`. A network error
+allows fallback to metadata from the same Hub. Old shared files are ignored.
+Remote `owner/repository` entries support planning only. A dry run does not
+populate this cache. Bundled identities always resolve locally.
 
 ## Commands
 

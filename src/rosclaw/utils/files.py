@@ -108,6 +108,13 @@ def read_json_object(path: Path, *, max_bytes: int = 8 * 1024 * 1024) -> dict[st
 
 
 def parse_json_object(raw: bytes | str) -> dict[str, Any]:
+    result = parse_json_value(raw)
+    if not isinstance(result, dict):
+        raise ValueError("Expected JSON object")
+    return result
+
+
+def parse_json_value(raw: bytes | str) -> Any:
     """Reject duplicate fields and nonstandard JSON numbers at ingestion."""
 
     def unique(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -119,11 +126,8 @@ def parse_json_object(raw: bytes | str) -> dict[str, Any]:
     def invalid(value: str) -> None:
         raise ValueError(f"Invalid JSON number: {value}")
 
-    result = json.loads(
+    return json.loads(
         raw,
         object_pairs_hook=unique,
         parse_constant=invalid,
     )
-    if not isinstance(result, dict):
-        raise ValueError("Expected JSON object")
-    return result

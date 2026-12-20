@@ -1,30 +1,21 @@
-"""Hardware MCP hub client.
-
-Supports three resolution sources, in order of preference when ``offline=True``:
-
-1. Local on-disk cache under ``~/.rosclaw/mcp/cache/``.
-2. Built-in default registry (bundled with rosclaw).
-3. Remote HTTP hub (``ROSCLAW_MCP_HUB`` or explicit ``hub_url``).
-
-When ``offline=False`` the client also consults the public ROSClaw Hub at
-``https://www.rosclaw.io/api/registry``.  Hub packages are returned as
-lightweight metadata and normalized into the same ``McpManifest`` model used by
-the built-in registry, so ``install --dry-run``, ``list``, and ``health`` all
-work uniformly.  If the network is unreachable or the remote endpoint returns an
-error, the client falls back to the cache and built-ins.
-"""
+"""Hardware MCP registry with bundled defaults and Hub-scoped offline metadata."""
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
-import sys
+import re
+from collections.abc import Iterator
 from pathlib import Path
-from typing import Any, cast
+from typing import Any
+
+from packaging.version import InvalidVersion, Version
 
 from rosclaw.firstboot.workspace import resolve_home
 from rosclaw.mcp.onboarding.errors import ManifestError, ManifestNotFoundError
 from rosclaw.mcp.onboarding.schema import McpManifest
+from rosclaw.utils.files import open_directory, parse_json_value, publish_private, read_json_object
 
 # Public ROSClaw Hub endpoints.
 DEFAULT_HUB_URL = "https://www.rosclaw.io"
@@ -343,98 +334,77 @@ _BUILTIN_REGISTRY: dict[str, dict[str, Any]] = {
 }
 
 
-def _remote_canonical_id(pkg_name: str) -> str:
-    """Return a canonical manifest ID for a Hub package name."""
-    return f"{REMOTE_CANONICAL_PREFIX}{pkg_name.replace('/', '.')}"
+_PACKAGE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,79}/[A-Za-z0-9][A-Za-z0-9_.-]{0,119}")
 
 
-def _pkg_name_from_remote_canonical(manifest_id: str) -> str | None:
-    """Reverse a remote canonical ID back to ``owner/repo``."""
-    if not manifest_id.startswith(REMOTE_CANONICAL_PREFIX):
-        return None
-    suffix = manifest_id[len(REMOTE_CANONICAL_PREFIX) :]
-    if "." not in suffix:
-        return None
-    return suffix.replace(".", "/", 1)
+def _identifier(package: str) -> str:
+    return REMOTE_CANONICAL_PREFIX + package.replace("/", ".")
 
 
-def _metadata_to_manifest(metadata: dict[str, Any], pkg_name: str | None = None) -> dict[str, Any]:
-    """Convert a lightweight Hub package record into a full hardware manifest dict.
+def _package(value: str) -> str | None:
+    if value.startswith(REMOTE_CANONICAL_PREFIX) and "/" not in value:
+        value = value.removeprefix(REMOTE_CANONICAL_PREFIX).replace(".", "/", 1)
+    return value if _PACKAGE.fullmatch(value) else None
 
-    The remote registry only carries distribution metadata (git URL, entry point,
-    dependencies, etc.).  This helper fills in safe defaults for theHardware MCP
-    schema so that planning, listing, and dry-run health checks work out of the
-    box.  Real installation of remote/git artifacts still requires a remote
-    installer implementation.
-    """
-    name = metadata.get("name") or pkg_name or "unknown"
-    short_name = name.split("/")[-1]
-    version = metadata.get("version") or "1.0.0"
-    owner = name.split("/")[0] if "/" in name else "unknown"
-    author = metadata.get("author") or owner
-    git_url = metadata.get("git_url") or ""
-    entry_point = metadata.get("entry_point") or "server.py"
-    dependencies = list(metadata.get("dependencies") or [])
+
+def _version(value: Any) -> bool:
+    if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9.+_-]{0,98}", value):
+        return False
+    try:
+        Version(value)
+    except InvalidVersion:
+        return False
+    return True
+
+
+def _metadata_to_manifest(metadata: dict[str, Any], package: str) -> dict[str, Any]:
+    """Hub records can describe an adapter for planning. They cannot install one."""
+    if metadata.get("name") != package or not _version(metadata.get("version")):
+        raise ManifestError(f"Hub returned an invalid identity for {package}")
+    owner, name = package.split("/")
     description = metadata.get("description") or ""
-
-    install_command: str | None = None
-    if dependencies:
-        install_command = f"{sys.executable} -m pip install {' '.join(dependencies)}"
-
+    author = metadata.get("author") or owner
+    url = metadata.get("git_url") or ""
+    entry = metadata.get("entry_point") or "server.py"
+    tags = metadata.get("tags") or []
+    if not isinstance(tags, list) or not all(
+        isinstance(value, str) for value in (description, author, url, entry, *tags)
+    ):
+        raise ManifestError(f"Invalid Hub metadata for {package}")
     return {
-        "$schema": "https://schemas.rosclaw.io/mcp/hardware-manifest.schema.json",
-        "schemaVersion": "1.0.0",
-        "id": _remote_canonical_id(name),
-        "name": short_name,
-        "displayName": description or short_name,
-        "version": version,
-        "channel": "stable",
+        "id": _identifier(package),
+        "name": name,
+        "displayName": description or name,
+        "version": metadata["version"],
         "description": description,
-        "tags": list(metadata.get("tags") or []),
+        "tags": tags,
         "categories": ["hardware"],
-        "publisher": {
-            "name": author,
-            "namespace": owner,
-            "verified": False,
-        },
-        "artifact": {
-            "type": "remote",
-            "url": git_url,
-            "package": name,
-            "entrypoint": entry_point,
-        },
+        "publisher": {"name": author, "namespace": owner, "verified": False},
+        "artifact": {"type": "remote", "url": url, "package": package, "entrypoint": entry},
         "mcp": {
-            "serverName": short_name,
-            "transport": {
-                "type": "stdio",
-                "command": "python",
-                "args": [entry_point],
-            },
+            "serverName": name,
+            "transport": {"type": "stdio", "command": "python", "args": [entry]},
             "capabilities": {"tools": True},
         },
-        "install": {
-            "supportedPlatforms": [],
-            "preflight": [],
-            "runtimes": (
-                [{"type": "python", "installCommand": install_command}] if install_command else []
-            ),
+        "hardware": {"type": "unknown"},
+        "permissions": {
+            "required": [
+                {"id": "mcp:tools:read", "level": "safe", "description": "List and call MCP tools"}
+            ]
         },
         "health": {
             "checks": [{"id": "install_integrity", "category": "install", "required": True}]
         },
-        "permissions": {
-            "required": [
-                {
-                    "id": "mcp:tools:read",
-                    "level": "safe",
-                    "description": "List and call MCP tools",
-                }
-            ]
-        },
-        "hardware": {"type": "unknown"},
-        "compatibility": {},
-        "lifecycle": {"deprecated": False},
+        "install": {"supportedPlatforms": [], "preflight": [], "runtimes": []},
     }
+
+
+def _children(path: Path) -> list[str]:
+    try:
+        with open_directory(path) as directory:
+            return sorted(os.listdir(directory))
+    except OSError:
+        return []
 
 
 class HubClient:
@@ -452,187 +422,166 @@ class HubClient:
         self.hub_url = (
             hub_url or os.environ.get("ROSCLAW_MCP_HUB") or self.DEFAULT_HUB_URL
         ).rstrip("/")
-        self.home: Path = resolve_home(str(home) if home else None)
-        self.cache_dir: Path = self.home / "mcp" / "cache"
+        self.home = resolve_home(str(home) if home else None)
         self.offline = offline
         self.cache_writes = cache_writes
-        self._session: Any | None = None
 
-    def _ensure_cache_dir(self) -> None:
-        self.cache_dir.mkdir(parents=True, exist_ok=True)
+    @property
+    def cache_dir(self) -> Path:
+        return self.home / "mcp/cache" / hashlib.sha256(self.hub_url.encode()).hexdigest()
 
     def _cache_path(self, manifest_id: str, version: str) -> Path:
-        safe_id = manifest_id.replace("/", "--")
-        return self.cache_dir / safe_id / f"{version}.json"
+        if not _version(version) or not (
+            manifest_id in _BUILTIN_REGISTRY
+            or (manifest_id.startswith(REMOTE_CANONICAL_PREFIX) and _package(manifest_id))
+        ):
+            raise ManifestError("Invalid cache identity")
+        return self.cache_dir / manifest_id / f"{version}.json"
 
     def _load_cache(self, manifest_id: str, version: str) -> dict[str, Any] | None:
-        path = self._cache_path(manifest_id, version)
-        if not path.exists():
-            return None
         try:
-            with open(path, encoding="utf-8") as f:
-                return cast(dict[str, Any], json.load(f))
-        except (json.JSONDecodeError, OSError):
+            record = read_json_object(self._cache_path(manifest_id, version))
+            if record["id"] != manifest_id or record["version"] != version:
+                return None
+            package = _package(manifest_id)
+            if package:
+                # Rebuild only the descriptive subset. Never accept local installation
+                # steps, transport overrides or trust claims from a cached Hub record.
+                source = {
+                    "name": package,
+                    "version": version,
+                    "description": record["description"],
+                    "author": record["publisher"]["name"],
+                    "entry_point": record["artifact"]["entrypoint"],
+                    "git_url": record["artifact"]["url"],
+                    "tags": record["tags"],
+                }
+                safe = _metadata_to_manifest(source, package)
+                return safe if safe == record else None
+            return record
+        except (KeyError, ManifestError, OSError, RecursionError, TypeError, ValueError):
             return None
 
     def _save_cache(self, manifest_id: str, version: str, data: dict[str, Any]) -> None:
-        if not self.cache_writes:
-            return
-        self._ensure_cache_dir()
-        path = self._cache_path(manifest_id, version)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
-        tmp.replace(path)
+        if self.cache_writes:
+            try:
+                publish_private(self._cache_path(manifest_id, version), json.dumps(data).encode())
+            except (OSError, ValueError) as exc:
+                raise ManifestError(f"Cannot cache metadata for {manifest_id}") from exc
+
+    def _cached(self, exact: str | None = None) -> Iterator[tuple[str, str, dict[str, Any]]]:
+        for mid in [exact] if exact else _children(self.cache_dir):
+            if mid not in _BUILTIN_REGISTRY and not _package(mid):
+                continue
+            for child in _children(self.cache_dir / mid):
+                if child.endswith(".json") and _version(version := child[:-5]):
+                    record = self._load_cache(mid, version)
+                    if record is not None:
+                        yield mid, version, record
 
     def _http_get(self, url: str) -> Any:
-        """Fetch JSON from a remote hub."""
-        try:
-            import requests
-        except ImportError as exc:
-            raise ManifestNotFoundError(f"Remote hub fetch requires 'requests': {exc}") from exc
+        import requests
 
-        if self._session is None:
-            self._session = requests.Session()
-            self._session.headers.update({"Accept": "application/json"})
-        response = self._session.get(url, timeout=30)
-        response.raise_for_status()
-        return response.json()
+        with requests.get(
+            url, headers={"Accept": "application/json"}, timeout=10, stream=True
+        ) as response:
+            response.raise_for_status()
+            raw = bytearray()
+            for chunk in response.iter_content(65536):
+                raw.extend(chunk)
+                if len(raw) > 8 * 1024 * 1024:
+                    raise ManifestError("Hub response too large")
+            try:
+                return parse_json_value(bytes(raw))
+            except (ValueError, RecursionError) as exc:
+                raise ManifestError("Invalid Hub response") from exc
 
-    def _fetch_remote_metadata(self, pkg_name: str) -> dict[str, Any] | None:
-        """Query ``/api/registry?pkg=...`` and return metadata on success."""
-        if self.offline or not pkg_name:
+    def _remote(self, suffix: str) -> Any:
+        if self.offline:
             return None
         try:
-            url = f"{self.hub_url}{REGISTRY_PATH}?pkg={pkg_name}"
-            data = self._http_get(url)
-        except Exception:
+            return self._http_get(self.hub_url + suffix)
+        except (ImportError, OSError):
             return None
-        if not isinstance(data, dict) or data.get("status") != "success":
-            return None
-        return data
 
     def list_manifest_ids(self) -> list[str]:
-        """Return all known manifest IDs from hub, cache, and built-ins."""
-        ids: set[str] = set(_BUILTIN_REGISTRY.keys())
-        if self.cache_dir.exists():
-            for d in self.cache_dir.iterdir():
-                if d.is_dir() and any(d.glob("*.json")):
-                    ids.add(d.name.replace("--", "/"))
-        if not self.offline:
-            try:
-                url = f"{self.hub_url}{PACKAGE_LIST_PATH}"
-                data = self._http_get(url)
-                for item in data or []:
-                    pkg_name = item.get("name")
-                    if pkg_name:
-                        ids.add(_remote_canonical_id(pkg_name))
-            except Exception:
-                pass
-        return sorted(ids)
+        return sorted(self.fetch_index())
 
-    def fetch_manifest(
-        self,
-        manifest_id: str,
-        version: str | None = None,
-    ) -> McpManifest:
-        """Fetch a manifest by ID and optional version.
-
-        Resolution order:
-        1. If version specified: cache, then built-in, then hub.
-        2. If version not specified: built-in latest stable, then hub registry, then cache.
-
-        Remote Hub packages are normalized from the lightweight registry
-        response into full ``McpManifest`` objects so the rest of the onboarding
-        pipeline can treat built-in and Hub manifests identically.
-        """
-        data: dict[str, Any] | None = None
-
+    def fetch_manifest(self, manifest_id: str, version: str | None = None) -> McpManifest:
+        """Use bundled identities first, with exact Hub records and offline fallback."""
+        missing = ManifestNotFoundError(
+            f"Manifest not found: {manifest_id}" + (f"@{version}" if version is not None else "")
+        )
+        builtin = _BUILTIN_REGISTRY.get(manifest_id)
+        if builtin and (version is None or version == builtin["version"]):
+            return McpManifest.from_dict(builtin)
+        package = _package(manifest_id)
+        if not package or (version is not None and not _version(version)):
+            raise missing
+        mid = _identifier(package)
         if version:
-            data = self._load_cache(manifest_id, version)
-            if data is None:
-                builtin = _BUILTIN_REGISTRY.get(manifest_id)
-                if builtin and builtin.get("version") == version:
-                    data = builtin
-            if data is None and not self.offline:
-                pkg_name = _pkg_name_from_remote_canonical(manifest_id)
-                if pkg_name:
-                    metadata = self._fetch_remote_metadata(pkg_name)
-                    if metadata and metadata.get("version") == version:
-                        data = _metadata_to_manifest(metadata, pkg_name)
-                        self._save_cache(data["id"], version, data)
-                if data is None and ("/" in manifest_id or "-" in manifest_id):
-                    metadata = self._fetch_remote_metadata(manifest_id)
-                    if metadata and metadata.get("version") == version:
-                        data = _metadata_to_manifest(metadata, metadata.get("name"))
-                        self._save_cache(data["id"], version, data)
-        else:
-            builtin = _BUILTIN_REGISTRY.get(manifest_id)
-            if builtin:
-                version = builtin["version"]
-                data = builtin
-            elif not self.offline:
-                pkg_name = _pkg_name_from_remote_canonical(manifest_id) or manifest_id
-                metadata = self._fetch_remote_metadata(pkg_name)
-                if metadata:
-                    data = _metadata_to_manifest(metadata, metadata.get("name"))
-                    version = data["version"]
-                    self._save_cache(data["id"], version, data)
-
-        if data is None:
-            raise ManifestNotFoundError(
-                f"Manifest not found: {manifest_id}" + (f"@{version}" if version else "")
-            )
-
-        try:
+            cached = self._load_cache(mid, version)
+            if cached is not None:
+                return McpManifest.from_dict(cached)
+        remote = self._remote(f"{REGISTRY_PATH}?pkg={package}")
+        if isinstance(remote, dict) and remote.get("status") == "success":
+            data = _metadata_to_manifest(remote, package)
+            if version is not None and version != data["version"]:
+                raise missing
+            self._save_cache(mid, data["version"], data)
             return McpManifest.from_dict(data)
-        except (KeyError, TypeError, ValueError) as exc:
-            raise ManifestError(f"Invalid manifest {manifest_id}: {exc}") from exc
+        if version is None:
+            latest = max(self._cached(mid), key=lambda item: Version(item[1]), default=None)
+            if latest:
+                return McpManifest.from_dict(latest[2])
+        raise missing
 
     def fetch_index(self) -> dict[str, dict[str, Any]]:
-        """Return a lightweight index of available versions per manifest ID."""
-        index: dict[str, dict[str, Any]] = {}
-        for manifest_id, data in _BUILTIN_REGISTRY.items():
-            entry = index.setdefault(manifest_id, {"versions": [], "aliases": []})
-            entry["versions"].append(
-                {
-                    "version": data["version"],
-                    "channel": data.get("channel", "stable"),
-                }
+        """Resolve aliases against the same records available for exact offline fetches."""
+        index: dict[str, dict[str, Any]] = {
+            mid: {
+                "versions": [
+                    {"version": data["version"], "channel": data.get("channel", "stable")}
+                ],
+                "aliases": [],
+            }
+            for mid, data in _BUILTIN_REGISTRY.items()
+        }
+
+        def add(package: str, version: str) -> None:
+            entry = index.setdefault(
+                _identifier(package),
+                {"versions": [], "aliases": [package.split("/")[1], package], "pkg_name": package},
             )
-        if not self.offline:
-            try:
-                url = f"{self.hub_url}{PACKAGE_LIST_PATH}"
-                data = self._http_get(url)
-                for item in data or []:
-                    pkg_name = item.get("name")
-                    if not pkg_name:
-                        continue
-                    manifest_id = _remote_canonical_id(pkg_name)
-                    short_name = pkg_name.split("/")[-1]
-                    entry = index.setdefault(manifest_id, {"versions": [], "aliases": []})
-                    entry["aliases"] = [short_name, pkg_name]
-                    entry["pkg_name"] = pkg_name
-                    entry["versions"].append(
-                        {
-                            "version": item.get("version", "1.0.0"),
-                            "channel": "stable",
-                        }
-                    )
-            except Exception:
-                pass
+            item = {"version": version, "channel": "stable"}
+            if item not in entry["versions"]:
+                entry["versions"].append(item)
+
+        for mid, version, _ in self._cached():
+            if package := _package(mid):
+                add(package, version)
+        remote = self._remote(PACKAGE_LIST_PATH)
+        if isinstance(remote, list):
+            for row in remote:
+                if not isinstance(row, dict) or not _version(row.get("version")):
+                    continue
+                name = row.get("name")
+                if isinstance(name, str) and _PACKAGE.fullmatch(name):
+                    add(name, row["version"])
         return index
 
     def clear_cache(self) -> int:
-        """Remove all cached manifests. Returns number of files deleted."""
+        """Remove only recognized manifest files inside this Hub's cache."""
         count = 0
-        if self.cache_dir.exists():
-            for path in self.cache_dir.rglob("*.json"):
-                path.unlink()
-                count += 1
+        for mid, version, _ in self._cached():
+            try:
+                with open_directory(self.cache_dir / mid) as directory:
+                    os.unlink(f"{version}.json", dir_fd=directory)
+                    count += 1
+            except FileNotFoundError:
+                continue
         return count
 
     @classmethod
     def get_builtin_manifest_ids(cls) -> list[str]:
-        """Return IDs of all built-in manifests."""
-        return sorted(_BUILTIN_REGISTRY.keys())
+        return sorted(_BUILTIN_REGISTRY)

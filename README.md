@@ -438,15 +438,11 @@ See [docs/ASSETS.md](docs/ASSETS.md) and [docs/hub/README.md](docs/hub/README.md
 
 ## Hardware MCP Onboarding
 
-ROSClaw can auto-install hardware MCP servers from declarative manifests and keep
-them healthy. Manifests resolve in this order:
-
-1. Local cache under `~/.rosclaw/mcp/cache/`.
-2. Built-in offline registry (`unitree-g1`, `realsense-d455`, ...).
-3. Remote ROSClaw Hub at `https://www.rosclaw.io/api/registry`.
-
-If the network is unavailable, commands automatically fall back to the cache and
-built-ins.
+Preview built-in adapters such as `unitree-g1` and `realsense-d455` offline.
+Hub packages support discovery and preview only. Use `owner/repository` if
+two publishers share a short name. Each Hub has its own cache. Fetch metadata
+again when switching Hubs or upgrading from the shared cache. Dry runs leave
+the cache unchanged.
 
 ### Quick start
 
@@ -454,11 +450,11 @@ built-ins.
 # Preview what an install would do (no changes written)
 ./rosclaw mcp install unitree-g1 --dry-run --offline
 
-# Preview a public Hub package (remove --offline to fetch from the network)
-./rosclaw mcp install ros-claw/g1-mcp --dry-run --offline
+# Preview a package listed on the public Hub (requires network access)
+./rosclaw mcp install ros-claw/g1-mcp --dry-run
 
 # Use a private/custom hub endpoint
-ROSCLAW_MCP_HUB=https://my-hub.example.com ./rosclaw mcp install ros-claw/g1-mcp --dry-run --offline
+ROSCLAW_MCP_HUB=https://my-hub.example.com ./rosclaw mcp install ros-claw/g1-mcp --dry-run
 
 # List installed and available servers
 ./rosclaw mcp list --offline
