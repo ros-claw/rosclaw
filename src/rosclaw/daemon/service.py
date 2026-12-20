@@ -64,10 +64,12 @@ from rosclaw.kernel import (
     ExecutionMode,
     OrphanPolicy,
 )
+from rosclaw.kernel.action_gateway import PendingReceipt
 from rosclaw.kernel.contracts import (
     TERMINAL_ACTION_STATES,
     AcknowledgementStage,
     ExecutionReceipt,
+    StateTransition,
     action_intent_hash,
     pack_action_blocker,
     utc_now,
@@ -274,6 +276,7 @@ class DaemonControlPlane:
                 self._running = True
                 self._supervision_state = SupervisionState.DISARMED
                 return
+            self._gateway_owner = self.runtime.action_gateway.bind_supervisor()
             self._bind_publication_drivers()
             self._recover_incomplete_jobs_locked()
             self._evict_terminal_jobs_locked(reserve_slot=False)
@@ -1744,6 +1747,10 @@ class DaemonControlPlane:
                         ),
                     )
                 return existing.to_dict(admission_id=admission_id)
+            if self.runtime.action_gateway.has_receipt(action.action_id):
+                raise ControlPlaneError(
+                    "ACTION_ID_CONFLICT", "Gateway already has an unrelated result for this ID."
+                )
             if authorization_expires_at is not None and utc_now() >= authorization_expires_at:
                 raise ControlPlaneError(
                     "PROPOSAL_EXPIRED", "Operator proposal expired before admission"
@@ -1821,6 +1828,7 @@ class DaemonControlPlane:
                 logger.exception("rosclawd could not schedule action %s", action.action_id)
                 receipt = self.runtime.action_gateway.reject(
                     action,
+                    owner=self._gateway_owner,
                     code="DAEMON_SCHEDULING_FAILED",
                     message=(
                         "rosclawd could not schedule the action; no executor dispatch occurred."
@@ -1961,6 +1969,7 @@ class DaemonControlPlane:
                 future.cancel()
                 receipt = self.runtime.action_gateway.reject(
                     job.action,
+                    owner=self._gateway_owner,
                     code="ACTION_CANCELLED_BEFORE_DISPATCH",
                     message="Action was cancelled while queued; no executor was dispatched.",
                     state=ActionState.CANCELLED,
@@ -2216,6 +2225,7 @@ class DaemonControlPlane:
                     self._mark_ledger_failure_locked(exc)
                     receipt = self.runtime.action_gateway.reject(
                         job.action,
+                        owner=self._gateway_owner,
                         code="DAEMON_LEDGER_WRITE_FAILED",
                         message=(
                             "rosclawd could not durably record action start; no executor "
@@ -2229,6 +2239,8 @@ class DaemonControlPlane:
                     return job.receipt
 
         action = job.action
+        gateway = self.runtime.action_gateway
+        pending = PendingReceipt(self._gateway_owner)
         try:
             if action.execution_mode is ExecutionMode.REAL:
                 try:
@@ -2238,7 +2250,7 @@ class DaemonControlPlane:
                         self._mark_ledger_failure_locked(exc)
                     raise
                 if not decision.allowed:
-                    receipt = self.runtime.action_gateway.reject(
+                    receipt = gateway.failure_receipt(
                         action,
                         code=decision.code,
                         message=decision.message,
@@ -2248,7 +2260,7 @@ class DaemonControlPlane:
                     with self._lock:
                         armed = self._supervision_state is SupervisionState.ARMED
                     if not armed:
-                        receipt = self.runtime.action_gateway.reject(
+                        receipt = gateway.failure_receipt(
                             action,
                             code="RUNTIME_DISARMED",
                             message=(
@@ -2264,25 +2276,33 @@ class DaemonControlPlane:
                         receipt = self.runtime.submit_action(
                             ActionEnvelope.from_dict(payload),
                             admit_dispatch=lambda: self._admit_executor_dispatch(job),
+                            pending=pending,
                         )
             else:
                 receipt = self.runtime.submit_action(
-                    action, admit_dispatch=lambda: self._admit_executor_dispatch(job)
+                    action,
+                    admit_dispatch=lambda: self._admit_executor_dispatch(job),
+                    pending=pending,
                 )
             raw = receipt if isinstance(receipt, dict) else receipt.to_dict()
             # Freeze a JSON snapshot before publishing or journaling anything
             # supplied by a worker. Mutable telemetry must not change history.
             receipt_payload = _receipt_snapshot(raw)
             _validate_terminal_receipt(job, receipt_payload, "FINISHED")
+            if pending.receipt is not None:
+                # Only use the gateway's detached copy. Even a well-formed
+                # substitution at the runtime boundary is not this result.
+                if receipt_payload != _receipt_snapshot(pending.receipt.to_dict()):
+                    raise ValueError("Gateway receipt changed in transit")
+                receipt = pending.receipt
+            elif not isinstance(receipt, ExecutionReceipt) or job.executor_dispatch_started:
+                raise ValueError("Missing supervised execution result")
         except Exception:  # noqa: BLE001
             logger.exception(
                 "rosclawd action %s failed before producing a receipt",
                 action.action_id,
             )
-            # reject() is idempotent. Invalidate any earlier gateway result
-            # for this job before replacing a damaged response.
-            self.runtime.action_gateway.discard_receipt(action.action_id)
-            receipt = self.runtime.action_gateway.reject(
+            receipt = gateway.failure_receipt(
                 action,
                 code="DAEMON_ACTION_FAILED",
                 message=(
@@ -2342,7 +2362,7 @@ class DaemonControlPlane:
                 else "active cancellation could not be verified"
             )
             stop = self._request_safety_stop(f"action {action.action_id} {reason}")
-            receipt_payload["verification_result"] = {
+            receipt.verification_result = {
                 **(receipt_payload.get("verification_result") or {}),
                 "emergency_stop": stop,
             }
@@ -2350,7 +2370,8 @@ class DaemonControlPlane:
             pending_cancel.wait()
         with self._lock:
             if job.terminal_override is not None:
-                receipt_payload = self._apply_terminal_override(job, receipt_payload)
+                self._apply_terminal_override(job, receipt)
+            receipt_payload = _receipt_snapshot(receipt.to_dict())
             job.state = (
                 "CANCELLED"
                 if job.cancel_requested and receipt_payload.get("final_state") == "CANCELLED"
@@ -2380,10 +2401,7 @@ class DaemonControlPlane:
                         )
                     except Exception:  # noqa: BLE001
                         logger.exception("rosclawd ledger-failure E-Stop request failed")
-                discard = getattr(self.runtime.action_gateway, "discard_receipt", None)
-                if callable(discard):
-                    discard(action.action_id)
-                failure = self.runtime.action_gateway.reject(
+                receipt = gateway.failure_receipt(
                     action,
                     code="DAEMON_LEDGER_TERMINAL_WRITE_FAILED",
                     message=(
@@ -2392,13 +2410,15 @@ class DaemonControlPlane:
                     ),
                     state=ActionState.FAILED,
                 )
-                job.receipt = failure.to_dict()
+                job.receipt = receipt.to_dict()
                 receipt_payload = job.receipt
             if (
                 action.execution_mode is ExecutionMode.REAL
                 and receipt_payload.get("dispatch_result", {}).get("accepted") is True
             ):
                 self._hardware_actions_executed += 1
+            gateway.commit_receipt(pending, action, receipt)
+        gateway.publish_receipt(pending, receipt)
         return receipt_payload
 
     def _admit_executor_dispatch(self, job: _ActionJob) -> tuple[ActionState, str, str] | None:
@@ -2690,6 +2710,7 @@ class DaemonControlPlane:
         state, code, message = job.terminal_override
         receipt = self.runtime.action_gateway.reject(
             job.action,
+            owner=self._gateway_owner,
             code=code,
             message=message,
             state=state,
@@ -2774,29 +2795,17 @@ class DaemonControlPlane:
                 self._mark_ledger_failure_locked(exc)
 
     @staticmethod
-    def _apply_terminal_override(job: _ActionJob, receipt: dict[str, Any]) -> dict[str, Any]:
+    def _apply_terminal_override(job: _ActionJob, receipt: ExecutionReceipt) -> None:
         assert job.terminal_override is not None
         state, code, message = job.terminal_override
-        payload = dict(receipt)
-        errors = list(payload.get("errors", []))
-        errors.append({"code": code, "message": message})
-        transitions = list(payload.get("transitions", []))
-        transitions.append({"state": state.value, "at": _iso(utc_now()), "reason": code})
-        payload.update(
-            {
-                "final_state": state.value,
-                "errors": errors,
-                "transitions": transitions,
-                "finished_at": _iso(utc_now()),
-                "usable_for_real_execution": False,
-                "safety_stop": job.stop_receipt
-                or {
-                    "final_status": "UNKNOWN",
-                    "error": "safety-stop request did not complete before receipt finalization",
-                },
-            }
-        )
-        return payload
+        receipt.final_state = state
+        receipt.errors.append({"code": code, "message": message})
+        receipt.transitions.append(StateTransition(state, reason=code))
+        receipt.finished_at = utc_now()
+        receipt.safety_stop = job.stop_receipt or {
+            "final_status": "UNKNOWN",
+            "error": "safety-stop request did not complete before receipt finalization",
+        }
 
     def _append_session_event(
         self,
@@ -3234,6 +3243,7 @@ class DaemonControlPlane:
                 scheduler_state = "CANCELLED"
             receipt = self.runtime.action_gateway.reject(
                 job.action,
+                owner=self._gateway_owner,
                 code=code,
                 message=message,
                 state=final_state,

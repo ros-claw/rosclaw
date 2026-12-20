@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import json
 import os
 import socket
 import stat
 import tempfile
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -229,6 +231,154 @@ def test_invalid_action_id_does_not_poison_durable_ledger(
     assert runtime_status["ledger"]["write_failed"] is False
 
 
+def _assert_one_final_receipt(runtime, action, receipt):
+    events = runtime.event_bus.get_history("rosclaw.runtime.action.receipt")
+    assert [e.payload for e in events if e.payload["action_id"] == action.action_id] == [receipt]
+    assert runtime.action_gateway.get_receipt(action.action_id).to_dict() == receipt
+    assert runtime.submit_action(action).to_dict() == receipt
+    assert action.action_id not in runtime.action_gateway._inflight
+
+
+def test_no_receipt_publication_until_terminal_append_returns(tmp_path, monkeypatch):
+    owner = PeerCredentials(pid=101, uid=os.geteuid(), gid=os.getegid())
+    action = _shadow_action(action_id="pending-commit")
+    runtime = _runtime()
+    calls = []
+    folder = tmp_path / "output"
+    writing, resume = threading.Event(), threading.Event()
+
+    def execute(value):
+        calls.append(value.action_id)
+        return ActionExecutionResult(
+            final_state=ActionState.COMPLETED,
+            evidence_level=EvidenceLevel.TASK_VERIFIED,
+            artifact_directory=str(folder),
+        )
+
+    runtime.action_gateway.register_executor(action.capability_id, action.execution_mode, execute)
+    with DaemonLedger(tmp_path / "state" / "ledger") as ledger:
+        service = DaemonControlPlane(runtime=runtime, ledger=ledger)
+        append = ledger.append
+
+        def block(event_type, **kwargs):
+            if event_type == "ACTION_TERMINAL":
+                writing.set()
+                assert resume.wait(4)
+            return append(event_type, **kwargs)
+
+        monkeypatch.setattr(ledger, "append", block)
+        service.start()
+        try:
+            service.request_action(action, owner)
+            assert writing.wait(2)
+            assert runtime.action_gateway.get_receipt(action.action_id) is None
+            assert not runtime.event_bus.get_history("rosclaw.runtime.action.receipt")
+            assert not (folder / "receipt.json").exists()
+            assert not runtime.action_gateway.discard_receipt(action.action_id)
+            # An SDK caller cannot interleave a fabricated rejection or
+            # accidentally dispatch a second time during the journal write.
+            rejected = runtime.action_gateway.reject(action, code="LATE", message="too late")
+            assert rejected.final_state is ActionState.BLOCKED
+            assert not runtime.event_bus.get_history("rosclaw.runtime.action.receipt")
+            waiting = threading.Event()
+            waiter = runtime.action_gateway._inflight[action.action_id]
+            wait = waiter.wait
+
+            def wait_for_commit(timeout):
+                waiting.set()
+                return wait(timeout)
+
+            monkeypatch.setattr(waiter, "wait", wait_for_commit)
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                duplicate = pool.submit(runtime.submit_action, action)
+                try:
+                    assert waiting.wait(1)
+                    assert not duplicate.done()
+                finally:
+                    resume.set()
+                service._jobs[action.action_id].future.result(timeout=2)
+            receipt = service.get_execution_receipt(action.action_id, owner)["receipt"]
+            assert duplicate.result().to_dict() == receipt
+            assert receipt["final_state"] == "COMPLETED"
+            assert json.loads((folder / "receipt.json").read_text()) == receipt
+            _assert_one_final_receipt(runtime, action, receipt)
+            assert calls == [action.action_id]
+        finally:
+            resume.set()
+            service.close()
+
+
+def test_daemon_refuses_unrelated_cached_success_without_executor_admission(tmp_path):
+    runtime = _runtime()
+    owner = PeerCredentials(pid=101, uid=os.geteuid(), gid=os.getegid())
+    action = _shadow_action(action_id="same-id")
+    calls = []
+
+    def execute(value):
+        calls.append(value.arguments["delta_raw"])
+        return ActionExecutionResult(
+            final_state=ActionState.COMPLETED, evidence_level=EvidenceLevel.TASK_VERIFIED
+        )
+
+    runtime.action_gateway.register_executor(action.capability_id, action.execution_mode, execute)
+    first = runtime.submit_action(action)
+    assert first.final_state is ActionState.COMPLETED
+    action.arguments["delta_raw"] = 80
+    with DaemonLedger(tmp_path / "state" / "ledger") as ledger:
+        service = DaemonControlPlane(runtime=runtime, ledger=ledger)
+        service.start()
+        try:
+            with pytest.raises(ControlPlaneError) as error:
+                service.request_action(action, owner)
+            assert error.value.code == "ACTION_ID_CONFLICT"
+            assert not ledger.events(entity_kind="ACTION")
+            assert runtime.action_gateway.get_receipt(action.action_id) == first
+            assert calls == [20]
+        finally:
+            service.close()
+
+
+def test_attached_gateway_cannot_dispatch_behind_daemon_or_replay_evicted_action(tmp_path):
+    runtime = _runtime()
+    peer = PeerCredentials(pid=101, uid=os.geteuid(), gid=os.getegid())
+    action = _shadow_action(action_id="exclusive-action")
+    calls = []
+
+    def execute(value):
+        calls.append(value.action_id)
+        return ActionExecutionResult(
+            final_state=ActionState.COMPLETED, evidence_level=EvidenceLevel.TASK_VERIFIED
+        )
+
+    gateway = runtime.action_gateway
+    gateway.register_executor(action.capability_id, action.execution_mode, execute)
+    with DaemonLedger(tmp_path / "state" / "ledger") as ledger:
+        service = DaemonControlPlane(
+            runtime=runtime, ledger=ledger, max_queued_actions=1, max_retained_actions=1
+        )
+        service.start()
+        try:
+            for submit in (runtime.submit_action, gateway.submit):
+                assert submit(action).final_state is ActionState.BLOCKED
+            gateway.reject(action, code="UNOWNED", message="unowned")
+            assert gateway.get_receipt(action.action_id) is None and calls == []
+            service.request_action(action, peer)
+            service._jobs[action.action_id].future.result(timeout=2)
+            changed = ActionEnvelope.from_dict(action.to_dict())
+            changed.arguments["delta_raw"] = 80
+            assert runtime.submit_action(changed).final_state is ActionState.BLOCKED
+            assert runtime.submit_action(action).final_state is ActionState.COMPLETED
+            other = _shadow_action(action_id="another")
+            service.request_action(other, peer)
+            service._jobs[other.action_id].future.result(timeout=2)
+            assert gateway.get_receipt(action.action_id) is None
+            assert runtime.submit_action(action).final_state is ActionState.BLOCKED
+            assert service.request_action(action, peer)["final_state"] == "COMPLETED"
+            assert calls == [action.action_id, "another"]
+        finally:
+            service.close()
+
+
 def test_terminal_action_and_receipt_survive_daemon_restart(tmp_path: Path) -> None:
     database = tmp_path / "state" / "ledger.sqlite3"
     key = tmp_path / "state" / "ledger.key"
@@ -289,6 +439,7 @@ def test_terminal_action_and_receipt_survive_daemon_restart(tmp_path: Path) -> N
         {"acknowledgement_stage": "UNKNOWN_STAGE"},
         {"transitions": None},
         {"trace_id": ""},
+        {"verification_result": {"success": True, "unrecorded": True}},
         {"observations": {"invalid": "shape"}},
         {"dispatch_result": {"accepted": False}},
         {"verification_result": {"success": False}},
@@ -333,6 +484,8 @@ def test_invalid_live_receipt_cannot_publish_success_or_poison_restart(
             assert status["error_code"] == "DAEMON_ACTION_FAILED"
             assert status["receipt"]["action_id"] == action.action_id
             assert status["receipt"]["usable_for_real_execution"] is False
+            monkeypatch.setattr(runtime, "submit_action", submit)
+            _assert_one_final_receipt(runtime, action, status["receipt"])
             assert (
                 runtime.action_gateway.get_receipt(action.action_id).final_state
                 is ActionState.FAILED
@@ -460,6 +613,8 @@ def test_untrusted_outcome_after_dispatch_requires_stop_and_review(tmp_path, mon
             assert service.get_runtime_status(owner)["supervision_state"] == "ESTOPPED"
             assert service.get_runtime_status(owner)["recovery"]["required"] is True
             assert service.request_action(action, owner) == status
+            monkeypatch.setattr(runtime, "submit_action", submit)
+            _assert_one_final_receipt(runtime, action, status["receipt"])
         finally:
             service.close()
 
@@ -1530,6 +1685,7 @@ def test_real_terminal_write_failure_revokes_success_and_requests_estop(
         else:
             pytest.fail("terminal ledger failure did not finish")
         runtime_status = service.get_runtime_status(peer)
+        _assert_one_final_receipt(runtime, action, status["receipt"])
         service.close()
 
     assert dispatched == [action.action_id]
@@ -1948,6 +2104,7 @@ def test_late_success_between_ticks_cannot_override_interruption(tmp_path, chang
             final_state=ActionState.COMPLETED,
             evidence_level=EvidenceLevel.TASK_VERIFIED,
             dispatch_result={"accepted": True},
+            artifact_directory=str(tmp_path / "worker"),
         )
 
     class Driver:
@@ -2006,6 +2163,10 @@ def test_late_success_between_ticks_cannot_override_interruption(tmp_path, chang
             assert status["receipt"]["dispatch_result"]["accepted"] is True
             assert status["receipt"]["safety_stop"].get("physical_stop_observed") is not True
             assert service._load_persisted_job(action.action_id).receipt == status["receipt"]
+            _assert_one_final_receipt(runtime, action, status["receipt"])
+            assert (
+                json.loads((tmp_path / "worker" / "receipt.json").read_text()) == status["receipt"]
+            )
             assert dispatched == [action.action_id]
             assert stopped == [True]
         finally:
@@ -2221,8 +2382,6 @@ def test_stop_reaches_driver_while_daemon_state_lock_and_event_listener_are_bloc
     daemon_client: tuple[DaemonClient, Runtime, PermitAuthority, RosclawDaemon],
     trigger,
 ) -> None:
-    from concurrent.futures import ThreadPoolExecutor
-
     client, runtime, _, daemon = daemon_client
     stop_delivered = threading.Event()
     release_listener = threading.Event()

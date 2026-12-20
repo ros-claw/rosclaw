@@ -41,7 +41,7 @@ from rosclaw.core.lifecycle import LifecycleMixin, LifecycleState
 from rosclaw.firstboot.workspace import get_rosclaw_home
 
 if TYPE_CHECKING:
-    from rosclaw.kernel.action_gateway import DispatchAdmission
+    from rosclaw.kernel.action_gateway import DispatchAdmission, PendingReceipt
     from rosclaw.sense.collectors.base import BodyStateCollector
 
 logger = logging.getLogger("rosclaw.core.runtime")
@@ -1754,24 +1754,34 @@ class Runtime(LifecycleMixin):
         return self._emergency_stop_generation
 
     def submit_action(
-        self, action: Any, *, admit_dispatch: "DispatchAdmission | None" = None
+        self,
+        action: Any,
+        *,
+        admit_dispatch: "DispatchAdmission | None" = None,
+        pending: "PendingReceipt | None" = None,
     ) -> Any:
         """Submit one canonical ActionEnvelope through the action gateway."""
-        from rosclaw.kernel import ExecutionMode
+        from rosclaw.kernel import ActionState, ExecutionMode
 
         if self._emergency_stop_latched and action.execution_mode in {
             ExecutionMode.SHADOW,
             ExecutionMode.REAL,
         }:
-            return self._action_gateway.reject(
+            reject = (
+                self._action_gateway.reject
+                if pending is None
+                else self._action_gateway.failure_receipt
+            )
+            return reject(
                 action,
+                state=ActionState.BLOCKED,
                 code="EMERGENCY_STOP_LATCHED",
                 message=(
                     "Real or shadow execution remains blocked after emergency stop; "
                     "an authorized operator must reinitialize the runtime."
                 ),
             )
-        return self._action_gateway.submit(action, admit_dispatch=admit_dispatch)
+        return self._action_gateway.submit(action, admit_dispatch=admit_dispatch, pending=pending)
 
     @property
     def action_gateway(self) -> Any:

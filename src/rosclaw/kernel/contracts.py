@@ -467,6 +467,7 @@ class ExecutionReceipt:
     transitions: list[StateTransition] = field(default_factory=list)
     started_at: datetime = field(default_factory=utc_now)
     finished_at: datetime = field(default_factory=utc_now)
+    safety_stop: dict[str, Any] | None = None
 
     def __post_init__(self) -> None:
         self.mode = ExecutionMode(self.mode)
@@ -574,6 +575,7 @@ class ExecutionReceipt:
             "transitions": [transition.to_dict() for transition in self.transitions],
             "started_at": _iso(self.started_at),
             "finished_at": _iso(self.finished_at),
+            **({"safety_stop": self.safety_stop} if self.safety_stop is not None else {}),
         }
 
 

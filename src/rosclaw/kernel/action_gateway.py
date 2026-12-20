@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import threading
 import uuid
 from collections.abc import Callable
 from copy import deepcopy
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -34,13 +36,26 @@ ActionExecutor = Callable[[ActionEnvelope], ActionExecutionResult]
 DispatchAdmission = Callable[[], tuple[ActionState, str, str] | None]
 
 
-class ActionGateway:
-    """Validate, serialize, execute, and receipt all submitted actions.
+@dataclass
+class PendingReceipt:
+    """A single supervised submission. Only the daemon may publish its outcome."""
 
-    The first implementation is intentionally in-process.  It establishes one
-    contract and one fail-closed entrance before any daemon split or migration
-    of legacy callers.
-    """
+    owner: object
+    receipt: ExecutionReceipt | None = None
+    path: Path | None = None
+    waiter: threading.Event | None = None
+
+
+@dataclass(frozen=True)
+class _CachedReceipt:
+    receipt: ExecutionReceipt
+    # The supervised request is the daemon's private frozen admission copy,
+    # before the gateway received executor-only authorization metadata.
+    request: ActionEnvelope | None = None
+
+
+class ActionGateway:
+    """Dispatch standalone actions or stage outcomes for one owning daemon."""
 
     def __init__(
         self,
@@ -53,14 +68,27 @@ class ActionGateway:
         self._resources = resource_manager or ResourceManager()
         self._executors: dict[tuple[str, ExecutionMode], ActionExecutor] = {}
         self._preflight_guards: dict[str, PreflightEvidenceGuard] = {}
-        self._receipts: dict[str, ExecutionReceipt] = {}
+        self._receipts: dict[str, _CachedReceipt] = {}
         self._inflight: dict[str, threading.Event] = {}
         self._lock = threading.RLock()
+        self._supervisor: object | None = None
         if tracer is None:
             from rosclaw.observability.tracer import get_tracer
 
             tracer = get_tracer(event_bus)
         self._tracer = tracer
+
+    def bind_supervisor(self) -> object:
+        """Exclusively attach this runtime for the lifetime of one daemon."""
+        with self._lock:
+            if self._supervisor is not None or self._inflight:
+                raise RuntimeError("Cannot attach an active action gateway")
+            self._supervisor = object()
+            return self._supervisor
+
+    def has_receipt(self, action_id: str) -> bool:
+        with self._lock:
+            return action_id in self._receipts
 
     def holds_action_resource(self, action: ActionEnvelope) -> bool:
         lease = self._resources.active_lease(action.body_id)
@@ -98,7 +126,19 @@ class ActionGateway:
 
         with self._lock:
             cached = self._receipts.get(action_id)
-        return deepcopy(cached)
+        return deepcopy(cached.receipt) if cached else None
+
+    def _cached_result(self, action: ActionEnvelope) -> ExecutionReceipt | None:
+        cached = self._receipts.get(action.action_id)
+        if cached is None:
+            return None
+        if self._supervisor is not None and (
+            cached.request is None or cached.request.to_dict() != action.to_dict()
+        ):
+            return self.failure_receipt(
+                action, ActionState.BLOCKED, "ACTION_ID_CONFLICT", "Action ID already bound."
+            )
+        return deepcopy(cached.receipt)
 
     def request_executor_cancel(self, action: ActionEnvelope) -> bool:
         """Request cancellation only from the executor currently handling this action."""
@@ -122,16 +162,25 @@ class ActionGateway:
         action: ActionEnvelope,
         *,
         admit_dispatch: DispatchAdmission | None = None,
+        pending: PendingReceipt | None = None,
     ) -> ExecutionReceipt:
         """Submit one action and return an idempotent evidence receipt."""
 
         owner = False
         with self._lock:
-            existing = self._receipts.get(action.action_id)
+            existing = self._cached_result(action)
             if existing is not None:
-                return deepcopy(existing)
+                return existing
             waiter = self._inflight.get(action.action_id)
             if waiter is None:
+                if self._supervisor is not None and (
+                    pending is None
+                    or pending.owner is not self._supervisor
+                    or admit_dispatch is None
+                ):
+                    return self.failure_receipt(
+                        action, ActionState.BLOCKED, "DAEMON_REQUIRED", "Submit through rosclawd."
+                    )
                 waiter = threading.Event()
                 self._inflight[action.action_id] = waiter
                 owner = True
@@ -140,43 +189,74 @@ class ActionGateway:
             timeout = self._remaining_timeout(action)
             if waiter.wait(timeout=timeout):
                 with self._lock:
-                    existing = self._receipts.get(action.action_id)
+                    existing = self._cached_result(action)
                 if existing is not None:
-                    return deepcopy(existing)
-                return self._failure_receipt(
+                    return existing
+                return self.failure_receipt(
                     action,
                     ActionState.FAILED,
                     "INFLIGHT_ACTION_LOST",
                     "The in-flight action ended without producing a receipt.",
                 )
-            return self._failure_receipt(
+            return self.failure_receipt(
                 action,
                 ActionState.TIMED_OUT,
                 "DUPLICATE_ACTION_TIMEOUT",
                 "Timed out waiting for the in-flight action with the same action_id.",
             )
 
+        deferred = False
         try:
             try:
-                receipt = self._execute(action, admit_dispatch)
+                receipt = self._execute(action, admit_dispatch, pending)
                 cached = deepcopy(receipt)
             except Exception as exc:  # noqa: BLE001
-                receipt = self._failure_receipt(
+                receipt = self.failure_receipt(
                     action,
                     ActionState.FAILED,
                     "GATEWAY_INTERNAL_ERROR",
                     str(exc),
                 )
                 cached = deepcopy(receipt)
+            if pending is not None:
+                pending.receipt = cached
+                pending.waiter = waiter
+                deferred = True
+                return receipt
             with self._lock:
-                self._receipts[action.action_id] = cached
+                self._receipts[action.action_id] = _CachedReceipt(cached)
             self._publish_receipt(receipt)
             return receipt
         finally:
-            with self._lock:
-                completed = self._inflight.pop(action.action_id, None)
-                if completed is not None:
-                    completed.set()
+            if not deferred:
+                with self._lock:
+                    self._inflight.pop(action.action_id).set()
+
+    def commit_receipt(
+        self, pending: PendingReceipt, action: ActionEnvelope, receipt: ExecutionReceipt
+    ) -> None:
+        """Release duplicate callers only after the daemon determined the terminal fact."""
+        with self._lock:
+            if (
+                self._supervisor is None
+                or pending.owner is not self._supervisor
+                or receipt.action_id != action.action_id
+                or self._inflight.get(receipt.action_id) is not pending.waiter
+                or receipt.action_id in self._receipts
+            ):
+                raise RuntimeError("Submission no longer owns the receipt")
+            self._receipts[receipt.action_id] = _CachedReceipt(deepcopy(receipt), action)
+            if pending.waiter is not None:
+                self._inflight.pop(receipt.action_id).set()
+
+    def publish_receipt(self, pending: PendingReceipt, receipt: ExecutionReceipt) -> None:
+        """Mirror a committed fact without holding the scheduler or gateway lock."""
+        if pending.path is not None and pending.path.as_uri() in receipt.artifacts:
+            try:
+                self._write_receipt(receipt, pending.path)
+            except OSError:
+                logging.getLogger(__name__).exception("Could not mirror committed action receipt")
+        self._publish_receipt(receipt)
 
     def reject(
         self,
@@ -185,15 +265,26 @@ class ActionGateway:
         code: str,
         message: str,
         state: ActionState = ActionState.BLOCKED,
+        owner: object | None = None,
     ) -> ExecutionReceipt:
         """Record a fail-closed rejection made before executor dispatch."""
 
         with self._lock:
-            existing = self._receipts.get(action.action_id)
+            existing = self._cached_result(action)
             if existing is not None:
-                return deepcopy(existing)
-            receipt = self._failure_receipt(action, state, code, message)
-            self._receipts[action.action_id] = deepcopy(receipt)
+                return existing
+            if owner is not self._supervisor:
+                return self.failure_receipt(
+                    action, ActionState.BLOCKED, "DAEMON_REQUIRED", "Submit through rosclawd."
+                )
+            if action.action_id in self._inflight:
+                return self.failure_receipt(
+                    action, ActionState.BLOCKED, "ACTION_IN_PROGRESS", "Await the original action."
+                )
+            receipt = self.failure_receipt(action, state, code, message)
+            self._receipts[action.action_id] = _CachedReceipt(
+                deepcopy(receipt), action if owner else None
+            )
         self._publish_receipt(receipt)
         return receipt
 
@@ -201,6 +292,7 @@ class ActionGateway:
         self,
         action: ActionEnvelope,
         admit_dispatch: DispatchAdmission | None,
+        pending: PendingReceipt | None,
     ) -> ExecutionReceipt:
         started_at = utc_now()
         trace_id = action.parent_trace_id or f"trace_{uuid.uuid4().hex[:24]}"
@@ -229,7 +321,7 @@ class ActionGateway:
                 action.execution_mode in {ExecutionMode.SHADOW, ExecutionMode.REAL}
                 and not action.body_snapshot_hash
             ):
-                receipt = self._failure_receipt(
+                receipt = self.failure_receipt(
                     action,
                     ActionState.BLOCKED,
                     "BODY_SNAPSHOT_REQUIRED",
@@ -249,7 +341,7 @@ class ActionGateway:
                         reason="real_execution_requires_approval",
                     )
                 )
-                receipt = self._failure_receipt(
+                receipt = self.failure_receipt(
                     action,
                     ActionState.BLOCKED,
                     "AUTHORIZATION_REQUIRED",
@@ -272,7 +364,7 @@ class ActionGateway:
                         reason="authorization_evidence_incomplete",
                     )
                 )
-                receipt = self._failure_receipt(
+                receipt = self.failure_receipt(
                     action,
                     ActionState.BLOCKED,
                     "AUTHORIZATION_EVIDENCE_INVALID",
@@ -296,7 +388,7 @@ class ActionGateway:
                         reason="capability_scope_not_approved",
                     )
                 )
-                receipt = self._failure_receipt(
+                receipt = self.failure_receipt(
                     action,
                     ActionState.BLOCKED,
                     "AUTHORIZATION_SCOPE_MISMATCH",
@@ -313,7 +405,7 @@ class ActionGateway:
                 return receipt
 
             if executor is None:
-                receipt = self._failure_receipt(
+                receipt = self.failure_receipt(
                     action,
                     ActionState.FAILED,
                     "EXECUTOR_UNAVAILABLE",
@@ -330,7 +422,7 @@ class ActionGateway:
                 return receipt
 
             if action.deadline_at is not None and action.deadline_at <= datetime.now(UTC):
-                receipt = self._failure_receipt(
+                receipt = self.failure_receipt(
                     action,
                     ActionState.TIMED_OUT,
                     "ACTION_DEADLINE_EXPIRED",
@@ -359,7 +451,7 @@ class ActionGateway:
                 timeout_sec=lease_timeout,
             )
             if lease_handle is None:
-                receipt = self._failure_receipt(
+                receipt = self.failure_receipt(
                     action,
                     ActionState.TIMED_OUT,
                     "RESOURCE_LEASE_TIMEOUT",
@@ -381,7 +473,7 @@ class ActionGateway:
                         check = preflight_guard.check(deepcopy(action))
                         if isinstance(check, tuple):
                             code, message = check
-                            receipt = self._failure_receipt(
+                            receipt = self.failure_receipt(
                                 action,
                                 ActionState.BLOCKED,
                                 code,
@@ -421,7 +513,7 @@ class ActionGateway:
                     rejection = admit_dispatch() if admit_dispatch is not None else None
                     if rejection is not None:
                         state, code, message = rejection
-                        receipt = self._failure_receipt(
+                        receipt = self.failure_receipt(
                             action,
                             state,
                             code,
@@ -445,7 +537,7 @@ class ActionGateway:
                     except Exception as exc:  # noqa: BLE001
                         action_span.set_output({"error": str(exc), "command_sent": "unknown"})
                         action_span.set_status("ERROR", str(exc))
-                        receipt = self._failure_receipt(
+                        receipt = self.failure_receipt(
                             action,
                             ActionState.FAILED,
                             "EXECUTOR_ERROR",
@@ -629,7 +721,14 @@ class ActionGateway:
                     started_at=started_at,
                     finished_at=utc_now(),
                 )
-                self._persist_receipt(receipt, result.artifact_directory)
+                if result.artifact_directory:
+                    path = Path(result.artifact_directory).resolve() / "receipt.json"
+                    if path.as_uri() not in receipt.artifacts:
+                        receipt.artifacts.append(path.as_uri())
+                    if pending is None:
+                        self._write_receipt(receipt, path)
+                    else:
+                        pending.path = path
                 span.set_output(receipt.to_dict())
                 for artifact in receipt.artifacts:
                     span.add_evidence(artifact)
@@ -773,7 +872,7 @@ class ActionGateway:
             return max(0.0, action.verification_policy.timeout_sec)
         return max(0.0, (action.deadline_at - datetime.now(UTC)).total_seconds())
 
-    def _failure_receipt(
+    def failure_receipt(
         self,
         action: ActionEnvelope,
         state: ActionState,
@@ -810,15 +909,8 @@ class ActionGateway:
         )
 
     @staticmethod
-    def _persist_receipt(receipt: ExecutionReceipt, artifact_directory: str | None) -> None:
-        if not artifact_directory:
-            return
-        directory = Path(artifact_directory).resolve()
-        directory.mkdir(parents=True, exist_ok=True)
-        receipt_path = directory / "receipt.json"
-        receipt_uri = receipt_path.as_uri()
-        if receipt_uri not in receipt.artifacts:
-            receipt.artifacts.append(receipt_uri)
+    def _write_receipt(receipt: ExecutionReceipt, receipt_path: Path) -> None:
+        receipt_path.parent.mkdir(parents=True, exist_ok=True)
         temporary = receipt_path.with_suffix(".json.tmp")
         temporary.write_text(
             json.dumps(receipt.to_dict(), indent=2, sort_keys=True, ensure_ascii=False),
