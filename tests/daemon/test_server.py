@@ -276,6 +276,268 @@ def test_terminal_action_and_receipt_survive_daemon_restart(tmp_path: Path) -> N
     assert repeated_status == first_status
 
 
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"body_snapshot_hash": "different-calibration"},
+        {"action_id": "other-action"},
+        {"evidence_domain": "HARDWARE"},
+        {"valid_for_promotion": True},
+        {"usable_for_real_execution": True},
+        {"final_state": "SCHEDULED"},
+        {"dispatch_result": None},
+        {"acknowledgement_stage": "UNKNOWN_STAGE"},
+        {"transitions": None},
+        {"trace_id": ""},
+        {"observations": {"invalid": "shape"}},
+        {"dispatch_result": {"accepted": False}},
+        {"verification_result": {"success": False}},
+        {"verification_result": {"text": "\udc80"}},
+        {"verification_result": {"x": float("nan")}},
+        {"evidence_level": "REQUESTED", "verified": False, "trust_level": "UNVERIFIED"},
+    ],
+)
+def test_invalid_live_receipt_cannot_publish_success_or_poison_restart(
+    tmp_path, monkeypatch, change
+):
+    runtime = _runtime()
+    action = _shadow_action(action_id="receipt-integrity")
+    owner = PeerCredentials(pid=101, uid=os.geteuid(), gid=os.getegid())
+    submitted = []
+
+    def execute(envelope):
+        submitted.append(envelope.action_id)
+        return ActionExecutionResult(
+            final_state=ActionState.COMPLETED, evidence_level=EvidenceLevel.TASK_VERIFIED
+        )
+
+    runtime.action_gateway.register_executor(action.capability_id, ExecutionMode.SHADOW, execute)
+    submit = runtime.submit_action
+
+    def corrupt(*args, **kwargs):
+        receipt = submit(*args, **kwargs).to_dict()
+        assert receipt["final_state"] == "COMPLETED"
+        receipt.update(change)
+        return receipt
+
+    monkeypatch.setattr(runtime, "submit_action", corrupt)
+    database, key = tmp_path / "ledger", tmp_path / "key"
+    with DaemonLedger(database, key_path=key) as ledger:
+        service = DaemonControlPlane(runtime=runtime, ledger=ledger)
+        service.start()
+        try:
+            service.request_action(action, owner)
+            service._jobs[action.action_id].future.result(timeout=2)
+            status = service.get_action_status(action.action_id, owner)
+            assert status["final_state"] == "FAILED"
+            assert status["error_code"] == "DAEMON_ACTION_FAILED"
+            assert status["receipt"]["action_id"] == action.action_id
+            assert status["receipt"]["usable_for_real_execution"] is False
+            assert (
+                runtime.action_gateway.get_receipt(action.action_id).final_state
+                is ActionState.FAILED
+            )
+        finally:
+            service.close()
+    with DaemonLedger(database, key_path=key) as ledger:
+        restored = DaemonControlPlane(runtime=_runtime(), ledger=ledger)
+        restored.start()
+        try:
+            assert restored.request_action(action, owner) == status
+        finally:
+            restored.close()
+        terminal = ledger.events(
+            entity_kind="ACTION", entity_id=action.action_id, event_type="ACTION_TERMINAL"
+        )
+        assert len(terminal) == 1 and terminal[0].payload["receipt"] == status["receipt"]
+    assert submitted == [action.action_id]
+
+
+@pytest.mark.parametrize(
+    "damage",
+    [
+        "verification",
+        "exception",
+        "broken_ack",
+        "nonterminal",
+        "rewritten",
+        "lost_goal",
+        "invalid_ack",
+        "missing_ack",
+        "stop_fault",
+        "stop_changed",
+    ],
+)
+def test_untrusted_outcome_after_dispatch_requires_stop_and_review(tmp_path, monkeypatch, damage):
+    # Isolated control plane with an in-process executor and stop spy. No hardware.
+    action = _real_action(action_id="invalid-physical-reply", approval_id="permit-fixture")
+    owner = PeerCredentials(pid=101, uid=os.geteuid(), gid=os.getegid())
+    runtime = _runtime()
+    executed = []
+    stops = []
+    stop_ack = {
+        "final_status": "ACKNOWLEDGED",
+        "physical_stop_observed": False,
+        "observation": {"count": 0},
+    }
+
+    def execute(value):
+        executed.append(value.action_id)
+        if damage == "exception":
+            raise RuntimeError("fixture lost the result")
+        if damage == "rewritten":
+            value.arguments["delta_raw"] = 19
+        if damage == "lost_goal":
+            return ActionExecutionResult(
+                final_state=ActionState.FAILED,
+                evidence_level=EvidenceLevel.REQUESTED,
+                dispatch_result={"accepted": None},
+            )
+        return ActionExecutionResult(
+            final_state=ActionState.SCHEDULED if damage == "nonterminal" else ActionState.COMPLETED,
+            evidence_level=EvidenceLevel.TASK_VERIFIED,
+            dispatch_result={"accepted": True},
+            verification_result=None,
+        )
+
+    runtime.action_gateway.register_executor(action.capability_id, ExecutionMode.REAL, execute)
+    submit = runtime.submit_action
+
+    def corrupt(*args, **kwargs):
+        result = submit(*args, **kwargs).to_dict()
+        if damage == "verification":
+            result["verified"] = False
+        if damage in ("broken_ack", "stop_fault", "stop_changed"):
+            result["dispatch_result"] = None
+        if damage == "invalid_ack":
+            result["dispatch_result"] = {"accepted": 1}
+        if damage == "missing_ack":
+            result["dispatch_result"] = {}
+        return result
+
+    def stop(reason, **kwargs):
+        stops.append(reason)
+        if damage == "stop_fault":
+            return {"final_status": "ACKNOWLEDGED", "measurement": float("nan")}
+        return stop_ack
+
+    monkeypatch.setattr(runtime, "submit_action", corrupt)
+    monkeypatch.setattr(runtime, "request_emergency_stop", stop)
+    database, key = tmp_path / "ledger", tmp_path / "key"
+    with DaemonLedger(database, key_path=key) as ledger:
+        permits = PermitAuthority(ledger=ledger)
+        permits.register(
+            ExecutionPermit(
+                permit_id="permit-fixture",
+                principal_id="operator-1",
+                peer_uid=owner.uid,
+                body_id=action.body_id,
+                body_snapshot_hash=action.body_snapshot_hash,
+                capabilities=(action.capability_id,),
+                action_intent_hash=action_intent_hash(action),
+                expires_at=datetime.now(UTC) + timedelta(minutes=1),
+            )
+        )
+        service = DaemonControlPlane(runtime=runtime, permits=permits, ledger=ledger)
+        service.start()
+        try:
+            service.arm_runtime("isolated executor test", owner)
+            service.request_action(action, owner)
+            service._jobs[action.action_id].future.result(timeout=2)
+            status = service.get_action_status(action.action_id, owner)
+            assert executed == [action.action_id]
+            assert stops and len(stops) == 1
+            stop_ack["observation"]["count"] = 999
+            assert status["state"] == "FINISHED" and status["final_state"] == "FAILED"
+            receipt = status["receipt"]
+            assert receipt["usable_for_real_execution"] is False
+            emergency = receipt["verification_result"]["emergency_stop"]
+            assert emergency["physical_stop_observed"] is False
+            if damage == "stop_fault":
+                assert emergency["final_status"] == "FAILED"
+            else:
+                assert emergency["observation"]["count"] == 0
+            assert service.get_runtime_status(owner)["supervision_state"] == "ESTOPPED"
+            assert service.get_runtime_status(owner)["recovery"]["required"] is True
+            assert service.request_action(action, owner) == status
+        finally:
+            service.close()
+
+    with DaemonLedger(database, key_path=key) as ledger:
+        restored = DaemonControlPlane(runtime=_runtime(), ledger=ledger)
+        restored.start()
+        try:
+            assert restored.get_runtime_status(owner)["recovery"]["required"] is True
+            assert restored.get_action_status(action.action_id, owner) == status
+        finally:
+            restored.close()
+        assert len(ledger.events(entity_kind="ACTION", event_type="ACTION_TERMINAL")) == 1
+    assert executed == [action.action_id]
+
+
+def test_local_admission_detaches_original_arguments_before_dispatch():
+    runtime = _runtime()
+    action = _shadow_action(action_id="immutable-in-process")
+    action.arguments["profile"] = {"target": [1, 2]}
+    original = _shadow_action(action_id=action.action_id)
+    original.deadline_at = action.deadline_at
+    original.arguments["profile"] = {"target": [1, 2]}
+    owner = PeerCredentials(pid=101, uid=os.geteuid(), gid=os.getegid())
+    entered, resume = threading.Event(), threading.Event()
+    dispatched = []
+
+    def execute(envelope):
+        entered.set()
+        assert resume.wait(3)
+        dispatched.append(envelope.arguments["profile"]["target"][0])
+        return ActionExecutionResult(
+            final_state=ActionState.COMPLETED, evidence_level=EvidenceLevel.TASK_VERIFIED
+        )
+
+    runtime.action_gateway.register_executor(action.capability_id, ExecutionMode.SHADOW, execute)
+    service = DaemonControlPlane(runtime=runtime)
+    service.start()
+    try:
+        ticket = service.request_action(action, owner)
+        assert entered.wait(3)
+        action.arguments["profile"]["target"][0] = 77
+        resume.set()
+        service._jobs[original.action_id].future.result(timeout=2)
+        assert dispatched == [1]
+        assert (
+            service.request_action(original, owner)["action_intent_hash"]
+            == ticket["action_intent_hash"]
+        )
+        assert dispatched == [1]
+    finally:
+        resume.set()
+        service.close()
+
+
+def test_completed_receipt_does_not_alias_executor_or_reader(daemon_client):
+    client, runtime, _, daemon = daemon_client
+    action = _shadow_action(action_id="snapshot-return")
+    evidence = {"telemetry": {"sample": 42}}
+    runtime.action_gateway.register_executor(
+        action.capability_id,
+        ExecutionMode.SHADOW,
+        lambda _: ActionExecutionResult(
+            final_state=ActionState.COMPLETED,
+            evidence_level=EvidenceLevel.TASK_VERIFIED,
+            verification_result=evidence,
+        ),
+    )
+    client.request_action(action)
+    final = client.wait_for_action(action.action_id, timeout_sec=2)
+    assert final["receipt"]["verification_result"]["telemetry"]["sample"] == 42
+    evidence["telemetry"]["sample"] = 7
+    assert client.get_execution_receipt(action.action_id)["receipt"] == final["receipt"]
+    peer = PeerCredentials(pid=os.getpid(), uid=os.geteuid(), gid=os.getegid())
+    for read in (daemon.service.get_action_status, daemon.service.get_execution_receipt):
+        read(action.action_id, peer)["receipt"]["verification_result"]["telemetry"]["sample"] = -1
+        assert client.get_execution_receipt(action.action_id)["receipt"] == final["receipt"]
+
+
 def test_authenticated_receipt_must_match_its_immutable_action(tmp_path: Path) -> None:
     database = tmp_path / "state" / "ledger.sqlite3"
     key = tmp_path / "state" / "ledger.key"

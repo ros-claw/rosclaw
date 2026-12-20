@@ -95,7 +95,11 @@ def _gateway(monkeypatch, *requirements, calibration=CALIBRATION):
 
     def dispatch(action):
         calls.append(action.action_id)
-        return ActionExecutionResult(ActionState.COMPLETED, EvidenceLevel.TASK_VERIFIED)
+        return ActionExecutionResult(
+            ActionState.COMPLETED,
+            EvidenceLevel.TASK_VERIFIED,
+            dispatch_result={"accepted": True},
+        )
 
     gateway.register_executor(CAPABILITY, ExecutionMode.REAL, dispatch)
     gateway.register_executor(CAPABILITY, ExecutionMode.SHADOW, dispatch)

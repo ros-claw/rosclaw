@@ -7,6 +7,7 @@ import json
 import threading
 import uuid
 from collections.abc import Callable
+from copy import deepcopy
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -96,7 +97,8 @@ class ActionGateway:
         """Return an already-terminal receipt without exposing mutable storage."""
 
         with self._lock:
-            return self._receipts.get(action_id)
+            cached = self._receipts.get(action_id)
+        return deepcopy(cached)
 
     def request_executor_cancel(self, action: ActionEnvelope) -> bool:
         """Request cancellation only from the executor currently handling this action."""
@@ -127,7 +129,7 @@ class ActionGateway:
         with self._lock:
             existing = self._receipts.get(action.action_id)
             if existing is not None:
-                return existing
+                return deepcopy(existing)
             waiter = self._inflight.get(action.action_id)
             if waiter is None:
                 waiter = threading.Event()
@@ -140,7 +142,7 @@ class ActionGateway:
                 with self._lock:
                     existing = self._receipts.get(action.action_id)
                 if existing is not None:
-                    return existing
+                    return deepcopy(existing)
                 return self._failure_receipt(
                     action,
                     ActionState.FAILED,
@@ -157,6 +159,7 @@ class ActionGateway:
         try:
             try:
                 receipt = self._execute(action, admit_dispatch)
+                cached = deepcopy(receipt)
             except Exception as exc:  # noqa: BLE001
                 receipt = self._failure_receipt(
                     action,
@@ -164,8 +167,9 @@ class ActionGateway:
                     "GATEWAY_INTERNAL_ERROR",
                     str(exc),
                 )
+                cached = deepcopy(receipt)
             with self._lock:
-                self._receipts[action.action_id] = receipt
+                self._receipts[action.action_id] = cached
             self._publish_receipt(receipt)
             return receipt
         finally:
@@ -187,9 +191,9 @@ class ActionGateway:
         with self._lock:
             existing = self._receipts.get(action.action_id)
             if existing is not None:
-                return existing
+                return deepcopy(existing)
             receipt = self._failure_receipt(action, state, code, message)
-            self._receipts[action.action_id] = receipt
+            self._receipts[action.action_id] = deepcopy(receipt)
         self._publish_receipt(receipt)
         return receipt
 
@@ -374,7 +378,7 @@ class ActionGateway:
                 if action.execution_mode is ExecutionMode.REAL:
                     preflight_guard = self._preflight_guards.get(action.capability_id)
                     if preflight_guard is not None:
-                        check = preflight_guard.check(action)
+                        check = preflight_guard.check(deepcopy(action))
                         if isinstance(check, tuple):
                             code, message = check
                             receipt = self._failure_receipt(
@@ -410,6 +414,7 @@ class ActionGateway:
                     session_id=action.session_id,
                 ) as action_span:
                     action_span.set_input(self._action_command_summary(action))
+                    request = deepcopy(action)
                     # Commit executor ownership after all potentially blocking
                     # preflight and tracing setup. The daemon arbitrates this
                     # handoff against cancellation under its scheduler lock.
@@ -432,7 +437,11 @@ class ActionGateway:
                         span.set_status("BLOCKED", message)
                         return receipt
                     try:
-                        result = executor(action)
+                        result = executor(request)
+                        if request != action:
+                            raise ValueError("Executor changed the admitted action")
+                        # A driver may reuse its buffers as soon as it returns.
+                        result = deepcopy(result)
                     except Exception as exc:  # noqa: BLE001
                         action_span.set_output({"error": str(exc), "command_sent": "unknown"})
                         action_span.set_status("ERROR", str(exc))
@@ -501,10 +510,7 @@ class ActionGateway:
                     if (
                         action.execution_mode is not ExecutionMode.FIXTURE
                         and final_state is ActionState.COMPLETED
-                        and not self._meets_evidence_requirement(
-                            evidence,
-                            action.verification_policy.required_evidence,
-                        )
+                        and not evidence.meets(action.verification_policy.required_evidence)
                     ):
                         final_state = (
                             ActionState.FAILED
@@ -521,6 +527,16 @@ class ActionGateway:
                             }
                         )
 
+                    if final_state is ActionState.COMPLETED:
+                        try:
+                            ExecutionReceipt.check_completion(
+                                action, evidence, result.dispatch_result, result.verification_result
+                            )
+                        except ValueError as exc:
+                            # Retain dispatch facts even when the success claim is impossible.
+                            final_state = ActionState.FAILED
+                            evidence = EvidenceLevel.REQUESTED
+                            errors.append({"code": "INVALID_EXECUTOR_RESULT", "message": str(exc)})
                     action_span.set_output(
                         {
                             "dispatch_result": result.dispatch_result,
@@ -622,21 +638,6 @@ class ActionGateway:
                 elif final_state not in {ActionState.COMPLETED, ActionState.DEGRADED}:
                     span.set_status("ERROR", self._result_reason(result))
                 return receipt
-
-    @staticmethod
-    def _meets_evidence_requirement(
-        actual: EvidenceLevel,
-        required: EvidenceLevel,
-    ) -> bool:
-        order = {
-            EvidenceLevel.SYNTHETIC: 0,
-            EvidenceLevel.REQUESTED: 1,
-            EvidenceLevel.DISPATCH_CONFIRMED: 2,
-            EvidenceLevel.DRIVER_CONFIRMED: 3,
-            EvidenceLevel.PHYSICALLY_OBSERVED: 4,
-            EvidenceLevel.TASK_VERIFIED: 5,
-        }
-        return order[actual] >= order[required]
 
     @staticmethod
     def _evidence_transitions(

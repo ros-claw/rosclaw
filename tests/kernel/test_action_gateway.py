@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import pytest
+
 from rosclaw.core.event_bus import EventBus
 from rosclaw.kernel import (
     ActionEnvelope,
@@ -39,6 +41,12 @@ def test_action_contract_round_trips_without_losing_mode() -> None:
     assert restored == action
     assert restored.execution_mode is ExecutionMode.SIMULATION
     assert restored.to_dict()["execution_mode"] == "SIMULATION"
+
+
+@pytest.mark.parametrize("trace", [1, True, [], {}, " ", "a\nb", "\udc80", "x" * 257])
+def test_unusable_parent_trace_cannot_enter_the_receipt_log(trace):
+    with pytest.raises(ValueError, match="parent_trace_id"):
+        ActionEnvelope.from_dict({**_action().to_dict(), "parent_trace_id": trace})
 
 
 def test_gateway_fails_closed_when_no_executor_is_registered() -> None:
@@ -82,6 +90,61 @@ def test_gateway_returns_idempotent_receipt_for_duplicate_action_id() -> None:
     assert first.verified is True
     assert first.evidence_domain is EvidenceDomain.SIMULATION
     assert first.valid_for_promotion is False
+
+
+def test_gateway_detaches_cached_evidence_from_executor_readers_and_events() -> None:
+    evidence = {"sample": {"x": 1}}
+    events = EventBus()
+    calls = []
+
+    def execute(action):
+        calls.append(action.action_id)
+        return ActionExecutionResult(
+            final_state=ActionState.COMPLETED,
+            evidence_level=EvidenceLevel.TASK_VERIFIED,
+            verification_result=evidence,
+        )
+
+    gateway = ActionGateway(event_bus=events)
+    gateway.register_executor("sandbox.reach", ExecutionMode.SIMULATION, execute)
+    action = _action()
+    receipt = gateway.submit(action)
+    event = events.get_history("rosclaw.runtime.action.receipt")[0]
+    evidence["sample"]["x"] = 2
+    assert receipt.verification_result["sample"]["x"] == 1
+    receipt.verification_result["sample"]["x"] = 3
+    assert event.payload["verification_result"]["sample"]["x"] == 1
+    first = gateway.get_receipt(action.action_id)
+    assert first.verification_result["sample"]["x"] == 1
+    first.verification_result["sample"]["x"] = 5
+    second = gateway.submit(action)
+    assert second.verification_result["sample"]["x"] == 1
+    second.verification_result["sample"]["x"] = 6
+    assert gateway.get_receipt(action.action_id).verification_result["sample"]["x"] == 1
+    assert calls == [action.action_id]
+
+
+def test_gateway_rejects_mutated_request_without_rekeying_or_losing_waiters() -> None:
+    gateway = ActionGateway()
+    called = []
+
+    def execute(action):
+        called.append(action.action_id)
+        action.action_id = "wrong"
+        action.arguments["target"][0] = 3
+        return ActionExecutionResult(
+            final_state=ActionState.COMPLETED, evidence_level=EvidenceLevel.TASK_VERIFIED
+        )
+
+    gateway.register_executor("sandbox.reach", ExecutionMode.SIMULATION, execute)
+    action = _action()
+    result = gateway.submit(action)
+    assert action.action_id == "action-1" and action.arguments == _action().arguments
+    assert result.action_id == action.action_id and result.final_state is ActionState.FAILED
+    assert gateway.get_receipt("wrong") is None
+    assert not gateway._inflight
+    assert gateway.submit(action) == result
+    assert called == [action.action_id]
 
 
 def test_gateway_rejects_evidence_domain_escalation() -> None:
@@ -300,6 +363,33 @@ def _completed_real_result(action: ActionEnvelope) -> ActionExecutionResult:
 
 def _finished_spans(exporter: _RecordingExporter) -> dict:
     return {r.name: r for r in exporter.records if r.status != "RUNNING"}
+
+
+@pytest.mark.parametrize(
+    ("dispatch", "verified"),
+    [
+        ({}, True),
+        ({"accepted": False}, True),
+        ({"accepted": None}, True),
+        ({"accepted": 1}, True),
+        ({"accepted": True}, False),
+    ],
+)
+def test_real_completion_requires_explicit_consistent_dispatch(dispatch, verified):
+    gateway = ActionGateway()
+    action = _real_action()
+
+    def inconsistent(value):
+        result = _completed_real_result(value)
+        result.dispatch_result = dispatch
+        result.verification_result = {"success": verified}
+        return result
+
+    gateway.register_executor(action.capability_id, ExecutionMode.REAL, inconsistent)
+    receipt = gateway.submit(action)
+    assert receipt.final_state is ActionState.FAILED
+    assert not receipt.verified and not receipt.usable_for_real_execution
+    assert receipt.errors[0]["code"] == "INVALID_EXECUTOR_RESULT"
 
 
 def test_real_execution_emits_robot_action_and_state_spans() -> None:

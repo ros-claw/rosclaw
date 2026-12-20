@@ -113,6 +113,7 @@ def test_cancel_and_failed_durable_admission_produce_only_reject():
         "after_commit",
         "wrong_stop",
         "changed",
+        "wrong_receipt",
         "missing",
     ],
 )
@@ -221,6 +222,16 @@ print(json.dumps(result))
             runtime.stop()
         return
     driver.python_executable = sys.executable
+    if interference == "wrong_receipt":
+        submit = runtime.submit_action
+
+        def wrong_goal(*args, **kwargs):
+            receipt = submit(*args, **kwargs).to_dict()
+            assert receipt["dispatch_result"]["ros_goal_id"] == "fixture-goal-1"
+            receipt["dispatch_result"]["ros_goal_id"] = "other-goal"
+            return receipt
+
+        monkeypatch.setattr(runtime, "submit_action", wrong_goal)
     recovered = []
     monkeypatch.setattr(
         driver,
@@ -335,6 +346,14 @@ print(json.dumps(result))
                         worker.write_bytes(original + b"\n# changed")
                         assert not driver._trusted_worker_path()
                         worker.write_bytes(original)
+                elif interference == "wrong_receipt":
+                    assert status["final_state"] == "FAILED"
+                    assert status["error_code"] == "DAEMON_ACTION_FAILED"
+                    assert client.get_runtime_status()["recovery"]["real_action_ids"] == [
+                        action.action_id
+                    ]
+                    assert client.get_runtime_status()["emergency_stop_latched"]
+                    assert client.request_action(authorized)["receipt"] == status["receipt"]
                 elif interference == "after_commit":
                     assert status["final_state"] == "CANCELLED"
                     receipt = status["receipt"]
@@ -363,6 +382,7 @@ print(json.dumps(result))
                 "commit_ack_lost",
                 "after_commit",
                 "wrong_stop",
+                "wrong_receipt",
                 "changed",
                 "missing",
             }:
@@ -399,6 +419,11 @@ print(json.dumps(result))
                 [events[0], attempt],
                 [events[0], events[1], events[3], attempt],
                 [*events[:2], replace(attempt, payload={**attempt.payload, "ros_goal_id": ""})],
+                [
+                    *events[:2],
+                    replace(attempt, payload={**attempt.payload, "ros_goal_id": "wrong"}),
+                    events[3],
+                ],
                 [
                     *events[:2],
                     replace(attempt, payload={**attempt.payload, "daemon_generation": "old"}),

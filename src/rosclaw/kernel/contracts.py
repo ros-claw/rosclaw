@@ -132,6 +132,20 @@ class EvidenceLevel(StrEnum):
     PHYSICALLY_OBSERVED = "PHYSICALLY_OBSERVED"
     TASK_VERIFIED = "TASK_VERIFIED"
 
+    def meets(self, required: EvidenceLevel) -> bool:
+        """Compare evidence strength independently of its provenance."""
+        return _EVIDENCE_ORDER.index(self) >= _EVIDENCE_ORDER.index(required)
+
+
+_EVIDENCE_ORDER = (
+    EvidenceLevel.SYNTHETIC,
+    EvidenceLevel.REQUESTED,
+    EvidenceLevel.DISPATCH_CONFIRMED,
+    EvidenceLevel.DRIVER_CONFIRMED,
+    EvidenceLevel.PHYSICALLY_OBSERVED,
+    EvidenceLevel.TASK_VERIFIED,
+)
+
 
 class EvidenceDomain(StrEnum):
     """Where execution evidence was produced.
@@ -282,6 +296,13 @@ class ActionEnvelope:
             )
         if not isinstance(self.arguments, dict):
             raise TypeError("ActionEnvelope.arguments must be a dict")
+        if self.parent_trace_id is not None and (
+            not isinstance(self.parent_trace_id, str)
+            or not self.parent_trace_id.strip()
+            or len(self.parent_trace_id) > 256
+            or not self.parent_trace_id.isprintable()
+        ):
+            raise ValueError("parent_trace_id must be a printable identifier of up to 256 characters")
         if self.deadline_at is None:
             bounded_timeout = max(0.1, float(self.verification_policy.timeout_sec))
             self.deadline_at = utc_now() + timedelta(seconds=bounded_timeout)
@@ -411,6 +432,8 @@ class ActionExecutionResult:
 
     def __post_init__(self) -> None:
         self.final_state = ActionState(self.final_state)
+        if self.final_state not in TERMINAL_ACTION_STATES:
+            raise ValueError("An executor result must be terminal")
         self.evidence_level = EvidenceLevel(self.evidence_level)
         if self.evidence_domain is not None:
             self.evidence_domain = EvidenceDomain(self.evidence_domain)
@@ -499,6 +522,26 @@ class ExecutionReceipt:
             and self.final_state is ActionState.COMPLETED
             and self.verified
         )
+
+    @staticmethod
+    def check_completion(
+        action: ActionEnvelope,
+        evidence: EvidenceLevel,
+        dispatch: dict[str, Any],
+        verification: dict[str, Any] | None,
+    ) -> None:
+        """Reject a completion contradicted by the dispatch or verification facts."""
+        if (
+            action.execution_mode is ExecutionMode.FIXTURE
+            or not evidence.meets(action.verification_policy.required_evidence)
+        ):
+            raise ValueError("Completion lacks the requested evidence")
+        if ("accepted" in dispatch or action.execution_mode is ExecutionMode.REAL) and (
+            dispatch.get("accepted") is not True
+        ):
+            raise ValueError("Completion requires an accepted dispatch")
+        if verification and "success" in verification and verification["success"] is not True:
+            raise ValueError("Completion contradicts the verification result")
 
     def to_dict(self) -> dict[str, Any]:
         return {
