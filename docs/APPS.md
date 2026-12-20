@@ -14,6 +14,19 @@ rosclaw app list
 rosclaw app validate realsense-inspect --json
 ```
 
+Use `ros-claw/<name>` to select a bundled App. A bare bundled name also
+selects the packaged recipe even in a workspace with a matching directory.
+Use an explicit path such as `./inspection` for a local recipe. Validation
+of `name` or `name@version` checks the installed entry used by `app run`.
+Compare `manifest_digest` with the result from `app install`.
+
+The input is a regular UTF-8 `app.yaml` file up to 1 MiB with unique keys,
+JSON-compatible values and no YAML aliases or merges. The installer reads
+only the manifest. It stores the reviewed bytes under their SHA-256 digest
+before switching the active index. A forced update preserves earlier
+directories. Existing single-manifest v1 records remain readable. The
+index and the workspace must be controlled by the installing user.
+
 Run it through a configured daemon Body:
 
 ```bash

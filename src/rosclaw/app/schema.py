@@ -10,6 +10,10 @@ import yaml
 from packaging.version import InvalidVersion, Version
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from rosclaw.utils.files import check_json_fields, read_regular_file
+from rosclaw.utils.yaml import load_unique_yaml
+
+MAX_APP_BYTES = 1024 * 1024
 APP_API_VERSION = "rosclaw.io/v1"
 APP_KIND = "App"
 _CAPABILITY_RE = re.compile(r"^[a-z][a-z0-9_]*(?:\.[a-z0-9_]+)+$")
@@ -37,7 +41,7 @@ _FORBIDDEN_VALUE_FRAGMENTS = (
 
 
 class _StrictModel(BaseModel):
-    model_config = ConfigDict(extra="forbid", populate_by_name=True)
+    model_config = ConfigDict(extra="forbid", populate_by_name=True, strict=True)
 
 
 class AppMetadata(_StrictModel):
@@ -49,6 +53,8 @@ class AppMetadata(_StrictModel):
     @field_validator("version")
     @classmethod
     def _valid_version(cls, value: str) -> str:
+        if len(value) > 128 or value.strip() != value or not value.isprintable():
+            raise ValueError("App version must be at most 128 printable characters")
         try:
             Version(value)
         except InvalidVersion as exc:
@@ -86,6 +92,8 @@ class WorkflowStep(_StrictModel):
     @field_validator("save_as")
     @classmethod
     def _save_name_is_safe(cls, value: str | None) -> str | None:
+        if value == "input":
+            raise ValueError("The input context is reserved for App parameters")
         if value is not None and re.fullmatch(r"[a-z][a-z0-9_]{0,63}", value) is None:
             raise ValueError("save_as must be a lowercase context identifier")
         return value
@@ -93,6 +101,7 @@ class WorkflowStep(_StrictModel):
     @field_validator("input")
     @classmethod
     def _input_has_no_southbound_binding(cls, value: dict[str, Any]) -> dict[str, Any]:
+        check_json_fields(value)
         _reject_southbound_details(value)
         return value
 
@@ -122,16 +131,28 @@ class AppManifest(_StrictModel):
 
     @classmethod
     def from_path(cls, path: str | Path) -> AppManifest:
-        candidate = Path(path)
-        if candidate.is_dir():
-            candidate = candidate / "app.yaml"
-        raw = yaml.safe_load(candidate.read_text(encoding="utf-8"))
+        return cls.from_bytes(read_manifest(Path(path)))
+
+    @classmethod
+    def from_bytes(cls, content: bytes) -> AppManifest:
+        if len(content) > MAX_APP_BYTES:
+            raise ValueError("App manifest exceeds 1 MiB")
+        try:
+            raw = load_unique_yaml(content.decode("utf-8"), plain=True)
+            check_json_fields(raw)
+        except (ValueError, yaml.YAMLError, TypeError, OverflowError, RecursionError) as exc:
+            raise ValueError("App manifest must use unambiguous JSON-compatible YAML") from exc
         if not isinstance(raw, dict):
-            raise ValueError(f"App manifest must be a mapping: {candidate}")
+            raise ValueError("App manifest must be a mapping")
         return cls.model_validate(raw)
 
     def to_dict(self) -> dict[str, Any]:
         return self.model_dump(by_alias=True, mode="json", exclude_none=True)
+
+
+def read_manifest(path: Path) -> bytes:
+    candidate = path / "app.yaml" if path.is_dir() else path
+    return read_regular_file(candidate.absolute(), max_bytes=MAX_APP_BYTES)
 
 
 def _reject_southbound_details(value: Any, *, path: str = "input") -> None:

@@ -3,18 +3,22 @@
 from __future__ import annotations
 
 import argparse
+import fcntl
 import json
+import re
 import sys
 from pathlib import Path
 from typing import Any
 
 import yaml
+from pydantic import ValidationError
 
 from rosclaw.app.runner import AppRunner
-from rosclaw.app.schema import APP_API_VERSION, APP_KIND, AppManifest
-from rosclaw.app.store import AppStore, AppStoreError
+from rosclaw.app.schema import APP_API_VERSION, APP_KIND, AppManifest, read_manifest
+from rosclaw.app.store import AppStore, AppStoreError, manifest_digest
 from rosclaw.daemon.client import DaemonClient, DaemonClientError
 from rosclaw.kernel import ExecutionMode
+from rosclaw.utils.files import open_directory, parse_json_object, publish_bytes
 
 
 def dispatch_app_argv(argv: list[str]) -> int | None:
@@ -33,17 +37,23 @@ def dispatch_app_command(args: argparse.Namespace) -> int:
         return int(handler(args))
     except (AppStoreError, DaemonClientError, OSError, ValueError) as exc:
         error_code = str(getattr(exc, "code", "APP_COMMAND_FAILED"))
+        if isinstance(exc, ValidationError):
+            first = exc.errors(include_input=False, include_context=False, include_url=False)[0]
+            field = ".".join(map(str, first["loc"])) or "manifest"
+            message = f"Invalid App field {field} ({first['type']})"
+        else:
+            message = str(exc)
         payload = {
             "ok": False,
             "error": {
                 "code": error_code,
-                "message": str(exc),
+                "message": message,
             },
         }
         if getattr(args, "json", False):
             print(json.dumps(payload, indent=2, ensure_ascii=False))
         else:
-            print(f"[ROSClaw] {error_code}: {exc}", file=sys.stderr)
+            print(f"[ROSClaw] {error_code}: {message}", file=sys.stderr)
         return 2
 
 
@@ -134,10 +144,6 @@ def _cmd_list(args: argparse.Namespace) -> int:
 
 
 def _cmd_init(args: argparse.Namespace) -> int:
-    directory = Path(args.path).expanduser().resolve() / args.name
-    manifest_path = directory / "app.yaml"
-    if manifest_path.exists() and not args.force:
-        raise ValueError(f"App manifest already exists: {manifest_path}")
     payload = {
         "apiVersion": APP_API_VERSION,
         "kind": APP_KIND,
@@ -146,48 +152,55 @@ def _cmd_init(args: argparse.Namespace) -> int:
         "workflow": [{"call": "app.placeholder", "input": {}}],
         "verification": {"require": []},
     }
-    AppManifest.model_validate(payload)
-    directory.mkdir(parents=True, exist_ok=True)
-    manifest_path.write_text(yaml.safe_dump(payload, sort_keys=False), encoding="utf-8")
+    metadata = AppManifest.model_validate(payload).metadata
+    directory = Path(args.path).expanduser().absolute() / metadata.name
+    manifest_path = directory / "app.yaml"
+    with open_directory(directory, create=True) as fd:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        if manifest_path.is_symlink():
+            raise ValueError("App manifest cannot be a symbolic link")
+        publish_bytes(
+            fd, "app.yaml", yaml.safe_dump(payload, sort_keys=False).encode(), replace=args.force
+        )
     return _print(args, {"ok": True, "path": str(manifest_path)})
 
 
 def _cmd_add(args: argparse.Namespace) -> int:
-    path = Path(args.app).expanduser().resolve()
+    path = Path(args.app).expanduser().absolute()
     if path.is_dir():
         path = path / "app.yaml"
-    raw = yaml.safe_load(path.read_text(encoding="utf-8"))
-    if not isinstance(raw, dict):
-        raise ValueError("App manifest must be a mapping")
-    step_input = json.loads(args.input)
-    if not isinstance(step_input, dict):
-        raise ValueError("--input must be a JSON object")
-    capabilities = raw.setdefault("requires", {}).setdefault("capabilities", [])
-    workflow = raw.setdefault("workflow", [])
-    if capabilities == ["app.placeholder"] and workflow == [
-        {"call": "app.placeholder", "input": {}}
-    ]:
-        capabilities.clear()
-        workflow.clear()
-    if args.capability not in capabilities:
-        capabilities.append(args.capability)
-    step: dict[str, Any] = {"call": args.capability, "input": step_input}
-    if args.save_as:
-        step["save_as"] = args.save_as
-    workflow.append(step)
-    manifest = AppManifest.model_validate(raw)
-    path.write_text(yaml.safe_dump(manifest.to_dict(), sort_keys=False), encoding="utf-8")
+    step_input = parse_json_object(args.input)
+    with open_directory(path.parent) as fd:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        raw = AppManifest.from_path(path).to_dict()
+        capabilities = raw["requires"]["capabilities"]
+        workflow = raw["workflow"]
+        if capabilities == ["app.placeholder"] and workflow == [
+            {"call": "app.placeholder", "input": {}, "timeout_sec": 30.0}
+        ]:
+            capabilities.clear()
+            workflow.clear()
+        if args.capability not in capabilities:
+            capabilities.append(args.capability)
+        workflow.append({"call": args.capability, "input": step_input, "save_as": args.save_as})
+        manifest = AppManifest.model_validate(raw)
+        content = yaml.safe_dump(manifest.to_dict(), sort_keys=False).encode()
+        AppManifest.from_bytes(content)
+        publish_bytes(fd, path.name, content)
     return _print(args, {"ok": True, "path": str(path), "capability": args.capability})
 
 
 def _cmd_validate(args: argparse.Namespace) -> int:
     candidate = Path(args.target).expanduser()
-    if candidate.exists():
-        manifest = AppManifest.from_path(candidate)
-        source = str(candidate.resolve())
-    else:
-        _record, manifest = AppStore(args.home).resolve(args.target)
+    if re.fullmatch(r"[a-z][a-z0-9-]{1,63}(?:@[^/]+)?", args.target):
+        record, manifest = AppStore(args.home).resolve(args.target)
         source = args.target
+        digest = record.manifest_digest
+    else:
+        content = read_manifest(candidate)
+        manifest = AppManifest.from_bytes(content)
+        source = str(candidate.absolute())
+        digest = manifest_digest(content)
     payload = {
         "ok": True,
         "valid": True,
@@ -195,6 +208,7 @@ def _cmd_validate(args: argparse.Namespace) -> int:
         "name": manifest.metadata.name,
         "version": manifest.metadata.version,
         "source": source,
+        "manifest_digest": digest,
         "capabilities": manifest.requires.capabilities,
         "steps": len(manifest.workflow),
     }
@@ -203,9 +217,7 @@ def _cmd_validate(args: argparse.Namespace) -> int:
 
 def _cmd_run(args: argparse.Namespace) -> int:
     _record, manifest = AppStore(args.home).resolve(args.name)
-    inputs = json.loads(args.input)
-    if not isinstance(inputs, dict):
-        raise ValueError("--input must be a JSON object")
+    inputs = parse_json_object(args.input)
     permits: dict[str, str] = {}
     for item in args.permit:
         capability, separator, permit_id = item.partition("=")
