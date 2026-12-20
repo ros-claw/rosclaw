@@ -50,11 +50,6 @@ def _dispatch(argv: list[str]) -> int:
 
         return dispatch_migration_argv(argv)
 
-    if argv[:2] == ["mcp", "serve"]:
-        from rosclaw.mcp.server import main as serve_mcp
-
-        return serve_mcp(argv[2:])
-
     if argv[:2] == ["sandbox", "validate-evidence"]:
         from rosclaw.sandbox.validation import dispatch_validation_argv
 
@@ -103,6 +98,7 @@ _DOMAIN_HANDLERS = {
         ("doctor", "firstboot", "config", "profile"),
         (("rosclaw.firstboot.cli", "dispatch_workspace_argv"),),
     ),
+    "mcp": (("rosclaw.mcp.cli", "dispatch_mcp_argv"),),
     "db": (("rosclaw.storage.cli", "dispatch_db_argv"),),
     "agent": (("rosclaw.agent.cli", "dispatch_agent_argv"),),
     "inspect": (("rosclaw.cognition.inspect_cli", "dispatch_inspect_argv"),),

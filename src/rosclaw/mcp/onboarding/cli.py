@@ -124,10 +124,7 @@ def add_mcp_subparser(mcp_subparsers: Any) -> None:
 
 
 def dispatch_mcp_command(args: argparse.Namespace) -> int:
-    """Dispatch ``rosclaw mcp <subcommand>``.
-
-    Falls back to the serve handler when no onboarding subcommand was given.
-    """
+    """Dispatch a parsed MCP subcommand and translate metadata errors."""
     func = cast(Callable[[argparse.Namespace], int] | None, getattr(args, "func", None))
     try:
         return func(args) if func else 1

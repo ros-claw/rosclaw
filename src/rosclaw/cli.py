@@ -59,8 +59,7 @@ from rosclaw.firstboot.workspace import get_rosclaw_home, resolve_home
 from rosclaw.hub.cli import add_hub_subparser, dispatch_hub_command
 from rosclaw.integrations import GLOBAL_INTEGRATION_REGISTRY
 from rosclaw.integrations.lerobot.constants import DEFAULT_SMOKE_POLICY
-from rosclaw.mcp.onboarding.cli import add_mcp_subparser
-from rosclaw.mcp.server import configure_serve_parser
+from rosclaw.mcp.cli import configure_mcp_parser
 from rosclaw.practice.config import (
     PracticeConfig,
     SourceConfig,
@@ -7930,11 +7929,7 @@ def _main() -> int:
 
     # mcp (P0 MCP server)
     mcp_parser = subparsers.add_parser("mcp", help="MCP server commands")
-    mcp_subparsers = mcp_parser.add_subparsers(dest="mcp_command")
-    configure_serve_parser(mcp_subparsers.add_parser("serve", help="Start the MCP server"))
-
-    # Hardware MCP onboarding subcommands (install/list/health)
-    add_mcp_subparser(mcp_subparsers)
+    configure_mcp_parser(mcp_parser)
 
     # feedback and telemetry
     add_feedback_subparser(subparsers)

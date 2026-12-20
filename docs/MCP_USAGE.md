@@ -1,36 +1,36 @@
 # ROSClaw MCP 使用指南
 
-## 什么是 MCP？
+## 接入项目
 
-MCP (Model Context Protocol) 是 ROSClaw 与 Claude Code 等 AI 助手的标准通信协议。通过 MCP，Claude Code 可以直接调用 ROSClaw 的物理 AI 能力。
-
-## 查看已注册的 MCP Tools
+Codex、Claude Code 和其他宿主负责规划和对话。本地 MCP 进程通过 rosclawd 使用已经配置的机器人。
+在可信的项目根目录安装并检查宿主配置。
 
 ```bash
-rosclaw provider list
+rosclaw agent install --project-root .
+rosclaw agent doctor codex --project-root .
+rosclaw agent test universal --project-root . --quick --mcp-probe
 ```
 
-已注册的 providers 自动暴露为 MCP tools：
-- `llm` — 文本生成和任务规划
-- `vlm` — 视觉感知和物体定位
-- `vla` — 端到端控制
-- `vln` — 移动机器人路径规划
-- `skill` — 机器人动作执行
-- `critic` — 成功/失败判断
+自定义宿主可以通过标准输入输出启动 `rosclaw mcp serve --transport stdio --tool-profile harness`。
+HTTP 与 SSE 仅开放产品元数据。可选的 `observe` 配置仅提供四个只读工具。
 
-## 通过 Claude Code 调用
+## 从发现到核验
 
-在 Claude Code 中，直接描述你的物理 AI 任务：
+请宿主先确认所连接的本体、坐标系和能力。可以先试这句话。
 
-```
-让 UR5e 机械臂执行一个安全的 reach 动作到 [0.3, 0.2, 0.4]
-```
+> 查看当前机器人的状态和能力。告诉我设备标识、数据来源和可用的执行模式，暂时不要发送动作。
 
-Claude Code 会自动：
-1. 查询 robot inspect 获取 UR5e 能力
-2. 调用 firewall check 验证安全性
-3. 调用 skill provider 执行动作
-4. 通过 practice 记录 episode
+| 步骤 | 默认 stdio 工具 | 需要检查的结果 |
+| --- | --- | --- |
+| 发现 | `get_runtime_status`、`get_robot_state`、`list_body_capabilities`、`describe_capability` | 当前本体、观测时间、能力参数和约束 |
+| 检索 | `query_memory` | 作用域、证据域和来源。历史记录不能授予权限 |
+| 请求 | `request_action`、`request_guarded_action` | 前者仅用于 SHADOW，真机通过后者提交给守护进程和审批流程 |
+| 审批 | `get_approval_status`、`cancel_approval` | 请求标识、是否已经受理、原动作标识 |
+| 监督 | `get_action_status`、`cancel_action`、`emergency_stop` | 状态、取消结果与停止观测分开核对 |
+| 核验 | `get_execution_receipt`、`explain_execution` | 终态、实际效果、证据等级和失败原因 |
+
+工具等待结束后保留原始动作标识并保持宿主在线。确认回包丢失时，按原请求查询审批与动作状态，
+避免再次派发。急停后仍需独立确认设备已经停止。安装适配器不会自动把其底层工具加入宿主目录。
 
 ## 生成新的 MCP Bundle
 
@@ -57,18 +57,6 @@ rosclaw forge sdk-to-mcp \
 ```bash
 rosclaw forge validate bundles/my_sensor
 rosclaw forge install bundles/my_sensor --staging
-```
-
-## MCP Server 架构
-
-```
-Claude Code
-    ↓ MCP Protocol
-ROSClaw MCPHub
-    ↓ EventBus
-Providers / Skills / Sandbox / Runtime
-    ↓
-Physical Robot (ROS2 / MuJoCo / Mock)
 ```
 
 ## 硬件 MCP 自动接入 (Hardware MCP Onboarding)
@@ -136,9 +124,9 @@ Git 或本地路径安装的服务器默认只核验登记和文件，标记为 
 
 | 问题 | 解决 |
 |------|------|
-| MCP tools 不显示 | 确认 providers 已注册：`rosclaw provider list` |
-| 调用失败 | 检查 firewall：`rosclaw firewall check --robot <robot> --action <action>` |
-| 无 episode 记录 | 确认 practice recorder 健康：`rosclaw status` |
+| MCP tools 不显示 | 运行宿主的 MCP 探测，核对工具配置与选定传输 |
+| 调用失败 | 保存原始请求标识，检查审批状态、动作状态及回执 |
+| 无 episode 记录 | 核对录制配置、证据域和 SeekDB 写入状态 |
 | `rosclaw mcp install` 报 preflight 失败 | 确认清单要求的命令在 PATH 中可执行 |
 | `rosclaw mcp health` protocol 失败 | 确认 transport command 可解析，或检查 runtime 配置 |
 | `rosclaw mcp health` binding 失败 | 确认 `body.yaml` 已链接且包含清单要求的 binding key |
