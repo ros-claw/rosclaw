@@ -252,6 +252,11 @@ async def test_harness_profile_advertises_only_robot_tools(tmp_path: Path) -> No
         state = await session.call_tool("get_runtime_status", {})
         assert state.structuredContent["trust_level"] == "SYNTHETIC"
         assert state.structuredContent["usable_for_real_execution"] is False
+        stop = await session.call_tool("emergency_stop", {"reason": "stop test"})
+        assert stop.isError and stop.structuredContent == json.loads(stop.content[0].text)
+        assert stop.structuredContent["error"]["code"] == "STOP_UNVERIFIED"
+        assert stop.structuredContent["data"]["stopped"] is False
+        assert stop.structuredContent["data"]["request_dispatched"] is False
         guarded = next(tool for tool in listed.tools if tool.name == "request_guarded_action")
         evidence_schema = guarded.inputSchema["properties"]["verification_evidence"]
         assert evidence_schema["anyOf"][0]["maxItems"] == 8
@@ -415,6 +420,11 @@ def _envelope(text: str, *, tool_name: str, expected_ok: bool) -> dict[str, Any]
     assert "timestamp" in payload
     if expected_ok:
         assert "data" in payload
+    elif tool_name == "emergency_stop":
+        assert payload["error"]["code"] == "STOP_UNVERIFIED"
+        assert payload["data"]["physical_stop_observed"] is False
+        assert payload["data"]["stopped"] is False
+        assert payload["usable_for_real_execution"] is False
     else:
         assert payload["trust_level"] == "UNAVAILABLE"
         assert payload["usable_for_real_execution"] is False
@@ -505,6 +515,7 @@ P0_TOOL_CALLS: list[tuple[str, dict[str, Any]]] = [
 
 EXPECTED_TOOLS = set(P0_AGENT_MCP_TOOLS)
 EXPECTED_ERROR_TOOLS = {
+    "emergency_stop",
     "get_robot_state",
     "sim_inspect_model",
     "sim_patch_model",

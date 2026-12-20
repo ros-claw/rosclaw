@@ -212,7 +212,7 @@ def test_security_access_probe_detects_read_only_or_write_only_paths(tmp_path: P
 
 @pytest.mark.parametrize(
     ("physical_stop_observed", "expected_exit"),
-    [(False, 3), (True, 0)],
+    [(False, 3), (True, 3)],
 )
 def test_daemon_emergency_stop_exit_requires_physical_confirmation(
     physical_stop_observed: bool,
@@ -252,7 +252,9 @@ def test_daemon_emergency_stop_exit_requires_physical_confirmation(
 
     assert result == expected_exit
     payload = json.loads(capsys.readouterr().out)
-    assert payload["physical_stop_observed"] is physical_stop_observed
+    # Neither reply includes the target, observation window or velocity.
+    assert payload["physical_stop_observed"] is False
+    assert payload["stopped"] is False
 
 
 def test_daemon_recovery_acknowledgement_cli(

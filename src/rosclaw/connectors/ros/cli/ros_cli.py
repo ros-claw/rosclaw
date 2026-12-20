@@ -22,7 +22,7 @@ from rosclaw.connectors.ros.compiler import (
 from rosclaw.connectors.ros.discovery import RosGraphDiscovery
 from rosclaw.connectors.ros.provider import RosCapabilityProvider
 from rosclaw.connectors.ros.transport import RosbridgeEndpoint, RosbridgeTransport
-from rosclaw.daemon.client import DaemonClient, DaemonClientError
+from rosclaw.daemon.client import DaemonClient, request_stop
 from rosclaw.provider.core.manifest import ProviderManifest
 from rosclaw.provider.core.request import ProviderRequest
 
@@ -456,51 +456,13 @@ def cmd_ros_emergency_stop(args: argparse.Namespace) -> int:
     """Request emergency stop through rosclawd."""
     robot_id = args.robot_id
     daemon = getattr(args, "_daemon_client", None) or DaemonClient()
-    try:
-        receipt = daemon.emergency_stop(
-            f"ROS connector CLI emergency stop for {robot_id}",
-            source="rosclaw.ros_cli",
-        )
-        payload = receipt if isinstance(receipt, dict) else receipt.to_dict()
-        return _maybe_json(
-            args,
-            {
-                **payload,
-                "ok": bool(
-                    payload.get("stopped", False) and payload.get("physical_stop_observed", False)
-                ),
-                "action": "emergency_stop",
-                "robot_id": robot_id,
-            },
-        )
-    except DaemonClientError as exc:
-        return _maybe_json(
-            args,
-            {
-                "ok": False,
-                "action": "emergency_stop",
-                "robot_id": robot_id,
-                "error_code": exc.code,
-                "error": exc.message,
-                "request_dispatched": False,
-                "stopped": False,
-                "message": "Activate the certified physical E-stop immediately.",
-            },
-        )
-    except Exception as exc:
-        return _maybe_json(
-            args,
-            {
-                "ok": False,
-                "action": "emergency_stop",
-                "robot_id": robot_id,
-                "error_code": "ROSCLAWD_REQUEST_FAILED",
-                "error": str(exc),
-                "request_dispatched": False,
-                "stopped": False,
-                "message": "Activate the certified physical E-stop immediately.",
-            },
-        )
+    result = request_stop(
+        daemon,
+        f"ROS connector CLI emergency stop for {robot_id}",
+        source="rosclaw.ros_cli",
+        robot_id=robot_id,
+    )
+    return _maybe_json(args, {**result, "action": "emergency_stop"})
 
 
 def cmd_doctor_ros(args: argparse.Namespace | None = None) -> int:

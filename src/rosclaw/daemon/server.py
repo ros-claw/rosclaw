@@ -624,15 +624,17 @@ class RosclawDaemon:
                     "INVALID_TIMEOUT",
                     "timeout_sec must be between 0 and 10 seconds",
                 )
-            return (
-                self.service.emergency_stop(
-                    reason,
-                    source=source,
-                    timeout_sec=timeout_sec,
-                    peer=peer,
-                ),
-                False,
+            receipt = self.service.emergency_stop(
+                reason,
+                source=source,
+                timeout_sec=timeout_sec,
+                peer=peer,
             )
+            # A correlation value only. Never suppress or replay a stop on its basis.
+            call_id = params.get("stop_call_id")
+            if isinstance(call_id, str) and len(call_id) == 32 and call_id.isalnum():
+                receipt["stop_call_id"] = call_id
+            return receipt, False
         raise AssertionError(f"Unhandled allowlisted method: {method}")
 
     def _unlink_owned_socket(self) -> None:

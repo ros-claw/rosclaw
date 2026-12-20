@@ -27,6 +27,8 @@ from rosclaw.daemon.client import (
     DaemonClientError,
     DaemonRequestError,
     DaemonUnavailableError,
+    check_stop,
+    stop_failure,
     submission_outcome_unknown,
 )
 from rosclaw.firstboot.workspace import get_rosclaw_home
@@ -1835,19 +1837,17 @@ class RuntimeClient:
                 SafetyClient(self._daemon_client).emergency_stop,
                 reason,
             )
-            return self._visible_action(receipt)
+            return self._visible_action(
+                check_stop(receipt, reason=reason, source="mcp.emergency_stop", robot_id=self.robot_id)
+            )
         except Exception as exc:  # noqa: BLE001
             logger.debug("emergency_stop through rosclawd failed: %s", exc)
-            if isinstance(exc, DaemonClientError) and submission_outcome_unknown(exc):
+            failure = stop_failure(exc)
+            if failure["error_code"] == "OUTCOME_UNKNOWN":
                 raise MCPError(
                     "OUTCOME_UNKNOWN",
                     "Stop reply lost. Activate the certified physical E-stop immediately.",
-                    details={
-                        "request_dispatched": None,
-                        "physical_stop_observed": False,
-                        "stopped": False,
-                        "usable_for_real_execution": False,
-                    },
+                    details=failure,
                 ) from exc
             self._raise_daemon_error(
                 "emergency_stop",

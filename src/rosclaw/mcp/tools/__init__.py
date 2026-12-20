@@ -29,6 +29,7 @@ from rosclaw.agent.tool_catalog import (
 from rosclaw.contracts.observation import ReplayOffset
 from rosclaw.contracts.physical_memory import PhysicalMemoryQuery
 from rosclaw.contracts.verification import MAX_PREFLIGHT_CLAIMS, SignedVerificationEvidence
+from rosclaw.daemon.client import STOP_WARNING
 from rosclaw.daemon.protocol import CAPABILITY_STATUS_FILTERS
 from rosclaw.firstboot.workspace import get_rosclaw_home
 from rosclaw.interaction import ActionDisplay, InteractionClient, InteractionCoordinator
@@ -205,6 +206,15 @@ def _tool_wrapper(name: str, coro_factory: Callable[..., Any]) -> ToolFunc:
             envelope = make_response(
                 data, trace_id=trace_id, runtime_profile=tool_session.get().runtime_profile
             )
+            if name == "emergency_stop" and data.get("ok") is not True:
+                envelope.update(
+                    ok=False,
+                    error={
+                        "code": data.get("error_code", "STOP_UNVERIFIED"),
+                        "message": STOP_WARNING,
+                        "details": {"usable_for_real_execution": False},
+                    },
+                )
         except MCPError as exc:
             envelope = exc.to_envelope(
                 trace_id=trace_id, runtime_profile=tool_session.get().runtime_profile
@@ -449,7 +459,11 @@ async def practice_query(episode_id: str | None = None, limit: int = 10) -> dict
 
 @_tool
 async def emergency_stop(reason: str) -> dict[str, Any]:
-    """Request daemon E-Stop and return its physical-stop evidence."""
+    """Stop all drivers on the connected daemon. Check data.robot_id and data.stopped.
+
+    Acknowledgement alone leaves physical motion unknown. On error follow the
+    site's emergency procedure immediately. Do not wait for another model turn.
+    """
     return await _client().emergency_stop(reason)
 
 

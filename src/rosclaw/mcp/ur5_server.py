@@ -69,7 +69,7 @@ from mcp.types import (  # noqa: E402
 )
 
 # ROSClaw imports
-from rosclaw.daemon.client import DaemonClient, DaemonClientError  # noqa: E402
+from rosclaw.daemon.client import DaemonClient  # noqa: E402
 from rosclaw.firewall.decorator import (  # noqa: E402
     DigitalTwinFirewall,
     SafetyLevel,
@@ -516,46 +516,18 @@ class UR5MCPServer:
 
     async def _handle_emergency_stop(self) -> list[TextContent]:
         """Request E-Stop through rosclawd and preserve evidence semantics."""
-        try:
-            evidence = await asyncio.to_thread(
-                self._daemon_client.emergency_stop,
-                "Legacy UR5 MCP emergency stop",
-                source="rosclaw-ur5-mcp",
-            )
-            response = {
-                **evidence,
-                "status": str(evidence.get("final_status", "UNVERIFIED")).lower(),
-                "execution_mode": str(evidence.get("execution_mode", "REAL")),
-                "trust": str(evidence.get("trust_level", "UNVERIFIED")),
-            }
-        except DaemonClientError as exc:
-            response = {
-                "status": "failed",
-                "error_code": exc.code,
-                "error": exc.message,
-                "request_dispatched": False,
-                "driver_acknowledged": False,
-                "physical_stop_observed": False,
-                "stopped": False,
-                "execution_mode": "UNKNOWN",
-                "trust": "UNAVAILABLE",
-                "usable_for_real_execution": False,
-                "message": "Activate the certified physical E-stop immediately.",
-            }
-        except Exception as exc:  # noqa: BLE001
-            response = {
-                "status": "failed",
-                "error_code": "ROSCLAWD_REQUEST_FAILED",
-                "error": str(exc),
-                "request_dispatched": False,
-                "driver_acknowledged": False,
-                "physical_stop_observed": False,
-                "stopped": False,
-                "execution_mode": "UNKNOWN",
-                "trust": "UNAVAILABLE",
-                "usable_for_real_execution": False,
-                "message": "Activate the certified physical E-stop immediately.",
-            }
+        from rosclaw.daemon.client import request_stop
+        from rosclaw.interaction.results import public_action_result
+
+        evidence = await asyncio.to_thread(
+            request_stop, self._daemon_client, "Legacy UR5 MCP emergency stop", source="rosclaw-ur5-mcp"
+        )
+        response = {
+            **public_action_result(evidence),
+            "status": str(evidence.get("final_status", "UNVERIFIED")).lower(),
+            "execution_mode": str(evidence.get("execution_mode", "UNKNOWN")),
+            "trust": str(evidence.get("trust_level", "UNVERIFIED")),
+        }
         return [TextContent(type="text", text=json.dumps(response, indent=2))]
 
     async def _handle_get_limits(self) -> list[TextContent]:

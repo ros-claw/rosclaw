@@ -226,6 +226,16 @@ identity and supplies no such evidence. A SIMULATION witness reports
 `SIMULATION_VERIFIED` and `simulation_stop_observed`, with `stopped` and
 `physical_stop_observed` both false.
 
+The SDK correlates each stop reply with a fresh `stop_call_id`, its reason
+and its source. This identifier is only echoed and never deduplicates a new
+stop. The connected daemon stops its own targets immediately. A requested
+robot name cannot route a request to another device. Check `robot_id` and
+`daemon_instance_id` in the reply. A mismatch reports `STOP_TARGET_MISMATCH`.
+Older replies without correlation or per-target observations cannot confirm
+a physical stop. A lost reply reports `OUTCOME_UNKNOWN`, with
+`request_dispatched` set to null. The MCP tool sets `isError` when physical
+stop is unconfirmed and keeps available observations in `data`.
+
 Worker start/stop/restart commands are daemon-UID-only. Worker registration and
 raw protocol access are not Agent RPC operations. RealSense MCP stdio uses the
 same fail-closed process principles with bounded stdout/stderr and strict

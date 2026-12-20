@@ -15,7 +15,7 @@ from rosclaw.connectors.ros.compiler import (
 )
 from rosclaw.connectors.ros.discovery import RosApiResolver, RosGraphDiscovery
 from rosclaw.connectors.ros.transport import RosbridgeEndpoint, RosbridgeTransport
-from rosclaw.daemon.client import DaemonClient, DaemonClientError
+from rosclaw.daemon.client import DaemonClient, request_stop
 
 logger = logging.getLogger("rosclaw.connectors.ros.mcp.tools")
 
@@ -354,47 +354,15 @@ def register_ros_tools(
         ),
     )
     def ros_emergency_stop(robot_id: str = "unknown") -> dict:
-        try:
-            receipt = daemon.emergency_stop(
-                f"MCP emergency stop for {robot_id}",
-                source="ros_mcp_tools",
-            )
-            result = receipt if isinstance(receipt, dict) else receipt.to_dict()
-            result.update(
-                {
-                    "ok": bool(
-                        result.get("stopped", False) and result.get("physical_stop_observed", False)
-                    ),
-                    "robot_id": robot_id,
-                    "action": "emergency_stop",
-                }
-            )
-            return result
-        except DaemonClientError as exc:
-            return {
-                "ok": False,
-                "robot_id": robot_id,
-                "action": "emergency_stop",
-                "error_code": exc.code,
-                "error": exc.message,
-                "request_dispatched": False,
-                "stopped": False,
-                "usable_for_real_execution": False,
-                "message": "Activate the certified physical E-stop immediately.",
-            }
+        from rosclaw.interaction.results import public_action_result
 
-        except Exception as exc:
-            return {
-                "ok": False,
-                "robot_id": robot_id,
-                "action": "emergency_stop",
-                "error_code": "ROSCLAWD_REQUEST_FAILED",
-                "error": str(exc),
-                "request_dispatched": False,
-                "stopped": False,
-                "usable_for_real_execution": False,
-                "message": "Activate the certified physical E-stop immediately.",
-            }
+        result = request_stop(
+            daemon,
+            f"MCP emergency stop for {robot_id}",
+            source="ros_mcp_tools",
+            robot_id=robot_id,
+        )
+        return {**public_action_result(result), "action": "emergency_stop"}
 
 
 def register_ros_expert_tools(mcp, daemon_client: Any | None = None) -> None:

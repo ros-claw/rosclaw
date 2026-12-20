@@ -24,6 +24,7 @@ from rosclaw.daemon.protocol import (
 from rosclaw.firstboot.workspace import get_rosclaw_home
 from rosclaw.kernel import ActionEnvelope
 from rosclaw.kernel.contracts import TERMINAL_ACTION_STATES, action_intent_hash
+from rosclaw.kernel.stop_evidence import physical_stop_confirmed
 
 DEFAULT_DAEMON_TIMEOUT_SEC = 5.0
 DEFAULT_FIRST_OBSERVATION_WAIT_SEC = 16.0
@@ -63,6 +64,98 @@ def submission_outcome_unknown(exc: DaemonClientError) -> bool:
         "INVALID_RESPONSE_PROTOCOL",
         "RESPONSE_ID_MISMATCH",
     }
+
+
+STOP_WARNING = "Physical stop unconfirmed. Activate the certified physical E-stop immediately."
+
+
+def check_stop(
+    payload: dict[str, Any],
+    *,
+    reason: str,
+    source: str,
+    robot_id: str | None = None,
+    call_id: str | None = None,
+) -> dict[str, Any]:
+    """Keep ACK and delivery separate from a witnessed stop on the intended body."""
+    result = {**payload, "usable_for_real_execution": False}
+    actual = result.get("robot_id")
+    expected = robot_id if robot_id not in (None, "", "unknown", "rosclaw_default") else None
+    if expected and actual != expected:
+        result["requested_robot_id"] = expected
+    mismatch = bool(expected and actual and actual != expected)
+    bound = (
+        isinstance(actual, str)
+        and bool(actual.strip())
+        and isinstance(result.get("daemon_instance_id"), str)
+        and bool(result["daemon_instance_id"].strip())
+        and result.get("reason") == reason
+        and result.get("requested_source") == source[:128]
+        and result.get("ok", True) is True
+        and not result.get("error_code")
+        and isinstance(result.get("stop_call_id"), str)
+        and len(result["stop_call_id"]) == 32
+        and (call_id is None or result["stop_call_id"] == call_id)
+    )
+    if bound and not mismatch and physical_stop_confirmed(result):
+        return {**result, "ok": True}
+    if (
+        mismatch
+        or result.get("stopped") is not False
+        or result.get("physical_stop_observed") is not False
+        or result.get("final_status") == "PHYSICALLY_VERIFIED"
+        or result.get("trust_level") == "VERIFIED"
+    ):
+        result.update(final_status="UNVERIFIED", trust_level="UNVERIFIED")
+    return {
+        **result,
+        "ok": False,
+        "error_code": "STOP_TARGET_MISMATCH" if mismatch else "STOP_UNVERIFIED",
+        "message": STOP_WARNING,
+        "physical_stop_observed": False,
+        "stopped": False,
+    }
+
+
+def stop_failure(exc: Exception) -> dict[str, Any]:
+    code = exc.code if isinstance(exc, DaemonClientError) else "ROSCLAWD_REQUEST_FAILED"
+    unknown = (
+        not isinstance(exc, DaemonClientError)
+        or submission_outcome_unknown(exc)
+        or code in {"INTERNAL_ERROR", "INVALID_ESTOP_RECEIPT"}
+    )
+    return {
+        "ok": False,
+        "error_code": "OUTCOME_UNKNOWN" if unknown else code,
+        "message": STOP_WARNING,
+        "request_dispatched": None if unknown else False,
+        "driver_acknowledged": False,
+        "physical_stop_observed": False,
+        "stopped": False,
+        "execution_mode": "UNKNOWN",
+        "final_status": "FAILED",
+        "trust_level": "UNAVAILABLE",
+        "usable_for_real_execution": False,
+    }
+
+
+def request_stop(
+    client: Any,
+    reason: str,
+    *,
+    source: str,
+    robot_id: str | None = None,
+    timeout_sec: float | None = None,
+) -> dict[str, Any]:
+    """Always send once before evaluating target identity or receipt evidence."""
+    try:
+        timeout = {} if timeout_sec is None else {"timeout_sec": timeout_sec}
+        receipt = client.emergency_stop(reason, source=source, **timeout)
+        if not isinstance(receipt, dict):
+            receipt = receipt.to_dict()
+        return check_stop(receipt, reason=reason, source=source, robot_id=robot_id)
+    except Exception as exc:
+        return stop_failure(exc)
 
 
 def _check_ticket(ticket: dict[str, Any], action_id: str) -> None:
@@ -725,15 +818,18 @@ class DaemonClient:
         source: str = "daemon.client",
         timeout_sec: float = 1.0,
     ) -> dict[str, Any]:
-        return self.call(
+        call_id = uuid.uuid4().hex
+        result = self.call(
             "safety.emergency_stop",
             {
                 "reason": reason,
                 "source": source,
                 "timeout_sec": timeout_sec,
+                "stop_call_id": call_id,
             },
             timeout_sec=max(self.timeout_sec, timeout_sec + 1.0),
         )
+        return check_stop(result, reason=reason, source=source, call_id=call_id)
 
     def acknowledge_recovery(self, reason: str) -> dict[str, Any]:
         """Persist operator review; the daemon accepts only its service UID."""
@@ -792,6 +888,10 @@ class DaemonClient:
 
 
 __all__ = [
+    "STOP_WARNING",
+    "check_stop",
+    "request_stop",
+    "stop_failure",
     "DEFAULT_DAEMON_TIMEOUT_SEC",
     "DaemonClient",
     "DaemonClientError",

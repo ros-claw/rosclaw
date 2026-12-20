@@ -626,16 +626,13 @@ def _cmd_worker_control(args: argparse.Namespace) -> int:
 
 
 def _cmd_emergency_stop(args: argparse.Namespace) -> int:
-    payload = _client(args).emergency_stop(
-        args.reason,
-        source="rosclaw.daemon.cli",
-        timeout_sec=args.stop_timeout,
+    from rosclaw.daemon.client import request_stop
+
+    payload = request_stop(
+        _client(args), args.reason, source="rosclaw.daemon.cli", timeout_sec=args.stop_timeout
     )
     _print_payload(args, payload)
-    physically_confirmed = (
-        payload.get("stopped") is True and payload.get("physical_stop_observed") is True
-    )
-    return 0 if physically_confirmed else 3
+    return 0 if payload["ok"] else 3
 
 
 def _boundary_blockers(check: dict[str, Any]) -> list[str]:

@@ -86,7 +86,8 @@ async def test_sandbox_run_fixture() -> None:
 
 async def test_emergency_stop_degraded_acknowledgment() -> None:
     payload = _envelope(await emergency_stop(reason="test halt"))
-    assert payload["ok"] is True
+    assert payload["ok"] is False
+    assert payload["error"]["code"] == "STOP_UNVERIFIED"
     assert payload["data"]["stopped"] is False
     assert payload["data"]["reason"] == "test halt"
     assert payload["data"]["mode"] == "fixture"

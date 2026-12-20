@@ -2167,7 +2167,9 @@ class DaemonControlPlane:
                 "Runtime returned an invalid emergency-stop receipt",
             )
         payload["authenticated_peer"] = peer.to_dict()
-        payload["requested_source"] = source
+        payload["requested_source"] = source[:128]
+        payload["daemon_instance_id"] = self._instance_id
+        payload["robot_id"] = str(getattr(getattr(self.runtime, "config", None), "robot_id", ""))
         return payload
 
     def acknowledge_recovery(
