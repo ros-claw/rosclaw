@@ -118,6 +118,9 @@ class _ActionJob:
     # Correlates a lost reply with the one transport that submitted the job.
     # Never export this handle or restore live ownership from the ledger.
     admission_id: str | None = field(default=None, repr=False)
+    # Only the daemon's admission path can require an operator permit for a
+    # rehearsal. Never infer this from caller-controlled authorization fields.
+    reviewed_shadow: bool = False
     state: str = "QUEUED"
     submitted_at: datetime = field(default_factory=utc_now)
     started_at: datetime | None = None
@@ -1155,7 +1158,7 @@ class DaemonControlPlane:
                 self._append_operator_event("OPERATOR_PROPOSAL_ACCEPTED", proposal)
                 with self._lock:
                     armed = self._supervision_state is SupervisionState.ARMED
-                if not armed:
+                if not armed and proposal.action.execution_mode is ExecutionMode.REAL:
                     # P0-4：内部 arm——外部 peer 不再冒充 daemon。
                     self._arm_after_operator_decision(
                         f"Operator accepted proposal {proposal.request_id}"
@@ -1213,7 +1216,10 @@ class DaemonControlPlane:
                         code=str(getattr(exc, "code", "PROPOSAL_SUBMISSION_FAILED")),
                         message=str(getattr(exc, "message", exc)),
                     )
-                if armed_by_decision or dispatch_may_have_started:
+                if armed_by_decision or (
+                    dispatch_may_have_started
+                    and proposal.action.execution_mode is ExecutionMode.REAL
+                ):
                     with contextlib.suppress(Exception):
                         self._disarm_after_operator_rollback(
                             f"Rollback after proposal {proposal.request_id} failed"
@@ -1440,6 +1446,11 @@ class DaemonControlPlane:
             authorization_expires_at=authorization_expires_at,
         )
 
+    def _permits_allowed_locked(self, *, reviewed_shadow: bool) -> bool:
+        return self._supervision_state is SupervisionState.ARMED or (
+            reviewed_shadow and self._supervision_state is SupervisionState.DISARMED
+        )
+
     def _issue_permit_core(
         self,
         action: ActionEnvelope,
@@ -1537,7 +1548,15 @@ class DaemonControlPlane:
                 if now >= authorization_expires_at:
                     raise ControlPlaneError("PROPOSAL_EXPIRED", "Operator proposal has expired")
                 expires_at = min(expires_at, authorization_expires_at)
-            if self._supervision_state is not SupervisionState.ARMED:
+            # A reviewed SHADOW rehearsal exercises the exact permit path,
+            # including consumption. It never arms the physical runtime.
+            rehearsal = (
+                action.execution_mode is ExecutionMode.SHADOW
+                and authorization_expires_at is not None
+            )
+            if rehearsal and self._supervision_state is SupervisionState.ESTOPPED:
+                raise ControlPlaneError("EMERGENCY_STOP_LATCHED", "Stop review required")
+            if not self._permits_allowed_locked(reviewed_shadow=rehearsal):
                 raise ControlPlaneError(
                     "RUNTIME_DISARMED",
                     "rosclawd must be armed before an operator can issue a REAL permit",
@@ -2079,6 +2098,8 @@ class DaemonControlPlane:
                 intent_hash=intent_hash,
                 envelope_digest=envelope_digest,
                 admission_id=admission_id,
+                reviewed_shadow=proposal is not None
+                and action.execution_mode is ExecutionMode.SHADOW,
                 last_lease_renewed_at=now,
                 lease_expires_at=now + timedelta(milliseconds=action.lease_ttl_ms),
                 lease_expires_monotonic=time.monotonic() + action.lease_ttl_ms / 1000.0,
@@ -2551,7 +2572,7 @@ class DaemonControlPlane:
         gateway = self.runtime.action_gateway
         pending = PendingReceipt(self._gateway_owner)
         try:
-            if action.execution_mode is ExecutionMode.REAL:
+            if action.execution_mode is ExecutionMode.REAL or job.reviewed_shadow:
                 try:
                     decision = self.permits.authorize(action, job.peer)
                 except LedgerError as exc:
@@ -2567,8 +2588,8 @@ class DaemonControlPlane:
                     )
                 else:
                     with self._lock:
-                        armed = self._supervision_state is SupervisionState.ARMED
-                    if not armed:
+                        allowed = self._permits_allowed_locked(reviewed_shadow=job.reviewed_shadow)
+                    if not allowed:
                         receipt = gateway.failure_receipt(
                             action,
                             code="RUNTIME_DISARMED",
@@ -2785,7 +2806,7 @@ class DaemonControlPlane:
                 "ACTION_LEASE_EXPIRED",
                 "Action lease expired during preflight; no executor was dispatched.",
             )
-        if job.action.execution_mode is ExecutionMode.REAL:
+        if job.action.execution_mode is ExecutionMode.REAL or job.reviewed_shadow:
             if job.permit_revoked is None or job.permit_revoked.is_set():
                 return (
                     ActionState.BLOCKED,
@@ -2796,15 +2817,15 @@ class DaemonControlPlane:
                 return (
                     ActionState.BLOCKED,
                     "LEDGER_UNAVAILABLE",
-                    "Ledger is unavailable; no REAL executor was dispatched.",
+                    "Ledger is unavailable; no reviewed executor was dispatched.",
                 )
-            if self._supervision_state is not SupervisionState.ARMED or bool(
+            if not self._permits_allowed_locked(reviewed_shadow=job.reviewed_shadow) or bool(
                 getattr(self.runtime, "emergency_stop_latched", False)
             ):
                 return (
                     ActionState.BLOCKED,
                     "RUNTIME_DISARMED",
-                    "Runtime is no longer armed; no REAL executor was dispatched.",
+                    "Runtime supervision changed; no reviewed executor was dispatched.",
                 )
         return None
 

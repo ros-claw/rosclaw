@@ -126,10 +126,16 @@ sudo -u rosclaw-hw rosclaw daemon arm \
   --reason "operator preflight and controller deadman verified" --json
 ```
 
-For cross-UID MCP clients, an enrolled operator reviews the exact action
+For cross-UID MCP clients, an enrolled operator reviews the exact REAL action
 in an independent terminal. On acceptance the daemon can arm internally
 after rechecking the challenge and runtime prerequisites. The decision,
 arm and exact permit have separate audit records.
+
+An explicit SHADOW approval rehearsal records and consumes a single
+SHADOW-bound permit. Approval and its rollback leave arming unchanged.
+The rehearsal cannot clear an E-Stop or substitute for REAL authorization.
+Ordinary SHADOW requests do not require operator review. Session and
+watchdog stop policies still apply to both paths.
 
 Arming is not a Permit and does not bypass per-action authorization. Disarm,
 Session loss, Action Lease expiry, Adapter generation change, and daemon close

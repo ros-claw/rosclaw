@@ -605,3 +605,100 @@ def test_session_loss_during_admission_cannot_leave_live_consent(tmp_path, monke
             assert result["proposal"]["state"] == "INVALIDATED"
         assert service.list_pending_operator_proposals(OWNER)["count"] == 0
         assert len(service.ledger.events(event_type="OPERATOR_PROPOSAL_INVALIDATED")) == 1
+
+
+@pytest.mark.parametrize("armed", [False, True])
+def test_shadow_review_consumes_its_bound_permit_without_arming_the_daemon(tmp_path, armed):
+    with _daemon(tmp_path) as service:
+        if armed:
+            service.arm_runtime("fixture", OWNER)
+        action = _shadow()
+        rid = _create(service, action)["proposal"]["request_id"]
+        decision = _decide(service, rid, tmp_path)
+        assert decision["permit_exposed"] is False
+        _wait(service, action)
+        status = service.get_runtime_status(OWNER)
+        assert status["hardware_actions_executed"] == 0
+        assert status["supervision_state"] == ("ARMED" if armed else "DISARMED")
+        assert len(service.ledger.events(event_type="RUNTIME_ARMED")) == int(armed)
+        assert status["permits"]["active"] == 0
+        assert status["permits"]["consumed_actions"] == 1
+        events = service.ledger.events(event_type="PERMIT_CONSUMED")
+        assert len(events) == 1 and events[0].payload["action_id"] == action.action_id
+
+
+def test_shadow_review_does_not_clear_estop_or_create_permit(tmp_path):
+    with _daemon(tmp_path) as service:
+        action = _shadow()
+        rid = _create(service, action)["proposal"]["request_id"]
+        service.disarm_runtime("stop fixture", OWNER)
+        assert service.get_runtime_status(OWNER)["supervision_state"] == "ESTOPPED"
+        with pytest.raises(ControlPlaneError) as err:
+            _decide(service, rid, tmp_path)
+        assert err.value.code == "EMERGENCY_STOP_LATCHED"
+        assert service.get_runtime_status(OWNER)["supervision_state"] == "ESTOPPED"
+        assert not service.ledger.events(event_type="PERMIT_REGISTERED")
+        assert not service.ledger.events(event_type="ACTION_SUBMITTED")
+
+
+def test_shadow_review_audit_rollback_never_disarms_other_work(tmp_path, monkeypatch):
+    with _daemon(tmp_path) as service:
+        action = _shadow()
+        rid = _create(service, action)["proposal"]["request_id"]
+        service.arm_runtime("fixture", OWNER)
+        append = service._append_operator_event
+
+        def fail(event, *args, **kw):
+            if event == "OPERATOR_PROPOSAL_SUBMITTED":
+                raise RuntimeError("failed submission audit")
+            return append(event, *args, **kw)
+
+        monkeypatch.setattr(service, "_append_operator_event", fail)
+        with pytest.raises(ControlPlaneError):
+            _decide(service, rid, tmp_path)
+        _wait(service, action)
+        status = service.get_runtime_status(OWNER)
+        assert status["supervision_state"] == "ARMED"
+        assert not status["emergency_stop_requests"]
+        assert status["hardware_actions_executed"] == 0
+
+
+def test_shadow_permit_cannot_authorize_real_action_even_before_consumption(tmp_path, monkeypatch):
+    from copy import deepcopy
+
+    with _daemon(tmp_path) as service:
+        action = _shadow()
+        rid = _create(service, action)["proposal"]["request_id"]
+        original = service.request_action
+
+        def inspect(envelope, *args, **kw):
+            real = deepcopy(envelope)
+            real.execution_mode = ExecutionMode.REAL
+            denied = service.permits.authorize(real, OWNER)
+            assert not denied.allowed
+            assert service.permits.status()["consumed_actions"] == 0
+            return original(envelope, *args, **kw)
+
+        monkeypatch.setattr(service, "request_action", inspect)
+        _decide(service, rid, tmp_path)
+        _wait(service, action)
+        assert service.permits.status()["consumed_actions"] == 1
+        assert service.get_runtime_status(OWNER)["supervision_state"] == "DISARMED"
+
+
+def test_shadow_review_checks_revocation_at_dispatch(tmp_path, monkeypatch):
+    with _daemon(tmp_path) as service:
+        action = _shadow()
+        rid = _create(service, action)["proposal"]["request_id"]
+        admit = service._admit_executor_dispatch
+
+        def revoke(job):
+            service.permits.revoke_all(reason="fixture generation retired")
+            return admit(job)
+
+        monkeypatch.setattr(service, "_admit_executor_dispatch", revoke)
+        _decide(service, rid, tmp_path)
+        result = _wait(service, action)
+        assert result["error_code"] == "PERMIT_REVOKED"
+        assert result["receipt"]["verification_result"]["executor_dispatch_started"] is False
+        assert service.get_runtime_status(OWNER)["supervision_state"] == "DISARMED"

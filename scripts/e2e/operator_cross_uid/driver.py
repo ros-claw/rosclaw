@@ -371,6 +371,11 @@ def cmd_await_action() -> int:
     assert receipt["final_state"] == "COMPLETED", receipt
     assert receipt["evidence_domain"].upper() == "SHADOW"
     assert (receipt.get("simulation_result") or {}).get("actuated") is False
+    status = client.get_runtime_status()
+    assert status["supervision_state"] == "DISARMED"
+    assert status["hardware_actions_executed"] == 0
+    assert status["permits"]["active"] == 0
+    assert status["permits"]["consumed_actions"] == status["permits"]["registered"] > 0
     print("TERMINAL_OK")
     return 0
 
