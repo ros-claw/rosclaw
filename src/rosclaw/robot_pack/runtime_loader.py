@@ -20,11 +20,9 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, cast
-from urllib.parse import urlparse
 
 import yaml
 
-from rosclaw.body.resolver import BodyResolver
 from rosclaw.firstboot.workspace import resolve_home
 from rosclaw.kernel import (
     ActionEnvelope,
@@ -36,7 +34,12 @@ from rosclaw.kernel import (
 from rosclaw.kernel.contracts import valid_goal_id
 from rosclaw.kernel.preflight_evidence import PreflightEvidenceGuard
 from rosclaw.robot_pack import limo_evidence
-from rosclaw.robot_pack.instance import RobotInstanceConfig, resolve_adapter_source
+from rosclaw.robot_pack.instance import (
+    RobotInstanceConfig,
+    RobotInstanceError,
+    require_bound_body,
+    resolve_adapter_source,
+)
 from rosclaw.robot_pack.limo_dispatch import (
     LimoDispatchChannel,
     PublicationAuthority,
@@ -46,6 +49,7 @@ from rosclaw.robot_pack.limo_dispatch import (
 from rosclaw.robot_pack.schema import RobotPackManifest
 from rosclaw.robot_pack.store import RobotPackStore
 from rosclaw.robot_pack.verifier import verify_robot_pack
+from rosclaw.utils.yaml import load_unique_yaml
 
 
 class RobotPackRuntimeError(RuntimeError):
@@ -2212,38 +2216,18 @@ def load_daemon_robot_pack(
             "Configured Robot Pack failed trusted integrity verification: "
             + "; ".join(verification.errors)
         )
-    if verification.manifest_digest != instance.pack.manifest_digest:
-        raise RobotPackRuntimeError("Robot instance Pack digest does not match installed content")
-    _validate_instance_contract(instance, manifest, robot_id=robot_id)
+    try:
+        resolver, effective = require_bound_body(
+            resolved_home, instance, manifest, record.manifest_digest
+        )
+    except RobotInstanceError as exc:
+        raise RobotPackRuntimeError(str(exc)) from exc
     if manifest.safety.agent_southbound_access != "daemon_only":
         raise RobotPackRuntimeError("Robot Pack does not require daemon-only Agent access")
     if manifest.safety.actuation == "forbidden" and any(
         capability.safety_class != "read_only" for capability in manifest.capabilities
     ):
         raise RobotPackRuntimeError("Actuation-forbidden Pack exposes a non-read-only capability")
-
-    try:
-        resolver = BodyResolver(workspace=resolved_home, body_id=instance.instance_id)
-        body = resolver.get_current_body_yaml()
-        effective = resolver.get_effective_body()
-    except Exception as exc:  # noqa: BLE001 - configured Body must be complete
-        raise RobotPackRuntimeError(f"Configured Robot Pack Body cannot be loaded: {exc}") from exc
-    body_matches = bool(
-        effective.effective_body_hash == instance.body_snapshot_hash
-        and body.body_instance.get("serial_number") == instance.device.serial
-        and body.metadata.get("robot_pack_ref") == instance.pack.ref
-        and body.metadata.get("robot_pack_manifest_digest") == instance.pack.manifest_digest
-        and body.metadata.get("device_stable_uri") == instance.device.stable_uri
-        and body.metadata.get("perception_only") is manifest.safety.perception_only
-        and body.metadata.get("no_actuation") is (manifest.safety.actuation == "forbidden")
-        and sorted(body.capabilities.get("enabled", [])) == sorted(instance.capabilities)
-        and body.agent_policy.get("direct_real_robot_execution_allowed") is False
-        and body.agent_policy.get("robot_pack_gateway") == "rosclawd"
-    )
-    if not body_matches:
-        raise RobotPackRuntimeError(
-            "Configured Robot Pack Body snapshot or device binding no longer matches the instance"
-        )
 
     current_adapter, adapter_source = resolve_adapter_source(manifest, resolved_home)
     if (
@@ -2452,7 +2436,7 @@ def _load_capability_descriptors(
             raw = (root / component.path).read_bytes()
             if f"sha256:{hashlib.sha256(raw).hexdigest()}" != component.digest:
                 raise ValueError("descriptor digest mismatch")
-            descriptor = yaml.safe_load(raw)
+            descriptor = load_unique_yaml(raw)
             if (
                 not isinstance(descriptor, dict)
                 or descriptor.get("schema_version") != "rosclaw.capability.v1"
@@ -2587,73 +2571,6 @@ def _hash_file(path: Path) -> str:
         for chunk in iter(lambda: stream.read(1024 * 1024), b""):
             digest.update(chunk)
     return digest.hexdigest()
-
-
-def _validate_instance_contract(
-    instance: RobotInstanceConfig,
-    manifest: RobotPackManifest,
-    *,
-    robot_id: str,
-) -> None:
-    if instance.instance_id != robot_id:
-        raise RobotPackRuntimeError("Robot instance id does not match its configured file name")
-
-    variant = next(
-        (
-            candidate
-            for candidate in manifest.device.variants
-            if instance.device.product_id in candidate.product_ids
-        ),
-        None,
-    )
-    model = instance.device.model.casefold()
-    parsed_uri = urlparse(instance.device.stable_uri)
-    if manifest.discovery.backend == "realsense":
-        stable_identity_ok = bool(
-            parsed_uri.scheme == "realsense" and parsed_uri.netloc == instance.device.serial
-        )
-    elif manifest.discovery.backend == "manual":
-        stable_identity_ok = bool(
-            instance.device.offline_configured
-            and instance.device.discovery_backend == "offline_operator_input"
-            and parsed_uri.scheme == "ros1"
-            and parsed_uri.netloc
-        )
-    else:
-        stable_identity_ok = False
-    device_ok = bool(
-        instance.device.type == manifest.device.type
-        and instance.device.vendor_id in manifest.device.vendor_ids
-        and variant is not None
-        and any(pattern.casefold() in model for pattern in variant.model_patterns)
-        and variant.body_profile == instance.body_profile
-        and stable_identity_ok
-    )
-    if not device_ok:
-        raise RobotPackRuntimeError(
-            "Robot instance device contract does not match the signed Robot Pack"
-        )
-
-    declared_capabilities = sorted(capability.id for capability in manifest.capabilities)
-    if sorted(instance.capabilities) != declared_capabilities:
-        raise RobotPackRuntimeError(
-            "Robot instance capability contract does not match the signed Robot Pack"
-        )
-
-    expected_safety = {
-        "perception_only": manifest.safety.perception_only,
-        "actuation": manifest.safety.actuation,
-        "direct_driver_access": manifest.safety.direct_driver_access,
-        "agent_southbound_access": manifest.safety.agent_southbound_access,
-    }
-    if instance.safety != expected_safety:
-        raise RobotPackRuntimeError(
-            "Robot instance safety contract does not match the signed Robot Pack"
-        )
-    if instance.adapter.component_id != manifest.adapter.component_id:
-        raise RobotPackRuntimeError(
-            "Robot instance adapter contract does not match the signed Robot Pack"
-        )
 
 
 def _failed_result(

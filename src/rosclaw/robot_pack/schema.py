@@ -7,12 +7,12 @@ from enum import StrEnum
 from pathlib import Path, PurePosixPath
 from typing import Annotated, Literal
 
-import yaml
 from packaging.specifiers import InvalidSpecifier, SpecifierSet
 from packaging.version import InvalidVersion, Version
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from rosclaw.contracts.verification import MAX_PREFLIGHT_CLAIMS, VerificationRequirement
+from rosclaw.utils.yaml import load_unique_yaml
 
 ROBOT_PACK_SCHEMA_VERSION = "rosclaw.robot_pack.v1"
 _SHA256_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
@@ -361,7 +361,7 @@ class RobotPackManifest(_StrictModel):
 
     @classmethod
     def from_yaml(cls, content: bytes, *, source: str) -> RobotPackManifest:
-        raw = yaml.safe_load(content)
+        raw = load_unique_yaml(content)
         if not isinstance(raw, dict):
             raise ValueError(f"Robot Pack manifest must be a mapping: {source}")
         return cls.model_validate(raw)

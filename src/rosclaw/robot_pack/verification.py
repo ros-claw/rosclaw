@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
 import platform
 import re
 import sys
@@ -19,7 +18,6 @@ from urllib.parse import unquote, urlparse
 from packaging.specifiers import SpecifierSet
 from packaging.version import Version
 
-from rosclaw.body.resolver import BodyResolver
 from rosclaw.firstboot.workspace import resolve_home
 from rosclaw.robot_pack.discovery import (
     DiscoveryReport,
@@ -29,7 +27,9 @@ from rosclaw.robot_pack.discovery import (
 from rosclaw.robot_pack.instance import (
     RobotInstanceConfig,
     RobotInstanceError,
+    RobotInstanceNotFoundError,
     load_robot_instance,
+    require_bound_body,
     resolve_adapter_binding,
 )
 from rosclaw.robot_pack.schema import RobotPackManifest, SupportTier
@@ -111,8 +111,18 @@ def verify_installed_robot_pack(
             )
             record_identifier = preloaded_instance.pack.ref
             resolved_instance_id = preloaded_instance.instance_id
-        except RobotInstanceError:
-            pass
+        except RobotInstanceNotFoundError:
+            if instance_id is not None:
+                raise
+        else:
+            if instance_id is not None and (
+                preloaded_instance.instance_id != instance_id
+                or (
+                    identifier != instance_id
+                    and store.resolve_installed(identifier)[0].ref != preloaded_instance.pack.ref
+                )
+            ):
+                raise RobotInstanceError("Requested Robot Pack and instance do not match")
     record = _resolve_record(store, record_identifier)
     integrity = verify_robot_pack(record.path)
     manifest = integrity.manifest
@@ -122,7 +132,7 @@ def verify_installed_robot_pack(
         )
     checks = _contract_checks(record, manifest, integrity)
     configured: RobotInstanceConfig | None = None
-    if stage == "read-only":
+    if stage == "read-only" and all(check.status != "fail" for check in checks):
         configured, read_checks = _read_only_checks(
             identifier=resolved_instance_id or identifier,
             record=record,
@@ -195,6 +205,7 @@ def verify_installed_robot_pack(
             record.ref,
             evidence_id=evidence_id,
             support_tier=SupportTier.H1_CONTRACT_VERIFIED,
+            expected=record,
         )
     return report
 
@@ -205,12 +216,8 @@ def _contract_checks(
     integrity: PackVerificationResult,
 ) -> list[VerificationCheckResult]:
     checks: list[VerificationCheckResult] = []
-    integrity_ok = (
-        integrity.ok
-        and integrity.trusted
-        and integrity.signature_status == "valid"
-        and integrity.manifest_digest == record.manifest_digest
-    )
+    errors = record.binding_errors(integrity)
+    integrity_ok = not errors
     checks.append(
         VerificationCheckResult(
             id="contract.signed-pack-integrity",
@@ -218,7 +225,7 @@ def _contract_checks(
             message=(
                 "schema, complete payload hashes, lock digest, and trusted Ed25519 signature match"
                 if integrity_ok
-                else "; ".join(integrity.errors)
+                else "; ".join(errors)
                 or "installed Pack digest or trust state does not match its lock"
             ),
             evidence=integrity.to_dict(),
@@ -346,29 +353,26 @@ def _read_only_checks(
         )
         return None, checks
 
-    binding_ok = (
-        instance.pack.ref == record.ref
-        and instance.pack.manifest_digest == record.manifest_digest
-        and instance.device.type == manifest.device.type
-        and instance.device.serial != ""
-    )
     try:
-        effective = BodyResolver(workspace=home, body_id=instance.instance_id).get_effective_body()
-        snapshot_ok = effective.effective_body_hash == instance.body_snapshot_hash
-    except Exception:
+        require_bound_body(home, instance, manifest, record.manifest_digest)
+        snapshot_ok = True
+    except RobotInstanceError:
         snapshot_ok = False
     checks.append(
         VerificationCheckResult(
             id="read-only.configured-device-binding",
-            status="pass" if binding_ok and snapshot_ok else "fail",
+            status="pass" if snapshot_ok else "fail",
             message=(
                 "instance, Pack lock, serial identity, and immutable Body snapshot match"
-                if binding_ok and snapshot_ok
+                if snapshot_ok
                 else "configured instance, Pack lock, or Body snapshot does not match"
             ),
             evidence={"config_path": str(config_path), "body_snapshot_match": snapshot_ok},
         )
     )
+
+    if not snapshot_ok:
+        return instance, checks
 
     tools: list[dict[str, Any]] = []
     probe_error = ""
@@ -425,7 +429,17 @@ def _read_only_checks(
     )
     identity_ok = bool(
         len(matching) == 1
-        and matching[0].identity_complete
+        and discovery.ok
+        and discovery.device_type == instance.device.type == matching[0].device_type
+        and matching[0].identity_complete is True
+        and matching[0].body_profile == instance.body_profile
+        and matching[0].pack_ref == instance.pack.ref
+        and matching[0].backend == "pyrealsense2"
+        and matching[0].backend in discovery.attempted_backends
+        and all(
+            isinstance(value, str) and value.strip().casefold() not in ("", "unknown", "n/a")
+            for value in (matching[0].firmware, matching[0].usb_speed, matching[0].model)
+        )
         and matching[0].vendor_id == instance.device.vendor_id
         and matching[0].product_id == instance.device.product_id
         and matching[0].stable_uri == instance.device.stable_uri
@@ -791,13 +805,14 @@ def _resolve_record(store: RobotPackStore, identifier: str) -> InstalledRobotPac
 
 def _environment() -> dict[str, Any]:
     from rosclaw import __version__
+    from rosclaw.version_diag import wheel_commit
 
     return {
         "os": platform.system().lower(),
         "arch": _normalize_arch(platform.machine()),
         "python": platform.python_version(),
         "rosclaw_version": __version__,
-        "commit_sha": os.environ.get("GITHUB_SHA"),
+        "commit_sha": wheel_commit(),
     }
 
 

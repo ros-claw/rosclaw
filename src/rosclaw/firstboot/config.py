@@ -11,6 +11,7 @@ from typing import Any
 import yaml
 
 from rosclaw.utils.files import atomic_write_bytes
+from rosclaw.utils.yaml import load_unique_yaml
 
 from .mcp import MCP_COMMAND
 from .workspace import SetupError, backup_file, install_channel
@@ -414,27 +415,12 @@ def merge_config(existing: dict[str, Any], defaults: dict[str, Any]) -> dict[str
     return result
 
 
-class _SetupLoader(yaml.SafeLoader):
-    """Reject ambiguous keys before PyYAML silently overwrites one."""
-
-    def construct_mapping(self, node: Any, deep: bool = False) -> dict:
-        if isinstance(node, yaml.MappingNode):
-            keys = [
-                self.construct_object(k)
-                for k, _ in node.value
-                if k.tag != "tag:yaml.org,2002:merge"
-            ]
-            if len(keys) != len(set(keys)):
-                raise ValueError("Repeated configuration field")
-        return super().construct_mapping(node, deep)
-
-
 def read_yaml_mapping(home: Path, file: str, sections: tuple[str, ...]) -> dict:
     path = home / file
     if not path.exists():
         return {}
     try:
-        data = yaml.load(path.read_text(encoding="utf-8"), Loader=_SetupLoader)
+        data = load_unique_yaml(path.read_bytes())
         if not isinstance(data, dict) or any(
             not isinstance(data.get(name, {}), dict) for name in sections
         ):

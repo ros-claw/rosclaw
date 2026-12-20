@@ -192,6 +192,10 @@ class EffectiveBodyCompiler:
 
         # Read resolved inventory, including explicit removals.
         sensor_status = {name: data["status"] for name, data in sensors.items()}
+        if "camera.capture_rgbd" in enabled | degraded and any(
+            sensor_status.get(name) != "available" for name in ("depth_camera", "color_camera")
+        ):
+            blocked.add("camera.capture_rgbd")
         if (
             sensor_status.get("head_rgb_camera") == "unavailable"
             or sensor_status.get("head_camera") == "unavailable"
@@ -240,6 +244,7 @@ class EffectiveBodyCompiler:
                 # Generic sensor/perception capabilities remain enabled for
                 # perception-only bodies (e.g. RealSense cameras).
                 "rgb_camera",
+                "camera.capture_rgbd",
                 "depth_camera",
                 "stereo_infrared",
                 "imu",

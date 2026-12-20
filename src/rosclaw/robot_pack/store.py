@@ -12,10 +12,10 @@ from typing import Any
 
 from filelock import FileLock
 
-from rosclaw.firstboot.workspace import resolve_home
+from rosclaw.firstboot.workspace import read_json_mapping, resolve_home
 from rosclaw.robot_pack.catalog import RobotPackCatalog
 from rosclaw.robot_pack.schema import RobotPackManifest, SupportTier
-from rosclaw.robot_pack.verifier import verify_robot_pack
+from rosclaw.robot_pack.verifier import PackVerificationResult, verify_robot_pack
 
 _STORE_SCHEMA_VERSION = "rosclaw.robot_pack.store.v1"
 
@@ -38,6 +38,43 @@ class InstalledRobotPack:
     installed_at: str
     source: str
     latest_verification_id: str | None = None
+
+    def binding_errors(self, result: PackVerificationResult) -> tuple[str, ...]:
+        """Tie on-disk claims to the verified manifest everywhere they are consumed."""
+        manifest = result.manifest
+        if not result.ok or manifest is None:
+            return result.errors or ("invalid Robot Pack",)
+        errors = []
+        if (
+            self.namespace != manifest.pack.namespace
+            or self.name != manifest.pack.name
+            or self.version != manifest.pack.version
+            or self.ref != manifest.canonical_ref
+            or self.manifest_digest != result.manifest_digest
+        ):
+            errors.append("lock identity or digest does not match signed Pack")
+        if (
+            self.signature_status != "valid"
+            or self.trusted is not True
+            or result.signature_status != "valid"
+            or not result.trusted
+        ):
+            errors.append("lock trust fields do not match signed Pack content")
+        # Local verification can establish only the contract. Any higher baseline
+        # must come from the signed manifest, never its candidate tier.
+        allowed = {manifest.support.baseline_tier}
+        if (
+            self.latest_verification_id
+            and manifest.support.baseline_tier.rank
+            < SupportTier.H1_CONTRACT_VERIFIED.rank
+            <= manifest.support.candidate_tier.rank
+        ):
+            allowed.add(SupportTier.H1_CONTRACT_VERIFIED)
+        if SupportTier(self.support_tier) not in allowed:
+            errors.append(
+                "lock support tier is not backed by the signed baseline or local contract"
+            )
+        return tuple(errors)
 
     @classmethod
     def from_dict(cls, raw: dict[str, Any]) -> InstalledRobotPack:
@@ -108,7 +145,7 @@ class RobotPackStore:
             if existing is not None and not force:
                 destination_verification = verify_robot_pack(existing.path)
                 if (
-                    destination_verification.ok
+                    not existing.binding_errors(destination_verification)
                     and destination_verification.manifest_digest == verified.manifest_digest
                 ):
                     return existing
@@ -178,49 +215,22 @@ class RobotPackStore:
         for record in self.list_installed():
             verification = verify_robot_pack(record.path)
             manifest = verification.manifest
-            lock_errors: list[str] = []
-            if manifest is not None:
-                if (
-                    record.namespace != manifest.pack.namespace
-                    or record.name != manifest.pack.name
-                    or record.version != manifest.pack.version
-                ):
-                    lock_errors.append("lock identity fields do not match signed Pack content")
-                if record.signature_status != "valid" or record.trusted is not True:
-                    lock_errors.append("lock trust fields do not match signed Pack content")
-                if SupportTier(record.support_tier).rank > manifest.support.candidate_tier.rank:
-                    lock_errors.append("lock support tier exceeds the signed Pack candidate tier")
-            record_matches_content = bool(
-                manifest is not None
-                and manifest.canonical_ref == record.ref
-                and verification.manifest_digest == record.manifest_digest
-                and verification.signature_status == "valid"
-                and verification.trusted
-                and not lock_errors
-            )
-            if not verification.ok or not record_matches_content or manifest is None:
-                record_names = {
-                    record.ref,
-                    record.name,
-                    f"{record.namespace}/{record.name}",
-                    *(manifest.pack.aliases if manifest is not None else []),
-                }
-                if identifier in record_names:
-                    detail = "; ".join((*verification.errors, *lock_errors))
-                    raise RobotPackStoreError(
-                        f"Installed Robot Pack failed integrity verification: {record.ref}: "
-                        + (detail or "lock identity, digest, or trust does not match content")
-                    )
-                continue
             names = {
                 record.ref,
                 record.name,
                 f"{record.namespace}/{record.name}",
                 f"{record.namespace}/{record.name}@{record.version}",
-                *manifest.pack.aliases,
+                *(manifest.pack.aliases if manifest is not None else ()),
             }
-            if identifier in names:
-                matches.append((record, manifest))
+            if identifier not in names:
+                continue
+            errors = record.binding_errors(verification)
+            if errors or manifest is None:
+                raise RobotPackStoreError(
+                    f"Installed Robot Pack failed integrity verification: {record.ref}: "
+                    + "; ".join(errors)
+                )
+            matches.append((record, manifest))
         if len(matches) == 1:
             return matches[0]
         if len(matches) > 1:
@@ -233,12 +243,24 @@ class RobotPackStore:
         *,
         evidence_id: str,
         support_tier: SupportTier,
+        expected: InstalledRobotPack | None = None,
     ) -> InstalledRobotPack:
+        if support_tier != SupportTier.H1_CONTRACT_VERIFIED or not evidence_id.strip():
+            raise RobotPackStoreError("Local verification can record only contract evidence")
         with FileLock(str(self.lock_path)):
             records = self._load_records_unlocked()
             current = records.get(ref)
             if current is None:
                 raise RobotPackStoreError(f"Robot Pack is not installed: {ref}")
+            if expected is None or expected != current:
+                raise RobotPackStoreError("Robot Pack changed during verification")
+            result = verify_robot_pack(current.path)
+            if (
+                current.binding_errors(result)
+                or result.manifest is None
+                or support_tier.rank > result.manifest.support.candidate_tier.rank
+            ):
+                raise RobotPackStoreError("Locked Robot Pack no longer meets the verified contract")
             current_tier = SupportTier(current.support_tier)
             effective_tier = support_tier if support_tier.rank > current_tier.rank else current_tier
             updated = InstalledRobotPack(
@@ -266,8 +288,8 @@ class RobotPackStore:
         if not self.index_path.exists():
             return {}
         try:
-            raw = json.loads(self.index_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError) as exc:
+            raw = read_json_mapping(self.index_path.parent, self.index_path.name)
+        except (OSError, ValueError) as exc:
             raise RobotPackStoreError(
                 f"Robot Pack lock is unreadable: {self.index_path}: {exc}"
             ) from exc

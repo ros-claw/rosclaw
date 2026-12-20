@@ -2,8 +2,12 @@ from __future__ import annotations
 
 import hashlib
 import json
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+
+import pytest
+import yaml
 
 from rosclaw.mcp.onboarding.installed import InstalledRecord, InstalledRegistry
 from rosclaw.robot_pack.discovery import (
@@ -154,6 +158,145 @@ def test_contract_verification_persists_h1_evidence(installed_pack) -> None:
     assert store.list_installed()[0].latest_verification_id == report.evidence_id
 
 
+@pytest.mark.parametrize(
+    "key,value",
+    [
+        ("trusted", False),
+        ("support_tier", "H3_HARDWARE_READ_VERIFIED"),
+        ("signature_status", "invalid"),
+        ("manifest_digest", "sha256:" + "0" * 64),
+    ],
+)
+def test_persisted_record_checks_are_common_to_install_verify_and_use(installed_pack, key, value):
+    from rosclaw.robot_pack.store import RobotPackStoreError
+
+    home, store, manifest = installed_pack
+    payload = json.loads(store.index_path.read_bytes())
+    payload["packs"][manifest.canonical_ref][key] = value
+    store.index_path.write_text(json.dumps(payload))
+    before = store.index_path.read_bytes()
+    report = verify_installed_robot_pack(manifest.canonical_ref, home=home)
+    assert not report.passed
+    assert store.index_path.read_bytes() == before
+    with pytest.raises(RobotPackStoreError):
+        store.resolve_installed(manifest.canonical_ref)
+    with pytest.raises(RobotPackStoreError):
+        store.install("realsense")
+    assert store.index_path.read_bytes() == before
+
+
+def test_local_report_cannot_promote_hardware_or_overwrite_changed_locked_pack(
+    installed_pack, monkeypatch
+):
+    from rosclaw.robot_pack import verification
+    from rosclaw.robot_pack.schema import SupportTier
+    from rosclaw.robot_pack.store import RobotPackStoreError
+
+    home, store, manifest = installed_pack
+    before = store.index_path.read_bytes()
+    with pytest.raises(RobotPackStoreError):
+        store.record_verification(
+            manifest.canonical_ref,
+            evidence_id="local",
+            support_tier=SupportTier.H3_HARDWARE_READ_VERIFIED,
+        )
+    assert before == store.index_path.read_bytes()
+
+    write = verification._write_report
+
+    def replace_pack(path, report):
+        write(path, report)
+        payload = json.loads(store.index_path.read_bytes())
+        payload["packs"][manifest.canonical_ref]["manifest_digest"] = "sha256:" + "0" * 64
+        store.index_path.write_text(json.dumps(payload))
+
+    monkeypatch.setattr(verification, "_write_report", replace_pack)
+    with pytest.raises(RobotPackStoreError):
+        verify_installed_robot_pack("realsense", home=home)
+    assert store.list_installed()[0].latest_verification_id is None
+
+
+def test_verify_reports_installed_build_not_host_environment(installed_pack, monkeypatch):
+    from rosclaw.version_diag import wheel_commit
+
+    home, _, manifest = installed_pack
+    monkeypatch.setenv("GITHUB_SHA", "f" * 40)
+    report = verify_installed_robot_pack(manifest.canonical_ref, home=home)
+    assert report.environment["commit_sha"] == wheel_commit()
+
+
+@pytest.mark.parametrize(
+    "field,wrong",
+    [
+        ("device_type", "other"),
+        ("body_profile", "realsense_d435i"),
+        ("pack_ref", "other"),
+        ("firmware", "unknown"),
+        ("usb_speed", "unknown"),
+        ("backend", "linux_sysfs"),
+        ("model", "D435i"),
+    ],
+)
+def test_live_identity_claims_cannot_replace_observed_fields(installed_pack, field, wrong):
+    home, _, _ = installed_pack
+    _install_fake_adapter(home)
+    instance, _ = configure_robot_instance(
+        "realsense",
+        home=home,
+        instance_id="sample",
+        serial="REAL123",
+        model="D405",
+        allow_offline=True,
+    )
+    report = _discovery("REAL123")
+    bad = replace(report, devices=(replace(report.devices[0], **{field: wrong}),))
+    outcome = verify_installed_robot_pack(
+        "sample",
+        stage="read-only",
+        home=home,
+        discovery_report=bad,
+        adapter_probe=_tools,
+        receipt_path=_receipt(home, instance),
+    )
+    assert not outcome.passed and outcome.observed_candidate_tier is None
+    assert any(
+        c.id == "read-only.live-device-identity" and c.status == "fail" for c in outcome.checks
+    )
+
+
+def test_read_only_alias_must_match_instance_pack(installed_pack):
+    from rosclaw.robot_pack.instance import RobotInstanceError
+
+    home, store, _ = installed_pack
+    _install_fake_adapter(home)
+    instance, _ = configure_robot_instance(
+        "realsense",
+        home=home,
+        instance_id="cam",
+        serial="REAL123",
+        model="D405",
+        allow_offline=True,
+    )
+    store.install("limo")
+    receipt = _receipt(home, instance)
+    options = {
+        "stage": "read-only",
+        "home": home,
+        "discovery_report": _discovery("REAL123"),
+        "receipt_path": receipt,
+    }
+    calls = []
+    with pytest.raises(RobotInstanceError):
+        verify_installed_robot_pack(
+            "limo",
+            instance_id="cam",
+            adapter_probe=lambda *args: calls.append(args) or _tools(*args),
+            **options,
+        )
+    assert not calls
+    assert verify_installed_robot_pack("realsense", adapter_probe=_tools, **options).passed
+
+
 def test_limo_guarded_contract_verification_is_not_treated_as_perception_only(
     tmp_path: Path,
 ) -> None:
@@ -203,6 +346,73 @@ def test_full_local_read_only_run_is_candidate_not_canonical_h3(installed_pack) 
     assert not report.canonical_promotion
     assert any("independent physical observer" in item for item in report.promotion_blockers)
     assert store.list_installed()[0].support_tier == "H1_CONTRACT_VERIFIED"
+
+
+@pytest.mark.parametrize(
+    "drift",
+    [
+        "serial",
+        "gateway",
+        "perception",
+        "instance_safety",
+        "adapter",
+        "capability",
+        "hash",
+        "policy_payload",
+        "device_model",
+        "fault",
+        "profile",
+    ],
+)
+def test_binding_drift_skips_adapter_and_never_qualifies(installed_pack, drift):
+    from rosclaw.body.notes import MaintenanceLog
+
+    home, store, _ = installed_pack
+    _install_fake_adapter(home)
+    instance, path = configure_robot_instance(
+        "realsense",
+        home=home,
+        instance_id="lab",
+        serial="REAL123",
+        model="D405",
+        allow_offline=True,
+    )
+    body = home / "bodies/lab/body.yaml"
+    fields = {
+        "serial": (body, "body_instance", "serial_number", "OTHER"),
+        "gateway": (body, "agent_policy", "robot_pack_gateway", "other"),
+        "perception": (body, "metadata", "perception_only", False),
+        "instance_safety": (path, "safety", "actuation", "allowed"),
+        "adapter": (path, "adapter", "component_id", "other"),
+        "device_model": (path, "device", "model", "D435i"),
+        "capability": (path, None, "capabilities", []),
+        "profile": (path, None, "body_profile", "realsense_d435i"),
+        "hash": (path, None, "body_snapshot_hash", "1" * 64),
+    }
+    if drift == "fault":
+        MaintenanceLog(body.parent / "maintenance.log").write_fault_event(
+            "lab", "depth_camera", "critical", "lost data", "fault-1"
+        )
+    elif drift == "policy_payload":
+        policy = Path(store.list_installed()[0].path) / "policies/perception-only.yaml"
+        policy.write_bytes(policy.read_bytes() + b"\n# drift")
+    else:
+        target, section, key, value = fields[drift]
+        raw = yaml.safe_load(target.read_bytes())
+        (raw[section] if section else raw)[key] = value
+        target.write_text(yaml.safe_dump(raw))
+    calls = []
+    report = verify_installed_robot_pack(
+        "lab",
+        home=home,
+        stage="read-only",
+        discovery_report=_discovery("REAL123"),
+        adapter_probe=lambda *args: calls.append(args) or _tools(*args),
+        receipt_path=_receipt(home, instance),
+    )
+    assert not report.passed and report.observed_candidate_tier is None
+    assert not calls
+    assert any(check.status == "fail" for check in report.checks)
 
 
 def test_read_only_verification_rejects_artifact_hash_mismatch(installed_pack) -> None:

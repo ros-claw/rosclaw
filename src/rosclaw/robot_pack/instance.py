@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import os
 import re
+import stat
 import subprocess
 import uuid
 from datetime import UTC, datetime
@@ -16,6 +18,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from rosclaw.adapter_registry import InstalledRegistry
 from rosclaw.body.registry import BodyRegistryError
 from rosclaw.body.resolver import BodyResolver
+from rosclaw.body.schema import EffectiveBody
 from rosclaw.body.service import BodyInstanceService
 from rosclaw.robot_pack.discovery import (
     DiscoveredDevice,
@@ -24,13 +27,19 @@ from rosclaw.robot_pack.discovery import (
     match_device_variant,
 )
 from rosclaw.robot_pack.schema import RobotPackManifest
-from rosclaw.robot_pack.store import RobotPackStore
+from rosclaw.robot_pack.store import RobotPackStore, RobotPackStoreError
+from rosclaw.utils.files import open_directory
+from rosclaw.utils.yaml import load_unique_yaml
 
 _INSTANCE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,63}$")
 
 
 class RobotInstanceError(RuntimeError):
     """Raised when a Pack cannot be bound without ambiguity or unsafe assumptions."""
+
+
+class RobotInstanceNotFoundError(RobotInstanceError):
+    """The Pack may be installed without any configured device."""
 
 
 class _InstanceModel(BaseModel):
@@ -77,10 +86,24 @@ class RobotInstanceConfig(_InstanceModel):
 
     @classmethod
     def from_path(cls, path: str | Path) -> RobotInstanceConfig:
-        raw = yaml.safe_load(Path(path).read_text(encoding="utf-8"))
-        if not isinstance(raw, dict):
-            raise RobotInstanceError(f"Robot instance config must be a mapping: {path}")
-        return cls.model_validate(raw)
+        path = Path(path).absolute()
+        try:
+            with open_directory(path.parent) as directory:
+                fd = os.open(
+                    path.name, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=directory
+                )
+                with os.fdopen(fd, "rb") as stream:
+                    meta = os.fstat(fd)
+                    if not stat.S_ISREG(meta.st_mode) or meta.st_nlink != 1:
+                        raise RobotInstanceError(
+                            "Robot instance config must be a regular unlinked file"
+                        )
+                    config = cls.model_validate(load_unique_yaml(stream.read()), strict=True)
+        except (OSError, ValueError, TypeError, RecursionError, yaml.YAMLError) as exc:
+            raise RobotInstanceError(f"Cannot read Robot instance config: {path}") from exc
+        if config.instance_id != path.stem:
+            raise RobotInstanceError("Robot instance id does not match its configured file name")
+        return config
 
 
 def configure_robot_instance(
@@ -117,7 +140,20 @@ def configure_robot_instance(
         raise RobotInstanceError(
             f"Device {selected.model!r} ({selected.product_id}) is not supported by {record.ref}"
         )
-    _require_exact_device_identity(selected, manifest, variant.product_ids)
+    if (
+        selected.vendor_id not in manifest.device.vendor_ids
+        or selected.product_id not in variant.product_ids
+        or selected.device_type != manifest.device.type
+        or not selected.model.strip()
+        or selected.body_profile not in (None, variant.body_profile)
+        or selected.pack_ref not in (None, manifest.canonical_ref)
+        or not _valid_device_uri(manifest, selected.serial, selected.stable_uri)
+        or (stable_uri is not None and stable_uri != selected.stable_uri)
+        or (manifest.discovery.backend == "manual" and not offline)
+    ):
+        raise RobotInstanceError(
+            "Device binding requires exact vendor, product, model, serial, and stable URI identity"
+        )
 
     resolved_id = instance_id or _default_instance_id(variant.body_profile, selected.serial)
     if _INSTANCE_ID_RE.fullmatch(resolved_id) is None:
@@ -125,18 +161,19 @@ def configure_robot_instance(
             "instance id must use 2-64 lowercase letters, digits, underscores, or dashes"
         )
     instance_path = store.home / "robots" / "instances" / f"{resolved_id}.yaml"
+    if (
+        instance_path.is_symlink()
+        or instance_path.parent.is_symlink()
+        or instance_path.parent.parent.is_symlink()
+    ):
+        raise RobotInstanceError("Robot instance config cannot be a symbolic link")
     if instance_path.exists() and not force:
-        if instance_path.is_symlink():
-            raise RobotInstanceError(
-                f"Robot instance config cannot be a symbolic link: {instance_path}"
-            )
         existing = RobotInstanceConfig.from_path(instance_path)
         if _existing_instance_matches(
             existing,
             record_ref=record.ref,
             manifest_digest=record.manifest_digest,
             selected=selected,
-            body_profile=variant.body_profile,
             manifest=manifest,
             home=store.home,
         ):
@@ -216,12 +253,7 @@ def configure_robot_instance(
         body_snapshot_hash=effective.effective_body_hash,
         capabilities=enabled_capabilities,
         adapter=adapter,
-        safety={
-            "perception_only": manifest.safety.perception_only,
-            "actuation": manifest.safety.actuation,
-            "direct_driver_access": manifest.safety.direct_driver_access,
-            "agent_southbound_access": manifest.safety.agent_southbound_access,
-        },
+        safety=_safety_binding(manifest),
     )
     _write_instance_atomic(instance_path, config)
     return config, instance_path
@@ -234,21 +266,21 @@ def load_robot_instance(
 ) -> tuple[RobotInstanceConfig, Path]:
     store = RobotPackStore(home)
     direct = store.home / "robots" / "instances" / f"{identifier}.yaml"
-    if _INSTANCE_ID_RE.fullmatch(identifier) and direct.is_file() and not direct.is_symlink():
+    if _INSTANCE_ID_RE.fullmatch(identifier) and (direct.exists() or direct.is_symlink()):
         return RobotInstanceConfig.from_path(direct), direct
 
     matches: list[tuple[RobotInstanceConfig, Path]] = []
     instances_root = store.home / "robots" / "instances"
+    if instances_root.is_symlink() or instances_root.parent.is_symlink():
+        raise RobotInstanceError("Linked Robot instance directory")
     if instances_root.is_dir():
+        try:
+            ref = store.resolve_installed(identifier)[0].ref
+        except RobotPackStoreError as exc:
+            raise RobotInstanceNotFoundError(f"Robot instance is not configured: {identifier}") from exc
         for path in sorted(instances_root.glob("*.yaml")):
-            if path.is_symlink():
-                continue
-            try:
-                config = RobotInstanceConfig.from_path(path)
-            except Exception:
-                continue
-            pack_name = config.pack.ref.split("/")[-1].split("@", 1)[0]
-            if identifier in {config.pack.ref, pack_name}:
+            config = RobotInstanceConfig.from_path(path)
+            if config.pack.ref == ref:
                 matches.append((config, path))
     if len(matches) == 1:
         return matches[0]
@@ -256,7 +288,7 @@ def load_robot_instance(
         raise RobotInstanceError(
             f"Multiple configured instances match {identifier!r}; specify an instance id"
         )
-    raise RobotInstanceError(f"Robot instance is not configured: {identifier}")
+    raise RobotInstanceNotFoundError(f"Robot instance is not configured: {identifier}")
 
 
 def _select_device(
@@ -273,8 +305,13 @@ def _select_device(
     if serial:
         candidates = [device for device in candidates if device.serial == serial]
     if model:
+        requested = match_device_variant(manifest, model=model)
         candidates = [
-            device for device in candidates if model.casefold() in device.model.casefold()
+            device
+            for device in candidates
+            if requested is not None
+            and match_device_variant(manifest, product_id=device.product_id, model=device.model)
+            == requested
         ]
     if len(candidates) == 1:
         return candidates[0], False
@@ -462,26 +499,117 @@ def _allowed_generated_adapter_path(value: str) -> bool:
     )
 
 
-def _require_exact_device_identity(
-    selected: DiscoveredDevice,
-    manifest: RobotPackManifest,
-    product_ids: list[str],
-) -> None:
-    exact = bool(
-        selected.vendor_id in manifest.device.vendor_ids
-        and selected.product_id in product_ids
-        and selected.model.strip()
-        and selected.serial.strip()
-        and selected.stable_uri.strip()
-    )
-    parsed = urlparse(selected.stable_uri)
-    stable_uri_matches = manifest.discovery.backend != "realsense" or (
-        parsed.scheme == "realsense" and parsed.netloc == selected.serial
-    )
-    if not exact or not stable_uri_matches:
-        raise RobotInstanceError(
-            "Device binding requires exact vendor, product, model, serial, and stable URI identity"
+def _valid_device_uri(manifest: RobotPackManifest, serial: str, uri: str) -> bool:
+    if (
+        not serial
+        or serial.strip() != serial
+        or any(c.isspace() or not c.isprintable() for c in uri)
+    ):
+        return False
+    if manifest.discovery.backend == "realsense":
+        return (
+            uri == f"realsense://{serial}" and re.fullmatch(r"[A-Za-z0-9._-]+", serial) is not None
         )
+    try:
+        parsed = urlparse(uri)
+        return bool(
+            manifest.discovery.backend == "manual"
+            and parsed.scheme == "ros1"
+            and parsed.hostname
+            and parsed.username is None
+            and parsed.port != 0
+            and not parsed.query
+            and not parsed.fragment
+            and not parsed.params
+        )
+    except ValueError:
+        return False
+
+
+def _safety_binding(manifest: RobotPackManifest) -> dict[str, Any]:
+    return {
+        "perception_only": manifest.safety.perception_only,
+        "actuation": manifest.safety.actuation,
+        "direct_driver_access": manifest.safety.direct_driver_access,
+        "agent_southbound_access": manifest.safety.agent_southbound_access,
+    }
+
+
+def require_bound_body(
+    home: Path,
+    instance: RobotInstanceConfig,
+    manifest: RobotPackManifest,
+    manifest_digest: str,
+) -> tuple[BodyResolver, EffectiveBody]:
+    """Use one device and Body contract for configure, verification and execution."""
+    if (
+        instance.pack.ref != manifest.canonical_ref
+        or instance.pack.manifest_digest != manifest_digest
+    ):
+        raise RobotInstanceError(
+            "Robot instance Pack digest or reference does not match installed content"
+        )
+    device = instance.device
+    variant = match_device_variant(manifest, product_id=device.product_id, model=device.model)
+    if (
+        variant is None
+        or variant.body_profile != instance.body_profile
+        or device.type != manifest.device.type
+        or device.vendor_id not in manifest.device.vendor_ids
+        or not device.model.strip()
+        or not _valid_device_uri(manifest, device.serial, device.stable_uri)
+        or (
+            manifest.discovery.backend == "manual"
+            and (
+                not device.offline_configured
+                or device.discovery_backend != "offline_operator_input"
+            )
+        )
+    ):
+        raise RobotInstanceError(
+            "Robot instance device contract does not match the signed Robot Pack"
+        )
+    capabilities = sorted(cap.id for cap in manifest.capabilities)
+    if sorted(instance.capabilities) != capabilities:
+        raise RobotInstanceError(
+            "Robot instance capability contract does not match the signed Robot Pack"
+        )
+    if (
+        instance.safety != _safety_binding(manifest)
+        or instance.safety["perception_only"] is not manifest.safety.perception_only
+    ):
+        raise RobotInstanceError(
+            "Robot instance safety contract does not match the signed Robot Pack"
+        )
+    if instance.adapter.component_id != manifest.adapter.component_id:
+        raise RobotInstanceError(
+            "Robot instance adapter contract does not match the signed Robot Pack"
+        )
+    try:
+        resolver = BodyResolver(workspace=home, body_id=instance.instance_id)
+        body, effective = resolver.resolve_definition()
+        matches = (
+            effective.effective_body_hash == instance.body_snapshot_hash
+            and effective.body_instance_id == instance.instance_id
+            and body.model_ref.get("profile_id") == instance.body_profile
+            and body.body_instance.get("serial_number") == device.serial
+            and body.metadata.get("robot_pack_ref") == instance.pack.ref
+            and body.metadata.get("robot_pack_manifest_digest") == manifest_digest
+            and body.metadata.get("device_stable_uri") == device.stable_uri
+            and body.metadata.get("perception_only") is manifest.safety.perception_only
+            and body.metadata.get("no_actuation") is (manifest.safety.actuation == "forbidden")
+            and sorted(body.capabilities.get("enabled", [])) == capabilities
+            and set(capabilities) <= set(effective.capabilities["enabled"])
+            and body.agent_policy.get("direct_real_robot_execution_allowed") is False
+            and body.agent_policy.get("robot_pack_gateway") == "rosclawd"
+        )
+    except Exception as exc:
+        raise RobotInstanceError("Configured Robot Pack Body cannot be loaded") from exc
+    if not matches:
+        raise RobotInstanceError(
+            "Configured Robot Pack Body snapshot or device binding no longer matches the instance"
+        )
+    return resolver, effective
 
 
 def _existing_instance_matches(
@@ -490,49 +618,20 @@ def _existing_instance_matches(
     record_ref: str,
     manifest_digest: str,
     selected: DiscoveredDevice,
-    body_profile: str,
     manifest: RobotPackManifest,
     home: Path,
 ) -> bool:
-    expected_safety = {
-        "perception_only": manifest.safety.perception_only,
-        "actuation": manifest.safety.actuation,
-        "direct_driver_access": manifest.safety.direct_driver_access,
-        "agent_southbound_access": manifest.safety.agent_southbound_access,
-    }
-    expected_capabilities = sorted(capability.id for capability in manifest.capabilities)
-    binding_matches = bool(
+    try:
+        require_bound_body(home, existing, manifest, manifest_digest)
+    except RobotInstanceError:
+        return False
+    return bool(
         existing.pack.ref == record_ref
-        and existing.pack.manifest_digest == manifest_digest
-        and existing.pack.signature_status == "valid"
         and existing.device.type == selected.device_type
         and existing.device.vendor_id == selected.vendor_id
         and existing.device.product_id == selected.product_id
         and existing.device.serial == selected.serial
-        and existing.device.model.casefold() == selected.model.casefold()
         and existing.device.stable_uri == selected.stable_uri
-        and existing.body_profile == body_profile
-        and sorted(existing.capabilities) == expected_capabilities
-        and existing.safety == expected_safety
-        and existing.adapter.component_id == manifest.adapter.component_id
-    )
-    if not binding_matches:
-        return False
-    try:
-        resolver = BodyResolver(workspace=home, body_id=existing.instance_id)
-        body = resolver.get_current_body_yaml()
-        effective = resolver.get_effective_body()
-    except Exception:
-        return False
-    return bool(
-        effective.effective_body_hash == existing.body_snapshot_hash
-        and body.body_instance.get("serial_number") == existing.device.serial
-        and body.metadata.get("robot_pack_ref") == record_ref
-        and body.metadata.get("robot_pack_manifest_digest") == manifest_digest
-        and body.metadata.get("device_stable_uri") == existing.device.stable_uri
-        and sorted(body.capabilities.get("enabled", [])) == expected_capabilities
-        and body.agent_policy.get("direct_real_robot_execution_allowed") is False
-        and body.agent_policy.get("robot_pack_gateway") == "rosclawd"
     )
 
 
@@ -561,8 +660,10 @@ def _write_instance_atomic(path: Path, config: RobotInstanceConfig) -> None:
 __all__ = [
     "RobotInstanceConfig",
     "RobotInstanceError",
+    "RobotInstanceNotFoundError",
     "configure_robot_instance",
     "load_robot_instance",
+    "require_bound_body",
     "resolve_adapter_binding",
     "resolve_adapter_source",
 ]

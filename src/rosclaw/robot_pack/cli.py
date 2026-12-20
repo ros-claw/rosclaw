@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import sys
 from pathlib import Path
@@ -12,8 +13,10 @@ from rosclaw.robot_pack.catalog import RobotPackCatalog, RobotPackNotFoundError
 from rosclaw.robot_pack.discovery import discover_realsense_devices
 from rosclaw.robot_pack.instance import (
     RobotInstanceError,
+    RobotInstanceNotFoundError,
     configure_robot_instance,
     load_robot_instance,
+    require_bound_body,
     resolve_adapter_binding,
 )
 from rosclaw.robot_pack.store import RobotPackStore, RobotPackStoreError
@@ -339,13 +342,15 @@ def cmd_robot_status(args: argparse.Namespace) -> int:
     instance = None
     instance_path = None
     try:
-        instance, instance_path = load_robot_instance(args.target, home=args.home)
-        record, manifest = store.resolve_installed(instance.pack.ref)
-    except RobotInstanceError:
-        try:
-            record, manifest = store.resolve_installed(args.target)
-        except RobotPackStoreError as exc:
-            return _print_error(args, "ROBOT_INTEGRATION_NOT_FOUND", str(exc))
+        with contextlib.suppress(RobotInstanceNotFoundError):
+            instance, instance_path = load_robot_instance(args.target, home=args.home)
+        record, manifest = store.resolve_installed(instance.pack.ref if instance else args.target)
+        if instance is not None:
+            require_bound_body(store.home, instance, manifest, record.manifest_digest)
+    except RobotInstanceError as exc:
+        return _print_error(args, "ROBOT_PACK_BINDING_INVALID", str(exc))
+    except RobotPackStoreError as exc:
+        return _print_error(args, "ROBOT_INTEGRATION_NOT_FOUND", str(exc))
     adapter = resolve_adapter_binding(manifest, store.home)
     payload = {
         "ok": True,

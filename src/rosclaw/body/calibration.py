@@ -8,6 +8,7 @@ import yaml
 
 from rosclaw.body.registry import BodyRegistryError
 from rosclaw.body.schema import BodyYaml, CalibrationYaml, EurdfProfile
+from rosclaw.utils.yaml import load_unique_yaml
 
 
 def decode_calibration(
@@ -15,7 +16,7 @@ def decode_calibration(
 ) -> tuple[CalibrationYaml, bytes]:
     """Bind a new import to the selected model. Never rebind an existing calibration."""
     try:
-        data = yaml.safe_load(raw)
+        data = load_unique_yaml(raw)
     except (ValueError, yaml.YAMLError) as exc:
         raise BodyRegistryError("Invalid calibration YAML") from exc
     if not isinstance(data, dict):

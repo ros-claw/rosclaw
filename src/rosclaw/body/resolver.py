@@ -32,6 +32,7 @@ from rosclaw.body.schema import (
 )
 from rosclaw.firstboot.workspace import get_rosclaw_home
 from rosclaw.utils.files import atomic_write_bytes
+from rosclaw.utils.yaml import load_unique_yaml
 
 
 class BodyResolver:
@@ -75,7 +76,7 @@ class BodyResolver:
                 if has_legacy and not has_registry:
                     body_yaml_path = self.workspace / "body" / "body.yaml"
                     try:
-                        body_data = yaml.safe_load(body_yaml_path.read_text(encoding="utf-8"))
+                        body_data = load_unique_yaml(body_yaml_path.read_text(encoding="utf-8"))
                         legacy_id = (
                             (body_data.get("body_instance", {}).get("id") or "").strip().lower()
                         )
@@ -197,7 +198,7 @@ class BodyResolver:
         if not self.body_yaml_path.exists():
             raise BodyNotLinkedError("No body linked. Run: rosclaw body link-eurdf <profile_id>")
         try:
-            data = yaml.safe_load(self.body_yaml_path.read_bytes())
+            data = load_unique_yaml(self.body_yaml_path.read_bytes())
             if not isinstance(data, dict) or not isinstance(data.get("body_instance"), dict):
                 raise BodyRegistryError("Missing Body identity in body.yaml")
             return BodyYaml.from_dict(data)
@@ -216,7 +217,7 @@ class BodyResolver:
             raise BodyRegistryError("Missing or linked e-URDF snapshot or lock in refs/")
         try:
             ref = body.model_ref
-            lock = yaml.safe_load(lock_path.read_bytes())
+            lock = load_unique_yaml(lock_path.read_bytes())
             raw = model.read_bytes()
             checksum = compute_checksum(raw)
             if (
@@ -224,7 +225,7 @@ class BodyResolver:
                 or ref.get("profile_checksum", ref.get("checksum")) != checksum
             ):
                 raise BodyRegistryError("e-URDF checksum mismatch between snapshot, lock and Body")
-            profile = EurdfProfile.from_dict(yaml.safe_load(raw))
+            profile = EurdfProfile.from_dict(load_unique_yaml(raw))
             profile_id = ref.get("profile_id", body.body_instance["robot_model"])
             version = profile.profile_version
             uri = eurdf_uri(profile_id, version)
@@ -295,7 +296,7 @@ class BodyResolver:
         if "profile_checksum" not in body.model_ref:
             # The closed simulation fixture has an empty calibration contract.
             empty = CalibrationYaml()
-            if yaml.safe_load(raw) != empty.to_dict():
+            if load_unique_yaml(raw) != empty.to_dict():
                 raise BodyRegistryError("Unexpected simulation calibration")
             return empty, None
         calibration, _ = decode_calibration(raw, body, profile)
@@ -383,6 +384,11 @@ class BodyResolver:
                 raise BodyRegistryError("Stale compiled Body snapshot. Run rosclaw body render.")
             return cached
         return self._compile_effective_body()
+
+    def resolve_definition(self) -> tuple[BodyYaml, EffectiveBody]:
+        """Bind metadata and compiled state to one read of the instance definition."""
+        body = self.get_current_body_yaml()
+        return body, self._compile_effective_body(body)
 
     def _compile_effective_body(
         self,

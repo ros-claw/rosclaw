@@ -358,12 +358,22 @@ def _match_variant(
 ) -> DeviceVariant | None:
     normalized_pid = product_id.lower().removeprefix("0x")
     normalized_model = model.casefold()
-    for variant in manifest.device.variants:
-        if normalized_pid and normalized_pid in variant.product_ids:
-            return variant
-        if any(pattern.casefold() in normalized_model for pattern in variant.model_patterns):
-            return variant
-    return None
+    if not (normalized_pid or normalized_model):
+        return None
+    matches = [
+        variant
+        for variant in manifest.device.variants
+        if (not normalized_pid or normalized_pid in variant.product_ids)
+        and (
+            not normalized_model
+            or normalized_model
+            in {
+                variant.model.casefold(),
+                *(pattern.casefold() for pattern in variant.model_patterns),
+            }
+        )
+    ]
+    return matches[0] if len(matches) == 1 else None
 
 
 def match_device_variant(

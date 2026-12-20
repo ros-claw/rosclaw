@@ -78,6 +78,46 @@ def test_offline_config_creates_bound_body_but_not_hardware_evidence(installed_p
     assert body.agent_policy["direct_real_robot_execution_allowed"] is False
 
 
+def test_read_only_capture_requires_available_rgb_and_depth(installed_pack):
+    home, _, _ = installed_pack
+    instance, _ = configure_robot_instance(
+        "realsense", home=home, serial="CAM123", model="D405", allow_offline=True
+    )
+    resolver = BodyResolver(home, instance.instance_id)
+    assert "camera.capture_rgbd" in resolver.get_effective_body().capabilities["enabled"]
+    resolver.update_body_yaml({"installed_components.sensors.depth_camera.status": "unavailable"})
+    assert "camera.capture_rgbd" in resolver.get_effective_body().capabilities["blocked"]
+
+
+@pytest.mark.parametrize("mutation", ["filename", "duplicate", "hardlink", "body_duplicate"])
+def test_instance_rejects_ambiguous_local_bindings(installed_pack, mutation):
+    home, _, _ = installed_pack
+    instance, path = configure_robot_instance(
+        "realsense", home=home, instance_id="lab", serial="CAM123", model="D405", allow_offline=True
+    )
+    if mutation == "filename":
+        path.write_bytes(path.read_bytes().replace(b"instance_id: lab", b"instance_id: other"))
+    elif mutation == "duplicate":
+        path.write_bytes(b"body_profile: other\n" + path.read_bytes())
+    elif mutation == "hardlink":
+        (home / "outside").hardlink_to(path)
+    else:
+        body = home / "bodies/lab/body.yaml"
+        body.write_bytes(b"known_faults: {faults: [{id: x, severity: high}]}\n" + body.read_bytes())
+    with pytest.raises(RobotInstanceError):
+        configure_robot_instance(
+            "realsense",
+            home=home,
+            instance_id="lab",
+            serial="CAM123",
+            model="D405",
+            allow_offline=True,
+        )
+    if mutation != "body_duplicate":
+        with pytest.raises(RobotInstanceError):
+            load_robot_instance(instance.instance_id, home=home)
+
+
 def test_offline_config_requires_explicit_model_and_serial(installed_pack) -> None:
     home, _store, _manifest = installed_pack
 
@@ -88,6 +128,33 @@ def test_offline_config_requires_explicit_model_and_serial(installed_pack) -> No
             model="D405",
             allow_offline=True,
         )
+
+
+@pytest.mark.parametrize(
+    "model,serial,uri",
+    [
+        ("D4050", "ID", None),
+        ("D405", "ID", "realsense://ID/other"),
+        ("D405", "ID@OTHER", None),
+        ("D405", " ID ", None),
+    ],
+)
+def test_offline_config_needs_an_unambiguous_device_before_writing(
+    installed_pack, model, serial, uri
+):
+    home, _, _ = installed_pack
+    with pytest.raises(RobotInstanceError):
+        configure_robot_instance(
+            "realsense",
+            home=home,
+            instance_id="wrong",
+            model=model,
+            serial=serial,
+            stable_uri=uri,
+            allow_offline=True,
+        )
+    assert not (home / "bodies/wrong").exists()
+    assert not (home / "robots/instances/wrong.yaml").exists()
 
 
 def test_idempotent_configure_rejects_tampered_existing_contract(installed_pack) -> None:

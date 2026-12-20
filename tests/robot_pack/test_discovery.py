@@ -123,6 +123,17 @@ def test_sdk_discovery_returns_complete_identity_and_streams(
     assert {profile.stream for profile in device.stream_profiles} == {"color", "depth"}
 
 
+def test_discovery_requires_consistent_model_and_product(builtin_pack_root: Path, tmp_path: Path):
+    manifest = RobotPackManifest.from_path(builtin_pack_root / "robot-pack.yaml")
+    for name, pid in [("D435i", "0b5b"), ("D405", "ffff"), ("D4050", "0b5b")]:
+        wrong = _sdk_device()
+        wrong.values.update(name=name, pid=pid)
+        report = discover_realsense_devices(
+            manifest, backend="sdk", sdk=_Sdk([wrong]), by_id_root=tmp_path
+        )
+        assert not report.devices
+
+
 def test_sdk_discovery_ignores_unlisted_product(builtin_pack_root: Path, tmp_path: Path) -> None:
     manifest = RobotPackManifest.from_path(builtin_pack_root / "robot-pack.yaml")
     unknown = _sdk_device()
