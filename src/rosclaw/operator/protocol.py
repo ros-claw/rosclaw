@@ -84,6 +84,8 @@ class OperatorProposal:
     decision_receipt: dict[str, Any] | None = None
     # Ephemeral cleanup authority. Excluded from public views, proofs and recovery.
     owned_session_creation_id: str | None = field(default=None, repr=False)
+    # A recovered proposal is historical and can never dispatch again.
+    bound_review: bool = False
 
     @property
     def terminal(self) -> bool:
@@ -102,6 +104,7 @@ class OperatorProposal:
     def _to_dict(self, *, include_operator_challenge: bool) -> dict[str, Any]:
         result = {
             "schema_version": OPERATOR_PROPOSAL_SCHEMA_VERSION,
+            **({"bound_review": True} if self.bound_review else {}),
             "request_id": self.request_id,
             "action_id": self.action.action_id,
             "action_intent_hash": self.action_intent_hash,

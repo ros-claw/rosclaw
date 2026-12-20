@@ -40,6 +40,7 @@ _ALLOWED_METHODS = frozenset(
         "permit.issue",
         "operator.proposal.create",
         "operator.proposal.create_owned",
+        "operator.proposal.create_bound",
         "operator.proposal.reconcile",
         "operator.proposal.status",
         "operator.proposal.cancel",
@@ -417,6 +418,7 @@ class RosclawDaemon:
         if method in {
             "operator.proposal.create",
             "operator.proposal.create_owned",
+            "operator.proposal.create_bound",
             "operator.proposal.reconcile",
         }:
             display = params.get("display")
@@ -436,6 +438,11 @@ class RosclawDaemon:
                         peer=peer,
                         client_reference=reference,
                         session_creation_id=_required_id(params, "session_creation_id"),
+                        expected_daemon_instance_id=(
+                            _required_id(params, "expected_daemon_instance_id")
+                            if "expected_daemon_instance_id" in params
+                            else None
+                        ),
                     ),
                     False,
                 )
@@ -448,8 +455,12 @@ class RosclawDaemon:
                     client_reference=reference,
                     session_creation_id=(
                         _required_id(params, "session_creation_id")
-                        if method == "operator.proposal.create_owned"
-                        or "session_creation_id" in params
+                        if method != "operator.proposal.create" or "session_creation_id" in params
+                        else None
+                    ),
+                    expected_daemon_instance_id=(
+                        _required_id(params, "expected_daemon_instance_id")
+                        if method == "operator.proposal.create_bound"
                         else None
                     ),
                 ),

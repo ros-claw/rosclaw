@@ -721,6 +721,7 @@ class DaemonClient:
         ttl_sec: float = 60.0,
         client_reference: dict[str, str] | None = None,
         session_creation_id: str | None = None,
+        expected_daemon_instance_id: str | None = None,
     ) -> dict[str, Any]:
         """Create an exact pending proposal; this never accepts or dispatches it."""
 
@@ -751,6 +752,15 @@ class DaemonClient:
         }
         if client_reference is not None:
             params["client_reference"] = dict(client_reference)
+        if expected_daemon_instance_id is not None:
+            if not all(
+                isinstance(value, str) and value.strip()
+                for value in (session_creation_id, expected_daemon_instance_id)
+            ):
+                raise DaemonRequestError(
+                    "INVALID_ARGUMENT", "Bound reviews require a generation and creation ID"
+                )
+            params["expected_daemon_instance_id"] = expected_daemon_instance_id
         if session_creation_id is None:
             return self.call("operator.proposal.create", params)
         params["session_creation_id"] = session_creation_id
@@ -771,6 +781,13 @@ class DaemonClient:
                 pending = state in {"CREATED", "PRESENTED"}
                 if (
                     result["decision"] != ("APPROVAL_PENDING" if pending else state)
+                    or (
+                        expected_daemon_instance_id is not None
+                        and (
+                            result["proposal"]["daemon_instance_id"] != expected_daemon_instance_id
+                            or result["proposal"].get("bound_review") is not True
+                        )
+                    )
                     or result["command_dispatched"] is not (state in {"SUBMITTED", "TERMINAL"})
                     or result["permit_exposed"] is not False
                     or (pending and result["proposal"]["decision_receipt"] is not None)
@@ -788,7 +805,11 @@ class DaemonClient:
             return result
 
         try:
-            return checked("operator.proposal.create_owned")
+            return checked(
+                "operator.proposal.create_bound"
+                if expected_daemon_instance_id is not None
+                else "operator.proposal.create_owned"
+            )
         except DaemonClientError as exc:
             if not submission_outcome_unknown(exc):
                 raise

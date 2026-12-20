@@ -51,6 +51,7 @@ def _created(event: LedgerEvent) -> OperatorProposal:
         challenge_nonce=raw["challenge_nonce"],
         daemon_instance_id=raw["daemon_instance_id"],
         client_reference=raw["client_reference"],
+        bound_review=raw.get("bound_review") is True,
         transitions=[{"state": State.CREATED.value, "at": raw["created_at"]}],
     )
     if (

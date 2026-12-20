@@ -121,6 +121,7 @@ class _ActionJob:
     # Only the daemon's admission path can require an operator permit for a
     # rehearsal. Never infer this from caller-controlled authorization fields.
     reviewed_shadow: bool = False
+    execution_expires_monotonic: float = float("inf")
     state: str = "QUEUED"
     submitted_at: datetime = field(default_factory=utc_now)
     started_at: datetime | None = None
@@ -146,6 +147,13 @@ class _ActionJob:
     stop_receipt: dict[str, Any] | None = None
     stop_completed: threading.Event = field(default_factory=threading.Event)
     mirror_done: threading.Event = field(default_factory=threading.Event)
+
+    def deadline_passed(self, now: datetime, monotonic_now: float) -> bool:
+        return (
+            self.action.deadline_at is None
+            or now >= self.action.deadline_at
+            or monotonic_now >= self.execution_expires_monotonic
+        )
 
     def summary(self) -> dict[str, Any]:
         """Read-only action references, without credentials, arguments or session handles."""
@@ -635,6 +643,7 @@ class DaemonControlPlane:
         peer: PeerCredentials,
         client_reference: dict[str, str] | None = None,
         session_creation_id: str | None = None,
+        expected_daemon_instance_id: str | None = None,
     ) -> dict[str, Any]:
         """Create a daemon-owned pending proposal without accepting caller approval claims."""
 
@@ -646,11 +655,24 @@ class DaemonControlPlane:
                 "Operator proposals require the durable daemon ledger",
             )
         action = _validated_action(action)
+        bound = expected_daemon_instance_id is not None
+        if bound:
+            if expected_daemon_instance_id != self._instance_id:
+                raise ControlPlaneError(
+                    "PROPOSAL_DAEMON_GENERATION_MISMATCH", "Inventory belongs to another daemon"
+                )
+            if not session_creation_id:
+                raise ControlPlaneError("INVALID_ARGUMENT", "Missing Session creation ID")
         owns_session: bool | None = None
         attempt_id = session_creation_id if session_creation_id is not None else uuid.uuid4().hex
 
         def commit_new(proposal: OperatorProposal) -> None:
             nonlocal owns_session
+            if bound and proposal.action.execution_mode is ExecutionMode.REAL:
+                with self._lock:
+                    if self._supervision_state is not SupervisionState.ARMED:
+                        raise ControlPlaneError("RUNTIME_DISARMED", "Operator preflight required")
+            proposal.bound_review = bound
             self._check_pack_action(proposal.action)
             session_ttl_ms = min(
                 3_600_000,
@@ -665,6 +687,7 @@ class DaemonControlPlane:
                 ttl_ms=session_ttl_ms,
                 peer=peer,
                 creation_id=attempt_id,
+                exclusive=bound,
             )
             try:
                 ledger.append(
@@ -718,6 +741,10 @@ class DaemonControlPlane:
             raise ControlPlaneError(exc.code, exc.message) from exc
         with self._operator_decision_lock:
             self._require_proposal_reader(proposal, peer)
+            if bound and (
+                not proposal.bound_review or proposal.daemon_instance_id != self._instance_id
+            ):
+                raise ControlPlaneError("PROPOSAL_ACTION_ID_CONFLICT", "Different review contract")
             return self._proposal_admission(proposal, bool(owns_session))
 
     def _proposal_admission(self, proposal: OperatorProposal, owns_session: bool) -> dict[str, Any]:
@@ -737,6 +764,7 @@ class DaemonControlPlane:
         client_reference: dict[str, str] | None,
         ttl_sec: float,
         session_creation_id: str,
+        expected_daemon_instance_id: str | None = None,
         peer: PeerCredentials,
     ) -> dict[str, Any]:
         """Read a prior admission. Never create, adopt or extend a session."""
@@ -754,6 +782,13 @@ class DaemonControlPlane:
                 )
             if (
                 fact_json(checked.to_dict()) != fact_json(proposal.action.to_dict())
+                or (
+                    expected_daemon_instance_id is not None
+                    and (
+                        not proposal.bound_review
+                        or proposal.daemon_instance_id != expected_daemon_instance_id
+                    )
+                )
                 or fact_json(display) != fact_json(proposal.display)
                 or proposal.client_reference != (client_reference or {})
                 or checked.deadline_at is None
@@ -1159,6 +1194,8 @@ class DaemonControlPlane:
                 with self._lock:
                     armed = self._supervision_state is SupervisionState.ARMED
                 if not armed and proposal.action.execution_mode is ExecutionMode.REAL:
+                    if proposal.bound_review:
+                        raise ControlPlaneError("RUNTIME_DISARMED", "Operator preflight required")
                     # P0-4：内部 arm——外部 peer 不再冒充 daemon。
                     self._arm_after_operator_decision(
                         f"Operator accepted proposal {proposal.request_id}"
@@ -1334,7 +1371,7 @@ class DaemonControlPlane:
                     raise ControlPlaneError("ACTION_NOT_ACTIVE", "Action lease is no longer active")
                 now = utc_now()
                 monotonic_now = time.monotonic()
-                if job.action.deadline_at is not None and now >= job.action.deadline_at:
+                if job.deadline_passed(now, monotonic_now):
                     raise ControlPlaneError("ACTION_DEADLINE_EXPIRED", "Action deadline has passed")
                 if monotonic_now >= job.lease_expires_monotonic:
                     raise ControlPlaneError("ACTION_LEASE_EXPIRED", "Action lease has expired")
@@ -2091,13 +2128,26 @@ class DaemonControlPlane:
                     raise
                 self.sessions.adopt_action(action, peer)
                 self.sessions.require_action(action, peer)
+            admitted = time.monotonic()
             now = utc_now()
+            # The bound-review RPC caps execution by the signed verification
+            # budget starting at admission. Human review never extends it.
+            expires = float("inf")
+            if proposal is not None and proposal.bound_review:
+                expires = admitted + min(
+                    action.verification_policy.timeout_sec,
+                    (action.deadline_at - now).total_seconds(),
+                )
+                if expires <= admitted:
+                    raise ControlPlaneError("ACTION_DEADLINE_EXPIRED", "Review deadline passed")
             job = _ActionJob(
                 action=action,
                 peer=peer,
                 intent_hash=intent_hash,
                 envelope_digest=envelope_digest,
                 admission_id=admission_id,
+                submitted_at=now,
+                execution_expires_monotonic=expires,
                 reviewed_shadow=proposal is not None
                 and action.execution_mode is ExecutionMode.SHADOW,
                 last_lease_renewed_at=now,
@@ -2533,7 +2583,7 @@ class DaemonControlPlane:
             if self._stopping:
                 return self.cancel_action(job.action.action_id)["receipt"]
             now = utc_now()
-            if job.action.deadline_at is None or now >= job.action.deadline_at:
+            if job.deadline_passed(now, time.monotonic()):
                 job.terminal_override = (
                     ActionState.TIMED_OUT,
                     "ACTION_DEADLINE_EXPIRED",
@@ -2794,7 +2844,7 @@ class DaemonControlPlane:
                 "AGENT_SESSION_LOST",
                 "Owning Session ended during preflight; no executor was dispatched.",
             )
-        if job.action.deadline_at is not None and utc_now() >= job.action.deadline_at:
+        if job.deadline_passed(utc_now(), time.monotonic()):
             return (
                 ActionState.TIMED_OUT,
                 "ACTION_DEADLINE_EXPIRED",
@@ -2868,6 +2918,7 @@ class DaemonControlPlane:
         return min(
             now + 0.75,
             job.lease_expires_monotonic,
+            job.execution_expires_monotonic,
             session.expires_monotonic,
             now + (action.deadline_at - utc_now()).total_seconds(),
         )
@@ -2930,7 +2981,7 @@ class DaemonControlPlane:
         action = job.action
         if job.executor_dispatch_started and job.permit_revoked and job.permit_revoked.is_set():
             return ActionState.FAILED, "PERMIT_REVOKED", "Execution authority was revoked."
-        if action.deadline_at is not None and now >= action.deadline_at:
+        if job.deadline_passed(now, monotonic_now):
             return ActionState.TIMED_OUT, "ACTION_DEADLINE_EXPIRED", "Action deadline passed."
         if job.executor_dispatch_started and action.execution_mode is ExecutionMode.REAL:
             if self._stopping:
@@ -3003,7 +3054,7 @@ class DaemonControlPlane:
                     or job.permit_revoked.is_set()
                     or not self._session_live(job)
                     or checked_at >= job.lease_expires_monotonic
-                    or (action.deadline_at is not None and utc_now() >= action.deadline_at)
+                    or job.deadline_passed(utc_now(), checked_at)
                 ):
                     continue
                 report = getattr(

@@ -136,6 +136,20 @@ Only the exact same proof and principal on the original channel can
 reconcile a completed decision. The Agent's public tools do not return
 private keys, usable challenges or permit material.
 
+Foreground runs can request the stricter `operator.proposal.create_bound`
+contract by providing `expected_daemon_instance_id` and a fresh
+`session_creation_id`. This requires the generation that supplied the
+inventory, an exclusive Session and, for REAL work, prior arming. The
+client refuses older daemons that lack this operation. A legacy proposal
+cannot acquire this contract through reconciliation.
+
+For this contract the signed verification timeout also limits the entire
+execution, including queue time, from admission. The daemon enforces it
+using a monotonic clock alongside the signed absolute deadline. Review
+time counts toward the absolute deadline. Neither early approval nor
+renewal increases the execution budget. The original envelope remains
+available for receipt verification.
+
 If the creation response is lost or inconsistent, the client sends one
 `operator.proposal.reconcile` query. The daemon compares the authenticated
 requester, envelope, display, client reference and approval window. Only

@@ -92,6 +92,7 @@ class SessionManager:
         ttl_ms: int,
         peer: PeerCredentials,
         creation_id: str | None = None,
+        exclusive: bool = False,
     ) -> AgentSession:
         session_id = _identifier(session_id, "session_id")
         if creation_id is not None:
@@ -127,7 +128,7 @@ class SessionManager:
                     existing.capability_scope,
                     existing.ttl_ms,
                 )
-                if existing.state is SessionState.ACTIVE and actual == expected:
+                if not exclusive and existing.state is SessionState.ACTIVE and actual == expected:
                     self._require_active(existing)
                     return existing
                 raise SessionError(
