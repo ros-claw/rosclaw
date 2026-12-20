@@ -1,8 +1,7 @@
 """Explicit ROS2 telemetry for an operator-owned Sense process.
 
-This collector grants no action authority. Native agents consume the existing
-Sense projection, not this ROS transport. Topic selection must be configured by
-an operator; discovering a topic never enrolls it as body telemetry.
+This collector grants no action authority. External agents read the daemon
+projection. Only topics configured by the operator supply body telemetry.
 """
 
 from __future__ import annotations
@@ -31,7 +30,7 @@ class ROS2TelemetryBinding:
             or re.fullmatch(r"(?:/[A-Za-z_][A-Za-z0-9_]*)+", self.topic) is None
         ):
             raise ValueError("Explicit absolute telemetry topic required")
-        if not math.isfinite(self.max_age_s) or self.max_age_s <= 0:
+        if type(self.max_age_s) not in (int, float) or not 0 < self.max_age_s < math.inf:
             raise ValueError("Finite positive telemetry age required")
 
 
@@ -115,24 +114,28 @@ class ROS2Collector(BodyStateCollector):
         self.use_sim_time = use_sim_time
         self._lock = threading.RLock()
         self._records: dict[str, dict[str, Any]] = {}
-        self._last_stamps: dict[str, float] = {}
+        self._last_stamps: dict[str, int] = {}
+        self._snapshot: BodyState | None = None
+        self._snapshot_rows: dict[str, dict[str, Any]] = {}
         self._node: Any = None
         self._context: Any = None
         self._executor: Any = None
         self._thread: threading.Thread | None = None
         self._running = False
-        self._last_ros_now: float | None = None
+        self._last_ros_now: int | None = None
         self._epoch = 0
         self._error: str | None = None
 
-    def _ros_now(self) -> float:
+    def _ros_now_ns(self) -> int:
         if self._node is None:
-            return 0.0
-        return self._node.get_clock().now().nanoseconds / 1e9
+            return 0
+        return int(self._node.get_clock().now().nanoseconds)
 
-    def _check_clock(self, now: float) -> None:
-        if self._last_ros_now is not None and now < self._last_ros_now - 0.1:
+    def _check_clock(self, now: int) -> None:
+        if self._last_ros_now is not None and now < self._last_ros_now:
             self._records.clear()
+            self._snapshot = None
+            self._snapshot_rows.clear()
             self._last_stamps.clear()
             self._epoch += 1
         self._last_ros_now = now
@@ -141,32 +144,38 @@ class ROS2Collector(BodyStateCollector):
         with self._lock:
             if not self._running:
                 return
-            now = self._ros_now()
+            now = self._ros_now_ns()
             self._check_clock(now)
             sec, nanosec = message.header.stamp.sec, message.header.stamp.nanosec
             if (
                 type(sec) is not int
                 or type(nanosec) is not int
-                or sec < 0
+                or not 0 <= sec < 2**31
                 or not 0 <= nanosec < 1_000_000_000
             ):
                 return
-            stamp = sec + nanosec / 1e9
+            stamp = sec * 1_000_000_000 + nanosec
             limit = self.bindings[role].max_age_s
-            if not math.isfinite(stamp) or stamp <= 0 or not -0.1 <= now - stamp <= limit:
+            if stamp <= 0 or not -0.1 <= (now - stamp) / 1e9 <= limit:
                 return
             # A repeated old sample must not renew receive freshness.
-            if stamp <= self._last_stamps.get(role, -math.inf):
+            if stamp <= self._last_stamps.get(role, 0):
                 return
             try:
                 value = _battery(message) if role == "battery" else _imu(message)
             except (AttributeError, IndexError, TypeError, ValueError):
                 self._records.pop(role, None)
+                self._snapshot = None
                 self._error = "malformed " + role + " telemetry"
                 return
             self._last_stamps[role] = stamp
+            if not any(v is not None and v != "unknown" for v in vars(value).values()):
+                self._records.pop(role, None)
+                self._snapshot = None
+                return
             self._records[role] = {
                 "value": value,
+                "expired": False,
                 "stamp": stamp,
                 "wall": time.time(),
                 "mono": time.monotonic(),
@@ -233,11 +242,15 @@ class ROS2Collector(BodyStateCollector):
                     self._error = "ROS2 executor exited"
                 self._running = False
                 self._records.clear()
+                self._snapshot = None
+                self._snapshot_rows.clear()
 
     def stop(self) -> None:
         with self._lock:
             self._running = False
             self._records.clear()
+            self._snapshot = None
+            self._snapshot_rows.clear()
         if self._executor is not None:
             self._executor.shutdown(timeout_sec=2.0)
         if self._thread is not None:
@@ -252,10 +265,12 @@ class ROS2Collector(BodyStateCollector):
 
     def collect(self) -> BodyState:
         with self._lock:
-            now = self._ros_now()
+            now = self._ros_now_ns()
             self._check_clock(now)
-            wall = time.monotonic()
+            mono, wall = time.monotonic(), time.time()
             roles = {}
+            self._snapshot_rows.clear()
+            self._snapshot = None
             timestamp = max((r["wall"] for r in self._records.values()), default=0.0)
             state = BodyState(
                 robot_id=self.robot_id,
@@ -268,22 +283,18 @@ class ROS2Collector(BodyStateCollector):
             )
             for role, binding in self.bindings.items():
                 row = self._records.get(role)
-                header_age = now - row["stamp"] if row else None
-                receive_age = wall - row["mono"] if row else None
-                fresh = bool(
-                    self._running
-                    and row is not None
-                    and header_age is not None
-                    and receive_age is not None
-                    and -0.1 <= header_age <= binding.max_age_s
-                    and 0 <= receive_age <= binding.max_age_s
-                )
+                header_age = receive_age = None
+                fresh = False
+                if self._running and row is not None:
+                    header_age, receive_age, _ = self._ages(row, binding, now, mono, wall)
+                    fresh = not row["expired"]
                 roles[role] = {
                     "topic": binding.topic,
                     "message_type": "sensor_msgs/msg/"
                     + ("BatteryState" if role == "battery" else "Imu"),
                     "fresh": fresh,
-                    "original_header_stamp_s": row["stamp"] if row else None,
+                    "original_header_stamp_s": row["stamp"] / 1e9 if row else None,
+                    "original_header_stamp_ns": row["stamp"] if row else None,
                     "original_receive_wall_s": row["wall"] if row else None,
                     "header_age_s": header_age,
                     "receive_age_s": receive_age,
@@ -291,6 +302,7 @@ class ROS2Collector(BodyStateCollector):
                 }
                 if fresh:
                     assert row is not None
+                    self._snapshot_rows[role] = row
                     if role == "battery":
                         state.energy = EnergyState(**vars(row["value"]))
                     else:
@@ -312,4 +324,35 @@ class ROS2Collector(BodyStateCollector):
                 "body_identity_verified": False,
                 "action_authority": False,
             }
+            self._snapshot = state
             return state
+
+    @staticmethod
+    def _ages(
+        row: dict[str, Any], binding: ROS2TelemetryBinding, now: int, mono: float, wall: float
+    ) -> tuple[float, float, float]:
+        header = (now - row["stamp"]) / 1e9
+        elapsed, received = mono - row["mono"], wall - row["wall"]
+        age = max(header, elapsed, received)
+        if header < -0.1 or min(elapsed, received) < 0 or age > binding.max_age_s:
+            row["expired"] = True
+        return header, elapsed, age
+
+    def cached_freshness(self, state: BodyState, max_age_ms: int | None) -> tuple[bool, int]:
+        """Age only the measurements in this sample. Callbacks cannot renew them."""
+        with self._lock:
+            if not self._running or self._snapshot is not state:
+                return True, 0
+            now = self._ros_now_ns()
+            self._check_clock(now)
+            if self._snapshot is not state or not self._snapshot_rows:
+                return True, 0
+            mono, wall = time.monotonic(), time.time()
+            oldest = 0.0
+            stale = False
+            for role, row in self._snapshot_rows.items():
+                _, _, age = self._ages(row, self.bindings[role], now, mono, wall)
+                oldest = max(age, oldest)
+                if row["expired"] or (max_age_ms is not None and age * 1000 > max_age_ms):
+                    stale = True
+            return stale, int(oldest * 1000)

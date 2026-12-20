@@ -16,6 +16,7 @@ from sensor_msgs.msg import BatteryState, Imu  # noqa: E402
 
 from rosclaw.core.event_bus import EventBus  # noqa: E402
 from rosclaw.sense.config import SenseConfig  # noqa: E402
+from rosclaw.sense.observation import project_robot_state  # noqa: E402
 from rosclaw.sense.runtime import SenseRuntime  # noqa: E402
 
 pytestmark = [pytest.mark.integration, pytest.mark.deployment]
@@ -82,14 +83,28 @@ def test_actual_ros_telemetry_silence_replay_and_owned_context_restart():
         assert sample.energy.battery_percent == pytest.approx(73.0, abs=1e-4)
         assert sample.imu.yaw_deg == pytest.approx(0.0, abs=1e-6)
         assert sample.imu.angular_velocity[2] == pytest.approx(0.2, abs=1e-6)
+        runtime.tick()
+        projected = project_robot_state(runtime, "fixture-only")
+        assert projected["mode"] == "live"
+        assert projected["age_ms"] <= 500
+        assert projected["usable_for_real_execution"] is False
+        assert projected["body_state"]["raw"]["roles"]["battery"]["original_header_stamp_ns"] == (
+            b.header.stamp.sec * 10**9 + b.header.stamp.nanosec
+        )
         original = sample.timestamp
         header = sample.raw["roles"]["battery"]["original_header_stamp_s"]
         assert header == pytest.approx(
             b.header.stamp.sec + b.header.stamp.nanosec / 1e9, abs=1e-6, rel=0
         )
         time.sleep(0.06)
-        assert collector.collect().timestamp == original
+        assert runtime.get_latest_state().timestamp == original
+        assert project_robot_state(runtime, "fixture-only")["mode"] == "live"
         time.sleep(0.55)
+        expired = project_robot_state(runtime, "fixture-only")
+        assert expired["mode"] == "stale" and expired["age_ms"] > 500
+        assert not expired["readiness"]
+        assert not any(row["fresh"] for row in expired["body_state"]["raw"]["roles"].values())
+        assert collector.collect().timestamp == original
         stale = collector.collect()
         assert stale.energy.battery_percent is None and stale.imu.yaw_deg is None
         assert stale.timestamp == original and all(
@@ -119,6 +134,12 @@ def test_actual_ros_telemetry_silence_replay_and_owned_context_restart():
                 break
             assert time.monotonic() < deadline, "DDS did not recover after new owned context"
             time.sleep(0.04)
+        runtime.tick()
+        current = project_robot_state(runtime, "fixture-only")
+        assert current["mode"] == "live"
+        assert current["body_state"]["imu"]["angular_velocity"] is None
+        runtime.stop()
+        assert runtime.get_latest_state() is None and runtime.get_body_sense() is None
         assert not sample.raw["body_identity_verified"] and not sample.raw["action_authority"]
     finally:
         if collector is not None:

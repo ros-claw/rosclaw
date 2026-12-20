@@ -101,7 +101,13 @@ def project_robot_state(sense: Any, robot_id: str) -> dict[str, Any]:
             execution_mode = "UNKNOWN"
             trust_level = "STALE" if mode == "stale" else "OBSERVED"
         body_sense = _safe_dict(sense.get_body_sense())
-        if not summary_matches(body_state, body_sense):
+        if mode == "stale" and source == "ros2:live":
+            # Role flags were evaluated at capture. Expiry takes precedence
+            # over the earlier metadata without changing the producer's cache.
+            raw = body_state["raw"]
+            roles = {key: {**v, "fresh": False} for key, v in raw["roles"].items()}
+            body_state = {**body_state, "raw": {**raw, "roles": roles}}
+        if mode == "stale" or not summary_matches(body_state, body_sense):
             body_sense = {}
         return {
             "robot_id": robot_id,

@@ -136,7 +136,7 @@ class SenseRuntime(LifecycleMixin):
                 timeout=max(2.0, getattr(self._collector, "worker_timeout_sec", 0.0) + 0.5)
             )
         self._collector.stop()
-        if self._observation_max_age_ms is not None:
+        if self._observation_max_age_ms is not None or isinstance(self._collector, ROS2Collector):
             with self._lock:
                 self._storage.clear_latest()
                 self._observation_clock = None
@@ -235,12 +235,11 @@ class SenseRuntime(LifecycleMixin):
         with self._lock:
             limit = self._observation_max_age_ms
             clock = self._observation_clock
-            if (
-                limit is None
-                or clock is None
-                or state is None
-                or state is not self._storage.latest_state
-            ):
+            if state is None or state is not self._storage.latest_state:
+                return True, 0
+            if isinstance(self._collector, ROS2Collector):
+                return self._collector.cached_freshness(state, limit)
+            if limit is None or clock is None:
                 return True, 0
             initial_monotonic, initial_wall = clock
         wall_age_ms = (time.time() - state.timestamp) * 1000

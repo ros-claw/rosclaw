@@ -34,7 +34,7 @@ def collector(monkeypatch, **topics):
     c = ROS2Collector(
         "fixture", topics=topics or {"battery": {"topic": "/robot/battery", "max_age_s": 1.5}}
     )
-    c._ros_now = lambda: clock["ros"]
+    c._ros_now_ns = lambda: round(clock["ros"] * 10**9)
     c._running = True
     return c, clock
 
@@ -294,3 +294,168 @@ async def test_daemon_projection_does_not_promote_unverified_body_or_authority(
     assert response["body_state"]["raw"]["roles"]["battery"]["original_header_stamp_s"] == 10
     assert response["execution_mode"] == "UNKNOWN"
     assert response["usable_for_real_execution"] is False
+
+
+def _cached(transport, max_age_ms=None):
+    return SenseRuntime(
+        SenseConfig(robot_id="fixture", collector="ros2", update_hz=0, publish_events=False),
+        EventBus(),
+        collector=transport,
+        observation_max_age_ms=max_age_ms,
+    )
+
+
+@pytest.mark.parametrize("clock_name", ["ros", "mono", "wall", "reset", "stop", "broken"])
+def test_cached_ros2_observation_rechecks_bound_clocks_without_sampling(monkeypatch, clock_name):
+    from rosclaw.sense.observation import project_robot_state
+
+    c, clock = collector(monkeypatch)
+    c._receive("battery", battery(9.5))
+    runtime = _cached(c)
+    runtime.tick()
+    state = runtime.get_latest_state()
+    monkeypatch.setattr(c, "collect", lambda: pytest.fail("status must not poll ROS"))
+    live = project_robot_state(runtime, "fixture")
+    assert live["mode"] == "live" and live["age_ms"] == 500
+    assert not live["usable_for_real_execution"]
+    if clock_name == "reset":
+        clock["ros"] = 1.0
+    elif clock_name == "stop":
+        c.stop()
+    elif clock_name == "broken":
+        c._executor = SimpleNamespace(spin=lambda: None)
+        c._spin()
+    else:
+        clock[clock_name] += 2
+    expired = project_robot_state(runtime, "fixture")
+    assert expired["mode"] == "stale"
+    assert expired["is_stale"] is True
+    assert runtime.get_latest_state() is state
+    if clock_name == "reset":
+        clock["ros"] = 10.0
+        assert project_robot_state(runtime, "fixture")["mode"] == "stale"
+
+
+def test_cached_ros2_uses_oldest_emitted_role_and_stricter_limit(monkeypatch):
+    c, clock = collector(
+        monkeypatch,
+        battery={"topic": "/battery", "max_age_s": 1.5},
+        imu={"topic": "/imu", "max_age_s": 0.4},
+    )
+    c._receive("battery", battery(9))
+    runtime = _cached(c, max_age_ms=2000)
+    runtime.tick()
+    assert runtime.observation_freshness(runtime.get_latest_state()) == (False, 1000)
+    msg = SimpleNamespace(
+        header=battery().header,
+        orientation=SimpleNamespace(x=0, y=0, z=0, w=1),
+        orientation_covariance=[0.1] * 9,
+        angular_velocity=SimpleNamespace(x=0, y=0, z=0.1),
+        angular_velocity_covariance=[0.1] * 9,
+    )
+    c._receive("imu", msg)
+    runtime.tick()
+    cached = runtime.get_latest_state()
+    clock.update(ros=10.45, wall=1000.45, mono=100.45)
+    c._receive("battery", battery(10.4))
+    assert runtime.observation_freshness(cached)[0] is True
+    runtime.tick()
+    live = runtime.get_latest_state()
+    assert not runtime.observation_freshness(live)[0]
+    assert live.imu.angular_velocity is None and live.energy.battery_percent == 75
+    assert runtime.observation_freshness(cached)[0] is True
+    bounded = _cached(c, max_age_ms=10)
+    bounded.tick()
+    assert bounded.observation_freshness(bounded.get_latest_state())[0] is True
+
+
+def test_new_message_does_not_renew_or_invalidate_previous_fresh_cache(monkeypatch):
+    c, clock = collector(monkeypatch)
+    runtime = _cached(c)
+    c._receive("battery", battery())
+    runtime.tick()
+    cached = runtime.get_latest_state()
+    for t in (0.5, 1, 2):
+        clock.update(ros=10 + t, mono=100 + t, wall=1000 + t)
+        c._receive("battery", battery(10 + t, percentage=0.5))
+        assert runtime.observation_freshness(cached) == (t > 1.5, int(t * 1000))
+    assert cached.energy.battery_percent == 75
+    runtime.tick()
+    assert runtime.get_latest_state().energy.battery_percent == 50
+
+
+def test_ros2_observation_order_keeps_source_nanoseconds_at_epoch_scale(monkeypatch):
+    c, clock = collector(monkeypatch)
+    epoch = 1_796_000_000
+    clock.update(ros=epoch + 0.125, wall=epoch + 0.125)
+    for ns in (1, 2, 1):
+        b = battery(epoch, percentage=0.25 * ns)
+        b.header.stamp.nanosec = ns
+        c._receive("battery", b)
+    state = c.collect()
+    assert state.energy.battery_percent == 50
+    assert state.raw["roles"]["battery"]["original_header_stamp_ns"] == epoch * 10**9 + 2
+
+
+@pytest.mark.parametrize("age", [True, False, "1"])
+def test_ros2_role_budget_is_a_real_number(age):
+    with pytest.raises(ValueError):
+        ROS2Collector(topics={"battery": {"topic": "/battery", "max_age_s": age}})
+
+
+def test_expired_ros2_cache_keeps_age_and_cannot_regain_freshness_by_reread(monkeypatch):
+    from rosclaw.sense.observation import project_robot_state
+
+    c, clock = collector(monkeypatch)
+    c._receive("battery", battery())
+    runtime = _cached(c)
+    runtime.tick()
+    state = runtime.get_latest_state()
+    clock["wall"] += 2
+    first = project_robot_state(runtime, "fixture")
+    assert first["mode"] == "stale" and first["age_ms"] == 2000
+    assert first["body_state"]["raw"]["roles"]["battery"]["fresh"] is False
+    assert first["readiness"] == {}
+    second = project_robot_state(runtime, "fixture")
+    assert second["age_ms"] == 2000
+    assert state.raw["roles"]["battery"]["fresh"] is True
+    runtime.tick()
+    assert runtime.get_latest_state().energy.battery_percent is None
+    clock["wall"] -= 2
+    runtime.tick()
+    assert runtime.get_latest_state().energy.battery_percent is None
+
+
+def test_transport_reset_within_header_tolerance_starts_new_epoch(monkeypatch):
+    c, clock = collector(monkeypatch)
+    c.use_sim_time = True
+    c._receive("battery", battery())
+    runtime = _cached(c)
+    runtime.tick()
+    old = runtime.get_latest_state()
+    clock["ros"] = 9.99
+    assert runtime.observation_freshness(old)[0] is True
+    runtime.tick()
+    current = runtime.get_latest_state()
+    assert current.raw["observation_epoch"] == old.raw["observation_epoch"] + 1
+    assert current.energy.battery_percent is None
+    c._receive("battery", battery(9.99, percentage=0.9))
+    runtime.tick()
+    assert runtime.get_latest_state().energy.battery_percent == 90
+
+
+def test_invalid_imu_is_not_a_fresh_observation(monkeypatch):
+    c, _ = collector(monkeypatch, imu={"topic": "/imu", "max_age_s": 0.4})
+    message = SimpleNamespace(
+        header=battery().header,
+        orientation=SimpleNamespace(x=0, y=0, z=0, w=1),
+        orientation_covariance=[-1] * 9,
+        angular_velocity=SimpleNamespace(x=0, y=0, z=0.1),
+        angular_velocity_covariance=[-1] * 9,
+    )
+    c._receive("imu", message)
+    runtime = _cached(c)
+    runtime.tick()
+    sample = runtime.get_latest_state()
+    assert runtime.observation_freshness(sample)[0] is True
+    assert not sample.raw["roles"]["imu"]["fresh"]
