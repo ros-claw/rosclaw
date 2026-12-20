@@ -3,6 +3,11 @@
 # https://www.universal-robots.com/products/ur5-robot/
 
 robot_id: universal_robots_ur5e
+identity:
+  robot_class: manipulator
+provider_interfaces:
+  state: {required: [joint_states], optional: []}
+  command: {required: [joint_trajectory], optional: []}
 name: UR5e
 vendor: Universal Robots
 version: "5.12"

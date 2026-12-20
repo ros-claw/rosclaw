@@ -81,11 +81,11 @@ class ProviderBodyBinder:
         sensors = self._body.sensors or {}
         actuators = self._body.actuators or {}
 
-        if interface_id in sensors:
-            status = sensors[interface_id].get("status", "unknown")
-            return (status, "" if status == "available" else f"{interface_id} not available")
-        if interface_id in actuators:
-            status = actuators[interface_id].get("status", "unknown")
+        component = sensors.get(interface_id, actuators.get(interface_id))
+        if component is not None:
+            if component.get("installed", True) is not True:
+                return ("unavailable", f"{interface_id} not installed")
+            status = component.get("status", "unknown")
             return (status, "" if status == "available" else f"{interface_id} not available")
 
         # Interfaces such as joint_states / joint_trajectory do not map to a
@@ -96,7 +96,7 @@ class ProviderBodyBinder:
             return ("unavailable", "body readiness is blocked")
         if overall == "degraded":
             return ("degraded", "body readiness is degraded")
-        return ("available", "")
+        return ("unknown", "provider has not reported this interface")
 
     def _build_interfaces(self) -> dict[str, ProviderInterface]:
         """Build the full interface map from provider_interfaces + components."""
@@ -112,8 +112,8 @@ class ProviderBodyBinder:
                     name=str(name), required=True, category=group
                 )
             for name in group_def.get("optional", []):
-                interfaces[str(name)] = ProviderInterface(
-                    name=str(name), required=False, category=group
+                interfaces.setdefault(
+                    str(name), ProviderInterface(name=str(name), required=False, category=group)
                 )
 
         # Also expose every installed sensor/actuator as a provider interface
@@ -168,35 +168,21 @@ class ProviderBodyBinder:
         optional interfaces make it ``degraded``.
         """
         interfaces = self._ensure_interfaces()
-        runtime_reported = available is not None
-        available = available or set()
-
         result: dict[str, dict[str, Any]] = {}
         counts: dict[str, int] = {"available": 0, "unavailable": 0, "degraded": 0, "unknown": 0}
         required_unavailable = 0
 
         for name, iface in interfaces.items():
-            if runtime_reported:
-                if name in available:
-                    status = "available"
-                    error = None
-                else:
-                    status = "unavailable"
-                    error = "interface not reported available"
-            elif name in available:
-                status = "available"
-                error = None
-            else:
-                status = iface.status
-                error = iface.error
+            status = iface.status
+            error = iface.error
+            if available is not None:
+                if name not in available:
+                    status, error = "unavailable", "interface not reported available"
+                elif status == "unknown":
+                    status, error = "available", None
 
             counts[status] = counts.get(status, 0) + 1
-            if (
-                iface.required
-                and status in ("unavailable", "unknown")
-                or iface.required
-                and status == "degraded"
-            ):
+            if iface.required and status != "available":
                 required_unavailable += 1
 
             result[name] = {
@@ -212,7 +198,7 @@ class ProviderBodyBinder:
             diagnosis_status = "blocked"
         elif counts.get("degraded", 0) or counts.get("unavailable", 0):
             diagnosis_status = "degraded"
-        elif counts.get("unknown", 0):
+        elif not interfaces or counts.get("unknown", 0):
             diagnosis_status = "unknown"
         else:
             diagnosis_status = "nominal"

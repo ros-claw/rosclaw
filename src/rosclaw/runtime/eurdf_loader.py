@@ -116,6 +116,7 @@ class RobotCapabilityProfile:
     capabilities: list[dict[str, Any]] = field(default_factory=list)
     skill_registry: dict[str, Any] = field(default_factory=dict)
     precondition_checks: dict[str, Any] = field(default_factory=dict)
+    forbidden_capabilities: list[dict[str, Any]] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -123,6 +124,7 @@ class RobotCapabilityProfile:
             "capabilities": self.capabilities,
             "skill_registry": self.skill_registry,
             "precondition_checks": self.precondition_checks,
+            "forbidden_capabilities": self.forbidden_capabilities,
         }
 
 
@@ -201,6 +203,7 @@ class RobotCompleteProfile:
     semantic: RobotSemanticProfile
     benchmark: RobotBenchmarkProfile
     identity: dict[str, Any] = field(default_factory=dict)
+    provider_interfaces: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -210,6 +213,7 @@ class RobotCompleteProfile:
             "version": self.version,
             "description": self.description,
             "identity": self.identity,
+            "provider_interfaces": self.provider_interfaces,
             "embodiment": self.embodiment.to_dict(),
             "safety": self.safety.to_dict(),
             "capability": self.capability.to_dict(),
@@ -304,6 +308,7 @@ class EURDFLoader:
             capabilities=capabilities.get("capabilities", []),
             skill_registry=capabilities.get("skill_registry", {}),
             precondition_checks=capabilities.get("precondition_checks", {}),
+            forbidden_capabilities=capabilities.get("forbidden_capabilities", []),
         )
 
         # Build Simulation Profile
@@ -341,6 +346,7 @@ class EURDFLoader:
             version=embodiment.version,
             description=embodiment.description,
             identity=eurdf.get("identity", {}),
+            provider_interfaces=eurdf.get("provider_interfaces", {}),
             embodiment=embodiment,
             safety=safety_profile,
             capability=capability_profile,

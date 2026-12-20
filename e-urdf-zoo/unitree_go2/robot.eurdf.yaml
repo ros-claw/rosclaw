@@ -1,4 +1,9 @@
 robot_id: unitree_go2
+identity:
+  robot_class: quadruped
+provider_interfaces:
+  state: {required: [joint_states, trunk_imu], optional: []}
+  command: {required: [joint_positions], optional: []}
 name: Go2
 vendor: Unitree
 version: "1.1"

@@ -1,4 +1,9 @@
 robot_id: mock_mobile_base
+identity:
+  robot_class: mobile_base
+provider_interfaces:
+  state: {required: [odometry], optional: []}
+  command: {required: [base_velocity], optional: []}
 name: Mock Mobile Base
 vendor: ROSClaw Mock
 version: "1.0"

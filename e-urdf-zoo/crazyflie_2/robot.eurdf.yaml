@@ -3,6 +3,11 @@
 # https://www.bitcraze.io/products/crazyflie-2-1/
 
 robot_id: crazyflie_2_1
+identity:
+  robot_class: uav
+provider_interfaces:
+  state: {required: [imu], optional: []}
+  command: {required: [motor_fl, motor_fr, motor_rl, motor_rr], optional: []}
 name: Crazyflie 2.1
 vendor: Bitcraze
 version: "2.1"

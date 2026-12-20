@@ -57,7 +57,7 @@ class SkillCompatibilityChecker:
         for sensor_req in requires.get("sensors", {}).get("all_of", []):
             sensor_id = sensor_req.get("id") or sensor_req.get("name")
             sensor = body.sensors.get(sensor_id) if sensor_id else None
-            if not sensor:
+            if not sensor or sensor.get("installed", True) is not True:
                 missing.append(f"sensor:{sensor_id}")
             elif sensor.get("status", "available") != sensor_req.get("status", "available"):
                 missing.append(f"sensor:{sensor_id}:{sensor.get('status')}")
@@ -66,7 +66,7 @@ class SkillCompatibilityChecker:
         for actuator_req in requires.get("actuators", {}).get("all_of", []):
             group = actuator_req.get("group")
             actuator = body.actuators.get(group) if group else None
-            if not actuator:
+            if not actuator or actuator.get("installed", True) is not True:
                 missing.append(f"actuator_group:{group}")
             elif actuator.get("status", "available") != actuator_req.get("status", "available"):
                 missing.append(f"actuator_group:{group}:{actuator.get('status')}")

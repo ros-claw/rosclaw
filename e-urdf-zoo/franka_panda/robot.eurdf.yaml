@@ -1,4 +1,9 @@
 robot_id: franka_emika_panda
+identity:
+  robot_class: manipulator
+provider_interfaces:
+  state: {required: [joint_states], optional: []}
+  command: {required: [joint_trajectory], optional: []}
 name: Panda
 vendor: Franka Emika
 version: "4.0"

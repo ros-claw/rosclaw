@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -16,6 +17,7 @@ from rosclaw.body.schema import (
     EffectiveBody,
     EurdfProfile,
     MaintenanceEvent,
+    merge_prohibitions,
 )
 
 
@@ -35,6 +37,12 @@ class EffectiveBodyCompiler:
         calibration = calibration or CalibrationYaml()
         maintenance_events = maintenance_events or []
         runtime = runtime or {}
+        body = replace(
+            body,
+            forbidden_capabilities=merge_prohibitions(
+                eurdf.forbidden_capabilities, body.forbidden_capabilities
+            ),
+        )
 
         body_id = body.body_instance.get("id") or f"body-{eurdf.profile_id}-default"
         eurdf_uri = (
@@ -67,7 +75,9 @@ class EffectiveBodyCompiler:
         safety = _apply_safety_overrides(safety, body.safety_overrides)
 
         # 5. Derive capabilities from e-URDF hints + instance state + prohibitions + safety invariants
-        capabilities = self._derive_capabilities(eurdf, body, maintenance_events, calibration)
+        capabilities = self._derive_capabilities(
+            eurdf, body, maintenance_events, calibration, sensors, actuators
+        )
 
         # 6. Apply maintenance-derived constraints
         for event in maintenance_events:
@@ -128,7 +138,9 @@ class EffectiveBodyCompiler:
         eurdf: EurdfProfile,
         body: BodyYaml,
         maintenance_events: list[MaintenanceEvent] | None,
-        calibration: CalibrationYaml | None = None,
+        calibration: CalibrationYaml,
+        sensors: dict[str, dict[str, Any]],
+        actuators: dict[str, dict[str, Any]],
     ) -> dict[str, list[str]]:
         """Derive enabled/degraded/blocked capabilities."""
         enabled: set[str] = set()
@@ -153,12 +165,8 @@ class EffectiveBodyCompiler:
                 enabled.discard(cap)
                 degraded.discard(cap)
 
-        # Sensor availability can block capabilities
-        installed = body.installed_components
-        sensor_status = {
-            name: data.get("status", "available")
-            for name, data in installed.get("sensors", {}).items()
-        }
+        # Read resolved inventory, including explicit removals.
+        sensor_status = {name: data["status"] for name, data in sensors.items()}
         if (
             sensor_status.get("head_rgb_camera") == "unavailable"
             or sensor_status.get("head_camera") == "unavailable"
@@ -169,10 +177,7 @@ class EffectiveBodyCompiler:
             enabled.discard("scan_workspace")
 
         # Actuator availability can block capabilities
-        actuator_status = {
-            name: data.get("status", "available")
-            for name, data in installed.get("actuators", {}).items()
-        }
+        actuator_status = {name: data["status"] for name, data in actuators.items()}
         if (
             actuator_status.get("right_arm_actuator_group") == "unavailable"
             or actuator_status.get("right_arm") == "unavailable"
@@ -193,7 +198,8 @@ class EffectiveBodyCompiler:
         # Calibration status can degrade precision skills and dexterous gestures
         cal_status = body.calibration.get("status", "uncalibrated")
         if cal_status != "validated":
-            degraded.add("precision_grasp")
+            if "precision_grasp" in enabled:
+                degraded.add("precision_grasp")
             for cap in list(enabled):
                 if "gesture" in cap.lower():
                     degraded.add(cap)
@@ -225,26 +231,18 @@ class EffectiveBodyCompiler:
                 degraded.add(cap)
                 enabled.discard(cap)
 
+        # Mandatory invariants must also cover capabilities previously downgraded.
         base = {
-            "enabled": sorted(enabled - blocked),
-            "degraded": sorted(degraded),
-            "blocked": sorted(blocked),
+            "enabled": sorted((enabled | degraded) - blocked),
+            "degraded": sorted(degraded - blocked),
+            "disabled": sorted(blocked),
         }
-
-        # Apply mandatory safety invariants (only restrict)
-        engine = SafetyInvariantEngine()
-        mods = engine.apply(body, maintenance_events, calibration, base)
-        for cap in mods["disabled"]:
-            blocked.add(cap)
-            enabled.discard(cap)
-            degraded.discard(cap)
-        for cap in mods["degraded"]:
-            if cap not in blocked:
-                degraded.add(cap)
-
+        mods = SafetyInvariantEngine().apply(body, maintenance_events, calibration, base)
+        blocked.update(mods["disabled"])
+        degraded.update(mods["degraded"])
         return {
-            "enabled": sorted(enabled - blocked),
-            "degraded": sorted(degraded),
+            "enabled": sorted(enabled - blocked - degraded),
+            "degraded": sorted(degraded - blocked),
             "blocked": sorted(blocked),
         }
 
@@ -313,22 +311,46 @@ def _index_by_name(items: list[dict[str, Any]], key: str = "name") -> dict[str, 
     return result
 
 
+def component_defaults(component: dict[str, Any]) -> dict[str, Any]:
+    """Inventory reflects model defaults. Optional hardware needs an installation record."""
+    optional = component.get("optional") or (component.get("parameters") or {}).get("optional")
+    installed = component.get("installed", not optional) is True
+    return {
+        "installed": installed,
+        "status": component.get("status", "available") if installed else "unavailable",
+    }
+
+
 def _merge_component_status(
     eurdf_components: dict[str, dict[str, Any]],
     instance_components: dict[str, Any],
 ) -> dict[str, dict[str, Any]]:
     """Overlay instance installation/availability status onto e-URDF components."""
-    result = copy.deepcopy(eurdf_components)
-    for name, data in instance_components.items():
-        if name in result:
-            if isinstance(data, dict):
-                result[name]["installed"] = data.get("installed", True)
-                result[name]["status"] = data.get("status", "available")
-                if "provider_ref" in data:
-                    result[name]["provider_ref"] = data["provider_ref"]
-            else:
-                result[name]["status"] = str(data)
-    return result
+    # _index_by_name already isolated these records from the model.
+    for name, component in eurdf_components.items():
+        data = instance_components.get(name, {})
+        if not isinstance(data, dict):
+            data = {"status": str(data)}
+        component.update(component_defaults(component))
+        component["installed"] = data.get("installed", component["installed"]) is True
+        component["status"] = (
+            data.get("status", component["status"]) if component["installed"] else "unavailable"
+        )
+        if "provider_ref" in data:
+            component["provider_ref"] = data["provider_ref"]
+        # Older workspaces can contain both names. Retain faults until explicitly resolved.
+        for alias in component.get("status_aliases", []):
+            if alias in eurdf_components or alias not in instance_components:
+                continue
+            record = instance_components[alias]
+            if not isinstance(record, dict):
+                record = {"status": str(record)}
+            if record.get("installed", True) is not True:
+                component["installed"] = False
+                component["status"] = "unavailable"
+            elif record.get("status", "available") != "available":
+                component["status"] = "unavailable"
+    return eurdf_components
 
 
 def _apply_safety_overrides(

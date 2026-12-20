@@ -1,4 +1,9 @@
 robot_id: fetch_robot
+identity:
+  robot_class: mobile_manipulator
+provider_interfaces:
+  state: {required: [joint_states], optional: []}
+  command: {required: [joint_trajectory], optional: [base_velocity]}
 name: Fetch
 vendor: Fetch Robotics
 version: "1.0"

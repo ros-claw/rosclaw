@@ -1,4 +1,9 @@
 robot_id: limo
+identity:
+  robot_class: mobile_base
+provider_interfaces:
+  state: {required: [odometry], optional: []}
+  command: {required: [move_base], optional: []}
 name: AgileX LIMO
 vendor: AgileX Robotics
 version: "1.0"

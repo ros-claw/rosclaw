@@ -23,7 +23,7 @@ from typing import Any, Literal
 
 import yaml
 
-from rosclaw.body.compiler import compute_checksum
+from rosclaw.body.compiler import component_defaults, compute_checksum
 from rosclaw.body.notes import MaintenanceLog
 from rosclaw.body.registry import BodyRegistryError, BodyRegistryManager
 from rosclaw.body.resolver import BodyResolver
@@ -76,21 +76,20 @@ def _resolve_profile_alias(profile_id: str) -> str:
 
 def _default_installed_components(eurdf: EurdfProfile) -> dict[str, Any]:
     """Build default installed_components from e-URDF sensors/actuators."""
-    sensors = {}
+    sensors: dict[str, dict[str, Any]] = {}
     for sensor in eurdf.sensors:
         name = sensor.get("name")
         if name:
             sensors[name] = {
-                "installed": True,
-                "status": "available",
+                **component_defaults(sensor),
                 "provider_ref": None,
                 "notes": [],
             }
-    actuators = {}
+    actuators: dict[str, dict[str, Any]] = {}
     for actuator in eurdf.actuators:
         name = actuator.get("name")
         if name:
-            actuators[name] = {"installed": True, "status": "available", "notes": []}
+            actuators[name] = {**component_defaults(actuator), "notes": []}
     return {"sensors": sensors, "actuators": actuators}
 
 
@@ -102,7 +101,9 @@ class BodyInstanceService:
     ):
         if registry_manager and workspace and registry_manager.workspace != workspace:
             raise BodyRegistryError("Registry belongs to another workspace")
-        self.registry_manager = registry_manager or BodyRegistryManager(workspace or get_rosclaw_home())
+        self.registry_manager = registry_manager or BodyRegistryManager(
+            workspace or get_rosclaw_home()
+        )
         self.workspace = self.registry_manager.workspace
 
     def create_or_init(

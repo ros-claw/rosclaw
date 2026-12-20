@@ -78,5 +78,15 @@ PYCORE
   .venv/bin/rosclaw doctor --level package
   .venv/bin/rosclaw body init --robot limo --name dev_limo
   .venv/bin/rosclaw body inspect --json > "$work/profile.json"
+  .venv/bin/python -I - "$work/profile.json" <<'PYBODY'
+import json
+import sys
+from pathlib import Path
+body = json.loads(Path(sys.argv[1]).read_text())
+assert body["identity"]["robot_class"] == "mobile_base"
+assert body["provider_interfaces"]["command"]["required"] == ["move_base"]
+assert "limo_direct_cmd_vel" in body["capabilities"]["blocked"]
+assert body["sensors"]["depth_camera"]["installed"] is False
+PYBODY
   .venv/bin/rosclaw skill check --all --json > "$work/skills.json"
 fi

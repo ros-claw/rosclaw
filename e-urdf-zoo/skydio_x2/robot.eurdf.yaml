@@ -3,6 +3,11 @@
 # https://www.skydio.com/skydio-x2
 
 robot_id: skydio_x2
+identity:
+  robot_class: uav
+provider_interfaces:
+  state: {required: [imu], optional: []}
+  command: {required: [motor_fl, motor_fr, motor_rl, motor_rr], optional: []}
 name: Skydio X2
 vendor: Skydio
 version: "2.0"

@@ -3,6 +3,11 @@
 # https://www.unitree.com/products/g1
 
 robot_id: unitree_g1
+identity:
+  robot_class: humanoid
+provider_interfaces:
+  state: {required: [joint_states], optional: []}
+  command: {required: [joint_trajectory], optional: []}
 name: G1
 vendor: Unitree
 version: "1.0"
@@ -201,6 +206,7 @@ joints:
 
 sensors:
   - name: head_camera
+    status_aliases: [head_rgb_camera]
     type: camera
     parent_link: head
     resolution: [640, 480]
@@ -239,6 +245,7 @@ actuators:
       - left_shoulder_yaw_joint
       - left_elbow_joint
   - name: right_arm
+    status_aliases: [right_arm_actuator_group]
     type: actuator_group
     joints:
       - right_shoulder_pitch_joint

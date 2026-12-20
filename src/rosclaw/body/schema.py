@@ -59,25 +59,18 @@ class EurdfProfile:
                 }
             )
 
-        forbidden_capabilities: list[dict[str, Any]] = []
-        if capability.skill_registry:
-            forbidden_capabilities = (
-                capability.skill_registry.get("forbidden_capabilities", []) or []
-            )
-
-        provider_interfaces: dict[str, Any] = {
-            "state": {"required": ["joint_states"], "optional": []},
-            "command": {"required": ["joint_trajectory"], "optional": []},
-        }
+        forbidden_capabilities = merge_prohibitions(
+            getattr(capability, "forbidden_capabilities", []),
+            (capability.skill_registry or {}).get("forbidden_capabilities", []),
+        )
+        provider_interfaces = getattr(profile, "provider_interfaces", {})
 
         sandbox: dict[str, Any] = {"compatible_engines": sorted(simulation.backends.keys())}
         if simulation.backends:
             sandbox["preferred_engine"] = next(iter(simulation.backends.keys()))
 
-        robot_class = _infer_robot_class(profile.robot_id, embodiment.dof, capability.capabilities)
         identity = getattr(profile, "identity", {}) or {}
-        if identity.get("robot_class"):
-            robot_class = identity["robot_class"]
+        robot_class = identity.get("robot_class") or "generic"
 
         return cls(
             profile_id=profile.robot_id,
@@ -655,19 +648,15 @@ def _utc_now_compact() -> str:
     return datetime.now(UTC).strftime("%Y%m%d-%H%M%S")
 
 
-def _infer_robot_class(robot_id: str, dof: int, capabilities: list[dict[str, Any]]) -> str:
-    """Best-effort robot_class inference from existing profile data."""
-    rid = robot_id.lower()
-    if "humanoid" in rid or any(
-        "walk" in str(c.get("name", "")).lower() for c in capabilities if dof >= 10
-    ):
-        return "humanoid"
-    if "quad" in rid or "go2" in rid or "dog" in rid:
-        return "quadruped"
-    if "drone" in rid or "crazyflie" in rid or "skydio" in rid:
-        return "uav"
-    if "mobile" in rid:
-        return "mobile_base"
-    if dof >= 4:
-        return "manipulator"
-    return "generic"
+def merge_prohibitions(*groups: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Keep distinct rules for the same capability, even across instance overlays."""
+    rules: list[dict[str, Any]] = []
+    for group in groups:
+        if not isinstance(group, list):
+            raise ValueError("forbidden_capabilities must be a list")
+        for rule in group:
+            if not isinstance(rule, dict) or not (rule.get("id") or rule.get("capability")):
+                raise ValueError("Each forbidden capability requires an id or capability")
+            if rule not in rules:
+                rules.append(rule.copy())
+    return rules
