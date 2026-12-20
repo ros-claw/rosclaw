@@ -18,7 +18,7 @@ from rosclaw.contracts.observation import (
     LIMO_SCAN_MAX_AGE_MS,
     ros_stamp_ns,
 )
-from rosclaw.robot_pack.limo_dispatch import locked_worker_source
+from rosclaw.robot_pack.limo_dispatch import decode_limo_json, locked_worker_source
 from rosclaw.robot_pack.limo_evidence import finite as _finite
 from rosclaw.sense.collectors.base import (
     BodyStateCollector,
@@ -129,9 +129,9 @@ class _LimoCollector(BodyStateCollector):
     def _decode_output(self, status: int, output: str) -> BodyState:
         if len(output) > self.response_limit or not output:
             raise ObservationUnavailableError(ObservationFailure.WORKER)
-        reply = json.loads(output)
-        if status != 0 or not isinstance(reply, dict) or reply.get("ok") is not True:
-            error = reply.get("error") if isinstance(reply, dict) else None
+        reply = decode_limo_json(output, limit=self.response_limit)
+        if status != 0 or reply.get("ok") is not True:
+            error = reply.get("error")
             if isinstance(error, str):
                 if error.startswith("ImportError:"):
                     raise ObservationUnavailableError(ObservationFailure.DEPENDENCY)

@@ -5,6 +5,8 @@ from __future__ import annotations
 import math
 from typing import Any
 
+from rosclaw.kernel.contracts import valid_goal_id
+
 Pose = tuple[float, float, float]
 
 
@@ -85,6 +87,29 @@ def stopped(odom: object, *, after: float | None = None) -> bool:
         )
     except (TypeError, ValueError):
         return False
+
+
+def terminal_goal(stop: dict[str, Any]) -> bool:
+    """Only a coherent terminal state permits retiring the goal journal."""
+    state = stop.get("ros_goal_terminal_state")
+    requested = stop.get("cancel_requested")
+    return (
+        valid_goal_id(stop.get("ros_goal_id"))
+        and type(state) is int
+        and state in (2, 3, 4, 5, 8)
+        and isinstance(requested, bool)
+        and stop.get("ros_goal_cancel_confirmed") is (requested and state in (2, 8))
+    )
+
+
+def stop_evidence(raw: object) -> dict[str, Any]:
+    """Do not turn a worker claim into an independent observation of physical stop."""
+    stop = dict(raw) if isinstance(raw, dict) else {}
+    stop["physical_stop_observed"] = False
+    stop["ros_goal_cancel_confirmed"] = terminal_goal(stop) and stop["ros_goal_cancel_confirmed"]
+    if "stopped_odometry" in stop and not stopped(stop["stopped_odometry"], after=0.0):
+        stop["stopped_odometry"] = None
+    return stop
 
 
 def _matches(metrics: dict[str, Any], key: str, measurement: float) -> bool:

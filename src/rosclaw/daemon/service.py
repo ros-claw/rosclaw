@@ -73,6 +73,7 @@ from rosclaw.kernel.contracts import (
     action_intent_hash,
     pack_action_blocker,
     utc_now,
+    valid_goal_id,
 )
 from rosclaw.operator import (
     OperatorDecision,
@@ -96,12 +97,6 @@ class ControlPlaneError(RuntimeError):
         super().__init__(message)
         self.code = code
         self.message = message
-
-
-def _valid_goal_id(value: object) -> bool:
-    return (
-        isinstance(value, str) and 0 < len(value) <= 200 and all(33 <= ord(c) <= 126 for c in value)
-    )
 
 
 @dataclass
@@ -2555,7 +2550,7 @@ class DaemonControlPlane:
     ) -> bool:
         """Reserve once, persist without the scheduler lock, then arbitrate with cancel."""
         ledger = self.ledger
-        if ledger is None or not _valid_goal_id(goal_id):
+        if ledger is None or not valid_goal_id(goal_id):
             return False
         with self._lock:
             job = self._jobs.get(action_id)
@@ -3086,7 +3081,7 @@ class DaemonControlPlane:
                     or job.action.execution_mode is not ExecutionMode.REAL
                     or event.payload.get("capability_id") != job.action.capability_id
                     or set(event.payload) != {"daemon_generation", "ros_goal_id", "capability_id"}
-                    or not _valid_goal_id(event.payload.get("ros_goal_id"))
+                    or not valid_goal_id(event.payload.get("ros_goal_id"))
                     or not isinstance(generation, str)
                     or not generation.startswith("daemon_")
                     or len(generation) != 39

@@ -14,12 +14,19 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from math import isfinite
-from typing import Any
+from typing import Any, TypeGuard
 
 from rosclaw.contracts.verification import MAX_PREFLIGHT_CLAIMS, SignedVerificationEvidence
 
 ACTION_SCHEMA_VERSION = "rosclaw.action.v1"
 RECEIPT_SCHEMA_VERSION = "rosclaw.receipt.v1"
+
+
+def valid_goal_id(value: object) -> TypeGuard[str]:
+    """One printable, non-empty identity for publication and recovery."""
+    return (
+        isinstance(value, str) and 0 < len(value) <= 200 and all(33 <= ord(c) <= 126 for c in value)
+    )
 
 
 def utc_now() -> datetime:

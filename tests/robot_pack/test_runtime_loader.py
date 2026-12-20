@@ -671,15 +671,14 @@ def test_limo_worker_failure_preserves_exact_goal_and_stop_evidence(tmp_path) ->
     assert result.verification_result["physical_stop_observed"] is False
 
 
-@pytest.mark.parametrize("confirmed_stop", [True, False])
-def test_active_cancel_targets_owned_worker_and_waits_for_evidence(
-    tmp_path, confirmed_stop
-) -> None:
+@pytest.mark.parametrize(
+    "change",
+    [{}, {"stopped_odometry": None}, {"ros_goal_terminal_state": 2.0}, {"ros_goal_id": "   "}],
+)
+def test_active_cancel_targets_owned_worker_and_waits_for_evidence(tmp_path, change) -> None:
     instance, source = _limo_instance(tmp_path)
     action = _limo_navigation_action(instance)
-    stop = _limo_stop_evidence()
-    if not confirmed_stop:
-        stop["stopped_odometry"] = None
+    stop = _limo_stop_evidence() | change
     result_json = json.dumps(_limo_interrupted_payload(action, stop))
     ready = tmp_path / "cancel-worker-ready"
     executor = LimoNavigationExecutor(
@@ -720,7 +719,7 @@ signal.pause()
             if not execution.done():
                 executor.emergency_stop()
 
-    assert result.final_state is (ActionState.CANCELLED if confirmed_stop else ActionState.FAILED)
+    assert result.final_state is (ActionState.FAILED if change else ActionState.CANCELLED)
     assert result.verification_result["physical_stop_observed"] is False
 
 
@@ -798,7 +797,8 @@ from pathlib import Path
 payload = json.load(sys.stdin)
 if sys.argv[1:] == ["--recover-goal"]:
     assert payload == {expected_scope!r}
-    evidence = dict(payload, ros_goal_cancel_confirmed=True, physical_stop_observed=False)
+    evidence = dict(payload, ros_goal_cancel_confirmed=True, cancel_requested=True,
+                    ros_goal_terminal_state=2, physical_stop_observed=False)
     print(json.dumps(dict(protocol="rosclaw.limo.worker.v1", ok=True, recovered_stop=evidence)))
 else:
     path = Path(os.environ["ROSCLAW_LIMO_GOAL_RECORD"])
@@ -819,7 +819,8 @@ else:
 
 
 @pytest.mark.parametrize(
-    ("terminal_state", "cancel_confirmed"), [(2, True), (3, False), (4, False), (None, False)]
+    ("terminal_state", "cancel_confirmed"),
+    [(2, True), (8, True), (3, False), (4, False), (None, False)],
 )
 def test_limo_restart_reconciles_stored_goal_and_latches_navigation(
     tmp_path, terminal_state, cancel_confirmed
@@ -843,7 +844,7 @@ import json, sys
 assert sys.argv[1:] == ["--recover-goal"]
 payload = json.load(sys.stdin)
 assert payload == {expected!r}
-evidence = dict(payload, ros_goal_cancel_confirmed={cancel_confirmed!r},
+evidence = dict(payload, ros_goal_cancel_confirmed={cancel_confirmed!r}, cancel_requested=True,
     ros_goal_terminal_state={terminal_state!r})
 print(json.dumps(dict(protocol="rosclaw.limo.worker.v1", ok=True, recovered_stop=evidence)))
 """,
@@ -861,12 +862,81 @@ print(json.dumps(dict(protocol="rosclaw.limo.worker.v1", ok=True, recovered_stop
 
     assert evidence == dict(
         expected,
+        cancel_requested=True,
         ros_goal_cancel_confirmed=cancel_confirmed,
         ros_goal_terminal_state=terminal_state,
         physical_stop_observed=False,
     )
     assert pending.exists() is (terminal_state is None)
     assert after_restart(action).errors[0]["code"] == "EMERGENCY_STOP_LATCHED"
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "missing_state",
+        "active",
+        "lost",
+        "float_state",
+        "conflicting_state",
+        "unsolicited",
+        "duplicate_terminal",
+        "oversize",
+        "nonfinite",
+        "journal_collision",
+    ],
+)
+def test_limo_unconfirmed_recovery_keeps_the_only_goal_record(tmp_path, fault):
+    instance, source = _limo_instance(tmp_path)
+    pending = tmp_path / "private-recovery" / "goal.json"
+    executor = LimoNavigationExecutor(
+        instance,
+        adapter_source=source,
+        python_executable=sys.executable,
+        active_cancel_supported=True,
+        recovery_record=pending,
+    )
+    scope = {"action_id": "before-restart", "ros_goal_id": "goal:owned"}
+    record = json.dumps(scope)
+    evidence = _limo_stop_evidence() | scope
+    if fault == "journal_collision":
+        record = '{"ros_goal_id":"another",' + record[1:]
+    elif fault == "missing_state":
+        del evidence["ros_goal_terminal_state"]
+    elif fault == "unsolicited":
+        evidence["cancel_requested"] = False
+    elif fault in {"active", "lost", "float_state", "conflicting_state"}:
+        evidence["ros_goal_terminal_state"] = {
+            "active": 1,
+            "lost": 9,
+            "float_state": 2.0,
+            "conflicting_state": 3,
+        }[fault]
+    pending.write_text(record)
+    pending.chmod(0o600)
+    response = json.dumps(
+        {"protocol": "rosclaw.limo.worker.v1", "ok": True, "recovered_stop": evidence}
+    )
+    if fault == "duplicate_terminal":
+        response = response.replace(
+            '"ros_goal_terminal_state":', '"ros_goal_terminal_state":1,"ros_goal_terminal_state":'
+        )
+    elif fault == "oversize":
+        response += " " * (262144 - len(response)) + "trailing"
+    elif fault == "nonfinite":
+        response = response.replace('"linear_speed_mps": 0.0', '"linear_speed_mps": 1e999')
+    invoked = tmp_path / "called"
+    executor.worker_path.write_text(
+        "import sys\nfrom pathlib import Path\n"
+        "assert sys.argv[1:] == ['--recover-goal']\n"
+        f"Path({str(invoked)!r}).touch()\nprint({response!r})\n"
+    )
+    recovered = executor.reconcile_interrupted_goal()
+    assert invoked.exists() is (fault != "journal_collision")
+    assert pending.read_text() == record
+    assert recovered["physical_stop_observed"] is False
+    assert not recovered.get("ros_goal_cancel_confirmed")
+    assert executor(_limo_navigation_action(instance)).errors[0]["code"] == "EMERGENCY_STOP_LATCHED"
 
 
 def test_limo_terminal_worker_removes_persistent_goal_record(tmp_path):
@@ -931,7 +1001,7 @@ from pathlib import Path
 request = json.load(sys.stdin)
 if sys.argv[1:] == ["--recover-goal"]:
     assert request == {{'action_id': {action.action_id!r}, 'ros_goal_id': 'goal:daemon-killed'}}
-    evidence = dict(request, ros_goal_cancel_confirmed=True)
+    evidence = dict(request, cancel_requested=True, ros_goal_cancel_confirmed=True, ros_goal_terminal_state=2)
     print(json.dumps(dict(protocol='rosclaw.limo.worker.v1', ok=True, recovered_stop=evidence)))
 else:
     path = os.environ['ROSCLAW_LIMO_GOAL_RECORD']
@@ -957,7 +1027,9 @@ executor = LimoNavigationExecutor(instance, adapter_source=Path({str(source)!r})
     recovery_record=Path({str(record)!r}))
 executor(ActionEnvelope.from_dict({action.to_dict()!r}))
 """
-    env = {**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[2] / "src")}
+    import rosclaw
+
+    env = {**os.environ, "PYTHONPATH": str(Path(rosclaw.__file__).resolve().parent.parent)}
     process = subprocess.Popen([sys.executable, "-c", runner], start_new_session=True, env=env)
     try:
         deadline = time.monotonic() + 4
@@ -974,6 +1046,22 @@ executor(ActionEnvelope.from_dict({action.to_dict()!r}))
     assert recovered["ros_goal_id"] == "goal:daemon-killed"
     assert recovered["physical_stop_observed"] is False
     assert not record.exists()
+
+
+@pytest.mark.parametrize(
+    "field",
+    ['"accepted":false', '"extra":1e999', '"extra":NaN', '"extra":Infinity', '"extra":"\\udc00"'],
+)
+def test_limo_navigation_rejects_ambiguous_worker_json(tmp_path, field):
+    instance, source = _limo_instance(tmp_path)
+    action = _limo_navigation_action(instance)
+    payload = _limo_navigation_worker_payload(action)
+    executor = _navigation_fixture_worker(instance, source, payload)
+    text = "{" + field + "," + json.dumps(payload)[1:]
+    executor.worker_path.write_text(f"import sys\nsys.stdin.read()\nprint({text!r})\n")
+    result = executor(action)
+    assert result.final_state is ActionState.FAILED
+    assert result.errors[0]["code"] == "LIMO_WORKER_PROTOCOL_ERROR"
 
 
 def test_limo_navigation_executor_returns_task_verified_receipt(tmp_path) -> None:
@@ -1016,6 +1104,8 @@ def test_limo_navigation_executor_returns_task_verified_receipt(tmp_path) -> Non
         ("motion_evidence.odom_rotation_rad", True),
         ("motion_evidence.translation_threshold_m", 0.0),
         ("motion_evidence.rotation_threshold_rad", 0.0001),
+        ("motion_evidence.physical_motion_independently_observed", True),
+        ("stop_evidence", _limo_stop_evidence()),
         ("stopped_odometry.linear_speed_mps", False),
     ],
 )
@@ -1047,6 +1137,9 @@ def test_limo_cannot_verify_contradictory_goal_evidence(tmp_path, path, value):
     assert result.dispatch_result["ros_goal_id"] == "goal:owned"
     assert result.dispatch_result["accepted"] is True
     assert result.verification_result["success"] is False
+    assert (
+        result.observations[0]["motion_evidence"]["physical_motion_independently_observed"] is False
+    )
     assert result.errors[0]["code"] == "LIMO_NAVIGATION_VERIFICATION_FAILED"
 
 

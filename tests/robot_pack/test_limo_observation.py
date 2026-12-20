@@ -84,13 +84,14 @@ stamp = lambda n: dict(zip(("secs", "nsecs"), divmod(n, 1_000_000_000)))
 source_age = 10_000_000_000 if scenario == "stale" else 350_000_000
 source = now - source_age
 if scenario == "future": source = now + 1
-print(json.dumps({"ok": True, "protocol": request["protocol"],
+reply = json.dumps({"ok": True, "protocol": request["protocol"],
     "parent_frame": "map", "child_frame": "base_link", "source_time": stamp(source),
     "source_clock": "ros_sim" if scenario == "simulation" else "ros_wall",
     "received_ros_time": stamp(now), "received_wall_time": now / 1_000_000_000,
     "source_age_sec": (now - source) / 1_000_000_000,
     "translation": {"x": 1, "y": 2, "z": 0},
-    "rotation": {"x": 0, "y": 0, "z": 0, "w": 1, "yaw_rad": 0}}))
+    "rotation": {"x": 0, "y": 0, "z": 0, "w": 1, "yaw_rad": 0}})
+print('{"child_frame":"wrong",' + reply[1:] if scenario == "duplicate" else reply)
 """,
         encoding="utf-8",
     )
@@ -137,7 +138,7 @@ def test_worker_preserves_source_time_and_the_loaded_bytes(adapter):
         _collector(adapter)
 
 
-@pytest.mark.parametrize("case", ["stale", "future", "simulation"])
+@pytest.mark.parametrize("case", ["stale", "future", "simulation", "duplicate"])
 def test_unusable_tf_does_not_produce_a_body_snapshot(adapter, case):
     with pytest.raises(ValueError):
         _collector(adapter, case).collect()

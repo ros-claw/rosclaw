@@ -115,6 +115,10 @@ def test_cancel_and_failed_durable_admission_produce_only_reject():
         "changed",
         "wrong_receipt",
         "wrong_position",
+        "contradictory_stop",
+        "duplicate_ack",
+        "invalid_ok",
+        "crash_after_output",
         "missing",
     ],
 )
@@ -157,7 +161,12 @@ result = {payload!r}
 result.update(action_id=action, ros_goal_id=goal)
 if {wrong_position!r}:
     result['observed_final_pose']['x'] = -0.39
-print(json.dumps(result))
+if {invalid!r}:
+    result['stop_evidence'] = dict(ros_goal_id=goal, ros_goal_terminal_state=2)
+    if {invalid_ok!r}: result['ok'] = 1
+reply = json.dumps(result)
+print('{{"ok":false,'+reply[1:] if {duplicate!r} else reply)
+if {crash!r}: sys.exit(2)
 """.format(
         payload=dict(
             _limo_navigation_worker_payload(SimpleNamespace(action_id="fixture")),
@@ -177,6 +186,10 @@ print(json.dumps(result))
         after=interference in {"after_commit", "wrong_stop"},
         wrong=interference == "wrong_stop",
         wrong_position=interference == "wrong_position",
+        invalid=interference in {"contradictory_stop", "invalid_ok"},
+        invalid_ok=interference == "invalid_ok",
+        duplicate=interference == "duplicate_ack",
+        crash=interference == "crash_after_output",
         stop=_limo_interrupted_payload(SimpleNamespace(action_id="fixture"), _limo_stop_evidence()),
         missing=interference == "missing",
         changed=interference == "changed",
@@ -399,6 +412,10 @@ print(json.dumps(result))
                 "wrong_stop",
                 "wrong_receipt",
                 "wrong_position",
+                "contradictory_stop",
+                "duplicate_ack",
+                "invalid_ok",
+                "crash_after_output",
                 "changed",
                 "missing",
             }:

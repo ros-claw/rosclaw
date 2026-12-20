@@ -10,6 +10,7 @@ import time
 from collections.abc import Callable
 from contextlib import suppress
 from pathlib import Path
+from typing import Any
 
 PROTOCOL = "rosclaw.limo.dispatch.v2"
 MAX_FRAME = 4096
@@ -80,7 +81,7 @@ class LimoDispatchChannel:
                 return False
             if not self._buffer.endswith(b"\n"):
                 return False
-            request = json.loads(self._buffer, object_pairs_hook=_unique_pairs)
+            request = decode_limo_json(self._buffer.decode("utf-8"), limit=MAX_FRAME)
             goal = recorded_goal()
             identity = {**self._identity, "ros_goal_id": goal}
             if request != {**identity, "type": "prepare"}:
@@ -98,7 +99,7 @@ class LimoDispatchChannel:
             if not self.commit_possible:
                 self._write({**identity, "type": "reject"})
             return False
-        except (ValueError, UnicodeError, OSError, RecursionError):
+        except (ValueError, OSError):
             return False
         finally:
             with suppress(OSError):
@@ -114,8 +115,23 @@ class LimoDispatchChannel:
             return False
 
 
+def decode_limo_json(data: str, *, limit: int = 262_144) -> dict[str, Any]:
+    """Accept just one unambiguous object that can survive a durable UTF-8 round trip."""
+    if len(data) > limit or len(data.encode("utf-8")) > limit:
+        raise ValueError("Worker output exceeded byte limit")
+    try:
+        value = json.loads(data, object_pairs_hook=_unique_pairs)
+        if not isinstance(value, dict):
+            raise ValueError("Expected a Limo JSON object")
+        # Also catches overflow literals such as 1e999 and escaped lone surrogates.
+        json.dumps(value, ensure_ascii=False, allow_nan=False).encode("utf-8")
+        return value
+    except RecursionError as exc:
+        raise ValueError("Limo JSON exceeds nesting limit") from exc
+
+
 def _unique_pairs(items):
     result = dict(items)
     if len(result) != len(items):
-        raise ValueError("Duplicate JSON keys in goal admission")
+        raise ValueError("Duplicate Limo JSON keys")
     return result
