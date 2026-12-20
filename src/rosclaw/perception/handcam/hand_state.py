@@ -116,27 +116,38 @@ def _quality_gate(
     return ClusterQuality(pixels, valid_ratio, spread, True, "ok")
 
 
-def estimate_hand_state(
+def _near_points(
     depth_mm: np.ndarray,
     contract: CameraPoseContract,
-    *,
-    near_window_mm: float = 80.0,
-    min_pixels: int = 300,
-    max_spread_m: float = 0.25,
-    max_extent_m: float = 0.30,
-    min_valid_ratio: float = 0.5,
-    fingertip_quantile: float = 1.0,
-) -> VisualHandState:
-    """Estimate one hand's visual state from a depth frame (numpy uint16 mm)."""
+    min_pixels: int,
+    near_window_mm: float,
+) -> VisualHandState | tuple[np.ndarray, float]:
     intr: CameraIntrinsics = contract.intrinsics
-    if depth_mm is None or depth_mm.size == 0:
-        return VisualHandState("unknown", "no depth frame", None, None, None, 0.0)
+    if (
+        not isinstance(depth_mm, np.ndarray)
+        or depth_mm.size == 0
+        or depth_mm.dtype != np.uint16
+        or depth_mm.shape != (intr.height, intr.width)
+        or any(
+            type(v) not in (int, float) or not math.isfinite(v)
+            for v in (intr.fx, intr.fy, intr.ppx, intr.ppy)
+        )
+        or intr.fx <= 0
+        or intr.fy <= 0
+    ):
+        return VisualHandState("unknown", "depth or calibration mismatch", None, None, None, 0.0)
 
     roi = contract.roi
     if roi:
         x0, y0 = roi.get("x0", 0), roi.get("y0", 0)
         x1 = roi.get("x1", depth_mm.shape[1])
         y1 = roi.get("y1", depth_mm.shape[0])
+        if not (
+            all(type(v) is int for v in (x0, x1, y0, y1))
+            and 0 <= x0 < x1 <= intr.width
+            and 0 <= y0 < y1 <= intr.height
+        ):
+            return VisualHandState("unknown", "invalid depth ROI", None, None, None, 0.0)
         region = depth_mm[y0:y1, x0:x1]
         offset = (x0, y0)
     else:
@@ -158,7 +169,7 @@ def estimate_hand_state(
     thresh_low, thresh_high = _nearest_depth_mode(
         valid, min_pixels=min_pixels, window_mm=near_window_mm
     )
-    if thresh_low is None:
+    if thresh_low is None or thresh_high is None:
         return VisualHandState("unknown", "no near cluster", None, None, None, valid_ratio)
     mask = (region > 0) & (region >= thresh_low) & (region <= thresh_high)
     ys, xs = np.nonzero(mask)
@@ -176,6 +187,25 @@ def estimate_hand_state(
         ],
         axis=1,
     )
+    return points, valid_ratio
+
+
+def estimate_hand_state(
+    depth_mm: np.ndarray,
+    contract: CameraPoseContract,
+    *,
+    near_window_mm: float = 80.0,
+    min_pixels: int = 300,
+    max_spread_m: float = 0.25,
+    max_extent_m: float = 0.30,
+    min_valid_ratio: float = 0.5,
+    fingertip_quantile: float = 1.0,
+) -> VisualHandState:
+    """Estimate one hand's visual state from a depth frame (numpy uint16 mm)."""
+    sample = _near_points(depth_mm, contract, min_pixels, near_window_mm)
+    if isinstance(sample, VisualHandState):
+        return sample
+    points, valid_ratio = sample
     quality = _quality_gate(
         points,
         min_pixels=min_pixels,
@@ -271,7 +301,9 @@ def measure_visual_stability(
     post = 0.0
     if settle_time is not None:
         settled_points = [
-            c for c, t in zip(centroids, timestamps_s, strict=True) if c is not None and t >= settle_time
+            c
+            for c, t in zip(centroids, timestamps_s, strict=True)
+            if c is not None and t >= settle_time
         ]
         if settled_points:
             anchor2 = settled_points[0]
@@ -294,3 +326,59 @@ def contact_distance_m(a: VisualHandState, b: VisualHandState) -> float | None:
     if a.state != "ok" or b.state != "ok" or not a.fingertip_3d or not b.fingertip_3d:
         return None
     return math.dist(a.fingertip_3d, b.fingertip_3d)
+
+
+def estimate_pair_gap_m(depth_mm: np.ndarray, contract: CameraPoseContract) -> float | None:
+    """Approximate separation of two depth components for offline TwinTouch analysis.
+
+    Calibrated, rectified millimetre depth only. A merged component is ambiguous.
+    Sampling can overestimate the physical gap. This estimate cannot certify contact.
+    """
+    sample = _near_points(depth_mm, contract, 300, 80.0)
+    if isinstance(sample, VisualHandState):
+        return None
+    points, ratio = sample
+    if len(points) < 600 or ratio < 0.5 or not np.isfinite(points).all():
+        return None
+    # Group 6 mm voxels by 26-connected neighbours in camera space. A 2D
+    # split can erroneously put interleaved fingers on the same surface.
+    cells: dict[tuple[int, int, int], list[int]] = {}
+    for i, (x, y, z) in enumerate(np.floor(points / 0.006)):
+        cells.setdefault((int(x), int(y), int(z)), []).append(i)
+    clusters = []
+    while cells:
+        key, indices = cells.popitem()
+        pending = [key]
+        while pending:
+            x, y, z = pending.pop()
+            for dx in (-1, 0, 1):
+                for dy in (-1, 0, 1):
+                    for dz in (-1, 0, 1):
+                        other = (x + dx, y + dy, z + dz)
+                        pixels = cells.pop(other, None)
+                        if pixels:
+                            indices.extend(pixels)
+                            pending.append(other)
+        if len(indices) < 300:
+            continue
+        group = points[indices]
+        if (
+            len(clusters) == 2
+            or not _quality_gate(
+                group,
+                min_pixels=300,
+                max_spread_m=0.25,
+                max_extent_m=0.30,
+                valid_ratio=ratio,
+                min_valid_ratio=0.5,
+            ).ok
+        ):
+            return None
+        clusters.append(group[np.linspace(0, len(group) - 1, min(len(group), 800), dtype=int)])
+    if len(clusters) != 2:
+        return None
+    a, b = clusters
+    return min(
+        float(np.linalg.norm(chunk[:, None, :] - b[None, :, :], axis=2).min())
+        for chunk in np.array_split(a, 4)
+    )

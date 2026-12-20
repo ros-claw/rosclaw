@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import shutil
 import stat
@@ -136,8 +137,15 @@ def parse_json_value(raw: bytes | str) -> Any:
     def invalid(value: str) -> None:
         raise ValueError(f"Invalid JSON number: {value}")
 
+    def finite(value: str) -> float:
+        number = float(value)
+        if not math.isfinite(number):
+            invalid(value)
+        return number
+
     return json.loads(
         raw,
+        parse_float=finite,
         object_pairs_hook=unique,
         parse_constant=invalid,
     )

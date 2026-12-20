@@ -138,3 +138,31 @@ def test_contact_distance_requires_both_hands() -> None:
     assert abs(contact_distance_m(a, b) - 0.08) < 1e-9  # type: ignore[operator]
     unknown = VisualHandState("unknown", "no cluster", None, None, None, 0.0)
     assert contact_distance_m(a, unknown) is None
+
+
+def test_replay_separation_uses_both_components_and_depth() -> None:
+    from rosclaw.perception.handcam import estimate_pair_gap_m
+
+    depth = _depth_with_blob((250, 200))
+    assert estimate_pair_gap_m(depth, _contract()) is None
+    depth[170:230, 330:390] = 350
+    gap = estimate_pair_gap_m(depth, _contract())
+    assert gap is not None and 0.028 <= gap < 0.033
+    depth[170:230, 330:390] = 400
+    assert estimate_pair_gap_m(depth, _contract()) > 0.05
+    depth[90:130, 200:250] = 350
+    assert estimate_pair_gap_m(depth, _contract()) is None
+
+
+def test_replay_abstains_when_no_separate_clusters_or_wrong_calibration() -> None:
+    from rosclaw.perception.handcam import estimate_pair_gap_m
+
+    depth = _depth_with_blob((250, 200))
+    depth[170:230, 330:390] = 350
+    assert estimate_pair_gap_m(depth[:, :-2], _contract()) is None
+    assert estimate_pair_gap_m(depth, _contract(roi={"x0": -10})) is None
+    assert estimate_pair_gap_m(depth.astype(np.float32), _contract()) is None
+    assert estimate_pair_gap_m(depth, _contract(roi={"x1": 320})) is None
+    depth[170:230, 270:390] = 350
+    assert estimate_pair_gap_m(depth, _contract()) is None
+    assert estimate_pair_gap_m(np.full_like(depth, 16000), _contract()) is None

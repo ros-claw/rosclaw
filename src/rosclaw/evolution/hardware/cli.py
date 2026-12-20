@@ -1,4 +1,4 @@
-"""``rosclaw acceptance evo-rps`` command handlers (PR-EVO-HW-1)."""
+"""Read-only archive commands for recorded RH56 experiments."""
 
 from __future__ import annotations
 
@@ -6,98 +6,75 @@ import argparse
 import json
 from typing import Any
 
-from .orchestrator import (
-    DEFAULT_CONFIG,
-    OrchestratorError,
-    orchestrator_for,
-    phase_not_implemented,
-)
+import yaml
+
+from .orchestrator import orchestrator_for
 
 
-def _emit(payload: Any) -> int:
-    print(json.dumps(payload, indent=2, ensure_ascii=False, default=str))
-    return 0 if payload.get("ok", True) else 1
+def _emit(payload: dict[str, Any]) -> int:
+    print(json.dumps(payload, indent=2, ensure_ascii=False, allow_nan=False))
+    return 0 if payload.get("ok") is True else 1
 
 
-def cmd_acceptance_evo_rps_prepare(args: argparse.Namespace) -> int:
-    orchestrator = orchestrator_for(getattr(args, "config", None) or DEFAULT_CONFIG)
-    return _emit(orchestrator.prepare(dev_allow_mock=getattr(args, "dev_allow_mock", False)))
-
-
-def cmd_acceptance_evo_rps_baseline(args: argparse.Namespace) -> int:
-    orchestrator = orchestrator_for(getattr(args, "config", None) or DEFAULT_CONFIG)
+def _read(args: argparse.Namespace, *, propose: bool = False) -> int:
     try:
-        result = orchestrator.baseline(
-            sessions=int(getattr(args, "sessions", 3)),
-            rounds=int(getattr(args, "rounds", 40)),
-            seed_start=int(getattr(args, "seed_start", 0)),
+        archive = orchestrator_for(args.config)
+        return _emit(
+            archive.propose(max_candidates=args.max_candidates)
+            if propose
+            else archive.report(include_sessions=getattr(args, "sessions", False))
         )
-    except OrchestratorError as exc:
-        return _emit({"ok": False, "blocked": str(exc)})
-    return _emit(result)
-
-
-def cmd_acceptance_evo_rps_report(args: argparse.Namespace) -> int:
-    orchestrator = orchestrator_for(getattr(args, "config", None) or DEFAULT_CONFIG)
-    return _emit(orchestrator.report())
-
-
-def cmd_acceptance_evo_rps_distill(args: argparse.Namespace) -> int:
-    orchestrator = orchestrator_for(getattr(args, "config", None) or DEFAULT_CONFIG)
-    return _emit(orchestrator.distill())
+    except (
+        ValueError,
+        OSError,
+        yaml.YAMLError,
+        TypeError,
+        AttributeError,
+        OverflowError,
+        RecursionError,
+    ):
+        return _emit(
+            {"ok": False, "hardware_qualified": False, "blocked": "INVALID_OR_MISSING_ARCHIVE"}
+        )
 
 
 def cmd_acceptance_evo_rps_propose(args: argparse.Namespace) -> int:
-    orchestrator = orchestrator_for(getattr(args, "config", None) or DEFAULT_CONFIG)
-    try:
-        result = orchestrator.propose(max_candidates=int(getattr(args, "max_candidates", 8)))
-    except OrchestratorError as exc:
-        return _emit({"ok": False, "blocked": str(exc)})
-    return _emit(result)
+    return _read(args, propose=True)
 
 
-def cmd_acceptance_evo_rps_validate(args: argparse.Namespace) -> int:
-    orchestrator = orchestrator_for(getattr(args, "config", None) or DEFAULT_CONFIG)
-    try:
-        result = orchestrator.validate(shadow_rounds=int(getattr(args, "shadow_rounds", 12)))
-    except OrchestratorError as exc:
-        return _emit({"ok": False, "blocked": str(exc)})
-    return _emit(result)
+def add_acceptance_parser(subparsers: Any) -> None:
+    group = subparsers.add_parser("acceptance", help="Inspect historical acceptance evidence")
+    archive = group.add_subparsers(required=True).add_parser("evo-rps", help="Read RH56 archives")
+    phases = archive.add_subparsers(required=True, dest="phase")
+    for name, help_text in (
+        ("report", "Inspect a recorded manifest without accessing hardware"),
+        ("propose", "Preview changes for the last recorded failure without applying them"),
+    ):
+        phase = phases.add_parser(name, help=help_text)
+        phase.add_argument("--config", type=str, required=True, help="Original experiment YAML")
+        if name == "report":
+            phase.add_argument("--sessions", action="store_true", help="Include archived sessions")
+            phase.set_defaults(func=_read)
+        else:
+            phase.add_argument("--max-candidates", type=int, default=8)
+            phase.set_defaults(func=cmd_acceptance_evo_rps_propose)
 
 
-def cmd_acceptance_evo_rps_canary(args: argparse.Namespace) -> int:
-    orchestrator = orchestrator_for(getattr(args, "config", None) or DEFAULT_CONFIG)
-    try:
-        result = orchestrator.canary(
-            blocks=int(getattr(args, "blocks", 3)),
-            rounds=int(getattr(args, "rounds", 40)),
-            candidate_id=getattr(args, "candidate_id", None) or None,
+def dispatch_acceptance_argv(argv: list[str]) -> int:
+    if (
+        argv[1:2] == ["evo-rps"]
+        and len(argv) > 2
+        and argv[2]
+        in {"prepare", "baseline", "canary", "validate", "distill", "promote", "recurrence"}
+    ):
+        return _emit(
+            {
+                "ok": False,
+                "blocked": "DIRECT_HARDWARE_RUNNER_RETIRED",
+                "message": "Use report or propose with --config for archives. Live actions require a supported Robot Pack and rosclawd.",
+            }
         )
-    except OrchestratorError as exc:
-        return _emit({"ok": False, "blocked": str(exc)})
-    return _emit(result)
-
-
-def cmd_acceptance_evo_rps_promote(args: argparse.Namespace) -> int:
-    orchestrator = orchestrator_for(getattr(args, "config", None) or DEFAULT_CONFIG)
-    try:
-        result = orchestrator.promote()
-    except OrchestratorError as exc:
-        return _emit({"ok": False, "blocked": str(exc)})
-    return _emit(result)
-
-
-def cmd_acceptance_evo_rps_recurrence(args: argparse.Namespace) -> int:
-    orchestrator = orchestrator_for(getattr(args, "config", None) or DEFAULT_CONFIG)
-    try:
-        result = orchestrator.recurrence(rounds=int(getattr(args, "rounds", 40)))
-    except OrchestratorError as exc:
-        return _emit({"ok": False, "blocked": str(exc)})
-    return _emit(result)
-
-
-def cmd_acceptance_evo_rps_future(phase: str):
-    def handler(args: argparse.Namespace) -> int:
-        return _emit(phase_not_implemented(phase))
-
-    return handler
+    parser = argparse.ArgumentParser(prog="rosclaw", allow_abbrev=False)
+    add_acceptance_parser(parser.add_subparsers(required=True))
+    args = parser.parse_args(argv)
+    return args.func(args)

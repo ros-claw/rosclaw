@@ -7039,85 +7039,9 @@ def _main() -> int:
     memory_migrate_parser.add_argument("--source-sqlite", help="Read-only legacy experience archive")
     memory_migrate_parser.add_argument("--json", action="store_true", help="JSON output")
 
-    # acceptance subcommand (Evo-RPS hardware self-evolution, PR-EVO-HW-1)
-    from rosclaw.evolution.hardware.cli import (
-        cmd_acceptance_evo_rps_baseline,
-        cmd_acceptance_evo_rps_canary,
-        cmd_acceptance_evo_rps_distill,
-        cmd_acceptance_evo_rps_prepare,
-        cmd_acceptance_evo_rps_promote,
-        cmd_acceptance_evo_rps_propose,
-        cmd_acceptance_evo_rps_recurrence,
-        cmd_acceptance_evo_rps_report,
-        cmd_acceptance_evo_rps_validate,
-    )
+    from rosclaw.evolution.hardware.cli import add_acceptance_parser
 
-    acceptance_parser = subparsers.add_parser(
-        "acceptance", help="Hardware acceptance experiments (Evo-RPS)"
-    )
-    acceptance_subparsers = acceptance_parser.add_subparsers(dest="acceptance_command")
-    evo_rps_parser = acceptance_subparsers.add_parser(
-        "evo-rps", help="Evo-RPS self-evolution acceptance"
-    )
-    evo_rps_subparsers = evo_rps_parser.add_subparsers(dest="evo_rps_phase")
-
-    def _evo_rps_phase(name: str, handler, help_text: str) -> None:
-        phase_parser = evo_rps_subparsers.add_parser(name, help=help_text)
-        phase_parser.add_argument("--config", default=None, help="Experiment contract YAML")
-        phase_parser.set_defaults(func=handler)
-
-    _evo_rps_phase(
-        "prepare", cmd_acceptance_evo_rps_prepare, "Provision namespace + preflight gates"
-    )
-    evo_rps_subparsers.choices["prepare"].add_argument(
-        "--dev-allow-mock",
-        action="store_true",
-        help="Harness development only: disclosed mock camera (never acceptance)",
-    )
-    baseline_phase = evo_rps_subparsers.add_parser("baseline", help="Run baseline sessions")
-    baseline_phase.add_argument("--config", default=None, help="Experiment contract YAML")
-    baseline_phase.add_argument("--sessions", type=int, default=3)
-    baseline_phase.add_argument("--rounds", type=int, default=40)
-    baseline_phase.add_argument("--seed-start", type=int, default=0)
-    baseline_phase.set_defaults(func=cmd_acceptance_evo_rps_baseline)
-    _evo_rps_phase("report", cmd_acceptance_evo_rps_report, "Build the evidence report")
-    _evo_rps_phase(
-        "distill", cmd_acceptance_evo_rps_distill, "Distill baseline sessions into the namespace"
-    )
-    propose_phase = evo_rps_subparsers.add_parser(
-        "propose", help="Generate bounded candidates (AUTO v1)"
-    )
-    propose_phase.add_argument("--config", default=None)
-    propose_phase.add_argument("--max-candidates", type=int, default=8)
-    propose_phase.set_defaults(func=cmd_acceptance_evo_rps_propose)
-    validate_phase = evo_rps_subparsers.add_parser(
-        "validate", help="Run the full candidate gate pipeline (L1/L2 sandbox)"
-    )
-    validate_phase.add_argument("--config", default=None)
-    validate_phase.add_argument("--shadow-rounds", type=int, default=12)
-    validate_phase.set_defaults(func=cmd_acceptance_evo_rps_validate)
-    canary_phase = evo_rps_subparsers.add_parser(
-        "canary", help="A/B/C real-machine canary (interleaved arms)"
-    )
-    canary_phase.add_argument("--config", default=None)
-    canary_phase.add_argument("--blocks", type=int, default=3)
-    canary_phase.add_argument("--rounds", type=int, default=40)
-    canary_phase.add_argument(
-        "--candidate-id",
-        default=None,
-        help="Operator-directed candidate (bypasses the untried ladder for "
-        "statistical-power top-ups; disclosed in the evidence manifest)",
-    )
-    canary_phase.set_defaults(func=cmd_acceptance_evo_rps_canary)
-    _evo_rps_phase(
-        "promote", cmd_acceptance_evo_rps_promote, "Evaluate the promotion gate (Phase 7)"
-    )
-    recurrence_phase = evo_rps_subparsers.add_parser(
-        "recurrence", help="Phase 8: auto-apply the promoted rule on recurrence"
-    )
-    recurrence_phase.add_argument("--config", default=None)
-    recurrence_phase.add_argument("--rounds", type=int, default=40)
-    recurrence_phase.set_defaults(func=cmd_acceptance_evo_rps_recurrence)
+    add_acceptance_parser(subparsers)
 
     # darwin subcommand
     darwin_parser = subparsers.add_parser("darwin", help="Darwin benchmark engine")
@@ -8120,10 +8044,7 @@ def _main() -> int:
                 bench_parser.print_help()
                 return 1
         elif args.command == "acceptance":
-            if getattr(args, "func", None):
-                return args.func(args)
-            acceptance_parser.print_help()
-            return 1
+            return args.func(args)
         elif args.command == "hub":
             return dispatch_hub_command(args)
         elif args.command == "agent":

@@ -1,11 +1,6 @@
-# ROSClaw Evo-RPS acceptance experiment — v1 contract.
-#
-# 双手视觉竞技中的工况感知、安全自适应与复发恢复 (真机自进化v2.md §12).
-#
-# This config is the single source of truth for the acceptance harness:
-# scripts/acceptance/evo_rps/* and src/rosclaw/evolution/hardware/* refuse
-# to run when it is internally inconsistent, and every run binds its
-# evidence to this file's hash.
+# Reference copy for reading legacy Evo-RPS evidence only.
+# Preserve the original field values for the recorded config hash.
+# The CLI ignores historical driver paths and cannot start a hardware session.
 
 schema_version: rosclaw.acceptance.evo_rps.v1
 

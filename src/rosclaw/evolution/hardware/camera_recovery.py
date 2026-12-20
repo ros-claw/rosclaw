@@ -117,24 +117,6 @@ class RecoveryResult:
 StepHandler = Callable[[dict[str, Any]], tuple[bool, str]]
 
 
-def _default_handlers() -> dict[str, StepHandler]:
-    def ok(detail: str = "") -> tuple[bool, str]:
-        return True, detail
-
-    return {
-        "stop_node": lambda ctx: ctx["stop"](),
-        "start_node": lambda ctx: ctx["start"](),
-        "wait_1s": lambda ctx: (time.sleep(1.0), ok())[1],
-        "wait_2s": lambda ctx: (time.sleep(2.0), ok())[1],
-        "hardware_reset": lambda ctx: ctx["hardware_reset"](),
-        "wait_reenumeration": lambda ctx: ctx["wait_reenumeration"](),
-        "require_10_fresh_frames": lambda ctx: ctx["require_fresh_frames"](10),
-        "rgb_depth_sync_check": lambda ctx: ctx["rgb_depth_sync_check"](),
-        "new_camera_session": lambda ctx: ctx["new_camera_session"](),
-        "resume_task": lambda ctx: ok("perception restored; REAL permit untouched"),
-    }
-
-
 def run_recovery(
     procedure: str,
     *,
@@ -143,9 +125,7 @@ def run_recovery(
     """Execute one procedure as a timed state machine (fail-fast)."""
     if procedure not in RECOVERY_PROCEDURES:
         raise ValueError(f"unknown recovery procedure {procedure!r}")
-    table = dict(_default_handlers())
-    if handlers:
-        table.update(handlers)
+    table = handlers or {}
     result = RecoveryResult(procedure=procedure, recovered=False, ttr_s=0.0)
     started = time.monotonic()
     context: dict[str, Any] = {}
@@ -157,10 +137,18 @@ def run_recovery(
         else:
             try:
                 ok, detail = handler(context)
+                if type(ok) is not bool or not isinstance(detail, str):
+                    ok, detail = False, "Invalid step acknowledgement"
+                if name == "new_camera_session" and ok:
+                    session = context.get("camera_session_id")
+                    if not isinstance(session, str) or not session.strip():
+                        ok, detail = False, "Missing camera session identity"
             except Exception as exc:  # noqa: BLE001
                 ok, detail = False, f"{type(exc).__name__}: {exc}"
         result.steps.append(
-            StepResult(name=name, ok=bool(ok), duration_s=time.monotonic() - step_started, detail=detail)
+            StepResult(
+                name=name, ok=bool(ok), duration_s=time.monotonic() - step_started, detail=detail
+            )
         )
         if not ok:
             if name in ("hardware_reset", "wait_reenumeration"):

@@ -69,9 +69,9 @@ class Candidate:
 
 
 def _candidate_id(experiment_id: str, ordinal: int, changes: dict[str, Any]) -> str:
-    digest = hashlib.sha256(
-        json.dumps(changes, sort_keys=True, default=str).encode()
-    ).hexdigest()[:8]
+    digest = hashlib.sha256(json.dumps(changes, sort_keys=True, default=str).encode()).hexdigest()[
+        :8
+    ]
     return f"cand_{experiment_id}_{ordinal:03d}_{digest}"
 
 
@@ -83,6 +83,8 @@ def generate_candidates(
     max_candidates: int = MAX_CANDIDATES,
 ) -> list[Candidate]:
     """Bounded, explainable candidate generation (≤ max_candidates)."""
+    if type(max_candidates) is not int or max_candidates < 1:
+        raise CandidateError("max_candidates must be a positive integer")
     if max_candidates > MAX_CANDIDATES:
         raise CandidateError(
             f"max_candidates {max_candidates} > {MAX_CANDIDATES} — the search "
@@ -109,7 +111,11 @@ def generate_candidates(
     for value in space.telemetry_hz:
         if value != 5:
             singles.append({"telemetry_hz": value})
-    cooldown_points = [s for s in singles if s and ("inter_round_cooldown_sec" in s or "cooldown_every_n_rounds" in s)]
+    cooldown_points = [
+        s
+        for s in singles
+        if s and ("inter_round_cooldown_sec" in s or "cooldown_every_n_rounds" in s)
+    ]
     pose_points = [
         p
         for p in (
@@ -118,7 +124,9 @@ def generate_candidates(
         )
         if True in space.neutral_pose_between_blocks or True in space.rehome_between_blocks
     ]
-    combos = [dict(itertools.chain(c.items(), p.items())) for c in cooldown_points for p in pose_points]
+    combos = [
+        dict(itertools.chain(c.items(), p.items())) for c in cooldown_points for p in pose_points
+    ]
     for changes in singles + combos:
         key = json.dumps(changes, sort_keys=True, default=str)
         if key not in seen:

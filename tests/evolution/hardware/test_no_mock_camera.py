@@ -91,33 +91,58 @@ def test_serial_absent_blocks() -> None:
     assert "BLOCKED: RH56_SERIAL_UNAVAILABLE" in report.blocked
 
 
-def test_camera_env_subprocess_probe_used_when_in_process_missing(monkeypatch) -> None:
-    """The acceptance CLI may run in an interpreter without pyrealsense2;
-    the probe must fall back to the camera-capable task env before ever
-    declaring perception unavailable (live finding 2026-07-25)."""
-    import json
-    import subprocess as sp
+def test_probes_are_strict_and_missing_is_not_mock() -> None:
+    for key in ["camera_probe", "serial_probe", "store_probe"]:
+        for invalid in [
+            {"available": "no"},
+            {"available": 1},
+            {"available": True, "mock_used": True},
+            {"available": True, "fixture": True},
+        ]:
+            probes = {
+                "camera_probe": lambda: CAMERA_OK,
+                "serial_probe": lambda: SERIAL_OK,
+                "store_probe": lambda: STORE_OK,
+            }
+            probes[key] = lambda invalid=invalid: invalid
+            assert not run_preflight(_config(), **probes).ok
 
-    import rosclaw.evolution.hardware.preflight as pf
 
-    monkeypatch.setitem(__import__("sys").modules, "pyrealsense2", None)
-    monkeypatch.setattr(pf, "CAMERA_ENV_PY", __import__("sys").executable)
-    completed = sp.CompletedProcess(
-        args=[], returncode=0,
-        stdout=json.dumps([{"name": "D435I", "serial": "x", "firmware": "f"}]) + "\n",
-        stderr="",
+def test_dev_does_not_mutate_probe_or_pass_as_formal():
+    camera = {"available": False}
+    config = _config()
+    probes = {"serial_probe": lambda: SERIAL_OK, "store_probe": lambda: STORE_OK}
+    test = run_preflight(config, camera_probe=lambda: camera, dev_allow_mock=True, **probes)
+    assert test.dev_mode and "mock_used" not in camera
+    assert not run_preflight(
+        config, camera_probe=lambda: camera, dev_allow_mock="false", **probes
+    ).ok
+    assert run_preflight(
+        config, camera_probe=lambda: CAMERA_OK, dev_allow_mock=True, **probes
+    ).dev_mode
+
+
+def test_config_alone_cannot_enable_mock(tmp_path):
+    from dataclasses import replace
+
+    config = replace(_config(), allow_mock_camera=True)
+    report = run_preflight(
+        config,
+        camera_probe=lambda: {"available": False},
+        serial_probe=lambda: SERIAL_OK,
+        store_probe=lambda: STORE_OK,
     )
-    monkeypatch.setattr(sp, "run", lambda *a, **k: completed)
-    probe = pf._subprocess_camera_probe()
-    assert probe["available"] is True
-    assert probe["via"] == "camera_env"
-    assert probe["devices"][0]["serial"] == "x"
+    assert not report.ok
 
 
-def test_camera_env_probe_honest_when_env_missing(monkeypatch) -> None:
+def test_no_default_camera_or_subprocess_fallback():
+    import inspect
+
     import rosclaw.evolution.hardware.preflight as pf
 
-    monkeypatch.setattr(pf, "CAMERA_ENV_PY", "/nonexistent/python")
-    probe = pf._subprocess_camera_probe()
-    assert probe["available"] is False
-    assert "pyrealsense2_not_installed" in probe["reason"]
+    source = inspect.getsource(pf)
+    for forbidden in ("subprocess", "pyrealsense2", "/home/", "/dev/", "StoreFactory"):
+        assert forbidden not in source
+    report = run_preflight(_config())
+    assert not report.ok
+    assert len(report.blocked) >= 3

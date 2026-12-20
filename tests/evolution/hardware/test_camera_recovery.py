@@ -86,3 +86,16 @@ def test_procedural_memory_schema() -> None:
     assert md["device"]["serial"] == "231122070092"
     assert md["pre_fault_frame_age_ms"] == 2100.0
     assert "stop_node" in md["recovery_hint"]
+
+
+@pytest.mark.parametrize("value", [None, "false", 1, 0, " "])
+def test_fresh_frames_must_be_acknowledged(value) -> None:
+    table = _ok_handlers()
+    table["require_10_fresh_frames"] = lambda ctx: (value, "")
+    assert not run_recovery("B_reset_fresh_frames", handlers=table).recovered
+
+
+def test_camera_episode_cannot_be_blank() -> None:
+    table = _ok_handlers()
+    table["new_camera_session"] = lambda ctx: (True, "")
+    assert not run_recovery("B_reset_fresh_frames", handlers=table).recovered

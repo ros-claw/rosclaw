@@ -17,11 +17,13 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-import yaml
+from rosclaw.utils.files import read_regular_file
+from rosclaw.utils.yaml import load_unique_yaml
 
 SCHEMA_VERSION = "rosclaw.acceptance.evo_rps.v1"
 BLOCKED_PHYSICAL_PERCEPTION_UNAVAILABLE = "BLOCKED: PHYSICAL_PERCEPTION_UNAVAILABLE"
@@ -90,9 +92,7 @@ class CandidateSpace:
             if name in candidate and candidate[name] not in (0, 0.0, False, None)
         ]
         if len(active_cooldowns) > 1:
-            errors.append(
-                f"cooldown-class parameters are non-stackable: {active_cooldowns} (§五A)"
-            )
+            errors.append(f"cooldown-class parameters are non-stackable: {active_cooldowns} (§五A)")
         return errors
 
 
@@ -131,8 +131,7 @@ class EvoRpsConfig:
     def seekdb_dsn(self) -> str:
         ns = self.namespace
         return (
-            f"seekdb://{ns['seekdb_user']}@{ns['seekdb_host']}:{ns['seekdb_port']}"
-            f"/{ns['database']}"
+            f"seekdb://{ns['seekdb_user']}@{ns['seekdb_host']}:{ns['seekdb_port']}/{ns['database']}"
         )
 
     def validate(self) -> list[str]:
@@ -145,7 +144,7 @@ class EvoRpsConfig:
             errors.append("experiment.id must not be empty")
         if self.rounds_per_session <= 0:
             errors.append("task.rounds_per_session must be positive")
-        if self.temperature_abort_c <= 0:
+        if not math.isfinite(self.temperature_abort_c) or self.temperature_abort_c <= 0:
             errors.append("safety.experiment_temperature_abort_c must be positive")
         if self.unattended_real_execution:
             errors.append("safety.unattended_real_execution must stay false for acceptance")
@@ -178,13 +177,51 @@ class EvoRpsConfig:
 
 def load_config(path: str | Path) -> EvoRpsConfig:
     path = Path(path)
-    with open(path, encoding="utf-8") as handle:
-        raw = yaml.safe_load(handle)
+    raw = load_unique_yaml(read_regular_file(path.absolute(), max_bytes=1024 * 1024), plain=True)
+    if not isinstance(raw, dict) or not all(
+        isinstance(raw.get(k), dict)
+        for k in (
+            "experiment",
+            "hardware",
+            "task",
+            "safety",
+            "candidate_space",
+            "task_driver",
+            "namespace",
+        )
+    ):
+        raise ValidationError("Incomplete experiment contract")
     experiment = raw.get("experiment") or {}
     hardware = raw.get("hardware") or {}
     task = raw.get("task") or {}
     safety = raw.get("safety") or {}
     space = raw.get("candidate_space") or {}
+    if (
+        any(
+            safety.get(k) is not True
+            for k in (
+                "operator_present",
+                "physical_estop_required",
+                "force_hard_limit_from_calibration",
+            )
+        )
+        or safety.get("unattended_real_execution") is not False
+    ):
+        raise ValidationError("Incomplete safety requirements")
+    if (
+        task.get("external_visual_critic") is not True
+        or task.get("telemetry_consensus") is not True
+    ):
+        raise ValidationError("Task requires external visual critic and telemetry")
+    if type(task.get("rounds_per_session")) is not int or type(
+        safety.get("experiment_temperature_abort_c")
+    ) not in (int, float):
+        raise ValidationError("Invalid round count or temperature limit")
+    if experiment.get("require_clean_namespace") is not True or any(
+        type(experiment.get(k)) is not bool
+        for k in ("allow_mock_camera", "allow_fixture_execution")
+    ):
+        raise ValidationError("Invalid experiment mode")
     config = EvoRpsConfig(
         path=path,
         raw=raw,

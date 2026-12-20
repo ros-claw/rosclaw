@@ -94,6 +94,7 @@ _PRODUCT = ("rosclaw.product.cli", "dispatch_product_argv")
 _GOALFORGE = ("rosclaw.simforge.phase4_cli", "dispatch_phase4_argv")
 _SIMFORGE_RESEARCH = ("rosclaw.simforge.phase3_cli", "dispatch_phase3_argv")
 _DOMAIN_HANDLERS = {
+    "acceptance": (("rosclaw.evolution.hardware.cli", "dispatch_acceptance_argv"),),
     **dict.fromkeys(
         ("doctor", "firstboot", "config", "profile"),
         (("rosclaw.firstboot.cli", "dispatch_workspace_argv"),),
