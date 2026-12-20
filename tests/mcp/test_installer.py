@@ -7,7 +7,12 @@ from typing import Any
 
 import pytest
 
-from rosclaw.mcp.onboarding.errors import PermissionDeniedError, PreflightError
+from rosclaw.mcp.onboarding.errors import (
+    BindingError,
+    InstallationError,
+    PermissionDeniedError,
+    PreflightError,
+)
 from rosclaw.mcp.onboarding.installer import InstallEngine, PythonPackageInstaller
 from rosclaw.mcp.onboarding.schema import Artifact, McpManifest, PermissionDecl, Permissions
 
@@ -135,6 +140,92 @@ def test_python_installer_dry_run_returns_command(unitree_manifest: McpManifest)
     info = installer.install(unitree_manifest, artifact, dry_run=True)
     assert info["dry_run"] is True
     assert "unitree-g1-mcp" in info["command"]
+
+
+def test_failure_preserves_concurrent_body_edit_and_removes_new_records(
+    fake_home,
+    project_root,
+    monkeypatch_registry,
+    patched_select_installer,
+    monkeypatch,
+):
+    monkeypatch_registry.install("unitree-g1")
+    engine = InstallEngine(home=fake_home, project_root=project_root)
+    body = engine.body_binding.resolver.body_yaml_path
+    body.parent.mkdir(parents=True, exist_ok=True)
+    body.write_text("schema_version: rosclaw.body.v1\n")
+    updated = "schema_version: rosclaw.body.v1\nrobot: {serial: changed}\n"
+
+    def fail(*args, **kwargs):
+        body.write_text(updated)
+        raise OSError("simulated registry failure")
+
+    monkeypatch.setattr(engine.registry, "add", fail)
+    with pytest.raises(InstallationError, match="simulated registry failure"):
+        engine.install("unitree-g1")
+    assert body.read_text() == updated
+    assert not engine.lockfile.path.exists()
+    assert not engine.permission_store.path.exists()
+    assert not (fake_home / "mcp/runtime/unitree-g1.yaml").exists()
+    assert not (fake_home / "mcp/bin/rosclaw-mcp-run").exists()
+    assert not engine.claude_merge.mcp_json_path.exists()
+
+
+@pytest.mark.parametrize("operation", ["plan", "install"])
+def test_invalid_binding_rejected_before_install(
+    fake_home,
+    project_root,
+    monkeypatch,
+    unitree_manifest,
+    operation,
+):
+    engine = InstallEngine(home=fake_home, project_root=project_root)
+    solved = engine.version_solver.solve(unitree_manifest.id)
+    solved.manifest.body_binding.template["installed_components"] = {"sensors": {}}
+    monkeypatch.setattr(engine.version_solver, "solve", lambda *a, **kw: solved)
+    monkeypatch.setattr(
+        "rosclaw.mcp.onboarding.installer._select_installer",
+        lambda *a: pytest.fail("artifact must not run"),
+    )
+    with pytest.raises(BindingError):
+        getattr(engine, operation)("unitree-g1")
+
+
+def test_post_publish_cleanup_cannot_undo_a_committed_connection(
+    fake_home,
+    project_root,
+    monkeypatch_registry,
+    patched_select_installer,
+    monkeypatch,
+):
+    from rosclaw.mcp.onboarding.rollback import RollbackContext
+
+    monkeypatch_registry.install("unitree-g1")
+    engine = InstallEngine(home=fake_home, project_root=project_root)
+    body = engine.body_binding.resolver.body_yaml_path
+    body.parent.mkdir(parents=True, exist_ok=True)
+    body.write_text("schema_version: rosclaw.body.v1\n")
+
+    def failed_cleanup(_):
+        raise OSError("cannot clean staging")
+
+    monkeypatch.setattr(RollbackContext, "commit", failed_cleanup)
+    result = engine.install("unitree-g1")
+    assert result.success
+    assert result.warnings and "staging" in result.warnings[0]
+    assert "unitree_g1" in body.read_text()
+    assert engine.registry.get("unitree-g1").status == "installed"
+
+
+def test_skip_flags_apply_to_the_preview(fake_home, project_root):
+    engine = InstallEngine(home=fake_home, project_root=project_root)
+    result = engine.install("unitree-g1", dry_run=True, skip_body=True, skip_claude=True)
+    assert result.binding_result is None
+    assert result.installed_record.body_binding_key is None
+    assert result.claude_result is None
+    plan = engine.plan("unitree-g1", skip_body=True, skip_claude=True)
+    assert not plan.body_patch
+    assert plan.claude_action == "skip"
 
 
 def test_select_installer_unsupported_type() -> None:

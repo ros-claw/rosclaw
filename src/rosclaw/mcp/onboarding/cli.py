@@ -244,7 +244,13 @@ def dispatch_mcp_install(args: argparse.Namespace) -> int:
 
     if args.dry_run:
         try:
-            install_plan = engine.plan(args.alias, version=args.version)
+            install_plan = engine.plan(
+                args.alias,
+                version=args.version,
+                skip_body=args.skip_body,
+                skip_claude=args.skip_claude,
+                allow_dangerous=args.allow_dangerous,
+            )
         except OnboardingError as exc:
             print(f"[ROSClaw MCP] ❌ Cannot plan install: {exc}", file=sys.stderr)
             return 1
@@ -277,6 +283,8 @@ def dispatch_mcp_install(args: argparse.Namespace) -> int:
                 print(f"  granted: {', '.join(install_plan.permission_state.granted)}")
             if install_plan.permission_state.denied:
                 print(f"  denied:  {', '.join(install_plan.permission_state.denied)}")
+            if install_plan.permission_state.pending:
+                print(f"  pending: {', '.join(install_plan.permission_state.pending)}")
         print(f"Claude merge: {install_plan.claude_action}")
         print("-" * 60)
         print("Dry run: no changes will be written.")
@@ -318,11 +326,15 @@ def dispatch_mcp_install(args: argparse.Namespace) -> int:
             print(f"Runner script:  {install_result.runner_script_path}")
         if install_result.binding_result:
             print(f"Body binding:   {install_result.binding_result.binding_key}")
+            if missing := install_result.binding_result.missing_required_fields:
+                print(f"Missing body fields: {', '.join(missing)}")
             if install_result.binding_result.patched_paths:
                 print(f"  paths:        {', '.join(install_result.binding_result.patched_paths)}")
         if install_result.claude_result:
             print(f"Claude merge:   {install_result.claude_result.action}")
         print("Status:       installed")
+        for warning in install_result.warnings:
+            print(warning, file=sys.stderr)
         print("=" * 60)
         return 0
 

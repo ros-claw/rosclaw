@@ -16,12 +16,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-import yaml
-
 from rosclaw.firstboot.workspace import resolve_home
 from rosclaw.mcp.onboarding.binding import BodyBindingManager
 from rosclaw.mcp.onboarding.claude_merge import ClaudeMcpMerge
-from rosclaw.mcp.onboarding.errors import EurdfProfileMissingError
 from rosclaw.mcp.onboarding.hub_client import HubClient
 from rosclaw.mcp.onboarding.installed import InstalledRegistry
 from rosclaw.mcp.onboarding.permissions import PermissionStore
@@ -357,47 +354,7 @@ class HealthRunner:
         check: HealthCheck,
         manifest: McpManifest,
     ) -> tuple[bool, str]:
-        binding = manifest.body_binding
-        if binding is None:
-            return True, "no body binding declared"
-
-        # e-URDF profile presence. Required missing profiles fail immediately;
-        # optional-only missing profiles are allowed to pass without a linked body.
-        eurdf = manifest.eurdf
-        if eurdf and eurdf.profiles:
-            try:
-                profile_id, _ = self.body_binding.ensure_eurdf(eurdf, dry_run=True)
-            except EurdfProfileMissingError:
-                return False, "required e-URDF profile not installed"
-            if profile_id is None:
-                has_required = any(p.required for p in eurdf.profiles)
-                if has_required:
-                    return False, "required e-URDF profile not installed"
-                return True, "optional e-URDF profile not installed"
-
-        if not self.body_binding.resolver.is_linked():
-            return False, f"body not linked at {self.body_binding.resolver.body_yaml_path}"
-        body_path = self.body_binding.resolver.body_yaml_path
-        try:
-            with open(body_path, encoding="utf-8") as f:
-                data = yaml.safe_load(f) or {}
-        except Exception as exc:  # noqa: BLE001
-            return False, f"cannot read body.yaml: {exc}"
-
-        # Verify every declared write path is present in body.yaml.
-        target_paths = list(binding.write_paths.values()) if binding.write_paths else []
-        if not target_paths:
-            target_paths = [binding.binding_key]
-        for target_path in target_paths:
-            current: Any = data
-            for part in target_path.split("."):
-                if not isinstance(current, dict):
-                    return False, f"binding key '{target_path}' not present"
-                current = current.get(part)
-            if current is None:
-                return False, f"binding key '{target_path}' not present"
-
-        return True, "binding OK"
+        return self.body_binding.check_binding(manifest)
 
     def _check_permissions(
         self,

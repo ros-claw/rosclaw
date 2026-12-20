@@ -8,21 +8,24 @@ from __future__ import annotations
 
 import hashlib
 import json
-from dataclasses import dataclass
+import re
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 import yaml
 
-from rosclaw.body.resolver import BodyNotLinkedError, BodyResolver
+from rosclaw.body.resolver import BodyResolver
+from rosclaw.mcp.onboarding.errors import (
+    BindingError,
+    EurdfProfileMissingError,
+)
 from rosclaw.mcp.onboarding.errors import (
     BodyNotLinkedError as OnboardingBodyNotLinkedError,
 )
-from rosclaw.mcp.onboarding.errors import (
-    EurdfProfileMissingError,
-)
 from rosclaw.mcp.onboarding.schema import BodyBindingTemplate, EurdfBinding, McpManifest
 from rosclaw.runtime.eurdf_loader import RobotRegistry
+from rosclaw.utils.files import atomic_write_bytes
 
 
 @dataclass
@@ -33,14 +36,8 @@ class BindingResult:
     body_yaml_path: Path
     eurdf_profile: str | None = None
     eurdf_hash: str | None = None
-    patched_paths: list[str] = None  # type: ignore[assignment]
-    missing_required_fields: list[str] = None  # type: ignore[assignment]
-
-    def __post_init__(self) -> None:
-        if self.patched_paths is None:
-            self.patched_paths = []
-        if self.missing_required_fields is None:
-            self.missing_required_fields = []
+    patched_paths: list[str] = field(default_factory=list)
+    missing_required_fields: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -89,6 +86,31 @@ def _build_body_patch(binding: BodyBindingTemplate) -> dict[str, Any]:
         if key in targeted_prefixes:
             continue
         patch[key] = value
+    return patch
+
+
+def binding_patch(manifest: McpManifest) -> dict[str, Any]:
+    """One installer owns exactly its named MCP connection."""
+    binding = manifest.body_binding
+    if binding is None:
+        return {}
+    key = binding.binding_key
+    target = f"mcp_bindings.{key}"
+    if (
+        not isinstance(key, str)
+        or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_-]*", key)
+        or list(binding.write_paths.values()) != [target]
+    ):
+        raise BindingError("Expected one declared MCP binding path")
+    patch = _build_body_patch(binding)
+    entry = patch.get(target)
+    if (
+        set(patch) != {target}
+        or not isinstance(entry, dict)
+        or entry.get("manifest_id") != manifest.id
+        or entry.get("server") not in (manifest.server_name, f"rosclaw-{manifest.server_name}")
+    ):
+        raise BindingError("MCP binding must match this server and manifest")
     return patch
 
 
@@ -156,71 +178,91 @@ class BodyBindingManager:
 
         return None, None
 
-    def check_required_fields(self, required_fields: list[str]) -> list[str]:
-        """Return required fields that are missing from body.yaml."""
-        if not self.resolver.body_yaml_path.exists():
-            raise OnboardingBodyNotLinkedError(f"No body linked at {self.resolver.body_yaml_path}")
-        with open(self.resolver.body_yaml_path, encoding="utf-8") as f:
-            data = yaml.safe_load(f) or {}
-        missing: list[str] = []
-        for path in required_fields:
-            value = _get_nested(data, path)
-            if value is None or value == "":
-                missing.append(path)
-        return missing
-
-    def apply_binding(
-        self,
-        manifest: McpManifest,
-        dry_run: bool = False,
-    ) -> BindingResult:
-        """Apply the body binding declared by ``manifest``.
-
-        Raises:
-            BodyNotLinkedError: if body.yaml is not present.
-            EurdfProfileMissingError: if a required e-URDF profile is missing.
-        """
+    def prepare_binding(self, manifest: McpManifest, *, dry_run: bool) -> BindingResult:
         binding = manifest.body_binding
-        if binding is None:
-            return BindingResult(
-                binding_key=manifest.server_name,
-                body_yaml_path=self.resolver.body_yaml_path,
-            )
-
-        eurdf_profile, eurdf_hash = self.ensure_eurdf(manifest.eurdf, dry_run=dry_run)
-
-        patch = _build_body_patch(binding)
-        patched_paths = sorted(patch.keys())
-
-        if dry_run:
-            return BindingResult(
-                binding_key=binding.binding_key,
-                body_yaml_path=self.resolver.body_yaml_path,
-                eurdf_profile=eurdf_profile,
-                eurdf_hash=eurdf_hash,
-                patched_paths=patched_paths,
-                missing_required_fields=[],
-            )
-
-        if not self.resolver.is_linked():
-            raise OnboardingBodyNotLinkedError(f"No body linked at {self.resolver.body_yaml_path}")
-
-        missing = self.check_required_fields(binding.required_fields or [])
-        if missing:
-            # Do not block installation; record missing fields for health/reporting.
-            pass
-
-        # Backup and mutate body.yaml atomically via BodyResolver.
-        try:
-            self.resolver.update_body_yaml(patch)
-        except BodyNotLinkedError as exc:
-            raise OnboardingBodyNotLinkedError(str(exc)) from exc
-
-        return BindingResult(
-            binding_key=binding.binding_key,
+        result = BindingResult(
+            binding_key=binding.binding_key if binding else manifest.server_name,
             body_yaml_path=self.resolver.body_yaml_path,
-            eurdf_profile=eurdf_profile,
-            eurdf_hash=eurdf_hash,
-            patched_paths=patched_paths,
-            missing_required_fields=missing,
         )
+        if binding:
+            result.patched_paths = sorted(binding_patch(manifest))
+            if not dry_run and not self.resolver.is_linked():
+                raise OnboardingBodyNotLinkedError(f"No body linked at {result.body_yaml_path}")
+            result.eurdf_profile, result.eurdf_hash = self.ensure_eurdf(
+                manifest.eurdf, dry_run=dry_run
+            )
+        return result
+
+    def _read_body(self, path: Path) -> dict[str, Any]:
+        if path != self.resolver.body_yaml_path or path.is_symlink() or not path.is_file():
+            raise OnboardingBodyNotLinkedError(f"Body not linked at {path}")
+        try:
+            data = yaml.safe_load(path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, yaml.YAMLError) as exc:
+            raise BindingError(f"Cannot read body.yaml at {path}") from exc
+        if not isinstance(data, dict) or not isinstance(data.get("mcp_bindings", {}), dict):
+            raise BindingError("Invalid body.yaml or mcp_bindings")
+        return data
+
+    @staticmethod
+    def _missing(data: dict[str, Any], fields: list[str]) -> list[str]:
+        return [name for name in fields if _get_nested(data, name) in (None, "")]
+
+    def check_required_fields(self, required_fields: list[str]) -> list[str]:
+        return self._missing(self._read_body(self.resolver.body_yaml_path), required_fields)
+
+    def check_binding(self, manifest: McpManifest) -> tuple[bool, str]:
+        binding = manifest.body_binding
+        if not binding:
+            return True, "no body binding declared"
+        try:
+            result = self.prepare_binding(manifest, dry_run=True)
+            profiles = manifest.eurdf.profiles if manifest.eurdf else []
+            optional_missing = bool(
+                profiles and not result.eurdf_profile and not any(p.required for p in profiles)
+            )
+            if optional_missing and not self.resolver.is_linked():
+                return True, "optional e-URDF profile not installed"
+            data = self._read_body(result.body_yaml_path)
+            target, entry = next(iter(binding_patch(manifest).items()))
+            if binding.binding_key not in data.get("mcp_bindings", {}):
+                if optional_missing:
+                    return True, "optional e-URDF profile not installed"
+                return False, f"binding key '{target}' not present"
+            if _get_nested(data, target) != entry:
+                return False, f"binding key '{target}' differs from the manifest"
+            missing = self._missing(data, binding.required_fields)
+            if missing:
+                return False, f"missing required fields: {', '.join(missing)}"
+            return True, "binding OK"
+        except EurdfProfileMissingError:
+            return False, "required e-URDF profile not installed"
+        except BindingError as exc:
+            return False, str(exc)
+
+    def publish_binding(self, manifest: McpManifest, result: BindingResult) -> None:
+        """Preserve every other field, including extensions unknown to BodyYaml."""
+        binding = manifest.body_binding
+        if not binding:
+            return
+        patch = binding_patch(manifest)
+        path = result.body_yaml_path
+        with self.resolver.registry_manager.publication():
+            data = self._read_body(path)
+            result.missing_required_fields = self._missing(data, binding.required_fields)
+            key = binding.binding_key
+            entry = patch[f"mcp_bindings.{key}"]
+            bindings = data.get("mcp_bindings", {})
+            if key in bindings:
+                if bindings[key] != entry:
+                    raise BindingError(f"MCP binding {key!r} already exists with different values")
+                return
+            data["mcp_bindings"] = {**bindings, key: entry}
+            encoded = yaml.safe_dump(data, sort_keys=False, allow_unicode=True).encode()
+            atomic_write_bytes(path, encoded)
+
+    def apply_binding(self, manifest: McpManifest, dry_run: bool = False) -> BindingResult:
+        result = self.prepare_binding(manifest, dry_run=dry_run)
+        if not dry_run:
+            self.publish_binding(manifest, result)
+        return result

@@ -9,7 +9,7 @@ import pytest
 import yaml
 
 from rosclaw.mcp.onboarding.binding import BindingResult, BodyBindingManager, _build_body_patch
-from rosclaw.mcp.onboarding.errors import BodyNotLinkedError, EurdfProfileMissingError
+from rosclaw.mcp.onboarding.errors import BindingError, BodyNotLinkedError, EurdfProfileMissingError
 from rosclaw.mcp.onboarding.schema import (
     BodyBindingTemplate,
     McpManifest,
@@ -140,3 +140,75 @@ def test_optional_profile_missing_not_error(
     result = manager.apply_binding(realsense_manifest, dry_run=False)
     assert result.eurdf_profile is None
     assert "mcp_bindings.realsense_d455" in result.patched_paths
+
+
+def test_binding_preserves_unmodelled_fields_and_changes_only_its_entry(
+    unitree_manifest,
+    fake_home,
+    monkeypatch_registry,
+):
+    monkeypatch_registry.install("unitree-g1")
+    seed = Path(__file__).parent / "fixtures/body/unitree-g1.yaml"
+    manager = BodyBindingManager(workspace=fake_home)
+    path = manager.resolver.body_yaml_path
+    path.parent.mkdir(parents=True, exist_ok=True)
+    body = yaml.safe_load(seed.read_text())
+    expected = body["mcp_bindings"].pop("unitree_g1")
+    body["mcp_bindings"]["extra"] = {"server": "unrelated"}
+    body["extension"] = {"serial": "user-field"}
+    path.write_text(yaml.safe_dump(body))
+    result = manager.apply_binding(unitree_manifest)
+    assert result.missing_required_fields == []
+    body["mcp_bindings"]["unitree_g1"] = expected
+    assert yaml.safe_load(path.read_text()) == body
+    first = path.read_bytes()
+    manager.apply_binding(unitree_manifest)
+    assert path.read_bytes() == first
+    assert not manager.resolver.eurdf_lock_path.exists()
+    assert not manager.resolver.eurdf_profile_path.exists()
+
+
+@pytest.mark.parametrize("dry_run", [True, False])
+@pytest.mark.parametrize("field", ["identity", "path", "key", "manifest", "server", "empty"])
+def test_manifest_cannot_change_other_body_fields(
+    unitree_manifest,
+    fake_home,
+    monkeypatch_registry,
+    field,
+    dry_run,
+):
+    monkeypatch_registry.install("unitree-g1")
+    binding = unitree_manifest.body_binding
+    entry = binding.template["mcp_bindings"]["unitree_g1"]
+    if field == "identity":
+        binding.template["identity"] = {"serial": "unexpected"}
+    elif field == "path":
+        binding.write_paths["mcpBinding"] = "capabilities.enabled"
+    elif field == "key":
+        binding.binding_key = "different"
+    elif field == "manifest":
+        entry["manifest_id"] = "different"
+    elif field == "server":
+        entry["server"] = "different"
+    else:
+        binding.template.clear()
+    manager = BodyBindingManager(workspace=fake_home)
+    path = manager.resolver.body_yaml_path
+    path.parent.mkdir(parents=True, exist_ok=True)
+    initial = b"schema_version: rosclaw.body.v1\n"
+    path.write_bytes(initial)
+    with pytest.raises(BindingError):
+        manager.apply_binding(unitree_manifest, dry_run=dry_run)
+    assert path.read_bytes() == initial
+
+
+def test_binding_conflict_is_not_an_overwrite(unitree_manifest, fake_home, monkeypatch_registry):
+    monkeypatch_registry.install("unitree-g1")
+    manager = BodyBindingManager(workspace=fake_home)
+    path = manager.resolver.body_yaml_path
+    path.parent.mkdir(parents=True, exist_ok=True)
+    seed = b"mcp_bindings: {unitree_g1: {server: external, manifest_id: custom}}\n"
+    path.write_bytes(seed)
+    with pytest.raises(BindingError, match="already"):
+        manager.apply_binding(unitree_manifest)
+    assert path.read_bytes() == seed

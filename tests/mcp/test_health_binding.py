@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+import yaml
 
 from rosclaw.mcp.onboarding.claude_merge import ClaudeMcpMerge
 from rosclaw.mcp.onboarding.health import HealthRunner
@@ -34,6 +35,37 @@ def test_binding_check_passes_with_linked_body(
     report = health_runner.check(unitree_manifest.server_name)
     binding = next(c for c in report.checks if c.category == "binding")
     assert binding.passed, binding.message
+
+
+@pytest.mark.parametrize("field", ["server", "manifest_id", "required"])
+def test_binding_checks_identity_and_required_fields(
+    health_runner,
+    unitree_manifest,
+    body_yaml_unitree,
+    field,
+):
+    body = yaml.safe_load(body_yaml_unitree.read_text())
+    if field == "required":
+        del body["robot"]["serial"]
+    else:
+        body["mcp_bindings"]["unitree_g1"][field] = "different"
+    body_yaml_unitree.write_text(yaml.safe_dump(body))
+    report = health_runner.check(unitree_manifest.server_name, manifest=unitree_manifest)
+    check = next(c for c in report.checks if c.category == "binding")
+    assert not check.passed
+    assert ("robot.serial" if field == "required" else "unitree_g1") in check.message
+
+
+def test_missing_optional_profile_cannot_hide_an_incorrect_binding(
+    health_runner,
+    realsense_manifest,
+    body_yaml_empty,
+):
+    body_yaml_empty.write_text("mcp_bindings: {realsense_d455: {server: unexpected}}\n")
+    report = health_runner.check(realsense_manifest.server_name, manifest=realsense_manifest)
+    check = next(c for c in report.checks if c.category == "binding")
+    assert not check.passed
+    assert "realsense_d455" in check.message
 
 
 def test_binding_check_fails_when_body_not_linked(

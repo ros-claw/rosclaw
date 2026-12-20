@@ -8,6 +8,7 @@ and local state updates. Every mutating operation is tracked by a
 
 from __future__ import annotations
 
+import re
 import subprocess
 import sys
 import uuid
@@ -17,7 +18,7 @@ from pathlib import Path
 from typing import Any, Protocol
 
 from rosclaw.firstboot.workspace import resolve_home
-from rosclaw.mcp.onboarding.binding import BindingResult, BodyBindingManager
+from rosclaw.mcp.onboarding.binding import BindingResult, BodyBindingManager, binding_patch
 from rosclaw.mcp.onboarding.claude_merge import ClaudeMcpMerge, ClaudeMergeResult
 from rosclaw.mcp.onboarding.errors import (
     InstallationError,
@@ -80,6 +81,7 @@ class InstallResult:
     claude_result: ClaudeMergeResult | None = None
     permission_state: PermissionState | None = None
     errors: list[str] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -96,6 +98,7 @@ class InstallResult:
             "claude_result": self.claude_result.to_dict() if self.claude_result else None,
             "permission_state": self.permission_state.to_dict() if self.permission_state else None,
             "errors": list(self.errors),
+            "warnings": list(self.warnings),
         }
 
 
@@ -248,36 +251,40 @@ class InstallEngine:
         self.project_root = Path(project_root) if project_root else Path.cwd()
         self.hub = hub or HubClient(home=self.home)
         self.alias_resolver = alias_resolver or AliasResolver(hub=self.hub, home=self.home)
-        self.version_solver = version_solver or VersionSolver(hub=self.hub)
+        self.lockfile = lockfile or Lockfile(home=self.home)
+        self.version_solver = version_solver or VersionSolver(hub=self.hub, lockfile=self.lockfile)
         self.preflight_runner = preflight_runner or PreflightRunner()
         self.permission_store = permission_store or PermissionStore(home=self.home)
         self.registry = registry or InstalledRegistry(home=self.home)
-        self.lockfile = lockfile or Lockfile(home=self.home)
         self.body_binding = body_binding or BodyBindingManager(workspace=self.home)
         self.claude_merge = claude_merge or ClaudeMcpMerge(project_root=self.project_root)
 
-    def plan(self, alias: str, version: str | None = None) -> InstallPlan:
+    def plan(
+        self,
+        alias: str,
+        version: str | None = None,
+        *,
+        skip_body: bool = False,
+        skip_claude: bool = False,
+        allow_dangerous: bool = False,
+    ) -> InstallPlan:
         """Return the installation plan for ``alias`` without mutating state."""
         manifest_id = self.alias_resolver.resolve_or_canonical(alias)
         solved = self.version_solver.solve(manifest_id, explicit_version=version)
         manifest = solved.manifest or self.hub.fetch_manifest(manifest_id, solved.version)
+        body_patch = {} if skip_body else binding_patch(manifest)
         artifact = manifest.artifact or Artifact(type="pypi")
         installer = _select_installer(artifact)
         install_result = installer.install(manifest, artifact, dry_run=True)
 
-        body_patch: dict[str, Any] = {}
         claude_action = "skip"
-        if manifest.body_binding:
-            from rosclaw.mcp.onboarding.binding import _build_body_patch
-
-            body_patch = _build_body_patch(manifest.body_binding)
-        if manifest.claude and manifest.claude.mcp_json:
+        if not skip_claude and manifest.claude and manifest.claude.mcp_json:
             claude_action = "merge"
 
         permissions = manifest.permissions or None
         permission_state = (
             self.permission_store.compute_effective(
-                manifest.server_name, permissions, allow_dangerous=False
+                manifest.server_name, permissions, allow_dangerous=allow_dangerous
             )
             if permissions
             else PermissionState()
@@ -329,6 +336,9 @@ class InstallEngine:
             raise InstallationError(f"Manifest {manifest_id} has no MCP configuration")
 
         server_name = manifest.server_name
+        if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]*", server_name):
+            raise InstallationError("Invalid MCP server name")
+        patch = {} if skip_body else binding_patch(manifest)
         artifact = manifest.artifact or Artifact(type="pypi")
         installer = _select_installer(artifact)
         runtime_dir = self.home / "mcp" / "runtime"
@@ -366,17 +376,16 @@ class InstallEngine:
 
         if dry_run:
             # Simulate the remaining steps.
-            plan = self.plan(alias, version=version)
+            installer.install(manifest, artifact, dry_run=True)
             result.success = True
             result.runtime_config_path = runtime_config_path
             result.runner_script_path = self.home / "mcp" / "bin" / "rosclaw-mcp-run"
-            result.binding_result = BindingResult(
-                binding_key=manifest.body_binding.binding_key
-                if manifest.body_binding
-                else server_name,
-                body_yaml_path=body_yaml_path,
-                patched_paths=list(plan.body_patch.keys()),
-            )
+            if patch and manifest.body_binding:
+                result.binding_result = BindingResult(
+                    binding_key=manifest.body_binding.binding_key,
+                    body_yaml_path=body_yaml_path,
+                    patched_paths=list(patch),
+                )
             if manifest.claude and not skip_claude:
                 result.claude_result = ClaudeMergeResult(
                     path=mcp_json_path,
@@ -392,62 +401,44 @@ class InstallEngine:
                 artifact_type=artifact.type or "pypi",
                 server_dir="",
                 runtime_config_path=str(result.runtime_config_path),
-                body_binding_key=manifest.body_binding.binding_key
-                if manifest.body_binding
+                body_binding_key=result.binding_result.binding_key
+                if result.binding_result
                 else None,
                 status="planned",
             )
             return result
 
+        binding_result: BindingResult | None = None
+        if not skip_body and manifest.body_binding is not None:
+            binding_result = self.body_binding.prepare_binding(manifest, dry_run=False)
+
         # Staged rollback context.
-        staging_dir = (
-            self.home
-            / "mcp"
-            / ".staging"
-            / f"{server_name}-{solved.version}-{uuid.uuid4().hex[:8]}"
-        )
+        staging_dir = self.home / "mcp" / ".staging" / uuid.uuid4().hex
         rollback = RollbackContext(staging_dir)
 
         try:
-            # Backup files we are about to mutate.
-            for path in (
-                self.registry.path,
-                self.lockfile.path,
-                self.permission_store.path,
-                body_yaml_path,
-                mcp_json_path,
-                runtime_config_path,
-                self.home / "mcp" / "bin" / "rosclaw-mcp-run",
-            ):
-                if path.exists():
-                    rollback.backup(path)
-
-            # Persist effective permissions now that backups are in place.
-            if permissions:
-                self.permission_store.apply_effective(
-                    server_name, permissions, allow_dangerous=allow_dangerous
-                )
-
             # Artifact installation.
             install_info = installer.install(manifest, artifact, dry_run=False)
             server_dir = install_info.get("server_dir") or str(
                 self.home / "mcp" / "servers" / server_name
             )
 
-            # Runtime runner.
+            if permissions:
+                rollback.backup(self.permission_store.path)
+                self.permission_store.apply_effective(
+                    server_name, permissions, allow_dangerous=allow_dangerous
+                )
+
+            rollback.backup(runtime_config_path)
+            rollback.backup(self.home / "mcp" / "bin" / "rosclaw-mcp-run")
             runtime_path, runner_path = ensure_runner(manifest, self.home)
             result.runtime_config_path = runtime_path
             result.runner_script_path = runner_path
 
-            # Body binding.
-            binding_result: BindingResult | None = None
-            if not skip_body and manifest.body_binding is not None:
-                binding_result = self.body_binding.apply_binding(manifest, dry_run=False)
-                result.binding_result = binding_result
-
             # Claude .mcp.json merge.
             claude_result: ClaudeMergeResult | None = None
             if not skip_claude and manifest.claude and manifest.claude.mcp_json:
+                rollback.backup(mcp_json_path)
                 claude_server_name = manifest.claude_server_name
                 claude_result = self.claude_merge.merge(
                     server_name=claude_server_name,
@@ -460,6 +451,7 @@ class InstallEngine:
                 result.claude_result = claude_result
 
             # Update lockfile.
+            rollback.backup(self.lockfile.path)
             self.lockfile.set(
                 LockedPackage(
                     manifest_id=manifest_id,
@@ -484,13 +476,15 @@ class InstallEngine:
                 eurdf_profile=binding_result.eurdf_profile if binding_result else None,
                 status="installed",
             )
+            rollback.backup(self.registry.path)
             self.registry.add(record)
             result.installed_record = record
 
-            # Success: discard backups.
-            rollback.commit()
-            result.success = True
-            return result
+            # Publish only the selected connection to the latest body. Rolling
+            # back a pre-install body snapshot could erase unrelated edits.
+            if binding_result:
+                self.body_binding.publish_binding(manifest, binding_result)
+                result.binding_result = binding_result
 
         except OnboardingError:
             _rollback_safe(rollback)
@@ -498,6 +492,12 @@ class InstallEngine:
         except Exception as exc:  # noqa: BLE001
             _rollback_safe(rollback)
             raise InstallationError(f"Installation failed: {exc}") from exc
+        result.success = True
+        try:
+            rollback.commit()
+        except OSError:
+            result.warnings.append(f"Could not remove installation staging directory {staging_dir}")
+        return result
 
 
 def _rollback_safe(rollback: RollbackContext) -> None:
