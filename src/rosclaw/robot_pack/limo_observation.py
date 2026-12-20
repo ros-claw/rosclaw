@@ -19,6 +19,7 @@ from rosclaw.contracts.observation import (
     ros_stamp_ns,
 )
 from rosclaw.robot_pack.limo_dispatch import locked_worker_source
+from rosclaw.robot_pack.limo_evidence import finite as _finite
 from rosclaw.sense.collectors.base import (
     BodyStateCollector,
     ObservationFailure,
@@ -71,18 +72,6 @@ def observation_master_uri(stable_uri: str, configured_uri: str | None) -> str |
     if binding.hostname != master.hostname or binding_port != master_port or master_port == 0:
         return None
     return configured_uri
-
-
-def _finite(value: object) -> float:
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise TypeError("Expected a numeric Limo observation field")
-    try:
-        result = float(value)
-    except OverflowError as exc:
-        raise ValueError("Limo observation field overflowed") from exc
-    if not math.isfinite(result):
-        raise ValueError("Non-finite Limo observation field")
-    return result
 
 
 def _vector(value: object, fields: tuple[str, ...]) -> dict[str, float]:

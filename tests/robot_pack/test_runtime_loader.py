@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import base64
 import json
+import math
 import os
 import shutil
 import signal
@@ -354,6 +355,9 @@ def _limo_speech_loopback_payload() -> dict[str, object]:
 def _limo_navigation_worker_payload(
     action: ActionEnvelope, *, movement_expected: bool = True, motion_observed: bool = True
 ) -> dict[str, object]:
+    initial_x = 0.0 if movement_expected else 0.39
+    initial_y = 0.0 if movement_expected else 0.01
+    initial_rotation = [0, 0, 0, 1] if movement_expected else [0, 0, math.sin(0.01), math.cos(0.01)]
     return {
         "protocol": "rosclaw.limo.worker.v1",
         "ok": True,
@@ -366,28 +370,42 @@ def _limo_navigation_worker_payload(
         "dispatched_wall_time": 10.0,
         "completed_wall_time": 20.0,
         "observed_final_pose": {"frame_id": "map", "x": 0.39, "y": 0.01, "yaw": 0.02},
-        "position_error_m": 0.014,
+        "observed_final_pose_source": "tf_map_to_base",
+        "position_error_m": math.hypot(0.39 - 0.4, 0.01),
         "yaw_error_rad": 0.02,
         "stopped_odometry": {"linear_speed_mps": 0.0, "angular_speed_radps": 0.0},
         "preflight": {
             "chassis_error_code": 0,
             "map_to_odom": {"translation": [0, 0, 0], "rotation": [0, 0, 0, 1]},
-            "map_to_base": {"translation": [0, 0, 0], "rotation": [0, 0, 0, 1]},
-            "initial_goal_error": {"position_m": 0.4, "yaw_rad": 0.0},
-            "active_goal_tolerance": {"xy_m": 0.2, "yaw_rad": 0.15},
+            "map_to_base": {"translation": [initial_x, initial_y, 0], "rotation": initial_rotation},
+            "initial_goal_error": {
+                "position_m": math.hypot(0.4 - initial_x, initial_y),
+                "yaw_rad": 0.0 if movement_expected else 0.02,
+            },
+            "active_goal_tolerance": {"xy_m": 0.15, "yaw_rad": 0.15},
+            "requested_goal_satisfied": not movement_expected,
             "goal_already_satisfied": not movement_expected,
+            "source_observations": {
+                sensor: {
+                    "clock_domain": "ros",
+                    "source_time_sec": 10.0,
+                    "checked_time_sec": 10.5,
+                    "age_sec": 0.5,
+                }
+                for sensor in ("odometry", "map_transform", "scan")
+            },
         },
         "map_to_base_after": {
             "translation": [0.39, 0.01, 0],
-            "rotation": [0, 0, 0.01, 1],
+            "rotation": [0, 0, math.sin(0.01), math.cos(0.01)],
         },
         "motion_evidence": {
             "movement_expected": movement_expected,
             "motion_observed": motion_observed,
             "odom_translation_m": 0.39 if motion_observed else 0.0,
             "odom_rotation_rad": 0.02 if motion_observed else 0.0,
-            "map_translation_m": 0.39 if motion_observed else 0.0,
-            "map_rotation_rad": 0.02 if motion_observed else 0.0,
+            "map_translation_m": math.hypot(0.39, 0.01) if movement_expected else 0.0,
+            "map_rotation_rad": 0.02 if movement_expected else 0.0,
             "translation_threshold_m": 0.02,
             "rotation_threshold_rad": 0.03,
             "physical_motion_independently_observed": False,
@@ -395,7 +413,10 @@ def _limo_navigation_worker_payload(
     }
 
 
-def test_limo_executor_returns_task_verified_receipt(tmp_path, monkeypatch) -> None:
+@pytest.mark.parametrize(
+    "invalid", [None, "non_numeric", "invalid_rotation", "subscriber", "clock"]
+)
+def test_limo_executor_returns_task_verified_receipt(tmp_path, monkeypatch, invalid) -> None:
     instance, source = _limo_instance(tmp_path)
     action = _limo_action(instance)
     result_payload = {
@@ -411,9 +432,17 @@ def test_limo_executor_returns_task_verified_receipt(tmp_path, monkeypatch) -> N
         "observed_amcl_pose": {"frame_id": "map", "x": 0.8, "y": -1.2, "yaw": 0.4},
         "map_to_odom": {
             "translation": [0.8, -1.2, 0.0],
-            "rotation": [0.0, 0.0, 0.2, 0.98],
+            "rotation": [0.0, 0.0, math.sin(0.2), math.cos(0.2)],
         },
     }
+    if invalid == "non_numeric":
+        result_payload["observed_amcl_pose"]["yaw"] = True
+    elif invalid == "invalid_rotation":
+        result_payload["map_to_odom"]["rotation"] = [0, 0, 0, 0]
+    elif invalid == "subscriber":
+        result_payload["subscriber_count"] = True
+    elif invalid == "clock":
+        result_payload["completed_wall_time"] = 8.0
 
     def fake_run(command, **kwargs):
         assert command[0] == "/usr/bin/python2"
@@ -427,6 +456,10 @@ def test_limo_executor_returns_task_verified_receipt(tmp_path, monkeypatch) -> N
     monkeypatch.setattr("rosclaw.robot_pack.runtime_loader.subprocess.run", fake_run)
     result = LimoInitialPoseExecutor(instance, adapter_source=source)(action)
 
+    if invalid:
+        assert result.final_state is ActionState.FAILED
+        assert result.errors[0]["code"] == "LIMO_INITIAL_POSE_VERIFICATION_FAILED"
+        return
     assert result.final_state is ActionState.COMPLETED
     assert result.evidence_level is EvidenceLevel.TASK_VERIFIED
     assert result.dispatch_result["topic"] == "/initialpose"
@@ -955,6 +988,94 @@ def test_limo_navigation_executor_returns_task_verified_receipt(tmp_path) -> Non
     assert result.dispatch_result["terminal_state"] == 3
     assert result.dispatch_result["motion_observed"] is True
     assert result.verification_result["success"] is True
+
+
+@pytest.mark.parametrize(
+    ("path", "value"),
+    [
+        ("observed_final_pose.x", -0.39),
+        ("observed_final_pose.yaw", 1.2),
+        ("observed_final_pose.x", "0.39"),
+        ("observed_final_pose.y", False),
+        ("observed_final_pose_source", "delayed_amcl"),
+        ("position_error_m", -0.05),
+        ("position_error_m", 0.0),
+        ("yaw_error_rad", False),
+        ("map_to_base_after.translation", [0.05, 0, 0]),
+        ("map_to_base_after.rotation", [0, 0, 0, 0]),
+        ("preflight.map_to_odom.rotation", [0, 0, 0, True]),
+        ("preflight.map_to_base.translation", [0.39, 0.01, 0]),
+        ("preflight.active_goal_tolerance.xy_m", 0.5),
+        ("preflight.initial_goal_error.position_m", 0.0),
+        ("preflight.chassis_error_code", False),
+        ("preflight.source_observations.scan.age_sec", 10.0),
+        ("preflight.source_observations.odometry", None),
+        ("preflight.source_observations.map_transform.checked_time_sec", 14.0),
+        ("motion_evidence.map_translation_m", 0.01),
+        ("motion_evidence.odom_translation_m", 0.0),
+        ("motion_evidence.odom_rotation_rad", True),
+        ("motion_evidence.translation_threshold_m", 0.0),
+        ("motion_evidence.rotation_threshold_rad", 0.0001),
+        ("stopped_odometry.linear_speed_mps", False),
+    ],
+)
+def test_limo_cannot_verify_contradictory_goal_evidence(tmp_path, path, value):
+    instance, source = _limo_instance(tmp_path)
+    action = _limo_navigation_action(instance)
+    payload = _limo_navigation_worker_payload(action)
+    payload.update(
+        ros_goal_id="goal:owned",
+        dispatched_ros_time_sec=11.0,
+        stopped_odometry=_limo_stop_evidence()["stopped_odometry"],
+        final_transform_observation={
+            "clock_domain": "ros",
+            "source_time_sec": 12.0,
+            "checked_time_sec": 12.1,
+            "age_sec": 0.1,
+        },
+    )
+    data = payload
+    *parts, key = path.split(".")
+    for part in parts:
+        data = data[part]
+    data[key] = value
+    result = _navigation_fixture_worker(instance, source, payload, active_cancel_supported=True)(
+        action
+    )
+    assert result.final_state is ActionState.FAILED
+    assert result.evidence_level is EvidenceLevel.DRIVER_CONFIRMED
+    assert result.dispatch_result["ros_goal_id"] == "goal:owned"
+    assert result.dispatch_result["accepted"] is True
+    assert result.verification_result["success"] is False
+    assert result.errors[0]["code"] == "LIMO_NAVIGATION_VERIFICATION_FAILED"
+
+
+def test_limo_movement_exemption_requires_pose_within_planner_tolerance(tmp_path):
+    instance, source = _limo_instance(tmp_path)
+    action = _limo_navigation_action(instance)
+    payload = _limo_navigation_worker_payload(action, motion_observed=False)
+    payload["preflight"]["goal_already_satisfied"] = True
+    payload["motion_evidence"]["movement_expected"] = False
+    result = _navigation_fixture_worker(instance, source, payload)(action)
+    assert result.final_state is ActionState.FAILED
+
+
+def test_limo_pose_error_wraps_yaw_across_pi(tmp_path):
+    instance, source = _limo_instance(tmp_path)
+    target_yaw = math.pi - 0.01
+    end_yaw = -target_yaw
+    action = _limo_navigation_action(
+        instance, target_pose={"frame_id": "map", "x": 0.4, "y": 0.0, "yaw": target_yaw}
+    )
+    payload = _limo_navigation_worker_payload(action)
+    payload["observed_final_pose"]["yaw"] = end_yaw
+    payload["map_to_base_after"]["rotation"] = [0, 0, math.sin(end_yaw / 2), math.cos(end_yaw / 2)]
+    payload["motion_evidence"]["map_rotation_rad"] = abs(end_yaw)
+    payload["motion_evidence"]["odom_rotation_rad"] = abs(end_yaw)
+    payload["preflight"]["initial_goal_error"]["yaw_rad"] = target_yaw
+    result = _navigation_fixture_worker(instance, source, payload)(action)
+    assert result.final_state is ActionState.COMPLETED
+    assert result.verification_result["yaw_error_rad"] == pytest.approx(0.02)
 
 
 @pytest.mark.parametrize("fresh", [True, False])

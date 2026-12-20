@@ -114,6 +114,7 @@ def test_cancel_and_failed_durable_admission_produce_only_reject():
         "wrong_stop",
         "changed",
         "wrong_receipt",
+        "wrong_position",
         "missing",
     ],
 )
@@ -154,6 +155,8 @@ if {changed!r}:
     record.write_text(json.dumps(dict(action_id=action, ros_goal_id=goal)))
 result = {payload!r}
 result.update(action_id=action, ros_goal_id=goal)
+if {wrong_position!r}:
+    result['observed_final_pose']['x'] = -0.39
 print(json.dumps(result))
 """.format(
         payload=dict(
@@ -173,6 +176,7 @@ print(json.dumps(result))
         lost=interference == "commit_ack_lost",
         after=interference in {"after_commit", "wrong_stop"},
         wrong=interference == "wrong_stop",
+        wrong_position=interference == "wrong_position",
         stop=_limo_interrupted_payload(SimpleNamespace(action_id="fixture"), _limo_stop_evidence()),
         missing=interference == "missing",
         changed=interference == "changed",
@@ -346,6 +350,17 @@ print(json.dumps(result))
                         worker.write_bytes(original + b"\n# changed")
                         assert not driver._trusted_worker_path()
                         worker.write_bytes(original)
+                elif interference == "wrong_position":
+                    receipt = status["receipt"]
+                    assert status["final_state"] == "FAILED"
+                    assert receipt["dispatch_result"]["ros_goal_id"] == "fixture-goal-1"
+                    assert receipt["verification_result"]["success"] is False
+                    assert receipt["errors"][0]["code"] == "LIMO_NAVIGATION_VERIFICATION_FAILED"
+                    assert client.get_runtime_status()["emergency_stop_latched"]
+                    assert client.get_runtime_status()["recovery"]["real_action_ids"] == [
+                        action.action_id
+                    ]
+                    assert client.request_action(authorized)["receipt"] == receipt
                 elif interference == "wrong_receipt":
                     assert status["final_state"] == "FAILED"
                     assert status["error_code"] == "DAEMON_ACTION_FAILED"
@@ -383,6 +398,7 @@ print(json.dumps(result))
                 "after_commit",
                 "wrong_stop",
                 "wrong_receipt",
+                "wrong_position",
                 "changed",
                 "missing",
             }:

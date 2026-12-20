@@ -240,6 +240,14 @@ from the authenticated ledger and held for review. An unmatched local journal
 keeps navigation locked. Inspect `robot_pack.publication_recovery` in daemon
 status and the original receipt before any operator recovery decision.
 
+For a successful navigation, the daemon checks the initial and final map
+transforms against the authorized goal. It checks the planner tolerance,
+the source times, the reported distance and wrapped yaw errors, and the
+odometry displacement and stop measurements. A conflicting result fails
+verification and retains the acknowledged goal ID. A terminal ROS goal or
+two stationary odometry samples alone cannot establish an independent
+physical stop. Keep controller and independent observer records separately.
+
 ### Limo laser diagnostics
 
 Use a separate observer to check the ROS1 laser stream before commissioning

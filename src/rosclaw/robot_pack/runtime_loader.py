@@ -34,6 +34,7 @@ from rosclaw.kernel import (
     ExecutionMode,
 )
 from rosclaw.kernel.preflight_evidence import PreflightEvidenceGuard
+from rosclaw.robot_pack import limo_evidence
 from rosclaw.robot_pack.instance import RobotInstanceConfig, resolve_adapter_source
 from rosclaw.robot_pack.limo_dispatch import (
     LimoDispatchChannel,
@@ -384,9 +385,17 @@ class LimoInitialPoseExecutor:
         ):
             message = result.get("error") if isinstance(result, dict) else completed.stderr
             return _failed_result("LIMO_INITIAL_POSE_FAILED", str(message or "ROS 1 worker failed"))
-        verification_error = self._validate_result(action, result)
-        if verification_error is not None:
-            return _failed_result("LIMO_INITIAL_POSE_VERIFICATION_FAILED", verification_error)
+        try:
+            position_error, yaw_error = self._localization_error(action, result)
+        except (KeyError, ValueError, TypeError, IndexError):
+            return _failed_result(
+                "LIMO_INITIAL_POSE_VERIFICATION_FAILED", "Invalid localization evidence"
+            )
+        if position_error > 1.0 or yaw_error > 1.0:
+            return _failed_result(
+                "LIMO_INITIAL_POSE_VERIFICATION_FAILED",
+                "AMCL observation did not converge near the requested estimate",
+            )
 
         target = action.arguments["target_pose"]
         observed = result["observed_amcl_pose"]
@@ -425,16 +434,8 @@ class LimoInitialPoseExecutor:
             verification_result={
                 "success": True,
                 "predicate": "post-dispatch AMCL pose and map-to-odom transform observed",
-                "position_error_m": math.hypot(
-                    float(observed["x"]) - float(target["x"]),
-                    float(observed["y"]) - float(target["y"]),
-                ),
-                "yaw_error_rad": abs(
-                    math.atan2(
-                        math.sin(float(observed["yaw"]) - float(target["yaw"])),
-                        math.cos(float(observed["yaw"]) - float(target["yaw"])),
-                    )
-                ),
+                "position_error_m": position_error,
+                "yaw_error_rad": yaw_error,
             },
         )
 
@@ -523,7 +524,9 @@ class LimoInitialPoseExecutor:
         environment["PYTHONDONTWRITEBYTECODE"] = "1"
         return environment
 
-    def _validate_result(self, action: ActionEnvelope, result: dict[str, Any]) -> str | None:
+    def _localization_error(
+        self, action: ActionEnvelope, result: dict[str, Any]
+    ) -> tuple[float, float]:
         if (
             result.get("protocol") != self._PROTOCOL
             or result.get("action_id") != action.action_id
@@ -531,41 +534,10 @@ class LimoInitialPoseExecutor:
             or result.get("topic") != "/initialpose"
             or result.get("accepted") is not True
         ):
-            return "Worker acknowledgement did not match the action"
-        if not isinstance(result.get("subscriber_count"), int) or result["subscriber_count"] < 1:
-            return "AMCL subscriber acknowledgement is missing"
-        observed = result.get("observed_amcl_pose")
-        if not isinstance(observed, dict) or observed.get("frame_id") != "map":
-            return "Post-dispatch AMCL pose is missing"
-        try:
-            observed_values = [float(observed[name]) for name in ("x", "y", "yaw")]
-        except (KeyError, TypeError, ValueError):
-            return "Post-dispatch AMCL pose is malformed"
-        if not all(math.isfinite(value) for value in observed_values):
-            return "Post-dispatch AMCL pose is non-finite"
-        transform = result.get("map_to_odom")
-        if not isinstance(transform, dict):
-            return "map-to-odom transform is missing"
-        if not (
-            isinstance(transform.get("translation"), list)
-            and len(transform["translation"]) == 3
-            and isinstance(transform.get("rotation"), list)
-            and len(transform["rotation"]) == 4
-        ):
-            return "map-to-odom transform is malformed"
-        target = action.arguments["target_pose"]
-        position_error = math.hypot(
-            observed_values[0] - float(target["x"]), observed_values[1] - float(target["y"])
-        )
-        yaw_error = abs(
-            math.atan2(
-                math.sin(observed_values[2] - float(target["yaw"])),
-                math.cos(observed_values[2] - float(target["yaw"])),
-            )
-        )
-        if position_error > 1.0 or yaw_error > 1.0:
-            return "AMCL observation did not converge near the requested estimate"
-        return None
+            raise ValueError("Worker acknowledgement did not match the action")
+        if type(result.get("subscriber_count")) is not int or result["subscriber_count"] < 1:
+            raise ValueError("AMCL subscriber acknowledgement is missing")
+        return limo_evidence.localization_error(action.arguments["target_pose"], result)
 
 
 class LimoInitialPoseShadowExecutor:
@@ -1313,7 +1285,7 @@ class LimoNavigationExecutor(_LimoFixedWorkerExecutor):
         ):
             return False
         if result.get("ok") is True:
-            return result.get("terminal_state") == 3
+            return type(result.get("terminal_state")) is int and result.get("terminal_state") == 3
         evidence = result.get("stop_evidence")
         state = evidence.get("ros_goal_terminal_state") if isinstance(evidence, dict) else None
         return type(state) is int and state in cls._GOAL_TERMINAL_STATES
@@ -1450,7 +1422,7 @@ class LimoNavigationExecutor(_LimoFixedWorkerExecutor):
             and stop.get("ros_goal_cancel_confirmed") is True
         )
         odometry = stop.get("stopped_odometry")
-        observed = isinstance(odometry, dict) and self._valid_stopped_odometry(odometry)
+        observed = isinstance(odometry, dict) and limo_evidence.stopped(odometry, after=0.0)
         cancelled = scoped_cancel and acknowledged and observed
         stop["ros_goal_cancel_confirmed"] = acknowledged
         if not observed:
@@ -1474,39 +1446,6 @@ class LimoNavigationExecutor(_LimoFixedWorkerExecutor):
                     "message": str(result.get("error") or message),
                 }
             ],
-        )
-
-    @staticmethod
-    def _valid_ros_observation(observation: dict[str, Any], *, after_sec: float = 0.0) -> bool:
-        fields = ("source_time_sec", "checked_time_sec", "age_sec")
-        values = [observation.get(field) for field in fields]
-        if any(
-            isinstance(value, bool)
-            or not isinstance(value, (float, int))
-            or not math.isfinite(value)
-            for value in values
-        ):
-            return False
-        source, checked, age = cast(list[float], values)
-        return (
-            observation.get("clock_domain") == "ros"
-            and after_sec < source <= checked
-            and 0 <= age <= 3.0
-            and math.isclose(checked - source, age, abs_tol=1e-6)
-        )
-
-    @classmethod
-    def _valid_stopped_odometry(cls, odometry: dict[str, Any], *, after_sec: float = 0.0) -> bool:
-        linear = odometry.get("linear_speed_mps")
-        angular = odometry.get("angular_speed_radps")
-        return (
-            isinstance(linear, (int, float))
-            and not isinstance(linear, bool)
-            and isinstance(angular, (int, float))
-            and not isinstance(angular, bool)
-            and 0 <= linear <= 0.03
-            and 0 <= angular <= 0.08
-            and cls._valid_ros_observation(odometry, after_sec=after_sec)
         )
 
     def _validate_arguments(self, arguments: dict[str, Any]) -> tuple[str, str] | None:
@@ -1581,6 +1520,7 @@ class LimoNavigationExecutor(_LimoFixedWorkerExecutor):
             or result.get("operation") != "NAVIGATE_TO_POSE"
             or result.get("action_server") != "/move_base"
             or result.get("accepted") is not True
+            or type(result.get("terminal_state")) is not int
             or result.get("terminal_state") != 3
         ):
             return "Worker acknowledgement did not match the navigation action"
@@ -1588,89 +1528,9 @@ class LimoNavigationExecutor(_LimoFixedWorkerExecutor):
             isinstance(result.get("ros_goal_id"), str) and result["ros_goal_id"]
         ):
             return "Navigation worker did not identify the exact ROS goal"
-        observed = result.get("observed_final_pose")
-        if not isinstance(observed, dict) or set(observed) != {"frame_id", "x", "y", "yaw"}:
-            return "Final AMCL pose is missing or malformed"
-        if observed.get("frame_id") != "map":
-            return "Final AMCL pose is not map-frame"
-        tolerance = action.arguments["goal_tolerance"]
-        try:
-            position_error = float(result["position_error_m"])
-            yaw_error = float(result["yaw_error_rad"])
-        except (KeyError, TypeError, ValueError):
-            return "Navigation error metrics are malformed"
-        if (
-            not all(math.isfinite(value) for value in (position_error, yaw_error))
-            or position_error > float(tolerance["xy_m"])
-            or yaw_error > float(tolerance["yaw_rad"])
-        ):
-            return "Final AMCL pose is outside requested tolerance"
-        stopped = result.get("stopped_odometry")
-        if not isinstance(stopped, dict):
-            return "Stopped odometry verification is missing"
-        try:
-            linear = float(stopped["linear_speed_mps"])
-            angular = float(stopped["angular_speed_radps"])
-        except (KeyError, TypeError, ValueError):
-            return "Stopped odometry verification is malformed"
-        if not (0 <= linear <= 0.03 and 0 <= angular <= 0.08):
-            return "Base did not verify stopped after navigation"
-        if self._active_cancel_supported:
-            dispatched_ros = result.get("dispatched_ros_time_sec")
-            if (
-                isinstance(dispatched_ros, bool)
-                or not isinstance(dispatched_ros, (int, float))
-                or not 0 < dispatched_ros < math.inf
-            ):
-                return "Navigation worker did not record the ROS dispatch time"
-            final_transform = result.get("final_transform_observation")
-            if not isinstance(final_transform, dict) or not self._valid_ros_observation(
-                final_transform, after_sec=dispatched_ros
-            ):
-                return "Navigation requires a fresh map transform measured after dispatch"
-            if not self._valid_stopped_odometry(stopped, after_sec=dispatched_ros):
-                return "Navigation requires fresh stopped odometry measured after dispatch"
-        preflight = result.get("preflight")
-        if (
-            not isinstance(preflight, dict)
-            or preflight.get("chassis_error_code") != 0
-            or not isinstance(preflight.get("map_to_odom"), dict)
-            or not isinstance(preflight.get("map_to_base"), dict)
-            or not isinstance(preflight.get("initial_goal_error"), dict)
-            or not isinstance(preflight.get("active_goal_tolerance"), dict)
-            or not isinstance(preflight.get("goal_already_satisfied"), bool)
-        ):
-            return "Daemon-owned navigation preflight evidence is incomplete"
-        motion = result.get("motion_evidence")
-        if not isinstance(motion, dict):
-            return "Navigation motion evidence is missing"
-        movement_expected = motion.get("movement_expected")
-        motion_observed = motion.get("motion_observed")
-        if not isinstance(movement_expected, bool) or not isinstance(motion_observed, bool):
-            return "Navigation motion classification is malformed"
-        if preflight["goal_already_satisfied"] is movement_expected:
-            return "Navigation goal and movement classifications are inconsistent"
-        try:
-            motion_metrics = [
-                float(motion[name])
-                for name in (
-                    "odom_translation_m",
-                    "odom_rotation_rad",
-                    "map_translation_m",
-                    "map_rotation_rad",
-                    "translation_threshold_m",
-                    "rotation_threshold_rad",
-                )
-            ]
-        except (KeyError, TypeError, ValueError):
-            return "Navigation displacement metrics are malformed"
-        if not all(math.isfinite(value) and value >= 0.0 for value in motion_metrics):
-            return "Navigation displacement metrics are invalid"
-        if movement_expected and not motion_observed:
-            return "Expected base movement was not observed in odometry"
-        if motion.get("physical_motion_independently_observed") is not False:
-            return "Worker cannot claim independent physical motion observation"
-        return None
+        return limo_evidence.navigation_error(
+            action.arguments, result, require_timestamps=self._active_cancel_supported
+        )
 
     def _success_result(
         self, action: ActionEnvelope, result: dict[str, Any]
@@ -1799,6 +1659,7 @@ class LimoNavigationExecutor(_LimoFixedWorkerExecutor):
                 "action_server": "/move_base",
                 "terminal_state": result["terminal_state"],
                 "terminal_text": result.get("terminal_text"),
+                **({"ros_goal_id": result["ros_goal_id"]} if result.get("ros_goal_id") else {}),
                 "movement_expected": motion.get("movement_expected"),
                 "motion_observed": motion.get("motion_observed"),
             },
@@ -1814,9 +1675,7 @@ class LimoNavigationExecutor(_LimoFixedWorkerExecutor):
                 "yaw_error_rad": result.get("yaw_error_rad"),
                 "movement_expected": motion.get("movement_expected"),
                 "motion_observed": motion.get("motion_observed"),
-                "physical_motion_independently_observed": motion.get(
-                    "physical_motion_independently_observed"
-                ),
+                "physical_motion_independently_observed": False,
                 "odom_translation_m": motion.get("odom_translation_m"),
                 "odom_rotation_rad": motion.get("odom_rotation_rad"),
             },
