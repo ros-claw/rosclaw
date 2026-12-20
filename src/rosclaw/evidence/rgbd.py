@@ -12,7 +12,8 @@ from typing import Any
 from rosclaw.utils.files import regular_file
 
 # Bound both compressed inputs and decoder allocations before opening a PNG.
-_MAX_BYTES = 32 * 1024 * 1024
+MAX_PNG_BYTES = 32 * 1024 * 1024
+PNG_CHUNK_BYTES = 512 * 1024
 _MAX_PIXELS = 4096 * 2160
 _PNG = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR"
 _IEND = b"\x00\x00\x00\x00IEND\xaeB\x60\x82"
@@ -78,6 +79,7 @@ def verify_rgbd(
     metrics: dict[str, Any],
     *,
     window: tuple[datetime, datetime] | None = None,
+    planes: dict[str, bytes] | None = None,
 ) -> dict[str, str]:
     """Decode both planes and hash the same bytes, without following links."""
     dimensions = rgbd_dimensions(metrics)
@@ -87,7 +89,7 @@ def verify_rgbd(
     for name in ("color", "depth"):
         with regular_file(directory / f"{name}.png", None) as (handle, size):
             info = os.fstat(handle.fileno())
-            if info.st_nlink != 1 or not 0 < size <= _MAX_BYTES:
+            if info.st_nlink != 1 or not 0 < size <= MAX_PNG_BYTES:
                 raise ValueError(f"Invalid RGB-D {name} file size or link count")
             if window:
                 modified = datetime.fromtimestamp(info.st_mtime, UTC)
@@ -99,4 +101,6 @@ def verify_rgbd(
                 raise ValueError(f"Incomplete RGB-D {name} file")
             _check_png(data, name, dimensions)
             hashes[name] = "sha256:" + hashlib.sha256(data).hexdigest()
+            if planes is not None:
+                planes[name] = data
     return hashes

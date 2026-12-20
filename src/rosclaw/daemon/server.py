@@ -57,6 +57,7 @@ _ALLOWED_METHODS = frozenset(
         "action.status",
         "action.receipt",
         "action.verify_rgbd",
+        "action.read_rgbd",
         "action.cancel",
         "action.lease.renew",
         "session.create",
@@ -555,6 +556,20 @@ class RosclawDaemon:
                 raise ControlPlaneError("INVALID_ARGUMENT", "Only action_id and body_id are accepted")
             return self.service.verify_rgbd(
                 _required_id(params, "action_id"), _required_id(params, "body_id"), peer
+            ), False
+        if method == "action.read_rgbd":
+            if set(params) != {"action_id", "body_id", "receipt_sha256", "plane", "offset"}:
+                raise ControlPlaneError(
+                    "INVALID_ARGUMENT",
+                    "Expected RGB-D action, body, receipt, plane and offset only",
+                )
+            return self.service.read_rgbd(
+                _required_id(params, "action_id"),
+                _required_id(params, "body_id"),
+                _required_id(params, "receipt_sha256", max_length=64),
+                _required_id(params, "plane"),
+                _required_int(params, "offset"),
+                peer,
             ), False
         if method == "action.receipt":
             return (

@@ -76,6 +76,9 @@ for line in sys.stdin:
             if fault != "empty":
                 Image.new("RGB", (640, 480), "red").save(color)
                 Image.new("I;16", (640, 480), 123).save(depth)
+                if fault=="uncompressed":
+                    Image.new("RGB", (640,480), "red").save(color,compress_level=0)
+                    Image.new("I;16", (640,480), 123).save(depth,compress_level=0)
             data = dict(width=640, height=480, aligned=True, color_path=str(color),
                         depth_path=str(depth), depth_scale=0.001, usb_mode="USB3")
             if fault == "foreign":
@@ -291,6 +294,7 @@ def test_recheck_by_owner_over_socket_never_restarts_device(stdio_camera, monkey
 
     home, instance = stdio_camera
     socket = home / "run" / "rosclawd.sock"
+    (home / "fault").write_text("uncompressed")
     monkeypatch.setenv("ROSCLAW_HOME", str(home))
     runtime = Runtime(
         RuntimeConfig(
@@ -374,7 +378,9 @@ def test_recheck_by_owner_over_socket_never_restarts_device(stdio_camera, monkey
                 expires_at=datetime.now(UTC) + timedelta(minutes=1),
             )
         )
-        service = DaemonControlPlane(runtime=runtime, ledger=ledger, permits=permits)
+        service = DaemonControlPlane(
+            runtime=runtime, ledger=ledger, permits=permits, rgbd_export_uid=peer.uid
+        )
         daemon = RosclawDaemon(service=service, socket_path=socket)
         client = DaemonClient(socket_path=socket)
         release = threading.Event()
@@ -436,6 +442,69 @@ def test_recheck_by_owner_over_socket_never_restarts_device(stdio_camera, monkey
                 assert calls(home).count("capture_aligned_rgbd") == 1
 
             recheck_skill(True)
+            report, pair = client.read_rgbd(action_id, body_id)
+            assert report["artifact_hashes"] == frame["artifact_hashes"]
+            assert all(len(v) > 524288 for v in pair.values())
+            assert pair == {
+                name: (directory / f"{name}.png").read_bytes() for name in ("color", "depth")
+            }
+            request = {
+                "action_id": action_id,
+                "body_id": body_id,
+                "plane": "color",
+                "offset": 0,
+                "receipt_sha256": report["receipt_sha256"],
+            }
+            for invalid in (
+                {"path": str(mirrored)},
+                {"offset": True},
+                {"offset": -1},
+                {"plane": "../../outside"},
+                {"offset": 1},
+            ):
+                with pytest.raises(DaemonRequestError) as bad:
+                    client.call("action.read_rgbd", request | invalid)
+                assert bad.value.code == "INVALID_ARGUMENT"
+            for mismatch in ({"receipt_sha256": "0" * 64}, {"body_id": "other"}):
+                with pytest.raises(DaemonRequestError) as bad:
+                    client.call("action.read_rgbd", request | mismatch)
+                assert bad.value.code == "RGBD_NOT_BOUND"
+            with pytest.raises(ControlPlaneError) as bad_peer:
+                service.read_rgbd(
+                    peer=PeerCredentials(uid=peer.uid + 1, gid=peer.gid, pid=peer.pid), **request
+                )
+            assert bad_peer.value.code == "RGBD_EXPORT_DENIED"
+            with monkeypatch.context() as changed:
+                changed.setattr(service, "_binding_current", lambda: False)
+                with pytest.raises(DaemonRequestError) as rejected:
+                    client.call("action.read_rgbd", request)
+                assert rejected.value.code == "RGBD_NOT_BOUND"
+            with monkeypatch.context() as changed:
+                changed.setattr(service, "_check_binding", None)
+                with pytest.raises(DaemonRequestError) as rejected:
+                    client.call("action.read_rgbd", request)
+                assert rejected.value.code == "RGBD_NOT_BOUND"
+            with monkeypatch.context() as unsafe:
+                original = runtime.verify_rgbd_receipt
+
+                def wrong_pair(receipt, *, planes):
+                    report = original(receipt, planes=planes)
+                    planes["color"] = b"unverified"
+                    return report
+
+                unsafe.setattr(runtime, "verify_rgbd_receipt", wrong_pair)
+                with pytest.raises(DaemonRequestError) as rejected:
+                    client.call("action.read_rgbd", request)
+                assert rejected.value.code == "RGBD_EVIDENCE_INVALID"
+            with monkeypatch.context() as state:
+                state.setattr(
+                    service._jobs[action_id],
+                    "peer",
+                    PeerCredentials(uid=peer.uid + 1, gid=peer.gid, pid=peer.pid),
+                )
+                with pytest.raises(DaemonRequestError) as bad:
+                    client.call("action.read_rgbd", request)
+                assert bad.value.code == "ACTION_OWNERSHIP_MISMATCH"
             asyncio.run(recheck_via_mcp(True))
             for invalid in [
                 {"body_id": "wrong"},
@@ -473,6 +542,9 @@ def test_recheck_by_owner_over_socket_never_restarts_device(stdio_camera, monkey
             assert entered.wait(2)
             assert client.get_action_status(action_id)["state"] == "FINISHED"
             assert runner.run(params)["reason"] == "EVIDENCE_BUSY"
+            with pytest.raises(DaemonRequestError) as busy:
+                client.call("action.read_rgbd", request)
+            assert busy.value.code == "EVIDENCE_BUSY"
             release.set()
             thread.join(5)
             assert reports[0]["status"] == "success"
@@ -480,6 +552,9 @@ def test_recheck_by_owner_over_socket_never_restarts_device(stdio_camera, monkey
             (directory / "depth.png").write_bytes(b"corrupt")
             assert runner.run(params)["reason"] == "RGBD_EVIDENCE_INVALID"
             recheck_skill(False)
+            with pytest.raises(DaemonRequestError) as bad:
+                client.call("action.read_rgbd", request)
+            assert bad.value.code == "RGBD_EVIDENCE_INVALID"
             asyncio.run(recheck_via_mcp(False))
             assert client.get_execution_receipt(action_id)["receipt"] == status["receipt"]
             assert calls(home).count("capture_aligned_rgbd") == 1

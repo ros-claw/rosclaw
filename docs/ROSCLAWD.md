@@ -190,6 +190,26 @@ Do not paste Permit IDs into prompts, manifests, source control, or chat logs.
 The Agent submits `authorized_action` with `request-action` or the guarded MCP
 tool and cannot issue or widen its own Permit.
 
+### Reading a previously captured RGB-D image
+
+The camera skill and MCP expose a verification report. Exporting the actual
+color and depth PNGs is disabled by default. Images may contain sensitive
+information. To allow a local application to retrieve its own captures, add
+`--rgbd-export-uid NUMERIC_UID` to the daemon startup options. Every process
+under that account can then read its captures, including historical frames
+while the original binding and files are still valid. Use a dedicated account.
+Remove the option and restart to disable further exports.
+
+`DaemonClient.read_rgbd(action_id, body_id)` returns the verification report
+and two PNG byte strings keyed by `color` and `depth`. It does not start a
+camera or accept file paths. Both the configured UID and action owner must
+match the kernel peer credentials. Daemon administrators have no override.
+Each request for up to 512 KiB checks the current Pack and the original files
+against the receipt. Each PNG is limited to 32 MiB. The client verifies the
+hashes again after reassembly. For `EVIDENCE_BUSY`, retry the read using the
+same IDs. Large exports can require repeated decoding. Run them outside the
+control loop and protect any copies you keep.
+
 ### Operator Broker pending confirmation
 
 Use the [operator enrollment and review instructions](OPERATOR_BROKER.md).

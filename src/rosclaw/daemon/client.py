@@ -696,6 +696,76 @@ class DaemonClient:
             raise DaemonRequestError("INVALID_RESPONSE", "Invalid RGB-D verification report")
         return report
 
+    def read_rgbd(self, action_id: str, body_id: str) -> tuple[dict[str, Any], dict[str, bytes]]:
+        """Retrieve a verified historical pair. No new capture, client path or device handle."""
+        import base64
+        import hashlib
+
+        from rosclaw.contracts.common import fact_digest
+        from rosclaw.evidence.rgbd import MAX_PNG_BYTES, PNG_CHUNK_BYTES
+
+        receipt = self.get_execution_receipt(action_id)["receipt"]
+        if receipt.get("body_id") != body_id:
+            raise DaemonRequestError(
+                "RGBD_NOT_BOUND", "The camera receipt belongs to a different body"
+            )
+        report = recheck_rgbd(self, action_id, receipt)
+        hashes = report.get("artifact_hashes")
+        if (
+            not isinstance(hashes, dict)
+            or set(hashes) != {"color", "depth"}
+            or not all(
+                isinstance(h, str) and re.fullmatch("sha256:[0-9a-f]{64}", h)
+                for h in hashes.values()
+            )
+        ):
+            raise DaemonRequestError("INVALID_RESPONSE", "Invalid RGB-D artifact hashes")
+        digest = fact_digest(receipt)
+        images = {}
+        for plane in ("color", "depth"):
+            data = bytearray()
+            total = None
+            while total is None or len(data) < total:
+                request = {
+                    "action_id": action_id,
+                    "body_id": body_id,
+                    "receipt_sha256": digest,
+                    "plane": plane,
+                    "offset": len(data),
+                }
+                reply = self._call_required("action.read_rgbd", request)
+                size = reply.get("total_bytes")
+                encoded = reply.get("data")
+                try:
+                    if (
+                        not all(reply.get(k) == v for k, v in request.items())
+                        or type(reply.get("offset")) is not int
+                        or type(size) is not int
+                        or not 0 < size <= MAX_PNG_BYTES
+                        or (total is not None and total != size)
+                        or not isinstance(encoded, str)
+                    ):
+                        raise ValueError
+                    total = size
+                    chunk = base64.b64decode(encoded, validate=True)
+                    if len(chunk) != min(PNG_CHUNK_BYTES, total - len(data)):
+                        raise ValueError
+                except ValueError:
+                    raise DaemonRequestError(
+                        "INVALID_RESPONSE", "Invalid RGB-D image chunk"
+                    ) from None
+                data.extend(chunk)
+            if "sha256:" + hashlib.sha256(data).hexdigest() != hashes[plane]:
+                raise DaemonRequestError(
+                    "INVALID_RESPONSE", "RGB-D bytes differ from the verified capture"
+                )
+            images[plane] = bytes(data)
+        return {
+            **report,
+            "receipt_sha256": digest,
+            "body_snapshot_hash": receipt.get("body_snapshot_hash"),
+        }, images
+
     def cancel_action(self, action_id: str) -> dict[str, Any]:
         return self.call("action.cancel", {"action_id": action_id})
 

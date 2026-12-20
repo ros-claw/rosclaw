@@ -75,6 +75,7 @@ def run_daemon(
     ledger_key_path: str | Path | None = None,
     receipt_feed_dir: Path | None = None,
     receipt_feed_scope: str | None = None,
+    rgbd_export_uid: int | None = None,
     observe_only: str | None = None,
 ) -> int:
     """Run rosclawd in the foreground for systemd or an operator terminal."""
@@ -102,11 +103,12 @@ def run_daemon(
             if (
                 observe_only not in OBSERVER_SOURCES
                 or receipt_feed_dir is not None
+                or rgbd_export_uid is not None
                 or ledger_path is not None
                 or ledger_key_path is not None
             ):
                 raise ValueError(
-                    "Observation-only mode cannot use an action ledger or receipt feed"
+                    "Observation-only mode cannot use an action ledger or receipt feed or RGB-D export"
                 )
             normal = get_daemon_socket_path()
             if socket_path is None:
@@ -132,7 +134,10 @@ def run_daemon(
         service: DaemonControlPlane | None = None
         try:
             service = DaemonControlPlane(
-                runtime=runtime, ledger=ledger, receipt_feed_scope=receipt_feed_scope
+                runtime=runtime,
+                ledger=ledger,
+                receipt_feed_scope=receipt_feed_scope,
+                rgbd_export_uid=rgbd_export_uid,
             )
             daemon = RosclawDaemon(
                 service=service,
@@ -435,6 +440,11 @@ def _add_serve_arguments(parser: argparse.ArgumentParser) -> None:
     )
     parser.add_argument("--receipt-feed-scope", help="Scope required for the receipt export")
     parser.add_argument(
+        "--rgbd-export-uid",
+        type=int,
+        help="Allow this local UID to read verified RGB-D images from its own actions (default off)",
+    )
+    parser.add_argument(
         "--observe-only",
         choices=tuple(OBSERVER_SOURCES),
         help="Use a sensor-only socket with no action executors or action ledger",
@@ -467,6 +477,7 @@ def _cmd_serve(args: argparse.Namespace) -> int:
             ledger_key_path=args.ledger_key,
             receipt_feed_dir=args.receipt_feed_dir,
             receipt_feed_scope=args.receipt_feed_scope,
+            rgbd_export_uid=args.rgbd_export_uid,
             observe_only=args.observe_only,
         )
     except Exception as exc:  # noqa: BLE001

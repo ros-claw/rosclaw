@@ -2393,10 +2393,12 @@ def _register_pack(
         if capability.id == "camera.capture_rgbd" and capability.safety_class == "read_only":
             executor: Any = RealSenseCaptureExecutor(instance, home=resolved_home)
 
-            def verify_rgbd_receipt(receipt: dict[str, Any]) -> dict[str, Any]:
+            def verify_rgbd_receipt(
+                receipt: dict[str, Any], *, planes: dict[str, bytes] | None = None
+            ) -> dict[str, Any]:
                 from rosclaw.robot_pack.verification import recheck_capture
 
-                return recheck_capture(receipt, instance, resolved_home)
+                return recheck_capture(receipt, instance, resolved_home, planes=planes)
 
             runtime.verify_rgbd_receipt = verify_rgbd_receipt
         elif capability.id == "limo.set_initial_pose" and capability.safety_class == "actuation":

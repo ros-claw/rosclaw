@@ -530,7 +530,11 @@ def _validate_receipt(
 
 
 def recheck_capture(
-    receipt: dict[str, Any], instance: RobotInstanceConfig, home: Path
+    receipt: dict[str, Any],
+    instance: RobotInstanceConfig,
+    home: Path,
+    *,
+    planes: dict[str, bytes] | None = None,
 ) -> dict[str, Any]:
     """Recheck the daemon's terminal fact without trusting a file copy of its receipt."""
     from urllib.parse import unquote, urlsplit
@@ -546,10 +550,13 @@ def recheck_capture(
     path = Path(unquote(urlsplit(paths[0]).path, errors="strict"))
     if not path.is_absolute() or path.as_uri() != paths[0]:
         raise ValueError("Invalid receipt reference")
-    valid, message, _ = _validate_capture(receipt, path, instance, home)
+    verified: dict[str, bytes] | None = {} if planes is not None else None
+    valid, message, _ = _validate_capture(receipt, path, instance, home, planes=verified)
     if not valid:
         raise ValueError(message)
     capture = next(item for item in receipt["observations"] if item.get("kind") == "rgbd_capture")
+    if planes is not None and verified is not None:
+        planes.update(verified)
     return {
         "action_id": receipt["action_id"],
         "receipt_sha256": fact_digest(receipt),
@@ -565,7 +572,12 @@ def recheck_capture(
 
 
 def _validate_capture(
-    receipt: dict[str, Any], path: Path, instance: RobotInstanceConfig, home: Path
+    receipt: dict[str, Any],
+    path: Path,
+    instance: RobotInstanceConfig,
+    home: Path,
+    *,
+    planes: dict[str, bytes] | None = None,
 ) -> tuple[bool, str, dict[str, Any] | None]:
     action_id = receipt.get("action_id")
     trace_id = receipt.get("trace_id")
@@ -770,7 +782,7 @@ def _validate_capture(
     ):
         return False, "canonical receipt or distinct artifact URIs are missing", reference
     try:
-        actual = verify_rgbd(folder, metrics, window=(started_at, finished_at))
+        actual = verify_rgbd(folder, metrics, window=(started_at, finished_at), planes=planes)
     except (OSError, ValueError, OverflowError) as exc:
         return False, f"receipt RGB-D artifact validation failed: {exc}", reference
     if hashes != actual or receipt["verification_result"].get("artifact_hashes", actual) != actual:

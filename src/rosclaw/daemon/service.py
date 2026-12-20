@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import contextlib
 import hmac
 import json
@@ -218,6 +219,7 @@ class DaemonControlPlane:
         permits: PermitAuthority | None = None,
         ledger: DaemonLedger | None = None,
         receipt_feed_scope: str | None = None,
+        rgbd_export_uid: int | None = None,
         sessions: SessionManager | None = None,
         worker_manager: WorkerManager | None = None,
         operator_proposals: OperatorProposalStore | None = None,
@@ -227,6 +229,11 @@ class DaemonControlPlane:
         state_dir: Path | None = None,
     ):
         self.runtime = runtime
+        if rgbd_export_uid is not None and (
+            type(rgbd_export_uid) is not int or not 0 <= rgbd_export_uid < 2**32 - 1
+        ):
+            raise ValueError("Invalid RGB-D export UID")
+        self._rgbd_export_uid = rgbd_export_uid
         pack = getattr(runtime, "robot_pack_status", None)
         self._check_binding = getattr(runtime, "check_robot_pack_binding", None)
         self.observe_only = pack.get("observe_only") if isinstance(pack, dict) else None
@@ -2359,6 +2366,64 @@ class DaemonControlPlane:
                 result["receipt_fact_sha256"] = None
         return result
 
+    def read_rgbd(
+        self,
+        action_id: str,
+        body_id: str,
+        receipt_sha256: str,
+        plane: str,
+        offset: int,
+        peer: PeerCredentials,
+    ) -> dict[str, Any]:
+        """Return one bounded slice of the original bytes checked by the bound Pack."""
+        from rosclaw.evidence.rgbd import MAX_PNG_BYTES, PNG_CHUNK_BYTES
+
+        if self._rgbd_export_uid is None or peer.uid != self._rgbd_export_uid:
+            raise ControlPlaneError(
+                "RGBD_EXPORT_DENIED", "Image export is not enabled for this account"
+            )
+        if (
+            plane not in ("color", "depth")
+            or type(offset) is not int
+            or not 0 <= offset < MAX_PNG_BYTES
+            or offset % PNG_CHUNK_BYTES
+            or not re.fullmatch("[0-9a-f]{64}", receipt_sha256)
+        ):
+            raise ControlPlaneError("INVALID_ARGUMENT", "Invalid RGB-D chunk selector")
+        self._require_running()
+        with self._lock:
+            job = self._jobs.get(action_id) or self._load_persisted_job(action_id)
+            if job is None:
+                raise ControlPlaneError("ACTION_NOT_FOUND", "No matching action")
+            # Daemon administration alone does not confer permission to export a frame.
+            if job.peer.uid != peer.uid:
+                raise ControlPlaneError(
+                    "ACTION_OWNERSHIP_MISMATCH", "Only the action owner can export images"
+                )
+            receipt = deepcopy(job.receipt)
+        if (
+            not isinstance(receipt, dict)
+            or receipt.get("action_id") != action_id
+            or receipt.get("body_id") != body_id
+            or fact_digest(receipt) != receipt_sha256
+        ):
+            raise ControlPlaneError("RGBD_NOT_BOUND", "Check the original receipt and body")
+        planes: dict[str, bytes] = {}
+        self._verify_camera(receipt, body_id, planes)
+        self._require_running()
+        data = planes.get(plane)
+        if not data or offset >= len(data):
+            raise ControlPlaneError("INVALID_ARGUMENT", "Invalid RGB-D plane offset")
+        return {
+            "action_id": action_id,
+            "body_id": body_id,
+            "receipt_sha256": receipt_sha256,
+            "plane": plane,
+            "offset": offset,
+            "total_bytes": len(data),
+            "data": base64.b64encode(data[offset : offset + PNG_CHUNK_BYTES]).decode("ascii"),
+        }
+
     def verify_rgbd(
         self, action_id: str, body_id: str, peer: PeerCredentials
     ) -> dict[str, Any]:
@@ -2366,6 +2431,11 @@ class DaemonControlPlane:
         receipt = self.get_action_status(action_id, peer).get("receipt")
         if not isinstance(receipt, dict):
             raise ControlPlaneError("ACTION_NOT_FINISHED", "No terminal receipt is available")
+        return self._verify_camera(receipt, body_id)
+
+    def _verify_camera(
+        self, receipt: dict[str, Any], body_id: str, planes: dict[str, bytes] | None = None
+    ) -> dict[str, Any]:
         verify = getattr(self.runtime, "verify_rgbd_receipt", None)
         if (
             receipt.get("body_id") != body_id
@@ -2376,8 +2446,39 @@ class DaemonControlPlane:
         if not self._rgbd_reader.acquire(blocking=False):
             raise ControlPlaneError("EVIDENCE_BUSY", "An RGB-D verification is already running")
         try:
+            if planes is not None:
+                import hashlib
+
+                from rosclaw.evidence.rgbd import MAX_PNG_BYTES
+
+                if not callable(self._check_binding) or not self._binding_current():
+                    raise ControlPlaneError("RGBD_NOT_BOUND", "Camera binding has changed")
+                expected = dict(receipt["observations"][0]["artifact_hashes"])
+                report = verify(receipt, planes=planes)
+                if (
+                    set(planes) != {"color", "depth"}
+                    or not all(
+                        type(data) is bytes and 0 < len(data) <= MAX_PNG_BYTES
+                        for data in planes.values()
+                    )
+                    or expected
+                    != {
+                        name: "sha256:" + hashlib.sha256(data).hexdigest()
+                        for name, data in planes.items()
+                    }
+                ):
+                    raise ValueError("File bytes differ from original observation")
+                return report
             return verify(receipt)
-        except (ValueError, OSError, TypeError, OverflowError, RecursionError, KeyError) as exc:
+        except (
+            ValueError,
+            OSError,
+            TypeError,
+            OverflowError,
+            RecursionError,
+            LookupError,
+            AttributeError,
+        ) as exc:
             raise ControlPlaneError(
                 "RGBD_EVIDENCE_INVALID", "The capture evidence could not be verified"
             ) from exc
