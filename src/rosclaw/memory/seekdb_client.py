@@ -1381,7 +1381,9 @@ class SeekDBSQLStore(StructuredStore):
 
         with self._pool.acquire() as connection:
             try:
-                self._create_tables(connection)
+                from rosclaw.storage.migrations import MigrationRunner
+
+                MigrationRunner().apply(connection, "mysql", prepare=self._create_tables)
                 connection.commit()
             except Exception:
                 connection.rollback()
@@ -1510,9 +1512,6 @@ class SeekDBSQLStore(StructuredStore):
                         f"CREATE INDEX {self._quoted(index_name)} "
                         f"ON {self._quoted(table_name)} ({keys})"
                     )
-            from rosclaw.storage.migrations import MigrationRunner
-
-            MigrationRunner().apply(connection, "mysql")
 
     @staticmethod
     def _serialize(value: Any) -> Any:

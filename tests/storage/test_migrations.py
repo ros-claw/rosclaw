@@ -28,7 +28,7 @@ def test_packaged_migrations_only_target_seekdb():
 
         tables.update(ROSCLAW_STRUCTURED_SCHEMAS)
     for path in sorted(folder.glob("*.sql"), key=lambda p: int(p.name.split("_")[0])):
-        assert _read_backend(path) in {"mysql", "all"}
+        assert _read_backend(path.read_text()) in {"mysql", "all"}
         for statement in _split_statements(path.read_text()):
             created = re.match(
                 r"CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?`?(\w+)", statement, re.I
@@ -89,9 +89,9 @@ class _FakeMySQLCursor:
                 idx = tokens.index("EXISTS", idx) + 1
             name = tokens[idx].strip("`(")
             self._tables.add(name)
-        elif upper.startswith("REPLACE INTO SCHEMA_MIGRATIONS"):
+        elif upper.startswith("INSERT INTO SCHEMA_MIGRATIONS"):
             version, applied_at, checksum = params
-            self._migrations = [m for m in self._migrations if m[0] != version]
+            assert all(m[0] != version for m in self._migrations)
             self._migrations.append((version, applied_at, checksum))
         elif upper.startswith("SELECT VERSION, APPLIED_AT"):
             self._description = (("version",), ("applied_at",), ("checksum",))
@@ -281,3 +281,108 @@ def test_suffixed_migrations_must_carry_backend_marker() -> None:
         elif suffix_backend is None and match.group(1).lower() not in ("all", "sqlite", "mysql"):
             offenders.append(f"{name} (unknown target {match.group(1)!r})")
     assert not offenders, f"migrations leaking across engines (missing/wrong marker): {offenders}"
+
+
+@pytest.mark.parametrize("operation", ["apply", "pending"])
+def test_drift_detected_before_earlier_pending_script_or_new_schema(tmp_path, operation):
+    late = tmp_path / "037_applied.sql"
+    late.write_text("-- backend: mysql\nSELECT 37;")
+    conn = _FakeMySQLConnection()
+    runner = MigrationRunner(tmp_path)
+    assert runner.apply(conn, "mysql") == ["037"]
+    early = tmp_path / "001_pending.sql"
+    early.write_text("CREATE TABLE unintended (id INT PRIMARY KEY);")
+    late.write_text("-- backend: mysql\nSELECT 38;")
+    before = list(conn.cursor_instance._migrations)
+    with pytest.raises(RuntimeError, match="checksum mismatch"):
+        getattr(runner, operation)(conn, "mysql")
+    assert conn.cursor_instance._migrations == before
+    assert "unintended" not in conn.cursor_instance._tables
+
+
+@pytest.mark.parametrize("operation", ["apply", "pending"])
+@pytest.mark.parametrize("other", ["001_renamed", "1_duplicate", "0001_collision"])
+def test_multiple_scripts_for_same_version_rejected_before_writes(tmp_path, operation, other):
+    (tmp_path / "001_first.sql").write_text("-- backend: mysql\nSELECT 1;")
+    (tmp_path / f"{other}.sql").write_text("-- backend: all\nSELECT 2;")
+    conn = _FakeMySQLConnection()
+    with pytest.raises(ValueError, match="Duplicate"):
+        getattr(MigrationRunner(tmp_path), operation)(conn, "mysql")
+    assert not conn.cursor_instance._migrations and not conn.cursor_instance._tables
+
+
+@pytest.mark.parametrize("operation", ["apply", "pending"])
+@pytest.mark.parametrize("case", ["unrecognized", "absent", "alias", "blank", "missing"])
+def test_unverifiable_history_fails_before_next_version(tmp_path, operation, case):
+    first = tmp_path / "001_first.sql"
+    first.write_text("-- backend: mysql\nSELECT 1;")
+    conn = _FakeMySQLConnection()
+    runner = MigrationRunner(tmp_path)
+    assert runner.apply(conn, "mysql") == ["001"]
+    (tmp_path / "002_next.sql").write_text("SELECT 2;")
+    rows = conn.cursor_instance._migrations
+    if case == "unrecognized":
+        rows.append(("999", 123.0, "a" * 64))
+    elif case == "absent":
+        first.unlink()
+    else:
+        ver, ts, checksum = rows[0]
+        rows[0] = (
+            "1" if case == "alias" else ver,
+            ts,
+            {"blank": "", "missing": None}.get(case, checksum),
+        )
+    before = list(rows)
+    with pytest.raises(RuntimeError, match="Migration"):
+        getattr(runner, operation)(conn, "mysql")
+    assert before == conn.cursor_instance._migrations
+    assert not any(r[0] == "002" for r in rows)
+
+
+def test_sql_execution_uses_the_exact_bytes_that_were_verified(tmp_path, monkeypatch):
+    import hashlib
+
+    first, changed = b"-- backend: mysql\nSELECT 1;", b"-- backend: mysql\nSELECT 2;"
+    file = tmp_path / "001_first.sql"
+    file.write_bytes(first)
+    runner = MigrationRunner(tmp_path)
+    conn = _FakeMySQLConnection()
+    original = Path.read_bytes
+
+    def replaced(path):
+        data = original(path)
+        if path == file:
+            path.write_bytes(changed)
+        return data
+
+    monkeypatch.setattr(Path, "read_bytes", replaced)
+    executed = []
+    monkeypatch.setattr(runner, "_execute_script", lambda conn, sql: executed.append(sql.encode()))
+    assert runner.apply(conn, "mysql") == ["001"]
+    assert executed == [first]
+    assert conn.cursor_instance._migrations[0][2] == hashlib.sha256(executed[0]).hexdigest()
+
+
+@pytest.mark.parametrize("operation", ["pending", "apply"])
+def test_applied_versions_must_form_a_prefix(tmp_path, operation):
+    conn = _FakeMySQLConnection()
+    (tmp_path / "001_first.sql").write_text("-- backend: mysql\nSELECT 1;")
+    (tmp_path / "037_second.sql").write_text("-- backend: mysql\nSELECT 37;")
+    runner = MigrationRunner(tmp_path)
+    assert runner.apply(conn, "mysql") == ["001", "037"]
+    rows = conn.cursor_instance._migrations
+    rows.pop(0)
+    with pytest.raises(RuntimeError, match="Migration"):
+        getattr(runner, operation)(conn, "mysql")
+    assert [row[0] for row in conn.cursor_instance._migrations] == ["037"]
+
+
+@pytest.mark.parametrize("header", [
+    "-- backend: other", "-- backend: mysql-test", " -- backend: sqlite", "-- backend: ",
+])
+def test_invalid_migration_marker_cannot_silently_skip_a_script(tmp_path, header):
+    (tmp_path / "001_first.sql").write_text(header + "\nSELECT 1;")
+    conn = _FakeMySQLConnection()
+    with pytest.raises(ValueError, match="backend"):
+        MigrationRunner(tmp_path).apply(conn, "mysql")
+    assert not conn.cursor_instance.executed

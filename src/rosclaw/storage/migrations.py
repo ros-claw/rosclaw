@@ -6,6 +6,8 @@ import hashlib
 import logging
 import re
 import time
+from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -97,12 +99,26 @@ def _split_statements(sql: str) -> list[str]:
     return statements
 
 
-def _read_backend(path: Path) -> str:
-    """Return the backend target from the first comment line, defaulting to all."""
-    text = path.read_text(encoding="utf-8")
-    first_line = text.splitlines()[0] if text else ""
-    match = re.match(r"^--\s*backend:\s*(\w+)", first_line)
-    return match.group(1).lower() if match else "all"
+class MigrationIntegrityError(RuntimeError):
+    """The database history cannot be reconciled with this distribution."""
+
+
+@dataclass(frozen=True)
+class _Script:
+    version: str
+    sql: str
+    checksum: str
+
+
+def _read_backend(sql: str) -> str:
+    """Migration headers and executed SQL must come from the same bytes."""
+    first = sql.partition("\n")[0]
+    match = re.fullmatch(r"--\s*backend:\s*(mysql|sqlite|all)\s*", first, re.I)
+    if match:
+        return match.group(1).lower()
+    if re.match(r"\s*--\s*backend\b", first, re.I):
+        raise ValueError("Invalid migration backend marker")
+    return "all"
 
 
 class MigrationRunner:
@@ -113,57 +129,64 @@ class MigrationRunner:
             Path(migrations_dir) if migrations_dir else Path(__file__).parent / "migrations"
         )
 
-    def apply(self, connection: Any, backend: str) -> list[str]:
-        """Apply all pending migrations for *backend*.
-
-        Raises before opening a cursor for any retired backend.
-        """
+    def _plan(self, connection: Any, backend: str, *, bootstrap: bool) -> list[_Script]:
         if backend != "mysql":
             raise ValueError("Domain migrations require SeekDB SQL (mysql)")
-        self._ensure_table(connection)
-        applied = self._applied_versions(connection)
-        applied_by_version = {row["version"]: row for row in applied}
-
-        new: list[str] = []
-        migration_paths = sorted(
-            self._migrations_dir.glob("*.sql"),
-            key=lambda p: int(self._version_from_filename(p)),
-        )
-        for path in migration_paths:
+        scripts: dict[str, _Script] = {}
+        numbers: set[int] = set()
+        for path in sorted(self._migrations_dir.glob("*.sql")):
             version = self._version_from_filename(path)
-            target = _read_backend(path)
-            if target != "all" and target != backend:
+            data = path.read_bytes()
+            sql = data.decode("utf-8")
+            if _read_backend(sql) not in {"all", backend}:
                 continue
-            checksum = hashlib.sha256(path.read_bytes()).hexdigest()
-            previous = applied_by_version.get(version)
-            if previous is not None:
-                recorded_checksum = previous.get("checksum")
-                if recorded_checksum and recorded_checksum != checksum:
-                    raise RuntimeError(
-                        f"Migration {version} checksum mismatch for {path.name}; "
-                        "applied migrations must not be modified"
-                    )
-                if not recorded_checksum:
-                    self._update_checksum(connection, version, checksum)
-                    connection.commit()
-                continue
-            logger.info("Applying migration %s for backend %s", path.name, backend)
-            sql = path.read_text(encoding="utf-8")
+            if int(version) in numbers:
+                raise ValueError(f"Duplicate migration version {version}")
+            numbers.add(int(version))
+            scripts[version] = _Script(version, sql, hashlib.sha256(data).hexdigest())
+        if not scripts:
+            raise MigrationIntegrityError("Migration scripts unavailable for SeekDB")
+        if bootstrap:
+            self._ensure_table(connection)
+        highest_applied = -1
+        for row in self._applied_versions(connection):
+            script = scripts.pop(row["version"], None)
+            if script is None:
+                raise MigrationIntegrityError("Migration version absent or ambiguous")
+            if row.get("checksum") != script.checksum:
+                raise MigrationIntegrityError(f"Migration {script.version} checksum mismatch")
+            highest_applied = max(highest_applied, int(script.version))
+        pending = sorted(scripts.values(), key=lambda script: int(script.version))
+        if pending and int(pending[0].version) < highest_applied:
+            raise MigrationIntegrityError("Migration history contains a gap")
+        return pending
+
+    def apply(
+        self,
+        connection: Any,
+        backend: str,
+        *,
+        prepare: Callable[[Any], None] | None = None,
+    ) -> list[str]:
+        """Check all applied scripts before domain DDL, then run the exact verified bytes."""
+        plan = self._plan(connection, backend, bootstrap=True)
+        if prepare is not None:
+            prepare(connection)
+        for script in plan:
+            logger.info("Applying migration %s for backend %s", script.version, backend)
             try:
-                self._execute_script(connection, sql)
-                self._record(connection, version, checksum)
+                self._execute_script(connection, script.sql)
+                self._record(connection, script.version, script.checksum)
+                connection.commit()
             except Exception:
                 connection.rollback()
                 raise
-            connection.commit()
-            new.append(version)
-
-        return new
+        return [script.version for script in plan]
 
     @staticmethod
     def _version_from_filename(path: Path) -> str:
         """Migration versions are the leading numeric token of the filename."""
-        match = re.match(r"(\d+)", path.name)
+        match = re.match(r"([0-9]+)", path.name)
         if not match:
             raise ValueError(f"Migration filename must start with a version number: {path.name}")
         return match.group(1)
@@ -174,23 +197,7 @@ class MigrationRunner:
         This is a read-only helper for ``db status`` / ``db doctor``; it does
         not modify the database.
         """
-        if backend != "mysql":
-            raise ValueError("Domain migrations require SeekDB SQL (mysql)")
-        applied_versions = {row["version"] for row in self._applied_versions(connection)}
-        pending_versions: list[str] = []
-        migration_paths = sorted(
-            self._migrations_dir.glob("*.sql"),
-            key=lambda p: int(self._version_from_filename(p)),
-        )
-        for path in migration_paths:
-            version = self._version_from_filename(path)
-            if version in applied_versions:
-                continue
-            target = _read_backend(path)
-            if target != "all" and target != backend:
-                continue
-            pending_versions.append(version)
-        return pending_versions
+        return [script.version for script in self._plan(connection, backend, bootstrap=False)]
 
     @staticmethod
     def _ensure_table(connection: Any) -> None:
@@ -204,14 +211,6 @@ class MigrationRunner:
                 ) DEFAULT CHARACTER SET utf8mb4
                 """
             )
-            cursor.execute("SHOW COLUMNS FROM schema_migrations")
-            columns = {
-                row["Field"] if isinstance(row, dict) else row[0] for row in cursor.fetchall()
-            }
-            if "checksum" not in columns:
-                cursor.execute(
-                    "ALTER TABLE schema_migrations ADD COLUMN checksum VARCHAR(64) NULL"
-                )
 
     @staticmethod
     def _applied_versions(connection: Any) -> list[dict[str, Any]]:
@@ -237,17 +236,8 @@ class MigrationRunner:
     def _record(connection: Any, version: str, checksum: str) -> None:
         with connection.cursor() as cursor:
             cursor.execute(
-                "REPLACE INTO schema_migrations "
-                "(version, applied_at, checksum) VALUES (%s, %s, %s)",
+                "INSERT INTO schema_migrations (version, applied_at, checksum) VALUES (%s, %s, %s)",
                 (version, time.time(), checksum),
-            )
-
-    @staticmethod
-    def _update_checksum(connection: Any, version: str, checksum: str) -> None:
-        with connection.cursor() as cursor:
-            cursor.execute(
-                "UPDATE schema_migrations SET checksum = %s WHERE version = %s",
-                (checksum, version),
             )
 
     @staticmethod

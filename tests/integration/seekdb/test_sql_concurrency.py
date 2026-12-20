@@ -1084,3 +1084,85 @@ def test_episode_interval_compares_utc_instants_before_limit(store):
     )
     result = build_retrieval_facade().retrieve_physical(query, trusted_scope_id="lab", store=store)
     assert [hit["value"]["action_id"] for hit in result["hits"]] == ["action-2"]
+
+
+@pytest.mark.parametrize("problem", ["drift", "missing_checksum", "unknown"])
+def test_migration_integrity_precedes_provision_status_and_doctor(
+    store, tmp_path, problem, monkeypatch, capsys
+):
+    import json
+
+    from rosclaw.entrypoint import _dispatch
+
+    monkeypatch.setenv("ROSCLAW_HOME", str(tmp_path))
+    monkeypatch.setenv("ROSCLAW_SEEKDB_URL", store._url)
+    assert _dispatch(["db", "status", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["migrations"]["pending"] == 0
+    with store._row_write() as conn, conn.cursor() as cursor:
+        if problem == "unknown":
+            cursor.execute("INSERT INTO schema_migrations VALUES ('999', 123, %s)", ("a" * 64,))
+        else:
+            value = "0" * 64 if problem == "drift" else None
+            cursor.execute("UPDATE schema_migrations SET checksum=%s WHERE version='041'", (value,))
+        cursor.execute("DROP TABLE memory_evidence")
+    assert _dispatch(["db", "status", "--json"]) == 1
+    report = json.loads(capsys.readouterr().out)
+    assert report["ping"]["connected"]
+    assert report["migrations"]["error"] == "MigrationIntegrityError"
+    for fix in ([], ["--fix"]):
+        assert _dispatch(["db", "doctor", "--json", *fix]) == 1
+        checks = json.loads(capsys.readouterr().out)
+        assert any("MigrationIntegrityError" in msg for msg in checks["issues"])
+        assert not checks.get("fixes")
+    admin = SeekDBSQLStore(store._url, initialize_schema=True)
+    try:
+        with pytest.raises(RuntimeError, match="Migration"):
+            admin.connect()
+    finally:
+        admin.disconnect()
+    with store._connection as conn, conn.cursor() as cursor:
+        cursor.execute("SHOW TABLES LIKE 'memory_evidence'")
+        assert not cursor.fetchall()
+
+
+def test_status_and_doctor_reject_missing_intermediate_migration(store, tmp_path, monkeypatch, capsys):
+    import json
+
+    from rosclaw.entrypoint import _dispatch
+
+    monkeypatch.setenv("ROSCLAW_HOME", str(tmp_path))
+    monkeypatch.setenv("ROSCLAW_SEEKDB_URL", store._url)
+    with store._row_write() as conn, conn.cursor() as cursor:
+        cursor.execute("DELETE FROM schema_migrations WHERE version='037'")
+    assert _dispatch(["db", "status"]) == 1
+    assert "MigrationIntegrityError" in capsys.readouterr().out
+    assert _dispatch(["db", "doctor", "--json", "--fix"]) == 1
+    diagnostic = json.loads(capsys.readouterr().out)
+    assert any("MigrationIntegrityError" in issue for issue in diagnostic["issues"])
+    assert not diagnostic["fixes"]
+
+
+def test_status_reports_new_script_and_doctor_applies_verified_suffix(
+    store, tmp_path, monkeypatch, capsys
+):
+    import json
+
+    from rosclaw.entrypoint import _dispatch
+
+    monkeypatch.setenv("ROSCLAW_HOME", str(tmp_path))
+    monkeypatch.setenv("ROSCLAW_SEEKDB_URL", store._url)
+    with store._row_write() as conn, conn.cursor() as cursor:
+        cursor.execute("DELETE FROM schema_migrations WHERE version='041'")
+        cursor.execute("DROP TABLE physical_restore_guard")
+    for fix in (False, True):
+        assert _dispatch(["db", "status", "--json"]) == 0
+        info = json.loads(capsys.readouterr().out)
+        assert info["migrations"] == {"pending": 1, "versions": ["041"]}
+        assert _dispatch(["db", "doctor", "--json", *(["--fix"] if fix else [])]) == int(not fix)
+        report = json.loads(capsys.readouterr().out)
+        assert report["fixes"] == (["Applied migration 041."] if fix else [])
+    assert _dispatch(["db", "status", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["migrations"] == {"pending": 0, "versions": []}
+    with store._connection as conn, conn.cursor() as cursor:
+        cursor.execute("SELECT COUNT(*) AS n FROM physical_restore_guard")
+        assert cursor.fetchone()["n"] == 1

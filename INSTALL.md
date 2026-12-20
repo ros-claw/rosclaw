@@ -234,6 +234,16 @@ without a linked evidence row and every projected execution receipt missing
 its link to the original action. A failed probe returns a nonzero exit code.
 Keep the migration account separate for provisioning and schema changes.
 
+Both `rosclaw db status` and `rosclaw db doctor` check the recorded SQL
+versions and checksums against the installed migration scripts. A reachable
+server can still report `MigrationIntegrityError`. A missing checksum, a
+version gap, an unknown version or changed SQL blocks further migrations.
+Recover the matching package and a verified database backup in isolation
+before attempting the upgrade again. Never populate missing checksums from
+an unverified local copy. For an intact history with pending versions,
+inspect the changes and take a backup before using `rosclaw db doctor --fix`
+as the migration user. DDL may have committed if an upgrade was interrupted.
+
 ### Find a past action
 
 With a read-only SeekDB account and operator-configured `ROSCLAW_MEMORY_SCOPE`

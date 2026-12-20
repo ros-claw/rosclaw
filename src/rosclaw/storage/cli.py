@@ -343,9 +343,10 @@ def cmd_db_status(args: argparse.Namespace) -> int:
         **extras,
     }
 
+    healthy = ping.get("connected") and not extras.get("migrations", {}).get("error")
     if args.json:
         print(json.dumps(result, indent=2))
-        return 0 if ping.get("connected") else 1
+        return 0 if healthy else 1
 
     print("=" * 60)
     print("ROSClaw Storage Status")
@@ -366,7 +367,10 @@ def cmd_db_status(args: argparse.Namespace) -> int:
     if extras.get("migrations"):
         mig = extras["migrations"]
         print("  Migrations:")
-        print(f"    pending:    {mig.get('pending')}")
+        if mig.get("error"):
+            print(f"    error:      {mig['error']}")
+        else:
+            print(f"    pending:    {mig['pending']}")
     if extras.get("outbox"):
         ob = extras["outbox"]
         print("  Outbox:")
@@ -397,7 +401,7 @@ def cmd_db_status(args: argparse.Namespace) -> int:
             ls = prac["latest_session"]
             print(f"    latest:     {ls.get('name')} events={ls.get('events_jsonl_lines')}")
     print("=" * 60)
-    return 0 if ping.get("connected") else 1
+    return 0 if healthy else 1
 
 
 def _versioned_dimension_faults(dimensions: dict[str, Any]) -> dict[str, tuple[Any, int]]:
