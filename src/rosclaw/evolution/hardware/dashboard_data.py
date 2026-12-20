@@ -1,15 +1,14 @@
-"""Dashboard data assembly for the Evo-RPS evolution page (§十三).
-
-Six sections, all sourced from the experiment's evidence manifest and the
-namespace registry — the page shows the truth, including rolled-back
-candidates and aborted canaries; a "green wall" it is not.
-"""
+"""Read RH56 archive summaries without contacting historical data stores."""
 
 from __future__ import annotations
 
-import json
+import re
 from pathlib import Path
 from typing import Any
+
+from rosclaw.utils.files import parse_json_value
+
+from .evidence import EvidenceManifest
 
 SECTION_ORDER = (
     "physical_system",
@@ -33,21 +32,24 @@ FLYWHEEL_STAGES = [
 
 
 def _loads(value: Any) -> Any:
-    return json.loads(value) if isinstance(value, str) else value
+    return parse_json_value(value) if isinstance(value, str) else value
+
+
+def _validate_id(experiment_id: str) -> None:
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", experiment_id):
+        raise ValueError("Invalid experiment id")
 
 
 def assemble_evolution_page(
     *,
     experiment_id: str,
     evidence_root: Path,
-    candidates: list[dict[str, Any]],
-    promoted_rules: list[dict[str, Any]],
+    candidates: list[dict[str, Any]] | None = None,
+    promoted_rules: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    manifest_path = evidence_root / "evidence_manifest.json"
-    manifest = (
-        json.loads(manifest_path.read_text()) if manifest_path.is_file() else {"entries": []}
-    )
-    entries = manifest.get("entries", [])
+    _validate_id(experiment_id)
+    manifest = EvidenceManifest.read_archive(evidence_root, experiment_id)
+    entries = manifest.entries
     by_kind: dict[str, list[dict[str, Any]]] = {}
     for entry in entries:
         by_kind.setdefault(entry["kind"], []).append(entry)
@@ -61,10 +63,10 @@ def assemble_evolution_page(
 
     physical_system = {
         "experiment_id": experiment_id,
-        "config_hash": manifest.get("config_hash"),
+        "config_hash": manifest.config_hash,
         "baseline_sessions": len(baseline),
         "peak_temperatures": [s.get("peak_temperature") for s in baseline + canary],
-        "camera": "realsense (formal; mock forbidden)",
+        "camera": "UNKNOWN",
         "safety_aborts": len(aborts),
     }
 
@@ -99,13 +101,15 @@ def assemble_evolution_page(
         for s in baseline
     ]
 
+    if candidates is None:
+        candidates = by_kind.get("candidate_evaluated", [])
     decision_evidence = [
         {
             "candidate_id": c.get("candidate_id"),
             "state": c.get("state"),
             "changes": _loads(c.get("changes")),
             "failed_gate": c.get("failed_gate"),
-            "gate_verdicts": _loads(c.get("gate_verdicts")) or [],
+            "gate_verdicts": _loads(c.get("gate_verdicts", c.get("verdicts"))) or [],
         }
         for c in candidates
     ]
@@ -115,7 +119,7 @@ def assemble_evolution_page(
             {
                 "arm": s.get("arm"),
                 "practice_id": s.get("practice_id"),
-                "verify_rc": (s.get("verify") or {}).get("rc"),
+                "verify_rc": s["verify"].get("rc") if isinstance(s.get("verify"), dict) else None,
                 "candidate_lifecycle": s.get("candidate_lifecycle"),
             }
             for s in canary
@@ -140,7 +144,7 @@ def assemble_evolution_page(
                 "scope": r.get("scope"),
                 "status": r.get("status"),
             }
-            for r in promoted_rules
+            for r in promoted_rules or []
         ],
         "recurrence": [
             {
@@ -155,6 +159,8 @@ def assemble_evolution_page(
 
     return {
         "experiment_id": experiment_id,
+        "source": "ARCHIVE",
+        "hardware_qualified": False,
         "sections": {
             "physical_system": physical_system,
             "flywheel": flywheel,
@@ -167,37 +173,87 @@ def assemble_evolution_page(
 
 
 _PAGE_TEMPLATE = """<!doctype html>
-<html lang="zh">
-<head><meta charset="utf-8"><title>Evo-RPS {experiment_id}</title>
+<html lang="zh-CN">
+<head><meta charset="utf-8"><title>Evo-RPS 归档 · {experiment_id}</title>
+<meta name="viewport" content="width=device-width,initial-scale=1">
 <style>
-body {{ font-family: system-ui, sans-serif; margin: 2rem; background: #0f1419; color: #e6e6e6; }}
-h1 {{ font-size: 1.4rem; }} h2 {{ font-size: 1.05rem; color: #8ab4f8; margin-top: 1.6rem; }}
-table {{ border-collapse: collapse; margin: 0.4rem 0; }}
-td, th {{ border: 1px solid #2a3644; padding: 0.25rem 0.6rem; font-size: 0.85rem; }}
-.stage-done {{ color: #7ee787; }} .stage-pending {{ color: #6e7681; }}
-.bad {{ color: #ff7b72; }} .good {{ color: #7ee787; }}
-pre {{ background: #161d26; padding: 0.6rem; overflow-x: auto; font-size: 0.8rem; }}
+body { font: 1rem/1.6 system-ui,sans-serif; margin: 2rem auto; padding: 0 1rem;
+       max-width: 60rem; background: #0f1419; color: #e6e6e6; }
+h1 { font-size: 1.4rem; overflow-wrap: anywhere; }
+h2 { font-size: 1.05rem; color: #8ab4f8; margin-top: 1.6rem; }
+table { width: 100%; border-collapse: collapse; table-layout: fixed; }
+th,td { padding: .4rem; border-bottom: 1px solid #304050; text-align: left; overflow-wrap: anywhere; }
+th { font-size: .85rem; color: #b7c8db; }
+summary { cursor: pointer; font-size: .86rem; color: #9ab4cb; padding-top: .6rem; }
+p { color: #bdcada; }
+pre { background: #161d26; padding: 1rem; max-height: 24rem; overflow: auto; font-size: .88rem; }
 </style></head>
 <body>
-<h1>ROSClaw Evo-RPS 自进化证据 — {experiment_id}</h1>
-<div id="app">loading…</div>
+<h1>Evo-RPS 实验归档 · {experiment_id}</h1>
+<p>以下数据来自历史记录。阶段计数仅表示存在记录。当前设备状态和真机资格均未核验。</p>
+<main id="app" aria-live="polite">正在载入归档…</main>
 <script>
-fetch("/api/evolution/evo-rps/{experiment_id}").then(r => r.json()).then(data => {{
-  const s = data.sections;
-  let html = "";
-  html += "<h2>1. 当前物理系统</h2><pre>" + JSON.stringify(s.physical_system, null, 2) + "</pre>";
-  html += "<h2>2. 飞轮</h2><table><tr><th>阶段</th><th>状态</th></tr>" +
-    s.flywheel.map(f => `<tr><td>${{f.stage}}</td><td class="${{f.done ? 'stage-done' : 'stage-pending'}}">${{f.done ? '✓ ' + f.count : '—'}}</td></tr>`).join("") + "</table>";
-  html += "<h2>3. Candidate 对比</h2><pre>" + JSON.stringify(s.candidate_comparison, null, 2) + "</pre>";
-  html += "<h2>4. Decision Evidence</h2><table><tr><th>candidate</th><th>state</th><th>changes</th><th>failed gate</th></tr>" +
-    s.decision_evidence.map(c => `<tr><td>${{c.candidate_id}}</td><td class="${{c.state === 'ROLLED_BACK' || c.state === 'REJECTED' ? 'bad' : 'good'}}">${{c.state}}</td><td>${{JSON.stringify(c.changes)}}</td><td>${{c.failed_gate || ''}}</td></tr>`).join("") + "</table>";
-  html += "<h2>5. 物理执行</h2><pre>" + JSON.stringify(s.physical_execution, null, 2) + "</pre>";
-  html += "<h2>6. 晋升状态</h2><pre>" + JSON.stringify(s.promotion_state, null, 2) + "</pre>";
-  document.getElementById("app").innerHTML = html;
-}});
+const app = document.getElementById("app");
+fetch("/api/evolution/evo-rps/{experiment_id}").then(response => {
+  if (!response.ok) throw new Error();
+  return response.json();
+}).then(data => {
+  const sections = [
+    ["实验摘要", "physical_system"], ["各阶段记录", "flywheel"],
+    ["候选比较", "candidate_comparison"], ["评估证据", "decision_evidence"],
+    ["执行记录", "physical_execution"], ["历史晋升决策", "promotion_state"]
+  ];
+  function block(tag, text) {
+    const node = document.createElement(tag);
+    node.textContent = text ?? "—";
+    return node;
+  }
+  function preview(key, rows) {
+    const table = document.createElement("table");
+    function line(tag, values) {
+      const tr = document.createElement("tr");
+      for (const value of values) tr.append(block(tag, value));
+      table.append(tr);
+    }
+    if (key === "physical_system") {
+      line("th", ["基线场次", "中止次数", "配置摘要"]);
+      line("td", [rows.baseline_sessions, rows.safety_aborts, rows.config_hash]);
+    } else if (key === "flywheel") {
+      line("th", ["阶段", "记录数"]);
+      rows.forEach(r => line("td", [r.stage, r.count]));
+    } else if (key === "candidate_comparison") {
+      line("th", ["分组", "样本数"]);
+      Object.entries(rows).forEach(([group, entries]) => line("td", [group, entries.length]));
+    } else if (key === "decision_evidence") {
+      line("th", ["候选", "记录状态", "失败检查"]);
+      rows.slice(-20).forEach(r => line("td", [r.candidate_id, r.state, r.failed_gate]));
+    } else if (key === "physical_execution") {
+      line("th", ["试运行记录", "中止记录"]);
+      line("td", [rows.canary_sessions.length, rows.aborts.length]);
+    } else {
+      line("th", ["候选", "决策", "范围"]);
+      rows.decisions.slice(-20).forEach(r => line("td", [r.candidate_id, r.decision, r.scope]));
+    }
+    return table.rows.length > 1 ? table : block("p", "未记录");
+  }
+  app.replaceChildren();
+  for (const [label, key] of sections) {
+    const rows = data.sections[key];
+    const details = document.createElement("details");
+    details.append(block("summary", "查看原始字段"), block("pre", JSON.stringify(rows, null, 2)));
+    app.append(block("h2", label), preview(key, rows), details);
+    if ((key === "decision_evidence" && rows.length > 20) ||
+        (key === "promotion_state" && rows.decisions.length > 20)) {
+      app.append(block("p", "表格显示最后 20 条。展开原始字段可查看全部记录。"));
+    }
+  }
+}).catch(() => {
+  app.textContent = "归档不可用。请检查实验标识和当前工作区的证据清单。";
+});
 </script>
 </body></html>"""
 
 
 def render_evolution_page_html(experiment_id: str) -> str:
+    _validate_id(experiment_id)
     return _PAGE_TEMPLATE.replace("{experiment_id}", experiment_id)

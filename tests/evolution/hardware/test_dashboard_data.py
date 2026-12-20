@@ -23,7 +23,7 @@ def _manifest(tmp_path) -> None:
         {"kind": "recurrence_blocked", "reason": "no promoted rule"},
     ]
     (tmp_path / "evidence_manifest.json").write_text(
-        json.dumps({"experiment_id": "exp_1", "config_hash": "abc123", "entries": entries})
+        json.dumps({"schema": "rosclaw.acceptance.evidence.v1", "experiment_id": "exp_1", "config_hash": "abc123", "entries": entries})
     )
 
 

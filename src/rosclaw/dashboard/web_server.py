@@ -629,49 +629,28 @@ class DashboardWebServer:
             return HTMLResponse(LINEAGE_PAGE_HTML)
 
         @self.app.get("/evolution/evo-rps/{experiment_id}")
-        async def evolution_evo_rps_page(experiment_id: str) -> Any:
-            from rosclaw.evolution.hardware.dashboard_data import (
-                render_evolution_page_html,
-            )
+        async def evolution_evo_rps_page(experiment_id: str) -> HTMLResponse:
+            from rosclaw.evolution.hardware.dashboard_data import render_evolution_page_html
 
-            return HTMLResponse(render_evolution_page_html(experiment_id))
+            try:
+                return HTMLResponse(render_evolution_page_html(experiment_id))
+            except ValueError as exc:
+                raise HTTPException(status_code=422, detail="invalid experiment id") from exc
 
         @self.app.get("/api/evolution/evo-rps/{experiment_id}")
         async def api_evolution_evo_rps(experiment_id: str) -> Any:
-            from rosclaw.evolution.hardware.dashboard_data import (
-                assemble_evolution_page,
-            )
+            from rosclaw.evolution.hardware.dashboard_data import assemble_evolution_page
+            from rosclaw.firstboot.workspace import resolve_home
 
-            root = Path.home() / ".rosclaw" / "acceptance" / "evo_rps" / experiment_id
-            if not root.is_dir():
-                raise HTTPException(status_code=404, detail=f"unknown experiment {experiment_id}")
-            import json as _json
-
-            ns_meta = root / "namespace.json"
-            dsn = None
-            if ns_meta.is_file():
-                dsn = _json.loads(ns_meta.read_text()).get("dsn")
-            candidates: list[dict[str, Any]] = []
-            promoted_rules: list[dict[str, Any]] = []
-            if dsn:
-                try:
-                    from rosclaw.storage.factory import StoreFactory
-
-                    store = StoreFactory.create_structured_store(
-                        backend="seekdb_server", url=dsn
-                    )
-                    store.connect()
-                    candidates = store.query("evo_candidates", filters=None, limit=200)
-                    promoted_rules = store.query("evo_promoted_rules", filters=None, limit=20)
-                except Exception:  # noqa: BLE001 - the page degrades to manifest-only
-                    candidates = []
-                    promoted_rules = []
-            return assemble_evolution_page(
-                experiment_id=experiment_id,
-                evidence_root=root,
-                candidates=candidates,
-                promoted_rules=promoted_rules,
-            )
+            root = resolve_home() / "acceptance" / "evo_rps" / experiment_id
+            try:
+                return await asyncio.to_thread(
+                    assemble_evolution_page, experiment_id=experiment_id, evidence_root=root
+                )
+            except FileNotFoundError as exc:
+                raise HTTPException(status_code=404, detail="unknown experiment") from exc
+            except (OSError, ValueError, RecursionError) as exc:
+                raise HTTPException(status_code=422, detail="invalid experiment archive") from exc
 
         @self.app.get("/evolution-arena")
         async def evolution_arena_page() -> Any:

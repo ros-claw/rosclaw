@@ -39,14 +39,23 @@ class EvidenceManifest:
 
     @classmethod
     def read(cls, root: Path, experiment_id: str, config_hash: str) -> EvidenceManifest:
-        """Require an existing manifest for this exact experiment. Never create one."""
+        """Require an existing manifest for this exact experiment and config."""
+        manifest = cls.read_archive(root, experiment_id)
+        if manifest.config_hash != config_hash:
+            raise ValueError("Evidence config hash changed")
+        return manifest
+
+    @classmethod
+    def read_archive(cls, root: Path, experiment_id: str) -> EvidenceManifest:
+        """Display recorded values without attesting to the original config."""
         blob = read_json_object(root / "evidence_manifest.json", max_bytes=MAX_MANIFEST)
         if blob.get("schema") != SCHEMA:
             raise ValueError("Unknown evidence schema")
         if blob.get("experiment_id") != experiment_id:
             raise ValueError("Evidence belongs to another experiment")
-        if blob.get("config_hash") != config_hash:
-            raise ValueError("Evidence config hash changed")
+        config_hash = blob.get("config_hash")
+        if not isinstance(config_hash, str) or not config_hash.strip():
+            raise ValueError("Missing evidence config hash")
         entries = blob.get("entries")
         if not isinstance(entries, list) or not all(
             isinstance(e, dict) and isinstance(e.get("kind"), str) and e["kind"].strip()
