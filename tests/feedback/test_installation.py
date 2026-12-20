@@ -16,7 +16,7 @@ class TestInstallationManager:
         assert (home / "config" / "installation.json").exists()
         assert (home / "telemetry" / "local_salt").exists()
         assert install.installation_id
-        assert install.telemetry_enabled is True
+        assert install.telemetry_enabled is False
         assert install.diagnostics_enabled is False
         assert install.rich_feedback_enabled is False
 

@@ -8,6 +8,10 @@ from typing import Any
 
 import yaml
 
+from rosclaw.utils.files import atomic_write_bytes
+
+from .installation import InstallationManager
+
 
 @dataclass
 class TelemetryConfig:
@@ -28,8 +32,8 @@ class TelemetryConfig:
         self.mode = self._merge(
             self.mode,
             {
-                "enabled": True,
-                "product_telemetry": True,
+                "enabled": False,
+                "product_telemetry": False,
                 "diagnostics_upload": False,
                 "rich_feedback_upload": False,
             },
@@ -48,8 +52,8 @@ class TelemetryConfig:
         self.product_telemetry = self._merge(
             self.product_telemetry,
             {
-                "enabled": True,
-                "opt_out": True,
+                "enabled": False,
+                "opt_in": False,
                 "heartbeat": True,
                 "heartbeat_interval_hours": 24,
                 "send_on_install": True,
@@ -120,14 +124,32 @@ class TelemetryConfig:
             "upload": self.upload,
         }
 
+    def set_product_consent(self, enabled: bool) -> None:
+        self.mode.update(enabled=enabled, product_telemetry=enabled)
+        self.product_telemetry.pop("opt_out", None)
+        self.product_telemetry.update(enabled=enabled, opt_in=enabled)
+
+    def active_identity(self, home: Path) -> str | None:
+        """Missing, ambiguous and pre-opt-in settings all disable collection."""
+        if not (
+            self.version == "1"
+            and self.mode["enabled"] is True
+            and self.mode["product_telemetry"] is True
+            and self.product_telemetry["enabled"] is True
+            and self.product_telemetry["opt_in"] is True
+            and self.product_telemetry.get("opt_out", False) is False
+            and self.identity["use_anonymous_installation_id"] is True
+        ):
+            return None
+        return InstallationManager(home).get_anonymous_installation_id(require_consent=True)
+
     def save(self, home: Path) -> Path:
         path = home / "config" / "telemetry.yaml"
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(
+        atomic_write_bytes(
+            path,
             yaml.safe_dump(
                 self.to_dict(), default_flow_style=False, sort_keys=False, allow_unicode=True
-            ),
-            encoding="utf-8",
+            ).encode("utf-8"),
         )
         return path
 
@@ -138,7 +160,19 @@ class TelemetryConfig:
             return cls()
         try:
             data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
-        except (yaml.YAMLError, OSError):
+        except (yaml.YAMLError, OSError, UnicodeError, RecursionError):
+            return cls()
+        sections = (
+            "mode",
+            "identity",
+            "product_telemetry",
+            "diagnostics",
+            "rich_feedback",
+            "upload",
+        )
+        if not isinstance(data, dict) or any(
+            not isinstance(data.get(k, {}), dict) for k in sections
+        ):
             return cls()
         return cls(
             version=data.get("version", "1"),
@@ -149,6 +183,10 @@ class TelemetryConfig:
             rich_feedback=data.get("rich_feedback", {}),
             upload=data.get("upload", {}),
         )
+
+
+def is_product_telemetry_enabled(home: Path) -> bool:
+    return TelemetryConfig.load(home).active_identity(home) is not None
 
 
 @dataclass

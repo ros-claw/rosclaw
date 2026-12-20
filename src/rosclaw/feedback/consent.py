@@ -8,6 +8,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from .config import TelemetryConfig, is_product_telemetry_enabled
 from .installation import InstallationManager
 from .store import append_event
 
@@ -36,15 +37,28 @@ class ConsentManager:
 
     def show(self) -> ConsentState:
         install = self.installation.get_installation()
-        if install is None:
-            install = self.installation.ensure_installation()
         consent = self._load_consent()
         return ConsentState(
-            product_telemetry=install.telemetry_enabled,
-            diagnostics=consent.get("diagnostics", install.diagnostics_enabled),
-            rich_feedback=consent.get("rich_feedback", install.rich_feedback_enabled),
-            updated_at=consent.get("updated_at", install.created_at),
+            product_telemetry=is_product_telemetry_enabled(self.home),
+            diagnostics=bool(
+                install and install.diagnostics_enabled and consent.get("diagnostics", True) is True
+            ),
+            rich_feedback=bool(
+                install
+                and install.rich_feedback_enabled
+                and consent.get("rich_feedback", True) is True
+            ),
+            updated_at=consent.get("updated_at", install.created_at if install else ""),
         )
+
+    def set_product_telemetry(self, enabled: bool) -> None:
+        config = TelemetryConfig.load(self.home)
+        config.set_product_consent(enabled)
+        if not enabled:
+            self.installation.set_telemetry_enabled(False)
+        config.save(self.home)
+        if enabled:
+            self.installation.set_telemetry_enabled(True)
 
     def set_diagnostics(self, enabled: bool) -> ConsentState:
         self.ensure()
@@ -67,6 +81,7 @@ class ConsentManager:
         return self.show()
 
     def revoke_all(self) -> ConsentState:
+        self.set_product_telemetry(False)
         self.ensure()
         consent = {
             "diagnostics": False,
@@ -83,9 +98,12 @@ class ConsentManager:
         if not self.path.exists():
             return {}
         try:
-            return json.loads(self.path.read_text(encoding="utf-8"))
-        except (json.JSONDecodeError, OSError):
-            return {}
+            data = json.loads(self.path.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                return data
+        except (ValueError, OSError, RecursionError):
+            pass
+        return {"diagnostics": False, "rich_feedback": False}
 
     def _audit(self, action: str, details: dict[str, Any]) -> None:
         append_event(

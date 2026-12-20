@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import json
 import sys
 from datetime import UTC, datetime
 from pathlib import Path
@@ -212,7 +213,15 @@ def _interactive_telemetry() -> bool:
         "You can disable this anytime:\n"
         "  rosclaw feedback telemetry off"
     )
-    return ask_yes_no("Enable lightweight product telemetry", True)
+    return ask_yes_no("Enable lightweight product telemetry", False)
+
+
+def _telemetry_choice(args: argparse.Namespace, *, interactive: bool = False) -> bool:
+    if getattr(args, "no_telemetry", False):
+        return False
+    if getattr(args, "telemetry", False) is True:
+        return True
+    return interactive and _interactive_telemetry()
 
 
 def _interactive_diagnostics() -> bool:
@@ -287,7 +296,7 @@ def run_firstboot_interactive(args: argparse.Namespace) -> int:
     if enable_mcp:
         enable_mcp = ask_yes_no("Generate MCP config sample", True)
 
-    telemetry_enabled = _interactive_telemetry()
+    telemetry_enabled = _telemetry_choice(args, interactive=True)
     diagnostics_enabled = _interactive_diagnostics()
     rich_feedback_enabled = _interactive_rich_feedback()
 
@@ -344,17 +353,17 @@ def run_firstboot_noninteractive(args: argparse.Namespace) -> int:
     robot = getattr(args, "robot", "sim_ur5e")
     safety = getattr(args, "safety", "strict")
 
-    telemetry_enabled = not args.no_telemetry if getattr(args, "no_telemetry", False) else True
+    telemetry_enabled = _telemetry_choice(args)
     diagnostics_enabled = getattr(args, "diagnostics", False) and not getattr(
         args, "no_diagnostics", False
     )
     rich_feedback_enabled = getattr(args, "rich_feedback", False) and not getattr(
         args, "no_rich_feedback", False
     )
-    enable_mcp = not args.disable_mcp if getattr(args, "disable_mcp", False) else True
+    enable_mcp = not getattr(args, "disable_mcp", False)
 
     use_cases = {
-        "sandbox": True,
+        "sandbox": not getattr(args, "disable_sandbox", False),
         "ros2": getattr(args, "enable_ros2", False),
         "mcp": enable_mcp,
         "practice": getattr(args, "enable_practice", False),
@@ -362,6 +371,35 @@ def run_firstboot_noninteractive(args: argparse.Namespace) -> int:
         "auto": getattr(args, "enable_auto", False),
         "real_robot": False,
     }
+
+    if getattr(args, "dry_run", False):
+        if args.json:
+            preview = {
+                "dry_run": True,
+                "workspace": str(home),
+                "profile": profile,
+                "robot": robot,
+                "safety": safety,
+                "telemetry": telemetry_enabled,
+                "diagnostics": diagnostics_enabled,
+                "rich_feedback": rich_feedback_enabled,
+                **use_cases,
+            }
+            print(json.dumps(preview))
+        else:
+            print("First boot preview. No changes applied.")
+            _print_summary(
+                home,
+                profile,
+                robot,
+                safety,
+                telemetry_enabled,
+                diagnostics_enabled,
+                rich_feedback_enabled,
+                enable_mcp,
+                use_cases,
+            )
+        return 0
 
     return _write_firstboot(
         home=home,
@@ -409,8 +447,7 @@ def _write_firstboot(
     )
     config.apply_profile(profile)
 
-    if use_cases.get("sandbox", True):
-        config.sandbox["enabled"] = True
+    config.sandbox["enabled"] = use_cases.get("sandbox", True)
     if use_cases.get("ros2", False):
         config.runtime["ros2_enabled"] = True
     if use_cases.get("practice", False):
@@ -433,7 +470,9 @@ def _write_firstboot(
 
     install_state = load_install_state(home) or {}
     install_state.setdefault("installer_version", __version__)
-    install_channel = install_state.setdefault("install_channel", config.workspace["install_channel"])
+    install_channel = install_state.setdefault(
+        "install_channel", config.workspace["install_channel"]
+    )
     install_state["firstboot_completed"] = True
     install_state["firstboot_profile"] = profile
     install_state["firstboot_robot"] = robot
@@ -516,7 +555,7 @@ def _print_success(home: Path, profile: str, status: str, checks: list[Any]) -> 
 
 def run_firstboot(args: argparse.Namespace) -> int:
     """Dispatch to interactive or non-interactive firstboot."""
-    yes_mode = args.yes or not _is_tty()
+    yes_mode = args.yes or getattr(args, "dry_run", False) or not _is_tty()
     if yes_mode:
         return run_firstboot_noninteractive(args)
     return run_firstboot_interactive(args)

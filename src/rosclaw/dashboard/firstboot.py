@@ -68,17 +68,17 @@ def build_firstboot_command(choices: dict[str, Any]) -> str:
     safety = choices.get("safety", "strict")
     cmd.extend(["--safety", safety])
 
-    if choices.get("telemetry", False):
+    if choices.get("telemetry") is True:
         cmd.append("--telemetry")
     else:
         cmd.append("--no-telemetry")
 
-    if choices.get("diagnostics", False):
+    if choices.get("diagnostics") is True:
         cmd.append("--diagnostics")
     else:
         cmd.append("--no-diagnostics")
 
-    if choices.get("rich_feedback", False):
+    if choices.get("rich_feedback") is True:
         cmd.append("--rich-feedback")
     else:
         cmd.append("--no-rich-feedback")
@@ -111,9 +111,9 @@ def preview_firstboot_config(choices: dict[str, Any]) -> dict[str, Any]:
         "profile": choices.get("profile", "offline"),
         "robot": choices.get("robot", "sim_ur5e"),
         "safety": choices.get("safety", "strict"),
-        "telemetry": bool(choices.get("telemetry", False)),
-        "diagnostics": bool(choices.get("diagnostics", False)),
-        "rich_feedback": bool(choices.get("rich_feedback", False)),
+        "telemetry": choices.get("telemetry") is True,
+        "diagnostics": choices.get("diagnostics") is True,
+        "rich_feedback": choices.get("rich_feedback") is True,
         "mcp": bool(choices.get("mcp", True)),
         "sandbox": bool(choices.get("sandbox", True)),
         "use_cases": {

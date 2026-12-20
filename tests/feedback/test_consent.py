@@ -13,7 +13,7 @@ class TestConsentManager:
     def test_show_defaults(self, tmp_path: Path) -> None:
         home = tmp_path / ".rosclaw"
         state = ConsentManager(home).show()
-        assert state.product_telemetry is True
+        assert state.product_telemetry is False
         assert state.diagnostics is False
         assert state.rich_feedback is False
 

@@ -10,8 +10,9 @@ from rosclaw.feedback.config import FeedbackConfig, TelemetryConfig
 class TestTelemetryConfig:
     def test_defaults_match_spec(self) -> None:
         cfg = TelemetryConfig()
-        assert cfg.mode["enabled"] is True
-        assert cfg.mode["product_telemetry"] is True
+        assert cfg.mode["enabled"] is False
+        assert cfg.mode["product_telemetry"] is False
+        assert cfg.product_telemetry["opt_in"] is False
         assert cfg.mode["diagnostics_upload"] is False
         assert cfg.product_telemetry["heartbeat_interval_hours"] == 24
         assert cfg.diagnostics["enabled"] is False

@@ -89,17 +89,23 @@ class FirstbootConfig:
 
         if "seekdb_backend" in self.runtime:
             _inherit(
-                structured, "backend", self.runtime["seekdb_backend"],
+                structured,
+                "backend",
+                self.runtime["seekdb_backend"],
                 "runtime.seekdb_backend -> storage.structured.backend",
             )
         if "seekdb_url" in self.runtime:
             _inherit(
-                structured, "dsn", self.runtime["seekdb_url"],
+                structured,
+                "dsn",
+                self.runtime["seekdb_url"],
                 "runtime.seekdb_url -> storage.structured.dsn",
             )
         if "seekdb_path" in self.runtime:
             _inherit(
-                structured, "path", self.runtime["seekdb_path"],
+                structured,
+                "path",
+                self.runtime["seekdb_path"],
                 "runtime.seekdb_path -> storage.structured.path",
             )
         if "backend" in self.memory and "backend" not in structured:
@@ -113,12 +119,16 @@ class FirstbootConfig:
             mapped = mapping.get(self.memory["backend"])
             if mapped:
                 _inherit(
-                    structured, "backend", mapped,
+                    structured,
+                    "backend",
+                    mapped,
                     "memory.backend -> storage.structured.backend",
                 )
         if "vector_enabled" in self.storage:
             _inherit(
-                retrieval, "enabled", bool(self.storage["vector_enabled"]),
+                retrieval,
+                "enabled",
+                bool(self.storage["vector_enabled"]),
                 "storage.vector_enabled -> storage.retrieval.enabled",
             )
         if self.know and not self.knowledge:
@@ -227,8 +237,11 @@ class FirstbootConfig:
 
         self.knowledge = merge_config(
             self.knowledge,
-            {"enabled": True, "mode": "inprocess",
-             "asset_dir": str(Path(home).expanduser() / "data" / "seekdb")},
+            {
+                "enabled": True,
+                "mode": "inprocess",
+                "asset_dir": str(Path(home).expanduser() / "data" / "seekdb"),
+            },
         )
 
         self.evolution = merge_config(
@@ -279,8 +292,8 @@ class FirstbootConfig:
         self.telemetry = merge_config(
             self.telemetry,
             {
-                "enabled": True,
-                "anonymous_install_ping": True,
+                "enabled": False,
+                "anonymous_install_ping": False,
                 "install_id": None,
                 "user_agent": None,
             },
@@ -411,6 +424,11 @@ def generate_rosclaw_yaml(home: Path, config: FirstbootConfig) -> Path:
             existing = {}
 
     merged = merge_config(existing, config.to_dict())
+    # A previous default-on workspace must not override the new explicit choice.
+    if not isinstance(merged.get("telemetry"), dict):
+        merged["telemetry"] = {}
+    for key in ("enabled", "anonymous_install_ping"):
+        merged["telemetry"][key] = config.telemetry[key] is True
     merged["generated_by"] = "rosclaw firstboot"
     merged["generated_at"] = datetime.now(UTC).isoformat().replace("+00:00", "Z")
 

@@ -10,6 +10,7 @@ from typing import Any
 
 from rosclaw.firstboot.workspace import resolve_home
 
+from .config import is_product_telemetry_enabled
 from .telemetry_client import TelemetryClient
 
 
@@ -30,7 +31,9 @@ def telemetry_command_hook(args: Any) -> Generator[None, None, None]:
         try:
             home = resolve_home(getattr(args, "workspace", None))
             command = getattr(args, "command", None)
-            if home.exists() and command not in ("firstboot", "doctor"):
+            if command not in ("firstboot", "doctor", "feedback") and is_product_telemetry_enabled(
+                home
+            ):
                 duration_ms = int((time.monotonic() - start) * 1000)
                 status = "failure" if error is not None else "success"
                 client = TelemetryClient(home)

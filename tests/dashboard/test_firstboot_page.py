@@ -112,3 +112,15 @@ def test_api_firstboot_with_initialized_workspace(client: TestClient) -> None:
     assert data["initialized"] is True
     assert data["workspace_exists"] is True
     assert data["steps"]["bootstrap"] is True
+
+
+@pytest.mark.parametrize("flag", ["false", 1, [], None])
+def test_preview_requires_true_boolean_for_upload_choices(client, flag):
+    response = client.post(
+        "/api/firstboot/preview",
+        json={"telemetry": flag, "diagnostics": flag, "rich_feedback": flag},
+    )
+    data = response.json()
+    for name in ("telemetry", "diagnostics", "rich_feedback"):
+        assert data["preview"][name] is False
+        assert "--no-" + name.replace("_", "-") in data["command"]

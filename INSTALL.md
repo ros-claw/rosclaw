@@ -26,6 +26,12 @@ a package index or a prepared local wheelhouse with the build backend.
 The offline first boot profile leaves hardware disabled. Inspect
 `rosclaw status --json` once a daemon is configured.
 
+Preview the first boot choices with `rosclaw firstboot --dry-run --json`.
+Product telemetry is off by default on all profiles. Check the current
+workspace with `rosclaw feedback telemetry status`. See
+[product telemetry](docs/FIRSTBOOT.md#product-telemetry) for the event fields
+and consent controls.
+
 Run `rosclaw doctor` or `rosclaw doctor --json` from any directory to check
 the installed Core, its robot profiles and any configured workspace. Local
 RealSense checks are advisory. Use `rosclaw doctor --full --json` for the

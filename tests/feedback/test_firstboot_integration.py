@@ -6,7 +6,15 @@ import json
 import sys
 from datetime import UTC, datetime
 
+import pytest
 import yaml
+
+
+@pytest.fixture(autouse=True)
+def no_uploads(monkeypatch):
+    monkeypatch.setattr(
+        "rosclaw.feedback.telemetry_client.TelemetryClient._upload_async", lambda *args: None
+    )
 
 
 class TestFirstbootTelemetryIntegration:
@@ -47,7 +55,7 @@ class TestFirstbootTelemetryIntegration:
         assert "firstboot_completed" in types
         assert "install_completed" in types
 
-    def test_firstboot_telemetry_default_on(self, tmp_path, monkeypatch) -> None:
+    def test_firstboot_telemetry_default_off(self, tmp_path, monkeypatch) -> None:
         home = tmp_path / ".rosclaw"
         monkeypatch.setenv("ROSCLAW_HOME", str(home))
         from rosclaw.cli import main
@@ -56,4 +64,4 @@ class TestFirstbootTelemetryIntegration:
         main()
 
         cfg = yaml.safe_load((home / "config" / "telemetry.yaml").read_text(encoding="utf-8"))
-        assert cfg["mode"]["product_telemetry"] is True
+        assert cfg["mode"]["product_telemetry"] is False

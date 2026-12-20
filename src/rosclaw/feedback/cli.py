@@ -7,7 +7,7 @@ from pathlib import Path
 
 from rosclaw.firstboot.workspace import resolve_home
 
-from .config import TelemetryConfig
+from .config import TelemetryConfig, is_product_telemetry_enabled
 from .consent import ConsentManager
 from .export import FeedbackExporter
 from .installation import InstallationManager
@@ -43,7 +43,7 @@ def add_feedback_subparser(subparsers: argparse._SubParsersAction) -> None:  # t
         ("reset-id", "Rotate the anonymous installation ID"),
     ]:
         p = telemetry_subparsers.add_parser(name, help=help_text)
-        p.add_argument("--workspace", default=None, help="ROSClaw workspace path")
+        p.add_argument("--workspace", default=argparse.SUPPRESS, help="ROSClaw workspace path")
 
     # consent
     consent_parser = feedback_subparsers.add_parser("consent", help="Manage upload consent")
@@ -113,10 +113,7 @@ def cmd_feedback_status(args: argparse.Namespace) -> int:
     consent = ConsentManager(home).show()
 
     anonymous_id = install_mgr.get_anonymous_installation_id()
-    telemetry_enabled = bool(
-        telemetry_cfg.mode.get("enabled", True)
-        and telemetry_cfg.mode.get("product_telemetry", True)
-    )
+    telemetry_enabled = consent.product_telemetry
 
     telemetry_count = count_events(event_file_for_date(home, "telemetry"))
     feedback_count = count_events(event_file_for_date(home, "feedback"))
@@ -126,7 +123,9 @@ def cmd_feedback_status(args: argparse.Namespace) -> int:
     print("ROSClaw Feedback & Telemetry Status\n")
     print("Product Telemetry:")
     print(f"  enabled: {telemetry_enabled}")
-    print(f"  heartbeat: {telemetry_cfg.product_telemetry.get('heartbeat', True)}")
+    print(
+        f"  heartbeat: {telemetry_enabled and telemetry_cfg.product_telemetry['heartbeat'] is True}"
+    )
     last_hb = _last_heartbeat(home)
     print(f"  last_heartbeat: {last_hb or 'never'}")
     print(f"  anonymous_installation_id: {anonymous_id or 'not initialized'}\n")
@@ -163,29 +162,21 @@ def cmd_feedback_telemetry(args: argparse.Namespace) -> int:
     subcommand = getattr(args, "telemetry_command", "status")
     install_mgr = InstallationManager(home)
 
-    if subcommand == "status":
-        cfg = TelemetryConfig.load(home)
-        enabled = bool(cfg.mode.get("enabled", True) and cfg.mode.get("product_telemetry", True))
+    if subcommand in (None, "status"):
+        enabled = is_product_telemetry_enabled(home)
         print(f"Product telemetry is {'enabled' if enabled else 'disabled'}.")
         return 0
 
     if subcommand == "on":
-        cfg = TelemetryConfig.load(home)
-        cfg.mode["enabled"] = True
-        cfg.mode["product_telemetry"] = True
-        cfg.product_telemetry["enabled"] = True
-        cfg.save(home)
-        install_mgr.set_telemetry_enabled(True)
+        ConsentManager(home).set_product_telemetry(True)
+        if not is_product_telemetry_enabled(home):
+            print("Product telemetry remains disabled. Check the workspace identity and settings.")
+            return 1
         print("Product telemetry is now enabled.")
         return 0
 
     if subcommand == "off":
-        cfg = TelemetryConfig.load(home)
-        cfg.mode["enabled"] = False
-        cfg.mode["product_telemetry"] = False
-        cfg.product_telemetry["enabled"] = False
-        cfg.save(home)
-        install_mgr.set_telemetry_enabled(False)
+        ConsentManager(home).set_product_telemetry(False)
         print("Product telemetry is now disabled.")
         print("\nROSClaw will no longer send:")
         print("- heartbeat")
@@ -243,6 +234,7 @@ def cmd_feedback_consent(args: argparse.Namespace) -> int:
         return 0
 
     print("Consent updated.")
+    print(f"Product telemetry: {'enabled' if state.product_telemetry else 'disabled'}")
     print(f"Diagnostics: {'enabled' if state.diagnostics else 'disabled'}")
     print(f"Rich feedback: {'enabled' if state.rich_feedback else 'disabled'}")
     return 0

@@ -63,7 +63,8 @@ rosclaw firstboot --yes \
 | `--enable-memory` | Enable memory module |
 | `--enable-practice` | Enable practice capture |
 | `--enable-auto` | Enable auto evolution / Darwin |
-| `--telemetry` / `--no-telemetry` | Anonymous install diagnostics |
+| `--dry-run --json` | Preview the requested choices without creating a workspace, running checks or uploading events |
+| `--telemetry` / `--no-telemetry` | Opt in to product telemetry or disable it. Disable wins if both are present |
 | `--dev` | Developer mode (reserved) |
 | `--force` | Re-run even if already initialized |
 | `--json` | Structured JSON output |
@@ -85,7 +86,36 @@ After first boot, the workspace contains:
 └── backups/                # Backups of overwritten configs
 ```
 
-If `rosclaw.yaml` already exists, it is **backed up** and **merged** with the new defaults; existing user keys are preserved.
+First boot backs up an existing `rosclaw.yaml` and merges missing settings.
+The current telemetry choice replaces the two previous telemetry switches.
+
+## Product telemetry
+
+All profiles start with product telemetry off. Running first boot again
+without opting in also turns it off. An older installation that enabled
+telemetry by default needs a new opt-in. Use these controls in the same
+workspace as the installation.
+
+```bash
+rosclaw feedback telemetry status
+rosclaw feedback telemetry off
+rosclaw feedback consent --show
+rosclaw feedback consent --revoke-all
+```
+
+`rosclaw feedback telemetry on` permits local product event recording
+and HTTPS uploads to the endpoints in `config/telemetry.yaml`.
+Events can include a stable pseudonymous installation ID, versions,
+known robot and sensor categories, command names, outcomes, duration
+buckets and a daily heartbeat. Custom robot IDs, free text, arguments,
+images and raw traces are excluded. Rotate the identifier with
+`rosclaw feedback telemetry reset-id`.
+
+The status command checks both the product settings and the local
+installation record. Disabling collection leaves earlier local events
+in place. It also prevents queued events from being sent while disabled.
+Requests already transmitted cannot be recalled. Control feedback and
+Practice recordings have separate settings.
 
 ---
 
@@ -100,7 +130,7 @@ If `rosclaw.yaml` already exists, it is **backed up** and **merged** with the ne
 
 ### `cloud`
 
-- Enables cloud endpoints for model serving, telemetry, and sync.
+- Enables cloud options for model serving and sync. Product telemetry requires separate consent.
 - Requires API keys to be configured separately via environment variables.
 
 ### `hybrid`

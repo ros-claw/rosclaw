@@ -32,6 +32,9 @@ class TestFirstbootNonInteractive:
         monkeypatch.setenv("ROSCLAW_HOME", str(home))
         from rosclaw.cli import main
 
+        monkeypatch.setattr(
+            "rosclaw.feedback.telemetry_client.TelemetryClient._upload_async", lambda *args: None
+        )
         sys.argv = ["rosclaw", "firstboot", "--yes", "--profile", "cloud", "--telemetry"]
         code = main()
         assert code in (0, 2)
@@ -76,7 +79,14 @@ class TestFirstbootNonInteractive:
         mcp = json.loads(mcp_path.read_text(encoding="utf-8"))
         server = mcp["mcpServers"]["rosclaw"]
         assert server["command"] == "rosclaw"
-        assert server["args"] == ["mcp", "serve", "--transport", "stdio", "--tool-profile", "harness"]
+        assert server["args"] == [
+            "mcp",
+            "serve",
+            "--transport",
+            "stdio",
+            "--tool-profile",
+            "harness",
+        ]
         assert server["env"]["ROSCLAW_HOME"] == str(home)
         config = yaml.safe_load((home / "config" / "rosclaw.yaml").read_text(encoding="utf-8"))
         assert config["mcp"]["server_command"] == server["command"]
@@ -209,9 +219,15 @@ def test_workspace_layout_matches_feedback_and_preserves_wizard_api(tmp_path):
 
     assert run_firstboot is wizard.run_firstboot
     paths = {
-        "telemetry/events", "telemetry/heartbeat", "telemetry/uploads",
-        "feedback/events", "feedback/crashes", "feedback/bundles",
-        "feedback/redacted", "feedback/media/local_only", "feedback/consent",
+        "telemetry/events",
+        "telemetry/heartbeat",
+        "telemetry/uploads",
+        "feedback/events",
+        "feedback/crashes",
+        "feedback/bundles",
+        "feedback/redacted",
+        "feedback/media/local_only",
+        "feedback/consent",
     }
     for create in (ensure_feedback_dirs, ensure_minimal_workspace, init_workspace):
         home = tmp_path / create.__name__

@@ -7,19 +7,13 @@ from pathlib import Path
 import yaml
 
 from rosclaw.feedback.config import FeedbackConfig, TelemetryConfig
+from rosclaw.feedback.config import is_product_telemetry_enabled as is_product_telemetry_enabled
 
 
-def generate_telemetry_yaml(home: Path, enabled: bool = True) -> Path:
+def generate_telemetry_yaml(home: Path, enabled: bool = False) -> Path:
     """Generate telemetry.yaml with the full v1 product telemetry spec."""
-    config = TelemetryConfig()
-    config.mode["enabled"] = True
-    config.mode["product_telemetry"] = enabled
-    config.mode["diagnostics_upload"] = False
-    config.mode["rich_feedback_upload"] = False
-    config.product_telemetry["enabled"] = enabled
-    config.product_telemetry["opt_out"] = True
-    config.diagnostics["enabled"] = False
-    config.rich_feedback["enabled"] = False
+    config = TelemetryConfig.load(home)
+    config.set_product_consent(enabled)
     return config.save(home)
 
 
@@ -34,13 +28,7 @@ def load_telemetry_yaml(home: Path) -> dict:
     if not path.exists():
         return {}
     try:
-        return yaml.safe_load(path.read_text(encoding="utf-8")) or {}
-    except (yaml.YAMLError, OSError):
+        data = yaml.safe_load(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (yaml.YAMLError, OSError, UnicodeError, RecursionError):
         return {}
-
-
-def is_product_telemetry_enabled(home: Path) -> bool:
-    """Return whether product telemetry is currently enabled."""
-    cfg = load_telemetry_yaml(home)
-    mode = cfg.get("mode", {})
-    return bool(mode.get("enabled", True) and mode.get("product_telemetry", True))

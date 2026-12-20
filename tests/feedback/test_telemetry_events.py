@@ -9,10 +9,27 @@ from datetime import UTC, datetime
 from pathlib import Path
 from unittest.mock import patch
 
+import pytest
+
 from rosclaw.cli import main
 from rosclaw.feedback.installation import InstallationManager
 from rosclaw.feedback.store import read_events
 from rosclaw.feedback.telemetry_client import TelemetryClient, duration_bucket, error_class_bucket
+from rosclaw.firstboot.telemetry import generate_telemetry_yaml
+
+
+@pytest.fixture(autouse=True)
+def offline_upload(monkeypatch):
+    # Finish uploads in the fixture lifetime. Never let a daemon thread outlive its mock.
+    def local_upload(client, event, endpoint):
+        client._upload_sync(endpoint, event)
+
+    monkeypatch.setattr(TelemetryClient, "_upload_async", local_upload)
+    monkeypatch.setattr(urllib.request, "urlopen", lambda *a, **kw: _offline())
+
+
+def _offline():
+    raise urllib.error.URLError("offline")
 
 
 class TestDurationAndErrorBuckets:
@@ -35,7 +52,8 @@ class TestDurationAndErrorBuckets:
 class TestTelemetryClientRecording:
     def test_record_event_writes_jsonl(self, tmp_path: Path) -> None:
         home = tmp_path / ".rosclaw"
-        InstallationManager(home).ensure_installation()
+        InstallationManager(home).ensure_installation(telemetry_enabled=True)
+        generate_telemetry_yaml(home, enabled=True)
         client = TelemetryClient(home)
 
         client.record_event("command_completed", command_name="doctor", command_status="success")
@@ -51,7 +69,8 @@ class TestTelemetryClientRecording:
 
     def test_record_command_no_args_captured(self, tmp_path: Path) -> None:
         home = tmp_path / ".rosclaw"
-        InstallationManager(home).ensure_installation()
+        InstallationManager(home).ensure_installation(telemetry_enabled=True)
+        generate_telemetry_yaml(home, enabled=True)
         client = TelemetryClient(home)
 
         class Args:
@@ -70,12 +89,13 @@ class TestTelemetryClientRecording:
 
     def test_forbidden_fields_scrubbed(self, tmp_path: Path) -> None:
         home = tmp_path / ".rosclaw"
-        InstallationManager(home).ensure_installation()
+        InstallationManager(home).ensure_installation(telemetry_enabled=True)
+        generate_telemetry_yaml(home, enabled=True)
         client = TelemetryClient(home)
 
         client.record_event(
             "command_completed",
-            payload={"hostname": "mybox", "ip": "1.2.3.4", "allowed": True},
+            payload={"hostname": "mybox", "ip": "1.2.3.4", "profile": "offline"},
         )
 
         events = read_events(
@@ -84,12 +104,13 @@ class TestTelemetryClientRecording:
         payload = events[0].get("payload", {})
         assert "hostname" not in payload
         assert "ip" not in payload
-        assert payload.get("allowed") is True
+        assert payload.get("profile") == "offline"
 
     @patch("urllib.request.urlopen")
     def test_upload_failure_silent(self, mock_urlopen, tmp_path: Path) -> None:
         home = tmp_path / ".rosclaw"
-        InstallationManager(home).ensure_installation()
+        InstallationManager(home).ensure_installation(telemetry_enabled=True)
+        generate_telemetry_yaml(home, enabled=True)
         mock_urlopen.side_effect = urllib.error.URLError("offline")
 
         client = TelemetryClient(home)
@@ -100,12 +121,14 @@ class TestTelemetryClientRecording:
             home / "telemetry" / "events" / f"{datetime.now(UTC).date().isoformat()}.jsonl"
         )
         assert len(events) == 1
+        mock_urlopen.assert_called_once()
 
 
 class TestDoctorTelemetryEvents:
     def test_doctor_records_started_and_completed_events(self, tmp_path: Path, monkeypatch) -> None:
         home = tmp_path / ".rosclaw"
-        InstallationManager(home).ensure_installation()
+        InstallationManager(home).ensure_installation(telemetry_enabled=True)
+        generate_telemetry_yaml(home, enabled=True)
         monkeypatch.setenv("ROSCLAW_HOME", str(home))
 
         sys.argv = ["rosclaw", "doctor"]
@@ -125,7 +148,8 @@ class TestDoctorTelemetryEvents:
 class TestHeartbeatTelemetry:
     def test_heartbeat_if_due_writes_event_and_updates_last_heartbeat(self, tmp_path: Path) -> None:
         home = tmp_path / ".rosclaw"
-        InstallationManager(home).ensure_installation()
+        InstallationManager(home).ensure_installation(telemetry_enabled=True)
+        generate_telemetry_yaml(home, enabled=True)
         client = TelemetryClient(home)
 
         # Force an old last heartbeat so the next call is due.
@@ -152,12 +176,9 @@ class TestHeartbeatTelemetry:
 class TestDeviceInfoTelemetry:
     def test_event_includes_device_info_payload(self, tmp_path: Path, monkeypatch) -> None:
         home = tmp_path / ".rosclaw"
-        InstallationManager(home).ensure_installation()
+        InstallationManager(home).ensure_installation(telemetry_enabled=True)
+        generate_telemetry_yaml(home, enabled=True)
         monkeypatch.setenv("ROS_DISTRO", "humble")
-        # Reset module cache so the ROS probe re-runs.
-        from rosclaw.feedback import telemetry_client as tc_mod
-
-        tc_mod._CACHED_ROS_DISTROS = None
 
         client = TelemetryClient(home)
         client.record_event("command_completed", command_name="status", command_status="success")
@@ -167,7 +188,8 @@ class TestDeviceInfoTelemetry:
         )
         payload = events[0].get("payload", {})
         assert "os_version" in payload
-        assert "cuda_available" in payload
+        assert "cuda_available" not in payload
+        assert "gpu_info" not in payload
         assert payload.get("ros_distro_present") == "humble"
         # Forbidden fields must never appear even in auto-collected device info.
         assert "hostname" not in payload
@@ -176,7 +198,8 @@ class TestDeviceInfoTelemetry:
 
     def test_robot_type_read_from_rosclaw_yaml(self, tmp_path: Path) -> None:
         home = tmp_path / ".rosclaw"
-        InstallationManager(home).ensure_installation()
+        InstallationManager(home).ensure_installation(telemetry_enabled=True)
+        generate_telemetry_yaml(home, enabled=True)
         config_path = home / "config" / "rosclaw.yaml"
         config_path.parent.mkdir(parents=True, exist_ok=True)
         config_path.write_text(
@@ -195,7 +218,8 @@ class TestDeviceInfoTelemetry:
 
     def test_sensor_types_read_from_body_yaml(self, tmp_path: Path) -> None:
         home = tmp_path / ".rosclaw"
-        InstallationManager(home).ensure_installation()
+        InstallationManager(home).ensure_installation(telemetry_enabled=True)
+        generate_telemetry_yaml(home, enabled=True)
         body_path = home / "body" / "body.yaml"
         body_path.parent.mkdir(parents=True, exist_ok=True)
         body_path.write_text(

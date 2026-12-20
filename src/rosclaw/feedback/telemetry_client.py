@@ -3,15 +3,15 @@
 from __future__ import annotations
 
 import contextlib
+import copy
 import json
 import os
 import platform
-import subprocess
 import sys
 import threading
 import urllib.error
 import urllib.request
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -43,29 +43,67 @@ ALLOWED_EVENT_TYPES = frozenset(
     ]
 )
 
-FORBIDDEN_FIELDS = frozenset(
+# Product events use finite vocabulary. Never send arbitrary workspace strings,
+# command arguments, unrecognized labels or free-form payloads.
+_EVENT_SWITCHES = {
+    "install_started": "send_on_install",
+    "install_completed": "send_on_install",
+    "firstboot_started": "send_on_firstboot",
+    "firstboot_completed": "send_on_firstboot",
+    "command_completed": "send_command_usage",
+    "doctor_started": "send_command_usage",
+    "doctor_completed": "send_command_usage",
+    "heartbeat": "heartbeat",
+}
+_COMMAND_NAMES = frozenset(
     [
-        "hostname",
-        "username",
-        "ip",
-        "local_path",
-        "cwd",
-        "full_command",
-        "full_args",
-        "prompt",
-        "system_prompt",
-        "tool_arguments",
-        "provider_response",
-        "stacktrace",
-        "log",
-        "video",
-        "image",
-        "audio",
-        "mcap",
-        "trace",
-        "api_key",
-        "secret",
-        "robot_serial",
+        "agent",
+        "app",
+        "auto",
+        "body",
+        "bootstrap",
+        "config",
+        "daemon",
+        "dashboard",
+        "db",
+        "doctor",
+        "firstboot",
+        "hub",
+        "install",
+        "memory",
+        "model",
+        "practice",
+        "provider",
+        "robot",
+        "ros",
+        "sandbox",
+        "skill",
+        "status",
+        "version",
+    ]
+)
+_PAYLOAD_VALUES = {
+    "profile": ("offline", "cloud", "hybrid"),
+    "safety": ("strict", "moderate", "relaxed"),
+    "doctor_status": ("pass", "warn", "fail", "ok", "warning", "error"),
+}
+_ROBOT_TYPES = ("sim_ur5e", "turtlebot", "unitree_go2", "unitree_g1", "limo", "microduck", "rh56")
+_SENSOR_TYPES = frozenset(
+    ["camera", "depth", "imu", "lidar", "odometry", "force", "gps", "tactile"]
+)
+_ROS_DISTROS = frozenset(
+    [
+        "kinetic",
+        "melodic",
+        "noetic",
+        "foxy",
+        "galactic",
+        "humble",
+        "iron",
+        "jazzy",
+        "kilted",
+        "lyrical",
+        "rolling",
     ]
 )
 
@@ -83,10 +121,20 @@ ERROR_CLASS_BUCKETS = frozenset(
     ]
 )
 
-# Process-level caches for environment probes that do not change at runtime.
-_CACHED_CUDA: tuple[bool, str | None] | None = None
-_CACHED_ROS_DISTROS: list[str] | None = None
-_CACHED_OS_VERSION: str | None = None
+
+def _permitted_identity(config: TelemetryConfig, home: Path, event_type: str) -> str | None:
+    if event_type not in ALLOWED_EVENT_TYPES:
+        return None
+    switch = _EVENT_SWITCHES.get(event_type, "send_module_usage")
+    if event_type != "telemetry_ping" and config.product_telemetry[switch] is not True:
+        return None
+    return config.active_identity(home)
+
+
+def _endpoint(config: TelemetryConfig, event_type: str) -> str | None:
+    key = "heartbeat_endpoint" if event_type == "heartbeat" else "endpoint"
+    value = config.upload.get(key)
+    return value if isinstance(value, str) and value.startswith("https://") else None
 
 
 class TelemetryClient:
@@ -94,7 +142,6 @@ class TelemetryClient:
 
     def __init__(self, home: Path) -> None:
         self.home = Path(home)
-        self.config = TelemetryConfig.load(home)
         self.installation = InstallationManager(home)
 
     def record_event(
@@ -107,10 +154,9 @@ class TelemetryClient:
         error: BaseException | None = None,
     ) -> dict[str, Any] | None:
         """Record a telemetry event locally and upload if allowed."""
-        if not self._is_enabled_for_event_type(event_type):
-            return None
-
+        config = TelemetryConfig.load(self.home)
         event = self._build_event(
+            config,
             event_type=event_type,
             command_name=command_name,
             command_status=command_status,
@@ -124,8 +170,7 @@ class TelemetryClient:
         path = event_file_for_date(self.home, "telemetry")
         append_event(path, event)
 
-        if self._should_upload():
-            self._upload_async(event)
+        self._upload_async(copy.deepcopy(event), _endpoint(config, event_type))
         return event
 
     def record_command(
@@ -149,38 +194,35 @@ class TelemetryClient:
 
     def heartbeat_if_due(self) -> dict[str, Any] | None:
         """Send a heartbeat event if the configured interval has elapsed."""
-        if not self._should_upload():
+        config = TelemetryConfig.load(self.home)
+        if not _permitted_identity(config, self.home, "heartbeat"):
             return None
-        if not self.home.exists():
-            return None
-        if self.installation.get_anonymous_installation_id() is None:
-            return None
-
         last_path = self.home / "telemetry" / "heartbeat" / "last_heartbeat.json"
-        interval_hours = self.config.product_telemetry.get("heartbeat_interval_hours", 24)
+        interval_hours = config.product_telemetry["heartbeat_interval_hours"]
+        if type(interval_hours) is not int or not 1 <= interval_hours <= 8760:
+            return None
         now = datetime.now(UTC)
         if last_path.exists():
             try:
                 last = json.loads(last_path.read_text(encoding="utf-8"))
-                last_ts = last.get("timestamp", "")
-                if last_ts:
+                last_ts = last.get("timestamp", "") if isinstance(last, dict) else None
+                if isinstance(last_ts, str) and last_ts:
                     last_dt = datetime.fromisoformat(last_ts.replace("Z", "+00:00"))
                     if (now - last_dt) < timedelta(hours=interval_hours):
                         return None
-            except (json.JSONDecodeError, ValueError, OSError):
+            except (TypeError, ValueError, OSError, RecursionError):
                 pass
 
-        event = self._build_event("heartbeat")
+        event = self._build_event(config, "heartbeat")
         if event is None:
             return None
 
         path = event_file_for_date(self.home, "telemetry")
         append_event(path, event)
 
-        response = self._upload_sync(
-            self.config.upload.get("heartbeat_endpoint") or self.config.upload.get("endpoint"),
-            event,
-        )
+        response = self._upload_sync(_endpoint(config, "heartbeat"), event)
+        if response is None:
+            return None
         try:
             last_path.parent.mkdir(parents=True, exist_ok=True)
             last_path.write_text(
@@ -193,14 +235,16 @@ class TelemetryClient:
 
     def ping(self) -> dict[str, Any]:
         """Send a telemetry_ping event synchronously and return server response."""
-        event = self._build_event("telemetry_ping")
+        config = TelemetryConfig.load(self.home)
+        event = self._build_event(config, "telemetry_ping")
         if event is None:
-            return {"ok": False, "error": "no_installation"}
-        response = self._upload_sync(self.config.upload.get("endpoint"), event)
+            return {"ok": False, "error": "telemetry_disabled"}
+        response = self._upload_sync(_endpoint(config, "telemetry_ping"), event)
         return response or {"ok": False, "error": "upload_failed"}
 
     def _build_event(
         self,
+        config: TelemetryConfig,
         event_type: str,
         command_name: str | None = None,
         command_status: str | None = None,
@@ -208,13 +252,15 @@ class TelemetryClient:
         payload: dict[str, Any] | None = None,
         error: BaseException | None = None,
     ) -> dict[str, Any] | None:
-        anonymous_id = self.installation.get_anonymous_installation_id()
-        if anonymous_id is None and event_type != "install_started":
-            # Events before installation exists are best-effort only.
-            pass
-
+        anonymous_id = _permitted_identity(config, self.home, event_type)
+        if anonymous_id is None:
+            return None
         install = self.installation.get_installation()
-        install_channel = install.install_channel if install else "unknown"
+        if not install or not install.telemetry_enabled:
+            return None
+        install_channel = install.install_channel
+        if install_channel not in ("stable", "prerelease", "dev", "nightly"):
+            install_channel = "other"
 
         event: dict[str, Any] = {
             "schema_version": "rosclaw.telemetry.event.v1",
@@ -230,58 +276,56 @@ class TelemetryClient:
             "deployment_mode": "local",
         }
 
-        if anonymous_id is None:
-            event["anonymous_installation_id"] = None
-
-        if command_name is not None:
+        flags = config.product_telemetry
+        if command_name in _COMMAND_NAMES:
             event["command_name"] = command_name
-        if command_status is not None:
+        if command_status in ("success", "failure"):
             event["command_status"] = command_status
-        if module_name is not None:
+        if flags["send_module_usage"] is True and module_name in _COMMAND_NAMES:
             event["module_name"] = module_name
-
-        # Merge privacy-safe device/environment metadata into payload.
-        device_info = _device_info(self.home)
-        payload = {**device_info, **dict(payload or {})}
-
-        if error is not None:
+        values = payload or {}
+        properties = {} if event_type.startswith("doctor_") else _device_info(self.home)
+        for key, choices in _PAYLOAD_VALUES.items():
+            if values.get(key) in choices:
+                properties[key] = values[key]
+        if error is not None and flags["send_error_summary"] is True:
             event["error_class_bucket"] = error_class_bucket(error)
-            payload["error_class"] = error_class_bucket(error)
-
-        if "duration_ms" in payload:
-            event["duration_bucket"] = duration_bucket(payload.pop("duration_ms"))
-
-        if payload:
-            event["payload"] = payload
-
-        event = self._scrub(event)
+        duration = values.get("duration_ms")
+        if type(duration) is int and flags["send_duration_bucket"] is True:
+            event["duration_bucket"] = duration_bucket(duration)
+        if properties:
+            event["payload"] = properties
         return event
 
-    def _should_upload(self) -> bool:
-        mode = self.config.mode
-        return bool(mode.get("enabled", True) and mode.get("product_telemetry", True))
-
-    def _is_enabled_for_event_type(self, event_type: str) -> bool:
-        if event_type not in ALLOWED_EVENT_TYPES:
-            return False
-        if event_type in ("telemetry_ping", "heartbeat"):
-            return True
-        return self._should_upload()
-
-    def _upload_async(self, event: dict[str, Any]) -> None:
+    def _upload_async(self, event: dict[str, Any], endpoint: str | None) -> None:
         """Fire-and-forget upload in a background thread."""
 
         def _upload() -> None:
             with contextlib.suppress(Exception):
-                self._upload_sync(self.config.upload.get("endpoint"), event)
+                self._upload_sync(endpoint, event)
 
         thread = threading.Thread(target=_upload, daemon=True)
         thread.start()
 
     def _upload_sync(self, endpoint: str | None, event: dict[str, Any]) -> dict[str, Any] | None:
-        if not endpoint:
+        # A queued request can outlive consent, an ID rotation or an endpoint change.
+        config = TelemetryConfig.load(self.home)
+        event_type = event["event_type"]
+        if not endpoint or endpoint != _endpoint(config, event_type):
             return None
-        timeout = self.config.upload.get("timeout_seconds", 3)
+        identity = _permitted_identity(config, self.home, event_type)
+        if not identity or identity != event["anonymous_installation_id"]:
+            return None
+        for key, switch in (
+            ("error_class_bucket", "send_error_summary"),
+            ("duration_bucket", "send_duration_bucket"),
+            ("module_name", "send_module_usage"),
+        ):
+            if key in event and config.product_telemetry[switch] is not True:
+                return None
+        timeout = config.upload.get("timeout_seconds", 3)
+        if type(timeout) not in (int, float) or not 0 < timeout <= 30:
+            return None
         body = json.dumps(event, ensure_ascii=False).encode("utf-8")
         request = urllib.request.Request(
             endpoint,
@@ -294,9 +338,14 @@ class TelemetryClient:
         )
         try:
             with urllib.request.urlopen(request, timeout=timeout) as response:
-                raw = response.read().decode("utf-8")
+                raw = response.read(65537)
                 if raw:
-                    return json.loads(raw)
+                    data = json.loads(raw) if len(raw) <= 65536 else None
+                    return (
+                        data
+                        if isinstance(data, dict)
+                        else {"ok": False, "error": "invalid_response"}
+                    )
                 return {"ok": True}
         except urllib.error.HTTPError as exc:
             return {"ok": False, "error": "http_error", "status": exc.code}
@@ -306,18 +355,6 @@ class TelemetryClient:
             return {"ok": False, "error": "timeout"}
         except Exception:
             return {"ok": False, "error": "unknown"}
-
-    def _scrub(self, event: dict[str, Any]) -> dict[str, Any]:
-        """Remove forbidden fields from the event and payload recursively."""
-
-        def scrub_value(value: Any) -> Any:
-            if isinstance(value, dict):
-                return {k: scrub_value(v) for k, v in value.items() if k not in FORBIDDEN_FIELDS}
-            if isinstance(value, list):
-                return [scrub_value(v) for v in value]
-            return value
-
-        return scrub_value(event)
 
     @staticmethod
     def _command_name(args: Any) -> str | None:
@@ -329,86 +366,20 @@ class TelemetryClient:
 
 def _device_info(home: Path) -> dict[str, Any]:
     """Collect privacy-safe device/environment metadata."""
-    ros_distros = _detect_ros_distros()
-    cuda_available, gpu_info = _detect_cuda()
-    robot_type = _robot_type(home)
-    sensor_types = _sensor_types(home)
-
+    major = platform.release().split("-")[0].split(".")[0]
     info: dict[str, Any] = {
-        "os_version": _os_version(),
-        "ros_distro_present": ros_distros[0] if ros_distros else None,
-        "ros_distros": ros_distros or None,
-        "cuda_available": cuda_available,
-        "gpu_info": gpu_info,
-        "robot_type": robot_type,
-        "sensor_types": sensor_types,
+        "os_version": major if major.isdecimal() and len(major) < 4 else "unknown"
     }
-    return {k: v for k, v in info.items() if v is not None}
-
-
-def _os_version() -> str:
-    global _CACHED_OS_VERSION
-    if _CACHED_OS_VERSION is None:
-        _CACHED_OS_VERSION = platform.release() or "unknown"
-    return _CACHED_OS_VERSION
-
-
-def _detect_ros_distros() -> list[str]:
-    global _CACHED_ROS_DISTROS
-    if _CACHED_ROS_DISTROS is not None:
-        return _CACHED_ROS_DISTROS
-
-    distros: list[str] = []
-    ros_distro = os.environ.get("ROS_DISTRO")
-    if ros_distro:
-        distros.append(ros_distro)
-    opt_ros = Path("/opt/ros")
-    if opt_ros.exists():
-        for p in sorted(opt_ros.iterdir()):
-            if p.is_dir() and p.name not in distros:
-                distros.append(p.name)
-    _CACHED_ROS_DISTROS = distros
-    return distros
-
-
-def _detect_cuda() -> tuple[bool, str | None]:
-    global _CACHED_CUDA
-    if _CACHED_CUDA is not None:
-        return _CACHED_CUDA
-
-    try:
-        import torch
-
-        if torch.cuda.is_available():
-            name: str | None = None
-            if torch.cuda.device_count() > 0:
-                with contextlib.suppress(Exception):
-                    name = torch.cuda.get_device_name(0)
-            _CACHED_CUDA = (True, name)
-            return _CACHED_CUDA
-        _CACHED_CUDA = (False, None)
-        return _CACHED_CUDA
-    except Exception:
-        pass
-
-    try:
-        result = subprocess.run(
-            ["nvidia-smi", "--query-gpu=name", "--format=csv,noheader"],
-            capture_output=True,
-            text=True,
-            timeout=2,
-            check=False,
-        )
-        if result.returncode == 0:
-            lines = [line.strip() for line in result.stdout.strip().splitlines() if line.strip()]
-            if lines:
-                _CACHED_CUDA = (True, lines[0])
-                return _CACHED_CUDA
-    except Exception:
-        pass
-
-    _CACHED_CUDA = (False, None)
-    return _CACHED_CUDA
+    distro = os.environ.get("ROS_DISTRO")
+    if distro in _ROS_DISTROS:
+        info["ros_distro_present"] = distro
+    robot_type = _robot_type(home)
+    if robot_type in _ROBOT_TYPES:
+        info["robot_type"] = robot_type
+    sensors = _sensor_types(home)
+    if sensors:
+        info["sensor_types"] = sensors
+    return info
 
 
 def _robot_type(home: Path) -> str | None:
@@ -430,7 +401,7 @@ def _sensor_types(home: Path) -> list[str] | None:
         return None
     sensors = installed.get("sensors")
     if isinstance(sensors, dict) and sensors:
-        return sorted(sensors.keys())
+        return sorted(_SENSOR_TYPES.intersection(sensors))
     return None
 
 
@@ -441,9 +412,6 @@ def _load_yaml(path: Path) -> Any:
         return yaml.safe_load(path.read_text(encoding="utf-8")) or {}
     except Exception:
         return {}
-
-
-from datetime import timedelta  # noqa: E402
 
 
 def duration_bucket(duration_ms: int) -> str:
