@@ -150,9 +150,7 @@ def dispatch_mcp_command(args: argparse.Namespace) -> int:
         return func(args) if func else 1
     except MetadataError as exc:
         if getattr(args, "json", False):
-            _print_json(
-                {"ok": False, "error": {"code": str(exc).split()[0], "message": str(exc)}}
-            )
+            _print_json({"ok": False, "error": {"code": str(exc).split()[0], "message": str(exc)}})
         else:
             print(str(exc), file=sys.stderr)
         return 1
@@ -515,6 +513,13 @@ def dispatch_mcp_health(args: argparse.Namespace) -> int:
         record = registry.get(server_name)
         source_type = record.extra.get("source_type") if record else None
         if source_type in ("git", "local_path"):
+            if not args.full:
+                report = {"server_name": server_name, "scope": "installation"}
+                try:
+                    stdio_client.load_runtime_config(server_name)
+                except stdio_client.McpStdioError as exc:
+                    return {**report, "healthy": False, "error": str(exc)}
+                return {**report, "healthy": True}
             smoke = stdio_client.health_smoke(server_name, timeout=20.0)
             return {**smoke, "scope": "protocol"}
         runner = HealthRunner(
@@ -562,6 +567,8 @@ def dispatch_mcp_health(args: argparse.Namespace) -> int:
             overall = "healthy" if report.get("healthy") else "failed"
         print("=" * 60)
         print(f"{report.get('server_name')} — {overall.upper()}")
+        if report.get("scope") == "installation":
+            print("  Installation files only. Use --full for MCP discovery.")
         if report.get("scope") == "protocol":
             print("  MCP handshake and tool discovery only")
         if report.get("manifest_id"):

@@ -8,7 +8,6 @@ handshake when ``--full`` is passed.
 
 from __future__ import annotations
 
-import asyncio
 import os
 import shutil
 import time
@@ -24,7 +23,7 @@ from rosclaw.mcp.onboarding.installed import InstalledRegistry
 from rosclaw.mcp.onboarding.permissions import PermissionStore
 from rosclaw.mcp.onboarding.runner import generate_runtime_config
 from rosclaw.mcp.onboarding.schema import HealthCheck, McpManifest
-from rosclaw.mcp.onboarding.stdio_client import active_runtime
+from rosclaw.mcp.onboarding.stdio_client import McpStdioClient, McpStdioError, active_runtime
 
 
 @dataclass
@@ -97,48 +96,20 @@ def _command_resolvable(cmd: str, env: dict[str, str] | None = None) -> tuple[bo
     return (True, resolved) if resolved else (False, f"command not found: {cmd}")
 
 
-async def _handshake_stdio(
-    command: str,
-    args: list[str],
-    env: dict[str, str],
-    timeout_ms: int,
-) -> tuple[bool, str]:
-    """Attempt an MCP initialize handshake over stdio."""
-    try:
-        from mcp.client.session import ClientSession
-        from mcp.client.stdio import StdioServerParameters, stdio_client
-    except Exception as exc:  # noqa: BLE001
-        return False, f"mcp library not available: {exc}"
-
-    params = StdioServerParameters(command=command, args=args, env=env)
-    try:
-        async with stdio_client(params) as (read, write), ClientSession(read, write) as session:
-            await asyncio.wait_for(
-                session.initialize(),
-                timeout=timeout_ms / 1000.0,
-            )
-            return True, "initialize OK"
-    except TimeoutError:
-        return False, f"handshake timed out after {timeout_ms}ms"
-    except Exception as exc:  # noqa: BLE001
-        return False, f"handshake failed: {exc}"
-
-
 def _run_handshake_stdio(
     command: str,
     args: list[str],
     env: dict[str, str],
     timeout_ms: int,
 ) -> tuple[bool, str]:
-    """Synchronous wrapper around ``_handshake_stdio`` for testability.
-
-    If ``_handshake_stdio`` has been replaced with a synchronous test double,
-    invoke it directly instead of running it through ``asyncio.run``.
-    """
-    if asyncio.iscoroutinefunction(_handshake_stdio):
-        return asyncio.run(_handshake_stdio(command, args, env, timeout_ms))
-    # Synchronous test double installed by tests.
-    return _handshake_stdio(command, args, env, timeout_ms)  # type: ignore[return-value]
+    client = McpStdioClient(command, args, env)
+    try:
+        client.start(timeout=timeout_ms / 1000)
+        return True, "initialize OK"
+    except McpStdioError as exc:
+        return False, f"handshake failed: {exc}"
+    finally:
+        client.stop()
 
 
 class HealthRunner:

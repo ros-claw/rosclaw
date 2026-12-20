@@ -92,7 +92,7 @@ def test_protocol_full_handshake_success_mocked(
         lambda cmd, env=None: (True, "/fake/python"),
     )
     monkeypatch.setattr(
-        "rosclaw.mcp.onboarding.health._handshake_stdio",
+        "rosclaw.mcp.onboarding.health._run_handshake_stdio",
         lambda command, args, env, timeout: (True, "initialize OK"),
     )
     report = health_runner.check(unitree_manifest.server_name, full=True)
@@ -112,7 +112,7 @@ def test_protocol_full_handshake_failure_mocked(
         lambda cmd, env=None: (True, "/fake/python"),
     )
     monkeypatch.setattr(
-        "rosclaw.mcp.onboarding.health._handshake_stdio",
+        "rosclaw.mcp.onboarding.health._run_handshake_stdio",
         lambda command, args, env, timeout: (False, "timeout"),
     )
     report = health_runner.check(unitree_manifest.server_name, full=True)

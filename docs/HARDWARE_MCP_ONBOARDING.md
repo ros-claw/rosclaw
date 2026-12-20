@@ -59,7 +59,9 @@ Manifest checks include the following categories.
 A failed required check returns `failed` and exit code 1. Skipped checks,
 missing declarations and unsuccessful optional checks return `degraded` and
 exit code 0 when no required check failed. Git and local-path installations
-report `scope=protocol` for handshake and tool discovery only. Health reports
+default to `scope=installation` and check local registration and files without
+starting the adapter. Use `--full` to launch a reviewed server for the handshake
+and paginated tool discovery (`scope=protocol`). Health reports
 cannot establish device readiness or physical stop.
 
 ## State files

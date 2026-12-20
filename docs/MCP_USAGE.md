@@ -118,7 +118,8 @@ rosclaw mcp health unitree-g1 --full   # 执行清单声明的协议握手，报
 设备必检项会返回 `failed` 和退出码 1。可选项未通过或清单未声明检查时返回
 `degraded` 和退出码 0。其他必检项失败时仍以 `failed` 为准。
 
-Git 或本地路径安装的服务器只检查 MCP 握手和工具发现，JSON 标记为
+Git 或本地路径安装的服务器默认只核验登记和文件，标记为 `scope=installation`。
+加 `--full` 会启动适配器，执行 MCP 握手并分页发现工具，JSON 标记为
 `scope=protocol`。这些结果不能证明设备已就绪或已经停稳。
 
 ### 相关文件
