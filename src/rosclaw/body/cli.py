@@ -798,47 +798,62 @@ def cmd_body_fault(args: argparse.Namespace) -> int:
         print("[ROSClaw] No body linked. Run: rosclaw body init --robot <profile_id>")
         return 1
 
-    log = MaintenanceLog(resolver.maintenance_log_path)
-    body_yaml = resolver.get_current_body_yaml()
-    body_id = body_yaml.body_instance.get("id", "unknown")
+    with resolver.registry_manager.publication():
+        current = _resolver_for(args)
+        if current.body_dir != resolver.body_dir:
+            raise BodyRegistryError("Active Body changed during the request")
+        body = current.get_effective_body()
+        current.check_artifact_paths()
+        log = MaintenanceLog(current.maintenance_log_path)
+        if args.fault_command == "add":
+            import uuid
 
-    if args.fault_command == "add":
-        import uuid
-
-        fault_id = f"fault-{uuid.uuid4().hex[:8]}"
-        event = log.write_fault_event(
-            body_instance_id=body_id,
-            component=args.component,
-            severity=args.severity,
-            summary=args.summary,
-            fault_id=fault_id,
-        )
-        resolver.recompile_effective_body()
-        print(f"Added fault {fault_id} on {args.component} ({args.severity})")
-        print(f"Event: {event.event_id}")
-        return 0
-
-    if args.fault_command == "resolve":
-        fault_id = args.fault_id
-        # Try to find the original component from prior fault events.
-        component = "unknown"
-        for event in log.read_events(type_filter="fault"):
-            if event.result.get("fault_id") == fault_id:
-                component = event.component or (event.affects[0] if event.affects else "unknown")
-                break
-        event = log.write_resolution_event(
-            body_instance_id=body_id,
-            fault_id=fault_id,
-            component=component,
-            summary=args.summary or f"Resolved fault {fault_id}",
-        )
-        resolver.recompile_effective_body()
-        print(f"Resolved fault {fault_id}")
-        print(f"Event: {event.event_id}")
-        return 0
-
-    print("[ROSClaw] fault: expected add or resolve")
-    return 1
+            if (
+                not args.component.strip()
+                or not args.summary.strip()
+                or args.component.strip() != args.component
+            ):
+                raise BodyRegistryError("A fault needs a component and a summary")
+            fault_id = f"fault-{uuid.uuid4().hex}"
+            event = log.write_fault_event(
+                body_instance_id=body.body_instance_id,
+                component=args.component,
+                severity=args.severity,
+                summary=args.summary,
+                fault_id=fault_id,
+            )
+            message = f"Added fault {fault_id} on {args.component} ({args.severity})"
+        elif args.fault_command == "resolve":
+            fault_id = args.fault_id
+            match = next((item for item in body.known_faults if item["id"] == fault_id), None)
+            if (
+                not match
+                or match["status"] != "open"
+                or any(
+                    f["id"] == fault_id
+                    for f in current.get_current_body_yaml().known_faults.get("faults", [])
+                )
+            ):
+                raise BodyRegistryError("No matching open maintenance fault for this Body")
+            event = log.write_resolution_event(
+                body_instance_id=body.body_instance_id,
+                fault_id=fault_id,
+                component=match["component"],
+                summary=args.summary or f"Resolved fault {fault_id}",
+            )
+            message = f"Resolved fault {fault_id}"
+        else:
+            print("[ROSClaw] fault: expected add or resolve")
+            return 1
+        try:
+            current.refresh_all_artifacts(reason=event.event_id)
+        except (OSError, ValueError, BodyRegistryError) as exc:
+            raise BodyRegistryError(
+                f"Recorded fault update {fault_id}. Refresh failed. Review logs and run rosclaw body render."
+            ) from exc
+    print(message)
+    print(f"Event: {event.event_id}")
+    return 0
 
 
 def cmd_body_maintenance(args: argparse.Namespace) -> int:
@@ -1392,14 +1407,15 @@ def cmd_body_note(args: argparse.Namespace) -> int:
         tags=tags,
         requires_skill_recheck=requires_recheck,
     )
-    MaintenanceLog(resolver.maintenance_log_path).append(event)
-
-    affected_ids = set(affects)
-    if args.type in ("calibration", "safety"):
-        affected_ids.add(args.type)
-    effective, report = resolver.refresh_all_artifacts(
-        reason=args.message, affected_only=affected_ids or None
-    )
+    with resolver.registry_manager.publication():
+        if (_resolver_for(args).body_dir != resolver.body_dir
+            or resolver.get_effective_body_hash() != old_hash):
+            raise BodyRegistryError("Body changed during the request")
+        resolver.check_artifact_paths()
+        MaintenanceLog(resolver.maintenance_log_path).append(event)
+        # An incident can affect capabilities beyond the named component.
+        affected = None if args.type in ("incident", "safety", "repair", "calibration") else set(affects)
+        effective, report = resolver.refresh_all_artifacts(reason=args.message, affected_only=affected)
 
     _record_body_change_events(
         robot_id=effective.body_instance_id or body_yaml.body_instance.get("id", ""),

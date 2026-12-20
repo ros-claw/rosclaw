@@ -27,6 +27,7 @@ from rosclaw.body.schema import (
     SkillCompatibilityReport,
 )
 from rosclaw.body.summaries import BodySummaryGenerator
+from rosclaw.utils.files import atomic_write_bytes
 
 
 class BodyAgentViewRenderer:
@@ -88,10 +89,11 @@ class BodyAgentViewRenderer:
         if report is None:
             report = self.resolver.get_skill_compatibility()
 
+        self.resolver.check_artifact_paths()
         md = self.render_embodiment(
             effective, body, calibration, maintenance, report, preserve_human_notes=True
         )
-        self.resolver.embodiment_md_path.write_text(md, encoding="utf-8")
+        atomic_write_bytes(self.resolver.embodiment_md_path, md.encode())
         alias_path = self._refresh_body_md_alias()
 
         generator = BodySummaryGenerator(resolver=self.resolver)
@@ -206,7 +208,7 @@ class BodyAgentViewRenderer:
             "> Do not edit this copy directly.\n\n"
             f"See: [{self.resolver.embodiment_md_path.name}]({self.resolver.embodiment_md_path.name})\n"
         )
-        self.resolver.body_md_path.write_text(body_md_content, encoding="utf-8")
+        atomic_write_bytes(self.resolver.body_md_path, body_md_content.encode())
         return self.resolver.body_md_path
 
     @classmethod

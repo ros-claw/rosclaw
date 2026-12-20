@@ -10,7 +10,13 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from rosclaw.body.safety import SafetyInvariantEngine, apply_safety_overrides
+from rosclaw.body.registry import BodyRegistryError
+from rosclaw.body.safety import (
+    FAULT_EVENTS,
+    SafetyInvariantEngine,
+    apply_safety_overrides,
+    project_faults,
+)
 from rosclaw.body.schema import (
     BodyYaml,
     CalibrationYaml,
@@ -77,19 +83,27 @@ class EffectiveBodyCompiler:
         # 4. Apply safety overrides (only tighten)
         safety = apply_safety_overrides(eurdf.safety, body.safety_overrides)
 
-        # 5. Derive capabilities from e-URDF hints + instance state + prohibitions + safety invariants
+        # Apply the same open faults to the inventory, capability rules and agent view.
+        faults = project_faults(body, maintenance_events)
+        affected: set[str] = set()
+        for fault in faults:
+            if fault["status"] == "open" and fault["severity"] in ("warning", "high", "critical"):
+                affected.update(fault.get("affects", ()))
+                if fault.get("component"):
+                    affected.add(fault["component"])
+        for component in affected:
+            for inventory in (sensors, actuators):
+                if component in inventory:
+                    inventory[component]["status"] = "unavailable"
         capabilities = self._derive_capabilities(
-            eurdf, body, maintenance_events, calibration, sensors, actuators
+            eurdf,
+            body,
+            faults,
+            affected,
+            calibration,
+            sensors,
+            actuators,
         )
-
-        # 6. Apply maintenance-derived constraints
-        for event in maintenance_events:
-            if event.type in ("incident", "safety") and event.severity in ("warning", "critical"):
-                for affect in event.affects:
-                    if affect in actuators:
-                        actuators[affect]["status"] = "unavailable"
-                    if affect in sensors:
-                        sensors[affect]["status"] = "unavailable"
 
         # 7. Runtime availability overlay
         for s_name, sensor in sensors.items():
@@ -110,6 +124,7 @@ class EffectiveBodyCompiler:
             source_trace["profile_checksum"] = checksum
         if calibration_checksum:
             source_trace["calibration_checksum"] = calibration_checksum
+        source_trace.update(_fault_history(body_id, maintenance_events, previous))
 
         # Generation: increment from previous effective body if present.
         generation = self._next_generation(body, source_trace, previous)
@@ -132,7 +147,7 @@ class EffectiveBodyCompiler:
             provider_interfaces=copy.deepcopy(eurdf.provider_interfaces),
             sandbox=copy.deepcopy(eurdf.sandbox),
             source_trace=source_trace,
-            known_faults=self._derive_known_faults(body, maintenance_events),
+            known_faults=faults,
             known_successes=body.known_successes or [],
             known_failures=body.known_failures or [],
         )
@@ -146,7 +161,8 @@ class EffectiveBodyCompiler:
         self,
         eurdf: EurdfProfile,
         body: BodyYaml,
-        maintenance_events: list[MaintenanceEvent] | None,
+        faults: list[dict[str, Any]],
+        affected: set[str],
         calibration: CalibrationYaml,
         sensors: dict[str, dict[str, Any]],
         actuators: dict[str, dict[str, Any]],
@@ -161,7 +177,7 @@ class EffectiveBodyCompiler:
             enabled.update(cap_list)
 
         # Instance-level explicit capability state
-        body_caps = body.capabilities
+        body_caps = body.get_capabilities_spec()
         enabled.update(body_caps.get("enabled", []))
         degraded.update(body_caps.get("degraded", []))
         blocked.update(body_caps.get("disabled", []))
@@ -195,14 +211,11 @@ class EffectiveBodyCompiler:
             enabled.discard("dual_arm_coordination")
 
         # Maintenance events may degrade/block
-        for event in maintenance_events or []:
-            if event.type == "incident" and event.severity in ("warning", "critical"):
-                for affect in event.affects:
-                    if "arm" in affect:
-                        degraded.add("reach")
-                    if "camera" in affect or "vision" in affect:
-                        blocked.add("visual_navigation")
-                        enabled.discard("visual_navigation")
+        for component in affected:
+            if "arm" in component and "reach" in enabled:
+                degraded.add("reach")
+            if "camera" in component or "vision" in component:
+                blocked.add("visual_navigation")
 
         # Calibration status can degrade precision skills and dexterous gestures
         if calibration.overall_status() not in ("valid", "validated"):
@@ -250,7 +263,7 @@ class EffectiveBodyCompiler:
             "degraded": sorted(degraded - blocked),
             "disabled": sorted(blocked),
         }
-        mods = SafetyInvariantEngine().apply(body, maintenance_events, calibration, base)
+        mods = SafetyInvariantEngine()._apply(body, faults, calibration, base)
         blocked.update(mods["disabled"])
         degraded.update(mods["degraded"])
         return {
@@ -269,49 +282,28 @@ class EffectiveBodyCompiler:
         prior = previous.generation if previous else 0
         return prior + 1
 
-    def _derive_known_faults(
-        self,
-        body: BodyYaml,
-        maintenance_events: list[MaintenanceEvent] | None,
-    ) -> list[dict[str, Any]]:
-        """Derive known faults from body state plus maintenance incidents.
 
-        Later resolution/repair events close matching fault IDs.
-        """
-        faults: dict[str, dict[str, Any]] = {}
-        if body.known_faults:
-            raw = body.known_faults.get("faults", body.known_faults)
-            if isinstance(raw, list):
-                for fault in raw:
-                    fid = fault.get("id") or f"fault-{_utc_now()}"
-                    faults[fid] = dict(fault, id=fid)
+def _fault_history(
+    body_id: str, events: list[MaintenanceEvent], previous: EffectiveBody | None
+) -> dict[str, str]:
+    """Catch a truncated or edited journal against the last published snapshot.
 
-        for event in maintenance_events or []:
-            if event.type in ("incident", "fault", "safety") and event.severity in (
-                "warning",
-                "critical",
-                "high",
-            ):
-                fault_id = event.result.get("fault_id") or event.event_id or f"fault-{_utc_now()}"
-                faults[fault_id] = {
-                    "id": fault_id,
-                    "component": event.component
-                    or (event.affects[0] if event.affects else "unknown"),
-                    "severity": event.severity,
-                    "status": "open" if event.type in ("incident", "fault") else "resolved",
-                    "summary": event.summary or event.message,
-                    "time": event.time or event.ts,
-                }
-            if event.type in ("repair", "resolution") and event.result.get("fault_id"):
-                fault_id = event.result["fault_id"]
-                if fault_id in faults:
-                    faults[fault_id]["status"] = "resolved"
-                    if event.summary:
-                        faults[fault_id]["summary"] = (
-                            f"{faults[fault_id].get('summary', '')} → resolved: {event.summary}"
-                        )
-
-        return list(faults.values())
+    Rendering and routine notes do not change the bound Body hash.
+    """
+    checkpoint = ""
+    if previous and previous.body_instance_id == body_id:
+        checkpoint = previous.source_trace.get("fault_history_sha256", "")
+    digest = hashlib.sha256()
+    result = {}
+    for event in events:
+        if event.type in FAULT_EVENTS:
+            digest.update(canonical_json(event.to_dict()).encode() + b"\n")
+            result["fault_history_sha256"] = digest.hexdigest()
+            if checkpoint == result["fault_history_sha256"]:
+                checkpoint = ""
+    if checkpoint:
+        raise BodyRegistryError("Published fault history changed. Restore the maintenance log.")
+    return result
 
 
 def _index_by_name(items: list[dict[str, Any]], key: str = "name") -> dict[str, dict[str, Any]]:

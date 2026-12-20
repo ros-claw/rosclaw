@@ -246,18 +246,21 @@ class BodyYaml:
             "operator": self.body_instance.get("owner"),
         }
 
-    def get_capabilities_spec(self) -> dict[str, list[Any]]:
-        """Return capabilities grouped as enabled/degraded/disabled.
-
-        Prefers spec fields, falls back to legacy flat fields.
-        """
-        if self.capabilities:
-            return {
-                "enabled": list(self.capabilities.get("enabled", [])),
-                "degraded": list(self.capabilities.get("degraded", [])),
-                "disabled": list(self.capabilities.get("disabled", [])),
-            }
-        return {"enabled": [], "degraded": [], "disabled": []}
+    def get_capabilities_spec(self) -> dict[str, list[str]]:
+        """Expose IDs to the compiler and validator while retaining risk declarations."""
+        result: dict[str, list[str]] = {}
+        for group in ("enabled", "degraded", "disabled"):
+            values = self.capabilities.get(group, [])
+            if not isinstance(values, list):
+                raise ValueError(f"Invalid {group} capability list")
+            result[group] = []
+            for entry in values:
+                if group == "enabled" and isinstance(entry, dict):
+                    entry = entry.get("id") or entry.get("name")
+                if not isinstance(entry, str) or not entry or entry.strip() != entry:
+                    raise ValueError(f"Invalid {group} capability ID")
+                result[group].append(entry)
+        return result
 
     def get_safety_status(self) -> str:
         """Return overall safety status: nominal|degraded|blocked|unknown."""

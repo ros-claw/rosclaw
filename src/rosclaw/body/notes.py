@@ -2,12 +2,79 @@
 
 from __future__ import annotations
 
+import fcntl
 import json
+import os
+import stat
+from collections import deque
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import UTC, datetime
+from itertools import chain
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO, Never
 
-from rosclaw.body.schema import MaintenanceEvent
+from rosclaw.body.registry import BodyRegistryError
+from rosclaw.body.safety import FAULT_EVENTS, project_faults
+from rosclaw.body.schema import BodyYaml, MaintenanceEvent
+from rosclaw.utils.files import open_directory
+
+
+def _unique(pairs: list[tuple[str, Any]]) -> dict:
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError("Duplicate event field")
+    return fields
+
+
+def _invalid_number(token: str) -> Never:
+    raise ValueError("Invalid maintenance number")
+
+
+def _decode(raw: bytes) -> MaintenanceEvent:
+    data = json.loads(raw, object_pairs_hook=_unique, parse_constant=_invalid_number)
+    if (
+        not isinstance(data, dict)
+        or data.get("type")
+        not in (
+            "note",
+            "maintenance",
+            "calibration",
+            "incident",
+            "repair",
+            "resolution",
+            "inspection",
+            "safety",
+            "fault",
+            "capability_update",
+            "render",
+            "validation",
+            "init",
+        )
+        or not all(
+            isinstance(data.get(k), str) and data[k].strip()
+            for k in ("event_id", "time", "body_instance_id", "severity")
+        )
+        or not all(isinstance(data.get(k, ""), str) for k in ("component", "summary", "message"))
+        or not all(isinstance(data.get(k, {}), dict) for k in ("before", "after", "result"))
+        or not isinstance(data.get("affects", []), list)
+        or not all(isinstance(k, str) and k.strip() for k in data.get("affects", []))
+    ):
+        raise ValueError("Invalid maintenance record")
+    return MaintenanceEvent.from_dict(data)
+
+
+def _records(stream: BinaryIO, *, strict: bool) -> Iterator[MaintenanceEvent]:
+    for number, line in enumerate(stream, 1):
+        if not line.strip():
+            continue
+        try:
+            if strict and not line.endswith(b"\n"):
+                raise ValueError("Torn record")
+            yield _decode(line)
+        except (TypeError, ValueError, RecursionError) as exc:
+            if strict:
+                raise BodyRegistryError(f"Invalid maintenance.log record at line {number}") from exc
 
 
 class MaintenanceLog:
@@ -16,40 +83,73 @@ class MaintenanceLog:
     def __init__(self, log_path: Path):
         self.log_path = log_path
 
+    @contextmanager
+    def _locked(self, write: bool) -> Iterator[BinaryIO]:
+        path = self.log_path.absolute()
+        try:
+            with open_directory(path.parent, create=write) as directory:
+                flags = os.O_RDWR | os.O_APPEND | os.O_CREAT if write else os.O_RDONLY
+                fd = os.open(
+                    path.name, flags | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600, dir_fd=directory
+                )
+                with os.fdopen(fd, "a+b" if write else "rb") as stream:
+                    meta = os.fstat(fd)
+                    if not stat.S_ISREG(meta.st_mode) or meta.st_nlink != 1:
+                        raise BodyRegistryError("Expected a private, regular maintenance.log")
+                    fcntl.flock(fd, fcntl.LOCK_EX if write else fcntl.LOCK_SH)
+                    yield stream
+        except (OSError, ValueError) as exc:
+            raise BodyRegistryError("Cannot open or update Body maintenance.log") from exc
+
     def append(self, event: MaintenanceEvent) -> None:
-        """Append a single event to the log."""
-        self.log_path.parent.mkdir(parents=True, exist_ok=True)
-        with open(self.log_path, "a", encoding="utf-8") as f:
-            f.write(json.dumps(event.to_dict(), default=str) + "\n")
+        """Persist one complete JSON line. Never join it onto a torn tail."""
+        try:
+            raw = json.dumps(event.to_dict(), allow_nan=False).encode() + b"\n"
+            candidate = _decode(raw)
+        except (TypeError, ValueError, RecursionError) as exc:
+            raise BodyRegistryError("Invalid maintenance event") from exc
+        with self._locked(write=True) as stream:
+            stream.seek(0, os.SEEK_END)
+            if stream.tell():
+                stream.seek(-1, os.SEEK_END)
+                if stream.read(1) != b"\n":
+                    raise BodyRegistryError("Incomplete last line in maintenance.log")
+                stream.seek(0)
+                first = next(_records(stream, strict=True), None)
+                if first and first.body_instance_id != candidate.body_instance_id:
+                    raise BodyRegistryError("Maintenance log belongs to another Body")
+            if candidate.type in FAULT_EVENTS:
+                # Check the exact bytes about to be appended while holding the writer lock.
+                stream.seek(0)
+                project_faults(
+                    BodyYaml(body_instance={"id": candidate.body_instance_id}),
+                    chain(_records(stream, strict=True), [candidate]),
+                )
+            stream.seek(0, os.SEEK_END)
+            stream.write(raw)
+            stream.flush()
+            os.fsync(stream.fileno())
 
     def read_events(
         self,
         limit: int = 1000,
         type_filter: str | None = None,
+        *,
+        strict: bool = False,
     ) -> list[MaintenanceEvent]:
-        """Read recent events, optionally filtered by type."""
-        if not self.log_path.exists():
+        """Bound display results. Compilation requests complete, strict history."""
+        if not self.log_path.is_symlink() and not self.log_path.exists():
             return []
-        events: list[MaintenanceEvent] = []
-        with open(self.log_path, encoding="utf-8") as f:
-            for line in f:
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    data = json.loads(line)
-                except json.JSONDecodeError:
-                    continue
-                if type_filter and data.get("type") != type_filter:
-                    continue
-                events.append(MaintenanceEvent.from_dict(data))
-        if limit > 0:
-            events = events[-limit:]
-        return events
+        events: deque[MaintenanceEvent] = deque(maxlen=limit if limit > 0 else None)
+        with self._locked(write=False) as stream:
+            for event in _records(stream, strict=strict):
+                if type_filter is None or event.type == type_filter:
+                    events.append(event)
+        return list(events)
 
     def events_affecting_skills(self) -> list[MaintenanceEvent]:
-        """Return events that should trigger a skill recheck."""
-        return [e for e in self.read_events() if e.requires_skill_recheck]
+        """Return all events relevant to a skill recheck."""
+        return [e for e in self.read_events(limit=0, strict=True) if e.requires_skill_recheck]
 
     def write_init_event(
         self,

@@ -4,9 +4,116 @@ from __future__ import annotations
 
 import copy
 import math
+from collections.abc import Iterable
 from typing import Any, TypeGuard
 
+from rosclaw.body.registry import BodyRegistryError
 from rosclaw.body.schema import BodyYaml, CalibrationYaml, MaintenanceEvent
+
+_FAULT_LEVELS = ("low", "medium", "warning", "high", "critical")
+FAULT_EVENTS = ("incident", "safety", "fault", "repair", "resolution")
+
+
+def _identity(value: Any) -> str:
+    if not isinstance(value, str) or not value.strip() or value != value.strip():
+        raise BodyRegistryError("Expected a non-empty Body fault or component ID")
+    return value
+
+
+def project_faults(body: BodyYaml, events: Iterable[MaintenanceEvent]) -> list[dict[str, Any]]:
+    """Apply the journal in append order. Policy faults belong to the Body definition."""
+    faults: dict[str, dict[str, Any]] = {}
+    if not isinstance(body.known_faults, dict):
+        raise BodyRegistryError("Invalid Body fault declarations")
+    policy = body.known_faults.get("faults", [])
+    if not isinstance(policy, list) or (body.known_faults and "faults" not in body.known_faults):
+        raise BodyRegistryError("Expected known_faults.faults in body.yaml")
+    for item in policy:
+        if not isinstance(item, dict):
+            raise BodyRegistryError("Invalid Body fault")
+        key = _identity(item.get("id"))
+        if "component" in item:
+            _identity(item["component"])
+        for field in ("affects", "disables", "degrades"):
+            if not isinstance(item.get(field, []), list):
+                raise BodyRegistryError(f"Invalid {field} for Body fault")
+            for name in item.get(field, []):
+                _identity(name)
+        if (
+            key in faults
+            or item.get("severity") not in _FAULT_LEVELS
+            or item.get("status", "open") not in ("open", "resolved")
+        ):
+            raise BodyRegistryError("Invalid or duplicate fault declaration in body.yaml")
+        faults[key] = {"status": "open", **item}
+    fixed = set(faults)
+    seen: set[str] = set()
+    for event in events:
+        if event.type not in FAULT_EVENTS:
+            continue
+        if not all(isinstance(v, dict) for v in (event.before, event.after, event.result)):
+            raise BodyRegistryError("Invalid maintenance result")
+        if _identity(event.event_id) in seen:
+            raise BodyRegistryError("Duplicate fault event ID")
+        seen.add(event.event_id)
+        if event.type == "repair" and "fault_id" not in event.result:
+            if "fault_id" in event.before:
+                raise BodyRegistryError("Missing fault resolution result")
+            continue
+        if event.type in ("incident", "safety") and event.severity == "info":
+            if "fault_id" in event.result:
+                raise BodyRegistryError("Fault requires severity")
+            continue
+        if event.body_instance_id != body.body_instance.get("id"):
+            raise BodyRegistryError("Fault or resolution belongs to another Body")
+        if event.type in ("repair", "resolution"):
+            key = _identity(event.result.get("fault_id"))
+            fault = faults.get(key)
+            if (
+                key in fixed
+                or fault is None
+                or fault["status"] != "open"
+                or event.result.get("status") != "resolved"
+                or event.before.get("fault_id", key) != key
+                or event.before.get("status", "fault") not in ("fault", "open")
+                or event.after.get("status", "ok") not in ("ok", "resolved")
+                or event.after.get("fault_id", key) != key
+                or event.component != fault["component"]
+            ):
+                raise BodyRegistryError(
+                    "Resolution must match one open maintenance fault and its component"
+                )
+            fault["status"] = "resolved"
+            fault["resolved_by"] = event.event_id
+            if event.summary:
+                fault["summary"] += f" → resolved: {event.summary}"
+            continue
+        key = _identity(event.result.get("fault_id", event.event_id))
+        if (
+            key in faults
+            or event.severity not in _FAULT_LEVELS
+            or event.result.get("status", "open") != "open"
+            or event.after.get("fault_id", key) != key
+            or event.after.get("severity", event.severity) != event.severity
+            or event.after.get("status", "fault") not in ("fault", "open")
+        ):
+            raise BodyRegistryError("Invalid or duplicate maintenance fault")
+        if not isinstance(event.affects, list):
+            raise BodyRegistryError("Invalid affected component list")
+        for name in event.affects:
+            _identity(name)
+        component = _identity(event.component or (event.affects[0] if event.affects else "unknown"))
+        faults[key] = {
+            "id": key,
+            "component": component,
+            "severity": event.severity,
+            "affects": list(dict.fromkeys([component, *event.affects])),
+            "status": "open",
+            "summary": event.summary or event.message,
+            "time": event.time or event.ts,
+            "event_id": event.event_id,
+        }
+    return list(faults.values())
 
 
 class SafetyInvariantEngine:
@@ -30,11 +137,21 @@ class SafetyInvariantEngine:
           - degraded: set[str]  capabilities that must be degraded
           - warnings: list[str] human-readable invariant messages
         """
-        maintenance_events = maintenance_events or []
+        return self._apply(
+            body, project_faults(body, maintenance_events or []), calibration, base_capabilities
+        )
+
+    def _apply(
+        self,
+        body: BodyYaml,
+        faults: list[dict[str, Any]],
+        calibration: CalibrationYaml | None,
+        base_capabilities: dict[str, list[str]] | None,
+    ) -> dict[str, Any]:
         calibration = calibration or CalibrationYaml()
         caps = base_capabilities or {"enabled": [], "degraded": [], "disabled": []}
-        enabled = set(caps.get("enabled", []))
         degraded = set(caps.get("degraded", []))
+        enabled = set(caps.get("enabled", [])) | degraded
         disabled = set(caps.get("disabled", []))
         warnings: list[str] = []
 
@@ -71,11 +188,11 @@ class SafetyInvariantEngine:
         # Invariant 3: open critical fault degrades/blocks safety-sensitive capabilities.
         open_critical_faults = [
             f
-            for f in (body.known_faults.get("faults", []) if body.known_faults else [])
+            for f in faults
             if f.get("status") == "open" and f.get("severity") in ("high", "critical")
         ]
         if open_critical_faults:
-            safety_caps = self._safety_sensitive_capabilities(body)
+            safety_caps = self._safety_sensitive_capabilities(body) | high_critical_capabilities
             for cap in safety_caps:
                 if cap in enabled:
                     disabled.add(cap)
@@ -103,7 +220,7 @@ class SafetyInvariantEngine:
 
         return {
             "disabled": sorted(disabled),
-            "degraded": sorted(degraded),
+            "degraded": sorted(degraded - disabled),
             "warnings": warnings,
         }
 
@@ -128,7 +245,7 @@ class SafetyInvariantEngine:
     def _has_sandbox_requirement(self, body: BodyYaml, cap_id: str) -> bool:
         """Check whether capability explicitly requires sandbox validation."""
         for cap in body.capabilities.get("enabled", []):
-            cid = cap.get("id") if isinstance(cap, dict) else cap
+            cid = (cap.get("id") or cap.get("name")) if isinstance(cap, dict) else cap
             if cid == cap_id and isinstance(cap, dict):
                 validation = cap.get("validation", {})
                 if validation.get("sandbox_required", False):
@@ -148,6 +265,12 @@ class SafetyInvariantEngine:
             "climb_stairs",
             "balance",
             "locomotion",
+            "navigate_to",
+            "navigate_to_pose",
+            "limo.navigate_to_pose",
+            "limo.set_initial_pose",
+            "limo_navigate_to_pose",
+            "limo_set_initial_pose",
             "dual_arm_coordination",
             "reach",
             "manipulate",

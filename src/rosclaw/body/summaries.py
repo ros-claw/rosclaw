@@ -22,6 +22,7 @@ from rosclaw.body.schema import (
     SkillCompatibilityReport,
     _utc_now,
 )
+from rosclaw.utils.files import atomic_write_bytes
 
 
 class BodySummaryGenerator:
@@ -156,10 +157,8 @@ class BodySummaryGenerator:
         }
 
     def _write_summaries(self, summaries: dict[str, dict[str, Any]]) -> None:
+        self.resolver.check_artifact_paths()
         out_dir = self.resolver.generated_dir
         out_dir.mkdir(parents=True, exist_ok=True)
         for filename, data in summaries.items():
-            (out_dir / filename).write_text(
-                json.dumps(data, indent=2, default=str),
-                encoding="utf-8",
-            )
+            atomic_write_bytes(out_dir / filename, json.dumps(data, indent=2, default=str).encode())

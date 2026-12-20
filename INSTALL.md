@@ -45,6 +45,17 @@ the reviewed model and calibration into a separate workspace, check the
 instance with `rosclaw body inspect --json`, then rebind any approved Robot
 Pack to the new snapshot. Obtain new previews and approvals before use.
 
+Record a fault on the affected instance with
+`rosclaw body fault add --body "$BODY_ID" --component "$COMPONENT" --severity high --summary "$SYMPTOM"`.
+Keep the returned fault ID. After a verified repair, record the outcome with
+`rosclaw body fault resolve "$FAULT_ID" --body "$BODY_ID" --summary "$OUTCOME"`.
+High and critical faults restrict motion in the compiled Body. An ordinary
+maintenance note cannot close a fault. A fault declared in `body.yaml` requires
+a reviewed change to that definition. Keep the full `maintenance.log` with
+its Body. If the history check fails, restore the reviewed log from backup
+and run `rosclaw body render --body "$BODY_ID"`. Recording a fault does
+not request an emergency stop or confirm that the robot stopped.
+
 For the optional simulation, run these commands in the same checkout.
 
 ```bash

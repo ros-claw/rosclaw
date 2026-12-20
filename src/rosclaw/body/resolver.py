@@ -337,8 +337,16 @@ class BodyResolver:
                         path.unlink(missing_ok=True)
                 raise
 
-    def get_maintenance_events(self) -> list[MaintenanceEvent]:
-        return MaintenanceLog(self.maintenance_log_path).read_events()
+    def get_maintenance_events(self, *, body: BodyYaml | None = None) -> list[MaintenanceEvent]:
+        events = MaintenanceLog(self.maintenance_log_path).read_events(limit=0, strict=True)
+        if body is None and self.is_linked():
+            body = self.get_current_body_yaml()
+        if body is not None:
+            if body.maintenance.get("log_file") and not events:
+                raise BodyRegistryError("Missing or empty Body maintenance.log")
+            if any(e.body_instance_id != body.body_instance.get("id") for e in events):
+                raise BodyRegistryError("Maintenance log belongs to another Body")
+        return events
 
     def get_effective_body(self, recompile_if_stale: bool = True) -> EffectiveBody:
         if not recompile_if_stale and self.effective_body_path.exists():
@@ -386,7 +394,7 @@ class BodyResolver:
         body = body or self.get_current_body_yaml()
         eurdf = self._bound_profile(body)
         cal, checksum = calibration or self._read_calibration(body, eurdf)
-        maintenance = self.get_maintenance_events()
+        maintenance = self.get_maintenance_events(body=body)
         previous = None
         if self.effective_body_path.is_symlink():
             raise BodyRegistryError("Linked compiled Body snapshot")
@@ -490,6 +498,25 @@ class BodyResolver:
             return SkillManifest.from_yaml(builtin_manifest)
         return None
 
+    def check_artifact_paths(self) -> None:
+        """Check every derived output before the first write or human notes read."""
+        for path in (self.body_dir, self.generated_dir.parent, self.generated_dir):
+            if path.is_symlink() or (path.exists() and not path.is_dir()):
+                raise BodyRegistryError("Invalid Body artifact directory")
+        for path in (
+            self.effective_body_path,
+            self.skill_compatibility_path,
+            self.embodiment_md_path,
+            self.body_md_path,
+            self.generated_dir / "body.summary.json",
+            self.generated_dir / "embodiment.agent.json",
+            self.generated_dir / "safety.summary.json",
+        ):
+            if path.is_symlink() or (
+                path.exists() and (not path.is_file() or path.stat().st_nlink != 1)
+            ):
+                raise BodyRegistryError(f"Review linked or invalid Body artifact {path.name}")
+
     def refresh_all_artifacts(
         self,
         skill_manifests: list[Path] | None = None,
@@ -499,10 +526,11 @@ class BodyResolver:
         skip_skill_check: bool = False,
     ) -> tuple[EffectiveBody, SkillCompatibilityReport]:
         """Recompile effective body, run skill checks, render EMBODIMENT.md."""
+        self.check_artifact_paths()
         effective = self.recompile_effective_body()
         body = self.get_current_body_yaml()
         calibration = self.get_calibration()
-        maintenance = self.get_maintenance_events()
+        maintenance = self.get_maintenance_events(body=body)
 
         # Skill compatibility check
         checker = SkillCompatibilityChecker()
