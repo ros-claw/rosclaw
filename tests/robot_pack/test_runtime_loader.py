@@ -21,6 +21,7 @@ from typing import Any
 import pytest
 import yaml
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from PIL import Image
 
 from rosclaw.contracts.verification import SignedVerificationEvidence, VerificationClaim
 from rosclaw.core.runtime import Runtime, RuntimeConfig
@@ -2188,8 +2189,8 @@ def test_executor_hashes_real_artifacts_and_reports_physical_observation(
         output.mkdir(parents=True, exist_ok=True)
         color = output / "color.png"
         depth = output / "depth.png"
-        color.write_bytes(b"color")
-        depth.write_bytes(b"depth")
+        Image.new("RGB", (640, 480), "red").save(color)
+        Image.new("I;16", (640, 480), 120).save(depth)
         return {
             "status": "success",
             "serial": "DAEMON123",
@@ -2272,8 +2273,8 @@ def test_executor_rejects_invalid_timestamp_or_adapter_server(
         output = Path(params["output_dir"])
         color = output / "color.png"
         depth = output / "depth.png"
-        color.write_bytes(b"color")
-        depth.write_bytes(b"depth")
+        Image.new("RGB", (640, 480), "red").save(color)
+        Image.new("I;16", (640, 480), 120).save(depth)
         return {
             "status": "success",
             "serial": "DAEMON123",
@@ -2301,8 +2302,8 @@ def test_executor_rejects_stale_capture_completion_timestamp(installed_pack, mon
         output = Path(params["output_dir"])
         color = output / "color.png"
         depth = output / "depth.png"
-        color.write_bytes(b"color")
-        depth.write_bytes(b"depth")
+        Image.new("RGB", (640, 480), "red").save(color)
+        Image.new("I;16", (640, 480), 120).save(depth)
         stale = datetime.now(UTC) - timedelta(hours=1)
         return {
             "status": "success",
@@ -2349,8 +2350,8 @@ def test_signed_pack_runs_through_daemon_permit_and_canonical_receipt(
         assert not any(output.iterdir())
         color = output / "color.png"
         depth = output / "depth.png"
-        color.write_bytes(b"daemon-color")
-        depth.write_bytes(b"daemon-depth")
+        Image.new("RGB", (640, 480), "red").save(color)
+        Image.new("I;16", (640, 480), 120).save(depth)
         return {
             "status": "success",
             "serial": "DAEMON123",

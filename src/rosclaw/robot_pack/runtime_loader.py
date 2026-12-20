@@ -26,6 +26,7 @@ from urllib.parse import urlsplit
 
 import yaml
 
+from rosclaw.evidence.rgbd import verify_rgbd
 from rosclaw.firstboot.workspace import resolve_home
 from rosclaw.kernel import (
     ActionEnvelope,
@@ -52,6 +53,7 @@ from rosclaw.robot_pack.limo_dispatch import (
 from rosclaw.robot_pack.schema import RobotPackManifest
 from rosclaw.robot_pack.store import RobotPackStore
 from rosclaw.robot_pack.verifier import verify_robot_pack
+from rosclaw.utils.files import open_directory
 from rosclaw.utils.yaml import load_unique_yaml
 
 
@@ -148,7 +150,7 @@ class RealSenseCaptureExecutor:
                 "RealSense REAL execution requires daemon-authored capability authorization",
             )
         requested_serial = action.arguments.get("serial")
-        if requested_serial and str(requested_serial) != self.instance.device.serial:
+        if requested_serial is not None and requested_serial != self.instance.device.serial:
             return _failed_result(
                 "ROBOT_PACK_DEVICE_IDENTITY_MISMATCH",
                 "Action attempted to substitute a different device serial",
@@ -196,7 +198,7 @@ class RealSenseCaptureExecutor:
         metadata_ok = bool(
             result.get("serial") == self.instance.device.serial
             and result.get("server_name") == self.instance.adapter.server_name
-            and result.get("tool") in {"capture_aligned_rgbd", "capture_frames"}
+            and result.get("tool") == "capture_aligned_rgbd"
             and captured_timestamp is not None
             and capture_started_at - timedelta(seconds=5)
             <= captured_timestamp
@@ -205,6 +207,9 @@ class RealSenseCaptureExecutor:
             and _is_positive_int(mcp_result.get("width"))
             and _is_positive_int(mcp_result.get("height"))
             and mcp_result.get("aligned") is True
+            and mcp_result.get("serial", self.instance.device.serial) == self.instance.device.serial
+            and mcp_result.get("success", True) is True
+            and "error" not in mcp_result
         )
         if not metadata_ok:
             return _failed_result(
@@ -213,15 +218,31 @@ class RealSenseCaptureExecutor:
                 output_dir=output_dir,
             )
         assert isinstance(mcp_result, dict)
-        artifacts = _resolve_rgbd_artifacts(result, output_dir)
-        missing = [name for name in ("color", "depth") if name not in artifacts]
-        if missing:
+        artifacts = {name: output_dir / f"{name}.png" for name in ("color", "depth")}
+        reported = result.get("artifacts")
+        if not isinstance(reported, dict) or any(
+            reported.get(name) != str(path)
+            or reported.get(f"{name}_path", str(path)) != str(path)
+            or mcp_result.get(f"{name}_path", str(path)) != str(path)
+            for name, path in artifacts.items()
+        ):
             return _failed_result(
                 "ROBOT_PACK_ARTIFACT_MISSING",
-                f"Capture did not produce required artifacts: {', '.join(missing)}",
+                "Expected both RGB-D paths in this action directory",
                 output_dir=output_dir,
             )
-        hashes = {name: f"sha256:{_hash_file(path)}" for name, path in artifacts.items()}
+        try:
+            hashes = verify_rgbd(
+                output_dir, mcp_result, window=(capture_started_at, capture_finished_at)
+            )
+        except (OSError, ValueError, OverflowError) as exc:
+            return _failed_result("ROBOT_PACK_ARTIFACT_INVALID", str(exc), output_dir=output_dir)
+        if result.get("artifact_hashes", hashes) != hashes:
+            return _failed_result(
+                "ROBOT_PACK_ARTIFACT_INVALID",
+                "RGB-D files changed after capture",
+                output_dir=output_dir,
+            )
         artifact_uris = [path.as_uri() for path in artifacts.values()]
         observation = {
             "kind": "rgbd_capture",
@@ -263,7 +284,7 @@ class RealSenseCaptureExecutor:
             observations=[observation],
             verification_result={
                 "success": True,
-                "predicate": "aligned RGB-D artifacts exist and match recorded hashes",
+                "predicate": "aligned RGB8 and depth16 PNGs decoded with matching dimensions and hashes",
                 "artifact_hashes": hashes,
             },
             artifacts=artifact_uris,
@@ -296,21 +317,26 @@ class RealSenseCaptureExecutor:
         )
         if not candidate.is_absolute():
             candidate = self.artifacts_root / candidate
-        candidate = candidate.resolve()
-        try:
-            candidate.relative_to(self.artifacts_root)
-        except ValueError:
+        if (
+            not candidate.is_relative_to(self.artifacts_root)
+            or candidate == self.artifacts_root
+            or ".." in candidate.parts
+        ):
             raise _ArtifactDirectoryError(
                 "ROBOT_PACK_ARTIFACT_PATH_DENIED",
                 "RealSense artifacts must remain under ROSCLAW_HOME/artifacts/robot-packs",
-            ) from None
-        candidate.parent.mkdir(parents=True, exist_ok=True)
+            )
         try:
-            candidate.mkdir(exist_ok=False)
+            with open_directory(candidate.parent, create=True) as parent:
+                os.mkdir(candidate.name, mode=0o700, dir_fd=parent)
         except FileExistsError as exc:
             raise _ArtifactDirectoryError(
                 "ROBOT_PACK_ARTIFACT_COLLISION",
                 "A fresh artifact directory is required for every action id",
+            ) from exc
+        except (OSError, ValueError) as exc:
+            raise _ArtifactDirectoryError(
+                "ROBOT_PACK_ARTIFACT_PATH_DENIED", "Unsafe or unavailable artifact directory"
             ) from exc
         return candidate
 
@@ -2608,33 +2634,6 @@ def _configure_limo_observation(
     return {"protocol": protocol, "status": "configured"}
 
 
-def _resolve_rgbd_artifacts(result: dict[str, Any], output_dir: Path) -> dict[str, Path]:
-    raw = result.get("artifacts")
-    if not isinstance(raw, dict):
-        raw = {}
-    candidates = {
-        "color": raw.get("color") or raw.get("color_path") or raw.get("save_path"),
-        "depth": raw.get("depth") or raw.get("depth_path"),
-    }
-    resolved: dict[str, Path] = {}
-    for name, value in candidates.items():
-        if not value:
-            fallback = output_dir / f"{name}.png"
-            value = fallback if fallback.is_file() else None
-        if value:
-            unresolved = Path(str(value)).expanduser()
-            if unresolved.is_symlink():
-                continue
-            path = unresolved.resolve()
-            try:
-                path.relative_to(output_dir)
-            except ValueError:
-                continue
-            if path.is_file() and path.stat().st_size > 0:
-                resolved[name] = path
-    return resolved
-
-
 def _is_positive_int(value: Any) -> bool:
     return isinstance(value, int) and not isinstance(value, bool) and value > 0
 
@@ -2647,14 +2646,6 @@ def _parse_timestamp(value: str) -> datetime | None:
     except ValueError:
         return None
     return parsed if parsed.tzinfo is not None else None
-
-
-def _hash_file(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as stream:
-        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
 
 
 def _failed_result(

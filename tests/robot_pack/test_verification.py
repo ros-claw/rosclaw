@@ -8,6 +8,7 @@ from pathlib import Path
 
 import pytest
 import yaml
+from PIL import Image
 
 from rosclaw.mcp.onboarding.installed import InstalledRecord, InstalledRegistry
 from rosclaw.robot_pack.discovery import (
@@ -68,8 +69,8 @@ def _receipt(home: Path, instance, *, tamper_hash: bool = False) -> Path:
     artifacts.mkdir(parents=True)
     color = artifacts / "color.png"
     depth = artifacts / "depth.png"
-    color.write_bytes(b"real-color-frame")
-    depth.write_bytes(b"real-depth-frame")
+    Image.new("RGB", (640, 480), "red").save(color)
+    Image.new("I;16", (640, 480), 120).save(depth)
     hashes = {
         "color": f"sha256:{hashlib.sha256(color.read_bytes()).hexdigest()}",
         "depth": f"sha256:{hashlib.sha256(depth.read_bytes()).hexdigest()}",

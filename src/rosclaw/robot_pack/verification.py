@@ -5,19 +5,17 @@ from __future__ import annotations
 import hashlib
 import json
 import platform
-import re
 import sys
-import uuid
 from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Literal
-from urllib.parse import unquote, urlparse
 
 from packaging.specifiers import SpecifierSet
 from packaging.version import Version
 
+from rosclaw.evidence.rgbd import verify_rgbd
 from rosclaw.firstboot.workspace import resolve_home
 from rosclaw.robot_pack.discovery import (
     DiscoveryReport,
@@ -35,6 +33,7 @@ from rosclaw.robot_pack.instance import (
 from rosclaw.robot_pack.schema import RobotPackManifest, SupportTier
 from rosclaw.robot_pack.store import InstalledRobotPack, RobotPackStore, RobotPackStoreError
 from rosclaw.robot_pack.verifier import PackVerificationResult, verify_robot_pack
+from rosclaw.utils.files import open_directory, publish_bytes, read_json_object
 
 CheckStatus = Literal["pass", "fail", "warn", "skip"]
 AdapterProbe = Callable[[str, Path], list[dict[str, Any]]]
@@ -178,7 +177,7 @@ def verify_installed_robot_pack(
     ).encode("utf-8")
     evidence_id = f"rpe_{hashlib.sha256(evidence_seed).hexdigest()[:24]}"
     destination = (
-        Path(output_path).expanduser().resolve()
+        Path(output_path).expanduser().absolute()
         if output_path is not None
         else resolved_home / "robots" / "evidence" / f"{evidence_id}.json"
     )
@@ -501,16 +500,18 @@ def _validate_receipt(
             "a canonical rosclawd RGB-D ExecutionReceipt is required; pass --receipt",
             None,
         )
-    if path.is_symlink():
-        return False, "receipt cannot be a symbolic link", {"path": str(path)}
     try:
-        receipt = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
-        return False, f"receipt is unreadable: {exc}", {"path": str(path)}
-    if isinstance(receipt, dict) and isinstance(receipt.get("receipt"), dict):
+        receipt = read_json_object(path)
+    except (ValueError, OSError, RecursionError) as exc:
+        return (
+            False,
+            f"receipt is unreadable or contains a symbolic link: {exc}",
+            {"path": str(path)},
+        )
+    if "receipt" in receipt:
+        if not isinstance(receipt["receipt"], dict) or "action_id" in receipt:
+            return False, "ambiguous receipt envelope", {"path": str(path)}
         receipt = receipt["receipt"]
-    if not isinstance(receipt, dict):
-        return False, "receipt must be a JSON object", {"path": str(path)}
     action_id = receipt.get("action_id")
     trace_id = receipt.get("trace_id")
     started_at = _parse_timestamp(receipt.get("started_at"))
@@ -526,7 +527,7 @@ def _validate_receipt(
         and receipt.get("capability_id") == "camera.capture_rgbd"
         and receipt.get("execution_mode") == "REAL"
         and receipt.get("final_state") == "COMPLETED"
-        and receipt.get("evidence_level") in {"PHYSICALLY_OBSERVED", "TASK_VERIFIED"}
+        and receipt.get("evidence_level") in ("PHYSICALLY_OBSERVED", "TASK_VERIFIED")
         and receipt.get("verified") is True
         and receipt.get("trust_level") == "VERIFIED"
         and receipt.get("usable_for_real_execution") is True
@@ -546,9 +547,8 @@ def _validate_receipt(
         and lease.get("action_id") == action_id
         and lease.get("exclusive") is True
         and lease_acquired_at is not None
-        and started_at - timedelta(seconds=5)
-        <= lease_acquired_at
-        <= finished_at + timedelta(seconds=5)
+        and started_at - lease_acquired_at <= timedelta(seconds=5)
+        and lease_acquired_at - finished_at <= timedelta(seconds=5)
     )
     control_plane_ok = bool(
         isinstance(receipt.get("policy_decision"), dict)
@@ -585,29 +585,38 @@ def _validate_receipt(
             "EFFECT_OBSERVED",
             "COMPLETED",
         ]
-        acknowledgement_ok = acknowledgement_stage in {"EFFECT_OBSERVED", "TASK_VERIFIED"}
+        acknowledgement_ok = acknowledgement_stage in ("EFFECT_OBSERVED", "TASK_VERIFIED")
+    from rosclaw.kernel.contracts import TERMINAL_ACTION_STATES, ActionState
+
+    allowed_states = {state.value for state in ActionState if state not in TERMINAL_ACTION_STATES}
     transitions_ok = bool(
         started_at is not None
         and finished_at is not None
         and len(transition_times) == len(transition_items)
         and all(item is not None for item in transition_times)
+        and transition_states[-1:] == ["COMPLETED"]
+        and all(
+            isinstance(state, str) and state in allowed_states for state in transition_states[:-1]
+        )
         and _ordered_subsequence(required_transitions, transition_states)
         and _timestamps_are_ordered(transition_times)
         and all(
-            started_at - timedelta(seconds=5) <= item <= finished_at + timedelta(seconds=5)
+            started_at - item <= timedelta(seconds=5) and item - finished_at <= timedelta(seconds=5)
             for item in transition_times
             if item is not None
         )
     )
     observations = receipt.get("observations")
-    capture = next(
-        (
+    captures = (
+        [
             item
-            for item in observations or []
+            for item in observations
             if isinstance(item, dict) and item.get("kind") == "rgbd_capture"
-        ),
-        None,
+        ]
+        if isinstance(observations, list)
+        else []
     )
+    capture = captures[0] if len(captures) == 1 else None
     if not identity_contract_ok or not isinstance(capture, dict):
         return (
             False,
@@ -645,8 +654,8 @@ def _validate_receipt(
         or captured_at is None
         or started_at is None
         or finished_at is None
-        or captured_at < started_at - timedelta(seconds=5)
-        or captured_at > finished_at + timedelta(seconds=5)
+        or started_at - captured_at > timedelta(seconds=5)
+        or captured_at - finished_at > timedelta(seconds=5)
     ):
         return (
             False,
@@ -674,96 +683,31 @@ def _validate_receipt(
     artifacts = capture.get("artifacts", {})
     hashes = capture.get("artifact_hashes", {})
     receipt_artifacts = receipt.get("artifacts", [])
-    managed_parent = home / "artifacts"
-    managed_path = managed_parent / "robot-packs"
-    if managed_parent.is_symlink() or managed_path.is_symlink():
+    reference = {"path": str(path), "action_id": action_id}
+    folder = path.absolute().parent
+    managed = home / "artifacts/robot-packs"
+    if not folder.is_relative_to(managed) or folder == managed or ".." in folder.parts:
+        return False, "receipt is outside the managed Robot Pack artifact root", reference
+    expected_uris = {name: (folder / f"{name}.png").as_uri() for name in ("color", "depth")}
+    if artifacts != expected_uris:
         return (
             False,
-            "managed Robot Pack artifact root cannot contain a symbolic link",
-            {
-                "path": str(path),
-                "action_id": receipt.get("action_id"),
-            },
+            "receipt must identify both planes within its managed Robot Pack artifact root",
+            reference,
         )
-    managed_root = managed_path.resolve()
-    if managed_root != managed_path:
-        return (
-            False,
-            "managed Robot Pack artifact root cannot contain a symbolic link",
-            {
-                "path": str(path),
-                "action_id": receipt.get("action_id"),
-            },
-        )
-    receipt_uri = path.resolve().as_uri()
     if (
         not isinstance(receipt_artifacts, list)
-        or not all(isinstance(item, str) for item in receipt_artifacts)
-        or receipt_uri not in receipt_artifacts
+        or not all(isinstance(uri, str) for uri in receipt_artifacts)
+        or len(set(receipt_artifacts)) != len(receipt_artifacts)
+        or not {path.absolute().as_uri(), *expected_uris.values()}.issubset(receipt_artifacts)
     ):
-        return (
-            False,
-            "canonical receipt artifact URI is missing from the receipt",
-            {
-                "path": str(path),
-                "action_id": action_id,
-            },
-        )
-    for name in ("color", "depth"):
-        uri = artifacts.get(name)
-        expected = hashes.get(name)
-        artifact_path = _file_uri_path(uri)
-        if (
-            artifact_path is None
-            or not artifact_path.is_file()
-            or not isinstance(expected, str)
-            or re.fullmatch(r"sha256:[0-9a-f]{64}", expected) is None
-            or uri not in receipt_artifacts
-        ):
-            return (
-                False,
-                f"receipt {name} artifact or SHA-256 evidence is missing",
-                {
-                    "path": str(path),
-                    "action_id": receipt.get("action_id"),
-                },
-            )
-        try:
-            artifact_path.relative_to(managed_root)
-        except ValueError:
-            return (
-                False,
-                f"receipt {name} artifact is outside the managed Robot Pack artifact root",
-                {
-                    "path": str(path),
-                    "action_id": receipt.get("action_id"),
-                },
-            )
-        modified_at = datetime.fromtimestamp(artifact_path.stat().st_mtime, UTC)
-        if (
-            started_at is None
-            or finished_at is None
-            or modified_at < started_at - timedelta(seconds=5)
-            or modified_at > finished_at + timedelta(seconds=5)
-        ):
-            return (
-                False,
-                f"receipt {name} artifact timestamp is outside the execution window",
-                {
-                    "path": str(path),
-                    "action_id": action_id,
-                },
-            )
-        actual = f"sha256:{_hash_file(artifact_path)}"
-        if actual != expected:
-            return (
-                False,
-                f"receipt {name} artifact hash does not match",
-                {
-                    "path": str(path),
-                    "action_id": receipt.get("action_id"),
-                },
-            )
+        return False, "canonical receipt or distinct artifact URIs are missing", reference
+    try:
+        actual = verify_rgbd(folder, metrics, window=(started_at, finished_at))
+    except (OSError, ValueError, OverflowError) as exc:
+        return False, f"receipt RGB-D artifact validation failed: {exc}", reference
+    if hashes != actual or receipt["verification_result"].get("artifact_hashes", actual) != actual:
+        return False, "receipt RGB-D artifact hash does not match", reference
     return (
         True,
         "real RGB-D artifacts, hashes, device identity, and rosclawd receipt match",
@@ -832,7 +776,9 @@ def _parse_timestamp(value: Any) -> datetime | None:
         parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
     except ValueError:
         return None
-    return parsed if parsed.tzinfo is not None else None
+    if parsed.tzinfo is None or parsed.year in (1, 9999):
+        return None
+    return parsed
 
 
 def _timestamps_are_ordered(values: list[datetime | None]) -> bool:
@@ -850,34 +796,15 @@ def _ordered_subsequence(required: list[str], observed: list[Any]) -> bool:
     return position == len(required)
 
 
-def _hash_file(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as stream:
-        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
-
-
-def _file_uri_path(value: Any) -> Path | None:
-    if not isinstance(value, str):
-        return None
-    parsed = urlparse(value)
-    if parsed.scheme != "file" or parsed.netloc not in {"", "localhost"}:
-        return None
-    unresolved = Path(unquote(parsed.path))
-    if unresolved.is_symlink():
-        return None
-    return unresolved.resolve()
-
-
 def _write_report(path: Path, report: RobotPackVerificationReport) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_suffix(f".json.tmp-{uuid.uuid4().hex}")
-    temporary.write_text(
-        json.dumps(report.to_dict(), indent=2, sort_keys=True, ensure_ascii=False) + "\n",
-        encoding="utf-8",
-    )
-    temporary.replace(path)
+    body = json.dumps(report.to_dict(), indent=2, sort_keys=True, ensure_ascii=False) + "\n"
+    try:
+        with open_directory(path.parent, create=True) as directory:
+            publish_bytes(directory, path.name, body.encode(), replace=False)
+    except (ValueError, OSError) as exc:
+        raise ValueError(
+            f"Choose a new, unlinked evidence report path. Cannot create {path}"
+        ) from exc
 
 
 __all__ = [

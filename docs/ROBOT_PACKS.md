@@ -160,22 +160,22 @@ $ROSCLAW_HOME/robots/evidence/<evidence-id>.json
 
 At startup, `rosclawd --robot-id <instance>` loads the instance only if the
 Integration signature, installed digest, Body snapshot, safety policy, and configured
-identity all match. It registers only declared daemon-side executors. For the
-RealSense Pack that is `camera.capture_rgbd:REAL`; no actuator executor exists.
+identity all match. It registers only declared daemon-side executors. The
+RealSense Pack exposes the read-only `camera.capture_rgbd:REAL` capability.
+Execution requires the configured Body, serial, MCP server and daemon-issued
+authorization for the immutable Body snapshot.
 
-The executor enforces:
+The executor creates a new directory under `$ROSCLAW_HOME/artifacts/robot-packs`.
+It checks the capture time window and reported alignment, decodes `color.png`
+as RGB8 and `depth.png` as single-channel 16-bit PNG, and requires matching
+dimensions and at least one nonzero depth sample. Each file can contain up
+to 32 MiB and 4096 × 2160 pixels in total. The executor records SHA-256 over
+the exact bytes it decoded before reporting `PHYSICALLY_OBSERVED`.
 
-- exact Body and configured serial;
-- daemon-authored capability authorization and the immutable Body snapshot;
-- the exact configured MCP server rather than another matching server name;
-- no serial substitution in Agent arguments;
-- a fresh, non-symlink artifact directory under
-  `$ROSCLAW_HOME/artifacts/robot-packs`;
-- both non-empty color and depth artifacts exist;
-- capture-completion time within the action window, positive dimensions, and
-  RGB-D alignment;
-- SHA-256 hashes are placed in the physical observation;
-- `PHYSICALLY_OBSERVED` is emitted only after those checks pass.
+Read-only verification repeats these checks against the files beside the
+receipt and checks its hashes. Choose a new filename for each `--output`
+report. Existing files and symbolic links are rejected. A file check alone
+cannot establish calibration accuracy, sensor timing or hardware qualification.
 
 REAL requests still need a Body snapshot, capability scope, and the normal
 daemon Permit issued by a human operator with `rosclaw daemon permit-issue`.

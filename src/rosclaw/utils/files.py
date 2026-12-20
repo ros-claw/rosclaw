@@ -47,7 +47,11 @@ def atomic_write_bytes(path: Path, data: bytes) -> None:
             tmp.unlink(missing_ok=True)
 
 
-def publish_bytes(directory: int, name: str, body: bytes, *, mode: int = 0o600) -> None:
+def publish_bytes(
+    directory: int, name: str, body: bytes, *, mode: int = 0o600, replace: bool = True
+) -> None:
+    if not name or name in (".", "..") or name != Path(name).name:
+        raise ValueError("ARTIFACT_PATH_UNSAFE")
     temporary = f".{name}.{uuid4().hex}"
     fd = os.open(temporary, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600, dir_fd=directory)
     try:
@@ -56,7 +60,13 @@ def publish_bytes(directory: int, name: str, body: bytes, *, mode: int = 0o600) 
             stream.flush()
             os.fchmod(fd, mode)
             os.fsync(stream.fileno())
-        os.replace(temporary, name, src_dir_fd=directory, dst_dir_fd=directory)
+        if replace:
+            os.replace(temporary, name, src_dir_fd=directory, dst_dir_fd=directory)
+        else:
+            os.link(
+                temporary, name, src_dir_fd=directory, dst_dir_fd=directory, follow_symlinks=False
+            )
+            os.unlink(temporary, dir_fd=directory)
         os.fsync(directory)
     finally:
         with suppress(FileNotFoundError):
