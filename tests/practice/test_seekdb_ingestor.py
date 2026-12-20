@@ -379,3 +379,35 @@ def test_clean_line_truncation_and_wrong_robot_do_not_commit(tmp_path):
         assert not ing.ingest_practice(pid).success
         path.write_text(raw)
         assert ing.ingest_practice(pid).success
+
+
+def test_commit_ack_loss_is_unknown_until_same_recording_reconciles(tmp_path, monkeypatch):
+    from contextlib import contextmanager
+
+    from rosclaw.practice.storage.layout import PracticeLayout
+
+    pid = _run_session_with_events(str(tmp_path), [_failure("commit-ack")])
+    store = InMemoryKnowledgeStore()
+    transaction = store.row_transaction
+
+    @contextmanager
+    def drop_ack():
+        with transaction():
+            yield
+        raise ConnectionError("private server response")
+
+    with SeekDBIngestor(tmp_path, seekdb_client=store) as ingestor:
+        with monkeypatch.context() as patch:
+            patch.setattr(store, "row_transaction", drop_ack)
+            failed = ingestor.ingest_practice(pid)
+        assert not failed.success and failed.committed is None
+        assert failed.errors == ["ConnectionError"]
+        layout = PracticeLayout(tmp_path)
+        checkpoint = layout.recorded_practice(pid)
+        assert checkpoint["reconcile_required"] and not checkpoint["fact_ingested"]
+        before = store.query("episodes")
+        assert len(before) == 1
+        result = ingestor.ingest_practice(pid)
+        assert result.success and result.replayed and result.committed
+        assert store.query("episodes") == before
+        assert layout.recorded_practice(pid)["fact_ingested"]

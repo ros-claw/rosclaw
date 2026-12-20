@@ -764,46 +764,17 @@ def _memory_db_path() -> Path:
 
 
 def _practice_seekdb_client(args: argparse.Namespace) -> Any:
-    """Build the configured Practice SeekDB backend from args or env.
+    from rosclaw.practice.config import practice_store
 
-    URL forms:
-
-    - ``seekdb+native://[user[:password]@]host[:port][/database]`` — the real
-      SeekDB / OceanBase server over the native pyseekdb protocol (port 2881);
-    - ``mysql://`` / ``mysql+pymysql://`` / ``seekdb://`` — the default
-      SeekDB SQL backend;
-    - local paths require an explicit SeekDB runtime.
-    """
-    from urllib.parse import urlparse
-
-    from rosclaw.firstboot.config import load_rosclaw_yaml
-    from rosclaw.firstboot.workspace import resolve_home
-    from rosclaw.storage.factory import StoreFactory, resolve_store_config
-
-    home = resolve_home()
-    config = resolve_store_config(
-        load_rosclaw_yaml(home) or {}, home, url=getattr(args, "seekdb_url", None),
-        path=getattr(args, "seekdb_path", None),
+    return practice_store(
+        url=getattr(args, "seekdb_url", None), path=getattr(args, "seekdb_path", None)
     )
-    seekdb_url = config["url"]
-    if seekdb_url and urlparse(seekdb_url).scheme == "seekdb+native":
-        from rosclaw.storage.seekdb_native import SeekDBServerRetrievalStore
-        parsed = urlparse(seekdb_url)
-        if not parsed.username:
-            from rosclaw.storage.factory import StoreConfigurationError
 
-            raise StoreConfigurationError("Provide a SeekDB user in ROSCLAW_SEEKDB_URL")
-        database = parsed.path.lstrip("/") or "rosclaw"
-        store = SeekDBServerRetrievalStore(
-            host=parsed.hostname or "127.0.0.1",
-            port=parsed.port or 2881,
-            user=parsed.username,
-            password=parsed.password or "",
-            database=database,
-        )
-        store.connect()
-        return store
-    return StoreFactory.create_structured_store(**config)
+
+def _practice_store_error(exc: Exception) -> str:
+    from rosclaw.storage.factory import StoreConfigurationError, storage_error
+
+    return str(exc) if isinstance(exc, StoreConfigurationError) else storage_error(exc)
 
 
 def cmd_practice_list(args: argparse.Namespace) -> int:
@@ -1713,12 +1684,15 @@ def cmd_practice_ingest_seekdb(args: argparse.Namespace) -> int:
         client = _practice_seekdb_client(args)
         ingestor = PracticeFactIngestor(data_root, seekdb_client=client)
     except Exception as e:
-        print(f"[rosclaw-practice] SeekDB connection failed: {e}", file=sys.stderr)
+        print(
+            f"[rosclaw-practice] SeekDB connection failed: {_practice_store_error(e)}",
+            file=sys.stderr,
+        )
         return 1
     try:
         report = ingestor.ingest_practice(practice_id)
-    except ValueError as e:
-        print(f"[rosclaw-practice] Ingest failed: {e}", file=sys.stderr)
+    except Exception as e:
+        print(f"[rosclaw-practice] Ingest failed: {_practice_store_error(e)}", file=sys.stderr)
         return 1
     finally:
         ingestor.close()
@@ -1743,6 +1717,8 @@ def cmd_practice_ingest_seekdb(args: argparse.Namespace) -> int:
         print(f"  practice_id: {report.practice_id}")
         print(f"  episode_id: {report.episode_id}")
         print(f"  success: {report.success}")
+        print(f"  committed: {report.committed if report.committed is not None else 'unknown'}")
+        print(f"  replayed: {report.replayed}")
         print(f"  total_records: {report.total_records}")
         print("  table_counts:")
         for table, count in report.table_counts.items():
@@ -1766,7 +1742,10 @@ def cmd_practice_query(args: argparse.Namespace) -> int:
         client = _practice_seekdb_client(args)
         query = PracticeQuery(data_root, seekdb_client=client)
     except Exception as e:
-        print(f"[rosclaw-practice] Query backend unavailable: {e}", file=sys.stderr)
+        print(
+            f"[rosclaw-practice] Query backend unavailable: {_practice_store_error(e)}",
+            file=sys.stderr,
+        )
         return 1
     try:
         command = args.query_command
@@ -1816,6 +1795,9 @@ def cmd_practice_query(args: argparse.Namespace) -> int:
         else:
             print("Unknown query command.", file=sys.stderr)
             return 1
+    except Exception as exc:
+        print(f"[rosclaw-practice] Query failed: {_practice_store_error(exc)}", file=sys.stderr)
+        return 1
     finally:
         query.close()
 
@@ -5578,20 +5560,10 @@ def _main() -> int:
     practice_sync_parser.add_argument("--bundles", default=None, help="bundles.jsonl for replay")
 
     def add_practice_seekdb_backend_args(command_parser: argparse.ArgumentParser) -> None:
-        backend_group = command_parser.add_mutually_exclusive_group()
-        backend_group.add_argument(
-            "--seekdb-path",
-            default=None,
-            help="Local SeekDB directory (requires a configured local runtime)",
-        )
-        backend_group.add_argument(
+        command_parser.add_argument(
             "--seekdb-url",
             default=None,
-            help=(
-                "SeekDB backend DSN: seekdb+native://rosclaw@127.0.0.1:2881/rosclaw "
-                "(real SeekDB/OceanBase server, native protocol) or "
-                "seekdb://rosclaw@127.0.0.1:2881/rosclaw (SQL)"
-            ),
+            help="SeekDB SQL DSN. Prefer ROSCLAW_SEEKDB_URL for credentials",
         )
 
     practice_ingest_seekdb_parser = practice_subparsers.add_parser(

@@ -22,9 +22,9 @@ class PracticeQuery:
     ):
         # Retain positional compatibility without touching a recorder directory.
         if seekdb_client is None:
-            from rosclaw.storage.factory import workspace_store
+            from .config import practice_store
 
-            seekdb_client = workspace_store()
+            seekdb_client = practice_store()
         self._client = seekdb_client
         self._owns_connection = not self._client.is_connected()
         if self._owns_connection:

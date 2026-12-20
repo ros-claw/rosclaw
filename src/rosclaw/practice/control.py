@@ -160,15 +160,9 @@ def _options(args: argparse.Namespace, home: Path) -> PracticeConfig:
 
     database = SeekDBConfig()
     if args.seekdb:
-        from rosclaw.firstboot.config import load_rosclaw_yaml
-        from rosclaw.memory.seekdb_client import SeekDBAddress
-        from rosclaw.storage.factory import resolve_store_config
+        from .config import practice_sql_url
 
-        settings = resolve_store_config(load_rosclaw_yaml(home) or {}, home)
-        if settings["backend"] not in ("mysql", "seekdb_server") or not settings["url"]:
-            raise ValueError("--seekdb requires the workspace SQL DSN or ROSCLAW_SEEKDB_URL")
-        SeekDBAddress.parse(settings["url"])
-        database = SeekDBConfig(enabled=True, url=settings["url"])
+        database = SeekDBConfig(enabled=True, url=practice_sql_url())
     robot = _resolve_robot(home, args.robot)
     return PracticeConfig(
         robot_id=robot,

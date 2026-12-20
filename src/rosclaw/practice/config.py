@@ -5,11 +5,46 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from rosclaw.firstboot.workspace import get_rosclaw_home
 
+if TYPE_CHECKING:
+    from rosclaw.memory.seekdb_client import StructuredStore
+
 PRACTICE_DATA_ROOT_ENV = "ROSCLAW_PRACTICE_DATA_ROOT"
+
+
+def practice_sql_url(*, url: str | None = None, path: str | None = None) -> str:
+    """Pin the fact destination before recording. Index-only stores cannot commit facts."""
+    from rosclaw.firstboot.config import load_rosclaw_yaml
+    from rosclaw.memory.seekdb_client import SeekDBAddress
+    from rosclaw.storage.factory import StoreConfigurationError, resolve_store_config
+
+    home = get_rosclaw_home()
+    settings = resolve_store_config(load_rosclaw_yaml(home) or {}, home, url=url, path=path)
+    dsn = settings["url"]
+    if settings["backend"] not in {"mysql", "seekdb_server"} or not isinstance(dsn, str) or not dsn:
+        raise StoreConfigurationError(
+            "Practice facts require the workspace SQL DSN or ROSCLAW_SEEKDB_URL"
+        )
+    try:
+        SeekDBAddress.parse(dsn)
+    except ValueError as exc:
+        raise StoreConfigurationError(
+            "Invalid SeekDB SQL DSN. Use seekdb://user@host:2881/database"
+        ) from exc
+    if os.environ.get("ROSCLAW_SEEKDB_MODE", "").strip().lower() not in ("", "server"):
+        raise StoreConfigurationError("Practice SQL requires server mode")
+    return dsn
+
+
+def practice_store(*, url: str | None = None, path: str | None = None) -> StructuredStore:
+    from rosclaw.storage.factory import StoreFactory
+
+    return StoreFactory.create_structured_store(
+        backend="mysql", url=practice_sql_url(url=url, path=path)
+    )
 
 
 def get_default_data_root() -> Path:

@@ -32,7 +32,9 @@ class IngestionReport:
     practice_id: str
     episode_id: str | None
     success: bool = False
-    committed: bool = False
+    # None means the transaction completed its writes but the final
+    # acknowledgement was lost. Reconcile against the same immutable recording.
+    committed: bool | None = False
     replayed: bool = False
     table_counts: dict[str, int] = field(default_factory=dict)
     errors: list[str] = field(default_factory=list)
@@ -77,9 +79,9 @@ class PracticeFactIngestor:
         self._data_root = Path(data_root)
         self._layout = layout or PracticeLayout(self._data_root)
         if seekdb_client is None:
-            from rosclaw.storage.factory import workspace_store
+            from .config import practice_store
 
-            seekdb_client = workspace_store()
+            seekdb_client = practice_store()
         self._client = seekdb_client
         self._owns_connection = not self._client.is_connected()
         if self._owns_connection:
@@ -125,6 +127,9 @@ class PracticeFactIngestor:
                     if inserted:
                         continue
                     _verify_fact(self._client, table, key, record)
+                # After this point the context manager may already have sent
+                # COMMIT when the connection fails. Never report a rollback.
+                report.committed = None
         except Exception as exc:
             error = str(exc) if isinstance(exc, FactConflictError) else type(exc).__name__
             report.errors.append(error)

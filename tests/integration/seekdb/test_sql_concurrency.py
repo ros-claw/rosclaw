@@ -1371,3 +1371,31 @@ def test_skill_metadata_claims_do_not_lose_overlap_or_merge_versions(store, tmp_
         ("Pick", "1.0.0"),
     }
     assert all((r["success_count"], r["failure_count"]) == (4, 4) for r in rows)
+
+
+def test_practice_commit_reply_loss_against_sql(store, tmp_path, monkeypatch):
+    from contextlib import contextmanager
+
+    from rosclaw.practice.seekdb_ingestor import PracticeFactIngestor
+    from tests.test_practice_v2_evidence_bridge import _record_practice_v2_fixture
+
+    _record_practice_v2_fixture(tmp_path)
+    pid = "practice_rh56_minimal_loop"
+    transaction = store.row_transaction
+
+    @contextmanager
+    def lost_reply():
+        with transaction():
+            yield
+        raise ConnectionError("simulated loss after SQL COMMIT")
+
+    with PracticeFactIngestor(tmp_path, seekdb_client=store) as ingestor:
+        with monkeypatch.context() as patch:
+            patch.setattr(store, "row_transaction", lost_reply)
+            report = ingestor.ingest_practice(pid)
+        assert report.committed is None and not report.success
+        rows = store.query("episodes")
+        assert len(rows) == 1
+        retry = ingestor.ingest_practice(pid)
+        assert retry.success and retry.committed and retry.replayed
+        assert rows == store.query("episodes")

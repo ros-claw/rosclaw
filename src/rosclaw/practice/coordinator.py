@@ -768,9 +768,9 @@ class PracticeCoordinator(LifecycleMixin):
         url = self.config.seekdb.url
         if not url:
             return None
-        from rosclaw.storage.factory import StoreFactory
+        from .config import practice_store
 
-        return StoreFactory.create_structured_store(url=url)
+        return practice_store(url=url)
 
     def _finished_payload(self, outcome: str, reward: Any, duration_ms: Any) -> dict[str, Any]:
         """PR-DF-16B (phase-II §5.4-5.5): the finished event carries everything

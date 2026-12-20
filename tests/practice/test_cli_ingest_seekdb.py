@@ -185,3 +185,64 @@ def test_cli_practice_ingest_seekdb_url_backend(capsys, monkeypatch):
     assert captured_url["url"] == "mysql://root@127.0.0.1:2881/rosclaw_test"
     assert client.count("failures") == 1
     assert '"success": true' in capsys.readouterr().out
+
+
+def test_bad_fact_dsn_never_opens_an_index_or_leaks_credentials(tmp_path, monkeypatch, capsys):
+    from rosclaw.storage.seekdb_native import SeekDBServerRetrievalStore
+
+    opened = []
+
+    def connect(self):
+        opened.append(True)
+        raise RuntimeError("sensitive connection detail")
+
+    monkeypatch.setattr(SeekDBServerRetrievalStore, "connect", connect)
+    monkeypatch.setenv("ROSCLAW_HOME", str(tmp_path))
+    monkeypatch.setenv(
+        "ROSCLAW_SEEKDB_URL", "seekdb+native://user:fixture-password@localhost:2881/db"
+    )
+    monkeypatch.setattr("sys.argv", ["rosclaw", "practice", "ingest-seekdb", "no-recording"])
+    assert main() != 0
+    assert not opened
+    error = capsys.readouterr().err
+    assert "SQL" in error
+    assert "sensitive connection detail" not in error and "fixture-password" not in error
+
+
+def test_driver_failures_do_not_leak_server_text(tmp_path, monkeypatch, capsys):
+    from rosclaw.memory.seekdb_client import SeekDBSQLStore
+
+    def connect(self):
+        raise ConnectionError("private SQL text")
+
+    monkeypatch.setattr(SeekDBSQLStore, "connect", connect)
+    monkeypatch.setenv("ROSCLAW_HOME", str(tmp_path))
+    monkeypatch.setenv("ROSCLAW_SEEKDB_URL", "seekdb://user@localhost/db")
+    for command in (["ingest-seekdb", "no-recording"], ["query", "episodes"]):
+        monkeypatch.setattr("sys.argv", ["rosclaw", "practice", *command])
+        assert main() != 0
+        error = capsys.readouterr().err
+        assert "private SQL text" not in error
+        assert "ConnectionError" in error
+
+
+def test_query_error_closes_recording_reader_and_returns_failure(monkeypatch, capsys):
+    from unittest.mock import Mock
+
+    from rosclaw.memory.seekdb_client import InMemoryStructuredStore
+
+    domain_store = InMemoryStructuredStore()
+    disconnect = Mock(wraps=domain_store.disconnect)
+
+    def failed(*args, **kwargs):
+        assert domain_store.is_connected()
+        raise ValueError("private SQL text")
+
+    monkeypatch.setattr("rosclaw.cli._practice_seekdb_client", lambda _: domain_store)
+    monkeypatch.setattr(domain_store, "disconnect", disconnect)
+    monkeypatch.setattr(domain_store, "query", failed)
+    monkeypatch.setattr("sys.argv", ["rosclaw", "practice", "query", "episodes"])
+    assert main() == 1
+    disconnect.assert_called_once_with()
+    error = capsys.readouterr().err
+    assert "private SQL text" not in error and "ValueError" in error

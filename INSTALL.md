@@ -217,6 +217,12 @@ If commit or catalog reconciliation is unconfirmed, the command exits
 nonzero. Check the destination and retry `rosclaw practice ingest-seekdb ID`
 with the same data root and database. This reconciles recorded facts without
 starting a new session or repeating an action.
+In JSON, `committed: null` indicates an unconfirmed transaction. After a
+lost commit acknowledgement the retry checks existing rows before accepting
+them. A conflicting row fails reconciliation. Practice fact commands use
+the SQL database. Configure retrieval indexes separately. The old
+`seekdb+native://` and `--seekdb-path` options cannot provide atomic writes
+for these commands.
 
 The CLI has no attached DDS collector. For sensor recording in a Python
 process, provide `PracticeConfig(..., sources=SourceConfig(dds=True, agent=False),
