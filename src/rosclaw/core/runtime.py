@@ -1357,16 +1357,19 @@ class Runtime(LifecycleMixin):
             return
         try:
             payload = event.payload if isinstance(event.payload, dict) else {}
+            from rosclaw.core.outcome import valid_judgment
+
             episode_id = payload.get("episode_id", "unknown")
             status = payload.get("status", "UNKNOWN")
-            reward = payload.get("reward", 0.0)
+            reward = payload.get("reward")
             reason = payload.get("reason", "")
             context = payload.get("context", {})
+            if reward is None or not valid_judgment(episode_id, status, reward, context):
+                return
 
-            # Extract skill_name from outcome inside context (BasicCritic passes full event payload as context)
-            outcome = context.get("outcome", {}) if isinstance(context, dict) else {}
-            skill_name = outcome.get("skill_name", "unknown")
-            instruction = context.get("instruction", "") if isinstance(context, dict) else ""
+            outcome = context.get("outcome", {})
+            skill_name = context.get("skill_name") or outcome.get("skill_name", "unknown")
+            instruction = context.get("instruction", "")
 
             # Build tags for semantic search
             tags = [skill_name, self.config.robot_id, status.lower()]
@@ -3383,6 +3386,7 @@ class Runtime(LifecycleMixin):
                     "request_id": request_id,
                     "reward": critic_reward,
                     "status": critic_status,
+                    "success": critic_status == "SUCCESS",
                     "skill_name": skill_name,
                 },
                 source="critic",

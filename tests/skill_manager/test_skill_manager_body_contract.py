@@ -48,7 +48,14 @@ def test_skill_executor_uses_effective_body_hash(linked_workspace: Path):
     _ = resolver.resolve("rosclaw://body/current/effective")
 
     registry = SkillRegistry(event_bus=EventBus())
-    registry.register(SkillEntry(name="walk", description="walk forward", skill_type="programmed"))
+    registry.register(
+        SkillEntry(
+            name="walk",
+            description="walk forward",
+            skill_type="programmed",
+            handler=lambda _: {"status": "success"},
+        )
+    )
 
     executor = SkillExecutor(
         event_bus=EventBus(),
@@ -87,7 +94,14 @@ def test_skill_executor_allows_compatible_skill(linked_workspace: Path):
     body = resolver.resolve("rosclaw://body/current/effective")
 
     registry = SkillRegistry(event_bus=EventBus())
-    registry.register(SkillEntry(name="walk", description="walk forward", skill_type="programmed"))
+    registry.register(
+        SkillEntry(
+            name="walk",
+            description="walk forward",
+            skill_type="programmed",
+            handler=lambda _: {"status": "success"},
+        )
+    )
 
     executor = SkillExecutor(
         event_bus=EventBus(),
@@ -96,9 +110,39 @@ def test_skill_executor_allows_compatible_skill(linked_workspace: Path):
     )
 
     result = executor.execute("walk")
-    assert result["status"] in ("executed", "dispatched")
+    assert result["status"] == "success"
     assert result.get("body_check", {}).get("status") == "ok"
 
     # Skill compatibility result checked against the same effective body hash.
     body_check = result.get("body_check", {}).get("result", {})
     assert body_check.get("checked_against", {}).get("body_hash") == body.effective_body_hash
+
+
+@pytest.mark.parametrize("fault", ["wrong_id", "wrong_version", "alias", "escaping", "duplicate"])
+def test_other_manifest_never_authorizes_this_version(linked_workspace: Path, fault):
+    root = linked_workspace / "skills"
+    _write_manifest(linked_workspace, "walk", "walk")
+    name = "walk"
+    path = root / "walk.skill.yaml"
+    if fault == "wrong_id":
+        path.write_text(path.read_text().replace("skill_id: walk", "skill_id: another"))
+    if fault == "wrong_version":
+        path.write_text(path.read_text().replace("1.0.0", "1.1.0"))
+    if fault == "alias":
+        target = path.rename(root / "other.yaml")
+        path.symlink_to(target)
+    if fault == "escaping":
+        name = "../walk"
+        path.rename(root.parent / path.name).write_text(
+            "skill_id: ../walk\nskill_version: 1.0.0\nrequires: {capabilities: {all_of: [walk]}}\n"
+        )
+    if fault == "duplicate":
+        path.write_text("skill_id: other\n" + path.read_text())
+    registry = SkillRegistry(event_bus=EventBus())
+    reached = []
+    registry.register(
+        SkillEntry(name, "test", "programmed", handler=lambda _: reached.append(True))
+    )
+    executor = SkillExecutor(event_bus=EventBus(), registry=registry, body_resolver=BodyResolver())
+    assert executor.execute(name)["status"] == "blocked"
+    assert not reached

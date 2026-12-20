@@ -1582,6 +1582,7 @@ class SeekDBSQLStore(StructuredStore):
             "sim2real_deltas",
             "skill_candidates",
             "promotion_results",
+            "skill_metadata",
         } or not record.get("id"):
             raise ValueError("row claim requires a stable row ID")
         if getattr(self._row_tx, "connection", None) is None:
@@ -2042,6 +2043,8 @@ class SeekDBSQLStore(StructuredStore):
             ):
                 exact = True
             if table == "memory_items" and key in {"task_id", "skill_id", "outcome", "status"}:
+                exact = True
+            if table == "skill_metadata" and key in {"skill_id", "name"}:
                 exact = True
             if table == "lineage_edges" and key in {
                 "from_type", "from_id", "relation", "to_type", "to_id"

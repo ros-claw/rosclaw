@@ -474,14 +474,18 @@ class BodyResolver:
             manifest = SkillManifest.from_yaml(skill_manifest_path)
         else:
             manifest = self._load_skill_manifest(skill_id, skill_version)
-        if manifest is None:
+        if (
+            manifest is None
+            or manifest.skill_id != skill_id
+            or (skill_version is not None and manifest.skill_version != skill_version)
+        ):
             from rosclaw.body.schema import SkillCompatibilityResult
 
             return SkillCompatibilityResult(
                 skill_id=skill_id,
                 skill_version=skill_version or "1.0.0",
                 status="unknown",
-                reason="Skill manifest not found",
+                reason="Skill manifest not found or mismatched identity",
             )
         return SkillCompatibilityChecker().check_one(manifest, body)
 
@@ -489,13 +493,15 @@ class BodyResolver:
         self, skill_id: str, skill_version: str | None = None
     ) -> SkillManifest | None:
         """Locate skill manifest in workspace skills/ or builtin paths."""
+        if not all(part not in ("", ".", "..") for part in skill_id.split("/")) or "\\" in skill_id:
+            return None
         candidates = [
             self.workspace / "skills" / f"{skill_id}.skill.yaml",
             self.workspace / "skills" / skill_id / "skill.yaml",
             self.workspace / "skills" / f"{skill_id}.yaml",
         ]
         for path in candidates:
-            if path.exists():
+            if path.exists() or path.is_symlink():
                 return SkillManifest.from_yaml(path)
         # Builtin skill manifests shipped with rosclaw.
         builtin_dir = Path(__file__).parent.parent / "skill" / "builtins" / skill_id

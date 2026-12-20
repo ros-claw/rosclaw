@@ -1272,3 +1272,56 @@ def test_domain_13_requires_all_historical_tables_and_version_checksums(store, t
 
     with pytest.raises(MigrationIntegrityError):
         StoreMigrator(store).dump(tmp_path / "damaged", legacy_sql=True)
+
+
+def test_skill_metadata_claims_do_not_lose_overlap_or_merge_versions(store, tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from rosclaw.body.resolver import BodyResolver
+    from rosclaw.core.event_bus import EventBus
+    from rosclaw.runtime.plugin import RuntimeSkillPlugin
+    from rosclaw.skill_manager.executor import SkillExecutor
+    from rosclaw.skill_manager.registry import SkillEntry, SkillRegistry
+
+    barrier = threading.Barrier(4)
+
+    def run(i):
+        bus = EventBus()
+        registry = SkillRegistry(event_bus=bus)
+        executor = SkillExecutor(
+            bus,
+            registry,
+            seekdb_client=store,
+            body_resolver=BodyResolver(workspace=tmp_path),
+            runtime_plugin=RuntimeSkillPlugin(),
+        )
+        ids = [
+            registry.register(
+                SkillEntry(
+                    name,
+                    "test",
+                    "programmed",
+                    version=version,
+                    handler=lambda _: {"ok": i % 2 == 0},
+                )
+            )
+            for name, version in (("pick", "1.0.0"), ("pick", "1.1.0"), ("Pick", "1.0.0"))
+        ]
+        for _ in range(2):
+            for skill_id in ids:
+                barrier.wait(timeout=8)
+                result = executor.execute(skill_id)
+                assert result["status"] == ("success" if i % 2 == 0 else "error")
+                assert result["metadata_persisted"] is True
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        list(pool.map(run, range(4)))
+    rows = store.query("skill_metadata")
+    assert len(rows) == 3
+    assert len(store.query("skill_metadata", {"skill_id": "pick"})) == 2
+    assert {(r["name"], r["metadata"]["skill_version"]) for r in rows} == {
+        ("pick", "1.0.0"),
+        ("pick", "1.1.0"),
+        ("Pick", "1.0.0"),
+    }
+    assert all((r["success_count"], r["failure_count"]) == (4, 4) for r in rows)

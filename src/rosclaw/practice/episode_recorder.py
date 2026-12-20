@@ -22,6 +22,7 @@ from typing import Any, cast
 
 from rosclaw.core.event_bus import Event, EventBus, EventPriority
 from rosclaw.core.lifecycle import LifecycleMixin
+from rosclaw.core.outcome import finite_reward, success_consistent, valid_judgment
 from rosclaw.core.types import PraxisEvent, RobotState
 
 logger = logging.getLogger("rosclaw.practice.episode_recorder")
@@ -82,6 +83,7 @@ class _EpisodeBuffer:
     runtime_error: str | None = None
     critic_reward: float | None = None
     critic_status: str | None = None
+    skill_failed: bool = False
     praxis_status: str | None = None
     praxis_reward: float | None = None
     praxis_pending: bool = False
@@ -294,6 +296,8 @@ class EpisodeRecorder(LifecycleMixin):
         buf.final_state = payload.get("final_state", payload.get("state"))
         buf.praxis_pending = bool(payload.get("praxis_pending", False))
         result = payload.get("result", {})
+        if not success_consistent(result):
+            buf.skill_failed = True
         duration = payload.get("duration_sec")
         if duration is None and buf.created_at:
             duration = time.time() - buf.created_at
@@ -309,6 +313,8 @@ class EpisodeRecorder(LifecycleMixin):
         buf.last_event_at = time.time()
         # Finalization waits for a critic or explicit praxis terminal event so
         # that skill output is not mistaken for an evaluated physical outcome.
+        if buf.critic_status and buf.is_complete() and not buf.praxis_pending:
+            self._finalize_episode(episode_id, reason="critic_terminal")
 
     def _on_praxis_completed(self, event: Event) -> None:
         """External praxis.completed handler (fallback for non-skill paths)."""
@@ -317,8 +323,12 @@ class EpisodeRecorder(LifecycleMixin):
         buf = self._get_or_create_buffer(episode_id)
         buf.received_events.add("praxis.completed")
         outcome = payload.get("outcome", {})
-        buf.praxis_status = "success"
-        buf.praxis_reward = outcome.get("reward", 1.0)
+        if isinstance(outcome, dict) and outcome.get("status") == "FIXTURE_COMPLETED":
+            buf.praxis_status, buf.praxis_reward = "FIXTURE_COMPLETED", 0.0
+        elif success_consistent(outcome) and finite_reward(outcome.get("reward", 1.0)):
+            buf.praxis_status, buf.praxis_reward = "success", outcome.get("reward", 1.0)
+        else:
+            buf.praxis_status, buf.praxis_reward = "failure", -1.0
         buf.last_event_at = time.time()
         self._finalize_episode(episode_id)
 
@@ -330,7 +340,8 @@ class EpisodeRecorder(LifecycleMixin):
         buf.received_events.add("praxis.failed")
         outcome = payload.get("outcome", {})
         buf.praxis_status = "failure"
-        buf.praxis_reward = outcome.get("reward", -1.0)
+        reward = outcome.get("reward") if isinstance(outcome, dict) else None
+        buf.praxis_reward = reward if finite_reward(reward) and reward <= 0 else -1.0
         buf.runtime_error = payload.get("error_log", buf.runtime_error)
         buf.last_event_at = time.time()
         self._finalize_episode(episode_id)
@@ -461,11 +472,25 @@ class EpisodeRecorder(LifecycleMixin):
     def _on_critic_success(self, event: Event) -> None:
         """Capture a critic terminal result and finalize standalone skills."""
         payload = event.payload if isinstance(event.payload, dict) else {}
+        success = payload.get("success")
+        if type(success) is not bool:
+            return
+        status = payload.get("status", "SUCCESS" if success else "FAILED")
+        reward = payload.get("reward", 1.0 if success else 0.0)
+        identity = (
+            payload.get("episode_id") or payload.get("correlation_id") or payload.get("practice_id")
+        )
+        if (
+            not valid_judgment(identity, status, reward, payload)
+            or success != (status == "SUCCESS")
+            or (not success and reward > 0)
+        ):
+            return
         episode_id = self._extract_episode_id(payload)
         buf = self._get_or_create_buffer(episode_id)
         buf.received_events.add("rosclaw.critic.success.detected")
-        buf.critic_reward = payload.get("reward", 1.0 if payload.get("success") else 0.0)
-        buf.critic_status = "SUCCESS" if payload.get("success", True) else "FAILED"
+        buf.critic_reward = reward
+        buf.critic_status = status
         buf.last_event_at = time.time()
         if buf.is_complete() and not buf.praxis_pending:
             self._finalize_episode(episode_id, reason="critic_terminal")
@@ -510,9 +535,17 @@ class EpisodeRecorder(LifecycleMixin):
         elif buf.sandbox_blocked:
             status = "BLOCKED"
             reward = -1.0
-        elif buf.critic_status:
+        elif buf.praxis_status == "FIXTURE_COMPLETED":
+            status, reward = "FIXTURE_COMPLETED", 0.0
+        elif buf.critic_status and buf.critic_status != "SUCCESS":
             status = buf.critic_status.lower()
             reward = buf.critic_reward or 0.0
+        elif buf.praxis_status == "failure":
+            status, reward = "failure", buf.praxis_reward or 0.0
+        elif buf.skill_failed:
+            status, reward = "failed", -1.0
+        elif buf.critic_status == "SUCCESS":
+            status, reward = "success", buf.critic_reward or 0.0
         elif buf.praxis_status:
             status = buf.praxis_status
             reward = buf.praxis_reward or 0.0

@@ -186,16 +186,18 @@ class TestSkillMetadataWriting:
         executor.stop()
         registry.stop()
 
-    def test_dispatched_skill_writes_metadata(self, env):
-        """Skills without handlers (dispatched) should still write metadata."""
+    def test_missing_handler_writes_failed_metadata(self, env):
+        """Missing handlers must never imply dispatch."""
         bus, registry, seekdb, executor = env
         registry.register(_make_skill("remote_task"))  # no handler
 
         result = executor.execute("remote_task")
-        assert result["status"] == "dispatched"
+        assert result["status"] == "blocked"
+        assert result["reason"] == "SKILL_HANDLER_UNAVAILABLE"
 
         rows = seekdb.query("skill_metadata", filters={"skill_id": "remote_task"})
         assert len(rows) == 1
+        assert (rows[0]["success_count"], rows[0]["failure_count"]) == (0, 1)
 
     def test_result_includes_duration(self, env):
         """Execution result should include duration_sec."""

@@ -156,7 +156,7 @@ class TestBasicCriticPraxisEvents:
         critic = BasicCritic("bot", event_bus=bus)
         critic.initialize()
         critic._on_praxis_completed(Event(topic="praxis.completed", payload=None))
-        assert critic._judgments[0]["episode_id"] == "unknown"
+        assert not critic._judgments
         critic.stop()
 
 
@@ -217,7 +217,7 @@ class TestBasicCriticFirewallAndSafety:
         critic = BasicCritic("bot", event_bus=bus)
         critic.initialize()
         critic._on_safety_violation(Event(topic="safety.violation", payload="raw"))
-        assert critic._judgments[0]["episode_id"] == "unknown"
+        assert not critic._judgments
         critic.stop()
 
 

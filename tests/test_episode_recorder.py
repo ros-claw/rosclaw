@@ -562,3 +562,40 @@ class TestEpisodeRecorderBodySense:
             meta = json.load(f)
         assert "body_sense_end" not in meta
         r.stop()
+
+
+@pytest.mark.parametrize("invalid", [None, 1, "false", [], {}])
+def test_incomplete_critic_event_cannot_invent_success(recorder, temp_artifact_dir, invalid):
+    for topic in ("skill.execution.start", "skill.execution.complete"):
+        recorder._event_bus.publish(Event(topic=topic, payload={"episode_id": "ep_partial"}))
+    payload = {"episode_id": "ep_partial", "reward": 1.0}
+    if invalid is not None:
+        payload["success"] = invalid
+    recorder._event_bus.publish(Event(topic="rosclaw.critic.success.detected", payload=payload))
+    assert recorder.active_episode_count == 1
+    assert not os.path.exists(
+        os.path.join(temp_artifact_dir, "episodes", "ep_partial", "metadata.json")
+    )
+
+
+@pytest.mark.parametrize("failure", ["praxis.failed", "blocked", "error", "degraded"])
+def test_critic_success_never_overrides_negative_execution_facts(
+    recorder, temp_artifact_dir, failure
+):
+    base = {"episode_id": "ep_conflict"}
+    for topic, extra in [
+        ("skill.execution.start", {}),
+        (
+            "skill.execution.complete",
+            {
+                "result": {"status": "ok" if failure == "praxis.failed" else failure},
+                "praxis_pending": True,
+            },
+        ),
+        ("rosclaw.critic.success.detected", {"success": True, "reward": 1.0}),
+        ("praxis.failed" if failure == "praxis.failed" else "praxis.completed", {}),
+    ]:
+        recorder._event_bus.publish(Event(topic=topic, payload={**base, **extra}))
+    with open(os.path.join(temp_artifact_dir, "episodes", "ep_conflict", "metadata.json")) as f:
+        meta = json.load(f)
+    assert meta["status"] not in ("success", "SUCCESS") and meta["reward"] <= 0.0

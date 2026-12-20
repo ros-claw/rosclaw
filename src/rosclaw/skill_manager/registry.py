@@ -1,15 +1,27 @@
 """Skill Registry - Skill registration, versioning, championing, and rollback."""
 
 import logging
+import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
+from semver import Version
+
 from rosclaw.core.event_bus import Event, EventBus, EventPriority
 from rosclaw.core.lifecycle import LifecycleMixin
+from rosclaw.core.outcome import finite_reward, success_consistent
 
 logger = logging.getLogger("rosclaw.skill_manager.registry")
+
+
+def _version_key(entry: "SkillEntry") -> tuple[bool, Version, str]:
+    # Keep legacy catalog labels inspectable, below actual release versions.
+    try:
+        return True, Version.parse(entry.version), entry.version
+    except ValueError:
+        return False, Version(0, 0, 0), entry.version
 
 
 @dataclass
@@ -65,6 +77,7 @@ class SkillRegistry(LifecycleMixin):
     def __init__(self, event_bus: EventBus | None = None):
         super().__init__()
         self.event_bus = event_bus
+        self._stats_lock = threading.Lock()
         # Keyed by full skill_id (name@version)
         self._skills: dict[str, SkillEntry] = {}
         # Quick lookup: name -> list of versions
@@ -162,13 +175,15 @@ class SkillRegistry(LifecycleMixin):
         """Retrieve a skill by name and optional version."""
         if version:
             return self._skills.get(self._make_id(name, version))
-        # Return latest version
-        versions = self._by_name.get(name, [])
-        if not versions:
-            return None
-        # Sort by version string (simple semver sort)
-        versions_sorted = sorted(versions, key=lambda v: v.split("@")[1])
-        return self._skills.get(versions_sorted[-1])
+        active = (
+            self._skills[key]
+            for key in self._by_name.get(name, [])
+            if self._skills[key].champion_level != "deprecated"
+        )
+        return max(active, key=_version_key, default=None)
+
+    def has_multiple_versions(self, name: str) -> bool:
+        return len(self._by_name.get(name, [])) > 1
 
     def list_skills(
         self,
@@ -234,7 +249,9 @@ class SkillRegistry(LifecycleMixin):
         """Get the champion skill for a task at a given level."""
         skill_id = self._champions.get(name, {}).get(level)
         if skill_id:
-            return self._skills.get(skill_id)
+            entry = self._skills.get(skill_id)
+            if entry is not None and entry.champion_level == level:
+                return entry
         # Fallback: search directly
         for entry in self._skills.values():
             if entry.name == name and entry.champion_level == level:
@@ -255,14 +272,17 @@ class SkillRegistry(LifecycleMixin):
         if target is None:
             logger.warning("Rollback failed: %s not found", target_id)
             return False
-        # Deprecate versions newer than target; restore target
-        for sid, entry in self._skills.items():
-            if entry.name == name and sid != target_id and entry.champion_level != "deprecated":
-                # Only deprecate if this version is newer than the target
-                other_ver = sid.split("@")[1]
-                if other_ver >= to_version:
-                    entry.champion_level = "deprecated"
-                    entry.updated_at = time.time()
+        # Release selection and rollback must use the same precedence.
+        target_version = _version_key(target)
+        for sid in self._by_name[name]:
+            entry = self._skills[sid]
+            if (
+                sid != target_id
+                and entry.champion_level != "deprecated"
+                and _version_key(entry) >= target_version
+            ):
+                entry.champion_level = "deprecated"
+                entry.updated_at = time.time()
         target.champion_level = "baseline_champion"
         target.updated_at = time.time()
         logger.info("Rolled back %s to version %s", name, to_version)
@@ -281,46 +301,55 @@ class SkillRegistry(LifecycleMixin):
         """Return version history for a skill name."""
         versions = self._by_name.get(name, [])
         result = []
-        for skill_id in sorted(versions, key=lambda v: v.split("@")[1]):
+        for skill_id in sorted(versions, key=lambda v: _version_key(self._skills[v])):
             entry = self._skills.get(skill_id)
             if entry:
                 result.append(entry.to_dict())
         return result
 
-    def update_stats(self, name: str, success: bool) -> None:
-        """Update execution statistics for the latest version of a skill."""
-        entry = self.get_by_name(name)
+    def update_stats(self, name: str | SkillEntry, success: bool) -> None:
+        """Count the exact version used, even if registration changed mid-call."""
+        entry = name if isinstance(name, SkillEntry) else self.get(name)
         if entry is None:
             return
-        entry.execution_count += 1
-        if success:
+        with self._stats_lock:
+            entry.execution_count += 1
             entry.success_rate = (
-                entry.success_rate * (entry.execution_count - 1) + 1.0
+                entry.success_rate * (entry.execution_count - 1) + int(success)
             ) / entry.execution_count
-        else:
-            entry.success_rate = (
-                entry.success_rate * (entry.execution_count - 1)
-            ) / entry.execution_count
-        entry.updated_at = time.time()
+            entry.updated_at = time.time()
 
     def _on_praxis_completed(self, event: Event) -> None:
         payload = event.payload if isinstance(event.payload, dict) else {}
         skill_name = payload.get("skill_name")
-        if skill_name:
+        outcome = payload.get("outcome", {})
+        if (
+            isinstance(skill_name, str)
+            and success_consistent(outcome)
+            and finite_reward(outcome.get("reward", 1.0))
+        ):
             self.update_stats(skill_name, success=True)
 
     def _on_praxis_failed(self, event: Event) -> None:
         payload = event.payload if isinstance(event.payload, dict) else {}
         skill_name = payload.get("skill_name")
-        if skill_name:
+        if isinstance(skill_name, str):
             self.update_stats(skill_name, success=False)
 
     def _on_skill_complete(self, event: Event) -> None:
+        if event.source == "skill_executor":
+            # The source already updated its own version-specific entry.
+            return
         payload = event.payload if isinstance(event.payload, dict) else {}
+        if payload.get("praxis_pending"):
+            return
         skill_name = payload.get("skill_name")
         result = payload.get("result", {})
-        if skill_name:
-            self.update_stats(skill_name, success=(result.get("status") == "success"))
+        if isinstance(skill_name, str) and isinstance(result, dict):
+            self.update_stats(
+                skill_name,
+                success=result.get("status") == "success" and success_consistent(result),
+            )
 
     def get_stats(self) -> dict[str, Any]:
         total = len(self._skills)

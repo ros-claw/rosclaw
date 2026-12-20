@@ -935,6 +935,22 @@ archives without this evidence selection and lock binding. Rebuild those
 from a trusted workspace. Verify publisher identity and the archive digest
 separately. A package check grants no permission to control a device.
 
+Local skill handlers must return an explicit `status` of `success`, `blocked`,
+`degraded` or `error`. Existing handlers returning a literal boolean `ok` or
+`done` remain supported. Missing handlers return `SKILL_HANDLER_UNAVAILABLE`.
+An unrecognized or inconsistent completion fails. Only success exits zero.
+Handler success describes the local operation. For physical work always
+check the original daemon receipt and its observation evidence.
+
+A pinned `name@version` uses only that version's handler and Body manifest.
+Unversioned plugins can serve a bare name with just one registered version.
+Rollback keeps deprecated entries inspectable and blocks execution.
+Each attempt has its own episode ID. If `metadata_persisted` or
+`completion_published` is false, check history services and the original
+result before taking further action. Never retry motion to repair history.
+Versioned skill counters use distinct rows in SeekDB. Legacy unversioned
+totals remain historical and are excluded from new per-version counts.
+
 For explicit catalog installs, `rosclaw skill install NAMESPACE/NAME` checks
 the catalog digest, identity and version before updating the local index.
 The `official` label reports catalog provenance. It does not verify a

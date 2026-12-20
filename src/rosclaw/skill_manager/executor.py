@@ -2,32 +2,46 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import logging
+import threading
 import time
+import uuid
 from typing import Any
 
 from rosclaw.body.resolver import BodyResolver
 from rosclaw.core.event_bus import Event, EventBus, EventPriority
 from rosclaw.core.lifecycle import LifecycleMixin
+from rosclaw.core.outcome import success_consistent
 from rosclaw.runtime.plugin import RuntimeSkillPlugin, get_runtime_plugin
 from rosclaw.skill_manager.registry import SkillEntry, SkillRegistry
 
 logger = logging.getLogger("rosclaw.skill_manager.executor")
 
 
+def _outcome(reply: object) -> dict[str, Any]:
+    """Require an explicit handler outcome. Retain the legacy boolean contracts."""
+    if isinstance(reply, dict):
+        status = reply.get("status")
+        flags = [reply[k] for k in ("ok", "done") if k in reply]
+        if "status" not in reply and flags:
+            status = "success" if all(flag is True for flag in flags) else "error"
+        if status == "success" and not success_consistent(reply):
+            status = "error"
+        if status in ("success", "error", "blocked", "degraded"):
+            result = {"status": status, "handler_result": reply}
+            for key in ("reason", "message", "error"):
+                if isinstance(reply.get(key), str):
+                    result[key] = reply[key]
+            return result
+    return {"status": "error", "error": "INVALID_SKILL_HANDLER_RESULT"}
+
+
 class SkillExecutor(LifecycleMixin):
-    """
-    Executes skills by publishing events to the EventBus.
+    """Run one registered local handler and report its outcome to observers.
 
-    All skill execution goes through the bus for:
-    - Firewall validation
-    - Practice recording
-    - Memory storage
-    - Swarm coordination
-
-    When a SeekDB client is provided, skill execution metadata
-    (success/failure counts, avg duration) is persisted to the
-    ``skill_metadata`` table after each execution.
+    Physical commands still require daemon admission and a separate receipt.
     """
 
     def __init__(
@@ -60,7 +74,8 @@ class SkillExecutor(LifecycleMixin):
 
             tracer = get_tracer(event_bus)
         self._tracer = tracer
-        self._current_skill: str | None = None
+        self._active: dict[str, str] = {}
+        self._active_lock = threading.Lock()
         # A supplied registry is scoped to this executor. Never import global
         # entry points or dispatch another session's handlers into it.
         self._runtime_plugin = (
@@ -91,7 +106,7 @@ class SkillExecutor(LifecycleMixin):
             status = str(result.get("status", "")).lower()
             if status in {"blocked", "precondition_failed"}:
                 span.set_status("BLOCKED", result.get("message") or result.get("reason"))
-            elif status == "error":
+            elif status in {"error", "degraded"}:
                 span.set_status("ERROR", result.get("error") or result.get("message"))
             result.setdefault("trace_id", span.trace_id)
             return result
@@ -112,6 +127,8 @@ class SkillExecutor(LifecycleMixin):
         skill = self.registry.get(skill_name)
         if skill is None:
             return {"status": "error", "message": f"Skill not found: {skill_name}"}
+        if skill.champion_level == "deprecated":
+            return {"status": "blocked", "reason": "SKILL_DEPRECATED", "skill": skill_name}
 
         # Body compatibility check (new P0)
         body_check = self._check_body_compatibility(skill)
@@ -170,73 +187,70 @@ class SkillExecutor(LifecycleMixin):
                 ),
             }
 
-        self._current_skill = skill_name
+        episode = f"ep_skill_{uuid.uuid4().hex}"
+        result = {"episode_id": episode, "skill": skill_name, "body_check": body_check}
+        if "body_sense_check" in sense_check:
+            result["body_sense_check"] = sense_check["body_sense_check"]
+        with self._active_lock:
+            self._active[episode] = skill_name
+        try:
+            return self._run(skill, params, result)
+        finally:
+            with self._active_lock:
+                del self._active[episode]
 
-        # Publish skill execution event
-        self.event_bus.publish(
-            Event(
-                topic="skill.execution.start",
-                payload={
-                    "skill_name": skill_name,
-                    "parameters": params,
-                    "skill_type": skill.skill_type,
-                },
-                source="skill_executor",
-                priority=EventPriority.HIGH,
+    def _run(
+        self,
+        skill: SkillEntry,
+        params: dict[str, Any],
+        result: dict[str, Any],
+    ) -> dict[str, Any]:
+        context = {"skill_name": result["skill"], "episode_id": result["episode_id"]}
+        handler = self._resolve_handler(skill, result["skill"])
+        try:
+            self.event_bus.publish(
+                Event(
+                    topic="skill.execution.start",
+                    payload={**context, "parameters": params, "skill_type": skill.skill_type},
+                    source="skill_executor",
+                    priority=EventPriority.HIGH,
+                )
             )
-        )
+        except Exception as exc:
+            return {**result, "status": "error", "error": str(exc)}
 
-        # Execute handler if available
-        result: dict[str, Any] = {
-            "status": "executed",
-            "skill": skill_name,
-            "body_check": body_check,
-        }
-        bsc = sense_check.get("body_sense_check")
-        if bsc is not None:
-            result["body_sense_check"] = bsc
-        t0 = time.time()
-        handler = self._resolve_handler(skill)
-        if handler is not None:
-            try:
-                handler_result = handler(params)
-                result["handler_result"] = handler_result
-                handler_status = (
-                    handler_result.get("status") if isinstance(handler_result, dict) else None
-                )
-                result["status"] = (
-                    handler_status
-                    if handler_status in ("success", "error", "blocked", "degraded")
-                    else "success"
-                )
-                self.registry.update_stats(skill_name, success=(result["status"] == "success"))
-            except Exception as e:
-                result["status"] = "error"
-                result["error"] = str(e)
-                self.registry.update_stats(skill_name, success=False)
+        start = time.monotonic()
+        if handler is None:
+            result.update(status="blocked", reason="SKILL_HANDLER_UNAVAILABLE")
         else:
-            # No handler - event-driven execution
-            result["status"] = "dispatched"
-        duration_sec = time.time() - t0
-        result["duration_sec"] = duration_sec
+            try:
+                reply = handler(params)
+                result.update(_outcome(reply))
+            except Exception as exc:
+                result.update(status="error", error=str(exc))
+        duration = time.monotonic() - start
+        result["duration_sec"] = duration
+        self.registry.update_stats(skill, success=result["status"] == "success")
+        if self._seekdb is not None:
+            try:
+                self._write_skill_metadata(skill, result, duration)
+                result["metadata_persisted"] = True
+            except Exception:
+                logger.warning("Skill metadata unavailable for %s", skill.name, exc_info=True)
+                result["metadata_persisted"] = False
 
-        # Persist skill metadata to SeekDB
-        self._write_skill_metadata(skill, result, duration_sec)
-
-        # Publish completion event
-        self.event_bus.publish(
-            Event(
-                topic="skill.execution.complete",
-                payload={
-                    "skill_name": skill_name,
-                    "result": result,
-                },
-                source="skill_executor",
-                priority=EventPriority.NORMAL,
+        try:
+            self.event_bus.publish(
+                Event(
+                    topic="skill.execution.complete",
+                    payload={**context, "result": dict(result), "duration_sec": duration},
+                    source="skill_executor",
+                    priority=EventPriority.NORMAL,
+                )
             )
-        )
-
-        self._current_skill = None
+        except Exception:
+            logger.warning("Skill completion event unavailable for %s", skill.name, exc_info=True)
+            result["completion_published"] = False
         return result
 
     def _write_skill_metadata(
@@ -245,46 +259,40 @@ class SkillExecutor(LifecycleMixin):
         result: dict[str, Any],
         duration_sec: float,
     ) -> None:
-        """Write/update skill_metadata in SeekDB after execution."""
-        if self._seekdb is None:
-            return
-
-        success = result.get("status") == "success"
-        failure = result.get("status") == "error"
-
-        # Read existing metadata to accumulate counts
-        existing = self._seekdb.query(
-            "skill_metadata",
-            filters={"skill_id": skill.name},
-            limit=1,
-        )
-        if existing:
-            row = existing[0]
-            success_count = row.get("success_count", 0) + (1 if success else 0)
-            failure_count = row.get("failure_count", 0) + (1 if failure else 0)
-            old_avg = row.get("avg_duration_sec", 0.0) or 0.0
-            total_exec = success_count + failure_count
-            avg_duration = (old_avg * (total_exec - 1) + duration_sec) / total_exec
-        else:
-            success_count = 1 if success else 0
-            failure_count = 1 if failure else 0
-            avg_duration = duration_sec
-
-        record = {
-            "id": skill.name,
+        """Serialize first use and subsequent updates across worker connections."""
+        # A digest keeps case-sensitive identities distinct on case-insensitive servers.
+        identity = json.dumps([skill.name, skill.version], separators=(",", ":")).encode()
+        key = hashlib.sha256(identity).hexdigest()
+        success = result["status"] == "success"
+        record: dict[str, Any] = {
+            "id": key,
             "skill_id": skill.name,
             "name": skill.name,
             "description": skill.description,
             "category": skill.skill_type,
             "source": "skill_executor",
-            "success_count": success_count,
-            "failure_count": failure_count,
-            "avg_duration_sec": round(avg_duration, 6),
+            "success_count": int(success),
+            "failure_count": int(not success),
+            "avg_duration_sec": duration_sec,
             "last_used": time.time(),
             "prerequisites": skill.preconditions,
-            "metadata": skill.metadata,
+            "metadata": {**skill.metadata, "skill_version": skill.version},
         }
-        self._seekdb.insert("skill_metadata", record)
+        with self._seekdb.row_transaction():
+            if self._seekdb.claim_row("skill_metadata", record):
+                return
+            (row,) = self._seekdb.query("skill_metadata", filters={"id": key}, limit=1)
+            if (
+                row["skill_id"] != skill.name
+                or row["metadata"].get("skill_version") != skill.version
+            ):
+                raise ValueError("Skill metadata identity mismatch")
+            n = row["success_count"] + row["failure_count"]
+            record["success_count"] += row["success_count"]
+            record["failure_count"] += row["failure_count"]
+            record["avg_duration_sec"] = (row["avg_duration_sec"] * n + duration_sec) / (n + 1)
+            record["last_used"] = max(row["last_used"], record["last_used"])
+            self._seekdb.insert("skill_metadata", record)
 
     def _check_body_compatibility(self, skill: SkillEntry) -> dict[str, Any]:
         """Check skill against the current effective body if body is linked."""
@@ -297,7 +305,7 @@ class SkillExecutor(LifecycleMixin):
             result = resolver.check_skill_compatibility(skill.name, skill.version)
             if result.status == "blocked":
                 return {"status": "blocked", "reason": result.reason}
-            if result.status == "unknown":
+            if result.status not in ("compatible", "degraded"):
                 return {
                     "status": "blocked",
                     "reason": "Skill compatibility unknown — run `rosclaw body inspect --skills`",
@@ -323,34 +331,26 @@ class SkillExecutor(LifecycleMixin):
                 "failed_requirements": [],
             }
             return self._enrich_with_body_sense_check(skill, result)
-        readiness = self._sense_interface.get_readiness(
-            task=skill.name,
-            requirements=requirements,
-        )
-        item = readiness.capabilities.get(skill.name)
-        if item is None or item.status == "ready":
-            result = {"ok": True}
-            return self._enrich_with_body_sense_check(skill, result)
-        if item.status in ("degraded", "unknown"):
-            # Low-risk tasks may allow degraded; high-risk block.
-            safety_level = (
-                skill.metadata.get("safety_level", "MODERATE") if skill.metadata else "MODERATE"
+        try:
+            readiness = self._sense_interface.get_readiness(
+                task=skill.name, requirements=requirements
             )
-            if safety_level in ("HIGH", "CRITICAL"):
-                result = {
-                    "ok": False,
-                    "reason": f"Body sense degraded for high-risk skill {skill.name}: {item.reasons}",
-                    "failed_requirements": [req.to_dict() for req in item.failed_requirements],
-                }
-            else:
-                result = {"ok": True, "note": f"Body sense degraded but allowed: {item.reasons}"}
-            return self._enrich_with_body_sense_check(skill, result)
-        result = {
-            "ok": False,
-            "reason": f"Body sense not ready for {skill.name}: {item.reasons}",
-            "failed_requirements": [req.to_dict() for req in item.failed_requirements],
-        }
-        return self._enrich_with_body_sense_check(skill, result)
+            item = readiness.capabilities.get(skill.name)
+            if item is None or item.capability != skill.name:
+                raise ValueError("No matching readiness observation")
+            result = {
+                "ok": item.status == "ready",
+                "reason": f"Body sense not ready for {skill.name}: {item.reasons}",
+                "failed_requirements": [req.to_dict() for req in item.failed_requirements],
+                "body_sense_check": {
+                    "task": skill.name,
+                    "status": item.status,
+                    "reasons": item.reasons,
+                },
+            }
+        except Exception:
+            return {"ok": False, "reason": f"Body sense unavailable for {skill.name}"}
+        return result
 
     def _enrich_with_body_sense_check(
         self, skill: SkillEntry, result: dict[str, Any]
@@ -382,21 +382,23 @@ class SkillExecutor(LifecycleMixin):
                     return {"ok": False, "reason": f"Required skill not available: {required}"}
         return {"ok": True}
 
-    def _resolve_handler(self, skill: SkillEntry) -> Any:
-        """Resolve the executable handler for a skill.
-
-        Resolution order:
-            1. Runtime skill plugin registry (new EventBus-native path).
-            2. Legacy ``SkillEntry.handler``.
-        """
-        runtime_handler = self._runtime_plugin.get_handler(skill.name)
+    def _resolve_handler(self, skill: SkillEntry, requested: str) -> Any:
+        """Unversioned plugins apply only to unambiguous unpinned requests."""
+        runtime_handler = self._runtime_plugin.get_handler(f"{skill.name}@{skill.version}")
+        if (
+            runtime_handler is None
+            and requested == skill.name
+            and not self.registry.has_multiple_versions(skill.name)
+        ):
+            runtime_handler = self._runtime_plugin.get_handler(skill.name)
         if runtime_handler is not None:
             return runtime_handler
         return skill.handler
 
     def is_executing(self) -> bool:
-        return self._current_skill is not None
+        return self.current_skill is not None
 
     @property
     def current_skill(self) -> str | None:
-        return self._current_skill
+        with self._active_lock:
+            return next(reversed(self._active.values()), None)

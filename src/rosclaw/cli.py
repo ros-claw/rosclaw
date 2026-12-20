@@ -3267,7 +3267,7 @@ def cmd_skill_invoke(args: argparse.Namespace) -> int:
         else:
             print("\n[ROSClaw] Skill invocation result:")
             print(json.dumps(result, indent=2, default=str))
-        return 0 if result.get("status") in ("success", "dispatched") else 1
+        return 0 if result.get("status") == "success" else 1
 
     except Exception as exc:
         print(f"[ROSClaw] Skill invocation failed: {exc}")

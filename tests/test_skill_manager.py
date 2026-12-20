@@ -507,12 +507,13 @@ class TestSkillExecutorBodySense:
                 name="observe_scene",
                 description="Observe the scene",
                 skill_type="programmed",
+                handler=lambda _: {"status": "success"},
                 metadata={"requires_body_sense": {"camera_fps_min": 10.0}},
             )
         )
 
         result = executor.execute("observe_scene")
-        assert result["status"] in ("success", "dispatched")
+        assert result["status"] == "success"
         assert "body_sense_check" in result
         assert result["body_sense_check"]["status"] == "ready"
 

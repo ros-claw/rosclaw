@@ -14,6 +14,7 @@ from typing import Any
 
 from rosclaw.core.event_bus import Event, EventBus, EventPriority
 from rosclaw.core.lifecycle import LifecycleMixin
+from rosclaw.core.outcome import valid_judgment
 
 logger = logging.getLogger("rosclaw.critic.basic_critic")
 
@@ -67,30 +68,44 @@ class BasicCritic(LifecycleMixin):
     def _on_skill_complete(self, event: Event) -> None:
         payload = event.payload if isinstance(event.payload, dict) else {}
         result = payload.get("result", {})
+        if payload.get("praxis_pending") or not isinstance(result, dict):
+            return
         status = result.get("status", "unknown")
         episode_id = payload.get("episode_id", payload.get("correlation_id", "unknown"))
 
         if status == "success":
             self._judge(episode_id, "SUCCESS", 1.0, payload)
-        elif status == "failure":
-            error = result.get("error", "unknown")
+        elif status in ("error", "failure", "failed"):
+            error = str(result.get("error") or result.get("reason") or "unknown")
             reward = -0.3 if "timeout" in error.lower() else -1.0
             self._judge(episode_id, "FAILED", reward, payload, reason=error)
+        elif status in ("blocked", "degraded"):
+            self._judge(
+                episode_id, status.upper(), -0.5, payload, reason=str(result.get("reason", status))
+            )
 
     def _on_praxis_completed(self, event: Event) -> None:
         payload = event.payload if isinstance(event.payload, dict) else {}
         outcome = payload.get("outcome", {})
-        episode_id = payload.get("practice_id", "unknown")
+        episode_id = (
+            payload.get("episode_id") or payload.get("practice_id") or payload.get("correlation_id")
+        )
+        if not episode_id or not isinstance(outcome, dict):
+            return
         reward = outcome.get("reward", 1.0)
-        self._judge(episode_id, "SUCCESS", reward, payload)
+        self._judge(episode_id, "SUCCESS", reward, payload, terminal_reported=True)
 
     def _on_praxis_failed(self, event: Event) -> None:
         payload = event.payload if isinstance(event.payload, dict) else {}
         outcome = payload.get("outcome", {})
-        episode_id = payload.get("practice_id", "unknown")
+        episode_id = (
+            payload.get("episode_id") or payload.get("practice_id") or payload.get("correlation_id")
+        )
+        if not episode_id or not isinstance(outcome, dict):
+            return
         reward = outcome.get("reward", -1.0)
         error = payload.get("error_log", "unknown")
-        self._judge(episode_id, "FAILED", reward, payload, reason=error)
+        self._judge(episode_id, "FAILED", reward, payload, reason=error, terminal_reported=True)
 
     def _on_firewall_blocked(self, event: Event) -> None:
         payload = event.payload if isinstance(event.payload, dict) else {}
@@ -114,7 +129,11 @@ class BasicCritic(LifecycleMixin):
         reward: float,
         context: dict[str, Any],
         reason: str = "",
+        *,
+        terminal_reported: bool = False,
     ) -> None:
+        if not valid_judgment(episode_id, status, reward, context):
+            return
         judgment = {
             "episode_id": episode_id,
             "robot_id": self.robot_id,
@@ -126,7 +145,9 @@ class BasicCritic(LifecycleMixin):
         }
         self._judgments.append(judgment)
 
-        if self.event_bus is not None:
+        # A praxis terminal event already closes the episode. A second
+        # terminal notification can otherwise reopen the recorder buffer.
+        if self.event_bus is not None and not terminal_reported:
             self.event_bus.publish(
                 Event(
                     topic="rosclaw.critic.success.detected",
@@ -134,6 +155,7 @@ class BasicCritic(LifecycleMixin):
                         "episode_id": episode_id,
                         "robot_id": self.robot_id,
                         "success": status == "SUCCESS",
+                        "status": status,
                         "reward": reward,
                         "reason": reason,
                     },
@@ -141,6 +163,7 @@ class BasicCritic(LifecycleMixin):
                     priority=EventPriority.NORMAL,
                 )
             )
+        if self.event_bus is not None:
             self.event_bus.publish(
                 Event(
                     topic="rosclaw.critic.judgment",
@@ -164,5 +187,6 @@ class BasicCritic(LifecycleMixin):
                 "SUCCESS": sum(1 for j in self._judgments if j["status"] == "SUCCESS"),
                 "FAILED": sum(1 for j in self._judgments if j["status"] == "FAILED"),
                 "BLOCKED": sum(1 for j in self._judgments if j["status"] == "BLOCKED"),
+                "DEGRADED": sum(1 for j in self._judgments if j["status"] == "DEGRADED"),
             },
         }

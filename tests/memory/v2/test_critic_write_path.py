@@ -126,3 +126,58 @@ def test_critic_update_returns_active_successor():
     evidence = rt._memory_repository.evidence_for(second)
     assert {row.source_event_id for row in evidence} == {"critic_result:a", "critic_result:b"}
     assert all(row.evidence_type == "critic_result" for row in evidence)
+
+
+def test_interactive_skill_uses_source_identity_in_memory():
+    from rosclaw.critic.basic_critic import BasicCritic
+    from rosclaw.memory.seekdb_client import InMemoryStructuredStore
+
+    store = InMemoryStructuredStore()
+    store.connect()
+    rt = _runtime(store)
+    critic = BasicCritic("sim_test", rt.event_bus)
+    critic.initialize()
+    try:
+        rt.event_bus.publish(
+            Event(
+                topic="skill.execution.complete",
+                source="skill_executor",
+                payload={
+                    "episode_id": "ep_local",
+                    "skill_name": "local@1.0.0",
+                    "result": {"status": "blocked", "reason": "no handler"},
+                },
+            )
+        )
+        (item,) = store.query("memory_items")
+        assert item["skill_id"] == "local@1.0.0" and item["episode_id"] == "ep_local"
+        assert item["outcome"] == "BLOCKED"
+    finally:
+        critic.stop()
+        rt.stop()
+
+
+def test_missing_episode_or_invalid_judgment_cannot_create_memory():
+    from rosclaw.memory.seekdb_client import InMemoryStructuredStore
+
+    store = InMemoryStructuredStore()
+    store.connect()
+    rt = _runtime(store)
+    try:
+        for changes in (
+            {"episode_id": ""},
+            {"episode_id": "unknown"},
+            {"episode_id": None},
+            {"status": "pending"},
+            {"status": None},
+            {"reward": float("nan")},
+            {"reward": True},
+            {"context": {"result": {"status": "blocked"}}},
+            {"context": {"outcome": {"status": "FAILED"}}},
+        ):
+            payload = {"episode_id": "ep-invalid", "status": "SUCCESS", "reward": 1.0, **changes}
+            rt.event_bus.publish(Event(topic="rosclaw.critic.judgment", payload=payload))
+        for table in ("memory_items", "memory_evidence", "experience_graph"):
+            assert store.count(table, {}) == 0
+    finally:
+        rt.stop()

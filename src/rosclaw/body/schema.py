@@ -515,8 +515,12 @@ class SkillManifest:
 
     @classmethod
     def from_yaml(cls, path: Path) -> SkillManifest:
-        with open(path, encoding="utf-8") as f:
-            data = yaml.safe_load(f) or {}
+        from rosclaw.utils.files import read_regular_file
+        from rosclaw.utils.yaml import load_unique_yaml
+
+        data = load_unique_yaml(read_regular_file(path.absolute(), max_bytes=1024 * 1024))
+        if not isinstance(data, dict):
+            raise ValueError("Invalid skill manifest")
         return cls.from_dict(data)
 
 
