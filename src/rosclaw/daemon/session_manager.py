@@ -174,6 +174,10 @@ class SessionManager:
             self._require_active(session)
             if session.actor_id != action.actor_id:
                 raise SessionError("SESSION_ACTOR_MISMATCH", "Action actor does not own Session")
+            if session.agent_framework != action.agent_framework:
+                raise SessionError(
+                    "SESSION_FRAMEWORK_MISMATCH", "Action framework does not own Session"
+                )
             if action.body_id not in session.body_scope:
                 raise SessionError("SESSION_BODY_SCOPE_MISMATCH", "Body is outside Session scope")
             if action.capability_id not in session.capability_scope:
@@ -211,6 +215,12 @@ class SessionManager:
         reason: str = "client_closed",
         creation_id: str | None = None,
     ) -> AgentSession:
+        return self.close_once(session_id, peer, reason=reason, creation_id=creation_id)[0]
+
+    def close_once(
+        self, session_id: str, peer: PeerCredentials, *, reason: str, creation_id: str | None
+    ) -> tuple[AgentSession, bool]:
+        """Only the caller that closed an active session may process its loss."""
         session_id = _identifier(session_id, "session_id")
         if creation_id is not None:
             creation_id = _identifier(creation_id, "creation_id")
@@ -233,7 +243,8 @@ class SessionManager:
             if session.state is SessionState.ACTIVE:
                 session.state = SessionState.CLOSED
                 session.loss_reason = reason[:256]
-            return session
+                return session, True
+            return session, False
 
     def expire_sessions(self, *, now_monotonic: float | None = None) -> list[AgentSession]:
         now = time.monotonic() if now_monotonic is None else now_monotonic

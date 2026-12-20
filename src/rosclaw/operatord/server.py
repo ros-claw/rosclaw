@@ -15,11 +15,12 @@ from rosclaw.contracts.operator.decision import (
     ACCEPT,
     DecisionChallengeV1,
     key_fingerprint,
+    verify_decision,
 )
 from rosclaw.daemon.client import request_stop
 from rosclaw.operator.transport import MAX_REQUEST_BYTES, peer_credentials
 from rosclaw.operatord.enrollment import OperatorIdentity, load_identity
-from rosclaw.operatord.review import sign_decision, verify_decision
+from rosclaw.operatord.review import sign_decision
 from rosclaw.utils.files import parse_json_object, private_directory
 
 

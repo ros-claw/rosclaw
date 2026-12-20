@@ -8,7 +8,13 @@ from datetime import UTC, datetime
 from enum import StrEnum
 from typing import TYPE_CHECKING, Any
 
-from rosclaw.contracts.operator.decision import DecisionChallengeV1, compute_display_hash
+from rosclaw.contracts.operator.decision import (
+    DecisionChallengeV1,
+    DecisionReceiptV1,
+    OperatorDecisionProofV1,
+    compute_display_hash,
+    verify_decision,
+)
 from rosclaw.kernel import ActionEnvelope
 
 if TYPE_CHECKING:
@@ -158,6 +164,31 @@ def proposal_challenge(proposal: dict[str, Any], nonce: str) -> DecisionChalleng
         agent_request_id=reference.get("agent_request_id", ""),
         mission_id=reference.get("mission_id", ""),
     )
+
+
+def signed_proposal_decision(
+    proposal: dict[str, Any], data: dict[str, Any], decision: str, principal: str, public_key: str
+) -> DecisionReceiptV1:
+    """Validate the daemon's signed historical statement against the original card."""
+    challenge = proposal_challenge(proposal, data["challenge_nonce"])
+    proof = OperatorDecisionProofV1(
+        enrollment_id=data["operator_enrollment_id"],
+        challenge=challenge,
+        decision=decision,
+        decided_at=data["decided_at"],
+        human_confirmation_method=data["human_confirmation_method"],
+    )
+    receipt = verify_decision(data, proof, principal, public_key)
+    created = datetime.fromisoformat(challenge.issued_at)
+    decided = datetime.fromisoformat(receipt.decided_at)
+    expires = datetime.fromisoformat(challenge.expires_at)
+    if (
+        proposal["operator_principal"] != principal
+        or any(stamp.tzinfo is None for stamp in (created, decided, expires))
+        or not created <= decided < expires
+    ):
+        raise ValueError("Mismatched historical decision")
+    return receipt
 
 
 def _iso(value: datetime | None) -> str | None:

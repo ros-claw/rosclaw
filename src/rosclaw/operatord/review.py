@@ -13,10 +13,10 @@ from rosclaw.contracts.operator.decision import (
     ACCEPT,
     DECLINE,
     DecisionChallengeV1,
-    DecisionReceiptV1,
     OperatorDecisionProofV1,
     key_fingerprint,
     public_key_from_pem,
+    verify_decision,
 )
 from rosclaw.daemon.client import DaemonClient, DaemonClientError
 from rosclaw.kernel import ActionEnvelope, AuthorizationContext
@@ -126,21 +126,6 @@ def sign_decision(
         human_confirmation_method=method,
     )
     return replace(proof, signature_b64=identity.sign(proof.signing_payload()))
-
-
-def verify_decision(
-    receipt: dict[str, Any], proof: OperatorDecisionProofV1, principal: str, public_key: str
-) -> DecisionReceiptV1:
-    """Check the signed admission fact even if its original start window has since elapsed."""
-    parsed = DecisionReceiptV1.from_dict(receipt)
-    expected = DecisionReceiptV1.for_proof(proof, principal, key_fingerprint(public_key))
-    if (
-        parsed.to_dict() != receipt
-        or replace(parsed, signature_b64="") != expected
-        or not parsed.verify_signature(public_key)
-    ):
-        raise ValueError("Unverified decision receipt")
-    return parsed
 
 
 def _outcome(

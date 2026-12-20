@@ -12,7 +12,7 @@ import threading
 import time
 import uuid
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from concurrent.futures import Future, ThreadPoolExecutor
 from copy import deepcopy
 from dataclasses import asdict, dataclass, field
@@ -44,6 +44,7 @@ from rosclaw.daemon.permits import (
     ExecutionPermit,
     PermitAuthority,
 )
+from rosclaw.daemon.proposal_history import read_history
 from rosclaw.daemon.protocol import (
     CAPABILITY_STATUS_FILTERS,
     DAEMON_PROTOCOL_VERSION,
@@ -85,6 +86,7 @@ from rosclaw.operator import (
     ProposalState,
 )
 from rosclaw.operator.protocol import proposal_challenge
+from rosclaw.operator.store import proposal_id
 
 logger = logging.getLogger("rosclaw.daemon.service")
 
@@ -231,6 +233,7 @@ class DaemonControlPlane:
         self.permits = permits
         self.sessions = sessions or SessionManager()
         self.operator_proposals = operator_proposals or OperatorProposalStore()
+        self._legacy_proposal_ids: dict[str, str] = {}
         self._operator_decision_lock = threading.RLock()
         # 二次复核 R2/P0-5：持久化 Ed25519 enrollment registry（空表=全拒，
         # 无首调抢注窗口；重启不丢）。state_dir=None 时纯内存（仅测试）。
@@ -638,6 +641,7 @@ class DaemonControlPlane:
                 "PROPOSAL_LEDGER_REQUIRED",
                 "Operator proposals require the durable daemon ledger",
             )
+        action = _validated_action(action)
         owns_session: bool | None = None
         attempt_id = session_creation_id if session_creation_id is not None else uuid.uuid4().hex
 
@@ -701,25 +705,22 @@ class DaemonControlPlane:
                 daemon_instance_id=self._instance_id,
                 ttl_sec=ttl_sec,
                 client_reference=client_reference,
+                lookup=self._lookup_operator_action,
                 commit_new=commit_new,
             )
         except (OperatorProposalError, SessionError) as exc:
             if isinstance(exc, SessionError):
                 self._propagate_expired_session(action.session_id, peer, exc)
             raise ControlPlaneError(exc.code, exc.message) from exc
-        if owns_session is None:
+        with self._operator_decision_lock:
             self._require_proposal_reader(proposal, peer)
-            return {
-                **self._operator_submission_result(proposal),
-                "session_created_by_request": False,
-            }
-        return {
-            "proposal": proposal.public_dict(),
-            "decision": "APPROVAL_PENDING",
-            "command_dispatched": False,
-            "permit_exposed": False,
-            "session_created_by_request": owns_session,
-        }
+            self._refresh_pending_proposal(proposal)
+            self._synchronize_operator_proposal(proposal)
+            result = self._operator_submission_result(proposal)
+            if proposal.state in {ProposalState.CREATED, ProposalState.PRESENTED}:
+                result["decision"] = "APPROVAL_PENDING"
+            result["session_created_by_request"] = bool(owns_session)
+            return result
 
     def get_operator_proposal(
         self,
@@ -732,10 +733,13 @@ class DaemonControlPlane:
             try:
                 proposal = self.operator_proposals.get(request_id)
             except OperatorProposalError as exc:
-                raise ControlPlaneError(exc.code, exc.message) from exc
+                prior = self._historical_proposal(request_id, check_live=True)
+                if prior is None:
+                    raise ControlPlaneError(exc.code, exc.message) from exc
+                proposal = prior
             if peer.uid not in self._operator_registry.active_operator_uids():
                 self._require_proposal_reader(proposal, peer)
-            self._audit_expired_operator_proposal(proposal)
+            self._refresh_pending_proposal(proposal)
             self._synchronize_operator_proposal(proposal)
             return {"proposal": proposal.public_dict(), "permit_exposed": False}
 
@@ -753,7 +757,7 @@ class DaemonControlPlane:
             except OperatorProposalError as exc:
                 raise ControlPlaneError(exc.code, exc.message) from exc
             self._require_proposal_reader(proposal, peer)
-            self._audit_expired_operator_proposal(proposal)
+            self._refresh_pending_proposal(proposal)
             if proposal.state is ProposalState.CANCELLED:
                 return self._operator_submission_result(proposal)
             if proposal.state not in {ProposalState.CREATED, ProposalState.PRESENTED}:
@@ -763,13 +767,7 @@ class DaemonControlPlane:
                 )
             self.operator_proposals.transition(proposal, ProposalState.CANCELLED)
             self._append_operator_event("OPERATOR_PROPOSAL_CANCELLED", proposal)
-            if proposal.owned_session_creation_id is not None:
-                self.close_session(
-                    proposal.action.session_id,
-                    proposal.origin_peer,
-                    reason="operator_proposal_cancelled",
-                    creation_id=proposal.owned_session_creation_id,
-                )
+            self._release_proposal_session(proposal)
             return self._operator_submission_result(proposal)
 
     def list_pending_operator_proposals(self, peer: PeerCredentials) -> dict[str, Any]:
@@ -777,10 +775,12 @@ class DaemonControlPlane:
 
         with self._operator_decision_lock:
             self._require_operator_reader(peer, "read pending operator proposals")
-            proposals = self.operator_proposals.pending()
+            proposals = []
             for proposal in self.operator_proposals.all():
-                self._audit_expired_operator_proposal(proposal)
-            for proposal in proposals:
+                self._refresh_pending_proposal(proposal)
+                if proposal.state not in {ProposalState.CREATED, ProposalState.PRESENTED}:
+                    continue
+                proposals.append(proposal)
                 if proposal.state is ProposalState.CREATED:
                     self.operator_proposals.transition(proposal, ProposalState.PRESENTED)
                     self._append_operator_event("OPERATOR_PROPOSAL_PRESENTED", proposal)
@@ -903,7 +903,7 @@ class DaemonControlPlane:
                 proposal = self.operator_proposals.get(request_id)
             except OperatorProposalError as exc:
                 raise ControlPlaneError(exc.code, exc.message) from exc
-            self._audit_expired_operator_proposal(proposal)
+            self._refresh_pending_proposal(proposal)
             if proposal.state not in {ProposalState.CREATED, ProposalState.PRESENTED}:
                 raise ControlPlaneError(
                     "PROPOSAL_NOT_PENDING",
@@ -999,6 +999,7 @@ class DaemonControlPlane:
                 proposal = self.operator_proposals.get(request_id)
             except OperatorProposalError as exc:
                 raise ControlPlaneError(exc.code, exc.message) from exc
+            self._refresh_pending_proposal(proposal)
             if proposal.daemon_instance_id != self._instance_id:
                 raise ControlPlaneError(
                     "PROPOSAL_DAEMON_GENERATION_MISMATCH",
@@ -1077,6 +1078,7 @@ class DaemonControlPlane:
                 )
                 self._append_operator_event("OPERATOR_PROPOSAL_DECLINED", proposal)
                 receipt = self._finalize_decision(proposal, parsed_proof, normalized_principal)
+                self._release_proposal_session(proposal)
                 result = self._operator_submission_result(proposal)
                 result["decision_receipt"] = receipt.to_dict()
                 return result
@@ -1144,6 +1146,7 @@ class DaemonControlPlane:
                     ActionEnvelope.from_dict(authorized),
                     proposal.origin_peer,
                     authorization_expires_at=proposal.expires_at,
+                    proposal=proposal,
                 )
                 self.operator_proposals.transition(proposal, ProposalState.SUBMITTED)
                 self._append_operator_event(
@@ -1240,12 +1243,13 @@ class DaemonControlPlane:
     ) -> dict[str, Any]:
         self._require_running()
         try:
-            session = self.sessions.close_session(
+            session, closed = self.sessions.close_once(
                 session_id, peer, reason=reason, creation_id=creation_id
             )
         except SessionError as exc:
             raise ControlPlaneError(exc.code, exc.message) from exc
-        self._handle_lost_session(session)
+        if closed:
+            self._handle_lost_session(session)
         return {"session": session.to_dict()}
 
     def get_session(self, session_id: str, peer: PeerCredentials) -> dict[str, Any]:
@@ -1556,6 +1560,89 @@ class DaemonControlPlane:
             "session": session.to_dict(),
         }
 
+    def _proposal_key(self, action_id: str) -> str:
+        return self._legacy_proposal_ids.get(action_id) or proposal_id(action_id)
+
+    def _lookup_operator_action(self, action_id: str) -> OperatorProposal | None:
+        """Called with the ID reserved, before session creation and outside the store lock."""
+        prior = self._historical_proposal(self._proposal_key(action_id))
+        if prior is not None:
+            return prior
+        with self._lock:
+            if (
+                action_id in self._legacy_proposal_ids
+                or action_id in self._jobs
+                or self._load_persisted_job(action_id) is not None
+                or self.runtime.action_gateway.has_receipt(action_id)
+            ):
+                raise ControlPlaneError(
+                    "PROPOSAL_ACTION_ID_CONFLICT", "Action ID is already in use"
+                )
+        if self.operator_proposals.under_pressure():
+            with self._operator_decision_lock:
+                for proposal in self.operator_proposals.all():
+                    self._refresh_pending_proposal(proposal)
+                    self._synchronize_operator_proposal(proposal)
+        return None
+
+    def _historical_proposal(
+        self, request_id: str, *, check_live: bool = False
+    ) -> OperatorProposal | None:
+        if self.ledger is None:
+            return None
+        try:
+            events = self.ledger.events(entity_kind="OPERATOR_PROPOSAL", entity_id=request_id)
+            if check_live:
+                # A proposal may become visible between the first cache miss
+                # and the indexed read. Never parse a partially published record.
+                if self.operator_proposals.creating(request_id):
+                    raise ControlPlaneError("PROPOSAL_CREATION_PENDING", "Admission is pending")
+                with contextlib.suppress(OperatorProposalError):
+                    return self.operator_proposals.get(request_id)
+            if not events:
+                return None
+            proposal, permit_id = read_history(events, self._daemon_identity.public_key_pem)
+            if permit_id is not None:
+                self._reconcile_historical_submission(proposal, permit_id)
+            elif proposal.state in {ProposalState.SUBMITTED, ProposalState.TERMINAL}:
+                raise LedgerIntegrityError("Missing approval binding")
+            proposal.audited_transition_count = len(proposal.transitions)
+            return proposal
+        except ControlPlaneError:
+            raise
+        except Exception as exc:
+            with self._lock:
+                self._mark_ledger_failure_locked(exc)
+            raise ControlPlaneError("LEDGER_UNAVAILABLE", "Cannot verify operator history") from exc
+
+    def _reconcile_historical_submission(self, proposal: OperatorProposal, permit_id: str) -> None:
+        # ACTION_SUBMITTED is durable before OPERATOR_PROPOSAL_SUBMITTED. A crash
+        # between them cannot turn a possibly executed action into a fresh grant.
+        action_id = proposal.action.action_id
+        with self._lock:
+            job = self._jobs.get(action_id) or self._load_persisted_job(action_id)
+            if job is None:
+                if proposal.state is ProposalState.INVALIDATED:
+                    return
+                raise LedgerIntegrityError("Missing approved action")
+            if (
+                job.peer.uid != proposal.origin_peer.uid
+                or job.intent_hash != proposal.action_intent_hash
+                or job.action.authorization.approval_id != permit_id
+                or job.action.authorization.principal_id != proposal.operator_principal
+                or not job.action.authorization.approved
+                or {**job.action.to_dict(), "authorization": {}}
+                != {**proposal.action.to_dict(), "authorization": {}}
+            ):
+                raise LedgerIntegrityError("Inconsistent approved action")
+            if job.finished_at is not None and proposal.state is not ProposalState.TERMINAL:
+                proposal.state = ProposalState.TERMINAL
+                proposal.transitions.append(
+                    {"state": proposal.state.value, "at": _iso(job.finished_at)}
+                )
+            elif job.finished_at is None:
+                raise LedgerIntegrityError("Incomplete daemon action recovery")
+
     def _synchronize_operator_proposal(self, proposal: OperatorProposal) -> None:
         if proposal.state is not ProposalState.SUBMITTED:
             return
@@ -1638,6 +1725,9 @@ class DaemonControlPlane:
             "decision_reason": proposal.decision_reason,
             "decided_at": proposal.public_dict()["decided_at"],
             "daemon_instance_id": proposal.daemon_instance_id,
+            "transition_at": proposal.transitions[-1]["at"],
+            "failure_code": proposal.failure_code,
+            "failure_message": proposal.failure_message,
         }
         if extra:
             payload.update(extra)
@@ -1657,11 +1747,29 @@ class DaemonControlPlane:
                 "rosclawd could not durably record the operator proposal transition",
             ) from exc
 
-    def _audit_expired_operator_proposal(self, proposal: OperatorProposal) -> None:
+    def _refresh_pending_proposal(self, proposal: OperatorProposal) -> None:
+        if proposal.state in {ProposalState.CREATED, ProposalState.PRESENTED}:
+            try:
+                self.sessions.require_action(proposal.action, proposal.origin_peer)
+            except SessionError as exc:
+                self._propagate_expired_session(
+                    proposal.action.session_id, proposal.origin_peer, exc
+                )
+                self._invalidate_operator_proposal(proposal, code=exc.code, message=exc.message)
         if proposal.state is ProposalState.EXPIRED and proposal.audited_transition_count < len(
             proposal.transitions
         ):
             self._append_operator_event("OPERATOR_PROPOSAL_EXPIRED", proposal)
+            self._release_proposal_session(proposal)
+
+    def _release_proposal_session(self, proposal: OperatorProposal) -> None:
+        if proposal.owned_session_creation_id is not None:
+            self.close_session(
+                proposal.action.session_id,
+                proposal.origin_peer,
+                reason=f"operator_proposal_{proposal.state.value.lower()}",
+                creation_id=proposal.owned_session_creation_id,
+            )
 
     def _invalidate_previous_generation_operator_proposals(self) -> None:
         """Durably close pending consent from every earlier daemon generation."""
@@ -1669,6 +1777,14 @@ class DaemonControlPlane:
         assert self.ledger is not None
         latest: dict[str, tuple[str, dict[str, Any]]] = {}
         for event in self.ledger.events(entity_kind="OPERATOR_PROPOSAL"):
+            if event.event_type == "OPERATOR_PROPOSAL_CREATED":
+                action_id = event.payload["action"]["action_id"]
+                # Earlier releases assigned random IDs. Retain only this legacy
+                # map and reject duplicate historical keys as ambiguous.
+                if event.entity_id != proposal_id(action_id):
+                    self._legacy_proposal_ids[action_id] = (
+                        "" if action_id in self._legacy_proposal_ids else event.entity_id
+                    )
             state = event.payload.get("state")
             if not isinstance(state, str):
                 raw_proposal = event.payload.get("proposal")
@@ -1775,6 +1891,31 @@ class DaemonControlPlane:
             raise ControlPlaneError(exc.code, exc.message) from exc
         return {"worker": status}
 
+    @contextlib.contextmanager
+    def _admission(self, action: ActionEnvelope, peer: PeerCredentials) -> Iterator[None]:
+        try:
+            with self._lock:
+                yield
+        except SessionError as exc:
+            # Stop handling must run after releasing the scheduler lock.
+            self._propagate_expired_session(action.session_id, peer, exc)
+            raise ControlPlaneError(exc.code, exc.message) from exc
+
+    def _reserved_for_operator(self, action_id: str) -> bool:
+        if self.operator_proposals.reserved(action_id) or action_id in self._legacy_proposal_ids:
+            return True
+        if self.ledger is None:
+            return False
+        try:
+            return bool(
+                self.ledger.events(
+                    entity_kind="OPERATOR_PROPOSAL", entity_id=proposal_id(action_id), limit=1
+                )
+            )
+        except Exception as exc:
+            self._mark_ledger_failure_locked(exc)
+            raise ControlPlaneError("LEDGER_UNAVAILABLE", "Cannot verify proposal history") from exc
+
     def request_action(
         self,
         action: ActionEnvelope,
@@ -1782,6 +1923,7 @@ class DaemonControlPlane:
         *,
         authorization_expires_at: datetime | None = None,
         admission_id: str | None = None,
+        proposal: OperatorProposal | None = None,
     ) -> dict[str, Any]:
         """Idempotently enqueue an action without executing on the socket thread."""
 
@@ -1801,20 +1943,7 @@ class DaemonControlPlane:
             if pack
             else None
         )
-        try:
-            try:
-                self.sessions.require_action(action, peer)
-            except SessionError as exc:
-                if exc.code != "SESSION_NOT_FOUND":
-                    raise
-                if blocker:
-                    raise ControlPlaneError(*blocker) from exc
-                self.sessions.adopt_action(action, peer)
-            self.sessions.require_action(action, peer)
-        except SessionError as exc:
-            self._propagate_expired_session(action.session_id, peer, exc)
-            raise ControlPlaneError(exc.code, exc.message) from exc
-        with self._lock:
+        with self._admission(action, peer):
             if not self._running:
                 raise ControlPlaneError("DAEMON_STOPPING", "rosclawd is not accepting actions")
             existing = self._jobs.get(action.action_id) or self._load_persisted_job(
@@ -1831,6 +1960,20 @@ class DaemonControlPlane:
                         ),
                     )
                 return existing.to_dict(admission_id=admission_id)
+            if proposal is None:
+                if self._reserved_for_operator(action.action_id):
+                    raise ControlPlaneError(
+                        "PROPOSAL_ACTION_ID_CONFLICT", "Action ID is reserved for operator review"
+                    )
+            elif (
+                proposal.state is not ProposalState.PERMIT_ISSUED
+                or proposal.action.action_id != action.action_id
+                or proposal.origin_peer != peer
+                or proposal.action_intent_hash != intent_hash
+                or proposal.expires_at != authorization_expires_at
+                or self.operator_proposals.get(proposal.request_id) is not proposal
+            ):
+                raise ControlPlaneError("PROPOSAL_ACTION_ID_CONFLICT", "Unexpected proposal")
             if blocker:
                 raise ControlPlaneError(*blocker)
             if self.runtime.action_gateway.has_receipt(action.action_id):
@@ -1876,6 +2019,13 @@ class DaemonControlPlane:
                         "ledger or archive evidence under operator control."
                     ),
                 )
+            try:
+                self.sessions.require_action(action, peer)
+            except SessionError as exc:
+                if exc.code != "SESSION_NOT_FOUND" or proposal is not None:
+                    raise
+                self.sessions.adopt_action(action, peer)
+                self.sessions.require_action(action, peer)
             now = utc_now()
             job = _ActionJob(
                 action=action,

@@ -6,16 +6,16 @@ import copy
 import json
 import secrets
 import threading
-import uuid
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from math import isfinite
 from typing import TYPE_CHECKING, Any
 
-from rosclaw.contracts.common import fact_json
+from rosclaw.contracts.common import fact_digest, fact_json
 from rosclaw.kernel import ActionEnvelope, AuthorizationContext, ExecutionMode
 from rosclaw.kernel.contracts import action_intent_hash
 from rosclaw.operator.protocol import OperatorProposal, ProposalState
+from rosclaw.utils.files import check_json_fields
 
 if TYPE_CHECKING:
     from rosclaw.daemon.protocol import PeerCredentials
@@ -23,6 +23,11 @@ if TYPE_CHECKING:
 MIN_PROPOSAL_TTL_SEC = 5.0
 MAX_PROPOSAL_TTL_SEC = 300.0
 MAX_DISPLAY_BYTES = 32_768
+
+
+def proposal_id(action_id: str) -> str:
+    """Index approval history by action without another mutable lookup table."""
+    return "proposal_" + fact_digest({"action_id": action_id})
 
 
 class OperatorProposalError(ValueError):
@@ -43,7 +48,7 @@ class OperatorProposalStore:
         self.capacity = capacity
         self._proposals: dict[str, OperatorProposal] = {}
         self._action_requests: dict[str, str] = {}
-        self._creating: set[str] = set()
+        self._creating: dict[str, str] = {}
         self._lock = threading.RLock()
 
     def create(
@@ -57,6 +62,7 @@ class OperatorProposalStore:
         now: datetime | None = None,
         client_reference: dict[str, str] | None = None,
         commit_new: Callable[[OperatorProposal], None] | None = None,
+        lookup: Callable[[str], OperatorProposal | None] | None = None,
     ) -> OperatorProposal:
         """Create one immutable proposal and strip all caller approval claims."""
 
@@ -75,7 +81,7 @@ class OperatorProposalStore:
             )
         normalized_display = self.validate_display(display)
         current = (now or datetime.now(UTC)).astimezone(UTC)
-        if action.deadline_at is None or current >= action.deadline_at:
+        if action.deadline_at is None:
             raise OperatorProposalError(
                 "ACTION_DEADLINE_EXPIRED",
                 "Action deadline expired before proposal creation",
@@ -85,36 +91,59 @@ class OperatorProposalStore:
         normalized_action.authorization = AuthorizationContext()
         reference = self._client_reference(client_reference)
         intent = action_intent_hash(normalized_action)
+        action_id = normalized_action.action_id
+
+        def reconcile(existing: OperatorProposal) -> OperatorProposal:
+            if (
+                existing.origin_peer.uid != origin_peer.uid
+                or existing.action_intent_hash != intent
+                or existing.action != normalized_action
+                or existing.client_reference != reference
+                or fact_json(existing.display) != fact_json(normalized_display)
+            ):
+                raise OperatorProposalError(
+                    "PROPOSAL_ACTION_ID_CONFLICT",
+                    "action_id is already bound to a different operator proposal",
+                )
+            return existing
+
         with self._lock:
-            existing_request = self._action_requests.get(normalized_action.action_id)
+            existing_request = self._action_requests.get(action_id)
             if existing_request is not None:
                 existing = self._proposals[existing_request]
-                if (
-                    existing.origin_peer.uid != origin_peer.uid
-                    or existing.daemon_instance_id != daemon_instance_id
-                    or existing.action_intent_hash != intent
-                    or existing.action != normalized_action
-                    or existing.client_reference != reference
-                    or fact_json(existing.display) != fact_json(normalized_display)
-                ):
+                if existing.daemon_instance_id != daemon_instance_id:
                     raise OperatorProposalError(
                         "PROPOSAL_ACTION_ID_CONFLICT",
                         "action_id is already bound to a different operator proposal",
                     )
-                return existing
-            if normalized_action.action_id in self._creating:
+                self._expire_locked(existing, current)
+                return reconcile(existing)
+            if action_id in self._creating:
                 raise OperatorProposalError(
                     "PROPOSAL_CREATION_PENDING",
                     "Admission is still pending. Reconcile using the original action ID.",
                 )
-            if len(self._proposals) + len(self._creating) >= self.capacity:
-                self._evict_terminal_locked()
-            if len(self._proposals) + len(self._creating) >= self.capacity:
+            if len(self._creating) >= self.capacity:
+                raise OperatorProposalError("PROPOSAL_STORE_FULL", "Proposal admissions busy")
+            request_id = proposal_id(action_id)
+            self._creating[action_id] = request_id
+        try:
+            # No I/O under the store lock. Historical reads consume no live slot
+            # and cannot repopulate the decision/challenge map.
+            prior = lookup(action_id) if lookup is not None else None
+            if prior is not None:
+                return reconcile(prior)
+            if expires_at <= (now or datetime.now(UTC)):
                 raise OperatorProposalError(
-                    "PROPOSAL_STORE_FULL",
-                    "Operator proposal store is full",
+                    "ACTION_DEADLINE_EXPIRED", "Action deadline expired before proposal creation"
                 )
-            request_id = f"proposal_{uuid.uuid4().hex}"
+            with self._lock:
+                if len(self._proposals) + len(self._creating) > self.capacity:
+                    self._evict_terminal_locked(require_audit=commit_new is not None)
+                if len(self._proposals) + len(self._creating) > self.capacity:
+                    raise OperatorProposalError(
+                        "PROPOSAL_STORE_FULL", "Operator proposal store is full"
+                    )
             proposal = OperatorProposal(
                 request_id=request_id,
                 action=normalized_action,
@@ -128,22 +157,27 @@ class OperatorProposalStore:
                 transitions=[{"state": ProposalState.CREATED.value, "at": _iso(current)}],
                 client_reference=reference,
             )
-            # Reserve capacity and identity without exposing a pending challenge.
-            # Ledger I/O must not hold the store lock used by runtime.status.
-            action_id = normalized_action.action_id
-            self._creating.add(action_id)
-        try:
             if commit_new is not None:
                 commit_new(proposal)
-        except BaseException:
             with self._lock:
-                self._creating.remove(action_id)
-            raise
-        with self._lock:
-            self._creating.remove(action_id)
-            self._proposals[request_id] = proposal
-            self._action_requests[action_id] = request_id
+                self._proposals[request_id] = proposal
+                self._action_requests[action_id] = request_id
             return proposal
+        finally:
+            with self._lock:
+                del self._creating[action_id]
+
+    def creating(self, request_id: str) -> bool:
+        with self._lock:
+            return request_id in self._creating.values()
+
+    def reserved(self, action_id: str) -> bool:
+        with self._lock:
+            return action_id in self._creating or action_id in self._action_requests
+
+    def under_pressure(self) -> bool:
+        with self._lock:
+            return len(self._proposals) + len(self._creating) > self.capacity
 
     def get(
         self,
@@ -242,7 +276,14 @@ class OperatorProposalStore:
         """Bound and detach the operator card before presentation or admission."""
         if not isinstance(value, dict):
             raise OperatorProposalError("INVALID_PROPOSAL_DISPLAY", "display must be an object")
+        if not isinstance(value.get("parameters", {}), dict) or any(
+            not isinstance(value.get(key, ""), str) for key in ("title", "summary", "risk_tier")
+        ):
+            raise OperatorProposalError(
+                "INVALID_PROPOSAL_DISPLAY", "Review text must be strings and parameters an object"
+            )
         try:
+            check_json_fields(value)
             encoded = json.dumps(
                 value,
                 ensure_ascii=False,
@@ -277,12 +318,11 @@ class OperatorProposalStore:
                 raise OperatorProposalError(
                     "INVALID_CLIENT_REFERENCE", f"unsupported client_reference key {key!r}"
                 )
-            text = str(item)
-            if not text or len(text) > 128:
+            if not isinstance(item, str) or not item.strip() or len(item) > 128:
                 raise OperatorProposalError(
                     "INVALID_CLIENT_REFERENCE", f"client_reference.{key} must be 1..128 chars"
                 )
-            result[key] = text
+            result[key] = item
         return result
 
     def _expire_locked(self, proposal: OperatorProposal, now: datetime) -> None:
@@ -298,13 +338,15 @@ class OperatorProposalStore:
             proposal.failure_message = "Operator proposal expired before a trusted decision"
             proposal.transitions.append({"state": ProposalState.EXPIRED.value, "at": _iso(current)})
 
-    def _evict_terminal_locked(self) -> None:
+    def _evict_terminal_locked(self, *, require_audit: bool) -> None:
         for request_id, proposal in tuple(self._proposals.items()):
-            if not proposal.terminal:
+            if not proposal.terminal or (
+                require_audit and proposal.audited_transition_count < len(proposal.transitions)
+            ):
                 continue
             self._proposals.pop(request_id, None)
             self._action_requests.pop(proposal.action.action_id, None)
-            if len(self._proposals) + len(self._creating) < self.capacity:
+            if len(self._proposals) + len(self._creating) <= self.capacity:
                 return
 
 

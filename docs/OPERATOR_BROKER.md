@@ -111,9 +111,19 @@ If a response is lost, the review command queries the same proposal once
 and checks the signed decision. A late receipt describes an earlier decision.
 It grants no new authority. For `OPERATOR_DECISION_UNKNOWN` check the
 original proposal and action IDs. Never resubmit movement to find out.
-A daemon restart invalidates pending decisions. Look up the original action
-in the durable control ledger and follow the recovery procedure for any
-interrupted operation.
+A daemon restart invalidates pending decisions. Use `get_approval_status`
+with the original request ID, including after a restart or eviction from
+the pending queue. The daemon reads its authenticated control ledger.
+Historical records retain their original daemon generation and cannot be
+challenged again. A request ID is a lookup key. The one-time challenge
+uses a separate random nonce.
+
+An interruption can leave a durable action without a signed decision
+receipt. Check `get_action_status` and the execution receipt by the
+original action ID. A terminal action can have failed, been cancelled or
+require recovery review. Follow the recovery procedure for interrupted
+work. A closed, declined or expired proposal reserves its action ID.
+For a genuinely new task, create a new request after resolving the old one.
 
 ## Trust and compatibility
 

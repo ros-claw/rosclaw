@@ -1437,33 +1437,52 @@ class RuntimeClient:
         generation: str | None,
         principal: str,
     ) -> None:
-        from rosclaw.contracts.operator.decision import DecisionReceiptV1
+        from rosclaw.operator.protocol import signed_proposal_decision
 
         client = self._daemon_client
         try:
             response = await asyncio.to_thread(client.get_operator_proposal, proposal_id)
             proposal = response["proposal"]
-            receipt = DecisionReceiptV1.from_dict(proposal["decision_receipt"])
             identity = await asyncio.to_thread(client.daemon_identity)
+            receipt = signed_proposal_decision(
+                proposal,
+                proposal["decision_receipt"],
+                "ACCEPT",
+                principal,
+                identity["public_key_pem"],
+            )
+            # A different generation may only attest to a terminal record
+            # under the same daemon key. Never resume its lease.
             if (
                 generation
+                and proposal["request_id"] == proposal_id
                 and proposal["action_id"] == action.action_id
-                and proposal["action_intent_hash"] == intent_hash
-                and proposal["daemon_instance_id"] == generation
-                and proposal["state"] in {"SUBMITTED", "TERMINAL"}
-                and receipt.decision == "ACCEPT"
-                and receipt.proposal_id == proposal_id
+                and proposal["body_id"] == action.body_id
+                and proposal["body_snapshot_hash"] == action.body_snapshot_hash
+                and proposal["deadline_at"] == action.to_dict()["deadline_at"]
                 and receipt.canonical_args_hash == intent_hash
-                and receipt.operator_principal == principal
                 and receipt.daemon_instance_id == generation
                 and receipt.capability_id == action.capability_id
-                and receipt.execution_mode == "REAL"
-                and receipt.daemon_instance_id == identity["daemon_instance_id"]
+                and receipt.execution_mode == action.execution_mode.value == "REAL"
                 and receipt.daemon_key_id == identity["daemon_key_id"]
-                and receipt.verify_signature(identity["public_key_pem"])
+                and (
+                    proposal["state"] == "TERMINAL"
+                    or (
+                        proposal["state"] == "SUBMITTED"
+                        and generation == identity["daemon_instance_id"]
+                    )
+                )
             ):
                 return
-        except (DaemonClientError, KeyError, TypeError, ValueError):
+        except (
+            DaemonClientError,
+            OSError,
+            KeyError,
+            TypeError,
+            ValueError,
+            AttributeError,
+            RecursionError,
+        ):
             pass
         raise MCPError(
             "OPERATOR_DECISION_UNKNOWN",
@@ -1509,11 +1528,7 @@ class RuntimeClient:
         proposal = result.get("proposal")
         if result.get("session_created_by_request") is True and isinstance(proposal, dict):
             self._start_action_supervisor(action, creation_id, proposal_id=proposal["request_id"])
-        return {
-            **self._action_result_metadata(result, "REAL"),
-            "permit_injected": False,
-            "permit_exposed": False,
-        }
+        return {**self._approval_result(result), "permit_injected": False}
 
     def _build_action(
         self,
@@ -1783,6 +1798,19 @@ class RuntimeClient:
             raise MCPError("RUN_INTEGRITY_ERROR", str(exc)) from exc
         return {"receipt": receipt, "receipt_path": str(receipt_path)}
 
+    @staticmethod
+    def _approval_result(result: dict[str, Any]) -> dict[str, Any]:
+        """Return proposal facts only. A decision does not verify execution."""
+        proposal = result.get("proposal")
+        mode = proposal.get("execution_mode") if isinstance(proposal, dict) else None
+        return {
+            **public_action_result(result),
+            "execution_mode": mode if mode in ("SHADOW", "REAL") else "UNKNOWN",
+            "trust_level": "UNVERIFIED",
+            "usable_for_real_execution": False,
+            "permit_exposed": False,
+        }
+
     async def get_approval_status(self, request_id: str) -> dict[str, Any]:
         """Read one owned Operator Broker proposal without decision secrets."""
 
@@ -1793,7 +1821,7 @@ class RuntimeClient:
             )
         except Exception as exc:  # noqa: BLE001
             self._raise_daemon_error("get_approval_status", exc)
-        return self._action_result_metadata(result, "REAL")
+        return self._approval_result(result)
 
     async def cancel_approval(self, request_id: str) -> dict[str, Any]:
         """Cancel one owned pending proposal before an Operator decides it."""
@@ -1805,7 +1833,7 @@ class RuntimeClient:
             )
         except Exception as exc:  # noqa: BLE001
             self._raise_daemon_error("cancel_approval", exc)
-        return self._action_result_metadata(result, "REAL")
+        return self._approval_result(result)
 
     async def cancel_action(self, action_id: str) -> dict[str, Any]:
         """Request cancellation without inferring physical stop from its acknowledgement."""

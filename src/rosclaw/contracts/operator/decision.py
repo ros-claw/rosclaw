@@ -20,7 +20,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 from cryptography.hazmat.primitives import serialization
@@ -377,8 +377,6 @@ class DecisionReceiptV1:
         )
 
     def sign(self, private: Ed25519PrivateKey) -> DecisionReceiptV1:
-        from dataclasses import replace
-
         return replace(self, signature_b64=sign_b64(private, self.signing_payload()))
 
     def verify_signature(self, public_key_pem: str) -> bool:
@@ -433,3 +431,18 @@ class DecisionReceiptV1:
             display_hash=str(data.get("display_hash", "")),
             signature_b64=str(data.get("signature_b64", "")),
         )
+
+
+def verify_decision(
+    receipt: dict[str, Any], proof: OperatorDecisionProofV1, principal: str, public_key: str
+) -> DecisionReceiptV1:
+    """Check the signed admission fact even if its original start window has since elapsed."""
+    parsed = DecisionReceiptV1.from_dict(receipt)
+    expected = DecisionReceiptV1.for_proof(proof, principal, key_fingerprint(public_key))
+    if (
+        parsed.to_dict() != receipt
+        or replace(parsed, signature_b64="") != expected
+        or not parsed.verify_signature(public_key)
+    ):
+        raise ValueError("Unverified decision receipt")
+    return parsed
