@@ -26,6 +26,19 @@ a package index or a prepared local wheelhouse with the build backend.
 The offline first boot profile leaves hardware disabled. Inspect
 `rosclaw status --json` once a daemon is configured.
 
+Run `rosclaw doctor` or `rosclaw doctor --json` from any directory to check
+the installed Core, its robot profiles and any configured workspace. Local
+RealSense checks are advisory. Use `rosclaw doctor --full --json` for the
+extended workspace, CLI and optional runtime checks. Check the package
+alone with `rosclaw doctor --level package`. None of these checks grants
+permission to move a robot.
+
+When upgrading an earlier preview, keep the original workspace intact.
+The Body snapshot now includes the model and calibration digests. Import
+the reviewed model and calibration into a separate workspace, check the
+instance with `rosclaw body inspect --json`, then rebind any approved Robot
+Pack to the new snapshot. Obtain new previews and approvals before use.
+
 For the optional simulation, run these commands in the same checkout.
 
 ```bash

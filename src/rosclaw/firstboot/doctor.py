@@ -6,6 +6,7 @@ import importlib.util
 import json
 import os
 import platform
+import shlex
 import shutil
 import subprocess
 import sys
@@ -14,12 +15,11 @@ from enum import StrEnum
 from pathlib import Path
 
 from rosclaw import __version__
-from rosclaw.firstboot.workspace import get_rosclaw_home
 
 from .config import FirstbootConfig, generate_rosclaw_yaml, load_rosclaw_yaml
 from .mcp import MCP_COMMAND, generate_mcp_config
 from .telemetry import generate_telemetry_yaml
-from .workspace import ensure_minimal_workspace
+from .workspace import DEFAULT_DIRS, ensure_minimal_workspace, get_rosclaw_home, load_install_state
 
 
 class CheckStatus(StrEnum):
@@ -61,6 +61,7 @@ CORE_MODULES = [
     ("rosclaw.memory.interface", "MemoryInterface"),
     ("rosclaw.practice.episode_recorder", "EpisodeRecorder"),
     ("rosclaw.how.engine", "HeuristicEngine"),
+    ("rosclaw.runtime.eurdf_loader", "EURDFLoader"),
 ]
 
 
@@ -69,6 +70,53 @@ class FirstbootDoctor:
 
     def __init__(self, home: Path | None = None) -> None:
         self.home = home or get_rosclaw_home()
+
+    def run_core(
+        self,
+        *,
+        json_output: bool,
+        realsense: list[tuple[str, str, bool]],
+        recommendations: list[str],
+    ) -> DoctorResult:
+        """Check the installed package independently of any project or simulator."""
+        checks = [self._check_python(), *self._check_core_modules(), *self._check_eurdf_zoo()]
+        config = self.home / "config" / "rosclaw.yaml"
+        if config.exists() or config.is_symlink():
+            checks.extend(self._check_config_schema())
+        else:
+            checks.append(
+                CheckResult(
+                    "core.config_schema",
+                    "Config schema",
+                    CheckStatus.SKIP,
+                    False,
+                    "No workspace yet. Run `rosclaw firstboot` to configure one.",
+                )
+            )
+        for name, message, ok in realsense:
+            status = CheckStatus.PASS if ok else CheckStatus.WARN
+            if name == "Cosmos endpoint":
+                status = CheckStatus.SKIP
+            checks.append(
+                CheckResult(
+                    "optional.realsense." + name.lower().replace(" ", "_"),
+                    name,
+                    status,
+                    False,
+                    message,
+                )
+            )
+        if recommendations:
+            checks.append(
+                CheckResult(
+                    "optional.realsense.recommendations",
+                    "RealSense recommendations",
+                    CheckStatus.WARN,
+                    False,
+                    " ".join(recommendations),
+                )
+            )
+        return self._compile(checks, json_output=json_output)
 
     def run_bootstrap(
         self,
@@ -153,7 +201,7 @@ class FirstbootDoctor:
 
     def _check_python(self) -> CheckResult:
         version = platform.python_version()
-        ok = (platform.python_version_tuple()[0], platform.python_version_tuple()[1]) >= ("3", "11")
+        ok = (3, 11) <= tuple(map(int, version.split(".")[:2])) < (3, 14)
         if ok:
             return CheckResult("core.python", "Python version", CheckStatus.PASS, True, version)
         return CheckResult(
@@ -161,8 +209,8 @@ class FirstbootDoctor:
             "Python version",
             CheckStatus.FAIL,
             True,
-            f"{version} < 3.11",
-            "Install Python 3.11+ (Ubuntu: apt install python3.11 python3.11-venv)",
+            f"{version} outside the supported range",
+            "Install Python 3.11–3.13",
         )
 
     def _check_workspace_writable(self) -> CheckResult:
@@ -190,7 +238,15 @@ class FirstbootDoctor:
 
     def _check_install_json(self) -> CheckResult:
         path = self.home / "state" / "install.json"
-        if path.exists():
+        if path.exists() or path.is_symlink():
+            if not load_install_state(self.home):
+                return CheckResult(
+                    "core.install_json",
+                    "Install metadata",
+                    CheckStatus.WARN,
+                    False,
+                    "Invalid metadata. Review state/install.json manually.",
+                )
             return CheckResult(
                 "core.install_json",
                 "Install metadata",
@@ -209,7 +265,7 @@ class FirstbootDoctor:
 
     def _check_config_dir(self) -> CheckResult:
         path = self.home / "config"
-        if path.exists():
+        if path.is_dir():
             return CheckResult(
                 "core.config_dir",
                 "Config directory",
@@ -257,7 +313,8 @@ class FirstbootDoctor:
 
     def _check_mcp_config(self) -> CheckResult:
         cfg = load_rosclaw_yaml(self.home)
-        mcp_enabled = cfg.get("mcp", {}).get("enabled", True)
+        mcp = cfg.get("mcp", {})
+        mcp_enabled = isinstance(mcp, dict) and mcp.get("enabled", True)
         path = self.home / "config" / "mcp.json"
         if path.exists():
             return CheckResult(
@@ -358,12 +415,10 @@ class FirstbootDoctor:
         ]
 
     def _check_directories(self) -> list[CheckResult]:
-        from .workspace import DEFAULT_DIRS
-
         results: list[CheckResult] = []
         for rel in DEFAULT_DIRS:
             path = self.home / rel
-            if path.exists():
+            if path.is_dir():
                 results.append(
                     CheckResult(
                         f"core.dir.{rel.replace('/', '_')}",
@@ -387,31 +442,26 @@ class FirstbootDoctor:
         return results
 
     def _check_eurdf_zoo(self) -> list[CheckResult]:
-        from rosclaw.runtime.eurdf_loader import _default_zoo_path
+        # Check the catalog actually used by the loader, even in a different cwd.
+        try:
+            from rosclaw.runtime.eurdf_loader import _default_zoo_path
 
-        candidates = [
-            self.home / "robots" / "e-urdf-zoo",
-            _default_zoo_path(),
-        ]
-        for candidate in candidates:
-            if candidate.exists() and any(candidate.iterdir()):
+            path = _default_zoo_path()
+            if any(p.is_file() for p in path.glob("*/robot.eurdf.yaml")):
                 return [
-                    CheckResult(
-                        "core.eurdf_zoo",
-                        "e-URDF-Zoo",
-                        CheckStatus.PASS,
-                        False,
-                        str(candidate),
-                    )
+                    CheckResult("core.eurdf_zoo", "e-URDF-Zoo", CheckStatus.PASS, True, str(path))
                 ]
+            detail = f"No installed robot profiles at {path}"
+        except Exception as exc:
+            detail = str(exc)
         return [
             CheckResult(
                 "core.eurdf_zoo",
                 "e-URDF-Zoo",
-                CheckStatus.WARN,
-                False,
-                "not found",
-                "Install robot profiles or set robot_zoo_path in rosclaw.yaml",
+                CheckStatus.FAIL,
+                True,
+                detail,
+                "Reinstall ROSClaw with the packaged robot profiles.",
             )
         ]
 
@@ -502,42 +552,63 @@ class FirstbootDoctor:
         checks: list[CheckResult] = []
         bwrap = probe["bwrap"]
         if bwrap["path"] and bwrap["smoke_ok"]:
-            checks.append(CheckResult(
-                "os_isolation.bwrap", "OS isolation (bwrap)",
-                CheckStatus.PASS, False,
-                f"bwrap 可用且 smoke 通过：{bwrap['path']}",
-            ))
+            checks.append(
+                CheckResult(
+                    "os_isolation.bwrap",
+                    "OS isolation (bwrap)",
+                    CheckStatus.PASS,
+                    False,
+                    f"bwrap 可用且 smoke 通过：{bwrap['path']}",
+                )
+            )
         elif bwrap["path"]:
-            checks.append(CheckResult(
-                "os_isolation.bwrap", "OS isolation (bwrap)",
-                CheckStatus.WARN, False,
-                f"bwrap 已安装但 smoke 失败（user namespace 受限？）："
-                f"{bwrap['detail']}——shell 将走会话内确认卡降级",
-                "检查内核 user namespace 设置（如 kernel.unprivileged_userns_clone=1 / "
-                "apparmor userns 策略），或重装 bubblewrap",
-            ))
+            checks.append(
+                CheckResult(
+                    "os_isolation.bwrap",
+                    "OS isolation (bwrap)",
+                    CheckStatus.WARN,
+                    False,
+                    f"bwrap 已安装但 smoke 失败（user namespace 受限？）："
+                    f"{bwrap['detail']}——shell 将走会话内确认卡降级",
+                    "检查内核 user namespace 设置（如 kernel.unprivileged_userns_clone=1 / "
+                    "apparmor userns 策略），或重装 bubblewrap",
+                )
+            )
         else:
-            checks.append(CheckResult(
-                "os_isolation.bwrap", "OS isolation (bwrap)",
-                CheckStatus.WARN, False,
-                "本机无 bwrap——shell 类操作将在会话内弹确认卡（降级运行）",
-                "sudo apt install bubblewrap（或提供等效 OS 沙箱）",
-            ))
+            checks.append(
+                CheckResult(
+                    "os_isolation.bwrap",
+                    "OS isolation (bwrap)",
+                    CheckStatus.WARN,
+                    False,
+                    "本机无 bwrap——shell 类操作将在会话内弹确认卡（降级运行）",
+                    "sudo apt install bubblewrap（或提供等效 OS 沙箱）",
+                )
+            )
         container = probe["container"]
-        checks.append(CheckResult(
-            "os_isolation.container", "Container backend",
-            CheckStatus.PASS if container else CheckStatus.WARN, False,
-            f"容器后端可用：{container}" if container else "无 docker/podman（可选后端）",
-            None if container else "可选：安装 docker 或 podman 作为隔离后端",
-        ))
+        checks.append(
+            CheckResult(
+                "os_isolation.container",
+                "Container backend",
+                CheckStatus.PASS if container else CheckStatus.WARN,
+                False,
+                f"容器后端可用：{container}" if container else "无 docker/podman（可选后端）",
+                None if container else "可选：安装 docker 或 podman 作为隔离后端",
+            )
+        )
         graphics = probe["graphics"]
-        checks.append(CheckResult(
-            "os_isolation.graphics", "Graphics backend",
-            CheckStatus.PASS if graphics else CheckStatus.WARN, False,
-            f"渲染图形后端：{graphics}" if graphics
-            else "无 OSMesa/EGL——headless 仿真渲染不可用",
-            None if graphics else "sudo apt install libosmesa6（或配置 EGL）",
-        ))
+        checks.append(
+            CheckResult(
+                "os_isolation.graphics",
+                "Graphics backend",
+                CheckStatus.PASS if graphics else CheckStatus.WARN,
+                False,
+                f"渲染图形后端：{graphics}"
+                if graphics
+                else "无 OSMesa/EGL——headless 仿真渲染不可用",
+                None if graphics else "sudo apt install libosmesa6（或配置 EGL）",
+            )
+        )
         return checks
 
     def _check_practice(self) -> list[CheckResult]:
@@ -576,27 +647,42 @@ class FirstbootDoctor:
         try:
             config = load_typed_configs(self.home)[0].structured
             if config.backend != "mysql":
-                return [CheckResult(
-                    "runtime.memory", "Memory backend", CheckStatus.WARN, False,
-                    f"Configured {config.backend} backend. SeekDB SQL was not checked.",
-                )]
+                return [
+                    CheckResult(
+                        "runtime.memory",
+                        "Memory backend",
+                        CheckStatus.WARN,
+                        False,
+                        f"Configured {config.backend} backend. SeekDB SQL was not checked.",
+                    )
+                ]
             store = StoreFactory.create_structured_store(backend=config.backend, url=config.dsn)
             try:
                 store.connect()
                 count = store.count("memory_items", {"status": "active"})
             finally:
                 store.disconnect()
-            return [CheckResult(
-                "runtime.memory", "Memory backend", CheckStatus.PASS, False,
-                f"SeekDB SQL accessible ({count} active memory items)",
-            )]
+            return [
+                CheckResult(
+                    "runtime.memory",
+                    "Memory backend",
+                    CheckStatus.PASS,
+                    False,
+                    f"SeekDB SQL accessible ({count} active memory items)",
+                )
+            ]
         except Exception as exc:
             message = str(exc) if isinstance(exc, StoreConfigurationError) else type(exc).__name__
-            return [CheckResult(
-                "runtime.memory", "Memory backend", CheckStatus.WARN, False,
-                f"SeekDB history unavailable. {message}",
-                "Check ROSCLAW_SEEKDB_URL and run rosclaw db status --json.",
-            )]
+            return [
+                CheckResult(
+                    "runtime.memory",
+                    "Memory backend",
+                    CheckStatus.WARN,
+                    False,
+                    f"SeekDB history unavailable. {message}",
+                    "Check ROSCLAW_SEEKDB_URL and run rosclaw db status --json.",
+                )
+            ]
 
     def _check_docker(self) -> list[CheckResult]:
         docker_path = shutil.which("docker")
@@ -806,53 +892,81 @@ class FirstbootDoctor:
     # ------------------------------------------------------------------
 
     def _auto_fix(self, checks: list[CheckResult]) -> None:
-        """Apply safe fixes only."""
+        """Create missing files only, without replacing user configuration."""
+        directories = {f"core.dir.{rel.replace('/', '_')}": rel for rel in DEFAULT_DIRS}
+        directories.update({"core.config_dir": "config", "core.workspace": "."})
+        files = {
+            "core.install_json": "state/install.json",
+            "core.config_schema": "config/rosclaw.yaml",
+            "core.mcp_config": "config/mcp.json",
+            "core.telemetry_config": "config/telemetry.yaml",
+        }
+        # Check every location the repair helpers may write or chmod before any
+        # helper runs. A linked workspace must be reviewed by its owner.
+        targets = (
+            *directories.values(),
+            *files.values(),
+            "bin",
+            "state/workspace.json",
+            "state/install_id",
+        )
+        paths = {self.home}
+        for rel in targets:
+            path = self.home / rel
+            paths.add(path)
+            paths.update(path.parents)
+        if any(path.is_symlink() for path in paths):
+            checks.append(
+                CheckResult(
+                    "core.repair_paths",
+                    "Repair paths",
+                    CheckStatus.FAIL,
+                    True,
+                    "No repairs applied",
+                    "Review linked paths manually",
+                )
+            )
+            return
         for check in checks:
-            if check.status != CheckStatus.FAIL and check.status != CheckStatus.WARN:
+            if check.status not in (CheckStatus.FAIL, CheckStatus.WARN):
                 continue
-
-            if check.id == "core.config_dir":
-                (self.home / "config").mkdir(parents=True, exist_ok=True)
+            try:
+                if check.id == "core.cli":
+                    self._create_path_shim(check)
+                    continue
+                if check.id == "core.permissions":
+                    self._tighten_permissions(check)
+                    continue
+                if check.id not in files and check.id not in directories:
+                    continue
+                path = self.home / (files.get(check.id) or directories[check.id])
+                message = "created"
+                if check.id in directories:
+                    path.mkdir(parents=True, exist_ok=True)
+                    if check.id == "core.workspace" and not os.access(path, os.W_OK):
+                        continue
+                elif path.exists():
+                    check.fix = f"Review existing {path} manually"
+                    continue
+                elif check.id == "core.install_json":
+                    ensure_minimal_workspace(self.home)
+                    message = "regenerated"
+                elif check.id == "core.config_schema":
+                    config = FirstbootConfig(workspace={"home": str(self.home)})
+                    config.apply_profile("offline")
+                    generate_rosclaw_yaml(self.home, config)
+                    if self._check_config_schema()[0].status != CheckStatus.PASS:
+                        continue
+                    message = "regenerated"
+                elif check.id == "core.mcp_config":
+                    generate_mcp_config(self.home)
+                elif check.id == "core.telemetry_config":
+                    generate_telemetry_yaml(self.home, enabled=False)
                 check.status = CheckStatus.PASS
-                check.message = "created"
+                check.message = message
                 check.fix = None
-            elif check.id == "core.workspace":
-                self.home.mkdir(parents=True, exist_ok=True)
-                check.status = CheckStatus.PASS
-                check.message = "created"
-                check.fix = None
-            elif check.id.startswith("core.dir."):
-                rel = check.id.replace("core.dir.", "").replace("_", "/")
-                (self.home / rel).mkdir(parents=True, exist_ok=True)
-                check.status = CheckStatus.PASS
-                check.message = "created"
-                check.fix = None
-            elif check.id == "core.install_json":
-                ensure_minimal_workspace(self.home)
-                check.status = CheckStatus.PASS
-                check.message = "regenerated"
-                check.fix = None
-            elif check.id == "core.config_schema":
-                config = FirstbootConfig(workspace={"home": str(self.home)})
-                config.apply_profile("offline")
-                generate_rosclaw_yaml(self.home, config)
-                check.status = CheckStatus.PASS
-                check.message = "regenerated"
-                check.fix = None
-            elif check.id == "core.mcp_config":
-                generate_mcp_config(self.home)
-                check.status = CheckStatus.PASS
-                check.message = "created"
-                check.fix = None
-            elif check.id == "core.telemetry_config":
-                generate_telemetry_yaml(self.home, enabled=False)
-                check.status = CheckStatus.PASS
-                check.message = "created"
-                check.fix = None
-            elif check.id == "core.cli":
-                self._create_path_shim(check)
-            elif check.id == "core.permissions":
-                self._tighten_permissions(check)
+            except (OSError, ValueError) as exc:
+                check.message = f"Repair failed: {exc}"
 
     def _create_path_shim(self, check: CheckResult) -> None:
         """Create a PATH shim so the rosclaw command is reachable."""
@@ -870,13 +984,13 @@ class FirstbootDoctor:
             return
 
         shim_dir = self.home / "bin"
+        if shim_dir.is_symlink() or self.home.is_symlink():
+            return
         shim_dir.mkdir(parents=True, exist_ok=True)
         shim = shim_dir / "rosclaw"
-        shim.write_text(
-            f'#!/usr/bin/env bash\nexec "{python}" -m rosclaw.cli "$@"\n',
-            encoding="utf-8",
-        )
-        shim.chmod(0o755)
+        with shim.open("x", encoding="utf-8") as stream:
+            stream.write(f'#!/bin/sh\nexec {shlex.quote(python)} -m rosclaw.entrypoint "$@"\n')
+            os.fchmod(stream.fileno(), 0o755)
         check.status = CheckStatus.WARN
         check.message = f"rosclaw shim created at {shim}; add {shim_dir} to PATH"
         check.fix = f'export PATH="{shim_dir}:$PATH"'
@@ -890,7 +1004,9 @@ class FirstbootDoctor:
                 self.home / "state",
                 self.home / "logs",
             ):
-                if path.exists():
+                if path.is_symlink():
+                    return
+                if path.is_dir():
                     path.chmod(0o700)
             check.status = CheckStatus.PASS
             check.message = "tightened"
@@ -946,7 +1062,7 @@ class FirstbootDoctor:
 
     def _print_human(self, result: DoctorResult) -> None:
         print("=" * 60)
-        print("ROSClaw Doctor")
+        print(f"ROSClaw v{__version__} — Doctor")
         print("=" * 60)
 
         categories: dict[str, list[CheckResult]] = {"Core": [], "Runtime": [], "Optional": []}
@@ -963,13 +1079,12 @@ class FirstbootDoctor:
                 continue
             print(f"\n{category}:")
             for c in items:
-                icon = (
-                    "✅"
-                    if c.status == CheckStatus.PASS
-                    else "⚠️"
-                    if c.status == CheckStatus.WARN
-                    else "❌"
-                )
+                icon = {
+                    CheckStatus.PASS: "✅",
+                    CheckStatus.WARN: "⚠️",
+                    CheckStatus.SKIP: "⏭",
+                    CheckStatus.FAIL: "❌",
+                }[c.status]
                 print(f"  {icon} {c.name:<30} {c.message}")
 
         print("\n" + "=" * 60)
@@ -1010,8 +1125,10 @@ class FirstbootDoctor:
             for check in result.checks
             if check.id.startswith("core.module.") and check.required
         ]
-        package_healthy = passed("core.python") and all(
-            check.status == CheckStatus.PASS for check in module_checks
+        package_healthy = (
+            passed("core.python")
+            and ("core.eurdf_zoo" not in checks or passed("core.eurdf_zoo"))
+            and all(check.status == CheckStatus.PASS for check in module_checks)
         )
         return {
             "package_healthy": package_healthy,
@@ -1022,35 +1139,3 @@ class FirstbootDoctor:
             "robot_connected": False,
             "real_execution_ready": False,
         }
-
-
-def render_legacy_doctor_report(checks: list[tuple[str, str, bool]], issues: list[str]) -> int:
-    """Render the legacy human-readable doctor report for backward compatibility.
-
-    This is used by the unqualified `rosclaw doctor` path.
-    """
-    print("=" * 60)
-    print("ROSClaw v1.0 — Doctor")
-    print("=" * 60)
-    for name, value, ok in checks:
-        icon = "✅" if ok else "❌"
-        print(f"  {icon} {name:<30} {value}")
-    print("=" * 60)
-
-    if issues:
-        print(f"\n⚠️  Issues found ({len(issues)}):")
-        for i, issue in enumerate(issues, 1):
-            print(f"  {i}. {issue}")
-        print("\nRecommendations:")
-        if any("e-URDF-Zoo" in i for i in issues):
-            print("  • Ensure e-urdf-zoo/ directory exists alongside src/")
-        if any("rosclaw.yaml" in i for i in issues):
-            print("  • Run: rosclaw firstboot")
-        if any("Not installed" in i for i in issues):
-            print("  • Install deps: pip install -e .")
-        return 1
-
-    print("\nPackage and configuration checks passed.")
-    print("Robot connected: NO (not checked)")
-    print("Real execution ready: NO (not checked)")
-    return 0

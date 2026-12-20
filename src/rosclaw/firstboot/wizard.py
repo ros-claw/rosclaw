@@ -9,6 +9,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from rosclaw import __version__
 from rosclaw.feedback.installation import InstallationManager
 from rosclaw.feedback.telemetry_client import TelemetryClient
 
@@ -431,7 +432,8 @@ def _write_firstboot(
         generate_mcp_config(home)
 
     install_state = load_install_state(home) or {}
-    install_channel = install_state.get("install_channel", "stable")
+    install_state.setdefault("installer_version", __version__)
+    install_channel = install_state.setdefault("install_channel", config.workspace["install_channel"])
     install_state["firstboot_completed"] = True
     install_state["firstboot_profile"] = profile
     install_state["firstboot_robot"] = robot

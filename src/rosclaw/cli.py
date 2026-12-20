@@ -337,10 +337,12 @@ def _cmd_doctor_ros2() -> int:
 def cmd_doctor(args: argparse.Namespace) -> int:
     """Deep health diagnosis for ROSClaw runtime and dependencies."""
     home = resolve_home()
+    if getattr(args, "fix", False) or not (home / "config" / "installation.json").is_file():
+        return _run_doctor(args)
     client = TelemetryClient(home)
     _record_doctor_event(client, "doctor_started")
 
-    exit_code = 0
+    exit_code = 1
     try:
         exit_code = _run_doctor(args)
     finally:
@@ -453,148 +455,24 @@ def _run_doctor(args: argparse.Namespace) -> int:
     if getattr(args, "realsense", False):
         return _run_doctor_realsense(args)
 
-    # New structured firstboot doctor modes
-    if any(
-        getattr(args, flag, False)
-        for flag in ("bootstrap", "full", "fix", "json", "gpu", "network")
-    ):
-        from rosclaw.firstboot.doctor import FirstbootDoctor
+    from rosclaw.firstboot.doctor import FirstbootDoctor
 
-        doctor = FirstbootDoctor(resolve_home())
-        if getattr(args, "bootstrap", False):
-            doctor_result = doctor.run_bootstrap(
-                fix=getattr(args, "fix", False),
-                json_output=getattr(args, "json", False),
-            )
-        else:
-            doctor_result = doctor.run_full(
-                fix=getattr(args, "fix", False),
-                json_output=getattr(args, "json", False),
-                check_gpu=getattr(args, "gpu", False),
-                check_network=getattr(args, "network", False),
-            )
-        return doctor_result.exit_code
-
-    import importlib
-    import platform
-
-    issues = []
-    checks = []
-
-    # 1. Python version
-    py_version = platform.python_version()
-    py_ok = py_version >= "3.11"
-    checks.append(("Python version", py_version, py_ok))
-    if not py_ok:
-        issues.append(f"Python {py_version} < 3.11 (recommended)")
-
-    # 2. Core modules import
-    core_modules = [
-        ("rosclaw.core.runtime", "Runtime"),
-        ("rosclaw.core.event_bus", "EventBus"),
-        ("rosclaw.provider.core.registry", "ProviderRegistry"),
-        ("rosclaw.sandbox.runtime_adapter", "SandboxRuntimeAdapter"),
-        ("rosclaw.memory.interface", "MemoryInterface"),
-        ("rosclaw.practice.episode_recorder", "EpisodeRecorder"),
-        ("rosclaw.how.engine", "HeuristicEngine"),
-        ("rosclaw.runtime.eurdf_loader", "EURDFLoader"),
-    ]
-    for mod_name, cls_name in core_modules:
-        try:
-            mod = importlib.import_module(mod_name)
-            getattr(mod, cls_name)
-            checks.append((f"Module {mod_name}", "OK", True))
-        except Exception as exc:
-            checks.append((f"Module {mod_name}", f"FAIL: {exc}", False))
-            issues.append(f"Cannot import {mod_name}: {exc}")
-
-    # 3. e-URDF-Zoo accessibility
-    from rosclaw.runtime.eurdf_loader import _default_zoo_path
-
-    zoo_path = _default_zoo_path()
-    zoo_ok = zoo_path.exists() and any(zoo_path.iterdir())
-    checks.append(("e-URDF-Zoo", str(zoo_path), zoo_ok))
-    if not zoo_ok:
-        issues.append(f"e-URDF-Zoo not found at {zoo_path}")
-
-    # 4. Config file
-    config_path = Path("rosclaw.yaml")
-    config_ok = config_path.exists()
-    checks.append(("Workspace config", str(config_path), config_ok))
-    if not config_ok:
-        issues.append("No rosclaw.yaml in current directory. Run `rosclaw init`.")
-
-    # 5. Key dependencies
-    deps = ["yaml", "numpy", "pytest", "asyncio"]
-    for dep in deps:
-        try:
-            mod = importlib.import_module(dep)
-            ver = getattr(mod, "__version__", "unknown")
-            checks.append((f"Dependency {dep}", ver, True))
-        except ImportError:
-            checks.append((f"Dependency {dep}", "MISSING", False))
-            issues.append(f"Python package '{dep}' not installed")
-
-    # 6. GPU / CUDA (optional)
-    try:
-        import torch
-
-        cuda_ok = torch.cuda.is_available()
-        device_count = torch.cuda.device_count() if cuda_ok else 0
-        checks.append(
-            ("PyTorch CUDA", f"{device_count} device(s)" if cuda_ok else "Not available", cuda_ok)
-        )
-    except ImportError:
-        checks.append(("PyTorch", "Not installed", True))  # optional
-
-    # 7. MuJoCo (required for the supported simulation golden path)
-    try:
-        import mujoco
-
-        checks.append(("MuJoCo", mujoco.__version__, True))
-    except ImportError:
-        checks.append(("MuJoCo", "Not installed", False))
-        issues.append("MuJoCo is not installed")
-
-    # 8. RealSense D405 stack (always reported; default doctor stays passable)
-    rs_checks, rs_warnings, rs_issues = _collect_realsense_checks(args)
-    checks.extend(rs_checks)
-    recommendations = rs_warnings + rs_issues
-
-    # Output
-    print("=" * 60)
-    print("ROSClaw v1.0 — Doctor")
-    print("=" * 60)
-    for name, value, ok in checks:
-        icon = "✅" if ok else "❌"
-        print(f"  {icon} {name:<30} {value}")
-    print("=" * 60)
-
-    # Auto-register builtin providers and skills if missing
-    _providers, _skills = _auto_register_builtins()
-
-    if recommendations:
-        print(f"\n💡 RealSense recommendations ({len(recommendations)}):")
-        for r in recommendations:
-            print(f"  • {r}")
-
-    if issues:
-        print(f"\n⚠️  Issues found ({len(issues)}):")
-        for i, issue in enumerate(issues, 1):
-            print(f"  {i}. {issue}")
-        print("\nRecommendations:")
-        if any("e-URDF-Zoo" in i for i in issues):
-            print("  • Ensure e-urdf-zoo/ directory exists alongside src/")
-        if any("rosclaw.yaml" in i for i in issues):
-            print("  • Run: rosclaw init")
-        if any("Not installed" in i for i in issues):
-            print("  • Install deps: pip install -e .")
-        return 1
-
-    print("\nPackage and configuration checks passed.")
-    print("Robot connected: NO (not checked)")
-    print("Real execution ready: NO (run `rosclaw doctor --level verified` for simulation)")
-    return 0
+    doctor = FirstbootDoctor(resolve_home())
+    fix = getattr(args, "fix", False)
+    as_json = getattr(args, "json", False)
+    if getattr(args, "bootstrap", False):
+        return doctor.run_bootstrap(fix=fix, json_output=as_json).exit_code
+    if fix or any(getattr(args, flag, False) for flag in ("full", "gpu", "network")):
+        return doctor.run_full(
+            fix=fix,
+            json_output=as_json,
+            check_gpu=getattr(args, "gpu", False),
+            check_network=getattr(args, "network", False),
+        ).exit_code
+    checks, warnings, issues = _collect_realsense_checks(args)
+    return doctor.run_core(
+        json_output=as_json, realsense=checks, recommendations=warnings + issues
+    ).exit_code
 
 
 def _record_doctor_event(
@@ -1044,7 +922,7 @@ def cmd_dashboard(args: argparse.Namespace) -> int:
         host = getattr(args, "host", "0.0.0.0")
         port = getattr(args, "port", 8765)
         trace_id = getattr(args, "trace", None)
-        print("ROSClaw v1.0 Dashboard")
+        print(f"ROSClaw v{_version()} Dashboard")
         print("[ROSClaw] Starting Dashboard Web Server...")
         dashboard_path = f"/traces?trace_id={trace_id}" if trace_id else "/traces"
         print(f"[ROSClaw] Trace Dashboard URL: http://localhost:{port}{dashboard_path}")
@@ -1229,7 +1107,7 @@ def _print_dashboard_status() -> int:
 
     # Output
     print("=" * 60)
-    print("ROSClaw v1.0 Dashboard")
+    print(f"ROSClaw v{_version()} Dashboard")
     print("=" * 60)
     print(f"Config:       {'found' if has_config else 'missing'}")
     print(f"Providers:    {provider_count} registered")
@@ -5889,8 +5767,11 @@ def _collect_realsense_checks(
                 text=True,
                 timeout=15,
             )
-            enum_ok = proc.returncode == 0
+            output = proc.stdout.strip().lower()
+            enum_ok = proc.returncode == 0 and bool(output) and "no device" not in output
             summary = "found" if enum_ok else "no devices"
+            if not enum_ok:
+                issues.append("RealSense enumeration did not find a device")
             if enum_ok:
                 # Detect USB mode from output
                 if "USB2" in proc.stdout or "Usb2" in proc.stdout:
@@ -5900,6 +5781,7 @@ def _collect_realsense_checks(
         except Exception as exc:
             enum_ok = False
             summary = f"error: {exc}"
+            issues.append("RealSense enumeration failed")
     else:
         enum_ok = False
         summary = "not installed"
@@ -5911,8 +5793,8 @@ def _collect_realsense_checks(
         import pyrealsense2 as rs
 
         checks.append(("pyrealsense2", getattr(rs, "__version__", "installed"), True))
-    except ImportError:
-        checks.append(("pyrealsense2", "not installed", True))
+    except (ImportError, OSError, RuntimeError):
+        checks.append(("pyrealsense2", "unavailable", False))
         warnings.append("pyrealsense2 not installed; bench will fall back to rs-data-collect")
 
     # 3. ROS2 checks
@@ -5937,7 +5819,7 @@ def _collect_realsense_checks(
                 timeout=10,
             )
             pkg_list = proc.stdout if proc.returncode == 0 else ""
-            has_realsense2_camera = "realsense2_camera" in pkg_list
+            has_realsense2_camera = "realsense2_camera" in pkg_list.splitlines()
             checks.append(
                 (
                     "realsense2_camera package",
@@ -5957,19 +5839,22 @@ def _collect_realsense_checks(
         records = registry.list()
         for name in ("librealsense-mcp", "realsense-ros-mcp"):
             rec = next((r for r in records if r.name == name), None)
-            if rec:
+            if rec and rec.status in ("installed", "healthy"):
                 installed_ok.append(f"{name} ({rec.status})")
+            elif rec:
+                issues.append(f"{name} health is unverified ({rec.status}). Run `rosclaw mcp health`.")
             else:
                 issues.append(f"{name} not installed; run `rosclaw mcp install --from-git ...`")
         checks.append(
             (
                 "RealSense MCPs",
                 ", ".join(installed_ok) if installed_ok else "none",
-                bool(installed_ok),
+                len(installed_ok) == 2,
             )
         )
     except Exception as exc:
         checks.append(("RealSense MCPs", f"error: {exc}", False))
+        issues.append("Unable to read the RealSense MCP inventory")
 
     # 5. e-URDF profile
     try:
@@ -5985,17 +5870,19 @@ def _collect_realsense_checks(
         issues.append(f"Could not load realsense_d405 profile: {exc}")
 
     # 6. Cosmos endpoint (optional)
+    if not getattr(args, "network", False):
+        checks.append(("Cosmos endpoint", "not checked (use --realsense --network)", False))
+        return checks, warnings, issues
     cosmos_reachable = False
     try:
         import urllib.request
 
         req = urllib.request.Request("http://127.0.0.1:5000/health", method="HEAD")
-        req.timeout = 2  # type: ignore[attr-defined]
         with urllib.request.urlopen(req, timeout=2) as resp:
             cosmos_reachable = resp.status == 200
     except Exception:
         pass
-    checks.append(("Cosmos endpoint", "reachable" if cosmos_reachable else "not reachable", True))
+    checks.append(("Cosmos endpoint", "reachable" if cosmos_reachable else "not reachable", cosmos_reachable))
 
     return checks, warnings, issues
 
@@ -6006,6 +5893,8 @@ def _run_doctor_realsense(args: argparse.Namespace) -> int:
 
     result = {
         "profile": "realsense",
+        "scope": "local_inventory",
+        "real_execution_ready": False,
         "checks": [{"name": n, "value": v, "ok": o} for n, v, o in checks],
         "warnings": warnings,
         "issues": issues,
@@ -6835,7 +6724,7 @@ def _main() -> int:
     add_trace_store_args(trace_replay_parser)
 
     # doctor
-    doctor_parser = subparsers.add_parser("doctor", help="Run health diagnosis")
+    doctor_parser = subparsers.add_parser("doctor", help="Check Core and optional local devices (--full for workspace diagnostics)")
     doctor_parser.add_argument(
         "--ros2", action="store_true", help="Check ROS2 environment profile (L1-L5)"
     )

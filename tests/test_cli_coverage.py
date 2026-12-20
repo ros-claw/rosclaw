@@ -95,7 +95,11 @@ class TestDoctorEdgeCases:
         assert "Doctor" in captured.out
         assert code == 1
 
-    def test_doctor_no_zoo_no_config(self, capsys, tmp_path):
+    def test_doctor_no_zoo_no_config(self, capsys, tmp_path, monkeypatch):
+        # The installed catalog is independent of the current working directory.
+        monkeypatch.setenv("ROSCLAW_HOME", str(tmp_path / "home"))
+        monkeypatch.setattr("rosclaw.runtime.eurdf_loader._default_zoo_path", lambda: tmp_path)
+
         import os
 
         from rosclaw.cli import main

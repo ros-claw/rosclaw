@@ -114,6 +114,8 @@ If `rosclaw.yaml` already exists, it is **backed up** and **merged** with the ne
 
 ```bash
 rosclaw --version
+rosclaw doctor                  # Installed Core and local device inventory
+rosclaw doctor --json           # The same checks as JSON
 rosclaw doctor --bootstrap      # Minimal health check
 rosclaw doctor --full           # Complete check
 rosclaw doctor --full --json    # Structured report
@@ -127,9 +129,11 @@ rosclaw profile current
 
 - Missing workspace directories
 - Missing default configs
-- Missing or outdated `mcp.json`
+- Missing `mcp.json`
 - Missing PATH shim
-- Small schema migrations
+
+Review existing invalid files or linked workspace paths manually. The
+repair command preserves user files and reports unresolved errors.
 
 It **never**:
 

@@ -11,7 +11,7 @@ from typing import Any
 import yaml
 
 from .mcp import MCP_COMMAND
-from .workspace import backup_file
+from .workspace import backup_file, install_channel
 
 logger = logging.getLogger("rosclaw.firstboot.config")
 
@@ -152,7 +152,7 @@ class FirstbootConfig:
                 "home": home,
                 "profile": "offline",
                 "mode": "local",
-                "install_channel": "stable",
+                "install_channel": install_channel(),
                 "auto_update": False,
             },
         )
@@ -427,8 +427,9 @@ def load_rosclaw_yaml(home: Path) -> dict[str, Any]:
     if not path.exists():
         return {}
     try:
-        return yaml.safe_load(path.read_text(encoding="utf-8")) or {}
-    except (yaml.YAMLError, OSError):
+        data = yaml.safe_load(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (yaml.YAMLError, OSError, UnicodeError):
         return {}
 
 
@@ -445,20 +446,25 @@ def validate_config(home: Path) -> tuple[bool, list[str]]:
 
     try:
         data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
-    except yaml.YAMLError as exc:
-        return False, [f"Invalid YAML: {exc}"]
+    except (yaml.YAMLError, OSError, UnicodeError):
+        return False, ["Unreadable or invalid rosclaw.yaml"]
+    if not isinstance(data, dict):
+        return False, ["rosclaw.yaml must contain a mapping"]
 
     required_top_level = {"schema_version", "workspace", "runtime", "sandbox"}
     missing = required_top_level - set(data.keys())
     if missing:
         errors.append(f"Missing top-level keys: {sorted(missing)}")
+    for section in ("workspace", "runtime", "sandbox", "mcp"):
+        if not isinstance(data.get(section, {}), dict):
+            return False, [f"{section} must contain a mapping"]
 
     workspace = data.get("workspace", {})
-    if not workspace.get("home"):
+    if not isinstance(workspace.get("home"), str) or not workspace["home"].strip():
         errors.append("workspace.home is required")
 
     runtime = data.get("runtime", {})
-    if not runtime.get("robot_id"):
+    if not isinstance(runtime.get("robot_id"), str) or not runtime["robot_id"].strip():
         errors.append("runtime.robot_id is required")
 
     return len(errors) == 0, errors

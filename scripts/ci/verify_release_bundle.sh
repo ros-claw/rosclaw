@@ -76,6 +76,22 @@ PYCORE
   export PATH="$PWD/.venv/bin:$PATH"
   .venv/bin/rosclaw firstboot --yes --profile offline --no-telemetry
   .venv/bin/rosclaw doctor --level package
+  (
+    cd "$HOME"
+    rosclaw doctor
+    rosclaw doctor --json > "$work/doctor.json"
+    python -I - "$work/doctor.json" <<'PYDOCTOR'
+import json
+import sys
+with open(sys.argv[1]) as f:
+    report = json.load(f)
+assert report["exit_code"] == 0
+assert report["readiness"]["package_healthy"]
+assert report["readiness"]["configured"]
+assert not report["readiness"]["real_execution_ready"]
+assert all(c["status"] == "PASS" for c in report["checks"] if c["required"])
+PYDOCTOR
+  )
   .venv/bin/rosclaw body init --robot limo --name dev_limo
   .venv/bin/rosclaw body inspect --json > "$work/profile.json"
   .venv/bin/python -I - "$work/profile.json" <<'PYBODY'

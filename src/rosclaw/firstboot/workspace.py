@@ -10,6 +10,10 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 
+from packaging.version import Version
+
+from rosclaw import __version__
+
 FEEDBACK_PATHS = (
     "telemetry/events",
     "telemetry/heartbeat",
@@ -76,6 +80,11 @@ def get_rosclaw_home() -> Path:
     relative to this directory instead of hard-coding ``Path.home() / '.rosclaw'``.
     """
     return resolve_home()
+
+
+def install_channel() -> str:
+    default = "prerelease" if Version(__version__).is_prerelease else "stable"
+    return os.environ.get("ROSCLAW_CHANNEL") or default
 
 
 def detect_platform() -> PlatformInfo:
@@ -157,8 +166,9 @@ def load_install_state(home: Path) -> dict | None:
     if not path.exists():
         return None
     try:
-        return json.loads(path.read_text(encoding="utf-8"))
-    except (json.JSONDecodeError, OSError):
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else None
+    except (ValueError, OSError):
         return None
 
 
@@ -180,9 +190,19 @@ def ensure_minimal_workspace(home: Path, platform: PlatformInfo | None = None) -
     for rel in ("config", "logs", "cache", "state", *FEEDBACK_PATHS):
         (home / rel).mkdir(parents=True, exist_ok=True)
 
+    workspace_state_path = home / "state" / "workspace.json"
+    previous_id = None
+    if workspace_state_path.exists():
+        previous = json.loads(workspace_state_path.read_text(encoding="utf-8"))
+        previous_id = previous.get("install_id") if isinstance(previous, dict) else None
+        if not isinstance(previous_id, str) or not previous_id.strip():
+            raise ValueError("Review workspace.json before regenerating install metadata")
     install_id_path = home / "state" / "install_id"
     if not install_id_path.exists():
-        install_id_path.write_text(str(uuid.uuid4()), encoding="utf-8")
+        install_id_path.write_text(previous_id or str(uuid.uuid4()), encoding="utf-8")
+    install_id = install_id_path.read_text(encoding="utf-8").strip()
+    if not install_id or (previous_id is not None and previous_id != install_id):
+        raise ValueError("Review inconsistent workspace and install IDs")
 
     if platform is None:
         platform = detect_platform()
@@ -191,11 +211,11 @@ def ensure_minimal_workspace(home: Path, platform: PlatformInfo | None = None) -
 
     state = {
         "schema_version": "1.0",
-        "install_id": install_id_path.read_text(encoding="utf-8").strip(),
+        "install_id": install_id,
         "installed_at": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
-        "installer_version": "1.0.0",
+        "installer_version": __version__,
         "install_backend": "unknown",
-        "install_channel": os.environ.get("ROSCLAW_CHANNEL", "stable"),
+        "install_channel": install_channel(),
         "platform": {
             "os": platform.os,
             "arch": platform.arch,
@@ -210,14 +230,15 @@ def ensure_minimal_workspace(home: Path, platform: PlatformInfo | None = None) -
         "last_doctor_status": "pending",
     }
     save_install_state(home, state)
+    if previous_id is not None:
+        return state
 
     workspace_state = {
         "schema_version": "1.0",
-        "install_id": install_id_path.read_text(encoding="utf-8").strip(),
+        "install_id": install_id,
         "updated_at": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
         "initialized": True,
     }
-    workspace_state_path = home / "state" / "workspace.json"
     workspace_state_path.write_text(
         json.dumps(workspace_state, indent=2, ensure_ascii=False),
         encoding="utf-8",

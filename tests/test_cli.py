@@ -7,6 +7,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+from rosclaw import __version__
 from rosclaw.body.service import BodyInstanceService
 
 
@@ -139,7 +140,7 @@ class TestDoctor:
         sys.argv = ["rosclaw", "doctor"]
         main()
         captured = capsys.readouterr()
-        assert "ROSClaw v1.0 — Doctor" in captured.out
+        assert f"ROSClaw v{__version__} — Doctor" in captured.out
         assert "Python version" in captured.out
         assert "e-URDF-Zoo" in captured.out
 
@@ -157,10 +158,8 @@ class TestDoctor:
             sys.argv = ["rosclaw", "doctor"]
             code = main()
             captured = capsys.readouterr()
-            assert "ROSClaw v1.0 — Doctor" in captured.out
-            assert (
-                code == 0 or "All checks passed" in captured.out or "Issues found" in captured.out
-            )
+            assert f"ROSClaw v{__version__} — Doctor" in captured.out
+            assert code == 0
         finally:
             os.chdir(old_cwd)
 
@@ -455,7 +454,7 @@ class TestPracticeCommands:
         sys.argv = ["rosclaw", "dashboard"]
         code = main()
         captured = capsys.readouterr()
-        assert "ROSClaw v1.0 Dashboard" in captured.out
+        assert f"ROSClaw v{__version__} Dashboard" in captured.out
         assert code == 0
 
     def test_dashboard_open(self, capsys, monkeypatch):

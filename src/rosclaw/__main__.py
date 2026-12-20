@@ -3,7 +3,7 @@
 
 import sys
 
-from rosclaw.cli import main
+from rosclaw.entrypoint import main
 
 if __name__ == "__main__":
     sys.exit(main())
