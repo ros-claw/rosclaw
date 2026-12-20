@@ -144,6 +144,8 @@ class TestRunSandboxTask:
                 assert result["trust_level"] == "SYNTHETIC"
                 assert result["usable_for_real_execution"] is False
                 assert result["result"]["final_position"] == 0.5
+                assert result["result"]["final_error"] == 0.0
+                assert "error" not in result["result"]
 
     @pytest.mark.asyncio
     async def test_sandbox_reach(self):

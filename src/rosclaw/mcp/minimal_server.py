@@ -255,7 +255,7 @@ class ROSClawMinimalMCPServer:
         start_time = time.time()
         try:
             if task == "pid_move":
-                result = {"final_position": parameters.get("target", 1.0), "error": 0.02}
+                result = {"final_position": parameters.get("target", 1.0), "final_error": 0.0}
             elif task == "reach":
                 result = {
                     "final_pose": parameters.get("target_pose", [0.5, 0.0, 0.3]),

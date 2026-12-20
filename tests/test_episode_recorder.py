@@ -599,3 +599,35 @@ def test_critic_success_never_overrides_negative_execution_facts(
     with open(os.path.join(temp_artifact_dir, "episodes", "ep_conflict", "metadata.json")) as f:
         meta = json.load(f)
     assert meta["status"] not in ("success", "SUCCESS") and meta["reward"] <= 0.0
+
+
+@pytest.mark.parametrize(
+    "skill,result,ok",
+    [
+        ("pid_move", {"final_position": 1.02, "error": 0.02}, True),
+        ("pid_move", {"final_position": 0.98, "error": 0.02}, True),
+        ("pid_move", {"final_position": 1.02, "error": 3}, False),
+        ("pid_move", {"final_position": 1.02, "error": 0.02, "ok": False}, False),
+        ("pid_move", {"final_position": 1.02, "error": 0.02, "status": "failed"}, False),
+        ("pid_move", {"final_position": 1.02, "error": "0.02"}, False),
+        ("pid_move", {"final_position": 2.0, "error": True}, False),
+        ("pid_move", {"final_position": 1.02, "error": "TIMEOUT"}, False),
+        ("pid_move", {"error": 0.02}, False),
+        ("other", {"error": 0.02, "final_position": 1.02}, False),
+    ],
+)
+def test_legacy_pid_position_residual_is_not_a_failure_code(
+    recorder, temp_artifact_dir, skill, result, ok
+):
+    for topic, fields in [
+        ("skill.execution.start", {"skill_name": skill, "parameters": {"target": 1.0}}),
+        ("skill.execution.complete", {"result": result}),
+        ("praxis.completed", {"outcome": {"reward": 1.0}}),
+    ]:
+        recorder._event_bus.publish(
+            Event(topic=topic, payload={"episode_id": "pid_metric", **fields})
+        )
+    with open(os.path.join(temp_artifact_dir, "episodes", "pid_metric", "metadata.json")) as f:
+        meta = json.load(f)
+    assert (meta["status"] == "success") is ok
+    assert (meta["reward"] > 0) is ok

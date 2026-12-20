@@ -98,6 +98,24 @@ class _EpisodeBuffer:
         """Check if minimum expected events have arrived."""
         return {"skill.execution.start", "skill.execution.complete"}.issubset(self.received_events)
 
+    def consistent_result(self, result: Any) -> bool:
+        """Older PID records used error for a measured absolute position residual."""
+        if self.semantic_intent == "pid_move" and isinstance(result, dict) and "error" in result:
+            request = self.agent_request if isinstance(self.agent_request, dict) else {}
+            params = request.get("parameters")
+            target = params.get("target") if isinstance(params, dict) else None
+            position, residual = result.get("final_position"), result["error"]
+            if finite_reward(target) and finite_reward(position) and finite_reward(residual):
+                if not math.isclose(
+                    abs(float(position) - float(target)),
+                    float(residual),
+                    rel_tol=1e-9,
+                    abs_tol=1e-12,
+                ):
+                    return False
+                result = {k: v for k, v in result.items() if k != "error"}
+        return success_consistent(result)
+
 
 class EpisodeRecorder(LifecycleMixin):
     """
@@ -296,7 +314,7 @@ class EpisodeRecorder(LifecycleMixin):
         buf.final_state = payload.get("final_state", payload.get("state"))
         buf.praxis_pending = bool(payload.get("praxis_pending", False))
         result = payload.get("result", {})
-        if not success_consistent(result):
+        if not buf.consistent_result(result):
             buf.skill_failed = True
         duration = payload.get("duration_sec")
         if duration is None and buf.created_at:
