@@ -19,7 +19,7 @@ from rosclaw.practice.adapters.sense_adapter import SenseAdapter
 from rosclaw.practice.artifact_store import ArtifactStore
 from rosclaw.practice.config import PracticeConfig, PracticeSession, PracticeSummary
 from rosclaw.practice.ids import generate_episode_id, generate_session_id
-from rosclaw.practice.schemas import PracticeEventEnvelope
+from rosclaw.practice.schemas import PracticeEventEnvelope, utc_from_ns
 from rosclaw.practice.seekdb_ingestor import PracticeFactIngestor
 from rosclaw.practice.storage.catalog import PracticeCatalog
 from rosclaw.practice.storage.layout import PracticeLayout, generate_practice_id
@@ -210,10 +210,9 @@ class PracticeCoordinator(LifecycleMixin):
         session_id = generate_session_id()
         episode_id = generate_episode_id()
         session_dir = self.layout.create_session_dirs(practice_id)
-        start_ns = time.monotonic_ns()
-        from datetime import UTC, datetime
-
-        start_utc = datetime.now(UTC).isoformat().replace("+00:00", "Z")
+        self._session_start_monotonic_ns = time.monotonic_ns()
+        start_ns = time.time_ns()
+        start_utc = utc_from_ns(start_ns)
         self._session = PracticeSession(
             practice_id=practice_id,
             session_id=session_id,
@@ -349,7 +348,7 @@ class PracticeCoordinator(LifecycleMixin):
 
         duration_ms: float | None = None
         if self._session is not None:
-            duration_ms = (time.monotonic_ns() - self._session.start_time_ns) / 1_000_000.0
+            duration_ms = (time.monotonic_ns() - self._session_start_monotonic_ns) / 1_000_000.0
 
         if self.config.sources.runtime and self._session is not None:
             self._emit(

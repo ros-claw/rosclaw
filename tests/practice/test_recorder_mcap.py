@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import tempfile
+from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -29,6 +30,45 @@ def _read_message_count(mcap_path: Path) -> int:
 
     with open(mcap_path, "rb") as f:
         return len(list(make_reader(f).iter_messages()))
+
+
+def test_recorder_preserves_exact_utc_microseconds_in_json_and_mcap(tmp_path):
+    from mcap.reader import make_reader
+
+    bus = RuntimeBus()
+    recorder = PracticeRecorder(
+        bus, data_root=tmp_path, config=RecorderConfig(mcap_enabled=True), publish_to_event_bus=False
+    )
+    recorder.initialize()
+    recorder.start()
+    epoch = datetime(2026, 1, 1, tzinfo=UTC)
+    local = timezone(timedelta(hours=5, minutes=45))
+    offsets = [1, 125000, 125001, 999999]
+    try:
+        bus.publish(RuntimeEvent(
+            type="practice.start", timestamp=epoch, source="test", payload={"practice_id": "clock"}
+        ))
+        for us in offsets:
+            bus.publish(RuntimeEvent(
+                type="dds.imu", source="runtime",
+                timestamp=(epoch + timedelta(microseconds=us)).astimezone(local),
+                payload={"angular_velocity_xyz": [0.1, 0.2, 0.3]},
+            ))
+        bus.publish(RuntimeEvent(
+            type="practice.stop", source="test", timestamp=epoch + timedelta(seconds=1),
+            payload={"outcome": "SUCCESS"},
+        ))
+    finally:
+        recorder.stop()
+    layout = PracticeLayout(tmp_path)
+    expected = [1767225600000000000 + us * 1000 for us in offsets]
+    with layout.mcap_path("clock").open("rb") as mcap:
+        rows = list(make_reader(mcap).iter_messages())
+    assert [m.log_time for _, _, m in rows] == expected
+    assert [m.publish_time for _, _, m in rows] == expected
+    events = [json.loads(line) for line in layout.events_jsonl_path("clock").read_text().splitlines()]
+    assert [e["timestamp_ns"] for e in events] == expected
+    assert [json.loads(m.data) for _, _, m in rows] == events
 
 
 def test_recorder_writes_mcap_when_enabled():

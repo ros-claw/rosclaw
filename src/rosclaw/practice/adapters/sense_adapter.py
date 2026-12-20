@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterable
-from time import monotonic_ns
+from time import time_ns
 from typing import Any
 
 from rosclaw.practice.adapters.base import SourceAdapter, SourceHealth
@@ -60,7 +60,7 @@ class SenseAdapter(SourceAdapter):
             )
             return
 
-        ts_ns = monotonic_ns()
+        ts_ns = time_ns()
         joints = body_state.joints
         if joints:
             names = list(joints.keys())
@@ -77,6 +77,7 @@ class SenseAdapter(SourceAdapter):
                 source="dds",
                 event_type="dds.joint_state",
                 timestamp_ns=ts_ns,
+                quality={"source": body_state.source},
                 payload=payload.model_dump(),
             )
 
@@ -92,6 +93,7 @@ class SenseAdapter(SourceAdapter):
                 source="dds",
                 event_type="dds.imu",
                 timestamp_ns=ts_ns,
+                quality={"source": body_state.source},
                 payload=imu_payload.model_dump(),
             )
 
@@ -111,6 +113,7 @@ class SenseAdapter(SourceAdapter):
                 source="dds",
                 event_type="dds.foot_contact",
                 timestamp_ns=ts_ns,
+                quality={"source": body_state.source},
                 payload=contact_payload.model_dump(),
             )
 

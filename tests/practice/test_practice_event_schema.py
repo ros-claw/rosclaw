@@ -32,6 +32,27 @@ def test_envelope_has_canonical_event_id():
     assert is_id_of_kind(env.event_id, "event")
 
 
+def test_missing_time_fields_share_one_instant_and_do_not_forge_recovery_presence():
+    import time
+
+    fields = {"practice_id": "p", "robot_id": "r", "source": "runtime", "event_type": "test"}
+    before = time.time_ns()
+    now = PracticeEventEnvelope(**fields)
+    assert before <= now.timestamp_ns <= time.time_ns()
+    assert "timestamp_ns" not in now.model_fields_set and "timestamp_utc" not in now.model_fields_set
+    readback = PracticeEventEnvelope(**fields, timestamp_utc=now.timestamp_utc)
+    assert readback.timestamp_ns == now.timestamp_ns
+    assert "timestamp_ns" not in readback.model_fields_set
+    exact = PracticeEventEnvelope(**fields, timestamp_ns=1767225600123456789)
+    assert exact.timestamp_utc == "2026-01-01T00:00:00.123456789Z"
+    assert "timestamp_utc" not in exact.model_fields_set
+    offset = PracticeEventEnvelope(**fields, timestamp_utc="2026-01-01T05:45:00.123456789+05:45")
+    assert offset.timestamp_ns == exact.timestamp_ns
+    # Previously sealed rows retain the two original values verbatim.
+    legacy = PracticeEventEnvelope(**fields, timestamp_ns=0, timestamp_utc=exact.timestamp_utc)
+    assert (legacy.timestamp_ns, legacy.timestamp_utc) == (0, exact.timestamp_utc)
+
+
 def test_legacy_envelope_leaves_capture_metadata_unknown():
     env = PracticeEventEnvelope(
         practice_id="prac_001",

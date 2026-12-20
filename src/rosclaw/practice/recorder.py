@@ -37,6 +37,7 @@ from rosclaw.practice.schemas import (
     EpisodeSummaryPayload,
     PracticeCaptureMetadata,
     PracticeEventEnvelope,
+    datetime_to_ns,
 )
 from rosclaw.practice.storage.catalog import PracticeCatalog
 from rosclaw.practice.storage.layout import PracticeLayout, generate_practice_id
@@ -361,7 +362,7 @@ class PracticeRecorder(RuntimeConsumer):
             else self.layout.create_session_dirs(practice_id)
         )
         start_time_utc = _format_utc(event.timestamp)
-        start_time_ns = _datetime_to_ns(event.timestamp)
+        start_time_ns = datetime_to_ns(event.timestamp)
 
         self._session_start_monotonic_ns = time.monotonic_ns()
         self._session = PracticeSession(
@@ -451,7 +452,7 @@ class PracticeRecorder(RuntimeConsumer):
         duration_ms = payload.get("duration_ms")
         if duration_ms is None:
             duration_ms = (
-                _datetime_to_ns(event.timestamp) - self._session.start_time_ns
+                datetime_to_ns(event.timestamp) - self._session.start_time_ns
             ) / 1_000_000.0
 
         def finish() -> None:
@@ -935,7 +936,7 @@ class PracticeRecorder(RuntimeConsumer):
         if source not in _ALLOWED_SOURCES:
             source = "system"
 
-        ts_ns = _datetime_to_ns(event.timestamp)
+        ts_ns = datetime_to_ns(event.timestamp)
         ts_utc = _format_utc(event.timestamp)
 
         body_id = event.body_id or self._session.metadata.get("body_id")
@@ -1318,12 +1319,6 @@ def _format_utc(dt: datetime) -> str:
     if dt.tzinfo is None:
         dt = dt.replace(tzinfo=UTC)
     return dt.astimezone(UTC).isoformat().replace("+00:00", "Z")
-
-
-def _datetime_to_ns(dt: datetime) -> int:
-    if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=UTC)
-    return int(dt.timestamp() * 1_000_000_000)
 
 
 def _utc_now_iso() -> str:

@@ -45,6 +45,32 @@ def test_coordinator_mock_session_writes_manifest_and_jsonl():
         assert first["practice_id"] == summary.practice_id
 
 
+def test_coordinator_uses_wall_time_for_events_and_monotonic_time_for_duration(tmp_path):
+    config = PracticeConfig(
+        robot_id="fixture", data_root=str(tmp_path), mock=True, publish_to_event_bus=False,
+        sources=SourceConfig(agent=False, runtime=True, dds=True),
+    )
+    coordinator = PracticeCoordinator(config)
+    coordinator.initialize()
+    start = time.time_ns()
+    coordinator.start()
+    try:
+        coordinator.tick()
+        assert coordinator.session.start_time_ns >= start
+    finally:
+        coordinator.stop()
+    end = time.time_ns()
+    summary = coordinator.summary
+    assert 0 <= summary.duration_ms <= (end - start) / 1_000_000 + 5
+    path = tmp_path / "sessions" / summary.practice_id / "raw" / "events.jsonl"
+    events = [json.loads(line) for line in path.read_text().splitlines()]
+    assert any(e["source"] == "dds" for e in events)
+    for e in events:
+        assert start <= e["timestamp_ns"] <= end, e["event_type"]
+        if e["source"] == "dds":
+            assert e["quality"]["source"] == "mock:normal"
+
+
 def test_coordinator_publishes_session_events_on_event_bus():
     with tempfile.TemporaryDirectory() as tmp:
         bus = EventBus()

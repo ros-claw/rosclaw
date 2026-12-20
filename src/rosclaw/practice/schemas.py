@@ -10,10 +10,12 @@ from __future__ import annotations
 
 import base64
 from datetime import UTC, datetime
+from time import time_ns
 from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, Field, model_validator
 
+from rosclaw.contracts.common import fact_time_key
 from rosclaw.contracts.perception import RecordedProposal, VisualEmbedding
 from rosclaw.practice.ids import generate_event_id
 
@@ -22,12 +24,21 @@ CaptureId = Annotated[str, Field(min_length=1, max_length=160)]
 CaptureInteger = Annotated[int, Field(strict=True, ge=0, lt=2**64)]
 
 
-def _utc_now_iso() -> str:
-    return datetime.now(UTC).isoformat().replace("+00:00", "Z")
+def utc_from_ns(timestamp_ns: int) -> str:
+    seconds, fraction = divmod(timestamp_ns, 1_000_000_000)
+    try:
+        instant = datetime.fromtimestamp(seconds, UTC)
+    except (OSError, OverflowError) as exc:
+        raise ValueError("Practice timestamp out of range") from exc
+    return f"{instant:%Y-%m-%dT%H:%M:%S}.{fraction:09d}Z"
 
 
-def _now_ns() -> int:
-    return int(datetime.now(UTC).timestamp() * 1_000_000_000)
+def datetime_to_ns(instant: datetime) -> int:
+    """Practice treats naive datetimes as UTC. Never convert through float seconds."""
+    if instant.tzinfo is None:
+        instant = instant.replace(tzinfo=UTC)
+    delta = instant - datetime(1970, 1, 1, tzinfo=UTC)
+    return ((delta.days * 86400 + delta.seconds) * 1_000_000 + delta.microseconds) * 1000
 
 
 class PracticeCaptureMetadata(BaseModel):
@@ -85,8 +96,8 @@ class PracticeEventEnvelope(PracticeCaptureMetadata):
     ]
     event_type: str
 
-    timestamp_ns: int = Field(default_factory=_now_ns)
-    timestamp_utc: str = Field(default_factory=_utc_now_iso)
+    timestamp_ns: int = Field(default_factory=time_ns)
+    timestamp_utc: str = ""
     sequence_id: int | None = None
 
     trace_id: str | None = None
@@ -103,6 +114,16 @@ class PracticeEventEnvelope(PracticeCaptureMetadata):
 
     quality: dict[str, Any] = Field(default_factory=dict)
     tags: list[str] = Field(default_factory=list)
+
+    def model_post_init(self, __context: Any) -> None:
+        # Recovery requires both fields to be explicit in the original wire data.
+        # Keep model_fields_set intact, including when only one time was provided.
+        if "timestamp_utc" not in self.model_fields_set:
+            object.__setattr__(self, "timestamp_utc", utc_from_ns(self.timestamp_ns))
+        elif "timestamp_ns" not in self.model_fields_set:
+            stamp, fraction = fact_time_key(self.timestamp_utc).split(".")
+            ns = datetime_to_ns(datetime.fromisoformat(stamp)) + int(fraction)
+            object.__setattr__(self, "timestamp_ns", ns)
 
 
 # ---------------------------------------------------------------------------
