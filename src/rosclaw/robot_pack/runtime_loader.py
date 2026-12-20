@@ -117,7 +117,7 @@ class _LimoRosMasterMismatchError(RuntimeError):
 
 
 class RealSenseCaptureExecutor:
-    """Daemon-owned adapter from ActionEnvelope to the existing MCP-only skill runner."""
+    """Own one bounded capture and verify both planes before reporting an observation."""
 
     def __init__(self, instance: RobotInstanceConfig, *, home: Path) -> None:
         self.instance = instance
@@ -149,6 +149,16 @@ class RealSenseCaptureExecutor:
                 "ROBOT_PACK_AUTHORIZATION_REQUIRED",
                 "RealSense REAL execution requires daemon-authored capability authorization",
             )
+        if (
+            action.execution_mode is not ExecutionMode.REAL
+            or action.capability_id not in self.instance.capabilities
+            or set(action.arguments) - {"serial", "output_dir"}
+            or not isinstance(action.arguments.get("output_dir", ""), str)
+        ):
+            return _failed_result(
+                "ROBOT_PACK_CAPTURE_CONTRACT_INVALID",
+                "Only bound REAL camera.capture_rgbd arguments are supported",
+            )
         requested_serial = action.arguments.get("serial")
         if requested_serial is not None and requested_serial != self.instance.device.serial:
             return _failed_result(
@@ -163,19 +173,11 @@ class RealSenseCaptureExecutor:
                 exc.code,
                 str(exc),
             )
-        params = {
-            **action.arguments,
-            "workspace": str(self.home),
-            "body_id": self.instance.instance_id,
-            "serial": self.instance.device.serial,
-            "server_name": self.instance.adapter.server_name,
-            "output_dir": str(output_dir),
-        }
         capture_started_at = datetime.now(UTC)
         try:
-            from rosclaw.skill.builtins.realsense_capture_rgbd.runner import run
+            from rosclaw.robot_pack.realsense import capture
 
-            result = run(params)
+            result = capture(self.instance, self.home, output_dir, action)
         except Exception as exc:  # noqa: BLE001 - native/MCP failures become receipts
             return _failed_result("ROBOT_PACK_ADAPTER_ERROR", str(exc), output_dir=output_dir)
         capture_finished_at = datetime.now(UTC)
@@ -2389,6 +2391,13 @@ def _register_pack(
     for capability in () if observe_only else manifest.capabilities:
         if capability.id == "camera.capture_rgbd" and capability.safety_class == "read_only":
             executor: Any = RealSenseCaptureExecutor(instance, home=resolved_home)
+
+            def verify_rgbd_receipt(receipt: dict[str, Any]) -> dict[str, Any]:
+                from rosclaw.robot_pack.verification import recheck_capture
+
+                return recheck_capture(receipt, instance, resolved_home)
+
+            runtime.verify_rgbd_receipt = verify_rgbd_receipt
         elif capability.id == "limo.set_initial_pose" and capability.safety_class == "actuation":
             executor = LimoInitialPoseExecutor(
                 instance,

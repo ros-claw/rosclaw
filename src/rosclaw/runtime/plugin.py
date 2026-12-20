@@ -101,9 +101,9 @@ def runtime_handler(skill_name: str) -> Callable[[HandlerCallable], HandlerCalla
     """Decorator to register a function as the runtime handler for a skill.
 
     Example:
-        @runtime_handler("realsense_capture_rgbd")
-        def handle_realsense(params):
-            return {"status": "success", "frames": []}
+        @runtime_handler("example")
+        def handle_example(params):
+            return {"status": "blocked", "reason": "BACKEND_UNAVAILABLE"}
     """
 
     def decorator(func: HandlerCallable) -> HandlerCallable:

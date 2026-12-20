@@ -468,6 +468,31 @@ class DaemonClient:
                 raise DaemonRequestError("RECEIPT_FACT_MISMATCH", "This ledger does not match the selected history.")
         return result
 
+    def verify_rgbd(self, action_id: str, body_id: str) -> dict[str, Any]:
+        """Ask the camera's owner to decode and verify the original private files."""
+        report = self._call_required(
+            "action.verify_rgbd", {"action_id": action_id, "body_id": body_id}
+        )
+        hashes = report.get("artifact_hashes")
+        artifacts = report.get("artifacts")
+        if (
+            report.get("verified") is not True
+            or report.get("action_id") != action_id
+            or report.get("body_id") != body_id
+            or report.get("capability_id") != "camera.capture_rgbd"
+            or report.get("evidence_level") not in ("PHYSICALLY_OBSERVED", "TASK_VERIFIED")
+            or not isinstance(hashes, dict)
+            or set(hashes) != {"color","depth"}
+            or not all(isinstance(h, str) and re.fullmatch("sha256:[0-9a-f]{64}", h)
+                       for h in hashes.values())
+            or not isinstance(artifacts, dict)
+            or artifacts.keys() != hashes.keys()
+            or not all(isinstance(uri, str) and uri.startswith("file:///")
+                       and uri.endswith(f"/{name}.png") for name, uri in artifacts.items())
+        ):
+            raise DaemonRequestError("INVALID_RESPONSE", "Invalid RGB-D verification report")
+        return report
+
     def cancel_action(self, action_id: str) -> dict[str, Any]:
         return self.call("action.cancel", {"action_id": action_id})
 

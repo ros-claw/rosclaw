@@ -144,6 +144,7 @@ def _tools(_server_name: str, _home: Path) -> list[dict[str, str]]:
         {"name": "list_devices"},
         {"name": "start_pipeline"},
         {"name": "capture_aligned_rgbd"},
+        {"name": "stop_pipeline"},
     ]
 
 

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 from typing import Any
 
 from rosclaw.core.event_bus import EventBus
@@ -89,54 +88,13 @@ def test_builtin_camera_handlers_are_registered(tmp_path) -> None:
     handler = plugin.get_handler("realsense_capture_rgbd")
     assert handler is not None
 
-    # The handler talks to a real ROS2/MCP server; for a unit test we mock the
-    # MCP capture result so the test is hermetic and does not require live
-    # RealSense hardware.
-    color_path = tmp_path / "color.png"
-    depth_path = tmp_path / "depth.png"
-    color_path.write_bytes(b"\x89PNG\r\n\x1a\n")
-    depth_path.write_bytes(b"\x89PNG\r\n\x1a\n")
+    from rosclaw.skill.builtins.realsense_capture_rgbd.runner import run
 
-    import rosclaw.mcp.onboarding.stdio_client as stdio_client
-
-    original_call = stdio_client.call_server_tool
-    original_discover = camera._discover_realsense_ros_mcp
-
-    def _fake_call(server_name, tool_name, arguments, home=None, timeout=None):
-        return {
-            "structuredContent": {
-                "result": json.dumps(
-                    {
-                        "success": True,
-                        "color": {
-                            "path": str(color_path),
-                            "topic": "/camera/d435i/color/image_raw",
-                            "width": 424,
-                            "height": 240,
-                            "encoding": "rgb8",
-                        },
-                        "depth": {
-                            "path": str(depth_path),
-                            "topic": "/camera/d435i/depth/image_rect_raw",
-                            "width": 424,
-                            "height": 240,
-                            "encoding": "16UC1",
-                        },
-                    }
-                )
-            }
-        }
-
-    stdio_client.call_server_tool = _fake_call
-    camera._discover_realsense_ros_mcp = lambda home: "realsense-ros-mcp"
-    try:
-        result = handler({"output_dir": str(tmp_path / "out")})
-        assert result["status"] == "success"
-        assert "frames" in result
-        assert "artifacts" in result
-    finally:
-        stdio_client.call_server_tool = original_call
-        camera._discover_realsense_ros_mcp = original_discover
+    assert handler is run
+    assert handler({"camera": "d435i", "output_dir": str(tmp_path)})["status"] == "blocked"
+    assert not list(tmp_path.iterdir())
+    risk = plugin.get_handler("scene_risk_scan")
+    assert risk is not None and risk({})["status"] == "blocked"
 
 
 def test_runtime_handler_failure_is_recorded() -> None:

@@ -165,6 +165,14 @@ RealSense Pack exposes the read-only `camera.capture_rgbd:REAL` capability.
 Execution requires the configured Body, serial, MCP server and daemon-issued
 authorization for the immutable Body snapshot.
 
+To request one frame, choose `camera.capture_rgbd` in `request_guarded_action`,
+pass the configured `body_id`, empty `arguments`, and the contract's
+`required_evidence="PHYSICALLY_OBSERVED"`. Review the effect with the operator.
+The D400 Integration supports REAL only. It keeps enumeration, start, capture
+and stop in one pinned stdio process. A missing or duplicate serial, mismatched
+model, reset, invalid depth scale or unconfirmed stop fails the action. It
+never searches another adapter or falls back to RGB alone.
+
 The executor creates a new directory under `$ROSCLAW_HOME/artifacts/robot-packs`.
 It checks the capture time window and reported alignment, decodes `color.png`
 as RGB8 and `depth.png` as single-channel 16-bit PNG, and requires matching
@@ -172,7 +180,23 @@ dimensions and at least one nonzero depth sample. Each file can contain up
 to 32 MiB and 4096 × 2160 pixels in total. The executor records SHA-256 over
 the exact bytes it decoded before reporting `PHYSICALLY_OBSERVED`.
 
-Read-only verification repeats these checks against the files beside the
+After completion, the action owner can ask the daemon to re-read the private
+files by ID. Use the original IDs even after losing the submission reply.
+
+```bash
+rosclaw test realsense --body "$BODY_ID" --action-id "$ACTION_ID" --json
+```
+
+The command and `realsense_capture_rgbd` skill use the same read-only
+`action.verify_rgbd` RPC. They consume the terminal daemon record and return
+the two verified references, hashes and metrics. This works even when the
+optional JSON mirror is missing. The RPC accepts no input paths or camera
+controls. A recheck failure leaves the original receipt intact. The earlier
+capture options `--init`, `--camera`, `--profile` and `--output-dir` have been
+retired. Use `robot configure` for setup. A separate ROS camera namespace
+is outside the signed D400 capability.
+
+For local qualification, `robot verify --stage read-only` repeats these checks against the files beside the
 receipt and checks its hashes. Choose a new filename for each `--output`
 report. Existing files and symbolic links are rejected. A file check alone
 cannot establish calibration accuracy, sensor timing or hardware qualification.

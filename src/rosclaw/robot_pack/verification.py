@@ -386,10 +386,15 @@ def _read_only_checks(
         probe_error = "required RealSense MCP adapter is not installed in this ROSCLAW_HOME"
     else:
         try:
-            probe = adapter_probe or _probe_adapter_tools
-            server_name = instance.adapter.server_name
-            assert server_name is not None
-            tools = probe(server_name, home)
+            from rosclaw.adapter_registry import install_lock
+
+            with install_lock(home, read=True):
+                if resolve_adapter_binding(manifest, home) != instance.adapter:
+                    raise ValueError("RealSense adapter changed before verification")
+                probe = adapter_probe or _probe_adapter_tools
+                server_name = instance.adapter.server_name
+                assert server_name is not None
+                tools = probe(server_name, home)
         except Exception as exc:  # noqa: BLE001 - MCP process boundary
             probe_error = str(exc)
     tool_names = {
@@ -400,6 +405,10 @@ def _read_only_checks(
         for requirement in manifest.adapter.tools
         if not any(candidate in tool_names for candidate in requirement.any_of)
     ]
+    from rosclaw.robot_pack.realsense import CAPTURE_TOOLS
+
+    if manifest.discovery.backend == "realsense":
+        missing_groups.extend(sorted(CAPTURE_TOOLS - tool_names))
     adapter_ok = not probe_error and not missing_groups
     checks.append(
         VerificationCheckResult(
@@ -512,6 +521,44 @@ def _validate_receipt(
         if not isinstance(receipt["receipt"], dict) or "action_id" in receipt:
             return False, "ambiguous receipt envelope", {"path": str(path)}
         receipt = receipt["receipt"]
+    return _validate_capture(receipt, path, instance, home)
+
+
+def recheck_capture(
+    receipt: dict[str, Any], instance: RobotInstanceConfig, home: Path
+) -> dict[str, Any]:
+    """Recheck the daemon's terminal fact without trusting a file copy of its receipt."""
+    from urllib.parse import unquote, urlsplit
+
+    artifacts = receipt.get("artifacts")
+    if not isinstance(artifacts, list) or len(artifacts) != 3:
+        raise ValueError("Invalid capture artifacts")
+    paths = [a for a in artifacts if isinstance(a, str) and a.endswith("/receipt.json")]
+    if len(paths) != 1:
+        raise ValueError("Missing receipt reference")
+    path = Path(unquote(urlsplit(paths[0]).path, errors="strict"))
+    if not path.is_absolute() or path.as_uri() != paths[0]:
+        raise ValueError("Invalid receipt reference")
+    valid, message, _ = _validate_capture(receipt, path, instance, home)
+    if not valid:
+        raise ValueError(message)
+    capture = next(item for item in receipt["observations"] if item.get("kind") == "rgbd_capture")
+    return {
+        "action_id": receipt["action_id"],
+        "body_id": instance.instance_id,
+        "capability_id": receipt["capability_id"],
+        "verified": True,
+        "evidence_level": receipt["evidence_level"],
+        "captured_at": capture["captured_at"],
+        "artifacts": capture["artifacts"],
+        "artifact_hashes": capture["artifact_hashes"],
+        "metrics": capture["metrics"],
+    }
+
+
+def _validate_capture(
+    receipt: dict[str, Any], path: Path, instance: RobotInstanceConfig, home: Path
+) -> tuple[bool, str, dict[str, Any] | None]:
     action_id = receipt.get("action_id")
     trace_id = receipt.get("trace_id")
     started_at = _parse_timestamp(receipt.get("started_at"))
@@ -519,13 +566,19 @@ def _validate_receipt(
     identity_contract_ok = (
         receipt.get("schema_version") == "rosclaw.receipt.v1"
         and isinstance(action_id, str)
-        and bool(action_id)
+        and bool(action_id.strip())
         and isinstance(trace_id, str)
-        and bool(trace_id)
+        and bool(trace_id.strip())
         and receipt.get("body_id") == instance.instance_id
         and receipt.get("body_snapshot_hash") == instance.body_snapshot_hash
         and receipt.get("capability_id") == "camera.capture_rgbd"
         and receipt.get("execution_mode") == "REAL"
+        and receipt.get("mode", "REAL") == "REAL"
+        and receipt.get("evidence_domain", "HARDWARE") == "HARDWARE"
+        and receipt.get("simulation_result") is None
+        and receipt.get("errors", []) == []
+        and receipt.get("valid_for_promotion", False) is False
+        and receipt.get("safety_stop") is None
         and receipt.get("final_state") == "COMPLETED"
         and receipt.get("evidence_level") in ("PHYSICALLY_OBSERVED", "TASK_VERIFIED")
         and receipt.get("verified") is True
@@ -557,6 +610,11 @@ def _validate_receipt(
         and receipt["authorization_decision"].get("authorized") is True
         and isinstance(receipt.get("dispatch_result"), dict)
         and receipt["dispatch_result"].get("accepted") is True
+        and receipt["dispatch_result"].get("adapter", instance.adapter.component_id)
+        == instance.adapter.component_id
+        and receipt["dispatch_result"].get("server_name", instance.adapter.server_name)
+        == instance.adapter.server_name
+        and receipt["dispatch_result"].get("tool", "capture_aligned_rgbd") == "capture_aligned_rgbd"
         and isinstance(receipt.get("driver_ack"), dict)
         and receipt["driver_ack"].get("acknowledged") is True
         and isinstance(receipt.get("verification_result"), dict)
@@ -617,7 +675,12 @@ def _validate_receipt(
         else []
     )
     capture = captures[0] if len(captures) == 1 else None
-    if not identity_contract_ok or not isinstance(capture, dict):
+    if (
+        not identity_contract_ok
+        or not isinstance(capture, dict)
+        or not isinstance(observations, list)
+        or len(observations) != 1
+    ):
         return (
             False,
             "receipt identity, mode, state, evidence, or RGB-D observation is invalid",
@@ -652,6 +715,7 @@ def _validate_receipt(
         or str(device.get("model", "")).casefold() != instance.device.model.casefold()
         or device.get("stable_uri") != instance.device.stable_uri
         or captured_at is None
+        or receipt["driver_ack"].get("captured_at", capture.get("captured_at")) != capture.get("captured_at")
         or started_at is None
         or finished_at is None
         or started_at - captured_at > timedelta(seconds=5)

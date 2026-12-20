@@ -220,6 +220,7 @@ class DaemonControlPlane:
             raise ValueError("Observation-only runtime cannot own an action ledger")
         self.ledger = ledger
         self._receipt_feed_scope = receipt_feed_scope
+        self._rgbd_reader = threading.Lock()
         if permits is None:
             permits = PermitAuthority(ledger=ledger)
         elif ledger is not None and permits.ledger is not ledger:
@@ -1998,6 +1999,31 @@ class DaemonControlPlane:
                 # An unprojectable receipt is still useful for local failure diagnosis.
                 result["receipt_fact_sha256"] = None
         return result
+
+    def verify_rgbd(
+        self, action_id: str, body_id: str, peer: PeerCredentials
+    ) -> dict[str, Any]:
+        """Re-read only the named owner's committed observation, outside the scheduler lock."""
+        receipt = self.get_action_status(action_id, peer).get("receipt")
+        if not isinstance(receipt, dict):
+            raise ControlPlaneError("ACTION_NOT_FINISHED", "No terminal receipt is available")
+        verify = getattr(self.runtime, "verify_rgbd_receipt", None)
+        if (
+            receipt.get("body_id") != body_id
+            or receipt.get("capability_id") != "camera.capture_rgbd"
+            or not callable(verify)
+        ):
+            raise ControlPlaneError("RGBD_NOT_BOUND", "No matching camera receipt and instance")
+        if not self._rgbd_reader.acquire(blocking=False):
+            raise ControlPlaneError("EVIDENCE_BUSY", "An RGB-D verification is already running")
+        try:
+            return verify(receipt)
+        except (ValueError, OSError, TypeError, OverflowError, RecursionError, KeyError) as exc:
+            raise ControlPlaneError(
+                "RGBD_EVIDENCE_INVALID", "The capture evidence could not be verified"
+            ) from exc
+        finally:
+            self._rgbd_reader.release()
 
     def cancel_action(
         self,

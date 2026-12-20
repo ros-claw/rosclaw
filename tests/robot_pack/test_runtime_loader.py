@@ -2184,8 +2184,7 @@ def test_executor_hashes_real_artifacts_and_reports_physical_observation(
     home, _store, _manifest = installed_pack
     instance = _instance(home)
 
-    def fake_run(params):
-        output = Path(params["output_dir"])
+    def fake_run(_instance, _home, output, _action):
         output.mkdir(parents=True, exist_ok=True)
         color = output / "color.png"
         depth = output / "depth.png"
@@ -2201,9 +2200,9 @@ def test_executor_hashes_real_artifacts_and_reports_physical_observation(
             "mcp_result": {"width": 640, "height": 480, "aligned": True},
         }
 
-    import rosclaw.skill.builtins.realsense_capture_rgbd.runner as runner
+    from rosclaw.robot_pack import realsense as runner
 
-    monkeypatch.setattr(runner, "run", fake_run)
+    monkeypatch.setattr(runner, "capture", fake_run)
     result = RealSenseCaptureExecutor(instance, home=home)(_action(instance))
 
     assert result.final_state.value == "COMPLETED"
@@ -2230,8 +2229,7 @@ def test_executor_rejects_success_without_capture_metadata(installed_pack, monke
     home, _store, _manifest = installed_pack
     instance = _instance(home)
 
-    def fake_run(params):
-        output = Path(params["output_dir"])
+    def fake_run(_instance, _home, output, _action):
         (output / "color.png").write_bytes(b"color")
         (output / "depth.png").write_bytes(b"depth")
         return {
@@ -2244,9 +2242,9 @@ def test_executor_rejects_success_without_capture_metadata(installed_pack, monke
             },
         }
 
-    import rosclaw.skill.builtins.realsense_capture_rgbd.runner as runner
+    from rosclaw.robot_pack import realsense as runner
 
-    monkeypatch.setattr(runner, "run", fake_run)
+    monkeypatch.setattr(runner, "capture", fake_run)
     result = RealSenseCaptureExecutor(instance, home=home)(_action(instance))
 
     assert result.final_state.value == "FAILED"
@@ -2269,8 +2267,7 @@ def test_executor_rejects_invalid_timestamp_or_adapter_server(
     home, _store, _manifest = installed_pack
     instance = _instance(home)
 
-    def fake_run(params):
-        output = Path(params["output_dir"])
+    def fake_run(_instance, _home, output, _action):
         color = output / "color.png"
         depth = output / "depth.png"
         Image.new("RGB", (640, 480), "red").save(color)
@@ -2285,9 +2282,9 @@ def test_executor_rejects_invalid_timestamp_or_adapter_server(
             "mcp_result": {"width": 640, "height": 480, "aligned": True},
         }
 
-    import rosclaw.skill.builtins.realsense_capture_rgbd.runner as runner
+    from rosclaw.robot_pack import realsense as runner
 
-    monkeypatch.setattr(runner, "run", fake_run)
+    monkeypatch.setattr(runner, "capture", fake_run)
     result = RealSenseCaptureExecutor(instance, home=home)(_action(instance))
 
     assert result.final_state.value == "FAILED"
@@ -2298,8 +2295,7 @@ def test_executor_rejects_stale_capture_completion_timestamp(installed_pack, mon
     home, _store, _manifest = installed_pack
     instance = _instance(home)
 
-    def fake_run(params):
-        output = Path(params["output_dir"])
+    def fake_run(_instance, _home, output, _action):
         color = output / "color.png"
         depth = output / "depth.png"
         Image.new("RGB", (640, 480), "red").save(color)
@@ -2315,9 +2311,9 @@ def test_executor_rejects_stale_capture_completion_timestamp(installed_pack, mon
             "mcp_result": {"width": 640, "height": 480, "aligned": True},
         }
 
-    import rosclaw.skill.builtins.realsense_capture_rgbd.runner as runner
+    from rosclaw.robot_pack import realsense as runner
 
-    monkeypatch.setattr(runner, "run", fake_run)
+    monkeypatch.setattr(runner, "capture", fake_run)
     result = RealSenseCaptureExecutor(instance, home=home)(_action(instance))
 
     assert result.final_state.value == "FAILED"
@@ -2328,9 +2324,9 @@ def test_executor_rejects_non_mapping_adapter_response(installed_pack, monkeypat
     home, _store, _manifest = installed_pack
     instance = _instance(home)
 
-    import rosclaw.skill.builtins.realsense_capture_rgbd.runner as runner
+    from rosclaw.robot_pack import realsense as runner
 
-    monkeypatch.setattr(runner, "run", lambda _params: None)
+    monkeypatch.setattr(runner, "capture", lambda *_params: None)
     result = RealSenseCaptureExecutor(instance, home=home)(_action(instance))
 
     assert result.final_state.value == "FAILED"
@@ -2344,8 +2340,7 @@ def test_signed_pack_runs_through_daemon_permit_and_canonical_receipt(
     home, _store, _manifest = installed_pack
     instance = _instance(home)
 
-    def fake_run(params):
-        output = Path(params["output_dir"])
+    def fake_run(_instance, _home, output, _action):
         assert output.is_dir()
         assert not any(output.iterdir())
         color = output / "color.png"
@@ -2362,9 +2357,9 @@ def test_signed_pack_runs_through_daemon_permit_and_canonical_receipt(
             "mcp_result": {"width": 640, "height": 480, "aligned": True},
         }
 
-    import rosclaw.skill.builtins.realsense_capture_rgbd.runner as runner
+    from rosclaw.robot_pack import realsense as runner
 
-    monkeypatch.setattr(runner, "run", fake_run)
+    monkeypatch.setattr(runner, "capture", fake_run)
     runtime = Runtime(
         RuntimeConfig(
             robot_id=instance.instance_id,

@@ -51,6 +51,7 @@ _ALLOWED_METHODS = frozenset(
         "action.active",
         "action.status",
         "action.receipt",
+        "action.verify_rgbd",
         "action.cancel",
         "action.lease.renew",
         "session.create",
@@ -509,6 +510,12 @@ class RosclawDaemon:
                 ),
                 False,
             )
+        if method == "action.verify_rgbd":
+            if set(params) != {"action_id", "body_id"}:
+                raise ControlPlaneError("INVALID_ARGUMENT", "Only action_id and body_id are accepted")
+            return self.service.verify_rgbd(
+                _required_id(params, "action_id"), _required_id(params, "body_id"), peer
+            ), False
         if method == "action.receipt":
             return (
                 self.service.get_execution_receipt(

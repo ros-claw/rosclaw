@@ -2,7 +2,6 @@
 
 import hashlib
 import json
-from pathlib import Path
 
 import pytest
 from PIL import Image
@@ -57,13 +56,13 @@ def _images(output, case):
 
 @pytest.mark.parametrize("case", CASES)
 def test_invalid_capture_cannot_claim_physical_observation(installed_pack, monkeypatch, case):
-    from rosclaw.skill.builtins.realsense_capture_rgbd import runner
+    from rosclaw.robot_pack import realsense as runner
 
     home = installed_pack[0]
     instance = _instance(home)
 
-    def run(params):
-        files = _images(Path(params["output_dir"]), case)
+    def run(_instance, _home, output, _action):
+        files = _images(output, case)
         return {
             "status": "success",
             "serial": "DAEMON123",
@@ -74,7 +73,7 @@ def test_invalid_capture_cannot_claim_physical_observation(installed_pack, monke
             "mcp_result": {"width": 640, "height": 480, "aligned": True},
         }
 
-    monkeypatch.setattr(runner, "run", run)
+    monkeypatch.setattr(runner, "capture", run)
     outcome = RealSenseCaptureExecutor(instance, home=home)(_action(instance))
     assert outcome.final_state.value == "FAILED"
     assert outcome.evidence_level.value == "REQUESTED"
