@@ -2495,6 +2495,11 @@ class DaemonControlPlane:
                 return rejection
             if not current:
                 return (ActionState.BLOCKED, *_BINDING_CHANGED)
+            pack = getattr(self.runtime, "robot_pack_status", None)
+            if pack:
+                blocker = pack_action_blocker(job.action, pack, self.runtime.robot_pack_capabilities)
+                if blocker:
+                    return (ActionState.BLOCKED, *blocker)
             job.executor_dispatch_started = True
             return None
 

@@ -198,3 +198,21 @@ def test_loaded_pack_requires_runtime_checker(tmp_path):
         pytest.raises(ValueError, match="binding"),
     ):
         DaemonControlPlane(runtime=runtime, ledger=ledger)
+
+
+@pytest.mark.parametrize("mode", [ExecutionMode.SHADOW, ExecutionMode.REAL])
+def test_older_snapshot_does_not_reach_pack_executor(daemon, mode):
+    service, peer, action, _, dispatched = daemon
+    stale = replace(action, body_snapshot_hash="0" * 64, execution_mode=mode)
+    if mode == ExecutionMode.REAL:
+        with pytest.raises(ControlPlaneError) as error:
+            permit(service, peer, stale)
+        assert error.value.code == "ROBOT_PACK_BODY_SNAPSHOT_MISMATCH"
+    else:
+        service.request_action(stale, peer)
+        result = terminal(service, peer, stale)
+        assert result["final_state"] == "BLOCKED"
+        assert result["error_code"] == "ROBOT_PACK_BODY_SNAPSHOT_MISMATCH"
+        assert result["receipt"]["dispatch_result"] == {}
+        assert result["receipt"]["verification_result"]["executor_dispatch_started"] is False
+    assert not dispatched

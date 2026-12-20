@@ -101,6 +101,32 @@ rosclaw robot configure realsense-d400 \
 The generated config records `offline_configured: true`; it cannot pass the
 live identity, stream, adapter, or receipt checks.
 
+## After maintenance
+
+Keep the existing daemon available to cancel work or stop a device. Verify
+the physical outcome, resolve any interrupted actions, disarm, shut down the
+daemon and back up the complete workspace. Keep the original backup unchanged.
+Review the instance ID, serial, stable URI, model, calibration and full fault
+history with the operator. Use the same `ROSCLAW_HOME` for every step.
+
+1. Record the repair and resolve its fault ID. Review any remaining open faults.
+2. Run `rosclaw body inspect --body "$BODY_ID" --json` and review the capabilities,
+   source trace and `effective_body_hash`. If upgrading a preview, regenerate the
+   derived files with `rosclaw body render --body "$BODY_ID"` and inspect again.
+3. Set `REVIEWED_HASH` to the exact reviewed digest. Run
+   `rosclaw robot rebind "$BODY_ID" --body-snapshot "$REVIEWED_HASH" --json`.
+   Save the response with the maintenance record. A repeat of the same
+   operation returns `changed: false`.
+4. Check `rosclaw robot status "$BODY_ID" --json`. Restart disarmed, verify the
+   current device and collect new observations before requesting a new action.
+
+Rebinding accepts only the same signed Pack, installed adapter and device.
+It rejects a stale digest, an alias in place of an instance ID, open faults
+or restricted Pack capabilities. It grants no authority and starts no hardware.
+An older daemon keeps its original binding and blocks new dispatch after a
+change. Repeating `robot configure` preserves the Body. The legacy `--force`
+flag cannot replace it. For a different device use a fresh instance ID.
+
 ## Trust and Installation
 
 The Pack verifier performs all of the following before installation:

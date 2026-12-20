@@ -16,6 +16,8 @@ All CLI commands should delegate file generation here instead of reimplementing 
 
 from __future__ import annotations
 
+from collections.abc import Callable
+from contextlib import AbstractContextManager
 from dataclasses import dataclass, replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -103,6 +105,8 @@ class BodyInstanceService:
         render_agent_view: bool = True,
         tags: list[str] | None = None,
         source: str = "builtin",
+        initialize: Callable[[BodyYaml], None] | None = None,
+        publish_binding: Callable[[BodyCreateResult], AbstractContextManager[None]] | None = None,
     ) -> BodyCreateResult:
         """Create or re-initialize a body instance from an e-URDF profile.
 
@@ -125,6 +129,8 @@ class BodyInstanceService:
             render_agent_view: Render EMBODIMENT.md and generated summaries.
             tags: Labels recorded on the registry entry.
             source: Provenance of the built-in profile. Zoo profiles record their origin.
+            initialize: Fill device identity before compiling the staged Body.
+            publish_binding: Publish a companion record under the same registry lock.
 
         Returns:
             ``BodyCreateResult`` with paths and hashes.
@@ -187,6 +193,7 @@ class BodyInstanceService:
                 now,
                 zoo_path,
                 render_agent_view,
+                initialize,
             )
             entry = BodyRegistryEntry(
                 body_id=body_id,
@@ -206,6 +213,7 @@ class BodyInstanceService:
                 update_registry=update_registry,
                 switch_active=switch_active,
                 force=force,
+                binding=publish_binding(result) if publish_binding is not None else None,
             )
             return replace(
                 result,
@@ -225,6 +233,7 @@ class BodyInstanceService:
         now: str,
         zoo_path: Path | None,
         render_agent_view: bool,
+        initialize: Callable[[BodyYaml], None] | None,
     ) -> BodyCreateResult:
         body_id = resolver.body_id
         # Write normalized profile reference.
@@ -311,6 +320,8 @@ class BodyInstanceService:
                 "unknown_skills": 0,
             },
         )
+        if initialize is not None:
+            initialize(body_yaml)
         with open(resolver.body_yaml_path, "w", encoding="utf-8") as f:
             yaml.safe_dump(body_yaml.to_dict(), f, sort_keys=False, allow_unicode=True)
 

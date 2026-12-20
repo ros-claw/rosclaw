@@ -96,7 +96,9 @@ class MaintenanceLog:
                     meta = os.fstat(fd)
                     if not stat.S_ISREG(meta.st_mode) or meta.st_nlink != 1:
                         raise BodyRegistryError("Expected a private, regular maintenance.log")
-                    fcntl.flock(fd, fcntl.LOCK_EX if write else fcntl.LOCK_SH)
+                    # Serialize appenders. A daemon checking a grant must not
+                    # wait for a stalled writer or act on a partial record.
+                    fcntl.flock(fd, fcntl.LOCK_EX if write else fcntl.LOCK_SH | fcntl.LOCK_NB)
                     yield stream
         except (OSError, ValueError) as exc:
             raise BodyRegistryError("Cannot open or update Body maintenance.log") from exc

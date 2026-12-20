@@ -7,6 +7,8 @@ import re
 import stat
 import subprocess
 import uuid
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
 from typing import Any, Literal
@@ -16,10 +18,10 @@ import yaml
 from pydantic import BaseModel, ConfigDict, Field
 
 from rosclaw.adapter_registry import InstalledRegistry
-from rosclaw.body.registry import BodyRegistryError
+from rosclaw.body.registry import BodyRegistryError, BodyRegistryManager
 from rosclaw.body.resolver import BodyResolver
-from rosclaw.body.schema import EffectiveBody
-from rosclaw.body.service import BodyInstanceService
+from rosclaw.body.schema import BodyYaml, EffectiveBody
+from rosclaw.body.service import BodyCreateResult, BodyInstanceService
 from rosclaw.robot_pack.discovery import (
     DiscoveredDevice,
     DiscoveryReport,
@@ -28,7 +30,7 @@ from rosclaw.robot_pack.discovery import (
 )
 from rosclaw.robot_pack.schema import RobotPackManifest
 from rosclaw.robot_pack.store import RobotPackStore, RobotPackStoreError
-from rosclaw.utils.files import open_directory
+from rosclaw.utils.files import atomic_write_bytes, open_directory
 from rosclaw.utils.yaml import load_unique_yaml
 
 _INSTANCE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,63}$")
@@ -167,96 +169,152 @@ def configure_robot_instance(
         or instance_path.parent.parent.is_symlink()
     ):
         raise RobotInstanceError("Robot instance config cannot be a symbolic link")
-    if instance_path.exists() and not force:
-        existing = RobotInstanceConfig.from_path(instance_path)
-        if _existing_instance_matches(
-            existing,
-            record_ref=record.ref,
-            manifest_digest=record.manifest_digest,
-            selected=selected,
-            manifest=manifest,
-            home=store.home,
-        ):
+    # The old --force flag is accepted for callers that rerun setup. It
+    # must never detach a device from its existing calibration or faults.
+    manager = BodyRegistryManager(store.home)
+    if instance_path.exists():
+        with manager.publication():
+            existing = RobotInstanceConfig.from_path(instance_path)
+            if not _existing_instance_matches(
+                existing,
+                record_ref=record.ref,
+                manifest_digest=record.manifest_digest,
+                selected=selected,
+                manifest=manifest,
+                home=store.home,
+            ):
+                raise RobotInstanceError(
+                    f"Robot instance {resolved_id} no longer matches its signed binding. "
+                    "Review the device and use robot rebind for a reviewed Body change."
+                )
             current_adapter = resolve_adapter_binding(manifest, store.home)
             if current_adapter != existing.adapter:
-                refreshed = RobotInstanceConfig.model_validate(
-                    {
-                        **existing.model_dump(mode="json"),
-                        "configured_at": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
-                        "adapter": current_adapter.model_dump(mode="json"),
-                    }
-                )
-                _write_instance_atomic(instance_path, refreshed)
-                return refreshed, instance_path
+                store.check_pinned(record)
+                existing = _refresh_instance(instance_path, existing, adapter=current_adapter)
             return existing, instance_path
-        raise RobotInstanceError(
-            f"Robot instance already exists but no longer matches its signed binding: "
-            f"{resolved_id}; inspect it or use --force"
+
+    enabled_capabilities = sorted(capability.id for capability in manifest.capabilities)
+    device = DeviceBinding(
+        type=selected.device_type,
+        vendor_id=selected.vendor_id,
+        product_id=selected.product_id,
+        model=selected.model,
+        serial=selected.serial,
+        firmware_at_configure=selected.firmware,
+        usb_speed_at_configure=selected.usb_speed,
+        stable_uri=selected.stable_uri,
+        stable_path=selected.stable_path,
+        discovery_backend=selected.backend,
+        offline_configured=offline,
+    )
+    adapter = resolve_adapter_binding(manifest, store.home)
+
+    def initialize(body: BodyYaml) -> None:
+        body.body_instance["serial_number"] = device.serial
+        body.capabilities["enabled"] = enabled_capabilities
+        body.metadata.update(
+            robot_pack_ref=record.ref,
+            robot_pack_manifest_digest=record.manifest_digest,
+            device_stable_uri=device.stable_uri,
+            perception_only=manifest.safety.perception_only,
+            no_actuation=manifest.safety.actuation == "forbidden",
+        )
+        body.agent_policy.update(
+            direct_real_robot_execution_allowed=False, robot_pack_gateway="rosclawd"
         )
 
+    @contextmanager
+    def publish(result: BodyCreateResult) -> Iterator[None]:
+        if not result.effective_body_hash:
+            raise RobotInstanceError("Missing compiled Body snapshot")
+        store.check_pinned(record)
+        config = RobotInstanceConfig(
+            schema_version="rosclaw.robot_instance.v1",
+            instance_id=resolved_id,
+            configured_at=datetime.now(UTC).isoformat().replace("+00:00", "Z"),
+            pack=PackBinding(
+                ref=record.ref, manifest_digest=record.manifest_digest, signature_status="valid"
+            ),
+            device=device,
+            body_profile=variant.body_profile,
+            body_snapshot_hash=result.effective_body_hash,
+            capabilities=enabled_capabilities,
+            adapter=adapter,
+            safety=_safety_binding(manifest),
+        )
+        _write_instance_atomic(instance_path, config)
+        try:
+            yield
+        except BaseException:
+            instance_path.unlink(missing_ok=True)
+            raise
+
     try:
-        BodyInstanceService(workspace=store.home).create_or_init(
+        BodyInstanceService(registry_manager=manager).create_or_init(
             robot=variant.body_profile,
             name=resolved_id,
             nickname=f"{selected.model} {selected.serial}",
             mode="registry",
             version="1.0.0",
-            force=force,
             update_registry=True,
             switch_active=switch_active,
-            render_agent_view=True,
+            initialize=initialize,
+            publish_binding=publish,
         )
-    except BodyRegistryError as exc:
+    except (BodyRegistryError, OSError) as exc:
         raise RobotInstanceError(str(exc)) from exc
+    return RobotInstanceConfig.from_path(instance_path), instance_path
 
-    resolver = BodyResolver(workspace=store.home, body_id=resolved_id)
-    enabled_capabilities = sorted(capability.id for capability in manifest.capabilities)
-    resolver.update_body_yaml(
-        {
-            "body_instance.serial_number": selected.serial,
-            "capabilities.enabled": enabled_capabilities,
-            "metadata.robot_pack_ref": record.ref,
-            "metadata.robot_pack_manifest_digest": record.manifest_digest,
-            "metadata.device_stable_uri": selected.stable_uri,
-            "metadata.perception_only": manifest.safety.perception_only,
-            "metadata.no_actuation": manifest.safety.actuation == "forbidden",
-            "agent_policy.direct_real_robot_execution_allowed": False,
-            "agent_policy.robot_pack_gateway": "rosclawd",
-        }
+
+def _refresh_instance(
+    path: Path, original: RobotInstanceConfig, **changes: Any
+) -> RobotInstanceConfig:
+    refreshed = original.model_copy(
+        update={**changes, "configured_at": datetime.now(UTC).isoformat().replace("+00:00", "Z")}
     )
-    effective, _compatibility = resolver.refresh_all_artifacts(reason="robot_pack_configure")
-    resolver.create_snapshot(effective)
-    adapter = resolve_adapter_binding(manifest, store.home)
-    config = RobotInstanceConfig(
-        schema_version="rosclaw.robot_instance.v1",
-        instance_id=resolved_id,
-        configured_at=datetime.now(UTC).isoformat().replace("+00:00", "Z"),
-        pack=PackBinding(
-            ref=record.ref,
-            manifest_digest=record.manifest_digest,
-            signature_status="valid",
-        ),
-        device=DeviceBinding(
-            type=selected.device_type,
-            vendor_id=selected.vendor_id,
-            product_id=selected.product_id,
-            model=selected.model,
-            serial=selected.serial,
-            firmware_at_configure=selected.firmware,
-            usb_speed_at_configure=selected.usb_speed,
-            stable_uri=selected.stable_uri,
-            stable_path=selected.stable_path,
-            discovery_backend=selected.backend,
-            offline_configured=offline,
-        ),
-        body_profile=variant.body_profile,
-        body_snapshot_hash=effective.effective_body_hash,
-        capabilities=enabled_capabilities,
-        adapter=adapter,
-        safety=_safety_binding(manifest),
-    )
-    _write_instance_atomic(instance_path, config)
-    return config, instance_path
+    _write_instance_atomic(path, refreshed)
+    return refreshed
+
+
+def rebind_robot_instance(
+    instance_id: str,
+    snapshot: str,
+    *,
+    home: str | Path | None = None,
+) -> tuple[RobotInstanceConfig, str]:
+    """Publish only the reviewed snapshot, leaving the exact installed device intact."""
+    if not _INSTANCE_ID_RE.fullmatch(instance_id) or not re.fullmatch(r"[0-9a-f]{64}", snapshot):
+        raise RobotInstanceError("Specify an exact instance id and reviewed Body snapshot hash")
+    store = RobotPackStore(home)
+    path = store.home / "robots" / "instances" / f"{instance_id}.yaml"
+    original = RobotInstanceConfig.from_path(path)
+    record, manifest = store.resolve_installed(original.pack.ref)
+    if (
+        original.adapter.status != "installed"
+        or resolve_adapter_binding(manifest, store.home) != original.adapter
+    ):
+        raise RobotInstanceError("The registered adapter must match the installed revision")
+    try:
+        with BodyRegistryManager(store.home).publication():
+            latest = RobotInstanceConfig.from_path(path)
+            # A concurrent reviewer may have published this exact snapshot.
+            if latest != original and latest != original.model_copy(
+                update={"body_snapshot_hash": snapshot, "configured_at": latest.configured_at}
+            ):
+                raise RobotInstanceError("The configured instance changed during review")
+            candidate = latest.model_copy(update={"body_snapshot_hash": snapshot})
+            _, effective = require_bound_body(
+                store.home, candidate, manifest, record.manifest_digest
+            )
+            if any(fault["status"] == "open" for fault in effective.known_faults):
+                raise RobotInstanceError("Resolve open faults before rebinding the device")
+            store.check_pinned(record)
+            previous = latest.body_snapshot_hash
+            if snapshot == previous:
+                return latest, previous
+            return _refresh_instance(path, latest, body_snapshot_hash=snapshot), previous
+    except (BodyRegistryError, OSError) as exc:
+        raise RobotInstanceError("Cannot publish the reviewed Body binding") from exc
 
 
 def load_robot_instance(
@@ -277,7 +335,9 @@ def load_robot_instance(
         try:
             ref = store.resolve_installed(identifier)[0].ref
         except RobotPackStoreError as exc:
-            raise RobotInstanceNotFoundError(f"Robot instance is not configured: {identifier}") from exc
+            raise RobotInstanceNotFoundError(
+                f"Robot instance is not configured: {identifier}"
+            ) from exc
         for path in sorted(instances_root.glob("*.yaml")):
             config = RobotInstanceConfig.from_path(path)
             if config.pack.ref == ref:
@@ -645,16 +705,8 @@ def _write_instance_atomic(path: Path, config: RobotInstanceConfig) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     if path.is_symlink():
         raise RobotInstanceError(f"Robot instance config cannot be a symbolic link: {path}")
-    temporary = path.with_suffix(f".yaml.tmp-{uuid.uuid4().hex}")
-    temporary.write_text(
-        yaml.safe_dump(
-            config.model_dump(mode="json"),
-            sort_keys=False,
-            allow_unicode=True,
-        ),
-        encoding="utf-8",
-    )
-    temporary.replace(path)
+    payload = yaml.safe_dump(config.model_dump(mode="json"), sort_keys=False, allow_unicode=True)
+    atomic_write_bytes(path, payload.encode())
 
 
 __all__ = [
@@ -663,6 +715,7 @@ __all__ = [
     "RobotInstanceNotFoundError",
     "configure_robot_instance",
     "load_robot_instance",
+    "rebind_robot_instance",
     "require_bound_body",
     "resolve_adapter_binding",
     "resolve_adapter_source",

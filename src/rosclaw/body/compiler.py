@@ -124,6 +124,18 @@ class EffectiveBodyCompiler:
             source_trace["profile_checksum"] = checksum
         if calibration_checksum:
             source_trace["calibration_checksum"] = calibration_checksum
+        if body.metadata.get("robot_pack_ref"):
+            # Bind approvals to the installed device and the signed Pack.
+            # Keep serials and transport addresses out of the public trace.
+            binding = {
+                "pack": body.metadata["robot_pack_ref"],
+                "manifest": body.metadata.get("robot_pack_manifest_digest"),
+                "device": body.metadata.get("device_stable_uri"),
+                "serial": body.body_instance.get("serial_number"),
+            }
+            source_trace["device_binding_sha256"] = compute_checksum(
+                canonical_json(binding).encode()
+            )
         source_trace.update(_fault_history(body_id, maintenance_events, previous))
 
         # Generation: increment from previous effective body if present.

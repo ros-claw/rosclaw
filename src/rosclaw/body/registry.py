@@ -11,7 +11,7 @@ import fcntl
 import re
 import shutil
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -207,12 +207,18 @@ class BodyRegistryManager:
         )
         return self.load().bodies[result.body_id]
 
+    def _require_unbound(self, body_id: str) -> None:
+        instance = self.workspace / "robots" / "instances" / f"{body_id}.yaml"
+        if instance.exists() or instance.is_symlink():
+            raise BodyRegistryError(f"Cannot replace or remove a Robot Pack bound Body: {body_id}")
+
     def remove_body(self, body_id: str, archive: bool = True) -> BodyRemoval:
         """Remove a body from the registry and optionally archive its data."""
         body_id = self._normalize_id(body_id)
         with self.publication() as registry:
             if body_id not in registry.bodies:
                 raise BodyRegistryError(f"Body not found: {body_id}")
+            self._require_unbound(body_id)
             remaining = dict(registry.bodies)
             entry = remaining.pop(body_id)
             self._validate_id(body_id)
@@ -244,6 +250,7 @@ class BodyRegistryManager:
         update_registry: bool,
         switch_active: bool,
         force: bool,
+        binding: AbstractContextManager[None] | None = None,
     ) -> Path:
         """Publish a prepared instance, preserving prior data on a failed registry write."""
         body_id = entry.body_id
@@ -253,6 +260,7 @@ class BodyRegistryManager:
         with self.publication() as registry:
             registered = multi or (update_registry and self.registry_path.exists())
             if registered:
+                self._require_unbound(body_id)
                 existing = registry.bodies.get(body_id)
                 if existing and (not update_registry or existing.path != entry.path):
                     raise BodyRegistryError(f"Cannot replace registered body: {body_id}")
@@ -272,18 +280,19 @@ class BodyRegistryManager:
             directory.parent.mkdir(parents=True, exist_ok=True)
             previous = self._archive(directory, body_id) if directory.exists() else None
             try:
-                stage.rename(directory)
-                if registered and update_registry:
-                    active = registry.current_body_id
-                    if switch_active or active not in registry.bodies:
-                        active = body_id
-                    self.save(
-                        replace(
-                            registry,
-                            bodies={**registry.bodies, body_id: entry},
-                            current_body_id=active,
+                with binding if binding is not None else nullcontext():
+                    stage.rename(directory)
+                    if registered and update_registry:
+                        active = registry.current_body_id
+                        if switch_active or active not in registry.bodies:
+                            active = body_id
+                        self.save(
+                            replace(
+                                registry,
+                                bodies={**registry.bodies, body_id: entry},
+                                current_body_id=active,
+                            )
                         )
-                    )
             except BaseException:
                 if not stage.exists():
                     directory.rename(stage)

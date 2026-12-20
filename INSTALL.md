@@ -40,10 +40,9 @@ alone with `rosclaw doctor --level package`. None of these checks grants
 permission to move a robot.
 
 When upgrading an earlier preview, keep the original workspace intact.
-The Body snapshot now includes the model and calibration digests. Import
-the reviewed model and calibration into a separate workspace, check the
-instance with `rosclaw body inspect --json`, then rebind any approved Robot
-Pack to the new snapshot. Obtain new previews and approvals before use.
+The Body snapshot now includes the model, calibration and device binding
+digests. Test a complete private copy with the reviewed Pack and locked
+adapter in a separate workspace. Preserve the full fault and repair journal.
 
 Record a fault on the affected instance with
 `rosclaw body fault add --body "$BODY_ID" --component "$COMPONENT" --severity high --summary "$SYMPTOM"`.
@@ -51,8 +50,8 @@ Keep the returned fault ID. After a verified repair, record the outcome with
 `rosclaw body fault resolve "$FAULT_ID" --body "$BODY_ID" --summary "$OUTCOME"`.
 High and critical faults restrict motion in the compiled Body. An ordinary
 maintenance note cannot close a fault. A fault declared in the instance's
-local Body definition requires a reviewed change to that file. Keep the full `maintenance.log` with
-its Body. If the history check fails, restore the reviewed log from backup
+local Body definition requires a reviewed change to that file. Keep the full
+`maintenance.log` with its Body. If the history check fails, restore the reviewed log from backup
 and run `rosclaw body render --body "$BODY_ID"`. Recording a fault does
 not request an emergency stop or confirm that the robot stopped.
 
@@ -63,6 +62,11 @@ publication. `ROBOT_PACK_BINDING_CHANGED` blocks new work. Keep the running
 daemon available to cancel or stop existing work. Verify the physical outcome,
 disarm and review changes before restarting. A publication attempt in the
 ledger alone does not establish that the controller received a goal.
+
+After shutdown, [review the Body and rebind the same instance](docs/ROBOT_PACKS.md#after-maintenance)
+with `rosclaw robot rebind "$BODY_ID" --body-snapshot "$REVIEWED_HASH"`.
+This operator command preserves calibration and repair history. Obtain new
+previews and approvals after restarting.
 
 For the optional simulation, run these commands in the same checkout.
 

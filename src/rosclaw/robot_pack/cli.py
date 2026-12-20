@@ -9,6 +9,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
+from rosclaw.body.registry import BodyRegistryError
 from rosclaw.robot_pack.catalog import RobotPackCatalog, RobotPackNotFoundError
 from rosclaw.robot_pack.discovery import discover_realsense_devices
 from rosclaw.robot_pack.instance import (
@@ -16,6 +17,7 @@ from rosclaw.robot_pack.instance import (
     RobotInstanceNotFoundError,
     configure_robot_instance,
     load_robot_instance,
+    rebind_robot_instance,
     require_bound_body,
     resolve_adapter_binding,
 )
@@ -23,7 +25,9 @@ from rosclaw.robot_pack.store import RobotPackStore, RobotPackStoreError
 from rosclaw.robot_pack.verification import verify_installed_robot_pack
 from rosclaw.robot_pack.verifier import RobotPackVerificationError
 
-_ROBOT_PACK_COMMANDS = frozenset({"discover", "install", "add", "configure", "verify", "status"})
+_ROBOT_PACK_COMMANDS = frozenset(
+    {"discover", "install", "add", "configure", "rebind", "verify", "status"}
+)
 
 
 def add_robot_pack_subparsers(subparsers: Any) -> None:
@@ -50,11 +54,18 @@ def add_robot_pack_subparsers(subparsers: Any) -> None:
     configure.add_argument("--model", default=None, help="Exact supported model")
     configure.add_argument("--stable-uri", default=None, help="Offline stable device URI")
     configure.add_argument("--allow-offline", action="store_true")
-    configure.add_argument("--force", action="store_true")
+    configure.add_argument("--force", action="store_true", help=argparse.SUPPRESS)
     configure.add_argument("--switch-active", action="store_true")
     configure.add_argument("--home", default=None, help="ROSCLAW_HOME override")
     configure.add_argument("--json", action="store_true", help="Output machine-readable JSON")
     configure.set_defaults(robot_pack_handler=cmd_robot_configure)
+
+    rebind = subparsers.add_parser("rebind", help="Bind a reviewed Body snapshot after maintenance")
+    rebind.add_argument("instance", help="Exact configured instance id")
+    rebind.add_argument("--body-snapshot", required=True, help="Reviewed effective_body_hash")
+    rebind.add_argument("--home", default=None, help="ROSCLAW_HOME override")
+    rebind.add_argument("--json", action="store_true", help="Output machine-readable JSON")
+    rebind.set_defaults(robot_pack_handler=cmd_robot_rebind)
 
     verify = subparsers.add_parser("verify", help="Verify Integration contracts or hardware")
     verify.add_argument("target", help="Installed Integration or configured instance id")
@@ -285,7 +296,7 @@ def cmd_robot_configure(args: argparse.Namespace) -> int:
             force=args.force,
             switch_active=args.switch_active,
         )
-    except (RobotInstanceError, RobotPackStoreError) as exc:
+    except (RobotInstanceError, RobotPackStoreError, BodyRegistryError, OSError) as exc:
         return _print_error(args, "ROBOT_PACK_CONFIGURE_FAILED", str(exc))
     payload = {"ok": True, "config_path": str(path), "instance": config.model_dump(mode="json")}
     if args.json:
@@ -303,6 +314,25 @@ def cmd_robot_configure(args: argparse.Namespace) -> int:
         print(
             f"Next: rosclaw robot verify {config.instance_id} --stage read-only --receipt RECEIPT.json"
         )
+    return 0
+
+
+def cmd_robot_rebind(args: argparse.Namespace) -> int:
+    try:
+        config, previous = rebind_robot_instance(args.instance, args.body_snapshot, home=args.home)
+    except (RobotInstanceError, RobotPackStoreError, OSError) as exc:
+        return _print_error(args, "ROBOT_PACK_REBIND_FAILED", str(exc))
+    payload = {
+        "ok": True,
+        "changed": previous != config.body_snapshot_hash,
+        "previous_body_snapshot_hash": previous,
+        "instance": config.model_dump(mode="json"),
+    }
+    if args.json:
+        print(json.dumps(payload, indent=2, ensure_ascii=False))
+    else:
+        print(f"Body binding for {config.instance_id}: {previous} -> {config.body_snapshot_hash}")
+        print("Verify the device and restart rosclawd before requesting new approvals.")
     return 0
 
 
