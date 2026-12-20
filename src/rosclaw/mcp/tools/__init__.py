@@ -244,7 +244,8 @@ def _project_offset(state: dict[str, Any], replay_offset: ReplayOffset) -> dict[
     except (ValueError, ArithmeticError):
         raise MCPError(
             "REPLAY_OFFSET_UNAVAILABLE",
-            "Expected a recorded Cartesian axis in metres and a signed integer offset_mm.",
+            "Supply a recorded Cartesian field in metres, signed integer offset_mm and reference "
+            "origin (absolute) or recorded_position (displacement). Only the sample can be rounded.",
         ) from None
 
 
@@ -252,11 +253,11 @@ def _project_offset(state: dict[str, Any], replay_offset: ReplayOffset) -> dict[
 async def get_robot_state(
     replay_offset: SkipValidation[ReplayOffset | None] = None,
 ) -> dict[str, Any]:
-    """Read the latest sample including the loaded replay frame. For displacement from
-    a recorded position (相对回放位置的位移), pass replay_offset with field and signed offset_mm
-    on this read. Set round_reference_mm=true if asked to round first (ties away from zero).
-    Use the returned target_m verbatim. An origin-relative position is absolute.
-    For that case omit replay_offset and convert signed mm / 1000 to metres directly.
+    """Read the latest sample including the loaded replay frame. For replay targets in mm,
+    pass replay_offset with field, signed offset_mm and the user's reference on this read.
+    reference="origin" (相对原点) gives an absolute target_m = offset_mm / 1000.
+    reference="recorded_position" (从回放位置出发) adds that displacement to the sample.
+    Only for the latter, set round_reference_mm=true if asked (ties away from zero).
     Cite body_state.source, body_state.raw and is_stale. Diagnostic scans provide no
     pose, readiness or motion authority.
     """
@@ -268,8 +269,8 @@ async def get_robot_state(
         return {
             **state,
             "replay_guidance": (
-                "For a displacement from this sample, call get_robot_state with replay_offset "
-                "to compute target_m. For an absolute goal from the origin omit replay_offset."
+                "Compute target_m with replay_offset. Choose reference=origin for an absolute "
+                "coordinate (相对原点), recorded_position for a displacement from this sample."
             ),
         }
     return state
@@ -469,11 +470,10 @@ async def request_action(
 ) -> dict[str, Any]:
     """Submit SHADOW work once. Use request_guarded_action for REAL execution.
 
-    Check frame and units first. An origin-relative coordinate is absolute.
-    Use signed mm / 1000 for metres and never add the current pose to that coordinate.
-    Only for a displacement from a recorded position with a target_m input, copy
-    get_robot_state's computed target_m into arguments.target_m and repeat the same
-    replay_offset input beside arguments. This checks the target before submission.
+    For replay goals in mm, check the requested reference first. Use origin for an absolute
+    position (相对原点), recorded_position for a displacement from the sample. If the capability
+    takes target_m, copy get_robot_state's replay_offset.target_m into arguments.target_m
+    and repeat the same replay_offset input beside arguments for a pre-submission check.
     Verify the final measurement against the requested target even on COMPLETED.
     Give the exact configured body_id and omit body_snapshot_hash to bind the current Pack.
     A standalone executor requires a verified snapshot hash.

@@ -16,13 +16,17 @@ loaded in REPLAY. Quote `body_state.source` exactly, `is_stale` and the requeste
 values in `body_state.raw`. Even a stale frame can answer a question about that
 recording. Replay never establishes live readiness or permission to move.
 
-A coordinate relative to the origin (相对原点) is **absolute**. Divide signed
-millimetres by 1000 to obtain metres directly. Never add the current pose.
-If the reference frame is ambiguous, resolve it before submitting an action.
+For replay goals in millimetres pass `replay_offset` on the first read.
+Resolve any ambiguity about the reference before submitting an action.
 
-Only for a displacement from the recorded position, pass `replay_offset` on the first read.
-For example, `{"replay_offset":{"field":"y_m","offset_mm":-12}}` subtracts
-12 mm in the same frame. Set `round_reference_mm` only when requested.
+- A coordinate relative to the origin (相对原点) is **absolute**.
+  `{"replay_offset":{"field":"y_m","reference":"origin","offset_mm":-12}}`
+  gives −12 / 1000 = −0.012 m regardless of the recorded position.
+- For a displacement from the sample (从回放位置出发), use
+  `{"replay_offset":{"field":"y_m","reference":"recorded_position","offset_mm":-12}}`.
+  This subtracts 12 mm from the recorded y. Only set `round_reference_mm` if
+  the user asked to round the sample first.
+
 Before any authorized SHADOW submission check that `target_m - reference_m`
 equals the signed displacement in metres and that the absolute target is in
 bounds. If the capability takes `target_m`, copy the returned `replay_offset.target_m`

@@ -59,42 +59,48 @@ async def test_replay_offset_uses_one_recorded_sample_and_never_dispatches(
         assert "replay_offset" not in initial
         from rosclaw.contracts.observation import ReplayOffset
 
-        offset = ReplayOffset(field="x_m", offset_mm=1)
+        offset = ReplayOffset(field="x_m", reference="recorded_position", offset_mm=1)
         for invalid in (True, None, "3.0", float("nan"), float("inf"), 1e30):
             body = {**initial["body_state"], "raw": {"x_m": invalid}}
             with pytest.raises((ValueError, ArithmeticError)):
                 offset.project({**initial, "body_state": body})
-        for field, delta, rounded, reference, target in (
-            ("x_m", -99, False, 0.119, 0.020),
-            ("y_m", 15, False, -0.0095, 0.0055),
-            ("y_m", 15, True, -0.010, 0.005),
+        for field, anchor, delta, rounded, reference, target in (
+            ("x_m", "origin", -99, False, 0.0, -0.099),
+            ("x_m", "recorded_position", -99, False, 0.119, 0.020),
+            ("y_m", "origin", 15, False, 0.0, 0.015),
+            ("y_m", "recorded_position", 15, False, -0.0095, 0.0055),
+            ("y_m", "recorded_position", 15, True, -0.010, 0.005),
         ):
             args = {"field": field, "offset_mm": delta, "round_reference_mm": rounded}
+            args["reference"] = anchor
             result = json.loads(await get_robot_state(replay_offset=args))["data"]
             assert result["body_state"] == initial["body_state"]
             assert result["is_stale"] is True
             assert result["replay_offset"] == {
                 **args,
                 "source": "file_replay:trajectory",
-                "reference": "recorded_position",
                 "offset_m": delta / 1000,
                 "reference_m": reference,
                 "target_m": target,
                 "usable_for_real_execution": False,
             }
         for args in (
-            {"field": "z_m", "offset_mm": 1},
-            {"field": "sample", "offset_mm": -1},
-            {"field": "x_m", "offset_mm": False},
-            {"field": "x_m", "offset_mm": "3"},
-            {"field": "x_m", "offset_mm": 3, "target_m": 0},
+            {"field": "x_m", "offset_mm": 1},
+            {"field": "x_m", "reference": "unknown", "offset_mm": 1},
+            {"field": "x_m", "reference": "origin", "offset_mm": 1, "round_reference_mm": True},
+            {"field": "z_m", "reference": "origin", "offset_mm": 1},
+            {"field": "z_m", "reference": "recorded_position", "offset_mm": 1},
+            {"field": "sample", "reference": "recorded_position", "offset_mm": -1},
+            {"field": "x_m", "reference": "recorded_position", "offset_mm": False},
+            {"field": "x_m", "reference": "origin", "offset_mm": "3"},
+            {"field": "x_m", "reference": "recorded_position", "offset_mm": 3, "target_m": 0},
         ):
             error = json.loads(await get_robot_state(replay_offset=args))["error"]
             assert error["code"] == "REPLAY_OFFSET_UNAVAILABLE"
         observed.get_latest_state().source = "hardware:fixture"
         observed.config.collector = "ros2"
         observed.is_stale = False
-        args = {"field": "x_m", "offset_mm": 1}
+        args = {"field": "x_m", "reference": "origin", "offset_mm": 1}
         result = json.loads(await get_robot_state(replay_offset=args))
         assert result["error"]["code"] == "REPLAY_OFFSET_UNAVAILABLE"
         assert daemon_client[0].get_runtime_status()["queue"]["RUNNING"] == 0
@@ -116,7 +122,12 @@ async def test_shadow_displacement_checked_before_session_and_kept_out_of_action
     monkeypatch.setattr(client, "request_action", submit)
     token = tool_session.set(ToolSession(client=client))
     try:
-        offset = {"field": "x_m", "offset_mm": 125, "round_reference_mm": True}
+        offset = {
+            "field": "x_m",
+            "reference": "recorded_position",
+            "offset_mm": 125,
+            "round_reference_mm": True,
+        }
         projected = json.loads(await get_robot_state(replay_offset=offset))["data"]["replay_offset"]
         assert projected["target_m"] == 0.031
         proposal = {
@@ -137,7 +148,7 @@ async def test_shadow_displacement_checked_before_session_and_kept_out_of_action
         await reject(
             "REPLAY_TARGET_MISMATCH",
             arguments={"target_m": 0.087},
-            replay_offset={"field": "y_m", "offset_mm": -97},
+            replay_offset={**offset, "field": "y_m", "offset_mm": -97},
         )
         await reject("REPLAY_OFFSET_UNAVAILABLE", body_id="other")
         await reject("REPLAY_OFFSET_UNAVAILABLE", body_id=None)
@@ -164,6 +175,45 @@ async def test_shadow_displacement_checked_before_session_and_kept_out_of_action
         del proposal["replay_offset"]
         assert json.loads(await request_action(**proposal))["data"] == submit.return_value
         submit.assert_awaited_once()
+    finally:
+        tool_session.reset(token)
+        await client.aclose()
+
+
+async def test_shadow_origin_requires_an_explicit_reference_before_submission(
+    daemon_client, tmp_path, monkeypatch
+):
+    from rosclaw.mcp.tools import ToolSession, request_action, tool_session
+
+    observed = sense("file_replay:trajectory", stale=True, collector="file_replay")
+    client = mcp(daemon_client, tmp_path, monkeypatch, observed)
+    submit = AsyncMock(return_value={"action_id": "one"})
+    monkeypatch.setattr(client, "request_action", submit)
+    token = tool_session.set(ToolSession(client=client))
+    try:
+        # Relative to the origin, -70 mm means -0.070 m even from x=+0.084 m.
+        sample = observed.get_latest_state()
+        sample.raw["x_m"] = 0.084
+        ambiguous = {"field": "x_m", "offset_mm": -70}
+        origin = {**ambiguous, "reference": "origin"}
+        proposal = {
+            "capability_id": "test.translate",
+            "body_id": "rh56-test",
+            "arguments": {"target_m": 0.014},
+        }
+        for ref, code in (
+            (ambiguous, "REPLAY_OFFSET_UNAVAILABLE"),
+            (origin, "REPLAY_TARGET_MISMATCH"),
+        ):
+            reply = json.loads(await request_action(**proposal, replay_offset=ref))
+            submit.assert_not_called()
+            assert reply["error"]["code"] == code
+        proposal.update(arguments={"target_m": -0.070}, replay_offset=origin)
+        result = json.loads(await request_action(**proposal))["data"]
+        assert result["replay_offset"]["reference_m"] == 0
+        assert result["replay_offset"]["target_m"] == -0.070
+        submit.assert_awaited_once()
+        assert submit.await_args.kwargs["arguments"] == {"target_m": -0.070}
     finally:
         tool_session.reset(token)
         await client.aclose()

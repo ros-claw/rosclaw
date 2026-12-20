@@ -32,11 +32,15 @@ def replay_provenance(body: dict[str, Any], robot_id: object, *, replay: bool) -
 
 
 class ReplayOffset(BaseModel):
-    """Displacement from a recorded position only. Omit for an absolute position from the origin."""
+    """Signed millimetres from the specified reference on a recorded axis."""
 
     model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
 
     field: Literal["x_m", "y_m", "z_m"]
+    reference: Literal["origin", "recorded_position"] = Field(
+        description="origin = absolute coordinate (相对原点). "
+        "recorded_position = displacement from the sample (从回放位置出发)."
+    )
     offset_mm: int = Field(ge=-(2**53 - 1), le=2**53 - 1)
     round_reference_mm: bool = False
 
@@ -56,12 +60,14 @@ class ReplayOffset(BaseModel):
         value = body["raw"].get(self.field)
         if type(value) not in (int, float) or not math.isfinite(value):
             raise ValueError("Missing or nonfinite Cartesian coordinate")
+        if self.reference == "origin" and self.round_reference_mm:
+            raise ValueError("Only a recorded position can be rounded")
         # Work with the decimal values sent over JSON. Do not silently lose a
         # displacement during addition or while converting back to JSON numbers.
         with localcontext() as ctx:
             ctx.prec = 34
             ctx.traps[Inexact] = True
-            reference = Decimal(str(value))
+            reference = Decimal(0) if self.reference == "origin" else Decimal(str(value))
             if self.round_reference_mm:
                 reference = reference.scaleb(3).to_integral_value(rounding=ROUND_HALF_UP).scaleb(-3)
             target = reference + Decimal(self.offset_mm).scaleb(-3)
@@ -70,7 +76,6 @@ class ReplayOffset(BaseModel):
         return {
             **self.model_dump(),
             "source": body["source"],
-            "reference": "recorded_position",
             "offset_m": self.offset_mm / 1000,
             "reference_m": float(reference),
             "target_m": float(target),
