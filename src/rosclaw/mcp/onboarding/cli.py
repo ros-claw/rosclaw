@@ -51,10 +51,13 @@ def add_mcp_subparser(mcp_subparsers: Any) -> None:
         "--python",
         dest="python",
         default=None,
-        help="Python interpreter to use for dependency installation",
+        help="Base Python for adapter dependencies or preconfigured Python with --no-install-deps",
     )
     install_parser.add_argument(
-        "--venv", dest="venv", default=None, help="Path to a virtualenv to use for the server"
+        "--venv",
+        dest="venv",
+        default=None,
+        help="Select a preconfigured environment with --no-install-deps",
     )
     install_parser.add_argument(
         "--no-install-deps",
@@ -69,7 +72,7 @@ def add_mcp_subparser(mcp_subparsers: Any) -> None:
         "--allow-dangerous", action="store_true", help="Auto-grant dangerous permissions"
     )
     install_parser.add_argument(
-        "--offline", action="store_true", help="Prefer cache and built-in registry"
+        "--offline", action="store_true", help="Disable Hub, Git and dependency downloads"
     )
     install_parser.add_argument("--skip-body", action="store_true", help="Skip body.yaml binding")
     install_parser.add_argument("--json", action="store_true", help="Output structured JSON")
@@ -142,6 +145,11 @@ def dispatch_mcp_install(args: argparse.Namespace) -> int:
     from rosclaw.mcp.onboarding.hub_client import HubClient
     from rosclaw.mcp.onboarding.installer import InstallEngine
 
+    try:
+        python = _install_options(args)
+    except ValueError as exc:
+        return _install_problem(args, "MCP_INSTALL_OPTIONS", str(exc))
+
     # Source-based installs bypass the package registry.
     if args.from_git or args.local_path:
         if args.dry_run:
@@ -151,7 +159,7 @@ def dispatch_mcp_install(args: argparse.Namespace) -> int:
                 "revision": args.revision if args.from_git else None,
                 "server_name": args.alias
                 or source_installer._default_name(args.from_git or args.local_path),
-                "python": _resolve_python(args),
+                "python": python,
                 "install_deps": not args.no_install_deps,
                 "dry_run": True,
             }
@@ -173,7 +181,7 @@ def dispatch_mcp_install(args: argparse.Namespace) -> int:
                 source_result = source_installer.install_from_git(
                     url=args.from_git,
                     server_name=args.alias,
-                    python=_resolve_python(args),
+                    python=python,
                     no_install_deps=args.no_install_deps,
                     revision=args.revision,
                 )
@@ -181,12 +189,11 @@ def dispatch_mcp_install(args: argparse.Namespace) -> int:
                 source_result = source_installer.install_from_local_path(
                     path=Path(args.local_path),
                     server_name=args.alias,
-                    python=_resolve_python(args),
+                    python=python,
                     no_install_deps=args.no_install_deps,
                 )
         except Exception as exc:  # noqa: BLE001
-            print(f"[ROSClaw MCP] ❌ Source install failed: {exc}", file=sys.stderr)
-            return 1
+            return _install_problem(args, "MCP_INSTALL_FAILED", str(exc))
 
         if args.json:
             _print_json(source_result.to_dict())
@@ -210,17 +217,6 @@ def dispatch_mcp_install(args: argparse.Namespace) -> int:
         print("=" * 60)
         return 0 if source_result.success else 1
 
-    if not args.alias:
-        print(
-            "[ROSClaw MCP] ❌ An alias or manifest ID is required for registry installs.",
-            file=sys.stderr,
-        )
-        print(
-            "Hint: use --from-git URL or --local-path PATH to install from source.",
-            file=sys.stderr,
-        )
-        return 1
-
     hub = HubClient(offline=args.offline, cache_writes=not args.dry_run)
     engine = InstallEngine(hub=hub)
 
@@ -233,11 +229,7 @@ def dispatch_mcp_install(args: argparse.Namespace) -> int:
                 allow_dangerous=args.allow_dangerous,
             )
         except OnboardingError as exc:
-            print(f"[ROSClaw MCP] ❌ Cannot plan install: {exc}", file=sys.stderr)
-            return 1
-        except Exception as exc:  # noqa: BLE001
-            print(f"[ROSClaw MCP] ❌ Unexpected error: {exc}", file=sys.stderr)
-            return 1
+            return _install_problem(args, "MCP_INSTALL_PLAN_FAILED", str(exc))
 
         if args.json:
             _print_json(install_plan.to_dict())
@@ -281,11 +273,7 @@ def dispatch_mcp_install(args: argparse.Namespace) -> int:
             skip_body=args.skip_body,
         )
     except OnboardingError as exc:
-        print(f"[ROSClaw MCP] ❌ Installation failed: {exc}", file=sys.stderr)
-        return 1
-    except Exception as exc:  # noqa: BLE001
-        print(f"[ROSClaw MCP] ❌ Unexpected error: {exc}", file=sys.stderr)
-        return 1
+        return _install_problem(args, "MCP_INSTALL_FAILED", str(exc))
 
     if args.json:
         _print_json(install_result.to_dict())
@@ -325,21 +313,50 @@ def dispatch_mcp_install(args: argparse.Namespace) -> int:
     return 1
 
 
-def _resolve_python(args: argparse.Namespace) -> str | None:
-    """Return the effective Python interpreter for source installs."""
-    if args.venv:
-        venv_python = Path(args.venv) / "bin" / "python"
-        if venv_python.exists():
-            return str(venv_python)
-        # Also allow a Windows Scripts directory if present.
-        venv_python_win = Path(args.venv) / "Scripts" / "python.exe"
-        if venv_python_win.exists():
-            return str(venv_python_win)
-        print(
-            f"[ROSClaw MCP] ⚠️  Venv not found at {args.venv}; falling back to system Python.",
-            file=sys.stderr,
+def _install_problem(args: argparse.Namespace, code: str, message: str) -> int:
+    if args.json:
+        _print_json({"success": False, "error": {"code": code, "message": message}})
+    else:
+        print(f"{code} {message}", file=sys.stderr)
+    return 1
+
+
+def _install_options(args: argparse.Namespace) -> str | None:
+    if any(
+        value is not None and not value.strip()
+        for value in (
+            args.alias,
+            args.version,
+            args.revision,
+            args.from_git,
+            args.local_path,
+            args.venv,
+            args.python,
         )
-    return cast(str | None, args.python)
+    ):
+        raise ValueError("Expected non-empty adapter arguments")
+    if args.local_path and args.from_git:
+        raise ValueError("Choose one source, --local-path or --from-git")
+    if args.revision and not args.from_git:
+        raise ValueError("--revision requires --from-git")
+    if not (args.from_git or args.local_path):
+        if not args.alias:
+            raise ValueError("Expected an adapter alias or a source")
+        if args.venv or args.python or args.no_install_deps:
+            raise ValueError("Interpreter and dependency options require an explicit source")
+        return None
+    if args.version:
+        raise ValueError("--version applies to registry installs. Pin Git using --revision.")
+    if args.offline and (args.from_git or not args.no_install_deps):
+        raise ValueError("An offline source install needs --local-path and --no-install-deps")
+    if args.venv:
+        if args.python or not args.no_install_deps:
+            raise ValueError("Use --venv with --no-install-deps and omit --python")
+        root = Path(args.venv).expanduser().absolute()
+        if not (root / "pyvenv.cfg").is_file():
+            raise ValueError(f"Missing virtual environment at {root}")
+        return source_installer.interpreter(str(root / "bin/python"))
+    return source_installer.interpreter(args.python)
 
 
 def dispatch_mcp_list(args: argparse.Namespace) -> int:
@@ -354,7 +371,7 @@ def dispatch_mcp_list(args: argparse.Namespace) -> int:
     show_available = not args.installed or args.available
 
     # Avoid remote network timeouts when no registry is explicitly configured.
-    # Users can still set ROSCLAW_MCP_HUB or pass --online to fetch remote index.
+    # Setting ROSCLAW_MCP_HUB opts into the remote index.
     offline = args.offline or not os.environ.get("ROSCLAW_MCP_HUB")
 
     # Build installed entries.

@@ -1,26 +1,13 @@
-"""Hardware MCP preflight checks.
-
-Runs the commands declared in ``manifest.install.preflight`` before any files
-are written or packages installed. Required failures abort installation.
-"""
+"""Check supported adapter prerequisites without executing manifest commands."""
 
 from __future__ import annotations
 
-import subprocess
+import platform
 from dataclasses import dataclass
 from typing import Any
 
 from rosclaw.mcp.onboarding.errors import PreflightError
 from rosclaw.mcp.onboarding.schema import InstallDecl, McpManifest
-
-
-def _decode_output(value: bytes | str | None) -> str:
-    """Normalize subprocess output to a string."""
-    if value is None:
-        return ""
-    if isinstance(value, bytes):
-        return value.decode("utf-8", errors="replace")
-    return value
 
 
 @dataclass
@@ -50,82 +37,23 @@ class PreflightResult:
 
 
 class PreflightRunner:
-    """Execute preflight checks for a manifest."""
-
-    DEFAULT_TIMEOUT = 60
-
-    def __init__(self, timeout: int = DEFAULT_TIMEOUT) -> None:
-        self.timeout = timeout
+    """Only perform checks with a deterministic local implementation."""
 
     def run(self, manifest: McpManifest, dry_run: bool = False) -> list[PreflightResult]:
-        """Run all preflight checks and return results.
-
-        Raises:
-            PreflightError: if a required check fails (or would fail in dry-run).
-        """
-        install = manifest.install or InstallDecl()
-        results: list[PreflightResult] = []
-        for check in install.preflight:
-            if dry_run:
-                result = PreflightResult(
-                    id=check.id,
-                    command=check.command,
-                    passed=True,
-                    message="dry-run: skipped",
-                )
-            else:
-                result = self._execute(check.id, check.command, check.required)
+        results = []
+        for check in (manifest.install or InstallDecl()).preflight:
+            supported = check.id == "python_version" and check.command == "python3 --version"
+            value = f"Python {platform.python_version()}" if supported else ""
+            result = PreflightResult(
+                id=check.id,
+                command=check.command,
+                passed=supported,
+                stdout=value,
+                required=check.required,
+                message="" if supported else "unsupported preflight",
+                returncode=0 if supported else None,
+            )
+            if check.required and not supported:
+                raise PreflightError(f"Unsupported preflight check {check.id!r}")
             results.append(result)
-            if check.required and not result.passed:
-                raise PreflightError(f"Preflight check '{check.id}' failed: {result.message}")
         return results
-
-    def _execute(self, check_id: str, command: str, required: bool) -> PreflightResult:
-        try:
-            proc = subprocess.run(
-                command,
-                shell=True,
-                capture_output=True,
-                text=True,
-                timeout=self.timeout,
-                executable="/bin/bash",
-            )
-        except subprocess.TimeoutExpired as exc:
-            return PreflightResult(
-                id=check_id,
-                command=command,
-                passed=False,
-                stdout=_decode_output(exc.stdout),
-                stderr=_decode_output(exc.stderr),
-                message=f"timed out after {self.timeout}s",
-                required=required,
-            )
-        except Exception as exc:  # noqa: BLE001
-            return PreflightResult(
-                id=check_id,
-                command=command,
-                passed=False,
-                stderr=str(exc),
-                message=f"could not execute: {exc}",
-                required=required,
-            )
-
-        passed = proc.returncode == 0
-        return PreflightResult(
-            id=check_id,
-            command=command,
-            passed=passed,
-            stdout=proc.stdout.strip(),
-            stderr=proc.stderr.strip(),
-            returncode=proc.returncode,
-            required=required,
-            message="" if passed else f"exit code {proc.returncode}",
-        )
-
-    def summarize(self, results: list[PreflightResult]) -> dict[str, Any]:
-        """Return a concise summary for CLI output."""
-        return {
-            "total": len(results),
-            "passed": sum(1 for r in results if r.passed),
-            "failed": [r.to_dict() for r in results if not r.passed],
-        }

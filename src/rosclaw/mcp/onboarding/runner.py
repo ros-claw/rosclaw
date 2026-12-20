@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -26,12 +27,15 @@ def generate_runtime_config(manifest: McpManifest) -> dict[str, Any]:
     """Build the runtime config dict for a manifest."""
     if manifest.mcp is None:
         raise ValueError(f"Manifest {manifest.id} has no MCP configuration")
+    transport = manifest.mcp.transport.to_dict()
+    if manifest.artifact and manifest.artifact.type in ("python", "pypi", "pip"):
+        transport.update(command=sys.executable, args=["-I", *transport["args"]])
     return {
         "id": manifest.id,
         "name": manifest.name,
         "version": manifest.version,
         "server_name": manifest.server_name,
-        "transport": manifest.mcp.transport.to_dict(),
+        "transport": transport,
         "capabilities": manifest.mcp.capabilities.to_dict(),
         "startup": manifest.mcp.startup.to_dict(),
     }

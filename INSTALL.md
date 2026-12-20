@@ -58,9 +58,14 @@ read when it finishes. If you see `MCP_INSTALL_INCOMPLETE`, preserve the
 workspace, including the marker, staging directory and source backups.
 Restore the last complete reviewed copy in a separate workspace and verify
 the adapter revision, project configuration and Body before use. Clearing
-the marker alone cannot restore the previous files. Use a dedicated
-adapter environment because a failed dependency install can still change
-its Python packages.
+the marker alone cannot restore the previous files.
+
+For an operator-approved adapter install, ROSClaw prepares declared Python
+dependencies in a fresh environment under the adapter directory. A failed
+dependency install discards that environment. Source installs from an older
+Alpha need reinstallation to bind the selected interpreter. Keep the same
+absolute path when restoring a virtual environment. See the
+[adapter setup guide](docs/HARDWARE_MCP_ONBOARDING.md) for offline setup.
 
 Record a fault on the affected instance with
 `rosclaw body fault add --body "$BODY_ID" --component "$COMPONENT" --severity high --summary "$SYMPTOM"`.

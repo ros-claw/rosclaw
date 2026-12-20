@@ -75,8 +75,16 @@ rosclaw mcp install unitree-g1 --dry-run --offline --json
 
 ```
 
-完整流程：alias 解析 → 版本求解 → 权限生效检查 → preflight → artifact 安装 →
-运行配置登记 → `body.yaml` 绑定。
+内置 Python 示例会核对预装的 wheel、版本和入口模块，安装器不会执行清单里的 Shell 命令。
+通过明确指定的源码安装适配器时，依赖安装使用独立虚拟环境。安装前请核对来源和构建脚本。
+离线安装请提供已准备好的本地源码和环境，例如
+
+```bash
+rosclaw mcp install sensor --local-path /opt/reviewed/sensor \
+  --venv /opt/adapters/sensor --no-install-deps --offline --json
+```
+
+用 `rosclaw mcp inspect sensor --json` 核对解释器路径。升级保留旧环境以便回滚。
 
 1.5 已移除直接调用硬件的 `mcp call` 和通用 `rosclaw-mcp-run` 启动器。硬件安装不会修改 Agent 配置。
 升级前先结束旧会话，备份项目，核对并移除 `.mcp.json` 和 `.codex/config.toml` 里的旧硬件条目及重复的 ROSClaw 注册。
@@ -127,7 +135,7 @@ Git 或本地路径安装的服务器默认只核验登记和文件，标记为 
 | MCP tools 不显示 | 运行宿主的 MCP 探测，核对工具配置与选定传输 |
 | 调用失败 | 保存原始请求标识，检查审批状态、动作状态及回执 |
 | 无 episode 记录 | 核对录制配置、证据域和 SeekDB 写入状态 |
-| `rosclaw mcp install` 报 preflight 失败 | 确认清单要求的命令在 PATH 中可执行 |
+| `rosclaw mcp install` 报 preflight 失败 | 检查内置前提条件。任意清单命令会被拒绝。 |
 | `rosclaw mcp health` protocol 失败 | 确认 transport command 可解析，或检查 runtime 配置 |
 | `rosclaw mcp health` binding 失败 | 确认 `body.yaml` 已链接且包含清单要求的 binding key |
 | `.mcp.json` agent 检查失败 | 确认项目中只有一个 ROSClaw stdio 入口且没有旧硬件条目 |

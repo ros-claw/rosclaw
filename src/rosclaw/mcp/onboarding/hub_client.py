@@ -50,7 +50,6 @@ _BUILTIN_REGISTRY: dict[str, dict[str, Any]] = {
             "package": "rosclaw-mcp-unitree-g1",
             "version": "1.0.0",
             "entrypoint": "rosclaw_mcp_unitree_g1.server:main",
-            "install": "pip install rosclaw-mcp-unitree-g1==1.0.0",
         },
         "mcp": {
             "serverName": "unitree-g1",
@@ -109,10 +108,8 @@ _BUILTIN_REGISTRY: dict[str, dict[str, Any]] = {
         },
         "install": {
             "preflight": [
-                {"id": "ros_distro", "command": "python3 --version", "required": True},
                 {"id": "python_version", "command": "python3 --version", "required": True},
             ],
-            "postInstall": [{"id": "relink_body", "action": "rosclaw body relink"}],
         },
         "health": {
             "checks": [
@@ -152,7 +149,6 @@ _BUILTIN_REGISTRY: dict[str, dict[str, Any]] = {
             "package": "rosclaw-mcp-realsense-d455",
             "version": "1.0.0",
             "entrypoint": "rosclaw_mcp_realsense_d455.server:main",
-            "install": "pip install rosclaw-mcp-realsense-d455==1.0.0",
         },
         "mcp": {
             "serverName": "realsense-d455",
@@ -201,9 +197,8 @@ _BUILTIN_REGISTRY: dict[str, dict[str, Any]] = {
         },
         "install": {
             "preflight": [
-                {"id": "ros_distro", "command": "python3 --version", "required": True},
+                {"id": "python_version", "command": "python3 --version", "required": True},
             ],
-            "postInstall": [{"id": "relink_body", "action": "rosclaw body relink"}],
         },
         "health": {
             "checks": [

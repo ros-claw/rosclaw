@@ -284,6 +284,23 @@ def _load_transport(
         raise ValueError
     if record.artifact_type in ("git", "local_path"):
         installed = root / "installed" / name
+        python = record.extra.get("adapter_python")
+        if (
+            not isinstance(python, str)
+            or not Path(python).is_absolute()
+            or not Path(python).is_file()
+            or not os.access(python, os.X_OK)
+        ):
+            raise McpStdioError(f"MCP_INTERPRETER_UNAVAILABLE reinstall {name}")
+        managed = record.extra.get("managed_environment")
+        if managed is not None and (
+            not isinstance(managed, str)
+            or Path(managed).parent != installed
+            or Path(managed) / "bin/python" != Path(python)
+            or Path(managed).is_symlink()
+            or not (Path(managed) / "pyvenv.cfg").is_file()
+        ):
+            raise McpStdioError(f"MCP_ENVIRONMENT_CHANGED reinstall {name}")
         wrapper = installed / "run_server.py"
         if (
             args != [str(wrapper)]

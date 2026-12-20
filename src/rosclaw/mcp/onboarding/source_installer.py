@@ -9,6 +9,7 @@ configuration.
 
 from __future__ import annotations
 
+import os
 import re
 import shutil
 import subprocess
@@ -233,44 +234,60 @@ def _normalize_simple_manifest(data: dict[str, Any], source_dir: Path) -> dict[s
     }
 
 
+def interpreter(value: str | None) -> str:
+    """Resolve once at install time, preserving the selected venv's symlink."""
+    requested = sys.executable if value is None else os.path.expanduser(value)
+    found = shutil.which(requested)
+    if not found:
+        raise ValueError(f"Python interpreter unavailable: {requested}")
+    return os.path.abspath(found)
+
+
+def _dependencies(source: Path) -> list[str]:
+    for filename, flag in (("requirements.txt", "-r"), ("pyproject.toml", "-e")):
+        path = source / filename
+        if path.is_symlink():
+            raise ValueError(f"Dependency declaration must be a regular file: {filename}")
+        if path.is_file():
+            if flag == "-r":
+                return [flag, str(path)]
+            text = path.read_text(encoding="utf-8")
+            if any(
+                section in text for section in ("[project]", "[tool.setuptools]", "[tool.poetry]")
+            ):
+                return [flag, str(source)]
+    return []
+
+
 def _install_dependencies(
     source_dir: Path,
-    python: str | None,
-    no_install_deps: bool,
+    python: str,
+    deps: list[str],
     errors: list[str],
 ) -> None:
-    """Install Python dependencies if requested and available."""
-    if no_install_deps:
+    if not deps:
         return
-
-    py = python or sys.executable
-    requirements = source_dir / "requirements.txt"
-    if requirements.exists():
+    for operation in (["install", *deps], ["check"]):
         proc = _run(
-            [py, "-m", "pip", "install", "-r", str(requirements)],
+            [
+                python,
+                "-I",
+                "-m",
+                "pip",
+                "--isolated",
+                "--disable-pip-version-check",
+                "--no-input",
+                *operation,
+            ],
             cwd=source_dir,
             timeout=300,
         )
-        if proc.returncode != 0:
+        if proc.returncode:
             errors.append(
-                f"pip install requirements failed (exit {proc.returncode}): "
-                f"{proc.stderr.strip() or proc.stdout.strip()}"
+                f"Adapter dependency {operation[0]} failed (exit {proc.returncode}). "
+                "Check the reviewed dependencies or use a prepared Python with --no-install-deps."
             )
-
-    pyproject = source_dir / "pyproject.toml"
-    if pyproject.exists() and not requirements.exists():
-        # Only install in editable mode if the package declares itself.
-        try:
-            text = pyproject.read_text(encoding="utf-8")
-        except OSError:
-            text = ""
-        if "[project]" in text or "[tool.setuptools]" in text or "[tool.poetry]" in text:
-            proc = _run([py, "-m", "pip", "install", "-e", str(source_dir)], timeout=300)
-            if proc.returncode != 0:
-                errors.append(
-                    f"pip install -e failed (exit {proc.returncode}): "
-                    f"{proc.stderr.strip() or proc.stdout.strip()}"
-                )
+            break
 
 
 def _write_wrapper(source_dir: Path, installed_dir: Path, python: str, entrypoint: str) -> Path:
@@ -286,7 +303,9 @@ PYTHON = {python!r}
 ENTRYPOINT = {entrypoint!r}
 
 env = os.environ.copy()
-env["PYTHONPATH"] = SOURCE_DIR + os.pathsep + env.get("PYTHONPATH", "")
+env["PYTHONPATH"] = SOURCE_DIR
+env["PYTHONNOUSERSITE"] = "1"
+env.pop("PYTHONHOME", None)
 os.chdir(SOURCE_DIR)
 source_entrypoint = os.path.join(SOURCE_DIR, ENTRYPOINT)
 if os.path.isfile(source_entrypoint):
@@ -407,7 +426,10 @@ def _activate(
     ):
         raise ValueError("Expected a relative adapter entrypoint")
     target = checkout / entrypoint
-    if target.resolve() != target or ("/" in entrypoint and not target.is_file()):
+    if target.resolve() != target or (
+        ("/" in entrypoint or entrypoint.endswith(".py") or target.exists())
+        and not target.is_file()
+    ):
         raise ValueError("Expected an adapter entrypoint within its source directory")
     result.server_name, result.manifest_id, result.version = name, manifest.id, manifest.version
     result.manifest_path = source / manifest_path.name
@@ -441,6 +463,7 @@ def _activate(
     backup = installed / f".source-backup-{tx}"
     rollback = RollbackContext(root / ".staging" / tx, install_root=root)
     switched = False
+    environment: Path | None = None
     try:
         for path in (wrapper, result.runtime_config_path, registry.path):
             rollback.backup(path)
@@ -450,12 +473,26 @@ def _activate(
             checkout.replace(source)
             switched = True
         errors: list[str] = []
-        _install_dependencies(source, python, no_install_deps, errors)
+        py = interpreter(python)
+        deps = [] if no_install_deps else _dependencies(source)
+        if deps:
+            candidate = installed / f"venv-{tx}"
+            candidate.mkdir(mode=0o700)
+            environment = candidate
+            if _run([py, "-I", "-m", "venv", str(candidate)]).returncode:
+                raise ValueError(
+                    "Cannot prepare adapter environment. Install venv and ensurepip "
+                    "or select a prepared Python with --no-install-deps."
+                )
+            py = interpreter(str(candidate / "bin/python"))
+        try:
+            _install_dependencies(source, py, deps, errors)
+        except subprocess.TimeoutExpired:
+            raise ValueError("Adapter dependency preparation timed out") from None
         if errors:
             raise ValueError(" ".join(errors))
         if managed and not checkout_matches(source, result.commit or ""):
             raise ValueError("Installed adapter files no longer match the selected revision")
-        py = str(Path(python or sys.executable).expanduser().absolute())
         _write_wrapper(source, installed, py, entrypoint)
         _write_runtime_config(manifest, registry.home, wrapper)
         registry.add(
@@ -470,6 +507,8 @@ def _activate(
                 runtime_config_path=str(result.runtime_config_path),
                 extra={
                     **launch_digests(result.runtime_config_path, wrapper),
+                    "adapter_python": py,
+                    "managed_environment": str(environment) if environment else None,
                     "source_type": result.source_type,
                     "source_url": result.source_url,
                     "repo_commit": result.commit,
@@ -480,6 +519,8 @@ def _activate(
             )
         )
     except BaseException:
+        if environment is not None:
+            shutil.rmtree(environment, ignore_errors=True)
         if switched:
             source.replace(checkout)
         if backup.exists():
@@ -526,6 +567,7 @@ def _install_source(
     stage: Path | None = None
     try:
         check_server_name(name)
+        python = interpreter(python)
         if revision is not None and not _valid_git_revision(revision):
             raise ValueError(f"invalid git revision: {revision!r}")
         if not managed and not directory.is_dir():

@@ -352,6 +352,7 @@ def test_install_preserves_unowned_source(tmp_path, drift):
     preserved = source / ("mcp_server.py" if drift == "edited" else "user.notes")
     preserved.write_text("keep")
     if drift == "local":
+        (source / "mcp_server.py").write_text("print('local')\n")
         assert install_from_local_path(source, "sensor", home, no_install_deps=True).success
     result = install_from_git(str(repo), "sensor", home, no_install_deps=True, revision=latest)
     assert not result.success

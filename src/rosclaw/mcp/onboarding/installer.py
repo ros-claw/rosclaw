@@ -9,11 +9,11 @@ and local state updates. Every mutating operation is tracked by a
 from __future__ import annotations
 
 import re
-import subprocess
-import sys
+import sysconfig
 import uuid
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from importlib import metadata
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -109,7 +109,7 @@ class McpInstaller(Protocol):
 
 
 class PythonPackageInstaller:
-    """Install a Python package artifact with pip."""
+    """Register a package already installed by the operator, without invoking pip."""
 
     def install(
         self,
@@ -119,60 +119,37 @@ class PythonPackageInstaller:
     ) -> dict[str, Any]:
         package = artifact.package or manifest.name
         version = artifact.version or manifest.version
-        cmd = artifact.install or f"{sys.executable} -m pip install {package}=={version}"
-
-        if dry_run:
-            return {
-                "server_dir": None,
-                "command": cmd,
-                "dry_run": True,
-            }
-
-        try:
-            proc = subprocess.run(
-                cmd,
-                shell=True,
-                capture_output=True,
-                text=True,
-                executable="/bin/bash",
-                check=False,
-            )
-        except Exception as exc:  # noqa: BLE001
-            raise InstallationError(f"Failed to run pip install: {exc}") from exc
-
-        if proc.returncode != 0:
-            raise InstallationError(
-                f"pip install failed (exit {proc.returncode}): {proc.stderr.strip() or proc.stdout.strip()}"
-            )
-
-        server_dir = self._find_package_dir(package)
-        return {
-            "server_dir": str(server_dir) if server_dir else None,
-            "command": cmd,
-            "dry_run": False,
+        info: dict[str, Any] = {
+            "command": f"verify installed {package}=={version}",
+            "server_dir": None,
+            "dry_run": dry_run,
         }
-
-    def _find_package_dir(self, package: str) -> Path | None:
-        """Locate the installed package directory via pip show."""
+        if dry_run:
+            return info
         try:
-            proc = subprocess.run(
-                [sys.executable, "-m", "pip", "show", package],
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-        except Exception:  # noqa: BLE001
-            return None
-        if proc.returncode != 0:
-            return None
-        location: str | None = None
-        for line in proc.stdout.splitlines():
-            if line.startswith("Location:"):
-                location = line.split(":", 1)[1].strip()
-                break
-        if not location:
-            return None
-        return Path(location) / package.replace("-", "_")
+            distribution = metadata.distribution(package)
+        except metadata.PackageNotFoundError:
+            raise InstallationError(
+                f"Adapter {package}=={version} must be preinstalled in the ROSClaw environment. "
+                "Use a reviewed wheel or an explicit source installation."
+            ) from None
+        if distribution.version != version:
+            raise InstallationError(f"Expected {package}=={version}, found {distribution.version}")
+        module = (artifact.entrypoint or "").partition(":")[0]
+        if not module or not manifest.mcp or manifest.mcp.transport.args != ["-m", module]:
+            raise InstallationError("Expected a Python module entrypoint")
+        relative = Path(*module.split(".")).with_suffix(".py")
+        files = distribution.files or []
+        if not any(str(item) == str(relative) for item in files):
+            raise InstallationError(f"Missing adapter module {module} in {package}")
+        entry = Path(str(distribution.locate_file(relative)))
+        if not entry.is_file() or not any(
+            entry.resolve() == Path(sysconfig.get_path(key)).resolve() / relative
+            for key in ("purelib", "platlib")
+        ):
+            raise InstallationError(f"Missing adapter module {module}")
+        info["server_dir"] = str(entry.parent)
+        return info
 
 
 class DockerInstaller:
@@ -206,11 +183,13 @@ class RemoteMcpInstaller:
         if dry_run:
             return {
                 "server_dir": None,
-                "command": f"fetch {artifact.url}",
+                "command": "preview only",
                 "dry_run": True,
                 "note": "Remote MCP installer not yet implemented",
             }
-        raise InstallationError("Remote URL artifact installation is not yet implemented")
+        raise InstallationError(
+            "Review the source and use --from-git with --revision to install this adapter"
+        )
 
 
 def _select_installer(artifact: Artifact) -> McpInstaller:
@@ -220,7 +199,7 @@ def _select_installer(artifact: Artifact) -> McpInstaller:
         return PythonPackageInstaller()
     if atype in {"docker", "oci", "container"}:
         return DockerInstaller()
-    if atype in {"remote", "url", "npm"}:
+    if atype in {"remote", "url", "npm", "git"}:
         return RemoteMcpInstaller()
     raise InstallationError(f"Unsupported artifact type: {artifact.type}")
 
@@ -368,7 +347,7 @@ class InstallEngine:
                 )
             result.permission_state = permission_state
 
-        # Preflight checks (dry-run reports success without executing).
+        # Prerequisites use built-in checks only.
         try:
             self.preflight_runner.run(manifest, dry_run=dry_run)
         except PreflightError as exc:

@@ -54,9 +54,11 @@ https://github.com/ros-claw/librealsense-mcp
 fdea4c3cfd03e7acf1adb664a9ffca5733d44b59
 ```
 
-`--install-adapter` may install native dependencies such as `pyrealsense2` and
-OpenCV. It is explicit because platform support and system packages vary. The
-generic equivalent is:
+`--install-adapter` prepares native dependencies such as `pyrealsense2` and
+OpenCV in a dedicated Python environment. Review the pinned adapter and platform
+requirements first. To use an existing environment, pass
+`--adapter-python /path/to/venv/bin/python --no-install-adapter-deps`.
+The equivalent explicit source install uses the same dependency installer.
 
 ```bash
 rosclaw mcp install librealsense-mcp \
