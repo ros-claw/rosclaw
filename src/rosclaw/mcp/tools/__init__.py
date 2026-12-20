@@ -313,13 +313,18 @@ async def _query_physical_memory(query: SkipValidation[PhysicalMemoryQuery]) -> 
     For the loaded replay frame use get_robot_state instead.
     Replace recording_streams with a returned recording_window to read one batch.
     Copy nanoseconds as decimal strings. For an earlier page pass earlier_end_ns as end_ns.
-    To sample inline RGB-D use recording_search with modality="visual", event_id and
-    pixels_uv=[[column,row]]. A null camera_xyz_m means no supported metric point.
+    With a known recording_window, set recent_recordings=true and recording_search.
+    For spatial set modality="spatial", near_xyz_m=[x,y,z] and positive radius_m
+    inside recording_search. Include map_revision in recording_window.
+    For IMU or foot contact use modality="motion-contact".
+    For RGB-D discovery use only {"modality":"visual"} in recording_search.
+    Omit pixels_uv and event_id until a hit. Then replace recent_recordings
+    with recording_id=evidence.evidence_id and keep the exact window.
+    Add the matched event_id and pixels_uv=[[column,row]] to recording_search.
+    A null camera_xyz_m means no supported metric point.
     Filter recorded visual model proposals by exact object_label, optional
     min_confidence and model_sha256. Treat labels as historical model output.
-    With a known recording_window, combine recent_recordings=true and
-    recording_search to search across recordings. Select one recording_id
-    before using an event_id. Report omissions on incomplete searches.
+    Report omissions on incomplete searches.
     For similar images use visual similar_to with the reference practice_id or recording_id,
     event_id, log_time_ns (copy log_time_ns_decimal) and max_cosine_distance.
     For aligned, fixed views add depth_uv and max_depth_delta_m to similar_to.
@@ -329,7 +334,6 @@ async def _query_physical_memory(query: SkipValidation[PhysicalMemoryQuery]) -> 
 
     try:
         request = PhysicalMemoryQuery.model_validate(query)
-        result = await asyncio.to_thread(query_configured_physical_memory, request)
     except ValueError:
         hint = (
             "Pass query as a JSON object containing body_id, allowed_domains and a selector. "
@@ -340,6 +344,8 @@ async def _query_physical_memory(query: SkipValidation[PhysicalMemoryQuery]) -> 
                 "Pass query as a JSON object. Remove string encoding around the object. "
                 "Keep the same body, evidence domain and requested filters."
             )
+        elif isinstance(query.get("recording_search"), dict):
+            hint = _recording_search_hint(query)
         elif query.get("include_powercontext") is True and (
             query.get("episode_search") is not None or not query.get("action_id")
         ):
@@ -353,6 +359,14 @@ async def _query_physical_memory(query: SkipValidation[PhysicalMemoryQuery]) -> 
             hint,
             details={"usable_for_real_execution": False},
         ) from None
+    try:
+        result = await asyncio.to_thread(query_configured_physical_memory, request)
+    except ValueError:
+        raise MCPError(
+            "PHYSICAL_MEMORY_UNAVAILABLE",
+            "Historical evidence unavailable. Check the configured memory sources.",
+            details={"usable_for_real_execution": False},
+        ) from None
     if result["status"] == "MEMORY_SCOPE_NOT_CONFIGURED":
         raise MCPError(
             "MEMORY_SCOPE_NOT_CONFIGURED",
@@ -360,6 +374,30 @@ async def _query_physical_memory(query: SkipValidation[PhysicalMemoryQuery]) -> 
             details={"usable_for_real_execution": False},
         )
     return {**result, "usable_for_real_execution": False}
+
+
+def _recording_search_hint(query: dict[str, Any]) -> str:
+    """Only echo public field names. The caller can carry private sensor identities."""
+    search = query["recording_search"]
+    guidance = (
+        "Keep the body and filters, allowed_domains including UNKNOWN, and the same "
+        "recording_window with start_ns and end_ns as decimal strings. Omit recording_streams."
+    )
+    if search.get("modality") == "spatial":
+        return (
+            "For spatial include near_xyz_m=[x,y,z] and a positive radius_m inside "
+            "recording_search. Include map_revision in recording_window. " + guidance
+        )
+    if search.get("modality") == "visual":
+        return (
+            "For visual discovery with recent_recordings=true omit pixels_uv and event_id. "
+            "Only after a match replace recent_recordings with its recording_id and put "
+            "event_id and pixels_uv=[[column,row]] in recording_search. " + guidance
+        )
+    return (
+        "Use one recording_search modality. For motion-contact omit near_xyz_m, "
+        "radius_m and pixels_uv. Omit event_id with recent_recordings. " + guidance
+    )
 
 
 @_tool

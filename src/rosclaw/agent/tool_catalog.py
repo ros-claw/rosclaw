@@ -42,7 +42,11 @@ READINESS_GUIDE = (
     "by that state. For the newest match set top_k=1. Read hits[0].value and "
     "hits[0].evidence.evidence_id directly. Stop on ABSTAIN. Report gaps and preserve filters. "
     "For a named capture batch use query_memory with practice_id, the body_id, "
-    'allowed_domains=["UNKNOWN"] and recording_streams={}. For image similarity, '
+    'allowed_domains=["UNKNOWN"] and recording_streams={}. '
+    "With a known recording_window, use recent_recordings=true and recording_search. "
+    "For spatial include near_xyz_m and radius_m in recording_search and map_revision in the window. "
+    "For IMU or feet use motion-contact. For visual first omit event_id and pixels_uv. "
+    "Sample pixels only after selecting one recording_id and event_id. For image similarity, "
     "use the installed skill's example. Never guess a recording hash.\n"
     "Only for original errors with a specified body, domain and terminal state, "
     'call read_mcp_resource with {"server":"rosclaw","uri":"rosclaw://history/{body_id}/{domain}/{final_state}"}. '

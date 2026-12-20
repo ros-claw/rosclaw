@@ -283,3 +283,51 @@ async def test_invalid_powercontext_lookup_explains_top_level_id_without_echoing
     assert "query.action_id" in str(captured.value)
     assert "episode_search" in str(captured.value)
     assert "private-id" not in str(captured.value.to_envelope())
+
+
+@pytest.mark.parametrize(("selection", "window_updates", "hint"), [
+    ({"modality": "spatial"}, {}, ("near_xyz_m", "radius_m", "map_revision")),
+    ({"modality": "spatial", "near_xyz_m": [0, 0, 0]}, {}, ("near_xyz_m", "radius_m")),
+    ({"modality": "spatial", "near_xyz_m": [0, 0, 0], "radius_m": -1}, {}, ("radius_m", "positive")),
+    ({"modality": "spatial", "near_xyz_m": [0, 0, 0], "radius_m": 2}, {"map_revision": None}, ("map_revision",)),
+    ({"modality": "visual", "pixels_uv": [[7, 5]]}, {}, ("pixels_uv", "event_id", "recent_recordings", "recording_id")),
+    ({"modality": "visual", "event_id": "private-event"}, {}, ("event_id", "recording_id", "recent_recordings")),
+    ({"modality": "motion-contact", "near_xyz_m": [1, 0, 0]}, {}, ("motion-contact", "near_xyz_m", "radius_m")),
+    ({"modality": "visual"}, {"start_ns": "1.2e18"}, ("start_ns", "decimal")),
+])
+async def test_invalid_observation_search_reports_only_the_selector_contract(selection, window_updates, hint):
+    from rosclaw.mcp.schemas.common import MCPError
+    from rosclaw.mcp.tools import _query_physical_memory
+
+    window = {
+        "start_ns": "1790992921999999000", "end_ns": "1790992922000001000",
+        "stream_id": "private-stream", "frame_id": "private-world", "clock_id": "clock",
+        "clock_epoch": 2, "tf_revision": "tf1", "map_revision": "private-map",
+        "calibration_revision": "c1", **window_updates,
+    }
+    with pytest.raises(MCPError) as result:
+        await _query_physical_memory({
+            "body_id": "private-body", "allowed_domains": ["UNKNOWN"],
+            "recent_recordings": True, "recording_window": window, "recording_search": selection,
+        })
+    error = result.value
+    assert error.code == "PHYSICAL_MEMORY_QUERY_INVALID"
+    assert all(field in str(error) for field in hint)
+    assert "private-" not in str(error.to_envelope())
+    assert "179099292" not in str(error.to_envelope())
+
+
+async def test_valid_query_does_not_blame_selector_for_storage_failure(monkeypatch):
+    from rosclaw.mcp.schemas.common import MCPError
+    from rosclaw.mcp.tools import _query_physical_memory
+
+    def unavailable(request):
+        raise ValueError("private-source-data")
+
+    monkeypatch.setattr("rosclaw.memory.physical_cli.query_configured_physical_memory", unavailable)
+    with pytest.raises(MCPError) as result:
+        await _query_physical_memory({
+            "body_id": "private-body", "allowed_domains": ["UNKNOWN"], "recent_recordings": True,
+        })
+    assert result.value.code == "PHYSICAL_MEMORY_UNAVAILABLE"
+    assert "private-" not in str(result.value.to_envelope())

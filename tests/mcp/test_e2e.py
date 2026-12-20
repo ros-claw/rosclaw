@@ -174,6 +174,9 @@ async def test_harness_profile_advertises_only_robot_tools(tmp_path: Path) -> No
         for guide in (memory_hint, instructions, skill.contents[0].text):
             assert "hits[0]" in guide and "top_k" in guide and "evidence_id" in guide
             assert "ABSTAIN" in guide
+            assert all(field in guide for field in (
+                "near_xyz_m", "radius_m", "map_revision", "pixels_uv", "motion-contact"
+            ))
         assert "only" in tools["get_execution_receipt"].description.lower()
         status_filter = tools["list_body_capabilities"].inputSchema["properties"]["status"]
         assert status_filter["default"] == "all"
@@ -210,6 +213,10 @@ async def test_harness_profile_advertises_only_robot_tools(tmp_path: Path) -> No
         assert "only when" in filters["final_state"]["description"].lower()
         assert "independent" in filters["fault_code"]["description"].lower()
         assert "omit episode_search.final_state" in memory_hint.lower()
+        search = schema["$defs"]["RecordingSearch"]["properties"]
+        assert "spatial" in search["near_xyz_m"]["description"]
+        assert "spatial" in search["radius_m"]["description"]
+        assert "recent_recordings" in search["pixels_uv"]["description"]
         invalid = await session.call_tool(
             "query_memory",
             {

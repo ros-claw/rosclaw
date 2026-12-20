@@ -78,9 +78,15 @@ class RecordingSearch(BaseModel):
     model_config = ConfigDict(strict=True, extra="forbid")
 
     modality: Literal["spatial", "visual", "motion-contact"]
-    near_xyz_m: Point | None = None
-    radius_m: Annotated[FiniteFloat, Field(gt=0)] | None = None
-    event_id: Identifier | None = None
+    near_xyz_m: Point | None = Field(
+        default=None, description="Required for spatial only. Center [x, y, z] in meters in the window frame."
+    )
+    radius_m: Annotated[FiniteFloat, Field(gt=0)] | None = Field(
+        default=None, description="Required for spatial only. Positive radius in meters around near_xyz_m."
+    )
+    event_id: Identifier | None = Field(
+        default=None, description="Local to one recording_id or practice_id. Omit during recent_recordings discovery."
+    )
     similar_to: VisualReference | None = None
     object_label: RegionLabel | None = Field(
         default=None, description="Exact, case-sensitive label from a historical visual proposal."
@@ -91,7 +97,7 @@ class RecordingSearch(BaseModel):
         default=None,
         min_length=1,
         max_length=64,
-        description="Zero-based [column, row] sample locations for one visual event_id.",
+        description="Omit for recent_recordings. After selecting a recording and visual event_id, sample zero-based [column, row] locations.",
     )
 
     @model_validator(mode="after")
@@ -125,7 +131,9 @@ class RecordingWindow(BaseModel):
     frame_id: Identifier
     tf_revision: Identifier
     calibration_revision: Identifier
-    map_revision: Identifier | None = None
+    map_revision: Identifier | None = Field(
+        default=None, description="Required for spatial. Use the original map revision."
+    )
 
     @model_validator(mode="after")
     def check_window(self) -> RecordingWindow:

@@ -103,6 +103,18 @@ row's exact `recording_window`. Keep all revisions and decimal time strings.
 An earlier page is available when `earlier_end_ns` is present and non-null.
 For a known context and time range, combine `recent_recordings=true` with
 `recording_window` and `recording_search` to search across recordings.
+Choose the selector that matches the observation.
+
+- For a position, keep `map_revision` in the window. In `recording_search` set
+  `modality="spatial"`, `near_xyz_m=[x,y,z]` and a positive `radius_m` in meters.
+  Use the requested center and radius in the recorded frame.
+- For a gyro or foot contact set `modality="motion-contact"`.
+- For a color or depth sample first set only `modality="visual"`. Omit both
+  `pixels_uv` and `event_id` during discovery. On a unique match replace
+  `recent_recordings` with the hit's evidence ID as `recording_id`. Keep the
+  same window and add the matched `event_id` and `pixels_uv=[[column,row]]`
+  inside `recording_search` for the second query. Stop on ABSTAIN.
+
 For a model detection use modality `visual` and the exact `object_label`.
 Keep the hit's recording ID for event readback. State any limits in `omissions`.
 Never guess a frame, calibration or map to get a match.
