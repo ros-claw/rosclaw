@@ -577,10 +577,12 @@ async def test_harness_results_hide_private_fields_across_action_and_approval_re
         "action_intent_hash": "secret",
         "permit_id": "secret",
         "daemon_peer": {"uid": "secret"},
+        "errors": [{"authenticated_peer": {"uid": "secret"}}],
         "decision_receipt": {"signature": "secret"},
         "operator_confirmation": {"text": "secret"},
     }
     raw = {**public, **private}
+    monkeypatch.setattr(daemon, "emergency_stop", lambda *_, **kw: raw)
     for method in (
         "get_action_status",
         "cancel_action",
@@ -593,6 +595,7 @@ async def test_harness_results_hide_private_fields_across_action_and_approval_re
         daemon, "get_execution_receipt", lambda *_, **kw: {"receipt": raw}, raising=False
     )
     for result in (
+        await runtime_client.emergency_stop("stop"),
         await runtime_client.get_action_status("action-a"),
         await runtime_client.get_action_status(active_for_body="rh56-test"),
         await runtime_client.get_approval_status("proposal-a"),

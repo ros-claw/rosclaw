@@ -156,14 +156,17 @@ class RosclawDaemon:
 
     def mark_shutdown_signal(self) -> None:
         """Record SIGTERM/SIGINT without entering locks from a signal handler."""
+        self.service.inhibit_dispatch()
         self._shutdown_signal = True
 
     def request_shutdown(self) -> None:
+        self.service.inhibit_dispatch()
         self._shutdown.set()
         listener = self._listener
         if listener is not None:
             with contextlib.suppress(OSError):
                 listener.close()
+        self.service.begin_shutdown()
 
     def stop(self) -> None:
         """Stop accepting, close the control plane, and remove only our socket."""
@@ -172,11 +175,13 @@ class RosclawDaemon:
             listener = self._listener
             if listener is None and self._socket_inode is None:
                 return
+            self.service.inhibit_dispatch()
             self._shutdown.set()
             self._listener = None
             if listener is not None:
                 with contextlib.suppress(OSError):
                     listener.close()
+        self.service.begin_shutdown()
         current = threading.current_thread()
         if self._accept_thread is not None and self._accept_thread is not current:
             self._accept_thread.join(timeout=2.0)
@@ -382,6 +387,8 @@ class RosclawDaemon:
                     "PERMISSION_DENIED",
                     "Only the rosclawd service UID may request daemon shutdown",
                 )
+            self.service.inhibit_dispatch()
+            self._shutdown.set()
             return {"shutdown_requested": True}, True
         if method == "permit.issue":
             return (

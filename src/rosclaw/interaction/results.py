@@ -14,6 +14,7 @@ _PRIVATE_RESULT_KEYS = {
     "action_intent_hash",
     "approval_id",
     "approval_request",
+    "authenticated_peer",
     "authorization",
     "authorized_action",
     "canonical_args_hash",

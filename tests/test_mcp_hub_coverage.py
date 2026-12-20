@@ -172,6 +172,30 @@ class TestHandleToolCallNoRuntime:
         hub.stop()
 
     @pytest.mark.asyncio
+    async def test_emergency_stop_omits_nested_peer_without_mutating_receipt(self, monkeypatch):
+        hub = MCPHub(event_bus=EventBus())
+        hub.initialize()
+        raw = {
+            "final_status": "UNVERIFIED",
+            "physical_stop_observed": False,
+            "errors": [{"code": "NO_STOP_TARGETS", "authenticated_peer": {"uid": 1234}}],
+        }
+
+        async def stop(_reason):
+            return raw
+
+        monkeypatch.setattr(hub._client, "emergency_stop", stop)
+        try:
+            result = await hub.handle_tool_call("emergency_stop", {})
+            assert result["errors"] == [{"code": "NO_STOP_TARGETS"}]
+            assert result["physical_stop_observed"] is False
+            assert result["status"] == "unverified"
+            assert "status" not in raw
+            assert raw["errors"][0]["authenticated_peer"]["uid"] == 1234
+        finally:
+            hub.stop()
+
+    @pytest.mark.asyncio
     async def test_unknown_tool(self):
         bus = EventBus()
         hub = MCPHub(event_bus=bus)

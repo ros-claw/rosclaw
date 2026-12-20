@@ -309,7 +309,7 @@ def test_session_close_orphans_active_action_and_revokes_ownership() -> None:
     assert runtime.emergency_stop_latched is True
 
 
-@pytest.mark.parametrize("trigger", ["session", "lease"])
+@pytest.mark.parametrize("trigger", ["session", "lease", "shutdown"])
 def test_active_stop_precedes_blocked_queued_receipt(tmp_path, monkeypatch, trigger):
     runtime = _runtime()
     started, release = threading.Event(), threading.Event()
@@ -339,6 +339,8 @@ def test_active_stop_precedes_blocked_queued_receipt(tmp_path, monkeypatch, trig
             with ThreadPoolExecutor(max_workers=1) as pool:
                 if trigger == "session":
                     result = pool.submit(service.close_session, first.session_id, peer)
+                elif trigger == "shutdown":
+                    result = pool.submit(service.close)
                 else:
                     for job in service._jobs.values():
                         job.lease_expires_monotonic = time.monotonic() - 1
@@ -348,8 +350,14 @@ def test_active_stop_precedes_blocked_queued_receipt(tmp_path, monkeypatch, trig
                     assert runtime.emergency_stop_latched
                 finally:
                     resume.set()
+                    if trigger == "shutdown":
+                        release.set()
                 result.result(timeout=2)
             release.set()
+            if trigger == "shutdown":
+                receipt = _wait_state(service, second.action_id, peer, "CANCELLED")["receipt"]
+                assert receipt["final_state"] == "CANCELLED"
+                return
             for action in (first, second):
                 receipt = _wait_state(service, action.action_id, peer, "FINISHED")["receipt"]
                 assert receipt["final_state"] == (
@@ -359,6 +367,62 @@ def test_active_stop_precedes_blocked_queued_receipt(tmp_path, monkeypatch, trig
             resume.set()
             release.set()
             service.close()
+
+
+def test_shutdown_during_preflight_cannot_dispatch_even_in_shadow(monkeypatch):
+    runtime = _runtime()
+    service = DaemonControlPlane(runtime=runtime)
+    peer = PeerCredentials(pid=11, uid=os.geteuid(), gid=os.getegid())
+    action = _action("preflight", ttl_ms=10_000)
+    entered, resume, dispatched = (threading.Event() for _ in range(3))
+    admit = service._admit_executor_dispatch
+
+    def delayed_admission(job):
+        entered.set()
+        assert resume.wait(3)
+        return admit(job)
+
+    monkeypatch.setattr(service, "_admit_executor_dispatch", delayed_admission)
+    runtime.action_gateway.register_executor(
+        action.capability_id, action.execution_mode, _blocking_executor(dispatched, resume)
+    )
+    service.start()
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        try:
+            service.request_action(action, peer)
+            assert entered.wait(1)
+            result = pool.submit(service.close)
+            deadline = time.monotonic() + 1
+            while not runtime.emergency_stop_latched and time.monotonic() < deadline:
+                time.sleep(0.005)
+            assert runtime.emergency_stop_latched
+        finally:
+            resume.set()
+            service.close()
+        result.result(timeout=2)
+    assert not dispatched.is_set()
+    receipt = service.get_action_status(action.action_id, peer)["receipt"]
+    assert receipt["final_state"] == "CANCELLED"
+    assert receipt["errors"][-1]["code"] == "DAEMON_STOPPING"
+
+
+def test_observer_cannot_dispatch_through_late_gateway_registration() -> None:
+    runtime = _runtime()
+    runtime.robot_pack_status = {"observe_only": True}
+    service = DaemonControlPlane(runtime=runtime)
+    service.start()
+    try:
+        action = _action("direct", ttl_ms=10_000)
+        dispatched, ready = threading.Event(), threading.Event()
+        ready.set()
+        runtime.action_gateway.register_executor(
+            action.capability_id, action.execution_mode, _blocking_executor(dispatched, ready)
+        )
+        receipt = runtime.action_gateway.submit(action)
+        assert not dispatched.is_set()
+        assert receipt.errors[-1]["code"] == "DAEMON_REQUIRED"
+    finally:
+        service.close()
 
 
 def test_continue_until_deadline_does_not_claim_or_request_stop_on_client_loss() -> None:

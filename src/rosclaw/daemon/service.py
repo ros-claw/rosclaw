@@ -246,7 +246,10 @@ class DaemonControlPlane:
         self._publication_capabilities: set[str] = set()
         self._instance_id = f"daemon_{uuid.uuid4().hex}"
         self._supervision_state = SupervisionState.STARTING
-        self._running = False
+        self._started = False
+        self._stopping = False
+        self._shutdown_lock = threading.RLock()
+        self._stop_started = False
         self._closed = False
         self._hardware_actions_executed = 0
         self._emergency_stop_requests = 0
@@ -264,23 +267,29 @@ class DaemonControlPlane:
             self._restore_recovery_from_ledger()
             self._invalidate_previous_generation_operator_proposals()
 
+    @property
+    def _running(self) -> bool:
+        return self._started and not self._stopping
+
     def start(self) -> None:
         with self._lock:
-            if self._closed:
+            if self._stopping:
                 raise RuntimeError("DaemonControlPlane cannot restart after close")
             if self._running:
                 return
+            if self.observe_only and (
+                self.runtime.driver_names or self.runtime.action_gateway.registered_executors
+            ):
+                raise ValueError("An observer cannot own drivers or executors")
+            self._gateway_owner = self.runtime.action_gateway.bind_supervisor()
             if self.observe_only:
-                if self.runtime.driver_names or self.runtime.action_gateway.registered_executors:
-                    raise ValueError("An observer cannot own drivers or executors")
-                self._running = True
+                self._started = True
                 self._supervision_state = SupervisionState.DISARMED
                 return
-            self._gateway_owner = self.runtime.action_gateway.bind_supervisor()
             self._bind_publication_drivers()
             self._recover_incomplete_jobs_locked()
             self._evict_terminal_jobs_locked(reserve_slot=False)
-            self._running = True
+            self._started = True
             self._supervision_state = SupervisionState.DISARMED
         self._watchdog.start()
         self.workers.start()
@@ -448,7 +457,7 @@ class DaemonControlPlane:
             return {
                 **({"observe_only": self.observe_only} if self.observe_only else {}),
                 "protocol_version": DAEMON_PROTOCOL_VERSION,
-                "running": self._running and not self._closed,
+                "running": self._running,
                 "daemon_pid": __import__("os").getpid(),
                 "daemon_uid": __import__("os").geteuid(),
                 "client_peer": peer.to_dict(),
@@ -456,7 +465,9 @@ class DaemonControlPlane:
                 "privilege_separated": peer.uid != __import__("os").geteuid(),
                 "southbound_owner": "rosclawd",
                 "daemon_instance_id": self._instance_id,
-                "supervision_state": self._supervision_state.value,
+                "supervision_state": (
+                    SupervisionState.STOPPING if self._stopping else self._supervision_state
+                ).value,
                 "runtime_state": runtime_state,
                 "robot_id": str(getattr(getattr(self.runtime, "config", None), "robot_id", "")),
                 "emergency_stop_latched": bool(
@@ -1262,7 +1273,7 @@ class DaemonControlPlane:
                     "EMERGENCY_STOP_LATCHED",
                     "Restart rosclawd and complete preflight before re-arming",
                 )
-            if not self._running or self._closed:
+            if not self._running:
                 raise ControlPlaneError("DAEMON_STOPPING", "rosclawd is not running")
             self._supervision_state = SupervisionState.ARMED
         self._append_supervision_event("RUNTIME_ARMED", normalized, peer)
@@ -1731,7 +1742,7 @@ class DaemonControlPlane:
             self._propagate_expired_session(action.session_id, peer, exc)
             raise ControlPlaneError(exc.code, exc.message) from exc
         with self._lock:
-            if not self._running or self._closed:
+            if not self._running:
                 raise ControlPlaneError("DAEMON_STOPPING", "rosclawd is not accepting actions")
             existing = self._jobs.get(action.action_id) or self._load_persisted_job(
                 action.action_id
@@ -2154,13 +2165,31 @@ class DaemonControlPlane:
                 ),
             }
 
-    def close(self) -> None:
-        """Latch E-Stop, reject new work, cancel queued jobs, and stop Runtime."""
+    def inhibit_dispatch(self) -> None:
+        """One-way gate. A signal handler may set it without acquiring any locks."""
+        self._stopping = True
 
+    def begin_shutdown(self) -> None:
+        """Stop targets before waiting on clients, scheduler locks, or journal I/O."""
+        self.inhibit_dispatch()
+        with self._shutdown_lock:
+            if self._stop_started or self.observe_only:
+                return
+            self._stop_started = True
+            try:
+                self.runtime.request_emergency_stop(
+                    "rosclawd shutdown", source="rosclawd.shutdown", timeout_sec=1.0
+                )
+            except Exception:
+                logger.exception("rosclawd shutdown stop could not be confirmed")
+
+    def close(self) -> None:
+        """Cancel queued jobs and close resources after the shutdown stop."""
+
+        self.begin_shutdown()
         with self._lock:
             if self._closed:
                 return
-            self._running = False
             self._closed = True
             self._supervision_state = SupervisionState.STOPPING
             queued = [
@@ -2178,13 +2207,6 @@ class DaemonControlPlane:
                     job.action.action_id,
                 )
 
-        if not self.observe_only:
-            with contextlib.suppress(Exception):
-                self.runtime.request_emergency_stop(
-                    "rosclawd shutdown",
-                    source="rosclawd.shutdown",
-                    timeout_sec=1.0,
-                )
         self.workers.close()
         self._executor.shutdown(wait=True, cancel_futures=True)
         with contextlib.suppress(Exception):
@@ -2196,6 +2218,8 @@ class DaemonControlPlane:
                 return job.receipt
             if job.terminal_override is not None:
                 return self._finish_overridden_job_locked(job)
+            if self._stopping:
+                return self.cancel_action(job.action.action_id)["receipt"]
             now = utc_now()
             if job.action.deadline_at is None or now >= job.action.deadline_at:
                 job.terminal_override = (
@@ -2425,6 +2449,12 @@ class DaemonControlPlane:
         with self._lock:
             if job.terminal_override is not None:
                 return job.terminal_override
+            if self._stopping:
+                return (
+                    ActionState.CANCELLED,
+                    "DAEMON_STOPPING",
+                    "rosclawd is stopping. No executor was dispatched.",
+                )
             if job.cancel_requested:
                 return (
                     ActionState.CANCELLED,
@@ -2485,7 +2515,6 @@ class DaemonControlPlane:
         action = job.action
         if (
             not self._running
-            or self._closed
             or self._recovery_required
             or generation != self._instance_id
             or self._jobs.get(action.action_id) is not job
@@ -2573,15 +2602,17 @@ class DaemonControlPlane:
             return ActionState.FAILED, "PERMIT_REVOKED", "Execution authority was revoked."
         if action.deadline_at is not None and now >= action.deadline_at:
             return ActionState.TIMED_OUT, "ACTION_DEADLINE_EXPIRED", "Action deadline passed."
-        if (
-            job.executor_dispatch_started
-            and action.execution_mode is ExecutionMode.REAL
-            and (
-                self._supervision_state is not SupervisionState.ARMED
-                or getattr(self.runtime, "emergency_stop_latched", False)
-            )
-        ):
-            return ActionState.FAILED, "EMERGENCY_STOP_LATCHED", "REAL supervision was interrupted."
+        if job.executor_dispatch_started and action.execution_mode is ExecutionMode.REAL:
+            if self._stopping:
+                return ActionState.FAILED, "DAEMON_STOPPING", "Shutdown interrupted supervision."
+            if self._supervision_state is not SupervisionState.ARMED or getattr(
+                self.runtime, "emergency_stop_latched", False
+            ):
+                return (
+                    ActionState.FAILED,
+                    "EMERGENCY_STOP_LATCHED",
+                    "REAL supervision was interrupted.",
+                )
         if job.executor_dispatch_started and (job.session_lost or not self._session_live(job)):
             if action.orphan_policy is OrphanPolicy.CONTINUE_UNTIL_DEADLINE:
                 return None
@@ -2600,7 +2631,7 @@ class DaemonControlPlane:
         queued: list[_ActionJob] = []
         running: list[_ActionJob] = []
         with self._lock:
-            if not self._running or self._closed:
+            if not self._running:
                 return
             for job in self._jobs.values():
                 if job.state not in {"QUEUED", "RUNNING"} or job.terminal_override is not None:
@@ -2623,7 +2654,6 @@ class DaemonControlPlane:
         with self._lock:
             if (
                 not self._running
-                or self._closed
                 or self._ledger_write_failed
                 or self._supervision_state is not SupervisionState.ARMED
                 or bool(getattr(self.runtime, "emergency_stop_latched", False))
@@ -2875,7 +2905,7 @@ class DaemonControlPlane:
 
     def _require_running(self) -> None:
         with self._lock:
-            if not self._running or self._closed:
+            if not self._running:
                 raise ControlPlaneError("DAEMON_STOPPING", "rosclawd is not accepting work")
 
     @staticmethod

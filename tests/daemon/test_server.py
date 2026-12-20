@@ -2083,6 +2083,7 @@ def test_owner_cancel_during_real_preflight_never_dispatches(
         ("lease", "ACTION_LEASE_EXPIRED"),
         ("disarm", "EMERGENCY_STOP_LATCHED"),
         ("stop", "EMERGENCY_STOP_LATCHED"),
+        ("signal", "DAEMON_STOPPING"),
     ],
 )
 def test_late_success_between_ticks_cannot_override_interruption(tmp_path, change, expected):
@@ -2150,6 +2151,10 @@ def test_late_success_between_ticks_cannot_override_interruption(tmp_path, chang
                 service._jobs[action.action_id].lease_expires_monotonic = time.monotonic() - 1
             elif change == "disarm":
                 service.disarm_runtime("test disarm", owner)
+            elif change == "signal":
+                RosclawDaemon(
+                    service=service, socket_path=tmp_path / "unused"
+                ).mark_shutdown_signal()
             else:
                 service.emergency_stop("test stop", source="test", timeout_sec=1, peer=owner)
             service._report_worker_supervision()
@@ -2339,6 +2344,73 @@ def test_daemon_bounds_concurrent_client_connections(tmp_path: Path) -> None:
             DaemonClient(socket_path=daemon.socket_path, timeout_sec=0.2).get_runtime_status()
     finally:
         blocker.close()
+        daemon.stop()
+
+
+@pytest.mark.parametrize("trigger", ["stop", "request_shutdown"])
+def test_shutdown_stops_driver_before_waiting_for_idle_client_or_state_lock(tmp_path, trigger):
+    runtime = _runtime()
+    daemon = RosclawDaemon(
+        service=DaemonControlPlane(runtime=runtime),
+        socket_path=tmp_path / "run" / "rosclawd.sock",
+        request_timeout_sec=3,
+    )
+    stopped = threading.Event()
+    stops = []
+
+    class Driver:
+        def emergency_stop(self):
+            stops.append(True)
+            stopped.set()
+            return {"acknowledged": True, "physical_stop_observed": False}
+
+    runtime.register_driver("test", Driver())
+    daemon.start()
+    blocker = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        blocker.connect(str(daemon.socket_path))
+        deadline = time.monotonic() + 1
+        while not daemon._client_threads and time.monotonic() < deadline:
+            time.sleep(0.005)
+        assert daemon._client_threads
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            with daemon.service._lock:
+                future = pool.submit(getattr(daemon, trigger))
+                try:
+                    assert stopped.wait(0.6)
+                finally:
+                    blocker.close()
+            future.result(timeout=3)
+    finally:
+        blocker.close()
+        daemon.stop()
+    assert len(stops) == 1
+
+
+@pytest.mark.parametrize("trigger", ["signal", "rpc"])
+def test_shutdown_signal_immediately_closes_admission_before_foreground_cleanup(tmp_path, trigger):
+    daemon = RosclawDaemon(
+        service=DaemonControlPlane(runtime=_runtime()),
+        socket_path=tmp_path / "run" / "rosclawd.sock",
+    )
+    peer = PeerCredentials(pid=11, uid=os.geteuid(), gid=os.getegid())
+    daemon.start()
+    try:
+        if trigger == "signal":
+            daemon.mark_shutdown_signal()
+        else:
+            client = DaemonClient(socket_path=daemon.socket_path)
+            assert client.shutdown()["shutdown_requested"] is True
+        status = daemon.service.get_runtime_status(peer)
+        assert status["running"] is False
+        assert status["supervision_state"] == "STOPPING"
+        with pytest.raises(ControlPlaneError) as exc:
+            daemon.service.request_action(_shadow_action(action_id="late"), peer)
+        assert exc.value.code == "DAEMON_STOPPING"
+        with pytest.raises(ControlPlaneError) as exc:
+            daemon.service.arm_runtime("test", peer)
+        assert exc.value.code in {"DAEMON_STOPPING", "EMERGENCY_STOP_LATCHED"}
+    finally:
         daemon.stop()
 
 

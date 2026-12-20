@@ -12,7 +12,7 @@ from typing import Any
 
 from rosclaw.core.event_bus import Event, EventBus, EventPriority
 from rosclaw.core.lifecycle import LifecycleMixin
-from rosclaw.interaction.results import unknown_outcome
+from rosclaw.interaction.results import public_action_result, unknown_outcome
 from rosclaw.mcp.adapters.runtime_client import RuntimeClient
 from rosclaw.mcp.schemas.common import MCPError
 
@@ -965,8 +965,10 @@ class MCPHub(LifecycleMixin):
                     "Activate the certified physical E-stop immediately."
                 ),
             }
-        result["status"] = str(result.get("final_status", "UNVERIFIED")).lower()
-        return result
+        return {
+            **public_action_result(result),
+            "status": str(result.get("final_status", "UNVERIFIED")).lower(),
+        }
 
     # ------------------------------------------------------------------
     # Physical world handlers
