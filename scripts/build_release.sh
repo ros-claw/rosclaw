@@ -39,7 +39,7 @@ fi
 BUILD_SOURCE="$BUILD_DIR/source"
 mkdir "$BUILD_SOURCE"
 # Keep the Git and exported-source inputs aligned with Hatch's Core wheel.
-inputs=(src configs worker_plugins benchmarks plugins/rosclaw-harness pyproject.toml README.md LICENSE)
+inputs=(scripts/release src configs worker_plugins benchmarks plugins/rosclaw-harness pyproject.toml README.md LICENSE)
 if [[ "$git_root" == "$REPO_ROOT" ]]; then
   if [[ -n "$(git -C "$REPO_ROOT" status --porcelain --untracked-files=no)" ]]; then
     echo "Commit tracked changes before building a signed release bundle" >&2
@@ -80,8 +80,8 @@ uv pip install --offline --no-index --find-links "$WHEELS" \
   --python "$BUILD_DIR/check/bin/python" "$WHEELS"/rosclaw-*.whl
 uv pip check --python "$BUILD_DIR/check/bin/python"
 cp "$BUILD_SOURCE/LICENSE" "$STAGE/"
-cp "$REPO_ROOT/scripts/release/install_release.sh" "$STAGE/install.sh"
-cp "$REPO_ROOT/scripts/release/rollback.sh" "$STAGE/"
+cp "$BUILD_SOURCE/scripts/release/install_release.sh" "$STAGE/install.sh"
+cp "$BUILD_SOURCE/scripts/release/"{rollback.sh,manage_bundle.py} "$STAGE/"
 chmod +x "$STAGE/install.sh" "$STAGE/rollback.sh"
 "$BUILD_DIR/check/bin/python" -I - "$STAGE" "$VERSION" "$ARCH" "$commit" <<'PY'
 import hashlib
@@ -120,6 +120,7 @@ components = sorted(
 }, indent=2))
 (stage / "build-info.json").write_text(json.dumps({
     "rosclaw_commit": commit, "python_version": platform.python_version(),
+    "signing_profile": "development",
 }, indent=2))
 files = {}
 for path in sorted(stage.rglob("*")):

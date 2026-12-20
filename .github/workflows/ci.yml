@@ -718,6 +718,7 @@ jobs:
           import json, os
           with open("src/rosclaw/_build_stamp.json", "w") as fh:
               json.dump({"commit": os.environ["GITHUB_SHA"]}, fh)
+              fh.write("\n")
           PY
 
       - name: Build distributions
@@ -741,6 +742,7 @@ jobs:
               assert json.loads(wheel.read("rosclaw/_build_stamp.json")) == {"commit": os.environ["GITHUB_SHA"]}
           required = {
               "rosclaw/_build_stamp.json",
+              "rosclaw/skill/templates/default/.rosclaw/lock.yaml",
               "rosclaw/kernel/action_gateway.py",
               "rosclaw/runtime/doctor_levels.py",
               "rosclaw/sandbox/episode.py",
@@ -821,6 +823,7 @@ jobs:
               (stamp,) = [n for n in names if n.endswith("/src/rosclaw/_build_stamp.json")]
               assert json.load(sdist.extractfile(stamp)) == {"commit": os.environ["GITHUB_SHA"]}
           required_fragments = (
+              "src/rosclaw/skill/templates/default/.rosclaw/lock.yaml",
               "src/rosclaw/daemon/cli.py",
               "src/rosclaw/native_archive.py",
               "benchmarks/simforge/schema/task_spec.schema.json",
@@ -846,6 +849,9 @@ jobs:
               with tarfile.open(sdists[0]) as sdist:
                   assert any(n.endswith(resource) for n in sdist.getnames())
           PY
+
+      - name: Exercise offline Core bundle, upgrade and rollback
+        run: bash scripts/ci/verify_release_bundle.sh dist/rosclaw-*.whl
 
       - name: Record distribution checksums
         run: (cd dist && sha256sum -- *.whl *.tar.gz > SHA256SUMS)

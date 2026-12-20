@@ -730,8 +730,34 @@ The reserved priority queue has a separate count limit.
 `scripts/build_release.sh` builds the signed Linux offline bundle from a clean
 Git checkout. Set `ROSCLAW_RELEASE_COMMIT` to the full Git commit when using an
 exported source tree. The bundle records the same commit as the installed Core
-wheel diagnostic. Verify releases with an out-of-band public key from the
-release owner.
+wheel diagnostic. The builder generates **development signatures**. Keep
+`ROSCLAW_SIGNING_HOME` in a private directory outside the source and output.
+The default build downloads wheel dependencies. For an isolated build set
+`ROSCLAW_RELEASE_WHEELHOUSE` to the prepared dependencies and cache the
+build backend for uv. Use the target CPU architecture and Python minor
+version with venv support. Check the generated build-info.json for the exact interpreter
+and commit, and the generated sbom-cyclonedx.json for installed dependency versions.
+
+Authenticate the distribution and installer through a separate trusted
+channel before running any included script. Obtain the public key separately.
+Use an account-owned directory outside the extracted bundle and keep the
+Python interpreter and installation prefix at stable paths. With OpenSSL
+and the matching Python available, install from the extracted directory.
+
+```bash
+export ROSCLAW_PREFIX="$HOME/.local/share/rosclaw"
+export ROSCLAW_RELEASE_KEY=/path/to/independent-release-public.pem
+./install.sh --offline
+export PATH="$ROSCLAW_PREFIX/bin:$PATH"
+rosclaw --version
+```
+
+Installation always uses the signed wheels offline. It checks the installed
+commit, dependencies, and the four commands `rosclaw`, `rosclawd`,
+`rosclaw-mcp` and `rosclaw-mcp-serve` before and after activation. A failed
+public check restores the previous command paths. Run one installer at a
+time. Keep the services stopped during upgrades, including the first migration
+from an older directory-based 1.5 installation.
 
 Before upgrading a configured robot, use the site's stop procedure and verify
 the stopped state. Stop the ROSClaw services and save the old installer or
@@ -742,10 +768,15 @@ separate archives for read-only recovery. On restart, verify the daemon is
 disarmed and reconcile receipts by their original action IDs before an operator
 authorizes new work.
 
-For a signed bundle installation, run the rollback script with the installed
-prefix and the same external trust anchor used to install it. It switches the
-installed software to `previous`. Restore data and robot configuration
-separately using the snapshots that match that version.
+For a signed 1.5 bundle use the trusted rollback script with the installed
+prefix and the external key for the rollback target. It verifies the
+`previous` payload and builds a fresh environment from its wheels. The
+`current` and `previous` links point into `releases/`. Prior builds remain
+there for recovery. Keep both linked builds. After moving back to a legacy
+installer, use the saved newer bundle's `rollback.sh --prefix "$ROSCLAW_PREFIX"`
+for subsequent switches. For 1.3 use the archived 1.3 installer in a separate
+prefix. Restore data and robot configuration separately using the snapshots
+that match that version.
 
 ```bash
 export ROSCLAW_PREFIX=/path/to/install
