@@ -138,6 +138,13 @@ def test_skill_check_single_skill(linked_body_with_skills, capsys):
 
 def test_skill_check_json_output(linked_body_with_skills, capsys):
     """rosclaw skill check --all --json emits valid JSON."""
+    resolver = BodyResolver()
+    artifacts = (
+        resolver.skill_compatibility_path,
+        resolver.effective_body_path,
+        resolver.embodiment_md_path,
+    )
+    before = [(p.stat().st_ino, p.stat().st_mtime_ns) for p in artifacts]
     import json
 
     with patch.object(sys, "argv", ["rosclaw", "skill", "check", "--all", "--json"]):
@@ -147,6 +154,7 @@ def test_skill_check_json_output(linked_body_with_skills, capsys):
     assert data["effective_body_hash"]
     assert "skills" in data
     assert "walk_forward@1.0.0" in data["skills"]
+    assert [(p.stat().st_ino, p.stat().st_mtime_ns) for p in artifacts] == before
 
 
 def test_skill_check_without_body(capsys):

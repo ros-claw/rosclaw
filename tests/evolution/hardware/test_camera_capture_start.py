@@ -44,13 +44,14 @@ def test_capture_skill_never_starts_resets_or_retries(monkeypatch, overrides):
 
     calls = []
 
-    def unavailable(self, action, body):
-        calls.append((action, body))
+    def unavailable(self, action):
+        calls.append(action)
         raise DaemonClientError("NO_FRAMES", "No fresh frames")
 
-    monkeypatch.setattr(DaemonClient, "verify_rgbd", unavailable)
+    monkeypatch.setattr(DaemonClient, "get_execution_receipt", unavailable)
+    monkeypatch.setattr(DaemonClient, "verify_rgbd", lambda *a: pytest.fail("no receipt"))
     params = {"action_id": "a", "body_id": "b"}
     assert run(params | overrides)["status"] == "blocked"
     assert run({})["status"] == "blocked"
     assert run(params)["reason"] == "NO_FRAMES"
-    assert calls == [("a", "b")]
+    assert calls == ["a"]

@@ -90,7 +90,13 @@ class SkillExecutor(LifecycleMixin):
     def _do_initialize(self) -> None:
         logger.info("Initialized")
 
-    def execute(self, skill_name: str, parameters: dict[str, Any] | None = None) -> dict[str, Any]:
+    def execute(
+        self,
+        skill_name: str,
+        parameters: dict[str, Any] | None = None,
+        *,
+        trace_id: str | None = None,
+    ) -> dict[str, Any]:
         """Execute one skill under a structured Skill span."""
 
         with self._tracer.start_span(
@@ -98,6 +104,7 @@ class SkillExecutor(LifecycleMixin):
             "SKILL",
             source="skill_executor",
             operation=skill_name,
+            trace_id=trace_id,
             attributes={"skill.name": skill_name},
         ) as span:
             span.set_input(parameters or {})
@@ -296,6 +303,10 @@ class SkillExecutor(LifecycleMixin):
 
     def _check_body_compatibility(self, skill: SkillEntry) -> dict[str, Any]:
         """Check skill against the current effective body if body is linked."""
+        if self._is_receipt_reader(skill):
+            # This exact handler reads a completed action and verifies its original
+            # body identity. Today's active body cannot establish a historical fact.
+            return {"status": "historical", "source": "rosclawd"}
         try:
             resolver = self._body_resolver or BodyResolver()
             if not resolver.is_linked():
@@ -382,8 +393,18 @@ class SkillExecutor(LifecycleMixin):
                     return {"ok": False, "reason": f"Required skill not available: {required}"}
         return {"ok": True}
 
+    @staticmethod
+    def _is_receipt_reader(skill: SkillEntry) -> bool:
+        if skill.name != "realsense_capture_rgbd":
+            return False
+        from rosclaw.skill.builtins.realsense_capture_rgbd.runner import run
+
+        return skill.handler is run
+
     def _resolve_handler(self, skill: SkillEntry, requested: str) -> Any:
         """Unversioned plugins apply only to unambiguous unpinned requests."""
+        if self._is_receipt_reader(skill):
+            return skill.handler
         runtime_handler = self._runtime_plugin.get_handler(f"{skill.name}@{skill.version}")
         if (
             runtime_handler is None

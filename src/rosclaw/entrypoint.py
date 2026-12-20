@@ -118,6 +118,7 @@ _DOMAIN_HANDLERS = {
     "know": (("rosclaw.knowledge.cli", "dispatch_knowledge_argv"),),
     "how": (("rosclaw.knowledge.cli", "dispatch_knowledge_argv"),),
     "evidence": (("rosclaw.evidence_verify", "dispatch_evidence_argv"),),
+    "skill": (("rosclaw.skill.operations", "dispatch"),),
     "test": (("rosclaw.skill.builtins.realsense_capture_rgbd.cli", "dispatch"),),
     "robot": (("rosclaw.robot_pack.cli", "dispatch_robot_pack_argv"),),
     "app": (("rosclaw.app.cli", "dispatch_app_argv"),),

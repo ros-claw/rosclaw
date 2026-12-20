@@ -421,6 +421,21 @@ def test_recheck_by_owner_over_socket_never_restarts_device(stdio_camera, monkey
                 == 0
             )
             assert json.loads(capfd.readouterr().out)["artifact_hashes"] == frame["artifact_hashes"]
+
+            def recheck_skill(success):
+                rc = entrypoint._dispatch(
+                    ["skill", "invoke", "realsense_capture_rgbd", json.dumps(params), "--json"]
+                )
+                data = json.loads(capfd.readouterr().out)
+                assert data["usable_for_real_execution"] is False
+                if success:
+                    assert rc == 0 and data["status"] == "success"
+                    assert data["handler_result"]["artifact_hashes"] == frame["artifact_hashes"]
+                else:
+                    assert rc == 1 and data["reason"] == "RGBD_EVIDENCE_INVALID"
+                assert calls(home).count("capture_aligned_rgbd") == 1
+
+            recheck_skill(True)
             asyncio.run(recheck_via_mcp(True))
             for invalid in [
                 {"body_id": "wrong"},
@@ -464,6 +479,7 @@ def test_recheck_by_owner_over_socket_never_restarts_device(stdio_camera, monkey
 
             (directory / "depth.png").write_bytes(b"corrupt")
             assert runner.run(params)["reason"] == "RGBD_EVIDENCE_INVALID"
+            recheck_skill(False)
             asyncio.run(recheck_via_mcp(False))
             assert client.get_execution_receipt(action_id)["receipt"] == status["receipt"]
             assert calls(home).count("capture_aligned_rgbd") == 1

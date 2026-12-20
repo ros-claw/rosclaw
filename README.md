@@ -369,6 +369,19 @@ The `realsense-capture` recipe also checks the files against the original
 receipt. Hardware acceptance is pending. See [Capability Apps](docs/APPS.md)
 for setup, recovery and the support limits of the RealSense and RH56 recipes.
 
+To recheck an existing capture, use its original action ID and camera instance ID.
+This reads the owner's receipt and verifies both files through rosclawd. A failed
+check does not start a second capture.
+
+```bash
+rosclaw skill list --json
+rosclaw skill invoke realsense_capture_rgbd '{"action_id":"ACTION_ID","body_id":"lab-d405"}' --json
+```
+
+`handler_available` identifies a packaged reader. Use `skill check --all` for
+compatibility with the current Body and `list_body_capabilities` in MCP for
+the capabilities advertised by the running daemon.
+
 ---
 
 ## Core Runtime Modules

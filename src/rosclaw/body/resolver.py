@@ -473,7 +473,7 @@ class BodyResolver:
         if skill_manifest_path:
             manifest = SkillManifest.from_yaml(skill_manifest_path)
         else:
-            manifest = self._load_skill_manifest(skill_id, skill_version)
+            manifest = self.load_skill_manifest(skill_id, skill_version)
         if (
             manifest is None
             or manifest.skill_id != skill_id
@@ -489,7 +489,7 @@ class BodyResolver:
             )
         return SkillCompatibilityChecker().check_one(manifest, body)
 
-    def _load_skill_manifest(
+    def load_skill_manifest(
         self, skill_id: str, skill_version: str | None = None
     ) -> SkillManifest | None:
         """Locate skill manifest in workspace skills/ or builtin paths."""
@@ -588,6 +588,12 @@ class BodyResolver:
 
         BodySummaryGenerator(resolver=self).generate_all(
             effective, body, calibration, report, maintenance
+        )
+
+    def check_all_skills(self) -> SkillCompatibilityReport:
+        """Inspect the current body without overwriting any generated artifacts."""
+        return SkillCompatibilityChecker().check_all(
+            self._discover_skill_manifests(), self.get_effective_body()
         )
 
     def _discover_skill_manifests(self) -> list[SkillManifest]:

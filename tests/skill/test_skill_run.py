@@ -32,7 +32,7 @@ def test_no_host_operation_or_plan_cli(rosclaw_home, monkeypatch, args):
 
 
 def test_physical_skill_alias_dispatches_to_invoke(rosclaw_home, monkeypatch):
-    from rosclaw import cli
+    from rosclaw.skill import operations
 
     calls = []
 
@@ -40,7 +40,7 @@ def test_physical_skill_alias_dispatches_to_invoke(rosclaw_home, monkeypatch):
         calls.append((args.skill_id, args.input, args.json))
         return 0
 
-    monkeypatch.setattr(cli, "cmd_skill_invoke", stub)
+    monkeypatch.setattr(operations, "cmd_skill_invoke", stub)
     for alias in ("invoke", "run"):
         assert _cli(monkeypatch, "skill", alias, "read-only", '{"frames":1}', "--json") == 0
     assert calls == [("read-only", '{"frames":1}', True)] * 2

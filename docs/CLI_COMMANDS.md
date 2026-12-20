@@ -100,9 +100,9 @@ offline. Both commands leave camera control with rosclawd.
 
 | Command | Description | Usage |
 |---------|-------------|-------|
-| `skill list` | List available skills | `rosclaw skill list [-h]` |
-| `skill check` | Check skill availability and body compatibility | `rosclaw skill check [-h] [--all] [--json] [skill_id]` |
-| `skill invoke` | Invoke a skill | `rosclaw skill invoke [-h] [--trace-id TRACE_ID] skill_id input` |
+| `skill list` | List packaged readers and handler availability | `rosclaw skill list [--json]` |
+| `skill check` | Inspect a manifest or compare all skills with the current Body | `rosclaw skill check (SKILL_ID or --all) [--workspace DIR] [--json]` |
+| `skill invoke` | Read existing evidence with a packaged skill. Alias `skill run` | `rosclaw skill invoke SKILL_ID [JSON_OBJECT] [--body BODY_ID] [--workspace DIR] [--trace-id TRACE_ID] [--json]` |
 | `skill champions` | Skill champion management | `rosclaw skill champions [-h] {list} ...` |
 | `skill lineage` | Show skill lineage | `rosclaw skill lineage [-h] skill_id` |
 | `skill rollback` | Rollback skill to version | `rosclaw skill rollback [-h] --to TO skill_id` |

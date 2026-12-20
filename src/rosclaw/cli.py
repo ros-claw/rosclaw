@@ -302,69 +302,9 @@ def _auto_register_builtins() -> tuple[list, list]:
     except Exception:
         pass
 
-    # Register builtin skills
-    try:
-        from rosclaw.skill.builtins import load_builtins
-        from rosclaw.skill_manager.registry import SkillEntry, SkillRegistry
+    from rosclaw.skill.builtins import load_builtins
 
-        reg = SkillRegistry()
-        skills = list(reg.list_skills()) if hasattr(reg, "list_skills") else []
-        if not skills:
-            # Legacy generic builtins expected by existing tests and scripts.
-            generic_skills = [
-                (
-                    "pid_move",
-                    "Move robot using PID control",
-                    "motion",
-                    {"target": "float", "duration": "float"},
-                ),
-                (
-                    "reach",
-                    "Reach to a target pose",
-                    "manipulation",
-                    {"target_pose": "list[float]", "approach": "str"},
-                ),
-                (
-                    "grasp",
-                    "Grasp an object",
-                    "manipulation",
-                    {"object_id": "str", "force": "float"},
-                ),
-                (
-                    "navigate",
-                    "Navigate to a waypoint",
-                    "navigation",
-                    {"waypoint": "list[float]", "speed": "float"},
-                ),
-                (
-                    "inspect",
-                    "Inspect a target with sensors",
-                    "perception",
-                    {"target_id": "str", "sensor": "str"},
-                ),
-            ]
-            for name, description, skill_type, params in generic_skills:
-                try:
-                    entry = SkillEntry(
-                        name=name,
-                        description=description,
-                        skill_type=skill_type,
-                        parameters=params,
-                    )
-                    reg.register(entry)
-                    registered_skills.append(entry)
-                except Exception:
-                    pass
-            # RealSense-specific builtins added by PR #48.
-            _, loaded = load_builtins(reg)
-            registered_skills.extend(loaded)
-            if registered_skills:
-                print(f"[ROSClaw] Auto-registered {len(registered_skills)} builtin skills")
-        else:
-            registered_skills = [reg.get(name) for name in skills]
-    except Exception:
-        pass
-
+    _, registered_skills = load_builtins()
     return registered_providers, registered_skills
 
 
@@ -3103,220 +3043,6 @@ def cmd_provider_diagnose(args: argparse.Namespace) -> int:
     return 0
 
 
-def cmd_skill_invoke(args: argparse.Namespace) -> int:
-    """Invoke a skill through SkillExecutor with builtin handler injection."""
-    from rosclaw.body.resolver import BodyResolver
-    from rosclaw.core.event_bus import get_global_event_bus
-    from rosclaw.firstboot.workspace import resolve_home
-    from rosclaw.skill.builtins import load_builtins
-    from rosclaw.skill_manager.executor import SkillExecutor
-    from rosclaw.skill_manager.registry import SkillRegistry
-
-    skill_id = args.skill_id
-    input_data = args.input or "{}"
-
-    try:
-        input_payload = json.loads(input_data)
-    except json.JSONDecodeError:
-        input_payload = {"target": input_data}
-
-    if args.body_id:
-        input_payload.setdefault("body_id", args.body_id)
-    if args.output_dir:
-        input_payload.setdefault("output_dir", args.output_dir)
-    if args.workspace:
-        input_payload.setdefault("workspace", args.workspace)
-
-    print(f"[ROSClaw] Invoking skill: {skill_id}")
-    if input_payload:
-        print(f"[ROSClaw] Input: {json.dumps(input_payload, indent=2)}")
-
-    try:
-        registry = SkillRegistry()
-        _, loaded = load_builtins(registry)
-        if not registry.get(skill_id):
-            # Fallback to the auto-register path for legacy builtins/providers.
-            _, _skills = _auto_register_builtins()
-            for entry in _skills:
-                if getattr(entry, "name", "") == skill_id and not registry.get(skill_id):
-                    registry.register(entry)
-
-        if registry.get(skill_id) is None:
-            available = sorted(registry.list_skills())
-            print(f"[ROSClaw] Skill '{skill_id}' not found.")
-            print(f"[ROSClaw] Available: {', '.join(available) if available else 'none'}")
-            return 1
-
-        workspace = resolve_home(args.workspace)
-        body_id = args.body_id if args.body_id and args.body_id != "current" else None
-        body_resolver = BodyResolver(workspace=workspace, body_id=body_id)
-
-        event_bus = get_global_event_bus()
-        executor = SkillExecutor(
-            event_bus=event_bus,
-            registry=registry,
-            body_resolver=body_resolver,
-        )
-        result = executor.execute(skill_id, parameters=input_payload)
-
-        if args.json:
-            print(json.dumps(result, indent=2, default=str))
-        else:
-            print("\n[ROSClaw] Skill invocation result:")
-            print(json.dumps(result, indent=2, default=str))
-        return 0 if result.get("status") == "success" else 1
-
-    except Exception as exc:
-        print(f"[ROSClaw] Skill invocation failed: {exc}")
-        return 1
-
-
-def cmd_skill_check(args: argparse.Namespace) -> int:
-    """Check skill availability and body compatibility."""
-    from rosclaw.body.resolver import BodyNotLinkedError, BodyResolver
-
-    if args.all:
-        return _cmd_skill_check_all(args)
-
-    skill_id = args.skill_id
-    if skill_id is None:
-        print("[ROSClaw] Error: skill_id is required unless --all is used.")
-        return 1
-
-    _, skills = _auto_register_builtins()
-    by_name = {getattr(s, "name", ""): s for s in skills}
-    entry = by_name.get(skill_id)
-
-    # Also look for a workspace skill manifest if the skill is not builtin.
-    if entry is None:
-        try:
-            resolver = BodyResolver(resolve_home())
-            manifest = resolver._load_skill_manifest(skill_id, None)
-            if manifest is not None:
-                from types import SimpleNamespace
-
-                entry = SimpleNamespace(
-                    name=skill_id,
-                    skill_type=getattr(manifest, "skill_type", "manifest"),
-                    version=getattr(manifest, "skill_version", "1.0.0"),
-                )
-        except Exception:
-            pass
-
-    if entry is None:
-        available = sorted(by_name.keys())
-        if args.json:
-            print(
-                json.dumps(
-                    {
-                        "skill_id": skill_id,
-                        "found": False,
-                        "status": "not_found",
-                        "available": available,
-                    },
-                    indent=2,
-                )
-            )
-        else:
-            print(f"[ROSClaw] Skill '{skill_id}' not found.")
-            print(f"[ROSClaw] Available: {', '.join(available) if available else 'none'}")
-        return 1
-
-    # Optional body compatibility check (read-only / safe)
-    compatibility: dict[str, Any] | None = None
-    try:
-        resolver = BodyResolver(resolve_home())
-        if resolver.is_linked():
-            result = resolver.check_skill_compatibility(
-                skill_id, getattr(entry, "version", "1.0.0")
-            )
-            compatibility = (
-                result.to_dict() if hasattr(result, "to_dict") else {"status": str(result)}
-            )
-    except BodyNotLinkedError:
-        pass
-    except Exception as exc:  # noqa: BLE001
-        compatibility = {"status": "error", "reason": str(exc)}
-
-    comp_status = compatibility.get("status", "unknown") if compatibility else "unknown"
-    if comp_status == "blocked":
-        status = "blocked"
-    elif comp_status == "degraded":
-        status = "degraded"
-    else:
-        status = "ok"
-
-    if args.json:
-        print(
-            json.dumps(
-                {
-                    "skill_id": skill_id,
-                    "found": True,
-                    "status": status,
-                    "skill_type": getattr(entry, "skill_type", "unknown"),
-                    "version": getattr(entry, "version", "1.0.0"),
-                    "compatibility": compatibility,
-                },
-                indent=2,
-                default=str,
-            )
-        )
-    else:
-        print(f"[ROSClaw] Checking skill: {skill_id}")
-        print(
-            f"Skill '{skill_id}@{getattr(entry, 'version', '1.0.0')}' is available "
-            f"(type={getattr(entry, 'skill_type', 'unknown')})"
-        )
-        if compatibility is None:
-            print("Body compatibility: unknown (no body linked)")
-        else:
-            print(f"Body compatibility: {comp_status}")
-            reason = compatibility.get("reason", "")
-            if reason:
-                print(f"  Reason: {reason}")
-            missing = compatibility.get("missing_requirements", [])
-            if missing:
-                print(f"  Missing requirements: {', '.join(missing)}")
-
-    return 0
-
-
-def _cmd_skill_check_all(args: argparse.Namespace) -> int:
-    """Check all discovered skill manifests against the current body."""
-    from rosclaw.body.resolver import BodyNotLinkedError, BodyResolver
-
-    try:
-        resolver = BodyResolver(resolve_home())
-        if not resolver.is_linked():
-            if args.json:
-                print(json.dumps({"error": "No body linked"}, indent=2))
-            else:
-                print("[ROSClaw] No body linked. Run: rosclaw body link-eurdf <profile_id>")
-            return 1
-        _, report = resolver.refresh_all_artifacts()
-    except BodyNotLinkedError:
-        if args.json:
-            print(json.dumps({"error": "No body linked"}, indent=2))
-        else:
-            print("[ROSClaw] No body linked. Run: rosclaw body link-eurdf <profile_id>")
-        return 1
-
-    if args.json:
-        print(json.dumps(report.to_dict(), indent=2, default=str))
-        return 0
-
-    print("Skill compatibility")
-    print(f"  body: {report.body_instance_id or 'current'}")
-    print(f"  hash: {report.effective_body_hash}")
-    if not report.skills:
-        print("  No skill manifests found.")
-        return 0
-    for key in sorted(report.skills):
-        result = report.skills[key]
-        print(f"  {key} ... {result.status}")
-    return 0
-
-
 def cmd_skill_champions_list(_args: argparse.Namespace) -> int:
     """List current champion skills."""
     from rosclaw.skill_manager.registry import SkillRegistry
@@ -3804,28 +3530,6 @@ def cmd_provider_list(_args: argparse.Namespace) -> int:
     else:
         print("No providers registered.")
         print("Builtin providers: llm, vlm, vla, vln, world, skill, critic, embedding")
-    print("=" * 60)
-    return 0
-
-
-def cmd_skill_list(_args: argparse.Namespace) -> int:
-    """List all available skills."""
-    _, skills = _auto_register_builtins()
-
-    print("=" * 60)
-    print("ROSClaw Skill Registry")
-    print("=" * 60)
-    if skills:
-        print(f"{'Skill ID':<20} {'Type':<15} {'Description'}")
-        print("-" * 60)
-        for s in skills:
-            name = getattr(s, "name", "N/A")
-            stype = getattr(s, "skill_type", "N/A")
-            desc = getattr(s, "description", "")
-            print(f"{name:<20} {stype:<15} {desc}")
-    else:
-        print("No skills registered.")
-        print("Builtin skills: pid_move, reach, grasp, navigate, inspect")
     print("=" * 60)
     return 0
 
@@ -6536,39 +6240,9 @@ def _main() -> int:
     # skill subcommand
     skill_parser = subparsers.add_parser("skill", help="Skill commands")
     skill_subparsers = skill_parser.add_subparsers(dest="skill_command")
-    skill_subparsers.add_parser("list", help="List available skills")
+    from rosclaw.skill.operations import add_operations
 
-    skill_check_parser = skill_subparsers.add_parser(
-        "check", help="Check skill availability and body compatibility"
-    )
-    skill_check_parser.add_argument(
-        "skill_id", nargs="?", default=None, help="Skill identifier (e.g., reach, grasp)"
-    )
-    skill_check_parser.add_argument(
-        "--all",
-        action="store_true",
-        help="Check all discovered skill manifests against the current body",
-    )
-    skill_check_parser.add_argument("--json", action="store_true", help="Output as JSON")
-
-    skill_invoke_parser = skill_subparsers.add_parser(
-        "invoke", aliases=["run"], help="Invoke a built-in robot skill"
-    )
-    skill_invoke_parser.add_argument(
-        "skill_id", help="Skill identifier (e.g., realsense_capture_rgbd)"
-    )
-    skill_invoke_parser.add_argument(
-        "input", nargs="?", default="{}", help="Input data (JSON string)"
-    )
-    skill_invoke_parser.add_argument(
-        "--body", dest="body_id", default=None, help="Body instance ID"
-    )
-    skill_invoke_parser.add_argument(
-        "--output", dest="output_dir", default=None, help="Output directory for artifacts"
-    )
-    skill_invoke_parser.add_argument("--workspace", default=None, help="ROSClaw workspace")
-    skill_invoke_parser.add_argument("--trace-id", default=None, help="Trace ID for the invocation")
-    skill_invoke_parser.add_argument("--json", action="store_true", help="Output as JSON")
+    add_operations(skill_subparsers)
 
     # skill champions subcommand
     skill_champions_parser = skill_subparsers.add_parser(
@@ -7523,13 +7197,7 @@ def _main() -> int:
         elif args.command == "skill":
             if getattr(args, "func", None):
                 return args.func(args)
-            if args.skill_command == "list":
-                return cmd_skill_list(args)
-            elif args.skill_command == "check":
-                return cmd_skill_check(args)
-            elif args.skill_command in ("invoke", "run"):
-                return cmd_skill_invoke(args)
-            elif args.skill_command == "champions":
+            if args.skill_command == "champions":
                 if args.skill_champions_command == "list":
                     return cmd_skill_champions_list(args)
                 else:

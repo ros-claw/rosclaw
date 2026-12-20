@@ -72,12 +72,12 @@ class TestSkillCheck:
 
         from rosclaw.cli import main
 
-        sys.argv = ["rosclaw", "skill", "check", "reach"]
+        sys.argv = ["rosclaw", "skill", "check", "realsense_capture_rgbd"]
         code = main()
 
         captured = capsys.readouterr()
         assert code == 0
-        assert "Checking skill: reach" in captured.out
+        assert "Checking skill: realsense_capture_rgbd" in captured.out
         assert "available" in captured.out.lower()
 
     def test_skill_check_missing_skill(self, tmp_path, monkeypatch, capsys):
@@ -92,7 +92,7 @@ class TestSkillCheck:
         captured = capsys.readouterr()
         assert code == 1
         assert "not found" in captured.out.lower()
-        assert "reach" in captured.out or "grasp" in captured.out or "navigate" in captured.out
+        assert "realsense_capture_rgbd" in captured.out
 
     def test_skill_check_json_output(self, tmp_path, monkeypatch, capsys):
         home = tmp_path / ".rosclaw"
@@ -100,16 +100,16 @@ class TestSkillCheck:
 
         from rosclaw.cli import main
 
-        sys.argv = ["rosclaw", "skill", "check", "grasp", "--json"]
+        sys.argv = ["rosclaw", "skill", "check", "realsense_capture_rgbd", "--json"]
         code = main()
 
         captured = capsys.readouterr()
         out = captured.out
-        payload = out[out.index("{") : out.rindex("}") + 1]
-        data = json.loads(payload)
+        data = json.loads(out)
 
         assert code == 0
-        assert data["skill_id"] == "grasp"
+        assert data["skill_id"] == "realsense_capture_rgbd"
         assert data["found"] is True
-        assert data["status"] == "ok"
-        assert data["skill_type"] == "manipulation"
+        assert data["status"] == "unknown"
+        assert data["skill_type"] == "programmed"
+        assert data["handler_available"] and not data["usable_for_real_execution"]
