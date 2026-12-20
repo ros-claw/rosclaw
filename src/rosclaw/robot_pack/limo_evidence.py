@@ -83,7 +83,16 @@ def stopped(odom: object, *, after: float | None = None) -> bool:
         return (
             0 <= finite(odom.get("linear_speed_mps")) <= 0.03
             and 0 <= finite(odom.get("angular_speed_radps")) <= 0.08
-            and (after is None or valid_ros_observation(odom, after=after))
+            and (
+                after is None
+                or (
+                    valid_ros_observation(odom, after=after)
+                    and after
+                    < finite(odom.get("terminal_ros_time_sec"))
+                    < finite(odom.get("first_stopped_source_time_sec"))
+                    < finite(odom.get("source_time_sec"))
+                )
+            )
         )
     except (TypeError, ValueError):
         return False
@@ -146,6 +155,7 @@ def navigation_error(
         _transform(before["map_to_odom"])
         if type(before["chassis_error_code"]) is not int or before["chassis_error_code"] != 0:
             return "Chassis preflight was not successful"
+        sent = None
         if require_timestamps:
             sent = finite(result["dispatched_ros_time_sec"])
             frames = before["source_observations"]
@@ -154,10 +164,18 @@ def navigation_error(
                 for name, age in (("map_transform", 3), ("odometry", 3), ("scan", 4))
             ):
                 return "Navigation requires valid preflight source times"
-            if not valid_ros_observation(result["final_transform_observation"], after=sent):
-                return "Navigation requires a fresh map transform measured after dispatch"
-        if not stopped(result["stopped_odometry"], after=sent if require_timestamps else None):
-            return "Navigation requires fresh stopped odometry measured after dispatch"
+        odom = result["stopped_odometry"]
+        if not stopped(odom, after=sent):
+            return "Navigation requires fresh stopped odometry measured after goal termination"
+        if sent is not None:
+            transform = result["final_transform_observation"]
+            if (
+                not valid_ros_observation(transform, after=sent)
+                or transform["source_time_sec"] < odom["source_time_sec"]
+                or transform["checked_time_sec"] < odom["checked_time_sec"]
+                or transform["checked_time_sec"] - odom["source_time_sec"] > 3.0
+            ):
+                return "Navigation requires a fresh map transform at or after stopped odometry"
 
         initial = before["initial_goal_error"]
         distance, angle = _delta(start, goal)

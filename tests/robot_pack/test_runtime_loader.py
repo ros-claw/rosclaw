@@ -573,6 +573,8 @@ def _limo_stop_evidence() -> dict[str, Any]:
         "ros_goal_cancel_confirmed": True,
         "stopped_odometry": {
             "clock_domain": "ros",
+            "terminal_ros_time_sec": 11.8,
+            "first_stopped_source_time_sec": 11.9,
             "source_time_sec": 12.0,
             "checked_time_sec": 12.1,
             "age_sec": 0.1,
@@ -673,7 +675,24 @@ def test_limo_worker_failure_preserves_exact_goal_and_stop_evidence(tmp_path) ->
 
 @pytest.mark.parametrize(
     "change",
-    [{}, {"stopped_odometry": None}, {"ros_goal_terminal_state": 2.0}, {"ros_goal_id": "   "}],
+    [
+        {},
+        {"stopped_odometry": None},
+        {"ros_goal_terminal_state": 2.0},
+        {"ros_goal_id": "   "},
+        {
+            "stopped_odometry": {
+                **_limo_stop_evidence()["stopped_odometry"],
+                "terminal_ros_time_sec": 12.1,
+            }
+        },
+        {
+            "stopped_odometry": {
+                **_limo_stop_evidence()["stopped_odometry"],
+                "first_stopped_source_time_sec": 12.0,
+            }
+        },
+    ],
 )
 def test_active_cancel_targets_owned_worker_and_waits_for_evidence(tmp_path, change) -> None:
     instance, source = _limo_instance(tmp_path)
@@ -1107,6 +1126,40 @@ def test_limo_navigation_executor_returns_task_verified_receipt(tmp_path) -> Non
         ("motion_evidence.physical_motion_independently_observed", True),
         ("stop_evidence", _limo_stop_evidence()),
         ("stopped_odometry.linear_speed_mps", False),
+        ("stopped_odometry.terminal_ros_time_sec", 10.5),
+        ("stopped_odometry.terminal_ros_time_sec", True),
+        ("stopped_odometry.terminal_ros_time_sec", None),
+        ("stopped_odometry.first_stopped_source_time_sec", 11.7),
+        ("stopped_odometry.first_stopped_source_time_sec", 12.0),
+        ("stopped_odometry.first_stopped_source_time_sec", True),
+        ("stopped_odometry.first_stopped_source_time_sec", None),
+        (
+            "final_transform_observation",
+            {
+                "clock_domain": "ros",
+                "source_time_sec": 11.2,
+                "checked_time_sec": 12.1,
+                "age_sec": 0.9,
+            },
+        ),
+        (
+            "final_transform_observation",
+            {
+                "clock_domain": "ros",
+                "source_time_sec": 11.99,
+                "checked_time_sec": 12.1,
+                "age_sec": 0.11,
+            },
+        ),
+        (
+            "final_transform_observation",
+            {
+                "clock_domain": "ros",
+                "source_time_sec": 12.0,
+                "checked_time_sec": 12.0,
+                "age_sec": 0.0,
+            },
+        ),
     ],
 )
 def test_limo_cannot_verify_contradictory_goal_evidence(tmp_path, path, value):
@@ -1199,6 +1252,8 @@ def test_candidate_navigation_verification_requires_fresh_pose_and_odometry(
     assert result.dispatch_result["accepted"] is True
     if fresh:
         assert result.observations[0]["final_transform_observation"] == pose
+        assert result.observations[0]["dispatched_ros_time_sec"] == 11.0
+        assert result.verification_result["physical_stop_observed"] is False
     else:
         assert "fresh map transform" in result.errors[0]["message"]
 

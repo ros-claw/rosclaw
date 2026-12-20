@@ -1558,6 +1558,7 @@ class LimoNavigationExecutor(_LimoFixedWorkerExecutor):
             observations=[
                 {
                     "kind": observation_kind,
+                    "dispatched_ros_time_sec": result.get("dispatched_ros_time_sec"),
                     "target_pose": action.arguments["target_pose"],
                     "observed_final_pose": result["observed_final_pose"],
                     "preflight": result["preflight"],
@@ -1571,17 +1572,18 @@ class LimoNavigationExecutor(_LimoFixedWorkerExecutor):
             verification_result={
                 "success": True,
                 "predicate": (
-                    "move_base SUCCEEDED, final pose reached tolerance, odometry movement was "
-                    "observed, and the base stopped"
+                    "move_base SUCCEEDED, final pose reached tolerance, and odometry "
+                    "reported movement followed by a stop"
                     if movement_expected
                     else "goal was already inside active tolerance, move_base SUCCEEDED without "
-                    "required motion, and the base remained stopped"
+                    "required motion, and odometry reported a stop"
                 ),
                 "position_error_m": result["position_error_m"],
                 "yaw_error_rad": result["yaw_error_rad"],
                 "movement_expected": movement_expected,
                 "motion_observed": motion_observed,
                 "physical_motion_independently_observed": False,
+                "physical_stop_observed": False,
                 "odom_translation_m": motion["odom_translation_m"],
                 "odom_rotation_rad": motion["odom_rotation_rad"],
             },
@@ -1614,6 +1616,8 @@ class LimoNavigationExecutor(_LimoFixedWorkerExecutor):
         motion = {**motion, "physical_motion_independently_observed": False}
         observation = {
             "kind": "navigation_verification_failed",
+            "dispatched_ros_time_sec": result.get("dispatched_ros_time_sec"),
+            "final_transform_observation": result.get("final_transform_observation"),
             "target_pose": action.arguments["target_pose"],
             "observed_final_pose": result.get("observed_final_pose"),
             "preflight": result.get("preflight"),
@@ -1658,6 +1662,7 @@ class LimoNavigationExecutor(_LimoFixedWorkerExecutor):
                 "movement_expected": motion.get("movement_expected"),
                 "motion_observed": motion.get("motion_observed"),
                 "physical_motion_independently_observed": False,
+                "physical_stop_observed": False,
                 "odom_translation_m": motion.get("odom_translation_m"),
                 "odom_rotation_rad": motion.get("odom_rotation_rad"),
             },
