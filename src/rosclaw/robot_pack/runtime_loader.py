@@ -54,6 +54,7 @@ from rosclaw.robot_pack.schema import RobotPackManifest
 from rosclaw.robot_pack.store import RobotPackStore
 from rosclaw.robot_pack.verifier import verify_robot_pack
 from rosclaw.utils.files import open_directory
+from rosclaw.utils.local_schema import input_validator
 from rosclaw.utils.yaml import load_unique_yaml
 
 
@@ -61,12 +62,12 @@ class RobotPackRuntimeError(RuntimeError):
     """Raised when daemon startup encounters a configured but unsafe Pack."""
 
 
-_DAEMON_EXECUTOR_CONTRACTS: dict[str, tuple[str, frozenset[str]]] = {
-    "camera.capture_rgbd": ("read_only", frozenset({"REAL"})),
-    "limo.navigate_to_pose": ("actuation", frozenset({"SHADOW", "REAL"})),
-    "limo.play_tone": ("actuation", frozenset({"SHADOW", "REAL"})),
-    "limo.speak_text": ("actuation", frozenset({"SHADOW", "REAL"})),
-    "limo.set_initial_pose": ("actuation", frozenset({"SHADOW", "REAL"})),
+_DAEMON_EXECUTOR_CONTRACTS: dict[str, tuple[str, frozenset[str], str]] = {
+    "camera.capture_rgbd": ("read_only", frozenset({"REAL"}), "PHYSICALLY_OBSERVED"),
+    "limo.navigate_to_pose": ("actuation", frozenset({"SHADOW", "REAL"}), "TASK_VERIFIED"),
+    "limo.play_tone": ("actuation", frozenset({"SHADOW", "REAL"}), "TASK_VERIFIED"),
+    "limo.speak_text": ("actuation", frozenset({"SHADOW", "REAL"}), "TASK_VERIFIED"),
+    "limo.set_initial_pose": ("actuation", frozenset({"SHADOW", "REAL"}), "TASK_VERIFIED"),
 }
 
 
@@ -91,7 +92,9 @@ def validate_daemon_loader_contract(
         if expected is None:
             errors.append(f"no daemon executor is implemented for {capability.id}")
             continue
-        expected_safety_class, required_modes = expected
+        expected_safety_class, required_modes, evidence = expected
+        if capability.required_evidence != evidence:
+            errors.append(f"{capability.id} requires required_evidence {evidence}")
         if capability.safety_class != expected_safety_class:
             errors.append(
                 f"{capability.id} requires safety_class {expected_safety_class}, "
@@ -2553,16 +2556,25 @@ def _load_capability_descriptors(
             raw = (root / component.path).read_bytes()
             if f"sha256:{hashlib.sha256(raw).hexdigest()}" != component.digest:
                 raise ValueError("descriptor digest mismatch")
-            descriptor = load_unique_yaml(raw)
+            descriptor = load_unique_yaml(raw, plain=True)
             if (
                 not isinstance(descriptor, dict)
                 or descriptor.get("schema_version") != "rosclaw.capability.v1"
                 or descriptor.get("id") != capability.id
                 or not isinstance(descriptor.get("input"), dict)
+                or not isinstance(descriptor.get("evidence"), dict)
+                or descriptor["evidence"].get("minimum") != capability.required_evidence
             ):
                 raise ValueError("invalid capability input contract")
-            json.dumps(descriptor["input"], allow_nan=False)
-        except (OSError, ValueError, yaml.YAMLError) as exc:
+            input_validator(descriptor["input"])
+        except (
+            OSError,
+            TypeError,
+            ValueError,
+            RecursionError,
+            ArithmeticError,
+            yaml.YAMLError,
+        ) as exc:
             raise RobotPackRuntimeError(
                 f"Invalid signed descriptor for {capability.id}: {exc}"
             ) from exc

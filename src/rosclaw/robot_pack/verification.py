@@ -309,9 +309,14 @@ def _contract_checks(
         )
     )
     try:
-        from rosclaw.robot_pack.runtime_loader import validate_daemon_loader_contract
+        from rosclaw.robot_pack.runtime_loader import (
+            _load_capability_descriptors,
+            validate_daemon_loader_contract,
+        )
 
         loader_available, loader_errors = validate_daemon_loader_contract(manifest)
+        if loader_available and integrity_ok:
+            _load_capability_descriptors(manifest, Path(record.path))
     except Exception as exc:
         loader_available = False
         loader_errors = (str(exc),)

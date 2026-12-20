@@ -232,7 +232,12 @@ async def test_harness_checks_daemon_pack_before_operator_interaction(
 ):
     from unittest.mock import Mock
 
-    descriptor = {"supported_modes": [mode], "registered_modes": []}
+    descriptor = {
+        "supported_modes": [mode],
+        "registered_modes": [],
+        "input_schema": {"type": "object", "additionalProperties": False},
+        "required_evidence": "TASK_VERIFIED",
+    }
     if mode == "SHADOW":
         descriptor["unavailable_modes"] = {
             "REAL": {"code": "LIMO_NAVIGATION_CANCEL_PROTOCOL_REQUIRED", "message": "Not qualified"}
@@ -276,7 +281,31 @@ def pack_client(tmp_path, monkeypatch, _daemon_client):
         "daemon_instance_id": "daemon_lab",
         "body": {"configured": True, "instance_id": "lab", "body_snapshot_hash": "a" * 64},
         "capabilities": {
-            "lab.slide": {"supported_modes": ["SHADOW", "REAL"], "registered_modes": ["SHADOW", "REAL"]}
+            "lab.slide": {
+                "supported_modes": ["SHADOW", "REAL"],
+                "registered_modes": ["SHADOW", "REAL"],
+                "input_schema": {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "properties": {
+                        "target_m": {"type": "number"},
+                        "profile": {
+                            "type": "object",
+                            "additionalProperties": False,
+                            "properties": {"limit": {"type": "number"}},
+                        },
+                        "config": {
+                            "type": "object",
+                            "additionalProperties": False,
+                            "properties": {
+                                "api_token": {"type": "string"},
+                                "goal": {"type": "string"},
+                            },
+                        },
+                    },
+                },
+                "required_evidence": "TASK_VERIFIED",
+            }
         },
     }
     monkeypatch.setattr(
@@ -399,4 +428,57 @@ async def test_snapshot_binding_rejects_private_or_unrenderable_card(
     )
     assert json.loads(raw)["error"]["code"] == "INVALID_PROPOSAL_DISPLAY"
     assert "private-sample" not in raw
+    assert not _daemon_client.created_sessions and _daemon_client.action is None
+
+
+@pytest.mark.parametrize("guarded", [True, False])
+@pytest.mark.parametrize(
+    "options,code",
+    [
+        ({"arguments": {"target_m": True}}, "ROBOT_PACK_ARGUMENTS_INVALID"),
+        ({"arguments": {"target_m": 0.21}}, "ROBOT_PACK_ARGUMENTS_INVALID"),
+        (
+            {"arguments": {"target_m": 0.1, "other": "private-value"}},
+            "ROBOT_PACK_ARGUMENTS_INVALID",
+        ),
+        ({"arguments": {}}, "ROBOT_PACK_ARGUMENTS_INVALID"),
+        ({"required_evidence": "DRIVER_CONFIRMED"}, "ROBOT_PACK_EVIDENCE_MISMATCH"),
+        ({"required_evidence": "TASK_VERIFIED"}, "ROBOT_PACK_EVIDENCE_MISMATCH"),
+    ],
+)
+async def test_pack_schema_blocks_before_session_and_consent(
+    pack_client, _daemon_client, monkeypatch, guarded, options, code
+):
+    def never(*args):
+        pytest.fail("Invalid intent reached human approval")
+
+    monkeypatch.setattr("rosclaw.mcp.tools.InteractionCoordinator", never)
+    descriptor = pack_client["capabilities"]["lab.slide"]
+    descriptor.update(
+        required_evidence="PHYSICALLY_OBSERVED",
+        input_schema={
+            "type": "object",
+            "properties": {"target_m": {"type": "number", "maximum": 0.2}},
+            "required": ["target_m"],
+            "additionalProperties": False,
+        },
+    )
+    args = {
+        "body_id": "lab",
+        "capability_id": "lab.slide",
+        "arguments": {"target_m": 0.1},
+        "required_evidence": "PHYSICALLY_OBSERVED",
+        **options,
+    }
+    if guarded:
+        raw = await request_guarded_action(
+            ctx=None, title="slide", summary="move", physical_effects=["slide"], **args
+        )
+    else:
+        raw = await request_action(**args, wait_timeout_sec=0)
+    error = json.loads(raw)["error"]
+    assert error["code"] == code
+    assert "private-value" not in raw
+    if "EVIDENCE" in code:
+        assert "PHYSICALLY_OBSERVED" in error["message"]
     assert not _daemon_client.created_sessions and _daemon_client.action is None

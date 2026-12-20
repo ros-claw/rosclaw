@@ -610,3 +610,20 @@ def test_read_only_verification_rejects_symlinked_managed_artifact_root(
     check = next(item for item in report.checks if item.id == "read-only.rgbd-artifact-receipt")
     assert check.status == "fail"
     assert "symbolic link" in check.message
+
+
+def test_contract_verification_requires_loadable_action_descriptors(installed_pack, monkeypatch):
+    from rosclaw.robot_pack import runtime_loader
+
+    home, store, _ = installed_pack
+
+    def reject(*args, **kwargs):
+        raise runtime_loader.RobotPackRuntimeError("Invalid input schema")
+
+    monkeypatch.setattr(runtime_loader, "_load_capability_descriptors", reject)
+    report = verify_installed_robot_pack("realsense", home=home)
+    assert not report.passed and report.support_tier == "H0_INDEXED"
+    assert store.list_installed()[0].latest_verification_id is None
+    assert any(
+        c.id == "contract.daemon-loader-contract" and c.status == "fail" for c in report.checks
+    )

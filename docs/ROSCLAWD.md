@@ -142,6 +142,20 @@ The daemon accepts issuance only when all of the following are true:
 - the action is explicitly `REAL`, has an unexpired Deadline and Body Snapshot;
 - the exact Capability has a daemon-side `REAL` executor.
 
+When using a Robot Pack, read the capability's `input_schema` and
+`required_evidence` from `list_body_capabilities`. Use those exact argument
+types and evidence level in SHADOW and REAL. The built-in camera requires
+`PHYSICALLY_OBSERVED`. Limo requires `TASK_VERIFIED`. Both require
+`fail_closed=true`. An integer field such as `volume_percent` accepts `18`
+and rejects `18.0`. Approval never adjusts your request.
+
+The harness checks the signed contract before asking for confirmation.
+rosclawd checks new proposals, permits, submissions and worker dispatch.
+An unsupported schema, an evidence mismatch or an invalid argument blocks
+the action. Retry an uncertain submission with its exact original payload
+and action ID. Changing a numeric type changes the physical intent.
+An existing receipt remains queryable after a Pack change.
+
 The Permit is bound to the target UID, Session, Body, snapshot, Capability,
 action arguments and constraints, operator principal, current daemon trust
 generation, and the earlier of its requested expiry or action Deadline. It is

@@ -1465,6 +1465,7 @@ class DaemonControlPlane:
             )
 
         target_peer = PeerCredentials(pid=0, uid=target_peer_uid, gid=0)
+        action = deepcopy(action)
         current = self._binding_current()
         try:
             session = self.sessions.require_action(action, target_peer)
@@ -1472,19 +1473,36 @@ class DaemonControlPlane:
             self._propagate_expired_session(action.session_id, target_peer, exc)
             raise ControlPlaneError(exc.code, exc.message) from exc
 
-        now = utc_now()
-        deadline = action.deadline_at
-        if deadline is None or now >= deadline:
-            raise ControlPlaneError(
-                "ACTION_DEADLINE_EXPIRED",
-                "Action deadline expired before operator permit issuance",
-            )
-        expires_at = min(now + timedelta(seconds=permit_ttl), deadline)
-        if authorization_expires_at is not None:
-            if now >= authorization_expires_at:
-                raise ControlPlaneError("PROPOSAL_EXPIRED", "Operator proposal has expired")
-            expires_at = min(expires_at, authorization_expires_at)
+        # Keep supervision errors ahead of capability diagnostics, without
+        # holding the scheduler lock while validating the Pack or intent.
+        contract_error: ControlPlaneError | None = None
+        try:
+            self._check_pack_action(action, issuance_binding=current)
+        except ControlPlaneError as exc:
+            contract_error = exc
+        try:
+            intent_hash = action_intent_hash(action)
+        except (ValueError, TypeError, RecursionError) as exc:
+            raise ControlPlaneError("INVALID_ACTION", "Cannot bind physical intent") from exc
         with self._lock:
+            # Slow contract checks and lock contention must not extend approval.
+            # A read-only expiry check leaves lost-session handling to the watchdog.
+            if session.state is not SessionState.ACTIVE:
+                raise ControlPlaneError("SESSION_NOT_ACTIVE", "Agent Session is not active")
+            if time.monotonic() >= session.expires_monotonic:
+                raise ControlPlaneError("SESSION_EXPIRED", "Agent Session heartbeat expired")
+            now = utc_now()
+            deadline = action.deadline_at
+            if deadline is None or now >= deadline:
+                raise ControlPlaneError(
+                    "ACTION_DEADLINE_EXPIRED",
+                    "Action deadline expired before operator permit issuance",
+                )
+            expires_at = min(now + timedelta(seconds=permit_ttl), deadline)
+            if authorization_expires_at is not None:
+                if now >= authorization_expires_at:
+                    raise ControlPlaneError("PROPOSAL_EXPIRED", "Operator proposal has expired")
+                expires_at = min(expires_at, authorization_expires_at)
             if self._supervision_state is not SupervisionState.ARMED:
                 raise ControlPlaneError(
                     "RUNTIME_DISARMED",
@@ -1505,7 +1523,8 @@ class DaemonControlPlane:
                     "EMERGENCY_STOP_LATCHED",
                     "Restart rosclawd and complete preflight before permit issuance",
                 )
-            self._check_pack_action(action, issuance_binding=current)
+            if contract_error is not None:
+                raise contract_error
             issued_at = _iso(now)
             permit = ExecutionPermit(
                 permit_id=f"permit_{uuid.uuid4().hex}",
@@ -1514,7 +1533,7 @@ class DaemonControlPlane:
                 body_id=action.body_id,
                 body_snapshot_hash=action.body_snapshot_hash,
                 capabilities=(action.capability_id,),
-                action_intent_hash=action_intent_hash(action),
+                action_intent_hash=intent_hash,
                 expires_at=expires_at,
                 max_uses=1,
                 session_id=action.session_id,
@@ -1798,12 +1817,20 @@ class DaemonControlPlane:
             intent_hash = action_intent_hash(action)
         except (ValueError, TypeError, RecursionError) as exc:
             raise ControlPlaneError("INVALID_ACTION", "Cannot bind physical intent") from exc
+        pack = getattr(self.runtime, "robot_pack_status", None)
+        blocker = (
+            pack_action_blocker(action, pack, self.runtime.robot_pack_capabilities)
+            if pack
+            else None
+        )
         try:
             try:
                 self.sessions.require_action(action, peer)
             except SessionError as exc:
                 if exc.code != "SESSION_NOT_FOUND":
                     raise
+                if blocker:
+                    raise ControlPlaneError(*blocker) from exc
                 self.sessions.adopt_action(action, peer)
             self.sessions.require_action(action, peer)
         except SessionError as exc:
@@ -1817,7 +1844,10 @@ class DaemonControlPlane:
             )
             if existing is not None:
                 self._require_job_owner(existing, peer)
-                if existing.action.to_dict() != action.to_dict():
+                if (
+                    existing.intent_hash != intent_hash
+                    or existing.action.to_dict() != action.to_dict()
+                ):
                     raise ControlPlaneError(
                         "ACTION_ID_CONFLICT",
                         (
@@ -1826,6 +1856,8 @@ class DaemonControlPlane:
                         ),
                     )
                 return existing.to_dict(admission_id=admission_id)
+            if blocker:
+                raise ControlPlaneError(*blocker)
             if self.runtime.action_gateway.has_receipt(action.action_id):
                 raise ControlPlaneError(
                     "ACTION_ID_CONFLICT", "Gateway already has an unrelated result for this ID."
@@ -2530,19 +2562,20 @@ class DaemonControlPlane:
 
     def _admit_executor_dispatch(self, job: _ActionJob) -> tuple[ActionState, str, str] | None:
         current = self._binding_current()
+        pack = getattr(self.runtime, "robot_pack_status", None)
+        blocker = (
+            pack_action_blocker(job.action, pack, self.runtime.robot_pack_capabilities)
+            if pack
+            else None
+        )
         with self._lock:
             rejection = self._dispatch_blocker_locked(job)
             if rejection is not None:
                 return rejection
             if not current:
                 return (ActionState.BLOCKED, *_BINDING_CHANGED)
-            pack = getattr(self.runtime, "robot_pack_status", None)
-            if pack:
-                blocker = pack_action_blocker(
-                    job.action, pack, self.runtime.robot_pack_capabilities
-                )
-                if blocker:
-                    return (ActionState.BLOCKED, *blocker)
+            if blocker:
+                return (ActionState.BLOCKED, *blocker)
             job.executor_dispatch_started = True
             return None
 

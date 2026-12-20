@@ -770,7 +770,15 @@ def test_owned_proposal_checks_pack_before_creating_session_and_preserves_replay
             with pytest.raises(DaemonRequestError) as absent:
                 client.get_session(action.session_id)
             assert absent.value.code == "SESSION_NOT_FOUND"
-            runtime.robot_pack_capabilities[action.capability_id] = {"supported_modes": ["REAL"]}
+            runtime.robot_pack_capabilities[action.capability_id] = {
+                "supported_modes": ["REAL"],
+                "input_schema": {
+                    "type": "object",
+                    "properties": {"finger": {"type": "string"}, "delta_raw": {"type": "integer"}},
+                    "additionalProperties": False,
+                },
+                "required_evidence": "DRIVER_CONFIRMED",
+            }
             with pytest.raises(DaemonRequestError) as missing:
                 create("missing-executor")
             assert missing.value.code == "REAL_EXECUTOR_UNAVAILABLE"
@@ -863,3 +871,79 @@ def test_proposal_is_invisible_until_both_writes_commit(tmp_path, monkeypatch, f
                     assert not repeated["session_created_by_request"]
         finally:
             service.close()
+
+
+@pytest.mark.parametrize("via", ["proposal", "request", "shadow"])
+@pytest.mark.parametrize(
+    "invalid,reason",
+    [
+        ("high", "ROBOT_PACK_ARGUMENTS_INVALID"),
+        ("wrong_type", "ROBOT_PACK_ARGUMENTS_INVALID"),
+        ("hidden", "ROBOT_PACK_ARGUMENTS_INVALID"),
+        ("insufficient", "ROBOT_PACK_EVIDENCE_MISMATCH"),
+        ("too_strong", "ROBOT_PACK_EVIDENCE_MISMATCH"),
+        ("degrade", "ROBOT_PACK_EVIDENCE_MISMATCH"),
+        ("absent", "ROBOT_PACK_CONTRACT_INVALID"),
+    ],
+)
+def test_signed_pack_admission_rejects_before_session_and_queue(tmp_path, via, invalid, reason):
+    runtime = _runtime()
+    action = _action("invalid-args")
+    if via == "shadow":
+        action.execution_mode = ExecutionMode.SHADOW
+    runtime.robot_pack_status = {
+        "instance_id": action.body_id,
+        "body_snapshot_hash": action.body_snapshot_hash,
+    }
+    contract = {
+        "supported_modes": ["REAL", "SHADOW"],
+        "required_evidence": "DRIVER_CONFIRMED",
+        "input_schema": {
+            "type": "object",
+            "additionalProperties": False,
+            "properties": {
+                "finger": {"const": "index"},
+                "delta_raw": {"type": "integer", "maximum": 20},
+            },
+            "required": ["finger", "delta_raw"],
+        },
+    }
+    runtime.robot_pack_capabilities = {action.capability_id: contract}
+    runtime.action_gateway.register_executor(action.capability_id, action.execution_mode, _executor)
+    if invalid == "high":
+        action.arguments["delta_raw"] = 21
+    if invalid == "wrong_type":
+        action.arguments["delta_raw"] = 20.0
+    if invalid == "hidden":
+        action.arguments["unexpected"] = "private-value"
+    if invalid == "insufficient":
+        action.verification_policy.required_evidence = EvidenceLevel.REQUESTED
+    if invalid == "too_strong":
+        action.verification_policy.required_evidence = EvidenceLevel.TASK_VERIFIED
+    if invalid == "degrade":
+        action.verification_policy.fail_closed = False
+    if invalid == "absent":
+        del contract["input_schema"]
+
+    with DaemonLedger(tmp_path / "ledger", key_path=tmp_path / "key") as ledger:
+        service = DaemonControlPlane(runtime=runtime, ledger=ledger)
+        daemon = RosclawDaemon(service=service, socket_path=tmp_path / "run/d.sock")
+        daemon.start()
+        try:
+            client = DaemonClient(socket_path=daemon.socket_path)
+            with pytest.raises(DaemonRequestError) as rejected:
+                if via == "proposal":
+                    client.create_operator_proposal(
+                        action, display={"title": "Fixture"}, session_creation_id="t"
+                    )
+                else:
+                    client.request_action(action)
+            assert rejected.value.code == reason
+            assert "private-value" not in rejected.value.message
+            assert not service.operator_proposals.all()
+            with pytest.raises(DaemonRequestError) as absent:
+                client.get_session(action.session_id)
+            assert absent.value.code == "SESSION_NOT_FOUND"
+            assert not ledger.events(entity_kind="ACTION", entity_id=action.action_id)
+        finally:
+            daemon.stop()

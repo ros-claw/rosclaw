@@ -247,13 +247,15 @@ class VerificationPolicy:
 
     @classmethod
     def from_dict(cls, value: dict[str, Any] | None) -> VerificationPolicy:
+        if value is not None and not isinstance(value, dict):
+            raise TypeError("Verification policy must be an object")
         data = value or {}
         return cls(
             required_evidence=EvidenceLevel(
                 str(data.get("required_evidence", EvidenceLevel.TASK_VERIFIED.value)).upper()
             ),
-            timeout_sec=float(data.get("timeout_sec", 30.0)),
-            fail_closed=bool(data.get("fail_closed", True)),
+            timeout_sec=data.get("timeout_sec", 30.0),
+            fail_closed=data.get("fail_closed", True),
         )
 
 
@@ -384,7 +386,7 @@ class ActionEnvelope:
             body_id=str(value.get("body_id", "")),
             body_snapshot_hash=str(value.get("body_snapshot_hash", "")),
             capability_id=str(value.get("capability_id", "")),
-            arguments=dict(value.get("arguments", {})),
+            arguments=deepcopy(value.get("arguments", {})),
             execution_mode=ExecutionMode(str(value.get("execution_mode", "")).upper()),
             authorization=AuthorizationContext.from_dict(value.get("authorization")),
             risk_class=str(value.get("risk_class", "medium")),
@@ -678,12 +680,51 @@ def pack_action_blocker(
         return "ROBOT_PACK_BODY_SNAPSHOT_MISMATCH", "Action Body snapshot is stale"
     descriptor = capabilities.get(action.capability_id, {})
     mode = action.execution_mode.value
-    reason = descriptor.get("unavailable_modes", {}).get(mode)
-    if reason:
+    invalid = ("ROBOT_PACK_CONTRACT_INVALID", "Pack has no usable local capability contract")
+    if not isinstance(descriptor, dict):
+        return invalid
+    exclusions = descriptor.get("unavailable_modes", {})
+    if not isinstance(exclusions, dict):
+        return invalid
+    reason = exclusions.get(mode)
+    if reason is not None:
+        if not isinstance(reason, dict) or not all(
+            isinstance(reason.get(k), str) and reason[k] for k in ("code", "message")
+        ):
+            return invalid
         return reason["code"], reason["message"]
-    if mode not in descriptor.get("supported_modes", ()):
+    modes = descriptor.get("supported_modes", [])
+    if not isinstance(modes, list) or mode not in modes:
         return "ROBOT_PACK_CAPABILITY_MISMATCH", "Pack does not support this capability and mode"
-    return None
+
+    from rosclaw.utils.local_schema import input_validator, valid_arguments
+
+    try:
+        value = descriptor.get("required_evidence")
+        if not isinstance(value, str):
+            return invalid
+        level = EvidenceLevel(value)
+        validator = input_validator(descriptor.get("input_schema"))
+    except (TypeError, ValueError, RecursionError, ArithmeticError):
+        return invalid
+    if level is EvidenceLevel.SYNTHETIC:
+        return invalid
+    policy = action.verification_policy
+    if not policy.fail_closed or policy.required_evidence is not level:
+        return (
+            "ROBOT_PACK_EVIDENCE_MISMATCH",
+            f"This executor requires required_evidence={level.value} and fail_closed=true. "
+            "Check list_body_capabilities before proposing the action.",
+        )
+    try:
+        if valid_arguments(validator, action.arguments):
+            return None
+    except (TypeError, ValueError, RecursionError, ArithmeticError):
+        pass
+    return (
+        "ROBOT_PACK_ARGUMENTS_INVALID",
+        "Arguments do not match the signed capability input_schema. Check list_body_capabilities.",
+    )
 
 
 def action_intent_hash(action: ActionEnvelope) -> str:

@@ -215,10 +215,107 @@ def test_older_snapshot_does_not_reach_pack_executor(daemon, mode):
             permit(service, peer, stale)
         assert error.value.code == "ROBOT_PACK_BODY_SNAPSHOT_MISMATCH"
     else:
-        service.request_action(stale, peer)
-        result = terminal(service, peer, stale)
-        assert result["final_state"] == "BLOCKED"
-        assert result["error_code"] == "ROBOT_PACK_BODY_SNAPSHOT_MISMATCH"
-        assert result["receipt"]["dispatch_result"] == {}
-        assert result["receipt"]["verification_result"]["executor_dispatch_started"] is False
+        with pytest.raises(ControlPlaneError) as error:
+            service.request_action(stale, peer)
+        assert error.value.code == "ROBOT_PACK_BODY_SNAPSHOT_MISMATCH"
+        assert stale.action_id not in service._jobs
+        assert service.get_runtime_status(peer)["hardware_actions_executed"] == 0
     assert not dispatched
+
+
+@pytest.mark.parametrize("mode", [ExecutionMode.SHADOW, ExecutionMode.REAL])
+def test_signed_pack_schema_rechecked_at_dispatch_and_replay_is_read_only(
+    daemon, mode, monkeypatch
+):
+    service, peer, action, _, dispatched = daemon
+    action = (
+        permit(service, peer, action)
+        if mode == ExecutionMode.REAL
+        else replace(action, execution_mode=mode)
+    )
+    admit = service._admit_executor_dispatch
+
+    def change_at_dispatch(job):
+        caps = service.runtime.robot_pack_capabilities
+        caps[action.capability_id]["input_schema"]["properties"]["volume_percent"]["maximum"] = 10
+        return admit(job)
+
+    monkeypatch.setattr(service, "_admit_executor_dispatch", change_at_dispatch)
+    service.request_action(action, peer)
+    status = terminal(service, peer, action)
+    assert not dispatched
+    assert (
+        status["final_state"] == "BLOCKED"
+        and status["error_code"] == "ROBOT_PACK_ARGUMENTS_INVALID"
+    )
+    assert status["receipt"]["dispatch_result"] == {}
+    assert status["receipt"]["verification_result"]["executor_dispatch_started"] is False
+    assert service.request_action(action, peer)["receipt"] == status["receipt"]
+    assert not dispatched
+
+
+def test_permit_contract_check_does_not_suspend_scheduler(daemon, monkeypatch):
+    import rosclaw.daemon.service as module
+
+    service, peer, action, _, _ = daemon
+    original = module.pack_action_blocker
+
+    def check(*args):
+        assert not service._lock._is_owned()
+        return original(*args)
+
+    monkeypatch.setattr(module, "pack_action_blocker", check)
+    permit(service, peer, action)
+
+
+@pytest.mark.parametrize("change", ["integer_type", "boolean_type"])
+def test_exact_retry_type_is_part_of_admission_identity(daemon, change):
+    service, peer, action, _, dispatched = daemon
+    original = replace(action, execution_mode=ExecutionMode.SHADOW)
+    service.request_action(original, peer)
+    first = terminal(service, peer, original)
+    assert not dispatched
+    retry = ActionEnvelope.from_dict(original.to_dict())
+    if change == "integer_type":
+        retry.arguments["volume_percent"] = float(original.arguments["volume_percent"])
+    else:
+        retry.arguments["expected_effect"]["playback_required"] = 1
+    with pytest.raises(ControlPlaneError) as conflict:
+        service.request_action(retry, peer)
+    assert conflict.value.code == "ACTION_ID_CONFLICT"
+    assert service.request_action(original, peer)["receipt"] == first["receipt"]
+    assert not dispatched
+
+
+def test_permit_rechecks_deadline_after_waiting_for_scheduler(daemon, monkeypatch):
+    from datetime import timedelta
+
+    import rosclaw.daemon.service as module
+
+    service, peer, action, _, _ = daemon
+    now = module.utc_now
+    deadline = action.deadline_at
+
+    def clock():
+        if service._lock._is_owned():
+            return deadline + timedelta(seconds=1)
+        return now()
+
+    monkeypatch.setattr(module, "utc_now", clock)
+    with pytest.raises(ControlPlaneError) as error:
+        permit(service, peer, action)
+    assert error.value.code == "ACTION_DEADLINE_EXPIRED"
+
+
+def test_session_closed_during_contract_validation_never_earns_a_permit(daemon, monkeypatch):
+    service, peer, action, _, _ = daemon
+    check = service._check_pack_action
+
+    def close(*args, **kwargs):
+        check(*args, **kwargs)
+        service.close_session(action.session_id, peer)
+
+    monkeypatch.setattr(service, "_check_pack_action", close)
+    with pytest.raises(ControlPlaneError) as error:
+        permit(service, peer, action)
+    assert error.value.code == "SESSION_NOT_ACTIVE"
