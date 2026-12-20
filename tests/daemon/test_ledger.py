@@ -238,3 +238,75 @@ def test_anchor_write_failure_does_not_commit_an_unwitnessed_event(
     assert event_count == 1
     with DaemonLedger(database, key_path=key) as reopened:
         assert reopened.status()["event_count"] == 1
+
+
+def test_only_one_writable_ledger_and_read_only_exports_remain_available(tmp_path: Path) -> None:
+    path = tmp_path / "ledger"
+    with DaemonLedger(path) as writer:
+        status = writer.status()
+        with DaemonLedger(path, read_only=True) as snapshot:
+            assert snapshot.status()["head_mac"] == status["head_mac"]
+        with pytest.raises(LedgerError, match="LEDGER_ALREADY_OWNED"), DaemonLedger(path):
+            pytest.fail("opened a second writable ledger")
+        assert writer.status() == status
+    with DaemonLedger(path) as successor:
+        assert successor.status() == status
+
+
+def test_failed_ledger_open_does_not_hold_writer_lock(tmp_path: Path, monkeypatch) -> None:
+    path = tmp_path / "ledger"
+    original = DaemonLedger._open_database
+
+    def refuse(self):
+        raise OSError("cannot open")
+
+    monkeypatch.setattr(DaemonLedger, "_open_database", refuse)
+    with pytest.raises(OSError, match="cannot open"):
+        DaemonLedger(path)
+    monkeypatch.setattr(DaemonLedger, "_open_database", original)
+    with DaemonLedger(path) as successor:
+        assert successor.status()["event_count"] == 1
+
+
+def test_ledger_refuses_alternate_hard_link_for_an_existing_writer(tmp_path: Path) -> None:
+    path = tmp_path / "ledger"
+    alternate = tmp_path / "other"
+    with DaemonLedger(path) as writer:
+        before = writer.status()
+        alternate.hardlink_to(path)
+        with (
+            pytest.raises(LedgerError, match="link"),
+            DaemonLedger(alternate, key_path=writer.key_path),
+        ):
+            pytest.fail("opened a second writable ledger through a hard link")
+        alternate.unlink()
+        assert writer.status() == before
+
+
+@pytest.mark.parametrize("artifact", ["ledger.key", "ledger.anchor", "ledger.writer"])
+def test_ledger_does_not_follow_links_for_private_artifacts(tmp_path, artifact):
+    path = tmp_path / "ledger"
+    with DaemonLedger(path):
+        pass
+    target = tmp_path / artifact
+    prior = target.read_bytes() if target.exists() else b""
+    target.unlink(missing_ok=True)
+    source = tmp_path / "elsewhere"
+    source.write_bytes(prior)
+    source.chmod(0o600)
+    target.symlink_to(source)
+    with pytest.raises(LedgerError), DaemonLedger(path):
+        pytest.fail("opened through a link")
+    assert source.read_bytes() == prior
+
+
+def test_ledger_connection_cannot_be_reused_in_a_fork(tmp_path, monkeypatch):
+    import os
+
+    with DaemonLedger(tmp_path / "ledger") as ledger:
+        parent = os.getpid()
+        with monkeypatch.context() as other_process:
+            other_process.setattr(os, "getpid", lambda: parent + 1)
+            with pytest.raises(LedgerError, match="process"):
+                ledger.append("X", entity_kind="AUDIT", entity_id="Y", payload={})
+        assert ledger.status()["event_count"] == 1

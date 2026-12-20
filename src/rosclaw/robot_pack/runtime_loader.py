@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import contextlib
+import errno
 import hashlib
+import ipaddress
 import json
 import math
 import os
@@ -20,6 +22,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, cast
+from urllib.parse import urlsplit
 
 import yaml
 
@@ -2184,6 +2187,52 @@ class LimoSpeechShadowExecutor(_LimoFixedWorkerShadowExecutor):
 _LIMO_SCAN_PACK_DIGEST = "sha256:a33ea6258d68762110e0c145dbacd023dc311be0083419fdefd362ec332dc77b"
 
 
+def _claim_device(
+    instance: RobotInstanceConfig, claims: contextlib.ExitStack
+) -> Callable[[], None]:
+    """Exclude other local control daemons before driver registration or goal recovery."""
+    device = instance.device
+    keys = [f"serial:{device.type}:{device.serial}"]
+    endpoint = urlsplit(device.stable_uri)
+    if endpoint.scheme == "ros1":
+        # Limo workers use global move_base topics. The display path and
+        # instance id do not partition a ROS master.
+        host = (endpoint.hostname or "").rstrip(".")
+        if not host:
+            raise RobotPackRuntimeError("Invalid bound ROS endpoint")
+        try:
+            ip = ipaddress.ip_address(host)
+        except ValueError:
+            host = host.encode("idna").decode().lower()
+        else:
+            if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped:
+                ip = ip.ipv4_mapped
+            host = "localhost" if ip.is_loopback else ip.compressed
+        keys.append(f"ros1:{host}:{endpoint.port or 11311}")
+    handles = []
+    owner_pid = os.getpid()
+    for key in keys:
+        name = hashlib.sha256(key.encode()).hexdigest()
+        # Linux abstract names span UIDs, homes and private tmp dirs
+        # within the same network namespace. Never listen or read.
+        handle = claims.enter_context(socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM))
+        try:
+            handle.bind(b"\x00rosclaw.device." + name.encode())
+        except OSError as exc:
+            if exc.errno == errno.EADDRINUSE:
+                raise RobotPackRuntimeError(
+                    "DEVICE_ALREADY_OWNED: another process holds this device or ROS master"
+                ) from exc
+            raise RobotPackRuntimeError("Cannot claim exclusive device ownership") from exc
+        handles.append(handle)
+
+    def check_ownership() -> None:
+        if os.getpid() != owner_pid or any(sock.fileno() < 0 for sock in handles):
+            raise RobotPackRuntimeError("Lost Robot Pack device ownership")
+
+    return check_ownership
+
+
 def load_daemon_robot_pack(
     runtime: Any,
     *,
@@ -2193,7 +2242,23 @@ def load_daemon_robot_pack(
 ) -> dict[str, Any] | None:
     """Load exactly one configured Pack instance into a daemon Runtime."""
 
+    if hasattr(runtime, "check_robot_pack_ownership"):
+        raise RobotPackRuntimeError("Runtime already bound to a Pack. Start a fresh runtime.")
     resolved_home = resolve_home(str(home) if home is not None else None)
+    with contextlib.ExitStack() as claims:
+        result = _register_pack(runtime, resolved_home, robot_id, observe_only, claims)
+        if result is not None and not observe_only:
+            runtime.resources.enter_context(claims.pop_all())
+        return result
+
+
+def _register_pack(
+    runtime: Any,
+    resolved_home: Path,
+    robot_id: str,
+    observe_only: str | None,
+    claims: contextlib.ExitStack,
+) -> dict[str, Any] | None:
     instances_root = resolved_home / "robots" / "instances"
     config_path = instances_root / f"{robot_id}.yaml"
     if instances_root.is_symlink() or config_path.is_symlink():
@@ -2244,6 +2309,10 @@ def load_daemon_robot_pack(
     loader_contract_ok, loader_contract_errors = validate_daemon_loader_contract(manifest)
     if not loader_contract_ok:
         raise RobotPackRuntimeError("; ".join(loader_contract_errors))
+    check_ownership = None if observe_only else _claim_device(instance, claims)
+    # Keep even a partially populated gateway tied to this claim. A failed
+    # registration closes the handles and prevents later supervisor reuse.
+    runtime.check_robot_pack_ownership = check_ownership
     capabilities = _load_capability_descriptors(manifest, Path(record.path))
     preflight = {}
     if any(capability.preflight_verification for capability in manifest.capabilities):
@@ -2416,6 +2485,8 @@ def load_daemon_robot_pack(
         )
 
     def check_binding() -> None:
+        if check_ownership is not None:
+            check_ownership()
         # No device calls, registration, installation or recovery here. Retain
         # the original drivers so cancellation still targets the owned goal.
         store.check_pinned(record)

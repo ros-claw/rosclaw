@@ -207,8 +207,13 @@ class DaemonControlPlane:
         pack = getattr(runtime, "robot_pack_status", None)
         self._check_binding = getattr(runtime, "check_robot_pack_binding", None)
         self.observe_only = pack.get("observe_only") if isinstance(pack, dict) else None
+        self._check_ownership = getattr(runtime, "check_robot_pack_ownership", None)
         if isinstance(pack, dict) and pack.get("loaded") and not callable(self._check_binding):
             raise ValueError("Loaded Robot Pack requires a live binding check")
+        if self._check_ownership is not None:
+            self._check_ownership()
+        elif isinstance(pack, dict) and pack.get("loaded") and not self.observe_only:
+            raise ValueError("Loaded Robot Pack requires device ownership")
         if self.observe_only and ledger is not None:
             raise ValueError("Observation-only runtime cannot own an action ledger")
         self.ledger = ledger
@@ -283,6 +288,8 @@ class DaemonControlPlane:
                 self.runtime.driver_names or self.runtime.action_gateway.registered_executors
             ):
                 raise ValueError("An observer cannot own drivers or executors")
+            if self._check_ownership is not None:
+                self._check_ownership()
             self._gateway_owner = self.runtime.action_gateway.bind_supervisor()
             if self.observe_only:
                 self._started = True
@@ -2497,7 +2504,9 @@ class DaemonControlPlane:
                 return (ActionState.BLOCKED, *_BINDING_CHANGED)
             pack = getattr(self.runtime, "robot_pack_status", None)
             if pack:
-                blocker = pack_action_blocker(job.action, pack, self.runtime.robot_pack_capabilities)
+                blocker = pack_action_blocker(
+                    job.action, pack, self.runtime.robot_pack_capabilities
+                )
                 if blocker:
                     return (ActionState.BLOCKED, *blocker)
             job.executor_dispatch_started = True

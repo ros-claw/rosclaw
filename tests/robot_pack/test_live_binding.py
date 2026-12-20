@@ -6,6 +6,7 @@ import json
 import os
 import threading
 import time
+import uuid
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 
@@ -24,7 +25,9 @@ from tests.robot_pack.test_runtime_loader import _limo_tone_action, _load_signed
 
 @pytest.fixture
 def daemon(tmp_path, monkeypatch):
-    runtime, instance = _load_signed_limo_fixture(tmp_path, "limo")
+    runtime, instance = _load_signed_limo_fixture(
+        tmp_path, "limo", endpoint=uuid.uuid4().hex + ".invalid", serial=uuid.uuid4().hex
+    )
     action = _limo_tone_action(instance)
     peer = PeerCredentials(pid=os.getpid(), uid=os.geteuid(), gid=os.getegid())
     dispatched = []
@@ -191,13 +194,16 @@ def test_binding_check_does_not_hold_the_scheduler_lock(daemon, operation, monke
 
 
 def test_loaded_pack_requires_runtime_checker(tmp_path):
-    runtime, _ = _load_signed_limo_fixture(tmp_path, "limo")
+    runtime, _ = _load_signed_limo_fixture(
+        tmp_path, "limo", endpoint=uuid.uuid4().hex + ".invalid", serial=uuid.uuid4().hex
+    )
     runtime.check_robot_pack_binding = None
     with (
         DaemonLedger(tmp_path / "ledger") as ledger,
         pytest.raises(ValueError, match="binding"),
     ):
         DaemonControlPlane(runtime=runtime, ledger=ledger)
+    runtime.stop()
 
 
 @pytest.mark.parametrize("mode", [ExecutionMode.SHADOW, ExecutionMode.REAL])

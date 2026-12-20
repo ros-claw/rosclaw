@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import fcntl
 import hashlib
 import hmac
 import json
@@ -11,6 +12,7 @@ import sqlite3
 import stat
 import tempfile
 import threading
+from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -71,6 +73,8 @@ class DaemonLedger:
         self._failure: str | None = None
         self._observed_data_version: int | None = None
         self._read_only = read_only
+        self._pid = os.getpid()
+        self._resources = contextlib.ExitStack()
         if read_only:
             for file in (self.path, self.key_path, self.anchor_path):
                 _assert_private_regular_file(file, required=True)
@@ -79,36 +83,42 @@ class DaemonLedger:
         else:
             _prepare_private_parent(self.path.parent)
             _prepare_private_parent(self.key_path.parent)
+        with self._resources as resources:
+            if not read_only:
+                resources.enter_context(_writer_lock(self.path))
+                _assert_private_regular_file(self.key_path, required=False)
+                _assert_private_regular_file(self.path, required=False)
+            self._initialize()
+            self._resources = resources.pop_all()
+
+    def _initialize(self) -> None:
+        read_only = self._read_only
         self._database_existed = self.path.exists()
         self._key = _load_or_create_key(self.key_path, create=not read_only)
         self._key_id = hashlib.sha256(self._key).hexdigest()
         self._connection = self._open_database()
-        try:
-            if read_only:
-                self._connection.execute("BEGIN")
-            else:
-                self._initialize_schema()
-            if self._event_count() == 0:
-                if self._database_existed or self.anchor_path.exists():
-                    raise LedgerIntegrityError(
-                        "daemon ledger rollback detected: an existing ledger is empty"
-                    )
-                self._append_locked(
-                    "LEDGER_CREATED",
-                    entity_kind="LEDGER",
-                    entity_id=LEDGER_SCHEMA_VERSION,
-                    payload={
-                        "schema_version": LEDGER_SCHEMA_VERSION,
-                        "key_id": self._key_id,
-                    },
+        self._resources.callback(self._connection.close)
+        if read_only:
+            self._connection.execute("BEGIN")
+        else:
+            self._initialize_schema()
+        if self._event_count() == 0:
+            if self._database_existed or self.anchor_path.exists():
+                raise LedgerIntegrityError(
+                    "daemon ledger rollback detected: an existing ledger is empty"
                 )
-            self._verify_chain_locked()
-            self._verify_anchor_locked()
-            self._observed_data_version = self._data_version_locked()
-        except Exception:
-            self._connection.close()
-            self._closed = True
-            raise
+            self._append_locked(
+                "LEDGER_CREATED",
+                entity_kind="LEDGER",
+                entity_id=LEDGER_SCHEMA_VERSION,
+                payload={
+                    "schema_version": LEDGER_SCHEMA_VERSION,
+                    "key_id": self._key_id,
+                },
+            )
+        self._verify_chain_locked()
+        self._verify_anchor_locked()
+        self._observed_data_version = self._data_version_locked()
 
     def __enter__(self) -> DaemonLedger:
         return self
@@ -208,7 +218,7 @@ class DaemonLedger:
         with self._lock:
             if self._closed:
                 return
-            self._connection.close()
+            self._resources.close()
             self._closed = True
 
     def _open_database(self) -> sqlite3.Connection:
@@ -405,7 +415,9 @@ class DaemonLedger:
             )
         if head_sequence > anchor_sequence:
             if self._read_only:
-                raise LedgerIntegrityError("read-only ledger requires an anchor at the snapshot head")
+                raise LedgerIntegrityError(
+                    "read-only ledger requires an anchor at the snapshot head"
+                )
             self._write_anchor(head_sequence, head_mac)
         elif not hmac.compare_digest(head_mac, anchor_head_mac):
             raise LedgerIntegrityError("daemon ledger anchor does not match the database head")
@@ -471,6 +483,8 @@ class DaemonLedger:
         return int(row["sequence"]), str(row["event_mac"])
 
     def _require_open(self) -> None:
+        if self._pid != os.getpid():
+            raise LedgerError("daemon ledger belongs to a different process")
         if self._closed:
             raise LedgerError("daemon ledger is closed")
         if self._failure is not None:
@@ -637,9 +651,29 @@ def _atomic_private_write(path: Path, data: bytes) -> None:
             temporary.unlink()
 
 
+@contextlib.contextmanager
+def _writer_lock(database: Path) -> Iterator[None]:
+    """Hold the same inode through anchor maintenance and database close."""
+    path = Path(f"{database}.writer")
+    _assert_private_regular_file(path, required=False)
+    flags = os.O_CREAT | os.O_RDWR | os.O_NONBLOCK | os.O_NOFOLLOW
+    fd = os.open(path, flags, 0o600)
+    try:
+        _assert_private_metadata(path, os.fstat(fd))
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise LedgerError("LEDGER_ALREADY_OWNED: another writer owns this ledger") from exc
+        yield
+    finally:
+        os.close(fd)
+
+
 def _assert_private_metadata(path: Path, metadata: os.stat_result) -> None:
     if not stat.S_ISREG(metadata.st_mode):
         raise LedgerError(f"daemon ledger file must be a regular file: {path}")
+    if metadata.st_nlink != 1:
+        raise LedgerError(f"daemon ledger file must not have other links: {path}")
     if metadata.st_uid != os.geteuid():
         raise LedgerError(f"daemon ledger file must be owned by uid {os.geteuid()}: {path}")
     if stat.S_IMODE(metadata.st_mode) & 0o077:

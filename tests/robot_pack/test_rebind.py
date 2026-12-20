@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import fcntl
 import json
+import uuid
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
@@ -26,9 +27,12 @@ from tests.robot_pack.test_runtime_loader import _limo_tone_action, _load_signed
 
 @pytest.fixture
 def bound(tmp_path):
-    runtime, instance = _load_signed_limo_fixture(tmp_path, "limo")
+    runtime, instance = _load_signed_limo_fixture(
+        tmp_path, "limo", endpoint=uuid.uuid4().hex + ".invalid", serial=uuid.uuid4().hex
+    )
     home = tmp_path / "limo-home"
-    return runtime, instance, home, BodyResolver(home, instance.instance_id)
+    yield runtime, instance, home, BodyResolver(home, instance.instance_id)
+    runtime.stop()
 
 
 def rebind(home, snapshot, name="limo"):

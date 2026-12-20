@@ -51,10 +51,16 @@ def build_daemon_runtime(robot_id: str, *, observe_only: str | None = None) -> A
     runtime.initialize()
     from rosclaw.robot_pack.runtime_loader import load_daemon_robot_pack
 
-    pack = load_daemon_robot_pack(runtime, robot_id=robot_id, observe_only=observe_only)
-    if observe_only and (not pack or pack.get("observe_only") != observe_only):
-        raise ValueError("Missing observation-only Robot Pack configuration")
-    runtime.start()
+    try:
+        pack = load_daemon_robot_pack(runtime, robot_id=robot_id, observe_only=observe_only)
+        if observe_only and (not pack or pack.get("observe_only") != observe_only):
+            raise ValueError("Missing observation-only Robot Pack configuration")
+        runtime.start()
+    except BaseException:
+        with contextlib.suppress(Exception):
+            runtime.stop()
+        runtime.resources.close()
+        raise
     return runtime
 
 
@@ -315,7 +321,9 @@ def _build_client_parser() -> argparse.ArgumentParser:
     action_status = subparsers.add_parser("action-status", help="Read an action or find active IDs")
     selector = action_status.add_mutually_exclusive_group(required=True)
     selector.add_argument("action_id", nargs="?")
-    selector.add_argument("--active-for-body", metavar="BODY_ID", help="Own queued and running work")
+    selector.add_argument(
+        "--active-for-body", metavar="BODY_ID", help="Own queued and running work"
+    )
     _add_client_arguments(action_status)
     action_status.set_defaults(daemon_handler=_cmd_action_status)
 

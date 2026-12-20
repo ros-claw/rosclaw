@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+import contextlib
 import json
 import math
 import os
@@ -1547,7 +1548,7 @@ def test_daemon_loader_blocks_legacy_limo_navigation(tmp_path, monkeypatch, prot
     runtime = Runtime(RuntimeConfig(robot_id="limo", enable_event_persistence=False))
     gateway = _Gateway()
     loader_runtime = SimpleNamespace(
-        action_gateway=gateway, register_driver=runtime.register_driver
+        action_gateway=gateway, register_driver=runtime.register_driver, resources=runtime.resources
     )
     if protocol_v1:
 
@@ -1581,7 +1582,8 @@ def test_daemon_loader_blocks_legacy_limo_navigation(tmp_path, monkeypatch, prot
         return load_records(registry)
 
     monkeypatch.setattr(InstalledRegistry, "load", record_load)
-    status = load_daemon_robot_pack(loader_runtime, robot_id="limo", home=home)
+    with runtime.resources:
+        status = load_daemon_robot_pack(loader_runtime, robot_id="limo", home=home)
 
     assert registry_reads == [home / "mcp" / "installed.yaml"]
     assert gateway.registrations[1][2].adapter_source == (home / "mcp").resolve()
@@ -1678,7 +1680,7 @@ def signed_limo_runtime(tmp_path):
     return _load_signed_limo_fixture(tmp_path, "limo")
 
 
-def _load_signed_limo_fixture(tmp_path, source):
+def _load_signed_limo_fixture(tmp_path, source, *, endpoint="localhost", serial="LIMO-LAB-01"):
     home = tmp_path / "limo-home"
     record = RobotPackStore(home).install(source)
     adapter_source = home / "mcp"
@@ -1707,9 +1709,9 @@ def _load_signed_limo_fixture(tmp_path, source):
         record.ref,
         home=home,
         instance_id="limo",
-        serial="LIMO-LAB-01",
+        serial=serial,
         model="LIMO",
-        stable_uri="ros1://localhost/limo",
+        stable_uri=f"ros1://{endpoint}/limo",
         allow_offline=True,
         switch_active=True,
     )[0]
@@ -2029,7 +2031,9 @@ def test_daemon_loader_registers_only_real_read_only_executor(installed_pack) ->
     instance = _instance(home)
     runtime = SimpleNamespace(action_gateway=_Gateway())
 
-    status = load_daemon_robot_pack(runtime, robot_id=instance.instance_id, home=home)
+    with contextlib.ExitStack() as resources:
+        runtime.resources = resources
+        status = load_daemon_robot_pack(runtime, robot_id=instance.instance_id, home=home)
 
     assert status is not None
     assert status["pack_ref"].endswith("realsense-d400@1.0.0")

@@ -202,12 +202,32 @@ raw protocol access are not Agent RPC operations. RealSense MCP stdio uses the
 same fail-closed process principles with bounded stdout/stderr and strict
 JSON-RPC response IDs.
 
+## Device ownership
+
+Before driver registration or interrupted-goal recovery, a control daemon
+claims the device type and serial. A Limo daemon also claims its ROS master
+host and port because the worker uses shared topics. Changing the instance ID,
+socket, user or workspace does not create another control slot. A dedicated
+observation-only daemon has no executors and takes no control claim.
+
+`DEVICE_ALREADY_OWNED` means a matching claim is busy. Check the existing
+daemon, keep its stop path available and resolve outstanding actions before
+switching. A pathname socket file is unrelated to this claim.
+
+This local exclusion uses [Linux abstract Unix sockets](https://man7.org/linux/man-pages/man7/unix.7.html)
+within one [network namespace](https://man7.org/linux/man-pages/man7/network_namespaces.7.html).
+It handles loopback aliases and the default ROS port. It cannot arbitrate
+across machines, separate network namespaces, arbitrary DNS aliases or
+unmanaged drivers. Keep one controller owner and enforce access at the
+device and network boundaries. Ownership release conveys no stop evidence.
+
 ## Durable Ledger and Restart Recovery
 
 By default, rosclawd creates these daemon-private files:
 
 ```text
 $ROSCLAW_HOME/state/daemon/ledger.sqlite3
+$ROSCLAW_HOME/state/daemon/ledger.sqlite3.writer
 $ROSCLAW_HOME/state/daemon/ledger.sqlite3.anchor
 $ROSCLAW_HOME/state/daemon/ledger.key
 ```
@@ -216,6 +236,13 @@ The directories must be owned by the daemon UID and deny group/world access;
 the files must be regular, non-symlink files with mode `0600`. Paths can be
 overridden with `--ledger` / `ROSCLAW_DAEMON_LEDGER` and `--ledger-key` /
 `ROSCLAW_DAEMON_LEDGER_KEY`.
+
+Each ledger admits one writer. The empty `.writer` file holds a
+[process lock](https://man7.org/linux/man-pages/man2/flock.2.html) while the
+database is writable. Leave that file in place even after a crash. If startup
+reports `LEDGER_ALREADY_OWNED`, check the existing daemon. Running a read-only
+export does not acquire this lock. Use a private local filesystem and keep the
+database, anchor and key together when backing up a stopped daemon.
 
 The ledger records permit registration and consumption before REAL dispatch,
 action submission before scheduling, action start before authorization and

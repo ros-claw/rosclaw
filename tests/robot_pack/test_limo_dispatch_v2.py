@@ -5,6 +5,7 @@ import subprocess
 import sys
 import threading
 import time
+import uuid
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from types import SimpleNamespace
@@ -244,9 +245,16 @@ if {crash!r}: sys.exit(2)
         check=True,
     )
     revision = subprocess.check_output([*git, "rev-parse", "HEAD"], text=True).strip()
+    # This suite and pose collection run concurrently with separate devices.
     instance = install_fixture(
-        (source, revision), tmp_path, monkeypatch, protocol="limo.move_base.cancel.v2"
+        (source, revision),
+        tmp_path,
+        monkeypatch,
+        protocol="limo.move_base.cancel.v2",
+        bound_endpoint="navigation.invalid",
+        serial=uuid.uuid4().hex,
     )
+    monkeypatch.setenv("ROS_MASTER_URI", "http://navigation.invalid:11311")
     if interference != "unqualified":
         monkeypatch.setattr(
             "rosclaw.robot_pack.runtime_loader._QUALIFIED_LIMO_DISPATCH_REVISIONS",

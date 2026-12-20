@@ -218,6 +218,7 @@ class Runtime(LifecycleMixin):
     def __init__(self, config: RuntimeConfig | None = None, event_bus: EventBus | None = None):
         super().__init__()
         self.config = config or RuntimeConfig()
+        self.resources = contextlib.ExitStack()
 
         # Core infrastructure: accept external EventBus or create one
         self.event_bus = event_bus or self.config.event_bus or EventBus()
@@ -1070,6 +1071,16 @@ class Runtime(LifecycleMixin):
             )
         )
         logger.info("All modules started")
+
+    def stop(self) -> None:
+        """Release ownership after shutdown, including partial startup."""
+        super().stop()
+        if self.state in (
+            LifecycleState.UNINITIALIZED,
+            LifecycleState.STOPPED,
+            LifecycleState.ERROR,
+        ):
+            self.resources.close()
 
     def _do_stop(self) -> None:
         """Stop all modules gracefully."""

@@ -208,7 +208,13 @@ def _sign_test_manifest(root, revision, trust, monkeypatch, protocol, diagnostic
 
 
 def install_fixture(
-    adapter, tmp_path, monkeypatch, bound_endpoint="fixture", protocol=None, diagnostics=None
+    adapter,
+    tmp_path,
+    monkeypatch,
+    bound_endpoint="fixture",
+    protocol=None,
+    diagnostics=None,
+    serial="TEST-01",
 ):
     source, revision = adapter
     home = tmp_path / "home"
@@ -242,7 +248,7 @@ def install_fixture(
         record.ref,
         home=home,
         instance_id="fixture-limo",
-        serial="TEST-01",
+        serial=serial,
         model="LIMO",
         stable_uri=f"ros1://{bound_endpoint}/limo",
         allow_offline=True,
