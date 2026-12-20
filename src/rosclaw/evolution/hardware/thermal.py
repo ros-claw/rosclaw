@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
-import math
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
+
+from .contracts import finite_number
 
 TempProbe = Callable[[], dict[str, Any]]
 
@@ -23,10 +24,6 @@ class ThermalWindowResult:
     reason: str = ""
 
 
-def _finite(v: Any) -> bool:
-    return type(v) in (float, int) and abs(v) <= 1e308 and math.isfinite(v)
-
-
 def wait_for_thermal_window(
     *,
     probe: TempProbe = default_temp_probe,
@@ -36,7 +33,7 @@ def wait_for_thermal_window(
 ) -> ThermalWindowResult:
     """Compare both temperatures. Results cannot authorize physical execution."""
     if (
-        not all(map(_finite, (start_max_temp_c, max_wait_s, poll_s)))
+        not all(map(finite_number, (start_max_temp_c, max_wait_s, poll_s)))
         or max_wait_s < 0
         or poll_s <= 0
     ):
@@ -50,11 +47,18 @@ def wait_for_thermal_window(
                 False, time.monotonic() - started, reason="Probe unavailable"
             )
         waited = time.monotonic() - started
+        if max_wait_s and waited > max_wait_s:
+            return ThermalWindowResult(
+                False,
+                waited,
+                temps if isinstance(temps, dict) else {},
+                "Thermal window not reached",
+            )
         if not isinstance(temps, dict) or temps.get("error"):
             reason = temps.get("error") if isinstance(temps, dict) else None
             return ThermalWindowResult(False, waited, reason=str(reason or "Invalid probe"))
         values = [temps.get(side) for side in ("right", "left")]
-        if all(_finite(v) for v in values) and max(values) <= start_max_temp_c:
+        if all(finite_number(v) for v in values) and max(values) <= start_max_temp_c:
             return ThermalWindowResult(True, waited, temps, "Both hands in window")
         if waited >= max_wait_s:
             return ThermalWindowResult(False, waited, temps, "Thermal window not reached")

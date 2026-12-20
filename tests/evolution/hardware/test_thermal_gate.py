@@ -86,3 +86,12 @@ def test_missing_reading_never_counts_as_cold() -> None:
         poll_s=0.01,
     )
     assert not result.ok
+
+
+def test_slow_sample_cannot_reopen_expired_thermal_window(monkeypatch):
+    from rosclaw.evolution.hardware import thermal
+
+    readings = iter([2.0, 5.0])
+    monkeypatch.setattr(thermal.time, "monotonic", lambda: next(readings))
+    result = wait_for_thermal_window(probe=lambda: {"right": 40.0, "left": 41.0}, max_wait_s=1)
+    assert not result.ok

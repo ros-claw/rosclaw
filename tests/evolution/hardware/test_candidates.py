@@ -22,7 +22,9 @@ def _config():
 def test_template_candidates_all_in_space() -> None:
     config = _config()
     candidates = generate_candidates(
-        config, source_failure="右手 剪刀 joint_not_reached 失败 恢复", current_regime="THERMAL_DRIFT"
+        config,
+        source_failure="右手 剪刀 joint_not_reached 失败 恢复",
+        current_regime="THERMAL_DRIFT",
     )
     assert len(candidates) <= MAX_CANDIDATES
     assert len(candidates) >= len(CANDIDATE_TEMPLATE)
@@ -54,9 +56,7 @@ def test_cooldown_class_never_stacks() -> None:
 
 def test_max_candidates_cap_enforced() -> None:
     with pytest.raises(CandidateError, match="explainable"):
-        generate_candidates(
-            _config(), source_failure="f", current_regime="r", max_candidates=99
-        )
+        generate_candidates(_config(), source_failure="f", current_regime="r", max_candidates=99)
 
 
 def test_candidate_ids_are_deterministic() -> None:
@@ -64,3 +64,31 @@ def test_candidate_ids_are_deterministic() -> None:
     a = generate_candidates(config, source_failure="f", current_regime="r")
     b = generate_candidates(config, source_failure="f", current_regime="r")
     assert [c.candidate_id for c in a] == [c.candidate_id for c in b]
+
+
+def test_template_is_restricted_to_configured_options_and_forbidden_fields():
+    from dataclasses import replace
+
+    from rosclaw.evolution.hardware.contracts import CandidateSpace
+
+    cfg = replace(_config(), candidate_space=CandidateSpace(inter_round_cooldown_sec=(0, 6)))
+    candidates = generate_candidates(cfg, source_failure="f", current_regime="UNKNOWN")
+    assert [x.changes for x in candidates] == [{}, {"inter_round_cooldown_sec": 6}]
+
+
+def test_numeric_alternatives_do_not_duplicate_template():
+    from dataclasses import replace
+
+    cfg = _config()
+    choices = replace(
+        cfg.candidate_space,
+        neutral_pose_between_blocks=(False,),
+        rehome_between_blocks=(False,),
+        cooldown_every_n_rounds=(0,),
+        telemetry_hz=(5,),
+    )
+    candidates = generate_candidates(
+        replace(cfg, candidate_space=choices), source_failure="f", current_regime="r"
+    )
+    assert len(candidates) == 4
+    assert {c.changes.get("inter_round_cooldown_sec", 0) for c in candidates} == {0, 2, 4, 6}

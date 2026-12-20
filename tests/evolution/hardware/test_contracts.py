@@ -91,3 +91,22 @@ def test_candidate_space_validation() -> None:
         {"inter_round_cooldown_sec": 2.0, "cooldown_every_n_rounds": 5}
     )
     assert any("non-stackable" in e for e in stacking)
+
+
+@pytest.mark.parametrize(
+    "choice",
+    [
+        {"telemetry_hz": [True]},
+        {"rehome_between_blocks": ["false"]},
+        {"neutral_pose_between_blocks": [1]},
+        {"cooldown_every_n_rounds": [5.9]},
+        {"inter_round_cooldown_sec": ["6"]},
+        {"telemetry_hz": []},
+        {"servo_speed": [10]},
+    ],
+)
+def test_coercion_and_unknown_experiment_parameters_rejected(tmp_path, choice):
+    raw = _config()
+    raw["candidate_space"].update(choice)
+    with pytest.raises(ValidationError):
+        load_config(_write(tmp_path, raw))

@@ -91,15 +91,6 @@ def generate_candidates(
             "space must stay explainable (§Phase 4)"
         )
     space = config.candidate_space
-    seen: set[str] = set()
-    raw_changes: list[dict[str, Any]] = []
-
-    for template in CANDIDATE_TEMPLATE:
-        key = json.dumps(template, sort_keys=True, default=str)
-        if key not in seen:
-            seen.add(key)
-            raw_changes.append(dict(template))
-
     # Bounded enumeration: single-parameter points from the config space,
     # then (one cooldown-class param) × (one pose param) combos — never two
     # cooldown-class params together (§五A non-stacking).
@@ -122,25 +113,18 @@ def generate_candidates(
             {"neutral_pose_between_blocks": True},
             {"rehome_between_blocks": True},
         )
-        if True in space.neutral_pose_between_blocks or True in space.rehome_between_blocks
+        if not space.validate_candidate(p)
     ]
-    combos = [
-        dict(itertools.chain(c.items(), p.items())) for c in cooldown_points for p in pose_points
-    ]
-    for changes in singles + combos:
-        key = json.dumps(changes, sort_keys=True, default=str)
-        if key not in seen:
-            seen.add(key)
-            raw_changes.append(changes)
-
+    combos = (c | p for c in cooldown_points for p in pose_points)
+    raw_changes: list[dict[str, Any]] = []
+    for changes in itertools.chain(CANDIDATE_TEMPLATE, singles, combos):
+        if changes in raw_changes or space.validate_candidate(changes):
+            continue
+        raw_changes.append(dict(changes))
+        if len(raw_changes) == max_candidates:
+            break
     candidates: list[Candidate] = []
-    for ordinal, changes in enumerate(raw_changes[:max_candidates]):
-        errors = space.validate_candidate(changes)
-        if errors:
-            raise CandidateError(
-                f"template/enumeration produced an out-of-space candidate "
-                f"{changes}: {errors} (config/template bug — refuse to proceed)"
-            )
+    for ordinal, changes in enumerate(raw_changes):
         candidates.append(
             Candidate(
                 candidate_id=_candidate_id(config.experiment_id, ordinal, changes),

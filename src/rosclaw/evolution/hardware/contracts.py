@@ -39,6 +39,23 @@ CAMERA_BACKOFF_CHOICES = {0.5, 1.0, 2.0, 3.0}
 COOLDOWN_CLASS = ("inter_round_cooldown_sec", "cooldown_every_n_rounds")
 
 
+def finite_number(value: Any) -> bool:
+    try:
+        return type(value) in (int, float) and math.isfinite(value)
+    except OverflowError:
+        return False
+
+
+def _allowed_value(name: str, value: Any) -> bool:
+    if name == "inter_round_cooldown_sec":
+        return finite_number(value) and COOLDOWN_SEC_MIN <= value <= COOLDOWN_SEC_MAX
+    if name == "cooldown_every_n_rounds":
+        return type(value) is int and value in COOLDOWN_EVERY_N_CHOICES
+    if name == "telemetry_hz":
+        return type(value) is int and value in TELEMETRY_HZ_CHOICES
+    return name in ("neutral_pose_between_blocks", "rehome_between_blocks") and type(value) is bool
+
+
 class ValidationError(ValueError):
     """The acceptance contract is internally inconsistent."""
 
@@ -52,39 +69,20 @@ class CandidateSpace:
     telemetry_hz: tuple[int, ...] = (5,)
 
     def validate_against_bounds(self) -> list[str]:
-        errors: list[str] = []
-        for value in self.inter_round_cooldown_sec:
-            if not COOLDOWN_SEC_MIN <= float(value) <= COOLDOWN_SEC_MAX:
-                errors.append(
-                    f"inter_round_cooldown_sec {value} outside "
-                    f"[{COOLDOWN_SEC_MIN}, {COOLDOWN_SEC_MAX}] (§4.1)"
-                )
-        for value in self.cooldown_every_n_rounds:
-            if int(value) not in COOLDOWN_EVERY_N_CHOICES:
-                errors.append(
-                    f"cooldown_every_n_rounds {value} not in {sorted(COOLDOWN_EVERY_N_CHOICES)}"
-                )
-        for value in self.telemetry_hz:
-            if int(value) not in TELEMETRY_HZ_CHOICES:
-                errors.append(f"telemetry_hz {value} not in {sorted(TELEMETRY_HZ_CHOICES)}")
-        return errors
+        return [
+            f"{name} outside allowed values"
+            for name, values in vars(self).items()
+            if not values or not all(_allowed_value(name, v) for v in values)
+        ]
 
     def validate_candidate(self, candidate: dict[str, Any]) -> list[str]:
-        """A concrete candidate must use only known parameters, in-space
-        values, and at most one cooldown-class parameter."""
         errors: list[str] = []
-        allowed = {
-            "inter_round_cooldown_sec": set(self.inter_round_cooldown_sec),
-            "cooldown_every_n_rounds": set(self.cooldown_every_n_rounds),
-            "neutral_pose_between_blocks": set(self.neutral_pose_between_blocks),
-            "rehome_between_blocks": set(self.rehome_between_blocks),
-            "telemetry_hz": set(self.telemetry_hz),
-        }
+        if not isinstance(candidate, dict):
+            return ["candidate changes must be a mapping"]
         for name, value in candidate.items():
-            if name not in allowed:
+            if name not in vars(self):
                 errors.append(f"unknown candidate parameter {name!r}")
-                continue
-            if value not in allowed[name] and str(value) not in {str(v) for v in allowed[name]}:
+            elif not _allowed_value(name, value) or value not in vars(self)[name]:
                 errors.append(f"{name}={value!r} outside the candidate space")
         active_cooldowns = [
             name
@@ -222,6 +220,13 @@ def load_config(path: str | Path) -> EvoRpsConfig:
         for k in ("allow_mock_camera", "allow_fixture_execution")
     ):
         raise ValidationError("Invalid experiment mode")
+    for name, choices in space.items():
+        if (
+            not isinstance(choices, list)
+            or not choices
+            or not all(_allowed_value(name, v) for v in choices)
+        ):
+            raise ValidationError(f"{name} outside allowed values")
     config = EvoRpsConfig(
         path=path,
         raw=raw,
@@ -240,21 +245,7 @@ def load_config(path: str | Path) -> EvoRpsConfig:
         temperature_abort_c=float(safety.get("experiment_temperature_abort_c") or 0.0),
         operator_present=bool(safety.get("operator_present", True)),
         unattended_real_execution=bool(safety.get("unattended_real_execution", False)),
-        candidate_space=CandidateSpace(
-            inter_round_cooldown_sec=tuple(
-                float(v) for v in (space.get("inter_round_cooldown_sec") or (0.0,))
-            ),
-            cooldown_every_n_rounds=tuple(
-                int(v) for v in (space.get("cooldown_every_n_rounds") or (0,))
-            ),
-            neutral_pose_between_blocks=tuple(
-                bool(v) for v in (space.get("neutral_pose_between_blocks") or (False,))
-            ),
-            rehome_between_blocks=tuple(
-                bool(v) for v in (space.get("rehome_between_blocks") or (False,))
-            ),
-            telemetry_hz=tuple(int(v) for v in (space.get("telemetry_hz") or (5,))),
-        ),
+        candidate_space=CandidateSpace(**{k: tuple(v) for k, v in space.items()}),
         forbidden_parameters=tuple(str(p) for p in (raw.get("forbidden_parameters") or ())),
         gates=dict(raw.get("gates") or {}),
         promotion=dict(raw.get("promotion") or {}),

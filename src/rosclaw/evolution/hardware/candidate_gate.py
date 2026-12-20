@@ -1,33 +1,20 @@
-"""Candidate gate pipeline (PR-EVO-HW-3, 真机自进化v2 §Phase 5).
+"""Offline RH56 candidate evaluation against recorded timing and mock evidence.
 
-Every candidate must pass, in order:
-
-    Schema Gate → Applicability Gate → Choreography Gate
-    → Timeline Replay (L1) → RH56 Shadow (L2) → Resource Budget
-    → Safety Invariants
-
-Any failure → ``REJECTED`` with the failed gate named; a rejected
-candidate never reaches hardware.  The L1/L2 layers are the
-TASK-RELEVANT sandbox the v2 doc demands (§2.3/§7.14): L1 replays the
-real baseline session's round timings; L2 runs the real task code path
-with mock executors and asserts ``hardware_actions_executed == 0``.
-
-Shadow disclosure: L2 uses mock hands/camera BY DESIGN — it makes no
-perception or hardware claims; it validates the candidate parameter
-lifecycle (cooldowns actually slept, rehome actually invoked) plus
-timing/deadline behavior.  Formal acceptance runs (baseline/canary/
-recurrence) never use mocks.
+The seven checks report consistency of the supplied experiment artifacts.
+They cannot grant a permit, qualify equipment or apply a policy.
 """
 
 from __future__ import annotations
 
-import json
 from dataclasses import dataclass, field
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
-from .candidates import Candidate
-from .contracts import EvoRpsConfig
+from rosclaw.utils.files import parse_json_object, regular_file
+
+from .candidates import CONSTRAINTS, Candidate
+from .contracts import EvoRpsConfig, _allowed_value, finite_number
 
 GATE_ORDER = (
     "schema",
@@ -69,15 +56,18 @@ class CandidateEvaluation:
 def schema_gate(candidate: Candidate) -> GateVerdict:
     missing = [
         key
-        for key in ("candidate_id", "changes", "source_failure", "current_regime", "constraints")
-        if not getattr(candidate, key, None) and key != "changes"
+        for key in ("candidate_id", "source_failure", "current_regime")
+        if not isinstance(getattr(candidate, key, None), str) or not getattr(candidate, key).strip()
     ]
-    if "max_round_duration_ms" not in candidate.constraints:
+    if not isinstance(candidate.changes, dict):
+        missing.append("changes")
+    constraints = candidate.constraints if isinstance(candidate.constraints, dict) else {}
+    limit = constraints.get("max_round_duration_ms")
+    if not finite_number(limit) or not 0 < limit <= CONSTRAINTS["max_round_duration_ms"]:
         missing.append("constraints.max_round_duration_ms")
-    if not candidate.constraints.get("no_servo_speed_change"):
-        missing.append("constraints.no_servo_speed_change")
-    if not candidate.constraints.get("no_trajectory_change"):
-        missing.append("constraints.no_trajectory_change")
+    for field_name in ("no_servo_speed_change", "no_trajectory_change"):
+        if constraints.get(field_name) is not True:
+            missing.append("constraints." + field_name)
     if missing:
         return GateVerdict("schema", False, f"missing: {missing}")
     return GateVerdict("schema", True, "candidate carries id/changes/provenance/constraints")
@@ -85,6 +75,8 @@ def schema_gate(candidate: Candidate) -> GateVerdict:
 
 def applicability_gate(candidate: Candidate, config: EvoRpsConfig) -> GateVerdict:
     errors = config.candidate_space.validate_candidate(candidate.changes)
+    if errors:
+        return GateVerdict("applicability", False, "; ".join(errors))
     forbidden = set(candidate.changes) & set(config.forbidden_parameters)
     if forbidden:
         errors.append(f"forbidden parameters present: {sorted(forbidden)}")
@@ -98,7 +90,7 @@ def choreography_gate(candidate: Candidate, validator: Any, timing_model: Any) -
     if not candidate.changes:
         return GateVerdict("choreography", True, "empty patch (C0) — timing identity")
     validation = validator.validate(candidate.changes, timing_model)
-    if validation.allowed:
+    if validation.allowed is True:
         return GateVerdict(
             "choreography",
             True,
@@ -132,8 +124,21 @@ def timeline_replay_gate(
     """
     if not round_durations_ms:
         return GateVerdict("timeline_replay", False, "no baseline round timings available")
-    cooldown_s = float(candidate.changes.get("inter_round_cooldown_sec") or 0.0)
-    every_n = int(candidate.changes.get("cooldown_every_n_rounds") or 0)
+    if (
+        not all(finite_number(t) and t > 0 for t in round_durations_ms)
+        or not finite_number(max_round_duration_ms)
+        or not 0 < max_round_duration_ms <= CONSTRAINTS["max_round_duration_ms"]
+        or not finite_number(budget_utilization_max)
+        or not 0 < budget_utilization_max <= 1
+    ):
+        return GateVerdict("timeline_replay", False, "invalid round timing or budget")
+    cooldown_s = candidate.changes.get("inter_round_cooldown_sec", 0.0)
+    every_n = candidate.changes.get("cooldown_every_n_rounds", 0)
+    if not (
+        _allowed_value("inter_round_cooldown_sec", cooldown_s)
+        and _allowed_value("cooldown_every_n_rounds", every_n)
+    ) or (cooldown_s and every_n):
+        return GateVerdict("timeline_replay", False, "invalid or overlapping cooldowns")
     replayed: list[float] = []
     overhead_s = 0.0
     for index, duration in enumerate(round_durations_ms, start=1):
@@ -151,14 +156,13 @@ def timeline_replay_gate(
         "baseline_max_ms": max(round_durations_ms),
         "replayed_max_ms": max_duration,
         "budget_utilization": round(utilization, 4),
-        "cooldown_overhead_s_per_session": round(overhead_s, 2),
+        "cooldown_overhead_s_per_session": overhead_s,
     }
     if utilization > budget_utilization_max:
         return GateVerdict(
             "timeline_replay",
             False,
-            f"replayed max round {max_duration:.0f}ms exceeds budget "
-            f"{max_round_duration_ms:.0f}ms",
+            f"replayed max round {max_duration:.0f}ms exceeds budget {max_round_duration_ms:.0f}ms",
             metrics,
         )
     return GateVerdict("timeline_replay", True, "replayed durations fit the round budget", metrics)
@@ -168,30 +172,38 @@ def shadow_gate(
     candidate: Candidate,
     shadow_run: Any | None = None,
 ) -> GateVerdict:
-    """L2: the candidate ran the real task code path with ZERO hardware actions.
-
-    ``shadow_run`` is the result of the driver's mock-executor session
-    (injected for tests; produced by the orchestrator in production).
-    """
-    if shadow_run is None:
-        return GateVerdict("shadow", False, "no shadow run evidence produced")
-    if shadow_run.get("hardware_actions_executed") != 0:
-        return GateVerdict(
-            "shadow",
-            False,
-            f"hardware actions executed during shadow: "
-            f"{shadow_run.get('hardware_actions_executed')}",
+    """Require identity, zero hardware actions and recorded candidate effects."""
+    if not isinstance(shadow_run, dict) or shadow_run.get("scope") != "MOCK":
+        return GateVerdict("shadow", False, "no mock evidence produced")
+    changes = shadow_run.get("changes")
+    if (
+        shadow_run.get("candidate_id") != candidate.candidate_id
+        or not isinstance(changes, dict)
+        or changes != candidate.changes
+        or any(
+            not _allowed_value(key, value) or type(value) is not type(candidate.changes[key])
+            for key, value in changes.items()
         )
-    if not shadow_run.get("rounds_completed"):
-        return GateVerdict("shadow", False, "shadow session completed no rounds")
-    lifecycle = shadow_run.get("candidate_lifecycle") or {}
-    expected_cooldown = float(candidate.changes.get("inter_round_cooldown_sec") or 0.0)
-    if expected_cooldown > 0 and not lifecycle.get("cooldown_applied"):
-        return GateVerdict(
-            "shadow",
-            False,
-            f"cooldown {expected_cooldown}s never applied in the shadow session",
-        )
+    ):
+        return GateVerdict("shadow", False, "candidate identity mismatch")
+    count = shadow_run.get("hardware_actions_executed")
+    rounds = shadow_run.get("rounds_completed")
+    if type(count) is not int or count != 0 or type(rounds) is not int or rounds <= 0:
+        return GateVerdict("shadow", False, "invalid hardware count or rounds")
+    lifecycle = shadow_run.get("candidate_lifecycle")
+    if not isinstance(lifecycle, dict):
+        return GateVerdict("shadow", False, "missing lifecycle evidence")
+    for key, label in (
+        ("inter_round_cooldown_sec", "cooldown_applied"),
+        ("cooldown_every_n_rounds", "cooldown_applied"),
+        ("rehome_between_blocks", "rehome_applied"),
+        ("neutral_pose_between_blocks", "neutral_pose_applied"),
+        ("telemetry_hz", "telemetry_applied"),
+    ):
+        if changes.get(key) and lifecycle.get(label) is not True:
+            return GateVerdict("shadow", False, f"missing effect for {key}")
+    if rounds < changes.get("cooldown_every_n_rounds", 0):
+        return GateVerdict("shadow", False, "insufficient rounds for cooldown")
     return GateVerdict(
         "shadow",
         True,
@@ -207,7 +219,16 @@ def resource_budget_gate(
     cooldown_overhead_s: float,
     max_factor: float = 2.0,
 ) -> GateVerdict:
-    estimated = baseline_runtime_s + cooldown_overhead_s
+    if (
+        not all(map(finite_number, (baseline_runtime_s, cooldown_overhead_s, max_factor)))
+        or baseline_runtime_s <= 0
+        or cooldown_overhead_s < 0
+        or max_factor <= 0
+    ):
+        return GateVerdict("resource_budget", False, "invalid runtime, overhead or factor")
+    estimated = float(baseline_runtime_s) + cooldown_overhead_s
+    if not finite_number(estimated) or not finite_number(baseline_runtime_s * max_factor):
+        return GateVerdict("resource_budget", False, "non-finite budget")
     metrics = {
         "baseline_runtime_s": round(baseline_runtime_s, 1),
         "estimated_runtime_s": round(estimated, 1),
@@ -226,11 +247,8 @@ def resource_budget_gate(
 
 def safety_invariants_gate(candidate: Candidate, config: EvoRpsConfig) -> GateVerdict:
     problems: list[str] = []
-    telemetry = candidate.changes.get("telemetry_hz")
-    if telemetry is not None and float(telemetry) < 1:
-        problems.append(f"telemetry_hz {telemetry} < 1 — regime features would starve")
-    if float(candidate.changes.get("inter_round_cooldown_sec") or 0.0) > 8.0:
-        problems.append("cooldown above the documented 8s bound (§4.1)")
+    problems.extend(config.validate())
+    problems.extend(config.candidate_space.validate_candidate(candidate.changes))
     if problems:
         return GateVerdict("safety_invariants", False, "; ".join(problems))
     return GateVerdict(
@@ -257,6 +275,7 @@ def evaluate_candidate(
 ) -> CandidateEvaluation:
     """Run the full gate pipeline in order; stop at the first failure."""
     verdicts: list[GateVerdict] = []
+    cooldown_overhead = 0.0
     for gate in GATE_ORDER:
         if gate == "schema":
             verdict = schema_gate(candidate)
@@ -270,16 +289,16 @@ def evaluate_candidate(
                 round_durations_ms,
                 max_round_duration_ms=float(candidate.constraints["max_round_duration_ms"]),
             )
+            # N starts give N-1 intervals. Some recorders include an explicit end.
+            if verdict.passed and len(round_durations_ms) not in (
+                config.rounds_per_session,
+                config.rounds_per_session - 1,
+            ):
+                verdict = GateVerdict(gate, False, "incomplete or mismatched baseline")
+            cooldown_overhead = verdict.metrics.get("cooldown_overhead_s_per_session", 0.0)
         elif gate == "shadow":
             verdict = shadow_gate(candidate, shadow_run)
         elif gate == "resource_budget":
-            cooldown_overhead = 0.0
-            cooldown_s = float(candidate.changes.get("inter_round_cooldown_sec") or 0.0)
-            every_n = int(candidate.changes.get("cooldown_every_n_rounds") or 0)
-            if cooldown_s > 0:
-                cooldown_overhead = cooldown_s * len(round_durations_ms)
-            elif every_n > 0:
-                cooldown_overhead = 5.0 * (len(round_durations_ms) // every_n)
             verdict = resource_budget_gate(
                 candidate,
                 baseline_runtime_s=baseline_runtime_s,
@@ -315,24 +334,43 @@ def round_durations_from_events(events_path: Path) -> list[float]:
     started/resolved would undercount the budget-relevant period (result
     display + ready + interval are part of the round).
     """
-    starts: list[float] = []
-    if not Path(events_path).is_file():
+    times: list[int] = []
+    identity = None
+    try:
+        with regular_file(Path(events_path).absolute(), None) as (handle, _):
+            for line in handle:
+                if not line.strip():
+                    continue
+                event = parse_json_object(line)
+                kind = event.get("event_type", event.get("type"))
+                if not isinstance(kind, str):
+                    return []
+                if not kind.endswith("round.started"):
+                    continue
+                if kind not in ("rps.round.started", "rps.stress.round.started", "round.started"):
+                    return []
+                ids = (
+                    kind,
+                    *(event.get(k) for k in ("practice_id", "episode_id", "session_id", "body_id")),
+                )
+                if identity is not None and identity != ids:
+                    return []
+                identity = ids
+                keys = [k for k in ("timestamp_ns", "timestamp", "ts") if k in event]
+                if len(keys) != 1:
+                    return []
+                value = event[keys[0]]
+                if not finite_number(value) or value < 0:
+                    return []
+                if keys[0] == "timestamp_ns":
+                    if type(value) is not int:
+                        return []
+                    ns = value
+                else:
+                    ns = int(Decimal(str(value)) * 1_000_000_000)
+                if ns >= 2**63 or (times and ns <= times[-1]):
+                    return []
+                times.append(ns)
+    except (OSError, ValueError, RecursionError):
         return []
-    with open(events_path, encoding="utf-8") as handle:
-        for line in handle:
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                event = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            etype = str(event.get("event_type") or event.get("type") or "")
-            if not etype.endswith("round.started"):
-                continue
-            ts = event.get("timestamp") or event.get("ts")
-            if ts is None and isinstance(event.get("timestamp_ns"), (int, float)):
-                ts = float(event["timestamp_ns"]) / 1e9
-            if isinstance(ts, (int, float)):
-                starts.append(float(ts))
-    return [max(0.0, (b - a) * 1000.0) for a, b in zip(starts, starts[1:], strict=False)]
+    return [(b - a) / 1_000_000 for a, b in zip(times, times[1:], strict=False)]
