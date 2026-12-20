@@ -1,28 +1,25 @@
-"""Manual rich feedback bundle upload with mandatory redaction."""
+"""Manual submission of explicitly shared feedback categories."""
 
 from __future__ import annotations
 
-import json
+import hashlib
+import re
 from pathlib import Path
 from typing import Any
 
 import requests
 
-from rosclaw import __version__ as rosclaw_version
+from rosclaw import __version__
 
 from .config import FeedbackConfig
+from .consent import ConsentManager
 from .export import FeedbackExporter
-from .installation import InstallationManager
-from .store import directory_size_mb
 
 
 class FeedbackUploader:
-    """Build and upload a redacted feedback bundle."""
-
     def __init__(self, home: Path) -> None:
         self.home = Path(home)
-        self.config = FeedbackConfig.load(home)
-        self.installation = InstallationManager(home)
+        self.manager = ConsentManager(home)
 
     def upload(
         self,
@@ -32,98 +29,95 @@ class FeedbackUploader:
         dry_run: bool = False,
         include_media: bool = False,
     ) -> dict[str, Any]:
-        """Upload a feedback bundle; redaction is mandatory."""
-        if not redact:
-            return {
-                "ok": False,
-                "error": "redaction_required",
-                "message": "Feedback upload requires --redact. Use `rosclaw feedback upload --redact`.",
-            }
+        if redact is not True:
+            return {"ok": False, "error": "redaction_required"}
+        if include_media is not False:
+            return {"ok": False, "error": "media_upload_unsupported"}
+        if type(dry_run) is not bool or type(days) is not int or not 1 <= days <= 366:
+            return {"ok": False, "error": "invalid_options"}
+        config = FeedbackConfig.load(self.home)
+        endpoint = config.recipient()
+        timeout = config.upload["timeout_seconds"]
+        retries = config.upload["max_retries"]
+        limit = config.upload["max_bundle_mb"]
+        if (
+            not endpoint
+            or type(timeout) not in (int, float)
+            or not 0 < timeout <= 60
+            or type(retries) is not int
+            or not 0 <= retries <= 3
+            or type(limit) not in (float, int)
+            or not 0 < limit <= 25
+        ):
+            return {"ok": False, "error": "invalid_upload_settings"}
 
-        anonymous_id = self.installation.get_anonymous_installation_id()
-        if anonymous_id is None:
-            return {"ok": False, "error": "no_installation"}
-
-        media_dir = self.home / "feedback" / "media" / "local_only"
-        media_files = list(media_dir.glob("*")) if include_media and media_dir.exists() else []
-
+        identity = self.manager.installation.get_anonymous_installation_id()
+        consent = self.manager.show(config=config)
+        if not dry_run and not (identity and consent.rich_feedback):
+            return {"ok": False, "error": "rich_feedback_consent_required"}
         exporter = FeedbackExporter(self.home)
-        bundle_path = exporter.export(days=days, redact=True)
-        size_mb = directory_size_mb(self.home / "feedback" / "bundles")
-        max_mb = self.config.upload.get("max_bundle_mb", 25)
-        if size_mb > max_mb:
-            return {"ok": False, "error": "bundle_too_large", "size_mb": size_mb, "max_mb": max_mb}
-
-        if dry_run:
-            return {
-                "ok": True,
-                "dry_run": True,
-                "bundle_path": str(bundle_path),
-                "anonymous_installation_id": anonymous_id,
-                "media_files": [str(p.name) for p in media_files],
-            }
-
-        endpoint = self.config.upload.get("endpoint")
-        if not endpoint:
-            return {"ok": False, "error": "no_upload_endpoint"}
-
-        return self._post_bundle(
-            endpoint,
-            bundle_path,
-            anonymous_id,
-            media_files,
-            days,
-        )
-
-    def _post_bundle(
-        self,
-        endpoint: str,
-        bundle_path: Path,
-        anonymous_id: str,
-        media_files: list[Path],
-        days: int,
-    ) -> dict[str, Any]:
-        timeout = self.config.upload.get("timeout_seconds", 10)
-        max_retries = self.config.upload.get("max_retries", 1)
-
+        try:
+            data, count = exporter.submission(days, config)
+            if len(data) > limit * 1024 * 1024:
+                return {"ok": False, "error": "bundle_too_large"}
+            if dry_run:
+                return {
+                    "ok": True,
+                    "dry_run": True,
+                    "bundle_path": str(exporter.save(data)),
+                    "feedback_event_count": count,
+                    "media_files": [],
+                }
+        except (OSError, ValueError, OverflowError, RecursionError):
+            return {"ok": False, "error": "bundle_failed"}
+        if not count:
+            return {"ok": False, "error": "no_shareable_events"}
+        # Only immutable bytes are retried. No local export path is opened for upload.
         metadata = {
             "schema_version": "rosclaw.feedback.upload.v1",
-            "anonymous_installation_id": anonymous_id,
-            "client_version": rosclaw_version,
+            "anonymous_installation_id": identity,
+            "client_version": __version__,
             "redacted": True,
-            "media_count": len(media_files),
+            "media_count": 0,
             "days": days,
         }
-
-        headers = {"User-Agent": f"rosclaw/{rosclaw_version}"}
-
-        last_error: dict[str, Any] | None = None
-        for _attempt in range(max_retries + 1):
+        headers = {
+            "User-Agent": f"rosclaw/{__version__}",
+            "Idempotency-Key": hashlib.sha256(data).hexdigest(),
+        }
+        for attempt in range(retries + 1):
+            current = FeedbackConfig.load(self.home)
+            if (
+                current != config
+                or self.manager.show(config=current) != consent
+                or self.manager.installation.get_anonymous_installation_id() != identity
+            ):
+                return {"ok": False, "error": "upload_settings_changed"}
             try:
-                with bundle_path.open("rb") as bundle_file:
-                    files = {
-                        "bundle": (bundle_path.name, bundle_file, "application/gzip"),
-                    }
-                    response = requests.post(
-                        endpoint,
-                        data=metadata,
-                        files=files,
-                        headers=headers,
-                        timeout=timeout,
-                    )
-                    response.raise_for_status()
-                    return response.json() if response.text else {"ok": True}
-            except requests.exceptions.Timeout:
-                last_error = {"ok": False, "error": "timeout"}
-            except requests.exceptions.HTTPError as exc:
-                last_error = {
-                    "ok": False,
-                    "error": "http_error",
-                    "status": exc.response.status_code if exc.response else None,
-                }
-            except requests.exceptions.RequestException as exc:
-                last_error = {"ok": False, "error": "request_error", "reason": str(exc)}
-            except json.JSONDecodeError:
-                last_error = {"ok": False, "error": "invalid_json_response"}
-
-        return last_error or {"ok": False, "error": "upload_failed"}
+                response = requests.post(
+                    endpoint,
+                    data=metadata,
+                    files={"bundle": ("feedback.tar.gz", data, "application/gzip")},
+                    headers=headers,
+                    timeout=timeout,
+                    allow_redirects=False,
+                )
+            except requests.Timeout:
+                if attempt < retries:
+                    continue
+                return {"ok": False, "error": "timeout"}
+            except requests.RequestException:
+                return {"ok": False, "error": "request_error"}
+            if not 200 <= response.status_code < 300:
+                return {"ok": False, "error": "http_error", "status": response.status_code}
+            try:
+                body = response.json()
+            except (ValueError, RecursionError):
+                return {"ok": False, "error": "invalid_response"}
+            if not isinstance(body, dict) or body.get("ok") is not True:
+                return {"ok": False, "error": "upload_not_accepted"}
+            receipt = body.get("request_id")
+            if isinstance(receipt, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,128}", receipt):
+                return {"ok": True, "request_id": receipt}
+            return {"ok": True}
+        return {"ok": False, "error": "upload_failed"}

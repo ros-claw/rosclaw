@@ -65,6 +65,7 @@ rosclaw firstboot --yes \
 | `--enable-auto` | Enable auto evolution / Darwin |
 | `--dry-run --json` | Preview the requested choices without creating a workspace, running checks or uploading events |
 | `--telemetry` / `--no-telemetry` | Opt in to product telemetry or disable it. Disable wins if both are present |
+| `--rich-feedback` / `--no-rich-feedback` | Permit or disable manual feedback to the configured recipient. Disable wins in interactive and scripted setup |
 | `--dev` | Developer mode (reserved) |
 | `--force` | Re-run even if already initialized |
 | `--json` | Structured JSON output |
@@ -116,6 +117,33 @@ installation record. Disabling collection leaves earlier local events
 in place. It also prevents queued events from being sent while disabled.
 Requests already transmitted cannot be recalled. Control feedback and
 Practice recordings have separate settings.
+
+### Review manual feedback
+
+Use `rosclaw feedback export --redact --days 7` for a **local** archive.
+This includes historical product events and local feedback. Without
+`--redact` it contains raw data. Keep it private. Choose a new path for
+`--output`. One day means today in UTC. Each export reads up to 64 MiB
+of source events across 1 to 366 days.
+
+Manual upload starts disabled. Every category in `config/feedback.yaml`
+starts with `local_only: true`. Before sharing, check `upload.endpoint`
+and set `local_only: false` only for the enabled categories you want to
+send. Preview the eligible feedback with
+`rosclaw feedback upload --redact --dry-run --days 7`. This creates a
+private local file. Review the contents and the event count. A preview
+with zero events cannot be submitted.
+
+The upload contains the current pseudonymous ID, client version, category,
+counts, rating, duration and redacted human feedback messages when present.
+It excludes old product events, prompts, media, MCAP, raw payloads and
+unknown categories. Text filters cannot catch every sensitive detail.
+Do not include secrets in a message. If you decide to send, use
+`rosclaw feedback consent --rich-feedback` and then
+`rosclaw feedback upload --redact --days 7`. The send command reads
+current events again. Retries reuse identical bytes and check the consent,
+identity and recipient again. A different endpoint needs new consent.
+Use `rosclaw feedback consent --revoke-all` to turn off all three permissions.
 
 ---
 

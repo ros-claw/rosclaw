@@ -1,28 +1,46 @@
-"""Export local telemetry/feedback events into a redacted bundle."""
+"""Export local events or prepare a restricted, redacted manual submission."""
 
 from __future__ import annotations
 
 import io
 import json
+import os
+import re
+import stat
 import tarfile
-from datetime import UTC, datetime
+import uuid
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
+
+from rosclaw.utils.files import open_directory
 
 from .config import FeedbackConfig
 from .redactor.text_redactor import TextRedactor
-from .store import directory_size_mb, event_file_for_date, read_events
+from .store import directory_size_mb, event_file_for_date
+
+_CATEGORIES = {
+    "failure_stats": "failure_stats",
+    "skill_performance": "skill_performance",
+    "crash_summary": "crash_reports",
+    "human_feedback": "human_feedback",
+    "sandbox_block": "sandbox_blocks",
+    "provider_performance": "provider_performance",
+}
+_PRIVATE = re.compile(
+    r"pass(word|wd)?|secret|api.?key|token|authorization|credential|cookie|private.?key"
+    r"|prompt|attachment|media|mcap|serial|installation.?id|local.?salt",
+    re.I,
+)
+_MAX_INPUT = 64 * 1024 * 1024
 
 
 class FeedbackExporter:
-    """Export recent telemetry and feedback events to a local bundle."""
+    """Local export can include raw events. Network submissions never do."""
 
     def __init__(self, home: Path) -> None:
-        self.home = Path(home)
-        self.feedback_config = FeedbackConfig.load(home)
-        self.text_redactor = TextRedactor(
-            enabled=self.feedback_config.redaction.get("text", {}).get("enabled", True),
-        )
+        self.home = Path(home).absolute()
+        self.text_redactor = TextRedactor()
 
     def export(
         self,
@@ -31,79 +49,141 @@ class FeedbackExporter:
         redact: bool = False,
         output_path: Path | str | None = None,
     ) -> Path:
-        """Collect events and write a gzipped tar archive."""
-        output_path = Path(output_path) if output_path else self._default_output_path()
-        output_path.parent.mkdir(parents=True, exist_ok=True)
+        return self.save(self._archive(days, redact)[0], output_path)
 
-        telemetry_records = self._collect_events("telemetry", days, redact)
-        feedback_records = self._collect_events("feedback", days, redact)
+    def save(self, data: bytes, output_path: Path | str | None = None) -> Path:
+        path = (
+            Path(output_path).absolute()
+            if output_path is not None
+            else self.home / "feedback" / "bundles" / f"feedback_export_{uuid.uuid4().hex}.tar.gz"
+        )
+        with open_directory(path.parent, create=True) as parent:
+            fd = os.open(path.name, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=parent)
+            try:
+                with os.fdopen(fd, "wb") as stream:
+                    stream.write(data)
+            except BaseException:
+                os.unlink(path.name, dir_fd=parent)
+                raise
+        return path
 
-        with tarfile.open(output_path, "w:gz") as tar:
-            self._add_jsonl(tar, telemetry_records, "telemetry.jsonl")
-            self._add_jsonl(tar, feedback_records, "feedback.jsonl")
-            manifest = {
-                "schema_version": "rosclaw.feedback.export.v1",
-                "exported_at": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
-                "days": days,
-                "redacted": redact,
-                "telemetry_event_count": len(telemetry_records),
-                "feedback_event_count": len(feedback_records),
-                "local_size_mb": directory_size_mb(self.home / "telemetry")
-                + directory_size_mb(self.home / "feedback"),
-            }
-            self._add_json(tar, manifest, "manifest.json")
+    def submission(self, days: int, config: FeedbackConfig) -> tuple[bytes, int]:
+        return self._archive(days, True, config)
 
-        return output_path
+    def _archive(
+        self, days: int, redact: bool, policy: FeedbackConfig | None = None
+    ) -> tuple[bytes, int]:
+        if type(days) is not int or not 1 <= days <= 366:
+            raise ValueError("choose between 1 and 366 days")
+        remaining = _MAX_INPUT
+        today = datetime.now(UTC)
+        manifest = {
+            "schema_version": "rosclaw.feedback.export.v1",
+            "exported_at": today.isoformat().replace("+00:00", "Z"),
+            "days": days,
+            "redacted": redact,
+        }
+        if policy is None:
+            manifest["local_size_mb"] = directory_size_mb(
+                self.home / "telemetry"
+            ) + directory_size_mb(self.home / "feedback")
+        result = io.BytesIO()
+        feedback_count = 0
+        with tarfile.open(fileobj=result, mode="w:gz") as tar:
+            for kind in ("telemetry", "feedback"):
+                count = 0
+                records = io.BytesIO()
+                if policy is None or kind == "feedback":
+                    for offset in range(days):
+                        path = event_file_for_date(self.home, kind, today - timedelta(days=offset))
+                        if not path.exists():
+                            continue
+                        with open_directory(path.parent) as parent:
+                            fd = os.open(
+                                path.name,
+                                os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+                                dir_fd=parent,
+                            )
+                        with os.fdopen(fd, "rb") as stream:
+                            remaining, n = self._collect(stream, records, remaining, policy, redact)
+                            count += n
+                if count:
+                    self._member(tar, f"{kind}.jsonl", records.getvalue())
+                manifest[f"{kind}_event_count"] = count
+                if kind == "feedback":
+                    feedback_count = count
+            self._member(tar, "manifest.json", json.dumps(manifest).encode())
+        return result.getvalue(), feedback_count
 
-    def _collect_events(
+    def _collect(
         self,
-        kind: str,
-        days: int,
+        stream: BinaryIO,
+        records: io.BytesIO,
+        remaining: int,
+        policy: FeedbackConfig | None,
         redact: bool,
-    ) -> list[dict[str, Any]]:
-        records: list[dict[str, Any]] = []
-        today = datetime.now(UTC).date()
-        for offset in range(days + 1):
-            date = datetime.fromordinal(today.toordinal() - offset).replace(tzinfo=UTC)
-            path = event_file_for_date(self.home, kind, date=date)
-            for record in read_events(path):
-                if redact:
-                    record = self._redact_record(record)
-                records.append(record)
-        return records
-
-    def _redact_record(self, record: dict[str, Any]) -> dict[str, Any]:
-        result: dict[str, Any] = {}
-        for key, value in record.items():
-            if isinstance(value, str):
-                result[key] = self.text_redactor.redact(value)
-            elif isinstance(value, dict):
-                result[key] = self._redact_record(value)
-            elif isinstance(value, list):
-                result[key] = [
-                    self.text_redactor.redact(v) if isinstance(v, str) else v for v in value
-                ]
-            else:
-                result[key] = value
-        return result
+    ) -> tuple[int, int]:
+        info = os.fstat(stream.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise ValueError("expected a single regular events file")
+        count = 0
+        while line := stream.readline(remaining + 1):
+            remaining -= len(line)
+            if remaining < 0:
+                raise OverflowError("feedback input too large")
+            if not line.strip():
+                continue
+            event = json.loads(line)
+            if not isinstance(event, dict):
+                raise ValueError("invalid feedback event")
+            if policy is not None:
+                event = self._permitted(event, policy)
+                if not event:
+                    continue
+            if redact:
+                event = self._redact(event)
+            records.write(json.dumps(event, ensure_ascii=False, allow_nan=False).encode() + b"\n")
+            count += 1
+        return remaining, count
 
     @staticmethod
-    def _add_jsonl(tar: tarfile.TarFile, records: list[dict[str, Any]], name: str) -> None:
-        if not records:
-            return
-        text = "".join(json.dumps(r, ensure_ascii=False, default=str) + "\n" for r in records)
-        encoded = text.encode("utf-8")
-        info = tarfile.TarInfo(name=name)
-        info.size = len(encoded)
-        tar.addfile(info, io.BytesIO(encoded))
+    def _permitted(event: dict, config: FeedbackConfig) -> dict:
+        category = event.get("category")
+        if not isinstance(category, str) or category not in _CATEGORIES:
+            return {}
+        settings = config.collect.get(_CATEGORIES[category])
+        if (
+            not isinstance(settings, dict)
+            or settings.get("enabled") is not True
+            or settings.get("local_only") is not False
+            or event.get("local_only", False) is not False
+        ):
+            return {}
+        record = {"category": category}
+        if category == "human_feedback" and isinstance(event.get("message"), str):
+            record["message"] = event["message"]
+        for key in ("count", "success_count", "failure_count", "duration_ms", "rating"):
+            if type(event.get(key)) is int and 0 <= event[key] < 2**63:
+                record[key] = event[key]
+        return record
+
+    def _redact(self, value: Any) -> Any:
+        if isinstance(value, str):
+            return self.text_redactor.redact(value)
+        if isinstance(value, list):
+            return [self._redact(item) for item in value]
+        if isinstance(value, dict):
+            return {
+                self.text_redactor.redact(k): "[REDACTED]"
+                if _PRIVATE.search(k)
+                else self._redact(v)
+                for k, v in value.items()
+            }
+        return value
 
     @staticmethod
-    def _add_json(tar: tarfile.TarFile, data: dict[str, Any], name: str) -> None:
-        encoded = json.dumps(data, ensure_ascii=False, indent=2).encode("utf-8")
+    def _member(tar: tarfile.TarFile, name: str, data: bytes) -> None:
         info = tarfile.TarInfo(name=name)
-        info.size = len(encoded)
-        tar.addfile(info, io.BytesIO(encoded))
-
-    def _default_output_path(self) -> Path:
-        ts = datetime.now(UTC).strftime("%Y%m%d_%H%M%S")
-        return self.home / "feedback" / "bundles" / f"feedback_export_{ts}.tar.gz"
+        info.size = len(data)
+        info.mode = 0o600
+        tar.addfile(info, io.BytesIO(data))

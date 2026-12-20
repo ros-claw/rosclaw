@@ -6,11 +6,13 @@ import argparse
 import contextlib
 import json
 import sys
+from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 from rosclaw import __version__
+from rosclaw.feedback.consent import ConsentManager
 from rosclaw.feedback.installation import InstallationManager
 from rosclaw.feedback.telemetry_client import TelemetryClient
 
@@ -216,12 +218,14 @@ def _interactive_telemetry() -> bool:
     return ask_yes_no("Enable lightweight product telemetry", False)
 
 
-def _telemetry_choice(args: argparse.Namespace, *, interactive: bool = False) -> bool:
-    if getattr(args, "no_telemetry", False):
+def _consent_choice(
+    args: argparse.Namespace, name: str, ask: Callable[[], bool] | None = None
+) -> bool:
+    if getattr(args, f"no_{name}", False):
         return False
-    if getattr(args, "telemetry", False) is True:
+    if getattr(args, name, False) is True:
         return True
-    return interactive and _interactive_telemetry()
+    return ask() if ask else False
 
 
 def _interactive_diagnostics() -> bool:
@@ -239,8 +243,9 @@ def _interactive_diagnostics() -> bool:
 
 def _interactive_rich_feedback() -> bool:
     print(
-        "\nRich feedback bundles (logs, media, MCAP) are only uploaded manually.\n"
-        "Keep manual-only mode enabled for maximum privacy."
+        "\nManual feedback shares only selected feedback categories. "
+        "Media, MCAP and product telemetry are excluded.\n"
+        "All categories start local-only in config/feedback.yaml."
     )
     return ask_yes_no("Enable manual rich feedback upload", False)
 
@@ -296,9 +301,9 @@ def run_firstboot_interactive(args: argparse.Namespace) -> int:
     if enable_mcp:
         enable_mcp = ask_yes_no("Generate MCP config sample", True)
 
-    telemetry_enabled = _telemetry_choice(args, interactive=True)
-    diagnostics_enabled = _interactive_diagnostics()
-    rich_feedback_enabled = _interactive_rich_feedback()
+    telemetry_enabled = _consent_choice(args, "telemetry", _interactive_telemetry)
+    diagnostics_enabled = _consent_choice(args, "diagnostics", _interactive_diagnostics)
+    rich_feedback_enabled = _consent_choice(args, "rich_feedback", _interactive_rich_feedback)
 
     _print_summary(
         home=home,
@@ -353,13 +358,9 @@ def run_firstboot_noninteractive(args: argparse.Namespace) -> int:
     robot = getattr(args, "robot", "sim_ur5e")
     safety = getattr(args, "safety", "strict")
 
-    telemetry_enabled = _telemetry_choice(args)
-    diagnostics_enabled = getattr(args, "diagnostics", False) and not getattr(
-        args, "no_diagnostics", False
-    )
-    rich_feedback_enabled = getattr(args, "rich_feedback", False) and not getattr(
-        args, "no_rich_feedback", False
-    )
+    telemetry_enabled = _consent_choice(args, "telemetry")
+    diagnostics_enabled = _consent_choice(args, "diagnostics")
+    rich_feedback_enabled = _consent_choice(args, "rich_feedback")
     enable_mcp = not getattr(args, "disable_mcp", False)
 
     use_cases = {
@@ -484,8 +485,14 @@ def _write_firstboot(
         install_channel=install_channel,
         telemetry_enabled=telemetry_enabled,
         diagnostics_enabled=diagnostics_enabled,
-        rich_feedback_enabled=rich_feedback_enabled,
+        rich_feedback_enabled=False,
     )
+    if rich_feedback_enabled:
+        try:
+            ConsentManager(home).set_rich_feedback(True)
+        except ValueError as exc:
+            print(str(exc), file=sys.stderr)
+            return 1
 
     client = TelemetryClient(home)
     if telemetry_enabled:

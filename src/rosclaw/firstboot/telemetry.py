@@ -18,8 +18,9 @@ def generate_telemetry_yaml(home: Path, enabled: bool = False) -> Path:
 
 
 def generate_feedback_yaml(home: Path) -> Path:
-    """Generate feedback.yaml with the full v1 local feedback spec."""
-    return FeedbackConfig().save(home)
+    """Create defaults only on first use. Retain local sharing and recipient choices."""
+    path = home / "config" / "feedback.yaml"
+    return path if path.exists() or path.is_symlink() else FeedbackConfig().save(home)
 
 
 def load_telemetry_yaml(home: Path) -> dict:

@@ -8,7 +8,9 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from .config import TelemetryConfig, is_product_telemetry_enabled
+from rosclaw.utils.files import atomic_write_bytes
+
+from .config import FeedbackConfig, TelemetryConfig, is_product_telemetry_enabled
 from .installation import InstallationManager
 from .store import append_event
 
@@ -35,9 +37,11 @@ class ConsentManager:
     def ensure(self) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
 
-    def show(self) -> ConsentState:
+    def show(self, *, config: FeedbackConfig | None = None) -> ConsentState:
         install = self.installation.get_installation()
         consent = self._load_consent()
+        config = config or FeedbackConfig.load(self.home)
+        recipient = config.recipient()
         return ConsentState(
             product_telemetry=is_product_telemetry_enabled(self.home),
             diagnostics=bool(
@@ -46,7 +50,11 @@ class ConsentManager:
             rich_feedback=bool(
                 install
                 and install.rich_feedback_enabled
-                and consent.get("rich_feedback", True) is True
+                and consent.get("rich_feedback") is True
+                and config.mode["enabled"] is True
+                and config.mode["upload"] is True
+                and recipient
+                and recipient == consent.get("feedback_endpoint")
             ),
             updated_at=consent.get("updated_at", install.created_at if install else ""),
         )
@@ -65,7 +73,7 @@ class ConsentManager:
         consent = self._load_consent()
         consent["diagnostics"] = enabled
         consent["updated_at"] = datetime.now(UTC).isoformat().replace("+00:00", "Z")
-        self.path.write_text(json.dumps(consent, indent=2, ensure_ascii=False), encoding="utf-8")
+        atomic_write_bytes(self.path, json.dumps(consent, indent=2).encode())
         self.installation.set_diagnostics_enabled(enabled)
         self._audit("set_diagnostics", {"enabled": enabled})
         return self.show()
@@ -73,10 +81,21 @@ class ConsentManager:
     def set_rich_feedback(self, enabled: bool) -> ConsentState:
         self.ensure()
         consent = self._load_consent()
+        config = FeedbackConfig.load(self.home)
+        if enabled and (not config.recipient() or config.mode["enabled"] is not True):
+            raise ValueError(
+                "Check the feedback settings and HTTPS endpoint before enabling upload."
+            )
+        config.mode["upload"] = enabled
+        if not enabled:
+            self.installation.set_rich_feedback_enabled(False)
+        config.save(self.home)
         consent["rich_feedback"] = enabled
+        consent["feedback_endpoint"] = config.recipient() if enabled else None
         consent["updated_at"] = datetime.now(UTC).isoformat().replace("+00:00", "Z")
-        self.path.write_text(json.dumps(consent, indent=2, ensure_ascii=False), encoding="utf-8")
-        self.installation.set_rich_feedback_enabled(enabled)
+        atomic_write_bytes(self.path, json.dumps(consent, indent=2).encode())
+        if enabled:
+            self.installation.set_rich_feedback_enabled(True)
         self._audit("set_rich_feedback", {"enabled": enabled})
         return self.show()
 
@@ -88,7 +107,7 @@ class ConsentManager:
             "rich_feedback": False,
             "updated_at": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
         }
-        self.path.write_text(json.dumps(consent, indent=2, ensure_ascii=False), encoding="utf-8")
+        atomic_write_bytes(self.path, json.dumps(consent, indent=2).encode())
         self.installation.set_diagnostics_enabled(False)
         self.installation.set_rich_feedback_enabled(False)
         self._audit("revoke_all", {})

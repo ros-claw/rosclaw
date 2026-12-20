@@ -84,7 +84,7 @@ def add_feedback_subparser(subparsers: argparse._SubParsersAction) -> None:  # t
         "--dry-run", action="store_true", help="Prepare bundle without uploading"
     )
     upload_parser.add_argument(
-        "--include-media", action="store_true", help="Include local media files"
+        "--include-media", action="store_true", help=argparse.SUPPRESS
     )
 
 
@@ -138,7 +138,8 @@ def cmd_feedback_status(args: argparse.Namespace) -> int:
     print("Rich Feedback:")
     print("  manual_upload_only: True")
     print("  raw_prompt_upload: False")
-    print(f"  raw_media_upload: {consent.rich_feedback and False}")
+    print(f"  upload_consent: {consent.rich_feedback}")
+    print("  raw_media_upload: False")
     print("  raw_mcap_upload: False\n")
 
     print("Local Store:")
@@ -151,9 +152,9 @@ def cmd_feedback_status(args: argparse.Namespace) -> int:
     print("  disable telemetry:")
     print("    rosclaw feedback telemetry off\n")
     print("  export local feedback:")
-    print("    rosclaw feedback export --days 7\n")
+    print("    rosclaw feedback export --redact --days 7\n")
     print("  upload redacted feedback:")
-    print("    rosclaw feedback upload --redact")
+    print("    rosclaw feedback upload --redact --dry-run")
     return 0
 
 
@@ -219,7 +220,11 @@ def cmd_feedback_consent(args: argparse.Namespace) -> int:
     elif args.diagnostics:
         state = mgr.set_diagnostics(True)
     elif args.rich_feedback:
-        state = mgr.set_rich_feedback(True)
+        try:
+            state = mgr.set_rich_feedback(True)
+        except ValueError as exc:
+            print(exc)
+            return 1
     else:
         state = mgr.show()
 
@@ -242,11 +247,18 @@ def cmd_feedback_consent(args: argparse.Namespace) -> int:
 
 def cmd_feedback_export(args: argparse.Namespace) -> int:
     home = resolve_home(getattr(args, "workspace", None))
-    output = FeedbackExporter(home).export(
-        days=args.days,
-        redact=args.redact,
-        output_path=args.output,
-    )
+    if not 1 <= args.days <= 366:
+        print("Choose between 1 and 366 days.")
+        return 1
+    try:
+        output = FeedbackExporter(home).export(
+            days=args.days,
+            redact=args.redact,
+            output_path=args.output,
+        )
+    except (ValueError, OSError, OverflowError, RecursionError):
+        print("Check the local events and choose a new output path.")
+        return 1
     print(f"Exported feedback bundle to: {output}")
     return 0
 
@@ -267,6 +279,7 @@ def cmd_feedback_upload(args: argparse.Namespace) -> int:
 
     if result.get("dry_run"):
         print(f"Dry-run prepared bundle: {result.get('bundle_path')}")
+        print(f"Shareable feedback events: {result['feedback_event_count']}")
         return 0
 
     print("Feedback upload accepted.")

@@ -5,12 +5,23 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 import yaml
 
 from rosclaw.utils.files import atomic_write_bytes
 
 from .installation import InstallationManager
+
+
+def _merge(existing: dict[str, Any], defaults: dict[str, Any]) -> dict[str, Any]:
+    result = dict(existing)
+    for key, value in defaults.items():
+        if key not in result:
+            result[key] = value
+        elif isinstance(value, dict) and isinstance(result.get(key), dict):
+            result[key] = _merge(result[key], value)
+    return result
 
 
 @dataclass
@@ -29,7 +40,7 @@ class TelemetryConfig:
         self._apply_defaults()
 
     def _apply_defaults(self) -> None:
-        self.mode = self._merge(
+        self.mode = _merge(
             self.mode,
             {
                 "enabled": False,
@@ -38,7 +49,7 @@ class TelemetryConfig:
                 "rich_feedback_upload": False,
             },
         )
-        self.identity = self._merge(
+        self.identity = _merge(
             self.identity,
             {
                 "use_anonymous_installation_id": True,
@@ -49,7 +60,7 @@ class TelemetryConfig:
                 "rotate_installation_id": False,
             },
         )
-        self.product_telemetry = self._merge(
+        self.product_telemetry = _merge(
             self.product_telemetry,
             {
                 "enabled": False,
@@ -65,7 +76,7 @@ class TelemetryConfig:
                 "send_duration_bucket": True,
             },
         )
-        self.diagnostics = self._merge(
+        self.diagnostics = _merge(
             self.diagnostics,
             {
                 "enabled": False,
@@ -79,7 +90,7 @@ class TelemetryConfig:
                 "include_logs": False,
             },
         )
-        self.rich_feedback = self._merge(
+        self.rich_feedback = _merge(
             self.rich_feedback,
             {
                 "enabled": False,
@@ -91,7 +102,7 @@ class TelemetryConfig:
                 "raw_trace_upload": False,
             },
         )
-        self.upload = self._merge(
+        self.upload = _merge(
             self.upload,
             {
                 "endpoint": "https://www.rosclaw.io/api/telemetry/event",
@@ -102,16 +113,6 @@ class TelemetryConfig:
                 "max_events_per_batch": 50,
             },
         )
-
-    @staticmethod
-    def _merge(existing: dict[str, Any], defaults: dict[str, Any]) -> dict[str, Any]:
-        result = dict(existing)
-        for key, value in defaults.items():
-            if key not in result:
-                result[key] = value
-            elif isinstance(value, dict) and isinstance(result.get(key), dict):
-                result[key] = TelemetryConfig._merge(result[key], value)
-        return result
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -204,7 +205,7 @@ class FeedbackConfig:
         self._apply_defaults()
 
     def _apply_defaults(self) -> None:
-        self.mode = self._merge(
+        self.mode = _merge(
             self.mode,
             {
                 "enabled": True,
@@ -213,7 +214,7 @@ class FeedbackConfig:
                 "redact": True,
             },
         )
-        self.retention = self._merge(
+        self.retention = _merge(
             self.retention,
             {
                 "local_days": 30,
@@ -222,7 +223,7 @@ class FeedbackConfig:
                 "uploaded_attachments_days": 30,
             },
         )
-        self.collect = self._merge(
+        self.collect = _merge(
             self.collect,
             {
                 "failure_stats": {"enabled": True, "local_only": True},
@@ -236,7 +237,7 @@ class FeedbackConfig:
                 "mcap": {"enabled": False, "local_only": True},
             },
         )
-        self.redaction = self._merge(
+        self.redaction = _merge(
             self.redaction,
             {
                 "text": {
@@ -285,7 +286,7 @@ class FeedbackConfig:
                 },
             },
         )
-        self.upload = self._merge(
+        self.upload = _merge(
             self.upload,
             {
                 "endpoint": "https://www.rosclaw.io/api/feedback/upload",
@@ -296,16 +297,6 @@ class FeedbackConfig:
                 "max_bundle_mb": 25,
             },
         )
-
-    @staticmethod
-    def _merge(existing: dict[str, Any], defaults: dict[str, Any]) -> dict[str, Any]:
-        result = dict(existing)
-        for key, value in defaults.items():
-            if key not in result:
-                result[key] = value
-            elif isinstance(value, dict) and isinstance(result.get(key), dict):
-                result[key] = FeedbackConfig._merge(result[key], value)
-        return result
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -319,14 +310,33 @@ class FeedbackConfig:
 
     def save(self, home: Path) -> Path:
         path = home / "config" / "feedback.yaml"
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(
+        atomic_write_bytes(
+            path,
             yaml.safe_dump(
                 self.to_dict(), default_flow_style=False, sort_keys=False, allow_unicode=True
-            ),
-            encoding="utf-8",
+            ).encode(),
         )
         return path
+
+    def recipient(self) -> str | None:
+        endpoint = self.upload.get("endpoint")
+        if not isinstance(endpoint, str) or not endpoint.startswith("https://"):
+            return None
+        try:
+            parsed = urlsplit(endpoint)
+            if (
+                parsed.hostname
+                and parsed.port != 0
+                and parsed.username is None
+                and not parsed.fragment
+                and not parsed.query
+                and "\\" not in endpoint
+                and all(32 < ord(c) <= 126 for c in endpoint)
+            ):
+                return endpoint
+        except ValueError:
+            pass
+        return None
 
     @classmethod
     def load(cls, home: Path) -> FeedbackConfig:
@@ -334,17 +344,18 @@ class FeedbackConfig:
         if not path.exists():
             return cls()
         try:
-            data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
-        except (yaml.YAMLError, OSError):
-            return cls()
-        return cls(
-            version=data.get("version", "1"),
-            mode=data.get("mode", {}),
-            retention=data.get("retention", {}),
-            collect=data.get("collect", {}),
-            redaction=data.get("redaction", {}),
-            upload=data.get("upload", {}),
-        )
+            data = yaml.safe_load(path.read_text(encoding="utf-8"))
+            sections = ("mode", "retention", "collect", "redaction", "upload")
+            if (
+                isinstance(data, dict)
+                and data.get("version", "1") == "1"
+                and all(isinstance(data.get(key, {}), dict) for key in sections)
+            ):
+                return cls(**{key: data.get(key, {}) for key in sections})
+        except (yaml.YAMLError, OSError, UnicodeError, RecursionError):
+            pass
+        # Never route an existing unreadable configuration to a default server.
+        return cls(mode={"enabled": False}, upload={"endpoint": None})
 
 
 __all__ = ["TelemetryConfig", "FeedbackConfig"]

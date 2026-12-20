@@ -9,7 +9,9 @@ class TextRedactor:
     """Redact sensitive substrings from free text."""
 
     PATTERNS = {
-        "email": (re.compile(r"[\w.-]+@[\w.-]+\.[\w]{2,}"), "[REDACTED_EMAIL]"),
+        "bearer": (re.compile(r"\bbearer\s+\S+", re.I), "[REDACTED_TOKEN]"),
+        "key": (re.compile(r"\bsk-[\w.-]{8,}"), "[REDACTED_SECRET]"),
+        "email": (re.compile(r"(?<![\w.-])[\w.-]+@[\w.-]+\.[\w]{2,}"), "[REDACTED_EMAIL]"),
         "url": (re.compile(r"https?://[^\s'\"<>]+"), "[REDACTED_URL]"),
         "jwt": (
             re.compile(r"\beyJ[A-Za-z0-9_-]*\.eyJ[A-Za-z0-9_-]*\.[A-Za-z0-9_-]*\b"),
@@ -17,7 +19,7 @@ class TextRedactor:
         ),
         "api_key": (
             re.compile(
-                r"\b(?:api[_-]?key|token|secret|password|passwd|pwd)\s*[:=]\s*['\"]?[\w-]{8,}['\"]?",
+                r"""\b(?:api[_-]?key|token|secret|password|passwd|pwd)\s*[:=]\s*(?:"[^"]*"|'[^']*'|\S+)""",
                 re.IGNORECASE,
             ),
             "[REDACTED_SECRET]",

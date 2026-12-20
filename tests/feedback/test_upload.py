@@ -5,7 +5,10 @@ from __future__ import annotations
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
+from rosclaw.feedback.config import FeedbackConfig
+from rosclaw.feedback.consent import ConsentManager
 from rosclaw.feedback.installation import InstallationManager
+from rosclaw.feedback.store import append_event, event_file_for_date
 from rosclaw.feedback.upload import FeedbackUploader
 
 
@@ -30,7 +33,15 @@ class TestFeedbackUploader:
         home = tmp_path / ".rosclaw"
         InstallationManager(home).ensure_installation()
 
-        mock_response = MagicMock()
+        cfg = FeedbackConfig()
+        cfg.collect["human_feedback"]["local_only"] = False
+        cfg.save(home)
+        ConsentManager(home).set_rich_feedback(True)
+        append_event(
+            event_file_for_date(home, "feedback"),
+            {"category": "human_feedback", "message": "sample"},
+        )
+        mock_response = MagicMock(status_code=200)
         mock_response.text = '{"ok": true, "request_id": "fb_123"}'
         mock_response.json.return_value = {"ok": True, "request_id": "fb_123"}
         mock_response.raise_for_status.return_value = None
