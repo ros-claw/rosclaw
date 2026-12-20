@@ -8,6 +8,8 @@ import re
 from pathlib import Path
 from typing import Any
 
+from rosclaw.utils.files import regular_file
+
 _CANDIDATE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 _MAX_CANDIDATE_FILE_BYTES = 4 * 1024 * 1024
 
@@ -17,7 +19,8 @@ def sha256_hex(data: bytes) -> str:
 
 
 def sha256_file(path: Path) -> str:
-    return sha256_hex(path.read_bytes())
+    with regular_file(path.absolute(), None) as (handle, _):
+        return hashlib.file_digest(handle, "sha256").hexdigest()
 
 
 def validate_candidate_id(candidate_id: str) -> str:
@@ -49,26 +52,12 @@ def compute_candidate_evidence_hash(root: Path, candidate_id: str) -> str:
     return f"sha256:{sha256_hex(payload)}"
 
 
-def compute_skill_hashes(
-    root: Path,
-    include_evidence: bool = False,
-    exclude_globs: list[str] | None = None,
-) -> dict[str, Any]:
-    """Compute sha256 hashes for tracked skill package files.
-
-    Args:
-        root: Skill package root directory.
-        include_evidence: Whether to include evidence/ files (default False for summaries only).
-        exclude_globs: Relative path globs to skip.
-    """
-    exclude_globs = exclude_globs or []
-    tracked_prefixes = [
+_ROOT_FILES = frozenset(
+    {
         "skill.yaml",
         "README.md",
         "SKILL.md",
         "behavior_tree.xml",
-        "prompts/",
-        "policies/",
         "providers.yaml",
         "e-urdf-compat.yaml",
         "safety.yaml",
@@ -76,29 +65,48 @@ def compute_skill_hashes(
         "darwin_eval.yaml",
         "lineage.yaml",
         "CHANGELOG.md",
-    ]
-    if include_evidence:
-        tracked_prefixes.append("evidence/reports/")
+    }
+)
 
+
+def compute_skill_hashes(
+    root: Path,
+    include_evidence: bool = False,
+    exclude_globs: list[str] | None = None,
+    *,
+    archive_evidence: str | None = None,
+) -> dict[str, Any]:
+    """Hash the active skill, or the exact publishable payload for an archive."""
+    prefixes = ["prompts/", "policies/"]
+    if archive_evidence is not None:
+        if archive_evidence not in ("none", "summary", "full"):
+            raise ValueError("Invalid skill evidence selection")
+        prefixes.append("tests/")
+        include_evidence = archive_evidence != "none"
+    if include_evidence:
+        prefixes.append("evidence/" if archive_evidence == "full" else "evidence/reports/")
     files: dict[str, str] = {}
     for path in sorted(root.rglob("*")):
+        rel = path.relative_to(root).as_posix()
+        if rel.startswith(tuple(exclude_globs or [])):
+            continue
+        if path.is_symlink() and (
+            rel in _ROOT_FILES
+            or rel.startswith(tuple(prefixes))
+            or any(p.startswith(rel + "/") for p in prefixes)
+        ):
+            raise ValueError(f"Linked skill asset: {rel}")
+        if rel not in _ROOT_FILES and not rel.startswith(tuple(prefixes)):
+            continue
+        if path.is_dir():
+            continue
         if not path.is_file():
-            continue
-        try:
-            rel = path.relative_to(root).as_posix()
-        except ValueError:
-            continue
-        if any(rel.startswith(e) for e in exclude_globs):
-            continue
-        if not any(rel.startswith(p) for p in tracked_prefixes):
-            continue
+            raise ValueError(f"Invalid skill asset: {rel}")
         files[rel] = f"sha256:{sha256_file(path)}"
 
-    # Deterministic package hash over sorted file hashes.
-    digest_input = json.dumps(files, sort_keys=True).encode("utf-8")
-    package_hash = f"sha256:{sha256_hex(digest_input)}"
     return {
         "schema_version": "rosclaw.hashes.v1",
+        **({"evidence": archive_evidence} if archive_evidence is not None else {}),
         "files": files,
-        "package_hash": package_hash,
+        "package_hash": "sha256:" + sha256_hex(json.dumps(files, sort_keys=True).encode()),
     }

@@ -18,9 +18,7 @@ from rosclaw.skill.eval import evaluate_skill
 from rosclaw.skill.mining import mine_skill_candidate
 from rosclaw.skill.models import VALID_NAME_PATTERN, VALID_NAMESPACE_PATTERN, SkillPackage, SkillRef
 from rosclaw.skill.package import (
-    package_skill,
-    prepare_manifest,
-    scan_forbidden_content,
+    build_archive,
     verify_package,
 )
 from rosclaw.skill.promote import promote_candidate
@@ -334,42 +332,27 @@ def cmd_skill_package(args: argparse.Namespace) -> int:
     if not skill_dir.exists():
         print(f"[ROSClaw] Skill not found: {skill_dir}")
         return 1
-    pkg = SkillPackage(skill_dir).try_load()
-
-    # Pre-package forbidden content scan.
-    secrets, paths = scan_forbidden_content(skill_dir)
-    if secrets:
-        print("[ROSClaw] Secret scan failed:")
-        for s in secrets:
-            print(f"  {s}")
-        return 1
-    if paths:
-        print("[ROSClaw] Absolute path warnings:")
-        for p in paths:
-            print(f"  {p}")
-
-    archive = package_skill(
-        pkg,
-        output_dir=Path(args.output),
-        include_evidence=args.include_evidence,
-        format=args.format,
-    )
-
-    if args.json:
-        print(
-            json.dumps(
-                {"archive": str(archive), "manifest": prepare_manifest(pkg)},
-                indent=2,
-                ensure_ascii=False,
-            )
+    try:
+        archive, result = build_archive(
+            SkillPackage(skill_dir),
+            output_dir=Path(args.output),
+            include_evidence=args.include_evidence,
+            format=args.format,
         )
+    except (OSError, ValueError, TypeError, yaml.YAMLError, RecursionError) as exc:
+        print(json.dumps({"ok": False, "error": str(exc)}) if args.json else f"[ROSClaw] {exc}")
+        return 1
+    if args.json:
+        print(json.dumps({"archive": str(archive), **result}, ensure_ascii=False))
     else:
         print(f"[ROSClaw] Packaged: {archive}")
+        for issue in result["warnings"]:
+            print(f"  ⚠ {issue}")
     return 0
 
 
 def cmd_skill_verify_package(args: argparse.Namespace) -> int:
-    result = verify_package(Path(args.archive).expanduser().resolve())
+    result = verify_package(Path(args.archive).expanduser())
     if args.json:
         print(json.dumps(result, indent=2, ensure_ascii=False))
     else:

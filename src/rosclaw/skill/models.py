@@ -11,7 +11,8 @@ import semver
 import yaml
 from pydantic import BaseModel, Field, field_validator, model_validator
 
-from rosclaw.utils.files import atomic_write_bytes
+from rosclaw.utils.files import atomic_write_bytes, read_regular_file
+from rosclaw.utils.yaml import load_unique_yaml
 
 # ---------------------------------------------------------------------------
 # Constants
@@ -51,10 +52,7 @@ def _now_iso() -> str:
 
 
 def _load_yaml(path: Path) -> dict[str, Any]:
-    if not path.exists():
-        raise FileNotFoundError(path)
-    with open(path, encoding="utf-8") as f:
-        data = yaml.safe_load(f)
+    data = load_unique_yaml(read_regular_file(path.absolute(), max_bytes=8 * 1024 * 1024), plain=True)
     if data is None:
         return {}
     if not isinstance(data, dict):

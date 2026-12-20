@@ -8,7 +8,7 @@ from typing import Any
 
 import yaml
 
-from rosclaw.skill.hash import sha256_file
+from rosclaw.skill.hash import compute_skill_hashes
 from rosclaw.skill.models import (
     DarwinEvalYaml,
     DojoYaml,
@@ -20,6 +20,7 @@ from rosclaw.skill.models import (
     SkillYaml,
     ValidationReport,
 )
+from rosclaw.utils.files import read_json_object
 
 # ---------------------------------------------------------------------------
 # Schema validation
@@ -218,31 +219,28 @@ def validate_behavior_tree(path: Path) -> ValidationReport:
 
 def validate_package_integrity(pkg: SkillPackage) -> ValidationReport:
     report = ValidationReport()
-    hashes_path = pkg.root / ".rosclaw" / "hashes.json"
-    if not hashes_path.exists():
-        report.add_warning(".rosclaw/hashes.json missing; run `rosclaw skill package` first")
-        report.checks["package_integrity"] = False
+    report.checks["package_integrity"] = False
+    try:
+        stored = read_json_object(pkg.root / ".rosclaw/hashes.json")
+    except FileNotFoundError:
+        report.add_warning("Missing .rosclaw/hashes.json")
+        return report
+    except (OSError, ValueError, RecursionError) as exc:
+        report.add_error(f"Cannot read skill hashes: {exc}")
         return report
     try:
-        import json
-
-        stored = json.loads(hashes_path.read_text(encoding="utf-8"))
-        mismatches = []
-        for rel, expected in stored.get("files", {}).items():
-            path = pkg.root / rel
-            if not path.exists():
-                mismatches.append(f"{rel}: missing")
-                continue
-            actual = f"sha256:{sha256_file(path)}"
-            if actual != expected:
-                mismatches.append(f"{rel}: hash mismatch")
-        if mismatches:
-            for m in mismatches:
-                report.add_error(f"package integrity: {m}")
-        else:
-            report.checks["package_integrity"] = True
-    except Exception as exc:  # noqa: BLE001
-        report.add_error(f"package integrity check failed: {exc}")
+        # Recompute from local files. Never follow names supplied by the index.
+        files = stored["files"]
+        if not isinstance(files, dict) or "skill.yaml" not in files:
+            raise ValueError("Incomplete skill hash index")
+        reports = any(key.startswith("evidence/reports/") for key in files)
+        if stored != compute_skill_hashes(
+            pkg.root, include_evidence=reports, archive_evidence=stored.get("evidence")
+        ):
+            raise ValueError("Skill hash index does not match the package")
+        report.checks["package_integrity"] = True
+    except (OSError, ValueError, TypeError, KeyError, RecursionError) as exc:
+        report.add_error(f"Package integrity check failed: {exc}")
     return report
 
 

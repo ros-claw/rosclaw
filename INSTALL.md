@@ -915,6 +915,21 @@ refuses links, installed version trees and collisions with another registered
 location. If registration fails, check the reported error and preserve the
 original registry before repairing it.
 
+Build a local archive with `rosclaw skill package ./skills/table_probe --output ./dist --include-evidence summary --json`.
+Run `rosclaw skill verify-package ARCHIVE --json` on the resulting file.
+The default `summary` choice includes only reports under `evidence/reports/`.
+Use `none` to omit the evidence directory or `full` to include recordings and
+other evidence. Review files for private data before sharing a package. Local
+snapshots and upload receipts stay in the workspace.
+
+Packaging checks the current files against any existing evaluation index.
+After editing a validated policy, evaluate and promote the updated candidate
+before packaging it. Each new archive contains its own file index, manifest
+and dependency lock. The verifier checks their consistency and rejects older
+archives without this evidence selection and lock binding. Rebuild those
+from a trusted workspace. Verify publisher identity and the archive digest
+separately. A package check grants no permission to control a device.
+
 ## Developer Install from Source
 
 Run `make install` for editable Core, developer dependencies and the local

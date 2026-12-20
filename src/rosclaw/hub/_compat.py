@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import gzip
 import os
 import tarfile
 from pathlib import Path, PurePosixPath
+from typing import BinaryIO
 
 PathLike = str | Path
 
@@ -126,7 +128,22 @@ def extractall_tar(
         _copy_member(tar, member, target)
 
 
+def extract_tar_gz(stream: BinaryIO, root: Path) -> list[str]:
+    """Require one complete archive, including the end blocks and gzip trailer."""
+    with (
+        gzip.GzipFile(fileobj=stream, mode="rb") as payload,
+        tarfile.open(fileobj=payload, mode="r:") as tar,
+    ):
+        extractall_tar(tar, root)
+        payload.seek(tar.offset)
+        padding = payload.read(1024 * 1024 + 1)
+        if not 1024 <= len(padding) <= 1024 * 1024 or any(padding):
+            raise ValueError("Invalid end of archive")
+        return tar.getnames()
+
+
 __all__ = [
+    "extract_tar_gz",
     "DEFAULT_MAX_ARCHIVE_MEMBERS",
     "DEFAULT_MAX_UNCOMPRESSED_SIZE",
     "extractall_tar",

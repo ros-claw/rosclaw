@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import stat
@@ -9,6 +10,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager, suppress
 from pathlib import Path
 from tempfile import NamedTemporaryFile
+from typing import Any
 from uuid import uuid4
 
 
@@ -98,3 +100,25 @@ def read_regular_file(
         if len(content) != expected:
             raise ValueError("ARTIFACT_PAYLOAD_CHANGED")
         return content
+
+
+def read_json_object(path: Path, *, max_bytes: int = 8 * 1024 * 1024) -> dict[str, Any]:
+    """Read a bounded local record with unique keys, without following links."""
+
+    def unique(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        fields = dict(pairs)
+        if len(fields) != len(pairs):
+            raise ValueError("Duplicate field in JSON record")
+        return fields
+
+    def invalid(value: str) -> None:
+        raise ValueError(f"Invalid JSON number: {value}")
+
+    result = json.loads(
+        read_regular_file(path.absolute(), max_bytes=max_bytes),
+        object_pairs_hook=unique,
+        parse_constant=invalid,
+    )
+    if not isinstance(result, dict):
+        raise ValueError("Expected JSON object")
+    return result
