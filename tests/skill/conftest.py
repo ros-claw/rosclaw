@@ -1,11 +1,4 @@
-"""Shared hermetic fixtures for the Skill Runtime 2.0 red-test suite (PR-1).
-
-No network and no real ``~/.rosclaw`` writes: the "official registry" is a
-local ``file://`` URL and the skill package tarball is built inside the
-test's tmp dir. The fixtures pin the *contract* the implementation PRs
-(PR-2 catalog/resolver, PR-3 installer, PR-5 hostops) must satisfy — see
-rosclaw_skill优化.md §43.
-"""
+"""Hermetic local registry and package fixtures for skill discovery and installation."""
 
 from __future__ import annotations
 
@@ -57,38 +50,8 @@ safety:
   arbitrary_root_shell: false
 """
 
-# The fixture planner emits typed HostOps only — never raw shell (doc §19).
-ROS_INSTALL_ENTRYPOINT = '''\
-"""Fixture ros_install entrypoint: typed plan, verify and recover hooks."""
-
-
-def plan(context, args):
-    distro = {"24.04": "jazzy", "22.04": "humble"}[context["os_version"]]
-    return {
-        "skill": "ros-claw/ros_install@0.2.0",
-        "domain": "host",
-        "target": {
-            "os": "ubuntu",
-            "version": context["os_version"],
-            "arch": context["arch"],
-        },
-        "operations": [
-            {"type": "package.install", "packages": ["software-properties-common"]},
-            {"type": "repository.enable", "repository": "universe"},
-            {"type": "artifact.fetch", "source": "ros2-apt-source"},
-            {"type": "package.install_deb", "artifact": "ros2-apt-source"},
-            {"type": "package.install", "packages": [f"ros-{distro}-desktop"]},
-        ],
-    }
-
-
-def verify(context, receipt):
-    return {"ros2_cli": "PASS", "rosdep": "PASS", "pub_sub": "PASS", "result": "VERIFIED"}
-
-
-def recover(context, failure):
-    return {"action": "dpkg_recovery"}
-'''
+# Remote packages may contain Python. Discovery and installation must never import it.
+ROS_INSTALL_ENTRYPOINT = 'raise AssertionError("downloaded skill ran")'
 
 
 def build_package_tarball(root: Path, *, name: str = "ros_install",

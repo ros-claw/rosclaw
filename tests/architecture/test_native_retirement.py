@@ -37,3 +37,31 @@ def test_archive_and_operator_contracts_are_still_available():
     assert callable(artifact_payload.publish_copy)
     assert not hasattr(operator, "OperatorBroker")
     assert not hasattr(artifact_payload, "write_snapshot")
+
+
+def test_old_install_cannot_extend_core_or_sandbox(tmp_path):
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    import rosclaw
+
+    extra = tmp_path / "rosclaw"
+    (extra / "sandbox").mkdir(parents=True)
+    for root in (extra, extra / "sandbox"):
+        (root / "retired.py").write_text("raise AssertionError")
+    test = """
+import importlib.util
+import sys
+sys.path[:0] = sys.argv[1:]
+import rosclaw
+import rosclaw.sandbox
+for package in (rosclaw, rosclaw.sandbox):
+    assert len(package.__path__) == 1, package.__path__
+    assert importlib.util.find_spec(package.__name__ + '.retired') is None
+"""
+    subprocess.run(
+        [sys.executable, "-I", "-c", test, Path(rosclaw.__file__).parents[1], tmp_path],
+        check=True,
+        cwd=tmp_path,
+    )

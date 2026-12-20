@@ -95,14 +95,8 @@ P0_PRODUCT_TOOLS: tuple[str, ...] = (
     "explain_execution",
 )
 
-# Skill Runtime 2.0 capability tools (doc §26): agents resolve/invoke
-# capabilities without guessing skill names.
-P0_CAPABILITY_TOOLS: tuple[str, ...] = (
-    "resolve_capability",
-    "invoke_capability",
-    "get_skill_job",
-    "cancel_skill_job",
-)
+# Legacy skill discovery is read-only. Physical work goes through rosclawd.
+P0_CAPABILITY_TOOLS: tuple[str, ...] = ("resolve_capability",)
 
 # MuJoCo Simulation Harness tools (PR-MH6, ADR-0014, 规格 §25/§26):
 # Agent 原生物理实验面；全部 <= S1，usable_for_real_execution=false。
@@ -211,13 +205,7 @@ MCP_TOOL_SAFETY_LEVELS: dict[str, str] = {
     "rosclaw_know_build_reference_pack": "S0_READ_ONLY",
     "rosclaw_know_open_reference_pack": "S0_READ_ONLY",
     "rosclaw_how_advice": "S0_ADVISORY",
-    # Skill Runtime 2.0 capability tools (doc §26): resolution is read-only;
-    # invoke only ever creates an AWAITING_APPROVAL job — execution needs a
-    # plan-hash approval plus local-TTY authorization (§21/§23).
     "resolve_capability": "S0_READ_ONLY",
-    "get_skill_job": "S0_READ_ONLY",
-    "invoke_capability": "S3_GUARDED_ACTION",
-    "cancel_skill_job": "S3_GUARDED_ACTION",
 }
 
 

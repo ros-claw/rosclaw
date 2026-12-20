@@ -904,15 +904,6 @@ async def fleet_skill_compatibility() -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 
-def _capability_error(code: str, message: str) -> MCPError:
-    """Error envelope that honest clients can trust-read (UNAVAILABLE)."""
-    return MCPError(
-        code,
-        message,
-        details={"trust_level": "UNAVAILABLE", "usable_for_real_execution": False},
-    )
-
-
 @_tool
 async def resolve_capability(intent: str) -> dict[str, Any]:
     """Resolve a natural-language intent to a capability + skill implementation.
@@ -925,92 +916,6 @@ async def resolve_capability(intent: str) -> dict[str, Any]:
 
     resolution = await asyncio.to_thread(CapabilityResolver().resolve, intent)
     return resolution.to_dict()
-
-
-@_tool
-async def invoke_capability(capability_id: str, args: dict | None = None) -> dict[str, Any]:
-    """Invoke a capability: resolve → auto-acquire (official only) → plan
-    → AWAITING_APPROVAL job (doc §28/§29).
-
-    Host-domain execution never happens here: the job waits for an
-    approval bound to the plan hash (doc §21) and local-TTY authorization
-    (doc §23). Third-party skills are never auto-installed (doc §29).
-    """
-    return await asyncio.to_thread(_invoke_capability_sync, capability_id, args)
-
-
-def _invoke_capability_sync(capability_id: str, args: dict | None) -> dict[str, Any]:
-    from rosclaw.hostops.planner import plan_hash
-    from rosclaw.hostops.policy import HostOpsPolicy, HostOpsPolicyError
-    from rosclaw.skill.jobs import SkillJobStore
-    from rosclaw.skill.service import SkillPlanError, SkillService
-
-    service = SkillService()
-    hit = service.find_by_capability(capability_id)
-    if hit is None:
-        raise _capability_error(
-            "CAPABILITY_NOT_FOUND",
-            f"no skill implements capability {capability_id!r} in any catalog",
-        )
-    if not hit.installed:
-        if not hit.official:
-            # doc §29: third-party skills require an explicit operator install.
-            return {
-                "status": "INSTALL_REQUIRES_OPERATOR",
-                "capability": capability_id,
-                "selected_skill": hit.name,
-                "executed": False,
-                "instruction": f"run `rosclaw skill install {hit.name}` to proceed",
-            }
-        # doc §28: official (T1) skills may auto-acquire.
-        service.ensure_installed(hit.name)
-    try:
-        plan = service.plan(hit.name, args or {})
-        HostOpsPolicy().validate_plan(plan)
-    except (SkillPlanError, HostOpsPolicyError) as exc:
-        raise _capability_error("PLAN_REJECTED", f"plan for {hit.name} rejected: {exc}") from exc
-    job = SkillJobStore().create(
-        skill=hit.name,
-        capability=capability_id,
-        status="AWAITING_APPROVAL",
-        plan_hash=plan_hash(plan),
-        plan=plan,
-    )
-    return {
-        "status": "AWAITING_APPROVAL",
-        "job_id": job["job_id"],
-        "capability": capability_id,
-        "selected_skill": hit.name,
-        "plan_hash": job["plan_hash"],
-        "operations": [op["type"] for op in plan["operations"]],
-        "executed": False,
-        "instruction": (
-            f"approve with `rosclaw skill run {hit.name} --action install "
-            f"--approve {job['plan_hash']}`"
-        ),
-    }
-
-
-@_tool
-async def get_skill_job(job_id: str) -> dict[str, Any]:
-    """Read a skill job record (doc §24 stable /job semantics)."""
-    from rosclaw.skill.jobs import SkillJobStore
-
-    job = await asyncio.to_thread(SkillJobStore().get, job_id)
-    if job is None:
-        raise _capability_error("JOB_NOT_FOUND", f"skill job {job_id!r} not found")
-    return job
-
-
-@_tool
-async def cancel_skill_job(job_id: str) -> dict[str, Any]:
-    """Cancel a non-terminal skill job (doc §24/§26)."""
-    from rosclaw.skill.jobs import SkillJobStore
-
-    try:
-        return await asyncio.to_thread(SkillJobStore().cancel, job_id)
-    except KeyError as exc:
-        raise _capability_error("JOB_NOT_FOUND", str(exc)) from exc
 
 
 def _catalog(names: tuple[str, ...], overrides: dict[str, ToolFunc] | None = None) -> list[ToolFunc]:

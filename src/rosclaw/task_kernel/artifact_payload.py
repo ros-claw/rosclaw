@@ -5,11 +5,10 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-import stat
-from contextlib import contextmanager
 from pathlib import Path
 
-from rosclaw.utils.files import open_directory
+from rosclaw.utils.files import open_directory, regular_file
+from rosclaw.utils.files import read_regular_file as read_regular_file
 
 OWNED_SNAPSHOT = "owned_snapshot_v1"
 
@@ -42,39 +41,6 @@ def artifact_source_path(artifact: dict) -> str:
     return str(artifact.get("path", ""))
 
 
-@contextmanager
-def _regular_file(path: Path, size_bytes: int | None):
-    with open_directory(path.parent) as directory:
-        fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
-        with os.fdopen(fd, "rb") as handle:
-            before = os.fstat(handle.fileno())
-            if not stat.S_ISREG(before.st_mode):
-                raise ValueError("ARTIFACT_PAYLOAD_UNSAFE")
-            expected = before.st_size if size_bytes is None else size_bytes
-            if expected != before.st_size:
-                raise ValueError("ARTIFACT_PAYLOAD_CHANGED")
-            yield handle, expected
-            after = os.fstat(handle.fileno())
-            if (before.st_mtime_ns, before.st_ctime_ns) != (
-                after.st_mtime_ns,
-                after.st_ctime_ns,
-            ):
-                raise ValueError("ARTIFACT_PAYLOAD_CHANGED")
-
-
-def read_regular_file(
-    path: Path, *, size_bytes: int | None = None, max_bytes: int | None = None
-) -> bytes:
-    """Read a stable regular file with optional exact and maximum sizes."""
-    with _regular_file(path, size_bytes) as (handle, expected):
-        if max_bytes is not None and expected > max_bytes:
-            raise ValueError("ARTIFACT_PAYLOAD_TOO_LARGE")
-        content = handle.read(expected + 1)
-        if len(content) != expected:
-            raise ValueError("ARTIFACT_PAYLOAD_CHANGED")
-        return content
-
-
 def read_artifact_payload(path: Path, sha256: str, size_bytes: int | None) -> bytes:
     try:
         content = read_regular_file(path, size_bytes=size_bytes)
@@ -89,7 +55,7 @@ def verify_artifact_payload(path: Path, sha256: str, size_bytes: int) -> None:
     """Check a stored path without retaining the payload in memory."""
     digest = hashlib.sha256()
     try:
-        with _regular_file(path, size_bytes) as (handle, remaining):
+        with regular_file(path, size_bytes) as (handle, remaining):
             while remaining:
                 chunk = handle.read(min(remaining, 1024 * 1024))
                 if not chunk:

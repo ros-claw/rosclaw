@@ -207,6 +207,22 @@ Existing task artifacts remain accessible with `rosclaw artifact list` and
 `rosclaw artifact export ID PATH`. These commands read the historical
 mission ledger without running the Native Agent.
 
+### Migrating skills and host setup
+
+Use the machine's package manager and the operator's deployment process for
+ROS installation. ROSClaw 1.5 retires `host authorize`, `host execute`,
+downloaded host planners and their MCP job tools. Existing host jobs are
+read-only via `rosclaw skill job JOB_ID --json`. An archived authorization
+cannot resume a job or authorize a physical action. Keep a private copy of
+the old workspace including `skills/jobs` before upgrading.
+
+`rosclaw skill run` remains an alias for `rosclaw skill invoke` for built-in
+skills. The compatibility catalog supports discovery without auto-installing
+packages. Use the daemon's capability inventory and `request_guarded_action`
+for REAL work. Install sandbox plugins in the same environment as Core using
+their own distribution names. ROSClaw no longer combines package directories
+from other Python installations.
+
 To recover committed execution receipts, point `rosclaw db receipt-facts`
 at a stopped daemon's ledger or a consistent private copy of its database,
 anchor and original key. The import leaves those files read-only. Use a

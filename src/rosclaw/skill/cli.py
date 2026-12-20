@@ -596,147 +596,31 @@ def _cmd_skill_install_remote(args: argparse.Namespace, ref: str) -> int:
     return 0
 
 
-def cmd_skill_run(args: argparse.Namespace) -> int:
-    """Run an installed host skill action (doc §16).
-
-    ``--action plan`` loads the skill's planner entrypoint, computes a
-    typed ExecutionPlan from the detected host state, validates it
-    against HostOps policy and prints it (with its plan hash).
-    ``--action install`` requires ``--approve <plan_hash>`` matching the
-    exact plan (doc §21) and then enters the local-TTY authorization
-    flow (doc §23) — the agent never sees credentials.
-    """
-    ref = args.name
-    if "/" not in ref:
-        # Backward compatibility: `skill run <bare_name> [input]` was an
-        # alias for `skill invoke`. Forward to the legacy handler.
-        import types
-
-        from rosclaw.cli import cmd_skill_invoke
-
-        legacy_args = types.SimpleNamespace(
-            skill_id=ref,
-            input=getattr(args, "input", None) or getattr(args, "args", None) or "{}",
-            body_id=None,
-            output_dir=None,
-            workspace=None,
-            trace_id=None,
-            json=getattr(args, "json", False),
-        )
-        return cmd_skill_invoke(legacy_args)
-    try:
-        plan = _build_skill_plan(ref, args)
-    except _SkillRunError as exc:
-        print(f"[ROSClaw] {exc}")
-        return 1
-
-    from rosclaw.hostops.planner import plan_hash
-    from rosclaw.hostops.policy import HostOpsPolicy, HostOpsPolicyError
-
-    policy = HostOpsPolicy()
-    try:
-        policy.validate_plan(plan)
-    except HostOpsPolicyError as exc:
-        print(f"[ROSClaw] Plan rejected by HostOps policy: {exc}")
-        return 1
-    plan["plan_hash"] = plan_hash(plan)
-
-    if args.action == "plan":
-        if args.json:
-            print(json.dumps(plan, indent=2, ensure_ascii=False))
-        else:
-            print(f"[ROSClaw] Execution plan for {plan['skill']}")
-            print(f"  domain: {plan['domain']}  plan_hash: {plan['plan_hash'][:16]}…")
-            for op in plan["operations"]:
-                print(f"  - {op['type']}")
-            print("[ROSClaw] Approve with: rosclaw skill run "
-                  f"{ref} --action install --approve {plan['plan_hash']}")
-        return 0
-
-    # --action install: approval bound to the exact plan hash (doc §21).
-    if not args.approve or args.approve != plan["plan_hash"]:
-        print("[ROSClaw] Execution requires an approval bound to this plan.")
-        print(f"  plan_hash: {plan['plan_hash']}")
-        print(f"  approve with: rosclaw skill run {ref} --action install "
-              f"--approve {plan['plan_hash']}")
-        return 2
-
-    approval = policy.approve(plan["plan_hash"])
-    try:
-        policy.require_approval(plan, approval)
-    except HostOpsPolicyError as exc:
-        print(f"[ROSClaw] {exc}")
-        return 2
-
-    from rosclaw.firstboot.workspace import get_rosclaw_home
-    from rosclaw.skill.jobs import SkillJobStore
-
-    # Persist the job so the operator can authorize it on a local TTY
-    # (doc §23): the sudo prompt belongs to sudo, never to the agent.
-    job = SkillJobStore(get_rosclaw_home()).create(
-        skill=ref,
-        capability=None,
-        status="AUTHENTICATION_REQUIRED",
-        plan_hash=plan["plan_hash"],
-        plan=plan,
-    )
-    instruction = (
-        f"run `rosclaw host authorize {job['job_id']}` on the host to "
-        f"authenticate with sudo locally and execute"
-    )
-    if args.json:
-        print(
-            json.dumps(
-                {
-                    "status": "AUTHENTICATION_REQUIRED",
-                    "job_id": job["job_id"],
-                    "channel": "local_tty",
-                    "instruction": instruction,
-                    "plan": plan,
-                },
-                indent=2,
-                ensure_ascii=False,
-            )
-        )
-    else:
-        print(f"[ROSClaw] AUTHENTICATION_REQUIRED: {instruction}")
-    return 0
-
-
 def cmd_skill_job(args: argparse.Namespace) -> int:
-    """Show a skill job record (doc §16/§24)."""
+    """Inspect an archived host job without loading code or resuming work."""
     from rosclaw.firstboot.workspace import get_rosclaw_home
-    from rosclaw.skill.jobs import SkillJobStore
+    from rosclaw.utils.files import read_regular_file
 
-    job = SkillJobStore(get_rosclaw_home()).get(args.job_id)
-    if job is None:
-        print(f"[ROSClaw] Skill job not found: {args.job_id}")
+    try:
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]{0,127}", args.job_id):
+            raise ValueError
+        path = get_rosclaw_home() / "skills/jobs" / f"{args.job_id}.json"
+        job = json.loads(read_regular_file(path.absolute(), max_bytes=8 * 1024 * 1024))
+        if not isinstance(job, dict) or job.get("job_id") != args.job_id:
+            raise ValueError
+        if not isinstance(job.get("status"), str):
+            raise ValueError
+    except (OSError, ValueError, RecursionError):
+        print("[ROSClaw] Archived skill job missing or invalid.")
         return 1
     if args.json:
         print(json.dumps(job, indent=2, ensure_ascii=False))
     else:
-        print(f"[ROSClaw] Job {job['job_id']}: {job['status']}")
-        print(f"  skill:     {job.get('skill')}")
-        print(f"  plan_hash: {job.get('plan_hash', '')[:16]}…")
-        if job.get("receipt_path"):
-            print(f"  receipt:   {job['receipt_path']}")
+        print(f"[ROSClaw] Archived job {args.job_id} (read-only)")
+        for key in ("status", "skill", "plan_hash", "receipt_path"):
+            if key in job:
+                print(f"  {key}: {json.dumps(job[key], ensure_ascii=False)}")
     return 0
-
-
-class _SkillRunError(Exception):
-    pass
-
-
-def _build_skill_plan(ref: str, args: argparse.Namespace) -> dict:
-    """Delegate to the shared SkillService plan builder (doc §15)."""
-    from rosclaw.firstboot.workspace import get_rosclaw_home
-    from rosclaw.skill.service import SkillPlanError, build_skill_plan
-
-    skill_args = json.loads(args.args) if getattr(args, "args", None) else {}
-    try:
-        return build_skill_plan(get_rosclaw_home(), ref, skill_args)
-    except SkillPlanError as exc:
-        raise _SkillRunError(str(exc)) from exc
 
 
 def cmd_skill_inspect(args: argparse.Namespace) -> int:
@@ -793,36 +677,7 @@ def add_skill_hub_parsers(skill_subparsers: Any) -> None:
     install_parser.add_argument("--json", action="store_true", help="Output as JSON")
     install_parser.set_defaults(func=cmd_skill_install)
 
-    run_parser = skill_subparsers.add_parser(
-        "run", help="Run an installed skill action (plan/install)"
-    )
-    run_parser.add_argument("name", help="Namespaced skill ref (e.g. ros-claw/ros_install)")
-    run_parser.add_argument(
-        "input",
-        nargs="?",
-        default=None,
-        help="Legacy invoke input JSON (bare skill names only)",
-    )
-    run_parser.add_argument(
-        "--action",
-        choices=["plan", "install"],
-        default="plan",
-        help="plan: compute and validate the ExecutionPlan; install: execute it",
-    )
-    run_parser.add_argument(
-        "--approve",
-        default=None,
-        help="Approval token: the plan_hash shown by --action plan",
-    )
-    run_parser.add_argument(
-        "--args",
-        default=None,
-        help="JSON object passed to the skill planner as args",
-    )
-    run_parser.add_argument("--json", action="store_true", help="Output as JSON")
-    run_parser.set_defaults(func=cmd_skill_run)
-
-    job_parser = skill_subparsers.add_parser("job", help="Show a skill job record")
+    job_parser = skill_subparsers.add_parser("job", help="Read an archived host job without executing it")
     job_parser.add_argument("job_id", help="Job ID (e.g. job-abc123)")
     job_parser.add_argument("--json", action="store_true", help="Output as JSON")
     job_parser.set_defaults(func=cmd_skill_job)

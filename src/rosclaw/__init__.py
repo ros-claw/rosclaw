@@ -8,14 +8,10 @@ robotics and control-plane dependencies.
 from __future__ import annotations
 
 import importlib
-from pkgutil import extend_path as _extend_path
 from typing import Any
 
 __version__ = "1.5.0a1"
 __author__ = "ROSClaw Team"
-
-# Allow sibling distributions such as rosclaw-sandbox to extend rosclaw.*.
-__path__ = _extend_path(__path__, __name__)
 
 _EXPORTS = {
     "Event": ("core", "Event"),
