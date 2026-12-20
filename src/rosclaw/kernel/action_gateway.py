@@ -523,6 +523,9 @@ class ActionGateway:
                             transitions=transitions,
                             resource_lease=lease_handle.lease.to_dict(),
                         )
+                        # Dispatch verdicts belong to executors. Preserve the separate
+                        # scheduler observation even when no executor ran.
+                        receipt.verification_result = {"executor_dispatch_started": False}
                         action_span.set_output({"code": code, "command_sent": False})
                         action_span.set_status("BLOCKED", message)
                         span.set_output(receipt.to_dict())

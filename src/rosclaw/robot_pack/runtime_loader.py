@@ -2211,10 +2211,10 @@ def load_daemon_robot_pack(
 
     verification = verify_robot_pack(record.path)
     manifest = verification.manifest
-    if not verification.ok or not verification.trusted or manifest is None:
+    errors = record.binding_errors(verification)
+    if errors or manifest is None:
         raise RobotPackRuntimeError(
-            "Configured Robot Pack failed trusted integrity verification: "
-            + "; ".join(verification.errors)
+            "Configured Robot Pack failed trusted integrity verification: " + "; ".join(errors)
         )
     try:
         resolver, effective = require_bound_body(
@@ -2414,6 +2414,19 @@ def load_daemon_robot_pack(
         status["observation"] = _configure_limo_observation(
             runtime, instance, manifest, adapter_source
         )
+
+    def check_binding() -> None:
+        # No device calls, registration, installation or recovery here. Retain
+        # the original drivers so cancellation still targets the owned goal.
+        store.check_pinned(record)
+        binding, source = resolve_adapter_source(manifest, resolved_home)
+        if binding != instance.adapter or source != adapter_source:
+            raise RobotPackRuntimeError("Adapter no longer matches the loaded Pack")
+        if RobotInstanceConfig.from_path(config_path) != instance:
+            raise RobotPackRuntimeError("Configured instance changed")
+        require_bound_body(resolved_home, instance, manifest, record.manifest_digest)
+
+    runtime.check_robot_pack_binding = check_binding
     runtime.robot_pack_capabilities = capabilities
     runtime.robot_pack_status = status
     return status

@@ -210,6 +210,17 @@ class RobotPackStore:
         with FileLock(str(self.lock_path)):
             return sorted(self._load_records_unlocked().values(), key=lambda item: item.ref)
 
+    def check_pinned(self, pinned: InstalledRobotPack) -> None:
+        """Recheck one loaded Pack against the atomically replaced index without waiting on installers."""
+        record = self._load_records_unlocked().get(pinned.ref)
+        if (
+            record is None
+            or record.path != pinned.path
+            or record.manifest_digest != pinned.manifest_digest
+            or record.binding_errors(verify_robot_pack(record.path))
+        ):
+            raise RobotPackStoreError("Loaded Robot Pack changed")
+
     def resolve_installed(self, identifier: str) -> tuple[InstalledRobotPack, RobotPackManifest]:
         matches: list[tuple[InstalledRobotPack, RobotPackManifest]] = []
         for record in self.list_installed():

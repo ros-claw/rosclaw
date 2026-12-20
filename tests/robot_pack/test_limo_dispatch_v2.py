@@ -105,6 +105,7 @@ def test_cancel_and_failed_durable_admission_produce_only_reject():
         "cancel",
         "blocked",
         "locked",
+        "fault_during_admission",
         "revoke",
         "estop",
         "disarm",
@@ -320,7 +321,7 @@ if {crash!r}: sys.exit(2)
                 client.disarm_runtime("synthetic disarm")
             if interference == "revoke":
                 service.permits.revoke_all(reason="fixture")
-            if interference in {"ledger", "blocked", "locked"}:
+            if interference in {"ledger", "blocked", "locked", "fault_during_admission"}:
                 method = "_append_locked" if interference == "locked" else "append"
                 append = getattr(ledger, method)
 
@@ -334,6 +335,18 @@ if {crash!r}: sys.exit(2)
 
                 monkeypatch.setattr(ledger, method, slow)
             release.touch()
+            if interference == "fault_during_admission":
+                from rosclaw.body.notes import MaintenanceLog
+                from rosclaw.body.resolver import BodyResolver
+
+                assert inside.wait(2)
+                path_to_log = BodyResolver(
+                    tmp_path / "home", instance.instance_id
+                ).maintenance_log_path
+                MaintenanceLog(path_to_log).write_fault_event(
+                    instance.instance_id, "lidar", "critical", "synthetic fault", "x"
+                )
+                finish.set()
             if interference in {"after_commit", "wrong_stop"}:
                 for _ in range(150):
                     if published.exists():
@@ -377,6 +390,7 @@ if {crash!r}: sys.exit(2)
                     assert sensor in status["receipt"]["errors"][0]["message"]
             elif interference in {
                 "cancel",
+                "fault_during_admission",
                 "blocked",
                 "locked",
                 "revoke",
@@ -385,6 +399,13 @@ if {crash!r}: sys.exit(2)
                 "disarm",
             }:
                 assert not published.exists() and not recovered
+                if interference == "fault_during_admission":
+                    assert status["receipt"]["dispatch_result"]["accepted"] is False
+                    assert client.get_runtime_status()["hardware_actions_executed"] == 0
+                    assert status["receipt"]["verification_result"]["publication_gate"] == {
+                        "granted": False,
+                        "code": "ROBOT_PACK_BINDING_CHANGED",
+                    }
                 if interference in {"cancel", "blocked", "locked"}:
                     assert status["final_state"] == "CANCELLED"
                     assert status["receipt"]["dispatch_result"]["accepted"] is False
@@ -446,6 +467,7 @@ if {crash!r}: sys.exit(2)
                     assert client.request_action(authorized)["receipt"] == status["receipt"]
             if interference in {
                 "none",
+                "fault_during_admission",
                 "blocked",
                 "locked",
                 "commit_ack_lost",

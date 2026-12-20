@@ -88,6 +88,10 @@ logger = logging.getLogger("rosclaw.daemon.service")
 MIN_OPERATOR_PERMIT_TTL_SEC = 1.0
 MAX_OPERATOR_PERMIT_TTL_SEC = 300.0
 MAX_ACTIVE_ACTION_SUMMARIES = 8
+_BINDING_CHANGED = (
+    "ROBOT_PACK_BINDING_CHANGED",
+    "Cannot verify the loaded Robot Pack, adapter or Body. Inspect the instance and restart rosclawd after review.",
+)
 
 
 class ControlPlaneError(RuntimeError):
@@ -122,6 +126,7 @@ class _ActionJob:
     permit_revoked: threading.Event | None = field(default=None, repr=False)
     publication_reserved: bool = False
     publication_attempt: dict[str, str] | None = None
+    publication_binding_changed: bool = False
     publication_sent: bool = False
     cancel_requested: bool = False
     cancel_write: threading.Event | None = None
@@ -200,7 +205,10 @@ class DaemonControlPlane:
     ):
         self.runtime = runtime
         pack = getattr(runtime, "robot_pack_status", None)
+        self._check_binding = getattr(runtime, "check_robot_pack_binding", None)
         self.observe_only = pack.get("observe_only") if isinstance(pack, dict) else None
+        if isinstance(pack, dict) and pack.get("loaded") and not callable(self._check_binding):
+            raise ValueError("Loaded Robot Pack requires a live binding check")
         if self.observe_only and ledger is not None:
             raise ValueError("Observation-only runtime cannot own an action ledger")
         self.ledger = ledger
@@ -359,6 +367,7 @@ class DaemonControlPlane:
         self._require_running()
         pack = getattr(self.runtime, "robot_pack_status", None) or {}
         descriptors = getattr(self.runtime, "robot_pack_capabilities", {})
+        current = self.observe_only or self._binding_current()
         registered = set(self.runtime.action_gateway.registered_executors)
         try:
             state = self.get_robot_state(peer)
@@ -383,7 +392,20 @@ class DaemonControlPlane:
                 for mode in descriptor["supported_modes"]
                 if f"{capability_id}:{mode}" in registered
             ]
-            if not modes:
+            if not current:
+                code, message = _BINDING_CHANGED
+                capability_status = "disabled"
+                evidence = {"status": "not_ready", "reason": code}
+                descriptor = {
+                    **descriptor,
+                    "supported_modes": [],
+                    "unavailable_modes": {
+                        **descriptor.get("unavailable_modes", {}),
+                        **{mode: {"code": code, "message": message} for mode in modes},
+                    },
+                }
+                modes = []
+            elif not modes:
                 capability_status = "disabled"
                 evidence = {
                     "status": "unknown",
@@ -528,13 +550,29 @@ class DaemonControlPlane:
             result["session_created_by_request"] = session.creation_id == creation_id
         return result
 
-    def _check_pack_action(self, action: ActionEnvelope, *, at_issuance: bool = False) -> None:
+    def _binding_current(self) -> bool:
+        """Check disk inputs outside the scheduler, watchdog and stop paths."""
+        if self._check_binding is None:
+            return True
+        try:
+            self._check_binding()
+        except Exception as exc:
+            logger.warning("Loaded Robot Pack check failed (%s)", type(exc).__name__)
+            return False
+        return True
+
+    def _check_pack_action(
+        self, action: ActionEnvelope, *, issuance_binding: bool | None = None
+    ) -> None:
         pack = getattr(self.runtime, "robot_pack_status", None)
         if pack:
             blocker = pack_action_blocker(action, pack, self.runtime.robot_pack_capabilities)
             if blocker:
                 raise ControlPlaneError(*blocker)
-        elif not at_issuance:
+            current = self._binding_current() if issuance_binding is None else issuance_binding
+            if not current:
+                raise ControlPlaneError(*_BINDING_CHANGED)
+        elif issuance_binding is None:
             # Standalone executors do not publish a Pack descriptor.
             return
         mode = action.execution_mode.value
@@ -1393,6 +1431,7 @@ class DaemonControlPlane:
             )
 
         target_peer = PeerCredentials(pid=0, uid=target_peer_uid, gid=0)
+        current = self._binding_current()
         try:
             session = self.sessions.require_action(action, target_peer)
         except SessionError as exc:
@@ -1432,7 +1471,7 @@ class DaemonControlPlane:
                     "EMERGENCY_STOP_LATCHED",
                     "Restart rosclawd and complete preflight before permit issuance",
                 )
-            self._check_pack_action(action, at_issuance=True)
+            self._check_pack_action(action, issuance_binding=current)
             issued_at = _iso(now)
             permit = ExecutionPermit(
                 permit_id=f"permit_{uuid.uuid4().hex}",
@@ -1879,14 +1918,18 @@ class DaemonControlPlane:
                     truncated = True
                     continue
                 snapshot = action.body_snapshot_hash
-                items.append({
-                    **job.summary(),
-                    "body_snapshot_hash": (
-                        snapshot if re.fullmatch(r"(?:sha256:)?[0-9a-f]{64}", snapshot) else None
-                    ),
-                    "lease_expires_at": _iso(job.lease_expires_at),
-                    "stop_requested": job.stop_requested,
-                })
+                items.append(
+                    {
+                        **job.summary(),
+                        "body_snapshot_hash": (
+                            snapshot
+                            if re.fullmatch(r"(?:sha256:)?[0-9a-f]{64}", snapshot)
+                            else None
+                        ),
+                        "lease_expires_at": _iso(job.lease_expires_at),
+                        "stop_requested": job.stop_requested,
+                    }
+                )
             return {
                 "daemon_instance_id": self._instance_id,
                 "body_id": body_id,
@@ -2389,6 +2432,11 @@ class DaemonControlPlane:
         with self._lock:
             if job.terminal_override is not None:
                 self._apply_terminal_override(job, receipt)
+            if job.publication_binding_changed:
+                receipt.verification_result = {
+                    **(receipt.verification_result or {}),
+                    "publication_gate": {"granted": False, "code": _BINDING_CHANGED[0]},
+                }
             receipt_payload = _receipt_snapshot(receipt.to_dict())
             job.state = (
                 "CANCELLED"
@@ -2440,62 +2488,71 @@ class DaemonControlPlane:
         return receipt_payload
 
     def _admit_executor_dispatch(self, job: _ActionJob) -> tuple[ActionState, str, str] | None:
+        current = self._binding_current()
         with self._lock:
-            if job.terminal_override is not None:
-                return job.terminal_override
-            if self._stopping:
-                return (
-                    ActionState.CANCELLED,
-                    "DAEMON_STOPPING",
-                    "rosclawd is stopping. No executor was dispatched.",
-                )
-            if job.cancel_requested:
-                return (
-                    ActionState.CANCELLED,
-                    "ACTION_CANCELLED_BEFORE_DISPATCH",
-                    "Action was cancelled during preflight; no executor was dispatched.",
-                )
-            if not self._session_live(job):
-                return (
-                    ActionState.ORPHANED,
-                    "AGENT_SESSION_LOST",
-                    "Owning Session ended during preflight; no executor was dispatched.",
-                )
-            if job.action.deadline_at is not None and utc_now() >= job.action.deadline_at:
-                return (
-                    ActionState.TIMED_OUT,
-                    "ACTION_DEADLINE_EXPIRED",
-                    "Action deadline expired during preflight; no executor was dispatched.",
-                )
-            if time.monotonic() >= job.lease_expires_monotonic:
-                return (
-                    ActionState.TIMED_OUT,
-                    "ACTION_LEASE_EXPIRED",
-                    "Action lease expired during preflight; no executor was dispatched.",
-                )
-            if job.action.execution_mode is ExecutionMode.REAL:
-                if job.permit_revoked is None or job.permit_revoked.is_set():
-                    return (
-                        ActionState.BLOCKED,
-                        "PERMIT_REVOKED",
-                        "Consumed permit is no longer current; no executor was dispatched.",
-                    )
-                if self._ledger_write_failed:
-                    return (
-                        ActionState.BLOCKED,
-                        "LEDGER_UNAVAILABLE",
-                        "Ledger is unavailable; no REAL executor was dispatched.",
-                    )
-                if self._supervision_state is not SupervisionState.ARMED or bool(
-                    getattr(self.runtime, "emergency_stop_latched", False)
-                ):
-                    return (
-                        ActionState.BLOCKED,
-                        "RUNTIME_DISARMED",
-                        "Runtime is no longer armed; no REAL executor was dispatched.",
-                    )
+            rejection = self._dispatch_blocker_locked(job)
+            if rejection is not None:
+                return rejection
+            if not current:
+                return (ActionState.BLOCKED, *_BINDING_CHANGED)
             job.executor_dispatch_started = True
             return None
+
+    def _dispatch_blocker_locked(self, job: _ActionJob) -> tuple[ActionState, str, str] | None:
+        if job.terminal_override is not None:
+            return job.terminal_override
+        if self._stopping:
+            return (
+                ActionState.CANCELLED,
+                "DAEMON_STOPPING",
+                "rosclawd is stopping. No executor was dispatched.",
+            )
+        if job.cancel_requested:
+            return (
+                ActionState.CANCELLED,
+                "ACTION_CANCELLED_BEFORE_DISPATCH",
+                "Action was cancelled during preflight; no executor was dispatched.",
+            )
+        if not self._session_live(job):
+            return (
+                ActionState.ORPHANED,
+                "AGENT_SESSION_LOST",
+                "Owning Session ended during preflight; no executor was dispatched.",
+            )
+        if job.action.deadline_at is not None and utc_now() >= job.action.deadline_at:
+            return (
+                ActionState.TIMED_OUT,
+                "ACTION_DEADLINE_EXPIRED",
+                "Action deadline expired during preflight; no executor was dispatched.",
+            )
+        if time.monotonic() >= job.lease_expires_monotonic:
+            return (
+                ActionState.TIMED_OUT,
+                "ACTION_LEASE_EXPIRED",
+                "Action lease expired during preflight; no executor was dispatched.",
+            )
+        if job.action.execution_mode is ExecutionMode.REAL:
+            if job.permit_revoked is None or job.permit_revoked.is_set():
+                return (
+                    ActionState.BLOCKED,
+                    "PERMIT_REVOKED",
+                    "Consumed permit is no longer current; no executor was dispatched.",
+                )
+            if self._ledger_write_failed:
+                return (
+                    ActionState.BLOCKED,
+                    "LEDGER_UNAVAILABLE",
+                    "Ledger is unavailable; no REAL executor was dispatched.",
+                )
+            if self._supervision_state is not SupervisionState.ARMED or bool(
+                getattr(self.runtime, "emergency_stop_latched", False)
+            ):
+                return (
+                    ActionState.BLOCKED,
+                    "RUNTIME_DISARMED",
+                    "Runtime is no longer armed; no REAL executor was dispatched.",
+                )
+        return None
 
     def _session_live(self, job: _ActionJob) -> bool:
         """Read without taking ownership of the watchdog's expiry notification."""
@@ -2522,7 +2579,7 @@ class DaemonControlPlane:
             or action.deadline_at is None
             or not hmac.compare_digest(action_intent_hash(action), job.intent_hash)
             or not self.runtime.action_gateway.holds_action_resource(action)
-            or self._admit_executor_dispatch(job) is not None
+            or self._dispatch_blocker_locked(job) is not None
         ):
             return 0.0
         try:
@@ -2580,8 +2637,12 @@ class DaemonControlPlane:
             with self._lock:
                 self._mark_ledger_failure_locked(exc)
             return False
+        current = self._binding_current()
         with self._lock:
             job.publication_attempt = attempt
+            if not current:
+                job.publication_binding_changed = True
+                return False
             expires = self._publication_expiry_locked(job, generation)
             # Only a single nonblocking socket write is allowed under this lock.
             job.publication_sent = expires > time.monotonic() and send(expires)
