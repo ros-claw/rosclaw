@@ -266,12 +266,17 @@ def test_unusable_capture_contract_cannot_qualify(installed_pack, missing):
     assert check.status == "fail" and missing in check.message
 
 
-def test_recheck_by_owner_over_socket_never_restarts_device(stdio_camera, monkeypatch, capsys):
+def test_recheck_by_owner_over_socket_never_restarts_device(stdio_camera, monkeypatch, capfd):
+    import asyncio
     import os
     import threading
     import time
     from datetime import UTC, datetime, timedelta
 
+    from mcp import ClientSession
+    from mcp.client.stdio import StdioServerParameters, stdio_client
+
+    import rosclaw
     from rosclaw import entrypoint
     from rosclaw.core.runtime import Runtime, RuntimeConfig
     from rosclaw.daemon.client import DaemonClient, DaemonRequestError
@@ -312,6 +317,47 @@ def test_recheck_by_owner_over_socket_never_restarts_device(stdio_camera, monkey
     action_id = action.action_id
     body_id = instance.instance_id
     params = {"action_id": action_id, "body_id": body_id, "workspace": str(home)}
+
+    async def recheck_via_mcp(success):
+        server = StdioServerParameters(
+            command=sys.executable,
+            args=["-m", "rosclaw.entrypoint", "mcp", "serve"],
+            env={
+                **os.environ,
+                "ROSCLAW_DAEMON_SOCKET": str(socket),
+                "PYTHONPATH": str(Path(rosclaw.__file__).resolve().parents[1])
+                + os.pathsep
+                + os.getenv("PYTHONPATH", ""),
+            },
+        )
+        async with (
+            asyncio.timeout(20),
+            stdio_client(server) as (read, write),
+            ClientSession(read, write) as session,
+        ):
+            await session.initialize()
+            original = await session.call_tool(
+                "get_execution_receipt", {"run_reference": action_id}
+            )
+            assert not original.isError
+            receipt = json.loads(original.content[0].text)["data"]
+            assert "rgbd_verification" not in receipt
+            result = await session.call_tool(
+                "get_execution_receipt", {"run_reference": action_id, "verify_rgbd": True}
+            )
+            payload = json.loads(result.content[0].text)
+            assert payload["ok"] is success and result.isError is not success
+            if not success:
+                assert payload["error"]["code"] == "RGBD_EVIDENCE_INVALID"
+                return
+            assert payload["data"]["receipt"] == receipt["receipt"]
+            check = payload["data"]["rgbd_verification"]
+            assert check["verified"] is True
+            assert "daemon_peer" not in check
+            assert (
+                check["artifact_hashes"] == receipt["receipt"]["observations"][0]["artifact_hashes"]
+            )
+
     with DaemonLedger(
         home / "private" / "ledger.db", key_path=home / "private" / "ledger.key"
     ) as ledger:
@@ -357,7 +403,7 @@ def test_recheck_by_owner_over_socket_never_restarts_device(stdio_camera, monkey
             assert result["artifacts"] == frame["artifacts"] == result["frames"]
             assert result["artifact_hashes"] == frame["artifact_hashes"]
             assert result["metrics"]["timestamp_source"] == "host_capture_completed"
-            capsys.readouterr()
+            capfd.readouterr()
             assert (
                 entrypoint._dispatch(
                     [
@@ -374,9 +420,8 @@ def test_recheck_by_owner_over_socket_never_restarts_device(stdio_camera, monkey
                 )
                 == 0
             )
-            assert (
-                json.loads(capsys.readouterr().out)["artifact_hashes"] == frame["artifact_hashes"]
-            )
+            assert json.loads(capfd.readouterr().out)["artifact_hashes"] == frame["artifact_hashes"]
+            asyncio.run(recheck_via_mcp(True))
             for invalid in [
                 {"body_id": "wrong"},
                 {"serial": "other"},
@@ -419,6 +464,7 @@ def test_recheck_by_owner_over_socket_never_restarts_device(stdio_camera, monkey
 
             (directory / "depth.png").write_bytes(b"corrupt")
             assert runner.run(params)["reason"] == "RGBD_EVIDENCE_INVALID"
+            asyncio.run(recheck_via_mcp(False))
             assert client.get_execution_receipt(action_id)["receipt"] == status["receipt"]
             assert calls(home).count("capture_aligned_rgbd") == 1
             assert calls(home).count("initialize") == 1

@@ -1661,10 +1661,64 @@ class RuntimeClient:
             self._raise_daemon_error("get_action_status", exc, action_id=action_id)
         return self._action_result_metadata(result, "UNKNOWN")
 
+    async def _recheck_rgbd(self, reference: str, receipt: dict[str, Any]) -> dict[str, Any]:
+        """Bind a separate artifact check to the full private receipt across two socket reads."""
+        from rosclaw.contracts.common import fact_digest
+
+        body = receipt.get("body_id")
+        frame_fields = ("artifacts", "artifact_hashes", "metrics", "captured_at")
+        frames = receipt.get("observations")
+        if (
+            receipt.get("action_id") != reference
+            or not isinstance(body, str)
+            or not body.strip()
+            or receipt.get("capability_id") != "camera.capture_rgbd"
+            or receipt.get("execution_mode") != "REAL"
+            or receipt.get("evidence_domain") != "HARDWARE"
+            or receipt.get("verified") is not True
+            or receipt.get("final_state") != "COMPLETED"
+            or not isinstance(frames, list)
+            or len(frames) != 1
+            or not isinstance(frames[0], dict)
+            or frames[0].get("kind") != "rgbd_capture"
+            or any(key not in frames[0] for key in frame_fields)
+            or receipt.get("evidence_level") not in ("PHYSICALLY_OBSERVED", "TASK_VERIFIED")
+        ):
+            self._unavailable(
+                "get_execution_receipt", "No completed hardware RGB-D receipt", code="RGBD_NOT_BOUND"
+            )
+        try:
+            report = await asyncio.to_thread(self._daemon_client.verify_rgbd, reference, body)
+        except Exception as exc:
+            self._unavailable(
+                "get_execution_receipt",
+                "Cannot verify the original RGB-D files. A file check never authorizes a new capture.",
+                code=exc.code if isinstance(exc, DaemonClientError) else "ROSCLAWD_UNAVAILABLE",
+            )
+        expected = {
+            key: receipt[key] for key in ("action_id", "body_id", "capability_id", "evidence_level")
+        }
+        frame = frames[0]
+        expected.update({key: frame[key] for key in frame_fields})
+        if (
+            not isinstance(report, dict)
+            or report.get("verified") is not True
+            or report.get("receipt_sha256") != fact_digest(receipt)
+            or fact_digest({key: report.get(key) for key in expected}) != fact_digest(expected)
+        ):
+            self._unavailable(
+                "get_execution_receipt",
+                "The file verification does not match this receipt. Stop here.",
+                code="RGBD_EVIDENCE_MISMATCH",
+            )
+        return self._visible_action({**expected, "verified": True})
+
     async def read_execution_receipt(
-        self, reference: str, *, expected_fact_sha256: str | None = None
+        self, reference: str, *, expected_fact_sha256: str | None = None, verify_rgbd: bool = False
     ) -> dict[str, Any]:
         """Read an owned action receipt or a historical local demo receipt."""
+        if not isinstance(verify_rgbd, bool) or (verify_rgbd and self._tool_profile != "harness"):
+            raise MCPError("INVALID_ARGUMENT", "RGB-D verification requires a harness receipt")
         if self._tool_profile == "harness":
             try:
                 result = await asyncio.to_thread(
@@ -1700,12 +1754,15 @@ class RuntimeClient:
                     "Cannot read the bound receipt. Check the local daemon and action owner.",
                     code=exc.code if isinstance(exc, DaemonClientError) else "ROSCLAWD_UNAVAILABLE",
                 )
-            return {
+            output = {
                 "receipt": self._visible_action(result["receipt"]),
                 "receipt_owner": "rosclawd",
                 "receipt_fact_sha256": result.get("receipt_fact_sha256"),
                 "receipt_path": None,
             }
+            if verify_rgbd:
+                output["rgbd_verification"] = await self._recheck_rgbd(reference, result["receipt"])
+            return output
 
         if expected_fact_sha256 is not None:
             raise MCPError("RECEIPT_FACT_UNAVAILABLE", "Local demo runs have no daemon projection.")

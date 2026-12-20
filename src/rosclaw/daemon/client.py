@@ -470,6 +470,8 @@ class DaemonClient:
 
     def verify_rgbd(self, action_id: str, body_id: str) -> dict[str, Any]:
         """Ask the camera's owner to decode and verify the original private files."""
+        from rosclaw.evidence.rgbd import capture_timestamp, rgbd_dimensions
+
         report = self._call_required(
             "action.verify_rgbd", {"action_id": action_id, "body_id": body_id}
         )
@@ -477,18 +479,27 @@ class DaemonClient:
         artifacts = report.get("artifacts")
         if (
             report.get("verified") is not True
+            or not isinstance(report.get("receipt_sha256"), str)
+            or not re.fullmatch("[0-9a-f]{64}", report["receipt_sha256"])
             or report.get("action_id") != action_id
             or report.get("body_id") != body_id
             or report.get("capability_id") != "camera.capture_rgbd"
             or report.get("evidence_level") not in ("PHYSICALLY_OBSERVED", "TASK_VERIFIED")
+            or rgbd_dimensions(report.get("metrics")) is None
+            or capture_timestamp(report.get("captured_at")) is None
             or not isinstance(hashes, dict)
-            or set(hashes) != {"color","depth"}
-            or not all(isinstance(h, str) and re.fullmatch("sha256:[0-9a-f]{64}", h)
-                       for h in hashes.values())
+            or set(hashes) != {"color", "depth"}
+            or not all(
+                isinstance(h, str) and re.fullmatch("sha256:[0-9a-f]{64}", h)
+                for h in hashes.values()
+            )
             or not isinstance(artifacts, dict)
             or artifacts.keys() != hashes.keys()
-            or not all(isinstance(uri, str) and uri.startswith("file:///")
-                       and uri.endswith(f"/{name}.png") for name, uri in artifacts.items())
+            or not all(
+                isinstance(uri, str) and uri.startswith("file:///") and uri.endswith(f"/{name}.png")
+                for name, uri in artifacts.items()
+            )
+            or len({uri.rpartition("/")[0] for uri in artifacts.values()}) != 1
         ):
             raise DaemonRequestError("INVALID_RESPONSE", "Invalid RGB-D verification report")
         return report

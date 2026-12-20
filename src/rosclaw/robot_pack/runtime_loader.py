@@ -26,7 +26,7 @@ from urllib.parse import urlsplit
 
 import yaml
 
-from rosclaw.evidence.rgbd import verify_rgbd
+from rosclaw.evidence.rgbd import capture_timestamp, rgbd_dimensions, verify_rgbd
 from rosclaw.firstboot.workspace import resolve_home
 from rosclaw.kernel import (
     ActionEnvelope,
@@ -195,7 +195,7 @@ class RealSenseCaptureExecutor:
                 output_dir=output_dir,
             )
         captured_at = str(result.get("timestamp") or "")
-        captured_timestamp = _parse_timestamp(captured_at)
+        captured_timestamp = capture_timestamp(captured_at)
         mcp_result = result.get("mcp_result")
         metadata_ok = bool(
             result.get("serial") == self.instance.device.serial
@@ -206,9 +206,7 @@ class RealSenseCaptureExecutor:
             <= captured_timestamp
             <= capture_finished_at + timedelta(seconds=5)
             and isinstance(mcp_result, dict)
-            and _is_positive_int(mcp_result.get("width"))
-            and _is_positive_int(mcp_result.get("height"))
-            and mcp_result.get("aligned") is True
+            and rgbd_dimensions(mcp_result) is not None
             and mcp_result.get("serial", self.instance.device.serial) == self.instance.device.serial
             and mcp_result.get("success", True) is True
             and "error" not in mcp_result
@@ -2641,20 +2639,6 @@ def _configure_limo_observation(
     except (ValueError, RuntimeError) as exc:
         raise RobotPackRuntimeError(str(exc)) from exc
     return {"protocol": protocol, "status": "configured"}
-
-
-def _is_positive_int(value: Any) -> bool:
-    return isinstance(value, int) and not isinstance(value, bool) and value > 0
-
-
-def _parse_timestamp(value: str) -> datetime | None:
-    if not value:
-        return None
-    try:
-        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
-    except ValueError:
-        return None
-    return parsed if parsed.tzinfo is not None else None
 
 
 def _failed_result(

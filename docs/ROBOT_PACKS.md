@@ -187,7 +187,14 @@ files by ID. Use the original IDs even after losing the submission reply.
 rosclaw test realsense --body "$BODY_ID" --action-id "$ACTION_ID" --json
 ```
 
-The command and `realsense_capture_rgbd` skill use the same read-only
+In the harness, pass the original action ID as `run_reference` to
+`get_execution_receipt` with `verify_rgbd=true`. Keep `expected_fact_sha256`
+when supplied by a memory hit. The tool checks that the same private receipt
+was used for both reads, including across a daemon restart. It returns a
+separate `rgbd_verification` object. A plain receipt lookup continues to
+work without reading the files.
+
+The tool, command and `realsense_capture_rgbd` skill use the same read-only
 `action.verify_rgbd` RPC. They consume the terminal daemon record and return
 the two verified references, hashes and metrics. This works even when the
 optional JSON mirror is missing. The RPC accepts no input paths or camera
@@ -195,6 +202,11 @@ controls. A recheck failure leaves the original receipt intact. The earlier
 capture options `--init`, `--camera`, `--profile` and `--output-dir` have been
 retired. Use `robot configure` for setup. A separate ROS camera namespace
 is outside the signed D400 capability.
+
+The pinned adapter can reconnect internally once on a frame wait error.
+It can supply a default depth scale, and its stop reply acknowledges the
+adapter request even if the SDK logs a stop exception. Verify the scale and
+physical device state independently for field qualification.
 
 For local qualification, `robot verify --stage read-only` repeats these checks against the files beside the
 receipt and checks its hashes. Choose a new filename for each `--output`

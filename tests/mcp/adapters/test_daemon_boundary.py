@@ -668,3 +668,119 @@ async def test_unknown_decision_never_cancels_a_possibly_admitted_proposal(clien
     assert len(daemon.actions) == 1
     assert daemon.cancelled_proposals == []
     assert daemon.closed_sessions == []
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "none",
+        "repeat",
+        "other_body",
+        "same_id_other_receipt",
+        "missing_capture_fields",
+        "wrong_measurement_type",
+        "wrong_frame",
+        "other_action",
+        "other_scope",
+        "incomplete",
+        "other_capability",
+        "failed",
+        "wrong_domain",
+        "not_camera",
+    ],
+)
+async def test_harness_rgbd_recheck_bound_to_original_receipt(client, monkeypatch, fault):
+    from rosclaw.contracts.common import fact_digest
+
+    facade, daemon = client
+    facade._tool_profile = "harness"
+    hashes = {"color": "sha256:" + "0" * 64, "depth": "sha256:" + "1" * 64}
+    files = {"color": "file:///frame/color.png", "depth": "file:///frame/depth.png"}
+    frame = {
+        "kind": "rgbd_capture",
+        "artifact_hashes": hashes,
+        "artifacts": files,
+        "metrics": {"width": 640, "height": 480, "aligned": True},
+        "captured_at": "2026-01-02T00:00:00Z",
+    }
+    receipt = {
+        "action_id": "original",
+        "body_id": "cam",
+        "capability_id": "camera.capture_rgbd",
+        "final_state": "COMPLETED",
+        "execution_mode": "REAL",
+        "verified": True,
+        "observations": [frame],
+        "evidence_level": "PHYSICALLY_OBSERVED",
+        "evidence_domain": "HARDWARE",
+    }
+    if fault == "missing_capture_fields":
+        del frame["metrics"]
+    if fault == "failed":
+        receipt["final_state"] = "FAILED"
+    if fault == "wrong_domain":
+        receipt["evidence_domain"] = "REPLAY"
+    if fault == "not_camera":
+        receipt["capability_id"] = "arm.move"
+    calls = []
+
+    def original(ref, *, expected_fact_sha256=None):
+        calls.append(ref)
+        assert expected_fact_sha256 == "e" * 64
+        if fault == "other_scope":
+            raise DaemonClientError("RECEIPT_FACT_MISMATCH", "wrong")
+        return {"receipt": receipt, "receipt_fact_sha256": expected_fact_sha256}
+
+    def check(ref, body):
+        calls.append((ref, body))
+        answer = {
+            **frame,
+            "action_id": ref,
+            "body_id": body,
+            "verified": True,
+            "capability_id": "camera.capture_rgbd",
+            "daemon_peer": {"uid": 1},
+            "evidence_level": "PHYSICALLY_OBSERVED",
+            "receipt_sha256": fact_digest(receipt),
+        }
+        if fault == "other_body":
+            answer["body_id"] = "different"
+        if fault == "other_action":
+            answer["action_id"] = "other"
+        if fault == "other_capability":
+            answer["capability_id"] = "camera.other"
+        if fault == "wrong_measurement_type":
+            answer["metrics"] = {**answer["metrics"],"aligned":1}
+        if fault == "wrong_frame":
+            answer["artifact_hashes"] = {**hashes, "depth": "sha256:" + "c" * 64}
+        if fault == "same_id_other_receipt":
+            answer["receipt_sha256"] = fact_digest({**receipt, "trace_id": "other"})
+        if fault == "incomplete":
+            del answer["verified"]
+        return answer
+
+    monkeypatch.setattr(daemon, "get_execution_receipt", original, raising=False)
+    monkeypatch.setattr(daemon, "verify_rgbd", check, raising=False)
+
+    async def read():
+        return await facade.read_execution_receipt(
+            "original", expected_fact_sha256="e" * 64, verify_rgbd=True
+        )
+
+    if fault in ("none", "repeat"):
+        first = await read()
+        assert first["rgbd_verification"]["artifact_hashes"] == hashes
+        assert "daemon_peer" not in first["rgbd_verification"]
+        assert "rgbd_verification" not in first["receipt"]
+        if fault == "repeat":
+            assert await read() == first
+        assert calls == ["original", ("original", "cam")] * (2 if fault == "repeat" else 1)
+    else:
+        with pytest.raises(MCPError) as fail:
+            await read()
+        if fault == "other_scope":
+            assert fail.value.code == "RECEIPT_FACT_MISMATCH" and calls == ["original"]
+        elif fault in ("failed", "wrong_domain", "not_camera", "missing_capture_fields"):
+            assert fail.value.code == "RGBD_NOT_BOUND" and calls == ["original"]
+        else:
+            assert fail.value.code == "RGBD_EVIDENCE_MISMATCH"

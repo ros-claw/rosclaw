@@ -15,7 +15,7 @@ from typing import Any, Literal
 from packaging.specifiers import SpecifierSet
 from packaging.version import Version
 
-from rosclaw.evidence.rgbd import verify_rgbd
+from rosclaw.evidence.rgbd import capture_timestamp, rgbd_dimensions, verify_rgbd
 from rosclaw.firstboot.workspace import resolve_home
 from rosclaw.robot_pack.discovery import (
     DiscoveryReport,
@@ -530,6 +530,8 @@ def recheck_capture(
     """Recheck the daemon's terminal fact without trusting a file copy of its receipt."""
     from urllib.parse import unquote, urlsplit
 
+    from rosclaw.contracts.common import fact_digest
+
     artifacts = receipt.get("artifacts")
     if not isinstance(artifacts, list) or len(artifacts) != 3:
         raise ValueError("Invalid capture artifacts")
@@ -545,6 +547,7 @@ def recheck_capture(
     capture = next(item for item in receipt["observations"] if item.get("kind") == "rgbd_capture")
     return {
         "action_id": receipt["action_id"],
+        "receipt_sha256": fact_digest(receipt),
         "body_id": instance.instance_id,
         "capability_id": receipt["capability_id"],
         "verified": True,
@@ -561,8 +564,8 @@ def _validate_capture(
 ) -> tuple[bool, str, dict[str, Any] | None]:
     action_id = receipt.get("action_id")
     trace_id = receipt.get("trace_id")
-    started_at = _parse_timestamp(receipt.get("started_at"))
-    finished_at = _parse_timestamp(receipt.get("finished_at"))
+    started_at = capture_timestamp(receipt.get("started_at"))
+    finished_at = capture_timestamp(receipt.get("finished_at"))
     identity_contract_ok = (
         receipt.get("schema_version") == "rosclaw.receipt.v1"
         and isinstance(action_id, str)
@@ -587,7 +590,7 @@ def _validate_capture(
     )
     lease = receipt.get("resource_lease")
     lease_acquired_at = (
-        _parse_timestamp(lease.get("acquired_at")) if isinstance(lease, dict) else None
+        capture_timestamp(lease.get("acquired_at")) if isinstance(lease, dict) else None
     )
     canonical_timing_ok = bool(
         started_at is not None
@@ -624,7 +627,7 @@ def _validate_capture(
     transition_items = transitions if isinstance(transitions, list) else []
     transition_states = [item.get("state") for item in transition_items if isinstance(item, dict)]
     transition_times = [
-        _parse_timestamp(item.get("at")) for item in transition_items if isinstance(item, dict)
+        capture_timestamp(item.get("at")) for item in transition_items if isinstance(item, dict)
     ]
     acknowledgement_stage = receipt.get("acknowledgement_stage")
     if acknowledgement_stage is None:
@@ -708,7 +711,7 @@ def _validate_capture(
             },
         )
     device = capture.get("device_identity", {})
-    captured_at = _parse_timestamp(capture.get("captured_at"))
+    captured_at = capture_timestamp(capture.get("captured_at"))
     if (
         not isinstance(device, dict)
         or device.get("serial") != instance.device.serial
@@ -730,12 +733,7 @@ def _validate_capture(
             },
         )
     metrics = capture.get("metrics")
-    if not (
-        isinstance(metrics, dict)
-        and _positive_int(metrics.get("width"))
-        and _positive_int(metrics.get("height"))
-        and metrics.get("aligned") is True
-    ):
+    if not isinstance(metrics, dict) or rgbd_dimensions(metrics) is None:
         return (
             False,
             "receipt does not contain aligned RGB-D dimensions",
@@ -827,22 +825,6 @@ def _environment() -> dict[str, Any]:
 def _normalize_arch(value: str) -> str:
     normalized = value.casefold()
     return {"amd64": "x86_64", "arm64": "aarch64"}.get(normalized, normalized)
-
-
-def _positive_int(value: Any) -> bool:
-    return isinstance(value, int) and not isinstance(value, bool) and value > 0
-
-
-def _parse_timestamp(value: Any) -> datetime | None:
-    if not isinstance(value, str) or not value:
-        return None
-    try:
-        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
-    except ValueError:
-        return None
-    if parsed.tzinfo is None or parsed.year in (1, 9999):
-        return None
-    return parsed
 
 
 def _timestamps_are_ordered(values: list[datetime | None]) -> bool:

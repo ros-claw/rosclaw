@@ -22,6 +22,7 @@ def evidence(tmp_path, monkeypatch):
     report = {
         "verified": True,
         "action_id": "snap",
+        "receipt_sha256": "c" * 64,
         "body_id": "d405",
         "capability_id": "camera.capture_rgbd",
         "evidence_level": "PHYSICALLY_OBSERVED",
@@ -76,6 +77,12 @@ def test_skill_executor_and_cli_verify_same_observation(evidence, capsys):
 @pytest.mark.parametrize(
     "fault",
     [
+        {"metrics": None},
+        {"metrics": {"width": 0, "height": 400, "aligned": True}},
+        {"metrics": {"width": 600, "height": 400, "aligned": 1}},
+        {"captured_at": "not a timestamp"},
+        {"artifacts": {"color": "file:///one/color.png", "depth": "file:///two/depth.png"}},
+        {"receipt_sha256": "invalid"},
         {"action_id": "other"},
         {"body_id": "other"},
         {"capability_id": "other"},

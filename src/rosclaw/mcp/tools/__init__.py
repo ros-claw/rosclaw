@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Annotated, Any
 
 from mcp.server.fastmcp import Context
-from pydantic import Field, SkipValidation
+from pydantic import Field, SkipValidation, StrictBool
 
 from rosclaw.agent.tool_catalog import (
     HARNESS_TOOL_NAMES,
@@ -597,7 +597,8 @@ async def request_guarded_action(
     """Confirm one exact REAL action, including any Pack-required evidence.
 
     Give the exact configured body_id and omit body_snapshot_hash to bind the current
-    Pack before confirmation. Never supply credentials as capability arguments."""
+    Pack before confirmation. For camera.capture_rgbd use arguments={} and
+    required_evidence="PHYSICALLY_OBSERVED". Never supply credentials as capability arguments."""
 
     validate_response_wait(wait_timeout_sec)
     if _redact_for_audit(arguments) != arguments:
@@ -810,11 +811,13 @@ async def run_product_demo(
 
 
 async def _receipt_result(
-    reference: str, *, explain: bool, digest: str | None = None
+    reference: str, *, explain: bool, digest: str | None = None, verify_rgbd: bool = False
 ) -> dict[str, Any]:
     from rosclaw.kernel.contracts import dispatch_acceptance
 
-    result = await _client().read_execution_receipt(reference, expected_fact_sha256=digest)
+    result = await _client().read_execution_receipt(
+        reference, expected_fact_sha256=digest, verify_rgbd=verify_rgbd
+    )
     receipt = result["receipt"]
     if explain:
         from rosclaw.product.explain import explain_receipt
@@ -842,12 +845,18 @@ async def explain_execution(run_reference: str = "latest") -> dict[str, Any]:
     return await _receipt_result(run_reference, explain=True)
 
 
-async def _daemon_receipt(run_reference: str, expected_fact_sha256: str | None = None) -> dict[str, Any]:
+async def _daemon_receipt(
+    run_reference: str, expected_fact_sha256: str | None = None, verify_rgbd: StrictBool = False
+) -> dict[str, Any]:
     """Read an original receipt by action ID. For history only request extra details
     explicitly needed beyond the summary. Pass both fields from hit.get_execution_receipt.
-    Stop on a missing or mismatched original.
+    Stop on a missing or mismatched original. For an explicit recheck of a completed
+    camera.capture_rgbd action use verify_rgbd=true to have rosclawd verify both
+    original PNGs. The separate rgbd_verification result never starts a new capture.
     """
-    return await _receipt_result(run_reference, explain=False, digest=expected_fact_sha256)
+    return await _receipt_result(
+        run_reference, explain=False, digest=expected_fact_sha256, verify_rgbd=verify_rgbd
+    )
 
 
 async def _daemon_explanation(run_reference: str, expected_fact_sha256: str | None = None) -> dict[str, Any]:

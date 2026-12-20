@@ -45,13 +45,22 @@ def _check_png(data: bytes, name: str, size: tuple[int, int]) -> None:
         raise ValueError(f"Undecodable RGB-D {name} PNG") from exc
 
 
-def verify_rgbd(
-    directory: Path,
-    metrics: dict[str, Any],
-    *,
-    window: tuple[datetime, datetime] | None = None,
-) -> dict[str, str]:
-    """Decode both planes and hash the same bytes, without following links."""
+def capture_timestamp(value: Any) -> datetime | None:
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None or parsed.year in (1, 9999):
+        return None
+    return parsed
+
+
+def rgbd_dimensions(metrics: Any) -> tuple[int, int] | None:
+    """Validate the dimensions claimed by a capture, receipt or verification report."""
+    if not isinstance(metrics, dict) or metrics.get("aligned") is not True:
+        return None
     width, height = metrics.get("width"), metrics.get("height")
     if not (
         type(width) is int
@@ -60,6 +69,19 @@ def verify_rgbd(
         and 0 < height <= 4096
         and width * height <= _MAX_PIXELS
     ):
+        return None
+    return width, height
+
+
+def verify_rgbd(
+    directory: Path,
+    metrics: dict[str, Any],
+    *,
+    window: tuple[datetime, datetime] | None = None,
+) -> dict[str, str]:
+    """Decode both planes and hash the same bytes, without following links."""
+    dimensions = rgbd_dimensions(metrics)
+    if dimensions is None:
         raise ValueError("Invalid RGB-D dimensions")
     hashes = {}
     for name in ("color", "depth"):
@@ -75,6 +97,6 @@ def verify_rgbd(
             data = handle.read(size + 1)
             if len(data) != size:
                 raise ValueError(f"Incomplete RGB-D {name} file")
-            _check_png(data, name, (width, height))
+            _check_png(data, name, dimensions)
             hashes[name] = "sha256:" + hashlib.sha256(data).hexdigest()
     return hashes

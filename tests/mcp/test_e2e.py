@@ -179,6 +179,10 @@ async def test_harness_profile_advertises_only_robot_tools(tmp_path: Path) -> No
                 "near_xyz_m", "radius_m", "map_revision", "pixels_uv", "motion-contact"
             ))
         assert "only" in tools["get_execution_receipt"].description.lower()
+        recheck = tools["get_execution_receipt"].inputSchema["properties"]["verify_rgbd"]
+        assert recheck["type"] == "boolean" and recheck["default"] is False
+        assert "PHYSICALLY_OBSERVED" in tools["request_guarded_action"].description
+        assert "camera.capture_rgbd" in instructions and "verify_rgbd=true" in instructions
         status_filter = tools["list_body_capabilities"].inputSchema["properties"]["status"]
         assert status_filter["default"] == "all"
         assert status_filter["enum"] == ["all", "enabled", "degraded", "disabled", "forbidden"]
