@@ -40,6 +40,8 @@ class TestPhase2CLI:
         assert "rosclaw" in result.stdout.lower()
 
     def test_cli_init(self):
+        import yaml
+
         with tempfile.TemporaryDirectory() as tmpdir:
             result = subprocess.run(
                 [sys.executable, "-m", "rosclaw.cli", "init", tmpdir],
@@ -48,7 +50,12 @@ class TestPhase2CLI:
                 cwd=REPO_ROOT,
             )
             assert result.returncode == 0, result.stderr
-            assert (Path(tmpdir) / "rosclaw.yaml").exists()
+            workspace = Path(tmpdir)
+            config = yaml.safe_load((workspace / "config/rosclaw.yaml").read_text(encoding="utf-8"))
+            assert config["sandbox"]["firewall_mode"] is True
+            assert config["runtime"]["ros2_enabled"] is False
+            assert not (workspace / "rosclaw.yaml").exists()
+            assert not (workspace / "state/rosclawd.sock").exists()
 
     def test_cli_doctor(self):
         result = subprocess.run(
