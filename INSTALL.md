@@ -784,6 +784,16 @@ export ROSCLAW_RELEASE_KEY=/path/to/release-public.pem
 "$ROSCLAW_PREFIX/current/rollback.sh"
 ```
 
+### Create a local skill draft
+
+Run `rosclaw skill init table_probe --output ./skills/table_probe` from
+a project directory. Validate it with `rosclaw skill validate ./skills/table_probe`.
+The draft remains local. Only a matching draft or an empty directory can be
+replaced with `--force`. The command prints the saved copy's path. The CLI
+refuses links, installed version trees and collisions with another registered
+location. If registration fails, check the reported error and preserve the
+original registry before repairing it.
+
 ## Developer Install from Source
 
 If you want to modify ROSClaw itself, clone the repository and use the developer bootstrap.

@@ -6,8 +6,9 @@ import json
 import shutil
 from datetime import UTC, datetime
 from pathlib import Path
-from tempfile import NamedTemporaryFile
 from typing import Any
+
+from rosclaw.utils.files import atomic_write_bytes
 
 
 class MergeConflictError(Exception):
@@ -135,15 +136,4 @@ def atomic_write_json(path: Path, data: dict[str, Any], indent: int = 2) -> None
 
 
 def atomic_write_text(path: Path, content: str) -> None:
-    """Keep temporary files private and unique even for simultaneous installs."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with NamedTemporaryFile(dir=path.parent, delete=False) as stream:
-        tmp = Path(stream.name)
-        try:
-            stream.write(content.encode("utf-8"))
-            stream.close()
-            if path.exists():
-                shutil.copymode(path, tmp)
-            tmp.replace(path)
-        finally:
-            tmp.unlink(missing_ok=True)
+    atomic_write_bytes(path, content.encode("utf-8"))

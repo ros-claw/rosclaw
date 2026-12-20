@@ -11,6 +11,8 @@ import semver
 import yaml
 from pydantic import BaseModel, Field, field_validator, model_validator
 
+from rosclaw.utils.files import atomic_write_bytes
+
 # ---------------------------------------------------------------------------
 # Constants
 # ---------------------------------------------------------------------------
@@ -572,24 +574,24 @@ class SkillPackage:
     def write_skill_yaml(self) -> None:
         if self.skill is None:
             raise RuntimeError("skill is not loaded")
-        self._atomic_write(
+        atomic_write_bytes(
             self.root / "skill.yaml", self._yaml_bytes(self.skill.model_dump(mode="json"))
         )
 
     def write_lineage_yaml(self) -> None:
         if self.lineage is None:
             raise RuntimeError("lineage is not loaded")
-        self._atomic_write(
+        atomic_write_bytes(
             self.root / "lineage.yaml", self._yaml_bytes(self.lineage.model_dump(mode="json"))
         )
 
     def write_lock_yaml(self, data: dict[str, Any]) -> None:
-        self._atomic_write(self.root / ".rosclaw" / "lock.yaml", self._yaml_bytes(data))
+        atomic_write_bytes(self.root / ".rosclaw" / "lock.yaml", self._yaml_bytes(data))
 
     def write_manifest_json(self, data: dict[str, Any]) -> None:
         import json
 
-        self._atomic_write(
+        atomic_write_bytes(
             self.root / ".rosclaw" / "manifest.json",
             json.dumps(data, indent=2, ensure_ascii=False).encode("utf-8"),
         )
@@ -597,7 +599,7 @@ class SkillPackage:
     def write_hashes_json(self, data: dict[str, Any]) -> None:
         import json
 
-        self._atomic_write(
+        atomic_write_bytes(
             self.root / ".rosclaw" / "hashes.json",
             json.dumps(data, indent=2, ensure_ascii=False).encode("utf-8"),
         )
@@ -605,7 +607,7 @@ class SkillPackage:
     def write_upload_receipt(self, data: dict[str, Any]) -> None:
         import json
 
-        self._atomic_write(
+        atomic_write_bytes(
             self.root / ".rosclaw" / "upload_receipt.json",
             json.dumps(data, indent=2, ensure_ascii=False).encode("utf-8"),
         )
@@ -613,13 +615,6 @@ class SkillPackage:
     @staticmethod
     def _yaml_bytes(data: dict[str, Any]) -> bytes:
         return yaml.safe_dump(data, sort_keys=False, allow_unicode=True).encode("utf-8")
-
-    @staticmethod
-    def _atomic_write(path: Path, data: bytes) -> None:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_suffix(path.suffix + ".tmp")
-        tmp.write_bytes(data)
-        tmp.replace(path)
 
 
 class SkillRef:

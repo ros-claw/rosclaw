@@ -4,16 +4,19 @@ from __future__ import annotations
 
 import argparse
 import json
-import shutil
+import re
+import tempfile
 from pathlib import Path
 from typing import Any
+
+import yaml
 
 from rosclaw.firstboot.workspace import resolve_home
 from rosclaw.skill.builtins import get_builtin_skill, list_builtin_skills
 from rosclaw.skill.catalog import submit_to_catalog
 from rosclaw.skill.eval import evaluate_skill
 from rosclaw.skill.mining import mine_skill_candidate
-from rosclaw.skill.models import SkillPackage, SkillRef
+from rosclaw.skill.models import VALID_NAME_PATTERN, VALID_NAMESPACE_PATTERN, SkillPackage, SkillRef
 from rosclaw.skill.package import (
     package_skill,
     prepare_manifest,
@@ -88,43 +91,88 @@ def _init_context(name: str, robot: str, category: str, namespace: str) -> dict[
     }
 
 
+def _publish_draft(output: Path, staged: Path, pkg: SkillPackage, force: bool) -> Path | None:
+    registry = SkillLocalRegistry()
+    previous = None
+    with registry.lock:
+        if output.is_symlink() or output.resolve() != output or Path.cwd().is_relative_to(output):
+            raise ValueError("Use a dedicated skill directory without links")
+        existing = registry.get(SkillRef(pkg.skill_id))
+        if existing and existing.get("local_path"):
+            path = Path(existing["local_path"])
+            if path != output and path.exists():
+                raise ValueError(f"Skill {pkg.skill_id} already registered at {path}")
+        if output.exists():
+            if not force:
+                raise ValueError(f"Skill directory already exists: {output}")
+            if not output.is_dir() or any(output.glob("*/skill.yaml")):
+                raise ValueError("Refusing to replace an installed skill tree")
+            if any(output.iterdir()):
+                old = SkillPackage.load(output)
+                if (
+                    old.skill_id != pkg.skill_id
+                    or not old.skill
+                    or old.skill.metadata.stage != "draft"
+                ):
+                    raise ValueError("Only a draft of this same skill can be replaced")
+            # Keep backups below the workspace catalog's */skill.yaml discovery level.
+            previous = (
+                Path(tempfile.mkdtemp(prefix=f".{output.name}.backup-", dir=output.parent))
+                / output.name
+            )
+            output.rename(previous)
+        try:
+            staged.rename(output)
+            pkg.root = output
+            registry.add(pkg)
+        except BaseException:
+            if not staged.exists():
+                output.rename(staged)
+            if previous is not None:
+                previous.rename(output)
+                previous.parent.rmdir()
+            raise
+    return previous
+
+
 def cmd_skill_init(args: argparse.Namespace) -> int:
     name = args.name
-    robot = args.robot or "unitree_g1"
-    category = args.category or "manipulation"
     namespace = args.namespace or "ros-claw"
-    output = Path(args.output).expanduser().resolve() if args.output else _resolve_skill_dir(name)
+    if not re.fullmatch(VALID_NAME_PATTERN, name) or not re.fullmatch(
+        VALID_NAMESPACE_PATTERN, namespace
+    ):
+        print("[ROSClaw] Invalid skill name or namespace")
+        return 1
     template = args.template or "default"
-
     template_dir = Path(__file__).parent / "templates" / template
-    if not template_dir.exists():
+    if not re.fullmatch(VALID_NAME_PATTERN, template) or not template_dir.is_dir():
         print(f"[ROSClaw] Template not found: {template}")
         return 1
-
-    if output.exists() and not args.force:
-        print(f"[ROSClaw] Skill directory already exists: {output}")
-        print("[ROSClaw] Use --force to overwrite")
+    output = Path(args.output).expanduser().absolute() if args.output else _resolve_skill_dir(name)
+    context = _init_context(
+        name, args.robot or "unitree_g1", args.category or "manipulation", namespace
+    )
+    try:
+        output.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix=".draft-", dir=output.parent) as temp:
+            staged = Path(temp) / name
+            _copy_template(template_dir, staged, context)
+            report = validate_package(SkillPackage(staged))
+            if not report.ok:
+                for error in report.errors:
+                    print(f"[ROSClaw] {error}")
+                return 1
+            pkg = SkillPackage.load(staged)
+            previous = _publish_draft(output, staged, pkg, args.force)
+    except (OSError, ValueError, yaml.YAMLError) as exc:
+        print(f"[ROSClaw] Cannot create skill: {exc}")
         return 1
-
-    if output.exists():
-        shutil.rmtree(output)
-
-    context = _init_context(name, robot, category, namespace)
-    _copy_template(template_dir, output, context)
-
-    # Run initial validation.
-    pkg = SkillPackage(output).try_load()
-    report = validate_package(pkg)
-
-    # Register.
-    registry = SkillLocalRegistry()
-    registry.add(pkg)
-
     print(f"[ROSClaw] Created skill package: {output}")
-    if report.warnings:
-        for w in report.warnings:
-            print(f"[ROSClaw] Warning: {w}")
-    return 0 if report.ok else 1
+    if previous is not None:
+        print(f"[ROSClaw] Previous draft saved at {previous}")
+    for warning in report.warnings:
+        print(f"[ROSClaw] Warning: {warning}")
+    return 0
 
 
 # ---------------------------------------------------------------------------
@@ -525,8 +573,7 @@ def cmd_skill_install(args: argparse.Namespace) -> int:
         "last_eval_report": None,
         "builtin": True,
     }
-    registry._data["skills"][name] = data
-    registry._save()
+    registry.update(name, data, replace=True)
     print(f"[ROSClaw] Installed builtin skill: {name}@{entry.version}")
     return 0
 
@@ -792,7 +839,7 @@ def add_skill_hub_parsers(skill_subparsers: Any) -> None:
     init_parser.add_argument("--namespace", default=None, help="Skill namespace")
     init_parser.add_argument("--template", default=None, help="Template name")
     init_parser.add_argument("--output", default=None, help="Output directory")
-    init_parser.add_argument("--force", action="store_true", help="Overwrite existing")
+    init_parser.add_argument("--force", action="store_true", help="Back up and replace a matching draft or empty directory")
     init_parser.set_defaults(func=cmd_skill_init)
 
     validate_parser = skill_subparsers.add_parser("validate", help="Validate skill package")

@@ -1,11 +1,13 @@
-"""Pin each directory before opening the next path component."""
+"""File replacement and directory traversal helpers."""
 
 from __future__ import annotations
 
 import os
+import shutil
 from collections.abc import Iterator
 from contextlib import contextmanager, suppress
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 
 
 @contextmanager
@@ -24,3 +26,18 @@ def open_directory(path: Path, *, create: bool = False) -> Iterator[int]:
         yield descriptor
     finally:
         os.close(descriptor)
+
+
+def atomic_write_bytes(path: Path, data: bytes) -> None:
+    """Keep temporary files private and unique even for simultaneous installs."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with NamedTemporaryFile(dir=path.parent, delete=False) as stream:
+        tmp = Path(stream.name)
+        try:
+            stream.write(data)
+            stream.close()
+            if path.exists():
+                shutil.copymode(path, tmp)
+            tmp.replace(path)
+        finally:
+            tmp.unlink(missing_ok=True)
