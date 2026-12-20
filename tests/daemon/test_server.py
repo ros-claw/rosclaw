@@ -231,7 +231,10 @@ def test_invalid_action_id_does_not_poison_durable_ledger(
     assert runtime_status["ledger"]["write_failed"] is False
 
 
-def _assert_one_final_receipt(runtime, action, receipt):
+def _assert_one_final_receipt(service, action, receipt):
+    runtime = service.runtime
+    assert service._jobs[action.action_id].mirror_done.wait(2)
+
     events = runtime.event_bus.get_history("rosclaw.runtime.action.receipt")
     assert [e.payload for e in events if e.payload["action_id"] == action.action_id] == [receipt]
     assert runtime.action_gateway.get_receipt(action.action_id).to_dict() == receipt
@@ -300,8 +303,8 @@ def test_no_receipt_publication_until_terminal_append_returns(tmp_path, monkeypa
             receipt = service.get_execution_receipt(action.action_id, owner)["receipt"]
             assert duplicate.result().to_dict() == receipt
             assert receipt["final_state"] == "COMPLETED"
+            _assert_one_final_receipt(service, action, receipt)
             assert json.loads((folder / "receipt.json").read_text()) == receipt
-            _assert_one_final_receipt(runtime, action, receipt)
             assert calls == [action.action_id]
         finally:
             resume.set()
@@ -485,7 +488,7 @@ def test_invalid_live_receipt_cannot_publish_success_or_poison_restart(
             assert status["receipt"]["action_id"] == action.action_id
             assert status["receipt"]["usable_for_real_execution"] is False
             monkeypatch.setattr(runtime, "submit_action", submit)
-            _assert_one_final_receipt(runtime, action, status["receipt"])
+            _assert_one_final_receipt(service, action, status["receipt"])
             assert (
                 runtime.action_gateway.get_receipt(action.action_id).final_state
                 is ActionState.FAILED
@@ -614,7 +617,7 @@ def test_untrusted_outcome_after_dispatch_requires_stop_and_review(tmp_path, mon
             assert service.get_runtime_status(owner)["recovery"]["required"] is True
             assert service.request_action(action, owner) == status
             monkeypatch.setattr(runtime, "submit_action", submit)
-            _assert_one_final_receipt(runtime, action, status["receipt"])
+            _assert_one_final_receipt(service, action, status["receipt"])
         finally:
             service.close()
 
@@ -1485,7 +1488,9 @@ def test_terminal_fault_survives_reconciliation_without_exporting_private_errors
             public = project_event(event)["receipt"]
             assert public["fault_code"] == "DAEMON_ACTION_FAILED"
             assert "errors" not in public and "private-worker-info" not in str(public)
-            fact = receipt_fact("lab", receipt_source_id(ledger), event.sequence, event.created_at, public)
+            fact = receipt_fact(
+                "lab", receipt_source_id(ledger), event.sequence, event.created_at, public
+            )
             assert result["receipt_fact_sha256"] == fact["content_hash"]
         finally:
             service.close()
@@ -1675,18 +1680,31 @@ def test_real_terminal_write_failure_revokes_success_and_requests_estop(
         )
         service.start()
         service.arm_runtime("test preflight complete", peer)
-        service.request_action(action, peer)
-        deadline = time.monotonic() + 2.0
-        while time.monotonic() < deadline:
+        # Hold the non-authoritative mirror behind the final decision. Every
+        # other observer must already see the same failure while it is stalled.
+        staged, release = threading.Event(), threading.Event()
+        publish = runtime.action_gateway.publish_receipt
+
+        def delay(pending, receipt):
+            staged.set()
+            assert release.wait(5)
+            return publish(pending, receipt)
+
+        monkeypatch.setattr(runtime.action_gateway, "publish_receipt", delay)
+        try:
+            service.request_action(action, peer)
+            assert staged.wait(2)
             status = service.get_action_status(action.action_id, peer)
-            if status["state"] == "FINISHED":
-                break
-            time.sleep(0.01)
-        else:
-            pytest.fail("terminal ledger failure did not finish")
-        runtime_status = service.get_runtime_status(peer)
-        _assert_one_final_receipt(runtime, action, status["receipt"])
-        service.close()
+            assert status["state"] == "FINISHED"
+            runtime_status = service.get_runtime_status(peer)
+            assert not runtime.event_bus.get_history("rosclaw.runtime.action.receipt")
+            assert runtime.submit_action(action).to_dict() == status["receipt"]
+            assert not ledger.events(event_type="ACTION_TERMINAL")
+            release.set()
+            _assert_one_final_receipt(service, action, status["receipt"])
+        finally:
+            release.set()
+            service.close()
 
     assert dispatched == [action.action_id]
     assert status["final_state"] == "FAILED"
@@ -2168,7 +2186,7 @@ def test_late_success_between_ticks_cannot_override_interruption(tmp_path, chang
             assert status["receipt"]["dispatch_result"]["accepted"] is True
             assert status["receipt"]["safety_stop"].get("physical_stop_observed") is not True
             assert service._load_persisted_job(action.action_id).receipt == status["receipt"]
-            _assert_one_final_receipt(runtime, action, status["receipt"])
+            _assert_one_final_receipt(service, action, status["receipt"])
             assert (
                 json.loads((tmp_path / "worker" / "receipt.json").read_text()) == status["receipt"]
             )
@@ -2240,6 +2258,8 @@ def test_terminal_action_frees_capacity_before_slow_receipt_mirror(tmp_path, mon
             assert publishing.wait(2)
             terminal = service.get_action_status(first.action_id, peer)
             assert terminal["state"] == "FINISHED"
+            # Hold the execution worker separately from the blocked mirror.
+            service._executor.submit(resume.wait, 5)
             assert service.request_action(second, peer)["state"] == "QUEUED"
             assert service.request_action(first, peer) == terminal
             with pytest.raises(ControlPlaneError) as error:
@@ -2537,3 +2557,303 @@ def test_stop_reaches_driver_while_daemon_state_lock_and_event_listener_are_bloc
         receipt = receipt["stop_receipt"]
     assert receipt["driver_acknowledged"] is True
     assert receipt["physical_stop_observed"] is False
+
+
+@pytest.mark.parametrize("kind", ["cancel", "schedule", "startup", "expiration"])
+def test_undispatched_receipt_only_visible_after_append(tmp_path, monkeypatch, kind):
+    runtime = _runtime()
+    action = _shadow_action(action_id="pre-dispatch-" + kind)
+    owner = PeerCredentials(pid=101, uid=os.geteuid(), gid=os.getegid())
+    write, finish, worker_started, release = (threading.Event() for _ in range(4))
+    mirrored = threading.Event()
+    observed = []
+    topic = "rosclaw.runtime.action.receipt"
+
+    def observe(event):
+        if event.payload["action_id"] == action.action_id:
+            observed.append(event.payload)
+            mirrored.set()
+
+    runtime.event_bus.subscribe(topic, observe)
+    with DaemonLedger(tmp_path / "state/ledger") as ledger:
+        append = ledger.append
+
+        def block(event_type, **kwargs):
+            if event_type == "ACTION_TERMINAL" and kwargs["entity_id"] == action.action_id:
+                write.set()
+                assert finish.wait(5)
+            return append(event_type, **kwargs)
+
+        def fail(*args, **kwargs):
+            raise OSError("test scheduling failed")
+
+        def occupy():
+            worker_started.set()
+            release.wait(5)
+
+        if kind == "startup":
+            ledger.append(
+                "ACTION_SUBMITTED",
+                entity_kind="ACTION",
+                entity_id=action.action_id,
+                payload={
+                    "action": action.to_dict(),
+                    "peer": owner.to_dict(),
+                    "submitted_at": datetime.now(UTC).isoformat(),
+                },
+            )
+        service = DaemonControlPlane(runtime=runtime, ledger=ledger, max_workers=1)
+        if kind != "startup":
+            service.start()
+
+        monkeypatch.setattr(ledger, "append", block)
+        with ThreadPoolExecutor(1) as pool:
+            try:
+                if kind == "schedule":
+                    monkeypatch.setattr(service._executor, "submit", fail)
+                    result = pool.submit(service.request_action, action, owner)
+                elif kind == "startup":
+                    result = pool.submit(service.start)
+                else:
+                    service._executor.submit(occupy)
+                    assert worker_started.wait(2)
+                    service.request_action(action, owner)
+                    if kind == "cancel":
+                        result = pool.submit(service.cancel_action, action.action_id, owner)
+                    else:
+                        service._jobs[action.action_id].lease_expires_monotonic = 0
+                        result = pool.submit(service._watchdog_tick)
+                assert write.wait(2)
+                assert runtime.action_gateway.get_receipt(action.action_id) is None
+                assert not mirrored.is_set()
+                assert not runtime.event_bus.get_history(topic)
+                finish.set()
+                release.set()
+                result.result(timeout=2)
+                assert mirrored.wait(2)
+                status = service.get_action_status(action.action_id, owner)
+                receipt = status["receipt"]
+                assert receipt["final_state"] in ("CANCELLED", "FAILED", "TIMED_OUT")
+                events = ledger.events(
+                    entity_kind="ACTION", entity_id=action.action_id, event_type="ACTION_TERMINAL"
+                )
+                assert [e.payload["receipt"] for e in events] == observed == [receipt]
+                _assert_one_final_receipt(service, action, receipt)
+            finally:
+                finish.set()
+                release.set()
+                if kind == "startup":
+                    result.result(timeout=2)
+                service.close()
+
+
+def test_slow_cancellation_subscriber_cannot_block_stop_or_status(tmp_path):
+    runtime = _runtime()
+    owner = PeerCredentials(pid=101, uid=os.geteuid(), gid=os.getegid())
+    action = _shadow_action(action_id="cancel-listener")
+    callback, resume, occupied = (threading.Event() for _ in range(3))
+
+    def occupy():
+        occupied.set()
+        resume.wait(6)
+
+    def slow(event):
+        if event.payload["action_id"] == action.action_id:
+            callback.set()
+            resume.wait(6)
+
+    runtime.event_bus.subscribe("rosclaw.runtime.action.receipt", slow)
+    with DaemonLedger(tmp_path / "state/ledger") as ledger, ThreadPoolExecutor(3) as pool:
+        service = DaemonControlPlane(runtime=runtime, ledger=ledger, max_workers=1)
+        service.start()
+        try:
+            service._executor.submit(occupy)
+            assert occupied.wait(2)
+            service.request_action(action, owner)
+            cancel = pool.submit(service.cancel_action, action.action_id, owner)
+            assert callback.wait(2)
+            status = pool.submit(service.get_action_status, action.action_id, owner)
+            stop = pool.submit(
+                service.emergency_stop, "test", source="test", peer=owner, timeout_sec=0.2
+            )
+            assert status.result(timeout=1)["state"] == "CANCELLED"
+            assert cancel.result(timeout=1)["cancelled"]
+            assert stop.result(timeout=1)["physical_stop_observed"] is False
+            assert runtime.emergency_stop_latched
+        finally:
+            resume.set()
+            service.close()
+
+
+def test_slow_mirror_cannot_consume_the_last_execution_worker(tmp_path, monkeypatch):
+    runtime = _runtime()
+    peer = PeerCredentials(pid=101, uid=os.geteuid(), gid=os.getegid())
+    first = _shadow_action(action_id="mirror-hung")
+    second = _shadow_action(action_id="independent-work")
+    blocked, resume = threading.Event(), threading.Event()
+    publish = runtime.action_gateway.publish_receipt
+
+    def slow(pending, receipt):
+        if receipt.action_id == first.action_id:
+            blocked.set()
+            resume.wait(6)
+        publish(pending, receipt)
+
+    monkeypatch.setattr(runtime.action_gateway, "publish_receipt", slow)
+    with DaemonLedger(tmp_path / "state/ledger") as ledger:
+        service = DaemonControlPlane(runtime=runtime, ledger=ledger, max_workers=1)
+        service.start()
+        try:
+            service.request_action(first, peer)
+            assert blocked.wait(2)
+            service.request_action(second, peer)
+            result = service._jobs[second.action_id].future.result(timeout=1)
+            assert service.get_execution_receipt(second.action_id, peer)["receipt"] == result
+            assert len(ledger.events(event_type="ACTION_TERMINAL")) == 2
+            assert not runtime.event_bus.get_history("rosclaw.runtime.action.receipt")
+        finally:
+            resume.set()
+            service.close()
+        events = runtime.event_bus.get_history("rosclaw.runtime.action.receipt")
+        assert [e.payload["action_id"] for e in events] == [first.action_id, second.action_id]
+
+
+def test_failed_cancel_append_fences_already_claimed_worker(tmp_path, monkeypatch):
+    runtime = _runtime()
+    owner = PeerCredentials(pid=101, uid=os.geteuid(), gid=os.getegid())
+    action = _shadow_action(action_id="cancel-after-claim")
+    claimed, resume = threading.Event(), threading.Event()
+    with DaemonLedger(tmp_path / "state/ledger") as ledger:
+        service = DaemonControlPlane(runtime=runtime, ledger=ledger)
+        run, append = service._run_action, ledger.append
+
+        def paused(job):
+            claimed.set()
+            assert resume.wait(4)
+            return run(job)
+
+        def fail_terminal(event_type, **kwargs):
+            if event_type == "ACTION_TERMINAL":
+                raise LedgerError("write failed")
+            return append(event_type, **kwargs)
+
+        monkeypatch.setattr(service, "_run_action", paused)
+        monkeypatch.setattr(ledger, "append", fail_terminal)
+        service.start()
+        try:
+            service.request_action(action, owner)
+            assert claimed.wait(2)
+            job = service._jobs[action.action_id]
+            assert job.future.running()
+            with pytest.raises(ControlPlaneError) as exc:
+                service.cancel_action(action.action_id, owner)
+            assert exc.value.code == "LEDGER_UNAVAILABLE"
+            resume.set()
+            receipt = job.future.result(timeout=2)
+            assert not ledger.events(event_type="ACTION_STARTED")
+            assert job.started_at is None
+            assert receipt["errors"][0]["code"] == "DAEMON_LEDGER_TERMINAL_WRITE_FAILED"
+            _assert_one_final_receipt(service, action, receipt)
+        finally:
+            resume.set()
+            service.close()
+
+
+def test_mirror_backlog_and_copy_errors_preserve_durable_outcomes(tmp_path, monkeypatch):
+    runtime = _runtime()
+    peer = PeerCredentials(pid=101, uid=os.geteuid(), gid=os.getegid())
+    actions = [_shadow_action(action_id=f"slow-copy-{n}") for n in range(4)]
+    writing, resume = threading.Event(), threading.Event()
+    results = []
+    gateway = runtime.action_gateway
+    write = gateway._write_receipt
+
+    def execute(action):
+        return ActionExecutionResult(
+            final_state=ActionState.COMPLETED,
+            evidence_level=EvidenceLevel.TASK_VERIFIED,
+            artifact_directory=str(tmp_path / action.action_id),
+        )
+
+    def fail_first(receipt, path):
+        if receipt.action_id == actions[0].action_id:
+            writing.set()
+            assert resume.wait(6)
+            raise OSError("test copy failure")
+        write(receipt, path)
+
+    gateway.register_executor(actions[0].capability_id, actions[0].execution_mode, execute)
+    monkeypatch.setattr(gateway, "_write_receipt", fail_first)
+    with DaemonLedger(tmp_path / "state/ledger") as ledger:
+        service = DaemonControlPlane(
+            runtime=runtime,
+            ledger=ledger,
+            max_workers=1,
+            max_queued_actions=1,
+            max_retained_actions=1,
+        )
+        service.start()
+        try:
+            for action in actions:
+                service.request_action(action, peer)
+                job = service._jobs[action.action_id]
+                results.append(job.future.result(timeout=2))
+                assert writing.wait(2)
+            assert service.get_runtime_status(peer)["receipt_mirror"] == {
+                "queued": 1,
+                "running": True,
+                "dropped": 2,
+                "failed": 0,
+            }
+            assert list(service._jobs) == [actions[-1].action_id]
+            for action, result in zip(actions, results, strict=True):
+                assert result["final_state"] == "COMPLETED"
+                assert service.get_execution_receipt(action.action_id, peer)["receipt"] == result
+        finally:
+            resume.set()
+            service.close()
+        assert service.get_runtime_status(peer)["receipt_mirror"] == {
+            "queued": 0,
+            "running": False,
+            "dropped": 2,
+            "failed": 1,
+        }
+        events = runtime.event_bus.get_history("rosclaw.runtime.action.receipt")
+        assert [event.payload for event in events] == results[:2]
+        copied = tmp_path / actions[1].action_id / "receipt.json"
+        assert json.loads(copied.read_text()) == results[1]
+        assert stat.S_IMODE(copied.stat().st_mode) == 0o600
+
+
+def test_close_during_watchdog_launch_cannot_join_unstarted_thread(monkeypatch):
+    service = DaemonControlPlane(runtime=_runtime())
+    launching, resume, closing = (threading.Event() for _ in range(3))
+    start = threading.Thread.start
+    shutdown = service.begin_shutdown
+
+    def delay_watchdog(thread):
+        if thread.name == "rosclawd-watchdog":
+            launching.set()
+            assert resume.wait(5)
+        return start(thread)
+
+    def signal_shutdown():
+        shutdown()
+        closing.set()
+
+    monkeypatch.setattr(threading.Thread, "start", delay_watchdog)
+    monkeypatch.setattr(service, "begin_shutdown", signal_shutdown)
+    with ThreadPoolExecutor(2) as pool:
+        starting = pool.submit(service.start)
+        try:
+            assert launching.wait(2)
+            close = pool.submit(service.close)
+            assert closing.wait(2)
+            assert not close.done()
+        finally:
+            resume.set()
+            starting.result(timeout=2)
+            service._watchdog.stop()
+        close.result(timeout=2)
+        assert not service._watchdog.status()["running"]
+        assert service.workers._stop.is_set()

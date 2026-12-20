@@ -440,8 +440,10 @@ credentials described by
 - A REAL permit is rejected if the Agent changes its arguments, body snapshot,
   explicit capability, execution mode, deadline, expected effect, or
   verification policy.
-- `cancel_action` cancels only work that has not started. It never claims an
-  active robot stopped.
+- `cancel_action` seals queued work before dispatch. Running work may
+  support cancellation through its executor or a pending publication barrier.
+  A `cancel_requested` response leaves the action running until its terminal
+  receipt arrives. If motion may still be active, use `emergency_stop`.
 - `emergency_stop` bypasses the action queue, but software ACK is not physical
   stop evidence and does not replace a certified E-stop. The daemon and ROS
   compatibility CLIs return a nonzero status unless physical stop observation
@@ -450,7 +452,14 @@ credentials described by
   work, stops Runtime, and removes only the socket inode it created.
 - Permit use counts, immutable action IDs, transitions, and terminal receipts
   survive restart in the authenticated ledger. Runtime memory is bounded and
-  may evict terminal records; older records remain queryable from the ledger.
+  may evict terminal records. Older records remain queryable from the ledger.
+- Terminal receipts are committed before their JSON copies and event
+  notifications. These copies run outside action workers on a bounded queue.
+  `get_runtime_status.receipt_mirror` reports queued work, whether the worker
+  is running, and cumulative dropped and failed copies for this process.
+  If a listener stalls, the queue fills, a file is missing or the daemon
+  exits during publication, read `get_execution_receipt` by the original
+  action ID. Never submit another motion to recover a missing notification.
 - Startup currently verifies and replays the complete ledger. Operators must
   monitor ledger growth; automatic compaction and archival are not implemented.
 - Running without a durable ledger remains supported only for direct component
@@ -459,15 +468,21 @@ credentials described by
 
 ## MCP Tools
 
-The Agent surface adds four daemon-backed tools:
+The default [Agent tool contract](../AGENTS.md) provides these operations.
 
 | Tool | Meaning |
 |---|---|
 | `get_runtime_status` | Daemon identity, queue, drivers, executors, permits, and latch |
-| `request_action` | Submit SHADOW/REAL intent; REAL requires an exact daemon-issued permit |
+| `get_robot_state`, `list_body_capabilities`, `describe_capability` | Discover a body and check readiness |
+| `query_memory` | Read scoped physical history and evidence references |
+| `request_action` | Submit SHADOW intent |
+| `request_guarded_action` | Request operator approval and submit one exact REAL action |
+| `get_approval_status`, `cancel_approval` | Check or withdraw a pending proposal |
 | `get_action_status` | Read queue state and terminal receipt |
-| `cancel_action` | Cancel queued work only |
+| `cancel_action` | Cancel queued work or request cancellation where supported |
+| `emergency_stop` | Request a stop and check physical evidence |
+| `get_execution_receipt`, `explain_execution` | Check the outcome and interpret the evidence |
 
-`emergency_stop` is also daemon-backed. No MCP tool can register a driver,
+No default MCP tool can register a driver,
 register an executor, issue a permit, publish an arbitrary topic, or write raw
 device bytes.

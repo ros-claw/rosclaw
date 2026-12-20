@@ -31,16 +31,18 @@ class RuntimeWatchdog:
             if self._thread is not None and self._thread.is_alive():
                 return
             self._stop.clear()
-            self._thread = threading.Thread(
+            thread = threading.Thread(
                 target=self._run,
                 name="rosclawd-watchdog",
                 daemon=True,
             )
-            self._thread.start()
+            thread.start()
+            self._thread = thread
 
     def stop(self, *, timeout_sec: float = 2.0) -> None:
-        self._stop.set()
-        thread = self._thread
+        with self._lock:
+            self._stop.set()
+            thread = self._thread
         if thread is not None and thread is not threading.current_thread():
             thread.join(timeout=max(0.0, timeout_sec))
 

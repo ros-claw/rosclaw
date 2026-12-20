@@ -249,14 +249,16 @@ class ActionGateway:
             if pending.waiter is not None:
                 self._inflight.pop(receipt.action_id).set()
 
-    def publish_receipt(self, pending: PendingReceipt, receipt: ExecutionReceipt) -> None:
+    def publish_receipt(self, pending: PendingReceipt, receipt: ExecutionReceipt) -> bool:
         """Mirror a committed fact without holding the scheduler or gateway lock."""
+        copied = True
         if pending.path is not None and pending.path.as_uri() in receipt.artifacts:
             try:
                 self._write_receipt(receipt, pending.path)
-            except OSError:
+            except (OSError, ValueError, TypeError):
+                copied = False
                 logging.getLogger(__name__).exception("Could not mirror committed action receipt")
-        self._publish_receipt(receipt)
+        return self._publish_receipt(receipt) and copied
 
     def reject(
         self,
@@ -265,15 +267,14 @@ class ActionGateway:
         code: str,
         message: str,
         state: ActionState = ActionState.BLOCKED,
-        owner: object | None = None,
     ) -> ExecutionReceipt:
-        """Record a fail-closed rejection made before executor dispatch."""
+        """Record a rejection only when no daemon owns the gateway."""
 
         with self._lock:
             existing = self._cached_result(action)
             if existing is not None:
                 return existing
-            if owner is not self._supervisor:
+            if self._supervisor is not None:
                 return self.failure_receipt(
                     action, ActionState.BLOCKED, "DAEMON_REQUIRED", "Submit through rosclawd."
                 )
@@ -282,9 +283,7 @@ class ActionGateway:
                     action, ActionState.BLOCKED, "ACTION_IN_PROGRESS", "Await the original action."
                 )
             receipt = self.failure_receipt(action, state, code, message)
-            self._receipts[action.action_id] = _CachedReceipt(
-                deepcopy(receipt), action if owner else None
-            )
+            self._receipts[action.action_id] = _CachedReceipt(deepcopy(receipt), None)
         self._publish_receipt(receipt)
         return receipt
 
@@ -913,17 +912,16 @@ class ActionGateway:
 
     @staticmethod
     def _write_receipt(receipt: ExecutionReceipt, receipt_path: Path) -> None:
-        receipt_path.parent.mkdir(parents=True, exist_ok=True)
-        temporary = receipt_path.with_suffix(".json.tmp")
-        temporary.write_text(
-            json.dumps(receipt.to_dict(), indent=2, sort_keys=True, ensure_ascii=False),
-            encoding="utf-8",
-        )
-        temporary.replace(receipt_path)
+        from rosclaw.utils.files import publish_private
 
-    def _publish_receipt(self, receipt: ExecutionReceipt) -> None:
+        publish_private(
+            receipt_path,
+            json.dumps(receipt.to_dict(), indent=2, sort_keys=True, ensure_ascii=False).encode(),
+        )
+
+    def _publish_receipt(self, receipt: ExecutionReceipt) -> bool:
         if self._event_bus is None:
-            return
+            return True
         try:
             from rosclaw.core.event_bus import Event, EventPriority
 
@@ -941,8 +939,9 @@ class ActionGateway:
                     trace_id=receipt.trace_id,
                 )
             )
+            return True
         except Exception:
-            return
+            return False
 
 
 __all__ = ["ActionExecutor", "ActionGateway"]
