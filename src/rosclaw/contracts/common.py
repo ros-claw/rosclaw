@@ -54,10 +54,13 @@ def content_hash(prefix: str, data: Any) -> str:
     return f"{prefix}_{digest}"
 
 
+def fact_json(row: dict[str, Any]) -> str:
+    """Canonical ASCII-escaped JSON for the v1 feed, recording index and SQL payloads."""
+    return json.dumps(row, sort_keys=True, separators=(",", ":"), allow_nan=False)
+
+
 def fact_digest(row: dict[str, Any]) -> str:
-    """The v1 receipt feed and recording index hash ASCII-escaped JSON."""
-    wire = json.dumps(row, sort_keys=True, separators=(",", ":"), allow_nan=False)
-    return hashlib.sha256(wire.encode()).hexdigest()
+    return hashlib.sha256(fact_json(row).encode()).hexdigest()
 
 
 def fact_time_key(value: str) -> str:

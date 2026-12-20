@@ -596,6 +596,41 @@ def _combined_backup(data, original, dsn, bundle, monkeypatch=None):
 
 
 @pytest.mark.integration
+def test_physical_json_has_stable_sql_bytes_across_restore(source, tmp_path, target_db):
+    from rosclaw.memory.seekdb_client import SeekDBSQLStore
+    from rosclaw.storage.physical_backup import backup_physical_facts, restore_physical_facts
+
+    def raw(store):
+        with store.read_snapshot() as conn, conn.cursor() as cursor:
+            cursor.execute("SELECT receipt FROM daemon_receipt_facts")
+            receipt = cursor.fetchone()["receipt"]
+            cursor.execute("SELECT asset FROM practice_recording_facts")
+            return receipt, cursor.fetchone()["asset"]
+
+    data, original = source
+    destination, dsn = target_db
+    bundle, target = tmp_path / "bundle", tmp_path / "target"
+    writer = SeekDBSQLStore(dsn + "_src", initialize_schema=True)
+    writer.connect()
+    try:
+        receipt = original.rows["daemon_receipt_facts"][0]
+        receipt["receipt"]["labels"] = {"中文": 1, "alpha": "2"}
+        receipt.pop("content_hash")
+        receipt["content_hash"] = _canonical_sha256(receipt)
+        writer.write_receipt_fact(receipt)
+        writer.write_practice_recording_fact(original.rows["practice_recording_facts"][0])
+        before = raw(writer)
+        digest = backup_physical_facts(writer, data, bundle)["manifest_sha256"]
+    finally:
+        writer.disconnect()
+    restore_physical_facts(destination, bundle, target, manifest_sha256=digest)
+    assert destination.snapshot_physical_facts() == original.rows
+    assert before == raw(destination)
+    for text in before:
+        assert text == json.dumps(json.loads(text), sort_keys=True, separators=(",", ":"))
+
+
+@pytest.mark.integration
 def test_combined_backup_uses_one_read_snapshot(source, tmp_path, target_db, monkeypatch):
     from rosclaw.memory.seekdb_client import DOMAIN_COLUMNS
     from rosclaw.storage.physical_backup import restore_physical_facts

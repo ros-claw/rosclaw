@@ -16,7 +16,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from rosclaw.contracts.common import fact_digest
+from rosclaw.contracts.common import fact_digest, fact_json
 from rosclaw.contracts.receipt_fault import PUBLIC_FAULTS, primary_fault
 from rosclaw.kernel import (
     RECEIPT_SCHEMA_VERSION,
@@ -41,7 +41,7 @@ _IDENTIFIER = re.compile(r"[A-Za-z0-9_.:@+-]{1,256}")
 
 
 def _encode(value: dict[str, Any]) -> bytes:
-    return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
+    return fact_json(value).encode()
 
 
 def _sha(data: bytes) -> str:

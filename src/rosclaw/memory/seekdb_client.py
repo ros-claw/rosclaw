@@ -16,7 +16,7 @@ from operator import itemgetter
 from typing import TYPE_CHECKING, Any
 from urllib.parse import unquote, urlsplit
 
-from rosclaw.contracts.common import fact_digest, fact_time_key
+from rosclaw.contracts.common import fact_digest, fact_json, fact_time_key
 
 if TYPE_CHECKING:
     from rosclaw.memory.retrieval import MemoryQuery
@@ -1755,7 +1755,7 @@ class SeekDBSQLStore(StructuredStore):
 
         validate_physical_fact(table, record)
         columns = ROSCLAW_STRUCTURED_SCHEMAS[table]["columns"]
-        values = [self._serialize(record[column]) for column in columns]
+        values = self._snapshot_values(table, tuple(columns), record)
         quoted_table = self._quoted(table)
         with connection() as db, db.cursor() as cursor:
             try:
@@ -1832,6 +1832,14 @@ class SeekDBSQLStore(StructuredStore):
             yield from cursor
 
     @classmethod
+    def _snapshot_values(
+        cls, table: str, columns: tuple[str, ...], row: dict[str, Any]
+    ) -> tuple[Any, ...]:
+        # Preserve raw domain text. Canonicalize only the two typed SQL payloads.
+        field = _FACT_PAYLOAD.get(table)
+        return tuple(fact_json(row[k]) if k == field else cls._serialize(row[k]) for k in columns)
+
+    @classmethod
     def insert_snapshot_rows(
         cls, cursor: Any, table: str, columns: tuple[str, ...], rows: Iterator[dict[str, Any]]
     ) -> None:
@@ -1847,7 +1855,7 @@ class SeekDBSQLStore(StructuredStore):
             f"INSERT INTO {cls._quoted(table)} "
             f"({', '.join(cls._quoted(column) for column in columns)}) "
             f"VALUES ({', '.join('%s' for _ in columns)})",
-            (tuple(cls._serialize(row[key]) for key in columns) for row in rows),
+            (cls._snapshot_values(table, columns, row) for row in rows),
         )
 
     @classmethod
