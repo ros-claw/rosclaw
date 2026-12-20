@@ -92,3 +92,47 @@ def test_action_contract_rejects_boolean_wire_lease_values(field: str) -> None:
 
     with pytest.raises(TypeError, match=field):
         ActionEnvelope.from_dict(payload)
+
+
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [
+        ("actor_id", None),
+        ("agent_framework", []),
+        ("session_id", {}),
+        ("body_id", True),
+        ("action_id", ""),
+        ("action_id", None),
+        ("action_id", 42),
+        ("action_id", "x" * 257),
+        ("action_id", "trailing\n"),
+        ("capability_id", 9),
+        ("body_snapshot_hash", False),
+        ("risk_class", False),
+        ("deadline_at", ""),
+        ("deadline_at", 20260101),
+        ("expected_effect", "anything"),
+        ("authorization", {"approved": "false"}),
+        ("authorization", {"approved": 0}),
+        ("authorization", {"scopes": "camera"}),
+        ("authorization", {"scopes": [3]}),
+        ("authorization", {"principal_id": False}),
+        ("authorization", {"approval_id": 8}),
+        ("authorization", {"provenance": "unusable"}),
+        ("authorization", []),
+        ("authorization", {"approvedd": True}),
+        ("verification_policy", {"timeout": 3}),
+        ("deadline", "wrong field"),
+    ],
+)
+def test_invalid_action_identity_never_coerced_or_replaced(key, value):
+    payload = _action().to_dict()
+    payload[key] = value
+    with pytest.raises((ValueError, TypeError)):
+        ActionEnvelope.from_dict(payload)
+
+
+def test_action_identity_only_generated_for_omission():
+    payload = _action().to_dict()
+    del payload["action_id"]
+    assert ActionEnvelope.from_dict(payload).action_id.startswith("action_")

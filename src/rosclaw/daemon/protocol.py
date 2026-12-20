@@ -10,6 +10,8 @@ import uuid
 from dataclasses import dataclass
 from typing import Any
 
+from rosclaw.utils.files import check_json_fields, parse_json_value
+
 DAEMON_PROTOCOL_VERSION = "rosclaw.daemon.v1"
 CAPABILITY_STATUS_FILTERS = ("all", "enabled", "degraded", "disabled", "forbidden")
 MAX_FRAME_BYTES = 1024 * 1024
@@ -47,6 +49,17 @@ class DaemonRequest:
     request_id: str
     method: str
     params: dict[str, Any]
+
+
+def stop_reason(value: Any) -> str:
+    # Optional human annotations must fit on the reserved stop path.
+    text = value[:1024].encode("utf-8", "replace").decode() if isinstance(value, str) else ""
+    return text if text.strip() else "emergency stop"
+
+
+def stop_timeout(value: Any) -> float:
+    """Keep a valid explicit emergency call actionable with an invalid optional timeout."""
+    return float(value) if type(value) in (int, float) and 0 <= value <= 10 else 1.0
 
 
 def make_request(
@@ -145,32 +158,35 @@ def decode_response(payload: dict[str, Any], *, request_id: str) -> dict[str, An
             "RESPONSE_ID_MISMATCH",
             "rosclawd response does not match the request_id",
         )
-    if payload.get("ok") is True:
+    if payload.get("ok") is True and "error" not in payload:
         result = payload.get("result")
         if not isinstance(result, dict):
             raise DaemonProtocolError("INVALID_RESPONSE", "response result must be an object")
         return result
-    if payload.get("ok") is False:
+    if payload.get("ok") is False and "result" not in payload:
         error = payload.get("error")
         if not isinstance(error, dict):
             raise DaemonProtocolError("INVALID_RESPONSE", "response error must be an object")
-        code = str(error.get("code", "DAEMON_REQUEST_FAILED"))
-        message = str(error.get("message", "rosclawd rejected the request"))
+        code = error.get("code")
+        message = error.get("message")
+        if not isinstance(code, str) or not code.strip() or not isinstance(message, str):
+            raise DaemonProtocolError("INVALID_RESPONSE", "Malformed daemon error")
         raise DaemonProtocolError(code, message)
-    raise DaemonProtocolError("INVALID_RESPONSE", "response ok field must be boolean")
+    raise DaemonProtocolError("INVALID_RESPONSE", "Expected exactly one outcome matching ok")
 
 
 def encode_frame(payload: Any, *, max_bytes: int = MAX_FRAME_BYTES) -> bytes:
     """Encode one length-prefixed JSON frame."""
 
     try:
+        check_json_fields(payload)
         body = json.dumps(
             payload,
             ensure_ascii=False,
             separators=(",", ":"),
             allow_nan=False,
         ).encode("utf-8")
-    except (TypeError, ValueError) as exc:
+    except (TypeError, ValueError, RecursionError) as exc:
         raise DaemonProtocolError("INVALID_MESSAGE", f"Message is not valid JSON: {exc}") from exc
     if not body:
         raise DaemonProtocolError("INVALID_MESSAGE", "Message body must not be empty")
@@ -218,11 +234,8 @@ def receive_frame(
         if deadline is not None:
             connection.settimeout(timeout)
     try:
-        payload = json.loads(
-            body.decode("utf-8"),
-            parse_constant=_reject_non_finite_json,
-        )
-    except (UnicodeDecodeError, ValueError) as exc:
+        payload = parse_json_value(body.decode("utf-8"))
+    except (ValueError, RecursionError) as exc:
         raise DaemonProtocolError("INVALID_JSON", f"Invalid JSON frame: {exc}") from exc
     if not isinstance(payload, dict):
         raise DaemonProtocolError("INVALID_MESSAGE", "Top-level message must be a JSON object")
@@ -263,10 +276,6 @@ def _receive_exact(connection: socket.socket, length: int, deadline: float | Non
     return bytes(data)
 
 
-def _reject_non_finite_json(value: str) -> None:
-    raise ValueError(f"non-finite JSON number is forbidden: {value}")
-
-
 __all__ = [
     "DAEMON_PROTOCOL_VERSION",
     "MAX_FRAME_BYTES",
@@ -281,4 +290,6 @@ __all__ = [
     "make_response",
     "receive_frame",
     "send_frame",
+    "stop_reason",
+    "stop_timeout",
 ]

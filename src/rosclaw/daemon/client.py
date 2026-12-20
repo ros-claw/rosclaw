@@ -9,7 +9,6 @@ import stat
 import threading
 import time
 import uuid
-from copy import deepcopy
 from pathlib import Path
 from typing import Any
 
@@ -21,6 +20,8 @@ from rosclaw.daemon.protocol import (
     make_request,
     receive_frame,
     send_frame,
+    stop_reason,
+    stop_timeout,
 )
 from rosclaw.firstboot.workspace import get_rosclaw_home
 from rosclaw.kernel import ActionEnvelope
@@ -60,6 +61,7 @@ class DaemonRequestError(DaemonClientError):
 
 def submission_outcome_unknown(exc: DaemonClientError) -> bool:
     return isinstance(exc, DaemonResponseLostError) or exc.code in {
+        "INTERNAL_ERROR",
         "TRUNCATED_FRAME",
         "INVALID_RESPONSE",
         "INVALID_RESPONSE_PROTOCOL",
@@ -68,12 +70,6 @@ def submission_outcome_unknown(exc: DaemonClientError) -> bool:
 
 
 STOP_WARNING = "Physical stop unconfirmed. Activate the certified physical E-stop immediately."
-
-
-def _stop_reason(value: str) -> str:
-    # Optional human annotations must fit on the reserved stop path.
-    text = value[:1024].encode("utf-8", "replace").decode() if isinstance(value, str) else ""
-    return text if text.strip() else "emergency stop"
 
 
 def check_stop(
@@ -96,7 +92,7 @@ def check_stop(
         and bool(actual.strip())
         and isinstance(result.get("daemon_instance_id"), str)
         and bool(result["daemon_instance_id"].strip())
-        and result.get("reason") == _stop_reason(reason)
+        and result.get("reason") == stop_reason(reason)
         and result.get("requested_source") == source[:128]
         and result.get("ok", True) is True
         and not result.get("error_code")
@@ -129,7 +125,7 @@ def stop_failure(exc: Exception) -> dict[str, Any]:
     unknown = (
         not isinstance(exc, DaemonClientError)
         or submission_outcome_unknown(exc)
-        or code in {"INTERNAL_ERROR", "INVALID_ESTOP_RECEIPT"}
+        or code == "INVALID_ESTOP_RECEIPT"
     )
     return {
         "ok": False,
@@ -157,7 +153,7 @@ def request_stop(
     """Always send once before evaluating target identity or receipt evidence."""
     try:
         timeout = {} if timeout_sec is None else {"timeout_sec": timeout_sec}
-        receipt = client.emergency_stop(_stop_reason(reason), source=source, **timeout)
+        receipt = client.emergency_stop(stop_reason(reason), source=source, **timeout)
         if not isinstance(receipt, dict):
             receipt = receipt.to_dict()
         return check_stop(receipt, reason=reason, source=source, robot_id=robot_id)
@@ -427,10 +423,11 @@ class DaemonClient:
         # Resolve the UUID and absolute deadline once, including for CLI JSON.
         # A caller can mutate nested arguments while the socket is blocked.
         try:
-            raw = action.to_dict() if isinstance(action, ActionEnvelope) else action
-            if not isinstance(raw, dict):
-                raise TypeError("action must be a JSON object")
-            frozen = ActionEnvelope.from_dict(deepcopy(raw))
+            frozen = (
+                action.detached()
+                if isinstance(action, ActionEnvelope)
+                else ActionEnvelope.from_dict(action)
+            )
             payload = frozen.to_dict()
             intent = action_intent_hash(frozen)
         except (
@@ -455,7 +452,12 @@ class DaemonClient:
                 or ticket.get("capability_id") != frozen.capability_id
                 or ticket.get("execution_mode") != frozen.execution_mode.value
                 or ticket.get("action_intent_hash") != intent
-                or not isinstance(ticket.get("action_created_by_request", True), bool)
+                or ticket.get("required_evidence")
+                != frozen.verification_policy.required_evidence.value
+                or ticket.get("deadline_at") != payload["deadline_at"]
+                or ticket.get("orphan_policy") != frozen.orphan_policy.value
+                or ticket.get("scheduler_state") != ticket.get("state")
+                or not isinstance(ticket.get("action_created_by_request"), bool)
                 or not isinstance(lease, dict)
                 or lease.get("ttl_ms") != frozen.lease_ttl_ms
                 or lease.get("renew_interval_ms") != frozen.renew_interval_ms
@@ -484,7 +486,7 @@ class DaemonClient:
                         "reconciliation_error": query_error.code,
                     },
                 ) from exc
-        if result.get("action_created_by_request", True):
+        if result["action_created_by_request"]:
             self._remember_action_lease(result)
         return result
 
@@ -712,7 +714,9 @@ class DaemonClient:
 
         payload = action.to_dict() if isinstance(action, ActionEnvelope) else action
         params: dict[str, Any] = {"action": payload, "display": display, "ttl_sec": ttl_sec}
-        if client_reference:
+        if client_reference is not None:
+            if not isinstance(client_reference, dict):
+                raise DaemonRequestError("INVALID_ARGUMENT", "client_reference must be an object")
             params["client_reference"] = dict(client_reference)
         if session_creation_id is not None:
             params["session_creation_id"] = session_creation_id
@@ -836,10 +840,9 @@ class DaemonClient:
         timeout_sec: float = 1.0,
     ) -> dict[str, Any]:
         call_id = uuid.uuid4().hex
-        reason = _stop_reason(reason)
+        reason = stop_reason(reason)
         source = source[:128].encode("utf-8", "replace").decode()
-        if type(timeout_sec) not in (float, int) or not 0 <= timeout_sec <= 10:
-            timeout_sec = 1.0
+        timeout_sec = stop_timeout(timeout_sec)
         result = self.call(
             "safety.emergency_stop",
             {

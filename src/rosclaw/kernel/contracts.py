@@ -11,7 +11,7 @@ import hashlib
 import json
 import uuid
 from copy import deepcopy
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields, replace
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from math import isfinite
@@ -41,11 +41,13 @@ def _iso(value: datetime | None) -> str | None:
 
 
 def _parse_datetime(value: Any) -> datetime | None:
-    if value in (None, ""):
+    if value is None:
         return None
     if isinstance(value, datetime):
         return value if value.tzinfo is not None else value.replace(tzinfo=UTC)
-    parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    if not isinstance(value, str):
+        raise TypeError("deadline_at must be an ISO timestamp")
+    parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
     return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=UTC)
 
 
@@ -184,6 +186,21 @@ def evidence_domain_for_mode(mode: ExecutionMode) -> EvidenceDomain:
     }[normalized]
 
 
+def _wire_fields(cls: Any, value: Any) -> dict[str, Any]:
+    if not isinstance(value, dict) or value.keys() - {item.name for item in fields(cls)}:
+        raise ValueError(f"Expected an object with known {cls.__name__} fields")
+    return value
+
+
+def _identifier(value: object) -> bool:
+    return (
+        isinstance(value, str)
+        and 0 < len(value) <= 256
+        and value == value.strip()
+        and value.isprintable()
+    )
+
+
 @dataclass
 class AuthorizationContext:
     """Authorization facts attached by the caller or approval service."""
@@ -193,6 +210,18 @@ class AuthorizationContext:
     approval_id: str | None = None
     scopes: list[str] = field(default_factory=list)
     provenance: dict[str, Any] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.approved, bool):
+            raise TypeError("approved must be a boolean")
+        if self.principal_id != "" and not _identifier(self.principal_id):
+            raise ValueError("Invalid principal_id")
+        if self.approval_id is not None and not _identifier(self.approval_id):
+            raise ValueError("Invalid approval_id")
+        if not isinstance(self.scopes, list) or not all(_identifier(item) for item in self.scopes):
+            raise ValueError("Invalid authorization scopes")
+        if not isinstance(self.provenance, dict):
+            raise TypeError("provenance must be an object")
 
     def to_dict(self) -> dict[str, Any]:
         result = {
@@ -207,18 +236,7 @@ class AuthorizationContext:
 
     @classmethod
     def from_dict(cls, value: dict[str, Any] | None) -> AuthorizationContext:
-        data = value or {}
-        return cls(
-            principal_id=str(data.get("principal_id", "")),
-            approved=bool(data.get("approved", False)),
-            approval_id=data.get("approval_id"),
-            scopes=[str(item) for item in data.get("scopes", [])],
-            provenance=(
-                dict(data.get("provenance", {}))
-                if isinstance(data.get("provenance", {}), dict)
-                else {}
-            ),
-        )
+        return cls(**deepcopy(_wire_fields(cls, {} if value is None else value)))
 
 
 @dataclass
@@ -247,9 +265,7 @@ class VerificationPolicy:
 
     @classmethod
     def from_dict(cls, value: dict[str, Any] | None) -> VerificationPolicy:
-        if value is not None and not isinstance(value, dict):
-            raise TypeError("Verification policy must be an object")
-        data = value or {}
+        data = _wire_fields(cls, {} if value is None else value)
         return cls(
             required_evidence=EvidenceLevel(
                 str(data.get("required_evidence", EvidenceLevel.TASK_VERIFIED.value)).upper()
@@ -297,9 +313,21 @@ class ActionEnvelope:
             "body_id": self.body_id,
             "capability_id": self.capability_id,
         }
-        missing = [name for name, value in required.items() if not str(value).strip()]
-        if missing:
-            raise ValueError(f"ActionEnvelope requires non-empty fields: {', '.join(missing)}")
+        invalid = [name for name, value in required.items() if not _identifier(value)]
+        if invalid:
+            raise ValueError(
+                f"ActionEnvelope requires valid non-empty fields: {', '.join(invalid)}"
+            )
+        if self.body_snapshot_hash != "" and not _identifier(self.body_snapshot_hash):
+            raise ValueError("Invalid body_snapshot_hash")
+        if not _identifier(self.risk_class):
+            raise ValueError("Invalid risk_class")
+        if self.expected_effect is not None and not isinstance(self.expected_effect, dict):
+            raise TypeError("expected_effect must be an object")
+        if not isinstance(self.authorization, AuthorizationContext):
+            raise TypeError("authorization must be an AuthorizationContext")
+        if not isinstance(self.verification_policy, VerificationPolicy):
+            raise TypeError("verification_policy must be a VerificationPolicy")
         if self.schema_version != ACTION_SCHEMA_VERSION:
             raise ValueError(
                 f"Unsupported action schema '{self.schema_version}'; expected {ACTION_SCHEMA_VERSION}"
@@ -328,7 +356,7 @@ class ActionEnvelope:
                 raise ValueError(f"ActionEnvelope.{name} must be between 100 and 3600000")
         if self.renew_interval_ms >= self.lease_ttl_ms:
             raise ValueError("ActionEnvelope.renew_interval_ms must be less than lease_ttl_ms")
-        if not isinstance(self.stop_capability, str) or not self.stop_capability.strip():
+        if not _identifier(self.stop_capability):
             raise ValueError("ActionEnvelope.stop_capability must be a non-empty string")
         if not isinstance(self.verification_evidence, list) or (
             len(self.verification_evidence) > MAX_PREFLIGHT_CLAIMS
@@ -339,6 +367,21 @@ class ActionEnvelope:
                 SignedVerificationEvidence.model_validate(proof)
                 for proof in self.verification_evidence
             ]
+
+    def detached(self) -> ActionEnvelope:
+        """Keep a snapshot that also satisfies the public wire contract."""
+        from rosclaw.utils.files import check_json_fields
+
+        value = deepcopy(self)
+        if not isinstance(value.deadline_at, datetime):
+            raise ValueError("Missing action deadline")
+        checked = replace(
+            value,
+            authorization=replace(value.authorization),
+            verification_policy=replace(value.verification_policy),
+        )
+        check_json_fields(checked.to_dict())
+        return checked
 
     def physical_intent(self) -> dict[str, Any]:
         """Canonical physical parameters shared by permit and verification bindings."""
@@ -377,36 +420,12 @@ class ActionEnvelope:
 
     @classmethod
     def from_dict(cls, value: dict[str, Any]) -> ActionEnvelope:
-        return cls(
-            schema_version=str(value.get("schema_version", ACTION_SCHEMA_VERSION)),
-            action_id=str(value.get("action_id") or f"action_{uuid.uuid4().hex}"),
-            actor_id=str(value.get("actor_id", "")),
-            agent_framework=str(value.get("agent_framework", "")),
-            session_id=str(value.get("session_id", "")),
-            body_id=str(value.get("body_id", "")),
-            body_snapshot_hash=str(value.get("body_snapshot_hash", "")),
-            capability_id=str(value.get("capability_id", "")),
-            arguments=deepcopy(value.get("arguments", {})),
-            execution_mode=ExecutionMode(str(value.get("execution_mode", "")).upper()),
-            authorization=AuthorizationContext.from_dict(value.get("authorization")),
-            risk_class=str(value.get("risk_class", "medium")),
-            deadline_at=_parse_datetime(value.get("deadline_at")),
-            lease_ttl_ms=value.get("lease_ttl_ms", 10_000),
-            renew_interval_ms=value.get("renew_interval_ms", 3_000),
-            orphan_policy=OrphanPolicy(
-                str(
-                    value.get(
-                        "orphan_policy",
-                        OrphanPolicy.STOP_ON_CLIENT_LOSS.value,
-                    )
-                ).upper()
-            ),
-            stop_capability=value.get("stop_capability", "safety.emergency_stop"),
-            parent_trace_id=value.get("parent_trace_id"),
-            expected_effect=value.get("expected_effect"),
-            verification_policy=VerificationPolicy.from_dict(value.get("verification_policy")),
-            verification_evidence=value.get("verification_evidence", []),
-        )
+        data = deepcopy(_wire_fields(cls, value))
+        data.setdefault("arguments", {})
+        data["authorization"] = AuthorizationContext.from_dict(data.get("authorization"))
+        data["verification_policy"] = VerificationPolicy.from_dict(data.get("verification_policy"))
+        data["deadline_at"] = _parse_datetime(data.get("deadline_at"))
+        return cls(**data)
 
 
 @dataclass

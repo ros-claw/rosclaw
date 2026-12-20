@@ -22,6 +22,7 @@ from math import isfinite
 from pathlib import Path
 from typing import Any
 
+from rosclaw.contracts.common import fact_digest
 from rosclaw.contracts.observation import OBSERVER_SOURCES
 from rosclaw.contracts.operator.decision import (
     DecisionChallengeV1,
@@ -109,6 +110,7 @@ class _ActionJob:
     action: ActionEnvelope
     peer: PeerCredentials
     intent_hash: str
+    envelope_digest: str
     # Correlates a lost reply with the one transport that submitted the job.
     # Never export this handle or restore live ownership from the ledger.
     admission_id: str | None = field(default=None, repr=False)
@@ -1440,6 +1442,7 @@ class DaemonControlPlane:
                     f"{MAX_OPERATOR_PERMIT_TTL_SEC:g} seconds"
                 ),
             )
+        action = _validated_action(action)
         if action.execution_mode not in {ExecutionMode.REAL, ExecutionMode.SHADOW}:
             raise ControlPlaneError(
                 "PERMIT_REAL_ACTION_REQUIRED",
@@ -1451,13 +1454,6 @@ class DaemonControlPlane:
                 "INVALID_ACTION",
                 "REAL permit proposals require a non-empty body_snapshot_hash",
             )
-        if len(action.action_id) > 256 or any(
-            ord(character) < 0x20 for character in action.action_id
-        ):
-            raise ControlPlaneError(
-                "INVALID_ACTION",
-                "action_id must contain at most 256 characters and no control characters",
-            )
         if self.ledger is None:
             raise ControlPlaneError(
                 "PERMIT_LEDGER_REQUIRED",
@@ -1465,7 +1461,6 @@ class DaemonControlPlane:
             )
 
         target_peer = PeerCredentials(pid=0, uid=target_peer_uid, gid=0)
-        action = deepcopy(action)
         current = self._binding_current()
         try:
             session = self.sessions.require_action(action, target_peer)
@@ -1803,18 +1798,12 @@ class DaemonControlPlane:
 
         self.require_control()
         # The in-process API is subject to the same ownership boundary as IPC.
-        action = deepcopy(action)
-        if len(action.action_id) > 256 or any(
-            ord(character) < 0x20 for character in action.action_id
-        ):
-            raise ControlPlaneError(
-                "INVALID_ACTION",
-                "action_id must contain at most 256 characters and no control characters",
-            )
+        action = _validated_action(action)
         # Bind the admitted intent once, outside the scheduler lock. Readers
         # must not re-serialize potentially large arguments while monitoring.
         try:
             intent_hash = action_intent_hash(action)
+            envelope_digest = fact_digest(action.to_dict())
         except (ValueError, TypeError, RecursionError) as exc:
             raise ControlPlaneError("INVALID_ACTION", "Cannot bind physical intent") from exc
         pack = getattr(self.runtime, "robot_pack_status", None)
@@ -1844,10 +1833,7 @@ class DaemonControlPlane:
             )
             if existing is not None:
                 self._require_job_owner(existing, peer)
-                if (
-                    existing.intent_hash != intent_hash
-                    or existing.action.to_dict() != action.to_dict()
-                ):
+                if existing.envelope_digest != envelope_digest:
                     raise ControlPlaneError(
                         "ACTION_ID_CONFLICT",
                         (
@@ -1906,6 +1892,7 @@ class DaemonControlPlane:
                 action=action,
                 peer=peer,
                 intent_hash=intent_hash,
+                envelope_digest=envelope_digest,
                 admission_id=admission_id,
                 last_lease_renewed_at=now,
                 lease_expires_at=now + timedelta(milliseconds=action.lease_ttl_ms),
@@ -2004,6 +1991,7 @@ class DaemonControlPlane:
         expected: ActionEnvelope | None = None,
         admission_id: str | None = None,
     ) -> dict[str, Any]:
+        expected_digest = fact_digest(expected.to_dict()) if expected is not None else None
         with self._lock:
             job = self._jobs.get(action_id) or self._load_persisted_job(action_id)
             if job is None:
@@ -2012,7 +2000,7 @@ class DaemonControlPlane:
                     f"No rosclawd action exists with id {action_id!r}",
                 )
             self._require_job_owner(job, peer)
-            if expected is not None and job.action.to_dict() != expected.to_dict():
+            if expected_digest is not None and job.envelope_digest != expected_digest:
                 raise ControlPlaneError(
                     "ACTION_ID_CONFLICT",
                     f"Action {action_id!r} is already bound to a different immutable request.",
@@ -3131,7 +3119,7 @@ class DaemonControlPlane:
             not isinstance(value, str)
             or not value.strip()
             or len(value) > 256
-            or any(ord(character) < 0x20 for character in value)
+            or not value.isprintable()
         ):
             raise ControlPlaneError(
                 "INVALID_ARGUMENT",
@@ -3262,6 +3250,7 @@ class DaemonControlPlane:
                     action=action,
                     peer=peer,
                     intent_hash=intent_hash,
+                    envelope_digest=fact_digest(action.to_dict()),
                     submitted_at=submitted_at,
                     last_lease_renewed_at=last_renewed_at,
                     lease_expires_at=lease_expires_at,
@@ -3510,6 +3499,14 @@ class DaemonControlPlane:
             "ACTION_OWNERSHIP_MISMATCH",
             "The authenticated Unix peer does not own this action.",
         )
+
+
+def _validated_action(action: ActionEnvelope) -> ActionEnvelope:
+    """Detach and recheck mutable in-process requests before any durable state change."""
+    try:
+        return action.detached()
+    except (TypeError, ValueError, AttributeError, KeyError, OverflowError, RecursionError) as exc:
+        raise ControlPlaneError("INVALID_ACTION", "Invalid action envelope") from exc
 
 
 def _iso(value: datetime | None) -> str | None:

@@ -86,3 +86,45 @@ def test_expired_proposal_can_never_return_to_pending() -> None:
     assert store.pending(now=created + timedelta(seconds=6)) == []
     assert proposal.state is ProposalState.EXPIRED
     assert proposal.failure_code == "PROPOSAL_EXPIRED"
+
+
+@pytest.mark.parametrize(
+    "field",
+    [
+        "actor_id",
+        "agent_framework",
+        "session_id",
+        "parent_trace_id",
+        "client_reference",
+        "display",
+        "origin_peer",
+        "daemon_instance_id",
+    ],
+)
+def test_retry_must_reconcile_the_same_proposal_origin_and_review(field):
+    store = OperatorProposalStore()
+    action = _action()
+    options = {
+        "origin_peer": PeerCredentials(pid=123, uid=1001, gid=1001),
+        "client_reference": {"mission_id": "m"},
+        "display": {"risk": 1},
+        "daemon_instance_id": "daemon-a",
+        "ttl_sec": 30,
+    }
+    created = store.create(action, **options)
+    options["origin_peer"] = PeerCredentials(pid=303, uid=1001, gid=1001)
+    action.authorization = AuthorizationContext()
+    assert store.create(action, **options).request_id == created.request_id
+    if field in options:
+        options[field] = {
+            "client_reference": {"mission_id": "b"},
+            "display": {"risk": True},
+            "origin_peer": PeerCredentials(pid=123, uid=1002, gid=1001),
+            "daemon_instance_id": "daemon-b",
+        }[field]
+    else:
+        setattr(action, field, "other")
+    with pytest.raises(OperatorProposalError) as error:
+        store.create(action, **options)
+    assert error.value.code == "PROPOSAL_ACTION_ID_CONFLICT"
+    assert store.get(created.request_id).state == created.state

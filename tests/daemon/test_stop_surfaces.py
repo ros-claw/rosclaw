@@ -291,3 +291,23 @@ async def test_server_failure_after_possible_delivery_is_unknown(error, monkeypa
     result = await invoke(daemon)
     assert result["error"]["code"] == "OUTCOME_UNKNOWN"
     assert result["error"]["details"]["request_dispatched"] is None
+
+
+@pytest.mark.parametrize(
+    "params",
+    [
+        {},
+        {"reason": False},
+        {"reason": "停" * 1500},
+        {"reason": "stop", "timeout_sec": 10**500},
+        {"reason": "stop", "timeout_sec": -1},
+        {"reason": "stop", "timeout_sec": "bad"},
+    ],
+    ids=["empty", "bool", "long", "overflow", "negative", "text"],
+)
+def test_explicit_stop_rpc_uses_defaults_for_bad_annotations(live, params):
+    driver, daemon = live
+    receipt = daemon.call("safety.emergency_stop", params)
+    assert driver.calls == 1
+    assert 0 < len(receipt["reason"]) <= 1024
+    assert receipt["physical_stop_observed"] is True

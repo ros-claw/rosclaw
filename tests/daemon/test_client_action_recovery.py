@@ -197,3 +197,153 @@ def test_security_check_rejects_wrong_daemon_pid(shadow_boundary, monkeypatch, c
     payload = json.loads(capsys.readouterr().out)
     assert payload["daemon_peer_matches_status"] is False
     assert payload["process_separated"] is False
+
+
+@pytest.mark.parametrize(
+    "issue",
+    [
+        "contradiction",
+        "ownership",
+        "internal_error",
+        "rejection_shape",
+        "wrong_evidence",
+        "wrong_orphan",
+    ],
+)
+def test_contradictory_admission_reconciled_without_replay(shadow_boundary, monkeypatch, issue):
+    facade, client, released, dispatched = shadow_boundary
+    action, _ = facade._build_action(
+        capability_id="fixture.shadow",
+        body_snapshot_hash="sha256:fixture",
+        arguments={},
+        execution_mode="SHADOW",
+    )
+    methods = []
+    original = client.call
+    receive = transport.receive_frame
+
+    def record(method, params=None):
+        methods.append(method)
+        return original(method, params)
+
+    def corrupt(connection):
+        reply = receive(connection)
+        if len(methods) == 1:
+            if issue == "ownership":
+                reply["result"].pop("action_created_by_request")
+            elif issue == "contradiction":
+                reply.update(error={"code": "DENIED", "message": "not admitted"}, ok=False)
+            elif issue == "internal_error":
+                reply.pop("result")
+                reply.update(
+                    error={"code": "INTERNAL_ERROR", "message": "Could not serialize"}, ok=False
+                )
+            elif issue == "wrong_evidence":
+                reply["result"]["required_evidence"] = "INVALID"
+            elif issue == "wrong_orphan":
+                reply["result"]["orphan_policy"] = None
+            else:
+                reply.pop("result")
+                reply.update(error={}, ok=False)
+        return reply
+
+    monkeypatch.setattr(client, "call", record)
+    monkeypatch.setattr(transport, "receive_frame", corrupt)
+    ticket = client.request_action(action)
+    assert methods == ["action.request", "action.reconcile"]
+    assert ticket["action_id"] == action.action_id
+    assert ticket["action_created_by_request"] is True
+    released.set()
+    assert (
+        client.wait_for_action(action.action_id, timeout_sec=2)["receipt"]["final_state"]
+        == "COMPLETED"
+    )
+    assert dispatched == [action.action_id]
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        '{"a":1,"a":2}',
+        '{"a":{"value":1e999}}',
+        '{"a":"' + ("x" * (1024 * 1024)) + '"}',
+        '{"bad":NaN}',
+        '{"arg":' + ("[" * 3000) + ("]" * 3000) + "}",
+    ],
+    ids=["duplicate", "overflow", "oversize", "nan", "deep"],
+)
+def test_invalid_action_document_rejected_before_transport(monkeypatch, capsys, raw):
+    monkeypatch.setattr("sys.stdin", io.StringIO(raw))
+    monkeypatch.setattr(DaemonClient, "request_action", lambda *a: pytest.fail("ambiguous request"))
+    assert dispatch_daemon_argv(["daemon", "request-action", "-", "--json"]) == 2
+    assert json.loads(capsys.readouterr().out)["error"]["code"] == "INVALID_ACTION_JSON"
+
+
+def test_missing_action_file(monkeypatch, capsys, tmp_path):
+    monkeypatch.setattr(DaemonClient, "request_action", lambda *a: pytest.fail("missing request"))
+    assert (
+        dispatch_daemon_argv(["daemon", "request-action", str(tmp_path / "missing"), "--json"]) == 2
+    )
+    assert json.loads(capsys.readouterr().out)["error"]["code"] == "INVALID_ACTION_JSON"
+
+
+@pytest.mark.parametrize("changed", ["arguments", "authorization"])
+def test_reconcile_compares_json_types_not_numeric_equality(shadow_boundary, changed):
+    facade, client, released, dispatched = shadow_boundary
+    action, _ = facade._build_action(
+        capability_id="fixture.shadow",
+        body_snapshot_hash="sha256:fixture",
+        arguments={"target": 1},
+        execution_mode="SHADOW",
+    )
+    action.authorization.provenance = {"sequence": 1}
+    client.request_action(action)
+    if changed == "arguments":
+        action.arguments["target"] = True
+    else:
+        action.authorization.provenance["sequence"] = True
+    for method in ("action.reconcile", "action.request"):
+        with pytest.raises(DaemonRequestError) as exc:
+            client.call(method, {"action": action.to_dict()})
+        assert exc.value.code == "ACTION_ID_CONFLICT"
+    released.set()
+    client.wait_for_action(action.action_id, timeout_sec=2)
+    assert dispatched == [action.action_id]
+
+
+def test_malformed_optional_reference_not_dropped(shadow_boundary):
+    facade, client, _, dispatched = shadow_boundary
+    action, _ = facade._build_action(
+        capability_id="fixture.shadow",
+        body_snapshot_hash="sha256:fixture",
+        arguments={},
+        execution_mode="SHADOW",
+    )
+    with pytest.raises(DaemonRequestError) as exc:
+        client.call(
+            "operator.proposal.create",
+            {"action": action.to_dict(), "ttl_sec": 30, "display": {}, "client_reference": False},
+        )
+    assert exc.value.code == "INVALID_ARGUMENT"
+    assert not dispatched
+
+
+def test_invalid_reference_rejected_by_client(monkeypatch):
+    client = DaemonClient()
+    monkeypatch.setattr(client, "call", lambda *a: pytest.fail("invalid reference"))
+    with pytest.raises(DaemonRequestError) as error:
+        client.create_operator_proposal({}, display={}, client_reference=[])
+    assert error.value.code == "INVALID_ARGUMENT"
+
+
+def test_oversize_number_rejected_before_proposal(shadow_boundary):
+    facade, client, _, _ = shadow_boundary
+    action, _ = facade._build_action(
+        capability_id="fixture.shadow",
+        body_snapshot_hash="sha256:fixture",
+        arguments={},
+        execution_mode="SHADOW",
+    )
+    with pytest.raises(DaemonRequestError) as error:
+        client.create_operator_proposal(action, display={}, ttl_sec=10**500)
+    assert error.value.code == "INVALID_ARGUMENT"

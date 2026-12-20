@@ -12,6 +12,7 @@ from datetime import UTC, datetime, timedelta
 from math import isfinite
 from typing import TYPE_CHECKING, Any
 
+from rosclaw.contracts.common import fact_json
 from rosclaw.kernel import ActionEnvelope, AuthorizationContext, ExecutionMode
 from rosclaw.kernel.contracts import action_intent_hash
 from rosclaw.operator.protocol import OperatorProposal, ProposalState
@@ -80,13 +81,22 @@ class OperatorProposalStore:
                 "Action deadline expired before proposal creation",
             )
         expires_at = min(current + timedelta(seconds=ttl), action.deadline_at)
-        normalized_action = ActionEnvelope.from_dict(copy.deepcopy(action.to_dict()))
+        normalized_action = action.detached()
         normalized_action.authorization = AuthorizationContext()
+        reference = self._client_reference(client_reference)
+        intent = action_intent_hash(normalized_action)
         with self._lock:
             existing_request = self._action_requests.get(normalized_action.action_id)
             if existing_request is not None:
                 existing = self._proposals[existing_request]
-                if existing.action_intent_hash != action_intent_hash(normalized_action):
+                if (
+                    existing.origin_peer.uid != origin_peer.uid
+                    or existing.daemon_instance_id != daemon_instance_id
+                    or existing.action_intent_hash != intent
+                    or existing.action != normalized_action
+                    or existing.client_reference != reference
+                    or fact_json(existing.display) != fact_json(normalized_display)
+                ):
                     raise OperatorProposalError(
                         "PROPOSAL_ACTION_ID_CONFLICT",
                         "action_id is already bound to a different operator proposal",
@@ -108,7 +118,7 @@ class OperatorProposalStore:
             proposal = OperatorProposal(
                 request_id=request_id,
                 action=normalized_action,
-                action_intent_hash=action_intent_hash(normalized_action),
+                action_intent_hash=intent,
                 display=normalized_display,
                 origin_peer=origin_peer,
                 created_at=current,
@@ -116,7 +126,7 @@ class OperatorProposalStore:
                 challenge_nonce=secrets.token_urlsafe(32),
                 daemon_instance_id=daemon_instance_id,
                 transitions=[{"state": ProposalState.CREATED.value, "at": _iso(current)}],
-                client_reference=self._client_reference(client_reference),
+                client_reference=reference,
             )
             # Reserve capacity and identity without exposing a pending challenge.
             # Ledger I/O must not hold the store lock used by runtime.status.

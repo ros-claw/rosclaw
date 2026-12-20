@@ -210,8 +210,12 @@ def test_invalid_action_id_does_not_poison_durable_ledger(
     with DaemonLedger(database, key_path=key) as ledger:
         service = DaemonControlPlane(runtime=_runtime(), ledger=ledger)
         service.start()
+        with pytest.raises(ValueError, match="action_id"):
+            _shadow_action(action_id=invalid_action_id)
+        changed = _shadow_action(action_id="initial")
+        changed.action_id = invalid_action_id
         with pytest.raises(ControlPlaneError) as rejected:
-            service.request_action(_shadow_action(action_id=invalid_action_id), peer)
+            service.request_action(changed, peer)
 
         valid = _shadow_action(action_id="action-after-invalid-id")
         service.request_action(valid, peer)
@@ -2943,3 +2947,36 @@ def test_close_during_watchdog_launch_cannot_join_unstarted_thread(monkeypatch):
         close.result(timeout=2)
         assert not service._watchdog.status()["running"]
         assert service.workers._stop.is_set()
+
+
+@pytest.mark.parametrize(
+    ("field", "bad"),
+    [
+        ("actor_id", None),
+        ("session_id", []),
+        ("action_id", " padded "),
+        ("risk_class", 4),
+        ("body_id", 1),
+        ("arguments", {10: "converted"}),
+        ("authorization", {"approved": "false"}),
+        ("arguments", {"target": "\ud800"}),
+    ],
+)
+def test_recheck_detached_envelope_before_session_adoption(tmp_path, field, bad):
+    peer = PeerCredentials(pid=101, uid=os.geteuid(), gid=os.getegid())
+    with DaemonLedger(
+        tmp_path / "state" / "test.sqlite3", key_path=tmp_path / "state" / "test.key"
+    ) as ledger:
+        service = DaemonControlPlane(runtime=_runtime(), ledger=ledger)
+        service.start()
+        try:
+            changed = _shadow_action(action_id="mutated")
+            setattr(changed, field, bad)
+            before = service.get_runtime_status(peer)["ledger"]["head_sequence"]
+            with pytest.raises(ControlPlaneError) as rejected:
+                service.request_action(changed, peer)
+            assert rejected.value.code == "INVALID_ACTION"
+            assert not service._jobs
+            assert service.get_runtime_status(peer)["ledger"]["head_sequence"] == before
+        finally:
+            service.close()

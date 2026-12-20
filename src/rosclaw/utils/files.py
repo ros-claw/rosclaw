@@ -143,9 +143,32 @@ def parse_json_value(raw: bytes | str) -> Any:
             invalid(value)
         return number
 
-    return json.loads(
+    result = json.loads(
         raw,
         parse_float=finite,
         object_pairs_hook=unique,
         parse_constant=invalid,
     )
+    check_json_fields(result)
+    return result
+
+
+def check_json_fields(value: Any, depth: int = 0) -> None:
+    """Enforce a portable record depth and lossless keys and Unicode on every platform."""
+    if depth > 128:
+        raise ValueError("Exceeded maximum JSON nesting depth")
+    if isinstance(value, dict):
+        for key, child in value.items():
+            if not isinstance(key, str):
+                raise ValueError("JSON keys must be strings")
+            key.encode("utf-8")
+            check_json_fields(child, depth + 1)
+    elif isinstance(value, (tuple, list)):
+        for child in value:
+            check_json_fields(child, depth + 1)
+    elif isinstance(value, str):
+        value.encode("utf-8")
+    elif isinstance(value, float) and not math.isfinite(value):
+        raise ValueError("Non-finite JSON number")
+    elif value is not None and not isinstance(value, (int, float)):
+        raise ValueError("Non-JSON value")

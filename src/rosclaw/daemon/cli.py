@@ -586,14 +586,19 @@ def _cmd_request_action(args: argparse.Namespace) -> int:
 
 
 def _read_action_payload(action_file: str) -> dict[str, Any]:
-    raw = sys.stdin.read() if action_file == "-" else Path(action_file).read_text(encoding="utf-8")
+    from rosclaw.daemon.protocol import MAX_FRAME_BYTES
+    from rosclaw.utils.files import parse_json_object, read_regular_file
+
     try:
-        action = json.loads(raw)
-    except json.JSONDecodeError as exc:
+        if action_file == "-":
+            raw = sys.stdin.read(MAX_FRAME_BYTES + 1).encode("utf-8")
+            if len(raw) > MAX_FRAME_BYTES:
+                raise ValueError("Action exceeds daemon frame limit")
+        else:
+            raw = read_regular_file(Path(action_file).absolute(), max_bytes=MAX_FRAME_BYTES)
+        return parse_json_object(raw.decode("utf-8"))
+    except (OSError, ValueError, RecursionError) as exc:
         raise DaemonClientError("INVALID_ACTION_JSON", str(exc)) from exc
-    if not isinstance(action, dict):
-        raise DaemonClientError("INVALID_ACTION_JSON", "ActionEnvelope must be a JSON object")
-    return action
 
 
 def _cmd_action_status(args: argparse.Namespace) -> int:

@@ -22,6 +22,8 @@ from rosclaw.daemon.protocol import (
     make_response,
     receive_frame,
     send_frame,
+    stop_reason,
+    stop_timeout,
 )
 from rosclaw.daemon.service import ControlPlaneError, DaemonControlPlane
 from rosclaw.kernel import ActionEnvelope
@@ -415,20 +417,20 @@ class RosclawDaemon:
             display = params.get("display")
             if not isinstance(display, dict):
                 raise ControlPlaneError("INVALID_ARGUMENT", "display must be an object")
+            reference = params.get("client_reference")
+            if reference is not None and not isinstance(reference, dict):
+                raise ControlPlaneError("INVALID_ARGUMENT", "client_reference must be an object")
             return (
                 self.service.create_operator_proposal(
                     _required_action(params),
                     display=display,
                     ttl_sec=_required_number(params, "ttl_sec"),
                     peer=peer,
-                    client_reference=(
-                        params.get("client_reference")
-                        if isinstance(params.get("client_reference"), dict)
-                        else None
-                    ),
+                    client_reference=reference,
                     session_creation_id=(
                         _required_id(params, "session_creation_id")
-                        if method == "operator.proposal.create_owned" or "session_creation_id" in params
+                        if method == "operator.proposal.create_owned"
+                        or "session_creation_id" in params
                         else None
                     ),
                 ),
@@ -618,20 +620,10 @@ class RosclawDaemon:
                 False,
             )
         if method == "safety.emergency_stop":
-            reason = _required_id(params, "reason", max_length=1024)
-            source = str(params.get("source", "rosclawd.client"))[:128]
-            try:
-                timeout_sec = float(params.get("timeout_sec", 1.0))
-            except (TypeError, ValueError) as exc:
-                raise ControlPlaneError(
-                    "INVALID_TIMEOUT",
-                    "timeout_sec must be numeric",
-                ) from exc
-            if not 0.0 <= timeout_sec <= 10.0:
-                raise ControlPlaneError(
-                    "INVALID_TIMEOUT",
-                    "timeout_sec must be between 0 and 10 seconds",
-                )
+            reason = stop_reason(params.get("reason"))
+            caller = params.get("source")
+            source = caller[:128] if isinstance(caller, str) else "rosclawd.client"
+            timeout_sec = stop_timeout(params.get("timeout_sec"))
             receipt = self.service.emergency_stop(
                 reason,
                 source=source,
@@ -699,7 +691,10 @@ def _required_number(params: dict[str, Any], key: str) -> float:
     value = params.get(key)
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise ControlPlaneError("INVALID_ARGUMENT", f"{key} must be numeric")
-    return float(value)
+    try:
+        return float(value)
+    except OverflowError as exc:
+        raise ControlPlaneError("INVALID_ARGUMENT", f"{key} is out of range") from exc
 
 
 def _required_action(params: dict[str, Any]) -> ActionEnvelope:
@@ -708,7 +703,7 @@ def _required_action(params: dict[str, Any]) -> ActionEnvelope:
         raise ControlPlaneError("INVALID_ACTION", "action must be a JSON object")
     try:
         return ActionEnvelope.from_dict(action_payload)
-    except (TypeError, ValueError, KeyError) as exc:
+    except (TypeError, ValueError, KeyError, OverflowError, RecursionError) as exc:
         raise ControlPlaneError("INVALID_ACTION", str(exc)) from exc
 
 
