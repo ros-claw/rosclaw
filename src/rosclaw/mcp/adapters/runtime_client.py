@@ -228,17 +228,42 @@ class RuntimeClient:
         """Read the daemon-owned Sense projection; never initialize local Runtime."""
         if self.fixture_mode:
             return self._fixture_state()
+
+        def read() -> tuple[dict[str, Any], float]:
+            state = self._daemon_client.get_robot_state()
+            return state, time.time()
+
         try:
-            result = await asyncio.to_thread(self._daemon_client.get_robot_state)
+            result, received = await asyncio.to_thread(read)
+            now = time.time()
+            if valid_observation(result, now=now):
+                return result
+            # Host startup can stall the event loop after a valid RPC. Only
+            # refresh a diagnostic that expired in transit, never an invalid
+            # reply. Do not wait for another collector or cross a restart.
+            if (
+                now > received
+                and valid_observation(result, now=received)
+                and result["mode"] == "diagnostic"
+            ):
+                fresh = await asyncio.to_thread(
+                    self._daemon_client.get_robot_state, wait_for_first_sec=0
+                )
+                if (
+                    valid_observation(fresh, now=time.time())
+                    and fresh["mode"] == "diagnostic"
+                    and fresh["daemon_instance_id"] == result["daemon_instance_id"]
+                    and fresh["robot_id"] == result["robot_id"]
+                    and fresh["body_state"]["source"] == result["body_state"]["source"]
+                ):
+                    return fresh
         except Exception as exc:  # noqa: BLE001 - preserve daemon unavailability
             self._raise_daemon_error("get_robot_state", exc)
-        if not valid_observation(result, now=time.time()):
-            self._unavailable(
-                "get_robot_state",
-                "Daemon returned no valid read-only Sense provenance.",
-                code="STATE_PROVENANCE_UNAVAILABLE",
-            )
-        return result
+        self._unavailable(
+            "get_robot_state",
+            "Daemon returned no valid read-only Sense provenance.",
+            code="STATE_PROVENANCE_UNAVAILABLE",
+        )
 
     async def list_skills(
         self, *, skill_type: str | None = None, full_ids: bool = False

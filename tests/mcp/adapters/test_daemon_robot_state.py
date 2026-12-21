@@ -694,3 +694,65 @@ async def test_transport_cannot_insert_readiness_or_invert_staleness(
         assert error.value.code == "STATE_PROVENANCE_UNAVAILABLE"
     finally:
         await client.aclose()
+
+
+@pytest.mark.parametrize("second", ["fresh", "expired", "malformed", "restart", "wrong_body", "invalid_first"])
+async def test_diagnostic_expires_while_waiting_for_event_loop(tmp_path, monkeypatch, second):
+    """A scan can be fresh in the RPC thread but expired after a slow host startup."""
+    from rosclaw.mcp.adapters import runtime_client
+
+    def scan(stamp):
+        return {
+            "robot_id": "limo",
+            "daemon_instance_id": "daemon-a",
+            "observation_owner": "rosclawd",
+            "mode": "diagnostic",
+            "execution_mode": "UNKNOWN",
+            "trust_level": "DIAGNOSTIC",
+            "usable_for_real_execution": False,
+            "is_stale": False,
+            "age_ms": 200,
+            "body_sense": {},
+            "readiness": {},
+            "body_state": {
+                "robot_id": "limo",
+                "source": "ros1:limo_scan",
+                "timestamp": stamp,
+                "raw": {
+                    "source_clock": "ros_unspecified",
+                    "source_time": {"secs": stamp, "nsecs": 0},
+                    "received_wall_time": stamp + 0.1,
+                    "scan": {
+                        "frame_id": "laser", "range_min_m": 0.1, "range_max_m": 12,
+                        "nearest_return_m": 0.7, "valid_count": 1, "sample_count": 450,
+                    },
+                },
+            },
+        }
+
+    rpc = Mock(spec=DaemonClient)
+    fresh = scan(103)
+    replacement = {"mode": "diagnostic"} if second == "malformed" else fresh
+    first = scan(100)
+    if second == "invalid_first":
+        first["usable_for_real_execution"] = True
+    if second == "restart":
+        replacement["daemon_instance_id"] = "daemon-b"
+    if second == "wrong_body":
+        replacement["robot_id"] = replacement["body_state"]["robot_id"] = "other"
+    rpc.get_robot_state.side_effect = [first, replacement]
+    client = RuntimeClient(project_root=tmp_path, robot_id="limo", runtime_profile={}, daemon_client=rpc)
+    # Times at RPC completion and after the coroutine is scheduled again.
+    clock = Mock(side_effect=[100.2, 103.2, 106.2 if second == "expired" else 103.2])
+    monkeypatch.setattr(runtime_client, "time", SimpleNamespace(time=clock))
+    if second == "fresh":
+        assert await client.get_robot_state() == fresh
+    else:
+        with pytest.raises(MCPError) as exc:
+            await client.get_robot_state()
+        assert exc.value.code == "STATE_PROVENANCE_UNAVAILABLE"
+    if second == "invalid_first":
+        rpc.get_robot_state.assert_called_once_with()
+    else:
+        assert rpc.get_robot_state.call_count == 2
+        rpc.get_robot_state.assert_called_with(wait_for_first_sec=0)
