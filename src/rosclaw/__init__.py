@@ -10,7 +10,7 @@ from __future__ import annotations
 import importlib
 from typing import Any
 
-__version__ = "1.5.0a1"
+__version__ = "1.5.0a2"
 __author__ = "ROSClaw Team"
 
 _EXPORTS = {

@@ -5,8 +5,13 @@ All notable changes to ROSClaw will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [1.5.0a1] - Unreleased
+## [1.5.0a2] - Unreleased
 
+- `robot list --json` reports canonical profile IDs and aliases.
+  `robot inspect ID --json` emits one JSON object even for unknown profiles.
+- Offline firewall and sandbox checks share profile validation. They reject
+  malformed coordinates and unsupported actions. A passing offline check
+  grants no execution permission.
 - The Core runtime exposes robot actions and observations through CLI, SDK and
   MCP. Codex and Claude Code use the external harness plugin. Embedded Native
   Agent and TUI entry points are retired. Legacy transcripts and mission data

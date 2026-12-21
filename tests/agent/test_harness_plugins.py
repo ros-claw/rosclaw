@@ -4,6 +4,7 @@ import json
 import sys
 from pathlib import Path
 
+from rosclaw import __version__
 from scripts.build_harness_plugins import build_harness_plugins
 
 
@@ -115,7 +116,7 @@ def test_plugin_conflicts_preserve_project_and_other_hosts(tmp_path):
 def test_published_memory_example_matches_physical_contract(tmp_path):
     from rosclaw.contracts.physical_memory import PhysicalMemoryQuery
 
-    codex, _ = build_harness_plugins(tmp_path, sys.executable, "1.5.0a1", module=True)
+    codex, _ = build_harness_plugins(tmp_path, sys.executable, __version__, module=True)
     skill = (codex / "skills/rosclaw-robot/SKILL.md").read_text()
     example = skill.split("```json\n", 1)[1].split("\n```", 1)[0]
     query = PhysicalMemoryQuery.model_validate(json.loads(example)["query"])
@@ -141,7 +142,7 @@ def test_codex_forwards_memory_configuration_by_name_only(tmp_path, monkeypatch)
     }
     for name in names:
         monkeypatch.setenv(name, "fixture-do-not-persist")
-    codex, claude = build_harness_plugins(tmp_path, sys.executable, "1.5.0a1", module=True)
+    codex, claude = build_harness_plugins(tmp_path, sys.executable, __version__, module=True)
     profile = build_project_profile(project_root=tmp_path, transport="stdio")
     config = render_codex_config_toml(profile)
     project = tomllib.loads(config)["mcp_servers"]["rosclaw"]

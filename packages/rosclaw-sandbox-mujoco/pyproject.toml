@@ -4,12 +4,12 @@ build-backend = "hatchling.build"
 
 [project]
 name = "rosclaw-sandbox-mujoco"
-version = "1.5.0a1"
+version = "1.5.0a2"
 description = "Optional MuJoCo verification backend for ROSClaw"
 requires-python = ">=3.11,<3.14"
 license = {text = "MIT"}
 dependencies = [
-    "rosclaw==1.5.0a1",
+    "rosclaw==1.5.0a2",
     "numpy>=1.24,<2.5",
     "mujoco>=3.13.0,<3.14; sys_platform != 'darwin'",
     # The macOS CGL probe verifies the installed sources of both libraries.
