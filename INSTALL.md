@@ -939,6 +939,12 @@ The reserved priority queue has a separate count limit.
 
 ### Release and rollback
 
+Before merging, run `scripts/check-pr-green.sh refactor/1.5-convergence
+--sha "$(git rev-parse HEAD)" --evidence /tmp/rosclaw-checks.json` from the
+reviewed checkout with GitHub CLI access. Choose a new evidence filename each
+time. This checks push jobs on the named branch. PR merge commits, production
+signing, hardware acceptance and publication require separate review.
+
 `scripts/build_release.sh` builds the signed Linux offline bundle from a clean
 Git checkout. Set `ROSCLAW_RELEASE_COMMIT` to the full Git commit when using an
 exported source tree. The bundle records the same commit as the installed Core
