@@ -17,11 +17,11 @@ offline. Both commands leave camera control with rosclawd.
 | `init` | Prepare the active workspace or DIR. Use --force to back up and fill missing settings. | `rosclaw init [-h] [--force] [DIR]` |
 | `run` | Foreground alias for `daemon serve` | `rosclaw run --help` |
 | `start` | Foreground alias for `daemon serve` | `rosclaw start --help` |
-| `status` | Show runtime status | `rosclaw status [-h] [--json]` |
+| `status` | Show runtime status | `rosclaw status [-h] [--json] [{modules,capabilities}]` |
 | `stop` | Request daemon shutdown as the service UID | `rosclaw stop [--socket PATH] [--json]` |
 | `runtime` | Inspect backends, run diagnostics or manage rosclawd | `rosclaw runtime {backends,doctor,start,status,stop} ...` |
 | `dashboard` | Open/show dashboard | `rosclaw dashboard [-h] [--open]` |
-| `doctor` | Run health diagnosis | `rosclaw doctor [-h] [--ros2] [--ros] [--endpoint ENDPOINT] [--bootstrap] [--full] [--fix] [--json] [--gpu] [--network]` |
+| `doctor` | Run health diagnosis | `rosclaw doctor [-h] [--level {package,configured,runtime,connected,execution,verified}] [--ros2] [--ros] [--endpoint ENDPOINT] [--bootstrap] [--full] [--fix] [--json] [--gpu] [--network]` |
 | `firstboot` | Run ROSClaw first boot wizard | `rosclaw firstboot [-h] [--yes] [--workspace WORKSPACE] [--profile {offline,cloud,hybrid}] [--robot ROBOT] [--safety {strict,moderate,relaxed}] [--enable-sandbox] [--disable-sandbox] [--enable-mcp] [--disable-mcp] [--enable-ros2] [--enable-memory] [--enable-practice] [--enable-auto] [--telemetry] [--no-telemetry] [--dev] [--force] [--dry-run] [--json]` |
 | `config` | Configuration commands | `rosclaw config [-h] {show,path,validate,edit} ...` |
 | `profile` | Profile management | `rosclaw profile [-h] {list,use,current} ...` |
@@ -31,7 +31,7 @@ offline. Both commands leave camera control with rosclawd.
 | `ros` | ROS bridge commands | `rosclaw ros [-h] {ping,discover,compile,list-capabilities,inspect-capability,validate-capability,execute-capability,emergency-stop} ...` |
 | `body` | Body / embodiment commands | `rosclaw body [-h] {init,create,switch,remove,list,validate,render,show,state,query,fault,maintenance,calibration,retrofit,capability,link-eurdf,inspect,diff,update-state,note,history,export,fleet-compat} ...` |
 | `hub` | ROSClaw Hub asset discovery, verification, and lifecycle | `rosclaw hub [-h] {validate,ref,schema,login,whoami,logout,sync,search,verify,policy,install,uninstall,update,list,publish} ...` |
-| `robot` | Robot registry and Integration commands | `rosclaw robot [-h] {discover,install,add,configure,verify,status,list,inspect,validate} ...` |
+| `robot` | Robot registry and Integration commands | `rosclaw robot [-h] {discover,install,add,configure,rebind,verify,status,list,inspect,validate} ...` |
 | `how` | How recovery commands | `rosclaw how [-h] {explain,recover} ...` |
 | `provider` | Provider commands | `rosclaw provider [-h] {list,invoke} ...` |
 | `auto` | Auto self-evolution commands | `rosclaw auto [-h] {init,run,status,champion,deadends,report} ...` |
@@ -46,7 +46,7 @@ offline. Both commands leave camera control with rosclawd.
 | `sense` | Body sense and readiness commands | `rosclaw sense [-h] {now,state,readiness,watch,events,explain} ...` |
 | `fleet` | Fleet-wide body operations | `rosclaw fleet [-h] {status,stop} ...` |
 | `demo` | Run demonstration scenarios | `rosclaw demo [-h] {mobile-pid,tabletop-grasp} ...` |
-| `agent` | Agent onboarding and diagnostics | `rosclaw agent [-h] {install,init,doctor,test} ...` |
+| `agent` | Agent onboarding and diagnostics | `rosclaw agent [-h] {plugins,install,init,doctor,test} ...` |
 | `mcp` | MCP server commands | `rosclaw mcp [-h] {serve,install,list,health} ...` |
 
 ## Body commands
@@ -119,12 +119,13 @@ offline. Both commands leave camera control with rosclawd.
 
 | Command | Description | Usage |
 |---------|-------------|-------|
-| `robot list` | List available robots | `rosclaw robot list [-h]` |
+| `robot list` | List available robots | `rosclaw robot list [-h] [--json]` |
 | `robot install` | Install and verify a signed Robot Integration | `rosclaw robot install SOURCE [--install-adapter] [--json]` |
 | `robot inspect` | Inspect robot profile | `rosclaw robot inspect [-h] [--json] robot_id` |
-| `robot validate` | Validate robot e-URDF | `rosclaw robot validate [-h] robot_id` |
+| `robot validate` | Validate robot e-URDF | `rosclaw robot validate [-h] robot_id [--json]` |
 | `robot discover` | Read-only supported-device discovery | `rosclaw robot discover [--type camera] [--backend auto\|sdk\|sysfs] [--json]` |
 | `robot add` | Compatibility alias for `robot install` | `rosclaw robot add SOURCE [--install-adapter] [--json]` |
+| `robot rebind` | Bind a reviewed Body snapshot | `rosclaw robot rebind INSTANCE --body-snapshot HASH [--home HOME] [--json]` |
 | `robot configure` | Bind an Integration to a device and Body instance | `rosclaw robot configure INTEGRATION [--instance ID] [--serial SERIAL] [--json]` |
 | `robot verify` | Produce contract or hardware-read evidence | `rosclaw robot verify TARGET [--stage contract\|read-only] [--receipt FILE] [--json]` |
 | `robot status` | Show installed Integration or instance readiness | `rosclaw robot status TARGET [--json]` |
@@ -283,7 +284,7 @@ configuration. The result is evidence for planning.
 
 | Command | Description | Usage |
 |---------|-------------|-------|
-| `how explain` | Explain failure episode | `rosclaw how explain [-h] episode_id` |
+| `how explain` | Explain recorded advice | `rosclaw how explain [-h] advice_id` |
 | `how recover` | Generate recovery plan | `rosclaw how recover [-h] [--output OUTPUT] episode_id` |
 
 ## Auto commands
@@ -420,6 +421,7 @@ Standalone evaluations report `robot_pack: null`.
 
 | Command | Description | Usage |
 |---------|-------------|-------|
+| `agent plugins` | Build Codex and Claude Code plugins | `rosclaw agent plugins OUTPUT_DIR [--require-codex-mcp] [--project-root PROJECT_ROOT] [--daemon-socket PATH] [--workspace PATH]` |
 | `agent install` | Install cross-agent ROSClaw onboarding files. | `rosclaw agent install [-h] [--project-root PROJECT_ROOT] [--profile PROFILE] [--robot ROBOT] [--transport {stdio,http,sse}] [--host HOST] [--port PORT] [--check] [--dry-run] [--skip-secrets] [{universal,all,claude-code,codex,openclaw}]` |
 | `agent init` | Initialize agent onboarding files for Claude Code. | `rosclaw agent init [-h] [--project-root PROJECT_ROOT] [--profile PROFILE] [--robot ROBOT] [--transport {stdio,http,sse}] [--host HOST] [--port PORT] [--check] [--dry-run] [--skip-secrets] {claude-code}` |
 | `agent doctor` | Diagnose ROSClaw agent onboarding configuration. | `rosclaw agent doctor [-h] [--project-root PROJECT_ROOT] [--skip-secrets] {universal,all,claude-code,codex,openclaw}` |

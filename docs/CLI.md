@@ -71,13 +71,14 @@ the E-Stop latch or change an unknown-outcome receipt.
 | Command | Status | Description |
 |---------|--------|-------------|
 | `rosclaw sandbox run --robot <id> --world <id> --task <id>` | Stable | Run a MuJoCo simulation |
-| `rosclaw robot list` | Stable | List available robots |
-| `rosclaw robot inspect <id>` | Stable | Show complete robot profile |
-| `rosclaw robot validate <id>` | Stable | Validate e-URDF completeness |
+| `rosclaw robot list [--json]` | Stable | List offline profiles grouped by canonical ID and aliases |
+| `rosclaw robot inspect <id> [--json]` | Stable | Show complete robot profile |
+| `rosclaw robot validate <id> [--json]` | Stable | Validate e-URDF completeness |
 | `rosclaw robot discover --type camera` | Experimental | Read-only discovery with complete/partial identity labels |
 | `rosclaw robot install <integration>` | Experimental | Verify and transactionally install a signed Robot Integration |
 | `rosclaw robot add <integration>` | Experimental | Compatibility alias for `robot install` |
 | `rosclaw robot configure <integration>` | Experimental | Bind an Integration, physical identity, and immutable Body snapshot |
+| `rosclaw robot rebind <instance> --body-snapshot <hash>` | Experimental | Bind a reviewed Body snapshot |
 | `rosclaw robot verify <target> --stage <stage>` | Experimental | Persist evidence without automatic support-tier promotion |
 
 See [ROBOT_PACKS.md](ROBOT_PACKS.md) for the Pack trust model and RealSense path.
@@ -105,6 +106,7 @@ issue a Permit, arm the Runtime, or prove hardware execution.
 | `rosclaw agent install` | Stable | Generate cross-agent MCP config, AGENTS.md, ROSCLAW.md, and repo skill |
 | `rosclaw agent init claude-code` | Stable | Generate MCP config for Claude Code |
 | `rosclaw agent test universal --mcp-probe` | Stable | Test files plus live stdio MCP discovery/envelopes |
+| `rosclaw agent plugins <output_dir>` | Stable | Build Codex and Claude Code plugins |
 | `rosclaw agent doctor universal` | Stable | Validate agent/MCP setup |
 | `rosclaw mcp serve` | Stable | Start the ROSClaw MCP server |
 | `rosclaw mcp serve --transport http --port 9000` | Stable | HTTP transport |
@@ -183,8 +185,8 @@ and `rosclaw mcp` discovery.
 | Command | Status | Description |
 |---------|--------|-------------|
 | `rosclaw memory query <query>` | Stable | Query spatiotemporal memory |
-| `rosclaw memory near --robot <id> --time <ts>` | Stable | Find experiences near a robot/time |
-| `rosclaw memory graph --episode <id>` | Stable | Show memory subgraph |
+| `rosclaw memory physical --body <id> --domain FIXTURE --recent-recordings` | Stable | Find synthetic recordings in the authorized scope |
+| `rosclaw memory physical --body <id> --domain <domain> --action-id <id>` | Stable | Read evidence for a specific action |
 
 ---
 
@@ -192,15 +194,15 @@ and `rosclaw mcp` discovery.
 
 | Command | Status | Description |
 |---------|--------|-------------|
-| `rosclaw how explain --task <id>` | Stable | Explain a failure or decision |
-| `rosclaw how recover --task <id>` | Stable | Recommend recovery actions |
+| `rosclaw how explain <advice_id>` | Stable | Explain recorded advice |
+| `rosclaw how recover <episode_id>` | Stable | Recommend recovery actions |
 | `rosclaw how advise --task <id> --failure <id>` | Planned | Advise on a failure |
 | `rosclaw how inject --proposal <id>` | Planned | Inject a runtime intervention |
 | `rosclaw know compile --episode <id>` | Planned | Compile episode into a TaskCard |
 | `rosclaw know search --task <id>` | Planned | Search compiled knowledge |
 | `rosclaw auto run --task <id>` | Experimental | Run auto evolution for a task |
 | `rosclaw auto status` | Stable | Show evolution status |
-| `rosclaw auto champion --patch <id>` | Experimental | Promote a patch to champion |
+| `rosclaw auto champion --task <id>` | Experimental | Show the current champion |
 | `rosclaw auto deadends` | Experimental | List dead-end experiments |
 | `rosclaw auto run --suite <suite>` | Planned | Run a named auto-evolution suite |
 | `rosclaw darwin run --task-id <id> --skill-id <id>` | Research | Run a multi-seed Darwin benchmark |

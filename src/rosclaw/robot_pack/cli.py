@@ -26,12 +26,34 @@ from rosclaw.robot_pack.verification import verify_installed_robot_pack
 from rosclaw.robot_pack.verifier import RobotPackVerificationError
 
 _ROBOT_PACK_COMMANDS = frozenset(
-    {"discover", "install", "add", "configure", "rebind", "verify", "status"}
+    {
+        "discover",
+        "install",
+        "add",
+        "configure",
+        "rebind",
+        "verify",
+        "status",
+        "list",
+        "inspect",
+        "validate",
+    }
 )
 
 
 def add_robot_pack_subparsers(subparsers: Any) -> None:
     """Add Robot Integration commands to an existing ``robot`` parser."""
+
+    for name, help_text in (
+        ("list", "List offline robot profiles"),
+        ("inspect", "Inspect a robot profile"),
+        ("validate", "Validate robot e-URDF files"),
+    ):
+        profile = subparsers.add_parser(name, help=help_text, allow_abbrev=False)
+        if name != "list":
+            profile.add_argument("robot_id")
+        profile.add_argument("--json", action="store_true")
+        profile.set_defaults(robot_pack_handler=_profile)
 
     discover = subparsers.add_parser("discover", help="Discover supported physical devices")
     discover.add_argument("--type", choices=["camera"], default="camera")
@@ -112,7 +134,7 @@ def _add_install_arguments(parser: argparse.ArgumentParser) -> None:
 
 
 def dispatch_robot_pack_argv(argv: list[str]) -> int | None:
-    """Handle only new Robot Pack commands without importing the legacy CLI."""
+    """Handle robot commands without importing the legacy CLI."""
 
     if len(argv) < 2 or argv[0] != "robot" or argv[1] not in _ROBOT_PACK_COMMANDS:
         return None
@@ -445,3 +467,149 @@ __all__ = [
     "dispatch_robot_pack_command",
     "cmd_robot_status",
 ]
+
+
+def _profile(args: argparse.Namespace) -> int:
+    """Read static models. Profile availability does not imply a connected device."""
+    import yaml
+
+    from rosclaw.runtime import RobotRegistry
+
+    registry = RobotRegistry()
+    if args.robot_command == "list":
+        names: dict[str, list[str]] = {}
+        for entry in registry.list_available():
+            canonical = registry.canonical_id(entry)
+            aliases = names.setdefault(canonical, [])
+            if canonical != entry:
+                aliases.append(entry)
+        if args.json:
+            print(
+                json.dumps(
+                    {
+                        "profiles": [
+                            {"robot_id": key, "aliases": names[key]} for key in sorted(names)
+                        ]
+                    }
+                )
+            )
+        else:
+            print(f"Robot Registry ({len(names)} offline profiles)")
+            for key in sorted(names):
+                suffix = f" ({', '.join(names[key])})" if names[key] else ""
+                print(f"  {key}{suffix}")
+        return 0
+    robot_id = args.robot_id
+    if args.robot_command == "validate":
+        result = registry.validate(robot_id)
+        if args.json:
+            print(json.dumps(result))
+            return 0 if result["valid"] else 1
+        return _print_validation(robot_id, result)
+    try:
+        profile = registry.inspect(robot_id)
+        encoded = json.dumps(profile, allow_nan=False)
+    except (
+        FileNotFoundError,
+        OSError,
+        TypeError,
+        ValueError,
+        AttributeError,
+        KeyError,
+        yaml.YAMLError,
+    ) as exc:
+        code = "PROFILE_NOT_FOUND" if isinstance(exc, FileNotFoundError) else "INVALID_PROFILE"
+        print(
+            json.dumps({"error": code, "robot_id": robot_id}) if args.json else f"{code} {robot_id}"
+        )
+        return 1
+    if args.json:
+        print(encoded)
+        return 0
+    _print_profile(profile)
+    return 0
+
+
+def _print_profile(profile: dict[str, Any]) -> None:
+    emb = profile["embodiment"]
+    safety = profile["safety"]
+    cap = profile["capability"]
+    sim = profile["simulation"]
+    sem = profile["semantic"]
+
+    print("=" * 60)
+    print(f"Robot Profile: {profile['name']} ({profile['robot_id']})")
+    print("=" * 60)
+    print(f"Vendor:      {profile['vendor']}")
+    print(f"Version:     {profile['version']}")
+    print(f"Description: {profile['description'].strip()}")
+    print()
+    print(f"DOF:         {emb['dof']}")
+    print(f"Links:       {len(emb['links'])}")
+    for link in emb["links"]:
+        print(f"  • {link['name']} ({link.get('type', 'link')}, mass={link.get('mass', 0)}kg)")
+    print()
+    print(f"Joints:      {len(emb['joints'])}")
+    for joint in emb["joints"]:
+        lim = joint.get("limits", {})
+        lim_str = f"[{lim.get('lower', 0):.2f}, {lim.get('upper', 0):.2f}]" if lim else "[-, -]"
+        print(f"  • {joint['name']} ({joint['type']}) limits={lim_str}")
+    print()
+    print(f"Sensors:     {len(emb['sensors'])}")
+    for sensor in emb["sensors"]:
+        print(f"  • {sensor['name']} ({sensor['type']}) on {sensor.get('parent_link', 'N/A')}")
+    print()
+    print(f"Actuators:   {len(emb['actuators'])}")
+    for act in emb["actuators"]:
+        modes = ", ".join(act.get("control_mode", []))
+        print(f"  • {act['name']} ({act['type']}) joint={act.get('joint', 'N/A')} modes=[{modes}]")
+    print()
+    print("Safety Limits:")
+    print(f"  Safety Level: {safety['safety_level']}")
+    if safety.get("pfl"):
+        print(f"  PFL max TCP force: {safety['pfl'].get('max_tcp_force', 'N/A')} N")
+    if safety.get("workspace_boundaries"):
+        print(f"  Workspace: {safety['workspace_boundaries'].get('type', 'N/A')}")
+    print()
+    print("Capabilities:")
+    for capability in cap.get("capabilities", []):
+        category = capability.get("category", capability.get("provider", "skill").split(".")[0])
+        print(f"  • {capability['name']} ({category}) — {capability.get('description', '')}")
+    print()
+    print("Simulation Backends:")
+    for backend_name, backend_cfg in sim.get("backends", {}).items():
+        print(f"  • {backend_name}: {backend_cfg.get('model_file', 'N/A')}")
+    print()
+    print("Semantic Tags:")
+    print(f"  {', '.join(sem.get('semantic_tags', []))}")
+    print("=" * 60)
+
+
+def _print_validation(robot_id: str, result: dict[str, Any]) -> int:
+    print(f"Validation Result: {robot_id}")
+    print("=" * 50)
+    print(f"Valid: {'✅ YES' if result['valid'] else '❌ NO'}")
+    print()
+
+    if result["files_found"]:
+        print(f"Files found ({len(result['files_found'])}):")
+        for f in result["files_found"]:
+            print(f"  ✅ {f}")
+
+    if result["files_missing"]:
+        print(f"\nFiles missing ({len(result['files_missing'])}):")
+        for f in result["files_missing"]:
+            print(f"  ❌ {f}")
+
+    if result["warnings"]:
+        print(f"\nWarnings ({len(result['warnings'])}):")
+        for w in result["warnings"]:
+            print(f"  ⚠️  {w}")
+
+    if result["errors"]:
+        print(f"\nErrors ({len(result['errors'])}):")
+        for e in result["errors"]:
+            print(f"  🚫 {e}")
+
+    print("=" * 50)
+    return 0 if result["valid"] else 1
