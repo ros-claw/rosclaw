@@ -1,53 +1,16 @@
-"""Offline checks against a robot profile. These never authorize an action."""
+"""Static e-URDF diagnostics. No motion, collision simulation or approval."""
 
 from __future__ import annotations
 
+import argparse
+import json
+import math
 from typing import Any
 
+import yaml
 
-def check_profile(robot: str, action: dict[str, Any]) -> dict[str, Any]:
-    """Return a sandbox decision dict for ``robot`` and parsed ``action``."""
-    from rosclaw.runtime import RobotRegistry
-
-    robot = RobotRegistry.canonical_id(robot)
-    registry = RobotRegistry()
-    profile = registry.get(robot)
-    if profile is None:
-        return {
-            "decision": "BLOCK",
-            "reason": f"Robot '{robot}' not found",
-            "robot": robot,
-            "safety_level": "UNKNOWN",
-            "evidence": {"profile_missing": True},
-        }
-
-    action_type = action.get("type", "")
-
-    # Determine perception-only status.
-    safety = getattr(profile, "safety", None) or {}
-    if hasattr(safety, "environment"):
-        env = safety.environment or {}
-    elif isinstance(safety, dict):
-        env = safety.get("environment", {})
-    else:
-        env = {}
-
-    perception_only = bool(env.get("perception_only") or env.get("no_actuation"))
-    safety_level = getattr(safety, "safety_level", None) or safety.get("safety_level", "MODERATE")
-
-    blocked_action_types = {
-        "move_base",
-        "cmd_vel",
-        "joint_trajectory",
-        "gripper_command",
-        "actuator_write",
-        "servo",
-        "set_joint_position",
-        "set_joint_velocity",
-        "set_joint_effort",
-    }
-
-    allowed_sensor_types = {
+_SENSOR_TYPES = frozenset(
+    {
         "capture_rgb",
         "capture_depth",
         "capture_rgbd",
@@ -62,119 +25,169 @@ def check_profile(robot: str, action: dict[str, Any]) -> dict[str, Any]:
         "list_devices",
         "provider_reasoning",
     }
+)
 
-    def _topic_or_service_blocked() -> tuple[bool, str | None]:
-        topic = action.get("topic", "")
-        service = action.get("service", "")
-        name = action.get("name", "")
-        for t in (topic, service, name):
-            if not t:
-                continue
-            low = str(t).lower()
-            if "/cmd_vel" in low or low.endswith("/cmd_vel"):
-                return True, f"blocked actuator topic/service: {t}"
-            if "controller_manager/switch_controller" in low:
-                return True, f"blocked actuator service: {t}"
-            if "gripper" in low and "state" not in low:
-                return True, f"blocked gripper command: {t}"
-        return False, None
 
-    if perception_only:
-        # Sensor actions are explicitly allowed.
-        if action_type in allowed_sensor_types:
-            return {
-                "decision": "ALLOW",
-                "reason": "Perception-only body: sensor capture action permitted.",
-                "body_id": robot,
-                "robot": robot,
-                "safety_level": safety_level,
-                "evidence": {"perception_only": True, "action_type": action_type},
-            }
+def _number(value: Any) -> float:
+    if type(value) not in (int, float) or not math.isfinite(value):
+        raise ValueError("Expected finite coordinates and limits")
+    return float(value)
 
-        # Actuator actions are blocked.
-        if action_type in blocked_action_types:
-            return {
-                "decision": "BLOCK",
-                "reason": f"Perception-only body: actuator action '{action_type}' is forbidden.",
-                "body_id": robot,
-                "robot": robot,
-                "safety_level": safety_level,
-                "evidence": {
-                    "perception_only": True,
-                    "no_actuation": bool(env.get("no_actuation")),
-                    "action_type": action_type,
-                },
-            }
 
-        # Check topic/service semantics for pub/service actions.
-        if action_type in ("ros_topic_pub", "ros_topic_publish", "ros_service_call"):
-            blocked, reason = _topic_or_service_blocked()
-            if blocked:
-                return {
-                    "decision": "BLOCK",
-                    "reason": f"Perception-only body: {reason}",
-                    "body_id": robot,
-                    "robot": robot,
-                    "safety_level": safety_level,
-                    "evidence": {
-                        "perception_only": True,
-                        "action_type": action_type,
-                        "action": action,
-                    },
-                }
-            # Read-only topic/service could be allowed; fall through to workspace check.
+def _vector(value: Any, size: int = 3) -> list[float]:
+    if not isinstance(value, list) or len(value) != size:
+        raise ValueError(f"Expected exactly {size} coordinates")
+    return [_number(v) for v in value]
 
-    # Fallback: workspace-boundary check for non-perception-only or unclassified actions.
-    target = action.get("target", [0, 0, 0])
-    if not isinstance(target, list) or len(target) < 3:
-        target = [0, 0, 0]
 
-    if hasattr(safety, "workspace_boundaries"):
-        wb = safety.workspace_boundaries
-    elif isinstance(safety, dict):
-        wb = safety.get("workspace_boundaries", {})
+def _check_bounds(point: list[float], shape: dict[str, Any]) -> bool:
+    """Return whether the declaration supplied a bounded volume."""
+    kind = shape.get("type", "enclosure")
+    if kind in ("enclosure", "free"):
+        if not any(axis in shape for axis in "xyz"):
+            return False
+        for axis, value in zip("xyz", point, strict=True):
+            low, high = _vector(shape.get(axis), 2)
+            if not low <= value <= high:
+                raise ValueError(f"workspace_boundary_{axis}")
+        return True
+    if kind not in ("bounding_box", "sphere", "cylinder"):
+        raise ValueError("Unsupported workspace or map required")
+    center = _vector(shape.get("center"))
+    if kind == "bounding_box":
+        dims = _vector(shape.get("dimensions"))
+        for axis, value, mid, width in zip("xyz", point, center, dims, strict=True):
+            if width < 0 or abs(value - mid) > width / 2:
+                raise ValueError(f"workspace_boundary_{axis}")
     else:
-        wb = {}
+        radius = _number(shape.get("radius"))
+        n = 2 if kind == "cylinder" else 3
+        if radius <= 0 or math.dist(point[:n], center[:n]) > radius:
+            raise ValueError("workspace_boundary_radius")
+        if (kind == "cylinder" or "height_min" in shape or "height_max" in shape) and not _number(
+            shape.get("height_min")
+        ) <= point[2] <= _number(shape.get("height_max")):
+            raise ValueError("workspace_boundary_z")
+    return True
 
-    if wb.get("type") == "bounding_box":
-        center = wb.get("center", [0, 0, 0])
-        dims = wb.get("dimensions", [0, 0, 0])
-        x_range = [center[0] - dims[0] / 2, center[0] + dims[0] / 2]
-        y_range = [center[1] - dims[1] / 2, center[1] + dims[1] / 2]
-        z_range = [center[2] - dims[2] / 2, center[2] + dims[2] / 2]
-    else:
-        x_range = wb.get("x", [-10, 10])
-        y_range = wb.get("y", [-10, 10])
-        z_range = wb.get("z", [-10, 10])
 
-    violated = []
-    if target[0] < x_range[0] or target[0] > x_range[1]:
-        violated.append(
-            f"workspace_boundary_x ({target[0]:.2f} not in [{x_range[0]:.2f}, {x_range[1]:.2f}])"
-        )
-    if target[1] < y_range[0] or target[1] > y_range[1]:
-        violated.append(
-            f"workspace_boundary_y ({target[1]:.2f} not in [{y_range[0]:.2f}, {y_range[1]:.2f}])"
-        )
-    if target[2] < z_range[0] or target[2] > z_range[1]:
-        violated.append(
-            f"workspace_boundary_z ({target[2]:.2f} not in [{z_range[0]:.2f}, {z_range[1]:.2f}])"
-        )
+def check_profile(robot: str, action: dict[str, Any]) -> dict[str, Any]:
+    from rosclaw.runtime import RobotRegistry
 
-    if violated:
-        return {
-            "decision": "BLOCK",
-            "reason": ", ".join(violated),
-            "body_id": robot,
-            "robot": robot,
-            "safety_level": safety_level,
-            "evidence": {"workspace_violations": violated},
-        }
-    return {
-        "decision": "ALLOW",
-        "reason": "within workspace boundaries",
-        "body_id": robot,
+    robot = RobotRegistry.canonical_id(robot)
+    evidence: dict[str, Any] = {"scope": "offline_profile"}
+    result: dict[str, Any] = {
         "robot": robot,
-        "safety_level": safety_level,
-        "evidence": {"workspace_checked": True},
+        "body_id": robot,
+        "safety_level": "UNKNOWN",
+        "decision": "BLOCK",
+        "usable_for_real_execution": False,
+        "evidence": evidence,
     }
+    try:
+        profile = RobotRegistry().get(robot)
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, yaml.YAMLError):
+        return {**result, "reason": "Invalid robot profile"}
+    if profile is None:
+        evidence["profile_missing"] = True
+        return {**result, "reason": "Robot profile not found"}
+    safety = profile.safety
+    result["safety_level"] = safety.safety_level
+    if not isinstance(action, dict) or not isinstance(safety.environment, dict):
+        return {**result, "reason": "Invalid action or environment"}
+    flags = [safety.environment.get(k, False) for k in ("perception_only", "no_actuation")]
+    if any(type(v) is not bool for v in flags):
+        return {**result, "reason": "Invalid perception flags"}
+    if any(flags):
+        name = action.get("type")
+        evidence["perception_only"] = True
+        if set(action) != {"type"} or not isinstance(name, str) or name not in _SENSOR_TYPES:
+            return {
+                **result,
+                "reason": "Perception-only profile blocks actuator and unsupported requests",
+            }
+        evidence["action_type"] = name
+        return {
+            **result,
+            "decision": "ALLOW",
+            "reason": "Perception-only profile recognizes this read-only operation",
+        }
+    if set(action) - {"target", "type"} or action.get("type", "reach") not in ("reach", "move_to"):
+        return {**result, "reason": "Unsupported target request"}
+    try:
+        point = _vector(action.get("target"))
+        bounded = False
+        if not isinstance(safety.safety_limits, dict):
+            raise ValueError("Invalid safety limits")
+        shapes = [safety.workspace_boundaries]
+        if "workspace" in safety.safety_limits:
+            shapes.append(safety.safety_limits["workspace"])
+        for shape in shapes:
+            if not isinstance(shape, dict):
+                raise ValueError("Invalid workspace")
+            if _check_bounds(point, shape):
+                bounded = True
+        if not bounded:
+            raise ValueError("No bounded workspace declared")
+    except (TypeError, OverflowError, ValueError) as exc:
+        return {
+            **result,
+            "reason": str(exc) if isinstance(exc, ValueError) else "Invalid workspace or target",
+        }
+    evidence["workspace_checked"] = True
+    return {
+        **result,
+        "decision": "ALLOW",
+        "reason": "Target within declared coordinate limits only",
+    }
+
+
+def configure_check(parser: argparse.ArgumentParser, group: str) -> None:
+    parser.add_argument("--robot", required=True, help="Robot profile identifier")
+    parser.add_argument("--action", required=True, help="Target JSON or read-only sensor operation")
+    parser.add_argument("--trace-id", default=None, help="Trace ID")
+    parser.add_argument("--json", action="store_true", help="Output as JSON")
+    if group == "firewall":
+        parser.add_argument("--world", default="empty", help="Only empty is supported offline")
+
+
+def cmd_sandbox_check(args: argparse.Namespace) -> int:
+    """Both legacy spellings expose the same offline profile diagnostic."""
+    from rosclaw.utils.files import parse_json_object
+
+    raw = args.action.strip()
+    try:
+        action = {"type": raw} if raw.isidentifier() else parse_json_object(raw)
+    except (ValueError, RecursionError):
+        result = {
+            "decision": "BLOCK",
+            "reason": "Invalid action JSON",
+            "robot": args.robot,
+            "safety_level": "UNKNOWN",
+            "evidence": {"parse_error": True, "scope": "offline_profile"},
+            "usable_for_real_execution": False,
+        }
+    else:
+        result = check_profile(args.robot, action)
+        if getattr(args, "world", "empty") != "empty":
+            result.update(decision="BLOCK", reason="Offline profile checks cannot evaluate a world")
+    return _print_sandbox_result(args, result)
+
+
+def _print_sandbox_result(args: argparse.Namespace, result: dict[str, Any]) -> int:
+    """Print sandbox check result as JSON or human-readable text."""
+    if getattr(args, "json", False):
+        print(json.dumps(result, indent=2, default=str, ensure_ascii=False))
+    else:
+        print("=" * 60)
+        print("Offline profile check (no physical authorization)")
+        print("=" * 60)
+        print(f"Robot:      {result.get('robot')}")
+        print(f"Body ID:    {result.get('body_id', 'N/A')}")
+        print(f"Decision:   {result['decision']}")
+        print("Risk Score: unavailable for a static check")
+        print(f"Reason:     {result['reason']}")
+        print(f"Safety Level: {result.get('safety_level', 'UNKNOWN')}")
+        print(f"Evidence:   {result.get('evidence', {})}")
+        print("=" * 60)
+    return 1 if result["decision"] == "BLOCK" else 0

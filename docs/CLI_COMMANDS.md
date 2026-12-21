@@ -179,7 +179,15 @@ offline. Both commands leave camera control with rosclawd.
 | `sandbox run` | Run a sandbox episode | `rosclaw sandbox run [-h] --robot ROBOT [--world WORLD] --task TASK [--backend BACKEND] [--trace-id TRACE_ID]` |
 | `sandbox replay` | Strictly replay and verify simulation evidence, or inspect a legacy episode | `rosclaw sandbox replay [episode_id] [--receipt RECEIPT] [--robot ROBOT] [--world WORLD] [--json]` |
 | `sandbox validate-evidence` | Check a local MCAP recording, a fixed Lean proof, or a pinned MuJoCo trajectory | `rosclaw sandbox validate-evidence REQUEST.json ARTIFACT` |
-| `sandbox check` | Check action safety in sandbox | `rosclaw sandbox check [-h] --robot ROBOT --action ACTION [--trace-id TRACE_ID]` |
+| `sandbox check` | Check static profile limits offline | `rosclaw sandbox check [-h] --robot ROBOT --action ACTION [--trace-id TRACE_ID] [--json]` |
+
+For example, `rosclaw sandbox check --robot ur5e --action '{"target":[0.3,0.2,0.4]}' --json`
+checks the declared coordinate limits. A perception-only profile accepts a
+recognized operation name such as `capture_rgbd` with no extra parameters.
+The command rejects unsupported actions, unavailable maps and malformed targets.
+An `ALLOW` result covers only those static checks. It provides no assessment of
+reachability, obstacles, virtual planes or current device readiness. The JSON
+always sets `usable_for_real_execution` to `false`.
 
 `validate-evidence` prints one `rosclaw.validation-result.v1` report. Exit status
 is 0 for a verified property, 1 for any other verdict, or 2 for an invalid request.
@@ -360,7 +368,7 @@ Standalone evaluations report `robot_pack: null`.
 
 | Command | Description | Usage |
 |---------|-------------|-------|
-| `firewall check` | Check action safety | `rosclaw firewall check [-h] --robot ROBOT --action ACTION [--world WORLD] [--trace-id TRACE_ID]` |
+| `firewall check` | Alias for the offline profile check | `rosclaw firewall check [-h] --robot ROBOT --action ACTION [--world empty] [--trace-id TRACE_ID] [--json]` |
 
 ## Runtime commands
 

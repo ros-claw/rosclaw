@@ -71,6 +71,7 @@ from rosclaw.practice.storage.fallback_sync import FallbackSync
 from rosclaw.practice.storage.layout import PracticeLayout
 from rosclaw.provider.core.registry import ProviderRegistry
 from rosclaw.robot_pack.cli import add_robot_pack_subparsers, dispatch_robot_pack_command
+from rosclaw.runtime.profile_check import cmd_sandbox_check, configure_check
 from rosclaw.sense.cli import (
     cmd_sense_events,
     cmd_sense_explain,
@@ -3614,80 +3615,6 @@ def cmd_events_list(args: argparse.Namespace) -> int:
     return 0
 
 
-def cmd_firewall_check(args: argparse.Namespace) -> int:
-    """Check action safety via firewall."""
-    from rosclaw.runtime import RobotRegistry
-
-    world = args.world or "empty"
-    print(f"[ROSClaw] Firewall check: robot={args.robot}, world={world}, action={args.action}")
-    registry = RobotRegistry()
-    profile = registry.get(args.robot)
-    if profile is None:
-        print(f"[ROSClaw] ❌ Robot '{args.robot}' not found")
-        return 1
-
-    try:
-        action_data = (
-            json.loads(args.action) if args.action.startswith("{") else {"type": args.action}
-        )
-    except json.JSONDecodeError:
-        action_data = {"type": args.action}
-
-    # Simple safety checks based on e-URDF profile
-    decision = "ALLOW"
-    risk_score = 0.0
-    reason = None
-    violations = []
-
-    # Check workspace boundaries
-    wb = profile.safety.workspace_boundaries
-    if wb and action_data.get("target"):
-        target = action_data["target"]
-        x_range = wb.get("x", [-float("inf"), float("inf")])
-        y_range = wb.get("y", [-float("inf"), float("inf")])
-        z_range = wb.get("z", [-float("inf"), float("inf")])
-        if len(target) >= 3:
-            if not (x_range[0] <= target[0] <= x_range[1]):
-                decision = "BLOCK"
-                risk_score = 0.85
-                reason = (
-                    f"workspace_boundary_x ({target[0]:.2f} not in [{x_range[0]}, {x_range[1]}])"
-                )
-                violations.append("workspace_boundary")
-            elif not (y_range[0] <= target[1] <= y_range[1]):
-                decision = "BLOCK"
-                risk_score = 0.85
-                reason = (
-                    f"workspace_boundary_y ({target[1]:.2f} not in [{y_range[0]}, {y_range[1]}])"
-                )
-                violations.append("workspace_boundary")
-            elif not (z_range[0] <= target[2] <= z_range[1]):
-                decision = "BLOCK"
-                risk_score = 0.85
-                reason = (
-                    f"workspace_boundary_z ({target[2]:.2f} not in [{z_range[0]}, {z_range[1]}])"
-                )
-                violations.append("workspace_boundary")
-
-    # Check safety level override
-    if profile.safety.safety_level == "STRICT":
-        risk_score = min(risk_score + 0.1, 1.0)
-
-    print("=" * 60)
-    print("Firewall Decision")
-    print("=" * 60)
-    print(f"Robot:      {args.robot}")
-    print(f"Safety:     {profile.safety.safety_level}")
-    print(f"Decision:   {decision}")
-    print(f"Risk Score: {risk_score:.2f}")
-    if reason:
-        print(f"Reason:     {reason}")
-    if violations:
-        print(f"Violations: {', '.join(violations)}")
-    print("=" * 60)
-    return 0 if decision == "ALLOW" else 1
-
-
 def cmd_sandbox_run(args: argparse.Namespace) -> int:
     """Run a truthful sandbox episode through Runtime.submit_action()."""
     from rosclaw.kernel import ActionState, ExecutionMode
@@ -3880,50 +3807,6 @@ def _evaluate_sandbox_policy(robot: str, action: dict[str, Any]) -> dict[str, An
     from rosclaw.runtime.profile_check import check_profile
 
     return check_profile(robot, action)
-
-
-def cmd_sandbox_check(args: argparse.Namespace) -> int:
-    """Check action safety via sandbox firewall.
-
-    Perception-only bodies (e.g. RealSense cameras) block actuator commands
-    and allow sensor-capture actions without requiring a workspace boundary
-    simulation. Non-perception-only bodies fall back to the existing workspace
-    boundary check.
-    """
-    # Parse action
-    try:
-        action = json.loads(args.action) if args.action.startswith("{") else {"type": args.action}
-    except json.JSONDecodeError:
-        result = {
-            "decision": "BLOCK",
-            "reason": f"Invalid action JSON: {args.action}",
-            "robot": args.robot,
-            "safety_level": "UNKNOWN",
-            "evidence": {"parse_error": True},
-        }
-        return _print_sandbox_result(args, result)
-
-    result = _evaluate_sandbox_policy(args.robot, action)
-    return _print_sandbox_result(args, result)
-
-
-def _print_sandbox_result(args: argparse.Namespace, result: dict[str, Any]) -> int:
-    """Print sandbox check result as JSON or human-readable text."""
-    if getattr(args, "json", False):
-        print(json.dumps(result, indent=2, default=str, ensure_ascii=False))
-    else:
-        print("=" * 60)
-        print("Sandbox Safety Check")
-        print("=" * 60)
-        print(f"Robot:      {result.get('robot')}")
-        print(f"Body ID:    {result.get('body_id', 'N/A')}")
-        print(f"Decision:   {result['decision']}")
-        print(f"Risk Score: {0.85 if result['decision'] == 'BLOCK' else 0.0:.2f}")
-        print(f"Reason:     {result['reason']}")
-        print(f"Safety Level: {result.get('safety_level', 'UNKNOWN')}")
-        print(f"Evidence:   {result.get('evidence', {})}")
-        print("=" * 60)
-    return 1 if result["decision"] == "BLOCK" else 0
 
 
 def cmd_runtime_backends(_args: argparse.Namespace) -> int:
@@ -5280,13 +5163,12 @@ def _main() -> int:
     sandbox_replay_parser.add_argument("--robot", help="Override receipt robot identifier")
     sandbox_replay_parser.add_argument("--world", help="Override receipt world identifier")
     sandbox_replay_parser.add_argument("--json", action="store_true", help="Output JSON")
-    sandbox_check_parser = sandbox_subparsers.add_parser(
-        "check", help="Check action safety in sandbox"
+    configure_check(
+        sandbox_subparsers.add_parser(
+            "check", help="Check static profile limits only", allow_abbrev=False
+        ),
+        "sandbox",
     )
-    sandbox_check_parser.add_argument("--robot", required=True, help="Robot identifier")
-    sandbox_check_parser.add_argument("--action", required=True, help="Action JSON or name")
-    sandbox_check_parser.add_argument("--trace-id", default=None, help="Trace ID")
-    sandbox_check_parser.add_argument("--json", action="store_true", help="Output as JSON")
 
     sandbox_generate_config_parser = sandbox_subparsers.add_parser(
         "generate-config", help="Generate simulation config from the active body"
@@ -5328,11 +5210,12 @@ def _main() -> int:
     # firewall subcommand
     firewall_parser = subparsers.add_parser("firewall", help="Firewall safety checks")
     firewall_subparsers = firewall_parser.add_subparsers(dest="firewall_command")
-    firewall_check_parser = firewall_subparsers.add_parser("check", help="Check action safety")
-    firewall_check_parser.add_argument("--robot", required=True, help="Robot identifier")
-    firewall_check_parser.add_argument("--action", required=True, help="Action JSON or name")
-    firewall_check_parser.add_argument("--world", default="empty", help="Sandbox world")
-    firewall_check_parser.add_argument("--trace-id", default=None, help="Trace ID")
+    configure_check(
+        firewall_subparsers.add_parser(
+            "check", help="Check static profile limits only", allow_abbrev=False
+        ),
+        "firewall",
+    )
 
     # forge subcommand
     forge_parser = subparsers.add_parser("forge", help="Forge bundle commands")
@@ -6192,7 +6075,7 @@ def _main() -> int:
                 return 1
         elif args.command == "firewall":
             if args.firewall_command == "check":
-                return cmd_firewall_check(args)
+                return cmd_sandbox_check(args)
             else:
                 firewall_parser.print_help()
                 return 1

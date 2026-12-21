@@ -37,6 +37,15 @@ def _dispatch(argv: list[str]) -> int:
     if root is not None:
         return root
 
+    if argv[:2] in (["sandbox", "check"], ["firewall", "check"]):
+        import argparse
+
+        from rosclaw.runtime.profile_check import cmd_sandbox_check, configure_check
+
+        parser = argparse.ArgumentParser(prog=f"rosclaw {argv[0]} check", allow_abbrev=False)
+        configure_check(parser, argv[0])
+        return cmd_sandbox_check(parser.parse_args(argv[2:]))
+
     if argv[:1] == ["acp"]:
         print(
             "The Native ACP server was retired. Run `rosclaw agent install --skip-secrets` "
