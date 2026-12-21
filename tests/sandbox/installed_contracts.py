@@ -56,7 +56,14 @@ only-include = ["interval_example.py", "interval_example.rosclaw-verifier.json"]
                 assert result["properties"][0]["reason"] == "PLUGIN_MISSING"
 
     check("UNSUPPORTED")
-    subprocess.run(["uv", "pip", "install", "--no-deps", "--target", target, wheel], check=True)
+
+    def pip(command, *args):
+        subprocess.run(
+            ["uv", "pip", command, "--python", sys.executable, "--target", target, *args],
+            check=True,
+        )
+
+    pip("install", "--no-deps", wheel)
     assert registry.discover()[0]["status"] == "READY"
     check("PASS")
     with ThreadPoolExecutor(max_workers=1) as pool:
@@ -69,7 +76,7 @@ only-include = ["interval_example.py", "interval_example.rosclaw-verifier.json"]
         finally:
             gate.set()
         assert job.result(timeout=15)["verdict"] == job.status() == "CANCELLED"
-    subprocess.run(["uv", "pip", "uninstall", "--target", target, "interval-verifier"], check=True)
+    pip("uninstall", "interval-verifier")
     assert not registry.discover()
     check("UNSUPPORTED")
     assert "interval_example" not in sys.modules
