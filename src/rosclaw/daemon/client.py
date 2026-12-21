@@ -138,7 +138,7 @@ def stop_failure(exc: Exception) -> dict[str, Any]:
         "physical_stop_observed": False,
         "stopped": False,
         "execution_mode": "UNKNOWN",
-        "final_status": "FAILED",
+        "final_status": "UNVERIFIED" if unknown else "FAILED",
         "trust_level": "UNAVAILABLE",
         "usable_for_real_execution": False,
     }

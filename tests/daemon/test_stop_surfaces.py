@@ -242,12 +242,14 @@ async def test_lost_stop_reply_never_becomes_a_claim_of_no_dispatch(capsys, monk
     for payload in (direct, cli, mcp.tools["ros_emergency_stop"]("cli-test")):
         assert payload["request_dispatched"] is None
         assert payload["error_code"] == "OUTCOME_UNKNOWN"
+        assert payload["final_status"] == "UNVERIFIED"
         assert payload["stopped"] is False
         assert "private-path" not in str(payload)
     result = await invoke(daemon)
     assert result["ok"] is False
     assert result["error"]["code"] == "OUTCOME_UNKNOWN"
     assert result["error"]["details"]["request_dispatched"] is None
+    assert result["error"]["details"]["final_status"] == "UNVERIFIED"
     assert len(attempted) == 4
 
 
@@ -287,10 +289,12 @@ async def test_server_failure_after_possible_delivery_is_unknown(error, monkeypa
     assert dispatch_daemon_argv(["daemon", "emergency-stop", "--reason", "halt", "--json"]) != 0
     direct = json.loads(capsys.readouterr().out)
     assert direct["error_code"] == "OUTCOME_UNKNOWN"
+    assert direct["final_status"] == "UNVERIFIED"
     assert direct["request_dispatched"] is None
     result = await invoke(daemon)
     assert result["error"]["code"] == "OUTCOME_UNKNOWN"
     assert result["error"]["details"]["request_dispatched"] is None
+    assert result["error"]["details"]["final_status"] == "UNVERIFIED"
 
 
 @pytest.mark.parametrize(
@@ -311,3 +315,16 @@ def test_explicit_stop_rpc_uses_defaults_for_bad_annotations(live, params):
     assert driver.calls == 1
     assert 0 < len(receipt["reason"]) <= 1024
     assert receipt["physical_stop_observed"] is True
+
+
+def test_stop_connection_failure_before_dispatch_is_definitive():
+    from rosclaw.daemon.client import DaemonUnavailableError, request_stop
+
+    def offline(*args, **kwargs):
+        raise DaemonUnavailableError("DAEMON_UNAVAILABLE", "connect failed")
+
+    result = request_stop(SimpleNamespace(emergency_stop=offline), "halt", source="test")
+    assert result["error_code"] == "DAEMON_UNAVAILABLE"
+    assert result["request_dispatched"] is False
+    assert result["final_status"] == "FAILED"
+    assert result["stopped"] is False
