@@ -984,7 +984,12 @@ For a signed 1.5 bundle use the trusted rollback script with the installed
 prefix and the external key for the rollback target. It verifies the
 `previous` payload and builds a fresh environment from its wheels. The
 `current` and `previous` links point into `releases/`. Prior builds remain
-there for recovery. Keep both linked builds. After moving back to a legacy
+there for recovery. Keep both linked builds. If the installer process dies
+during activation, keep the robot disarmed and rerun the saved authenticated
+installer with the same prefix and trust anchor. On acquiring the lock it
+restores the previous pointers and launchers before retrying. Preserve any
+`.activation-*` directory until recovery completes. This covers process exit.
+For filesystem damage or power loss, use verified backups. After moving back to a legacy
 installer, use the saved newer bundle's `rollback.sh --prefix "$ROSCLAW_PREFIX"`
 for subsequent switches. For 1.3 use the archived 1.3 installer in a separate
 prefix. Restore data and robot configuration separately using the snapshots

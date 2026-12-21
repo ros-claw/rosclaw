@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import sys
 from pathlib import Path
@@ -135,3 +136,97 @@ def test_legacy_directory_survives_failed_public_check(tmp_path, monkeypatch):
     for path, content in ((active, "original"), (old, "prior")):
         assert not path.is_symlink()
         assert (path / "manifest.json").read_text() == content
+
+
+@pytest.mark.parametrize("layout", ["legacy", "links", "empty"])
+@pytest.mark.parametrize("stop_after", ["current", "bin/rosclaw", "previous"])
+def test_next_locked_operation_recovers_process_death(tmp_path, layout, stop_after):
+    """Exit without running any Python cleanup, then reopen the same prefix."""
+    import subprocess
+
+    bundle = manager()
+    prefix = prefix_at(tmp_path)
+    fake_release(prefix, "new")
+    if layout == "empty" and stop_after == "previous":
+        stop_after = "bin/rosclawd"
+    if layout == "links" and stop_after.startswith("bin/"):
+        stop_after = "probe"
+    for name in ("current", "previous"):
+        if layout != "empty":
+            old = fake_release(prefix, "old-" + name)
+            if layout == "links":
+                (prefix / name).symlink_to(old.relative_to(prefix))
+            else:
+                old.rename(prefix / name)
+    if layout == "links":
+        for name in bundle.COMMANDS:
+            (prefix / "bin" / name).symlink_to(bundle.command_target(name))
+    script = """
+import os, sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import manage_bundle as m
+prefix, stop = Path(sys.argv[2]), sys.argv[3]
+replace = os.replace
+rename = Path.rename
+def interrupt(point):
+    if point == prefix / stop:
+        os._exit(42)
+def publish(src, dst):
+    replace(src, dst)
+    interrupt(dst)
+def move(src, dst):
+    rename(src, dst)
+    interrupt(src)
+os.replace = publish
+Path.rename = move
+m.check_commands = lambda _: interrupt(prefix / "probe")
+with m.lock_prefix(prefix):
+    m.activate(prefix, prefix / "releases/new")
+"""
+    result = subprocess.run(
+        [sys.executable, "-I", "-c", script, Path(bundle.__file__).parent, prefix, stop_after],
+        timeout=15,
+    )
+    assert result.returncode == 42
+    with bundle.lock_prefix(prefix):
+        for name in ("current", "previous"):
+            path = prefix / name
+            if layout == "empty":
+                assert not os.path.lexists(path)
+            elif layout == "links":
+                assert path.readlink() == Path("releases") / ("old-" + name)
+            else:
+                assert path.is_dir() and not path.is_symlink()
+        for name in bundle.COMMANDS:
+            path = prefix / "bin" / name
+            if layout == "links":
+                assert path.readlink() == bundle.command_target(name)
+            else:
+                assert not os.path.lexists(path)
+
+
+@pytest.mark.parametrize("damage", ["current", "rosclaw", "pending", "missing", "foreign"])
+def test_bad_recovery_state_cannot_overwrite_installation(tmp_path, damage):
+    bundle = manager()
+    prefix = prefix_at(tmp_path)
+    active = fake_release(prefix, "active")
+    (prefix / "current").symlink_to("releases/active")
+    journal = prefix / ".activation-interrupted"
+    journal.mkdir()
+    inventory = dict.fromkeys(("current", "previous", *bundle.COMMANDS), "absent")
+    inventory["previous"] = "backup" if damage == "missing" else "absent"
+    (journal / "pending").write_text(json.dumps(inventory))
+    if damage == "pending":
+        (journal / "pending").unlink()
+        (journal / "pending").symlink_to(active / "manifest.json")
+    elif damage == "foreign":
+        (prefix / "bin/rosclaw").write_text("local")
+        (journal / "rosclaw").symlink_to(bundle.command_target("rosclaw"))
+    elif damage != "missing":
+        (journal / damage).symlink_to("/unrelated")
+    with pytest.raises(ValueError), bundle.lock_prefix(prefix):
+        pytest.fail("invalid recovery state accepted")
+    assert (prefix / "current").resolve() == active
+    if damage == "foreign":
+        assert (prefix / "bin/rosclaw").read_text() == "local"

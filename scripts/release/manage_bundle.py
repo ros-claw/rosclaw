@@ -30,6 +30,67 @@ def command_target(name):
     return Path("../current/.venv/bin") / name
 
 
+def _validate_links(prefix, root, bin_dir):
+    for name in ("current", "previous"):
+        pointer = root / name
+        if not os.path.lexists(pointer):
+            continue
+        release = pointer
+        if pointer.is_symlink():
+            target = pointer.readlink()
+            if target.parent != Path("releases") or target.name == "..":
+                raise ValueError(f"unmanaged release link: {pointer}")
+            release = prefix / target
+        manifest = release / "manifest.json"
+        if release.is_symlink() or not manifest.is_file() or manifest.is_symlink():
+            raise ValueError(f"unmanaged release: {pointer}")
+    for name in COMMANDS:
+        path = bin_dir / name
+        if path.is_symlink():
+            if path.readlink() == command_target(name):
+                continue
+        elif not path.exists() or (
+            name == "rosclaw" and path.is_file() and digest(path) == LEGACY_WRAPPER
+        ):
+            continue
+        raise ValueError(f"refusing to replace unmanaged command: {path}")
+
+
+def _recover(prefix):
+    pending = [p for p in prefix.glob(".activation-*") if os.path.lexists(p / "pending")]
+    if not pending:
+        return
+    if len(pending) != 1 or pending[0].is_symlink():
+        raise ValueError("ambiguous or unmanaged activation state")
+    transaction = pending[0]
+    marker = transaction / "pending"
+    if marker.is_symlink() or not marker.is_file():
+        raise ValueError("invalid activation marker")
+    names = {"current", "previous", *COMMANDS}
+    inventory = json.loads(marker.read_text())
+    if not isinstance(inventory, dict) or inventory.keys() != names:
+        raise ValueError("incomplete activation state")
+    _validate_links(prefix, transaction, transaction)
+    for name, kind in inventory.items():
+        backup = transaction / name
+        if kind == "legacy" and name in ("current", "previous"):
+            saved = prefix / "releases" / f"legacy-{transaction.name}-{name}"
+            original = saved if os.path.lexists(saved) else prefix / name
+            manifest = original / "manifest.json"
+            if original.is_symlink() or not manifest.is_file() or manifest.is_symlink():
+                raise ValueError("lost legacy directory")
+        elif kind == "backup":
+            if not os.path.lexists(backup):
+                raise ValueError("lost activation backup")
+            continue
+        elif kind != "absent":
+            raise ValueError("unknown activation entry")
+        if os.path.lexists(backup):
+            raise ValueError("unexpected activation backup")
+    _restore(prefix, transaction, inventory)
+    shutil.rmtree(transaction, ignore_errors=True)
+
+
 @contextlib.contextmanager
 def lock_prefix(prefix):
     prefix.mkdir(parents=True, exist_ok=True)
@@ -40,32 +101,8 @@ def lock_prefix(prefix):
             if directory.is_symlink():
                 raise ValueError(f"unmanaged directory link: {directory}")
             directory.mkdir(exist_ok=True)
-        for pointer in (prefix / "current", prefix / "previous"):
-            if not os.path.lexists(pointer):
-                continue
-            if pointer.is_symlink():
-                target = pointer.readlink()
-                if (
-                    target.parent != Path("releases")
-                    or target.name == ".."
-                    or (prefix / target).is_symlink()
-                ):
-                    raise ValueError(f"unmanaged release link: {pointer}")
-            if (
-                not (pointer / "manifest.json").is_file()
-                or (pointer / "manifest.json").is_symlink()
-            ):
-                raise ValueError(f"unmanaged release: {pointer}")
-        for name in COMMANDS:
-            path = prefix / "bin" / name
-            if path.is_symlink():
-                if path.readlink() == command_target(name):
-                    continue
-            elif not path.exists() or (
-                name == "rosclaw" and path.is_file() and digest(path) == LEGACY_WRAPPER
-            ):
-                continue
-            raise ValueError(f"refusing to replace unmanaged command: {path}")
+        _validate_links(prefix, prefix, prefix / "bin")
+        _recover(prefix)
         yield
     finally:
         os.close(fd)
@@ -82,35 +119,64 @@ def check_commands(bin_dir):
         )
 
 
-def activate(prefix, release):
-    """Replace current atomically for managed links. Migrate legacy directories offline."""
-    current, previous = prefix / "current", prefix / "previous"
-    with tempfile.TemporaryDirectory(dir=prefix) as temp, contextlib.ExitStack() as undo:
-        swap = Path(temp) / "switch"
-
-        def publish(path, target):
-            if path.is_symlink():
-                backup = Path(temp) / path.name
-                backup.symlink_to(path.readlink())
-                undo.callback(os.replace, backup, path)
-            elif path.exists():
-                backup = Path(temp) / path.name
-                shutil.copy2(path, backup)
-                undo.callback(os.replace, backup, path)
+def _restore(prefix, transaction, inventory):
+    """Undo a prepared switch. Each step can be repeated after another exit."""
+    for name in ("previous", "current", *COMMANDS):
+        pointer = name in ("current", "previous")
+        path = prefix / name if pointer else prefix / "bin" / name
+        backup = transaction / name
+        if inventory[name] == "backup":
+            swap = transaction / "restore"
+            swap.unlink(missing_ok=True)
+            if backup.is_symlink():
+                swap.symlink_to(backup.readlink())
             else:
-                undo.callback(path.unlink, missing_ok=True)
-            swap.symlink_to(target)
+                shutil.copy2(backup, swap)
             os.replace(swap, path)
+        elif inventory[name] == "absent":
+            if path.is_symlink():
+                path.unlink()
+        elif inventory[name] == "legacy":
+            legacy = prefix / "releases" / f"legacy-{transaction.name}-{name}"
+            if legacy.is_dir() and not legacy.is_symlink():
+                if path.is_symlink():
+                    path.unlink()
+                legacy.rename(path)
+    (transaction / "pending").unlink()
 
-        def preserve_legacy(path):
-            if path.exists() and not path.is_symlink():
-                saved = Path(tempfile.mkdtemp(prefix="legacy-", dir=prefix / "releases"))
-                path.rename(saved)
-                undo.callback(saved.rename, path)
-                return saved
-            return path.resolve(strict=True) if path.exists() else None
 
-        old = preserve_legacy(current)
+def activate(prefix, release):
+    """Keep recovery state across process death until the public probes pass."""
+    transaction = Path(tempfile.mkdtemp(prefix=".activation-", dir=prefix))
+    pending = transaction / "pending"
+    current, previous = prefix / "current", prefix / "previous"
+    legacy = {}
+    inventory = {}
+
+    def publish(path, target):
+        swap = transaction / "switch"
+        swap.symlink_to(target)
+        os.replace(swap, path)
+
+    try:
+        for path in (current, previous, *(prefix / "bin" / n for n in COMMANDS)):
+            backup = transaction / path.name
+            inventory[path.name] = "backup"
+            if path.is_symlink():
+                backup.symlink_to(path.readlink())
+            elif path.is_dir():
+                inventory[path.name] = "legacy"
+                legacy[path] = prefix / "releases" / f"legacy-{transaction.name}-{path.name}"
+            elif path.exists():
+                shutil.copy2(path, backup)
+            else:
+                inventory[path.name] = "absent"
+        old = legacy.get(current) or (current.resolve(strict=True) if current.exists() else None)
+        prepared = transaction / "prepared"
+        prepared.write_text(json.dumps(inventory))
+        os.replace(prepared, pending)
+        if current in legacy:
+            current.rename(legacy[current])
         publish(current, release.relative_to(prefix))
         for name in COMMANDS:
             command = prefix / "bin" / name
@@ -118,9 +184,17 @@ def activate(prefix, release):
                 publish(command, command_target(name))
         check_commands(prefix / "bin")
         if old is not None:
-            preserve_legacy(previous)
+            if previous in legacy:
+                previous.rename(legacy[previous])
             publish(previous, old.relative_to(prefix))
-        undo.pop_all()
+        pending.unlink()
+    except BaseException:
+        if pending.exists():
+            _restore(prefix, transaction, inventory)
+        raise
+    finally:
+        if not pending.exists():
+            shutil.rmtree(transaction, ignore_errors=True)
 
 
 def trust_anchor(args, source, prefix):
