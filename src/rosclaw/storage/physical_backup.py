@@ -325,14 +325,10 @@ def backup_physical_facts(
     return _report(hashlib.sha256(manifest).hexdigest(), counts, inventory, domain, external)
 
 
-def restore_physical_facts(
-    store: PhysicalFactStore, bundle: Path, data_root: Path, *, manifest_sha256: str
-) -> dict[str, Any]:
-    expected_digest = _digest(manifest_sha256)
-    root = bundle.expanduser().absolute()
-    target = _new_root(data_root)
-    if target.is_relative_to(root) or root.is_relative_to(target):
-        raise ValueError("bundle and Practice destination must be separate paths")
+def _inspect_bundle(
+    root: Path, expected_digest: str
+) -> tuple[dict[str, Any], dict, dict | None, str]:
+    """Validate the manifest, streamed facts, domain and expected asset metadata."""
     manifest_bytes = _read(root, "manifest.json", limit=_MANIFEST_LIMIT)
     digest = hashlib.sha256(manifest_bytes).hexdigest()
     if expected_digest != digest:
@@ -360,10 +356,7 @@ def restore_physical_facts(
     if _file_fingerprint(root, root / "facts.json")[0] != facts_digest:
         raise ValueError("facts digest or size mismatch")
 
-    def rows() -> FactRows:
-        return _read_facts(root, facts_digest)
-
-    with closing(rows()) as source:
+    with closing(_read_facts(root, facts_digest)) as source:
         counts, links, canonical = _inventory(root / "assets", source)
     if canonical != facts_digest:
         raise ValueError("noncanonical physical facts")
@@ -383,6 +376,35 @@ def restore_physical_facts(
         ):
             raise ValueError("physical backup asset inventory does not match the facts")
         _digest(asset["sha256"])
+
+    return _report(digest, counts, inventory, domain, external), inventory, domain, facts_digest
+
+
+def verify_physical_backup(bundle: Path, *, manifest_sha256: str) -> dict[str, Any]:
+    """Read every referenced file without opening SQL or creating a destination."""
+    root = bundle.expanduser().absolute()
+    report, inventory, _, _ = _inspect_bundle(root, _digest(manifest_sha256))
+    for name, asset in inventory.items():
+        if _file_fingerprint(root, root / "assets" / name) != (
+            asset["sha256"],
+            asset["size_bytes"],
+        ):
+            raise ValueError(f"backup asset digest or size mismatch: {name}")
+    return report
+
+
+def restore_physical_facts(
+    store: PhysicalFactStore, bundle: Path, data_root: Path, *, manifest_sha256: str
+) -> dict[str, Any]:
+    digest = _digest(manifest_sha256)
+    root = bundle.expanduser().absolute()
+    target = _new_root(data_root)
+    if target.is_relative_to(root) or root.is_relative_to(target):
+        raise ValueError("bundle and Practice destination must be separate paths")
+    report, inventory, domain, facts_digest = _inspect_bundle(root, digest)
+
+    def rows() -> FactRows:
+        return _read_facts(root, facts_digest)
 
     with _private_stage(target) as stage:
         for name, asset in inventory.items():
@@ -439,18 +461,22 @@ def restore_physical_facts(
                 migrator._restore(root / "domain", domain, conn, cursor, empty)
 
             store.restore_physical_facts(rows, verify_and_publish, restore_domain=restore_domain)
-    return _report(digest, counts, inventory, domain, external)
+    return report
 
 
 def add_physical_backup_parsers(subparsers: Any) -> None:
     for name, description in (
         ("physical-backup", "Back up immutable physical facts and linked Practice recordings"),
+        ("physical-verify", "Verify a physical backup offline against a trusted manifest digest"),
         ("physical-restore", "Restore a verified physical backup into a provisioned empty SeekDB"),
     ):
         parser = subparsers.add_parser(name, help=description)
         parser.add_argument("--bundle", required=True, type=Path)
-        parser.add_argument("--data-root", required=True, type=Path, help="Practice recording root")
-        if name == "physical-restore":
+        if name != "physical-verify":
+            parser.add_argument(
+                "--data-root", required=True, type=Path, help="Practice recording root"
+            )
+        if name != "physical-backup":
             parser.add_argument(
                 "--manifest-sha256",
                 required=True,
@@ -474,6 +500,13 @@ def _command(args: argparse.Namespace) -> int:
     from pymysql.err import MySQLError
 
     try:
+        if args.operation == "physical-verify":
+            print(
+                json.dumps(
+                    verify_physical_backup(args.bundle, manifest_sha256=args.manifest_sha256)
+                )
+            )
+            return 0
         store = SeekDBSQLStore(os.getenv("ROSCLAW_SEEKDB_URL", ""))
         try:
             if args.operation == "physical-backup":

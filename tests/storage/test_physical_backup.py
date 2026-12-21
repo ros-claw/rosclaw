@@ -472,6 +472,29 @@ def test_restore_rejects_bundle_with_untrusted_manifest_digest(source, tmp_path)
     assert not target_data.exists()
 
 
+def test_offline_verify_needs_no_database_or_writable_destination(
+    source, tmp_path, monkeypatch, capsys
+):
+    from rosclaw.entrypoint import _dispatch
+    from rosclaw.storage import physical_backup as backup
+
+    data, store = source
+    bundle = tmp_path / "bundle"
+    report = backup.backup_physical_facts(store, data, bundle)
+    monkeypatch.delenv("ROSCLAW_SEEKDB_URL", raising=False)
+    monkeypatch.setattr(backup, "SeekDBSQLStore", lambda *_: pytest.fail("opened SQL"))
+    monkeypatch.setattr(backup, "_private_stage", lambda *_: pytest.fail("staged files"))
+    args = ["db", "physical-verify", "--bundle", str(bundle), "--manifest-sha256"]
+    assert _dispatch([*args, report["manifest_sha256"]]) == 0
+    assert json.loads(capsys.readouterr().out) == report
+    assert _dispatch([*args, "0" * 64]) == 1
+    assert "manifest digest mismatch" in capsys.readouterr().err
+    asset = next(bundle.rglob("*.mcap"))
+    asset.write_bytes(b"x" * asset.stat().st_size)
+    assert _dispatch([*args, report["manifest_sha256"]]) == 1
+    assert "asset digest" in capsys.readouterr().err
+
+
 def test_cli_restore_requires_an_external_manifest_digest(tmp_path, capsys):
     from rosclaw.entrypoint import _dispatch
 
@@ -682,8 +705,11 @@ def test_domain_assets_must_follow_their_sql_references(source, tmp_path, target
         writer.disconnect()
     assert not (bundle / "assets/artifacts/unrelated").exists()
     expected = report["manifest_sha256"]
+    assert backup.verify_physical_backup(bundle, manifest_sha256=expected) == report
     frame = bundle / "assets/artifacts/rgb/frame.png"
     frame.write_bytes(b"wrong")
+    with pytest.raises(ValueError, match="asset digest"):
+        backup.verify_physical_backup(bundle, manifest_sha256=expected)
     with pytest.raises(ValueError, match="digest"):
         backup.restore_physical_facts(destination, bundle, target, manifest_sha256=expected)
     assert not target.exists()

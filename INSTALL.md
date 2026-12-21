@@ -545,6 +545,20 @@ schemes and plain paths retain their SQL values only. Back up those files,
 files mentioned only inside recordings or opaque payloads, model weights
 and PowerContext archives separately during the same freeze.
 
+Before provisioning the target, check the frozen bundle against the digest
+from your independent backup log. This command reads the referenced files
+in place without connecting to SeekDB or creating a restore directory.
+It accepts both snapshot formats.
+
+```bash
+rosclaw db physical-verify --bundle ./backup/combined --manifest-sha256 "$TRUSTED_DIGEST"
+```
+
+Compare the JSON report with the export report. A successful check covers
+the listed SQL data and bundled assets only. Verify external references,
+PowerContext archives, plugin stores and access bindings separately.
+Restore repeats the checks before committing.
+
 Switch the DSN to a dedicated empty target. Run the provisioning command
 below as its schema owner, including on previously initialized targets.
 Migration 041 installs the transaction guard. For restore, use a dedicated
