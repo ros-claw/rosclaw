@@ -13,6 +13,7 @@ from typing import Any
 from mcp.server.fastmcp import FastMCP
 from mcp.types import CallToolResult, TextContent, ToolAnnotations
 
+from rosclaw import __version__
 from rosclaw.agent.tool_catalog import (
     MCP_TOOL_SAFETY_LEVELS,
     OBSERVATION_TOOL_NAMES,
@@ -164,6 +165,8 @@ def build_server(
         port=port,
         log_level=log_level.upper(),  # type: ignore[arg-type]
     )
+    # FastMCP otherwise advertises the SDK release in initialize.serverInfo.
+    mcp._mcp_server.version = __version__
 
     if client is not None and tool_profile == "harness":
         local = {tool.__name__: tool for tool in tools}
