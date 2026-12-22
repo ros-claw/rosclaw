@@ -967,13 +967,33 @@ signing, hardware acceptance and publication require separate review.
 `scripts/build_release.sh` builds the signed Linux offline bundle from a clean
 Git checkout. Set `ROSCLAW_RELEASE_COMMIT` to the full Git commit when using an
 exported source tree. The bundle records the same commit as the installed Core
-wheel diagnostic. The builder generates **development signatures**. Keep
+wheel diagnostic. The default builder generates **development signatures**. Keep
 `ROSCLAW_SIGNING_HOME` in a private directory outside the source and output.
 The default build downloads wheel dependencies. For an isolated build set
 `ROSCLAW_RELEASE_WHEELHOUSE` to the prepared dependencies and cache the
 build backend for uv. Use the target CPU architecture and Python minor
 version with venv support. Check the generated build-info.json for the exact interpreter
 and commit, and the generated sbom-cyclonedx.json for installed dependency versions.
+
+For a release build, provision an external signing executable and an
+independently trusted public key. The signer reads the exact manifest bytes
+from stdin and writes only the binary signature to stdout, compatible with
+`openssl dgst -sha256 -verify`. Keep the private key in the signing service.
+Use a fresh output directory per build. A failed build leaves older archives
+untouched. The builder verifies the signature before publishing the archive.
+
+```bash
+export ROSCLAW_RELEASE_SIGNER=/path/to/approved-signer
+export ROSCLAW_RELEASE_KEY=/path/to/release-public.pem
+ROSCLAW_DIST_DIR="$(mktemp -d)" bash scripts/build_release.sh --release
+```
+
+Use `--require-release` on both install and rollback to enforce the signed
+profile alongside the external key. Use separate prefixes and keys for
+development and release. This installer refuses a development replacement
+of an active release, including rollback. Keep the trusted installer and
+prefix protected from modification. The profile identifies the signing
+workflow. Version qualification and approval are separate release gates.
 
 Authenticate the distribution and installer through a separate trusted
 channel before running any included script. Obtain the public key separately.

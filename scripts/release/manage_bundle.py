@@ -351,7 +351,10 @@ def main():
     parser.add_argument("--trusted-fingerprint")
     parser.add_argument("--offline", action="store_true", help="compatibility flag, always offline")
     parser.add_argument("--allow-untrusted-dev", action="store_true", help="installation only")
+    parser.add_argument("--require-release", action="store_true", help="reject development bundles")
     args = parser.parse_args()
+    if args.require_release and args.allow_untrusted_dev:
+        parser.error("--require-release conflicts with --allow-untrusted-dev")
     os.environ.pop("PYTHONPATH", None)
     os.environ.pop("PYTHONHOME", None)
     os.environ["PIP_CONFIG_FILE"] = os.devnull
@@ -364,6 +367,17 @@ def main():
         source = (prefix / "previous").resolve(strict=True) if rollback else bootstrap
         key = trust_anchor(args, source, prefix)
         provenance, source_info, paths = verify(source, key, installed=rollback)
+        profile = source_info.get("signing_profile")
+        if profile == "release":
+            if args.allow_untrusted_dev:
+                raise ValueError("release bundles require an external key")
+        elif args.require_release:
+            raise ValueError("expected a release signing profile")
+        elif (prefix / "current").exists():
+            current = (prefix / "current").resolve(strict=True)
+            active_info = json.loads((current / "build-info.json").read_bytes())
+            if active_info.get("signing_profile") == "release":
+                raise ValueError("cannot replace a release with a development bundle")
         for path in (prefix / "current", prefix / "previous"):
             if path.exists() and not path.is_symlink() and path != source:
                 verify(path, key, installed=True)

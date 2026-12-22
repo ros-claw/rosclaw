@@ -26,6 +26,40 @@ reject() {
 }
 reject 'external release key must' unpacked/install.sh --trusted-key unpacked/bundle-signing-public.pem
 reject 'fingerprint mismatch' unpacked/install.sh --trusted-fingerprint bad
+reject 'expected a release signing profile' unpacked/install.sh --require-release
+reject 'conflicts with' unpacked/install.sh --require-release --allow-untrusted-dev
+reject 'ROSCLAW_RELEASE_SIGNER' env -u ROSCLAW_RELEASE_SIGNER bash "$build" --release
+# Use a temporary second identity. Production signing material never enters CI.
+(
+  export ROSCLAW_RELEASE_SIGNER="$work/test signer"
+  export ROSCLAW_RELEASE_KEY="$work/test-release.pub"
+  export ROSCLAW_DIST_DIR="$work/signed" ROSCLAW_SIGNING_HOME="$work/no-dev-keys"
+  export ROSCLAW_PREFIX="$work/signed prefix"
+  openssl ecparam -name prime256v1 -genkey -noout -out test.pem
+  openssl pkey -in test.pem -pubout -out "$ROSCLAW_RELEASE_KEY"
+  cat > "$ROSCLAW_RELEASE_SIGNER" <<'SIGN'
+#!/usr/bin/env bash
+exec openssl dgst -sha256 -sign test.pem
+SIGN
+  chmod +x "$ROSCLAW_RELEASE_SIGNER"
+  reject 'Specify --release' bash "$build"
+  reject 'Verification failure' env ROSCLAW_RELEASE_KEY="$work/dev.pub" bash "$build" --release
+  test ! -e "$ROSCLAW_SIGNING_HOME"
+  ! compgen -G 'signed/*.tar.gz' || exit 1
+  bash "$build" --release
+  test ! -e "$ROSCLAW_SIGNING_HOME"
+  mkdir candidate
+  tar -xzf signed/*.tar.gz -C candidate --strip-components=1
+  cmp "$wheel" "candidate/vendor/wheels/$(basename "$wheel")"
+  reject 'release bundles require an external key' candidate/install.sh --allow-untrusted-dev
+  candidate/install.sh --require-release
+  active="$(realpath "$ROSCLAW_PREFIX/current")"
+  reject 'cannot replace a release' unpacked/install.sh --trusted-key "$work/dev.pub"
+  test "$active" = "$(realpath "$ROSCLAW_PREFIX/current")"
+  candidate/install.sh --require-release
+  "$ROSCLAW_PREFIX/current/rollback.sh" --require-release
+  echo "External signing, strict installation and rollback passed"
+)
 touch unpacked/unlisted
 reject 'missing or unlisted' unpacked/install.sh
 rm unpacked/unlisted

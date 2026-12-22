@@ -2,6 +2,25 @@
 # Build a signed, wheel-only Linux bundle for the selected Python environment.
 set -euo pipefail
 
+PROFILE=development
+if (( $# )); then
+  if [[ $# != 1 || $1 != --release ]]; then
+    echo "Usage: $0 [--release]" >&2
+    exit 2
+  fi
+  PROFILE=release
+  : "${ROSCLAW_RELEASE_SIGNER:?set an external signing executable}"
+  : "${ROSCLAW_RELEASE_KEY:?set an independent release public key}"
+  if [[ "$ROSCLAW_RELEASE_SIGNER" != /* || ! -x "$ROSCLAW_RELEASE_SIGNER" ||
+        ! -f "$ROSCLAW_RELEASE_SIGNER" || ! -f "$ROSCLAW_RELEASE_KEY" ]]; then
+    echo "Expected an absolute signer executable and a public key file" >&2
+    exit 2
+  fi
+elif [[ -n "${ROSCLAW_RELEASE_SIGNER:-}" ]]; then
+  echo "Specify --release when using ROSCLAW_RELEASE_SIGNER" >&2
+  exit 2
+fi
+
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 DIST_DIR="${ROSCLAW_DIST_DIR:-$REPO_ROOT/dist}"
 PYTHON="${ROSCLAW_RELEASE_PYTHON:-python3}"
@@ -47,7 +66,7 @@ cp "$BUILD_SOURCE/LICENSE" "$STAGE/"
 cp "$BUILD_SOURCE/scripts/release/install_release.sh" "$STAGE/install.sh"
 cp "$BUILD_SOURCE/scripts/release/"{rollback.sh,manage_bundle.py} "$STAGE/"
 chmod +x "$STAGE/install.sh" "$STAGE/rollback.sh"
-"$BUILD_DIR/check/bin/python" -I - "$STAGE" "$VERSION" "$ARCH" "$commit" <<'PY'
+"$BUILD_DIR/check/bin/python" -I - "$STAGE" "$VERSION" "$ARCH" "$commit" "$PROFILE" <<'PY'
 import hashlib
 import json
 import platform
@@ -58,7 +77,7 @@ from pathlib import Path
 import rosclaw
 from rosclaw.version_diag import wheel_commit
 
-stage, version, arch, commit = Path(sys.argv[1]), *sys.argv[2:]
+stage, version, arch, commit, profile = Path(sys.argv[1]), *sys.argv[2:]
 if wheel_commit() != commit:
     raise SystemExit("Installed Core wheel does not match the release commit")
 package = Path(rosclaw.__file__).parent
@@ -84,7 +103,7 @@ components = sorted(
 }, indent=2))
 (stage / "build-info.json").write_text(json.dumps({
     "rosclaw_commit": commit, "python_version": platform.python_version(),
-    "signing_profile": "development",
+    "signing_profile": profile,
 }, indent=2))
 files = {}
 for path in sorted(stage.rglob("*")):
@@ -96,14 +115,21 @@ for path in sorted(stage.rglob("*")):
 }, indent=2))
 PY
 
-SIGN_DIR="${ROSCLAW_SIGNING_HOME:-$HOME/.rosclaw/signing}"
-if [ ! -f "$SIGN_DIR/dev-signing-private.pem" ]; then
-  (umask 077; mkdir -p "$SIGN_DIR"; openssl ecparam -name prime256v1 -genkey -noout \
-    -out "$SIGN_DIR/dev-signing-private.pem")
+if [[ "$PROFILE" == release ]]; then
+  openssl pkey -pubin -in "$ROSCLAW_RELEASE_KEY" -pubout -out "$STAGE/bundle-signing-public.pem"
+  "$ROSCLAW_RELEASE_SIGNER" < "$STAGE/manifest.json" > "$STAGE/manifest.sig"
+else
+  SIGN_DIR="${ROSCLAW_SIGNING_HOME:-$HOME/.rosclaw/signing}"
+  if [ ! -f "$SIGN_DIR/dev-signing-private.pem" ]; then
+    (umask 077; mkdir -p "$SIGN_DIR"; openssl ecparam -name prime256v1 -genkey -noout \
+      -out "$SIGN_DIR/dev-signing-private.pem")
+  fi
+  openssl pkey -in "$SIGN_DIR/dev-signing-private.pem" -pubout -out "$STAGE/bundle-signing-public.pem"
+  openssl dgst -sha256 -sign "$SIGN_DIR/dev-signing-private.pem" \
+    -out "$STAGE/manifest.sig" "$STAGE/manifest.json"
 fi
-openssl pkey -in "$SIGN_DIR/dev-signing-private.pem" -pubout -out "$STAGE/bundle-signing-public.pem"
-openssl dgst -sha256 -sign "$SIGN_DIR/dev-signing-private.pem" \
-  -out "$STAGE/manifest.sig" "$STAGE/manifest.json"
+openssl dgst -sha256 -verify "$STAGE/bundle-signing-public.pem" \
+  -signature "$STAGE/manifest.sig" "$STAGE/manifest.json" >&2
 tar -C "$BUILD_DIR" -czf "$BUILD_DIR/$BUNDLE.tar.gz" "$BUNDLE"
 mv -- "$BUILD_DIR/$BUNDLE.tar.gz" "$DIST_DIR/$BUNDLE.tar.gz"
 printf '%s\n' "$DIST_DIR/$BUNDLE.tar.gz"
