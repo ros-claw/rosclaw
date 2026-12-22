@@ -30,6 +30,7 @@ touch unpacked/unlisted
 reject 'missing or unlisted' unpacked/install.sh
 rm unpacked/unlisted
 unpacked/install.sh --offline
+"$ROSCLAW_PREFIX/current/.venv/bin/python" -I "$probe" "$work" seed
 first="$(realpath "$ROSCLAW_PREFIX/current")"
 unpacked/install.sh --offline
 cd "$ROSCLAW_PREFIX"
