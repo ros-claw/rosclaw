@@ -1003,3 +1003,27 @@ def test_recording_queries_preserve_fixture_domain_and_refuse_other_origins(sele
         assert hit["evidence"]["domain"] == "FIXTURE"
         assert hit["historical"] and not hit["usable_for_real_execution"]
         assert report["authorization_granted"] is False
+
+
+@pytest.mark.parametrize("status", ["FOUND", "PARTIAL"])
+async def test_episode_guidance_preserves_evidence_and_byte_budget(monkeypatch, status):
+    from rosclaw.mcp.tools import _query_physical_memory
+
+    hit = {"experts": ["task-episodic"], "evidence": {"evidence_id": "fact-1"},
+           "value": {"action_id": "action-1"}}
+    report = {"status": status, "hits": [hit], "omissions": []}
+    monkeypatch.setattr(
+        "rosclaw.memory.physical_cli.query_configured_physical_memory", lambda _: report
+    )
+    query = _query(action_id=None, episode_search={}).model_dump(mode="json")
+    result = await _query_physical_memory(query)
+    assert result["hits"] == [hit] and "guidance" not in report
+    assert result["usable_for_real_execution"] is False
+    if status == "FOUND":
+        assert "evidence.evidence_id" in result["guidance"]
+    else:
+        assert "guidance" not in result
+    hit["value"]["action_id"] = "x" * 700
+    limited = await _query_physical_memory({**query, "max_bytes": 1024})
+    assert len(json.dumps(limited).encode()) <= 1024
+    assert limited["hits"] == [hit] and "guidance" not in limited

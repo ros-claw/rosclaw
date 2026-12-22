@@ -351,17 +351,30 @@ async def _query_physical_memory(query: SkipValidation[PhysicalMemoryQuery]) -> 
             "The local operator has not configured a memory scope.",
             details={"usable_for_real_execution": False},
         )
+    response = {**result, "usable_for_real_execution": False}
+    guidance = None
     if result["status"] == "ABSTAIN":
-        return {
-            **result,
-            "guidance": (
-                "Stop this search. Report the evidence gap and any independently supported "
-                "answers. Do not broaden filters or switch to sensor data for documents. "
-                "This result does not establish that an event never happened."
-            ),
-            "usable_for_real_execution": False,
-        }
-    return {**result, "usable_for_real_execution": False}
+        guidance = (
+            "Stop this search. Report the evidence gap and any independently supported "
+            "answers. Do not broaden filters or switch to sensor data for documents. "
+            "This result does not establish that an event never happened."
+        )
+    elif (
+        result["status"] == "FOUND"
+        and request.episode_search is not None
+        and any("task-episodic" in hit["experts"] for hit in result["hits"])
+    ):
+        guidance = (
+            "Cite the matching episode's value.action_id and evidence.evidence_id directly. "
+            "No receipt lookup is needed for these IDs. Report missing documents separately "
+            "as unknown. Repeating an action search cannot retrieve them."
+        )
+    # Optional MCP hints must never displace evidence or consume its remaining budget.
+    if guidance:
+        enriched = {**response, "guidance": guidance}
+        if len(json.dumps(enriched, ensure_ascii=False).encode()) <= request.max_bytes:
+            return enriched
+    return response
 
 
 def _recording_search_hint(query: dict[str, Any]) -> str:
