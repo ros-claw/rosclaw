@@ -46,6 +46,8 @@ def probe(work: Path, phase: str) -> None:
         assert status["daemon_pid"] == daemon.pid
         assert status["supervision_state"] == "DISARMED"
         assert status["ledger"]["integrity_verified"] is True
+        assert not status["permits"]["registered"]
+        assert status["queue"]["RUNNING"] == status["queue"]["QUEUED"] == 0
         aid = "offline-bundle-probe"
         if phase == "before":
             for script in (work / "unpacked/install.sh", active / "rollback.sh"):
@@ -65,6 +67,8 @@ def probe(work: Path, phase: str) -> None:
             client.request_action(action)
             receipt = client.wait_for_action(aid, timeout_sec=5)["receipt"]
             assert receipt["final_state"] in {"BLOCKED", "FAILED"}, receipt
+            assert receipt["action_id"] == aid
+            assert receipt["evidence_domain"] == "SHADOW"
             saved.write_text(json.dumps(receipt))
         else:
             assert client.get_execution_receipt(aid)["receipt"] == json.loads(saved.read_text())

@@ -5,6 +5,8 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 DIST_DIR="${ROSCLAW_DIST_DIR:-$REPO_ROOT/dist}"
 PYTHON="${ROSCLAW_RELEASE_PYTHON:-python3}"
+# Resolve PATH once. uv may otherwise select a different managed Python.
+PYTHON="$("$PYTHON" -I -c 'import sys; print(sys.executable)')"
 VERSION="$("$PYTHON" -c 'import sys, tomllib; print(tomllib.load(open(sys.argv[1], "rb"))["project"]["version"])' "$REPO_ROOT/pyproject.toml")"
 ARCH="$(uname -m)"
 case "$ARCH" in
