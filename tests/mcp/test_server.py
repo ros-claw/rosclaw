@@ -357,3 +357,20 @@ async def test_valid_query_does_not_blame_selector_for_storage_failure(monkeypat
         })
     assert result.value.code == "PHYSICAL_MEMORY_UNAVAILABLE"
     assert "private-" not in str(result.value.to_envelope())
+
+
+async def test_missing_selector_explains_document_boundary_without_search(monkeypatch):
+    from rosclaw.mcp.schemas.common import MCPError
+    from rosclaw.mcp.tools import _query_physical_memory
+
+    monkeypatch.setattr(
+        "rosclaw.memory.physical_cli.query_configured_physical_memory",
+        lambda _: pytest.fail("invalid selector reached the physical store"),
+    )
+    with pytest.raises(MCPError) as captured:
+        await _query_physical_memory({
+            "body_id": "private-body", "allowed_domains": ["SHADOW"], "purpose": "HISTORY",
+        })
+    assert captured.value.code == "PHYSICAL_MEMORY_QUERY_INVALID"
+    assert "cannot search documents" in str(captured.value)
+    assert "private-body" not in str(captured.value.to_envelope())

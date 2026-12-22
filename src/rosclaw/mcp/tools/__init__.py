@@ -271,7 +271,8 @@ async def query_memory(
 # Publish the full selector schema. Validate once inside the tool so rejected
 # requests retain the normal trace, audit record and structured MCP error.
 async def _query_physical_memory(query: SkipValidation[PhysicalMemoryQuery]) -> dict[str, Any]:
-    """Query history only. Supply query as an object with body_id and allowed_domains.
+    """Physical history only. No document or free-text search. If a document is absent,
+    report it as unknown. Supply query as an object with body_id and allowed_domains.
     For actions choose one execution domain and either action_id or episode_search.
     Preserve capability_id, fault_code and time filters. Omit episode_search.final_state
     unless explicitly requested. For newest use top_k=1. Cite hits[0].value.action_id,
@@ -295,7 +296,8 @@ async def _query_physical_memory(query: SkipValidation[PhysicalMemoryQuery]) -> 
     except ValueError as exc:
         hint = (
             "Pass query as a JSON object containing body_id, allowed_domains and a selector. "
-            "Avoid string encoding. Keep the original filters."
+            "Avoid string encoding. Keep the original filters. This tool cannot search "
+            "documents. If a document is missing, report that gap and stop searching for it."
         )
         if not isinstance(query, dict):
             hint = (
@@ -349,6 +351,16 @@ async def _query_physical_memory(query: SkipValidation[PhysicalMemoryQuery]) -> 
             "The local operator has not configured a memory scope.",
             details={"usable_for_real_execution": False},
         )
+    if result["status"] == "ABSTAIN":
+        return {
+            **result,
+            "guidance": (
+                "Stop this search. Report the evidence gap and any independently supported "
+                "answers. Do not broaden filters or switch to sensor data for documents. "
+                "This result does not establish that an event never happened."
+            ),
+            "usable_for_real_execution": False,
+        }
     return {**result, "usable_for_real_execution": False}
 
 

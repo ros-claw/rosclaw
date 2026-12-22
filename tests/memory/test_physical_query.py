@@ -674,6 +674,9 @@ async def test_harness_physical_query_uses_operator_scope(monkeypatch, tmp_path)
     monkeypatch.setenv("ROSCLAW_MEMORY_SCOPE", "site-b")
     denied = json.loads(await query_memory(query=_query().model_dump(mode="json")))
     assert denied["data"]["status"] == "ABSTAIN"
+    assert "Stop this search" in denied["data"]["guidance"]
+    assert denied["data"]["usable_for_real_execution"] is False
+    assert "guidance" not in found["data"]
     assert denied["data"]["hits"] == []
 
     monkeypatch.delenv("ROSCLAW_MEMORY_SCOPE")
