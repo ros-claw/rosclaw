@@ -83,6 +83,9 @@ def test_installed_command_pins_environment_and_only_writes_requested_guide(tmp_
         assert server["args"][:2] == ["-m", "rosclaw.entrypoint"]
         assert list(project.iterdir()) == [notes]
         assert notes.read_text().startswith("Keep this.\n")
+        # This block is loaded even for projects doing unrelated work.
+        assert len(notes.read_bytes()) < 1024
+        assert "recording_search" not in notes.read_text()
         for field in ("request_action", "TASK_VERIFIED", "get_action_status", "request_guarded_action"):
             assert field in notes.read_text()
         assert notes.read_text().count("rosclaw://daemon/status") == 1

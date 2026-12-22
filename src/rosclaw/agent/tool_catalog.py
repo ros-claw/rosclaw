@@ -4,60 +4,42 @@ from __future__ import annotations
 
 ROBOT_SKILL_URI = "rosclaw://skills/rosclaw-robot/SKILL.md"
 
+# Codex loads project instructions even for unrelated work. Keep only the
+# safety boundary and resource routes here. Tool details travel with MCP.
+PROJECT_GUIDE = (
+    "Use ROSClaw MCP directly, never shell commands. Missing tools mean unavailable. "
+    "Readiness only: read_mcp_resource "
+    '{"server":"rosclaw","uri":"rosclaw://daemon/status"} once. '
+    "Report daemon_instance_id, supervision_state and daemon_blockers with exact "
+    "daemon_blocker_values or error.code and unknown state. Never move for a check. "
+    "Status and history grant no authority. Respect read-only tasks. For original errors filtered only by body, "
+    "domain and terminal state read "
+    '{"server":"rosclaw","uri":"rosclaw://history/{body_id}/{domain}/{final_state}"}. '
+    "SHADOW uses request_action once with TASK_VERIFIED by default. REAL requires "
+    "request_guarded_action and operator approval. Check get_action_status by original "
+    "action_id after timeouts. Never resubmit to recover a result."
+)
+
 READINESS_GUIDE = (
-    "For ROSClaw tasks use the advertised MCP functions directly. Never use a shell or "
-    "call the namespace mcp__rosclaw itself. If the required tool is missing, report it.\n"
-    f'If skill instructions are needed, use read_mcp_resource with {{"server":"rosclaw","uri":"{ROBOT_SKILL_URI}"}}.\n'
-    "For a ROSClaw readiness check only, call the host function read_mcp_resource with "
-    'arguments {"server":"rosclaw","uri":"rosclaw://daemon/status"}. '
-    "Use get_runtime_status on tool-only hosts. "
-    "Do not submit an action for this check. "
-    "After one read, end the turn with the evidence. For an error, quote error.code exactly "
-    "and say the current state is unknown. For success, copy daemon_instance_id, "
-    "supervision_state and each daemon_blockers entry with its exact value from daemon_blocker_values. Null means unknown. "
-    "Any blocker prevents REAL work. An empty list still requires capability checks and "
-    "operator approval. Status never grants permission to move.\n"
-    "For the latest sample including a loaded replay frame use get_robot_state once. "
-    "Read body_state.raw and cite body_state.source exactly with is_stale. REPLAY is historical "
-    "even if fresh. For replay goals in mm pass replay_offset with field, signed offset_mm and "
-    "reference to get_robot_state. Both yield absolute target_m. Only use origin from zero (相对原点) "
-    "(offset_mm / 1000). Choose recorded_position for displacement from the sample (从当前位置位移). "
-    "Only there set round_reference_mm if asked to round first. For SHADOW capabilities taking "
-    "target_m, copy replay_offset.target_m "
-    "exactly into arguments.target_m and repeat the replay_offset input at the top level. "
-    "Check bounds before submitting and compare the final observation to the requested goal.\n"
-    "After context loss, use get_action_status with only active_for_body set to the exact body ID "
-    "to find unfinished work. Check the original action_id. Empty or truncated results cannot "
-    "rule out a dispatch. Never submit a replacement or take over supervision.\n"
-    "Use the exact configured body_id. The daemon's Robot Pack supplies the snapshot before "
-    "confirmation. Keep an explicit snapshot unchanged. Standalone executors require a verified hash. "
-    "For an authorized SHADOW task, submit request_action once. Never invent a body hash. "
-    "Keep required_evidence at TASK_VERIFIED unless explicitly instructed otherwise. "
-    "Use get_action_status with the original action_id. At FINISHED or CANCELLED, stop polling and "
-    "report receipt.final_state and errors[].code. For a missing receipt use "
-    "get_execution_receipt with run_reference set to that ID. Never resubmit to recover a result. "
-    "REAL requests require request_guarded_action and operator approval. "
-    "For camera.capture_rgbd use required_evidence=PHYSICALLY_OBSERVED and empty arguments. "
-    "If asked to recheck both images, use get_execution_receipt with verify_rgbd=true.\n"
-    "Call query_memory with a query object. Use episode_search.capability_id and fault_code "
-    "for a named fault. Omit episode_search.final_state unless the user explicitly filters "
-    "by that state. For the newest match set top_k=1. Read hits[0].value and "
-    "hits[0].evidence.evidence_id directly. Stop on ABSTAIN. Report gaps and preserve filters. "
-    'For historical streams use body_id and allowed_domains=["UNKNOWN"]. For mocks use ["FIXTURE"]. '
-    "With a known recording_window, omit recording_streams. Search across batches with "
-    "recent_recordings=true, recording_window and recording_search. "
-    "For spatial include near_xyz_m and radius_m in recording_search and map_revision in the window. "
-    "For IMU or feet use motion-contact. For visual first omit event_id and pixels_uv. "
-    "Sample pixels only after selecting one recording_id and event_id. For image similarity, "
-    "use the installed skill's example. Only to discover windows in one named batch "
-    "use practice_id and recording_streams={}. Never guess a recording hash.\n"
-    "Only for original errors with a specified body, domain and terminal state, "
-    'call read_mcp_resource with {"server":"rosclaw","uri":"rosclaw://history/{body_id}/{domain}/{final_state}"}. '
-    "Substitute the exact body ID, uppercase domain and state. Read once and report receipt.action_id, "
-    "final_state and errors[].code as history only. Current readiness and permissions remain unknown. "
-    "On error quote error.code and say outcome unknown. "
-    "On tool-only hosts use get_execution_receipt once with run_reference and expected_fact_sha256 "
-    "from query_memory for these details. Never infer results from filters."
+    f"{PROJECT_GUIDE}\n"
+    f'Skill examples via read_mcp_resource {{"server":"rosclaw","uri":"{ROBOT_SKILL_URI}"}}. '
+    "Without resources use get_runtime_status for readiness and get_execution_receipt "
+    "with run_reference and expected_fact_sha256 from query_memory for historical errors. "
+    "Report receipt.action_id, final_state and errors[].code. Blockers prevent REAL work.\n"
+    "Read get_robot_state once for a sample. Cite body_state.raw, body_state.source "
+    "and is_stale. REPLAY is historical. For replay_offset both references yield absolute "
+    "target_m. Use recorded_position from the sample (以该帧为参照点), round_reference_mm "
+    "only if requested. Use origin only from zero (相对原点), offset_mm / 1000. "
+    "Check bounds and final measured effect. Never invent a snapshot hash. "
+    "After context loss use get_action_status(active_for_body=body_id). Empty or truncated "
+    "results cannot rule out dispatch. Never take over supervision. "
+    "camera.capture_rgbd requires PHYSICALLY_OBSERVED and empty arguments. "
+    "Recheck both images with get_execution_receipt(verify_rgbd=true).\n"
+    "For history use query_memory with one execution domain. For newest use top_k=1, "
+    "cite hits[0].value and hits[0].evidence.evidence_id. Stop on ABSTAIN. "
+    "Answer supported parts now. If a source is absent, report the gap and stop. Preserve filters. With recording_window omit "
+    "recording_streams. Spatial needs near_xyz_m, radius_m and map_revision. "
+    "Use motion-contact for IMU, pixels_uv only after visual discovery."
 )
 
 P0_CORE_TOOLS: tuple[str, ...] = (

@@ -151,13 +151,13 @@ def run_plugins(args: argparse.Namespace) -> int:
     try:
         guide = args.project_root / "AGENTS.md" if args.project_root else None
         if guide:
-            from rosclaw.agent.tool_catalog import READINESS_GUIDE
+            from rosclaw.agent.tool_catalog import PROJECT_GUIDE
 
             if not guide.parent.is_dir():
                 raise NotADirectoryError(guide.parent)
             original = project_text(guide)
             begin, end = "<!-- ROSCLAW-STATUS-BEGIN -->", "<!-- ROSCLAW-STATUS-END -->"
-            block = f"{begin}\n{READINESS_GUIDE}\n{end}\n"
+            block = f"{begin}\n{PROJECT_GUIDE}\n{end}\n"
             updated = managed_block_merge(original, block, begin, end)
         plugins = build_harness_plugins(
             args.output_dir,

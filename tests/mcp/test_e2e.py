@@ -173,6 +173,10 @@ async def test_harness_profile_advertises_only_robot_tools(tmp_path: Path) -> No
         for field in ("daemon_instance_id", "supervision_state", "daemon_blocker_values", "error.code"):
             assert tool_hint and field in tool_hint
         memory_hint = tools["query_memory"].description
+        # Bound repeated instructions independently of schema completeness.
+        assert len(instructions.encode()) < 2800
+        assert memory_hint and len(memory_hint.encode()) < 1600
+        assert "missing sources" in memory_hint
         assert memory_hint and "episode_search.final_state" in memory_hint and "ABSTAIN" in memory_hint
         for guide in (memory_hint, instructions, skill.contents[0].text):
             assert "hits[0]" in guide and "top_k" in guide and "evidence_id" in guide

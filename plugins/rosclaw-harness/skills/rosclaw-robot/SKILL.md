@@ -53,7 +53,10 @@ establish that no such event occurred.
 Use `query_memory` to find past actions for a known body. For the newest match set
 `top_k` to 1. Cite `hits[0].evidence.evidence_id` and read `action_id`, `fault_code`
 and `final_state` directly from `hits[0].value`. These fields need no further
-receipt or status call. On ABSTAIN stop and report the gap. Keep the exact
+receipt or status call. On ABSTAIN stop and report the gap.
+For multi-source questions, report each supported answer even if another
+source is missing. A missing document cannot be recovered by repeatedly
+searching sensor streams or fetching an unrelated action receipt. Keep the exact
 fault even if a more specific fault name looks similar. For example, to inspect
 SHADOW results, replace the example body ID with the one from the inventory.
 
