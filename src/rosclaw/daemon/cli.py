@@ -10,6 +10,7 @@ import math
 import os
 import signal
 import sys
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -64,6 +65,44 @@ def build_daemon_runtime(robot_id: str, *, observe_only: str | None = None) -> A
     return runtime
 
 
+@contextlib.contextmanager
+def _hold_bundle_release(environment: Path) -> Iterator[None]:
+    """Share the Linux installer's directory lock through service shutdown."""
+    import fcntl
+
+    release = environment.resolve(strict=True).parent
+    if (
+        environment.name != ".venv"
+        or release.parent.name != "releases"
+        or not release.name.startswith("build-")
+    ):
+        yield
+        return
+
+    prefix = release.parent.parent
+    fd = os.open(prefix, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise RuntimeError("Bundle installation or rollback in progress") from exc
+        # Recheck after acquiring the lock. A launcher may have resolved its
+        # absolute interpreter before an upgrade changed the active pointer.
+        current = (prefix / "current").resolve(strict=False)
+        if current != release or not (release / "manifest.json").is_file():
+            raise RuntimeError("Inactive ROSClaw bundle. Start rosclawd from the active prefix.")
+        for entry in prefix.iterdir():
+            if entry.name.startswith(".activation-"):
+                try:
+                    (entry / "pending").lstat()
+                except FileNotFoundError:
+                    continue
+                raise RuntimeError("Incomplete bundle activation. Recover with the trusted installer.")
+        yield
+    finally:
+        os.close(fd)
+
+
 def run_daemon(
     *,
     socket_path: str | Path | None,
@@ -97,6 +136,7 @@ def run_daemon(
     if (receipt_feed_dir is None) != (receipt_feed_scope is None):
         raise ValueError("receipt feed directory and scope must be supplied together")
     with contextlib.ExitStack() as stack:
+        stack.enter_context(_hold_bundle_release(Path(sys.prefix)))
         ledger = None
         publisher = None
         if observe_only is not None:

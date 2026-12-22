@@ -96,7 +96,13 @@ def lock_prefix(prefix):
     prefix.mkdir(parents=True, exist_ok=True)
     fd = os.open(prefix, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise BlockingIOError(
+                "Release prefix busy. Check for another installer or a running rosclawd. "
+                "Verify a safe stop and shut down services before switching versions."
+            ) from exc
         for directory in (prefix / "releases", prefix / "bin"):
             if directory.is_symlink():
                 raise ValueError(f"unmanaged directory link: {directory}")

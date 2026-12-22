@@ -230,3 +230,43 @@ def test_bad_recovery_state_cannot_overwrite_installation(tmp_path, damage):
     assert (prefix / "current").resolve() == active
     if damage == "foreign":
         assert (prefix / "bin/rosclaw").read_text() == "local"
+
+
+def test_daemon_excludes_switch_in_both_directions(tmp_path):
+    from rosclaw.daemon.cli import _hold_bundle_release
+
+    prefix = prefix_at(tmp_path)
+    release = fake_release(prefix, "build-active")
+    (prefix / "current").symlink_to("releases/build-active")
+    env = release / ".venv"
+    with (
+        _hold_bundle_release(env),
+        pytest.raises(BlockingIOError, match="Release prefix busy"),
+        manager().lock_prefix(prefix),
+    ):
+        pytest.fail("installer entered while daemon held the prefix")
+    with (
+        manager().lock_prefix(prefix),
+        pytest.raises(RuntimeError, match="in progress"),
+        _hold_bundle_release(env),
+    ):
+        pytest.fail("daemon started during an upgrade")
+
+
+def test_daemon_rejects_retired_or_uncommitted_environment(tmp_path):
+    from rosclaw.daemon.cli import _hold_bundle_release
+
+    prefix = prefix_at(tmp_path)
+    retired = fake_release(prefix, "build-old")
+    active = fake_release(prefix, "build-new")
+    (prefix / "current").symlink_to("releases/build-new")
+    with pytest.raises(RuntimeError, match="Inactive"), _hold_bundle_release(retired / ".venv"):
+        pytest.fail("retired interpreter started")
+    pending = prefix / ".activation-crashed"
+    pending.mkdir()
+    (pending / "pending").touch()
+    with pytest.raises(RuntimeError, match="Incomplete"), _hold_bundle_release(active / ".venv"):
+        pytest.fail("uncommitted release started")
+    (pending / "pending").unlink()
+    with _hold_bundle_release(prefix / "current/.venv"):
+        pass

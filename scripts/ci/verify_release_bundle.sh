@@ -4,6 +4,7 @@ set -euo pipefail
 umask 077
 wheel="$(realpath "${1:?pass a stamped Core wheel}")"
 build="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/build_release.sh"
+probe="$(dirname "$build")/ci/probe_bundle_daemon.py"
 work="$(mktemp -d)"
 trap 'rm -rf -- "$work"' EXIT
 cd "$work"
@@ -35,6 +36,7 @@ cd "$ROSCLAW_PREFIX"
 test "$first" = "$(realpath previous)"
 active="$(realpath current)"
 test "$first" != "$active"
+current/.venv/bin/python -I "$probe" "$work" before
 # Never reuse a mutable environment, even if all signed files are intact.
 printf '%s\n' 'import pathlib; pathlib.Path("unexpected-startup").touch()' \
   > "$(echo previous/.venv/lib/python*/site-packages)/startup.pth"
@@ -48,6 +50,7 @@ rm previous/rogue
 env -u ROSCLAW_PREFIX "$ROSCLAW_PREFIX/current/rollback.sh"
 test "$active" = "$(realpath previous)"
 test "$first" != "$(realpath current)"
+current/.venv/bin/python -I "$probe" "$work" after
 for command in rosclaw rosclaw-mcp rosclaw-mcp-serve rosclawd; do
   test "$(realpath bin/"$command")" = "$(realpath current/.venv/bin/"$command")"
   bin/"$command" --help </dev/null >/dev/null

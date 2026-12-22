@@ -996,6 +996,14 @@ public check restores the previous command paths. Run one installer at a
 time. Keep the services stopped during upgrades, including the first migration
 from an older directory-based 1.5 installation.
 
+On Linux, the bundled daemon shares a directory lock with the installer.
+While it runs, install and rollback fail with `Release prefix busy`. The
+daemon also refuses to start from a retired build, during a switch or
+with an unresolved activation journal. Start it via the active prefix.
+The lock only covers participating daemons under that prefix. Older
+versions, separate installations and independent controllers still need
+explicit shutdown. The installer never commands or verifies physical stop.
+
 Before upgrading a configured robot, use the site's stop procedure and verify
 the stopped state. Stop the ROSClaw services and save the old installer or
 wheel, signed Pack and adapter, instance configuration, ledger with its key and
