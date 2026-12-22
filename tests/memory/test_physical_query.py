@@ -653,6 +653,18 @@ async def test_harness_physical_query_uses_operator_scope(monkeypatch, tmp_path)
     assert found["data"]["status"] == "FOUND"
     assert found["data"]["hits"][0]["usable_for_real_execution"] is False
 
+    for domains in (["UNKNOWN"], ["UNKNOWN", "FIXTURE", "REPLAY", "SHADOW"]):
+        query = {
+            "allowed_domains": domains,
+            "body_id": "private-body",
+            "episode_search": {"capability_id": "private.slide", "final_state": "COMPLETED"},
+        }
+        invalid = json.loads(await query_memory(query=query))
+        assert invalid["error"]["code"] == "PHYSICAL_MEMORY_QUERY_INVALID"
+        assert "exactly one execution domain" in invalid["error"]["message"]
+        assert "private" not in invalid["error"]["message"]
+        assert invalid["usable_for_real_execution"] is False
+
     forged = {**_query().model_dump(mode="json"), "scope_id": "site-b"}
     rejected = json.loads(await query_memory(query=forged))
     assert rejected["ok"] is False

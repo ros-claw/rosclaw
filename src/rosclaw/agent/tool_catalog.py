@@ -20,7 +20,7 @@ READINESS_GUIDE = (
     "For the latest sample including a loaded replay frame use get_robot_state once. "
     "Read body_state.raw and cite body_state.source exactly with is_stale. REPLAY is historical "
     "even if fresh. For replay goals in mm pass replay_offset with field, signed offset_mm and "
-    "reference to get_robot_state. Choose origin (相对原点) for an absolute coordinate in metres "
+    "reference to get_robot_state. Both yield absolute target_m. Only use origin from zero (相对原点) "
     "(offset_mm / 1000). Choose recorded_position for displacement from the sample (从当前位置位移). "
     "Only there set round_reference_mm if asked to round first. For SHADOW capabilities taking "
     "target_m, copy replay_offset.target_m "

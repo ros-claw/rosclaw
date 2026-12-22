@@ -90,7 +90,7 @@ class ReplayOffset(BaseModel):
 
     field: Literal["x_m", "y_m", "z_m"]
     reference: Literal["origin", "recorded_position"] = Field(
-        description="origin = absolute coordinate (相对原点). "
+        description="Both yield absolute target_m. origin = from zero (相对原点). "
         "recorded_position = displacement from the sample (从回放位置出发)."
     )
     offset_mm: int = Field(ge=-(2**53 - 1), le=2**53 - 1)

@@ -2034,6 +2034,16 @@ class RuntimeClient:
                     "get_action_status": "action.active",
                 }.get(operation, operation)
                 message = f"Upgrade rosclawd to the same release as the client to use {method}."
+            elif (
+                operation == "get_robot_state"
+                and code == "STATE_PROVENANCE_UNAVAILABLE"
+                and isinstance(exc, DaemonRequestError)
+                and exc.message == "Invalid observation age"
+            ):
+                message = (
+                    "Check the Sense adapter. is_stale must be boolean and age_ms must be "
+                    "a nonnegative integer in milliseconds. Do not infer a position."
+                )
             elif operation == "list_body_capabilities" and code == "INVALID_PARAMS":
                 from rosclaw.daemon.protocol import CAPABILITY_STATUS_FILTERS
 

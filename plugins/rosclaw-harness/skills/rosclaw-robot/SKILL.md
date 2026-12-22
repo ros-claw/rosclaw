@@ -19,7 +19,10 @@ recording. Replay never establishes live readiness or permission to move.
 For replay goals in millimetres pass `replay_offset` on the first read.
 Resolve any ambiguity about the reference before submitting an action.
 
-- A coordinate relative to the origin (相对原点) is **absolute**.
+Both references yield an **absolute** target. Choose the starting point from the
+user's instruction, even when the actuator takes an absolute coordinate.
+
+- Use origin only for a displacement from zero (相对原点).
   `{"replay_offset":{"field":"y_m","reference":"origin","offset_mm":-12}}`
   gives −12 / 1000 = −0.012 m regardless of the recorded position.
 - For a displacement from the sample (从回放位置出发), use

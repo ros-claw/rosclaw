@@ -13,6 +13,7 @@ from pydantic import (
     StringConstraints,
     model_validator,
 )
+from pydantic_core import PydanticCustomError
 
 from rosclaw.contracts.common import RECORDING_DOMAINS, fact_time_key
 from rosclaw.contracts.perception import Fraction, RegionLabel
@@ -249,7 +250,10 @@ class PhysicalMemoryQuery(BaseModel):
         if (self.action_id or self.episode_search) and len(
             set(self.allowed_domains) - {"UNKNOWN"}
         ) != 1:
-            raise ValueError("an action or episode search requires one execution evidence domain")
+            raise PydanticCustomError(
+                "execution_domain_count",
+                "an action or episode search requires one execution evidence domain",
+            )
         if self.procedure is not None and (
             self.purpose != "PLAN" or "SIMULATION" not in self.allowed_domains
         ):

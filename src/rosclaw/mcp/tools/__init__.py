@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Annotated, Any
 
 from mcp.server.fastmcp import Context
-from pydantic import Field, SkipValidation, StrictBool
+from pydantic import Field, SkipValidation, StrictBool, ValidationError
 
 from rosclaw.agent.tool_catalog import (
     HARNESS_TOOL_NAMES,
@@ -232,7 +232,8 @@ async def get_robot_state(
 ) -> dict[str, Any]:
     """Read the latest sample including the loaded replay frame. For replay targets in mm,
     pass replay_offset with field, signed offset_mm and the user's reference on this read.
-    reference="origin" (相对原点) gives an absolute target_m = offset_mm / 1000.
+    Both references return absolute target_m. Only use reference="origin" (相对原点)
+    for offsets from zero, target_m = offset_mm / 1000.
     reference="recorded_position" (从回放位置出发) adds that displacement to the sample.
     Only for the latter, set round_reference_mm=true if asked (ties away from zero).
     Cite body_state.source, body_state.raw and is_stale. Diagnostic scans provide no
@@ -246,8 +247,8 @@ async def get_robot_state(
         return {
             **state,
             "replay_guidance": (
-                "Compute target_m with replay_offset. Choose reference=origin for an absolute "
-                "coordinate (相对原点), recorded_position for a displacement from this sample."
+                "Both references yield absolute target_m. Use replay_offset with origin "
+                "only from zero (相对原点), recorded_position from the sample (以该帧为参照点)."
             ),
         }
     return state
@@ -272,7 +273,8 @@ async def query_memory(
 async def _query_physical_memory(query: SkipValidation[PhysicalMemoryQuery]) -> dict[str, Any]:
     """Find historical evidence with body_id, allowed_domains and a selector.
 
-    Pass query as an object. For unknown IDs use episode_search with the requested
+    Pass query as an object. For action history select one execution domain.
+    For unknown IDs use episode_search with the requested
     capability_id, fault_code or time range [not_before, before) with UTC offsets.
     Omit episode_search.final_state unless explicitly filtering by that state.
     A fault can have several outcomes. Read final_state from the hit when reporting it.
@@ -314,7 +316,7 @@ async def _query_physical_memory(query: SkipValidation[PhysicalMemoryQuery]) -> 
 
     try:
         request = PhysicalMemoryQuery.model_validate(query)
-    except ValueError:
+    except ValueError as exc:
         hint = (
             "Pass query as a JSON object containing body_id, allowed_domains and a selector. "
             "Avoid string encoding. Keep the original filters."
@@ -323,6 +325,16 @@ async def _query_physical_memory(query: SkipValidation[PhysicalMemoryQuery]) -> 
             hint = (
                 "Pass query as a JSON object. Remove string encoding around the object. "
                 "Keep the same body, evidence domain and requested filters."
+            )
+        elif isinstance(exc, ValidationError) and any(
+            error["type"] == "execution_domain_count"
+            for error in exc.errors(include_input=False, include_context=False)
+        ):
+            hint = (
+                "For episode_search or action_id use exactly one execution domain in "
+                'allowed_domains, e.g. ["SHADOW"] for a SHADOW action. UNKNOWN alone is '
+                "insufficient. Keep the requested body and filters. If the domain is "
+                "unclear, ask instead of guessing."
             )
         elif query.get("recording_streams") is not None and all(
             isinstance(query.get(key), dict) for key in ("recording_window", "recording_search")
@@ -506,8 +518,8 @@ async def request_action(
 ) -> dict[str, Any]:
     """Submit SHADOW work once. Use request_guarded_action for REAL execution.
 
-    For replay goals in mm, check the requested reference first. Use origin for an absolute
-    position (相对原点), recorded_position for a displacement from the sample. If the capability
+    Both references yield absolute target_m. Use origin only from zero (相对原点),
+    recorded_position from the sample (以该帧为参照点). If the capability
     takes target_m, copy get_robot_state's replay_offset.target_m into arguments.target_m
     and repeat the same replay_offset input beside arguments for a pre-submission check.
     Verify the final measurement against the requested target even on COMPLETED.

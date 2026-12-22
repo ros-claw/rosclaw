@@ -445,9 +445,33 @@ async def test_daemon_read_failure_never_falls_back_to_local_runtime(
     assert not hasattr(client, "_runtime")
     call.assert_called_once()
     assert call.call_args.args[0] == method
+    assert "private daemon detail" not in str(error.value)
     if expected == "DAEMON_UPGRADE_REQUIRED":
         assert method in str(error.value) and "Upgrade rosclawd" in str(error.value)
-        assert "private daemon detail" not in str(error.value)
+
+
+async def test_invalid_replay_clock_explains_adapter_contract(daemon_client, tmp_path):
+    rpc, runtime, _, _ = daemon_client
+    observed = sense("file_replay:trajectory", stale=True, collector="file_replay")
+    runtime._sense = observed
+    observed.state_age_ms = 1500.75
+    client = RuntimeClient(
+        project_root=tmp_path,
+        robot_id="rh56-test",
+        runtime_profile={},
+        daemon_client=rpc,
+        tool_profile="harness",
+    )
+    try:
+        with pytest.raises(MCPError) as error:
+            await client.get_robot_state()
+        assert error.value.code == "STATE_PROVENANCE_UNAVAILABLE"
+        assert "nonnegative integer" in str(error.value)
+        observed.state_age_ms = 1500
+        result = await client.get_robot_state()
+        assert result["is_stale"] and not result["usable_for_real_execution"]
+    finally:
+        await client.aclose()
 
 
 def test_read_endpoint_rejects_caller_collector_or_body_configuration(daemon_client):
@@ -604,6 +628,7 @@ async def test_observation_identity_bound_on_both_sides(
         ("is_stale", 0),
         ("age_ms", False),
         ("age_ms", -1),
+        ("age_ms", 42.5),
     ],
 )
 async def test_observation_age_requires_an_explicit_valid_clock(
