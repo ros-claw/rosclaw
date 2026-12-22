@@ -122,14 +122,86 @@ def test_unverifiable_outcome_preserves_ids_without_replay(review_fixture, monke
                 result["receipt"]["body_snapshot_hash"] = "swapped"
         return result
 
+    # Pin the completed branch before exposing a damaged reply. The review
+    # polling interval is not a guarantee that the executor has finished.
+    observer = DaemonClient(socket_path=client.socket_path)
+    approve = decision(review_fixture)
+
+    terminal = []
+
+    def completed(action_id, rid):
+        approve(action_id, rid)
+        result = observer.wait_for_action(action_id, timeout_sec=5)
+        terminal.append(result["receipt"]["final_state"])
+
     monkeypatch.setattr(client, "call", tamper)
     with pytest.raises(DaemonRequestError) as err:
-        request(review_fixture, decision(review_fixture))
+        request(review_fixture, completed)
+    assert terminal == ["COMPLETED"]
     assert err.value.code == "OPERATOR_DECISION_UNKNOWN"
     assert err.value.details["action_id"] == action.action_id
     assert err.value.details["request_id"] == proposal_id(action.action_id)
     assert len(control.ledger.events(event_type="ACTION_SUBMITTED")) == 1
     check_closed(review_fixture)
+
+
+@pytest.mark.parametrize("fault", ["bound", "intent"])
+def test_unverifiable_running_review_stops_without_replay(review_fixture, monkeypatch, fault):
+    from threading import Event
+
+    from tests.daemon.test_operator_proposals import _executor
+
+    client, control, _, action, _ = review_fixture
+    started, release = Event(), Event()
+    dispatches = []
+    corrupted = Event()
+    send = client.call
+    action.verification_policy.timeout_sec = 15
+
+    def blocked(ticket):
+        dispatches.append(ticket.action_id)
+        started.set()
+        assert release.wait(10)
+        return _executor(ticket)
+
+    def tamper(method, *args, **kwargs):
+        result = send(method, *args, **kwargs)
+        if method == "operator.proposal.status" and fault == "bound":
+            corrupted.set()
+            result["proposal"]["bound_review"] = False
+        if method == "action.status" and fault == "intent":
+            corrupted.set()
+            result["action_intent_hash"] = "other"
+        return result
+
+    approve = decision(review_fixture)
+
+    def running(action_id, rid):
+        approve(action_id, rid)
+        assert started.wait(5)
+
+    control.runtime.action_gateway.register_executor(action.capability_id, action.execution_mode, blocked)
+    monkeypatch.setattr(client, "call", tamper)
+    try:
+        with pytest.raises(DaemonRequestError) as error:
+            request(review_fixture, running)
+        assert corrupted.is_set()
+        assert error.value.code == "OPERATOR_DECISION_UNKNOWN"
+        assert error.value.details["action_id"] == action.action_id
+        assert error.value.details["request_id"] == proposal_id(action.action_id)
+        assert client.get_runtime_status()["supervision_state"] == "ESTOPPED"
+        assert client.get_session(action.session_id)["session"]["state"] == "CLOSED"
+        assert not client._action_leases
+    finally:
+        release.set()
+
+    observer = DaemonClient(socket_path=client.socket_path)
+    receipt = observer.wait_for_action(action.action_id, timeout_sec=5)["receipt"]
+    assert receipt["final_state"] == "ORPHANED"
+    assert receipt["errors"][0]["code"] == "AGENT_SESSION_LOST"
+    assert observer.get_runtime_status()["supervision_state"] == "ESTOPPED"
+    assert dispatches == [action.action_id]
+    assert len(control.ledger.events(event_type="ACTION_SUBMITTED")) == 1
 
 
 @pytest.mark.parametrize("choice", ["DECLINE", "CANCEL", "INTERRUPT", "TIMEOUT", "RACE"])
