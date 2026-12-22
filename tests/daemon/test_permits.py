@@ -414,3 +414,49 @@ def test_permit_rejects_wildcard_capability() -> None:
             action_intent_hash=action_intent_hash(_action()),
             expires_at=datetime.now(UTC) + timedelta(minutes=1),
         )
+
+
+def test_interrupted_restart_finishes_outstanding_revocations_once(tmp_path, monkeypatch):
+    """An interrupted generation change must neither revive nor double-revoke."""
+    path = tmp_path / "state" / "ledger"
+    peer = PeerCredentials(pid=1, uid=1000, gid=1000)
+    actions = [_action(action_id=f"action-{i}", approval_id=f"permit-{i}") for i in range(2)]
+    with DaemonLedger(path) as ledger:
+        authority = PermitAuthority(ledger=ledger)
+        for action in actions:
+            authority.register(
+                ExecutionPermit(
+                    permit_id=action.authorization.approval_id,
+                    principal_id=action.authorization.principal_id,
+                    peer_uid=peer.uid,
+                    body_id=action.body_id,
+                    body_snapshot_hash=action.body_snapshot_hash,
+                    capabilities=(action.capability_id,),
+                    action_intent_hash=action_intent_hash(action),
+                    expires_at=datetime.now(UTC) + timedelta(minutes=5),
+                )
+            )
+        assert authority.authorize(actions[0], peer).allowed
+
+    with DaemonLedger(path) as ledger:
+        append = ledger.append
+
+        def interrupt(*args, **kwargs):
+            append(*args, **kwargs)
+            raise OSError("interrupted after durable append")
+
+        monkeypatch.setattr(ledger, "append", interrupt)
+        with pytest.raises(OSError, match="interrupted"):
+            PermitAuthority(ledger=ledger)
+        assert len(ledger.events(event_type="PERMIT_REVOKED")) == 1
+
+    for _ in range(2):
+        with DaemonLedger(path) as ledger:
+            restored = PermitAuthority(ledger=ledger)
+            assert restored.status()["active"] == 0
+            for action in actions:
+                assert restored.authorize(action, peer).code == "PERMIT_REVOKED"
+                assert not restored.consumed_action_is_current(action)
+            revoked = ledger.events(event_type="PERMIT_REVOKED")
+            assert sorted(event.entity_id for event in revoked) == ["permit-0", "permit-1"]
+            assert len(ledger.events(event_type="PERMIT_CONSUMED")) == 1
