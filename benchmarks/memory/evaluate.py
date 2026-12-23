@@ -9,9 +9,9 @@ from typing import Any
 def recall_at_k(ranked_ids: list[str], relevant: dict[str, int], k: int) -> float:
     """1.0 when any relevant (grade >= 1) item appears in the top-k."""
     if not relevant:
-        return 1.0  # decoy query: vacuously correct to return nothing
+        return float(not ranked_ids)
     top = set(ranked_ids[:k])
-    return 1.0 if any(rid in top for rid in relevant) else 0.0
+    return float(any(relevant.get(rid, 0) >= 1 for rid in top))
 
 
 def reciprocal_rank(ranked_ids: list[str], relevant: dict[str, int]) -> float:
@@ -80,8 +80,18 @@ def aggregate(per_query: list[dict[str, Any]]) -> dict[str, Any]:
     n = len(per_query) or 1
     latencies = [q["latency_ms"] for q in per_query]
     leakages = [q["leakage"] for q in per_query if q["expected_robot"]]
+    positive = [q for q in per_query if q["answerable"]]
+    negative = [q for q in per_query if not q["answerable"]]
     return {
         "queries": len(per_query),
+        "answerable_queries": len(positive),
+        "answerable_hit@5": (
+            round(sum(q["recall@5"] for q in positive) / len(positive), 4) if positive else None
+        ),
+        "decoy_queries": len(negative),
+        "decoy_empty_rate": (
+            round(sum(q["recall@5"] for q in negative) / len(negative), 4) if negative else None
+        ),
         "recall@1": round(sum(q["recall@1"] for q in per_query) / n, 4),
         "recall@5": round(sum(q["recall@5"] for q in per_query) / n, 4),
         "recall@10": round(sum(q["recall@10"] for q in per_query) / n, 4),

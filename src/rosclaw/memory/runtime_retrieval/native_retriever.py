@@ -22,6 +22,7 @@ experience.
 from __future__ import annotations
 
 import logging
+import math
 from collections.abc import Callable, Iterable
 from typing import Any
 
@@ -180,13 +181,12 @@ class VersionedNativeRetriever:
         if self._reranker is not None and candidates and rerank:
             try:
                 documents = [c.item.document if c.item else "" for c in candidates]
-                scores = self._reranker.score(text, documents)
-                for candidate, score in zip(candidates, scores, strict=False):
-                    candidate.rerank_score = float(score)
-                candidates.sort(
-                    key=lambda c: (c.rerank_score is not None, c.rerank_score, -c.fusion_rank),
-                    reverse=True,
-                )
+                scores = [float(score) for score in self._reranker.score(text, documents)]
+                if len(scores) != len(candidates) or not all(map(math.isfinite, scores)):
+                    raise ValueError("reranker must return one finite score per candidate")
+                for candidate, score in zip(candidates, scores, strict=True):
+                    candidate.rerank_score = score
+                candidates.sort(key=lambda c: c.rerank_score or 0.0, reverse=True)
                 for rank, candidate in enumerate(candidates, start=1):
                     candidate.fusion_rank = rank
                 notes["reranker_applied"] = True

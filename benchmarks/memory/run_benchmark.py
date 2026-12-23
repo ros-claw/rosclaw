@@ -88,7 +88,7 @@ def _run_queries(
             raise RuntimeError("Source benchmark unavailable")
         results = response.candidates
         latency_ms = (time.perf_counter() - start) * 1000.0
-        relevant = labels.get(query["query_id"], {})
+        relevant = labels[query["query_id"]]
         ranked_ids = [r.memory_id for r in results]
         ranked_dicts = [
             {
@@ -102,6 +102,7 @@ def _run_queries(
         per_query.append(
             {
                 "query_id": query["query_id"],
+                "answerable": bool(relevant),
                 "expected_robot": query.get("robot_id"),
                 "recall@1": recall_at_k(ranked_ids, relevant, 1),
                 "recall@5": recall_at_k(ranked_ids, relevant, 5),

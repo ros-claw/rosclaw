@@ -54,14 +54,19 @@ def physical_name(
 
 
 def index_document(record: dict[str, Any]) -> str:
-    return str(record.get("document") or record.get("title") or record["id"])
+    """Keep identifiers from the title searchable alongside the observation."""
+    title = str(record.get("title") or "").strip()
+    document = str(record.get("document") or "").strip()
+    if title and document and title not in document:
+        return f"{document}\n{title}"
+    return document or title or str(record["id"])
 
 
 def corpus_hash(records: list[dict[str, Any]]) -> str:
     digest = hashlib.sha256()
     for record in sorted(records, key=lambda r: str(r.get("id"))):
         digest.update(str(record.get("id")).encode())
-        digest.update(str(record.get("document") or record.get("title") or "").encode())
+        digest.update(index_document(record).encode())
     return digest.hexdigest()
 
 

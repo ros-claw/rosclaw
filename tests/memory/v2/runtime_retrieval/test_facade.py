@@ -494,3 +494,34 @@ def test_source_candidates_skip_serialization_and_per_hit_explanations(monkeypat
     assert len(response.candidates) == 10
     assert all(c.exact_entity_match for c in response.candidates)
     assert calls == [text]
+
+
+def test_incomplete_or_invalid_rerank_is_atomic() -> None:
+    rows = [_failure_row(key, "rh56_left_01", "middle") for key in ("a", "b")]
+    rows[1]["event_time"] = rows[0]["event_time"]
+    store = FakeNativeStore(
+        collections={PHYSICAL: rows}, registry_rows=_pointer_and_build_rows(physical=PHYSICAL),
+    )
+    query = MemoryQuery(text="middle failure", limit=2)
+
+    class Reranker:
+        scores: list[float] = []
+
+        def score(self, text, documents):
+            return self.scores
+
+    model = Reranker()
+    facade = build_retrieval_facade(
+        native_store=store, provider_resolver=_resolver(), reranker=model,
+    )
+    for scores in ([1.0], [1.0, 2.0, 3.0], [0.0, float("nan")], [0.0, float("inf")]):
+        model.scores = scores
+        response = facade.retrieve(query)
+        assert not response.reranker_applied
+        assert [(c.memory_id, c.rerank_score) for c in response.candidates] == [
+            ("a", None), ("b", None)
+        ]
+    model.scores = [0.1, 0.9]
+    response = facade.retrieve(query)
+    assert response.reranker_applied
+    assert [c.memory_id for c in response.candidates] == ["b", "a"]

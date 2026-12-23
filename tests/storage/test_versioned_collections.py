@@ -251,3 +251,15 @@ def test_rollback_does_not_overwrite_a_concurrent_activation(mgr):
     with pytest.raises(RuntimeError, match="pointer changed"):
         mgr.rollback("mem_v", catch_up=lambda _: mgr.activate("mem_v", analyzer="ngram"))
     assert mgr.active("mem_v")["physical_collection"] == newer["physical_collection"]
+
+
+def test_index_text_and_corpus_hash_include_title_context() -> None:
+    from rosclaw.storage.versioned_collections import corpus_hash, index_document
+
+    row = {"id": "a", "title": "USB_TIMEOUT", "document": "设备响应超时"}
+    assert index_document(row) == "设备响应超时\nUSB_TIMEOUT"
+    assert corpus_hash([row]) != corpus_hash([{**row, "title": "CAN_TIMEOUT"}])
+    titled = "USB_TIMEOUT — 设备响应超时"
+    assert index_document({**row, "document": titled}) == titled
+    assert index_document({"id": "a", "title": "signal"}) == "signal"
+    assert index_document({"id": "a"}) == "a"
