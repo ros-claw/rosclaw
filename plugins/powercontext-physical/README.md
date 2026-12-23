@@ -19,6 +19,21 @@ original Source and the digest of the underlying SeekDB receipt.
    Give PowerContext's background processing principal contribution access to
    the mapped Scope so it can create the searchable artifact revision.
 
+## Receipt visibility and review
+
+Search and Prepared Context use only current, active receipt revisions.
+The plugin checks the physical scope, canonical ID, exact receipt fields
+and single direct Source. It excludes replacements, merged records and
+derived artifacts. PowerContext 1.6.2 filters the current revision before
+returning search results. Its search response omits governance fields.
+
+A generated receipt is a historical projection. Writing it grants no
+approval to an Experience candidate, skill or deployment. Forgetting a
+projection deprecates it in PowerContext. The original SeekDB fact remains
+available to authorized history readers. Replaying a Source cannot
+reactivate a forgotten or retired projection. For audit purposes a caller
+with the required access can still inspect an explicit historical revision.
+
 ## Verify an artifact as a viewer
 
 Install `rosclaw[powercontext]` in the CLI or agent MCP environment. Configure

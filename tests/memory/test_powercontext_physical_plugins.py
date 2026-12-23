@@ -53,13 +53,13 @@ def test_source_declines_acknowledgement_when_receipt_store_is_unconfigured(monk
 
 
 @pytest.mark.parametrize(
-    "fault", ["missing", "ref", "content", "lineage", "replay", "last_missing"]
+    "fault",
+    ["missing", "ref", "content", "lineage", "replay", "retired", "deprecated", "last_missing"],
 )
 def test_artifact_generation_checks_the_original_source_and_revision(monkeypatch, fault):
-    from types import SimpleNamespace
     from unittest.mock import AsyncMock, MagicMock, Mock
 
-    from powercontext.plugins import GenerateRequest, InvalidContent
+    from powercontext.plugins import ArtifactSnapshot, GenerateRequest, InvalidContent
 
     from rosclaw.memory.physical_receipt import SOURCE_TYPE, HistoricalReceipt, ReceiptLocator
 
@@ -101,9 +101,12 @@ def test_artifact_generation_checks_the_original_source_and_revision(monkeypatch
     writer = MagicMock()
     tx = AsyncMock()
     writer.transaction.return_value.__aenter__.return_value = tx
-    tx.get.return_value = SimpleNamespace(
+    tx.get.return_value = ArtifactSnapshot(
+        ref={"family": "physical-memory", "artifact_id": receipt.artifact_id, "revision": 1},
+        lifecycle_state=fault if fault in {"retired", "deprecated"} else "active",
+        governance_generation=0,
         content=receipt.model_dump(mode="json") | ({"revision": "2"} if fault == "content" else {}),
-        lineage=SimpleNamespace(sources=() if fault == "lineage" else (request.sources[0].ref,)),
+        lineage={"sources": [] if fault == "lineage" else [request.sources[0].ref]},
     )
     if fault == "last_missing":
         batch, results = [], []
@@ -129,12 +132,69 @@ def test_artifact_generation_checks_the_original_source_and_revision(monkeypatch
             asyncio.run(memory.generate(request, writer))
         assert read.call_count == 50
         writer.transaction.assert_not_called()
-    elif fault == "replay":
+    elif fault in {"replay", "retired", "deprecated"}:
         asyncio.run(memory.generate(request, writer))
         tx.get.assert_awaited_once()
+        tx.set_lifecycle.assert_not_awaited()
+        tx.set_tags.assert_not_awaited()
     else:
         with pytest.raises(InvalidContent):
             asyncio.run(memory.generate(request, writer))
     tx.put.assert_not_awaited()
     if fault == "ref":
         read.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "fault", ["active", "retired", "deprecated", "alias", "source", "derived", "replacement"]
+)
+def test_search_checks_governance_and_direct_receipt_identity(monkeypatch, fault):
+    import hashlib
+    from unittest.mock import AsyncMock, Mock
+
+    from powercontext.plugins import ArtifactPage, SearchRequest
+
+    from rosclaw.memory.physical_receipt import FAMILY, SOURCE_TYPE, HistoricalReceipt
+
+    monkeypatch.setenv("ROSCLAW_PC_SCOPE", "pc-a")
+    monkeypatch.setenv("ROSCLAW_MEMORY_SCOPE", "lab")
+    _, declaration = load_plugin(ROOT / "rosclaw-physical-memory")
+    ctx = Mock()
+    memory = asyncio.run(declaration.setup(ctx))
+    receipt = HistoricalReceipt(
+        body_id="body",
+        action_id="move",
+        evidence_domain="SHADOW",
+        digest_sha256="a" * 64,
+        scope_id="lab",
+        evidence_id="b" * 64,
+        revision="1",
+        capability_id="motion",
+        recorded_at="2026-01-01T00:00:00Z",
+        final_state="FAILED",
+        acknowledgement_stage="REQUEST_ACCEPTED",
+    )
+    key = hashlib.sha256(f"{FAMILY}\0{receipt.evidence_id}\0".encode()).hexdigest()
+    ref = {"family": FAMILY, "artifact_id": "other" if fault == "alias" else key, "revision": 1}
+    item = {
+        "ref": ref,
+        "content": receipt.model_dump(mode="json"),
+        "lifecycle_state": fault if fault in {"retired", "deprecated"} else "active",
+        "replacement_artifact_id": "other" if fault == "replacement" else None,
+        "governance_generation": 1,
+        "lineage": {
+            "sources": [
+                {
+                    "source_type": SOURCE_TYPE,
+                    "source_id": "other" if fault == "source" else receipt.source_id,
+                }
+            ],
+            "artifacts": [ref] if fault == "derived" else [],
+        },
+    }
+    ctx.reads.return_value.list = AsyncMock(
+        return_value=ArtifactPage.model_validate({"items": [item]})
+    )
+    request = SearchRequest(scope_id="pc-a", search={"query": "move"})
+    result = asyncio.run(memory.search_artifacts(request))
+    assert len(result.hits) == int(fault == "active")

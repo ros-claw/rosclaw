@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import json
 import os
 import re
@@ -14,7 +13,6 @@ from typing import Any
 
 from rosclaw.memory.physical_receipt import (
     FAMILY,
-    SOURCE_TYPE,
     HistoricalReceipt,
 )
 
@@ -103,20 +101,16 @@ def verified_link(fact: dict[str, Any], lookup: ArtifactLookup, deadline: float)
     if len(matches) != 1:
         return {"status": "ARTIFACT_AMBIGUOUS"}
     item = matches[0]
-    source_id = receipt.source_id
-    # PowerContext 1.6 stable_id(family, evidence_id) used by our Artifact plugin.
-    artifact_id = hashlib.sha256(f"{FAMILY}\0{receipt.evidence_id}\0".encode()).hexdigest()
-    lineage = {
-        "sources": [{"source_type": SOURCE_TYPE, "source_id": source_id}],
-        "artifacts": [],
-    }
     if (
         not isinstance(item, dict)
         or item.get("family") != FAMILY
-        or item.get("artifact_id") != artifact_id
+        or item.get("artifact_id") != receipt.artifact_id
+        or item.get("lifecycle_state", "active") != "active"
+        or item.get("replacement_artifact_id") is not None
+        or item.get("merged_into_id") is not None
         or type(item.get("revision")) is not int
         or not 1 <= item["revision"] < 2**63
-        or item.get("lineage") != lineage
+        or item.get("lineage") != receipt.direct_lineage
         or not isinstance(item.get("content"), dict)
         or item["content"].get("historical") is not True
         or item["content"].get("usable_for_real_execution") is not False
@@ -127,8 +121,8 @@ def verified_link(fact: dict[str, Any], lookup: ArtifactLookup, deadline: float)
         "status": "FOUND",
         "link": {
             "family": FAMILY,
-            "artifact_id": artifact_id,
+            "artifact_id": receipt.artifact_id,
             "revision": item["revision"],
-            "source_id": source_id,
+            "source_id": receipt.source_id,
         },
     }

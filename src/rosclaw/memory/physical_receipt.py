@@ -70,6 +70,18 @@ class HistoricalReceipt(ReceiptLocator):
             acknowledgement_stage=receipt["acknowledgement_stage"],
         )
 
+    @property
+    def artifact_id(self) -> str:
+        """PowerContext 1.6 stable_id for the physical-memory family."""
+        return hashlib.sha256(f"{FAMILY}\0{self.evidence_id}\0".encode()).hexdigest()
+
+    @property
+    def direct_lineage(self) -> dict:
+        return {
+            "sources": [{"source_type": SOURCE_TYPE, "source_id": self.source_id}],
+            "artifacts": [],
+        }
+
     def render(self) -> str:
         return (
             f"Historical {self.evidence_domain} action {self.action_id} on {self.body_id}\n"
