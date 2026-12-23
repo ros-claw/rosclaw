@@ -329,7 +329,8 @@ def _start_powercontext(args: argparse.Namespace, outbox: Path, resources: ExitS
         retry_limit=fact_retry_limit,
     )
     worker.start()
-    resources.callback(worker.stop, timeout=15)
+    # Close the client and queue only after the bounded delivery call exits.
+    resources.callback(worker.stop, timeout=None)
     return queue, args.scope
 
 

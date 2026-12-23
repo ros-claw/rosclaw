@@ -330,3 +330,55 @@ def test_worker_http_failure_retries_and_dead_letters(outbox: OutboxStore, http_
     worker.stop()
     assert outbox.stats()["total"] == 0
     assert outbox.stats()["dead_letters"] == 1
+
+
+def test_stop_timeout_does_not_orphan_or_restart_a_blocked_writer(outbox):
+    from threading import Event
+
+    entered, release = Event(), Event()
+    calls = []
+
+    def deliver(payload):
+        calls.append(payload["event"])
+        entered.set()
+        assert release.wait(5)
+        return "v1"
+
+    outbox.enqueue("fixture", {"event": "first"})
+    worker = OutboxWorker(outbox, deliver=deliver, batch_size=1, interval_sec=0.01)
+    worker.start()
+    first = worker._thread
+    try:
+        assert entered.wait(2)
+        worker.stop(timeout=0)
+        assert worker._thread is first and first.is_alive()
+        outbox.enqueue("fixture", {"event": "second"})
+        worker.start()
+        assert worker._thread is first
+    finally:
+        release.set()
+        worker.stop(timeout=2)
+    assert not first.is_alive()
+    assert calls == ["first"]
+    worker.start()
+    try:
+        worker.flush(timeout=2)
+        assert calls == ["first", "second"]
+        assert outbox.stats()["delivered"] == 2
+    finally:
+        worker.stop()
+
+
+def test_flush_timeout_bounds_wait_for_busy_drain_lock(outbox):
+    from threading import Event
+
+    completed = Event()
+    worker = OutboxWorker(outbox, MagicMock())
+    outbox.enqueue("fixture", {"event": "first"})
+    with worker._drain_lock:
+        waiter = Thread(target=lambda: (worker.flush(timeout=0.05), completed.set()))
+        waiter.start()
+        done = completed.wait(1)
+    waiter.join(2)
+    assert done
+    assert outbox.stats()["pending"] == 1

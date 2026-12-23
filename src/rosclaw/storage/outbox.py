@@ -795,6 +795,7 @@ class OutboxWorker:
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self._name = name
+        self._lifecycle_lock = threading.Lock()
         self._drain_lock = threading.Lock()
         self._owner_id = owner_id or f"{socket.gethostname()}:{os.getpid()}:{uuid.uuid4().hex[:8]}"
         self._lease_sec = lease_sec
@@ -813,38 +814,51 @@ class OutboxWorker:
         return storage_error(exc) if self._target or isinstance(exc, MySQLError) else str(exc)
 
     def start(self) -> None:
-        if self._thread is not None and self._thread.is_alive():
-            return
-        self._stop.clear()
-        self._thread = threading.Thread(target=self._run, daemon=True, name=self._name)
-        self._thread.start()
+        with self._lifecycle_lock:
+            if self._thread is not None and self._thread.is_alive():
+                return
+            self._stop.clear()
+            self._thread = threading.Thread(target=self._run, daemon=True, name=self._name)
+            self._thread.start()
         logger.info("Started %s (owner=%s)", self._name, self._owner_id)
 
     def stop(self, timeout: float | None = 5.0) -> None:
-        self._stop.set()
-        if self._thread is not None and self._thread.is_alive():
-            self._thread.join(timeout=timeout)
-            if self._thread.is_alive():
-                logger.warning("%s did not stop within %ss", self._name, timeout)
-        self._thread = None
+        """Keep the writer and stop request attached until its last delivery exits."""
+        with self._lifecycle_lock:
+            self._stop.set()
+            thread = self._thread
+        if thread is None or thread is threading.current_thread():
+            return
+        thread.join(timeout=timeout)
+        if thread.is_alive():
+            logger.warning("%s did not stop within %ss", self._name, timeout)
+            return
+        with self._lifecycle_lock:
+            if self._thread is thread:
+                self._thread = None
 
     def flush(self, timeout: float | None = None) -> int:
         """Drain all ready records immediately.
 
         Called before :meth:`stop` during graceful shutdown.  Returns the
-        number of records delivered or moved to dead letters.
+        number of records attempted. The timeout bounds contention and
+        starting new batches. An in-flight call uses its driver's timeout.
         """
-        deadline = time.time() + timeout if timeout is not None else None
+        deadline = time.monotonic() + timeout if timeout is not None else None
         total = 0
         while not self._stop.is_set():
-            if deadline is not None and time.time() >= deadline:
+            remaining = -1.0 if deadline is None else max(0.0, deadline - time.monotonic())
+            if not self._drain_lock.acquire(timeout=remaining):
                 break
             try:
-                with self._drain_lock:
-                    drained = self._drain_once()
+                if self._stop.is_set() or (deadline is not None and time.monotonic() >= deadline):
+                    break
+                drained = self._drain_once()
             except Exception as exc:  # noqa: BLE001
                 logger.error("%s flush cycle failed: %s", self._name, self._commit_error(exc))
                 drained = 0
+            finally:
+                self._drain_lock.release()
             total += drained
             if drained == 0:
                 break
@@ -854,6 +868,8 @@ class OutboxWorker:
         while not self._stop.is_set():
             try:
                 with self._drain_lock:
+                    if self._stop.is_set():
+                        return
                     drained = self._drain_once()
             except Exception as exc:  # noqa: BLE001
                 logger.error("%s drain cycle failed: %s", self._name, self._commit_error(exc))
