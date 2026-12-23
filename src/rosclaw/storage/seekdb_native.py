@@ -429,7 +429,7 @@ class SeekDBRetrievalStore(StructuredStore):
 
         ids = [str(row.get("id") or row.get("memory_id") or uuid.uuid4()) for row in records]
         metadata = [
-            self._metadata(row if row.get("id") else {**row, "id": key})
+            self._metadata({**row, "id": key})
             for key, row in zip(ids, records, strict=True)
         ]
         # pyseekdb automatically embeds any supplied documents. The registry
@@ -534,33 +534,40 @@ class SeekDBRetrievalStore(StructuredStore):
             return []
         ids = result.get("ids") or []
         metadatas = result.get("metadatas") or []
-        # get() returns flat lists; query() returns nested lists.
+        # Native calls issue one query. Reject ambiguous batches and never
+        # let an indexed metadata field impersonate a different fact.
         if ids and isinstance(ids[0], list):
+            if len(ids) != 1 or len(metadatas) > 1:
+                raise ValueError("unexpected collection result batch")
             ids = ids[0]
             metadatas = metadatas[0] if metadatas else []
+        if len(set(ids)) != len(ids):
+            raise ValueError("duplicate collection identity")
         records = []
-        for record_id, metadata in zip(ids, metadatas, strict=False):
-            record = dict(metadata or {})
-            record.setdefault("id", record_id)
-            records.append(record)
+        for key, fields in zip(ids, metadatas, strict=True):
+            if not isinstance(key, str) or not key or not isinstance(fields, dict) or fields.get("id", key) != key:
+                raise ValueError("collection metadata identity mismatch")
+            records.append({**fields, "id": key})
         return records
 
     def read_memory_items(self, ids: list[str]) -> dict[str, dict]:
         if not ids:
             return {}
         result = self._collection("memory_items").get(ids=ids, include=["metadatas"])
-        return {
-            key: {**(row or {}), "id": key}
-            for key, row in zip(result["ids"], result["metadatas"], strict=True)
-        }
+        rows = {row["id"]: row for row in self._records_from_result(result)}
+        if not rows.keys() <= set(ids):
+            raise ValueError("unexpected memory item identity")
+        return rows
 
     def update(self, table: str, record_id: str, updates: dict) -> bool:
         collection = self._collection(table)
         existing = collection.get(ids=[record_id], include=["metadatas", "documents"])
-        ids = (existing or {}).get("ids") or []
-        if not ids:
+        rows = self._records_from_result(existing)
+        if not rows:
             return False
-        metadata = dict((existing.get("metadatas") or [{}])[0] or {})
+        if len(rows) != 1 or rows[0]["id"] != record_id or updates.get("id", record_id) != record_id:
+            raise ValueError("collection identity cannot change")
+        metadata = rows[0]
         metadata.update(self._metadata(updates))
         document = table != REGISTRY_TABLE and updates and self._document_text({**metadata, **updates})
         collection.update(

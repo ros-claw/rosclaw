@@ -81,3 +81,37 @@ def test_projection_control_records_never_request_embeddings():
     store._collections["memory_items"] = data
     store.insert("memory_items", {"id": "example", "document": "payload"})
     assert data.upsert.call_args.kwargs["documents"] == ["payload"]
+
+
+def test_results_reject_aliased_or_incomplete_metadata():
+    import pytest
+
+    for result in (
+        {"ids": ["a"], "metadatas": [{"id": "b"}]},
+        {"ids": [["a"]], "metadatas": [[{"id": "b"}]]},
+        {"ids": ["a", "b"], "metadatas": [{"id": "a"}]},
+        {"ids": ["a", "a"], "metadatas": [{}, {}]},
+    ):
+        with pytest.raises(ValueError):
+            SeekDBNativeStore._records_from_result(result)
+
+
+def test_native_keys_are_canonical_and_immutable():
+    from unittest.mock import Mock
+
+    import pytest
+
+    store = SeekDBNativeStore(path="/tmp/not-opened")
+    collection = Mock()
+    store._collections["memory_items"] = collection
+    store.insert("memory_items", {"id": 42, "title": "record"})
+    assert collection.upsert.call_args.kwargs["metadatas"][0]["id"] == "42"
+    collection.get.return_value = {"ids": ["42"], "metadatas": [{"id": "42"}]}
+    with pytest.raises(ValueError):
+        store.update("memory_items", "42", {"id": "unrelated"})
+    collection.get.return_value = {"ids": ["42"], "metadatas": [{"id": "other"}]}
+    with pytest.raises(ValueError):
+        store.read_memory_items(["42"])
+    with pytest.raises(ValueError):
+        store.update("memory_items", "42", {"status": "active"})
+    collection.update.assert_not_called()
