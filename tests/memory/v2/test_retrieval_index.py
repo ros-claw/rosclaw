@@ -309,3 +309,15 @@ def test_native_shortlist_does_not_reestimate_document_frequency():
     assert native[0].memory_id == "0"
     source = ranked_candidates(items, query, terms, policy, semantics="source")
     assert source[0].memory_id == "4"
+
+
+def test_explicit_term_filter_keeps_scoped_translations(repo):
+    for robot in ("private", "lab"):
+        repo.store(MemoryItem(
+            memory_type="episodic", robot_id=robot, title="camera",
+            document="no frames", evidence_refs=["observation"],
+        ))
+    retriever = MemoryRetriever(repo)
+    assert not retriever.retrieve(MemoryQuery(text="weather", require_term_match=True))
+    query = MemoryQuery(text="相机", robot_id="lab", require_term_match=True)
+    assert [hit.memory.robot_id for hit in retriever.retrieve(query)] == ["lab"]

@@ -29,3 +29,17 @@ Compare first-stage candidate hits with final ranks before tuning fusion.
 An absent candidate cannot be recovered by a reranker. For background see
 [Contextual Retrieval](https://www.anthropic.com/research/contextual-retrieval)
 and [An Analysis of Fusion Functions for Hybrid Retrieval](https://arxiv.org/abs/2210.11934).
+
+## Optional lexical constraint
+
+Use `--require-term-match` with `memory query --v2` or `memory explain --v2`
+when each returned record must contain a query term or a known bilingual
+alias in its title or document. SDK callers can set
+`MemoryQuery(require_term_match=True)`. Blank queries retain metadata browsing.
+Text that produces no tokens returns no results. A match does not establish
+relevance, safety or authorization.
+
+The benchmark compares the defaults with `keyword_term_match` and
+`hybrid_term_match` on the same data and index. Check both positive hits and
+decoy empty rates. Enforcing overlap can remove useful semantic matches, so
+it remains opt-in. Five decoys are too few to calibrate general abstention.

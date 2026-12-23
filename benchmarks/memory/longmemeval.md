@@ -18,3 +18,25 @@ The runner checks the input SHA-256 and stores only question IDs, types, counts,
 Follow the [session evaluation code](https://github.com/xiaowu0162/LongMemEval/blob/9e0b455f4ef0e2ab8f2e582289761153549043fc/src/retrieval/run_retrieval.py). Retain all 500 questions in JSONL. Exclude the 30 abstention questions and 51 without positive user-turn labels from retrieval averages. Reclassify answer sessions without a positive user turn as distractors. Retain duplicate session IDs at their original positions and use the upstream set semantics for recall. A failed eligible query contributes zero and the process exits nonzero.
 
 For k in 1, 3, 5 and 10, any@k counts questions where at least one evidence session is retrieved. all@k requires every evidence session. The [upstream nDCG](https://github.com/xiaowu0162/LongMemEval/blob/9e0b455f4ef0e2ab8f2e582289761153549043fc/src/retrieval/eval_utils.py) gives equal weight to the first two ranks. Compare per-question regressions and run the separate robot retrieval suite before accepting a ranking change. Run the scorer tests without a download using `python -m pytest tests/benchmarks/test_longmemeval.py`.
+
+## Full dialogue and distinct sessions
+
+This separate protocol follows [TopoDB's published retrieval harness](https://github.com/TopoDB/TopoDB/tree/303a9dbac264f1e790f9f88e80582a89b26e96dd/benchmarks/longmemeval).
+It uses the **original** LongMemEval-S file, both roles and the supplied answer
+session IDs. It excludes 30 abstentions and grades 470 questions. Do not mix
+these scores with the 419-question user-only evaluation above.
+
+Run from the checkout with an installed ROSClaw package and fresh output paths.
+
+```bash
+curl -fL https://huggingface.co/datasets/xiaowu0162/longmemeval/resolve/2ec2a557f339b6c0369619b1ed5793734cc87533/longmemeval_s -o /tmp/lme-original.json
+python -m benchmarks.memory.distinct_sessions /tmp/lme-original.json session /tmp/session.jsonl
+python -m benchmarks.memory.distinct_sessions /tmp/lme-original.json turn /tmp/turn.jsonl
+```
+
+Each query uses a fresh source store. Only the question and role-prefixed
+texts reach the lexical ranker. Rank up to 100 records, deduplicate session
+IDs in first-hit order and score the first k distinct sessions. Recall is the
+fraction of questions with any hit. Coverage averages the fraction of gold
+sessions found per question. Neither measures answer accuracy. The two runs
+measure the same ROSClaw lexical path, without embedding models or SeekDB.

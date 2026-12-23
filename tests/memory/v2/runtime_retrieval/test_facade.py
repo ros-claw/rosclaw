@@ -525,3 +525,19 @@ def test_incomplete_or_invalid_rerank_is_atomic() -> None:
     response = facade.retrieve(query)
     assert response.reranker_applied
     assert [c.memory_id for c in response.candidates] == ["b", "a"]
+
+
+def test_require_term_match_is_scoped_and_bilingual() -> None:
+    rows = [_failure_row("a", "rh56_left_01"), _failure_row("b", "rh56_left_01")]
+    rows[0].update(title="camera", document="no frames")
+    store = FakeNativeStore(
+        collections={PHYSICAL: rows}, registry_rows=_pointer_and_build_rows(physical=PHYSICAL),
+    )
+    facade = build_retrieval_facade(native_store=store, provider_resolver=_resolver())
+    assert facade.retrieve(MemoryQuery(text="astronomy")).candidates
+    for text in ("astronomy", "?!"):
+        result = facade.retrieve(MemoryQuery(text=text, require_term_match=True))
+        assert not result.candidates and not result.fallback
+    result = facade.retrieve(MemoryQuery(text="相机", require_term_match=True))
+    assert [c.memory_id for c in result.candidates] == ["a"]
+    assert facade.retrieve(MemoryQuery(robot_id="r1", require_term_match=True)).candidates

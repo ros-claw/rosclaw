@@ -68,7 +68,7 @@ def _run_queries(
     retriever,
     queries: list[dict],
     labels: dict[str, dict[str, int]],
-    *, require_hybrid: bool,
+    *, require_hybrid: bool, require_term_match: bool = False,
 ) -> list[dict]:
     per_query: list[dict] = []
     for query in queries:
@@ -79,6 +79,7 @@ def _run_queries(
             body_id=query.get("body_id"),
             task_id=query.get("task_id"),
             limit=10,
+            require_term_match=require_term_match,
         )
         start = time.perf_counter()
         response = retriever.retrieve(memory_query)
@@ -143,9 +144,14 @@ def main() -> int:
             rebuild_memory_index(source, native)
             for mode, index in (("keyword", None), ("hybrid", native)):
                 facade = build_retrieval_facade(native_store=index, source_store=source)
-                results[mode] = aggregate(
-                    _run_queries(facade, queries, labels, require_hybrid=index is not None)
-                )
+                for strict in (False, True):
+                    name = f"{mode}_term_match" if strict else mode
+                    results[name] = aggregate(
+                        _run_queries(
+                            facade, queries, labels, require_hybrid=index is not None,
+                            require_term_match=strict,
+                        )
+                    )
         finally:
             native.disconnect()
             source.disconnect()

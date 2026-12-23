@@ -72,6 +72,7 @@ class MemoryQuery:
     minimum_confidence: float = 0.0
     limit: int = 10
     safety_filter: bool = False
+    require_term_match: bool = False
 
     def accepts(self, item: MemoryItem) -> bool:
         """Apply the same validity and scope checks to source and index hits."""
@@ -214,7 +215,10 @@ class QueryTerms:
         weights = weights or DEFAULT_FUSION_WEIGHTS
         now = time.time()
         scored = []
+        require_match = query.require_term_match and bool(query.text.strip())
         for item, overlap in self._overlaps(items, preselected=preselected):
+            if require_match and not overlap:
+                continue
             parts: dict[str, Any] = score_parts(
                 item, query, lexical=overlap, now=now, half_life_s=half_life_s,
                 vector=vectors.get(item.memory_id, 0.0) if vectors else 0.0,

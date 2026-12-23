@@ -126,6 +126,11 @@ def test_query_native_without_active_declares_fallback(
     _close(client)
 
     try:
+        strict = _query_args(path, "astronomy")
+        strict.require_term_match = True
+        assert cmd_memory_v2_query(strict) == 0
+        empty = json.loads(capsys.readouterr().out)
+        assert empty["require_term_match"] and not empty["results"]
         assert cmd_memory_v2_query(_query_args(path, "native calibration")) == 0
     finally:
         cleanup, _, _ = _open_stack(_native_stack_args(path))

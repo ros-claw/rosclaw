@@ -157,6 +157,7 @@ def _run_query(args: argparse.Namespace, *, target: str | None = None) -> int:
             task_id=getattr(args, "task_id", None),
             limit=500 if target else args.limit,
             safety_filter=getattr(args, "safety_filter", False),
+            require_term_match=getattr(args, "require_term_match", False),
         )
         response = facade.retrieve(query, purpose=_facade_purpose(args))
         if target:
@@ -167,6 +168,8 @@ def _run_query(args: argparse.Namespace, *, target: str | None = None) -> int:
                 output["trace"] = repo.trace(target, expected=hit.item, query=query)
         else:
             output = response.to_dict()
+        if query.require_term_match:
+            output["require_term_match"] = True
         if query.safety_filter:
             output["safety_filter"] = "applied before ranking"
         output["retrieval"] = {
@@ -587,6 +590,11 @@ def extend_legacy_memory_parsers(
     query_parser.add_argument("--body-id", default=None)
     query_parser.add_argument("--task-id", default=None)
     query_parser.add_argument("--no-vector", action="store_true")
+    for parser in (query_parser, explain_parser):
+        parser.add_argument(
+            "--require-term-match", action="store_true",
+            help="For v2 text queries require a shared title or document term, including aliases",
+        )
     query_parser.add_argument("--safety-filter", action="store_true")
     query_parser.add_argument(
         "--purpose",

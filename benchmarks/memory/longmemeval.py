@@ -29,7 +29,7 @@ def extract(entry):
     return docs, ids
 
 
-def lexical(question, docs):
+def lexical(question, docs, *, limit=10):
     store = InMemoryStructuredStore()
     store.connect()
     try:
@@ -45,7 +45,7 @@ def lexical(question, docs):
             )
             store.insert(ITEMS_TABLE, item.to_record())
         response = build_retrieval_facade(source_store=store).retrieve(
-            MemoryQuery(text=question, robot_id="benchmark", limit=10)
+            MemoryQuery(text=question, robot_id="benchmark", limit=limit)
         )
         if response.retrieval_mode != "source_memory_v2_lexical":
             raise RuntimeError("Source memory unavailable")
