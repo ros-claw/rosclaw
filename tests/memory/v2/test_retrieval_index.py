@@ -226,3 +226,58 @@ def test_explanation_is_per_result_and_only_requested_hit_is_explained(repo, mon
     monkeypatch.setattr(retriever, "_explain", record)
     assert retriever.explain(second.memory_id, query)["rank"] == second.rank
     assert explained == [second.memory_id]
+
+
+def test_rare_observation_beats_common_background_in_same_scope(repo):
+    for i, text in enumerate(
+        [
+            "motor driver status",
+            "motor driver normal",
+            "motor driver idle",
+            "motor driver stopped",
+            "encoder slip",
+        ]
+    ):
+        repo.store(
+            MemoryItem(
+                memory_type="episodic",
+                robot_id="lab",
+                memory_id=f"m{i}",
+                title="",
+                document=text,
+                event_time=1.0,
+                evidence_refs=[f"event-{i}"],
+            )
+        )
+    retriever = MemoryRetriever(repo)
+    q = MemoryQuery(text="motor driver encoder slip", robot_id="lab")
+    before = retriever.retrieve(q)
+    assert before[0].memory_id == "m4"
+    for i in range(8):
+        repo.store(
+            MemoryItem(
+                memory_type="episodic",
+                robot_id="private",
+                memory_id=f"other{i}",
+                title="",
+                document=f"encoder slip {i}",
+                event_time=1.0,
+                evidence_refs=[f"event-{i}"],
+            )
+        )
+    assert [(r.memory_id, r.lexical_score) for r in before] == [
+        (r.memory_id, r.lexical_score) for r in retriever.retrieve(q)
+    ]
+
+
+def test_single_term_translation_has_no_frequency_penalty():
+    from rosclaw.memory.retrieval import QueryTerms, lexical_overlap
+
+    query = MemoryQuery(text="失败")
+    terms = QueryTerms(query.text)
+    items = [
+        MemoryItem(memory_type="episodic", robot_id="lab", title="", document=text)
+        for text in ("失败", "failure", "failed", "failed again")
+    ]
+    for _, parts, item in terms.rank(iter(items), query):
+        assert parts["lexical_raw"] == lexical_overlap(terms.tokens, item.title, item.document)

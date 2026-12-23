@@ -24,7 +24,9 @@ per-source scores and the fusion weights that produced ``fusion_score`` —
 from __future__ import annotations
 
 import logging
+import math
 import time
+from collections import Counter
 from collections.abc import Iterable
 from dataclasses import dataclass, field, replace
 from typing import Any
@@ -32,7 +34,7 @@ from typing import Any
 from rosclaw.memory.document import extract_exact_terms
 from rosclaw.memory.models import MemoryItem
 from rosclaw.memory.repository import MemoryRepository
-from rosclaw.memory.tokenizer import token_set
+from rosclaw.memory.tokenizer import expand_tokens, token_set, tokenize
 
 logger = logging.getLogger("rosclaw.memory.v2.retrieval")
 
@@ -95,13 +97,17 @@ class MemoryQuery:
         }
 
 
+def _matches(tokens: set[str], title: str, document: str) -> tuple[set[str], set[str]]:
+    if not tokens:
+        return set(), set()
+    title_hits = tokens & token_set(title)
+    return title_hits | (tokens & token_set(document)), title_hits
+
+
 def lexical_overlap(tokens: set[str], title: str, document: str) -> float:
     """Give title matches extra weight within the same physical entity."""
-    if not tokens:
-        return 0.0
-    title_hits = tokens & token_set(title)
-    shared = title_hits | (tokens & token_set(document))
-    return (len(shared) + 0.5 * len(title_hits)) / len(tokens)
+    shared, title_hits = _matches(tokens, title, document)
+    return (len(shared) + 0.5 * len(title_hits)) / max(1, len(tokens))
 
 
 @dataclass
@@ -168,12 +174,35 @@ class QueryTerms:
     """Parse each request once, including retries and lexical fallback."""
 
     def __init__(self, text: str):
-        self.tokens = token_set(text)
+        original = set(tokenize(text))
+        self.tokens = set(expand_tokens(sorted(original)))
+        self._weight_terms = len(original) > 1
         self.exact = extract_exact_terms(text)
         hands = self.exact.get("hands") or []
         bodies = self.exact.get("bodies") or []
         self.hand_body = f"rh56_{hands[0]}_01" if len(hands) == 1 else None
         self.wanted_body = self.hand_body or (bodies[0] if bodies else None)
+
+    def _overlaps(self, items: Iterable[MemoryItem]) -> Iterable[tuple[MemoryItem, float]]:
+        # A single term and its translations have no relative specificity.
+        if not self._weight_terms:
+            for item in items:
+                yield item, lexical_overlap(self.tokens, item.title, item.document)
+            return
+
+        # Only count within the already filtered candidate set. Keep a unit
+        # floor so common body and safety terms retain their contribution.
+        matches = [(item, *_matches(self.tokens, item.title, item.document)) for item in items]
+        counts = Counter(token for _, shared, _ in matches for token in shared)
+        weights = {
+            token: 1.0 + math.log((len(matches) + 1) / (counts[token] + 0.5))
+            for token in self.tokens
+        }
+        total = math.fsum(weights.values())
+        for item, shared, titles in matches:
+            yield item, (
+                math.fsum(weights[t] for t in shared) + 0.5 * math.fsum(weights[t] for t in titles)
+            ) / total
 
     def rank(
         self, items: Iterable[MemoryItem], query: MemoryQuery, *,
@@ -184,8 +213,7 @@ class QueryTerms:
         weights = weights or DEFAULT_FUSION_WEIGHTS
         now = time.time()
         scored = []
-        for item in items:
-            overlap = lexical_overlap(self.tokens, item.title, item.document)
+        for item, overlap in self._overlaps(items):
             parts: dict[str, Any] = score_parts(
                 item, query, lexical=overlap, now=now, half_life_s=half_life_s,
                 vector=vectors.get(item.memory_id, 0.0) if vectors else 0.0,
