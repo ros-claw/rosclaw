@@ -1,5 +1,13 @@
 # SeekDB 1.4.0 Qualification — 08: Final Acceptance
 
+> **Measurement correction for 1.5**
+> Historical BM25 and vector W2R probes accepted any nonempty result,
+> including earlier writes. Do not use those figures as visibility evidence
+> for a new record. The 1.5 benchmark checks the inserted ID before the
+> deadline and reports misses separately. Its recall@5 measures cosine
+> neighbors on the stored vectors, independently of semantic relevance.
+
+
 **Date:** 2026-09-15, updated 2026-09-16 (PR-SDB-140-5 release hardening)
 · **Program:** ROSClaw SeekDB 1.4 Qualification (NOT a dependency bump)
 

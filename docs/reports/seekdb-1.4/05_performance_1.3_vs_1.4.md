@@ -1,5 +1,13 @@
 # SeekDB 1.4.0 Qualification — 05: Performance 1.3 vs 1.4
 
+> **Measurement correction for 1.5**
+> Historical BM25 and vector W2R probes accepted any nonempty result,
+> including earlier writes. Do not use those figures as visibility evidence
+> for a new record. The 1.5 benchmark checks the inserted ID before the
+> deadline and reports misses separately. Its recall@5 measures cosine
+> neighbors on the stored vectors, independently of semantic relevance.
+
+
 **Date:** 2026-09-15 · **Platform:** Jetson-class aarch64, Ubuntu 24.04 ·
 **Tool:** `validation/seekdb/benchmarks/seekdb_benchmark.py` (real engine,
 both modes; `--control-sqlite` exists but produces no SeekDB numbers) ·

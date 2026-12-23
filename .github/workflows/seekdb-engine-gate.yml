@@ -74,9 +74,11 @@ jobs:
         env:
           ROSCLAW_TEST_SEEKDB_RESTORE_PORT: "2881"
         run: |
+          python -m pytest -q tests/storage/test_seekdb_benchmark.py
           python -m pytest tests/storage/test_physical_backup.py \
             tests/integration/seekdb/test_sql_concurrency.py \
-            tests/integration/seekdb/test_fact_roles.py -q -m integration
+            tests/integration/seekdb/test_fact_roles.py -q -m integration \
+            -o junit_family=legacy --junitxml="$RUNNER_TEMP/exact-sql.xml"
           PYTHONPATH="$PWD/examples/rh56_rps/src${PYTHONPATH:+:$PYTHONPATH}" python -m pytest \
             examples/rh56_rps/tests/test_rosclaw_integration.py -q -o addopts=""
 
@@ -102,6 +104,15 @@ jobs:
             --engine-label gate_h1_amd64 \
             --workdir "$RUNNER_TEMP/bench_h1" \
             --corpus 50 --single-writes 5 --query-reps 5 --w2r-reps 10
+
+      - name: Preserve exact SQL and retrieval measurements
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: seekdb-visibility-${{ github.sha }}
+          path: |
+            ${{ runner.temp }}/exact-sql.xml
+            ${{ runner.temp }}/bench_h1/bench_gate_h1_amd64.json
 
       - name: Migration fixture (sqlite -> server -> parity)
         run: |

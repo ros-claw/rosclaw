@@ -7,12 +7,12 @@ available only as an explicitly-labelled control (--control-sqlite), never
 presented as SeekDB performance.
 
 Metrics (all with p50/p95/p99 where latency):
-  package_size_mb, startup_s, idle {rss_mb, cpu_pct, threads, fds}
+  startup_s, idle {rss_mb, cpu_pct, threads, fds}
   write: single upsert, batch 32/256/1024 (throughput rows/s + latency)
   query: metadata filter / BM25 / vector / hybrid / filtered dual-leg RRF
   W2R (write-to-retrievable) latency per BM25/vector/hybrid  — the
   ROSClaw agent-memory KPI (outline §十二)
-  restart persistence, recall@5 vs brute-force exact baseline
+  embedded reconnect persistence, recall@5 vs brute-force exact baseline
 
 Corpus: synthetic-but-realistic ROSClaw workload (§十七) — mixed zh/en
 robot failure semantics across UR5e / RH56 / LIMO / Nova Carter.
@@ -30,6 +30,9 @@ import random
 import statistics
 import sys
 import time
+import uuid
+from collections.abc import Callable
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -44,8 +47,16 @@ _TEMPLATES = [
     ("ur5e", "机械臂关节目标越界导致 sandbox 阻断", "joint limit exceeded triggered sandbox block"),
     ("rh56", "RH56 抓取过程中接触力超过安全阈值", "gripper contact force exceeded safe threshold"),
     ("limo", "LIMO localization drift after lidar packet loss", "激光雷达丢包后定位漂移"),
-    ("nova_carter", "导航任务因禁入区触发重新规划", "navigation replanned after keep-out zone trigger"),
-    ("rh56", "左手拇指旋转跟随漂移导致 OK 手势失败", "left thumb_rot tracking drift failed the OK gesture"),
+    (
+        "nova_carter",
+        "导航任务因禁入区触发重新规划",
+        "navigation replanned after keep-out zone trigger",
+    ),
+    (
+        "rh56",
+        "左手拇指旋转跟随漂移导致 OK 手势失败",
+        "left thumb_rot tracking drift failed the OK gesture",
+    ),
     ("ur5e", "camera wedge 导致视觉闭环超时", "camera wedged at pipe.start, vision loop timeout"),
     ("limo", "communication timeout during docking approach", "对接过程中通信超时"),
     ("nova_carter", "gripper failure recovery via rehearsed motion", "夹爪故障通过预演动作恢复"),
@@ -96,7 +107,9 @@ def lat_stats(values: list[float]) -> dict[str, Any]:
 def _proc_stats(pid: int) -> dict[str, Any]:
     try:
         status = Path(f"/proc/{pid}/status").read_text()
-        rss_kb = next(int(line.split()[1]) for line in status.splitlines() if line.startswith("VmRSS"))
+        rss_kb = next(
+            int(line.split()[1]) for line in status.splitlines() if line.startswith("VmRSS")
+        )
         threads = next(
             int(line.split()[1]) for line in status.splitlines() if line.startswith("Threads")
         )
@@ -108,6 +121,7 @@ def _proc_stats(pid: int) -> dict[str, Any]:
 
 def _cpu_pct(pid: int, sample_s: float = 2.0) -> float | None:
     try:
+
         def _jiffies() -> int:
             parts = Path(f"/proc/{pid}/stat").read_text().split()
             return int(parts[13]) + int(parts[14])
@@ -126,10 +140,87 @@ def _cpu_pct(pid: int, sample_s: float = 2.0) -> float | None:
 # --------------------------------------------------------------------------
 
 
+def visibility_ms(
+    rid: str,
+    fetch: Callable[[], list[dict]],
+    timeout: float,
+    poll: float,
+    *,
+    clock: Callable[[], float] = time.perf_counter,
+) -> float | None:
+    start = clock()
+    while clock() - start < timeout:
+        found = any(row.get("id") == rid for row in fetch())
+        elapsed = clock() - start
+        if elapsed >= timeout:
+            return None
+        if found:
+            return elapsed * 1000
+        time.sleep(min(poll, timeout - elapsed))
+    return None
+
+
+def vector_recall(collection: Any, reps: int) -> dict[str, Any]:
+    """Compare ANN to exact cosine on the same snapshot before inserting probes."""
+    import numpy as np
+
+    if collection.distance != "cosine":
+        raise ValueError(f"Expected a cosine collection, got {collection.distance!r}")
+    ids = []
+    vectors = []
+    while True:
+        page = collection.get(include=["embeddings"], offset=len(ids), limit=512)
+        if not page["ids"]:
+            break
+        ids.extend(page["ids"])
+        vectors.extend(page["embeddings"])
+        if len(page["ids"]) < 512:
+            break
+    if (
+        not ids
+        or len(set(ids)) != len(ids)
+        or len(ids) != len(vectors)
+        or len(ids) != collection.count()
+    ):
+        raise ValueError("Incomplete or duplicate vectors in recall snapshot")
+    matrix = np.asarray(vectors, dtype=float)
+    norms = np.linalg.norm(matrix, axis=1)
+    if not np.all(np.isfinite(norms) & (norms > 0)):
+        raise ValueError("Invalid cosine vector")
+    matrix /= norms[:, None]
+    k = min(5, len(ids))
+    samples = random.Random(7).sample(
+        sorted(range(len(ids)), key=ids.__getitem__), min(reps, len(ids))
+    )
+    positions = {key: idx for idx, key in enumerate(ids)}
+    scores = []
+    for idx in samples:
+        similarities = matrix @ matrix[idx]
+        cutoff = np.partition(similarities, -k)[-k]
+        hits = collection.query(
+            query_embeddings=[list(vectors[idx])], n_results=k, include=["distances"]
+        )
+        returned = set(hits["ids"][0][:k])
+        # Credit interchangeable neighbors at a tied boundary only after
+        # accounting for every strictly closer neighbor.
+        close = int(np.sum(similarities > cutoff))
+        actual = [similarities[positions[key]] for key in returned if key in positions]
+        scores.append(
+            (sum(v > cutoff for v in actual) + min(k - close, sum(v == cutoff for v in actual))) / k
+        )
+    return {
+        "recall_at_5": float(statistics.fmean(scores)),
+        "queries": len(scores),
+        "vectors": len(ids),
+        "k": k,
+    }
+
+
 def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
+    Path(args.workdir).mkdir(parents=True, exist_ok=True)
     report: dict[str, Any] = {
         "engine": args.engine_label,
-        "target": args.seekdb_url or args.seekdb_path or "control_sqlite",
+        "target": args.seekdb_path or ("server" if args.seekdb_url else "control_sqlite"),
         "corpus_size": args.corpus,
         "started_at": time.time(),
     }
@@ -148,9 +239,7 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
     elif args.seekdb_path:
         from rosclaw.storage.seekdb_native import SeekDBEmbeddedRetrievalStore
 
-        store = SeekDBEmbeddedRetrievalStore(
-            path=args.seekdb_path, database="bench"
-        )
+        store = SeekDBEmbeddedRetrievalStore(path=args.seekdb_path, database="bench")
         store.connect()
     else:
         # Server mode: the retrieval store speaks the MySQL protocol via
@@ -196,7 +285,10 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
         )
 
         for size in (32, 256, 1024):
-            batches = [corpus[i : i + size] for i in range(0, min(len(corpus), size * 4), size)]
+            batches = [
+                corpus[i : i + size]
+                for i in range(0, len(corpus) if size == 1024 else min(len(corpus), size * 4), size)
+            ]
             lat = []
             for batch in batches:
                 t = time.perf_counter()
@@ -228,7 +320,6 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
         time.sleep(args.settle_s)
 
         queries: dict[str, Any] = {}
-        rng = random.Random(7)
 
         def timed(kind: str, fn, n: int = args.query_reps) -> None:
             lat = []
@@ -265,65 +356,55 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
             )
         report["query"] = queries
 
-        # -- W2R: write-to-retrievable latency (§十二) --------------------------
-        w2r: dict[str, Any] = {}
-        for kind, fn in (
-            (
-                "metadata",
-                lambda rid: bool(store.query("memory_items", {"id": rid}, limit=1)),
-            ),
-            (
-                "bm25",
-                lambda rid: bool(
-                    store.fulltext_search("memory_items", "W2R 探针 写入后立即可见", limit=5)
-                ),
-            ),
-            (
-                "vector",
-                lambda rid: bool(
-                    store.similar("memory_items", "W2R 探针 写入后立即可见", limit=5)
-                ),
-            ),
+        if args.recall_probe:
+            report["recall"] = vector_recall(store._collection("memory_items"), args.query_reps)
+            if report["recall"]["vectors"] < len(corpus):
+                raise ValueError("Recall snapshot is smaller than the requested corpus")
+
+        # Separate writes give each retrieval path its own post-ack clock.
+        w2r = {}
+        for kind, search in (
+            ("metadata", None),
+            ("bm25", store.fulltext_search),
+            ("vector", store.similar),
+            ("hybrid", store.hybrid_search),
         ):
             lat = []
-            for i in range(args.w2r_reps):
-                rid = f"w2r_{kind}_{i}_{int(time.time() * 1000)}"
-                store.insert(
-                    "memory_items",
-                    {"id": rid, "title": "W2R probe", "document": "W2R 探针 写入后立即可见"},
-                )
-                t0 = time.perf_counter()
-                visible_at = None
-                while time.perf_counter() - t0 < args.w2r_timeout_s:
-                    if fn(rid):
-                        visible_at = time.perf_counter()
-                        break
-                    time.sleep(args.w2r_poll_s)
-                if visible_at is not None:
-                    lat.append((visible_at - t0) * 1000)
-            w2r[kind] = lat_stats(lat)
-            w2r[kind]["visible_fraction"] = round(len(lat) / args.w2r_reps, 3)
+            missed = []
+            for _ in range(args.w2r_reps):
+                rid = f"w2r{uuid.uuid4().hex}"
+                store.insert("memory_items", {"id": rid, "document": rid})
+                if search is None:
+                    fetch = partial(store.query, "memory_items", {"id": rid}, limit=1)
+                else:
+                    fetch = partial(search, "memory_items", rid, limit=5)
+                elapsed = visibility_ms(rid, fetch, args.w2r_timeout_s, args.w2r_poll_s)
+                if elapsed is None:
+                    missed.append(rid)
+                else:
+                    lat.append(elapsed)
+            w2r[kind] = {
+                **lat_stats(lat),
+                "attempts": args.w2r_reps,
+                "missed_ids": missed,
+                "timeout_s": args.w2r_timeout_s,
+                "visible_fraction": len(lat) / args.w2r_reps,
+            }
         report["w2r"] = w2r
-
-        # -- recall vs brute-force exact baseline ------------------------------
-        if args.recall_probe:
-            probe = corpus[rng.randrange(len(corpus))]["document"]
-            hits = store.similar("memory_items", probe, limit=5)
-            report["recall"] = {"probe_hits": len(hits), "nonempty": bool(hits)}
 
         # -- restart persistence -------------------------------------------------
         if args.seekdb_path and args.restart_check:
-            probe_id = f"restart_probe_{int(time.time())}"
+            probe_id = f"restart_probe_{uuid.uuid4().hex}"
             store.insert("memory_items", {"id": probe_id, "title": "restart probe"})
             store.disconnect()
             store2 = type(store)(path=args.seekdb_path, database="bench")
             store2.connect()
             rows = store2.query("memory_items", {"id": probe_id})
-            report["restart_persistence"] = {"ok": len(rows) == 1}
+            report["restart_persistence"] = {"ok": [row.get("id") for row in rows] == [probe_id]}
             store2.disconnect()
-            report["_reconnected_note"] = "benchmark store closed; reconnect for more"
+        else:
+            store.disconnect()
 
-    (Path(args.workdir)).mkdir(parents=True, exist_ok=True)
     out = Path(args.workdir) / f"bench_{args.engine_label}.json"
     out.write_text(json.dumps(report, indent=2, ensure_ascii=False))
     print(json.dumps(report, indent=2, ensure_ascii=False))
@@ -338,7 +419,9 @@ def main() -> int:
     src.add_argument("--seekdb-url", help="mysql://root@host:2881/db (server)")
     src.add_argument("--control-sqlite", action="store_true", help="labelled control only")
     p.add_argument("--workdir", default="/tmp/seekdb_bench")
-    p.add_argument("--engine-label", required=True, help="e.g. engine_1_3_embedded / engine_1_4_server")
+    p.add_argument(
+        "--engine-label", required=True, help="e.g. engine_1_3_embedded / engine_1_4_server"
+    )
     p.add_argument("--corpus", type=int, default=2000, help="rows (full ROSClaw workload: 35000)")
     p.add_argument("--single-writes", type=int, default=200)
     p.add_argument("--query-reps", type=int, default=50)
@@ -351,7 +434,19 @@ def main() -> int:
     p.add_argument("--recall-probe", action="store_true", default=True)
     p.add_argument("--restart-check", action="store_true", default=True)
     args = p.parse_args()
-    run_benchmark(args)
+    if min(args.w2r_reps, args.corpus, args.single_writes, args.query_reps) < 1:
+        p.error("corpus and repetition counts must be positive")
+    if not all(
+        math.isfinite(value) and value > 0 for value in (args.w2r_timeout_s, args.w2r_poll_s)
+    ):
+        p.error("W2R timeout and polling interval must be finite and positive")
+    report = run_benchmark(args)
+    if any(leg["n"] != leg["attempts"] for leg in report.get("w2r", {}).values()):
+        return 1
+    if "recall" in report and not 0 < report["recall"]["recall_at_5"] <= 1:
+        return 1
+    if not report.get("restart_persistence", {}).get("ok", True):
+        return 1
     return 0
 
 

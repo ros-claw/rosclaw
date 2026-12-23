@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import os
 import threading
 import time
@@ -36,7 +37,7 @@ def store():
             cursor.execute(f"DROP DATABASE `{database}`")
 
 
-def _writer(store: SeekDBSQLStore, robot_id: str, count: int, errors: list) -> None:
+def _writer(store: SeekDBSQLStore, robot_id: str, count: int, errors: list, latencies: list[float]) -> None:
     for i in range(count):
         try:
             store.insert(
@@ -50,6 +51,17 @@ def _writer(store: SeekDBSQLStore, robot_id: str, count: int, errors: list) -> N
                     "outcome": "SUCCESS" if i % 2 == 0 else "FAILED",
                 },
             )
+            # A committed fact must be readable immediately, without index
+            # refresh, polling, or a retry hiding the first failed read.
+            started = time.perf_counter()
+            key = f"{robot_id}_{i}"
+            rows = store.query("experience_graph", filters={"id": key}, limit=2)
+            elapsed = (time.perf_counter() - started) * 1000
+            if [(row["id"], row["robot_id"], row["instruction"]) for row in rows] != [
+                (key, robot_id, f"action {i}")
+            ]:
+                raise AssertionError(f"wrong committed fact for {key}")
+            latencies.append(elapsed)
         except Exception as exc:  # noqa: BLE001
             errors.append(("writer", robot_id, i, exc))
 
@@ -80,7 +92,7 @@ def _preloader(store: SeekDBSQLStore, errors: list) -> None:
         errors.append(("preloader", exc))
 
 
-def test_seekdb_store_concurrent_writers_readers_preloader(store: SeekDBSQLStore) -> None:
+def test_seekdb_store_concurrent_writers_readers_preloader(store: SeekDBSQLStore, record_property) -> None:
 
     errors: list = []
     writer_count = 8
@@ -95,8 +107,9 @@ def test_seekdb_store_concurrent_writers_readers_preloader(store: SeekDBSQLStore
     for t in reader_threads:
         t.start()
 
+    latencies: list[float] = []
     writer_threads = [
-        threading.Thread(target=_writer, args=(store, robot_ids[i], records_per_writer, errors))
+        threading.Thread(target=_writer, args=(store, robot_ids[i], records_per_writer, errors, latencies))
         for i in range(writer_count)
     ]
     for t in writer_threads:
@@ -119,8 +132,15 @@ def test_seekdb_store_concurrent_writers_readers_preloader(store: SeekDBSQLStore
     for t in preloader_threads:
         t.join()
 
+    latencies.sort()
+    record_property("exact_sql_attempts", writer_count * records_per_writer)
+    record_property("exact_sql_hits", len(latencies))
+    if latencies:
+        for pct in (50, 95, 99):
+            record_property(f"exact_sql_p{pct}_ms", latencies[math.ceil(pct * len(latencies) / 100) - 1])
     assert not errors, f"Concurrent operations raised exceptions: {errors[:10]}"
 
+    assert len(latencies) == writer_count * records_per_writer
     total = store.count("experience_graph", {})
     assert total == writer_count * records_per_writer
 
