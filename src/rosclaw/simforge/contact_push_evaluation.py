@@ -56,31 +56,47 @@ def evaluate_contact_push_candidate(
         raise ValueError("ContactPush evaluation requires an evaluation partition")
     if not scenarios or any(scenario.partition is not partition for scenario in scenarios):
         raise ValueError("ContactPush scenario/evaluation partition mismatch")
+    if any(
+        len(set(keys)) != len(scenarios)
+        for keys in (
+            (s.scenario_id for s in scenarios),
+            (s.seed for s in scenarios),
+            (s.seed_commitment for s in scenarios),
+        )
+    ):
+        raise ValueError("duplicate ContactPush scenario or seed")
     physics = ContactPushPhysics()
     baseline_policy = ContactPushPolicy.baseline()
     pairs = []
     evidence_pairs = []
+
+    def arm_root(scenario: ContactPushScenario, arm: str) -> Path:
+        return artifact_root / partition.value / scenario.scenario_id / arm
+
     for scenario in scenarios:
-        scenario_root = artifact_root / partition.value / scenario.scenario_id
-        baseline = physics.run_and_record(
-            scenario=scenario,
-            policy=baseline_policy,
-            artifact_root=scenario_root / "baseline",
-            source_checkout=source_checkout,
-            practice_id=f"practice_{partition.value}_baseline",
+        policies = {"baseline": baseline_policy, "candidate": candidate.policy_for(scenario)}
+        recorded = {
+            arm: physics.run_and_record(
+                scenario=scenario,
+                policy=policy,
+                artifact_root=arm_root(scenario, arm),
+                source_checkout=source_checkout,
+                practice_id=f"practice_{partition.value}_{arm}",
+            )
+            for arm, policy in policies.items()
+        }
+        artifacts_valid = all(
+            physics.verify_artifacts(
+                recorded[arm],
+                scenario=scenario,
+                policy=policy,
+                artifact_root=arm_root(scenario, arm),
+                practice_id=f"practice_{partition.value}_{arm}",
+            )
+            for arm, policy in policies.items()
         )
-        candidate_policy = candidate.policy_for(scenario)
-        candidate_evidence = physics.run_and_record(
-            scenario=scenario,
-            policy=candidate_policy,
-            artifact_root=scenario_root / "candidate",
-            source_checkout=source_checkout,
-            practice_id=f"practice_{partition.value}_candidate",
-        )
+        baseline, candidate_evidence = recorded["baseline"], recorded["candidate"]
         evidence_pairs.append((baseline, candidate_evidence))
-        artifacts_valid = _episode_artifacts_valid(baseline) and _episode_artifacts_valid(
-            candidate_evidence
-        )
         pairs.append(
             PairedEpisode(
                 pair_id=f"pair_{scenario.scenario_id}",
@@ -131,29 +147,29 @@ def create_contact_push_private_holdout(
     dataset_snapshot_hash: str,
     seed_ledger_manifest_hash: str,
     bootstrap_seed: int,
-) -> None:
+) -> str:
+    """Write the private inputs and return their digest for the separate scorer."""
     if not scenarios or any(scenario.partition is not Partition.HOLDOUT for scenario in scenarios):
         raise ValueError("private ContactPush Holdout requires Holdout scenarios")
     source = source_checkout.resolve()
     for target in (path.resolve(), artifact_root.resolve()):
         if target == source or source in target.parents:
             raise ValueError("private Holdout inputs and artifacts must stay outside checkout")
-    _write_private(
-        path,
-        json.dumps(
-            {
-                "schema_version": "rosclaw.contact_push_private_holdout.v1",
-                "task_id": CONTACT_PUSH_TASK_ID,
-                "dataset_snapshot_hash": dataset_snapshot_hash,
-                "seed_ledger_manifest_hash": seed_ledger_manifest_hash,
-                "artifact_root": str(artifact_root.resolve()),
-                "source_checkout": str(source),
-                "bootstrap_seed": bootstrap_seed,
-                "scenarios": [scenario.to_private_dict() for scenario in scenarios],
-            },
-            sort_keys=True,
-        ).encode(),
-    )
+    payload = json.dumps(
+        {
+            "schema_version": "rosclaw.contact_push_private_holdout.v1",
+            "task_id": CONTACT_PUSH_TASK_ID,
+            "dataset_snapshot_hash": dataset_snapshot_hash,
+            "seed_ledger_manifest_hash": seed_ledger_manifest_hash,
+            "artifact_root": str(artifact_root.resolve()),
+            "source_checkout": str(source),
+            "bootstrap_seed": bootstrap_seed,
+            "scenarios": [scenario.to_private_dict() for scenario in scenarios],
+        },
+        sort_keys=True,
+    ).encode()
+    _write_private(path, payload)
+    return "sha256:" + hashlib.sha256(payload).hexdigest()
 
 
 class HiddenContactPushEvaluator:
@@ -165,12 +181,14 @@ class HiddenContactPushEvaluator:
         private_bundle_path: Path,
         signing_key_path: Path,
         source_checkout: Path,
+        expected_bundle_hash: str,
         timeout_sec: float = 3600.0,
     ) -> None:
         self.private_bundle_path = private_bundle_path.resolve()
         self.signing_key_path = signing_key_path.resolve()
         self.source_checkout = source_checkout.resolve()
         self.timeout_sec = timeout_sec
+        self.expected_bundle_hash = expected_bundle_hash
         for path in (self.private_bundle_path, self.signing_key_path):
             _assert_private_external_file(path, self.source_checkout)
         if not math.isfinite(timeout_sec) or not 0 < timeout_sec <= 86_400:
@@ -184,6 +202,8 @@ class HiddenContactPushEvaluator:
             args=(
                 str(self.private_bundle_path),
                 str(self.signing_key_path),
+                self.expected_bundle_hash,
+                str(self.source_checkout),
                 candidate.to_dict(),
                 sender,
             ),
@@ -231,11 +251,21 @@ def create_contact_push_signing_key(path: Path) -> str:
 def _contact_push_holdout_worker(
     private_bundle_path: str,
     signing_key_path: str,
+    expected_bundle_hash: str,
+    source_checkout: str,
     candidate_value: dict[str, Any],
     sender: Any,
 ) -> None:
     try:
-        private = json.loads(Path(private_bundle_path).read_text(encoding="utf-8"))
+        payload = Path(private_bundle_path).read_bytes()
+        if "sha256:" + hashlib.sha256(payload).hexdigest() != expected_bundle_hash:
+            raise ValueError("ContactPush private Holdout bundle changed")
+        private = json.loads(payload)
+        if (
+            private.get("task_id") != CONTACT_PUSH_TASK_ID
+            or private.get("source_checkout") != source_checkout
+        ):
+            raise ValueError("ContactPush private Holdout task or checkout mismatch")
         if private.get("schema_version") != "rosclaw.contact_push_private_holdout.v1":
             raise ValueError("invalid ContactPush private Holdout schema")
         candidate = ContactPushCandidate.from_dict(candidate_value)
@@ -294,19 +324,6 @@ def _episode_outcome(result: ContactPushResult) -> EpisodeOutcome:
     )
 
 
-def _episode_artifacts_valid(evidence: ContactPushEpisodeEvidence) -> bool:
-    paths = {
-        "trajectory_request.json": evidence.request_hash,
-        "trajectory_states.json": evidence.state_hash,
-        "simulation_receipt.json": evidence.receipt_hash,
-    }
-    return all(
-        path.is_file() and _hash_bytes(path.read_bytes()) == expected
-        for name, expected in paths.items()
-        if (path := evidence.artifact_root / name)
-    )
-
-
 def _result_finite(result: ContactPushResult) -> bool:
     return all(
         math.isfinite(value)
@@ -339,10 +356,6 @@ def _write_private(path: Path, payload: bytes) -> None:
         os.fsync(descriptor)
     finally:
         os.close(descriptor)
-
-
-def _hash_bytes(value: bytes) -> str:
-    return "sha256:" + hashlib.sha256(value).hexdigest()
 
 
 __all__ = [

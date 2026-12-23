@@ -23,6 +23,7 @@ from rosclaw.simforge.contact_push_evaluation import (
     HiddenContactPushEvaluator,
     create_contact_push_private_holdout,
     create_contact_push_signing_key,
+    evaluate_contact_push_candidate,
 )
 from rosclaw.simforge.contact_push_flywheel import (
     build_canary_regression_candidate,
@@ -81,6 +82,7 @@ from rosclaw.simforge.tasks.contact_push_v3 import (
     CONTACT_PUSH_TASK_ID,
     ContactPushPhysics,
     ContactPushPolicy,
+    ContactPushScenario,
     ContactPushStatus,
     generate_contact_push_scenarios,
 )
@@ -537,7 +539,7 @@ def test_hidden_contact_push_returns_only_signed_aggregate(tmp_path: Path) -> No
         root_seed=91,
     )
     private_bundle = tmp_path / "holdout-private.json"
-    create_contact_push_private_holdout(
+    bundle_hash = create_contact_push_private_holdout(
         path=private_bundle,
         scenarios=scenarios,
         artifact_root=tmp_path / "holdout-artifacts",
@@ -568,12 +570,19 @@ def test_hidden_contact_push_returns_only_signed_aggregate(tmp_path: Path) -> No
         lineage_refs=("dataset://contact_push",),
         human_involvement=HumanInvolvement(),
     )
-    signed = HiddenContactPushEvaluator(
+    evaluator = HiddenContactPushEvaluator(
         private_bundle_path=private_bundle,
+        expected_bundle_hash=bundle_hash,
         signing_key_path=signing_key,
         source_checkout=_CHECKOUT,
         timeout_sec=60,
-    ).evaluate(candidate)
+    )
+    signed = evaluator.evaluate(candidate)
+    private = json.loads(private_bundle.read_bytes())
+    private["scenarios"][0]["seed"] += 1
+    private_bundle.write_text(json.dumps(private, sort_keys=True))
+    with pytest.raises(RuntimeError, match="bundle changed"):
+        evaluator.evaluate(candidate)
 
     assert signed.verify(expected_public_key=public_key)
     assert signed.paired_episodes == 3
@@ -1191,3 +1200,99 @@ def test_contact_push_stress_requires_pinned_signature(tmp_path: Path) -> None:
             expected_public_key_path=public_key,
             minimum_worlds=20,
         )
+
+
+def test_private_scenario_rejects_invalid_identity() -> None:
+    scenario = generate_contact_push_scenarios(
+        ledger=SeedLedger(task_id=CONTACT_PUSH_TASK_ID),
+        partition=Partition.HOLDOUT,
+        count=1,
+        root_seed=91,
+    )[0]
+    raw = scenario.to_private_dict()
+    assert ContactPushScenario.from_private_dict(raw) == scenario
+    for change in (
+        {"seed": True},
+        {"seed": 2.5},
+        {"object_mass_kg": 0.9},
+        {"scenario_commitment": None},
+        {"initial_offset_y_m": False},
+    ):
+        with pytest.raises(ValueError):
+            ContactPushScenario.from_private_dict({**raw, **change})
+    for identifier in ("..", "../outside", "/absolute", "a\\b"):
+        with pytest.raises(ValueError):
+            replace(scenario, scenario_id=identifier)
+
+
+@pytest.mark.parametrize("mutation", ["none", "score", "swap", "trace", "receipt", "missing"])
+def test_contact_push_binds_paired_evidence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mutation: str
+) -> None:
+    scenarios = generate_contact_push_scenarios(
+        ledger=SeedLedger(task_id=CONTACT_PUSH_TASK_ID, secret=b"x" * 32),
+        partition=Partition.VALIDATION,
+        count=2,
+        root_seed=91,
+    )
+    policy = ContactPushPolicy.baseline()
+    candidate = ContactPushCandidate(
+        candidate_id="candidate_pair_contract",
+        candidate_type=ContactPushCandidateType.PARAMETER,
+        parent_policy_hash=policy.policy_hash,
+        failure_signature_id="failure_pair_contract",
+        task_card_hash=ContactPushTaskKnowledge.default().card_hash,
+        dataset_snapshot_hash="sha256:" + "a" * 64,
+        static_policy=replace(policy, policy_type="parameter"),
+        learned_policy=None,
+        lineage_refs=("dataset://contact_push",),
+        human_involvement=HumanInvolvement(),
+    )
+    original = ContactPushPhysics.run_and_record
+    recorded = []
+
+    def record(self, **kwargs):
+        evidence = original(self, **kwargs)
+        recorded.append(evidence)
+        if len(recorded) == 2:
+            if mutation == "score":
+                return replace(
+                    evidence, result=replace(evidence.result, success=not evidence.result.success)
+                )
+            if mutation == "swap":
+                return recorded[0]
+            if mutation == "missing":
+                (evidence.artifact_root / "trajectory_request.json").unlink()
+            if mutation in {"trace", "receipt"}:
+                trace = mutation == "trace"
+                path = evidence.artifact_root / (
+                    "trajectory_states.json" if trace else "simulation_receipt.json"
+                )
+                data = json.loads(path.read_text())
+                if trace:
+                    data["states"].clear()
+                else:
+                    data["practice_id"] = "other"
+                path.write_text(json.dumps(data, sort_keys=True, indent=2))
+                digest = "sha256:" + hashlib.sha256(path.read_bytes()).hexdigest()
+                return replace(evidence, **{"state_hash" if trace else "receipt_hash": digest})
+        return evidence
+
+    monkeypatch.setattr(ContactPushPhysics, "run_and_record", record)
+
+    def evaluate(cases):
+        return evaluate_contact_push_candidate(
+            scenarios=cases,
+            candidate=candidate,
+            partition=Partition.VALIDATION,
+            artifact_root=tmp_path,
+            source_checkout=_CHECKOUT,
+            bootstrap_seed=3,
+        )
+
+    bundle, pairs = evaluate(scenarios)
+    assert len(pairs) == bundle.paired_episodes == 2
+    assert bundle.attestation.artifact_hashes_valid is (mutation == "none")
+    with pytest.raises(ValueError, match="duplicate"):
+        evaluate((scenarios[0], replace(scenarios[1], seed=scenarios[0].seed)))
+    assert len(recorded) == 4

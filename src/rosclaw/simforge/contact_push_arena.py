@@ -143,7 +143,7 @@ def evaluate_contact_push_arena(
     )
     private_bundle = root / "holdout-private.json"
     holdout_artifact_root = root / "raw" / "holdout"
-    create_contact_push_private_holdout(
+    bundle_hash = create_contact_push_private_holdout(
         path=private_bundle,
         scenarios=holdout_scenarios,
         artifact_root=holdout_artifact_root,
@@ -163,6 +163,7 @@ def evaluate_contact_push_arena(
         raise ValueError("an external scorer requires a pinned holdout public key")
     signed_holdout = HiddenContactPushEvaluator(
         private_bundle_path=private_bundle,
+        expected_bundle_hash=bundle_hash,
         signing_key_path=signing_key,
         source_checkout=source_checkout,
         timeout_sec=7200,

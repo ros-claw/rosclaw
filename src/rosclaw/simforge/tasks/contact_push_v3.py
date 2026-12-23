@@ -6,6 +6,7 @@ import hashlib
 import json
 import math
 import random
+import re
 from dataclasses import asdict, dataclass
 from enum import StrEnum
 from pathlib import Path
@@ -71,11 +72,15 @@ class ContactPushScenario:
     friction_sensor_noise: float
 
     def __post_init__(self) -> None:
-        if not self.scenario_id:
+        if not isinstance(self.scenario_id, str) or not re.fullmatch(
+            r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", self.scenario_id
+        ):
             raise ValueError("contact-push scenario id is required")
-        if self.seed < 0:
+        if type(self.seed) is not int or not 0 <= self.seed < 2**63:
             raise ValueError("scenario seed must be non-negative")
-        if not self.seed_commitment.startswith("sha256:"):
+        if not isinstance(self.seed_commitment, str) or not re.fullmatch(
+            r"sha256:[0-9a-f]{64}", self.seed_commitment
+        ):
             raise ValueError("scenario seed commitment is required")
         bounds = {
             "object_mass_kg": (self.object_mass_kg, 0.15, 1.2),
@@ -86,7 +91,11 @@ class ContactPushScenario:
             "friction_sensor_noise": (self.friction_sensor_noise, -0.15, 0.15),
         }
         for name, (value, minimum, maximum) in bounds.items():
-            if not math.isfinite(value) or not minimum <= value <= maximum:
+            if (
+                type(value) not in (int, float)
+                or not math.isfinite(value)
+                or not minimum <= value <= maximum
+            ):
                 raise ValueError(f"{name} must be in [{minimum}, {maximum}]")
 
     @property
@@ -129,18 +138,13 @@ class ContactPushScenario:
 
     @classmethod
     def from_private_dict(cls, value: dict[str, Any]) -> ContactPushScenario:
-        return cls(
-            scenario_id=str(value["scenario_id"]),
-            partition=Partition(str(value["partition"])),
-            seed=int(value["seed"]),
-            seed_commitment=str(value["seed_commitment"]),
-            object_mass_kg=float(value["object_mass_kg"]),
-            floor_friction=float(value["floor_friction"]),
-            target_distance_m=float(value["target_distance_m"]),
-            initial_offset_y_m=float(value["initial_offset_y_m"]),
-            control_delay_sec=float(value["control_delay_sec"]),
-            friction_sensor_noise=float(value["friction_sensor_noise"]),
-        )
+        fields = value.copy()
+        commitment = fields.pop("scenario_commitment", None)
+        fields["partition"] = Partition(fields["partition"])
+        scenario = cls(**fields)
+        if scenario.scenario_commitment != commitment:
+            raise ValueError("ContactPush scenario commitment mismatch")
+        return scenario
 
 
 @dataclass(frozen=True)
@@ -445,23 +449,11 @@ class ContactPushPhysics:
             trace=tuple(trace),
         )
 
-    def run_and_record(
-        self,
-        *,
-        scenario: ContactPushScenario,
-        policy: ContactPushPolicy,
-        artifact_root: Path,
-        source_checkout: Path,
-        practice_id: str,
-    ) -> ContactPushEpisodeEvidence:
-        root = artifact_root.expanduser().resolve()
-        checkout = source_checkout.resolve()
-        if root == checkout or checkout in root.parents:
-            raise ValueError("raw ContactPush evidence must be outside the source checkout")
+    def _request(
+        self, scenario: ContactPushScenario, policy: ContactPushPolicy, practice_id: str
+    ) -> dict[str, Any]:
         episode_id = _episode_id(scenario, policy)
-        episode_root = root / episode_id
-        episode_root.mkdir(parents=True, exist_ok=False)
-        request = {
+        return {
             "schema_version": "rosclaw.contact_push_request.v1",
             "episode_id": episode_id,
             "practice_id": practice_id,
@@ -478,24 +470,29 @@ class ContactPushPhysics:
                 "trace_stride": self.trace_stride,
             },
         }
-        request_path = episode_root / "trajectory_request.json"
-        _write_json(request_path, request)
-        result = self.run(scenario, policy)
-        states_path = episode_root / "trajectory_states.json"
-        _write_json(
-            states_path,
-            {
-                "schema_version": "rosclaw.contact_push_states.v1",
-                "episode_id": episode_id,
-                "states": [asdict(item) for item in result.trace],
-                "result": result.summary_dict(),
-            },
-        )
-        request_hash = _hash_bytes(request_path.read_bytes())
-        state_hash = _hash_bytes(states_path.read_bytes())
-        replay = self.run(scenario, policy)
-        strict_replay = _results_equal(result, replay)
-        receipt = {
+
+    @staticmethod
+    def _states(episode_id: str, result: ContactPushResult) -> dict[str, Any]:
+        return {
+            "schema_version": "rosclaw.contact_push_states.v1",
+            "episode_id": episode_id,
+            "states": [asdict(item) for item in result.trace],
+            "result": result.summary_dict(),
+        }
+
+    @staticmethod
+    def _receipt(
+        scenario: ContactPushScenario,
+        policy: ContactPushPolicy,
+        practice_id: str,
+        result: ContactPushResult,
+        request_hash: str,
+        state_hash: str,
+        replay: ContactPushResult,
+    ) -> dict[str, Any]:
+        episode_id = _episode_id(scenario, policy)
+        strict_replay = result == replay
+        return {
             "schema_version": "rosclaw.contact_push_receipt.v1",
             "episode_id": episode_id,
             "practice_id": practice_id,
@@ -517,6 +514,99 @@ class ContactPushPhysics:
             },
             "evidence_domain": "SHADOW",
         }
+
+    def verify_artifacts(
+        self,
+        evidence: ContactPushEpisodeEvidence,
+        *,
+        scenario: ContactPushScenario,
+        policy: ContactPushPolicy,
+        artifact_root: Path,
+        practice_id: str,
+    ) -> bool:
+        """Bind recorded bytes to the requested arm and the exact outcome being scored."""
+        episode_id = _episode_id(scenario, policy)
+        root = artifact_root.expanduser().resolve() / episode_id
+        if (
+            evidence.artifact_root != root
+            or root.is_symlink()
+            or evidence.episode_id != episode_id
+            or evidence.practice_id != practice_id
+            or evidence.scenario != scenario
+            or evidence.policy != policy
+            or not evidence.strict_replay
+            or not evidence.independently_verified
+        ):
+            return False
+        result = evidence.result
+        expected = (
+            (
+                "trajectory_request.json",
+                evidence.request_hash,
+                self._request(scenario, policy, practice_id),
+            ),
+            ("trajectory_states.json", evidence.state_hash, self._states(episode_id, result)),
+            (
+                "simulation_receipt.json",
+                evidence.receipt_hash,
+                self._receipt(
+                    scenario,
+                    policy,
+                    practice_id,
+                    result,
+                    evidence.request_hash,
+                    evidence.state_hash,
+                    result,
+                ),
+            ),
+        )
+        try:
+            for name, digest, document in expected:
+                path = root / name
+                if path.is_symlink() or not path.is_file():
+                    return False
+                raw = path.read_bytes()
+                if (
+                    _hash_bytes(raw) != digest
+                    or raw
+                    != json.dumps(
+                        document, indent=2, sort_keys=True, ensure_ascii=False, allow_nan=False
+                    ).encode()
+                ):
+                    return False
+        except (OSError, ValueError):
+            return False
+        return True
+
+    def run_and_record(
+        self,
+        *,
+        scenario: ContactPushScenario,
+        policy: ContactPushPolicy,
+        artifact_root: Path,
+        source_checkout: Path,
+        practice_id: str,
+    ) -> ContactPushEpisodeEvidence:
+        root = artifact_root.expanduser().resolve()
+        checkout = source_checkout.resolve()
+        if root == checkout or checkout in root.parents:
+            raise ValueError("raw ContactPush evidence must be outside the source checkout")
+        episode_id = _episode_id(scenario, policy)
+        episode_root = root / episode_id
+        episode_root.mkdir(parents=True, exist_ok=False)
+        request = self._request(scenario, policy, practice_id)
+        request_path = episode_root / "trajectory_request.json"
+        _write_json(request_path, request)
+        result = self.run(scenario, policy)
+        states_path = episode_root / "trajectory_states.json"
+        _write_json(states_path, self._states(episode_id, result))
+        request_hash = _hash_bytes(request_path.read_bytes())
+        state_hash = _hash_bytes(states_path.read_bytes())
+        replay = self.run(scenario, policy)
+        strict_replay = result == replay
+        receipt = self._receipt(
+            scenario, policy, practice_id, result, request_hash, state_hash, replay
+        )
         receipt_path = episode_root / "simulation_receipt.json"
         _write_json(receipt_path, receipt)
         receipt_hash = _hash_bytes(receipt_path.read_bytes())
@@ -650,27 +740,6 @@ def build_contact_push_model_xml(
     """Return the canonical model for differential simulation backends."""
 
     return _model_xml(scenario, policy)
-
-
-def _results_equal(left: ContactPushResult, right: ContactPushResult) -> bool:
-    if left.status is not right.status or left.success is not right.success:
-        return False
-    numeric = (
-        "target_x_m",
-        "final_object_x_m",
-        "final_error_m",
-        "peak_contact_force_n",
-        "final_object_speed_mps",
-        "elapsed_sec",
-        "robustness",
-    )
-    return (
-        all(
-            math.isclose(getattr(left, name), getattr(right, name), rel_tol=0.0, abs_tol=1e-12)
-            for name in numeric
-        )
-        and left.steps == right.steps
-    )
 
 
 def _episode_id(scenario: ContactPushScenario, policy: ContactPushPolicy) -> str:
