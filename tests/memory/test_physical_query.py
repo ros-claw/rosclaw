@@ -1061,3 +1061,38 @@ def test_conflicting_episode_identity_returns_no_history():
     assert report["status"] == "ABSTAIN"
     assert report["omissions"] == {"task-episodic": "FACT_IDENTITY_CONFLICT"}
     assert not report["hits"]
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"observation_state": "stale"},
+        {"observation_state": "replay", "source": "file_replay:sample"},
+        {"observation_state": None},
+        {"is_stale": True},
+        {"is_stale": 0},
+        {"age_ms": -1},
+        {"age_ms": True},
+        {"age_ms": None},
+        {"source": "file_replay:sample"},
+        {"observation_comparable": False},
+        {"binding_current": False},
+        {"binding_current": None},
+        {"is_stale": None},
+        {"source": "unknown"},
+    ],
+)
+def test_comparison_requires_consistent_observation_on_both_routes(change):
+    facts = Facts()
+    live = _live(body_snapshot_hash="revision-old", age_ms=0, is_stale=False,
+                 source="sensor:test", binding_current=True)
+    live.update(change)
+    direct = build_retrieval_facade().compare_body_history(
+        facts, trusted_scope_id="site-a", body_id="limo-a", action_id="navigation-1",
+        evidence_domain="FIXTURE", live_body_state=live,
+    )
+    routed = _retrieve(_query(compare_current_body=True), facts, current_body=lambda: live)
+    assert routed["hits"][0]["usable_for_real_execution"] is False
+    assert routed["current_body"]["observation_comparable"] is False
+    assert routed["hits"][0]["compatibility"] == "CURRENT_OBSERVATION_UNAVAILABLE"
+    assert direct["compatibility"] == "CURRENT_OBSERVATION_UNAVAILABLE"

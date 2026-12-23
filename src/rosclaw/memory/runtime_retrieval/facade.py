@@ -37,7 +37,13 @@ from .fallback import (
     hybrid_mode_for,
 )
 from .native_retriever import VersionedNativeRetriever, ranked_candidates
-from .physical import PhysicalFactReader, PhysicalMemoryQuery, receipt_match, retrieve_physical
+from .physical import (
+    PhysicalFactReader,
+    PhysicalMemoryQuery,
+    comparable_observation,
+    receipt_match,
+    retrieve_physical,
+)
 from .provider_resolver import EmbeddingProviderResolver, ProviderUnavailableError
 from .result import (
     PurposePolicy,
@@ -204,7 +210,7 @@ class MemoryRetrievalFacade:
             return "DOMAIN_UNKNOWN"
         if active_domain != history["evidence_domain"]:
             return "DOMAIN_MISMATCH"
-        if live.get("observation_comparable") is False:
+        if not comparable_observation(live):
             return "CURRENT_OBSERVATION_UNAVAILABLE"
         return "MATCH"
 
@@ -401,8 +407,10 @@ class MemoryRetrievalFacade:
         reader = None
         if self._logical_name == DEFAULT_LOGICAL_NAME:
             if isinstance(source, SeekDBSQLStore):
-                def reader(ids: list[str]) -> dict[str, dict[str, Any]]:
+                def read_candidates(ids: list[str]) -> dict[str, dict[str, Any]]:
                     return {row["id"]: row for row in source.memory_candidates(query, ids=ids)}
+
+                reader = read_candidates
             else:
                 reader = getattr(source, "read_memory_items", None)
         retriever = VersionedNativeRetriever(

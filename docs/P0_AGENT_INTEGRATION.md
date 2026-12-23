@@ -167,6 +167,15 @@ a known action ID, set `episode_search` to
 `{"capability_id":"limo.navigate_to_pose","final_state":"TIMED_OUT"}`.
 The result identifies historical candidate receipts within the selected window.
 
+With `compare_current_body=true`, check the compatibility of each returned
+episode. A matching body ID and snapshot alone are insufficient. The daemon
+must confirm its binding and provide a non-stale observation with a valid
+age and consistent source. Older daemons that omit these fields cannot
+establish a match. A REPLAY match applies only to recorded evidence.
+Live ROS sources with no execution domain remain unclassified.
+Keep the historical receipt for diagnosis even when comparison fails.
+No match grants authority to execute an action.
+
 ### Migrate a legacy launcher
 
 The `rosclaw-mcp` and `rosclaw-mcp-serve` commands point to the same canonical

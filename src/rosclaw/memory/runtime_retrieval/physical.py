@@ -14,6 +14,11 @@ from time import monotonic
 from typing import TYPE_CHECKING, Any, Protocol
 
 from rosclaw.contracts.common import fact_time_key
+from rosclaw.contracts.observation import (
+    observation_age_valid,
+    observation_kind,
+    valid_replay_source,
+)
 from rosclaw.contracts.physical_memory import (
     EpisodeSearch as EpisodeSearch,
 )
@@ -54,6 +59,8 @@ _LIVE_FIELDS = {
     "evidence_domain",
     "observation_state",
     "age_ms",
+    "is_stale",
+    "binding_current",
     "source",
     "daemon_instance_id",
 }
@@ -356,6 +363,28 @@ def _load_window(
     return {"status": "FOUND", "value": value}
 
 
+def comparable_observation(value: dict[str, Any]) -> bool:
+    """A matching snapshot alone says nothing about the current sample."""
+    source = value.get("source")
+    domain = value.get("evidence_domain")
+    if (
+        value.get("binding_current") is not True
+        or value.get("observation_comparable", True) is not True
+        or not observation_age_valid(value.get("is_stale"), value.get("age_ms"))
+        or value["is_stale"]
+        or not isinstance(source, str)
+        or not domain
+        or domain == "UNKNOWN"
+    ):
+        return False
+    if domain == "REPLAY":
+        return value.get("observation_state") == "replay" and valid_replay_source(source)
+    kind = observation_kind(source)
+    if value.get("observation_state") != "live":
+        return False
+    return kind == "unverified" or (kind == "synthetic" and domain == "FIXTURE")
+
+
 def _load_current_body(
     query: PhysicalMemoryQuery,
     current_body: Callable[[], dict[str, Any]] | None,
@@ -369,10 +398,7 @@ def _load_current_body(
     if domain != "UNKNOWN" and domain not in query.allowed_domains:
         return {"status": "CURRENT_BODY_DOMAIN_NOT_ALLOWED"}
     body = {k: v for k, v in value.items() if k in _LIVE_FIELDS}
-    body["observation_comparable"] = domain != "UNKNOWN" and value.get("observation_state") in {
-        "live",
-        "replay",
-    }
+    body["observation_comparable"] = comparable_observation(value)
     return {"status": "FOUND", "value": body}
 
 

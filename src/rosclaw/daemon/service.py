@@ -439,6 +439,7 @@ class DaemonControlPlane:
                 "source": sample.get("source"),
                 "timestamp": sample.get("timestamp"),
                 "age_ms": state["age_ms"],
+                "is_stale": state.get("is_stale"),
             }
         readiness = state.get("readiness", {}).get("capabilities", {})
         capabilities = {}
@@ -495,6 +496,7 @@ class DaemonControlPlane:
                 }
         body = {
             "configured": bool(pack),
+            "binding_current": current,
             "instance_id": pack.get("instance_id"),
             "pack_ref": pack.get("pack_ref"),
             "manifest_digest": pack.get("manifest_digest"),

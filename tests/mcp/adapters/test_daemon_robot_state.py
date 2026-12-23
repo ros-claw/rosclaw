@@ -781,3 +781,39 @@ async def test_diagnostic_expires_while_waiting_for_event_loop(tmp_path, monkeyp
     else:
         assert rpc.get_robot_state.call_count == 2
         rpc.get_robot_state.assert_called_with(wait_for_first_sec=0)
+
+
+@pytest.mark.parametrize("stale,changed", [(False, False), (True, False), (False, True)])
+async def test_memory_replay_comparison_uses_daemon_freshness_and_binding(
+    daemon_client, monkeypatch, stale, changed
+):
+    from rosclaw.daemon.receipt_feed import receipt_fact
+    from rosclaw.mcp.tools import _query_physical_memory
+
+    rpc, runtime, _, daemon = daemon_client
+    if changed:
+        monkeypatch.setattr(daemon.service, "_check_binding", Mock(side_effect=ValueError))
+    runtime._sense = sense("file_replay:trajectory", stale=stale, collector="file_replay")
+    runtime.robot_pack_status = {"instance_id": "rh56-test", "body_snapshot_hash": "revision"}
+    monkeypatch.setattr("rosclaw.daemon.client.DaemonClient", lambda **kwargs: rpc)
+    receipt = {
+        "action_id": "past", "body_id": "rh56-test",
+        "body_snapshot_hash": "revision", "evidence_domain": "REPLAY",
+    }
+    row = receipt_fact("site", "b" * 64, 1, "2026-12-01T00:00:00Z", receipt)
+    store = Mock()
+    store.read_receipt_facts.return_value = [row]
+    monkeypatch.setenv("ROSCLAW_MEMORY_SCOPE", "site")
+    monkeypatch.setenv("ROSCLAW_MEMORY_SEEKDB_URL", "seekdb://reader@fixture/rosclaw")
+    monkeypatch.setattr("rosclaw.memory.seekdb_client.SeekDBSQLStore", Mock(return_value=store))
+    report = await _query_physical_memory({
+        "body_id": "rh56-test", "action_id": "past", "allowed_domains": ["REPLAY"],
+        "compare_current_body": True,
+    })
+    live = report["current_body"]
+    assert live["is_stale"] is stale
+    assert live["binding_current"] is (not changed)
+    assert report["usable_for_real_execution"] is False
+    expected = "CURRENT_OBSERVATION_UNAVAILABLE" if stale or changed else "MATCH"
+    assert report["hits"][0]["compatibility"] == expected
+    assert report["authorization_granted"] is False

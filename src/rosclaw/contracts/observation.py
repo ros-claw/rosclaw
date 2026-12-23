@@ -48,13 +48,18 @@ def observation_provenance(body: dict[str, Any], robot_id: object, *, replay: bo
         or not isinstance(robot_id, str)
         or not robot_id.strip()
         or body.get("robot_id") != robot_id
-        or type(stamp) not in (int, float)
+        or (type(stamp) is not int and type(stamp) is not float)
         or not 0 <= stamp < 2**64
         or (not replay and stamp == 0)
     ):
         return False
     if not replay:
         return observation_kind(source) == "unverified"
+    return valid_replay_source(source)
+
+
+def valid_replay_source(source: str) -> bool:
+    """Require a named recording, excluding the empty replay sentinel."""
     return (
         observation_kind(source) == "historical_replay"
         and source.startswith("file_replay:")

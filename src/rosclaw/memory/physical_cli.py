@@ -37,6 +37,8 @@ def _read_current_body(*, timeout_sec: float) -> dict[str, Any]:
                 "evidence_domain": "REPLAY" if observation["state"] == "replay" else None,
                 "observation_state": observation["state"],
                 "age_ms": observation.get("age_ms"),
+                "is_stale": observation.get("is_stale"),
+                "binding_current": body.get("binding_current"),
                 "source": observation.get("source"),
                 "daemon_instance_id": inventory.get("daemon_instance_id"),
             }

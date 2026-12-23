@@ -178,7 +178,9 @@ def test_body_expert_compares_historical_receipt_to_fresh_state(
         action_id="compare-action",
         evidence_domain=historical_domain,
         live_body_state={"body_id": live_body, "body_snapshot_hash": live_revision,
-                         "evidence_domain": "SHADOW"},
+                         "evidence_domain": "SHADOW", "observation_state": "live",
+                         "source": "sensor:fixture", "is_stale": False, "age_ms": 0,
+                         "binding_current": True},
     )
     assert report["status"] == "FOUND"
     assert report["compatibility"] == expected
