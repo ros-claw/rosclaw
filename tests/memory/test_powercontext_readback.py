@@ -459,3 +459,38 @@ def test_verified_receipt_and_locator_use_the_same_powercontext_source_identity(
     receipt = HistoricalReceipt.model_validate(item["content"])
     assert receipt.source_id == item["lineage"]["sources"][0]["source_id"]
     assert receipt.model_copy(update={"revision": "42"}).source_id == receipt.source_id
+
+
+def test_stalled_artifacts_cannot_starve_receipts(monkeypatch):
+    from rosclaw.memory.runtime_retrieval import physical
+
+    # Two blocked lookups would exhaust a shared two-slot pool.
+    monkeypatch.setattr(physical, "_READ_SLOTS", threading.BoundedSemaphore(2))
+    slots = threading.BoundedSemaphore(2)
+    monkeypatch.setitem(physical._RESERVED_SLOTS, "powercontext", slots)
+    store = Store()
+    release = threading.Event()
+    entered = threading.Semaphore(0)
+
+    def stall(*_):
+        entered.release()
+        release.wait(5)
+        raise RuntimeError("offline")
+
+    try:
+        for _ in range(2):
+            report = retrieve(store, stall, timeout_ms=100)
+            assert entered.acquire(timeout=1)
+            assert report["omissions"]["powercontext"] == "TIMEOUT"
+        report = retrieve(store, stall)
+        assert report["hits"][0]["value"]["action_id"] == "slide-2"
+        assert report["omissions"] == {"powercontext": "READ_CAPACITY_EXHAUSTED"}
+        assert not entered.acquire(blocking=False)
+    finally:
+        release.set()
+    # Wait for the underlying reads to exit, independently of client timeouts.
+    assert slots.acquire(timeout=2)
+    assert slots.acquire(timeout=2)
+    slots.release(2)
+    recovered = retrieve(store, lambda *_: {"results": [artifact(store)]})
+    assert recovered["status"] == "FOUND" and "powercontext" in recovered["hits"][0]

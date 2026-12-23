@@ -432,6 +432,16 @@ retain their original projections and digests. A missing code or no matching
 record leaves the cause unknown. Upgrade feed readers before writers. Older
 readers may reject pages containing the new optional field.
 
+Check `omissions` before treating an empty result as missing history.
+Each process allows four concurrent history reads, two live body reads
+and two optional PowerContext checks. A timed-out read holds its slot
+until the underlying driver returns. Other pools remain available.
+`READ_CAPACITY_EXHAUSTED` means the selected pool is busy. Retry the read
+with backoff. Never resubmit the action to refresh a receipt.
+Episode search returns repeated identical facts once. If one evidence ID
+has conflicting digests, the episode expert withholds the results and
+reports `FACT_IDENTITY_CONFLICT`. Reconcile the source records before use.
+
 ### Inspect a fact queue
 
 Use the private queue path from the receipt, recording or PowerContext

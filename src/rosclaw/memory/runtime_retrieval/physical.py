@@ -44,7 +44,10 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-_READ_SLOTS = BoundedSemaphore(8)
+# A timed-out reader may still be blocked in its driver. Partition the
+# eight slots so optional corroboration cannot starve SQL or live state.
+_READ_SLOTS = BoundedSemaphore(4)
+_RESERVED_SLOTS = {"body": BoundedSemaphore(2), "powercontext": BoundedSemaphore(2)}
 _LIVE_FIELDS = {
     "body_id",
     "body_snapshot_hash",
@@ -82,24 +85,26 @@ class _Read:
 
 def _bounded_read(read: _Read) -> Future[dict[str, Any]]:
     future: Future[dict[str, Any]] = Future()
-    if not _READ_SLOTS.acquire(blocking=False):
+    slots = _RESERVED_SLOTS.get(read.expert, _READ_SLOTS)
+    if not slots.acquire(blocking=False):
         future.set_result({"status": "READ_CAPACITY_EXHAUSTED"})
         return future
 
     def run() -> None:
         try:
-            future.set_result(read.load())
+            result = read.load()
         except Exception as exc:
             # Registration is trusted. Only the error type may cross the data boundary.
             logger.debug("Physical memory read %s failed (%s)", read.expert, type(exc).__name__)
-            future.set_result({"status": "SOURCE_UNAVAILABLE"})
+            result = {"status": "SOURCE_UNAVAILABLE"}
         finally:
-            _READ_SLOTS.release()
+            slots.release()
+        future.set_result(result)
 
     try:
         Thread(target=run, daemon=True, name=f"physical-memory:{read.expert}").start()
     except RuntimeError:
-        _READ_SLOTS.release()
+        slots.release()
         future.set_result({"status": "READ_CAPACITY_EXHAUSTED"})
     return future
 
@@ -453,10 +458,19 @@ def _search_episodes(store: PhysicalFactReader, query: PhysicalMemoryQuery, scop
     if any(row.get(key) != value for row in candidates for key, value in filters.items()):
         return {"status": "FACT_SCOPE_MISMATCH"}
     matches = []
+    seen: dict[str, str] = {}
     for row in candidates[: search.candidate_limit]:
         match = receipt_match(row, summary=True)
         if match["status"] != "FOUND":
             return match
+        # A paginated reader can repeat a boundary row. Conflicting sealed
+        # versions of one identity must never win by arrival order.
+        identity, digest = row["id"], row["content_hash"]
+        if identity in seen:
+            if seen[identity] != digest:
+                return {"status": "FACT_IDENTITY_CONFLICT"}
+            continue
+        seen[identity] = digest
         receipt = match["value"]
         if any(receipt.get(key) != value for key, value in selectors.items()):
             continue

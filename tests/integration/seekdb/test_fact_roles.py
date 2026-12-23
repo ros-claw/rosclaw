@@ -207,3 +207,78 @@ def test_site_roles_reject_cross_scope_sql_and_cannot_rebind(
     finally:
         for store in (full, send, read):
             store.disconnect()
+
+
+def test_episode_discovery_against_scoped_seekdb(roles, record_testsuite_property):
+    """60 no-ID queries with case-sensitive neighbours and a read-only site view.
+
+    These are structured regression labels, not a hardware or language benchmark.
+    """
+    from rosclaw.contracts.physical_memory import PhysicalMemoryQuery
+    from rosclaw.memory.runtime_retrieval.facade import build_retrieval_facade
+
+    admin, base, site, owner, _, reader, url = roles
+    assert _dispatch(["db", "fact-views", "--database", site, "--scope", "Lab"]) == 0
+    admin.execute(f"GRANT SELECT ON {site}.daemon_receipt_facts TO {reader}")
+    write = SeekDBSQLStore(url(owner, base))
+    read = SeekDBSQLStore(url(reader, site))
+    facade = build_retrieval_facade()
+    domains = ("FIXTURE", "SIMULATION", "SHADOW")
+    bodies = ("cart", "Cart", "arm", "Arm")
+    cases = (
+        ({}, [5, 4, 3, 2, 1]),
+        ({"final_state": "FAILED"}, [4, 2, 0]),
+        ({"fault_code": "DAEMON_ACTION_FAILED"}, [4, 0]),
+        ({"not_before": "2026-12-01T01:02:00+01:00", "before": "2026-12-01T00:04:00Z"}, [3, 2]),
+        ({"capability_id": "lab.Move"}, []),
+    )
+    labels = {}
+    try:
+        for scope in ("Lab", "lab"):
+            for domain in domains:
+                for body in bodies:
+                    for minute in range(6):
+                        action = f"{domain}-{body}-{minute}"
+                        payload = {
+                            "schema_version": "rosclaw.receipt.v1",
+                            "action_id": action,
+                            "body_id": body,
+                            "capability_id": "lab.move",
+                            "mode": domain,
+                            "evidence_domain": domain,
+                            "evidence_level": "REQUESTED",
+                            "final_state": "FAILED" if minute % 2 == 0 else "CANCELLED",
+                        }
+                        if minute in (0, 4):
+                            payload["fault_code"] = "DAEMON_ACTION_FAILED"
+                        fact = receipt_fact(
+                            scope, "a" * 64, len(labels) + 1, f"2026-12-01T00:0{minute}:00Z", payload
+                        )
+                        labels[scope, domain, body, minute] = fact["id"]
+                        write.write_receipt_fact(fact)
+
+        for domain in domains:
+            for body in bodies:
+                for selectors, minutes in cases:
+                    expected = [labels["Lab", domain, body, m] for m in minutes]
+                    query = PhysicalMemoryQuery.model_validate({
+                        "body_id": body, "allowed_domains": [domain], "episode_search": selectors,
+                    })
+                    result = facade.retrieve_physical(query, trusted_scope_id="Lab", store=read)
+                    hits = result["hits"]
+                    actual = [h["evidence"]["evidence_id"] for h in hits]
+                    record_testsuite_property("episode", json.dumps({
+                        "body": body, "domain": domain, "selectors": selectors,
+                        "expected": expected, "actual": actual, "status": result["status"],
+                    }))
+                    assert result["status"] == (
+                        "ABSTAIN" if not minutes else "FOUND" if selectors else "PARTIAL"
+                    ), result
+                    assert actual == expected
+                    assert all(h["historical"] and not h["usable_for_real_execution"] for h in hits)
+                    assert not result["authorization_granted"]
+                    if not minutes:
+                        assert result["expert_status"]["task-episodic"] == "FACT_NOT_FOUND"
+    finally:
+        read.disconnect()
+        write.disconnect()

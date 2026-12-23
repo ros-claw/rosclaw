@@ -1027,3 +1027,37 @@ async def test_episode_guidance_preserves_evidence_and_byte_budget(monkeypatch, 
     limited = await _query_physical_memory({**query, "max_bytes": 1024})
     assert len(json.dumps(limited).encode()) <= 1024
     assert limited["hits"] == [hit] and "guidance" not in limited
+
+
+def test_live_body_remains_available_when_all_history_slots_are_busy(monkeypatch):
+    from rosclaw.memory.runtime_retrieval import physical
+
+    monkeypatch.setattr(physical, "_READ_SLOTS", threading.BoundedSemaphore(0))
+    facts = Facts()
+    report = _retrieve(_query(compare_current_body=True), facts, current_body=_live)
+    assert report["current_body"]["body_snapshot_hash"] == "revision-new"
+    assert report["status"] == "PARTIAL"
+    assert report["omissions"] == {"task-episodic": "READ_CAPACITY_EXHAUSTED"}
+    assert not facts.reads
+
+
+def test_repeated_episode_fact_cannot_consume_top_k():
+    facts = Facts()
+    older = receipt_fact("site-a", "a" * 64, 1, "2026-12-01T11:00:00Z",
+                         dict(facts.receipt["receipt"], action_id="navigation-0"))
+    facts.search_receipt_facts = lambda *a, **kw: [facts.receipt, facts.receipt, older]
+    report = _retrieve(_query(action_id=None, episode_search={}, top_k=2), facts)
+    assert [hit["value"]["action_id"] for hit in report["hits"]] == ["navigation-1", "navigation-0"]
+
+
+def test_conflicting_episode_identity_returns_no_history():
+    facts = Facts()
+    changed = receipt_fact(
+        "site-a", "a" * 64, 2, "2026-12-01T12:00:00+00:00",
+        dict(facts.receipt["receipt"], body_snapshot_hash="revision-altered"),
+    )
+    facts.search_receipt_facts = lambda *a, **kw: [facts.receipt, changed]
+    report = _retrieve(_query(action_id=None, episode_search={}), facts)
+    assert report["status"] == "ABSTAIN"
+    assert report["omissions"] == {"task-episodic": "FACT_IDENTITY_CONFLICT"}
+    assert not report["hits"]
