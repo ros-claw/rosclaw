@@ -61,6 +61,8 @@ def ranked_candidates(
     intervention = policy.purpose is RetrievalPurpose.HOW_INTERVENTION
     ranked = terms.rank(
         items, query, recovery_boost=INTERVENTION_ACTIONABILITY_BOOST if intervention else 1.0,
+        # BM25 already used corpus statistics. Its shortlist is a biased sample.
+        preselected=descriptor is not None,
     )
     joints = terms.exact.get("joints") or []
     failures = terms.exact.get("failure_types") or []

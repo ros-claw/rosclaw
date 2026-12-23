@@ -281,3 +281,31 @@ def test_single_term_translation_has_no_frequency_penalty():
     ]
     for _, parts, item in terms.rank(iter(items), query):
         assert parts["lexical_raw"] == lexical_overlap(terms.tokens, item.title, item.document)
+
+
+def test_native_shortlist_does_not_reestimate_document_frequency():
+    from rosclaw.memory.retrieval import QueryTerms
+    from rosclaw.memory.runtime_retrieval.active_resolver import ActiveIndexDescriptor
+    from rosclaw.memory.runtime_retrieval.native_retriever import ranked_candidates
+    from rosclaw.memory.runtime_retrieval.result import RetrievalPurpose, policy_for
+
+    query = MemoryQuery(text="motor driver encoder slip", robot_id="lab")
+    items = [
+        MemoryItem(
+            memory_type="episodic", robot_id="lab", memory_id=str(i),
+            title="", document=text, event_time=1.0,
+        )
+        for i, text in enumerate(
+            ["motor driver normal", "motor driver status", "motor driver idle",
+             "motor driver stopped", "encoder slip"]
+        )
+    ]
+    index = ActiveIndexDescriptor(
+        "memory", "generation", "profile", "model", "1", 32, "standard", True, "cosine", 1.0
+    )
+    policy = policy_for(RetrievalPurpose.HUMAN_SEARCH)
+    terms = QueryTerms(query.text)
+    native = ranked_candidates(items, query, terms, policy, semantics="native", descriptor=index)
+    assert native[0].memory_id == "0"
+    source = ranked_candidates(items, query, terms, policy, semantics="source")
+    assert source[0].memory_id == "4"

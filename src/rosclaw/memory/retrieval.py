@@ -183,9 +183,9 @@ class QueryTerms:
         self.hand_body = f"rh56_{hands[0]}_01" if len(hands) == 1 else None
         self.wanted_body = self.hand_body or (bodies[0] if bodies else None)
 
-    def _overlaps(self, items: Iterable[MemoryItem]) -> Iterable[tuple[MemoryItem, float]]:
+    def _overlaps(self, items: Iterable[MemoryItem], *, preselected: bool) -> Iterable[tuple[MemoryItem, float]]:
         # A single term and its translations have no relative specificity.
-        if not self._weight_terms:
+        if preselected or not self._weight_terms:
             for item in items:
                 yield item, lexical_overlap(self.tokens, item.title, item.document)
             return
@@ -208,12 +208,13 @@ class QueryTerms:
         self, items: Iterable[MemoryItem], query: MemoryQuery, *,
         weights: dict[str, float] | None = None, vectors: dict[str, float] | None = None,
         half_life_s: float = 30 * 86400, recovery_boost: float = 1.0,
+        preselected: bool = False,
     ) -> list[tuple[float, dict[str, Any], MemoryItem]]:
         """Fuse eligible items. Preserve input order on equal domain scores."""
         weights = weights or DEFAULT_FUSION_WEIGHTS
         now = time.time()
         scored = []
-        for item, overlap in self._overlaps(items):
+        for item, overlap in self._overlaps(items, preselected=preselected):
             parts: dict[str, Any] = score_parts(
                 item, query, lexical=overlap, now=now, half_life_s=half_life_s,
                 vector=vectors.get(item.memory_id, 0.0) if vectors else 0.0,
