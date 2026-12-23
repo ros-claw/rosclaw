@@ -131,6 +131,8 @@ class _LimoCollector(BodyStateCollector):
             raise ObservationUnavailableError(ObservationFailure.WORKER)
         reply = decode_limo_json(output, limit=self.response_limit)
         if status != 0 or reply.get("ok") is not True:
+            if reply.get("protocol") == _PROTOCOL and reply.get("error_code") == "TF_TIMEOUT":
+                raise ObservationUnavailableError(ObservationFailure.TIMEOUT)
             error = reply.get("error")
             if isinstance(error, str):
                 if error.startswith("ImportError:"):
@@ -150,7 +152,9 @@ class LimoPoseCollector(_LimoCollector):
     name = "ros1:limo_tf"
 
     worker = _WORKER
-    request = {"protocol": _PROTOCOL, "timeout_sec": 0.5}
+    # Melodic starts the timer before ROS registration and TF subscription.
+    # Reserve the remaining 0.5 s of the process budget for startup and exit.
+    request = {"protocol": _PROTOCOL, "timeout_sec": 1.0}
     response_limit = 8192
 
     def _state_from_reply(self, reply: dict[str, Any]) -> BodyState:

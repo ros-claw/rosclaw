@@ -22,6 +22,7 @@ from rosclaw.robot_pack.limo_observation import LimoPoseCollector, observation_m
 from rosclaw.robot_pack.schema import RobotPackManifest
 from rosclaw.robot_pack.store import RobotPackStore
 from rosclaw.robot_pack.verifier import signature_payload
+from rosclaw.sense.collectors.base import ObservationFailure, ObservationUnavailableError
 from rosclaw.sense.config import SenseConfig
 from rosclaw.sense.runtime import SenseRuntime
 
@@ -80,6 +81,9 @@ assert 0.1 <= request["timeout_sec"] <= 5.0
 assert os.environ["ROS_MASTER_URI"] == "http://fixture:11311"
 now = time.time_ns()
 scenario = os.environ.get("FIXTURE_CASE")
+if scenario == "timeout" or (scenario == "slow-registration" and request["timeout_sec"] <= 0.6):
+    print(json.dumps({"ok": False, "protocol": request["protocol"], "error_code": "TF_TIMEOUT"}))
+    sys.exit(1)
 stamp = lambda n: dict(zip(("secs", "nsecs"), divmod(n, 1_000_000_000)))
 source_age = 10_000_000_000 if scenario == "stale" else 350_000_000
 source = now - source_age
@@ -124,6 +128,16 @@ def _collector(adapter, scenario=""):
         python_executable=sys.executable,
         environment={"ROS_MASTER_URI": "http://fixture:11311", "FIXTURE_CASE": scenario},
     )
+
+
+def test_tf_registration_budget_preserves_deadline_and_failure_reason(adapter):
+    collector = _collector(adapter, "slow-registration")
+    assert collector.request["timeout_sec"] < collector.worker_timeout_sec
+    state = collector.collect()
+    assert state.raw["received_wall_time"] - state.timestamp == pytest.approx(0.35, abs=1e-5)
+    with pytest.raises(ObservationUnavailableError) as failure:
+        _collector(adapter, "timeout").collect()
+    assert failure.value.failure is ObservationFailure.TIMEOUT
 
 
 def test_worker_preserves_source_time_and_the_loaded_bytes(adapter):
