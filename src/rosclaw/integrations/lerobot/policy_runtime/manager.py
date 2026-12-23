@@ -185,7 +185,10 @@ class PersistentRuntimeManager:
         except RuntimeError as exc:
             with self._lock:
                 self._pending.pop(request_id, None)
-            return {"status": "error", "error": {"code": "worker_died", "message": str(exc)}}
+                # EOF may have already resolved this request while send was failing.
+                self._responses.pop(request_id, None)
+            message = self._worker_failure_message(str(exc))
+            return {"status": "error", "error": {"code": "worker_died", "message": message}}
 
         if not event.wait(timeout=timeout_sec):
             with self._lock:

@@ -133,7 +133,10 @@ def test_manager_start_hello(manager: PersistentRuntimeManager) -> None:
     assert manager.state.pid is not None
 
 
-def test_manager_start_reports_worker_stderr(tmp_path: Path) -> None:
+@pytest.mark.parametrize("exit_before_send", [False, True])
+def test_manager_start_reports_worker_stderr(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, exit_before_send: bool
+) -> None:
     pkg_dir = tmp_path / "broken_worker"
     pkg_dir.mkdir()
     (pkg_dir / "__init__.py").write_text("", encoding="utf-8")
@@ -147,6 +150,16 @@ def test_manager_start_reports_worker_stderr(tmp_path: Path) -> None:
         env={"PYTHONPATH": str(tmp_path)},
         startup_timeout_sec=5.0,
     )
+
+    if exit_before_send:
+        send = manager._send_line
+
+        def send_after_exit(line: str) -> None:
+            assert manager._process is not None
+            manager._process.wait(timeout=5)
+            send(line)
+
+        monkeypatch.setattr(manager, "_send_line", send_after_exit)
 
     state = manager.start()
 
