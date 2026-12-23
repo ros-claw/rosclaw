@@ -136,8 +136,12 @@ async def _evaluate(
     ):
         return "MODEL_WORKER_MISMATCH", None, None
     issued_at_ns = time_ns()
-    if monotonic_ns() >= freshness_deadline_ns or not now_ns <= issued_at_ns < expires_ns:
+    finished_ns = monotonic_ns()
+    if finished_ns >= freshness_deadline_ns or not now_ns <= issued_at_ns < expires_ns:
         return "MODEL_OBSERVATION_STALE", raw, None
+    # A ready response can win the race with the HTTP timeout callback.
+    if finished_ns - started_ns >= timeout_ms * 1_000_000:
+        return "MODEL_TIMEOUT", None, None
     if reply.status == "ood":
         return "MODEL_OUT_OF_DISTRIBUTION", raw, None
     if any(region.label not in request.labels for region in reply.regions):

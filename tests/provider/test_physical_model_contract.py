@@ -157,6 +157,7 @@ STANDALONE_CASES = [
     ("clipped_horizon", None, 1),
     ("low_confidence", "MODEL_CONFIDENCE_TOO_LOW", 1),
     ("timeout", "MODEL_TIMEOUT", 1),
+    ("late_success", "MODEL_TIMEOUT", 1),
     ("redirect", "MODEL_ENDPOINT_FAILED", 1),
 ]
 
@@ -305,6 +306,15 @@ def test_provider_cli_physical_model_contract(
     source = tmp_path / "input.json"
     now = time_ns()
     max_age = SIGNED_LIMITS["max_age_ms"] if pack_bound else 10000
+    if fault == "late_success":
+        # Transport completion can race a delayed event-loop timeout callback.
+        budget_ms = SIGNED_LIMITS["timeout_ms"] if pack_bound else 6000
+        started = monotonic_ns()
+        monkeypatch.setattr(
+            physical_model,
+            "monotonic_ns",
+            lambda: started + (budget_ms * 1_000_000 if requests else 0),
+        )
     if fault == "clock_reset":
         started = monotonic_ns()
         monkeypatch.setattr(
