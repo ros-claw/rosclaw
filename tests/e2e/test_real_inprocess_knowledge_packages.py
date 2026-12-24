@@ -104,3 +104,25 @@ def test_real_inprocess_know_how_reference_loop(tmp_path):
     tracker.unsubscribe()
     assert not hasattr(store, "trajectories")
     manager.close()
+
+
+@pytest.mark.parametrize("receiver", ["know", "how"])
+@pytest.mark.parametrize("ack", [None, "false", 1])
+def test_inprocess_ack_requires_explicit_boolean(monkeypatch, receiver, ack):
+    from rosclaw.knowledge.feedback_adapter import build_usage_feedback
+
+    manager = KnowledgeServiceManager(
+        KnowledgeServiceConfig(mode="inprocess"), inprocess_store=InMemoryKnowStore()
+    )
+    feedback = build_usage_feedback(
+        reference_pack_id="manual", knowledge_unit_id="a", context_hash="a" * 64, verdict="unknown"
+    )
+    try:
+        if receiver == "know":
+            monkeypatch.setattr(manager.know.store, "put_feedback", lambda _: ack)
+        else:
+            monkeypatch.setattr(manager.how.engine, "submit_feedback", lambda _: ack)
+        with pytest.raises(ValueError, match="acknowledgement"):
+            getattr(manager, receiver).submit_feedback(feedback)
+    finally:
+        manager.close()

@@ -3,43 +3,19 @@
 from __future__ import annotations
 
 import json
-import urllib.error
-import urllib.request
 from typing import Any
 
+from ._http import ServiceClient, ServiceUnavailableError
 from .contracts import HowAdviceBundleV2, HowAdviceRequestV2, KnowledgeUsageFeedbackV1
+from .feedback_adapter import feedback_ack
 
 
-class HowUnavailableError(RuntimeError):
+class HowUnavailableError(ServiceUnavailableError):
     pass
 
 
-class HttpHowClient:
-    def __init__(self, base_url: str, *, api_key: str = "", timeout: float = 15.0) -> None:
-        if not base_url.startswith(("http://", "https://")):
-            raise ValueError("How URL must use http:// or https://")
-        self.base_url = base_url.rstrip("/")
-        self.api_key = api_key
-        self.timeout = timeout
-
-    def _request(self, method: str, path: str, payload: dict[str, Any] | None = None) -> bytes:
-        headers = {"Accept": "application/json"}
-        body = None
-        if payload is not None:
-            headers["Content-Type"] = "application/json"
-            body = json.dumps(payload, ensure_ascii=False).encode()
-        if self.api_key:
-            headers["X-API-Key"] = self.api_key
-        request = urllib.request.Request(
-            f"{self.base_url}{path}", data=body, headers=headers, method=method
-        )
-        try:
-            with urllib.request.urlopen(request, timeout=self.timeout) as response:
-                return response.read(10_000_000)
-        except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError) as exc:
-            raise HowUnavailableError(
-                f"How request failed: {method} {path}: {type(exc).__name__}"
-            ) from exc
+class HttpHowClient(ServiceClient):
+    error = HowUnavailableError
 
     def health(self) -> dict[str, Any]:
         return json.loads(self._request("GET", "/how/v2/health"))
@@ -55,13 +31,9 @@ class HttpHowClient:
         return HowAdviceBundleV2.validate_wire_json(raw)
 
     def submit_feedback(self, feedback: KnowledgeUsageFeedbackV1) -> bool:
-        raw = self._request(
-            "POST", "/how/v2/feedback", feedback.model_dump(mode="json", exclude_none=True)
+        return self._feedback(
+            "/how/v2/feedback", feedback.model_dump(mode="json", exclude_none=True)
         )
-        created=json.loads(raw).get("created")
-        if type(created) is not bool:
-            raise ValueError("invalid feedback acknowledgement")
-        return created
 
 
 class InProcessHowClient:
@@ -122,7 +94,7 @@ class InProcessHowClient:
     def submit_feedback(self, feedback: KnowledgeUsageFeedbackV1) -> bool:
         from rosclaw_how.v2 import KnowledgeUsageFeedbackV1 as ExternalFeedbackV1
 
-        return bool(
+        return feedback_ack(
             self.engine.submit_feedback(
                 ExternalFeedbackV1.validate_wire_json(feedback.to_wire_json())
             )

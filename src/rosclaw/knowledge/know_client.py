@@ -4,49 +4,25 @@ from __future__ import annotations
 
 import asyncio
 import json
-import urllib.error
 import urllib.parse
-import urllib.request
 from typing import Any
 
+from ._http import ServiceClient, ServiceUnavailableError
 from .contracts import (
     KnowledgeUsageFeedbackV1,
     ReferenceContextV2,
     ReferencePackV2,
     ResearchRequestV2,
 )
+from .feedback_adapter import feedback_ack
 
 
-class KnowUnavailableError(RuntimeError):
+class KnowUnavailableError(ServiceUnavailableError):
     """Raised at the optional service boundary; Core remains operational."""
 
 
-class HttpKnowClient:
-    def __init__(self, base_url: str, *, api_key: str = "", timeout: float = 15.0) -> None:
-        if not base_url.startswith(("http://", "https://")):
-            raise ValueError("Know URL must use http:// or https://")
-        self.base_url = base_url.rstrip("/")
-        self.api_key = api_key
-        self.timeout = timeout
-
-    def _request(self, method: str, path: str, payload: dict[str, Any] | None = None) -> bytes:
-        headers = {"Accept": "application/json"}
-        body = None
-        if payload is not None:
-            headers["Content-Type"] = "application/json"
-            body = json.dumps(payload, ensure_ascii=False).encode()
-        if self.api_key:
-            headers["X-API-Key"] = self.api_key
-        request = urllib.request.Request(
-            f"{self.base_url}{path}", data=body, headers=headers, method=method
-        )
-        try:
-            with urllib.request.urlopen(request, timeout=self.timeout) as response:
-                return response.read(10_000_000)
-        except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError) as exc:
-            raise KnowUnavailableError(
-                f"Know request failed: {method} {path}: {type(exc).__name__}"
-            ) from exc
+class HttpKnowClient(ServiceClient):
+    error = KnowUnavailableError
 
     def health(self) -> dict[str, Any]:
         payload = json.loads(self._request("GET", "/know/v2/health"))
@@ -74,9 +50,8 @@ class HttpKnowClient:
     def project_diff(
         self, *, project_id: str, from_snapshot: str, to_snapshot: str
     ) -> dict[str, Any]:
-        path = (
-            f"/know/v2/projects/{project_id}/diff?"
-            + urllib.parse.urlencode({"from": from_snapshot, "to": to_snapshot})
+        path = f"/know/v2/projects/{project_id}/diff?" + urllib.parse.urlencode(
+            {"from": from_snapshot, "to": to_snapshot}
         )
         return json.loads(self._request("GET", path))
 
@@ -109,20 +84,24 @@ class HttpKnowClient:
         return ReferencePackV2.validate_wire_json(raw)
 
     def get_reference_pack(self, reference_pack_id: str) -> ReferencePackV2 | None:
+        key = urllib.parse.quote(reference_pack_id, safe="")
+        if key in ("", ".", ".."):
+            raise KnowUnavailableError("invalid reference identifier")
         try:
-            raw = self._request("GET", f"/know/v2/reference-packs/{reference_pack_id}")
-        except KnowUnavailableError:
-            return None
-        return ReferencePackV2.validate_wire_json(raw)
+            raw = self._request("GET", f"/know/v2/reference-packs/{key}")
+        except KnowUnavailableError as exc:
+            if exc.status in (401, 403, 404, 410):
+                return None
+            raise
+        try:
+            return ReferencePackV2.validate_wire_json(raw)
+        except ValueError as exc:
+            raise KnowUnavailableError("invalid reference response") from exc
 
     def submit_feedback(self, feedback: KnowledgeUsageFeedbackV1) -> bool:
-        raw = self._request(
-            "POST", "/know/v2/feedback", feedback.model_dump(mode="json", exclude_none=True)
+        return self._feedback(
+            "/know/v2/feedback", feedback.model_dump(mode="json", exclude_none=True)
         )
-        created=json.loads(raw).get("created")
-        if type(created) is not bool:
-            raise ValueError("invalid feedback acknowledgement")
-        return created
 
 
 class InProcessKnowClient:
@@ -207,7 +186,7 @@ class InProcessKnowClient:
         from rosclaw_know.contracts import KnowledgeUsageFeedbackV1 as KnowFeedbackV1
 
         external = KnowFeedbackV1.model_validate_json(feedback.to_wire_json())
-        return bool(self.store.put_feedback(external))
+        return feedback_ack(self.store.put_feedback(external))
 
 
 class DisabledKnowClient:

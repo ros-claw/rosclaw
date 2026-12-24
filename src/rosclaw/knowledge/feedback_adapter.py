@@ -9,6 +9,16 @@ from typing import Literal
 from .contracts import KnowledgeUsageFeedbackV1
 
 
+class FeedbackRejectedError(RuntimeError):
+    """The receiver explicitly denied the write. Never replay this usage."""
+
+
+def feedback_ack(created: object) -> bool:
+    if type(created) is not bool:
+        raise ValueError("invalid feedback acknowledgement")
+    return created
+
+
 def build_usage_feedback(
     *,
     reference_pack_id: str,

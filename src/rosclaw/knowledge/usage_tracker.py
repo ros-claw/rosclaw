@@ -14,7 +14,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from .contracts import HowAdviceBundleV2, KnowledgeUsageFeedbackV1, ReferencePackV2
-from .feedback_adapter import build_usage_feedback
+from .feedback_adapter import FeedbackRejectedError, build_usage_feedback
 
 
 def _digest(*parts: Any) -> str:
@@ -251,18 +251,21 @@ class KnowledgeUsageTracker:
                     continue
             except Exception:
                 reason = "read_failed"
-            if reason != "read_failed":
-                if not self.cancel(ref):
-                    return False
-                self.stats["invalidated"] += 1
-            self.stats[reason] += 1
-            if self._dependency_issue:
-                try:
-                    self._dependency_issue(ref, key, reason)
-                except Exception:
-                    self.stats["diagnostic_failed"] += 1
+            self._issue(ref, key, reason)
             return False
         return True
+
+    def _issue(self, ref: UsageRef, key: str, reason: str) -> None:
+        if reason != "read_failed":
+            if not self.cancel(ref):
+                return
+            self.stats["invalidated"] += 1
+        self.stats[reason] += 1
+        if self._dependency_issue:
+            try:
+                self._dependency_issue(ref, key, reason)
+            except Exception:
+                self.stats["diagnostic_failed"] += 1
 
     def advised(self, ref: UsageRef, advice: HowAdviceBundleV2) -> bool:
         if advice.abstained or advice.reference_pack_stale or not self._current(ref):
@@ -389,9 +392,16 @@ class KnowledgeUsageTracker:
                     return False
             try:
                 created = self._facade._submit_feedback(feedback.model_copy(deep=True))
+            except FeedbackRejectedError:
+                self._issue(use.ref, use.pack, "feedback_rejected")
+                return False
             except Exception:
-                self.stats["send_failed"] += 1
-                continue
+                # Preserve this payload and the entire unsent suffix. A later
+                # unit must not overtake an unacknowledged write.
+                with self._lock:
+                    self.stats["send_failed"] += 1
+                    use.busy = False
+                return False
             with self._lock:
                 self.stats["created" if created else "duplicate"] += 1
                 del use.pending[unit]

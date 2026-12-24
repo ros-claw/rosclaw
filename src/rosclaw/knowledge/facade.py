@@ -13,7 +13,9 @@ from .contracts import (
     ResearchRequestV2,
 )
 from .event_adapter import KnowledgeEventAdapter
+from .feedback_adapter import feedback_ack
 from .intent_router import KnowledgeIntentRouter, KnowledgeIntentRouteV1
+from .know_client import KnowUnavailableError
 from .policy import bounded_research_request
 from .usage_tracker import KnowledgeUsageTracker, UsageRef
 from .workspace import ActiveReferenceWorkspace
@@ -118,7 +120,10 @@ class KnowledgeFacade:
         return pack, ref
 
     def get_reference_pack(self, reference_pack_id: str) -> ReferencePackV2 | None:
-        return self.manager.know.get_reference_pack(reference_pack_id)
+        pack = self.manager.know.get_reference_pack(reference_pack_id)
+        if pack is not None and pack.reference_pack_id != reference_pack_id:
+            raise KnowUnavailableError("reference response identity mismatch")
+        return pack
 
     def advise(
         self, request: HowAdviceRequestV2 | dict[str, Any], *, usage: UsageRef | None = None
@@ -202,9 +207,7 @@ class KnowledgeFacade:
         submit = getattr(receiver, "submit_feedback", None)
         if not callable(submit):
             raise RuntimeError("feedback unsupported by selected receiver")
-        created = submit(feedback)
-        if type(created) is not bool:
-            raise ValueError("invalid feedback acknowledgement")
+        created = feedback_ack(submit(feedback))
         self.events.publish(
             "how.feedback.recorded" if via_how else "know.feedback.recorded",
             {"verdict": feedback.verdict, "status": "created" if created else "duplicate"},

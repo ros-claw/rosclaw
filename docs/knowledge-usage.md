@@ -66,3 +66,20 @@ an explicit retry while the handle is live. A missing pack invalidates the
 handle even if the provider maps an outage to absence. Reads across services
 are sequential. The host must still handle concurrent withdrawal. A later
 failure cannot undo earlier deliveries or erase historical observations.
+
+## Recovery at the service boundary
+
+A missing, withdrawn or inaccessible reference (HTTP 404, 410, 401 or 403)
+ends the affected use. A feedback write with any of those responses ends it
+even when a read replica still returns the pack. A host may rebuild an
+authorized scope, recheck every source and record a new adoption. Never
+transfer the previous adoption, proof or feedback to the new handle.
+
+On a temporary read failure (including 429 or 503), the open-reference
+tool returns `unavailable`. The tracker keeps the handle within its original
+lifetime. Repeat the interrupted host operation with the same identity.
+If delivery already started, use `retry(ref)`. The tracker stops at the
+first unconfirmed write and retains that item and the unsent remainder.
+An explicit retry rechecks the sources and sends the original feedback ID
+and payload. Both transports require a boolean acknowledgement. Only a
+receiver that deduplicates that ID can prevent a second write after ACK loss.

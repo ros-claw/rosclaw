@@ -1,10 +1,11 @@
-"""Native Agent-facing read-only/advisory tool definitions and dispatcher."""
+"""Agent-facing read-only/advisory tool definitions and dispatcher."""
 
 from __future__ import annotations
 
 from typing import Any
 
 from .contracts import HowAdviceRequestV2, ReferenceContextV2, ResearchRequestV2
+from .know_client import KnowUnavailableError
 from .policy import bounded_research_request
 
 TOOL_DEFINITIONS: tuple[dict[str, Any], ...] = (
@@ -82,9 +83,7 @@ class KnowledgeAgentTools:
 
     def call(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
         if name == "rosclaw_know_research":
-            return self.facade.research(
-                bounded_research_request(arguments, agent_default=True)
-            )
+            return self.facade.research(bounded_research_request(arguments, agent_default=True))
         if name == "rosclaw_know_build_reference_pack":
             pack = self.facade.reference_pack(
                 query=arguments["query"],
@@ -94,7 +93,10 @@ class KnowledgeAgentTools:
             )
             return pack.model_dump(mode="json")
         if name == "rosclaw_know_open_reference_pack":
-            pack = self.facade.get_reference_pack(arguments["reference_pack_id"])
+            try:
+                pack = self.facade.get_reference_pack(arguments["reference_pack_id"])
+            except KnowUnavailableError:
+                return {"status": "unavailable"}
             return (
                 pack.model_dump(mode="json")
                 if pack
