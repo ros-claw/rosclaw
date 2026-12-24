@@ -349,3 +349,48 @@ def test_strict_fault_lookup_requires_codes_and_named_device_together(repo):
     assert hits("FTDI -110") == {"other"}
     assert hits("EIO") == {"match", "other", "missing"}
     assert retriever.retrieve(MemoryQuery(text="CH340 ENOSPC"))
+
+
+def test_long_observation_ranks_repeated_signal_over_incidental_mention():
+    from rosclaw.memory.retrieval import QueryTerms
+
+    query = MemoryQuery(text="encoder slip")
+    terms = QueryTerms(query.text)
+    items = [
+        MemoryItem(
+            memory_type="episodic", robot_id="lab", title="", memory_id=str(i),
+            document="nominal " * 120 + "encoder slip " * count, event_time=1.0,
+        )
+        for i, count in enumerate((1, 4))
+    ]
+    ranked = terms.rank(iter(items), query)
+    assert ranked[0][2].memory_id == "1"
+    assert ranked[0][1]["lexical"] > ranked[1][1]["lexical"]
+    assert terms.rank(items, query, preselected=True)[0][2].memory_id == "0"
+
+
+def test_one_long_unrelated_log_does_not_switch_short_notes_to_length_scoring():
+    from rosclaw.memory.retrieval import QueryTerms
+
+    query = MemoryQuery(text="encoder slip")
+    items = [
+        MemoryItem(
+            memory_type="episodic", robot_id="lab", title="", document=text, event_time=1.0,
+        )
+        for text in ["encoder slip stable", "encoder slip", "nominal " * 500]
+    ]
+    scores = QueryTerms(query.text).rank(items, query)
+    assert scores[0][2] is items[0]
+    assert scores[0][1]["lexical_raw"] == scores[1][1]["lexical_raw"] == 1.0
+
+
+def test_length_weight_is_disclosed_and_does_not_transfer_to_native():
+    from rosclaw.memory.retrieval import QueryTerms
+
+    query = MemoryQuery(text="encoder slip")
+    terms = QueryTerms(query.text)
+    item = MemoryItem(
+        memory_type="episodic", robot_id="lab", title="", document="encoder slip " * 40,
+    )
+    assert terms.rank([item], query)[0][1]["length_weight"] == 0.5
+    assert terms.rank([item], query, preselected=True)[0][1]["length_weight"] == 0

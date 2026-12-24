@@ -29,6 +29,7 @@ import time
 from collections import Counter
 from collections.abc import Iterable
 from dataclasses import dataclass, field, replace
+from statistics import median_low
 from typing import Any
 
 from rosclaw.memory.document import extract_exact_terms, fault_identifiers
@@ -184,26 +185,48 @@ class QueryTerms:
         self.hand_body = f"rh56_{hands[0]}_01" if len(hands) == 1 else None
         self.wanted_body = self.hand_body or (bodies[0] if bodies else None)
 
-    def _overlaps(self, items: Iterable[MemoryItem], *, preselected: bool) -> Iterable[tuple[MemoryItem, float]]:
+    def _overlaps(
+        self, items: Iterable[MemoryItem], *, preselected: bool
+    ) -> Iterable[tuple[MemoryItem, float, float]]:
+        """Yield each record with its lexical score and length-normalization weight."""
         # A single term and its translations have no relative specificity.
         if preselected or not self._weight_terms:
             for item in items:
-                yield item, lexical_overlap(self.tokens, item.title, item.document)
+                yield item, lexical_overlap(self.tokens, item.title, item.document), 0.0
             return
 
-        # Only count within the already filtered candidate set. Keep a unit
-        # floor so common body and safety terms retain their contribution.
-        matches = [(item, *_matches(self.tokens, item.title, item.document)) for item in items]
-        counts = Counter(token for _, shared, _ in matches for token in shared)
+        # Compute statistics only over eligible source records. Keep only
+        # query-term counts, not the entire tokenized corpus.
+        matches = []
+        for item in items:
+            words = tokenize(item.document)
+            titles = self.tokens & token_set(item.title)
+            hits = Counter(word for word in words if word in self.tokens)
+            for term in titles | (self.tokens & set(expand_tokens(words))):
+                hits.setdefault(term, 1)
+            matches.append((item, hits, titles, len(words)))
+        if not matches:
+            return
+
+        # Short sensor notes rely on coverage and title matches. Ramp in BM25
+        # saturation for longer transcripts without a discontinuity in scores.
+        # The lower median prevents one large log from changing the regime
+        # for a collection of short physical observations.
+        typical = median_low([size for _, _, _, size in matches])
+        mix = min(1.0, max(0.0, (typical - 32) / 96))
+        counts = Counter(term for _, hits, _, _ in matches for term in hits)
         weights = {
-            token: 1.0 + math.log((len(matches) + 1) / (counts[token] + 0.5))
-            for token in self.tokens
+            term: (1 - mix) + math.log((len(matches) + 1) / (counts[term] + 0.5))
+            for term in self.tokens
         }
         total = math.fsum(weights.values())
-        for item, shared, titles in matches:
-            yield item, (
-                math.fsum(weights[t] for t in shared) + 0.5 * math.fsum(weights[t] for t in titles)
-            ) / total
+        for item, hits, titles, size in matches:
+            norm = 1.2 * (0.25 + 0.75 * size / max(1, typical))
+            body = math.fsum(
+                weights[t] * ((1 - mix) + mix * freq / (freq + norm))
+                for t, freq in hits.items()
+            )
+            yield item, (body + 0.5 * math.fsum(weights[t] for t in titles)) / total, mix
 
     def rank(
         self, items: Iterable[MemoryItem], query: MemoryQuery, *,
@@ -225,7 +248,7 @@ class QueryTerms:
             )
             # Exact literals already matched, even when the tokenizer split the code.
             require_match = False
-        for item, overlap in self._overlaps(items, preselected=preselected):
+        for item, overlap, length_weight in self._overlaps(items, preselected=preselected):
             if require_match and not overlap:
                 continue
             parts: dict[str, Any] = score_parts(
@@ -233,6 +256,7 @@ class QueryTerms:
                 vector=vectors.get(item.memory_id, 0.0) if vectors else 0.0,
             )
             parts["lexical_raw"] = overlap
+            parts["length_weight"] = length_weight
             multiplier, note = exact_entity_multiplier(vars(item), self.exact)
             parts["exact_entity"] = multiplier
             if note:

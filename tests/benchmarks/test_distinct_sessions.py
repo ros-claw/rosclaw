@@ -30,3 +30,19 @@ def test_turn_retrieval_counts_unique_sessions_and_hides_ids():
         evaluate(entry, "session", lambda *a, **kw: [-1])
     entry["question_id"] = "q_abs"
     assert not evaluate(entry, "turn", rank)["scores"]
+
+
+def test_fusion_counts_one_vote_per_session_and_checks_alignment():
+    from benchmarks.memory.fuse_sessions import fuse
+
+    entry = {
+        "question_id": "q",
+        "haystack_session_ids": ["a", "b", "a", "c"],
+        "haystack_sessions": [[{}, {}], [{}], [{}], [{}]],
+    }
+    sessions = {"id": "q", "mode": "session", "ranking": [1, 2, 0, 3]}
+    turns = {"id": "q", "mode": "turn", "ranking": [0, 1, 3, 2, 4]}
+    assert fuse(entry, sessions, turns) == [1, 0, 3]
+    for invalid in ({"id": "other"}, {"mode": "session"}, {"ranking": [-1]}, {"ranking": [1, 1]}):
+        with pytest.raises(ValueError):
+            fuse(entry, sessions, {**turns, **invalid})

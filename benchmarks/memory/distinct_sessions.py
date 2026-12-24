@@ -24,6 +24,10 @@ def evaluate(entry, mode, ranker=lexical):
         type(i) is not int or not 0 <= i < len(ids) for i in ranking
     ):
         raise ValueError("Invalid ranking")
+    return score(entry, mode, ids, ranking)
+
+
+def score(entry, mode, ids, ranking):
     sessions = list(dict.fromkeys(ids[i] for i in ranking))
     gold = set(entry["answer_session_ids"])
     scores = {}
@@ -37,6 +41,7 @@ def evaluate(entry, mode, ranker=lexical):
     return {
         "id": entry["question_id"],
         "type": entry["question_type"],
+        "mode": mode,
         "ranking": ranking,
         "scores": scores,
     }

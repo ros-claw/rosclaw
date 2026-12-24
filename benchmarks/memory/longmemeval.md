@@ -40,3 +40,29 @@ IDs in first-hit order and score the first k distinct sessions. Recall is the
 fraction of questions with any hit. Coverage averages the fraction of gold
 sessions found per question. Neither measures answer accuracy. The two runs
 measure the same ROSClaw lexical path, without embedding models or SeekDB.
+
+## Multi-granularity replay
+
+After generating both positional files above, run the following command.
+Use the same checkout for both rankings. Each file must be complete and in
+dataset order. New files carry the granularity. Legacy files lack this field,
+so the caller must check their order.
+
+```bash
+python -m benchmarks.memory.fuse_sessions /tmp/lme-original.json /tmp/session.jsonl /tmp/turn.jsonl /tmp/fused.jsonl
+```
+
+The offline comparison gives each distinct session one reciprocal-rank vote
+per channel (constant 60). Ties retain first encounter order, session channel
+first. Saved scores and answer labels do not participate in fusion. Fused
+positions refer to the first occurrence of each session. Compare against
+each input separately, including top-one regressions.
+
+The source lexical scorer uses term coverage for short observations. For
+multi-term queries it blends in BM25-style frequency saturation from 32 to
+128 body tokens at the lower median of the eligible source records. The
+median also supplies the reference length. These are development heuristics.
+Translations and title-only matches receive a single occurrence, with the
+existing title bonus retained. Single-term queries and native index
+shortlists skip this adjustment. The score breakdown exposes the blend as
+`length_weight` (zero for the original coverage path).
