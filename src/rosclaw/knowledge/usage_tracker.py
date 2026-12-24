@@ -30,7 +30,7 @@ def _valid(value: str) -> bool:
     )
 
 
-def _snapshot(pack: ReferencePackV2) -> str:
+def pack_snapshot(pack: ReferencePackV2) -> str:
     # Rank belongs to the item. List order of citations and unit IDs has no meaning.
     items = []
     for item in pack.items:
@@ -66,7 +66,7 @@ def _dependencies(
         key = pack.reference_pack_id
         if not _valid(key) or pack.stale or pack.truncated or not pack.items:
             return ()
-        version = _snapshot(pack)
+        version = pack_snapshot(pack)
         if versions.setdefault(key, version) != version:
             return ()
     return tuple(sorted(versions.items()))
@@ -248,7 +248,7 @@ class KnowledgeUsageTracker:
                     reason = "dependency_missing"
                 elif pack.stale:
                     reason = "dependency_stale"
-                elif _snapshot(pack) != version:
+                elif pack_snapshot(pack) != version:
                     reason = "dependency_changed"
                 else:
                     continue

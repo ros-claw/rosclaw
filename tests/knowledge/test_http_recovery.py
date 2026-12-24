@@ -28,6 +28,7 @@ def service(reference_pack, monkeypatch):
         saved={},
         issues=[],
         withdraw=False,
+        redirected=False,
     )
 
     class Handler(BaseHTTPRequestHandler):
@@ -43,6 +44,13 @@ def service(reference_pack, monkeypatch):
 
         def do_GET(self):
             key = unquote(self.path.removeprefix("/know/v2/reference-packs/"))
+            if self.path == "/redirect":
+                state.redirected = True
+            if state.reads.get(key) == 302:
+                self.send_response(302)
+                self.send_header("Location", "/redirect")
+                self.end_headers()
+                return
             self.reply(
                 state.reads.get(key, 200), state.packs.get(key, state.pack).model_dump(mode="json")
             )
@@ -209,3 +217,178 @@ def test_opaque_pack_id_remains_one_path_segment(service):
     s = service
     s.pack.reference_pack_id = "ref?#section/三"
     assert finish(s, present(s))
+
+
+@pytest.mark.parametrize("code", [403, 404, 503])
+def test_active_references_hide_inaccessible_pack_and_its_metadata(service, code):
+    s = service
+    s.pack.warnings = ["private warning"]
+    present(s)
+    assert s.facade.active_references()["open_evidence_ids"] == ["ev_1"]
+    s.reads["pack_1"] = code
+    hidden = KnowledgeAgentTools(s.facade).call("rosclaw_knowledge_active_references", {})
+    assert hidden["stale"]
+    for field in (
+        "reference_pack_ids",
+        "project_ids",
+        "open_evidence_ids",
+        "compatibility_warnings",
+    ):
+        assert hidden[field] == []
+    s.reads.clear()
+    assert s.facade.active_references()["reference_pack_ids"] == (["pack_1"] if code == 503 else [])
+
+
+def test_active_reference_does_not_follow_a_replaced_pack_or_forget_other_sources(service):
+    s = service
+    present(s)
+    second = s.pack.model_copy(deep=True, update={"reference_pack_id": "second"})
+    second.items[0].project_id = "project_2"
+    second.items[0].evidence_refs[0].evidence_id = "ev_2"
+    s.packs["second"] = second
+    s.facade.workspace.observe_pack(second)
+    s.pack.items[0].evidence_refs[0].snapshot_id = "replacement"
+    result = s.facade.active_references()
+    assert result["reference_pack_ids"] == ["second"]
+    assert result["open_evidence_ids"] == ["ev_2"]
+    assert result["project_ids"] == ["project_2"]
+    assert result["stale"]
+
+
+def test_stale_pack_cannot_be_opened_by_id(service):
+    s = service
+    present(s)
+    s.pack.warnings = ["old"]
+    s.pack.cached = s.pack.stale = True
+    tools = KnowledgeAgentTools(s.facade)
+    assert tools.call("rosclaw_know_open_reference_pack", {"reference_pack_id": "pack_1"}) == {
+        "status": "unavailable"
+    }
+    assert not s.facade.active_references()["reference_pack_ids"]
+
+
+@pytest.mark.parametrize(
+    "change", ["policy_down", "revoked", "context", "mode", "unit", "citation", "stale"]
+)
+def test_how_cannot_bypass_current_know_policy(service, change):
+    from rosclaw.knowledge.contracts import AdviceRecommendationV2
+    from tests.knowledge.conftest import FakeHow
+
+    s = service
+    how = FakeHow(s.pack, s.facade.manager.know)
+
+    def advice(request):
+        result = how.advise(request)
+        citation = s.pack.items[0].evidence_refs[0].model_copy(deep=True)
+        if change == "citation":
+            citation.snapshot_id = "other-project"
+        result.recommendations = [
+            AdviceRecommendationV2(
+                action_type="inspect",
+                description="private",
+                rationale="private",
+                knowledge_unit_ids=["outside" if change == "unit" else "a"],
+                evidence_refs=[citation],
+            )
+        ]
+        if change == "context":
+            result.context_hash = "0" * 64
+        if change == "mode":
+            result.mode = "diagnose"
+        if change == "stale":
+            result.reference_pack_cached = result.reference_pack_stale = True
+        return result
+
+    s.facade.manager.how = SimpleNamespace(advise=advice)
+    if change in {"policy_down", "revoked"}:
+        s.reads["pack_1"] = 503 if change == "policy_down" else 403
+    tools = KnowledgeAgentTools(s.facade)
+    assert tools.call(
+        "rosclaw_how_advice",
+        {
+            "request_id": "request",
+            "mode": "consult",
+            "query": "q",
+            "context": {"runtime": {"task": "current"}},
+        },
+    ) == {"status": "unavailable"}
+    assert not s.facade.active_references()["reference_pack_ids"]
+
+
+def test_advice_and_explanation_must_keep_unit_and_evidence_together(service):
+    from rosclaw.knowledge.contracts import AdviceRecommendationV2, HowExplanationV1
+    from rosclaw.knowledge.know_client import KnowUnavailableError
+    from tests.knowledge.conftest import FakeHow
+
+    s = service
+    other = s.pack.items[0].model_copy(deep=True)
+    other.rank = 2
+    other.knowledge_unit_ids = ["other"]
+    other.evidence_refs[0].evidence_id = "different"
+    s.pack.items.append(other)
+    provider = FakeHow(s.pack, s.facade.manager.know)
+    decision = {
+        "knowledge_unit_ids": ["a"],
+        "title": "first",
+        "compatibility": "compatible",
+        "accepted": True,
+        "reasons": ["match"],
+        "evidence_ids": ["ev_1"],
+    }
+    explanation = HowExplanationV1(
+        advice_id="advice_1", mode="consult", reference_pack_id="pack_1", knowledge_used=[decision]
+    )
+    suggestion = AdviceRecommendationV2(
+        action_type="inspect",
+        description="private",
+        rationale="source",
+        knowledge_unit_ids=["a"],
+        evidence_refs=[other.evidence_refs[0]],
+    )
+
+    def advise(request):
+        bundle = provider.advise(request)
+        bundle.recommendations = [suggestion]
+        bundle.explanation = explanation
+        return bundle
+
+    s.facade.manager.how = SimpleNamespace(
+        advise=advise, explain=lambda key: explanation.model_dump()
+    )
+    request = {
+        "request_id": "one",
+        "mode": "consult",
+        "query": "q",
+        "context": {"runtime": {"task": "current"}},
+    }
+    with pytest.raises(KnowUnavailableError):
+        s.facade.advise(request)
+    suggestion.knowledge_unit_ids = ["other"]
+    assert s.facade.advise(request).advice_id == "advice_1"
+    assert s.facade.how_explain("advice_1")["reference_pack_id"] == "pack_1"
+    explanation.knowledge_used[0].evidence_ids = ["different"]
+    with pytest.raises(KnowUnavailableError):
+        s.facade.advise(request)
+    with pytest.raises(KnowUnavailableError):
+        s.facade.how_explain("advice_1")
+    explanation.knowledge_used[0].evidence_ids = ["ev_1"]
+    s.reads["pack_1"] = 410
+    with pytest.raises(KnowUnavailableError):
+        s.facade.how_explain("advice_1")
+
+
+def test_direct_denial_evicts_workspace_before_policy_recovers(service):
+    s = service
+    present(s)
+    s.reads["pack_1"] = 403
+    assert s.facade.get_reference_pack("pack_1") is None
+    s.reads.clear()
+    assert not s.facade.active_references()["reference_pack_ids"]
+
+
+def test_opaque_reference_cannot_redirect_the_policy_check(service):
+    s = service
+    present(s)
+    s.reads["pack_1"] = 302
+    assert s.facade.active_references()["stale"]
+    assert not s.redirected

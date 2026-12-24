@@ -17,6 +17,12 @@ class ServiceUnavailableError(RuntimeError):
         self.status = status
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    # Never forward service credentials or accept another endpoint's policy decision.
+    def redirect_request(self, *args: Any, **kwargs: Any) -> None:
+        return None
+
+
 class ServiceClient:
     error: type[ServiceUnavailableError]
 
@@ -26,6 +32,7 @@ class ServiceClient:
         self.base_url = base_url.rstrip("/")
         self.api_key = api_key
         self.timeout = timeout
+        self._opener = urllib.request.build_opener(_NoRedirect())
 
     def _request(self, method: str, path: str, payload: dict[str, Any] | None = None) -> bytes:
         headers = {"Accept": "application/json"}
@@ -39,8 +46,11 @@ class ServiceClient:
             f"{self.base_url}{path}", data=body, headers=headers, method=method
         )
         try:
-            with urllib.request.urlopen(request, timeout=self.timeout) as response:
-                return response.read(10_000_000)
+            with self._opener.open(request, timeout=self.timeout) as response:
+                raw = response.read(10_000_001)
+                if len(raw) > 10_000_000 or response.length:
+                    raise self.error("invalid service response size")
+                return raw
         except urllib.error.HTTPError as exc:
             exc.close()
             raise self.error(f"{method} failed with HTTP {exc.code}", status=exc.code) from exc

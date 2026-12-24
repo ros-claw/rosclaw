@@ -21,7 +21,7 @@ external source -> Know snapshot/wiki/unit -> ReferencePackV2
                                                |
 Body + Software + Runtime + labelled Memory ---+-> HowAdviceBundleV2
                                                         |
-                                                        +-> Native Agent (advisory)
+                                                        +-> external agent (advisory)
                                                         +-> KnowledgeUsageFeedbackV1
 
 physical commands -> normal ROSClaw policy/safety/daemon path only
@@ -48,6 +48,30 @@ How service advice/cache persistence additionally uses the
 ROSCLAW_HOW_ADVICE_* and ROSCLAW_HOW_REFERENCE_PACK_* controls documented by
 rosclaw-how.
 
+## Live access checks in 1.5
+
+Use a separate facade per security principal. In service mode the Know
+endpoint must enforce current read policy even on lookup by ID. When the
+knowledge engine separates business and policy data into two SeekDB instances,
+both connections stay inside that service. Core only calls the configured
+Know and How URLs. A direct in-process store is for a trusted local scope and
+does not exercise a separate policy service. Configure the final URLs because
+the clients reject redirects.
+
+Active references retain up to 50 pack identifiers and content digests per
+facade. Each listing reads the packs again. A missing, withdrawn (HTTP 401,
+403, 404 or 410), stale or changed source drops out. A temporary read failure
+returns an empty workspace marked stale and allows a later retry. The timeout
+is checked between reads and before returning. It cannot interrupt an
+in-process provider. The listing reports only current source warnings.
+Advice-specific warnings stay on the advice response.
+
+Core checks the requested mode and context hash, reopens the source pack and
+checks citations against items containing the selected units. Opening an
+explanation repeats the source check. An unavailable source cannot support a
+recommendation. An abstention without citations can still be returned.
+Neither a successful check nor a cached result authorizes physical execution.
+
 ## Agent and MCP surface
 
 The registered tools are intentionally small:
@@ -55,6 +79,8 @@ The registered tools are intentionally small:
 - `rosclaw_know_research`: bounded read-only research.
 - `rosclaw_know_build_reference_pack`: evidence-cited retrieval.
 - `rosclaw_know_open_reference_pack`: progressive disclosure by opaque ID.
+- `rosclaw_knowledge_active_references` returns the currently readable workspace.
+- `rosclaw_knowledge_route_intent` classifies the request locally.
 - `rosclaw_how_advice`: DISCOVER, CONSULT, DIAGNOSE or CATALYZE advice.
 
 Every tool is S0/read-only. `rosclaw_how_advice` is additionally marked advisory. None can create an `ActionEnvelope`, call a robot driver or grant approval.

@@ -5,8 +5,10 @@ from __future__ import annotations
 from typing import Any
 
 from .contracts import (
+    EvidenceRefV2,
     HowAdviceBundleV2,
     HowAdviceRequestV2,
+    HowExplanationV1,
     KnowledgeUsageFeedbackV1,
     ReferenceContextV2,
     ReferencePackV2,
@@ -19,6 +21,20 @@ from .know_client import KnowUnavailableError
 from .policy import bounded_research_request
 from .usage_tracker import KnowledgeUsageTracker, UsageRef
 from .workspace import ActiveReferenceWorkspace
+
+
+def _evidence_for(pack: ReferencePackV2, unit_ids: list[str]) -> list[EvidenceRefV2]:
+    """A citation must come from an item contributing a selected knowledge unit."""
+    selected = set(unit_ids)
+    missing = selected.copy()
+    evidence: list[EvidenceRefV2] = []
+    for item in pack.items:
+        if not selected.isdisjoint(item.knowledge_unit_ids):
+            missing.difference_update(item.knowledge_unit_ids)
+            evidence.extend(item.evidence_refs)
+    if missing:
+        raise KnowUnavailableError("unknown knowledge unit")
+    return evidence
 
 
 class KnowledgeFacade:
@@ -106,6 +122,9 @@ class KnowledgeFacade:
         pack = self.manager.know.reference_pack(
             query=query, context=context, top_k=top_k, token_budget=token_budget
         )
+        if pack.stale:
+            self.workspace.discard(pack.reference_pack_id)
+            raise KnowUnavailableError("stale reference response")
         self.workspace.observe_pack(pack)
         ref = None
         tracker = self.usage_tracker
@@ -120,9 +139,14 @@ class KnowledgeFacade:
         return pack, ref
 
     def get_reference_pack(self, reference_pack_id: str) -> ReferencePackV2 | None:
-        pack = self.manager.know.get_reference_pack(reference_pack_id)
-        if pack is not None and pack.reference_pack_id != reference_pack_id:
-            raise KnowUnavailableError("reference response identity mismatch")
+        try:
+            pack = self.manager.know.get_reference_pack(reference_pack_id)
+        except (ValueError, OSError) as exc:
+            raise KnowUnavailableError("reference read unavailable") from exc
+        if pack is None or pack.stale or pack.reference_pack_id != reference_pack_id:
+            self.workspace.discard(reference_pack_id)
+            if pack is not None and pack.reference_pack_id != reference_pack_id:
+                raise KnowUnavailableError("reference response identity mismatch")
         return pack
 
     def advise(
@@ -134,7 +158,29 @@ class KnowledgeFacade:
             else HowAdviceRequestV2.model_validate(request)
         )
         advice = self.manager.how.advise(request)
-        self.workspace.observe_advice(advice)
+        if (
+            advice.mode != request.mode
+            or advice.context_hash != request.context.context_hash()
+            or advice.reference_pack_stale
+        ):
+            raise KnowUnavailableError("advice does not match the current request")
+        if advice.reference_pack_id or not advice.abstained or advice.recommendations:
+            pack = self._advice_source(advice.reference_pack_id)
+            for suggestion in advice.recommendations:
+                citations = _evidence_for(pack, suggestion.knowledge_unit_ids)
+                if any(citation not in citations for citation in suggestion.evidence_refs):
+                    raise KnowUnavailableError("advice cites unavailable evidence")
+            if advice.explanation is not None:
+                self._check_explanation(advice.advice_id, advice.explanation, pack, advice.mode)
+            self.workspace.observe_pack(pack)
+        elif advice.explanation is not None and (
+            advice.explanation.reference_pack_id is not None
+            or advice.explanation.knowledge_used
+            or advice.explanation.knowledge_rejected
+            or advice.explanation.advice_id != advice.advice_id
+            or advice.explanation.mode != advice.mode
+        ):
+            raise KnowUnavailableError("unbound advice explanation")
         if usage is not None and self.usage_tracker is not None:
             self.usage_tracker.advised(usage, advice)
         topic = "how.advice.abstained" if advice.abstained else "how.advice.created"
@@ -153,7 +199,10 @@ class KnowledgeFacade:
         return self.intent_router.route(intent)
 
     def active_references(self) -> dict[str, Any]:
-        return self.workspace.snapshot().model_dump(mode="json")
+        timeout = getattr(self.manager.know, "timeout", 15.0)
+        return self.workspace.snapshot(self.get_reference_pack, timeout=timeout).model_dump(
+            mode="json"
+        )
 
     def know_doctor(self) -> dict[str, Any]:
         return self.manager.know.doctor()
@@ -184,8 +233,32 @@ class KnowledgeFacade:
     def how_doctor(self) -> dict[str, Any]:
         return self.manager.how.doctor()
 
+    def _advice_source(self, key: str | None) -> ReferencePackV2:
+        pack = self.get_reference_pack(key) if key else None
+        if pack is None or pack.stale:
+            raise KnowUnavailableError("advice source unavailable")
+        return pack
+
+    @staticmethod
+    def _check_explanation(
+        advice_id: str, explanation: HowExplanationV1, pack: ReferencePackV2, mode: str
+    ) -> None:
+        if (
+            explanation.advice_id != advice_id
+            or explanation.mode != mode
+            or explanation.reference_pack_id != pack.reference_pack_id
+        ):
+            raise KnowUnavailableError("explanation does not match its source")
+        for decision in explanation.knowledge_used + explanation.knowledge_rejected:
+            ids = {e.evidence_id for e in _evidence_for(pack, decision.knowledge_unit_ids)}
+            if not ids.issuperset(decision.evidence_ids):
+                raise KnowUnavailableError("explanation cites unavailable evidence")
+
     def how_explain(self, advice_id: str) -> dict[str, Any]:
-        return self.manager.how.explain(advice_id)
+        explanation = HowExplanationV1.model_validate(self.manager.how.explain(advice_id))
+        pack = self._advice_source(explanation.reference_pack_id)
+        self._check_explanation(advice_id, explanation, pack, explanation.mode)
+        return explanation.model_dump(mode="json")
 
     def feedback(
         self, feedback: KnowledgeUsageFeedbackV1 | dict[str, Any], *, via_how: bool = True

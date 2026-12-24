@@ -19,8 +19,8 @@ class KnowledgeServiceConfig:
     mode: KnowledgeMode = "disabled"
     know_url: str | None = None
     how_url: str | None = None
-    know_api_key: str = ""
-    how_api_key: str = ""
+    know_api_key: str = field(default="", repr=False)
+    how_api_key: str = field(default="", repr=False)
     timeout: float = 15.0
     know_store_mode: Literal["embedded", "server", "memory"] = "embedded"
     know_store_path: str | None = None
@@ -29,7 +29,9 @@ class KnowledgeServiceConfig:
     seekdb_port: int = field(default_factory=lambda: int(os.environ.get("SEEKDB_PORT", "2881")))
     seekdb_tenant: str = field(default_factory=lambda: os.environ.get("SEEKDB_TENANT", "sys"))
     seekdb_user: str = field(default_factory=lambda: os.environ.get("SEEKDB_USER", "root"))
-    seekdb_password: str = field(default_factory=lambda: os.environ.get("SEEKDB_PASSWORD", ""))
+    seekdb_password: str = field(
+        default_factory=lambda: os.environ.get("SEEKDB_PASSWORD", ""), repr=False
+    )
     know_database: str = field(
         default_factory=lambda: os.environ.get("ROSCLAW_KNOW_DATABASE", "rosclaw_know")
     )
@@ -147,7 +149,7 @@ class KnowledgeServiceManager:
                 self._owns_store = True
             return InProcessKnowClient(self._store)
         except Exception as exc:  # noqa: BLE001 - optional dependency boundary
-            self.startup_error = f"Know in-process unavailable: {type(exc).__name__}: {exc}"
+            self.startup_error = f"Know in-process unavailable: {type(exc).__name__}"
             return DisabledKnowClient()
 
     def _build_how(self) -> Any:
@@ -169,7 +171,7 @@ class KnowledgeServiceManager:
                 return DisabledHowClient()
             return InProcessHowClient(self.know)
         except Exception as exc:  # noqa: BLE001 - optional dependency boundary
-            self.startup_error = f"How in-process unavailable: {type(exc).__name__}: {exc}"
+            self.startup_error = f"How in-process unavailable: {type(exc).__name__}"
             return DisabledHowClient()
 
     def health(self) -> dict[str, Any]:

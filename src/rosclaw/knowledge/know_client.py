@@ -81,7 +81,10 @@ class HttpKnowClient(ServiceClient):
                 "token_budget": token_budget,
             },
         )
-        return ReferencePackV2.validate_wire_json(raw)
+        try:
+            return ReferencePackV2.validate_wire_json(raw)
+        except ValueError as exc:
+            raise KnowUnavailableError("invalid reference response") from exc
 
     def get_reference_pack(self, reference_pack_id: str) -> ReferencePackV2 | None:
         key = urllib.parse.quote(reference_pack_id, safe="")

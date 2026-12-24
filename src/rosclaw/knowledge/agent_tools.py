@@ -4,8 +4,8 @@ from __future__ import annotations
 
 from typing import Any
 
+from ._http import ServiceUnavailableError
 from .contracts import HowAdviceRequestV2, ReferenceContextV2, ResearchRequestV2
-from .know_client import KnowUnavailableError
 from .policy import bounded_research_request
 
 TOOL_DEFINITIONS: tuple[dict[str, Any], ...] = (
@@ -82,6 +82,12 @@ class KnowledgeAgentTools:
         return [dict(item) for item in TOOL_DEFINITIONS]
 
     def call(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+        try:
+            return self._call(name, arguments)
+        except ServiceUnavailableError:
+            return {"status": "unavailable"}
+
+    def _call(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
         if name == "rosclaw_know_research":
             return self.facade.research(bounded_research_request(arguments, agent_default=True))
         if name == "rosclaw_know_build_reference_pack":
@@ -93,9 +99,8 @@ class KnowledgeAgentTools:
             )
             return pack.model_dump(mode="json")
         if name == "rosclaw_know_open_reference_pack":
-            try:
-                pack = self.facade.get_reference_pack(arguments["reference_pack_id"])
-            except KnowUnavailableError:
+            pack = self.facade.get_reference_pack(arguments["reference_pack_id"])
+            if pack is not None and pack.stale:
                 return {"status": "unavailable"}
             return (
                 pack.model_dump(mode="json")

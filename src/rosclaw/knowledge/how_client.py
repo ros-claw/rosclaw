@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import urllib.parse
 from typing import Any
 
 from ._http import ServiceClient, ServiceUnavailableError
@@ -24,11 +25,17 @@ class HttpHowClient(ServiceClient):
         return json.loads(self._request("GET", "/how/v2/doctor"))
 
     def explain(self, advice_id: str) -> dict[str, Any]:
-        return json.loads(self._request("GET", f"/how/v2/advice/{advice_id}/explain"))
+        key = urllib.parse.quote(advice_id, safe="")
+        if key in ("", ".", ".."):
+            raise HowUnavailableError("invalid advice identifier")
+        return json.loads(self._request("GET", f"/how/v2/advice/{key}/explain"))
 
     def advise(self, request: HowAdviceRequestV2) -> HowAdviceBundleV2:
         raw = self._request("POST", "/how/v2/advice", request.model_dump(mode="json"))
-        return HowAdviceBundleV2.validate_wire_json(raw)
+        try:
+            return HowAdviceBundleV2.validate_wire_json(raw)
+        except ValueError as exc:
+            raise HowUnavailableError("invalid advice response") from exc
 
     def submit_feedback(self, feedback: KnowledgeUsageFeedbackV1) -> bool:
         return self._feedback(

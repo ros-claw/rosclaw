@@ -29,3 +29,11 @@ def test_missing_optional_packages_do_not_crash_core(monkeypatch, tmp_path):
         )
     )
     assert manager.health()["status"] == "degraded"
+    assert "fixture missing" not in str(manager.health())
+
+
+def test_service_configuration_does_not_print_credentials():
+    config = KnowledgeServiceConfig(
+        know_api_key="private-know", how_api_key="private-how", seekdb_password="private-db"
+    )
+    assert "private-" not in repr(config)
