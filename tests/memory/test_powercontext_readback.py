@@ -337,7 +337,16 @@ def test_exact_budget_keeps_an_existing_hit_when_artifact_metadata_will_not_fit(
     assert len(json.dumps(result, ensure_ascii=False).encode()) <= cap
 
 
-@pytest.mark.parametrize("fault", ["none", "permission", "redirect", "large", "encoding", "slow", "duplicate", "pairs", "nan", "item_scope", "other_scope"])
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "none", "permission", "redirect", "large", "encoding", "slow", "duplicate",
+        "pairs", "nan", "item_scope", "other_scope", "swapped", "gov_changed",
+        "gov_retired", "gov_deprecated", "gov_incomplete", "gov_merged",
+        "gov_boolean", "gov_unknown", "gov_denied", "gov_missing", "gov_scope",
+        "gov_invalid", "gov_duplicate", "gov_wrong_id", "gov_slow", "gov_unavailable",
+    ],
+)
 def test_cli_reads_only_operator_bound_viewer_socket_and_respects_limits(
     tmp_path, monkeypatch, capsys, fault
 ):
@@ -351,13 +360,59 @@ def test_cli_reads_only_operator_bound_viewer_socket_and_respects_limits(
 
     store = Store()
     requests = []
+    governance = []
 
     class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            governance.append((self.path, self.headers["Authorization"]))
+            item = artifact(store)
+            ref = {k: item[k] for k in ("family", "artifact_id", "revision")}
+            state = {
+                "artifact": ref,
+                "lifecycle_state": "active",
+                "state_version": 0,
+                "merged_into_id": None,
+            }
+            # The first response was valid when the search took its snapshot.
+            if fault == "gov_changed":
+                ref["revision"] += 1
+            elif fault == "gov_wrong_id":
+                ref["artifact_id"] = "f" * 64
+            elif fault == "gov_boolean":
+                state["state_version"] = False
+            elif fault in {"gov_retired", "gov_deprecated", "gov_unknown"}:
+                state["lifecycle_state"] = fault[4:]
+            elif fault == "gov_merged":
+                state["merged_into_id"] = "other"
+            elif fault == "gov_incomplete":
+                del state["lifecycle_state"]
+            elif fault == "gov_scope":
+                state["scope_id"] = "other"
+            payload = json.dumps(state).encode()
+            if fault == "gov_duplicate":
+                payload = b'{"lifecycle_state":"retired",' + payload[1:]
+            if fault == "gov_invalid":
+                payload = b'[]'
+            if fault == "gov_slow":
+                sleep(0.32)
+            try:
+                code = {"gov_denied": 403, "gov_missing": 404, "gov_unavailable": 503}
+                self.send_response(code.get(fault, 200))
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+
         def do_POST(self):
             body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             requests.append((self.path, self.headers["Authorization"], body))
             payload = json.dumps({"results": [artifact(store)]}).encode()
             self.send_response({"permission": 403, "redirect": 307}.get(fault, 200))
+            if fault == "gov_slow":
+                sleep(0.32)
+            if fault == "swapped":
+                payload = json.dumps({"results": [artifact(store) | {"artifact_id": "other"}]}).encode()
             if fault == "duplicate":
                 payload = b'{"results":[],' + payload[1:]
             if fault == "pairs":
@@ -434,14 +489,29 @@ def test_cli_reads_only_operator_bound_viewer_socket_and_respects_limits(
         "filters": {"body_id": "sled", "evidence_domain": "SHADOW"},
         "limit": 2,
     }
+    if fault == "none" or fault.startswith("gov_"):
+        assert governance == [
+            (f"/v1/scopes/pc-lab/artifacts/physical-memory/{artifact(store)['artifact_id']}/governance",
+             "Bearer local-viewer")
+        ]
+    else:
+        assert not governance
     if fault == "none":
         assert hit["powercontext"]["revision"] == 2
     else:
         assert "powercontext" not in hit
         assert report["status"] == "PARTIAL"
-        if fault == "permission":
+        if fault == "gov_missing":
+            assert report["omissions"]["powercontext"] == "ARTIFACT_NOT_FOUND"
+        elif fault == "gov_slow":
+            assert report["omissions"]["powercontext"] == "TIMEOUT"
+        elif fault == "gov_unavailable":
+            assert report["omissions"]["powercontext"] == "SOURCE_UNAVAILABLE"
+        elif fault in ("permission", "gov_denied"):
             assert report["omissions"]["powercontext"] == "POWERCONTEXT_ACCESS_DENIED"
-        elif fault in {"duplicate", "pairs", "nan", "item_scope", "other_scope"}:
+        elif fault.startswith("gov_") or fault in {
+            "duplicate", "pairs", "nan", "item_scope", "other_scope", "swapped"
+        }:
             assert report["omissions"]["powercontext"] == "ARTIFACT_MISMATCH"
         else:
             assert report["omissions"]["powercontext"] in ("SOURCE_UNAVAILABLE", "TIMEOUT")

@@ -62,7 +62,11 @@ reading back its unique fact and matching all its evidence fields under the
 same deadline. For another hit repeat with that exact action ID.
 The second expert runs only for a verified, returned SeekDB receipt. The
 client checks the artifact content, source lineage, stable ID and revision
-format. The returned link identifies the current matching projection. It
+format. Before returning a link the viewer reads the exact artifact's
+`/governance` endpoint with the same scope and credential. The checks share
+one 500 ms budget within the query deadline. If the current revision
+differs, has been withdrawn, or cannot be checked, only the original SQL
+fact remains. A link describes the last read and may change afterward. It
 does not grant authority or attest to live conditions. Missing, ambiguous,
 mismatched and timed-out results leave the SQL evidence available and give
 a reason in `omissions.powercontext`. For `POWERCONTEXT_ACCESS_DENIED`, check
