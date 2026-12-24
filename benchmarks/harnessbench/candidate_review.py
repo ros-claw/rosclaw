@@ -14,7 +14,7 @@ from dataclasses import asdict, dataclass
 from rosclaw.contracts.common import fact_digest
 from rosclaw.knowledge.contracts import ReferencePackV2
 from rosclaw.knowledge.facade import KnowledgeFacade
-from rosclaw.knowledge.usage_tracker import _snapshot
+from rosclaw.knowledge.usage_tracker import pack_snapshot
 
 
 def _key(key: str) -> bool:
@@ -115,7 +115,7 @@ def capture(
     # Pin the exact inputs before running the trusted host checker. Reading
     # sources only after it returns would falsely bind old results to a revision.
     packs = {key: _source(facade, key).model_copy(deep=True) for key in _keys(context)}
-    sources = tuple((key, _snapshot(pack)) for key, pack in packs.items())
+    sources = tuple((key, pack_snapshot(pack)) for key, pack in packs.items())
     if type(artifact) is not bytes:
         raise ValueError("expected frozen artifact bytes")
     try:
@@ -132,8 +132,8 @@ def capture(
         if (
             not isinstance(pack, ReferencePackV2)
             or pack.stale
-            or _snapshot(pack) != version
-            or _snapshot(_source(facade, key)) != version
+            or pack_snapshot(pack) != version
+            or pack_snapshot(_source(facade, key)) != version
         ):
             raise ValueError("source_changed")
     if context.binding() != binding:
@@ -183,7 +183,7 @@ def review(
     old, new = dict(original.sources), dict(candidate.sources)
     for key in _keys(context):
         try:
-            version = _snapshot(_source(facade, key))
+            version = pack_snapshot(_source(facade, key))
             if old.get(key) == version and new.get(key) == version:
                 continue
             reason = "source_changed"
