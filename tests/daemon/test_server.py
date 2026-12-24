@@ -866,10 +866,18 @@ def test_only_daemon_uid_can_persistently_acknowledge_restart_recovery(
         with pytest.raises(ControlPlaneError) as invalid_reason:
             service.acknowledge_recovery("x" * 1025, daemon_peer)
 
+        initial = service.get_runtime_status(daemon_peer)
+        assert initial["supervision_state"] == "ESTOPPED"
+        assert initial["real_armed"] is False
+        assert "recovery_review_id" not in service.get_runtime_status(other_peer)
+        assert initial["recovery_review_id"]
         acknowledgement = service.acknowledge_recovery(
             "operator reviewed unknown physical outcome",
             daemon_peer,
+            review_id=initial["recovery_review_id"],
         )
+        assert "recovery_review_id" not in service.get_runtime_status(daemon_peer)
+        assert service.get_runtime_status(daemon_peer)["real_armed"] is False
         new_action = _real_action(action_id="action-after-review")
         service.request_action(new_action, daemon_peer)
         deadline = time.monotonic() + 2.0
@@ -931,7 +939,23 @@ def test_daemon_client_acknowledges_recovery_through_authenticated_rpc(
         client = DaemonClient(socket_path=daemon.socket_path)
         try:
             assert client.get_runtime_status()["recovery"]["required"] is True
-            result = client.acknowledge_recovery("operator reviewed RPC evidence")
+            with pytest.raises(DaemonRequestError) as unbound:
+                client.call("runtime.recovery.acknowledge", {"reason": "legacy review"})
+            assert unbound.value.code == "METHOD_NOT_ALLOWED"
+            token = client.get_runtime_status()["recovery_review_id"]
+            with pytest.raises(DaemonRequestError) as mismatch:
+                client.acknowledge_recovery("wrong incident", review_id="other")
+            assert mismatch.value.code == "RECOVERY_REVIEW_CHANGED"
+            assert client.get_runtime_status()["recovery_review_id"] == token
+            result = client.acknowledge_recovery("operator reviewed RPC evidence", review_id=token)
+            assert result["review_id"] == token
+            before_retry = len(ledger.events(entity_kind="RECOVERY"))
+            with pytest.raises(DaemonRequestError) as consumed:
+                client.acknowledge_recovery("already reviewed", review_id=token)
+            assert consumed.value.code == "RECOVERY_REVIEW_CHANGED"
+            assert len(ledger.events(entity_kind="RECOVERY")) == before_retry
+            assert ledger.events(entity_kind="RECOVERY")[-1].payload["review_id"] == token
+            assert client.get_runtime_status()["supervision_state"] == "ESTOPPED"
             assert client.get_runtime_status()["recovery"]["required"] is False
         finally:
             daemon.stop()
@@ -970,13 +994,18 @@ def test_pending_recovery_relatches_estop_on_every_daemon_restart(tmp_path: Path
         first = DaemonControlPlane(runtime=first_runtime, ledger=ledger)
         first.start()
         assert first.get_runtime_status(peer)["emergency_stop_latched"] is True
+        old = first.get_runtime_status(peer)["recovery_review_id"]
         first.close()
 
     with DaemonLedger(database, key_path=key) as ledger:
         second_runtime = _runtime()
         second = DaemonControlPlane(runtime=second_runtime, ledger=ledger)
         second.start()
+        with pytest.raises(ControlPlaneError) as stale:
+            second.acknowledge_recovery("previous generation", peer, review_id=old)
+        assert stale.value.code == "RECOVERY_REVIEW_CHANGED"
         second_status = second.get_runtime_status(peer)
+        assert second_status["recovery_review_id"] != old
         second.close()
 
     assert second_status["recovery"]["required"] is True
@@ -1896,6 +1925,12 @@ def test_concurrent_real_terminal_failures_accumulate_unknown_outcomes(
         else:
             pytest.fail("concurrent terminal failures did not finish")
         runtime_status = service.get_runtime_status(peer)
+        with pytest.raises(ControlPlaneError) as failed:
+            service.acknowledge_recovery(
+                "unreliable journal", peer, review_id=runtime_status["recovery_review_id"]
+            )
+        assert failed.value.code == "LEDGER_UNAVAILABLE"
+        assert service.get_runtime_status(peer)["recovery"]["required"]
         service.close()
 
     action_ids = sorted(action.action_id for action in actions)
@@ -3102,3 +3137,44 @@ def test_active_discovery_rejects_inconsistent_or_private_responses(daemon_clien
         with pytest.raises(DaemonRequestError) as error:
             client.list_active_actions(action.body_id)
         assert error.value.code == "INVALID_RESPONSE"
+
+
+def test_operator_review_cannot_clear_an_action_added_after_inspection(tmp_path):
+    peer = PeerCredentials(pid=os.getpid(), uid=os.geteuid(), gid=os.getegid())
+    with DaemonLedger(tmp_path / "ledger", key_path=tmp_path / "key") as ledger:
+        service = DaemonControlPlane(runtime=_runtime(), ledger=ledger)
+        service.start()
+        try:
+            # Stage two independent interruptions at the same persistence boundary
+            # used by concurrently finishing REAL jobs.
+            with service._lock:
+                service._record_recovery_locked(["first"])
+            old = service.get_runtime_status(peer)["recovery_review_id"]
+            with service._lock:
+                service._record_recovery_locked(["second"])
+            with pytest.raises(ControlPlaneError) as changed:
+                service.acknowledge_recovery("only saw first", peer, review_id=old)
+            assert changed.value.code == "RECOVERY_REVIEW_CHANGED"
+            current = service.get_runtime_status(peer)
+            assert current["recovery"]["real_action_ids"] == ["first", "second"]
+            assert current["recovery_review_id"] != old
+            assert all(
+                e.event_type == "RECOVERY_REQUIRED" for e in ledger.events(entity_kind="RECOVERY")
+            )
+        finally:
+            service.close()
+
+
+def test_bound_recovery_client_never_falls_back_to_legacy_rpc(monkeypatch):
+    client = DaemonClient()
+    attempts = []
+
+    def legacy(method, params):
+        attempts.append(method)
+        raise DaemonRequestError("METHOD_NOT_ALLOWED", "old daemon")
+
+    monkeypatch.setattr(client, "call", legacy)
+    with pytest.raises(DaemonRequestError) as exc:
+        client.acknowledge_recovery("review", review_id="incident")
+    assert exc.value.code == "DAEMON_UPGRADE_REQUIRED"
+    assert attempts == ["runtime.recovery.acknowledge_bound"]

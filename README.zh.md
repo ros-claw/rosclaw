@@ -257,8 +257,9 @@ rosclaw daemon status --json
 rosclaw daemon session-create --session-id agent-1 --actor-id codex-1 \
   --agent-framework codex --body sim_ur5e --capability sandbox.reach --json
 rosclaw daemon security-check --json
-# 仅当 status 显示 recovery.required=true 时，以 daemon UID 执行：
-rosclaw daemon acknowledge-recovery --reason "已复核中断动作证据" --json
+# 仅在需要复核时，由服务账户逐项核对现场和回执。
+# 将 REVIEW_ID 替换为该次 daemon status 输出中的 recovery_review_id。
+rosclaw daemon acknowledge-recovery --review-id REVIEW_ID --reason "已复核中断动作证据" --json
 ```
 
 同 UID 开发模式不构成硬件权限边界。clean-wheel 跨 UID 和参考 systemd 验收

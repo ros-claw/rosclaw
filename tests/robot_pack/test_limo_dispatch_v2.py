@@ -602,7 +602,10 @@ def _restart_after_unknown(tmp_path, instance, ledger, monkeypatch, status):
         assert client.get_runtime_status()["emergency_stop_latched"]
         assert client.get_action_status(action_id)["receipt"] == status["receipt"]
         assert recovered == [(action_id, "fixture-goal-1")]
-        assert client.acknowledge_recovery("fixture review")["emergency_stop_latched"]
+        review_id = client.get_runtime_status()["recovery_review_id"]
+        assert client.acknowledge_recovery("fixture review", review_id=review_id)[
+            "emergency_stop_latched"
+        ]
     finally:
         daemon.stop()
         service.close()

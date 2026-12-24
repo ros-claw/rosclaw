@@ -35,7 +35,7 @@ _ALLOWED_METHODS = frozenset(
         "capability.inventory",
         "runtime.arm",
         "runtime.disarm",
-        "runtime.recovery.acknowledge",
+        "runtime.recovery.acknowledge_bound",
         "runtime.shutdown",
         "permit.issue",
         "operator.proposal.create",
@@ -395,9 +395,10 @@ class RosclawDaemon:
                 ),
                 False,
             )
-        if method == "runtime.recovery.acknowledge":
+        if method == "runtime.recovery.acknowledge_bound":
             reason = _required_id(params, "reason", max_length=1024)
-            return self.service.acknowledge_recovery(reason, peer), False
+            review_id = _required_id(params, "review_id", max_length=64)
+            return self.service.acknowledge_recovery(reason, peer, review_id=review_id), False
         if method == "runtime.shutdown":
             if peer.uid != os.geteuid():
                 raise ControlPlaneError(

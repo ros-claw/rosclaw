@@ -302,6 +302,9 @@ def _build_client_parser() -> argparse.ArgumentParser:
         "acknowledge-recovery",
         help="Persist daemon-UID review of interrupted REAL action evidence",
     )
+    acknowledge.add_argument(
+        "--review-id", required=True, help="recovery_review_id from the reviewed daemon status"
+    )
     acknowledge.add_argument("--reason", required=True)
     _add_client_arguments(acknowledge)
     acknowledge.set_defaults(daemon_handler=_cmd_acknowledge_recovery)
@@ -544,7 +547,7 @@ def _cmd_inventory(args: argparse.Namespace) -> int:
 
 
 def _cmd_acknowledge_recovery(args: argparse.Namespace) -> int:
-    payload = _client(args).acknowledge_recovery(args.reason)
+    payload = _client(args).acknowledge_recovery(args.reason, review_id=args.review_id)
     _print_payload(args, payload)
     return 0 if payload.get("recovery_required") is False else 3
 

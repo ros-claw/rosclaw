@@ -561,6 +561,18 @@ class DaemonControlPlane:
                 "supervision_state": (
                     SupervisionState.STOPPING if self._stopping else supervision
                 ).value,
+                # E-stop retains its own state even though REAL dispatch is disarmed.
+                "real_armed": (
+                    self._running
+                    and supervision is SupervisionState.ARMED
+                    and not self._recovery_required
+                    and not self._ledger_write_failed
+                ),
+                **(
+                    {"recovery_review_id": self._review_id_locked()}
+                    if self._recovery_required and peer.uid == os.geteuid()
+                    else {}
+                ),
                 "runtime_state": runtime_state,
                 "robot_id": str(getattr(getattr(self.runtime, "config", None), "robot_id", "")),
                 "emergency_stop_latched": latched,
@@ -2672,10 +2684,22 @@ class DaemonControlPlane:
         payload["robot_id"] = str(getattr(getattr(self.runtime, "config", None), "robot_id", ""))
         return payload
 
+    def _review_id_locked(self, generation: str | None = None) -> str:
+        """Bind a review to the exact pending set in this daemon generation."""
+        return fact_digest(
+            {
+                "daemon_instance_id": generation or self._instance_id,
+                "action_ids": self._recovery_action_ids,
+                "real_action_ids": self._recovery_real_action_ids,
+            }
+        )
+
     def acknowledge_recovery(
         self,
         reason: str,
         peer: PeerCredentials,
+        *,
+        review_id: str | None = None,
     ) -> dict[str, Any]:
         """Persist daemon-UID review of interrupted REAL action evidence."""
 
@@ -2697,6 +2721,10 @@ class DaemonControlPlane:
             )
         with self._lock:
             if not self._recovery_required:
+                if review_id is not None:
+                    raise ControlPlaneError(
+                        "RECOVERY_REVIEW_CHANGED", "The reviewed incident is no longer pending"
+                    )
                 return {
                     "acknowledged": False,
                     "recovery_required": False,
@@ -2706,6 +2734,15 @@ class DaemonControlPlane:
                 raise ControlPlaneError(
                     "RECOVERY_LEDGER_REQUIRED",
                     "Restart recovery cannot be acknowledged without a durable ledger",
+                )
+            if self._ledger_write_failed:
+                raise ControlPlaneError(
+                    "LEDGER_UNAVAILABLE", "Restore the durable ledger before reviewing recovery"
+                )
+            if review_id != self._review_id_locked():
+                raise ControlPlaneError(
+                    "RECOVERY_REVIEW_CHANGED",
+                    "Review the complete pending list in daemon status before acknowledging",
                 )
             action_ids = list(self._recovery_action_ids)
             real_action_ids = list(self._recovery_real_action_ids)
@@ -2720,6 +2757,8 @@ class DaemonControlPlane:
                         "real_action_ids": real_action_ids,
                         "reason": normalized_reason,
                         "acknowledged_at": acknowledged_at,
+                        "review_id": review_id,
+                        "daemon_instance_id": self._instance_id,
                         "peer": peer.to_dict(),
                     },
                 )
@@ -2734,6 +2773,7 @@ class DaemonControlPlane:
             self._recovery_real_action_ids = []
             return {
                 "acknowledged": True,
+                "review_id": review_id,
                 "recovery_required": False,
                 "action_ids": action_ids,
                 "real_action_ids": real_action_ids,
@@ -3855,6 +3895,15 @@ class DaemonControlPlane:
                         event.payload.get("acknowledged_at"),
                         "acknowledged_at",
                     )
+                    # Legacy entries predate generation-bound acknowledgement.
+                    if "review_id" in event.payload or "daemon_instance_id" in event.payload:
+                        generation = event.payload.get("daemon_instance_id")
+                        if (
+                            not isinstance(generation, str)
+                            or not generation.strip()
+                            or event.payload.get("review_id") != self._review_id_locked(generation)
+                        ):
+                            raise ValueError("recovery review does not match the pending set")
                     reason = event.payload.get("reason")
                     peer = event.payload.get("peer")
                     if not isinstance(peer, dict):

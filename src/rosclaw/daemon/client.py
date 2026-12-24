@@ -1411,10 +1411,13 @@ class DaemonClient:
         )
         return check_stop(result, reason=reason, source=source, call_id=call_id)
 
-    def acknowledge_recovery(self, reason: str) -> dict[str, Any]:
+    def acknowledge_recovery(self, reason: str, *, review_id: str) -> dict[str, Any]:
         """Persist operator review; the daemon accepts only its service UID."""
 
-        return self.call("runtime.recovery.acknowledge", {"reason": reason})
+        # Older daemons ignore extra fields on the unbound method. Never fall back.
+        return self._call_required(
+            "runtime.recovery.acknowledge_bound", {"reason": reason, "review_id": review_id}
+        )
 
     def shutdown(self) -> dict[str, Any]:
         """Request shutdown; rosclawd permits this only to its own service UID."""

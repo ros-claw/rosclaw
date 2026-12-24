@@ -262,7 +262,8 @@ def test_daemon_recovery_acknowledgement_cli(
     capsys,
 ) -> None:
     class FakeDaemon:
-        def acknowledge_recovery(self, reason: str) -> dict[str, object]:
+        def acknowledge_recovery(self, reason: str, *, review_id: str) -> dict[str, object]:
+            assert review_id == "incident-1"
             assert reason == "operator reviewed evidence"
             return {
                 "acknowledged": True,
@@ -276,6 +277,8 @@ def test_daemon_recovery_acknowledgement_cli(
         [
             "daemon",
             "acknowledge-recovery",
+            "--review-id",
+            "incident-1",
             "--reason",
             "operator reviewed evidence",
             "--json",

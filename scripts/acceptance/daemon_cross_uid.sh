@@ -253,7 +253,7 @@ action = ActionEnvelope(
 )
 for operation in (
     client.shutdown,
-    lambda: client.acknowledge_recovery("Agent must not review recovery"),
+    lambda: client.acknowledge_recovery("Agent must not review recovery", review_id="wrong"),
     lambda: client.issue_execution_permit(
         action,
         principal_id="self-approved-agent",

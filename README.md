@@ -301,8 +301,9 @@ rosclaw daemon inventory --json
 rosclaw daemon session-create --session-id agent-1 --actor-id codex-1 \
   --agent-framework codex --body sim_ur5e --capability sandbox.reach --json
 rosclaw daemon security-check --json
-# Only when status reports recovery.required=true, run as the daemon UID:
-rosclaw daemon acknowledge-recovery --reason "reviewed interrupted action evidence" --json
+# Only the daemon UID can review pending recovery. Inspect every listed action
+# and replace REVIEW_ID with recovery_review_id from that same status report.
+rosclaw daemon acknowledge-recovery --review-id REVIEW_ID --reason "reviewed interrupted action evidence" --json
 ```
 
 The Codex and Claude Code harnesses read the same capability inventory as

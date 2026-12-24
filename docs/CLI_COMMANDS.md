@@ -138,7 +138,7 @@ offline. Both commands leave camera control with rosclawd.
 | `daemon robot-state` | Read a cached observation with its provenance. See [Limo diagnostics](ROBOT_PACKS.md#limo-laser-diagnostics) | `rosclaw daemon robot-state [--socket PATH] --json` |
 | `daemon inventory` | List registered modes and observation status | `rosclaw daemon inventory [--socket PATH] --json` |
 | `daemon status` | Show Runtime supervision, Sessions, workers, ledger, and recovery | `rosclaw daemon status [--json]` |
-| `daemon acknowledge-recovery` | Persist daemon-UID review of interrupted REAL evidence | `rosclaw daemon acknowledge-recovery --reason REASON [--json]` |
+| `daemon acknowledge-recovery` | Persist daemon-UID review of interrupted REAL evidence | `rosclaw daemon acknowledge-recovery --review-id REVIEW_ID --reason REASON [--json]` |
 | `daemon arm` | Arm this daemon generation as the service UID | `rosclaw daemon arm --reason REASON [--json]` |
 | `daemon permit-issue` | As the service UID, approve one exact REAL action for a target Agent UID | `rosclaw daemon permit-issue ACTION_JSON --principal-id ID --target-uid UID --reason REASON [--expires-in SEC] [--json]` |
 | `daemon disarm` | Disarm and request coordinated safety stop | `rosclaw daemon disarm --reason REASON [--json]` |

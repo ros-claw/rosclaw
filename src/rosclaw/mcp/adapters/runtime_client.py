@@ -805,7 +805,7 @@ class RuntimeClient:
 
             return project_daemon_status(result)
         return {
-            **result,
+            **{k: v for k, v in result.items() if k != "recovery_review_id"},
             "execution_mode": "NONE",
             "trust_level": "DAEMON_REPORTED",
             "usable_for_real_execution": False,

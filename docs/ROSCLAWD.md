@@ -364,13 +364,21 @@ On restart:
 - pending review action IDs are cumulative across repeated recovery attempts
   and are removed only by one acknowledgement covering the complete set.
 
-After reviewing the retained action, receipt, robot state, and external
-evidence, an operator may persist the review **as the rosclawd service UID**:
+As the rosclawd service UID, read `rosclaw daemon status --json` and inspect
+every pending action ID, its receipt, the robot state and external evidence.
+Keep the physical E-Stop engaged. Use the **same report's** `recovery_review_id`
+as REVIEW_ID. A restart or a change to the pending set invalidates the review.
+In that case review the full list again. Never automatically refresh the ID.
+Upgrade the client and daemon together. The legacy unbound RPC is disabled.
 
 ```bash
 sudo -u rosclaw-hw rosclaw daemon acknowledge-recovery \
-  --reason "reviewed interrupted action and physical state" --json
+  --review-id REVIEW_ID --reason "reviewed interrupted action and physical state" --json
 ```
+
+During pending restart recovery the daemon reports `real_armed=false` and
+`supervision_state=ESTOPPED`. The stop latch remains visible even after
+acknowledgement. The arming flag alone never authorizes execution.
 
 Acknowledgement removes the recovery gate only. It does not rewrite the unknown
 receipt, clear the Runtime E-Stop latch, or prove a physical stop.

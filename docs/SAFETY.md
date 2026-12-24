@@ -121,8 +121,9 @@ reference systemd and SROS2 deployment boundary.
 Before allowing new REAL work after an unclean daemon restart, inspect
 `rosclaw daemon status --json`. If `recovery.required` is true, retain external
 controller logs, inspect the robot and interrupted receipt, and keep the
-physical E-Stop engaged. Only the daemon service UID may then run
-`rosclaw daemon acknowledge-recovery --reason <review-record>`. This records
+physical E-Stop engaged. Use the recovery_review_id from that same status
+report as REVIEW_ID. Only the daemon service UID may then run
+`rosclaw daemon acknowledge-recovery --review-id REVIEW_ID --reason <review-record>`. This records
 review but does not clear the E-Stop latch or prove the physical outcome.
 
 ---

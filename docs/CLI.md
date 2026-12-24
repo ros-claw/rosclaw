@@ -47,7 +47,7 @@ This document lists ROSClaw CLI commands and their implementation status.
 | `rosclaw daemon receipt <action-id>` | Experimental | Read a terminal daemon ExecutionReceipt |
 | `rosclaw daemon cancel <action-id> --expected-action-ref <ref>` | Experimental | Cancel queued work or request active cancellation |
 | `rosclaw daemon emergency-stop --reason <text>` | Experimental | Request the daemon emergency path |
-| `rosclaw daemon acknowledge-recovery --reason <text>` | Experimental | As daemon UID, persist review of interrupted REAL evidence |
+| `rosclaw daemon acknowledge-recovery --review-id REVIEW_ID --reason <text>` | Experimental | As daemon UID, persist review of interrupted REAL evidence |
 | `rosclaw daemon security-check --json` | Experimental | Check pinned daemon identity, socket/runtime ACLs, private ledger state, and client device separation |
 | `rosclaw daemon worker-status [worker-id]` | Experimental | Inspect registered Adapter worker generation and heartbeat health |
 | `rosclaw daemon stop` | Experimental | As daemon UID, request orderly daemon shutdown |
