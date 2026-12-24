@@ -1,5 +1,6 @@
 """Core, plugin dependencies and product metadata must ship in lockstep."""
 
+import re
 import tomllib
 from pathlib import Path
 
@@ -13,6 +14,8 @@ def test_release_versions() -> None:
     core = tomllib.loads((root / "pyproject.toml").read_text())["project"]
     product = yaml.safe_load((root / "src/rosclaw/product/status.yaml").read_text())
     assert product["release"]["version"] == core["version"] == __version__
+    if re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", __version__):
+        assert product["release"]["maturity"] == "stable"
     assert f"## [{__version__}]" in (root / "CHANGELOG.md").read_text()
     for name in ("rosclaw-sandbox-lean", "rosclaw-sandbox-mujoco"):
         manifest = root / "packages" / name / "pyproject.toml"

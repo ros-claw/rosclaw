@@ -26,7 +26,7 @@ def runs():
 
 
 def jobs(run):
-    return [
+    result = [
         {
             "id": i,
             "name": name,
@@ -38,16 +38,14 @@ def jobs(run):
         }
         for i, name in enumerate(gate.REQUIRED[run["path"]], 1)
     ]
+    for job in result:
+        if job["name"] == "Release to PyPI":
+            job["conclusion"] = "skipped"
+    return result
 
 
 def test_nonpublishing_push():
-    def with_publish_skip(run):
-        result = jobs(run)
-        if run["path"].endswith("/ci.yml"):
-            result.append(dict(result[0], name="Release to PyPI", conclusion="skipped"))
-        return result
-
-    assert not gate.check("main", SHA, runs(), with_publish_skip)
+    assert not gate.check("main", SHA, runs(), jobs)
 
 
 @pytest.mark.parametrize("damage", ["missing", "prefix", "pr", "branch", "retry", "duplicate"])
@@ -68,14 +66,18 @@ def test_all_workflows_must_match(damage):
     assert gate.check("main", SHA, data, jobs)
 
 
-@pytest.mark.parametrize("damage", ["missing", "skipped", "old", "other", "publish", "failed"])
+@pytest.mark.parametrize(
+    "damage", ["missing", "skipped", "old", "other", "publish", "duplicate_id", "failed"]
+)
 def test_green_run_cannot_hide_bad_job(damage):
     def broken(run):
         result = jobs(run)
         if damage == "missing":
             result.pop()
+        elif damage == "duplicate_id":
+            result[-1]["id"] = result[0]["id"]
         elif damage == "skipped":
-            result[0]["conclusion"] = "skipped"
+            next(j for j in result if j["conclusion"] == "success")["conclusion"] = "skipped"
         elif damage == "old":
             result[0]["run_attempt"] = 0
         elif damage == "other":
@@ -89,7 +91,7 @@ def test_green_run_cannot_hide_bad_job(damage):
     assert gate.check("main", SHA, runs(), broken)
 
 
-@pytest.mark.parametrize("changed", ["branch", "attempt", "none"])
+@pytest.mark.parametrize("changed", ["branch", "attempt", "short", "duplicate", "none"])
 def test_changes_during_job_collection(monkeypatch, tmp_path, changed):
     import json
     import sys
@@ -99,6 +101,7 @@ def test_changes_during_job_collection(monkeypatch, tmp_path, changed):
     for run in run_list:
         run.update(html_url="test")
     queries = []
+    output = tmp_path / "output"
 
     def api(route):
         queries.append(route)
@@ -113,15 +116,36 @@ def test_changes_during_job_collection(monkeypatch, tmp_path, changed):
         assert "head_sha=" + SHA in route
         if changed == "attempt" and queries.count(route) > 1:
             run_list[0]["run_attempt"] += 1
-        return {"total_count": len(run_list), "workflow_runs": run_list}
+        page = list(run_list)
+        if queries.count(route) > 1:
+            if changed == "short":
+                page.pop()
+            if changed == "duplicate":
+                page[-1] = page[0]
+        return {"total_count": len(run_list), "workflow_runs": page}
 
     monkeypatch.setattr(gate, "api", api)
-    monkeypatch.setattr(sys, "argv", ["check", "main", "--sha", SHA, "--evidence", str(evidence)])
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "check",
+            "main",
+            "--sha",
+            SHA,
+            "--evidence",
+            str(evidence),
+            "--github-output",
+            str(output),
+        ],
+    )
     if changed == "none":
         gate.main()
+        assert output.read_text() == "run_id=1\nattempt=1\n"
     else:
         with pytest.raises(SystemExit, match="changed"):
             gate.main()
+        assert not output.exists()
     report = json.loads(evidence.read_text())
     assert bool(report["errors"]) == (changed != "none")
     assert len(report["runs"]) == 4

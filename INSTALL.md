@@ -1182,3 +1182,32 @@ virtual environment for a side-by-side source trial.
 
 See [First Boot](docs/FIRSTBOOT.md) to configure the workspace and
 [Quick Start](QUICKSTART.md#path-b-agent-integration) to connect a coding agent.
+
+### Maintainer checklist for Python distributions
+
+A push builds the Core, Lean and MuJoCo wheels and source archives. A tag
+does not publish anything. The CI/CD manual dispatch also defaults to testing
+only. Keep the protected environments `testpypi` and `pypi` separate, with
+trusted publishing and independent approval configured for production.
+
+1. Verify the default branch head with
+   `python scripts/ci/check_candidate.py main --sha <full-sha> --evidence push.json`.
+   All four push workflows must pass on that commit. Resolve incomplete
+   retries with a full rerun and review the new artifacts.
+2. Download `dist-<attempt>` from that CI/CD push to an empty directory.
+   Run `python scripts/ci/verify_distributions.py dist --sha <full-sha>`
+   in a checkout of the same commit. Review the six archives, installation
+   and rollback evidence, field acceptance and independent assessment.
+   Record the printed digest of the **SHA256SUMS file** with the decision.
+3. For a TestPyPI rehearsal, dispatch CI/CD on the default branch with
+   `publish_testpypi` enabled, `approved_sha256` set to that digest and no tag.
+4. For production, require a stable version and an existing matching tag
+   at that head. After approval, the environment owner sets
+   `ROSCLAW_APPROVED_SHA256` on the protected `pypi` environment only.
+   Dispatch on the default branch with `release_tag` and `approved_sha256`,
+   leaving TestPyPI disabled. Clear the approval variable after the attempt.
+   The job rechecks the push and downloads its exact artifact. If the
+   artifact expired, repeat qualification for the replacement build.
+
+Python package approval does not sign the offline Linux installer. The
+external signing and rollback checks above remain separate.
