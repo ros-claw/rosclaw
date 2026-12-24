@@ -418,11 +418,19 @@ ROSCLAW_MCP_HUB=https://my-hub.example.com ./rosclaw mcp install ros-claw/g1-mcp
 显式指定的快照始终保留，有冲突就拒绝执行。独立执行器需要提供已核验的
 `body_snapshot_hash`。
 
-**换会话后如何找回动作。** 如果动作 ID 丢失，给 `get_action_status` 传入
+**换会话后如何找回动作。** 请一起保存受理凭据中的 `action_id` 和 `action_ref`。
+查询状态、回执或解释时，除动作 ID 外，把保存的引用传给 `expected_action_ref`。
+命令行的 `daemon action-status` 和 `daemon receipt` 可使用 `--expected-action-ref`。
+同一账本重启后引用保持不变。它只标识一次受理，不授予操作权限。
+查询历史时还需保留原有的 `expected_fact_sha256`。旧记录缺少引用或引用不符时，
+报告无法核实，切勿去掉已保存的引用重查。
+
+如果动作 ID 丢失，给 `get_action_status` 传入
 `{"active_for_body":"lab-limo"}`，或运行
 `rosclaw daemon action-status --active-for-body lab-limo --json`。请将
 `lab-limo` 换成本体的准确 ID。daemon 最多返回当前 Unix 用户的八条排队或运行中动作。
-核对 daemon 实例、能力、意图摘要和执行期限，再按原 ID 查回执。空列表或截断结果都无法排除
+核对 daemon 实例、能力、本体快照和执行期限，按保存的引用精确匹配动作，再按原 ID 查回执。
+如果没有保存引用，即使只有一个候选也可能属于其他任务。空列表或截断结果都无法排除
 之前已经派发，切勿重发探测。原监督者仍负责续租，原有失联策略保持生效。
 MCP 宿主为每次动作创建独立会话，已停用旧的 `ROSCLAW_AGENT_SESSION` 环境变量。
 工具等待到期会返回已受理的动作凭据。执行期间请保持宿主运行，查询状态或取回已有凭据不会接管续租。

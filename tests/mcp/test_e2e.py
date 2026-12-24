@@ -163,7 +163,7 @@ async def test_harness_profile_advertises_only_robot_tools(tmp_path: Path) -> No
         assert json.loads(response.content[0].text)["error"]["code"] == "REPLAY_OFFSET_UNAVAILABLE"
         status = tools["get_action_status"]
         assert status.annotations.readOnlyHint is True
-        assert set(status.inputSchema["properties"]) == {"action_id", "active_for_body"}
+        assert set(status.inputSchema["properties"]) == {"action_id", "active_for_body", "expected_action_ref"}
         assert "active_for_body" in skill.contents[0].text
         assert tools["cancel_approval"].annotations.readOnlyHint is False
         assert tools["cancel_approval"].annotations.idempotentHint is False
@@ -368,6 +368,7 @@ async def test_harness_reads_original_daemon_receipt_after_restart(tmp_path):
                 result.content[0].text, tool_name="request_action", expected_ok=True
             )["data"]["receipt"]
             assert receipt["final_state"] == "FAILED"
+            action_ref = result.structuredContent["data"]["action_ref"]
             await _terminate_process(daemon)
             daemon, _ = await _start_daemon(tmp_path)
 
@@ -378,6 +379,17 @@ async def test_harness_reads_original_daemon_receipt_after_restart(tmp_path):
                 result.content[0].text, tool_name="get_execution_receipt", expected_ok=True
             )["data"]
             assert retrieved["receipt"] == receipt
+            assert retrieved["action_ref"] == action_ref
+            for tool in ("get_execution_receipt", "explain_execution", "get_action_status"):
+                key = "action_id" if tool == "get_action_status" else "run_reference"
+                mismatch = await session.call_tool(
+                    tool, {key: action_id, "expected_action_ref": "ref_" + "0" * 32}
+                )
+                assert mismatch.isError
+                assert mismatch.structuredContent["error"]["code"] == "ACTION_REF_MISMATCH"
+                assert mismatch.structuredContent["error"]["details"]["retryable"] is False
+                assert "EXECUTOR_UNAVAILABLE" not in mismatch.content[0].text
+                assert action_ref not in mismatch.content[0].text
             assert retrieved["receipt_owner"] == "rosclawd"
             assert retrieved["dispatch_acceptance"] == "UNKNOWN"
             digest = retrieved["receipt_fact_sha256"]
@@ -385,7 +397,12 @@ async def test_harness_reads_original_daemon_receipt_after_restart(tmp_path):
             for tool in ("get_execution_receipt", "explain_execution"):
                 for expected in (digest, "0" * 64):
                     checked = await session.call_tool(
-                        tool, {"run_reference": action_id, "expected_fact_sha256": expected}
+                        tool,
+                        {
+                            "run_reference": action_id,
+                            "expected_fact_sha256": expected,
+                            "expected_action_ref": action_ref,
+                        },
                     )
                     if expected == digest:
                         assert not checked.isError

@@ -375,12 +375,14 @@ def _build_client_parser() -> argparse.ArgumentParser:
     selector.add_argument(
         "--active-for-body", metavar="BODY_ID", help="Own queued and running work"
     )
+    action_status.add_argument("--expected-action-ref", help="Require the original action_ref with action_id")
     _add_client_arguments(action_status)
     action_status.set_defaults(daemon_handler=_cmd_action_status)
 
     receipt = subparsers.add_parser("receipt", help="Read a daemon ExecutionReceipt")
     receipt.add_argument("action_id")
     receipt.add_argument("--expected-fact-sha256", help="Require this exact historical fact digest")
+    receipt.add_argument("--expected-action-ref", help="Require the original action_ref")
     _add_client_arguments(receipt)
     receipt.set_defaults(daemon_handler=_cmd_receipt)
 
@@ -603,19 +605,21 @@ def _cmd_request_action(args: argparse.Namespace) -> int:
     client = _client(args)
     payload = client.request_action(action)
     action_id = payload["action_id"]
+    action_ref = payload.get("action_ref")
     if args.wait > 0 and payload.get("receipt") is None:
         try:
             payload = client.wait_for_action(action_id, timeout_sec=args.wait)
         except DaemonClientError as exc:
             try:
                 # Re-read the same ticket, including a possible terminal transition.
-                payload = client.get_action_status(action_id)
+                payload = client.get_action_status(action_id, expected_action_ref=action_ref)
             except DaemonClientError as read_error:
                 raise DaemonClientError(
                     "OUTCOME_UNKNOWN",
                     f"Action {action_id!r} was admitted. Query its status. Do not resubmit.",
                     details={
                         "action_id": action_id,
+                        **({"action_ref": action_ref} if action_ref else {}),
                         "wait_error": exc.code,
                         "status_error": read_error.code,
                         "client_renews_after_exit": False,
@@ -656,13 +660,18 @@ def _read_action_payload(action_file: str) -> dict[str, Any]:
 def _cmd_action_status(args: argparse.Namespace) -> int:
     client = _client(args)
     if args.active_for_body is not None:
+        if args.expected_action_ref is not None:
+            raise DaemonClientError("INVALID_ARGUMENT", "--expected-action-ref requires an action ID")
         return _print_payload(args, client.list_active_actions(args.active_for_body))
-    return _print_payload(args, client.get_action_status(args.action_id))
+    status = client.get_action_status(args.action_id, expected_action_ref=args.expected_action_ref)
+    return _print_payload(args, status)
 
 
 def _cmd_receipt(args: argparse.Namespace) -> int:
     result = _client(args).get_execution_receipt(
-        args.action_id, expected_fact_sha256=args.expected_fact_sha256
+        args.action_id,
+        expected_fact_sha256=args.expected_fact_sha256,
+        expected_action_ref=args.expected_action_ref,
     )
     return _print_payload(args, result)
 

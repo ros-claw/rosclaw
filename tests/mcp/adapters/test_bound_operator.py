@@ -82,7 +82,8 @@ def host(station, monkeypatch, tmp_path):
                 return control.close_session(peer=OTHER, **p)
             if method == "action.status":
                 return control.get_action_status(peer=OTHER, **p)
-            if method == "action.lease.renew":
+            if method == "action.lease.renew_bound":
+                assert p["expected_action_ref"] == control.get_action_status(p["action_id"], OTHER)["action_ref"]
                 return control.renew_action_lease(peer=OTHER, **p)
             pytest.fail(f"Unexpected RPC {method}")
         except ControlPlaneError as exc:
@@ -225,10 +226,10 @@ async def test_one_supervised_submission_survives_dropped_replies(host, monkeypa
         assert not h.calls
         await until(lambda: "operator.proposal.status" in h.methods)
         h.decide(rid)
-        await until(lambda: "action.lease.renew" in h.methods)
+        await until(lambda: "action.lease.renew_bound" in h.methods)
         assert "daemon.identity" in h.methods and "action.status" in h.methods
-        assert h.methods.index("daemon.identity") < h.methods.index("action.lease.renew")
-        assert h.methods.index("action.status") < h.methods.index("action.lease.renew")
+        assert h.methods.index("daemon.identity") < h.methods.index("action.lease.renew_bound")
+        assert h.methods.index("action.status") < h.methods.index("action.lease.renew_bound")
         assert (datetime.now(UTC) - before).total_seconds() < 3
         assert len(h.control.ledger.events(event_type="ACTION_SUBMITTED")) == 1
         h.release.set()
@@ -289,8 +290,10 @@ async def test_altered_decision_never_gets_a_lease(host, monkeypatch, fault):
     try:
         result = await h.client.defer_operator_action(p)
         h.decide(result["proposal"]["request_id"])
-        await until(lambda: not h.client._action_supervisors or "action.lease.renew" in h.methods)
-        assert "action.lease.renew" not in h.methods
+        await until(
+            lambda: not h.client._action_supervisors or "action.lease.renew_bound" in h.methods
+        )
+        assert not {"action.lease.renew", "action.lease.renew_bound"} & set(h.methods)
         assert h.methods.count("session.close_owned") == 1
     finally:
         h.release.set()

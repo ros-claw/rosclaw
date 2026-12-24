@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import socket
 import struct
 import time
@@ -15,9 +16,15 @@ from rosclaw.utils.files import check_json_fields, parse_json_value
 DAEMON_PROTOCOL_VERSION = "rosclaw.daemon.v1"
 CAPABILITY_STATUS_FILTERS = ("all", "enabled", "degraded", "disabled", "forbidden")
 MAX_FRAME_BYTES = 1024 * 1024
+MAX_ACTIVE_ACTION_SUMMARIES = 8
 MAX_REQUEST_ID_LENGTH = 128
 MAX_METHOD_LENGTH = 96
 _FRAME_HEADER_BYTES = 4
+
+
+def valid_action_ref(value: Any) -> bool:
+    """Opaque public submission reference. It conveys no authority or ownership."""
+    return isinstance(value, str) and re.fullmatch(r"ref_[0-9a-f]{32}", value) is not None
 
 
 class DaemonProtocolError(ValueError):

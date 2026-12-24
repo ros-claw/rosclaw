@@ -49,7 +49,9 @@ from rosclaw.daemon.proposal_history import read_history
 from rosclaw.daemon.protocol import (
     CAPABILITY_STATUS_FILTERS,
     DAEMON_PROTOCOL_VERSION,
+    MAX_ACTIVE_ACTION_SUMMARIES,
     PeerCredentials,
+    valid_action_ref,
 )
 from rosclaw.daemon.session_manager import (
     AgentSession,
@@ -97,7 +99,6 @@ logger = logging.getLogger("rosclaw.daemon.service")
 
 MIN_OPERATOR_PERMIT_TTL_SEC = 1.0
 MAX_OPERATOR_PERMIT_TTL_SEC = 300.0
-MAX_ACTIVE_ACTION_SUMMARIES = 8
 _BINDING_CHANGED = (
     "ROBOT_PACK_BINDING_CHANGED",
     "Cannot verify the loaded Robot Pack, adapter or Body. Inspect the instance and restart rosclawd after review.",
@@ -119,6 +120,8 @@ class _ActionJob:
     peer: PeerCredentials
     intent_hash: str
     envelope_digest: str
+    # Stable across restarts. Legacy submissions have no public reference.
+    action_ref: str | None
     # Correlates a lost reply with the one transport that submitted the job.
     # Never export this handle or restore live ownership from the ledger.
     admission_id: str | None = field(default=None, repr=False)
@@ -164,6 +167,7 @@ class _ActionJob:
         """Read-only action references, without credentials, arguments or session handles."""
         return {
             "action_id": self.action.action_id,
+            **({"action_ref": self.action_ref} if self.action_ref is not None else {}),
             "state": self.state,
             "execution_mode": self.action.execution_mode.value,
             "capability_id": self.action.capability_id,
@@ -1429,6 +1433,8 @@ class DaemonControlPlane:
         action_id: str,
         session_id: str,
         peer: PeerCredentials,
+        *,
+        expected_action_ref: str | None = None,
     ) -> dict[str, Any]:
         self._require_running()
         session_peer = peer
@@ -1443,6 +1449,12 @@ class DaemonControlPlane:
                         "ACTION_SESSION_MISMATCH",
                         "Action lease belongs to a different Agent Session",
                     )
+                # Compare under the same lock as both heartbeat and lease extension.
+                if expected_action_ref is not None:
+                    if not valid_action_ref(expected_action_ref):
+                        raise ControlPlaneError("INVALID_ACTION_REF", "Invalid action reference")
+                    if job.action_ref != expected_action_ref:
+                        raise ControlPlaneError("ACTION_REF_MISMATCH", "Submission changed")
                 if job.state not in {"QUEUED", "RUNNING"} or job.terminal_override is not None:
                     raise ControlPlaneError("ACTION_NOT_ACTIVE", "Action lease is no longer active")
                 now = utc_now()
@@ -2221,6 +2233,7 @@ class DaemonControlPlane:
                 peer=peer,
                 intent_hash=intent_hash,
                 envelope_digest=envelope_digest,
+                action_ref=f"ref_{uuid.uuid4().hex}",
                 admission_id=admission_id,
                 submitted_at=now,
                 execution_expires_monotonic=expires,
@@ -2246,6 +2259,7 @@ class DaemonControlPlane:
                             "action": action.to_dict(),
                             "peer": peer.to_dict(),
                             "submitted_at": _iso(job.submitted_at),
+                            "action_ref": job.action_ref,
                             "action_lease": ticket["action_lease"],
                         },
                     )
@@ -2355,6 +2369,8 @@ class DaemonControlPlane:
                 f"Action {action_id!r} has not produced an ExecutionReceipt",
             )
         result: dict[str, Any] = {"action_id": action_id, "receipt": receipt}
+        if "action_ref" in status:
+            result["action_ref"] = status["action_ref"]
         if self.ledger is not None and self._receipt_feed_scope is not None:
             from rosclaw.daemon.receipt_feed import committed_fact_digest
 
@@ -3644,6 +3660,10 @@ class DaemonControlPlane:
                     raise LedgerIntegrityError("persisted action has duplicate submission events")
                 raw_action = event.payload.get("action")
                 raw_peer = event.payload.get("peer")
+                if "action_ref" in event.payload and not valid_action_ref(
+                    event.payload["action_ref"]
+                ):
+                    raise LedgerIntegrityError("persisted action reference is invalid")
                 if not isinstance(raw_action, dict) or not isinstance(raw_peer, dict):
                     raise LedgerIntegrityError("persisted action submission is invalid")
                 try:
@@ -3693,6 +3713,7 @@ class DaemonControlPlane:
                     intent_hash=intent_hash,
                     envelope_digest=fact_digest(action.to_dict()),
                     submitted_at=submitted_at,
+                    action_ref=event.payload.get("action_ref"),
                     last_lease_renewed_at=last_renewed_at,
                     lease_expires_at=lease_expires_at,
                 )

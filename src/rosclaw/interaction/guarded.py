@@ -184,8 +184,8 @@ class BoundReview:
             raise ValueError("Missing independent review")
         return state
 
-    def can_renew(self, client: DaemonClient, action: ActionEnvelope) -> bool | None:
-        """Return None while pending, True only for a matching active ticket."""
+    def renewal_ticket(self, client: DaemonClient, action: ActionEnvelope) -> dict[str, Any] | None:
+        """Return None while pending, an empty result when done, or the verified live ticket."""
         response = read_response(client.get_operator_proposal, proposal_id(action.action_id))
         if response["permit_exposed"] is not False:
             raise ValueError("Unexpected review response")
@@ -193,10 +193,10 @@ class BoundReview:
         if state in _PENDING:
             return None
         if state != "SUBMITTED":
-            return False
+            return {}
         ticket = read_response(client.get_action_status, action.action_id)
         check_action_ticket(ticket, action)
-        return ticket["state"] in {"QUEUED", "RUNNING"}
+        return ticket if ticket["state"] in {"QUEUED", "RUNNING"} else {}
 
 
 def _await_review(

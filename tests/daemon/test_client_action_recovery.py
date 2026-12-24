@@ -126,7 +126,9 @@ def test_cli_lost_status_preserves_original_id(shadow_boundary, monkeypatch, cap
     original = DaemonClient.get_action_status
     reads = []
 
-    def unavailable(self, action_id):
+    def unavailable(self, action_id, *, expected_action_ref=None):
+        if reads:
+            assert expected_action_ref == original(self, action_id)["action_ref"]
         reads.append(action_id)
         raise transport.DaemonResponseLostError("TRUNCATED_FRAME", "socket unavailable")
 
@@ -136,6 +138,7 @@ def test_cli_lost_status_preserves_original_id(shadow_boundary, monkeypatch, cap
     assert result["error"]["code"] == "OUTCOME_UNKNOWN"
     action_id = result["error"]["details"]["action_id"]
     assert reads == [action_id, action_id]
+    assert result["error"]["details"]["action_ref"] == original(client, action_id)["action_ref"]
     monkeypatch.setattr(DaemonClient, "get_action_status", original)
     released.set()
     terminal = client.wait_for_action(action_id, timeout_sec=2)
@@ -347,3 +350,75 @@ def test_oversize_number_rejected_before_proposal(shadow_boundary):
     with pytest.raises(DaemonRequestError) as error:
         client.create_operator_proposal(action, display={}, ttl_sec=10**500)
     assert error.value.code == "INVALID_ARGUMENT"
+
+
+@pytest.mark.parametrize("operation", ["action-status", "receipt"])
+def test_cli_status_and_receipt_bind_admission(shadow_boundary, monkeypatch, capsys, operation):
+    facade, client, released, dispatched = shadow_boundary
+    released.set()
+    code, ticket = _run_cli(facade, client, monkeypatch, capsys, "2")
+    assert code == 0
+    args = [
+        "daemon",
+        operation,
+        ticket["action_id"],
+        "--socket",
+        str(client.socket_path),
+        "--json",
+        "--expected-action-ref",
+    ]
+    assert dispatch_daemon_argv([*args, ticket["action_ref"]]) == 0
+    assert json.loads(capsys.readouterr().out)["receipt"] == ticket["receipt"]
+    assert dispatch_daemon_argv([*args, "ref_" + "0" * 32]) == 2
+    rejection = json.loads(capsys.readouterr().out)
+    assert rejection["error"]["code"] == "ACTION_REF_MISMATCH"
+    assert "receipt" not in rejection
+    assert dispatched == [ticket["action_id"]]
+
+
+def test_stale_waiter_cannot_heartbeat_same_id_and_session(shadow_boundary):
+    facade, client, released, dispatched = shadow_boundary
+    action, _ = facade._build_action(
+        capability_id="fixture.shadow",
+        body_snapshot_hash="sha256:fixture",
+        arguments={},
+        execution_mode="SHADOW",
+    )
+    client.create_session(
+        session_id=action.session_id,
+        actor_id=action.actor_id,
+        agent_framework=action.agent_framework,
+        body_scope=[action.body_id],
+        capability_scope=[action.capability_id],
+    )
+    ticket = client.request_action(action)
+    stale = DaemonClient(socket_path=client.socket_path)
+    stale._remember_action_lease({**ticket, "action_ref": "ref_" + "0" * 32})
+    before = client.get_session(action.session_id)["session"]
+    for due in (False, True):
+        if due:
+            lease = stale._action_leases[action.action_id]
+            stale._action_leases[action.action_id] = lease._replace(next_renewal=0.0)
+        with pytest.raises(DaemonRequestError) as failed:
+            stale.wait_for_action(action.action_id, timeout_sec=0)
+        assert failed.value.code == "ACTION_REF_MISMATCH"
+        assert client.get_action_status(action.action_id)["action_lease"] == ticket["action_lease"]
+        assert client.get_session(action.session_id)["session"] == before
+    released.set()
+    assert client.wait_for_action(action.action_id, timeout_sec=3)["state"] == "FINISHED"
+    assert dispatched == [action.action_id]
+
+
+def test_bound_renewal_never_falls_back_on_old_daemon(monkeypatch):
+    client = DaemonClient()
+    calls = []
+
+    def legacy(method, params):
+        calls.append(method)
+        raise DaemonRequestError("METHOD_NOT_ALLOWED", "old daemon")
+
+    monkeypatch.setattr(client, "call", legacy)
+    with pytest.raises(DaemonRequestError) as failed:
+        client.renew_action_lease("id", "session", expected_action_ref="ref_" + "a" * 32)
+    assert failed.value.code == "DAEMON_UPGRADE_REQUIRED"
+    assert calls == ["action.lease.renew_bound"]

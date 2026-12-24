@@ -158,10 +158,19 @@ historical model labels cannot establish current object identity.
 
 ## Recover a lost action ID
 
-Call `get_action_status` with only `active_for_body` set to the exact body ID.
+Save the ticket's `action_id` and `action_ref` together across sessions.
+On status, receipt and explanation reads, pass the saved `action_ref` as
+`expected_action_ref` with the ID. It identifies one submission and grants
+no control. Keep any historical fact digest too. If the reference fails to
+match or cannot be checked, stop and report uncertainty. Never drop or
+replace the reference to get a result.
+
+If the ID is missing, call `get_action_status` with only `active_for_body` set to the exact body ID.
 This lists up to eight queued or running actions for the same Unix user. Check
 the daemon instance, capability, body snapshot and deadline before following
-the original `action_id`. If several match, report the ambiguity. An empty
+the original `action_id`. If you saved a reference, require an exact match.
+Without it, even one candidate cannot prove which task you lost. If several
+match, report the ambiguity. An empty
 or truncated result cannot rule out a dispatch. Never issue another action to
 recover state. These reads leave the original owner and lease unchanged.
 Report sensor observations separately from queue state and historical memory.

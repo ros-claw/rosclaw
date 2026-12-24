@@ -4,7 +4,7 @@ import time
 
 import pytest
 
-from rosclaw.daemon.client import DaemonClient, DaemonRequestError
+from rosclaw.daemon.client import DaemonClient, DaemonRequestError, _TrackedLease
 
 
 def test_track_action_lease_reads_owner_checked_status_and_schedules_renewal(
@@ -30,7 +30,7 @@ def test_track_action_lease_reads_owner_checked_status_and_schedules_renewal(
 def test_status_is_read_only_but_owned_wait_renews_adopted_lease(monkeypatch) -> None:
     client = DaemonClient.__new__(DaemonClient)
     client._action_leases = {
-        "action-via-operatord": ("action-via-operatord", time.monotonic() - 1.0, 0.25)
+        "action-via-operatord": _TrackedLease("action-via-operatord", time.monotonic() - 1.0, 0.25, None)
     }
     calls = []
 
@@ -72,7 +72,7 @@ def test_wait_reads_canonical_status_when_lease_cannot_be_renewed(
 ) -> None:
     action_id = "action-completed-before-renewal"
     client = DaemonClient.__new__(DaemonClient)
-    client._action_leases = {action_id: (action_id, time.monotonic() - 1.0, 0.25)}
+    client._action_leases = {action_id: _TrackedLease(action_id, time.monotonic() - 1.0, 0.25, None)}
     calls = []
 
     def call(method, params):
@@ -104,7 +104,7 @@ def test_wait_reads_canonical_status_when_lease_cannot_be_renewed(
 def test_wait_preserves_unexpected_lease_renewal_failures(monkeypatch) -> None:
     action_id = "action-renewal-failed"
     client = DaemonClient.__new__(DaemonClient)
-    client._action_leases = {action_id: (action_id, time.monotonic() - 1.0, 0.25)}
+    client._action_leases = {action_id: _TrackedLease(action_id, time.monotonic() - 1.0, 0.25, None)}
 
     def call(method, _params):
         assert method == "action.lease.renew"

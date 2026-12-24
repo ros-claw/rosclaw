@@ -172,7 +172,12 @@ async def test_active_handoff_uses_explicit_body_without_mutation(_daemon_client
 
 @pytest.mark.parametrize(
     "params",
-    [{}, {"active_for_body": " "}, {"action_id": "id", "active_for_body": "rh56-test"}],
+    [
+        {},
+        {"active_for_body": " "},
+        {"action_id": "id", "active_for_body": "rh56-test"},
+        {"expected_action_ref": "ref_" + "a" * 32, "active_for_body": "rh56-test"},
+    ],
 )
 async def test_active_handoff_needs_exactly_one_selector(params) -> None:
     envelope = json.loads(await get_action_status(**params))

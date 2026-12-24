@@ -59,7 +59,7 @@ async def test_legacy_shadow_preserves_ticket_renews_and_stops_with_host(
             & result.keys()
         )
         async with asyncio.timeout(2):
-            while "action.lease.renew" not in calls or not dispatched:
+            while "action.lease.renew_bound" not in calls or not dispatched:
                 await asyncio.sleep(0.01)
         assert calls.count("action.request") == calls.count("action.reconcile") == 1
         assert dispatched == ["legacy-one"]

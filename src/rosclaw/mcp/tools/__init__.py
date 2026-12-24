@@ -431,7 +431,7 @@ def _simulation_tool(name: str) -> ToolFunc:
         return await method(_client(), *args, **kwargs)
 
     signature = inspect.signature(method, eval_str=True)
-    invoke.__signature__ = signature.replace(parameters=list(signature.parameters.values())[1:])
+    vars(invoke)["__signature__"] = signature.replace(parameters=list(signature.parameters.values())[1:])
     return _tool_wrapper(name, invoke)
 
 
@@ -528,6 +528,7 @@ async def request_action(
     A standalone executor requires a verified snapshot hash.
     Keep TASK_VERIFIED unless explicitly instructed otherwise. Never invent a body hash.
     Acceptance is not completion. Use get_action_status with the returned action_id.
+    Save action_ref for expected_action_ref on subsequent reads.
     At FINISHED or CANCELLED stop polling and read receipt.final_state and errors[].code.
     If needed, call get_execution_receipt with that ID as run_reference.
     Never resubmit on a wait timeout."""
@@ -638,15 +639,20 @@ async def request_guarded_action(
 
 @_tool
 async def get_action_status(
-    action_id: str | None = None, active_for_body: str | None = None
+    action_id: str | None = None,
+    active_for_body: str | None = None,
+    expected_action_ref: str | None = None,
 ) -> dict[str, Any]:
     """Use action_id for status and any terminal ExecutionReceipt.
 
+    Pair the ID with expected_action_ref from the original action_ref when available.
     If the ID was lost, pass only active_for_body with the exact body ID to find
     this Unix user's queued and running actions. An empty or truncated list
     cannot rule out prior dispatch. Never resubmit. Reads do not renew leases.
     FINISHED or CANCELLED ends polling. Use receipt.final_state for the outcome, including failures."""
-    return await _client().get_action_status(action_id, active_for_body=active_for_body)
+    return await _client().get_action_status(
+        action_id, active_for_body=active_for_body, expected_action_ref=expected_action_ref
+    )
 
 
 @_tool
@@ -813,12 +819,20 @@ async def run_product_demo(
 
 
 async def _receipt_result(
-    reference: str, *, explain: bool, digest: str | None = None, verify_rgbd: bool = False
+    reference: str,
+    *,
+    explain: bool,
+    digest: str | None = None,
+    verify_rgbd: bool = False,
+    expected_action_ref: str | None = None,
 ) -> dict[str, Any]:
     from rosclaw.kernel.contracts import dispatch_acceptance
 
     result = await _client().read_execution_receipt(
-        reference, expected_fact_sha256=digest, verify_rgbd=verify_rgbd
+        reference,
+        expected_fact_sha256=digest,
+        verify_rgbd=verify_rgbd,
+        expected_action_ref=expected_action_ref,
     )
     receipt = result["receipt"]
     if explain:
@@ -848,22 +862,39 @@ async def explain_execution(run_reference: str = "latest") -> dict[str, Any]:
 
 
 async def _daemon_receipt(
-    run_reference: str, expected_fact_sha256: str | None = None, verify_rgbd: StrictBool = False
+    run_reference: str,
+    expected_fact_sha256: str | None = None,
+    verify_rgbd: StrictBool = False,
+    expected_action_ref: str | None = None,
 ) -> dict[str, Any]:
     """Read an original receipt by action ID. For history only request extra details
     explicitly needed beyond the summary. Pass both fields from hit.get_execution_receipt.
+    Pass the original action_ref as expected_action_ref when available.
     Stop on a missing or mismatched original. For an explicit recheck of a completed
     camera.capture_rgbd action use verify_rgbd=true to have rosclawd verify both
     original PNGs. The separate rgbd_verification result never starts a new capture.
     """
     return await _receipt_result(
-        run_reference, explain=False, digest=expected_fact_sha256, verify_rgbd=verify_rgbd
+        run_reference,
+        explain=False,
+        digest=expected_fact_sha256,
+        verify_rgbd=verify_rgbd,
+        expected_action_ref=expected_action_ref,
     )
 
 
-async def _daemon_explanation(run_reference: str, expected_fact_sha256: str | None = None) -> dict[str, Any]:
-    """Explain an action by ID. For history pass both fields from hit.get_execution_receipt."""
-    return await _receipt_result(run_reference, explain=True, digest=expected_fact_sha256)
+async def _daemon_explanation(
+    run_reference: str,
+    expected_fact_sha256: str | None = None,
+    expected_action_ref: str | None = None,
+) -> dict[str, Any]:
+    """Explain an action by ID and optional expected_action_ref. For history pass both fields from hit.get_execution_receipt."""
+    return await _receipt_result(
+        run_reference,
+        explain=True,
+        digest=expected_fact_sha256,
+        expected_action_ref=expected_action_ref,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -941,7 +972,7 @@ def _catalog(names: tuple[str, ...], overrides: dict[str, ToolFunc] | None = Non
 
 P0_TOOLS = _catalog(P0_AGENT_MCP_TOOLS)
 PUBLIC_TOOLS = tuple(_catalog(PUBLIC_TOOL_NAMES))
-_HARNESS_OVERRIDES = {
+_HARNESS_OVERRIDES: dict[str, ToolFunc] = {
     "query_memory": _query_physical_memory,
     "get_execution_receipt": _daemon_receipt,
     "explain_execution": _daemon_explanation,

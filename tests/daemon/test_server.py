@@ -2980,3 +2980,118 @@ def test_recheck_detached_envelope_before_session_adoption(tmp_path, field, bad)
             assert service.get_runtime_status(peer)["ledger"]["head_sequence"] == before
         finally:
             service.close()
+
+
+def test_action_ref_survives_restart_but_rejects_same_id_on_replacement_ledger(tmp_path):
+    action = _shadow_action(action_id="same-id")
+    client = DaemonClient(socket_path=tmp_path / "r.sock")
+    for phase in ("first", "restart", "replacement"):
+        path = tmp_path / ("other" if phase == "replacement" else "original")
+        with DaemonLedger(path) as ledger:
+            service = DaemonControlPlane(runtime=_runtime(), ledger=ledger)
+            daemon = RosclawDaemon(service=service, socket_path=client.socket_path)
+            daemon.start()
+            try:
+                if phase != "restart":
+                    ticket = client.request_action(action)
+                    client.wait_for_action(action.action_id, timeout_sec=2)
+                if phase == "first":
+                    original = ticket["action_ref"]
+                    assert original != ticket.get("admission_id")
+                for read in (client.get_action_status, client.get_execution_receipt):
+                    if phase == "replacement":
+                        assert read(action.action_id)["action_ref"] != original
+                        with pytest.raises(DaemonRequestError) as error:
+                            read(action.action_id, expected_action_ref=original)
+                        assert error.value.code == "ACTION_REF_MISMATCH"
+                    else:
+                        result = read(action.action_id, expected_action_ref=original)
+                        assert result["action_ref"] == original
+                        assert "action_ref" not in result["receipt"]
+                submissions = ledger.events(entity_kind="ACTION", event_type="ACTION_SUBMITTED")
+                assert len(submissions) == 1
+                payload = submissions[0].payload
+                assert payload.pop("action_ref") == ticket["action_ref"]
+                legacy = service._decode_persisted_job(submissions)
+                assert "action_ref" not in legacy.summary()
+                for invalid in (None, 1, "", "wrong"):
+                    payload["action_ref"] = invalid
+                    with pytest.raises(LedgerIntegrityError):
+                        service._decode_persisted_job(submissions)
+            finally:
+                daemon.stop()
+
+
+@pytest.mark.parametrize("operation", ["get_action_status", "get_execution_receipt"])
+def test_pinned_read_never_downgrades_to_unpinned_lookup(monkeypatch, operation):
+    client = DaemonClient()
+    read = getattr(client, operation)
+    calls = []
+    result = {
+        "action_id": "a",
+        "state": "FINISHED",
+        "receipt": {"action_id": "a", "final_state": "COMPLETED"},
+    }
+    monkeypatch.setattr(client, "call", lambda *args: calls.append(args) or result)
+    for invalid in ("", "ref_" + "B" * 32, 12, "ref_" + "a" * 33):
+        with pytest.raises(DaemonRequestError) as error:
+            read("a", expected_action_ref=invalid)
+        assert error.value.code == "INVALID_ACTION_REF"
+    assert not calls
+    assert read("a") == result
+    with pytest.raises(DaemonRequestError) as error:
+        read("a", expected_action_ref="ref_" + "a" * 32)
+    assert error.value.code == "ACTION_REF_UNAVAILABLE"
+    assert len(calls) == 2
+    result["action_ref"] = "ref_" + "a" * 32
+    if operation == "get_execution_receipt":
+        result["receipt_fact_sha256"] = "1" * 64
+        with pytest.raises(DaemonRequestError) as error:
+            read("a", expected_action_ref=result["action_ref"], expected_fact_sha256="2" * 64)
+        assert error.value.code == "RECEIPT_FACT_MISMATCH"
+
+
+def test_active_discovery_rejects_inconsistent_or_private_responses(daemon_client, monkeypatch):
+    client, _, _, daemon = daemon_client
+    action = _shadow_action(action_id="lookup")
+    client.request_action(action)
+    client.wait_for_action(action.action_id, timeout_sec=2)
+    snapshot = client.list_active_actions(action.body_id)
+    item = dict(
+        daemon.service._jobs[action.action_id].summary(),
+        state="RUNNING",
+        body_snapshot_hash=None,
+        stop_requested=False,
+        lease_expires_at=action.to_dict()["deadline_at"],
+    )
+    snapshot["active_actions"] = [item]
+    monkeypatch.setattr(client, "call", lambda *args: snapshot)
+    assert client.list_active_actions(action.body_id) == snapshot
+    for patch in (
+        {"body_id": "other"},
+        {"active_actions": [item, item]},
+        {"active_actions": [item] * 9},
+        {"active_actions": ["invalid"]},
+        {"truncated": 0},
+        {"usable_for_real_execution": True},
+        {"daemon_instance_id": ""},
+        {"arguments": {}},
+        *(
+            {"active_actions": [{**item, key: value}]}
+            for key, value in (
+                ("arguments", {}),
+                ("action_id", " "),
+                ("state", "FINISHED"),
+                ("action_ref", None),
+                ("started_at", None),
+                ("deadline_at", "bad"),
+                ("execution_mode", "UNKNOWN"),
+                ("stop_requested", 0),
+                ("body_snapshot_hash", {"private": True}),
+            )
+        ),
+    ):
+        monkeypatch.setattr(client, "call", lambda *args, patch=patch: {**snapshot, **patch})
+        with pytest.raises(DaemonRequestError) as error:
+            client.list_active_actions(action.body_id)
+        assert error.value.code == "INVALID_RESPONSE"

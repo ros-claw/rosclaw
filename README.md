@@ -527,13 +527,22 @@ either action tool. ROSClaw reads the installed body snapshot from the daemon
 before confirmation. An explicit snapshot stays pinned. A stale value blocks
 the request. Standalone executors need a verified `body_snapshot_hash`.
 
-**Resuming after a context reset.** If the action ID is missing, call
+**Resuming after a context reset.** Save both `action_id` and `action_ref` from
+the ticket. Pass the saved reference as `expected_action_ref` with the ID on
+status, receipt and explanation reads. The CLI supports `--expected-action-ref`
+on `daemon action-status` and `daemon receipt`. The reference identifies one
+submission across restarts and grants no authority. Keep any historical
+`expected_fact_sha256` too. If a reference is missing from an older record or
+doesn't match, report the uncertainty. Never retry without the saved reference.
+
+If the action ID is missing, call
 `get_action_status` with `{"active_for_body":"lab-limo"}` or run
 `rosclaw daemon action-status --active-for-body lab-limo --json`. Replace
 `lab-limo` with your body ID. The daemon returns up to eight queued or running
 actions for the same Unix user. Check the daemon instance, capability, body
-snapshot and deadline. The daemon SDK also exposes the intent digest for exact
-matching. Use the original ID to read the receipt. An empty or
+snapshot and deadline. Match the saved reference exactly before following an
+ID. Without a saved reference even one candidate may belong to another task.
+Use the original ID to read the receipt. An empty or
 truncated list cannot rule out earlier dispatch. Never resend to check.
 The original supervisor still owns the lease and disconnect policy.
 The MCP host creates one session per action and ignores the legacy

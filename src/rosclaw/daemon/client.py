@@ -12,10 +12,11 @@ import uuid
 from collections.abc import Callable
 from copy import deepcopy
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 from rosclaw.contracts.observation import OBSERVER_SOURCES, valid_observation
 from rosclaw.daemon.protocol import (
+    MAX_ACTIVE_ACTION_SUMMARIES,
     DaemonProtocolError,
     decode_response,
     get_peer_credentials,
@@ -24,15 +25,24 @@ from rosclaw.daemon.protocol import (
     send_frame,
     stop_reason,
     stop_timeout,
+    valid_action_ref,
 )
 from rosclaw.firstboot.workspace import get_rosclaw_home
-from rosclaw.kernel import ActionEnvelope
+from rosclaw.kernel import ActionEnvelope, EvidenceLevel, ExecutionMode, OrphanPolicy
 from rosclaw.kernel.contracts import TERMINAL_ACTION_STATES, action_intent_hash
+from rosclaw.kernel.receipt import parse_record_time
 from rosclaw.kernel.stop_evidence import physical_stop_confirmed
 
 DEFAULT_DAEMON_TIMEOUT_SEC = 5.0
 DEFAULT_FIRST_OBSERVATION_WAIT_SEC = 16.0
 SYSTEM_DAEMON_SOCKET_PATH = Path("/run/rosclaw/rosclawd.sock")
+
+
+class _TrackedLease(NamedTuple):
+    session_id: str
+    next_renewal: float
+    interval_sec: float
+    action_ref: str | None
 
 
 class DaemonClientError(RuntimeError):
@@ -163,8 +173,120 @@ def request_stop(
         return stop_failure(exc)
 
 
-def _check_ticket(ticket: dict[str, Any], action_id: str) -> None:
+def _validate_pin(expected: str | None) -> None:
+    if expected is not None and not valid_action_ref(expected):
+        raise DaemonRequestError("INVALID_ACTION_REF", "Use the original action_ref unchanged.")
+
+
+def _check_ref(result: dict[str, Any], expected: str | None) -> None:
+    if "action_ref" in result and not valid_action_ref(result["action_ref"]):
+        raise DaemonRequestError("INVALID_RESPONSE", "Malformed action reference.")
+    if expected is not None:
+        if "action_ref" not in result:
+            raise DaemonRequestError("ACTION_REF_UNAVAILABLE", "No comparable action reference.")
+        if result["action_ref"] != expected:
+            raise DaemonRequestError(
+                "ACTION_REF_MISMATCH", "The action ID refers to another submission."
+            )
+
+
+_ACTIVE_FIELDS = {
+    "action_id",
+    "state",
+    "execution_mode",
+    "capability_id",
+    "action_intent_hash",
+    "required_evidence",
+    "deadline_at",
+    "orphan_policy",
+    "submitted_at",
+    "started_at",
+    "cancel_requested",
+    "body_snapshot_hash",
+    "lease_expires_at",
+    "stop_requested",
+}
+
+
+def _valid_active_snapshot(result: dict[str, Any], body_id: str) -> bool:
+    """Reject ambiguous or out-of-scope discovery before forwarding any action IDs."""
+    items = result.get("active_actions")
+    instance = result.get("daemon_instance_id")
+    if (
+        result.keys() - {"daemon_peer"}
+        != {
+            "body_id",
+            "daemon_instance_id",
+            "active_actions",
+            "truncated",
+            "usable_for_real_execution",
+            "execution_mode",
+            "trust_level",
+        }
+        or result["body_id"] != body_id
+        or not isinstance(instance, str)
+        or not re.fullmatch("daemon_[0-9a-f]{32}", instance)
+        or type(result["truncated"]) is not bool
+        or result["usable_for_real_execution"] is not False
+        or result["execution_mode"] != "NONE"
+        or result["trust_level"] != "DAEMON_REPORTED"
+        or not isinstance(items, list)
+        or len(items) > MAX_ACTIVE_ACTION_SUMMARIES
+    ):
+        return False
+    ids: set[str] = set()
+    refs: set[str] = set()
+    for item in items:
+        if not isinstance(item, dict) or item.keys() - {"action_ref"} != _ACTIVE_FIELDS:
+            return False
+        for key in ("action_id", "capability_id"):
+            value = item[key]
+            if (
+                not isinstance(value, str)
+                or not value.strip()
+                or len(value) > 256
+                or not value.isprintable()
+            ):
+                return False
+        snapshot = item["body_snapshot_hash"]
+        intent = item["action_intent_hash"]
+        if (
+            item["action_id"] in ids
+            or item["state"] not in ("QUEUED", "RUNNING")
+            or (item["started_at"] is None) != (item["state"] == "QUEUED")
+            or type(item["cancel_requested"]) is not bool
+            or type(item["stop_requested"]) is not bool
+            or not isinstance(intent, str)
+            or not re.fullmatch("sha256:[0-9a-f]{64}", intent)
+            or snapshot is not None
+            and not (
+                isinstance(snapshot, str) and re.fullmatch("(?:sha256:)?[0-9a-f]{64}", snapshot)
+            )
+        ):
+            return False
+        ids.add(item["action_id"])
+        if "action_ref" in item:
+            ref = item["action_ref"]
+            if not valid_action_ref(ref) or ref in refs:
+                return False
+            refs.add(ref)
+        try:
+            ExecutionMode(item["execution_mode"])
+            EvidenceLevel(item["required_evidence"])
+            OrphanPolicy(item["orphan_policy"])
+            for key in ("deadline_at", "submitted_at", "lease_expires_at", "started_at"):
+                if key != "started_at" or item[key] is not None:
+                    parse_record_time(item[key], key)
+        except (ValueError, TypeError, OverflowError):
+            return False
+    return True
+
+
+def _check_ticket(
+    ticket: dict[str, Any], action_id: str, expected_action_ref: str | None = None
+) -> None:
     """A terminal scheduler state must carry a matching execution fact."""
+    _check_ref(ticket, expected_action_ref)
     state = ticket.get("state")
     receipt = ticket.get("receipt")
     if state in ("QUEUED", "RUNNING"):
@@ -367,7 +489,7 @@ class DaemonClient:
                 "INVALID_DAEMON_CONFIGURATION", "expected_daemon_uid must be non-negative"
             )
         self.expected_daemon_uid = expected_daemon_uid
-        self._action_leases: dict[str, tuple[str, float, float]] = {}
+        self._action_leases: dict[str, _TrackedLease] = {}
 
     def call(
         self,
@@ -576,28 +698,34 @@ class DaemonClient:
             interval_ms = lease.get("renew_interval_ms", 3_000)
             if isinstance(interval_ms, int) and not isinstance(interval_ms, bool):
                 interval_sec = max(0.1, interval_ms / 1000.0)
-                self._action_leases[action_id] = (
+                self._action_leases[action_id] = _TrackedLease(
                     session_id,
                     time.monotonic() + interval_sec,
                     interval_sec,
+                    result.get("action_ref"),
                 )
 
-    def get_action_status(self, action_id: str) -> dict[str, Any]:
-        """Read the daemon's ticket and receipt without extending its lifetime."""
+    def get_action_status(
+        self, action_id: str, *, expected_action_ref: str | None = None
+    ) -> dict[str, Any]:
+        """Check the original submission on the same read, without extending its lease."""
+        _validate_pin(expected_action_ref)
         status = self.call("action.status", {"action_id": action_id})
-        _check_ticket(status, action_id)
+        _check_ticket(status, action_id, expected_action_ref)
         return status
 
     def list_active_actions(self, body_id: str) -> dict[str, Any]:
         """Discover unfinished actions for this UID and body, without acquiring a lease."""
-        return self._call_required("action.active", {"body_id": body_id})
+        result = self._call_required("action.active", {"body_id": body_id})
+        if not _valid_active_snapshot(result, body_id):
+            raise DaemonRequestError("INVALID_RESPONSE", "Invalid active action snapshot.")
+        return result
 
     def _renew_tracked_action_if_due(self, action_id: str) -> None:
         lease = self._action_leases.get(action_id)
-        if lease is not None and time.monotonic() >= lease[1]:
-            session_id, _next_renewal, interval_sec = lease
+        if lease is not None and time.monotonic() >= lease.next_renewal:
             try:
-                self.renew_action_lease(action_id, session_id)
+                self.renew_action_lease(action_id, lease.session_id, expected_action_ref=lease.action_ref)
             except DaemonRequestError as exc:
                 if exc.code not in {
                     "ACTION_NOT_ACTIVE",
@@ -611,10 +739,8 @@ class DaemonClient:
                 # status and its eventual terminal receipt.
                 self._action_leases.pop(action_id, None)
             else:
-                self._action_leases[action_id] = (
-                    session_id,
-                    time.monotonic() + interval_sec,
-                    interval_sec,
+                self._action_leases[action_id] = lease._replace(
+                    next_renewal=time.monotonic() + lease.interval_sec
                 )
 
     def track_action_lease(
@@ -637,14 +763,20 @@ class DaemonClient:
         self._action_leases.pop(action_id, None)
 
     def get_execution_receipt(
-        self, action_id: str, *, expected_fact_sha256: str | None = None
+        self,
+        action_id: str,
+        *,
+        expected_fact_sha256: str | None = None,
+        expected_action_ref: str | None = None,
     ) -> dict[str, Any]:
-        """Optionally reconcile the selected historical fact, even across daemon restarts."""
+        """Reconcile the admission and historical fact independently on a single read."""
+        _validate_pin(expected_action_ref)
         if expected_fact_sha256 is not None and not (
             isinstance(expected_fact_sha256, str) and re.fullmatch("[0-9a-f]{64}", expected_fact_sha256)
         ):
             raise DaemonRequestError("INVALID_FACT_DIGEST", "Expected a lowercase SHA-256 digest.")
         result = self.call("action.receipt", {"action_id": action_id})
+        _check_ref(result, expected_action_ref)
         receipt = result.get("receipt")
         if (
             result.get("action_id") != action_id
@@ -819,7 +951,21 @@ class DaemonClient:
             {"session_id": session_id, "creation_id": creation_id, "reason": reason},
         )
 
-    def renew_action_lease(self, action_id: str, session_id: str) -> dict[str, Any]:
+    def renew_action_lease(
+        self, action_id: str, session_id: str, *, expected_action_ref: str | None = None
+    ) -> dict[str, Any]:
+        if expected_action_ref is not None:
+            _validate_pin(expected_action_ref)
+            # Older daemons ignore unknown parameters on the legacy method.
+            # Never let a bound renewal silently turn into an unbound one.
+            return self._call_required(
+                "action.lease.renew_bound",
+                {
+                    "action_id": action_id,
+                    "session_id": session_id,
+                    "expected_action_ref": expected_action_ref,
+                },
+            )
         return self.call(
             "action.lease.renew",
             {"action_id": action_id, "session_id": session_id},
@@ -1026,9 +1172,14 @@ class DaemonClient:
         """Wait for a terminal state and maintain any lease owned by this waiter."""
 
         deadline = time.monotonic() + max(0.0, timeout_sec)
+        lease = self._action_leases.get(action_id)
+        expected = lease.action_ref if lease is not None else None
         while True:
             self._renew_tracked_action_if_due(action_id)
             status = self.get_action_status(action_id)
+            _check_ref(status, expected)
+            if expected is None:
+                expected = status.get("action_ref")
             if status.get("state") in {"FINISHED", "CANCELLED"}:
                 self._action_leases.pop(action_id, None)
                 return status

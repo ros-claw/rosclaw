@@ -27,6 +27,7 @@ from rosclaw.daemon.client import (
     DaemonClientError,
     DaemonRequestError,
     DaemonUnavailableError,
+    check_action_ticket,
     check_stop,
     stop_failure,
     submission_outcome_unknown,
@@ -882,7 +883,15 @@ class RuntimeClient:
                     raise MCPError(
                         "OUTCOME_UNKNOWN",
                         "Action status unavailable. Query the original action_id. Do not resubmit.",
-                        details={"action_id": action.action_id, "dispatch_state": "UNKNOWN"},
+                        details={
+                            "action_id": action.action_id,
+                            **(
+                                {"action_ref": ticket["action_ref"]}
+                                if "action_ref" in ticket
+                                else {}
+                            ),
+                            "dispatch_state": "UNKNOWN",
+                        },
                     ) from exc
             else:
                 result = await asyncio.to_thread(self._daemon_client.request_action, action)
@@ -963,14 +972,18 @@ class RuntimeClient:
                 and not existing.task.done()
             )
         client.stop_tracking_action_lease(action.action_id)
-        task = asyncio.create_task(self._supervise_action(action, creation_id, proposal_id))
+        task = asyncio.create_task(self._supervise_action(action, creation_id, proposal_id, ticket))
         self._action_supervisors[action.action_id] = _ActionSupervision(
             task, action.session_id, creation_id
         )
         return True
 
     async def _supervise_action(
-        self, action: Any, creation_id: str | None, proposal_id: str | BoundReview | None
+        self,
+        action: Any,
+        creation_id: str | None,
+        proposal_id: str | BoundReview | None,
+        ticket: dict[str, Any] | None = None,
     ) -> None:
         """Renew an admitted action while this host is alive and its deadline permits."""
         interval = action.renew_interval_ms / 1000.0
@@ -979,18 +992,25 @@ class RuntimeClient:
         try:
             close_reason = "action_supervision_ended"
             try:
-                if proposal_id is not None and not await self._wait_for_operator_admission(
-                    proposal_id, action, deadline, interval
-                ):
-                    if creation_id is not None and loop.time() < deadline:
-                        await self._close_request_session(
-                            action.session_id, "operator_proposal_finished", creation_id
-                        )
-                    return
-                while loop.time() < deadline:
-                    await asyncio.to_thread(
-                        self._daemon_client.renew_action_lease, action.action_id, action.session_id
+                if proposal_id is not None:
+                    ticket = await self._wait_for_operator_admission(
+                        proposal_id, action, deadline, interval
                     )
+                    if not ticket:
+                        if creation_id is not None and loop.time() < deadline:
+                            await self._close_request_session(
+                                action.session_id, "operator_proposal_finished", creation_id
+                            )
+                        return
+                ref = ticket.get("action_ref") if ticket else None
+                renew = self._daemon_client.renew_action_lease
+                while loop.time() < deadline:
+                    if ref is None:
+                        await asyncio.to_thread(renew, action.action_id, action.session_id)
+                    else:
+                        await asyncio.to_thread(
+                            renew, action.action_id, action.session_id, expected_action_ref=ref
+                        )
                     await asyncio.sleep(max(0.0, min(interval, deadline - loop.time())))
             except DaemonRequestError as exc:
                 if exc.code == "ACTION_NOT_ACTIVE":
@@ -1013,11 +1033,11 @@ class RuntimeClient:
 
     async def _wait_for_operator_admission(
         self, proposal_id: str | BoundReview, action: Any, deadline: float, interval: float
-    ) -> bool:
+    ) -> dict[str, Any]:
         loop = asyncio.get_running_loop()
         while loop.time() < deadline:
             if isinstance(proposal_id, BoundReview):
-                active = await asyncio.to_thread(proposal_id.can_renew, self._daemon_client, action)
+                active = await asyncio.to_thread(proposal_id.renewal_ticket, self._daemon_client, action)
                 if active is not None:
                     return active
             else:
@@ -1026,13 +1046,19 @@ class RuntimeClient:
                 )
                 proposal = result["proposal"]
                 if proposal["action_id"] != action.action_id:
-                    return False
+                    return {}
                 if proposal["state"] == "SUBMITTED":
-                    return True
+                    from rosclaw.interaction.guarded import read_response
+
+                    ticket = await asyncio.to_thread(
+                        read_response, self._daemon_client.get_action_status, action.action_id
+                    )
+                    check_action_ticket(ticket, action)
+                    return ticket if ticket["state"] in {"QUEUED", "RUNNING"} else {}
                 if proposal["state"] not in {"CREATED", "PRESENTED", "ACCEPTED", "PERMIT_ISSUED"}:
-                    return False
+                    return {}
             await asyncio.sleep(max(0.0, min(interval, 0.25, deadline - loop.time())))
-        return False
+        return {}
 
     def _close_sandbox(self) -> None:
         if self._sandbox is not None:
@@ -1432,10 +1458,12 @@ class RuntimeClient:
         reader = client.track_action_lease if adopt_lease else client.get_action_status
 
         strict = isinstance(client, DaemonClient)
+        original_ref: str | None = None
 
         def checked(ticket: dict[str, Any]) -> dict[str, Any]:
             if (
                 ticket.get("action_id") != action.action_id
+                or (original_ref is not None and ticket.get("action_ref") != original_ref)
                 or ticket.get("action_intent_hash", None if strict else expected_hash) != expected_hash
                 or ticket.get("session_id", None if strict else action.session_id) != action.session_id
                 or ticket.get("execution_mode", None if strict else action.execution_mode.value)
@@ -1447,7 +1475,10 @@ class RuntimeClient:
         try:
             if ticket is None:
                 ticket = await asyncio.to_thread(reader, action.action_id)
+            if not isinstance(ticket, dict):
+                raise ValueError("Missing admission ticket")
             checked(ticket)
+            original_ref = ticket.get("action_ref")
             if wait_timeout_sec <= 0:
                 return ticket
             reader = client.get_action_status
@@ -1753,12 +1784,18 @@ class RuntimeClient:
         return ActionEnvelope(**action_kwargs), mode
 
     async def get_action_status(
-        self, action_id: str | None = None, *, active_for_body: str | None = None
+        self,
+        action_id: str | None = None,
+        *,
+        active_for_body: str | None = None,
+        expected_action_ref: str | None = None,
     ) -> dict[str, Any]:
         """Read an owned action or discover active IDs after a context handoff."""
         if (action_id is None) == (active_for_body is None):
             raise MCPError("INVALID_ARGUMENT", "Supply exactly one of action_id or active_for_body.")
         if action_id is None:
+            if expected_action_ref is not None:
+                raise MCPError("INVALID_ARGUMENT", "expected_action_ref requires an action_id.")
             if not active_for_body or not active_for_body.strip():
                 raise MCPError("INVALID_ARGUMENT", "An exact body ID is required.")
             try:
@@ -1773,10 +1810,11 @@ class RuntimeClient:
                 "usable_for_real_execution": False,
             }
         try:
-            result = await asyncio.to_thread(
-                self._daemon_client.get_action_status,
-                action_id,
-            )
+            reader = self._daemon_client.get_action_status
+            if expected_action_ref is None:
+                result = await asyncio.to_thread(reader, action_id)
+            else:
+                result = await asyncio.to_thread(reader, action_id, expected_action_ref=expected_action_ref)
         except Exception as exc:  # noqa: BLE001
             self._raise_daemon_error("get_action_status", exc, action_id=action_id)
         return self._action_result_metadata(result, "UNKNOWN")
@@ -1796,16 +1834,23 @@ class RuntimeClient:
         return self._visible_action(result)
 
     async def read_execution_receipt(
-        self, reference: str, *, expected_fact_sha256: str | None = None, verify_rgbd: bool = False
+        self,
+        reference: str,
+        *,
+        expected_fact_sha256: str | None = None,
+        verify_rgbd: bool = False,
+        expected_action_ref: str | None = None,
     ) -> dict[str, Any]:
         """Read an owned action receipt or a historical local demo receipt."""
         if not isinstance(verify_rgbd, bool) or (verify_rgbd and self._tool_profile != "harness"):
             raise MCPError("INVALID_ARGUMENT", "RGB-D verification requires a harness receipt")
         if self._tool_profile == "harness":
             try:
+                options = {"expected_fact_sha256": expected_fact_sha256}
+                if expected_action_ref is not None:
+                    options["expected_action_ref"] = expected_action_ref
                 result = await asyncio.to_thread(
-                    self._daemon_client.get_execution_receipt, reference,
-                    expected_fact_sha256=expected_fact_sha256,
+                    lambda: self._daemon_client.get_execution_receipt(reference, **options)
                 )
             except Exception as exc:  # noqa: BLE001 - preserve daemon error codes
                 if (
@@ -1831,6 +1876,8 @@ class RuntimeClient:
                             "usable_for_real_execution": False,
                         },
                     ) from None
+                if expected_action_ref is not None:
+                    self._raise_daemon_error("get_execution_receipt", exc, action_id=reference)
                 self._unavailable(
                     "get_execution_receipt",
                     "Cannot read the bound receipt. Check the local daemon and action owner.",
@@ -1839,6 +1886,7 @@ class RuntimeClient:
             output = {
                 "receipt": self._visible_action(result["receipt"]),
                 "receipt_owner": "rosclawd",
+                **({"action_ref": result["action_ref"]} if "action_ref" in result else {}),
                 "receipt_fact_sha256": result.get("receipt_fact_sha256"),
                 "receipt_path": None,
             }
@@ -1846,6 +1894,8 @@ class RuntimeClient:
                 output["rgbd_verification"] = await self._recheck_rgbd(reference, result["receipt"])
             return output
 
+        if expected_action_ref is not None:
+            raise MCPError("ACTION_REF_UNAVAILABLE", "Local demo runs have no daemon action reference.")
         if expected_fact_sha256 is not None:
             raise MCPError("RECEIPT_FACT_UNAVAILABLE", "Local demo runs have no daemon projection.")
         from rosclaw.product.runs import ProductRunStore, RunNotFoundError, RunStoreError
@@ -1979,6 +2029,22 @@ class RuntimeClient:
         action_id: str | None = None,
     ) -> NoReturn:
         code = str(getattr(exc, "code", "ROSCLAWD_UNAVAILABLE"))
+        if operation in {"get_action_status", "get_execution_receipt"} and code in {
+            "INVALID_ACTION_REF",
+            "ACTION_REF_MISMATCH",
+            "ACTION_REF_UNAVAILABLE",
+        }:
+            raise MCPError(
+                code,
+                "Cannot match the original submission. Do not drop the reference or resubmit.",
+                details={
+                    "operation": operation,
+                    "retryable": False,
+                    "execution_mode": "UNKNOWN",
+                    "trust_level": "UNAVAILABLE",
+                    "usable_for_real_execution": False,
+                },
+            ) from None
         if (
             operation == "get_action_status"
             and isinstance(exc, DaemonUnavailableError)

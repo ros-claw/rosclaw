@@ -204,7 +204,7 @@ async def test_duplicate_host_does_not_take_over_renewal_or_close_first_host(
         await observer.aclose()
         assert client.get_action_status(ticket["action_id"])["state"] == "RUNNING"
         assert observer_calls.count("action.reconcile") == 1
-        assert not {"session.close", "session.close_owned", "action.lease.renew"} & set(
+        assert not {"session.close", "session.close_owned", "action.lease.renew", "action.lease.renew_bound"} & set(
             observer_calls
         )
         released.set()
@@ -482,7 +482,7 @@ asyncio.run(main())
             await proc.wait()
 
 
-@pytest.mark.parametrize("fault", ["lost_read", "offline", "changed_identity"])
+@pytest.mark.parametrize("fault", ["lost_read", "offline", "changed_identity", "changed_ref"])
 async def test_acknowledged_shadow_wait_recovers_without_replay_or_losing_supervision(
     shadow_boundary, monkeypatch, fault
 ):
@@ -506,6 +506,8 @@ async def test_acknowledged_shadow_wait_recovers_without_replay_or_losing_superv
         result = read(action_id)
         if fault == "changed_identity":
             result["action_intent_hash"] = "different"
+        if fault == "changed_ref":
+            result["action_ref"] = "ref_" + "0" * 32
         return result
 
     monkeypatch.setattr(client, "get_action_status", drop_response)
@@ -522,6 +524,7 @@ async def test_acknowledged_shadow_wait_recovers_without_replay_or_losing_superv
             await _submit(facade, action_id=action_id)
         assert failed.value.code == "OUTCOME_UNKNOWN"
         assert failed.value.details["action_id"] == action_id
+        assert failed.value.details["action_ref"] == read(action_id)["action_ref"]
     assert attempts == [action_id, action_id]
     monkeypatch.setattr(client, "get_action_status", read)
     assert action_id in facade._action_supervisors

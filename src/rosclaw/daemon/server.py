@@ -60,6 +60,7 @@ _ALLOWED_METHODS = frozenset(
         "action.read_rgbd",
         "action.cancel",
         "action.lease.renew",
+        "action.lease.renew_bound",
         "session.create",
         "session.create_owned",
         "session.heartbeat",
@@ -587,12 +588,19 @@ class RosclawDaemon:
                 ),
                 False,
             )
-        if method == "action.lease.renew":
+        if method in {"action.lease.renew", "action.lease.renew_bound"}:
+            fields = {"action_id", "session_id"}
+            bound = method == "action.lease.renew_bound"
+            if bound:
+                fields.add("expected_action_ref")
+            if set(params) != fields:
+                raise ControlPlaneError("INVALID_ARGUMENT", "Unexpected lease renewal parameters")
             return (
                 self.service.renew_action_lease(
                     _required_id(params, "action_id"),
                     _required_id(params, "session_id"),
                     peer,
+                    expected_action_ref=_required_id(params, "expected_action_ref") if bound else None,
                 ),
                 False,
             )
