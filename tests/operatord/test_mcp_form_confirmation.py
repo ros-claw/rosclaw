@@ -14,6 +14,9 @@ from rosclaw.contracts.operator.decision import (
 )
 from rosclaw.operatord.server import OperatorDaemon
 
+GEN = "daemon_" + "a" * 32
+OTHER = "daemon_" + "b" * 32
+
 
 class _Identity:
     def __init__(self) -> None:
@@ -30,12 +33,13 @@ class _Daemon:
     def __init__(self) -> None:
         self.decisions: list[dict[str, Any]] = []
         self.private, self.public = generate_ed25519_keypair()
+        self.generation = GEN
         self.invalid_signature = False
         self.ref: str | None = "ref_" + "a" * 32
 
     def daemon_identity(self):
         return {
-            "daemon_instance_id": "daemon-test",
+            "daemon_instance_id": self.generation,
             "daemon_key_id": key_fingerprint(self.public),
             "public_key_pem": self.public,
         }
@@ -45,6 +49,7 @@ class _Daemon:
             "proposal": {
                 "request_id": request_id,
                 "action_id": "action-mcp-form",
+                "daemon_instance_id": GEN,
                 "action_intent_hash": "sha256:exact",
                 "execution_mode": "REAL",
             }
@@ -61,7 +66,7 @@ class _Daemon:
             canonical_args_hash="sha256:exact",
             issued_at=now.isoformat(),
             expires_at=(now + timedelta(seconds=60)).isoformat(),
-            daemon_instance_id="daemon-test",
+            daemon_instance_id=self.generation,
         )
         return {"challenge": challenge.payload()}
 
@@ -98,9 +103,10 @@ async def test_mcp_form_confirmation_is_signed_by_operatord(tmp_path) -> None:
 
     result = await broker.handle(
         "uid:1000",
-        "approvals.confirm_mcp_form",
+        "approvals.confirm_mcp_form_bound",
         {
             "request_id": "proposal-mcp-form",
+            "expected_daemon_instance_id": GEN,
             "action_intent_hash": "sha256:exact",
             "approve": True,
             "requested_principal": "mcp:test-client",
@@ -128,9 +134,10 @@ async def test_mcp_form_confirmation_rejects_intent_mismatch(tmp_path) -> None:
 
     result = await broker.handle(
         "uid:1000",
-        "approvals.confirm_mcp_form",
+        "approvals.confirm_mcp_form_bound",
         {
             "request_id": "proposal-mcp-form",
+            "expected_daemon_instance_id": GEN,
             "action_intent_hash": "sha256:changed",
             "approve": True,
         },
@@ -158,9 +165,10 @@ async def test_bad_daemon_receipt_can_never_be_reported_as_approval(tmp_path, fa
     )
     result = await broker.handle(
         "uid:1000",
-        "approvals.confirm_mcp_form",
+        "approvals.confirm_mcp_form_bound",
         {
             "request_id": "proposal-mcp-form",
+            "expected_daemon_instance_id": GEN,
             "action_intent_hash": "sha256:exact",
             "approve": True,
             "requested_principal": "mcp:test-client",
@@ -168,3 +176,31 @@ async def test_bad_daemon_receipt_can_never_be_reported_as_approval(tmp_path, fa
     )
     assert result["ok"] is False
     assert not result.get("approved")
+
+
+@pytest.mark.parametrize("fault", ["legacy", "missing", "replaced", "between_reads"])
+async def test_approval_cannot_follow_a_reused_proposal_to_a_new_daemon(
+    tmp_path, fault, monkeypatch
+):
+    daemon = _Daemon()
+    identity = _Identity()
+    monkeypatch.setattr(identity, "sign", lambda *_: pytest.fail("signed for another daemon"))
+    broker = OperatorDaemon(
+        identity=identity, socket_path=tmp_path / "operatord.sock", daemon_client=daemon
+    )
+    params = {
+        "request_id": "proposal-mcp-form",
+        "action_intent_hash": "sha256:exact",
+        "approve": True,
+    }
+    if fault != "missing":
+        params["expected_daemon_instance_id"] = OTHER if fault == "replaced" else GEN
+    if fault == "between_reads":
+        # Both challenge and identity now agree with each other, but differ from the form.
+        daemon.generation = OTHER
+    method = (
+        "approvals.confirm_mcp_form" if fault == "legacy" else "approvals.confirm_mcp_form_bound"
+    )
+    result = await broker.handle("uid:1000", method, params)
+    assert result["ok"] is False
+    assert daemon.decisions == []

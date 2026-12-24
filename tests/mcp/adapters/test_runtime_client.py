@@ -238,10 +238,11 @@ async def test_operator_proposal_status_and_cancel_use_public_daemon_calls(
         "permit_exposed": False,
     }
 
-    status = await client_with_runtime.get_approval_status("proposal-1")
-    cancelled = await client_with_runtime.cancel_approval("proposal-1")
+    key = {"request_id": "proposal-1", "expected_daemon_instance_id": "daemon_" + "a" * 32}
+    status = await client_with_runtime.get_approval_status(**key)
+    cancelled = await client_with_runtime.cancel_approval(**key)
 
     assert status["proposal"]["state"] == "CREATED"
     assert cancelled["proposal"]["state"] == "CANCELLED"
-    daemon.get_operator_proposal.assert_called_once_with("proposal-1")
-    daemon.cancel_operator_proposal.assert_called_once_with("proposal-1")
+    daemon.get_operator_proposal.assert_called_once_with("proposal-1", expected_daemon_instance_id=key["expected_daemon_instance_id"])
+    daemon.cancel_operator_proposal.assert_called_once_with("proposal-1", expected_daemon_instance_id=key["expected_daemon_instance_id"])

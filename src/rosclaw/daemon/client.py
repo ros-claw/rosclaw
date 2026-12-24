@@ -26,6 +26,7 @@ from rosclaw.daemon.protocol import (
     stop_reason,
     stop_timeout,
     valid_action_ref,
+    valid_daemon_instance_id,
 )
 from rosclaw.firstboot.workspace import get_rosclaw_home
 from rosclaw.kernel import ActionEnvelope, EvidenceLevel, ExecutionMode, OrphanPolicy
@@ -173,6 +174,29 @@ def request_stop(
         return stop_failure(exc)
 
 
+def _proposal_generation(expected: str | None) -> str:
+    if expected is None or not valid_daemon_instance_id(expected):
+        raise DaemonRequestError(
+            "PROPOSAL_GENERATION_REQUIRED", "Supply the proposal's original daemon_instance_id."
+        )
+    return expected
+
+
+def _check_proposal_link(result: dict[str, Any], request_id: str, generation: str) -> dict[str, Any]:
+    proposal = result.get("proposal")
+    if (
+        not isinstance(proposal, dict)
+        or proposal.get("request_id") != request_id
+        or result.get("permit_exposed") is not False
+    ):
+        raise DaemonRequestError("INVALID_RESPONSE", "Unrelated approval response")
+    if proposal.get("daemon_instance_id") != generation:
+        raise DaemonRequestError(
+            "PROPOSAL_DAEMON_GENERATION_MISMATCH", "Different approval generation"
+        )
+    return proposal
+
+
 def _validate_pin(expected: str | None) -> None:
     if expected is not None and not valid_action_ref(expected):
         raise DaemonRequestError("INVALID_ACTION_REF", "Use the original action_ref unchanged.")
@@ -231,8 +255,7 @@ def _valid_active_snapshot(result: dict[str, Any], body_id: str) -> bool:
             "trust_level",
         }
         or result["body_id"] != body_id
-        or not isinstance(instance, str)
-        or not re.fullmatch("daemon_[0-9a-f]{32}", instance)
+        or not valid_daemon_instance_id(instance)
         or type(result["truncated"]) is not bool
         or result["usable_for_real_execution"] is not False
         or result["execution_mode"] != "NONE"
@@ -1181,13 +1204,62 @@ class DaemonClient:
                     },
                 ) from query_error
 
-    def get_operator_proposal(self, request_id: str) -> dict[str, Any]:
-        return self.call("operator.proposal.status", {"request_id": request_id})
+    def get_operator_proposal(
+        self, request_id: str, *, expected_daemon_instance_id: str | None = None
+    ) -> dict[str, Any]:
+        """Compare the recorded generation so verified history survives restart."""
+        if expected_daemon_instance_id is not None:
+            _proposal_generation(expected_daemon_instance_id)
+        result = self.call("operator.proposal.status", {"request_id": request_id})
+        if expected_daemon_instance_id is not None:
+            _check_proposal_link(result, request_id, expected_daemon_instance_id)
+        return result
 
-    def cancel_operator_proposal(self, request_id: str) -> dict[str, Any]:
-        """Cancel this Unix peer's proposal before any trusted decision."""
+    def cancel_operator_proposal(
+        self, request_id: str, *, expected_daemon_instance_id: str | None = None
+    ) -> dict[str, Any]:
+        """Never discover a replacement generation or downgrade to ID-only withdrawal."""
+        from rosclaw.operator.store import proposal_id
 
-        return self.call("operator.proposal.cancel", {"request_id": request_id})
+        generation = _proposal_generation(expected_daemon_instance_id)
+        try:
+            result = self._call_required(
+                "operator.proposal.cancel_bound",
+                {"request_id": request_id, "expected_daemon_instance_id": generation},
+            )
+        except DaemonClientError as exc:
+            if not submission_outcome_unknown(exc) and exc.code != "LEDGER_UNAVAILABLE":
+                raise
+        else:
+            try:
+                proposal = _check_proposal_link(result, request_id, generation)
+                action_id = proposal.get("action_id")
+                if (
+                    isinstance(action_id, str)
+                    and action_id
+                    and proposal_id(action_id) == request_id
+                    and proposal.get("state") == result.get("decision") == "CANCELLED"
+                    and "decision_receipt" in proposal
+                    and proposal["decision_receipt"] is None
+                    and "challenge_nonce" not in proposal
+                    and "permit" not in result
+                    and "action_ref" not in proposal
+                    and "action" not in result
+                    and result.get("command_dispatched") is False
+                    and result.get("permit_injected") is False
+                ):
+                    return result
+            except (DaemonRequestError, ValueError):
+                pass
+        raise DaemonRequestError(
+            "OPERATOR_DECISION_UNKNOWN",
+            "Withdrawal unconfirmed. Read the original proposal and generation. Do not retry.",
+            details={
+                "request_id": request_id,
+                "daemon_instance_id": generation,
+                "dispatch_state": "UNKNOWN",
+            },
+        )
 
     def list_pending_operator_proposals(self) -> dict[str, Any]:
         """Read decision challenges as the rosclawd service/operator UID."""

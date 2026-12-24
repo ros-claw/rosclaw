@@ -232,17 +232,15 @@ def _await_review(
                     # Local interruption before waiting. Never repeat a withdrawal
                     # after an ambiguous reply or a signed decision.
                     with suppress(DaemonClientError, OSError):
-                        client.cancel_operator_proposal(rid)
+                        client.cancel_operator_proposal(rid, expected_daemon_instance_id=generation)
                     raise
                 notify = None
             remaining = until - monotonic()
             if remaining <= 0:
                 try:
-                    response = client.cancel_operator_proposal(rid)
+                    response = client.cancel_operator_proposal(rid, expected_daemon_instance_id=generation)
                 except DaemonClientError as exc:
-                    if exc.code != "PROPOSAL_NOT_PENDING" and not isinstance(
-                        exc, DaemonResponseLostError
-                    ):
+                    if exc.code not in {"PROPOSAL_NOT_PENDING", "OPERATOR_DECISION_UNKNOWN"}:
                         raise
                     response = read_response(client.get_operator_proposal, rid)
                 if response["proposal"]["state"] in _PENDING:

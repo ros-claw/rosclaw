@@ -442,6 +442,11 @@ MCP 宿主为每次动作创建独立会话，已停用旧的 `ROSCLAW_AGENT_SES
 命令返回原 ID、`wait_status` 和 `client_renews_after_exit: false`。退出码为零可以仅代表
 已受理，执行结果以终态回执为准。需要持续监督的任务请使用保持在线的 stdio 宿主。
 
+收到 `APPROVAL_PENDING` 时，保存 `proposal.request_id` 和 `proposal.daemon_instance_id`。
+调用 `get_approval_status` 查询或 `cancel_approval` 撤销时，分别传入 `request_id` 和
+`expected_daemon_instance_id`。撤销必须提供两项。撤销回包丢失时，只用原值查询，
+不要换成当前 daemon 的实例标识，也不要重发撤销。
+
 如果你自己手动操作，核心安装命令是：
 
 ```bash

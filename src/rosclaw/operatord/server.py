@@ -18,7 +18,7 @@ from rosclaw.contracts.operator.decision import (
     verify_decision,
 )
 from rosclaw.daemon.client import request_stop
-from rosclaw.daemon.protocol import valid_action_ref
+from rosclaw.daemon.protocol import valid_action_ref, valid_daemon_instance_id
 from rosclaw.operator.transport import MAX_REQUEST_BYTES, peer_credentials
 from rosclaw.operatord.enrollment import OperatorIdentity, load_identity
 from rosclaw.operatord.review import sign_decision
@@ -63,7 +63,7 @@ class OperatorDaemon:
         method: str,
         params: dict[str, Any],
     ) -> dict[str, Any]:
-        if method == "approvals.confirm_mcp_form":
+        if method == "approvals.confirm_mcp_form_bound":
             return await self._confirm_mcp_form(principal, params)
         if method == "estop":
             return await self._estop(principal, params)
@@ -85,6 +85,9 @@ class OperatorDaemon:
         expected_intent = str(params.get("action_intent_hash", ""))
         if not request_id or not expected_intent:
             return {"ok": False, "error": "request_id and action_intent_hash required"}
+        generation = params.get("expected_daemon_instance_id")
+        if not valid_daemon_instance_id(generation):
+            return {"ok": False, "error": "original daemon_instance_id required"}
         if params.get("approve") is not True:
             return {"ok": False, "error": "MCP form confirmation was not accepted"}
         try:
@@ -92,6 +95,8 @@ class OperatorDaemon:
             proposal = status.get("proposal")
             if not isinstance(proposal, dict):
                 return {"ok": False, "error": "daemon returned no operator proposal"}
+            if proposal.get("request_id") != request_id or proposal.get("daemon_instance_id") != generation:
+                return {"ok": False, "error": "proposal_identity_mismatch"}
             if str(proposal.get("action_intent_hash", "")) != expected_intent:
                 return {"ok": False, "error": "action_intent_hash_mismatch"}
             if str(proposal.get("execution_mode", "")) != "REAL":
@@ -100,6 +105,8 @@ class OperatorDaemon:
             challenge = DecisionChallengeV1.from_dict(dict(challenge_raw["challenge"]))
         except (DaemonClientError, ValueError, KeyError) as exc:
             return {"ok": False, "error": f"daemon challenge unavailable: {exc}"}
+        if challenge.daemon_instance_id != generation:
+            return {"ok": False, "error": "daemon_instance_id_mismatch"}
         if challenge.proposal_id != request_id:
             return {"ok": False, "error": "proposal_id_mismatch"}
         if challenge.canonical_args_hash != expected_intent:

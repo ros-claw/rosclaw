@@ -179,7 +179,7 @@ async def test_legacy_daemon_must_never_receive_an_unowned_proposal(boundary, mo
     def legacy(method, params=None):
         attempted.append(method)
         if method == "runtime.status":
-            return {"supervision_state": "DISARMED"}
+            return {"supervision_state": "DISARMED", "daemon_instance_id": "daemon_" + "a" * 32}
         if method == "operator.proposal.create":
             pytest.fail("Legacy proposal creation can ignore session_creation_id")
         raise DaemonRequestError("METHOD_NOT_ALLOWED", method)
@@ -196,5 +196,53 @@ async def test_legacy_daemon_must_never_receive_an_unowned_proposal(boundary, mo
                 confirmation={"accepted": True, **prepared.approval_request},
             )
     assert error.value.code == "DAEMON_UPGRADE_REQUIRED"
-    assert attempted == ([] if defer else ["runtime.status"]) + ["operator.proposal.create_owned"]
+    assert attempted == ["runtime.status"] * (1 if defer else 2) + ["operator.proposal.create_owned"]
+    assert not dispatched and not facade._action_supervisors
+
+
+@pytest.mark.parametrize("async_prepare", [False, True])
+@pytest.mark.parametrize("when", ["during_form", "during_create"])
+async def test_accepted_form_cannot_cross_daemon_replacement(
+    boundary, monkeypatch, async_prepare, when
+):
+    facade, client, _service, dispatched = boundary
+    original = "daemon_" + "a" * 32
+    other = "daemon_" + "b" * 32
+    methods = []
+
+    def call(method, params=None):
+        methods.append(method)
+        if method == "runtime.status":
+            return {
+                "daemon_instance_id": other if len(methods) > 1 and when == "during_form" else original
+            }
+        if method == "session.close_owned":
+            return {}
+        pytest.fail(f"unexpected method {method}")
+
+    def create(*args, **kwargs):
+        methods.append("create")
+        assert when == "during_create"
+        return {
+            "proposal": {"request_id": "proposal_other", "daemon_instance_id": other},
+            "session_created_by_request": True,
+        }
+
+    monkeypatch.setattr(client, "call", call)
+    monkeypatch.setattr(client, "create_operator_proposal", create)
+    monkeypatch.setattr(facade, "_send_operator_confirmation", lambda *_: pytest.fail("signed"))
+    if async_prepare:
+        prepared = await facade.prepare_guarded_action(display={"title": "test"}, **_ACTION)
+    else:
+        prepared = facade.prepare_operator_action(**_ACTION)
+    with pytest.raises(MCPError) as error:
+        await facade.confirm_operator_action(
+            prepared,
+            principal_id="operator",
+            confirmation={"accepted": True, **prepared.approval_request},
+        )
+    assert error.value.code == "PROPOSAL_DAEMON_GENERATION_MISMATCH"
+    assert methods == ["runtime.status", "runtime.status"] + (
+        ["create", "session.close_owned"] if when == "during_create" else []
+    )
     assert not dispatched and not facade._action_supervisors

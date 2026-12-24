@@ -23,6 +23,8 @@ PROJECT_GUIDE = (
 READINESS_GUIDE = (
     f"{PROJECT_GUIDE}\n"
     f'Skill examples via read_mcp_resource {{"server":"rosclaw","uri":"{ROBOT_SKILL_URI}"}}. '
+    "On APPROVAL_PENDING save proposal.request_id and proposal.daemon_instance_id. "
+    "Pass both as request_id and expected_daemon_instance_id to get_approval_status or cancel_approval. "
     "Without resources use get_runtime_status for readiness and get_execution_receipt "
     "with run_reference and expected_fact_sha256 from query_memory for historical errors. "
     "Report receipt.action_id, final_state and errors[].code. Blockers prevent REAL work.\n"

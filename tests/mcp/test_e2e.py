@@ -688,10 +688,18 @@ async def _exercise_p0_tools(session: ClientSession, daemon_socket: Path) -> Non
     daemon = DaemonClient(socket_path=daemon_socket)
     stored = await asyncio.to_thread(daemon.get_operator_proposal, request_id)
     assert stored["proposal"]["action_intent_hash"] == action_intent_hash(expected)
-    status_result = await session.call_tool(
-        "get_approval_status",
-        arguments={"request_id": request_id},
-    )
+    approval_key = {
+        "request_id": request_id,
+        "expected_daemon_instance_id": proposal["daemon_instance_id"],
+    }
+    for tool_name in ("get_approval_status", "cancel_approval"):
+        conflict = await session.call_tool(
+            tool_name, arguments={**approval_key, "expected_daemon_instance_id": "daemon_" + "0" * 32}
+        )
+        assert conflict.isError
+        assert conflict.structuredContent["error"]["code"] == "PROPOSAL_DAEMON_GENERATION_MISMATCH"
+        assert proposal["daemon_instance_id"] not in str(conflict.content)
+    status_result = await session.call_tool("get_approval_status", arguments=approval_key)
     status_payload = _envelope(
         status_result.content[0].text,
         tool_name="get_approval_status",
@@ -703,7 +711,7 @@ async def _exercise_p0_tools(session: ClientSession, daemon_socket: Path) -> Non
 
     cancel_result = await session.call_tool(
         "cancel_approval",
-        arguments={"request_id": request_id},
+        arguments=approval_key,
     )
     cancel_payload = _envelope(
         cancel_result.content[0].text,

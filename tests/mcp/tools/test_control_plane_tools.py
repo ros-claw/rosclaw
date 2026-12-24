@@ -74,13 +74,18 @@ class _FakeDaemon:
         assert body_id == "rh56-test"
         return {"active_actions": [{"action_id": "pending"}], "truncated": False}
 
-    def get_operator_proposal(self, request_id: str) -> dict[str, Any]:
+    def get_operator_proposal(
+        self, request_id: str, *, expected_daemon_instance_id: str | None = None
+    ) -> dict[str, Any]:
         return {
             "proposal": {"request_id": request_id, "state": "CREATED"},
             "permit_exposed": False,
         }
 
-    def cancel_operator_proposal(self, request_id: str) -> dict[str, Any]:
+    def cancel_operator_proposal(
+        self, request_id: str, *, expected_daemon_instance_id: str
+    ) -> dict[str, Any]:
+        assert expected_daemon_instance_id == "daemon_" + "a" * 32
         return {
             "proposal": {"request_id": request_id, "state": "CANCELLED"},
             "command_dispatched": False,
@@ -196,7 +201,9 @@ async def test_action_status_and_cancel_are_bounded_daemon_calls() -> None:
 
 async def test_approval_status_and_cancel_never_expose_operator_material() -> None:
     status = _payload(await get_approval_status(request_id="proposal-tool-test"))
-    cancelled = _payload(await cancel_approval(request_id="proposal-tool-test"))
+    cancelled = _payload(await cancel_approval(
+        request_id="proposal-tool-test", expected_daemon_instance_id="daemon_" + "a" * 32
+    ))
 
     assert status["proposal"]["state"] == "CREATED"
     assert cancelled["proposal"]["state"] == "CANCELLED"

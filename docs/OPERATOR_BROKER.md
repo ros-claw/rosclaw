@@ -109,6 +109,18 @@ Both cases return `execution_verified=false`.
    controller state separately. The operator can close the review process
    after it returns. The originating MCP process supervises the lease.
 
+Save `proposal.request_id` and `proposal.daemon_instance_id` from creation.
+Supply both as `request_id` and `expected_daemon_instance_id` on status and
+withdrawal. A request ID alone can locate history but can recur on another
+ledger. Never refresh a missing or mismatched generation to withdraw a proposal.
+After a lost withdrawal reply, query the original pair once and report any
+remaining uncertainty. Withdrawal cannot stop an admitted action.
+
+Upgrade the SDK, MCP host, rosclawd and same-account operatord together.
+The new RPCs are `operator.proposal.cancel_bound` and
+`approvals.confirm_mcp_form_bound`. Legacy withdrawal and form confirmation
+are rejected. Clients must never fall back to an ID-only mutation.
+
 If a response is lost, the review command queries the same proposal once
 and checks the signed decision. A late receipt describes an earlier decision.
 It grants no new authority. For `OPERATOR_DECISION_UNKNOWN` check the

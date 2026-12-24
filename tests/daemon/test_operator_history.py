@@ -96,7 +96,9 @@ def test_restart_reads_exact_decision_without_resurrecting_authority(tmp_path, d
         assert "action_ref" not in proposal
         receipt = None
         if decision == "cancel":
-            first.cancel_operator_proposal(rid, OWNER)
+            first.cancel_operator_proposal(
+                rid, OWNER, expected_daemon_instance_id=proposal["daemon_instance_id"]
+            )
         elif decision != "pending":
             receipt = _decide(first, rid, tmp_path, decision)["decision_receipt"]
             if decision == "ACCEPT":
@@ -133,7 +135,9 @@ def test_restart_reads_exact_decision_without_resurrecting_authority(tmp_path, d
         with pytest.raises(ControlPlaneError):
             second.get_operator_challenge(rid, OWNER)
         with pytest.raises(ControlPlaneError):
-            second.cancel_operator_proposal(rid, OWNER)
+            second.cancel_operator_proposal(
+                rid, OWNER, expected_daemon_instance_id=proposal["daemon_instance_id"]
+            )
         with pytest.raises(ControlPlaneError) as exc:
             second.get_operator_proposal(rid, OTHER)
         assert exc.value.code == "PROPOSAL_OWNERSHIP_MISMATCH"
@@ -487,8 +491,11 @@ def test_late_retry_reconciles_existing_record_even_after_action_deadline(
 
     with _daemon(tmp_path) as first:
         action.deadline_at = datetime.now(UTC) + timedelta(seconds=60)
-        rid = _create(first, action)["proposal"]["request_id"]
-        first.cancel_operator_proposal(rid, OWNER)
+        proposal = _create(first, action)["proposal"]
+        rid = proposal["request_id"]
+        first.cancel_operator_proposal(
+            rid, OWNER, expected_daemon_instance_id=proposal["daemon_instance_id"]
+        )
         if cache == "evicted":
             _create(first, _shadow("two"))
         if cache != "restart":

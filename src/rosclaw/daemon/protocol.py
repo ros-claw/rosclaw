@@ -22,6 +22,10 @@ MAX_METHOD_LENGTH = 96
 _FRAME_HEADER_BYTES = 4
 
 
+def valid_daemon_instance_id(value: Any) -> bool:
+    return isinstance(value, str) and re.fullmatch(r"daemon_[0-9a-f]{32}", value) is not None
+
+
 def valid_action_ref(value: Any) -> bool:
     """Opaque public submission reference. It conveys no authority or ownership."""
     return isinstance(value, str) and re.fullmatch(r"ref_[0-9a-f]{32}", value) is not None

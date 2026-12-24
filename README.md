@@ -565,6 +565,11 @@ have been submitted. Query `get_approval_status` with the returned `request_id`
 and `get_action_status` with the original `action_id`. A submitted proposal
 confirms daemon admission. Check the receipt for evidence of physical effects.
 
+For `APPROVAL_PENDING`, save `proposal.request_id` and `proposal.daemon_instance_id`.
+Pass them as `request_id` and `expected_daemon_instance_id` to `get_approval_status`
+or `cancel_approval`. Withdrawal requires both. If the reply is lost, query the
+original pair. Never substitute the current daemon ID or retry the withdrawal.
+
 If you are doing the setup yourself, the core install command is:
 
 ```bash

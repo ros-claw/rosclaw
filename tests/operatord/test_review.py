@@ -262,7 +262,9 @@ def test_operator_sees_exact_pending_action_without_withdrawal_rights(pending):
     assert result["proposal"] == p
     assert client.get_operator_proposal(request_id)["proposal"] == p
     with pytest.raises(ControlPlaneError):
-        client.service.cancel_operator_proposal(request_id, client.peer)
+        client.service.cancel_operator_proposal(
+            request_id, client.peer, expected_daemon_instance_id=p["daemon_instance_id"]
+        )
     with pytest.raises(ControlPlaneError):
         client.service.get_operator_challenge(request_id, agent)
     assert "challenge_nonce" not in p and "action" not in p

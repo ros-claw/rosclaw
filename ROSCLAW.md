@@ -90,9 +90,10 @@ earlier daemon generation.
 3. Submit SHADOW work through `request_action`. Use `request_guarded_action`
    for REAL work with exact operator confirmation. `rosclawd` independently
    validates the peer-, body-, snapshot-, capability-, and action-intent-bound permit.
-4. If an interactive REAL request returns `APPROVAL_PENDING`, use
-   `get_approval_status` to poll its public lifecycle or `cancel_approval` to
-   withdraw it before an Operator decides. These tools never approve work.
+4. On `APPROVAL_PENDING`, save `proposal.request_id` and `proposal.daemon_instance_id`.
+   Pass them as `request_id` and `expected_daemon_instance_id` to `get_approval_status`
+   or to `cancel_approval` before a decision. Never substitute a new instance ID.
+   These tools never approve work.
 5. Use `get_action_status` for the terminal `ExecutionReceipt`. A supported
    executor can accept active `cancel_action` requests. Verify the physical
    response separately and use `emergency_stop` if the robot must stop immediately.

@@ -44,6 +44,7 @@ _ALLOWED_METHODS = frozenset(
         "operator.proposal.reconcile",
         "operator.proposal.status",
         "operator.proposal.cancel",
+        "operator.proposal.cancel_bound",
         "operator.proposal.pending",
         "operator.proposal.decide",
         "operator.enrollment.register",
@@ -478,10 +479,17 @@ class RosclawDaemon:
                 False,
             )
         if method == "operator.proposal.cancel":
+            raise ControlPlaneError(
+                "PROPOSAL_GENERATION_REQUIRED", "Withdraw with the original daemon_instance_id"
+            )
+        if method == "operator.proposal.cancel_bound":
+            if set(params) != {"request_id", "expected_daemon_instance_id"}:
+                raise ControlPlaneError("INVALID_ARGUMENT", "Unexpected withdrawal parameters")
             return (
                 self.service.cancel_operator_proposal(
                     _required_id(params, "request_id"),
                     peer,
+                    expected_daemon_instance_id=_required_id(params, "expected_daemon_instance_id"),
                 ),
                 False,
             )

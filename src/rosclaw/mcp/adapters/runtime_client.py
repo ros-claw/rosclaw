@@ -32,6 +32,7 @@ from rosclaw.daemon.client import (
     stop_failure,
     submission_outcome_unknown,
 )
+from rosclaw.daemon.protocol import valid_daemon_instance_id
 from rosclaw.firstboot.workspace import get_rosclaw_home
 from rosclaw.interaction.guarded import (
     REVIEW_SECONDS,
@@ -62,6 +63,13 @@ class PreparedOperatorAction:
     action: Any
     approval_request: dict[str, Any]
     generation: str | None = None
+    form_generation: str | None = None
+
+
+@dataclass(frozen=True)
+class _PendingProposal:
+    request_id: str
+    generation: str
 
 
 @dataclass(frozen=True)
@@ -959,7 +967,7 @@ class RuntimeClient:
         creation_id: str | None,
         *,
         ticket: dict[str, Any] | None = None,
-        proposal_id: str | BoundReview | None = None,
+        proposal_id: _PendingProposal | BoundReview | None = None,
     ) -> bool:
         client = self._daemon_client
         if not isinstance(client, DaemonClient) or not self._supervise_actions or self._closing:
@@ -993,7 +1001,7 @@ class RuntimeClient:
         self,
         action: Any,
         creation_id: str | None,
-        proposal_id: str | BoundReview | None,
+        proposal_id: _PendingProposal | BoundReview | None,
         ticket: dict[str, Any] | None = None,
     ) -> None:
         """Renew an admitted action while this host is alive and its deadline permits."""
@@ -1040,7 +1048,7 @@ class RuntimeClient:
                 self._action_supervisors.pop(action.action_id, None)
 
     async def _wait_for_operator_admission(
-        self, proposal_id: str | BoundReview, action: Any, deadline: float, interval: float
+        self, proposal_id: _PendingProposal | BoundReview, action: Any, deadline: float, interval: float
     ) -> dict[str, Any]:
         loop = asyncio.get_running_loop()
         while loop.time() < deadline:
@@ -1050,7 +1058,9 @@ class RuntimeClient:
                     return active
             else:
                 result = await asyncio.to_thread(
-                    self._daemon_client.get_operator_proposal, proposal_id
+                    self._daemon_client.get_operator_proposal,
+                    proposal_id.request_id,
+                    expected_daemon_instance_id=proposal_id.generation,
                 )
                 proposal = result["proposal"]
                 if proposal["action_id"] != action.action_id:
@@ -1202,7 +1212,20 @@ class RuntimeClient:
             card = OperatorProposalStore.validate_display(card)
         except OperatorProposalError as exc:
             raise MCPError(exc.code, exc.message) from exc
-        return self._operator_card(action, card, generation=generation)
+        form = None if bound else await asyncio.to_thread(self._form_generation)
+        return self._operator_card(action, card, generation=generation, form_generation=form)
+
+    def _form_generation(self) -> str | None:
+        """Pin the same-account form before the host asks for consent."""
+        if self.independent_review or not isinstance(self._daemon_client, DaemonClient):
+            return None
+        try:
+            generation = self._daemon_client.get_runtime_status().get("daemon_instance_id")
+        except DaemonClientError as exc:
+            self._raise_daemon_error("prepare_guarded_action", exc)
+        if not valid_daemon_instance_id(generation):
+            raise MCPError("DAEMON_UPGRADE_REQUIRED", "Cannot identify the approval daemon")
+        return generation
 
     def prepare_operator_action(
         self,
@@ -1233,11 +1256,12 @@ class RuntimeClient:
             timeout_sec=timeout_sec,
             verification_evidence=verification_evidence,
         )
-        return self._operator_card(action, display)
+        return self._operator_card(action, display, form_generation=self._form_generation())
 
     @staticmethod
     def _operator_card(
-        action: Any, display: dict[str, Any] | None, *, generation: str | None = None
+        action: Any, display: dict[str, Any] | None, *, generation: str | None = None,
+        form_generation: str | None = None,
     ) -> PreparedOperatorAction:
         approval_request = {
             "schema_version": "rosclaw.operator_confirmation.v1",
@@ -1257,7 +1281,8 @@ class RuntimeClient:
             },
         }
         return PreparedOperatorAction(
-            action=action, approval_request=approval_request, generation=generation
+            action=action, approval_request=approval_request, generation=generation,
+            form_generation=form_generation,
         )
 
     async def confirm_operator_action(
@@ -1314,12 +1339,26 @@ class RuntimeClient:
             )
         reason = str(confirmation.get("reason") or "Accepted through MCP elicitation")
         proposal_id = ""
+        generation = None
         admitted = False
         owns_session = creation_id is None
         session_closed = False
         session_cleanup_error: str | None = None
         try:
             before = await asyncio.to_thread(daemon_client.get_runtime_status)
+        except DaemonClientError as exc:
+            self._raise_daemon_error("confirm_operator_action", exc)
+        mismatch = MCPError(
+            "PROPOSAL_DAEMON_GENERATION_MISMATCH",
+            "The operator form no longer matches rosclawd. Discard this confirmation.",
+            details={"retryable": False},
+        )
+        if creation_id is not None and (
+            prepared.form_generation is None
+            or before.get("daemon_instance_id") != prepared.form_generation
+        ):
+            raise mismatch
+        try:
             pending = await asyncio.to_thread(
                 self._create_operator_proposal,
                 action,
@@ -1331,13 +1370,20 @@ class RuntimeClient:
             proposal = pending.get("proposal")
             if not isinstance(proposal, dict) or not proposal.get("request_id"):
                 raise RuntimeError("rosclawd returned no operator proposal")
+            # A swap during creation must never lead to signing or withdrawing
+            # a different proposal. Only our private session creation ID is usable.
+            if creation_id is not None and proposal.get("daemon_instance_id") != prepared.form_generation:
+                raise mismatch
             proposal_id = str(proposal["request_id"])
             generation = proposal.get("daemon_instance_id")
+            if generation is None or not valid_daemon_instance_id(generation):
+                raise RuntimeError("rosclawd returned no approval generation")
             already_submitted = proposal.get("state") in {"SUBMITTED", "TERMINAL"}
             supervised = owns_session and self._start_action_supervisor(
-                action, creation_id, proposal_id=proposal_id
+                action, creation_id, proposal_id=_PendingProposal(proposal_id, generation)
             )
             decision_params = {
+                "expected_daemon_instance_id": generation,
                 "request_id": proposal_id,
                 "action_intent_hash": expected_hash,
                 "approve": True,
@@ -1403,10 +1449,11 @@ class RuntimeClient:
                 ) from exc
             if isinstance(exc, MCPError) and exc.code == "OPERATOR_DECISION_UNKNOWN":
                 raise
-            if proposal_id and owns_session:
+            if proposal_id and owns_session and generation:
                 with contextlib.suppress(Exception):
                     await asyncio.to_thread(
-                        self._daemon_client.cancel_operator_proposal, proposal_id
+                        self._daemon_client.cancel_operator_proposal, proposal_id,
+                        expected_daemon_instance_id=generation,
                     )
             if (
                 creation_id is not None
@@ -1546,7 +1593,7 @@ class RuntimeClient:
         from rosclaw.operatord.server import default_operatord_socket
 
         return await operator_call(
-            default_operatord_socket(get_rosclaw_home()), "approvals.confirm_mcp_form", params
+            default_operatord_socket(get_rosclaw_home()), "approvals.confirm_mcp_form_bound", params
         )
 
     async def _verify_committed_operator_acceptance(
@@ -1651,7 +1698,10 @@ class RuntimeClient:
             self._raise_daemon_error("defer_operator_action", exc, action_id=action.action_id)
         proposal = result.get("proposal")
         if result.get("session_created_by_request") is True and isinstance(proposal, dict):
-            self._start_action_supervisor(action, creation_id, proposal_id=proposal["request_id"])
+            self._start_action_supervisor(
+                action, creation_id,
+                proposal_id=_PendingProposal(proposal["request_id"], proposal["daemon_instance_id"]),
+            )
         return {**self._approval_result(result), "permit_injected": False}
 
     async def _defer_bound(
@@ -1952,27 +2002,46 @@ class RuntimeClient:
             "permit_exposed": False,
         }
 
-    async def get_approval_status(self, request_id: str) -> dict[str, Any]:
+    async def get_approval_status(
+        self, request_id: str, *, expected_daemon_instance_id: str | None = None
+    ) -> dict[str, Any]:
         """Read one owned Operator Broker proposal without decision secrets."""
 
         try:
             result = await asyncio.to_thread(
                 self._daemon_client.get_operator_proposal,
                 request_id,
+                expected_daemon_instance_id=expected_daemon_instance_id,
             )
         except Exception as exc:  # noqa: BLE001
             self._raise_daemon_error("get_approval_status", exc)
         return self._approval_result(result)
 
-    async def cancel_approval(self, request_id: str) -> dict[str, Any]:
+    async def cancel_approval(
+        self, request_id: str, *, expected_daemon_instance_id: str
+    ) -> dict[str, Any]:
         """Cancel one owned pending proposal before an Operator decides it."""
 
         try:
             result = await asyncio.to_thread(
                 self._daemon_client.cancel_operator_proposal,
                 request_id,
+                expected_daemon_instance_id=expected_daemon_instance_id,
             )
         except Exception as exc:  # noqa: BLE001
+            if isinstance(exc, DaemonClientError) and (
+                exc.code == "OPERATOR_DECISION_UNKNOWN" or submission_outcome_unknown(exc)
+            ):
+                raise MCPError(
+                    "OPERATOR_DECISION_UNKNOWN",
+                    "Withdrawal unconfirmed. Check the original proposal and generation. Do not retry.",
+                    details={
+                        "request_id": request_id,
+                        "daemon_instance_id": expected_daemon_instance_id,
+                        "dispatch_state": "UNKNOWN",
+                        "retryable": False,
+                    },
+                ) from None
             self._raise_daemon_error("cancel_approval", exc)
         return self._approval_result(result)
 
@@ -2074,6 +2143,14 @@ class RuntimeClient:
         action_id: str | None = None,
     ) -> NoReturn:
         code = str(getattr(exc, "code", "ROSCLAWD_UNAVAILABLE"))
+        if operation in {"get_approval_status", "cancel_approval"} and code in {
+            "PROPOSAL_GENERATION_REQUIRED",
+            "PROPOSAL_DAEMON_GENERATION_MISMATCH",
+        }:
+            raise MCPError(
+                code, "Cannot match the original proposal. Never replace the saved daemon_instance_id.",
+                details={"operation": operation, "retryable": False},
+            ) from None
         if operation in {"get_action_status", "get_execution_receipt", "cancel_action"} and code in {
             "ACTION_REF_REQUIRED",
             "INVALID_ACTION_REF",
@@ -2145,6 +2222,7 @@ class RuntimeClient:
                     "list_body_capabilities": "capability.inventory",
                     "get_action_status": "action.active",
                     "cancel_action": "action.cancel_bound",
+                    "cancel_approval": "operator.proposal.cancel_bound",
                 }.get(operation, operation)
                 message = f"Upgrade rosclawd to the same release as the client to use {method}."
             elif (

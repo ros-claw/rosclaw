@@ -915,14 +915,17 @@ class DaemonControlPlane:
                 self._require_proposal_reader(proposal, peer)
             self._refresh_pending_proposal(proposal)
             self._synchronize_operator_proposal(proposal)
+            self._check_withdrawal_record(proposal)
             return {"proposal": proposal.public_dict(), "permit_exposed": False}
 
     def cancel_operator_proposal(
         self,
         request_id: str,
         peer: PeerCredentials,
+        *,
+        expected_daemon_instance_id: str,
     ) -> dict[str, Any]:
-        """Cancel an owned pending proposal without granting decision authority."""
+        """Withdraw only the proposal created on this daemon generation."""
 
         self._require_running()
         with self._operator_decision_lock:
@@ -931,6 +934,14 @@ class DaemonControlPlane:
             except OperatorProposalError as exc:
                 raise ControlPlaneError(exc.code, exc.message) from exc
             self._require_proposal_reader(proposal, peer)
+            # The request ID is derived from action_id and may recur on a fresh ledger.
+            if (
+                expected_daemon_instance_id != self._instance_id
+                or proposal.daemon_instance_id != self._instance_id
+            ):
+                raise ControlPlaneError(
+                    "PROPOSAL_DAEMON_GENERATION_MISMATCH", "Different approval generation"
+                )
             self._refresh_pending_proposal(proposal)
             if proposal.state is ProposalState.CANCELLED:
                 return self._operator_submission_result(proposal)
@@ -940,8 +951,10 @@ class DaemonControlPlane:
                     f"Proposal is no longer cancellable ({proposal.state.value})",
                 )
             self.operator_proposals.transition(proposal, ProposalState.CANCELLED)
-            self._append_operator_event("OPERATOR_PROPOSAL_CANCELLED", proposal)
-            self._release_proposal_session(proposal)
+            try:
+                self._append_operator_event("OPERATOR_PROPOSAL_CANCELLED", proposal)
+            finally:
+                self._release_proposal_session(proposal)
             return self._operator_submission_result(proposal)
 
     def list_pending_operator_proposals(self, peer: PeerCredentials) -> dict[str, Any]:
@@ -1862,7 +1875,16 @@ class DaemonControlPlane:
             },
         )
 
+    @staticmethod
+    def _check_withdrawal_record(proposal: OperatorProposal) -> None:
+        if proposal.state is ProposalState.CANCELLED and proposal.audited_transition_count < len(
+            proposal.transitions
+        ):
+            # Never turn an in-memory fence into a durable acknowledgement on retry.
+            raise ControlPlaneError("LEDGER_UNAVAILABLE", "Withdrawal could not be recorded")
+
     def _operator_submission_result(self, proposal: OperatorProposal) -> dict[str, Any]:
+        self._check_withdrawal_record(proposal)
         result: dict[str, Any] = {
             "proposal": proposal.public_dict(),
             "decision": proposal.state.value,

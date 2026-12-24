@@ -154,7 +154,9 @@ def cmd_review_shadow_fixture(case: str, suffix: str = "") -> int:
         "probe": True
     }
     try:
-        client.cancel_operator_proposal(proposal_id)
+        client.cancel_operator_proposal(
+            proposal_id, expected_daemon_instance_id=snapshot["proposal"]["daemon_instance_id"]
+        )
     except DaemonRequestError as exc:
         assert exc.code == "PROPOSAL_OWNERSHIP_MISMATCH"
     else:

@@ -15,6 +15,11 @@ operator-console callback is configured. The Agent can query or withdraw a pendi
 also propagated to the backend when a confirmed request is cancelled during submission; progress
 notifications are advisory.
 
+For `APPROVAL_PENDING`, save `proposal.request_id` and `proposal.daemon_instance_id`.
+Pass them as `request_id` and `expected_daemon_instance_id` to `get_approval_status`
+or `cancel_approval`. Withdrawal requires both. If the reply is lost, query the
+original pair. Never substitute the current daemon ID or retry the withdrawal.
+
 `request_action` remains the SHADOW compatibility entry point. A REAL call returns
 `INTERACTION_REQUIRED` and identifies `request_guarded_action` as its replacement. The guarded
 tool's public schema has no `principal_id`, `approval_id`, permit, session, or arm parameter.

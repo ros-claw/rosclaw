@@ -656,15 +656,21 @@ async def get_action_status(
 
 
 @_tool
-async def get_approval_status(request_id: str) -> dict[str, Any]:
-    """Read an owned proposal. Save proposal.action_id and proposal.action_ref after submission."""
-    return await _client().get_approval_status(request_id)
+async def get_approval_status(
+    request_id: str, expected_daemon_instance_id: str | None = None
+) -> dict[str, Any]:
+    """Match the original proposal.daemon_instance_id. Save action_id and action_ref after submission."""
+    return await _client().get_approval_status(
+        request_id, expected_daemon_instance_id=expected_daemon_instance_id
+    )
 
 
 @_tool
-async def cancel_approval(request_id: str) -> dict[str, Any]:
-    """Cancel an owned pending proposal before an Operator decides it."""
-    return await _client().cancel_approval(request_id)
+async def cancel_approval(request_id: str, expected_daemon_instance_id: str) -> dict[str, Any]:
+    """Withdraw a pending proposal with its original daemon_instance_id. Never retry a lost reply."""
+    return await _client().cancel_approval(
+        request_id, expected_daemon_instance_id=expected_daemon_instance_id
+    )
 
 
 @_tool

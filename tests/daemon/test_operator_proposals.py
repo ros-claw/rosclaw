@@ -336,9 +336,15 @@ def test_agent_can_cancel_only_its_own_pending_proposal(tmp_path: Path) -> None:
             peer=owner,
         )["proposal"]
         with pytest.raises(ControlPlaneError) as denied:
-            service.cancel_operator_proposal(proposal["request_id"], stranger)
-        cancelled = service.cancel_operator_proposal(proposal["request_id"], owner)
-        repeated = service.cancel_operator_proposal(proposal["request_id"], owner)
+            service.cancel_operator_proposal(
+                proposal["request_id"], stranger, expected_daemon_instance_id=proposal["daemon_instance_id"]
+            )
+        cancelled = service.cancel_operator_proposal(
+            proposal["request_id"], owner, expected_daemon_instance_id=proposal["daemon_instance_id"]
+        )
+        repeated = service.cancel_operator_proposal(
+            proposal["request_id"], owner, expected_daemon_instance_id=proposal["daemon_instance_id"]
+        )
         events = ledger.events(entity_kind="OPERATOR_PROPOSAL", entity_id=proposal["request_id"])
         service.close()
 
@@ -383,7 +389,9 @@ def test_cancel_proposal_releases_only_the_session_created_for_it(tmp_path, borr
             assert "proposal-attempt" not in str(result["proposal"])
             for _ in range(2):
                 assert (
-                    service.cancel_operator_proposal(request_id, owner)["proposal"]["state"]
+                    service.cancel_operator_proposal(
+                        request_id, owner, expected_daemon_instance_id=result["proposal"]["daemon_instance_id"]
+                    )["proposal"]["state"]
                     == "CANCELLED"
                 )
                 session = service.get_session(action.session_id, owner)["session"]
@@ -548,7 +556,7 @@ async def test_stdio_owner_renews_confirmed_action_without_model_polls_and_close
 
         async def approve(params):
             if confirmation_path == "lost_ack":
-                return await operator_call(broker_socket, "approvals.confirm_mcp_form", params)
+                return await operator_call(broker_socket, "approvals.confirm_mcp_form_bound", params)
             result = await asyncio.to_thread(
                 decide_via_proof,
                 broker_client,

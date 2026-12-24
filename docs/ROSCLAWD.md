@@ -221,6 +221,11 @@ originating action. Operator authority comes from the enrolled UID and
 the signed challenge. A verified decision receipt establishes the decision
 only. Check the action and execution receipt separately.
 
+For `APPROVAL_PENDING`, save `proposal.request_id` and `proposal.daemon_instance_id`.
+Pass them as `request_id` and `expected_daemon_instance_id` to `get_approval_status`
+or `cancel_approval`. Withdrawal requires both. If the reply is lost, query the
+original pair. Never substitute the current daemon ID or retry the withdrawal.
+
 The Agent can use `get_approval_status` and `cancel_approval` on its own
 proposal. `operatord start` supports trusted same-account development with
 a form-capable host. Never grant that socket or signing identity to an Agent

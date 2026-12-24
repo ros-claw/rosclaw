@@ -99,12 +99,13 @@ class _FakeDaemonClient:
         return {
             "proposal": {
                 "request_id": request_id,
+                "daemon_instance_id": "daemon_" + "a" * 32,
                 "action_intent_hash": "bound-by-runtime-test",
                 "display": display,
             }
         }
 
-    def cancel_operator_proposal(self, request_id: str) -> dict[str, Any]:
+    def cancel_operator_proposal(self, request_id: str, *, expected_daemon_instance_id: str) -> dict[str, Any]:
         self.cancelled_proposals.append(request_id)
         return {"proposal": {"request_id": request_id, "state": "CANCELLED"}}
 
@@ -602,7 +603,7 @@ async def test_harness_results_hide_private_fields_across_action_and_approval_re
         await runtime_client.get_action_status(active_for_body="rh56-test"),
         await runtime_client.get_approval_status("proposal-a"),
         await runtime_client.cancel_action("action-a", expected_action_ref="ref_" + "a" * 32),
-        await runtime_client.cancel_approval("proposal-a"),
+        await runtime_client.cancel_approval("proposal-a", expected_daemon_instance_id="daemon_" + "a" * 32),
         await runtime_client.read_execution_receipt("action-a"),
     ):
         assert "secret" not in str(result)

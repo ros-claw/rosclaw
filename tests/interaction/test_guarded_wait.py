@@ -221,7 +221,7 @@ def test_negative_and_late_responses_never_trigger_local_grant(review_fixture, c
         if choice == "DECLINE":
             decision(review_fixture, "DECLINE")(a, p)
         elif choice == "CANCEL":
-            client.cancel_operator_proposal(p)
+            client.cancel_operator_proposal(p, expected_daemon_instance_id=review_fixture[4])
         elif choice == "INTERRUPT":
             raise KeyboardInterrupt
         else:
@@ -234,9 +234,9 @@ def test_negative_and_late_responses_never_trigger_local_grant(review_fixture, c
     if choice == "RACE":
         cancel = client.cancel_operator_proposal
 
-        def race(p):
+        def race(p, *, expected_daemon_instance_id):
             decision(review_fixture)(action.action_id, p)
-            return cancel(p)
+            return cancel(p, expected_daemon_instance_id=expected_daemon_instance_id)
 
         monkeypatch.setattr(client, "cancel_operator_proposal", race)
     if choice == "RACE":
@@ -534,7 +534,8 @@ def test_foreground_keeps_lease_until_terminal_without_another_prompt(review_fix
     check_closed(review_fixture)
 
 
-def test_lost_timeout_cancellation_is_queried_once(review_fixture, monkeypatch):
+@pytest.mark.parametrize("lose_status", [False, True])
+def test_lost_timeout_cancellation_is_queried_once(review_fixture, monkeypatch, lose_status):
     from rosclaw.interaction import guarded
 
     client, control, _, action, _ = review_fixture
@@ -544,7 +545,7 @@ def test_lost_timeout_cancellation_is_queried_once(review_fixture, monkeypatch):
     def lost(method, *args, **kw):
         methods.append(method)
         result = send(method, *args, **kw)
-        if method in {"operator.proposal.cancel", "operator.proposal.status"}:
+        if method == "operator.proposal.cancel_bound" or (lose_status and method == "operator.proposal.status"):
             raise DaemonResponseLostError("TRUNCATED_FRAME", "fixture")
         return result
 
@@ -556,9 +557,11 @@ def test_lost_timeout_cancellation_is_queried_once(review_fixture, monkeypatch):
 
     with pytest.raises(DaemonRequestError) as error:
         request(review_fixture, late)
-    assert error.value.code == "OPERATOR_DECISION_UNKNOWN"
-    assert methods.count("operator.proposal.cancel") == 1
-    assert methods.count("operator.proposal.status") == 2
-    assert error.value.details["action_id"] == action.action_id
+    assert error.value.code == ("OPERATOR_DECISION_UNKNOWN" if lose_status else "PROPOSAL_CANCELLED")
+    assert methods.count("operator.proposal.cancel_bound") == 1
+    assert methods.count("operator.proposal.status") == (2 if lose_status else 1)
+    if lose_status:
+        assert error.value.details["action_id"] == action.action_id
+    assert len(control.ledger.events(event_type="OPERATOR_PROPOSAL_CANCELLED")) == 1
     assert not control.ledger.events(event_type="ACTION_SUBMITTED")
     check_closed(review_fixture)
