@@ -99,6 +99,7 @@ def test_outcome_and_expiry_are_bound_to_independently_retained_snapshot(case, w
     [
         ("missing", "source_missing"),
         ("revision", "source_changed"),
+        ("budget", "source_changed"),
         ("stale", "source_stale"),
         ("timeout", "source_unavailable"),
     ],
@@ -112,6 +113,8 @@ def test_recheck_only_reports_affected_checks(case, fault, reason):
     )
     if fault == "missing":
         del case.packs["1"]
+    elif fault == "budget":
+        case.packs["1"].token_budget -= 1
     elif fault == "revision":
         case.packs["1"].items[0].evidence_refs[0].snapshot_id = "new"
     elif fault == "stale":
@@ -250,3 +253,24 @@ def test_score_and_review_actual_draft_and_revision_bytes(case, tmp_path):
     good.write_bytes(bad.read_bytes())
     assert readback(good, c).reason == "artifact_changed"
     assert json.loads(draft.read_bytes()) == {"guard": 13, "flow": 0, "note": 0}
+
+@pytest.mark.parametrize("change", ["budget", "stale", "replace", "drop", "inject"])
+def test_checker_cannot_change_its_own_evidence_set(case, change):
+    case.packs["1"].warnings.append("cached")
+    case.packs["1"].cached = True
+
+    def checker(content, sources):
+        if change == "budget":
+            sources["1"].token_budget += 1
+        elif change == "stale":
+            sources["1"].stale = True
+        elif change == "replace":
+            sources["1"] = sources["2"]
+        elif change == "drop":
+            del sources["1"]
+        else:
+            sources["extra"] = sources["1"]
+        return case.new
+
+    with pytest.raises(ValueError, match="source_changed"):
+        capture(case.facade, case.context, b"draft", checker, checked_at=10, expires_at=20)

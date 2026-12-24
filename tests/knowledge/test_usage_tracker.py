@@ -507,3 +507,34 @@ def test_supporting_pack_timeout_during_delivery_needs_explicit_retry(reference_
     assert s.tracker.retry(ref)
     assert [f.knowledge_unit_id for f in s.know.feedback] == ["unit_1", "unit_2"]
     assert s.tracker.stats["outcome_success"] == 2
+
+
+def test_rebound_budget_stops_later_feedback_for_the_same_support_pack(
+    reference_pack, monkeypatch
+):
+    s = setup_usage(reference_pack, send_feedback=True)
+    support = reference_pack.model_copy(deep=True, update={"reference_pack_id": "support"})
+    _, ref = bundle(s, monkeypatch, support)
+    assert s.tracker.adopt(ref, episode="ep", units=["unit_1", "unit_2"])
+    send = s.facade._submit_feedback
+
+    def rebind(feedback):
+        result = send(feedback)
+        support.token_budget -= 1
+        return result
+
+    monkeypatch.setattr(s.facade, "_submit_feedback", rebind)
+    assert not finish(s, ref)
+    assert [f.knowledge_unit_id for f in s.know.feedback] == ["unit_1"]
+    assert s.tracker.stats["dependency_changed"] == 1
+    assert not s.tracker.retry(ref)
+
+
+def test_cache_age_alone_does_not_invalidate_the_same_budget_and_evidence(reference_pack):
+    reference_pack.warnings.append("cached")
+    reference_pack.cached = True
+    s = setup_usage(reference_pack, send_feedback=True)
+    ref = take(s)
+    reference_pack.cache_age_seconds = 7
+    assert s.tracker.adopt(ref, episode="ep", units=["unit_1"])
+    assert finish(s, ref)

@@ -42,6 +42,9 @@ def _snapshot(pack: ReferencePackV2) -> str:
         pack.reference_pack_id,
         pack.index_version,
         pack.query,
+        # The evidence budget constrains what the checker could consider.
+        # Cache age and fetch time do not change the evidence.
+        pack.token_budget,
         pack.truncated,
         pack.continuation_cursor,
         pack.context.model_dump(),

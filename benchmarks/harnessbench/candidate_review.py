@@ -125,8 +125,16 @@ def capture(
     if not all(_key(k) and _key(v) for k, v in checks.items()):
         raise ValueError("invalid check result")
     results = tuple(sorted(checks.items()))
+    if packs.keys() != dict(sources).keys():
+        raise ValueError("source_changed")
     for key, version in sources:
-        if _snapshot(packs[key]) != version or _snapshot(_source(facade, key)) != version:
+        pack = packs[key]
+        if (
+            not isinstance(pack, ReferencePackV2)
+            or pack.stale
+            or _snapshot(pack) != version
+            or _snapshot(_source(facade, key)) != version
+        ):
             raise ValueError("source_changed")
     if context.binding() != binding:
         raise ValueError("context_changed")

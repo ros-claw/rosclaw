@@ -9,6 +9,9 @@ feedback, action or file replacement API. The host owns the selection.
    inputs that can affect the decision. Resolve all IDs in one authorized
    facade. Subject order and repeated references to the same pack do not
    change the binding. Repeated measurements need distinct identities.
+   The evidence budget is part of each source binding. Recheck both
+   revisions when it changes, even if the visible excerpt stays the same.
+   Cache age alone does not change the binding.
 2. The trusted host runs `capture` on each artifact's exact bytes. Use a
    fixed checker with the declared digest and a host-enforced time budget.
    The checker must use only the provided packs and fixed context. A
