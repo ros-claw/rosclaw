@@ -3,6 +3,7 @@
 !README.md
 !LICENSE
 !plugins/rosclaw-harness/**
+!plugins/powercontext-physical/*/plugin.py
 !configs/**
 !benchmarks/memory/**
 !benchmarks/simforge/schema/**

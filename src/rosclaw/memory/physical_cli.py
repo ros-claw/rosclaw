@@ -269,8 +269,29 @@ def cmd_memory_procedure(args: argparse.Namespace) -> int:
     return 0 if result["status"] == "FOUND" else 1
 
 
+def cmd_powercontext_plugins(_args: argparse.Namespace) -> int:
+    """Print the local plugin directory without importing or starting PowerContext."""
+    import sys
+
+    core = Path(__file__).resolve().parents[1]
+    root = core / "powercontext_data"
+    if not root.exists() and core.parent.name == "src":
+        root = core.parents[1] / "plugins" / "powercontext-physical"
+    for name in ("rosclaw-physical-source", "rosclaw-physical-memory"):
+        if not (root / name / "plugin.py").is_file():
+            print("Incomplete PowerContext plugin bundle. Reinstall ROSClaw.", file=sys.stderr)
+            return 2
+    print(root)
+    return 0
+
+
 def add_physical_memory_parsers(memory_subparsers: Any) -> None:
     from rosclaw.kernel.contracts import EvidenceDomain
+
+    p = memory_subparsers.add_parser(
+        "powercontext-plugins", help="Print the bundled physical Source and Artifact plugin directory"
+    )
+    p.set_defaults(v2=True, v2_handler=cmd_powercontext_plugins)
 
     p = memory_subparsers.add_parser(
         "action-receipt", help="Read a scoped historical action receipt"

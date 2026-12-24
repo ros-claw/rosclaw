@@ -23,7 +23,7 @@ elif [[ ! "$commit" =~ ^[0-9a-f]{40}$ ]]; then
 fi
 mkdir "$BUILD_SOURCE"
 # Keep the Git and exported-source inputs aligned with Hatch's Core wheel.
-inputs=(scripts/release src configs worker_plugins benchmarks plugins/rosclaw-harness pyproject.toml README.md LICENSE)
+inputs=(scripts/release src configs worker_plugins benchmarks plugins/rosclaw-harness plugins/powercontext-physical pyproject.toml README.md LICENSE)
 if [[ "$git_root" == "$REPO_ROOT" ]]; then
   if [[ -n "$(git -C "$REPO_ROOT" status --porcelain --untracked-files=no)" ]]; then
     echo "Commit tracked changes first or use scripts/install.sh --dev for an editable checkout" >&2

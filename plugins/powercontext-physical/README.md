@@ -8,8 +8,13 @@ original Source and the digest of the underlying SeekDB receipt.
 1. Install a matching ROSClaw Core wheel into the PowerContext server's Python
    environment. Start PowerContext with access enforcement enabled.
 2. Create a PowerContext Scope whose members are allowed to see the selected
-   ROSClaw receipt collection. Copy both plugin directories to the location
-   configured in `POWERCONTEXT_SERVER_PLUGINS_DIR`.
+   ROSClaw receipt collection. In the server environment, locate both bundled
+   declarations with `rosclaw memory powercontext-plugins`. For a dedicated
+   plugin directory, use the absolute path printed by that command as
+   `POWERCONTEXT_SERVER_PLUGINS_DIR`. If the server already loads other
+   plugins, copy only `rosclaw-physical-source` and `rosclaw-physical-memory`
+   from that path into its managed plugin directory. Check the loaded plugin
+   digests after upgrades. The command does not install or start PowerContext.
 3. Set `ROSCLAW_PC_SCOPE` to that PowerContext Scope ID and
    `ROSCLAW_MEMORY_SCOPE` to the ROSClaw scope in SeekDB. Set
    `ROSCLAW_MEMORY_SEEKDB_URL` in the protected server environment. Give the
@@ -39,7 +44,9 @@ with the required access can still inspect an explicit historical revision.
 Install `rosclaw[powercontext]` in the CLI or agent MCP environment. Configure
 the same `ROSCLAW_MEMORY_SCOPE` and read-only `ROSCLAW_MEMORY_SEEKDB_URL` as
 above. Set `ROSCLAW_PC_SOCKET` to the absolute path of the local PowerContext
-Unix socket and `ROSCLAW_PC_SCOPE` to the mapped scope ID. Provide a separate
+Unix socket and `ROSCLAW_PC_SCOPE` to the mapped scope ID. The viewer and
+receipt feed both require 1–160 ASCII letters, digits, underscores or hyphens.
+Use the generated ID from the server, never a display name or URL. Provide a separate
 `scope.viewer` credential in `ROSCLAW_PC_READ_TOKEN`. Keep contributor and
 database write credentials in the history service. Rebuild the Codex plugin
 after upgrading so it forwards the new variable names at launch.
@@ -58,7 +65,9 @@ client checks the artifact content, source lineage, stable ID and revision
 format. The returned link identifies the current matching projection. It
 does not grant authority or attest to live conditions. Missing, ambiguous,
 mismatched and timed-out results leave the SQL evidence available and give
-a reason in `omissions.powercontext`. If space is tight the optional
+a reason in `omissions.powercontext`. For `POWERCONTEXT_ACCESS_DENIED`, check
+the viewer binding for that scope. Do not retry with a writer identity.
+An ambiguous JSON response or conflicting scope is an `ARTIFACT_MISMATCH`. If space is tight the optional
 `selected_experts` and `expert_status` summaries may be omitted.
 
 ## Recover a frozen deployment

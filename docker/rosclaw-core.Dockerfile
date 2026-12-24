@@ -6,6 +6,7 @@ FROM ${ROSCLAW_PYTHON_IMAGE}
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
 WORKDIR /workspace/rosclaw
 COPY pyproject.toml README.md LICENSE ./
+COPY plugins/powercontext-physical ./plugins/powercontext-physical
 COPY plugins/rosclaw-harness ./plugins/rosclaw-harness
 COPY configs ./configs
 COPY benchmarks/memory ./benchmarks/memory

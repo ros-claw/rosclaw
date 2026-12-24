@@ -294,3 +294,25 @@ def test_source_transient_outage_then_permanent_mismatch(tmp_path, monkeypatch, 
     assert queue.stats()["total"] == queue.stats()["delivered"] == 0
     assert request.call_count == 13
     queue.close()
+
+
+@pytest.mark.parametrize("scope", ["..", "pc/other", "scope?", "a" * 161, "pc a"])
+def test_writer_rejects_unreadable_scope_before_queue_binding(tmp_path, scope):
+    with pytest.raises(ValueError, match="scope"):
+        bind_powercontext(tmp_path / "queue", tmp_path / "pc.sock", scope, "site-a")
+    with pytest.raises(ValueError, match="scope"):
+        PowerContextReceiptDelivery(scope, Mock())
+    assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize("field", ["name", "source_type", "payload_name"])
+def test_source_cannot_acknowledge_contradictory_content_identity(locator, field):
+    result = record(locator)
+    if field == "payload_name":
+        result["content"]["payload"]["name"] = "unrelated"
+    else:
+        result["content"][field] = "unrelated"
+    request = Mock(return_value=(200, result))
+    with pytest.raises(ValueError, match="acknowledgement"):
+        PowerContextReceiptDelivery("pc-a", request).deliver(locator.model_dump(mode="json"))
+    request.assert_called_once()

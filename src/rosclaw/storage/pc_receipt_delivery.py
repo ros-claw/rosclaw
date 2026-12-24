@@ -2,16 +2,15 @@
 
 from __future__ import annotations
 
-import json
 import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote
 
-from rosclaw.memory.physical_receipt import SOURCE_TYPE, ReceiptLocator
+from rosclaw.memory.physical_receipt import SOURCE_TYPE, ReceiptLocator, validate_powercontext_scope
 from rosclaw.storage.fact_delivery import bind_destination
+from rosclaw.utils.files import parse_json_object
 
 TARGET = "powercontext_receipt_sources"
 _MAX_RESPONSE_BYTES = 64 * 1024
@@ -19,16 +18,16 @@ SourceRequest = Callable[[str, str, dict | None], tuple[int, Any]]
 
 
 def bind_powercontext(outbox_path: Path, socket: Path, scope: str, local_scope: str) -> None:
-    if not scope or len(scope) > 256 or scope != scope.strip() or not scope.isprintable():
-        raise ValueError("PowerContext needs an explicit scope ID")
+    validate_powercontext_scope(scope)
     bind_destination(outbox_path, f"{socket}\0{scope}\0{local_scope}", "PowerContext")
 
 
 class PowerContextReceiptDelivery:
     def __init__(self, scope: str, request: SourceRequest) -> None:
+        validate_powercontext_scope(scope)
         self._scope = scope
         self._request = request
-        self._collection = f"/v1/scopes/{quote(scope, safe='')}/sources"
+        self._collection = f"/v1/scopes/{scope}/sources"
 
     def deliver(self, payload: dict) -> str:
         locator = ReceiptLocator.model_validate(
@@ -62,13 +61,20 @@ class PowerContextReceiptDelivery:
             raise ValueError("PowerContext Source acknowledgement has a different identity")
         try:
             body = record["content"]
-            observed = ReceiptLocator.model_validate(body["payload"]["locator"])
+            source = body["payload"]
+            if (
+                body.get("source_type", SOURCE_TYPE) != SOURCE_TYPE
+                or body.get("name", source_id) != source_id
+                or source.get("name", source_id) != source_id
+            ):
+                raise ValueError("Conflicting Source identity")
+            observed = ReceiptLocator.model_validate(source["locator"])
             projections = body.get("projections", [])
             if "projections" in body and projections != [
                 {"key": {"name": SOURCE_TYPE, "version": "1"}, "value": content}
             ]:
                 raise ValueError("Conflicting Source projection")
-        except (KeyError, TypeError, ValueError):
+        except (AttributeError, KeyError, TypeError, ValueError):
             raise ValueError("Invalid PowerContext Source acknowledgement") from None
         if observed != locator or type(record.get("position")) is not int or record["position"] < 1:
             raise ValueError("PowerContext Source acknowledgement has a different locator")
@@ -111,10 +117,10 @@ def open_powercontext(
                                 "PowerContext Source acknowledgement exceeded its limit"
                             )
                         content.extend(chunk)
-                    return response.status_code, json.loads(content)
+                    return response.status_code, parse_json_object(bytes(content))
             except httpx2.TransportError:
                 raise OSError("PowerContext Source transport is unavailable") from None
-            except (UnicodeError, json.JSONDecodeError):
+            except (ValueError, RecursionError):
                 raise ValueError("Invalid PowerContext Source acknowledgement") from None
 
         yield PowerContextReceiptDelivery(scope, request)

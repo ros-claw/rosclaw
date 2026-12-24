@@ -35,6 +35,10 @@ SOCKET="${ROSCLAW_HOME}/run/rosclawd.sock"
 "${CLI}" --version
 (
   cd "${WORKSPACE}"
+  plugin_root="$("${CLI}" memory powercontext-plugins)"
+  for plugin in rosclaw-physical-source rosclaw-physical-memory; do
+    cmp "$ROOT/plugins/powercontext-physical/$plugin/plugin.py" "$plugin_root/$plugin/plugin.py"
+  done
   mkdir project
   "${CLI}" agent plugins host-plugins --project-root project --workspace "${ROSCLAW_HOME}" --daemon-socket "${SOCKET}"
   "${WORKSPACE}/venv/bin/python" -I - <<'PY_PLUGINS'

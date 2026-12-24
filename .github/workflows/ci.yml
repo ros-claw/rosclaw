@@ -783,6 +783,8 @@ jobs:
               "rosclaw/robot_pack/packs/realsense-d400/verification/read-only.yaml",
               "rosclaw/robot_pack/trust/keys.json",
               "rosclaw/hub/trust/keys.json",
+              "rosclaw/powercontext_data/rosclaw-physical-source/plugin.py",
+              "rosclaw/powercontext_data/rosclaw-physical-memory/plugin.py",
               "lerobot_policy_rosclaw_rh56/__init__.py",
           }
           missing = sorted(required - names)
@@ -841,6 +843,8 @@ jobs:
               "benchmarks/simforge/schema/task_spec.schema.json",
               "benchmarks/simforge/suites/core_v1/guarded_base/task.yaml",
               "plugins/rosclaw-harness/skills/rosclaw-robot/SKILL.md",
+              "plugins/powercontext-physical/rosclaw-physical-source/plugin.py",
+              "plugins/powercontext-physical/rosclaw-physical-memory/plugin.py",
           )
           missing = [
               f for f in required_fragments

@@ -161,6 +161,8 @@ artifacts = ["**/_build_stamp.json", "/src/rosclaw/skill/templates/default/.rosc
 allow-direct-references = true
 
 [tool.hatch.build.targets.wheel.force-include]
+"plugins/powercontext-physical/rosclaw-physical-source/plugin.py" = "rosclaw/powercontext_data/rosclaw-physical-source/plugin.py"
+"plugins/powercontext-physical/rosclaw-physical-memory/plugin.py" = "rosclaw/powercontext_data/rosclaw-physical-memory/plugin.py"
 "plugins/rosclaw-harness" = "rosclaw/harness_data"
 "LICENSE" = "rosclaw/harness_data/LICENSE"
 "configs" = "rosclaw/rh56_data/configs"

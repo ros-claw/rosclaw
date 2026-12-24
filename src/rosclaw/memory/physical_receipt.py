@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import re
 from typing import Annotated, Literal
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, StringConstraints
@@ -18,6 +19,12 @@ Identifier = Annotated[
     str, StringConstraints(min_length=1, max_length=160, pattern=r"^[a-zA-Z0-9_.:@/-]+$")
 ]
 Digest = Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{64}$")]
+
+
+def validate_powercontext_scope(scope: str) -> None:
+    """Use the same single URL segment on both sides of receipt delivery."""
+    if not isinstance(scope, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,160}", scope):
+        raise ValueError("Invalid PowerContext scope ID")
 
 
 class ReceiptLocator(BaseModel):

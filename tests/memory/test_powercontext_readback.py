@@ -337,7 +337,7 @@ def test_exact_budget_keeps_an_existing_hit_when_artifact_metadata_will_not_fit(
     assert len(json.dumps(result, ensure_ascii=False).encode()) <= cap
 
 
-@pytest.mark.parametrize("fault", ["none", "permission", "redirect", "large", "encoding", "slow"])
+@pytest.mark.parametrize("fault", ["none", "permission", "redirect", "large", "encoding", "slow", "duplicate", "pairs", "nan", "item_scope", "other_scope"])
 def test_cli_reads_only_operator_bound_viewer_socket_and_respects_limits(
     tmp_path, monkeypatch, capsys, fault
 ):
@@ -358,6 +358,16 @@ def test_cli_reads_only_operator_bound_viewer_socket_and_respects_limits(
             requests.append((self.path, self.headers["Authorization"], body))
             payload = json.dumps({"results": [artifact(store)]}).encode()
             self.send_response({"permission": 403, "redirect": 307}.get(fault, 200))
+            if fault == "duplicate":
+                payload = b'{"results":[],' + payload[1:]
+            if fault == "pairs":
+                payload = json.dumps([["results", [artifact(store)]]]).encode()
+            if fault == "nan":
+                payload = b'{"cost":NaN,' + payload[1:]
+            if fault == "item_scope":
+                payload = json.dumps({"results": [artifact(store) | {"scope_id": "another"}]}).encode()
+            if fault == "other_scope":
+                payload = b'{"scope_id":"another",' + payload[1:]
             if fault == "large":
                 payload += b" " * 65536
             if fault == "redirect":
@@ -429,7 +439,12 @@ def test_cli_reads_only_operator_bound_viewer_socket_and_respects_limits(
     else:
         assert "powercontext" not in hit
         assert report["status"] == "PARTIAL"
-        assert report["omissions"]["powercontext"] in ("SOURCE_UNAVAILABLE", "TIMEOUT")
+        if fault == "permission":
+            assert report["omissions"]["powercontext"] == "POWERCONTEXT_ACCESS_DENIED"
+        elif fault in {"duplicate", "pairs", "nan", "item_scope", "other_scope"}:
+            assert report["omissions"]["powercontext"] == "ARTIFACT_MISMATCH"
+        else:
+            assert report["omissions"]["powercontext"] in ("SOURCE_UNAVAILABLE", "TIMEOUT")
         if fault == "slow":
             assert duration < 1.4
 
@@ -499,3 +514,17 @@ def test_stalled_artifacts_cannot_starve_receipts(monkeypatch):
     slots.release(2)
     recovered = retrieve(store, lambda *_: {"results": [artifact(store)]})
     assert recovered["status"] == "FOUND" and "powercontext" in recovered["hits"][0]
+
+
+def test_powercontext_plugins_are_available_without_loading_the_server(monkeypatch, capsys):
+    import sys
+    from pathlib import Path
+
+    from rosclaw.entrypoint import _dispatch
+
+    monkeypatch.setitem(sys.modules, "powercontext", None)
+    assert _dispatch(["memory", "powercontext-plugins"]) == 0
+    path = Path(capsys.readouterr().out.strip())
+    assert path.is_absolute()
+    assert (path / "rosclaw-physical-source" / "plugin.py").is_file()
+    assert (path / "rosclaw-physical-memory" / "plugin.py").is_file()

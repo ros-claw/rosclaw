@@ -3,6 +3,7 @@ ARG ROSCLAW_PYTHON_IMAGE=python:3.12-slim
 FROM ${ROSCLAW_PYTHON_IMAGE} AS builder
 WORKDIR /build
 COPY pyproject.toml README.md LICENSE ./
+COPY plugins/powercontext-physical ./plugins/powercontext-physical
 COPY plugins/rosclaw-harness ./plugins/rosclaw-harness
 COPY configs ./configs
 COPY benchmarks/memory ./benchmarks/memory

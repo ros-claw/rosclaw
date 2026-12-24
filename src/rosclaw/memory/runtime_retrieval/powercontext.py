@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import os
 import re
 from collections.abc import Callable
@@ -14,7 +13,9 @@ from typing import Any
 from rosclaw.memory.physical_receipt import (
     FAMILY,
     HistoricalReceipt,
+    validate_powercontext_scope,
 )
+from rosclaw.utils.files import parse_json_object
 
 ArtifactLookup = Callable[[HistoricalReceipt, float], dict[str, Any]]
 _MAX_BYTES = 64 * 1024
@@ -29,15 +30,16 @@ def configured_lookup() -> ArtifactLookup | None:
         return None
 
     def read(receipt: HistoricalReceipt, deadline: float) -> dict[str, Any]:
-        if (
-            not Path(socket).is_absolute()
-            or not re.fullmatch(r"[A-Za-z0-9_-]{1,160}", scope)
-            or not re.fullmatch(r"[!-~]{1,4096}", token)
-        ):
+        validate_powercontext_scope(scope)
+        if not Path(socket).is_absolute() or not re.fullmatch(r"[!-~]{1,4096}", token):
             raise ValueError("Invalid PowerContext viewer binding")
         return asyncio.run(_search(socket, scope, token, receipt, deadline))
 
     return read
+
+
+class _InvalidArtifactError(ValueError):
+    """A successful HTTP response cannot be bound to the requested collection."""
 
 
 async def _search(
@@ -71,6 +73,8 @@ async def _search(
         async with client.stream(
             "POST", f"/v1/scopes/{scope}/artifacts/{FAMILY}/search", json=body
         ) as response:
+            if response.status_code in (401, 403):
+                raise PermissionError("PowerContext viewer access denied")
             if (
                 response.status_code != 200
                 or response.headers.get("content-encoding", "identity") != "identity"
@@ -81,7 +85,18 @@ async def _search(
                 if len(content) + len(chunk) > _MAX_BYTES:
                     raise ValueError("PowerContext viewer response too large")
                 content.extend(chunk)
-            return dict(json.loads(content))
+            try:
+                result = parse_json_object(bytes(content))
+            except (ValueError, RecursionError):
+                raise _InvalidArtifactError from None
+            # 1.6.2 scopes the route, but omits the scope in normal results.
+            items = result.get("results")
+            if result.get("scope_id", scope) != scope or (
+                isinstance(items, list)
+                and any(isinstance(row, dict) and row.get("scope_id", scope) != scope for row in items)
+            ):
+                raise _InvalidArtifactError
+            return result
 
 
 def verified_link(fact: dict[str, Any], lookup: ArtifactLookup, deadline: float) -> dict[str, Any]:
@@ -92,6 +107,10 @@ def verified_link(fact: dict[str, Any], lookup: ArtifactLookup, deadline: float)
         return {"status": "UNSUPPORTED_RECEIPT"}
     try:
         matches = lookup(receipt, deadline).get("results")
+    except _InvalidArtifactError:
+        return {"status": "ARTIFACT_MISMATCH"}
+    except PermissionError:
+        return {"status": "POWERCONTEXT_ACCESS_DENIED"}
     except TimeoutError:
         return {"status": "TIMEOUT"}
     if not isinstance(matches, list):

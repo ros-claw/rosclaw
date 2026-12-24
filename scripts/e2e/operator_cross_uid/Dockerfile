@@ -6,6 +6,7 @@ WORKDIR /repo
 # hatch force-include 引用 e-urdf-zoo/configs/worker_plugins/benchmarks 等
 # 多个路径——按 pyproject 全量拷贝（.dockerignore 排除重型产物）。
 COPY pyproject.toml README.md LICENSE ./
+COPY plugins/powercontext-physical ./plugins/powercontext-physical
 COPY plugins/rosclaw-harness ./plugins/rosclaw-harness
 COPY src ./src
 COPY scripts ./scripts
