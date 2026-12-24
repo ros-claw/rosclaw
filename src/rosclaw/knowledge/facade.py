@@ -91,6 +91,7 @@ class KnowledgeFacade:
         scope: str,
         attempt: str,
         role: str,
+        required_packs: tuple[ReferencePackV2, ...] = (),
         top_k: int = 10,
         token_budget: int = 8_000,
     ) -> tuple[ReferencePackV2, UsageRef | None]:
@@ -108,7 +109,9 @@ class KnowledgeFacade:
         tracker = self.usage_tracker
         if tracker is not None:
             try:
-                ref = tracker.present(pack, scope=scope, attempt=attempt, role=role)
+                ref = tracker.present(
+                    pack, scope=scope, attempt=attempt, role=role, required_packs=required_packs
+                )
             except Exception:
                 tracker.stats["presentation_failed"] += 1
         self.events.publish("know.reference_pack.created", {"count": len(pack.items)})

@@ -355,3 +355,155 @@ def test_old_or_missing_receipt_cannot_replace_audit_mapping(reference_pack):
     for receipt in ("ep", "", " "):
         assert not s.tracker.settle(ref, episode="ep", receipt=receipt, success=True)
     assert finish(s, ref)
+
+
+def bundle(s, monkeypatch, *others):
+    packs = {p.reference_pack_id: p for p in [s.know.pack, *others]}
+    monkeypatch.setattr(s.know, "get_reference_pack", packs.get)
+    _, ref = s.facade.tracked_reference_pack(
+        query="private",
+        context={},
+        scope="station",
+        attempt="A",
+        role="reader",
+        required_packs=others,
+    )
+    return packs, ref
+
+
+def test_required_pack_change_only_invalidates_the_dependent_attempt(reference_pack, monkeypatch):
+    s = setup_usage(reference_pack, send_feedback=True)
+    deps = [
+        reference_pack.model_copy(deep=True, update={"reference_pack_id": k}) for k in ("B", "C")
+    ]
+    packs, ref = bundle(s, monkeypatch, *deps, deps[0])
+    independent = take(s, "other")
+    assert ref and ref.snapshot != independent.snapshot
+    for r in [ref, independent]:
+        assert s.tracker.adopt(r, episode=r.attempt, units=["unit_1"])
+    packs["C"].items[0].evidence_refs[0].snapshot_id = "same-path-new-revision"
+    assert not finish(s, ref, "A")
+    assert finish(s, independent, "other")
+    assert [f.receipt_ref for f in s.know.feedback] == ["receipt-other"]
+    assert s.tracker.stats["dependency_changed"] == 1
+
+
+@pytest.mark.parametrize("change", ["missing", "stale", "scope", "assumptions", "warning"])
+def test_dependency_revalidated_even_after_workspace_eviction(reference_pack, change, monkeypatch):
+    s = setup_usage(reference_pack, send_feedback=True)
+    deps = [
+        reference_pack.model_copy(deep=True, update={"reference_pack_id": str(i)})
+        for i in range(51)
+    ]
+    for pack in deps:
+        s.facade.workspace.observe_pack(pack)
+    packs, ref = bundle(s, monkeypatch, *deps)
+    assert "0" not in s.facade.active_references()["reference_pack_ids"]
+    assert s.tracker.adopt(ref, episode="ep", units=["unit_1"])
+    first = packs["0"]
+    if change == "missing":
+        del packs["0"]
+    elif change == "stale":
+        packs["0"] = first.model_copy(
+            update={"cached": True, "stale": True, "warnings": ["withdrawn"]}
+        )
+    elif change == "scope":
+        first.context.robot = "another"
+    elif change == "assumptions":
+        first.comparison.conflicting_assumptions.append("another site")
+    else:
+        first.warnings.append("unsupported")
+    assert not finish(s, ref)
+    assert not s.tracker.tracked_count and not s.know.feedback
+    assert s.ledger.aggregate()["unit_1"]["outcome_success_count"] == 0
+
+
+def test_dependency_reorder_and_conflicting_ids(reference_pack, monkeypatch):
+    s = setup_usage(reference_pack)
+    b, c = [
+        reference_pack.model_copy(deep=True, update={"reference_pack_id": k}) for k in ("B", "C")
+    ]
+    b.items[0].evidence_refs.append(
+        b.items[0].evidence_refs[0].model_copy(update={"evidence_id": "alt"})
+    )
+    _, one = bundle(s, monkeypatch, b, c)
+    b.items[0].evidence_refs.reverse()
+    _, two = bundle(s, monkeypatch, c, b, b)
+    assert one and two and one.snapshot == two.snapshot
+    assert s.tracker.adopt(one, episode="ep", units=["unit_1"])
+    changed = b.model_copy(update={"index_version": "new"})
+    assert bundle(s, monkeypatch, b, changed)[1] is None
+    assert (
+        bundle(
+            s,
+            monkeypatch,
+            b.model_copy(update={"cached": True, "stale": True, "warnings": ["old"]}),
+        )[1]
+        is None
+    )
+    assert (
+        bundle(
+            s, monkeypatch, b.model_copy(update={"truncated": True, "continuation_cursor": "next"})
+        )[1]
+        is None
+    )
+
+
+def test_source_withdrawn_between_feedback_units(reference_pack, monkeypatch):
+    s = setup_usage(reference_pack, send_feedback=True)
+    ref = take(s)
+    assert s.tracker.adopt(ref, episode="ep", units=["unit_1", "unit_2"])
+    send = s.facade._submit_feedback
+
+    def withdraw(f):
+        result = send(f)
+        reference_pack.index_version = "withdrawn"
+        return result
+
+    monkeypatch.setattr(s.facade, "_submit_feedback", withdraw)
+    assert not finish(s, ref)
+    assert [f.knowledge_unit_id for f in s.know.feedback] == ["unit_1"]
+    assert not s.tracker.retry(ref)
+
+
+def test_dependency_diagnostic_is_private_and_cannot_override_revocation(
+    reference_pack, monkeypatch
+):
+    diagnostics = []
+
+    def diagnostic(ref, key, reason):
+        diagnostics.append((ref, key, reason))
+        raise RuntimeError("no sink")
+
+    s = setup_usage(reference_pack, dependency_issue=diagnostic)
+    other = reference_pack.model_copy(deep=True, update={"reference_pack_id": "private-source"})
+    other.items[0].knowledge_unit_ids = ["only-support"]
+    _, ref = bundle(s, monkeypatch, other)
+    assert not s.tracker.adopt(ref, episode="ep", units=["only-support"])
+    assert s.tracker.adopt(ref, episode="ep", units=["unit_1"])
+    other.items[0].source_version = "new"
+    assert not finish(s, ref)
+    assert diagnostics == [(ref, "private-source", "dependency_changed")]
+    assert s.tracker.stats["diagnostic_failed"] == 1
+    assert not s.tracker.tracked_count
+    assert "private-source" not in repr(s.bus.get_history("know.reference_pack.created")[0].payload)
+
+
+def test_supporting_pack_timeout_during_delivery_needs_explicit_retry(reference_pack, monkeypatch):
+    s = setup_usage(reference_pack, send_feedback=True)
+    other = reference_pack.model_copy(deep=True, update={"reference_pack_id": "support"})
+    packs, ref = bundle(s, monkeypatch, other)
+    assert s.tracker.adopt(ref, episode="ep", units=["unit_1", "unit_2"])
+
+    def read(key):
+        if key == "support" and s.know.feedback:
+            raise TimeoutError
+        return packs[key]
+
+    monkeypatch.setattr(s.know, "get_reference_pack", read)
+    assert not finish(s, ref)
+    assert len(s.know.feedback) == 1 and s.tracker.stats["read_failed"] == 1
+    monkeypatch.setattr(s.know, "get_reference_pack", packs.get)
+    assert s.tracker.retry(ref)
+    assert [f.knowledge_unit_id for f in s.know.feedback] == ["unit_1", "unit_2"]
+    assert s.tracker.stats["outcome_success"] == 2

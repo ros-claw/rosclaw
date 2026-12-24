@@ -31,7 +31,13 @@ def _valid(value: str) -> bool:
 
 
 def _snapshot(pack: ReferencePackV2) -> str:
-    # Bind every citation, revision and applicability constraint, including non-adopted dependencies.
+    # Rank belongs to the item. List order of citations and unit IDs has no meaning.
+    items = []
+    for item in pack.items:
+        data = item.model_dump()
+        data["evidence_refs"] = sorted(_digest(e) for e in data["evidence_refs"])
+        data["knowledge_unit_ids"] = sorted(set(data["knowledge_unit_ids"]))
+        items.append(_digest(data))
     return _digest(
         pack.reference_pack_id,
         pack.index_version,
@@ -39,8 +45,28 @@ def _snapshot(pack: ReferencePackV2) -> str:
         pack.truncated,
         pack.continuation_cursor,
         pack.context.model_dump(),
-        [item.model_dump() for item in pack.items],
+        sorted(items),
+        pack.comparison.model_dump(),
+        pack.warnings,
+        pack.open_questions,
+        pack.suggested_next_checks,
+        pack.recommended_reading_order,
     )
+
+
+def _dependencies(
+    primary: ReferencePackV2, required: tuple[ReferencePackV2, ...]
+) -> tuple[tuple[str, str], ...]:
+    """Freeze source identities separately from the bounded display workspace."""
+    versions: dict[str, str] = {}
+    for pack in (primary, *required):
+        key = pack.reference_pack_id
+        if not _valid(key) or pack.stale or pack.truncated or not pack.items:
+            return ()
+        version = _snapshot(pack)
+        if versions.setdefault(key, version) != version:
+            return ()
+    return tuple(sorted(versions.items()))
 
 
 @dataclass(frozen=True)
@@ -58,6 +84,7 @@ class _Usage:
     pack: str
     units: frozenset[str]
     expires: float
+    dependencies: tuple[tuple[str, str], ...]
     advice: dict[str, str] = field(default_factory=dict)
     episode: str = ""
     adopted: frozenset[str] = frozenset()
@@ -86,6 +113,7 @@ class KnowledgeUsageTracker:
         usage_ledger: Any = None,
         send_feedback: bool = False,
         verifier: Verifier | None = None,
+        dependency_issue: Callable[[UsageRef, str, str], None] | None = None,
     ) -> None:
         if not 0 <= ttl_s < float("inf") or max_tracked < 1:
             raise ValueError("invalid usage retention")
@@ -95,6 +123,7 @@ class KnowledgeUsageTracker:
         self._limit = max_tracked
         self._send = send_feedback
         self._verify = verifier
+        self._dependency_issue = dependency_issue
         self._pid = os.getpid()
         self._lock = threading.RLock()
         self._open: dict[str, _Usage] = {}
@@ -153,7 +182,13 @@ class KnowledgeUsageTracker:
             self.stats["ledger_failed"] += 1
 
     def present(
-        self, pack: ReferencePackV2, *, scope: str = "", attempt: str = "", role: str = ""
+        self,
+        pack: ReferencePackV2,
+        *,
+        scope: str = "",
+        attempt: str = "",
+        role: str = "",
+        required_packs: tuple[ReferencePackV2, ...] = (),
     ) -> UsageRef | None:
         units = frozenset(u for item in pack.items for u in item.knowledge_unit_ids)
         if (
@@ -164,14 +199,20 @@ class KnowledgeUsageTracker:
         ):
             self.stats["invalid_pack"] += 1
             return None
-        ref = UsageRef("usage_" + uuid.uuid4().hex, scope, attempt, role, _snapshot(pack))
+        dependencies = _dependencies(pack, required_packs)
+        # Include the primary identity so swapping it with a supporting pack cannot
+        # authorize attribution to the supporting pack's units.
+        snapshot = _digest(pack.reference_pack_id, dependencies)
+        ref = UsageRef("usage_" + uuid.uuid4().hex, scope, attempt, role, snapshot)
         with self._lock:
             if self._facade.usage_tracker is not self or self._pid != os.getpid():
                 return None
-            eligible = not pack.stale and all(map(_valid, (scope, attempt, role)))
+            eligible = bool(dependencies) and all(map(_valid, (scope, attempt, role)))
             if not eligible:
                 ref = UsageRef(ref.key, "", "", "", ref.snapshot)
-            use = _Usage(ref, pack.reference_pack_id, units, time.monotonic() + self._ttl)
+            use = _Usage(
+                ref, pack.reference_pack_id, units, time.monotonic() + self._ttl, dependencies
+            )
             for unit in sorted(units):
                 self._record(use, unit, "presented")
             if not eligible:
@@ -197,16 +238,31 @@ class KnowledgeUsageTracker:
             use = self._get(ref)
             if not use:
                 return False
-        try:
-            pack = self._facade.get_reference_pack(use.pack)
-            if pack is not None and not pack.stale and _snapshot(pack) == ref.snapshot:
-                return True
-        except Exception:
-            self.stats["read_failed"] += 1
+        for key, version in use.dependencies:
+            try:
+                pack = self._facade.get_reference_pack(key)
+                if pack is None:
+                    reason = "dependency_missing"
+                elif pack.stale:
+                    reason = "dependency_stale"
+                elif _snapshot(pack) != version:
+                    reason = "dependency_changed"
+                else:
+                    continue
+            except Exception:
+                reason = "read_failed"
+            if reason != "read_failed":
+                if not self.cancel(ref):
+                    return False
+                self.stats["invalidated"] += 1
+            self.stats[reason] += 1
+            if self._dependency_issue:
+                try:
+                    self._dependency_issue(ref, key, reason)
+                except Exception:
+                    self.stats["diagnostic_failed"] += 1
             return False
-        self.cancel(ref)
-        self.stats["invalidated"] += 1
-        return False
+        return True
 
     def advised(self, ref: UsageRef, advice: HowAdviceBundleV2) -> bool:
         if advice.abstained or advice.reference_pack_stale or not self._current(ref):
@@ -323,6 +379,11 @@ class KnowledgeUsageTracker:
 
     def _deliver(self, use: _Usage) -> bool:
         for unit, feedback in list(use.pending.items()):
+            # The previous send may have blocked while any source was withdrawn.
+            if not self._current(use.ref):
+                with self._lock:
+                    use.busy = False
+                return False
             with self._lock:
                 if self._get(use.ref) is not use:
                     return False

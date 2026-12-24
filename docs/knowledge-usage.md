@@ -43,3 +43,26 @@ The data usage report excludes placeholder units, legacy unbound rows and
 observations without an attempt. Historical rows remain intact. Each report
 summarizes units across the selected store. Keep tenant boundaries at the store.
 No feedback grants execution rights or changes active policy.
+
+## Required sources
+
+For a conclusion that depends on several reference packs, the trusted host
+can pass `required_packs=(manual, correction)` to `tracked_reference_pack`.
+Resolve those packs in the same authorized scope. Include all required
+sources even if they have left the recent-reference display. The tracker
+retains their IDs and digests. Only units from the primary pack are eligible
+for adoption. Track a supporting pack separately to attribute its units.
+
+The dependency set ignores repeated identical packs and citation ordering.
+A conflicting revision under one ID, an empty pack, truncation, or stale
+input prevents a usage handle. Changes in scope, assumptions, warnings,
+source revisions or content invalidate the affected use. The optional
+private `dependency_issue(ref, pack_id, reason)` callback identifies the
+first failed read or changed dependency. Keep this information off the bus.
+
+Revalidation reads each distinct pack before adoption, settlement and each
+outgoing feedback item. A read exception stops the operation and permits
+an explicit retry while the handle is live. A missing pack invalidates the
+handle even if the provider maps an outage to absence. Reads across services
+are sequential. The host must still handle concurrent withdrawal. A later
+failure cannot undo earlier deliveries or erase historical observations.
