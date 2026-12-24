@@ -56,7 +56,17 @@ def aliases_for(canonical: str) -> list[str]:
     return out
 
 
-_WORD_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_\-]*|[一-鿿]+")
+@lru_cache(maxsize=1)
+def _fault_pattern() -> re.Pattern[str]:
+    names = [*exact_term_config()["error_codes"], *exact_term_config()["devices"]]
+    # ASCII boundaries allow adjoining Chinese text but exclude identifiers such as NOT_EIO.
+    literals = "|".join(re.escape(name) for name in names)
+    return re.compile(rf"(?<![\w.])(?:{literals}|-\d{{1,4}})(?!\w|\.\d)", re.ASCII | re.I)
+
+
+def fault_identifiers(text: str) -> set[str]:
+    """Literal device names and codes only. A model alias cannot prove device identity."""
+    return {match.upper() for match in _fault_pattern().findall(text)}
 
 
 def extract_exact_terms(text: str) -> dict[str, list[str]]:
@@ -108,12 +118,11 @@ def extract_exact_terms(text: str) -> dict[str, list[str]]:
             hits.remove("thumb")
         if hits:
             found[dim] = hits
-    for pattern in cfg.get("error_codes") or []:
-        if re.search(pattern, text):
-            found.setdefault("error_codes", [])
-            cleaned = pattern.replace("\\b", "")
-            if cleaned not in found["error_codes"]:
-                found["error_codes"].append(cleaned)
+    identifiers = fault_identifiers(text)
+    codes = [code for code in cfg["error_codes"] if code in identifiers]
+    codes.extend(sorted(code for code in identifiers if code.startswith("-")))
+    if codes:
+        found["error_codes"] = codes
     return found
 
 

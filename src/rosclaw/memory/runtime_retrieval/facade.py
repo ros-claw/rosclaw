@@ -411,8 +411,8 @@ class MemoryRetrievalFacade:
                     return {row["id"]: row for row in source.memory_candidates(query, ids=ids)}
 
                 reader = read_candidates
-            else:
-                reader = getattr(source, "read_memory_items", None)
+            elif source is not None:
+                reader = MemoryRepository(source).records_by_id
         retriever = VersionedNativeRetriever(
             self._native_store, reranker=self._reranker, read_source=reader,
         )

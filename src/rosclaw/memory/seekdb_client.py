@@ -959,6 +959,12 @@ class InMemoryStructuredStore(StructuredStore):
                         idx[val].add(record_id)
             return record_id
 
+    def read_memory_items(self, ids: list[str]) -> dict[str, dict[str, Any]]:
+        """Copy one candidate batch under the lock without scanning the whole source."""
+        with self._lock:
+            rows = self._tables.get("memory_items", {})
+            return {key: dict(rows[key]) for key in ids if key in rows}
+
     def query(
         self,
         table: str,

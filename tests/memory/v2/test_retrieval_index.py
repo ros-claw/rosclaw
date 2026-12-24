@@ -321,3 +321,31 @@ def test_explicit_term_filter_keeps_scoped_translations(repo):
     assert not retriever.retrieve(MemoryQuery(text="weather", require_term_match=True))
     query = MemoryQuery(text="相机", robot_id="lab", require_term_match=True)
     assert [hit.memory.robot_id for hit in retriever.retrieve(query)] == ["lab"]
+
+
+def test_strict_fault_lookup_requires_codes_and_named_device_together(repo):
+    for key, title, text in [
+        ("match", "CH340 串口", "故障EIO，USB_TIMEOUT -110"),
+        ("partial", "CH340 串口", "NOT_EIO USB_TIMEOUT_EXTRA -1100"),
+        ("other", "FTDI 串口", "EIO USB_TIMEOUT -110"),
+        ("missing", "CH340 串口", "EIO -110"),
+    ]:
+        repo.store(MemoryItem(
+            memory_id=key, memory_type="failure", robot_id="lab", title=title,
+            document=text, evidence_refs=["observation"],
+        ))
+    retriever = MemoryRetriever(repo)
+
+    def hits(text):
+        query = MemoryQuery(text=text, require_term_match=True)
+        return {hit.memory_id for hit in retriever.retrieve(query)}
+
+    assert hits("CH340 串口 EIO USB_TIMEOUT -110") == {"match"}
+    assert hits("ch340 usb_timeout") == {"match"}
+    assert hits("CH340 EIO") == {"match", "missing"}
+    assert hits("CH340 -110") == {"match", "missing"}
+    assert not hits("CH340 -111")
+    assert not hits("CH340 ENOSPC")
+    assert hits("FTDI -110") == {"other"}
+    assert hits("EIO") == {"match", "other", "missing"}
+    assert retriever.retrieve(MemoryQuery(text="CH340 ENOSPC"))

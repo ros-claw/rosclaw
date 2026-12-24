@@ -31,7 +31,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass, field, replace
 from typing import Any
 
-from rosclaw.memory.document import extract_exact_terms
+from rosclaw.memory.document import extract_exact_terms, fault_identifiers
 from rosclaw.memory.models import MemoryItem
 from rosclaw.memory.repository import MemoryRepository
 from rosclaw.memory.tokenizer import expand_tokens, token_set, tokenize
@@ -216,6 +216,15 @@ class QueryTerms:
         now = time.time()
         scored = []
         require_match = query.require_term_match and bool(query.text.strip())
+        # Generic words such as "timeout" cannot satisfy a named fault lookup.
+        if require_match and self.exact.get("error_codes"):
+            required = fault_identifiers(query.text)
+            items = (
+                item for item in items
+                if required <= fault_identifiers(f"{item.title}\n{item.document}")
+            )
+            # Exact literals already matched, even when the tokenizer split the code.
+            require_match = False
         for item, overlap in self._overlaps(items, preselected=preselected):
             if require_match and not overlap:
                 continue

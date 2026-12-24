@@ -64,6 +64,13 @@ def _item_from_bench(row: dict) -> MemoryItem:
     )
 
 
+def _check_mode(response, require_hybrid: bool) -> None:
+    if require_hybrid and (response.fallback or not response.retrieval_mode.endswith("_hybrid")):
+        raise RuntimeError(f"SeekDB benchmark degraded: {response.fallback_reason}")
+    if not require_hybrid and response.retrieval_mode != "source_memory_v2_lexical":
+        raise RuntimeError("Source benchmark unavailable")
+
+
 def _run_queries(
     retriever,
     queries: list[dict],
@@ -83,10 +90,7 @@ def _run_queries(
         )
         start = time.perf_counter()
         response = retriever.retrieve(memory_query)
-        if require_hybrid and (response.fallback or not response.retrieval_mode.endswith("_hybrid")):
-            raise RuntimeError(f"SeekDB benchmark degraded: {response.fallback_reason}")
-        if not require_hybrid and response.retrieval_mode != "source_memory_v2_lexical":
-            raise RuntimeError("Source benchmark unavailable")
+        _check_mode(response, require_hybrid)
         results = response.candidates
         latency_ms = (time.perf_counter() - start) * 1000.0
         relevant = labels[query["query_id"]]
@@ -122,6 +126,30 @@ def _run_queries(
     return per_query
 
 
+def _fault_pairs(retriever, *, require_hybrid: bool) -> dict:
+    """Hold the device fixed while changing only the code. Check the entire result set."""
+    pairs = [
+        ("CH340 串口", "EIO", "ENOSPC", "bench_0005"),
+        ("CH340 串口", "-110", "-1100", "bench_0005"),
+        ("CH340 串口", "USB_TIMEOUT", "ETIMEDOUT", "bench_0005"),
+        ("FTDI adapter", "EIO", "USB_TIMEOUT", "bench_0006"),
+    ]
+    hits = empty = clean = 0
+    for device, present, absent, target in pairs:
+        for code in (present, absent):
+            result = retriever.retrieve(MemoryQuery(
+                text=f"{device} {code}", robot_id="rh56_rps_robot", require_term_match=True,
+            ))
+            _check_mode(result, require_hybrid)
+            ids = [item.memory_id for item in result.candidates]
+            if code == present:
+                hits += target in ids
+                clean += ids == [target]
+            else:
+                empty += not ids
+    return {"pairs": len(pairs), "positive_hits": hits, "positive_exact": clean, "negative_empty": empty}
+
+
 def main() -> int:
     if importlib.util.find_spec("pyseekdb") is None:
         print("Install rosclaw[seekdb] to run the memory benchmark.", file=sys.stderr)
@@ -144,6 +172,7 @@ def main() -> int:
             rebuild_memory_index(source, native)
             for mode, index in (("keyword", None), ("hybrid", native)):
                 facade = build_retrieval_facade(native_store=index, source_store=source)
+                results[f"{mode}_fault_pairs"] = _fault_pairs(facade, require_hybrid=index is not None)
                 for strict in (False, True):
                     name = f"{mode}_term_match" if strict else mode
                     results[name] = aggregate(

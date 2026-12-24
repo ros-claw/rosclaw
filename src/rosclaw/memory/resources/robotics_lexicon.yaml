@@ -92,10 +92,9 @@ exact_terms:
   gestures: [rock, paper, scissors, ready, ok]
   hands: [left, right]
   error_codes:
-    # regex patterns matched verbatim (case-sensitive where it matters)
+    # Literal names. Signed errno numbers are recognized separately.
     - EIO
-    - "-110"
-    - "-110\\b"
+    - USB_TIMEOUT
     - ETIMEDOUT
     - ENOSPC
     - OB_TABLE_NOT_EXIST

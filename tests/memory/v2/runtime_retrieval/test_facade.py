@@ -541,3 +541,31 @@ def test_require_term_match_is_scoped_and_bilingual() -> None:
     result = facade.retrieve(MemoryQuery(text="相机", require_term_match=True))
     assert [c.memory_id for c in result.candidates] == ["a"]
     assert facade.retrieve(MemoryQuery(robot_id="r1", require_term_match=True)).candidates
+
+
+def test_strict_fault_checks_current_source_before_reranking() -> None:
+    row = _failure_row("serial", "rh56_left_01")
+    row.update(title="CH340", document="串口错误-110故障")
+    store = FakeNativeStore(
+        collections={PHYSICAL: [row]}, registry_rows=_pointer_and_build_rows(physical=PHYSICAL),
+    )
+    source = InMemoryStructuredStore()
+    source.connect()
+    source.insert("memory_items", {**row, "document": "串口错误-111故障"})
+    facade = build_retrieval_facade(
+        native_store=store, source_store=source, provider_resolver=_resolver(),
+    )
+    stale = facade.retrieve(MemoryQuery(text="CH340 -110", require_term_match=True))
+    assert not stale.fallback and not stale.candidates
+    current = facade.retrieve(MemoryQuery(text="-111", require_term_match=True))
+    assert [c.memory_id for c in current.candidates] == ["serial"]
+    # A source with only the generic query API must also override the stale index.
+    class QueryOnly:
+        query = source.query
+
+    facade = build_retrieval_facade(
+        native_store=store, source_store=QueryOnly(), provider_resolver=_resolver(),
+    )
+    assert not facade.retrieve(MemoryQuery(text="CH340 -110", require_term_match=True)).candidates
+    source.delete("memory_items", "serial")
+    assert not facade.retrieve(MemoryQuery(text="CH340")).candidates

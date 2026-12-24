@@ -336,3 +336,10 @@ def test_memory_item_flattened_fields_round_trip():
     assert back.gesture_name == "scissors"
     assert back.task_name == "RH56 Rock-Paper-Scissors"
     assert back.embedding_profile_id == "qwen3_06b_1024_v1"
+
+
+def test_fault_codes_are_whole_literals():
+    assert extract_exact_terms("串口eio错误 -1100 usb_timeout")["error_codes"] == [
+        "EIO", "USB_TIMEOUT", "-1100"
+    ]
+    assert "error_codes" not in extract_exact_terms("NOT_EIO USB_TIMEOUT_EXTRA 2026-12-24 -3.14")

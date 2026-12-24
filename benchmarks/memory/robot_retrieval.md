@@ -43,3 +43,19 @@ The benchmark compares the defaults with `keyword_term_match` and
 `hybrid_term_match` on the same data and index. Check both positive hits and
 decoy empty rates. Enforcing overlap can remove useful semantic matches, so
 it remains opt-in. Five decoys are too few to calibrate general abstention.
+
+For a recognized fault code, strict mode requires the complete code and
+every literal device identifier named in the query to occur together in
+one record's title and document (combined). Codes and devices are matched
+case-insensitively at ASCII identifier boundaries. Named codes and devices
+come from the robotics lexicon. Signed integers of one to four digits are
+also treated as possible errno values. Use ordinary search for ranges,
+negative measurements, alternatives, and semantic exploration. Co-occurrence
+alone cannot establish causality or the current state of a device.
+
+The separate `keyword_fault_pairs` and `hybrid_fault_pairs` sections hold
+the device fixed and swap the fault code in four positive/negative pairs.
+`positive_hits` counts finding the expected record anywhere in the results.
+`positive_exact` requires that record alone. `negative_empty` counts empty
+results for the absent code/device combinations. These cases share two
+synthetic positive records. Keep them separate from the 100-query suite.

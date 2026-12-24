@@ -593,7 +593,8 @@ def extend_legacy_memory_parsers(
     for parser in (query_parser, explain_parser):
         parser.add_argument(
             "--require-term-match", action="store_true",
-            help="For v2 text queries require a shared title or document term, including aliases",
+            help="Require a shared title or document term in v2. For recognized faults, "
+            "require all named codes and literal device IDs in the same record.",
         )
     query_parser.add_argument("--safety-filter", action="store_true")
     query_parser.add_argument(
