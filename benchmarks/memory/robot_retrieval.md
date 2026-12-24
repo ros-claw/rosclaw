@@ -59,3 +59,40 @@ the device fixed and swap the fault code in four positive/negative pairs.
 `positive_exact` requires that record alone. `negative_empty` counts empty
 results for the absent code/device combinations. These cases share two
 synthetic positive records. Keep them separate from the 100-query suite.
+
+## Required evidence and revision controls
+
+Each retrieval mode now saves its top ten IDs in a separate rankings map.
+The original 100 questions have graded, sometimes alternative labels. For
+69 questions the positive label set is larger than five. Keep those scores
+separate from the eight fixed multi-record cases in the evidence sections.
+
+The new cases name two or three specific records needed for a comparison.
+Only the text and ordinary scope filters reach the retriever. At cutoff five,
+`any_valid@5` measures at least one current required record, `all_required@5`
+requires the entire set, and `coverage@5` averages the fraction found per
+case. Repeated IDs earn credit once. The first valid rank is conditional on
+a hit. Latency covers the whole query. Wrong-object and stale exposure rates
+use all returned slots within the cutoff. An empty response contributes
+no slots. Exposure measures what a user could read, not what they used.
+
+In the three revision controls, grade 1 describes a historical reference.
+Only the grade 2 ID counts towards `current_first`. The initial fixture
+marks both versions active. The final phase retires the older rows in the
+disposable source while leaving the embedded index unchanged. Returning
+even one retired ID fails the run. These synthetic values are test data
+and must never configure a controller.
+
+For semantic memories, explicit temperature or electrical units provide a
+ranking hint. Explicit historical notes receive less weight. Text cannot
+change lifecycle state. A source must mark a record superseded to exclude it.
+Strict lookup also distinguishes a bare negative errno from a negative
+measurement with a recognized unit. It normalizes aliases such as ℃ and °C
+while preserving magnitude spelling and unit case. No physical conversions
+or range interpretation are performed.
+
+Revision controls scope the three original prompts to semantic records for
+the fixture task. Each must return all three old versions before retirement.
+The standard 100-query arm retains its original filters. In a multi-device
+comparison, literal device names boost failure records relative to generic
+symptoms. This is a ranking signal and cannot guarantee complete coverage.

@@ -343,3 +343,20 @@ def test_fault_codes_are_whole_literals():
         "EIO", "USB_TIMEOUT", "-1100"
     ]
     assert "error_codes" not in extract_exact_terms("NOT_EIO USB_TIMEOUT_EXTRA 2026-12-24 -3.14")
+
+
+def test_measurement_suffix_does_not_supply_errno():
+    from rosclaw.memory.document import fault_identifiers, negative_measurements
+
+    assert fault_identifiers("CH340 电流 -110 mA，温度 -5℃") == {"CH340"}
+    assert fault_identifiers("EIO -110\nms since boot") == {"EIO", "-110"}
+    assert fault_identifiers("错误-110，同步测量 -110 mV") == {"-110"}
+    assert negative_measurements("−3.5摄氏度") == {("-3.5", "°C")}
+    assert negative_measurements("-5 mA") != negative_measurements("-5 A")
+    assert negative_measurements("2026-12-24 -1100mAh") == set()
+
+    assert negative_measurements("-5 m/s") == {("-5", "m/s")}
+    assert negative_measurements("-5 m/s²") == {("-5", "m/s²")}
+    assert negative_measurements("-5 m/s") != negative_measurements("-5 m")
+    assert negative_measurements("-5\u00a0mA") == {("-5", "mA")}
+    assert fault_identifiers("错误 -110\u202fmA") == set()

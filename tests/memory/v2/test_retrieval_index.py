@@ -394,3 +394,90 @@ def test_length_weight_is_disclosed_and_does_not_transfer_to_native():
     )
     assert terms.rank([item], query)[0][1]["length_weight"] == 0.5
     assert terms.rank([item], query, preselected=True)[0][1]["length_weight"] == 0
+
+
+@pytest.mark.parametrize("preselected", [False, True])
+def test_strict_errno_and_negative_observations_do_not_cross_match(preselected):
+    from rosclaw.memory.retrieval import QueryTerms
+
+    items = [
+        MemoryItem(
+            memory_id=key,
+            memory_type="failure",
+            robot_id="lab",
+            title="CH340",
+            document=text,
+            evidence_refs=["obs"],
+        )
+        for key, text in [
+            ("errno", "串口错误 -110"),
+            ("temp", "温度 -110°C"),
+            ("current", "电流 -110 mA"),
+            ("other", "电流 -1100 mA"),
+            ("decimal", "温度 -110.5 °C"),
+            ("both", "EIO -110, 电流 -110mA"),
+        ]
+    ]
+
+    def hits(text):
+        query = MemoryQuery(text=text, require_term_match=True)
+        return {
+            r.memory_id for _, _, r in QueryTerms(text).rank(items, query, preselected=preselected)
+        }
+
+    assert hits("CH340 -110") == {"errno", "both"}
+    assert hits("CH340 -110 ℃") == {"temp"}
+    assert hits("CH340 -110.5°C") == {"decimal"}
+    assert hits("CH340 -110 mA") == {"current", "both"}
+    assert hits("CH340 EIO -110 -110mA") == {"both"}
+    assert not hits("FTDI -110 mA")
+    assert not hits("CH340 -110 V")
+
+
+@pytest.mark.parametrize("preselected", [True, False])
+def test_semantic_lookup_preserves_unit_and_demotes_explicitly_superseded_notes(preselected):
+    from rosclaw.memory.retrieval import QueryTerms
+
+    def note(key, title, body):
+        return MemoryItem(
+            memory_id=key,
+            title=title,
+            document=body,
+            robot_id="arm",
+            memory_type="semantic",
+            event_time=1700000000,
+        )
+
+    rows = [
+        note(
+            "prior", "motor limit mV", "motor voltage limit 30 mV (superseded by new calibration)"
+        ),
+        note("different", "motor voltage limit V", "motor voltage limit 30 V"),
+        note("active", "motor limit mV", "motor 20mV"),
+    ]
+    q = MemoryQuery(text="motor voltage limit mV")
+    results = QueryTerms(q.text).rank(rows, q, preselected=preselected)
+    assert results[0][2].memory_id == "active"
+    assert len(results) == 3
+    assert next(p for _, p, r in results if r.memory_id == "prior")["historical_note"]
+    assert not results[0][1]["historical_note"]
+
+
+def test_multi_device_comparison_preserves_distinct_named_records(repo):
+    for key, title in [
+        ("first", "CH340 串口超时"),
+        ("second", "FTDI"),
+        ("other", "串口超时 adapter serial timeout failure"),
+    ]:
+        repo.store(
+            MemoryItem(
+                memory_id=key,
+                memory_type="failure",
+                robot_id="lab",
+                title=title,
+                document="串口超时",
+                evidence_refs=["obs"],
+            )
+        )
+    query = MemoryQuery(text="CH340 FTDI 串口超时 adapter serial timeout failure", limit=2)
+    assert {r.memory_id for r in MemoryRetriever(repo).retrieve(query)} == {"first", "second"}

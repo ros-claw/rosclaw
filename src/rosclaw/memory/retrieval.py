@@ -32,7 +32,13 @@ from dataclasses import dataclass, field, replace
 from statistics import median_low
 from typing import Any
 
-from rosclaw.memory.document import extract_exact_terms, fault_identifiers
+from rosclaw.memory.document import (
+    extract_exact_terms,
+    fault_identifiers,
+    historical_note,
+    negative_measurements,
+    physical_units,
+)
 from rosclaw.memory.models import MemoryItem
 from rosclaw.memory.repository import MemoryRepository
 from rosclaw.memory.tokenizer import expand_tokens, token_set, tokenize
@@ -180,6 +186,8 @@ class QueryTerms:
         self.tokens = set(expand_tokens(sorted(original)))
         self._weight_terms = len(original) > 1
         self.exact = extract_exact_terms(text)
+        self.units = physical_units(text)
+        self.devices = fault_identifiers(text) - set(self.exact.get("error_codes", ()))
         hands = self.exact.get("hands") or []
         bodies = self.exact.get("bodies") or []
         self.hand_body = f"rh56_{hands[0]}_01" if len(hands) == 1 else None
@@ -239,13 +247,18 @@ class QueryTerms:
         now = time.time()
         scored = []
         require_match = query.require_term_match and bool(query.text.strip())
-        # Generic words such as "timeout" cannot satisfy a named fault lookup.
-        if require_match and self.exact.get("error_codes"):
+        # An explicit negative measurement must not match an errno of the same magnitude.
+        measurements = negative_measurements(query.text) if require_match else set()
+        if require_match and (measurements or self.exact.get("error_codes")):
             required = fault_identifiers(query.text)
-            items = (
-                item for item in items
-                if required <= fault_identifiers(f"{item.title}\n{item.document}")
-            )
+
+            def matches(item: MemoryItem) -> bool:
+                text = f"{item.title}\n{item.document}"
+                return required <= fault_identifiers(text) and (
+                    not measurements or measurements <= negative_measurements(text)
+                )
+
+            items = filter(matches, items)
             # Exact literals already matched, even when the tokenizer split the code.
             require_match = False
         for item, overlap, length_weight in self._overlaps(items, preselected=preselected):
@@ -258,6 +271,22 @@ class QueryTerms:
             parts["lexical_raw"] = overlap
             parts["length_weight"] = length_weight
             multiplier, note = exact_entity_multiplier(vars(item), self.exact)
+            # In comparisons a generic symptom can crowd out a named device.
+            # Reward literal matches without requiring both devices on one record.
+            if len(self.devices) > 1 and item.memory_type == "failure":
+                devices = self.devices & fault_identifiers(f"{item.title}\n{item.document}")
+                parts["device_matches"] = sorted(devices)
+                if devices:
+                    multiplier *= 1.5
+            if self.units and item.memory_type == "semantic":
+                text = f"{item.title}\n{item.document}"
+                matched = self.units & physical_units(text)
+                parts["unit_matches"] = sorted(matched)
+                parts["historical_note"] = historical_note(text)
+                if parts["historical_note"]:
+                    multiplier *= 0.5
+                if matched:
+                    multiplier *= 1.4
             parts["exact_entity"] = multiplier
             if note:
                 parts["exact_entity_note"] = note

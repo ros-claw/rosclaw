@@ -8,34 +8,36 @@ from typing import Any
 
 def recall_at_k(ranked_ids: list[str], relevant: dict[str, int], k: int) -> float:
     """1.0 when any relevant (grade >= 1) item appears in the top-k."""
-    if not relevant:
+    if not any(g > 0 for g in relevant.values()):
         return float(not ranked_ids)
     top = set(ranked_ids[:k])
     return float(any(relevant.get(rid, 0) >= 1 for rid in top))
 
 
 def reciprocal_rank(ranked_ids: list[str], relevant: dict[str, int]) -> float:
-    if not relevant:
+    if not any(g > 0 for g in relevant.values()):
         return 1.0 if not ranked_ids else 0.0
     for rank, rid in enumerate(ranked_ids, start=1):
-        if rid in relevant:
+        if relevant.get(rid, 0) > 0:
             return 1.0 / rank
     return 0.0
 
 
 def dcg_at_k(ranked_ids: list[str], relevant: dict[str, int], k: int) -> float:
     score = 0.0
+    seen: set[str] = set()
     for rank, rid in enumerate(ranked_ids[:k], start=1):
         grade = relevant.get(rid, 0)
-        if grade:
+        if grade > 0 and rid not in seen:
+            seen.add(rid)
             score += (2**grade - 1) / math.log2(rank + 1)
     return score
 
 
 def ndcg_at_k(ranked_ids: list[str], relevant: dict[str, int], k: int) -> float:
-    if not relevant:
+    if not any(g > 0 for g in relevant.values()):
         return 1.0 if not ranked_ids else 0.0
-    ideal = sorted(relevant.values(), reverse=True)[:k]
+    ideal = sorted((g for g in relevant.values() if g > 0), reverse=True)[:k]
     ideal_dcg = sum((2**g - 1) / math.log2(i + 2) for i, g in enumerate(ideal))
     if ideal_dcg == 0:
         return 0.0
@@ -50,21 +52,55 @@ def cross_robot_leakage(ranked: list[dict[str, Any]], expected_robot: str | None
     return leaked / len(ranked)
 
 
-def stale_memory_rate(ranked: list[dict[str, int]], relevant: dict[str, int]) -> float:
+def stale_memory_rate(ranked: list[dict[str, Any]], relevant: dict[str, int]) -> float:
     """Fraction of top results that are stale (non-relevant, superseded-style)
-    when a fresh relevant answer exists.  Caller passes age-in-days via the
-    ranked dicts (``age_days``) and marks stale via ``stale=True``."""
-    if not ranked or not relevant:
+    when a fresh relevant answer exists. Caller marks stale via ``stale=True``."""
+    if not ranked or not any(g > 0 for g in relevant.values()):
         return 0.0
-    stale = sum(1 for item in ranked if item.get("stale") and item["memory_id"] not in relevant)
+    stale = sum(
+        1 for item in ranked if item.get("stale") and relevant.get(item["memory_id"], 0) <= 0
+    )
     return stale / len(ranked)
 
 
 def precision_at_k(ranked_ids: list[str], relevant: dict[str, int], k: int) -> float:
     if not ranked_ids[:k]:
-        return 1.0 if not relevant else 0.0
-    hits = sum(1 for rid in ranked_ids[:k] if rid in relevant)
+        return float(not any(g > 0 for g in relevant.values()))
+    hits = sum(relevant.get(rid, 0) > 0 for rid in set(ranked_ids[:k]))
     return hits / len(ranked_ids[:k])
+
+
+def evidence_at_k(
+    ranked: list[dict[str, Any]], required: set[str], query: dict[str, Any], k: int
+) -> dict[str, Any]:
+    """Score an explicit conjunction of current records. Relevance labels can be alternatives."""
+    if not required or k < 1:
+        raise ValueError("positive cutoff and explicit required evidence needed")
+    found: set[str] = set()
+    wrong = stale = 0
+    first = None
+    for rank, item in enumerate(ranked[:k], 1):
+        mismatch = any(
+            query.get(key) is not None and item.get(key) != query[key]
+            for key in ("robot_id", "body_id", "task_id")
+        )
+        wrong += mismatch
+        expired = bool(item.get("stale"))
+        stale += expired
+        if mismatch or expired or item["memory_id"] not in required:
+            continue
+        found.add(item["memory_id"])
+        if first is None:
+            first = rank
+    return {
+        "all_required": int(found == required),
+        "coverage": len(found) / len(required),
+        "first_valid_rank": first,
+        "wrong_object_count": wrong,
+        "stale_count": stale,
+        "returned": len(ranked[:k]),
+        "missing": sorted(required - found),
+    }
 
 
 def percentile(values: list[float], pct: float) -> float:

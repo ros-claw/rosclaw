@@ -24,10 +24,12 @@ if (HERE.parent.parent / "src/rosclaw/__init__.py").is_file():
 from evaluate import (  # noqa: E402  # noqa: E402
     aggregate,  # noqa: E402
     cross_robot_leakage,
+    evidence_at_k,
     ndcg_at_k,
     precision_at_k,
     recall_at_k,
     reciprocal_rank,
+    stale_memory_rate,
 )
 
 from rosclaw.memory.models import MemoryItem  # noqa: E402
@@ -75,7 +77,9 @@ def _run_queries(
     retriever,
     queries: list[dict],
     labels: dict[str, dict[str, int]],
-    *, require_hybrid: bool, require_term_match: bool = False,
+    *,
+    require_hybrid: bool,
+    require_term_match: bool = False,
 ) -> list[dict]:
     per_query: list[dict] = []
     for query in queries:
@@ -93,13 +97,14 @@ def _run_queries(
         _check_mode(response, require_hybrid)
         results = response.candidates
         latency_ms = (time.perf_counter() - start) * 1000.0
-        relevant = labels[query["query_id"]]
+        relevant = {k: v for k, v in labels[query["query_id"]].items() if v > 0}
         ranked_ids = [r.memory_id for r in results]
         ranked_dicts = [
             {
                 "memory_id": r.memory_id,
                 "robot_id": r.item.robot_id,
-                "age_days": (1784208000.0 - r.item.event_time) / 86400.0,
+                "task_id": r.item.task_id,
+                "body_id": r.item.body_id,
                 "stale": "已被新证据取代" in r.item.document,
             }
             for r in results
@@ -107,6 +112,10 @@ def _run_queries(
         per_query.append(
             {
                 "query_id": query["query_id"],
+                "ranked_ids": ranked_ids,
+                "evidence": evidence_at_k(ranked_dicts, set(relevant), query, 5)
+                if query.get("require_all")
+                else None,
                 "answerable": bool(relevant),
                 "expected_robot": query.get("robot_id"),
                 "recall@1": recall_at_k(ranked_ids, relevant, 1),
@@ -116,14 +125,93 @@ def _run_queries(
                 "ndcg@5": ndcg_at_k(ranked_ids, relevant, 5),
                 "precision@5": precision_at_k(ranked_ids, relevant, 5),
                 "leakage": cross_robot_leakage(ranked_dicts, query.get("robot_id")),
-                "stale": (
-                    sum(1 for d in ranked_dicts if d["stale"] and d["memory_id"] not in relevant)
-                    / max(len(ranked_dicts), 1)
-                ),
+                "stale": stale_memory_rate(ranked_dicts, relevant),
                 "latency_ms": latency_ms,
             }
         )
     return per_query
+
+
+def _evidence_suite(retriever, *, hybrid: bool, strict: bool) -> dict:
+    # Fixed, authored conjunctions. Never pass target IDs or evidence counts to retrieval.
+    cases = [
+        ("drift", "左右手连续运行温升 thermal drift 60 分钟", "body", [7, 8]),
+        ("drift-compare", "左右手温升速率对比和两手温度记录", "body", [7, 8, 9]),
+        ("gesture", "scissors rock paper verified success 144", "skill", [10, 11, 12]),
+        ("scissors", "左右手剪刀验证通过 144 scissors", "skill", [10, 13]),
+        ("serial", "CH340 串口超时和 FTDI 适配器持续故障", "failure", [5, 6]),
+        ("restart", "D435i 相机重启与 CH340 重新枚举串口超时", "failure", [4, 5]),
+        ("limits", "RH56 安全上限温度电流电压 °C mA V", "semantic", [305, 307, 309]),
+        ("electrical", "RH56 电流电压安全上限 mA V", "semantic", [307, 309]),
+    ]
+    queries = [
+        {
+            "query_id": key,
+            "text": text,
+            "robot_id": "rh56_rps_robot",
+            "task_id": "rh56_rps",
+            "memory_types": [kind],
+            "require_all": True,
+        }
+        for key, text, kind, _ in cases
+    ]
+    labels = {key: {f"bench_{n:04d}": 2 for n in required} for key, _, _, required in cases}
+    rows = _run_queries(
+        retriever, queries, labels, require_hybrid=hybrid, require_term_match=strict
+    )
+    scores = [r["evidence"] for r in rows]
+    ranks = [s["first_valid_rank"] for s in scores if s["first_valid_rank"] is not None]
+    total = sum(s["returned"] for s in scores)
+    return {
+        "queries": len(rows),
+        "any_valid@5": len(ranks) / len(rows),
+        "all_required@5": sum(s["all_required"] for s in scores) / len(rows),
+        "coverage@5": sum(s["coverage"] for s in scores) / len(rows),
+        "empty_count": sum(s["returned"] == 0 for s in scores),
+        "returned@5": total,
+        "wrong_object_rate@5": sum(s["wrong_object_count"] for s in scores) / total
+        if total
+        else None,
+        "stale_exposure@5": sum(s["stale_count"] for s in scores) / total if total else None,
+        "first_valid_mean_rank@5": sum(ranks) / len(ranks) if ranks else None,
+        "cases": {
+            r["query_id"]: {
+                **r["evidence"],
+                "ranked_ids": r["ranked_ids"],
+                "latency_ms": r["latency_ms"],
+            }
+            for r in rows
+        },
+    }
+
+
+def _revision_checks(retriever, queries, labels, *, hybrid: bool) -> dict:
+    """Fresh answers are grade 2. A partial match to a retired limit is never enough."""
+    # Include every historical and current version in the candidate window so
+    # absence after retirement cannot be explained by an unrelated top-ten cutoff.
+    checks = [
+        {**q, "memory_types": ["semantic"], "task_id": "rh56_rps"}
+        for q in queries
+        if q["query_id"] in {"q047", "q048", "q049"}
+    ]
+    if len(checks) != 3:
+        raise ValueError("missing revision controls")
+    rows = _run_queries(retriever, checks, labels, require_hybrid=hybrid)
+    current = 0
+    old = {"bench_0304", "bench_0306", "bench_0308"}
+    exposed = missing = 0
+    for row in rows:
+        ids = row["ranked_ids"]
+        current += int(bool(ids) and labels[row["query_id"]].get(ids[0]) == 2)
+        exposed += len(old.intersection(ids))
+        missing += int(not any(labels[row["query_id"]].get(key) == 2 for key in ids))
+    return {
+        "queries": len(rows),
+        "current_first": current,
+        "old_returned": exposed,
+        "current_missing": missing,
+        "rankings": {r["query_id"]: r["ranked_ids"] for r in rows},
+    }
 
 
 def _fault_pairs(retriever, *, require_hybrid: bool) -> dict:
@@ -137,9 +225,13 @@ def _fault_pairs(retriever, *, require_hybrid: bool) -> dict:
     hits = empty = clean = 0
     for device, present, absent, target in pairs:
         for code in (present, absent):
-            result = retriever.retrieve(MemoryQuery(
-                text=f"{device} {code}", robot_id="rh56_rps_robot", require_term_match=True,
-            ))
+            result = retriever.retrieve(
+                MemoryQuery(
+                    text=f"{device} {code}",
+                    robot_id="rh56_rps_robot",
+                    require_term_match=True,
+                )
+            )
             _check_mode(result, require_hybrid)
             ids = [item.memory_id for item in result.candidates]
             if code == present:
@@ -147,7 +239,12 @@ def _fault_pairs(retriever, *, require_hybrid: bool) -> dict:
                 clean += ids == [target]
             else:
                 empty += not ids
-    return {"pairs": len(pairs), "positive_hits": hits, "positive_exact": clean, "negative_empty": empty}
+    return {
+        "pairs": len(pairs),
+        "positive_hits": hits,
+        "positive_exact": clean,
+        "negative_empty": empty,
+    }
 
 
 def main() -> int:
@@ -172,15 +269,37 @@ def main() -> int:
             rebuild_memory_index(source, native)
             for mode, index in (("keyword", None), ("hybrid", native)):
                 facade = build_retrieval_facade(native_store=index, source_store=source)
-                results[f"{mode}_fault_pairs"] = _fault_pairs(facade, require_hybrid=index is not None)
+                results[f"{mode}_fault_pairs"] = _fault_pairs(
+                    facade, require_hybrid=index is not None
+                )
                 for strict in (False, True):
                     name = f"{mode}_term_match" if strict else mode
-                    results[name] = aggregate(
-                        _run_queries(
-                            facade, queries, labels, require_hybrid=index is not None,
-                            require_term_match=strict,
-                        )
+                    rows = _run_queries(
+                        facade,
+                        queries,
+                        labels,
+                        require_hybrid=index is not None,
+                        require_term_match=strict,
                     )
+                    results[name] = aggregate(rows)
+                    results[name + "_rankings"] = {r["query_id"]: r["ranked_ids"] for r in rows}
+                    results[name + "_evidence"] = _evidence_suite(
+                        facade, hybrid=index is not None, strict=strict
+                    )
+                conflict = _revision_checks(facade, queries, labels, hybrid=index is not None)
+                if conflict["old_returned"] != 9:
+                    raise RuntimeError("incomplete pre-retirement fixture")
+                results[mode + "_revision_conflict"] = conflict
+            # Deliberately leave the index behind. Only change the disposable source.
+            for old in ("bench_0304", "bench_0306", "bench_0308"):
+                if not repo.mark_status(old, "superseded"):
+                    raise RuntimeError("could not retire fixture record")
+            for mode, index in (("keyword", None), ("hybrid", native)):
+                facade = build_retrieval_facade(native_store=index, source_store=source)
+                check = _revision_checks(facade, queries, labels, hybrid=index is not None)
+                if check["old_returned"] or check["current_missing"]:
+                    raise RuntimeError("retired record returned or current replacement missing")
+                results[mode + "_after_supersession"] = check
         finally:
             native.disconnect()
             source.disconnect()

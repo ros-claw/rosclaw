@@ -64,8 +64,56 @@ def _fault_pattern() -> re.Pattern[str]:
     return re.compile(rf"(?<![\w.])(?:{literals}|-\d{{1,4}})(?!\w|\.\d)", re.ASCII | re.I)
 
 
+# Keep the sign and exact magnitude. Unit case matters (mA vs MA). Horizontal
+# whitespace is allowed, but a unit on a different line belongs to another field.
+_UNIT = (
+    r"((?:mm|cm|m|rad|°)/s(?:²|\^2|2)?|°C|℃|°F|℉|°|mA|µA|μA|A|mV|V|ms|s|mm|cm|m|"
+    r"dB|Hz|N|Pa|kPa|%|摄氏度|毫安|毫伏|毫秒)(?![\w/²³^])"
+)
+_NEGATIVE_MEASUREMENT = re.compile(
+    r"(?<![\w.])([-−][0-9]+(?:\.[0-9]+)?)[ \t\u00a0\u202f]*" + _UNIT, re.ASCII
+)
+_UNIT_ALIAS = {
+    "℃": "°C",
+    "℉": "°F",
+    "摄氏度": "°C",
+    "毫安": "mA",
+    "毫伏": "mV",
+    "毫秒": "ms",
+    "μA": "µA",
+}
+# Only unambiguous electrical and temperature symbols for ranking. Bare
+# common words or letters in prose should not change ordinary text search.
+_PHYSICAL_UNIT = re.compile(
+    r"(?<![a-zA-Z_])(°C|℃|°F|℉|mA|µA|μA|mV|V|摄氏度|毫安|毫伏)(?![\w/])", re.ASCII
+)
+_HISTORICAL_NOTE = re.compile(
+    r"(?:^|[（(。.;；:：]\s*)(?:旧文档|旧版本|已废弃|已弃用|已被[^。！？\n]{0,20}取代|superseded by\b|deprecated\b)",
+    re.IGNORECASE | re.MULTILINE,
+)
+
+
+def physical_units(text: str) -> set[str]:
+    return {_UNIT_ALIAS.get(unit, unit) for unit in _PHYSICAL_UNIT.findall(text)}
+
+
+def historical_note(text: str) -> bool:
+    """A lexical ranking hint, never a substitute for repository lifecycle state."""
+    return bool(_HISTORICAL_NOTE.search(text))
+
+
+def negative_measurements(text: str) -> set[tuple[str, str]]:
+    """Exact values for strict lookup only. Never infer a unit or convert magnitudes."""
+    return {
+        (number.replace("−", "-"), _UNIT_ALIAS.get(unit, unit))
+        for number, unit in _NEGATIVE_MEASUREMENT.findall(text)
+    }
+
+
 def fault_identifiers(text: str) -> set[str]:
     """Literal device names and codes only. A model alias cannot prove device identity."""
+    if "-" in text:
+        text = _NEGATIVE_MEASUREMENT.sub(" ", text)
     return {match.upper() for match in _fault_pattern().findall(text)}
 
 
