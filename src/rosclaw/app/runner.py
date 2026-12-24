@@ -286,6 +286,7 @@ class AppRunner:
             if binding is not None:
                 action = binding.bind(action)
             result.action_ids.append(action.action_id)
+            tracked_ref = None
             try:
                 if guarded:
                     if binding is None or daemon is None:
@@ -302,10 +303,15 @@ class AppRunner:
                     check_action_ticket(status, action, admission=True)
                     if not status["action_created_by_request"]:
                         raise ValueError("Unowned admission")
+                    tracked_ref = status.get("action_ref")
                     if status["state"] in {"QUEUED", "RUNNING"}:
-                        status = self.client.wait_for_action(
-                            action.action_id, timeout_sec=step.timeout_sec + 1.0
-                        )
+                        timeout = step.timeout_sec + 1.0
+                        if daemon is not None:
+                            status = daemon.wait_for_action(
+                                action.action_id, timeout_sec=timeout, expected_action_ref=tracked_ref
+                            )
+                        else:
+                            status = self.client.wait_for_action(action.action_id, timeout_sec=timeout)
                         check_action_ticket(status, action)
                 receipt = deepcopy(status["receipt"])
                 if not isinstance(receipt, dict):
@@ -350,8 +356,8 @@ class AppRunner:
                     }
                 return result
             finally:
-                if daemon is not None and not guarded:
-                    daemon.stop_tracking_action_lease(action.action_id)
+                if daemon is not None and tracked_ref is not None:
+                    daemon.stop_tracking_action_lease(action.action_id, expected_action_ref=tracked_ref)
             result.receipts.append(receipt)
             if receipt["errors"] or not _completed(mode, receipt):
                 result.status = "failed"

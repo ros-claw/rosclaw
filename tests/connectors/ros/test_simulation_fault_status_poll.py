@@ -152,9 +152,9 @@ async def test_real_daemon_status_read_timeout_is_distinct_from_unknown_submissi
         with listener.accept()[0] as connection:
             assert b"action.status" in connection.recv(2048)
         with pytest.raises(MCPError) as cancelled:
-            await reader.cancel_action("action-1")
+            await reader.cancel_action("action-1", expected_action_ref="ref_" + "a" * 32)
         with listener.accept()[0] as connection:
-            assert b"action.cancel" in connection.recv(2048)
+            assert b"action.cancel_bound" in connection.recv(2048)
     effect, policy, ready = data()
     assert captured.value.details.get("transport_timeout") is True
     assert module.permits_unavailable_status_retry(
@@ -163,6 +163,10 @@ async def test_real_daemon_status_read_timeout_is_distinct_from_unknown_submissi
     assert not module.permits_unavailable_status_retry(
         effect, policy, ready, policy_sha256="hash", error=cancelled.value, now_ns=3
     )
+    assert cancelled.value.code == "OUTCOME_UNKNOWN"
+    assert cancelled.value.details["action_ref"] == "ref_" + "a" * 32
+    assert cancelled.value.details["retryable"] is False
+    assert "private-ros.sock" not in str(cancelled.value.to_envelope())
     if profile == "harness":
         assert "private-ros.sock" not in str(captured.value.to_envelope())
         assert cancelled.value.code == "OUTCOME_UNKNOWN"

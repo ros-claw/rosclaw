@@ -42,10 +42,10 @@ This document lists ROSClaw CLI commands and their implementation status.
 | `rosclaw daemon session-heartbeat <session-id>` | Experimental | Renew an active Agent Session |
 | `rosclaw daemon session-close <session-id>` | Experimental | Close a Session, revoke permits, and apply orphan policy |
 | `rosclaw daemon request-action <action.json>` | Experimental | Submit one canonical ActionEnvelope |
-| `rosclaw daemon renew-action <action-id> <session-id>` | Experimental | Renew an active Action Lease and Session heartbeat |
+| `rosclaw daemon renew-action <action-id> <session-id> --expected-action-ref <ref>` | Experimental | Renew an active Action Lease and Session heartbeat |
 | `rosclaw daemon action-status <action-id>` | Experimental | Read daemon queue state and terminal receipt |
 | `rosclaw daemon receipt <action-id>` | Experimental | Read a terminal daemon ExecutionReceipt |
-| `rosclaw daemon cancel <action-id>` | Experimental | Cancel only before dispatch |
+| `rosclaw daemon cancel <action-id> --expected-action-ref <ref>` | Experimental | Cancel queued work or request active cancellation |
 | `rosclaw daemon emergency-stop --reason <text>` | Experimental | Request the daemon emergency path |
 | `rosclaw daemon acknowledge-recovery --reason <text>` | Experimental | As daemon UID, persist review of interrupted REAL evidence |
 | `rosclaw daemon security-check --json` | Experimental | Check pinned daemon identity, socket/runtime ACLs, private ledger state, and client device separation |

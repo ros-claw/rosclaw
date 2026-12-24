@@ -266,7 +266,7 @@ def request_guarded_action(
         REVIEW_SECONDS, (action.deadline_at - datetime.now(UTC)).total_seconds()
     )
     owned = False
-    tracked = False
+    tracked_ref = None
     state = ""
     try:
         response = client.create_operator_proposal(
@@ -286,7 +286,7 @@ def request_guarded_action(
             # Check the entire ticket before adopting a lease. The read is owner-checked.
             if state == "SUBMITTED":
                 status = read_response(lambda: client.track_action_lease(aid, expected=action))
-                tracked = True
+                tracked_ref = status.get("action_ref")
             else:
                 status = read_response(client.get_action_status, aid)
             check_action_ticket(status, action)
@@ -295,7 +295,9 @@ def request_guarded_action(
                     raise ValueError("A terminal review cannot transfer a lease")
                 end = monotonic() + action.verification_policy.timeout_sec + 1
                 status = read_response(
-                    lambda: client.wait_for_action(aid, timeout_sec=max(0.0, end - monotonic()))
+                    lambda: client.wait_for_action(
+                        aid, timeout_sec=max(0.0, end - monotonic()), expected_action_ref=tracked_ref
+                    )
                 )
                 check_action_ticket(status, action)
             validate_terminal_receipt(
@@ -322,8 +324,8 @@ def request_guarded_action(
             details={"action_id": aid, "request_id": rid, "dispatch_state": "UNKNOWN"},
         ) from exc
     finally:
-        if tracked:
-            client.stop_tracking_action_lease(aid)
+        if tracked_ref is not None:
+            client.stop_tracking_action_lease(aid, expected_action_ref=tracked_ref)
         with suppress(DaemonClientError, OSError):
             client.close_owned_session(
                 action.session_id, creation_id=creation_id, reason="foreground_review_finished"

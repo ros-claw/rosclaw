@@ -536,6 +536,12 @@ credentials described by
 - A REAL permit is rejected if the Agent changes its arguments, body snapshot,
   explicit capability, execution mode, deadline, expected effect, or
   verification policy.
+- Supply the original ticket's `action_ref` as `expected_action_ref` to
+  `cancel_action` and manual `renew_action_lease`. Both CLI commands require
+  `--expected-action-ref`. Upgrade the daemon and clients together. The daemon
+  rejects ID-only cancellation and renewal. Clients never fall back to these
+  older methods. The reference cannot replace the Unix ownership check.
+  After `OUTCOME_UNKNOWN`, read the original ID and reference before acting.
 - `cancel_action` seals queued work before dispatch. Running work may
   support cancellation through its executor or a pending publication barrier.
   A `cancel_requested` response leaves the action running until its terminal

@@ -559,7 +559,7 @@ def test_actual_daemon_loss_between_brush_enable_and_next_native_goal(daemon_cli
                 action.session_id, reason="fixture owner disappeared between native primitives"
             )
         else:
-            cancelled = client.cancel_action(ticket["action_id"])
+            cancelled = client.cancel_action(ticket["action_id"], expected_action_ref=ticket["action_ref"])
             assert cancelled["cancelled"] is False
             assert cancelled["code"] == "ACTIVE_ACTION_REQUIRES_EMERGENCY_STOP"
             assert port.brush

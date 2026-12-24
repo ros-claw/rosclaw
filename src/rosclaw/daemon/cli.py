@@ -386,14 +386,16 @@ def _build_client_parser() -> argparse.ArgumentParser:
     _add_client_arguments(receipt)
     receipt.set_defaults(daemon_handler=_cmd_receipt)
 
-    cancel = subparsers.add_parser("cancel", help="Cancel an action before dispatch")
+    cancel = subparsers.add_parser("cancel", help="Cancel queued work or request active cancellation")
     cancel.add_argument("action_id")
+    cancel.add_argument("--expected-action-ref", required=True, help="Original ticket action_ref")
     _add_client_arguments(cancel)
     cancel.set_defaults(daemon_handler=_cmd_cancel)
 
     renew = subparsers.add_parser("renew-action", help="Renew an active Action Lease")
     renew.add_argument("action_id")
     renew.add_argument("session_id")
+    renew.add_argument("--expected-action-ref", required=True, help="Original ticket action_ref")
     _add_client_arguments(renew)
     renew.set_defaults(daemon_handler=_cmd_renew_action)
 
@@ -608,7 +610,9 @@ def _cmd_request_action(args: argparse.Namespace) -> int:
     action_ref = payload.get("action_ref")
     if args.wait > 0 and payload.get("receipt") is None:
         try:
-            payload = client.wait_for_action(action_id, timeout_sec=args.wait)
+            payload = client.wait_for_action(
+                action_id, timeout_sec=args.wait, expected_action_ref=action_ref
+            )
         except DaemonClientError as exc:
             try:
                 # Re-read the same ticket, including a possible terminal transition.
@@ -677,7 +681,9 @@ def _cmd_receipt(args: argparse.Namespace) -> int:
 
 
 def _cmd_cancel(args: argparse.Namespace) -> int:
-    payload = _client(args).cancel_action(args.action_id)
+    payload = _client(args).cancel_action(
+        args.action_id, expected_action_ref=args.expected_action_ref
+    )
     _print_payload(args, payload)
     return 0 if payload.get("cancelled") is True else 3
 
@@ -685,7 +691,9 @@ def _cmd_cancel(args: argparse.Namespace) -> int:
 def _cmd_renew_action(args: argparse.Namespace) -> int:
     return _print_payload(
         args,
-        _client(args).renew_action_lease(args.action_id, args.session_id),
+        _client(args).renew_action_lease(
+            args.action_id, args.session_id, expected_action_ref=args.expected_action_ref
+        ),
     )
 
 

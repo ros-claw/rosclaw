@@ -59,6 +59,7 @@ _ALLOWED_METHODS = frozenset(
         "action.verify_rgbd",
         "action.read_rgbd",
         "action.cancel",
+        "action.cancel_bound",
         "action.lease.renew",
         "action.lease.renew_bound",
         "session.create",
@@ -580,27 +581,27 @@ class RosclawDaemon:
                 ),
                 False,
             )
-        if method == "action.cancel":
-            return (
-                self.service.cancel_action(
-                    _required_id(params, "action_id"),
-                    peer,
-                ),
-                False,
+        if method in {"action.cancel", "action.lease.renew"}:
+            raise ControlPlaneError(
+                "ACTION_REF_REQUIRED", f"Use {method}_bound with the original action_ref"
             )
-        if method in {"action.lease.renew", "action.lease.renew_bound"}:
-            fields = {"action_id", "session_id"}
-            bound = method == "action.lease.renew_bound"
-            if bound:
-                fields.add("expected_action_ref")
-            if set(params) != fields:
+        if method == "action.cancel_bound":
+            if set(params) != {"action_id", "expected_action_ref"}:
+                raise ControlPlaneError("INVALID_ARGUMENT", "Unexpected cancellation parameters")
+            ref = _required_id(params, "expected_action_ref")
+            result = self.service.cancel_action(
+                _required_id(params, "action_id"), peer, expected_action_ref=ref
+            )
+            return {**result, "action_ref": ref}, False
+        if method == "action.lease.renew_bound":
+            if set(params) != {"action_id", "session_id", "expected_action_ref"}:
                 raise ControlPlaneError("INVALID_ARGUMENT", "Unexpected lease renewal parameters")
             return (
                 self.service.renew_action_lease(
                     _required_id(params, "action_id"),
                     _required_id(params, "session_id"),
                     peer,
-                    expected_action_ref=_required_id(params, "expected_action_ref") if bound else None,
+                    expected_action_ref=_required_id(params, "expected_action_ref"),
                 ),
                 False,
             )

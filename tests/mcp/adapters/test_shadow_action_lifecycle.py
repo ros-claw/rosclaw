@@ -639,7 +639,9 @@ async def test_external_simulation_journey_uses_registered_tools_and_preserves_e
         final = await asyncio.to_thread(client.wait_for_action, action_id, timeout_sec=2)
         assert final["receipt"]["final_state"] == "COMPLETED"
         assert dispatched == [action_id]
-        late = await call_simulation_tool(tools.cancel_action, action_id=action_id)
+        late = await call_simulation_tool(
+            tools.cancel_action, action_id=action_id, expected_action_ref=ticket["action_ref"]
+        )
         assert late["state"] == "FINISHED" and late["cancelled"] is False
         assert (tmp_path / "logs/mcp/audit.jsonl").is_file()
     finally:

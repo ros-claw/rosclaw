@@ -668,9 +668,9 @@ async def cancel_approval(request_id: str) -> dict[str, Any]:
 
 
 @_tool
-async def cancel_action(action_id: str) -> dict[str, Any]:
-    """Cancel queued work or request active cancellation. Check physical stop evidence separately."""
-    return await _client().cancel_action(action_id)
+async def cancel_action(action_id: str, expected_action_ref: str) -> dict[str, Any]:
+    """Cancel queued or request active cancellation with the ticket's action_ref. Verify stop separately."""
+    return await _client().cancel_action(action_id, expected_action_ref=expected_action_ref)
 
 
 # ---------------------------------------------------------------------------

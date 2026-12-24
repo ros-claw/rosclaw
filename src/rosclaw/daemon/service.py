@@ -156,6 +156,16 @@ class _ActionJob:
     stop_completed: threading.Event = field(default_factory=threading.Event)
     mirror_done: threading.Event = field(default_factory=threading.Event)
 
+    def check_ref(self, expected: str | None) -> None:
+        if expected is None:
+            return
+        if not valid_action_ref(expected):
+            raise ControlPlaneError("INVALID_ACTION_REF", "Invalid action reference")
+        if self.action_ref is None:
+            raise ControlPlaneError("ACTION_REF_UNAVAILABLE", "No comparable action reference")
+        if self.action_ref != expected:
+            raise ControlPlaneError("ACTION_REF_MISMATCH", "Submission changed")
+
     def deadline_passed(self, now: datetime, monotonic_now: float) -> bool:
         return (
             self.action.deadline_at is None
@@ -1450,11 +1460,7 @@ class DaemonControlPlane:
                         "Action lease belongs to a different Agent Session",
                     )
                 # Compare under the same lock as both heartbeat and lease extension.
-                if expected_action_ref is not None:
-                    if not valid_action_ref(expected_action_ref):
-                        raise ControlPlaneError("INVALID_ACTION_REF", "Invalid action reference")
-                    if job.action_ref != expected_action_ref:
-                        raise ControlPlaneError("ACTION_REF_MISMATCH", "Submission changed")
+                job.check_ref(expected_action_ref)
                 if job.state not in {"QUEUED", "RUNNING"} or job.terminal_override is not None:
                     raise ControlPlaneError("ACTION_NOT_ACTIVE", "Action lease is no longer active")
                 now = utc_now()
@@ -2507,6 +2513,8 @@ class DaemonControlPlane:
         self,
         action_id: str,
         peer: PeerCredentials | None = None,
+        *,
+        expected_action_ref: str | None = None,
     ) -> dict[str, Any]:
         """Cancel queued work or request a scoped cancellation from an active executor."""
 
@@ -2518,6 +2526,8 @@ class DaemonControlPlane:
                     f"No rosclawd action exists with id {action_id!r}",
                 )
             self._require_job_owner(job, peer)
+            # The owner and submission must still match at the point of mutation.
+            job.check_ref(expected_action_ref)
             if job.state in {"FINISHED", "CANCELLED"}:
                 return {
                     "action_id": action_id,

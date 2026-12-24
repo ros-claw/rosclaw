@@ -154,7 +154,7 @@ async def test_cancelled_simulation_retains_slot_while_supervision_renews(client
     )
     client._sim_runtime = Mock(rollout=rollout)
     client._daemon_client = Mock()
-    client._daemon_client.renew_action_lease.side_effect = lambda *_: renewed.set()
+    client._daemon_client.renew_action_lease.side_effect = lambda *_, **kw: renewed.set()
     task = asyncio.create_task(client.sim_rollout("model", {}))
     try:
         assert await asyncio.to_thread(entered.wait, 2)
@@ -164,10 +164,15 @@ async def test_cancelled_simulation_retains_slot_while_supervision_renews(client
         with pytest.raises(MCPError) as err:
             await client.sim_snapshot("model")
         assert err.value.code == "SIM_BUSY"
-        supervision = asyncio.create_task(client._supervise_action(action, None, None))
+        ref = "ref_" + "1" * 32
+        supervision = asyncio.create_task(
+            client._supervise_action(action, None, None, ticket={"action_ref": ref})
+        )
         try:
             assert await asyncio.to_thread(renewed.wait, 2)
-            client._daemon_client.renew_action_lease.assert_called_with("action", "session")
+            client._daemon_client.renew_action_lease.assert_called_with(
+                "action", "session", expected_action_ref=ref
+            )
             client._sim_runtime.snapshot.assert_not_called()
         finally:
             supervision.cancel()

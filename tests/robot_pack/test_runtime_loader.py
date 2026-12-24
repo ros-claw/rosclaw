@@ -1989,7 +1989,7 @@ def test_signed_limo_shadow_cancel_fences_claimed_action_and_same_id_retry(
             assert worker_claimed.wait(3)
             future = service._jobs[action.action_id].future
             assert future is not None and future.running()
-            cancelled = client.cancel_action(action.action_id)
+            cancelled = client.cancel_action(action.action_id, expected_action_ref=pending["action_ref"])
             assert cancelled["cancelled"] is True
             receipt = cancelled["receipt"]
             assert receipt["action_id"] == action.action_id

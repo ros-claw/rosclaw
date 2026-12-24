@@ -315,14 +315,14 @@ if {crash!r}: sys.exit(2)
                 target_peer_uid=os.geteuid(),
                 reason="synthetic navigation",
             )["authorized_action"]
-            client.request_action(authorized)
+            ref = client.request_action(authorized)["action_ref"]
             for _ in range(150):
                 if ready.exists():
                     break
                 time.sleep(0.01)
             assert ready.exists(), client.get_action_status(action.action_id)
             if interference == "cancel":
-                assert client.cancel_action(action.action_id)["cancel_requested"]
+                assert client.cancel_action(action.action_id, expected_action_ref=ref)["cancel_requested"]
             if interference == "estop":
                 client.emergency_stop("synthetic emergency")
             if interference == "disarm":
@@ -361,12 +361,12 @@ if {crash!r}: sys.exit(2)
                         break
                     time.sleep(0.01)
                 assert published.exists()
-                ack = client.cancel_action(action.action_id)
+                ack = client.cancel_action(action.action_id, expected_action_ref=ref)
                 assert ack["cancel_requested"] and not ack["physical_stop_observed"]
             if interference == "locked":
                 assert inside.wait(2)
                 with ThreadPoolExecutor(1) as pool:
-                    cancel = pool.submit(client.cancel_action, action.action_id)
+                    cancel = pool.submit(client.cancel_action, action.action_id, expected_action_ref=ref)
                     try:
                         for _ in range(50):
                             if client.get_action_status(action.action_id)["cancel_requested"]:
@@ -380,7 +380,7 @@ if {crash!r}: sys.exit(2)
                     assert cancel.result()["cancel_requested"]
             if interference == "blocked":
                 assert inside.wait(2)
-                ack = client.cancel_action(action.action_id)
+                ack = client.cancel_action(action.action_id, expected_action_ref=ref)
                 assert ack["cancel_requested"] and not ack["physical_stop_observed"]
                 finish.set()
             status = client.wait_for_action(action.action_id, timeout_sec=6)

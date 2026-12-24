@@ -530,7 +530,11 @@ the request. Standalone executors need a verified `body_snapshot_hash`.
 **Resuming after a context reset.** Save both `action_id` and `action_ref` from
 the ticket. Pass the saved reference as `expected_action_ref` with the ID on
 status, receipt and explanation reads. The CLI supports `--expected-action-ref`
-on `daemon action-status` and `daemon receipt`. The reference identifies one
+on `daemon action-status` and `daemon receipt`. For `cancel_action` the reference
+is required. Both `daemon cancel` and `daemon renew-action` now require
+`--expected-action-ref`. Upgrade the client and daemon together. A lost cancel
+reply calls for a status check with the original pair. Emergency stop stays
+independent of any ticket. The reference identifies one
 submission across restarts and grants no authority. Keep any historical
 `expected_fact_sha256` too. If a reference is missing from an older record or
 doesn't match, report the uncertainty. Never retry without the saved reference.

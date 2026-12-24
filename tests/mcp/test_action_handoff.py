@@ -235,3 +235,147 @@ async def run_handoffs(root, count):
 
 async def test_live_handoff_with_same_body_distractor(tmp_path):
     await run_handoffs(tmp_path, 2)
+
+
+async def test_cancel_after_handoff_targets_only_one_submission(tmp_path):
+    import pytest
+
+    from rosclaw.daemon.client import DaemonClient, DaemonRequestError
+
+    running, release = threading.Event(), threading.Event()
+    dispatched, cancelled = [], []
+
+    class Executor:
+        def __call__(self, action):
+            dispatched.append(action.action_id)
+            running.set()
+            assert release.wait(30)
+            return ActionExecutionResult(
+                final_state=ActionState.CANCELLED, evidence_level=EvidenceLevel.REQUESTED
+            )
+
+        def request_cancel(self, action_id):
+            cancelled.append(action_id)
+            return True
+
+    gateway = ActionGateway()
+    gateway.register_executor("fixture.shadow", ExecutionMode.SHADOW, Executor())
+    runtime = SimpleNamespace(
+        config=SimpleNamespace(robot_id=_BODY),
+        submit_action=gateway.submit,
+        action_gateway=gateway,
+        request_emergency_stop=lambda *_a, **_k: release.set(),
+        stop=release.set,
+    )
+    socket = tmp_path / "d.sock"
+    client = DaemonClient(socket_path=socket)
+    with DaemonLedger(tmp_path / "ledger") as ledger:
+        service = DaemonControlPlane(runtime=runtime, ledger=ledger, max_workers=1)
+        daemon = RosclawDaemon(service=service, socket_path=socket)
+        daemon.start()
+        try:
+            async with (
+                _host(tmp_path / "owner", socket) as owner,
+                _host(tmp_path / "reader", socket) as reader,
+            ):
+                (active, queued), _ = await _submit_pair(owner, running, 0)
+                schema = next(
+                    t.inputSchema
+                    for t in (await reader.list_tools()).tools
+                    if t.name == "cancel_action"
+                )
+                assert "expected_action_ref" in schema["required"]
+                for target, other in ((active, queued), (queued, active)):
+                    wrong = {
+                        "action_id": target["action_id"],
+                        "expected_action_ref": other["action_ref"],
+                    }
+                    result = await reader.call_tool("cancel_action", wrong)
+                    assert (
+                        result.isError
+                        and result.structuredContent["error"]["code"] == "ACTION_REF_MISMATCH"
+                    )
+                    assert target["action_ref"] not in str(result.content)
+                    for method, params, code in (
+                        (
+                            "action.cancel",
+                            {"action_id": target["action_id"]},
+                            "ACTION_REF_REQUIRED",
+                        ),
+                        ("action.cancel", wrong, "ACTION_REF_REQUIRED"),
+                        (
+                            "action.lease.renew",
+                            {"action_id": target["action_id"], "session_id": "stale"},
+                            "ACTION_REF_REQUIRED",
+                        ),
+                        ("action.cancel_bound", {**wrong, "extra": True}, "INVALID_ARGUMENT"),
+                    ):
+                        with pytest.raises(DaemonRequestError) as caught:
+                            client.call(method, params)
+                        assert caught.value.code == code
+                assert not cancelled
+                assert not ledger.events(event_type="ACTION_CANCEL_REQUESTED")
+                assert client.get_action_status(queued["action_id"])["state"] == "QUEUED"
+
+                async def cancel(ticket):
+                    ack = await _read(
+                        reader,
+                        "cancel_action",
+                        action_id=ticket["action_id"],
+                        expected_action_ref=ticket["action_ref"],
+                    )
+                    assert ack["action_ref"] == ticket["action_ref"]
+                    return ack
+
+                sealed = await cancel(queued)
+                assert sealed["cancelled"] and sealed["receipt"]["final_state"] == "CANCELLED"
+                assert not cancelled
+                # Lose the reply after the daemon persisted the first request.
+                from rosclaw.daemon.client import DaemonResponseLostError
+
+                original = client.call
+                attempts = []
+
+                def lose_reply(method, params):
+                    attempts.append(method)
+                    original(method, params)
+                    raise DaemonResponseLostError("TRUNCATED_FRAME", "lost")
+
+                client.call = lose_reply
+                try:
+                    with pytest.raises(DaemonRequestError) as unknown:
+                        client.cancel_action(
+                            active["action_id"], expected_action_ref=active["action_ref"]
+                        )
+                    assert unknown.value.code == "OUTCOME_UNKNOWN"
+                    assert unknown.value.details["action_ref"] == active["action_ref"]
+                    assert attempts == ["action.cancel_bound"]
+                finally:
+                    client.call = original
+                observed = await _read(
+                    reader,
+                    "get_action_status",
+                    action_id=active["action_id"],
+                    expected_action_ref=active["action_ref"],
+                )
+                assert observed["cancel_requested"] is True
+                for _ in range(2):
+                    ack = await cancel(active)
+                    assert ack["cancel_requested"] and not ack["cancelled"]
+                    assert ack["physical_stop_observed"] is False
+                release.set()
+                terminal = await asyncio.to_thread(
+                    client.wait_for_action, active["action_id"], timeout_sec=3
+                )
+                assert terminal["receipt"]["final_state"] == "CANCELLED"
+                assert (await cancel(active))["state"] == "CANCELLED"
+                stale = await reader.call_tool("cancel_action", wrong)
+                assert (
+                    stale.isError
+                    and stale.structuredContent["error"]["code"] == "ACTION_REF_MISMATCH"
+                )
+                assert dispatched == cancelled == [active["action_id"]]
+                assert len(ledger.events(event_type="ACTION_CANCEL_REQUESTED")) == 1
+        finally:
+            release.set()
+            daemon.stop()

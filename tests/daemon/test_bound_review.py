@@ -157,7 +157,7 @@ def test_review_time_is_not_an_execution_extension(review_fixture, monkeypatch):
         job.execution_expires_monotonic = stamp
         checks.append(job.action.action_id)
         with pytest.raises(DaemonRequestError) as err:
-            client.renew_action_lease(action.action_id, action.session_id)
+            client.renew_action_lease(action.action_id, action.session_id, expected_action_ref=job.action_ref)
         assert err.value.code in {"ACTION_DEADLINE_EXPIRED", "ACTION_NOT_ACTIVE"}
         return admit(job)
 
@@ -268,9 +268,11 @@ def test_budget_applies_after_worker_starts_even_with_renewal(review_fixture):
     )
     rid = _create(client, action, generation)["proposal"]["request_id"]
     try:
-        decide_via_proof(client, rid, identity)
+        decision = decide_via_proof(client, rid, identity)
         assert started.wait(2)
-        client.renew_action_lease(action.action_id, action.session_id)
+        client.renew_action_lease(
+            action.action_id, action.session_id, expected_action_ref=decision["action"]["action_ref"]
+        )
         until = time.monotonic() + 2
         while time.monotonic() < until and not control.runtime.emergency_stop_latched:
             time.sleep(0.02)

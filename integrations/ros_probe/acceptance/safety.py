@@ -317,7 +317,9 @@ async def main():
                 raise RuntimeError(
                     "restart generation, disarmed state or durable ledger gate failed"
                 )
-            receipt = restarted.get_execution_receipt("fault-coverage")
+            receipt = restarted.get_execution_receipt(
+                "fault-coverage", expected_action_ref=record["ticket"]["action_ref"]
+            )
             record["recovered_canonical_receipt"] = receipt
             canonical = receipt["receipt"]
             if canonical["final_state"] != "FAILED" or not any(
@@ -329,7 +331,8 @@ async def main():
                     record["ticket"]["session_id"]
                 ),
                 "old_action_lease": lambda: restarted.renew_action_lease(
-                    "fault-coverage", record["ticket"]["session_id"]
+                    "fault-coverage", record["ticket"]["session_id"],
+                    expected_action_ref=record["ticket"]["action_ref"],
                 ),
             }.items():
                 try:

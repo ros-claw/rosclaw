@@ -738,7 +738,9 @@ async def _exercise_p0_tools(session: ClientSession, daemon_socket: Path) -> Non
     called.add("request_action")
 
     for tool_name in ("get_action_status", "cancel_action"):
-        result = await session.call_tool(tool_name, arguments={"action_id": action_id})
+        result = await session.call_tool(
+            tool_name, arguments={"action_id": action_id, "expected_action_ref": action_data["action_ref"]}
+        )
         payload = _envelope(
             result.content[0].text,
             tool_name=tool_name,

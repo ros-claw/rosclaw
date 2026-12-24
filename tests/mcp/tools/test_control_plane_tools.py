@@ -50,7 +50,9 @@ class _FakeDaemon:
         self.action = action
         return {"action_id": action.action_id, "state": "QUEUED"}
 
-    def wait_for_action(self, action_id: str, *, timeout_sec: float) -> dict[str, Any]:
+    def wait_for_action(
+        self, action_id: str, *, timeout_sec: float, expected_action_ref: str | None = None
+    ) -> dict[str, Any]:
         return {
             "action_id": action_id,
             "state": "FINISHED",
@@ -85,7 +87,7 @@ class _FakeDaemon:
             "permit_exposed": False,
         }
 
-    def cancel_action(self, action_id: str) -> dict[str, Any]:
+    def cancel_action(self, action_id: str, *, expected_action_ref: str) -> dict[str, Any]:
         return {
             "action_id": action_id,
             "state": "FINISHED",
@@ -186,7 +188,7 @@ async def test_active_handoff_needs_exactly_one_selector(params) -> None:
 
 async def test_action_status_and_cancel_are_bounded_daemon_calls() -> None:
     status = _payload(await get_action_status(action_id="action-tool-test"))
-    cancelled = _payload(await cancel_action(action_id="action-tool-test"))
+    cancelled = _payload(await cancel_action(action_id="action-tool-test", expected_action_ref="ref_" + "a" * 32))
 
     assert status["state"] == "FINISHED"
     assert cancelled["cancelled"] is False

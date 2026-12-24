@@ -6,17 +6,20 @@ import pytest
 
 from rosclaw.daemon.client import DaemonClient, DaemonRequestError, _TrackedLease
 
+REF = "ref_" + "a" * 32
+
 
 def test_track_action_lease_reads_owner_checked_status_and_schedules_renewal(
     monkeypatch,
 ) -> None:
-    client = DaemonClient.__new__(DaemonClient)
+    client = DaemonClient()
     client._action_leases = {}
     status = {
         "action_id": "action-via-operatord",
         "session_id": "action-via-operatord",
         "state": "RUNNING",
         "action_lease": {"renew_interval_ms": 250},
+        "action_ref": REF,
     }
     monkeypatch.setattr(client, "get_action_status", lambda action_id: dict(status))
 
@@ -28,17 +31,19 @@ def test_track_action_lease_reads_owner_checked_status_and_schedules_renewal(
 
 
 def test_status_is_read_only_but_owned_wait_renews_adopted_lease(monkeypatch) -> None:
-    client = DaemonClient.__new__(DaemonClient)
+    client = DaemonClient()
     client._action_leases = {
-        "action-via-operatord": _TrackedLease("action-via-operatord", time.monotonic() - 1.0, 0.25, None)
+        "action-via-operatord": _TrackedLease(
+            "action-via-operatord", time.monotonic() - 1.0, 0.25, REF
+        )
     }
     calls = []
 
     def call(method, params):
         calls.append((method, params))
-        if method == "action.lease.renew":
+        if method == "action.lease.renew_bound":
             return {"action_id": params["action_id"], "action_lease": {"active": True}}
-        return {"action_id": params["action_id"], "state": "RUNNING"}
+        return {"action_id": params["action_id"], "state": "RUNNING", "action_ref": REF}
 
     monkeypatch.setattr(client, "call", call)
 
@@ -50,9 +55,10 @@ def test_status_is_read_only_but_owned_wait_renews_adopted_lease(monkeypatch) ->
     with pytest.raises(DaemonRequestError, match="Timed out"):
         client.wait_for_action("action-via-operatord", timeout_sec=0)
     assert [method for method, _params in calls] == [
-        "action.lease.renew",
+        "action.lease.renew_bound",
         "action.status",
     ]
+    assert calls[0][1]["expected_action_ref"] == REF
     assert client._action_leases["action-via-operatord"][1] > time.monotonic()
 
 
@@ -71,18 +77,19 @@ def test_wait_reads_canonical_status_when_lease_cannot_be_renewed(
     code,
 ) -> None:
     action_id = "action-completed-before-renewal"
-    client = DaemonClient.__new__(DaemonClient)
-    client._action_leases = {action_id: _TrackedLease(action_id, time.monotonic() - 1.0, 0.25, None)}
+    client = DaemonClient()
+    client._action_leases = {action_id: _TrackedLease(action_id, time.monotonic() - 1.0, 0.25, REF)}
     calls = []
 
     def call(method, params):
         calls.append((method, params))
-        if method == "action.lease.renew":
+        if method == "action.lease.renew_bound":
             raise DaemonRequestError(code, "the action lease can no longer be renewed")
         if len(calls) == 2 and code != "ACTION_NOT_ACTIVE":
-            return {"action_id": params["action_id"], "state": "RUNNING"}
+            return {"action_id": params["action_id"], "state": "RUNNING", "action_ref": REF}
         return {
             "action_id": params["action_id"],
+            "action_ref": REF,
             "state": "FINISHED",
             "final_state": "FAILED",
             "receipt": {"action_id": params["action_id"], "final_state": "FAILED"},
@@ -96,18 +103,18 @@ def test_wait_reads_canonical_status_when_lease_cannot_be_renewed(
     assert status["final_state"] == "FAILED"
     assert action_id not in client._action_leases
     assert [method for method, _params in calls] == [
-        "action.lease.renew",
+        "action.lease.renew_bound",
         "action.status",
     ] + (["action.status"] if code != "ACTION_NOT_ACTIVE" else [])
 
 
 def test_wait_preserves_unexpected_lease_renewal_failures(monkeypatch) -> None:
     action_id = "action-renewal-failed"
-    client = DaemonClient.__new__(DaemonClient)
-    client._action_leases = {action_id: _TrackedLease(action_id, time.monotonic() - 1.0, 0.25, None)}
+    client = DaemonClient()
+    client._action_leases = {action_id: _TrackedLease(action_id, time.monotonic() - 1.0, 0.25, REF)}
 
     def call(method, _params):
-        assert method == "action.lease.renew"
+        assert method == "action.lease.renew_bound"
         raise DaemonRequestError("SESSION_OWNERSHIP_MISMATCH", "caller does not own the session")
 
     monkeypatch.setattr(client, "call", call)
@@ -120,3 +127,44 @@ def test_wait_preserves_unexpected_lease_renewal_failures(monkeypatch) -> None:
         raise AssertionError("unexpected renewal failure was suppressed")
 
     assert action_id in client._action_leases
+
+
+@pytest.mark.parametrize("result", ["renewed", "inactive", "terminal", "replacement_due"])
+def test_old_waiter_does_not_renew_overwrite_or_discard_replacement(monkeypatch, result):
+    client = DaemonClient()
+    action_id = "reused"
+    original = _TrackedLease("session", 0, 1, REF)
+    replacement = original._replace(action_ref="ref_" + "b" * 32)
+    if result == "terminal":
+        original = original._replace(next_renewal=time.monotonic() + 10)
+    client._action_leases[action_id] = original
+    calls = []
+
+    def call(method, params):
+        calls.append(method)
+        client._action_leases[action_id] = replacement
+        if method == "action.lease.renew_bound":
+            assert params["expected_action_ref"] == REF
+            if result == "inactive":
+                raise DaemonRequestError("ACTION_NOT_ACTIVE", "finished")
+            return {}
+        if result == "replacement_due":
+            return {"action_id": action_id, "action_ref": REF, "state": "RUNNING"}
+        return {
+            "action_id": action_id,
+            "action_ref": REF,
+            "state": "FINISHED",
+            "receipt": {"action_id": action_id, "final_state": "COMPLETED"},
+        }
+
+    monkeypatch.setattr(client, "call", call)
+    if result == "replacement_due":
+        with pytest.raises(DaemonRequestError) as caught:
+            client.wait_for_action(action_id, timeout_sec=0.2)
+        assert caught.value.code == "ACTION_REF_MISMATCH"
+    else:
+        assert client.wait_for_action(action_id, timeout_sec=0)["state"] == "FINISHED"
+    assert client._action_leases[action_id] == replacement
+    assert calls == (
+        ["action.status"] if result == "terminal" else ["action.lease.renew_bound", "action.status"]
+    )

@@ -144,7 +144,9 @@ class _FakeDaemonClient:
         self.closed_sessions.append((session_id, reason))
         return {"session_id": session_id, "state": "CLOSED"}
 
-    def wait_for_action(self, action_id: str, *, timeout_sec: float) -> dict[str, Any]:
+    def wait_for_action(
+        self, action_id: str, *, timeout_sec: float, expected_action_ref: str | None = None
+    ) -> dict[str, Any]:
         if self.wait_error is not None:
             raise self.wait_error
         return {
@@ -164,7 +166,7 @@ class _FakeDaemonClient:
     def get_action_status(self, action_id: str) -> dict[str, Any]:
         return {"action_id": action_id, "state": "QUEUED", "receipt": None}
 
-    def cancel_action(self, action_id: str) -> dict[str, Any]:
+    def cancel_action(self, action_id: str, *, expected_action_ref: str) -> dict[str, Any]:
         return {"action_id": action_id, "cancelled": True, "state": "CANCELLED"}
 
     def emergency_stop(self, reason: str, *, source: str) -> dict[str, Any]:
@@ -482,7 +484,7 @@ async def test_runtime_status_and_cancel_are_daemon_calls(
     runtime_client, _daemon = client
 
     status = await runtime_client.get_runtime_status()
-    cancelled = await runtime_client.cancel_action("action-1")
+    cancelled = await runtime_client.cancel_action("action-1", expected_action_ref="ref_" + "a" * 32)
 
     assert status["southbound_owner"] == "rosclawd"
     assert cancelled["cancelled"] is True
@@ -589,7 +591,7 @@ async def test_harness_results_hide_private_fields_across_action_and_approval_re
         "get_operator_proposal",
         "cancel_operator_proposal",
     ):
-        monkeypatch.setattr(daemon, method, lambda _: raw, raising=False)
+        monkeypatch.setattr(daemon, method, lambda _, **kw: raw, raising=False)
     monkeypatch.setattr(daemon, "list_active_actions", lambda _: {"actions": [raw]}, raising=False)
     monkeypatch.setattr(
         daemon, "get_execution_receipt", lambda *_, **kw: {"receipt": raw}, raising=False
@@ -599,7 +601,7 @@ async def test_harness_results_hide_private_fields_across_action_and_approval_re
         await runtime_client.get_action_status("action-a"),
         await runtime_client.get_action_status(active_for_body="rh56-test"),
         await runtime_client.get_approval_status("proposal-a"),
-        await runtime_client.cancel_action("action-a"),
+        await runtime_client.cancel_action("action-a", expected_action_ref="ref_" + "a" * 32),
         await runtime_client.cancel_approval("proposal-a"),
         await runtime_client.read_execution_receipt("action-a"),
     ):
@@ -613,7 +615,7 @@ async def test_harness_unknown_submission_exposes_only_the_original_lookup_key(c
     runtime_client, daemon = client
     runtime_client._tool_profile = "harness"
 
-    def lost(_):
+    def lost(_, *, expected_action_ref):
         raise DaemonClientError(
             "OUTCOME_UNKNOWN",
             "private-path",
@@ -627,7 +629,7 @@ async def test_harness_unknown_submission_exposes_only_the_original_lookup_key(c
 
     monkeypatch.setattr(daemon, "cancel_action", lost)
     with pytest.raises(MCPError) as failure:
-        await runtime_client.cancel_action("action-1")
+        await runtime_client.cancel_action("action-1", expected_action_ref="ref_" + "a" * 32)
     envelope = failure.value.to_envelope()
     assert failure.value.code == "OUTCOME_UNKNOWN"
     assert failure.value.details["action_id"] == "action-1"

@@ -422,3 +422,44 @@ def test_bound_renewal_never_falls_back_on_old_daemon(monkeypatch):
         client.renew_action_lease("id", "session", expected_action_ref="ref_" + "a" * 32)
     assert failed.value.code == "DAEMON_UPGRADE_REQUIRED"
     assert calls == ["action.lease.renew_bound"]
+
+
+def test_cli_cancel_and_manual_renew_require_original_ticket(shadow_boundary, capsys):
+    facade, client, released, dispatched = shadow_boundary
+    action, _ = facade._build_action(
+        capability_id="fixture.shadow",
+        body_snapshot_hash="sha256:fixture",
+        arguments={},
+        execution_mode="SHADOW",
+    )
+    client.create_session(
+        session_id=action.session_id,
+        actor_id=action.actor_id,
+        agent_framework=action.agent_framework,
+        body_scope=[action.body_id],
+        capability_scope=[action.capability_id],
+    )
+    ticket = client.request_action(action)
+    ref = ticket["action_ref"]
+    before = client.get_session(action.session_id)["session"]
+    for cmd, extra in (("renew-action", [action.session_id]), ("cancel", [])):
+        args = ["daemon", cmd, action.action_id, *extra, "--socket", str(client.socket_path), "--json"]
+        with pytest.raises(SystemExit) as err:
+            dispatch_daemon_argv(args)
+        assert err.value.code == 2
+        capsys.readouterr()
+        assert dispatch_daemon_argv([*args, "--expected-action-ref", "ref_" + "0" * 32]) == 2
+        assert json.loads(capsys.readouterr().out)["error"]["code"] == "ACTION_REF_MISMATCH"
+        assert client.get_session(action.session_id)["session"] == before
+        code = dispatch_daemon_argv([*args, "--expected-action-ref", ref])
+        result = json.loads(capsys.readouterr().out)
+        assert result["action_id"] == action.action_id
+        if cmd == "renew-action":
+            assert code == 0
+            before = client.get_session(action.session_id)["session"]
+        else:
+            assert code == 3 and result["action_ref"] == ref
+            assert result["code"] == "ACTIVE_ACTION_REQUIRES_EMERGENCY_STOP"
+    released.set()
+    assert client.wait_for_action(action.action_id, timeout_sec=2)["final_state"] == "COMPLETED"
+    assert dispatched == [action.action_id]

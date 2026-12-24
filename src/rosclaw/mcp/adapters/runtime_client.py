@@ -900,6 +900,7 @@ class RuntimeClient:
                         self._daemon_client.wait_for_action,
                         action.action_id,
                         timeout_sec=wait_timeout_sec,
+                        expected_action_ref=result.get("action_ref"),
                     )
         except asyncio.CancelledError:
             if cleanup_due:
@@ -930,7 +931,9 @@ class RuntimeClient:
             ticket = await asyncio.to_thread(self._daemon_client.request_action, action)
             if not ticket.get("action_created_by_request", creation_id is not None):
                 if "action_created_by_request" not in ticket:
-                    self._daemon_client.stop_tracking_action_lease(action.action_id)
+                    self._daemon_client.stop_tracking_action_lease(
+                        action.action_id, expected_action_ref=ticket.get("action_ref")
+                    )
                 creation_id = None
                 return ticket
             supervised = self._start_action_supervisor(action, creation_id, ticket=ticket)
@@ -971,7 +974,10 @@ class RuntimeClient:
                 and existing.creation_id == creation_id
                 and not existing.task.done()
             )
-        client.stop_tracking_action_lease(action.action_id)
+        if ticket is not None:
+            client.stop_tracking_action_lease(
+                action.action_id, expected_action_ref=ticket.get("action_ref")
+            )
         task = asyncio.create_task(self._supervise_action(action, creation_id, proposal_id, ticket))
         self._action_supervisors[action.action_id] = _ActionSupervision(
             task, action.session_id, creation_id
@@ -1005,12 +1011,9 @@ class RuntimeClient:
                 ref = ticket.get("action_ref") if ticket else None
                 renew = self._daemon_client.renew_action_lease
                 while loop.time() < deadline:
-                    if ref is None:
-                        await asyncio.to_thread(renew, action.action_id, action.session_id)
-                    else:
-                        await asyncio.to_thread(
-                            renew, action.action_id, action.session_id, expected_action_ref=ref
-                        )
+                    await asyncio.to_thread(
+                        renew, action.action_id, action.session_id, expected_action_ref=ref
+                    )
                     await asyncio.sleep(max(0.0, min(interval, deadline - loop.time())))
             except DaemonRequestError as exc:
                 if exc.code == "ACTION_NOT_ACTIVE":
@@ -1484,7 +1487,8 @@ class RuntimeClient:
             reader = client.get_action_status
             return checked(
                 await asyncio.to_thread(
-                    client.wait_for_action, action.action_id, timeout_sec=wait_timeout_sec
+                    client.wait_for_action, action.action_id, timeout_sec=wait_timeout_sec,
+                    expected_action_ref=original_ref,
                 )
             )
         except DaemonClientError as exc:
@@ -1945,15 +1949,29 @@ class RuntimeClient:
             self._raise_daemon_error("cancel_approval", exc)
         return self._approval_result(result)
 
-    async def cancel_action(self, action_id: str) -> dict[str, Any]:
+    async def cancel_action(self, action_id: str, *, expected_action_ref: str) -> dict[str, Any]:
         """Request cancellation without inferring physical stop from its acknowledgement."""
 
         try:
             result = await asyncio.to_thread(
                 self._daemon_client.cancel_action,
                 action_id,
+                expected_action_ref=expected_action_ref,
             )
         except Exception as exc:  # noqa: BLE001
+            if isinstance(exc, DaemonClientError) and (
+                exc.code == "OUTCOME_UNKNOWN" or submission_outcome_unknown(exc)
+            ):
+                raise MCPError(
+                    "OUTCOME_UNKNOWN",
+                    "Cancellation unconfirmed. Check the original ID and reference. Do not retry.",
+                    details={
+                        "action_id": action_id,
+                        "action_ref": expected_action_ref,
+                        "dispatch_state": "UNKNOWN",
+                        "retryable": False,
+                    },
+                ) from None
             self._raise_daemon_error("cancel_action", exc, action_id=action_id)
         return self._action_result_metadata(result, "UNKNOWN")
 
@@ -2029,7 +2047,8 @@ class RuntimeClient:
         action_id: str | None = None,
     ) -> NoReturn:
         code = str(getattr(exc, "code", "ROSCLAWD_UNAVAILABLE"))
-        if operation in {"get_action_status", "get_execution_receipt"} and code in {
+        if operation in {"get_action_status", "get_execution_receipt", "cancel_action"} and code in {
+            "ACTION_REF_REQUIRED",
             "INVALID_ACTION_REF",
             "ACTION_REF_MISMATCH",
             "ACTION_REF_UNAVAILABLE",
@@ -2083,7 +2102,7 @@ class RuntimeClient:
         if self._tool_profile == "harness":
             if not re.fullmatch(r"[A-Z][A-Z0-9_]{1,79}", code):
                 code = "ROSCLAWD_UNAVAILABLE"
-            if operation in {"request_action", "cancel_action"} and action_id and (
+            if operation == "request_action" and action_id and (
                 code == "OUTCOME_UNKNOWN"
                 or isinstance(exc, DaemonClientError) and submission_outcome_unknown(exc)
             ):
@@ -2098,6 +2117,7 @@ class RuntimeClient:
                     "get_robot_state": "observation.robot_state",
                     "list_body_capabilities": "capability.inventory",
                     "get_action_status": "action.active",
+                    "cancel_action": "action.cancel_bound",
                 }.get(operation, operation)
                 message = f"Upgrade rosclawd to the same release as the client to use {method}."
             elif (

@@ -1149,8 +1149,15 @@ def test_action_status_receipt_and_cancel_are_bound_to_authenticated_uid(
 ) -> None:
     client, _runtime_instance, _permits, daemon = daemon_client
     action_id = "action-owner-bound"
-    client.request_action(_shadow_action(action_id=action_id))
+    ticket = client.request_action(_shadow_action(action_id=action_id))
     other_peer = PeerCredentials(pid=99999, uid=os.geteuid() + 1, gid=os.getegid())
+
+    for ref in (ticket["action_ref"], "ref_" + "0" * 32):
+        with pytest.raises(ControlPlaneError) as denied:
+            daemon._dispatch(
+                "action.cancel_bound", {"action_id": action_id, "expected_action_ref": ref}, other_peer
+            )
+        assert denied.value.code == "ACTION_OWNERSHIP_MISMATCH"
 
     for operation in (
         daemon.service.get_action_status,

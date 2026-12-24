@@ -684,14 +684,13 @@ def _lease_client(socket_path: Path, action_id: str) -> int:
             fail_closed=True,
         ),
     )
-    client.request_action(action)
+    ref = client.request_action(action)["action_ref"]
     print(f"ROSCLAW_AGENT_ACTION_RUNNING action_id={action_id}", flush=True)
     while True:
-        status = client.get_action_status(action_id)
+        status = client.get_action_status(action_id, expected_action_ref=ref)
         if status.get("state") in {"FINISHED", "CANCELLED"}:
             return 0
-        client.heartbeat_session(session_id)
-        client.renew_action_lease(action_id, session_id)
+        client.renew_action_lease(action_id, session_id, expected_action_ref=ref)
         time.sleep(0.1)
 
 

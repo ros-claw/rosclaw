@@ -165,6 +165,11 @@ no control. Keep any historical fact digest too. If the reference fails to
 match or cannot be checked, stop and report uncertainty. Never drop or
 replace the reference to get a result.
 
+For `cancel_action`, supply the original ID and `expected_action_ref`. If the
+reply is lost, check the same pair with `get_action_status`. Do not resend.
+A cancellation request does not confirm a physical stop. Emergency stop
+works independently of the ticket.
+
 If the ID is missing, call `get_action_status` with only `active_for_body` set to the exact body ID.
 This lists up to eight queued or running actions for the same Unix user. Check
 the daemon instance, capability, body snapshot and deadline before following

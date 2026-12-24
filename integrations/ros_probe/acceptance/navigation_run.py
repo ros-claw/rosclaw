@@ -161,7 +161,9 @@ async def interrupt_motion(root, binding, ticket, case):
     }
     started = time.monotonic()
     if case == "cancel":
-        response = await call_simulation_tool(tools.cancel_action, action_id=ticket["action_id"])
+        response = await call_simulation_tool(
+            tools.cancel_action, action_id=ticket["action_id"], expected_action_ref=ticket["action_ref"]
+        )
     else:
         response = await call_simulation_tool(tools.emergency_stop, reason="isolated SIM stop test")
     trigger.update(response=response, response_time_sec=time.monotonic() - started)
@@ -253,9 +255,9 @@ async def main():
                 trigger = await interrupt_motion(root, binding, ticket, args.stop_during_motion)
             deadline = time.monotonic() + 80
             while time.monotonic() < deadline:
-                status = client.get_action_status("golden-navigation")
+                status = client.get_action_status(ticket["action_id"], expected_action_ref=ticket["action_ref"])
                 if status.get("state") in {"FINISHED", "CANCELLED"}:
-                    receipt = client.get_execution_receipt("golden-navigation")
+                    receipt = client.get_execution_receipt(ticket["action_id"], expected_action_ref=ticket["action_ref"])
                     (root / "golden-navigation.receipt.json").write_text(
                         json.dumps(receipt, indent=2) + "\n"
                     )

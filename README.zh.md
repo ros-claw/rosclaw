@@ -421,6 +421,9 @@ ROSCLAW_MCP_HUB=https://my-hub.example.com ./rosclaw mcp install ros-claw/g1-mcp
 **换会话后如何找回动作。** 请一起保存受理凭据中的 `action_id` 和 `action_ref`。
 查询状态、回执或解释时，除动作 ID 外，把保存的引用传给 `expected_action_ref`。
 命令行的 `daemon action-status` 和 `daemon receipt` 可使用 `--expected-action-ref`。
+调用 `cancel_action` 必须传入原始引用。命令行的 `daemon cancel` 和
+`daemon renew-action` 也必须带 `--expected-action-ref`，请同步升级客户端和 daemon。
+取消回包丢失时，用原 ID 和引用查状态，切勿重发。急停始终独立于任务凭据。
 同一账本重启后引用保持不变。它只标识一次受理，不授予操作权限。
 查询历史时还需保留原有的 `expected_fact_sha256`。旧记录缺少引用或引用不符时，
 报告无法核实，切勿去掉已保存的引用重查。
