@@ -442,6 +442,28 @@ Episode search returns repeated identical facts once. If one evidence ID
 has conflicting digests, the episode expert withholds the results and
 reports `FACT_IDENTITY_CONFLICT`. Reconcile the source records before use.
 
+### Verify a PowerContext deployment after a restart
+
+Use the [viewer configuration](plugins/powercontext-physical/README.md#verify-an-artifact-as-a-viewer)
+and a known active receipt that has already been indexed. From a checkout,
+run this read-only check with the Python environment containing the installed
+`rosclaw[powercontext]` wheel. Supply the digest from the original SeekDB fact.
+
+```bash
+python -I scripts/acceptance/powercontext_probe.py --body "$BODY" --domain SHADOW \
+  --action-id "$ACTION" --digest "$FACT_SHA256"
+```
+
+PowerContext 1.6.2 can report a ready database and loaded plugins before
+their workers handle the first search. The usual history command can return
+partial SQL evidence with exit code zero. This check requires a verified
+physical-memory link for the exact digest. Only `READY` exits zero.
+It retries temporary viewer timeouts and unavailable service responses
+after a matching SQL read, up to 12 attempts by default. Use
+`--attempts 1` for a single measurement. A missing or retired artifact,
+access denial or evidence mismatch stops the check. It cannot write,
+reactivate an artifact, or approve execution.
+
 ### Inspect a fact queue
 
 Use the private queue path from the receipt, recording or PowerContext
