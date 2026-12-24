@@ -1,0 +1,210 @@
+"""Offline host review of two checked artifacts. Never selects or executes either.
+
+Only a trusted checker calls capture. The host keeps both record digests outside
+the candidate workspace, in draft/revision order. Call review on readback with
+the current authorized context and the bytes actually being considered.
+"""
+
+from __future__ import annotations
+
+import hashlib
+from collections.abc import Callable
+from dataclasses import asdict, dataclass
+
+from rosclaw.contracts.common import fact_digest
+from rosclaw.knowledge.contracts import ReferencePackV2
+from rosclaw.knowledge.facade import KnowledgeFacade
+from rosclaw.knowledge.usage_tracker import _snapshot
+
+
+def _key(key: str) -> bool:
+    return isinstance(key, str) and bool(key) and key.strip() == key
+
+
+@dataclass(frozen=True)
+class Context:
+    scope: str
+    subjects: tuple[str, ...]
+    assumptions: dict[str, str]
+    checker_digest: str
+    required: dict[str, tuple[str, ...]]
+
+    def binding(self) -> str:
+        if (
+            not _key(self.scope)
+            or not isinstance(self.subjects, tuple)
+            or not self.subjects
+            or not all(map(_key, self.subjects))
+            or not self.required
+            or not all(
+                _key(k) and isinstance(v, tuple) and v and all(map(_key, v))
+                for k, v in self.required.items()
+            )
+            or not all(_key(k) and _key(v) for k, v in self.assumptions.items())
+            or not _key(self.checker_digest)
+            or len(self.checker_digest) != 64
+            or any(c not in "0123456789abcdef" for c in self.checker_digest)
+        ):
+            raise ValueError("invalid review context")
+        return fact_digest(
+            {
+                "scope": self.scope,
+                "subjects": sorted(set(self.subjects)),
+                "assumptions": self.assumptions,
+                "checker": self.checker_digest,
+                "required": {k: sorted(set(v)) for k, v in self.required.items()},
+            }
+        )
+
+
+@dataclass(frozen=True)
+class Record:
+    context_digest: str
+    artifact_digest: str
+    sources: tuple[tuple[str, str], ...]
+    checks: tuple[tuple[str, str], ...]
+    checked_at: int
+    expires_at: int
+
+    def digest(self) -> str:
+        return fact_digest(asdict(self))
+
+
+@dataclass(frozen=True)
+class Review:
+    reason: str
+    source: str | None = None
+    affected: tuple[str, ...] = ()
+    improved: tuple[str, ...] = ()
+    remaining: tuple[str, ...] = ()
+
+
+def _source(facade: KnowledgeFacade, key: str) -> ReferencePackV2:
+    try:
+        pack = facade.get_reference_pack(key)
+    except Exception as exc:
+        raise ValueError("source_unavailable") from exc
+    if pack is None:
+        raise ValueError("source_missing")
+    if pack.stale or pack.truncated or not pack.items:
+        raise ValueError("source_stale")
+    return pack
+
+
+def _keys(context: Context) -> list[str]:
+    return sorted({key for keys in context.required.values() for key in keys})
+
+
+def capture(
+    facade: KnowledgeFacade,
+    context: Context,
+    artifact: bytes,
+    checker: Callable[[bytes, dict[str, ReferencePackV2]], dict[str, str]],
+    *,
+    checked_at: int,
+    expires_at: int,
+) -> Record:
+    """Record checker output including timeouts and incomplete checks for later audit."""
+    binding = context.binding()
+    if (
+        type(checked_at) is not int
+        or type(expires_at) is not int
+        or not 0 <= checked_at < expires_at
+    ):
+        raise ValueError("invalid review window")
+    # Pin the exact inputs before running the trusted host checker. Reading
+    # sources only after it returns would falsely bind old results to a revision.
+    packs = {key: _source(facade, key).model_copy(deep=True) for key in _keys(context)}
+    sources = tuple((key, _snapshot(pack)) for key, pack in packs.items())
+    if type(artifact) is not bytes:
+        raise ValueError("expected frozen artifact bytes")
+    try:
+        checks = checker(artifact, packs)
+    except TimeoutError:
+        checks = dict.fromkeys(context.required, "TIMEOUT")
+    if not all(_key(k) and _key(v) for k, v in checks.items()):
+        raise ValueError("invalid check result")
+    results = tuple(sorted(checks.items()))
+    for key, version in sources:
+        if _snapshot(packs[key]) != version or _snapshot(_source(facade, key)) != version:
+            raise ValueError("source_changed")
+    if context.binding() != binding:
+        raise ValueError("context_changed")
+    return Record(
+        binding,
+        hashlib.sha256(artifact).hexdigest(),
+        sources,
+        results,
+        checked_at,
+        expires_at,
+    )
+
+
+def review(
+    facade: KnowledgeFacade,
+    context: Context,
+    original: Record,
+    candidate: Record,
+    *,
+    original_bytes: bytes,
+    candidate_bytes: bytes,
+    clock: Callable[[], int],
+    trusted: tuple[str, str],
+) -> Review:
+    """Reject stale comparisons before considering improvements."""
+    if trusted != (original.digest(), candidate.digest()):
+        return Review("record_changed")
+
+    def current() -> bool:
+        now = clock()
+        return type(now) is int and all(
+            r.checked_at <= now < r.expires_at for r in (original, candidate)
+        )
+
+    if not current():
+        return Review("outside_window")
+    binding = context.binding()
+    for record, content in ((original, original_bytes), (candidate, candidate_bytes)):
+        if record.context_digest != binding:
+            return Review("context_changed")
+        if (
+            type(content) is not bytes
+            or record.artifact_digest != hashlib.sha256(content).hexdigest()
+        ):
+            return Review("artifact_changed")
+    old, new = dict(original.sources), dict(candidate.sources)
+    for key in _keys(context):
+        try:
+            version = _snapshot(_source(facade, key))
+            if old.get(key) == version and new.get(key) == version:
+                continue
+            reason = "source_changed"
+        except ValueError as exc:
+            reason = str(exc)
+        failed = tuple(sorted(k for k, sources in context.required.items() if key in sources))
+        return Review(reason, key, failed)
+    if not current():
+        return Review("outside_window")
+    if context.binding() != binding:
+        return Review("context_changed")
+    a, b = dict(original.checks), dict(candidate.checks)
+    if (
+        a.keys() != b.keys()
+        or a.keys() != context.required.keys()
+        or any(v not in ("PASS", "FAIL") for r in (a, b) for v in r.values())
+    ):
+        return Review("incomplete")
+    changed = {k for k in a if a[k] != b[k]}
+    if changed and original.artifact_digest == candidate.artifact_digest:
+        return Review("inconsistent_results", affected=tuple(sorted(changed)))
+    regressed = tuple(sorted(k for k in changed if a[k] == "PASS"))
+    if regressed:
+        return Review("regression", affected=regressed)
+    remaining = tuple(sorted(k for k, v in b.items() if v == "FAIL"))
+    if not changed:
+        return Review("unchanged", remaining=remaining)
+    return Review(
+        "partial_repair" if remaining else "repaired",
+        improved=tuple(sorted(changed)),
+        remaining=remaining,
+    )

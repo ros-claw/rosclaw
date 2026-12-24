@@ -1,0 +1,252 @@
+"""Synthetic host-side candidate review across two independent kinds of changes."""
+
+from dataclasses import asdict, replace
+from types import SimpleNamespace
+
+import pytest
+
+from benchmarks.harnessbench.candidate_review import Context, capture, review
+from rosclaw.contracts.common import fact_digest
+from rosclaw.knowledge.facade import KnowledgeFacade
+from tests.knowledge.conftest import make_reference_pack
+
+
+@pytest.fixture
+def case():
+    packs = {
+        str(i): make_reference_pack().model_copy(update={"reference_pack_id": str(i)})
+        for i in range(3)
+    }
+    facade = KnowledgeFacade(SimpleNamespace(know=SimpleNamespace(get_reference_pack=packs.get)))
+    context = Context(
+        scope="site/A",
+        subjects=("pump", "line"),
+        assumptions={"time_role": "peak", "scenario": "hot"},
+        checker_digest=fact_digest({"checker": "1"}),
+        required={"guard": ("0", "1"), "flow": ("1", "2"), "note": ("0",)},
+    )
+    old = {"guard": "PASS", "flow": "FAIL", "note": "FAIL"}
+    new = old | {"flow": "PASS"}
+    return SimpleNamespace(packs=packs, facade=facade, context=context, old=old, new=new)
+
+
+def compare(s, *, revision=b"revision", **changes):
+    def record(content, checks):
+        return capture(
+            s.facade, s.context, content, lambda *_: checks, checked_at=10, expires_at=20
+        )
+
+    a = record(b"draft", s.old)
+    b = record(revision, s.new)
+    args = {
+        "context": s.context,
+        "original": a,
+        "candidate": b,
+        "trusted": (a.digest(), b.digest()),
+        "original_bytes": b"draft",
+        "candidate_bytes": revision,
+        "clock": lambda: 11,
+    }
+    args.update(changes)
+    return review(s.facade, **args)
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("scope", "site/B"),
+        ("assumptions", {"time_role": "mean", "scenario": "hot"}),
+        ("subjects", ("line",)),
+        ("checker_digest", "a" * 64),
+        ("required", {"guard": ("0",), "flow": ("1", "2"), "note": ("0",)}),
+    ],
+)
+def test_same_values_cannot_transfer_between_contexts(case, field, value):
+    changed = replace(case.context, **{field: value})
+    assert compare(case, context=changed).reason == "context_changed"
+
+
+def test_reordering_does_not_change_meaning_and_cannot_change_candidate(case):
+    other = replace(
+        case.context,
+        subjects=("line", "pump"),
+        required=case.context.required | {"guard": ("1", "0", "1")},
+        assumptions={"scenario": "hot", "time_role": "peak"},
+    )
+    verdict = compare(case, context=other)
+    assert verdict.reason == "partial_repair" and verdict.improved == ("flow",)
+    assert verdict.remaining == ("note",)
+    assert compare(case, candidate_bytes=b"other").reason == "artifact_changed"
+    assert compare(case, original_bytes=b"revision").reason == "artifact_changed"
+
+
+@pytest.mark.parametrize("which", ["original", "candidate"])
+def test_outcome_and_expiry_are_bound_to_independently_retained_snapshot(case, which):
+    record = capture(
+        case.facade,
+        case.context,
+        b"revision" if which == "candidate" else b"draft",
+        lambda *_: case.new if which == "candidate" else case.old,
+        checked_at=10,
+        expires_at=20,
+    )
+    for changed in (replace(record, checks=(("guard", "PASS"),)), replace(record, expires_at=25)):
+        assert compare(case, **{which: changed}).reason == "record_changed"
+
+
+@pytest.mark.parametrize(
+    "fault,reason",
+    [
+        ("missing", "source_missing"),
+        ("revision", "source_changed"),
+        ("stale", "source_stale"),
+        ("timeout", "source_unavailable"),
+    ],
+)
+def test_recheck_only_reports_affected_checks(case, fault, reason):
+    original = capture(
+        case.facade, case.context, b"draft", lambda *_: case.old, checked_at=10, expires_at=20
+    )
+    candidate = capture(
+        case.facade, case.context, b"revision", lambda *_: case.new, checked_at=10, expires_at=20
+    )
+    if fault == "missing":
+        del case.packs["1"]
+    elif fault == "revision":
+        case.packs["1"].items[0].evidence_refs[0].snapshot_id = "new"
+    elif fault == "stale":
+        case.packs["1"] = case.packs["1"].model_copy(update={"stale": True})
+    else:
+
+        def read(k):
+            if k == "1":
+                raise TimeoutError
+            return case.packs[k]
+
+        case.facade.manager.know.get_reference_pack = read
+    verdict = review(
+        case.facade,
+        case.context,
+        original,
+        candidate,
+        trusted=(original.digest(), candidate.digest()),
+        original_bytes=b"draft",
+        candidate_bytes=b"revision",
+        clock=lambda: 11,
+    )
+    assert verdict.reason == reason and verdict.affected == ("flow", "guard")
+    assert verdict.source == "1" and not verdict.improved
+
+
+@pytest.mark.parametrize(
+    "change,reason",
+    [
+        ({"note": "PASS"}, "repaired"),
+        ({"guard": "FAIL", "note": "PASS"}, "regression"),
+        ({"flow": "TIMEOUT"}, "incomplete"),
+        ({"flow": "UNKNOWN"}, "incomplete"),
+        ({"flow": "FAIL"}, "unchanged"),
+    ],
+)
+def test_never_promote_on_net_score_alone(case, change, reason):
+    case.new.update(change)
+    assert compare(case).reason == reason
+
+
+def test_missing_keys_and_stale_clocks(case):
+    assert compare(case, clock=lambda: 9).reason == "outside_window"
+    assert compare(case, clock=lambda: 20).reason == "outside_window"
+    del case.new["note"]
+    assert compare(case).reason == "incomplete"
+
+
+def test_draft_and_candidate_need_the_same_source_versions(case):
+    a = capture(
+        case.facade, case.context, b"draft", lambda *_: case.old, checked_at=10, expires_at=20
+    )
+    case.packs["0"].items[0].source_version = "new"
+    b = capture(
+        case.facade, case.context, b"revision", lambda *_: case.new, checked_at=10, expires_at=20
+    )
+    assert compare(case, original=a, trusted=(a.digest(), b.digest())).reason == "source_changed"
+    assert "Pinned evidence" not in str(asdict(a))
+
+
+def test_same_artifact_with_conflicting_results_needs_recheck(case):
+    assert compare(case, revision=b"draft").reason == "inconsistent_results"
+
+
+def test_revision_during_checker_cannot_be_bound_to_the_new_source(case):
+    def checker(content, sources):
+        assert content == b"draft" and set(sources) == {"0", "1", "2"}
+        case.packs["1"].items[0].source_version = "withdrawn"
+        return case.old
+
+    with pytest.raises(ValueError, match="source_changed"):
+        capture(case.facade, case.context, b"draft", checker, checked_at=10, expires_at=20)
+
+
+def test_slow_source_lookup_cannot_outlive_expiry(case):
+    ticks = iter((19, 20))
+    assert compare(case, clock=lambda: next(ticks)).reason == "outside_window"
+
+
+def test_checker_timeout_is_recorded_as_unverified(case):
+    def slow(*args):
+        raise TimeoutError
+
+    failed = capture(case.facade, case.context, b"revision", slow, checked_at=10, expires_at=20)
+    assert set(dict(failed.checks).values()) == {"TIMEOUT"}
+    draft = capture(
+        case.facade, case.context, b"draft", lambda *_: case.old, checked_at=10, expires_at=20
+    )
+    assert (
+        compare(case, candidate=failed, trusted=(draft.digest(), failed.digest())).reason
+        == "incomplete"
+    )
+
+
+def test_score_and_review_actual_draft_and_revision_bytes(case, tmp_path):
+    import json
+
+    limits = {"0": 3, "1": 10, "2": 7}
+    for key, value in limits.items():
+        case.packs[key].items[0].evidence_refs[0].excerpt = str(value)
+
+    def checker(blob, packs):
+        facts = {k: int(v.items[0].evidence_refs[0].excerpt) for k, v in packs.items()}
+        proposal = json.loads(blob)
+        return {
+            key: "PASS" if proposal[key] == sum(facts[k] for k in ids) else "FAIL"
+            for key, ids in case.context.required.items()
+        }
+
+    def write_and_check(name, **values):
+        path = tmp_path / name
+        path.write_text(json.dumps(values))
+        return path, capture(
+            case.facade, case.context, path.read_bytes(), checker, checked_at=10, expires_at=20
+        )
+
+    draft, a = write_and_check("draft", guard=13, flow=0, note=0)
+    bad, b = write_and_check("bad", guard=0, flow=17, note=3)
+    good, c = write_and_check("good", guard=13, flow=17, note=3)
+    assert [sum(v == "PASS" for _, v in r.checks) for r in [a, b, c]] == [1, 2, 3]
+
+    def readback(path, record):
+        return review(
+            case.facade,
+            case.context,
+            a,
+            record,
+            trusted=(a.digest(), record.digest()),
+            original_bytes=draft.read_bytes(),
+            candidate_bytes=path.read_bytes(),
+            clock=lambda: 11,
+        )
+
+    assert readback(bad, b).reason == "regression"
+    assert readback(good, c).reason == "repaired"
+    good.write_bytes(bad.read_bytes())
+    assert readback(good, c).reason == "artifact_changed"
+    assert json.loads(draft.read_bytes()) == {"guard": 13, "flow": 0, "note": 0}
