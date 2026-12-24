@@ -1,41 +1,80 @@
-"""KnowledgeUsageTracker (PR-DF-10 / flywheel §29-31).
-
-Closes the ReferencePack → Advice → Action → Receipt → Feedback loop that
-previously only existed in CLI/test paths:
-
-    facade.reference_pack() / facade.advise()   (events observed here)
-        ↓  agent acts
-    rosclaw.critic.judgment                      (verified outcome)
-        ↓
-    KnowledgeUsageFeedback  (conservative verdict, §31)
-        ↓  facade.feedback()
-
-Verdict discipline (§31 — conservative by construction):
-  * ``useful``  — knowledge was presented AND the task verified SUCCESS;
-  * ``unknown`` — task failed or the outcome is unattributable.  Automatic
-    feedback NEVER emits ``misleading``/``stale``/``incompatible``: those
-    require verifier attribution, human feedback, or explicit counterfactual
-    evidence, none of which an automated tracker can assert.
-"""
+"""Process-local host attribution. Public events never authorize usage or feedback."""
 
 from __future__ import annotations
 
 import hashlib
-import logging
+import json
+import os
+import threading
 import time
+import uuid
+from collections import Counter
+from collections.abc import Callable, Iterable
+from dataclasses import dataclass, field
 from typing import Any
 
+from .contracts import HowAdviceBundleV2, KnowledgeUsageFeedbackV1, ReferencePackV2
 from .feedback_adapter import build_usage_feedback
 
-logger = logging.getLogger("rosclaw.knowledge.usage_tracker")
 
-_PACK_TOPIC = "know.reference_pack.created"
-_ADVICE_TOPIC = "how.advice.created"
-_OUTCOME_TOPIC = "rosclaw.critic.judgment"
+def _digest(*parts: Any) -> str:
+    return hashlib.sha256(json.dumps(parts, sort_keys=True, allow_nan=False).encode()).hexdigest()
+
+
+def _valid(value: str) -> bool:
+    return (
+        isinstance(value, str)
+        and 0 < len(value) <= 240
+        and value.strip() == value
+        and value != "unknown_unit"
+    )
+
+
+def _snapshot(pack: ReferencePackV2) -> str:
+    # Bind every citation, revision and applicability constraint, including non-adopted dependencies.
+    return _digest(
+        pack.reference_pack_id,
+        pack.index_version,
+        pack.query,
+        pack.truncated,
+        pack.continuation_cursor,
+        pack.context.model_dump(),
+        [item.model_dump() for item in pack.items],
+    )
+
+
+@dataclass(frozen=True)
+class UsageRef:
+    key: str
+    scope: str
+    attempt: str
+    role: str
+    snapshot: str
+
+
+@dataclass
+class _Usage:
+    ref: UsageRef
+    pack: str
+    units: frozenset[str]
+    expires: float
+    advice: dict[str, str] = field(default_factory=dict)
+    episode: str = ""
+    adopted: frozenset[str] = frozenset()
+    pending: dict[str, KnowledgeUsageFeedbackV1] = field(default_factory=dict)
+    busy: bool = False
+
+
+# A trusted host verifier returns an independently recorded contribution digest, or None.
+Verifier = Callable[[UsageRef, str, str, str], str | None]
 
 
 class KnowledgeUsageTracker:
-    """Track pack/advice usage and emit conservative feedback on outcomes."""
+    """Bind one presentation to a host attempt. No task inference from bus traffic.
+
+    Use only on the host data path. Revalidation and opt-in delivery can call
+    external services. No callback runs on the critic or action supervision bus.
+    """
 
     def __init__(
         self,
@@ -45,164 +84,259 @@ class KnowledgeUsageTracker:
         ttl_s: float = 3600.0,
         max_tracked: int = 1000,
         usage_ledger: Any = None,
+        send_feedback: bool = False,
+        verifier: Verifier | None = None,
     ) -> None:
-        self._bus = event_bus
+        if not 0 <= ttl_s < float("inf") or max_tracked < 1:
+            raise ValueError("invalid usage retention")
         self._facade = facade
-        self._ttl_s = ttl_s
-        self._max_tracked = max_tracked
-        # PR-DF-21 (phase-II §32): durable usage observation.  None keeps
-        # the DF-10 in-memory-only behavior (no data plane present).
         self._ledger = usage_ledger
-        self._open: dict[str, dict[str, Any]] = {}
-        self._subscribed = False
-
-    # -- lifecycle ------------------------------------------------------
+        self._ttl = ttl_s
+        self._limit = max_tracked
+        self._send = send_feedback
+        self._verify = verifier
+        self._pid = os.getpid()
+        self._lock = threading.RLock()
+        self._open: dict[str, _Usage] = {}
+        self.stats: Counter[str] = Counter()
 
     def subscribe(self) -> None:
-        if self._bus is None or self._subscribed:
-            return
-        self._bus.subscribe(_PACK_TOPIC, self._on_pack)
-        self._bus.subscribe(_ADVICE_TOPIC, self._on_advice)
-        self._bus.subscribe(_OUTCOME_TOPIC, self._on_outcome)
-        self._subscribed = True
-        logger.info("KnowledgeUsageTracker subscribed")
+        self._facade.attach_usage_tracker(self)
 
     def unsubscribe(self) -> None:
-        if self._bus is None or not self._subscribed:
-            return
-        self._bus.unsubscribe(_PACK_TOPIC, self._on_pack)
-        self._bus.unsubscribe(_ADVICE_TOPIC, self._on_advice)
-        self._bus.unsubscribe(_OUTCOME_TOPIC, self._on_outcome)
-        self._subscribed = False
+        self._facade.detach_usage_tracker(self)
+        with self._lock:
+            self._open.clear()
 
-    # -- tracking ---------------------------------------------------------
-
-    def _on_pack(self, event: Any) -> None:
-        payload = getattr(event, "payload", None)
-        if not isinstance(payload, dict):
-            return
-        pack_id = payload.get("reference_pack_id")
-        if not pack_id:
-            return
-        if len(self._open) >= self._max_tracked:
-            oldest = min(self._open, key=lambda k: self._open[k]["created_at"])
-            del self._open[oldest]
-        self._open[pack_id] = {
-            "reference_pack_id": pack_id,
-            "knowledge_unit_ids": list(payload.get("knowledge_unit_ids") or []),
-            "advice_id": None,
-            "created_at": time.time(),
-            "trace_id": str(payload.get("trace_id") or getattr(event, "trace_id", "") or ""),
-            "robot_id": str(payload.get("robot_id") or ""),
-            "body_id": str(payload.get("body_id") or ""),
-            "task_id": str(payload.get("task_id") or ""),
-            "skill_id": str(payload.get("skill_id") or ""),
-        }
-        if self._ledger is not None:
-            for unit_id in self._open[pack_id]["knowledge_unit_ids"] or ["unknown_unit"]:
-                self._ledger.record(
-                    "presented",
-                    reference_pack_id=pack_id,
-                    knowledge_unit_id=unit_id,
-                    trace_id=self._open[pack_id]["trace_id"],
-                    robot_id=self._open[pack_id]["robot_id"],
-                    body_id=self._open[pack_id]["body_id"],
-                    task_id=self._open[pack_id]["task_id"],
-                    skill_id=self._open[pack_id]["skill_id"],
-                )
-
-    def _on_advice(self, event: Any) -> None:
-        payload = getattr(event, "payload", None)
-        if not isinstance(payload, dict):
-            return
-        pack_id = payload.get("reference_pack_id")
-        advice_id = payload.get("advice_id")
-        if pack_id and pack_id in self._open and advice_id:
-            self._open[pack_id]["advice_id"] = advice_id
-            usage = self._open[pack_id]
-            if self._ledger is not None:
-                for unit_id in usage["knowledge_unit_ids"] or ["unknown_unit"]:
-                    self._ledger.record(
-                        "used",
-                        reference_pack_id=pack_id,
-                        knowledge_unit_id=unit_id,
-                        advice_id=advice_id,
-                        trace_id=usage["trace_id"],
-                        robot_id=usage["robot_id"],
-                        body_id=usage["body_id"],
-                        task_id=usage["task_id"],
-                        skill_id=usage["skill_id"],
-                    )
-
-    # -- feedback ---------------------------------------------------------
-
-    def _on_outcome(self, event: Any) -> None:
-        payload = getattr(event, "payload", None)
-        if not isinstance(payload, dict):
-            return
-        status = str(payload.get("status", "UNKNOWN"))
-        episode_id = payload.get("episode_id")
-        practice_id = payload.get("practice_id")
-        verdict = "useful" if status == "SUCCESS" else "unknown"
-        now = time.time()
-        for pack_id, usage in list(self._open.items()):
-            if now - usage["created_at"] > self._ttl_s:
-                del self._open[pack_id]
-                continue
-            unit_ids = usage["knowledge_unit_ids"] or ["unknown_unit"]
-            for unit_id in unit_ids:
-                self._submit(usage, unit_id, verdict, episode_id, practice_id)
-                if self._ledger is not None:
-                    self._ledger.record(
-                        verdict,
-                        reference_pack_id=pack_id,
-                        knowledge_unit_id=unit_id,
-                        advice_id=usage.get("advice_id"),
-                        trace_id=usage["trace_id"],
-                        practice_id=practice_id,
-                        episode_id=episode_id,
-                        robot_id=usage["robot_id"],
-                        body_id=usage["body_id"],
-                        task_id=usage["task_id"],
-                        skill_id=usage["skill_id"],
-                    )
-            del self._open[pack_id]
-
-    def _submit(
-        self,
-        usage: dict[str, Any],
-        unit_id: str,
-        verdict: str,
-        episode_id: Any,
-        practice_id: Any,
-    ) -> None:
-        try:
-            feedback = build_usage_feedback(
-                reference_pack_id=usage["reference_pack_id"],
-                knowledge_unit_id=unit_id,
-                advice_id=usage.get("advice_id"),
-                context_hash=hashlib.sha256(
-                    f"{usage['reference_pack_id']}:{episode_id}:{unit_id}".encode()
-                ).hexdigest(),
-                verdict=verdict,  # type: ignore[arg-type]
-                presented=True,
-                used_by_agent=True,
-                receipt_ref=str(episode_id) if episode_id else None,
-                practice_ref=str(practice_id) if practice_id else None,
-                origin="verifier",
-                reason=None if verdict == "useful" else "outcome unattributed (auto feedback is conservative)",
-            )
-            created = self._facade.feedback(feedback)
-            logger.info(
-                "Knowledge usage feedback: pack=%s unit=%s verdict=%s created=%s",
-                usage["reference_pack_id"],
-                unit_id,
-                verdict,
-                created,
-            )
-        except Exception as exc:  # noqa: BLE001 — feedback must never break execution
-            logger.info("Knowledge usage feedback failed (non-fatal): %s", exc)
+    def _expire(self) -> None:
+        now = time.monotonic()
+        while self._open:
+            key = next(iter(self._open))
+            if self._open[key].expires > now:
+                break
+            del self._open[key]
+            self.stats["expired"] += 1
 
     @property
     def tracked_count(self) -> int:
-        return len(self._open)
+        with self._lock:
+            self._expire()
+            return len(self._open)
+
+    def _get(self, ref: UsageRef) -> _Usage | None:
+        self._expire()
+        use = self._open.get(ref.key)
+        if use and use.ref == ref and os.getpid() == self._pid:
+            return use
+        self.stats["unmatched"] += 1
+        return None
+
+    def _record(self, use: _Usage, unit: str, stage: str, receipt: str | None = None) -> None:
+        self.stats[stage] += 1
+        if self._ledger is None:
+            return
+        try:
+            event_id = self._ledger.record(
+                stage,
+                usage_id=use.ref.key,
+                reference_pack_id=use.pack,
+                knowledge_unit_id=unit,
+                advice_id=use.advice.get(unit),
+                trace_id=_digest(use.ref.scope, use.ref.role, use.ref.snapshot),
+                task_id=use.ref.attempt,
+                episode_id=use.episode or None,
+                receipt_id=receipt,
+            )
+        except Exception:
+            event_id = None
+        if not event_id:
+            self.stats["ledger_failed"] += 1
+
+    def present(
+        self, pack: ReferencePackV2, *, scope: str = "", attempt: str = "", role: str = ""
+    ) -> UsageRef | None:
+        units = frozenset(u for item in pack.items for u in item.knowledge_unit_ids)
+        if (
+            not _valid(pack.reference_pack_id)
+            or not units
+            or len(units) > 512
+            or not all(map(_valid, units))
+        ):
+            self.stats["invalid_pack"] += 1
+            return None
+        ref = UsageRef("usage_" + uuid.uuid4().hex, scope, attempt, role, _snapshot(pack))
+        with self._lock:
+            if self._facade.usage_tracker is not self or self._pid != os.getpid():
+                return None
+            eligible = not pack.stale and all(map(_valid, (scope, attempt, role)))
+            if not eligible:
+                ref = UsageRef(ref.key, "", "", "", ref.snapshot)
+            use = _Usage(ref, pack.reference_pack_id, units, time.monotonic() + self._ttl)
+            for unit in sorted(units):
+                self._record(use, unit, "presented")
+            if not eligible:
+                self.stats["unattributed"] += 1
+                return None
+            self._expire()
+            if len(self._open) >= self._limit:
+                self.stats["capacity"] += 1
+                return None
+            self._open[ref.key] = use
+            return ref
+
+    def cancel(self, ref: UsageRef) -> bool:
+        with self._lock:
+            if not self._get(ref):
+                return False
+            del self._open[ref.key]
+            self.stats["cancelled"] += 1
+            return True
+
+    def _current(self, ref: UsageRef) -> bool:
+        with self._lock:
+            use = self._get(ref)
+            if not use:
+                return False
+        try:
+            pack = self._facade.get_reference_pack(use.pack)
+            if pack is not None and not pack.stale and _snapshot(pack) == ref.snapshot:
+                return True
+        except Exception:
+            self.stats["read_failed"] += 1
+            return False
+        self.cancel(ref)
+        self.stats["invalidated"] += 1
+        return False
+
+    def advised(self, ref: UsageRef, advice: HowAdviceBundleV2) -> bool:
+        if advice.abstained or advice.reference_pack_stale or not self._current(ref):
+            return False
+        with self._lock:
+            use = self._get(ref)
+            if not use or use.episode or advice.reference_pack_id != use.pack:
+                return False
+            units = {
+                u
+                for r in advice.recommendations
+                if r.action_type != "abstain"
+                for u in r.knowledge_unit_ids
+            }
+            if not units or not units <= use.units or use.advice:
+                return False
+            for unit in sorted(units):
+                use.advice[unit] = advice.advice_id
+                self._record(use, unit, "advised")
+            return True
+
+    def adopt(self, ref: UsageRef, *, episode: str, units: Iterable[str]) -> bool:
+        if not _valid(episode) or isinstance(units, str) or not self._current(ref):
+            return False
+        selected = frozenset(units)
+        with self._lock:
+            use = self._get(ref)
+            if not use or use.episode or not selected or not selected <= use.units:
+                return False
+            use.episode = episode
+            use.adopted = selected
+            for unit in sorted(selected):
+                self._record(use, unit, "used")
+            return True
+
+    def settle(self, ref: UsageRef, *, episode: str, receipt: str, success: bool) -> bool:
+        """Trusted host supplies the audited episode-to-receipt mapping, once."""
+        if (
+            not _valid(episode)
+            or not _valid(receipt)
+            or receipt == episode
+            or type(success) is not bool
+        ):
+            return False
+        if not self._current(ref):
+            return False
+        with self._lock:
+            use = self._get(ref)
+            if not use or use.episode != episode or use.pending or use.busy:
+                return False
+            use.busy = True
+        proofs = {}
+        if success and self._verify:
+            for unit in sorted(use.adopted):
+                try:
+                    proof = self._verify(ref, episode, receipt, unit)
+                    if proof and len(proof) == 64 and bytes.fromhex(proof).hex() == proof:
+                        proofs[unit] = proof
+                except Exception:
+                    self.stats["verification_failed"] += 1
+        # A verifier may have waited on another service while a source was withdrawn.
+        if success and self._verify and not self._current(ref):
+            with self._lock:
+                use.busy = False
+            return False
+        with self._lock:
+            if self._get(ref) is not use:
+                return False
+            for unit in sorted(use.adopted):
+                proof = proofs.get(unit)
+                verdict = "useful" if proof else "unknown"
+                self._record(
+                    use, unit, "outcome_success" if success else "outcome_failure", receipt
+                )
+                self._record(use, unit, verdict, receipt)
+                if self._send:
+                    use.pending[unit] = build_usage_feedback(
+                        reference_pack_id=use.pack,
+                        knowledge_unit_id=unit,
+                        advice_id=use.advice.get(unit),
+                        context_hash=_digest(
+                            ref.key,
+                            ref.scope,
+                            ref.attempt,
+                            ref.role,
+                            ref.snapshot,
+                            episode,
+                            receipt,
+                            unit,
+                            proof,
+                        ),
+                        usage_ref=ref.key,
+                        verdict="useful" if proof else "unknown",
+                        used_by_agent=True,
+                        receipt_ref=receipt,
+                        origin="verifier" if proof else "agent",
+                        reason=f"evidence_sha256={proof}" if proof else "contribution unverified",
+                    )
+            if not use.pending:
+                del self._open[ref.key]
+                return True
+        return self._deliver(use)
+
+    def retry(self, ref: UsageRef) -> bool:
+        """Explicit retry only, with the exact original payload after an ambiguous ACK."""
+        if not self._current(ref):
+            return False
+        with self._lock:
+            use = self._get(ref)
+            if not use or use.busy or not use.pending:
+                return False
+            use.busy = True
+        return self._deliver(use)
+
+    def _deliver(self, use: _Usage) -> bool:
+        for unit, feedback in list(use.pending.items()):
+            with self._lock:
+                if self._get(use.ref) is not use:
+                    return False
+            try:
+                created = self._facade._submit_feedback(feedback.model_copy(deep=True))
+            except Exception:
+                self.stats["send_failed"] += 1
+                continue
+            with self._lock:
+                self.stats["created" if created else "duplicate"] += 1
+                del use.pending[unit]
+        with self._lock:
+            use.busy = False
+            if use.pending or self._get(use.ref) is not use:
+                return False
+            del self._open[use.ref.key]
+            return True

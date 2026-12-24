@@ -1372,10 +1372,12 @@ def cmd_data_usage(args: argparse.Namespace) -> int:
         print(json.dumps(report, indent=2))
     else:
         if not report:
-            print("no knowledge usage events recorded")
+            print("no attributable knowledge usage events recorded")
         for unit, counts in sorted(report.items()):
             print(
-                f"{unit}: presented={counts['presented_count']} used={counts['used_count']} "
+                f"{unit}: presented={counts['presented_count']} advised={counts['advised_count']} "
+                f"success={counts['outcome_success_count']} failure={counts['outcome_failure_count']} "
+                f"used={counts['used_count']} "
                 f"useful={counts['useful_count']} unknown={counts['unknown_count']} "
                 f"stale={counts['stale_count']} incompatible={counts['incompatible_count']} "
                 f"misleading={counts['misleading_count']} "

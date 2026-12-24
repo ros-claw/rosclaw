@@ -1,23 +1,9 @@
-"""KnowledgeUsageLedger (PR-DF-21 / phase-II §32).
-
-The durable observation layer for knowledge utility: every
-ReferencePack presentation, Advice usage, and conservative outcome
-verdict lands as a ``knowledge_usage_events`` row so per-Knowledge-Unit
-utility can be measured BEFORE any ranking formula exists (§32.3 —
-observe first; semantic relevance × evidence quality × body
-applicability × freshness × historical utility comes later, with data).
-
-Verdict vocabulary (§32.1): presented / used / useful / unknown /
-stale / incompatible / misleading.  Automatic tracking only ever emits
-presented / used / useful / unknown — the negative attributions require
-verifier or human evidence (same discipline as PR-DF-10).
-
-All writes are best-effort: the ledger NEVER breaks the execution path.
-"""
+"""Observation ledger. Historical unbound rows remain available in the raw store."""
 
 from __future__ import annotations
 
 import logging
+import re
 import time
 import uuid
 from typing import Any
@@ -36,6 +22,9 @@ VERDICT_MISLEADING = "misleading"
 
 _AGGREGATE_KEYS = (
     "presented_count",
+    "advised_count",
+    "outcome_success_count",
+    "outcome_failure_count",
     "used_count",
     "useful_count",
     "unknown_count",
@@ -59,6 +48,7 @@ class KnowledgeUsageLedger:
         self,
         verdict: str,
         *,
+        usage_id: str | None = None,
         reference_pack_id: str = "",
         knowledge_unit_id: str = "",
         advice_id: str | None = None,
@@ -79,7 +69,7 @@ class KnowledgeUsageLedger:
                 TABLE,
                 {
                     "id": event_id,
-                    "usage_id": f"{reference_pack_id}:{knowledge_unit_id}",
+                    "usage_id": usage_id or f"{reference_pack_id}:{knowledge_unit_id}",
                     "reference_pack_id": reference_pack_id,
                     "knowledge_unit_id": knowledge_unit_id,
                     "advice_id": advice_id,
@@ -98,30 +88,35 @@ class KnowledgeUsageLedger:
             )
             return event_id
         except Exception as exc:  # noqa: BLE001 — observation never breaks execution
-            logger.info("knowledge usage ledger write failed (non-fatal): %s", exc)
+            logger.info("knowledge usage ledger write failed (non-fatal): %s", type(exc).__name__)
             return None
 
     # -- read (§32.2 aggregation) -------------------------------------------
 
     def aggregate(self, knowledge_unit_id: str | None = None) -> dict[str, dict[str, Any]]:
-        """Per-unit counters (§32.2).
-
-        presented/used come from the pack/advice stages; useful/unknown
-        from outcome verdicts; verified_success/failure count outcomes by
-        task result (useful ⇒ verified success, unknown ⇒ unverified).
-        """
+        """Only scoped host observations enter utility statistics."""
         filters = {"knowledge_unit_id": knowledge_unit_id} if knowledge_unit_id else {}
         try:
             rows = self._store.query(TABLE, filters, limit=500_000)
         except Exception as exc:  # noqa: BLE001
-            logger.info("knowledge usage aggregate failed: %s", exc)
+            logger.info("knowledge usage aggregate failed: %s", type(exc).__name__)
             return {}
         out: dict[str, dict[str, Any]] = {}
         for row in rows:
             unit = row.get("knowledge_unit_id") or "unknown_unit"
+            usage = row.get("usage_id") or ""
+            if (
+                not isinstance(usage, str)
+                or not re.fullmatch(r"usage_[0-9a-f]{32}", usage)
+                or unit == "unknown_unit"
+                or not row.get("task_id")
+            ):
+                continue
             entry = out.setdefault(unit, dict.fromkeys(_AGGREGATE_KEYS, 0))
             verdict = row.get("verdict")
-            if verdict == VERDICT_PRESENTED:
+            if verdict in ("advised", "outcome_success", "outcome_failure"):
+                entry[verdict + "_count"] += 1
+            elif verdict == VERDICT_PRESENTED:
                 entry["presented_count"] += 1
             elif verdict == VERDICT_USED:
                 entry["used_count"] += 1

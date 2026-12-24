@@ -14,11 +14,11 @@ from rosclaw_know.store import InMemoryKnowStore  # noqa: E402
 from rosclaw.knowledge.context_adapter import build_how_context  # noqa: E402
 from rosclaw.knowledge.contracts import HowAdviceRequestV2  # noqa: E402
 from rosclaw.knowledge.facade import KnowledgeFacade  # noqa: E402
-from rosclaw.knowledge.feedback_adapter import build_usage_feedback  # noqa: E402
 from rosclaw.knowledge.service_manager import (  # noqa: E402
     KnowledgeServiceConfig,
     KnowledgeServiceManager,
 )
+from rosclaw.knowledge.usage_tracker import KnowledgeUsageTracker  # noqa: E402
 
 
 def test_real_inprocess_know_how_reference_loop(tmp_path):
@@ -53,7 +53,14 @@ def test_real_inprocess_know_how_reference_loop(tmp_path):
     # Assert the actual optional package engine is active, not a fixture facade.
     assert isinstance(manager.how.engine, AdviceEngine)
     facade = KnowledgeFacade(manager)
-    pack = facade.reference_pack(
+    tracker = KnowledgeUsageTracker(
+        None, facade, send_feedback=True, verifier=lambda ref, episode, receipt, unit: "a" * 64
+    )
+    tracker.subscribe()
+    pack, ref = facade.tracked_reference_pack(
+        scope="fixture",
+        attempt="attempt-1",
+        role="reader",
         query="uvcvideo Region of Interest returned -5",
         context={
             "task": "diagnose RealSense",
@@ -78,15 +85,22 @@ def test_real_inprocess_know_how_reference_loop(tmp_path):
     assert not advice.abstained
     assert advice.reference_pack_id == pack.reference_pack_id
     assert all(item.safety_class == "advisory" for item in advice.recommendations)
-    feedback = build_usage_feedback(
-        reference_pack_id=pack.reference_pack_id,
-        advice_id=advice.advice_id,
-        knowledge_unit_id=pack.items[0].knowledge_unit_ids[0],
-        context_hash=context.context_hash(),
-        verdict="useful",
-        receipt_ref="fixture_receipt",
-    )
-    assert facade.feedback(feedback)
-    assert len(store.feedback) == 1
+    assert ref is not None
+    unit = pack.items[0].knowledge_unit_ids[0]
+    for episode in ("one", "two"):
+        if episode == "two":
+            _, ref = facade.tracked_reference_pack(
+                scope="fixture",
+                attempt="attempt-2",
+                role="reader",
+                query=pack.query,
+                context=pack.context,
+            )
+        assert tracker.adopt(ref, episode=episode, units=[unit])
+        assert tracker.settle(ref, episode=episode, receipt="receipt-" + episode, success=True)
+    assert len(store.feedback) == 2
+    assert {f.receipt_ref for f in store.feedback.values()} == {"receipt-one", "receipt-two"}
+    assert all(f.verdict == "useful" and f.used_by_agent for f in store.feedback.values())
+    tracker.unsubscribe()
     assert not hasattr(store, "trajectories")
     manager.close()

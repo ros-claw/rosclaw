@@ -15,6 +15,7 @@ from .contracts import (
 from .event_adapter import KnowledgeEventAdapter
 from .intent_router import KnowledgeIntentRouter, KnowledgeIntentRouteV1
 from .policy import bounded_research_request
+from .usage_tracker import KnowledgeUsageTracker, UsageRef
 from .workspace import ActiveReferenceWorkspace
 
 
@@ -24,6 +25,16 @@ class KnowledgeFacade:
         self.events = KnowledgeEventAdapter(event_bus)
         self.intent_router = KnowledgeIntentRouter()
         self.workspace = ActiveReferenceWorkspace()
+        self.usage_tracker: KnowledgeUsageTracker | None = None
+
+    def attach_usage_tracker(self, tracker: KnowledgeUsageTracker) -> None:
+        if self.usage_tracker is not None and self.usage_tracker is not tracker:
+            raise RuntimeError("usage tracker already attached")
+        self.usage_tracker = tracker
+
+    def detach_usage_tracker(self, tracker: KnowledgeUsageTracker) -> None:
+        if self.usage_tracker is tracker:
+            self.usage_tracker = None
 
     def health(self) -> dict[str, Any]:
         return self.manager.health()
@@ -61,6 +72,29 @@ class KnowledgeFacade:
         top_k: int = 10,
         token_budget: int = 8_000,
     ) -> ReferencePackV2:
+        pack, _ = self.tracked_reference_pack(
+            query=query,
+            context=context,
+            top_k=top_k,
+            token_budget=token_budget,
+            scope="",
+            attempt="",
+            role="",
+        )
+        return pack
+
+    def tracked_reference_pack(
+        self,
+        *,
+        query: str,
+        context: ReferenceContextV2 | dict[str, Any],
+        scope: str,
+        attempt: str,
+        role: str,
+        top_k: int = 10,
+        token_budget: int = 8_000,
+    ) -> tuple[ReferencePackV2, UsageRef | None]:
+        """Private host entry point. Never serialize the usage handle into an agent tool."""
         context = (
             context
             if isinstance(context, ReferenceContextV2)
@@ -70,25 +104,22 @@ class KnowledgeFacade:
             query=query, context=context, top_k=top_k, token_budget=token_budget
         )
         self.workspace.observe_pack(pack)
-        self.events.publish(
-            "know.reference_pack.created",
-            {
-                "reference_pack_id": pack.reference_pack_id,
-                "index_version": pack.index_version,
-                "count": len(pack.items),
-                # PR-DF-10: the usage tracker needs unit ids to attribute
-                # feedback to the knowledge actually presented.
-                "knowledge_unit_ids": [
-                    unit_id for item in pack.items for unit_id in item.knowledge_unit_ids
-                ],
-            },
-        )
-        return pack
+        ref = None
+        tracker = self.usage_tracker
+        if tracker is not None:
+            try:
+                ref = tracker.present(pack, scope=scope, attempt=attempt, role=role)
+            except Exception:
+                tracker.stats["presentation_failed"] += 1
+        self.events.publish("know.reference_pack.created", {"count": len(pack.items)})
+        return pack, ref
 
     def get_reference_pack(self, reference_pack_id: str) -> ReferencePackV2 | None:
         return self.manager.know.get_reference_pack(reference_pack_id)
 
-    def advise(self, request: HowAdviceRequestV2 | dict[str, Any]) -> HowAdviceBundleV2:
+    def advise(
+        self, request: HowAdviceRequestV2 | dict[str, Any], *, usage: UsageRef | None = None
+    ) -> HowAdviceBundleV2:
         request = (
             request
             if isinstance(request, HowAdviceRequestV2)
@@ -96,13 +127,14 @@ class KnowledgeFacade:
         )
         advice = self.manager.how.advise(request)
         self.workspace.observe_advice(advice)
+        if usage is not None and self.usage_tracker is not None:
+            self.usage_tracker.advised(usage, advice)
         topic = "how.advice.abstained" if advice.abstained else "how.advice.created"
         self.events.publish(
             topic,
             {
                 "request_id": request.request_id,
                 "advice_id": advice.advice_id,
-                "reference_pack_id": advice.reference_pack_id,
                 "mode": advice.mode,
                 "status": "abstained" if advice.abstained else "created",
             },
@@ -128,9 +160,7 @@ class KnowledgeFacade:
         )
         return self.manager.know.explain(query=query, context=validated, top_k=top_k)
 
-    def know_diff(
-        self, *, project_id: str, from_snapshot: str, to_snapshot: str
-    ) -> dict[str, Any]:
+    def know_diff(self, *, project_id: str, from_snapshot: str, to_snapshot: str) -> dict[str, Any]:
         return self.manager.know.project_diff(
             project_id=project_id,
             from_snapshot=from_snapshot,
@@ -157,19 +187,23 @@ class KnowledgeFacade:
             if isinstance(feedback, KnowledgeUsageFeedbackV1)
             else KnowledgeUsageFeedbackV1.model_validate(feedback)
         )
-        created = (
-            self.manager.how.submit_feedback(feedback)
-            if via_how
-            else self.manager.know.submit_feedback(feedback)
-        )
+        if feedback.verdict == "useful" and feedback.origin != "user":
+            raise ValueError("automated useful feedback requires host adoption and verification")
+        return self._submit_feedback(feedback, via_how=via_how)
+
+    def _submit_feedback(self, feedback: KnowledgeUsageFeedbackV1, *, via_how: bool = True) -> bool:
+        """Send a manual report or the tracker's frozen, host-verified payload."""
+        if feedback.knowledge_unit_id == "unknown_unit":
+            raise ValueError("feedback requires an identified knowledge unit")
+        receiver = self.manager.how if via_how else self.manager.know
+        submit = getattr(receiver, "submit_feedback", None)
+        if not callable(submit):
+            raise RuntimeError("feedback unsupported by selected receiver")
+        created = submit(feedback)
+        if type(created) is not bool:
+            raise ValueError("invalid feedback acknowledgement")
         self.events.publish(
-            "how.feedback.recorded",
-            {
-                "feedback_id": feedback.feedback_id,
-                "reference_pack_id": feedback.reference_pack_id,
-                "knowledge_unit_id": feedback.knowledge_unit_id,
-                "verdict": feedback.verdict,
-                "status": "created" if created else "duplicate",
-            },
+            "how.feedback.recorded" if via_how else "know.feedback.recorded",
+            {"verdict": feedback.verdict, "status": "created" if created else "duplicate"},
         )
         return created

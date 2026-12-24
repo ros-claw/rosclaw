@@ -38,7 +38,7 @@ def test_fixture_research_reference_advice_feedback_loop():
         advice_id=advice.advice_id,
         knowledge_unit_id=pack.items[0].knowledge_unit_ids[0],
         context_hash=context.context_hash(),
-        verdict="useful",
+        verdict="unknown",
         receipt_ref="receipt_fixture_1",
     )
     assert facade.feedback(feedback)

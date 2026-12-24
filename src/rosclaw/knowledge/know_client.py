@@ -119,7 +119,10 @@ class HttpKnowClient:
         raw = self._request(
             "POST", "/know/v2/feedback", feedback.model_dump(mode="json", exclude_none=True)
         )
-        return bool(json.loads(raw).get("created"))
+        created=json.loads(raw).get("created")
+        if type(created) is not bool:
+            raise ValueError("invalid feedback acknowledgement")
+        return created
 
 
 class InProcessKnowClient:

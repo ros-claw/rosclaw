@@ -587,8 +587,7 @@ class Runtime(LifecycleMixin):
                 self._knowledge_v2 = KnowledgeFacade(
                     self._knowledge_v2_manager, event_bus=self.event_bus
                 )
-                # PR-DF-10 (flywheel §29-31): automatic ReferencePack → Advice
-                # → Receipt → Feedback loop; conservative verdicts only.
+                # Observe private pack presentations. Public judgments never imply adoption.
                 try:
                     from rosclaw.knowledge.usage_ledger import KnowledgeUsageLedger
                     from rosclaw.knowledge.usage_tracker import KnowledgeUsageTracker

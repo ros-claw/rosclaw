@@ -1,103 +1,357 @@
-"""PR-DF-10: KnowledgeUsageTracker — automatic conservative feedback loop."""
+"""Public events are observations. Only the host can bind adoption and evidence."""
+
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
+from types import SimpleNamespace
+
+import pytest
 
 from rosclaw.core.event_bus import Event, EventBus
+from rosclaw.knowledge.facade import KnowledgeFacade
+from rosclaw.knowledge.usage_ledger import KnowledgeUsageLedger
 from rosclaw.knowledge.usage_tracker import KnowledgeUsageTracker
+from rosclaw.memory.seekdb_client import InMemoryStructuredStore
+
+from .conftest import FakeHow, FakeKnow
 
 
-class _FakeFacade:
-    def __init__(self):
-        self.feedback_calls = []
-
-    def feedback(self, feedback):
-        self.feedback_calls.append(feedback)
-        return True
-
-
-def _pack_event(bus, pack_id="pack_1", units=("unit_a", "unit_b")):
-    bus.publish(
-        Event(
-            topic="know.reference_pack.created",
-            payload={
-                "reference_pack_id": pack_id,
-                "knowledge_unit_ids": list(units),
-                "count": len(units),
-            },
-        )
+def setup_usage(pack, **options):
+    pack.items[0].knowledge_unit_ids = ["unit_1", "unit_2", "unit_1"]
+    know = FakeKnow(pack)
+    bus = EventBus()
+    facade = KnowledgeFacade(SimpleNamespace(know=know, how=FakeHow(pack, know)), event_bus=bus)
+    store = InMemoryStructuredStore()
+    store.connect()
+    ledger = KnowledgeUsageLedger(store)
+    tracker = KnowledgeUsageTracker(bus, facade, usage_ledger=ledger, **options)
+    tracker.subscribe()
+    return SimpleNamespace(
+        bus=bus, facade=facade, tracker=tracker, know=know, ledger=ledger, store=store
     )
 
 
-def _judgment(bus, status="SUCCESS", episode_id="ep_1"):
-    bus.publish(
-        Event(
-            topic="rosclaw.critic.judgment",
-            payload={"episode_id": episode_id, "status": status, "practice_id": "prac_1"},
-        )
+def take(s, attempt="A", scope="site"):
+    _, ref = s.facade.tracked_reference_pack(
+        query="private query", context={}, scope=scope, attempt=attempt, role="operator"
+    )
+    return ref
+
+
+def finish(s, ref, episode="ep", **kwargs):
+    return s.tracker.settle(
+        ref, episode=episode, receipt="receipt-" + episode, success=True, **kwargs
     )
 
 
-def test_success_emits_useful_feedback_per_unit():
-    bus = EventBus()
-    facade = _FakeFacade()
-    tracker = KnowledgeUsageTracker(bus, facade)
-    tracker.subscribe()
-    _pack_event(bus)
-    assert tracker.tracked_count == 1
-    _judgment(bus, status="SUCCESS")
-    assert tracker.tracked_count == 0
-    verdicts = [f.verdict for f in facade.feedback_calls]
-    assert verdicts == ["useful", "useful"]
-    fb = facade.feedback_calls[0]
-    assert fb.reference_pack_id == "pack_1"
-    assert fb.receipt_ref == "ep_1"
-    assert fb.practice_ref == "prac_1"
-    assert fb.used_by_agent is True
-    assert fb.origin == "verifier"
-
-
-def test_failure_emits_unknown_never_misleading():
-    """§31: automatic feedback must not over-attribute failures."""
-    bus = EventBus()
-    facade = _FakeFacade()
-    tracker = KnowledgeUsageTracker(bus, facade)
-    tracker.subscribe()
-    _pack_event(bus, units=("unit_x",))
-    _judgment(bus, status="FAILURE")
-    assert [f.verdict for f in facade.feedback_calls] == ["unknown"]
-
-
-def test_ttl_expiry_closes_without_feedback():
-    bus = EventBus()
-    facade = _FakeFacade()
-    tracker = KnowledgeUsageTracker(bus, facade, ttl_s=0.0)
-    tracker.subscribe()
-    _pack_event(bus)
-    _judgment(bus, status="SUCCESS")
-    assert facade.feedback_calls == []
-    assert tracker.tracked_count == 0
-
-
-def test_advice_linkage_attaches_advice_id():
-    bus = EventBus()
-    facade = _FakeFacade()
-    tracker = KnowledgeUsageTracker(bus, facade)
-    tracker.subscribe()
-    _pack_event(bus)
-    bus.publish(
-        Event(
-            topic="how.advice.created",
-            payload={"reference_pack_id": "pack_1", "advice_id": "adv_9"},
-        )
+def test_facade_preserves_private_units_and_ignores_unbound_judgment(reference_pack):
+    s = setup_usage(reference_pack)
+    for key in ("A", "B"):
+        s.facade.reference_pack(query=key, context={"task": key})
+    s.bus.publish(
+        Event(topic="rosclaw.critic.judgment", payload={"episode_id": "ep_A", "status": "SUCCESS"})
     )
-    _judgment(bus, status="SUCCESS")
-    assert facade.feedback_calls[0].advice_id == "adv_9"
+    assert s.know.feedback == []
+    rows = s.store.query("knowledge_usage_events", {})
+    assert sorted(r["knowledge_unit_id"] for r in rows) == ["unit_1", "unit_1", "unit_2", "unit_2"]
+    assert {r["verdict"] for r in rows} == {"presented"}
+    assert len({r["usage_id"] for r in rows}) == 2
+    assert "unit_1" not in repr(s.bus.get_history("know.reference_pack.created")[0].payload)
 
 
-def test_unsubscribe_stops_feedback():
-    bus = EventBus()
-    facade = _FakeFacade()
-    tracker = KnowledgeUsageTracker(bus, facade)
-    tracker.subscribe()
-    tracker.unsubscribe()
-    _pack_event(bus)
-    _judgment(bus)
-    assert facade.feedback_calls == []
+@pytest.mark.parametrize("reverse", [True, False])
+def test_identical_pack_distinct_attempts(reference_pack, reverse):
+    s = setup_usage(reference_pack, send_feedback=True)
+    a, b = take(s), take(s, "B", "other")
+    assert a != b
+    if reverse:
+        a, b = b, a
+    for ref in (a, b):
+        assert s.tracker.adopt(ref, episode=ref.attempt, units=["unit_1"])
+    assert not finish(s, a, b.attempt)
+    assert not finish(s, replace(a, scope=b.scope), a.attempt)
+    assert s.tracker.tracked_count == 2
+    assert finish(s, a, a.attempt)
+    assert s.tracker.tracked_count == 1
+    assert not finish(s, a, a.attempt)
+    assert finish(s, b, b.attempt)
+    assert [f.receipt_ref for f in s.know.feedback] == [
+        "receipt-" + a.attempt,
+        "receipt-" + b.attempt,
+    ]
+    assert {f.verdict for f in s.know.feedback} == {"unknown"}
+    assert all(f.used_by_agent and f.knowledge_unit_id == "unit_1" for f in s.know.feedback)
+    agg = s.ledger.aggregate()
+    assert agg["unit_2"]["used_count"] == 0
+    assert agg["unit_1"]["outcome_success_count"] == 2
+    assert agg["unit_1"]["useful_count"] == 0
+
+
+def test_forged_bus_and_unadopted_success(reference_pack):
+    s = setup_usage(reference_pack, send_feedback=True)
+    ref = take(s)
+    for topic in ["know.reference_pack.created", "how.advice.created", "rosclaw.critic.judgment"]:
+        s.bus.publish(
+            Event(
+                topic=topic,
+                payload={
+                    "reference_pack_id": "pack_1",
+                    "advice_id": "adv",
+                    "knowledge_unit_ids": ["unit_1"],
+                    "status": "SUCCESS",
+                    "episode_id": "ep",
+                    "usage_ref": ref.key,
+                },
+            )
+        )
+    assert not finish(s, ref)
+    assert not s.tracker.adopt(ref, episode="ep", units=["missing"])
+    assert s.tracker.tracked_count == 1
+    assert not s.know.feedback
+    assert s.ledger.aggregate()["unit_1"]["used_count"] == 0
+
+
+def test_advice_is_not_adoption(reference_pack, monkeypatch):
+    from rosclaw.knowledge.contracts import AdviceRecommendationV2
+
+    s = setup_usage(reference_pack, send_feedback=True)
+    ref = take(s)
+    how = s.facade.manager.how
+    advise = how.advise
+
+    def recommendation(request):
+        advice = advise(request)
+        advice.recommendations = [
+            AdviceRecommendationV2(
+                action_type="inspect", description="d", rationale="r", knowledge_unit_ids=["unit_1"]
+            )
+        ]
+        return advice
+
+    monkeypatch.setattr(how, "advise", recommendation)
+    s.facade.advise(
+        {"request_id": "r", "mode": "consult", "query": "q", "context": {"runtime": {"task": "A"}}},
+        usage=ref,
+    )
+    assert s.ledger.aggregate()["unit_1"]["advised_count"] == 1
+    assert s.ledger.aggregate()["unit_1"]["used_count"] == 0
+    assert s.ledger.aggregate()["unit_2"]["advised_count"] == 0
+    assert s.tracker.adopt(ref, episode="ep", units=["unit_1"])
+    assert s.tracker.settle(ref, episode="ep", receipt="receipt", success=False)
+    assert s.know.feedback[0].advice_id == "advice_1"
+    assert s.know.feedback[0].verdict == "unknown"
+    assert s.ledger.aggregate()["unit_1"]["outcome_failure_count"] == 1
+
+
+def test_concurrent_host_replay_and_independent_proof(reference_pack):
+    def verify(ref, episode, receipt, unit):
+        assert (ref.scope, episode, receipt) == ("site", "ep", "receipt-ep")
+        return "a" * 64 if unit == "unit_1" else None
+
+    s = setup_usage(reference_pack, send_feedback=True, verifier=verify)
+    ref = take(s)
+    with ThreadPoolExecutor(8) as pool:
+        assert (
+            sum(
+                pool.map(
+                    lambda _: s.tracker.adopt(ref, episode="ep", units=["unit_1", "unit_2"]),
+                    range(50),
+                )
+            )
+            == 1
+        )
+        assert sum(pool.map(lambda _: finish(s, ref), range(50))) == 1
+    assert [(f.knowledge_unit_id, f.verdict) for f in s.know.feedback] == [
+        ("unit_1", "useful"),
+        ("unit_2", "unknown"),
+    ]
+    assert s.tracker.stats["created"] == 2
+    assert s.ledger.aggregate()["unit_1"]["verified_success_count"] == 1
+    assert s.ledger.aggregate()["unit_2"]["verified_success_count"] == 0
+    assert s.know.feedback[0].reason == "evidence_sha256=" + "a" * 64
+
+
+@pytest.mark.parametrize(
+    "change",
+    ["index", "revision", "excerpt", "hash", "stale", "missing", "cancel", "process", "detach"],
+)
+def test_changed_dependency_invalidates_all_adoptions(reference_pack, change, monkeypatch):
+    s = setup_usage(reference_pack, send_feedback=True)
+    ref = take(s)
+    assert s.tracker.adopt(ref, episode="ep", units=["unit_1"])
+    item = reference_pack.items[0]
+    if change == "index":
+        reference_pack.index_version = "v2"
+    elif change == "revision":
+        item.source_version = "new"
+    elif change == "hash":
+        item.evidence_refs[0].content_hash = "b" * 64
+    elif change == "excerpt":
+        item.evidence_refs[0].excerpt = "different"
+    elif change == "stale":
+        s.know.pack = reference_pack.model_copy(
+            update={"stale": True, "cached": True, "warnings": ["expired"]}
+        )
+    elif change == "missing":
+        monkeypatch.setattr(s.know, "get_reference_pack", lambda _: None)
+    elif change == "cancel":
+        assert s.tracker.cancel(ref)
+    elif change == "detach":
+        s.tracker.unsubscribe()
+    else:
+        monkeypatch.setattr(s.tracker, "_pid", -1)
+    assert not finish(s, ref)
+    assert not s.know.feedback
+
+
+def test_ack_loss_reuses_frozen_payload_and_never_recounts(reference_pack, monkeypatch):
+    s = setup_usage(reference_pack, send_feedback=True)
+    ref = take(s)
+    calls = []
+
+    def submit(f):
+        calls.append(f.to_wire_json())
+        if len(calls) == 1:
+            raise TimeoutError
+        return False
+
+    monkeypatch.setattr(s.facade.manager.how, "submit_feedback", submit)
+    assert s.tracker.adopt(ref, episode="ep", units=["unit_1"])
+    assert not finish(s, ref)
+    assert not finish(s, ref)
+    assert s.tracker.retry(ref)
+    assert not s.tracker.retry(ref)
+    assert len(calls) == 2 and calls[0] == calls[1]
+    assert s.tracker.stats["duplicate"] == s.tracker.stats["send_failed"] == 1
+    assert s.ledger.aggregate()["unit_1"]["unknown_count"] == 1
+
+
+def test_capacity_expiry_no_live_eviction(reference_pack, monkeypatch):
+    from rosclaw.knowledge import usage_tracker
+
+    clock = 100
+    monkeypatch.setattr(usage_tracker, "time", SimpleNamespace(monotonic=lambda: clock))
+    s = setup_usage(reference_pack, max_tracked=1, ttl_s=1)
+    a = take(s)
+    assert take(s, "B") is None
+    clock += 1
+    b = take(s)
+    assert b and b != a and not s.tracker.cancel(a)
+    assert s.tracker.tracked_count == 1
+    assert s.tracker.cancel(b)
+
+
+def test_observe_only_and_failed_ledger(reference_pack, monkeypatch):
+    s = setup_usage(reference_pack)
+    monkeypatch.setattr(s.ledger, "record", lambda *a, **kw: None)
+    ref = take(s)
+    assert s.tracker.adopt(ref, episode="ep", units=["unit_1"])
+    assert finish(s, ref)
+    assert not s.know.feedback
+    assert s.tracker.stats["ledger_failed"] == 5
+
+
+def test_explicit_receiver_and_redaction(reference_pack):
+    from rosclaw.knowledge.feedback_adapter import build_usage_feedback
+
+    s = setup_usage(reference_pack)
+    f = build_usage_feedback(
+        reference_pack_id="private",
+        knowledge_unit_id="sensitive",
+        context_hash="1" * 64,
+        verdict="unknown",
+    )
+    assert s.facade.feedback(f, via_how=False)
+    assert not s.bus.get_history("how.feedback.recorded")
+    assert dict(s.bus.get_history("know.feedback.recorded")[0].payload) == {
+        "status": "created",
+        "verdict": "unknown",
+    }
+    s.facade.manager.know = None
+    with pytest.raises(RuntimeError):
+        s.facade.feedback(f, via_how=False)
+
+
+def test_revoked_during_verification(reference_pack):
+    def withdraw(*args):
+        reference_pack.index_version = "v3"
+        return "a" * 64
+
+    s = setup_usage(reference_pack, send_feedback=True, verifier=withdraw)
+    ref = take(s)
+    assert s.tracker.adopt(ref, episode="ep", units=["unit_1"])
+    assert not finish(s, ref)
+    assert not s.know.feedback
+    assert not s.tracker.tracked_count
+
+
+@pytest.mark.parametrize("via_how", [True, False])
+def test_unadopted_automated_useful_rejected(reference_pack, via_how):
+    from rosclaw.knowledge.feedback_adapter import build_usage_feedback
+
+    s = setup_usage(reference_pack)
+    feedback = build_usage_feedback(
+        reference_pack_id="pack_1",
+        knowledge_unit_id="unit_1",
+        origin="verifier",
+        context_hash="a" * 64,
+        verdict="useful",
+        receipt_ref="r",
+        reason="reported",
+    )
+    with pytest.raises(ValueError, match="adoption"):
+        s.facade.feedback(feedback, via_how=via_how)
+    assert s.know.feedback == []
+
+
+@pytest.mark.parametrize("via_how", [True, False])
+def test_http_ack_must_be_boolean(reference_pack, via_how, monkeypatch):
+    from rosclaw.knowledge.feedback_adapter import build_usage_feedback
+    from rosclaw.knowledge.how_client import HttpHowClient
+    from rosclaw.knowledge.know_client import HttpKnowClient
+
+    s = setup_usage(reference_pack)
+    client = (HttpHowClient if via_how else HttpKnowClient)("http://fixture.invalid")
+    monkeypatch.setattr(client, "_request", lambda *a: b'{"created":"false"}')
+    setattr(s.facade.manager, "how" if via_how else "know", client)
+    feedback = build_usage_feedback(
+        reference_pack_id="pack_1",
+        knowledge_unit_id="unit_1",
+        context_hash="a" * 64,
+        verdict="unknown",
+    )
+    with pytest.raises(ValueError, match="acknowledgement"):
+        s.facade.feedback(feedback, via_how=via_how)
+
+
+def test_missing_pack_oversize_and_placeholder_are_not_eligible(reference_pack):
+    s = setup_usage(reference_pack)
+    for units in (["unknown_unit"], [" "], ["x" * 241], [str(i) for i in range(513)]):
+        reference_pack.items[0].knowledge_unit_ids = units
+        assert take(s) is None
+    reference_pack.items = []
+    assert take(s) is None
+    assert not s.ledger.aggregate()
+    assert s.tracker.stats["invalid_pack"] == 5
+
+
+def test_old_ref_after_workspace_rollover_and_early_source_change(reference_pack):
+    s = setup_usage(reference_pack)
+    first = take(s)
+    old = reference_pack.model_copy(deep=True)
+    for n in range(51):
+        reference_pack.reference_pack_id = f"other_{n}"
+        s.facade.reference_pack(query="q", context={})
+    assert old.reference_pack_id not in s.facade.active_references()["reference_pack_ids"]
+    s.know.pack = old
+    assert s.tracker.adopt(first, episode="ep", units=["unit_2"])
+    old.items[0].evidence_refs[0].snapshot_id = "withdrawn"
+    assert not finish(s, first)
+
+
+def test_old_or_missing_receipt_cannot_replace_audit_mapping(reference_pack):
+    s = setup_usage(reference_pack)
+    ref = take(s)
+    assert s.tracker.adopt(ref, episode="ep", units=["unit_1"])
+    for receipt in ("ep", "", " "):
+        assert not s.tracker.settle(ref, episode="ep", receipt=receipt, success=True)
+    assert finish(s, ref)

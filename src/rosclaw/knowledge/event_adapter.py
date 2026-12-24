@@ -24,6 +24,7 @@ KNOWLEDGE_EVENT_TOPICS = frozenset(
         "how.advice.created",
         "how.advice.abstained",
         "how.feedback.recorded",
+        "know.feedback.recorded",
     }
 )
 
@@ -48,7 +49,6 @@ _ALLOWED_KEYS = {
     "reference_pack_id",
     "advice_id",
     "feedback_id",
-    "knowledge_unit_id",
     "index_version",
     "status",
     "mode",

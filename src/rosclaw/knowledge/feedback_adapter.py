@@ -15,6 +15,7 @@ def build_usage_feedback(
     knowledge_unit_id: str,
     context_hash: str,
     verdict: Literal["useful", "irrelevant", "stale", "incompatible", "misleading", "unknown"],
+    usage_ref: str | None = None,
     advice_id: str | None = None,
     presented: bool = True,
     opened: bool = False,
@@ -34,6 +35,8 @@ def build_usage_feedback(
             practice_ref or "",
         ]
     )
+    if usage_ref is not None:
+        stable = f"usage-v2:{usage_ref}:{context_hash}"
     return KnowledgeUsageFeedbackV1(
         feedback_id=f"feedback_{hashlib.sha256(stable.encode()).hexdigest()[:24]}",
         reference_pack_id=reference_pack_id,
