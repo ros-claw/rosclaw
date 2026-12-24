@@ -171,3 +171,45 @@ def test_old_waiter_does_not_renew_overwrite_or_discard_replacement(monkeypatch,
     assert calls == (
         ["action.status"] if result == "terminal" else ["action.lease.renew_bound", "action.status"]
     )
+
+
+@pytest.mark.parametrize("interval", [None, 0.025, 1.0])
+def test_status_polling_respects_wait_budget_and_renewal_schedule(monkeypatch, interval):
+    from types import SimpleNamespace
+
+    import rosclaw.daemon.client as module
+
+    clock = [0.0]
+    reads = []
+    renewals = []
+    client = DaemonClient()
+    client._action_leases["test"] = _TrackedLease("session", 0.125, 0.125, REF)
+
+    def sleep(seconds):
+        assert seconds > 0
+        clock[0] += seconds
+
+    def call(method, params):
+        if method == "action.lease.renew_bound":
+            assert params["expected_action_ref"] == REF
+            renewals.append(clock[0])
+            return {}
+        assert method == "action.status"
+        reads.append(clock[0])
+        return {"state": "RUNNING", "action_ref": REF, "action_id": "test"}
+
+    monkeypatch.setattr(module, "time", SimpleNamespace(monotonic=lambda: clock[0], sleep=sleep))
+    monkeypatch.setattr(client, "call", call)
+    kwargs = {} if interval is None else {"poll_interval_sec": interval}
+    with pytest.raises(DaemonRequestError) as error:
+        client.wait_for_action("test", timeout_sec=2.03, **kwargs)
+    assert error.value.code == "ACTION_WAIT_TIMEOUT"
+    assert reads[-1] == pytest.approx(2.03)
+    assert renewals == pytest.approx([i / 8 for i in range(1, 17)])
+    if interval is None:
+        assert reads[:3] == pytest.approx([0, 0.01, 0.03])
+        assert len(reads) <= 40
+    elif interval == 0.025:
+        assert reads[1] == pytest.approx(interval)
+    else:
+        assert len(reads) == len(renewals) + 2

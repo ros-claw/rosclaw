@@ -1310,16 +1310,21 @@ class DaemonClient:
         action_id: str,
         *,
         timeout_sec: float = 30.0,
-        poll_interval_sec: float = 0.01,
+        poll_interval_sec: float | None = None,
         expected_action_ref: str | None = None,
     ) -> dict[str, Any]:
-        """Wait for a terminal state and maintain any lease owned by this waiter."""
+        """Wait for a terminal state and maintain any lease owned by this waiter.
+
+        Default reads back off from 10 to 100 ms. Explicit intervals stay fixed.
+        Neither delay may put the caller to sleep past a renewal or its wait budget.
+        """
 
         _validate_pin(expected_action_ref)
         deadline = time.monotonic() + max(0.0, timeout_sec)
         with self._lease_lock:
             lease = self._action_leases.get(action_id)
         expected = expected_action_ref or (lease.action_ref if lease is not None else None)
+        interval = 0.01 if poll_interval_sec is None else max(0.001, poll_interval_sec)
         while True:
             if lease is not None:
                 self._renew_tracked_action_if_due(action_id, expected)
@@ -1337,7 +1342,19 @@ class DaemonClient:
                     f"Timed out waiting for action {action_id!r}.",
                     details={"action_id": action_id, "state": status["state"]},
                 )
-            time.sleep(max(0.001, poll_interval_sec))
+            wake = deadline
+            if lease is not None:
+                # A renewal replaces the tracked lease. Use the latest due time,
+                # never the schedule captured when the wait began.
+                with self._lease_lock:
+                    current = self._action_leases.get(action_id)
+                if current is not None:
+                    wake = min(wake, current.next_renewal)
+            delay = min(interval, wake - time.monotonic())
+            if delay > 0:
+                time.sleep(delay)
+            if poll_interval_sec is None:
+                interval = min(0.1, interval * 2)
 
     def register_operator_enrollment(
         self,
