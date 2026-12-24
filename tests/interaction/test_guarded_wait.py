@@ -83,6 +83,7 @@ def test_guarded_wait_recovers_loss_without_issuing_or_resubmitting(
         "expired",
         "intent",
         "lease",
+        "ref",
         "terminal",
         "wrong_key",
     ],
@@ -116,6 +117,8 @@ def test_unverifiable_outcome_preserves_ids_without_replay(review_fixture, monke
         if method == "action.status":
             if fault == "intent":
                 result["action_intent_hash"] = "other"
+            if fault == "ref":
+                result["action_ref"] = "ref_" + "0" * 32
             if fault == "lease":
                 result["action_lease"]["ttl_ms"] += 1
             if fault == "terminal" and result.get("receipt"):
@@ -145,7 +148,7 @@ def test_unverifiable_outcome_preserves_ids_without_replay(review_fixture, monke
     check_closed(review_fixture)
 
 
-@pytest.mark.parametrize("fault", ["bound", "intent"])
+@pytest.mark.parametrize("fault", ["bound", "intent", "ref"])
 def test_unverifiable_running_review_stops_without_replay(review_fixture, monkeypatch, fault):
     from threading import Event
 
@@ -169,6 +172,9 @@ def test_unverifiable_running_review_stops_without_replay(review_fixture, monkey
         if method == "operator.proposal.status" and fault == "bound":
             corrupted.set()
             result["proposal"]["bound_review"] = False
+        if method == "action.status" and fault == "ref":
+            corrupted.set()
+            result["action_ref"] = "ref_" + "0" * 32
         if method == "action.status" and fault == "intent":
             corrupted.set()
             result["action_intent_hash"] = "other"

@@ -151,6 +151,7 @@ def test_status_refuses_misdirected_or_inconsistent_receipt(monkeypatch, corrupt
     client = DaemonClient()
     response = {
         "action_id": "test",
+        "action_ref": "ref_" + "a" * 32,
         "state": "FINISHED",
         "receipt": {"action_id": "test", "final_state": "COMPLETED"},
     }
@@ -162,7 +163,7 @@ def test_status_refuses_misdirected_or_inconsistent_receipt(monkeypatch, corrupt
         response["state"] = "RUNNING"
     monkeypatch.setattr(client, "call", lambda method, params: response)
     with pytest.raises(DaemonRequestError) as error:
-        client.track_action_lease("test")
+        client.track_action_lease("test", expected_action_ref="ref_" + "a" * 32)
     assert error.value.code == "INVALID_RESPONSE"
     assert not client._action_leases
 

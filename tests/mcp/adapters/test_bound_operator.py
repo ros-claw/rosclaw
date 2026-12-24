@@ -223,6 +223,7 @@ async def test_one_supervised_submission_survives_dropped_replies(host, monkeypa
         assert "operator.proposal.create_owned" not in h.methods
         assert result["proposal"]["bound_review"] is True
         assert result["proposal"]["request_id"] == rid
+        assert "action_ref" not in result["proposal"]
         assert not h.calls
         await until(lambda: "operator.proposal.status" in h.methods)
         h.decide(rid)
@@ -232,10 +233,15 @@ async def test_one_supervised_submission_survives_dropped_replies(host, monkeypa
         assert h.methods.index("action.status") < h.methods.index("action.lease.renew_bound")
         assert (datetime.now(UTC) - before).total_seconds() < 3
         assert len(h.control.ledger.events(event_type="ACTION_SUBMITTED")) == 1
+        approval = await h.client.get_approval_status(rid)
+        ref = approval["proposal"]["action_ref"]
+        assert ref == h.control.get_action_status("mcptest", OTHER)["action_ref"]
+        assert "admission_id" not in str(approval) and "session_id" not in str(approval)
         h.release.set()
         await until(lambda: h.control.get_action_status("mcptest", OTHER)["state"] == "FINISHED")
         report = await h.client.get_action_status("mcptest")
         assert report["final_state"] == "COMPLETED"
+        assert (await h.client.get_approval_status(rid))["proposal"]["action_ref"] == ref
         assert h.calls == ["mcptest"]
     finally:
         h.release.set()
@@ -248,6 +254,8 @@ async def test_one_supervised_submission_survives_dropped_replies(host, monkeypa
     "fault",
     [
         "ticket",
+        "replaced_ticket",
+        "missing_ref",
         "signature",
         "generation",
         "display",
@@ -265,6 +273,8 @@ async def test_altered_decision_never_gets_a_lease(host, monkeypatch, fault):
         result = h.call(method, *args, **kwargs)
         if method == "operator.proposal.status" and result["proposal"]["state"] == "SUBMITTED":
             p = result["proposal"]
+            if fault == "missing_ref":
+                p.pop("action_ref", None)
             if fault == "signature":
                 p["decision_receipt"]["signature_b64"] = "test"
             if fault == "generation":
@@ -281,6 +291,8 @@ async def test_altered_decision_never_gets_a_lease(host, monkeypatch, fault):
                 p["bound_review"] = False
             if fault == "uid":
                 p["operator_principal"] = f"user:local:{OTHER.uid}"
+        if method == "action.status" and fault == "replaced_ticket":
+            result["action_ref"] = "ref_" + "0" * 32
         if method == "action.status" and fault == "ticket":
             result["session_id"] = "other"
         return result

@@ -537,7 +537,11 @@ credentials described by
   explicit capability, execution mode, deadline, expected effect, or
   verification policy.
 - Supply the original ticket's `action_ref` as `expected_action_ref` to
-  `cancel_action` and manual `renew_action_lease`. Both CLI commands require
+  `cancel_action`, `track_action_lease` and manual `renew_action_lease`.
+  For deferred review, match the original proposal ID, daemon instance and
+  creation time, then take `proposal.action_ref` from `get_approval_status`
+  once submitted. This links the approval to the admission and leaves the
+  signed pre-dispatch decision unchanged. Both CLI commands require
   `--expected-action-ref`. Upgrade the daemon and clients together. The daemon
   rejects ID-only cancellation and renewal. Clients never fall back to these
   older methods. The reference cannot replace the Unix ownership check.

@@ -1324,6 +1324,7 @@ class DaemonControlPlane:
                     authorization_expires_at=proposal.expires_at,
                     proposal=proposal,
                 )
+                proposal.action_ref = ticket.get("action_ref")
                 self.operator_proposals.transition(proposal, ProposalState.SUBMITTED)
                 self._append_operator_event(
                     "OPERATOR_PROPOSAL_SUBMITTED",
@@ -1831,6 +1832,8 @@ class DaemonControlPlane:
                 != {**proposal.action.to_dict(), "authorization": {}}
             ):
                 raise LedgerIntegrityError("Inconsistent approved action")
+            # Restore only the reference from the verified ACTION_SUBMITTED record.
+            proposal.action_ref = job.action_ref
             if job.finished_at is not None and proposal.state is not ProposalState.TERMINAL:
                 proposal.state = ProposalState.TERMINAL
                 proposal.transitions.append(

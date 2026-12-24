@@ -3,6 +3,8 @@ from __future__ import annotations
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
+import pytest
+
 from rosclaw.contracts.operator.decision import (
     DecisionChallengeV1,
     DecisionReceiptV1,
@@ -29,6 +31,7 @@ class _Daemon:
         self.decisions: list[dict[str, Any]] = []
         self.private, self.public = generate_ed25519_keypair()
         self.invalid_signature = False
+        self.ref: str | None = "ref_" + "a" * 32
 
     def daemon_identity(self):
         return {
@@ -77,6 +80,7 @@ class _Daemon:
             "action": {
                 "action_id": "action-mcp-form",
                 "state": "QUEUED",
+                "action_ref": self.ref,
                 "execution_mode": "REAL",
                 "action_intent_hash": "sha256:exact",
                 "capability_id": "limo.navigate_to_pose",
@@ -106,6 +110,7 @@ async def test_mcp_form_confirmation_is_signed_by_operatord(tmp_path) -> None:
 
     assert result["ok"] is True
     assert result["approved"] is True
+    assert result["action"]["action_ref"] == "ref_" + "a" * 32
     decision = daemon.decisions[0]
     assert decision["decision"] == "ACCEPT"
     assert decision["channel"] == "mcp_form_via_rosclaw_operatord"
@@ -142,9 +147,12 @@ async def test_retired_projection_methods_cannot_route_to_native_socket(tmp_path
         assert result == {"ok": False, "error": f"unknown method {method!r}"}
 
 
-async def test_bad_daemon_receipt_can_never_be_reported_as_approval(tmp_path):
+@pytest.mark.parametrize("fault", ["signature", "missing_ref", "invalid_ref"])
+async def test_bad_daemon_receipt_can_never_be_reported_as_approval(tmp_path, fault):
     daemon = _Daemon()
-    daemon.invalid_signature = True
+    daemon.invalid_signature = fault == "signature"
+    if fault != "signature":
+        daemon.ref = None if fault == "missing_ref" else "other"
     broker = OperatorDaemon(
         identity=_Identity(), socket_path=tmp_path / "operatord.sock", daemon_client=daemon
     )

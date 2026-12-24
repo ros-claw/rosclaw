@@ -791,7 +791,11 @@ class DaemonClient:
                         )
 
     def track_action_lease(
-        self, action_id: str, *, expected: ActionEnvelope | None = None
+        self,
+        action_id: str,
+        *,
+        expected: ActionEnvelope | None = None,
+        expected_action_ref: str | None = None,
     ) -> dict[str, Any]:
         """Adopt renewal responsibility for an action submitted by a trusted broker.
 
@@ -799,7 +803,7 @@ class DaemonClient:
         so a different Unix peer cannot adopt or renew another Agent's action.
         """
 
-        status = self.get_action_status(action_id)
+        status = self.get_action_status(action_id, expected_action_ref=_required_ref(expected_action_ref))
         if expected is not None:
             check_action_ticket(status, expected)
         self._remember_action_lease(status)

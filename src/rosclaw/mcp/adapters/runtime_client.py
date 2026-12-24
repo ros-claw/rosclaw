@@ -33,7 +33,12 @@ from rosclaw.daemon.client import (
     submission_outcome_unknown,
 )
 from rosclaw.firstboot.workspace import get_rosclaw_home
-from rosclaw.interaction.guarded import REVIEW_SECONDS, BoundReview, check_guarded_action
+from rosclaw.interaction.guarded import (
+    REVIEW_SECONDS,
+    BoundReview,
+    check_guarded_action,
+    submitted_ref,
+)
 from rosclaw.interaction.inventory import ActionInventory
 from rosclaw.interaction.results import public_action_result
 from rosclaw.kernel.contracts import PackContractError, action_intent_hash
@@ -1053,8 +1058,12 @@ class RuntimeClient:
                 if proposal["state"] == "SUBMITTED":
                     from rosclaw.interaction.guarded import read_response
 
+                    ref = submitted_ref(proposal)
                     ticket = await asyncio.to_thread(
-                        read_response, self._daemon_client.get_action_status, action.action_id
+                        read_response,
+                        lambda ref=ref: self._daemon_client.get_action_status(
+                            action.action_id, expected_action_ref=ref
+                        ),
                     )
                     check_action_ticket(ticket, action)
                     return ticket if ticket["state"] in {"QUEUED", "RUNNING"} else {}
@@ -1347,19 +1356,29 @@ class RuntimeClient:
                 isinstance(decision, dict)
                 and decision.get("error_code") == "OPERATOR_DECISION_UNKNOWN"
             ):
-                await self._verify_committed_operator_acceptance(
+                recovered_ref = await self._verify_committed_operator_acceptance(
                     proposal_id, action, expected_hash, generation, principal_id.strip()
                 )
-                decision = {"ok": True, "approved": True}
+                decision = {
+                    "ok": True, "approved": True,
+                    "action": {"action_id": action.action_id, "action_ref": recovered_ref},
+                }
             if not isinstance(decision, dict) or decision.get("ok") is not True:
                 detail = decision.get("error") if isinstance(decision, dict) else decision
                 raise RuntimeError(f"rosclaw-operatord rejected MCP confirmation: {detail}")
             if decision.get("approved") is not True:
                 raise RuntimeError("rosclaw-operatord did not approve the exact MCP action")
             admitted = True
+            admitted_action = decision.get("action")
+            original_ref = None
+            if isinstance(daemon_client, DaemonClient):
+                if not isinstance(admitted_action, dict) or admitted_action.get("action_id") != action.action_id:
+                    raise ValueError("Missing confirmed ticket")
+                original_ref = submitted_ref(admitted_action)
             result = await self._read_admitted_action(
                 action,
                 expected_hash,
+                original_ref=original_ref,
                 adopt_lease=not (supervised or already_submitted),
                 wait_timeout_sec=0.0 if already_submitted else wait_timeout_sec,
             )
@@ -1455,13 +1474,21 @@ class RuntimeClient:
         wait_timeout_sec: float,
         ticket: dict[str, Any] | None = None,
         adopt_lease: bool = False,
+        original_ref: str | None = None,
     ) -> dict[str, Any]:
         """Read the admitted ticket. Retry a lost read once, never the decision."""
         client = self._daemon_client
-        reader = client.track_action_lease if adopt_lease else client.get_action_status
-
         strict = isinstance(client, DaemonClient)
-        original_ref: str | None = None
+
+        def read_ticket() -> dict[str, Any]:
+            if not strict:
+                reader = client.track_action_lease if adopt_lease else client.get_action_status
+                return reader(action.action_id)
+            if adopt_lease:
+                return client.track_action_lease(
+                    action.action_id, expected=action, expected_action_ref=original_ref
+                )
+            return client.get_action_status(action.action_id, expected_action_ref=original_ref)
 
         def checked(ticket: dict[str, Any]) -> dict[str, Any]:
             if (
@@ -1477,14 +1504,14 @@ class RuntimeClient:
 
         try:
             if ticket is None:
-                ticket = await asyncio.to_thread(reader, action.action_id)
+                ticket = await asyncio.to_thread(read_ticket)
             if not isinstance(ticket, dict):
                 raise ValueError("Missing admission ticket")
             checked(ticket)
             original_ref = ticket.get("action_ref")
             if wait_timeout_sec <= 0:
                 return ticket
-            reader = client.get_action_status
+            adopt_lease = False
             return checked(
                 await asyncio.to_thread(
                     client.wait_for_action, action.action_id, timeout_sec=wait_timeout_sec,
@@ -1500,7 +1527,7 @@ class RuntimeClient:
                 raise
         except OSError:
             pass
-        return checked(await asyncio.to_thread(reader, action.action_id))
+        return checked(await asyncio.to_thread(read_ticket))
 
     def _create_operator_proposal(
         self, action: Any, *, display: dict[str, Any], ttl_sec: float, creation_id: str | None
@@ -1529,7 +1556,7 @@ class RuntimeClient:
         intent_hash: str,
         generation: str | None,
         principal: str,
-    ) -> None:
+    ) -> str:
         from rosclaw.operator.protocol import checked_acceptance
 
         client = self._daemon_client
@@ -1546,7 +1573,7 @@ class RuntimeClient:
                     generation=generation,
                     principal=principal,
                 )
-                return
+                return submitted_ref(response["proposal"])
         except (
             DaemonClientError,
             OSError,

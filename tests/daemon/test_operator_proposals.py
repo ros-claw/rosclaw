@@ -534,10 +534,10 @@ async def test_stdio_owner_renews_confirmed_action_without_model_polls_and_close
 
             lost = False
 
-            def lose_first_status(action_id):
+            def lose_first_status(action_id, *, expected_action_ref=None):
                 nonlocal lost
                 if lost:
-                    return read(action_id)
+                    return read(action_id, expected_action_ref=expected_action_ref)
                 lost = True
                 raise DaemonResponseLostError("TRUNCATED_FRAME", "lost status after approval")
 
@@ -607,6 +607,7 @@ async def test_stdio_owner_renews_confirmed_action_without_model_polls_and_close
             await asyncio.sleep(2.75)
             progress = client.get_action_status(ticket["action_id"])
             assert progress["state"] == "RUNNING"
+            assert progress["action_ref"] == ticket["action_ref"]
             assert (
                 progress["action_lease"]["last_renewed_at"]
                 > ticket["action_lease"]["last_renewed_at"]

@@ -159,6 +159,9 @@ historical model labels cannot establish current object identity.
 ## Recover a lost action ID
 
 Save the ticket's `action_id` and `action_ref` together across sessions.
+For deferred approval, check the original `get_approval_status` result against
+the saved request, daemon instance and creation time. Once submitted, save
+`proposal.action_id` and `proposal.action_ref` from that same record.
 On status, receipt and explanation reads, pass the saved `action_ref` as
 `expected_action_ref` with the ID. It identifies one submission and grants
 no control. Keep any historical fact digest too. If the reference fails to

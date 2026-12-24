@@ -657,7 +657,7 @@ async def get_action_status(
 
 @_tool
 async def get_approval_status(request_id: str) -> dict[str, Any]:
-    """Read an owned Operator Broker proposal without exposing decision secrets."""
+    """Read an owned proposal. Save proposal.action_id and proposal.action_ref after submission."""
     return await _client().get_approval_status(request_id)
 
 

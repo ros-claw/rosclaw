@@ -93,6 +93,7 @@ def test_restart_reads_exact_decision_without_resurrecting_authority(tmp_path, d
     with _daemon(tmp_path) as first:
         proposal = _create(first, action)["proposal"]
         rid = proposal["request_id"]
+        assert "action_ref" not in proposal
         receipt = None
         if decision == "cancel":
             first.cancel_operator_proposal(rid, OWNER)
@@ -106,6 +107,10 @@ def test_restart_reads_exact_decision_without_resurrecting_authority(tmp_path, d
         restored = result["proposal"]
         assert result["permit_exposed"] is False
         assert restored["decision_receipt"] == receipt
+        if decision == "ACCEPT":
+            assert restored["action_ref"] == second.get_action_status(action.action_id, OWNER)["action_ref"]
+        else:
+            assert "action_ref" not in restored
         assert restored["daemon_instance_id"] == proposal["daemon_instance_id"]
         assert "challenge_nonce" not in restored and "permit_id" not in str(restored)
         assert (

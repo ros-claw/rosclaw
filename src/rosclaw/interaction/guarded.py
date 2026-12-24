@@ -19,6 +19,7 @@ from rosclaw.daemon.client import (
     DaemonResponseLostError,
     check_action_ticket,
 )
+from rosclaw.daemon.protocol import valid_action_ref
 from rosclaw.interaction.inventory import ActionInventory
 from rosclaw.interaction.results import safe_arguments
 from rosclaw.kernel import (
@@ -120,6 +121,14 @@ def read_response(fn: Callable[..., dict[str, Any]], *args: str) -> dict[str, An
         return fn(*args)
 
 
+def submitted_ref(proposal: dict[str, Any]) -> str:
+    """Require the admission link before a separate status RPC or lease transfer."""
+    ref = proposal.get("action_ref")
+    if not isinstance(ref, str) or not valid_action_ref(ref):
+        raise ValueError("Missing admission reference for reviewed action")
+    return ref
+
+
 @dataclass(frozen=True)
 class BoundReview:
     """Facts retained by the creator of a proposal while an operator reviews it."""
@@ -194,7 +203,10 @@ class BoundReview:
             return None
         if state != "SUBMITTED":
             return {}
-        ticket = read_response(client.get_action_status, action.action_id)
+        ref = submitted_ref(response["proposal"])
+        ticket = read_response(
+            lambda: client.get_action_status(action.action_id, expected_action_ref=ref)
+        )
         check_action_ticket(ticket, action)
         return ticket if ticket["state"] in {"QUEUED", "RUNNING"} else {}
 
@@ -207,7 +219,7 @@ def _await_review(
     proposal: dict[str, Any],
     until: float,
     notify: Callable[[str, str], None] | None,
-) -> str:
+) -> dict[str, Any]:
     rid = proposal_id(action.action_id)
     review = BoundReview(generation, display, proposal["created_at"], REVIEW_SECONDS)
     while True:
@@ -242,7 +254,7 @@ def _await_review(
             if response["permit_exposed"] is not False:
                 raise ValueError("Unexpected response")
             continue
-        return state
+        return proposal
 
 
 def request_guarded_action(
@@ -279,16 +291,22 @@ def request_guarded_action(
         if response["session_created_by_request"] is not True:
             raise ValueError("Another invocation owns this review")
         owned = True
-        state = _await_review(
+        proposal = _await_review(
             client, action, generation, display, response["proposal"], until, on_pending
         )
+        state = proposal["state"]
         if state not in _NEGATIVE:
+            ref = submitted_ref(proposal)
             # Check the entire ticket before adopting a lease. The read is owner-checked.
             if state == "SUBMITTED":
-                status = read_response(lambda: client.track_action_lease(aid, expected=action))
+                status = read_response(
+                    lambda: client.track_action_lease(aid, expected=action, expected_action_ref=ref)
+                )
                 tracked_ref = status.get("action_ref")
             else:
-                status = read_response(client.get_action_status, aid)
+                status = read_response(
+                    lambda: client.get_action_status(aid, expected_action_ref=ref)
+                )
             check_action_ticket(status, action)
             if status["state"] in {"QUEUED", "RUNNING"}:
                 if state != "SUBMITTED":

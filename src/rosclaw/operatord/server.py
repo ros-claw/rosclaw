@@ -18,6 +18,7 @@ from rosclaw.contracts.operator.decision import (
     verify_decision,
 )
 from rosclaw.daemon.client import request_stop
+from rosclaw.daemon.protocol import valid_action_ref
 from rosclaw.operator.transport import MAX_REQUEST_BYTES, peer_credentials
 from rosclaw.operatord.enrollment import OperatorIdentity, load_identity
 from rosclaw.operatord.review import sign_decision
@@ -148,6 +149,7 @@ class OperatorDaemon:
             if (
                 not proposal.get("action_id")
                 or action["action_id"] != proposal["action_id"]
+                or not valid_action_ref(action.get("action_ref"))
                 or action["action_intent_hash"] != expected_intent
                 or action["execution_mode"] != "REAL"
                 or action["capability_id"] != challenge.capability_id
@@ -165,7 +167,11 @@ class OperatorDaemon:
             "principal": requested_principal,
             "daemon_decided": True,
             "receipt_id": receipt.receipt_id,
-            "action": {"action_id": action["action_id"], "state": action.get("state")},
+            "action": {
+                "action_id": action["action_id"],
+                "action_ref": action["action_ref"],
+                "state": action.get("state"),
+            },
         }
 
     async def _estop(self, principal: str, params: dict[str, Any]) -> dict[str, Any]:

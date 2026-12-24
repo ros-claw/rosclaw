@@ -21,9 +21,12 @@ def test_track_action_lease_reads_owner_checked_status_and_schedules_renewal(
         "action_lease": {"renew_interval_ms": 250},
         "action_ref": REF,
     }
-    monkeypatch.setattr(client, "get_action_status", lambda action_id: dict(status))
+    monkeypatch.setattr(client, "get_action_status", lambda action_id, **kwargs: dict(status))
 
-    observed = client.track_action_lease("action-via-operatord")
+    with pytest.raises(DaemonRequestError) as missing:
+        client.track_action_lease("action-via-operatord")
+    assert missing.value.code == "ACTION_REF_REQUIRED" and not client._action_leases
+    observed = client.track_action_lease("action-via-operatord", expected_action_ref=REF)
 
     assert observed == status
     assert client._action_leases["action-via-operatord"][0] == "action-via-operatord"

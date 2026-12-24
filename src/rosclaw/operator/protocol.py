@@ -86,6 +86,8 @@ class OperatorProposal:
     owned_session_creation_id: str | None = field(default=None, repr=False)
     # A recovered proposal is historical and can never dispatch again.
     bound_review: bool = False
+    # Assigned only after admission. Not part of the pre-dispatch decision.
+    action_ref: str | None = None
 
     @property
     def terminal(self) -> bool:
@@ -136,6 +138,8 @@ class OperatorProposal:
             "client_reference": dict(self.client_reference),
             "decision_receipt": (dict(self.decision_receipt) if self.decision_receipt else None),
         }
+        if self.action_ref is not None and self.state in {ProposalState.SUBMITTED, ProposalState.TERMINAL}:
+            result["action_ref"] = self.action_ref
         if include_operator_challenge:
             result["challenge_nonce"] = self.challenge_nonce
         return result
