@@ -499,11 +499,13 @@ async def test_acknowledged_shadow_wait_recovers_without_replay_or_losing_superv
     read = client.get_action_status
     attempts = []
 
-    def drop_response(action_id):
+    def drop_response(action_id, *, expected_action_ref=None):
+        if attempts:
+            assert expected_action_ref == read(action_id)["action_ref"]
         attempts.append(action_id)
         if len(attempts) == 1 or fault == "offline":
             raise DaemonResponseLostError("TRUNCATED_FRAME", "lost status response")
-        result = read(action_id)
+        result = read(action_id, expected_action_ref=expected_action_ref)
         if fault == "changed_identity":
             result["action_intent_hash"] = "different"
         if fault == "changed_ref":
