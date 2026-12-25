@@ -421,8 +421,16 @@ def test_terminal_action_and_receipt_survive_daemon_restart(tmp_path: Path) -> N
         assert len(submissions) == 1
         submitted = submissions[0].payload
         assert submitted["action"]["session_id"] == action.session_id
-        assert submitted["action_lease"] == ticket["action_lease"]
-        assert submitted["action_lease"]["active"]
+        grant = submitted["action_lease"]
+        assert grant["activation"] == "after_commit"
+        assert grant["active"] is False
+        live = ticket["action_lease"]
+        assert live["active"]
+        assert live["last_renewed_at"] == grant["last_renewed_at"] == submitted["submitted_at"]
+        assert live["expires_at"] >= grant["expires_at"]
+        assert live["activated_at"] >= submitted["submitted_at"]
+        assert live["ttl_ms"] == grant["ttl_ms"] == action.lease_ttl_ms
+        assert live["renewal_count"] == grant["renewal_count"] == 0
         assert not ledger.events(
             entity_kind="ACTION_LEASE",
             entity_id=action.action_id,

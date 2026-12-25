@@ -26,6 +26,7 @@ OWNER = PeerCredentials(pid=11, uid=os.geteuid(), gid=os.getegid())
         "QUEUED_CANCEL",
         "QUEUED_EXPIRY",
         "SESSION_LOST",
+        "PERMIT_REGISTERED",
     ],
 )
 @pytest.mark.parametrize("renew", [True, False])
@@ -58,6 +59,8 @@ def test_other_action_cannot_stall_supervision(tmp_path, monkeypatch, phase, ren
             assert resume.wait(4)
 
         def write(kind, **kw):
+            if kind == phase == "PERMIT_REGISTERED":
+                wait()
             if (
                 kw["entity_id"] == other.action_id
                 and kind == ("ACTION_TERMINAL" if queued else phase)
@@ -84,6 +87,18 @@ def test_other_action_cannot_stall_supervision(tmp_path, monkeypatch, phase, ren
                     else:
                         with service._lock:
                             service._jobs[other.action_id].lease_expires_monotonic = 0
+                elif phase == "PERMIT_REGISTERED":
+                    service.arm_runtime("fixture", OWNER)
+                    service.sessions.adopt_action(other, OWNER)
+                    request = pool.submit(
+                        service.issue_execution_permit,
+                        other,
+                        principal_id="fixture",
+                        target_peer_uid=OWNER.uid,
+                        expires_in_sec=5,
+                        reason="test",
+                        peer=OWNER,
+                    )
                 elif phase == "SESSION_LOST":
                     service.sessions.adopt_action(other, OWNER).expires_monotonic = 0
                 else:
@@ -116,11 +131,19 @@ def test_other_action_cannot_stall_supervision(tmp_path, monkeypatch, phase, ren
                 finally:
                     resume.set()
                     release.set()
-                if phase not in {"QUEUED_EXPIRY", "SESSION_LOST"}:
+                if phase == "PERMIT_REGISTERED" and not renew:
+                    with pytest.raises(ControlPlaneError) as error:
+                        request.result(timeout=2)
+                    assert error.value.code == "EMERGENCY_STOP_LATCHED"
+                elif phase not in {"QUEUED_EXPIRY", "SESSION_LOST"}:
                     request.result(timeout=2)
             result = _wait_state(service, active.action_id, OWNER, "FINISHED")
             assert result["final_state"] == ("COMPLETED" if renew else "TIMED_OUT")
             assert result["action_lease"]["renewal_count"] == (8 if renew else 0)
+            if phase == "PERMIT_REGISTERED":
+                assert service.permits.status()["active"] == int(renew)
+                assert len(events(event_type="PERMIT_REVOKED")) == int(not renew)
+                return
             if phase == "SESSION_LOST":
                 assert len(events(event_type="SESSION_LOST")) == 1
                 return
@@ -373,4 +396,121 @@ def test_same_body_cannot_dispatch_while_previous_result_is_uncertain(
             ]
         finally:
             resume.set()
+            service.close()
+
+
+@pytest.mark.parametrize("mode", ["shadow", "real", "deadline", "closed"])
+def test_slow_submission_never_spends_unreviewed_shadow_lease_before_commit(
+    tmp_path, monkeypatch, mode
+):
+    from tests.daemon.test_server import _real_action
+
+    runtime = _runtime()
+    db = tmp_path / "state/ledger"
+    action = _action("slow", ttl_ms=500, deadline_sec=0.5 if mode == "deadline" else 5)
+    if mode == "real":
+        action = _real_action(action_id="slow")
+        action.lease_ttl_ms = 500
+    action.renew_interval_ms = 100
+    dispatch = []
+
+    def execute(a):
+        dispatch.append(a.action_id)
+        return ActionExecutionResult(
+            final_state=ActionState.COMPLETED, evidence_level=EvidenceLevel.TASK_VERIFIED
+        )
+
+    runtime.action_gateway.register_executor(action.capability_id, action.execution_mode, execute)
+    with DaemonLedger(db) as ledger:
+        service = DaemonControlPlane(runtime=runtime, ledger=ledger)
+        append = ledger.append
+
+        def write(kind, **kw):
+            if kind == "ACTION_SUBMITTED":
+                time.sleep(0.65)
+                if mode == "closed":
+                    service.close_session(action.session_id, OWNER)
+            return append(kind, **kw)
+
+        service.start()
+        monkeypatch.setattr(ledger, "append", write)
+        try:
+            ticket = service.request_action(action, OWNER)
+            status = _wait_state(service, action.action_id, OWNER, "FINISHED")
+            assert (
+                status["error_code"]
+                == {
+                    "shadow": None,
+                    "real": "ACTION_LEASE_EXPIRED",
+                    "deadline": "ACTION_DEADLINE_EXPIRED",
+                    "closed": "AGENT_SESSION_LOST",
+                }[mode]
+            )
+            assert status["action_lease"]["renewal_count"] == 0
+            assert status["action_lease"]["expires_at"] == ticket["action_lease"]["expires_at"]
+            assert dispatch == (["slow"] if mode == "shadow" else [])
+            if mode == "shadow":
+                assert status["final_state"] == "COMPLETED"
+                assert ticket["submitted_at"] < ticket["action_lease"]["activated_at"]
+        finally:
+            service.close()
+    with DaemonLedger(db) as ledger:
+        restored = DaemonControlPlane(runtime=_runtime(), ledger=ledger)
+        restored.start()
+        try:
+            assert restored.get_action_status(action.action_id, OWNER) == status
+        finally:
+            restored.close()
+
+
+@pytest.mark.parametrize("cause", ["close", "expired", "revocation_failure"])
+def test_permit_cannot_escape_a_late_issuance(tmp_path, monkeypatch, cause):
+    runtime = _runtime()
+    action = _action("slow-permit", ttl_ms=5000)
+    runtime.action_gateway.register_executor(
+        action.capability_id, action.execution_mode, lambda _: pytest.fail("no dispatch")
+    )
+    with DaemonLedger(tmp_path / "state/ledger") as ledger:
+        service = DaemonControlPlane(runtime=runtime, ledger=ledger)
+        append = ledger.append
+        service.start()
+        try:
+            service.arm_runtime("fixture", OWNER)
+            session = service.sessions.adopt_action(action, OWNER)
+
+            def write(kind, **kw):
+                if kind == "PERMIT_REVOKED" and cause == "revocation_failure":
+                    raise OSError("lost revocation write")
+                result = append(kind, **kw)
+                if kind == "PERMIT_REGISTERED":
+                    if cause == "expired":
+                        session.expires_monotonic = 0
+                    else:
+                        service.sessions.close_once(
+                            action.session_id, OWNER, reason="fixture", creation_id=None
+                        )
+                return result
+
+            monkeypatch.setattr(ledger, "append", write)
+            with pytest.raises(ControlPlaneError) as error:
+                service.issue_execution_permit(
+                    action,
+                    principal_id="fixture",
+                    target_peer_uid=OWNER.uid,
+                    expires_in_sec=5,
+                    reason="test",
+                    peer=OWNER,
+                )
+            assert error.value.code in (
+                {"LEDGER_UNAVAILABLE"}
+                if cause == "revocation_failure"
+                else {"SESSION_NOT_ACTIVE", "SESSION_EXPIRED"}
+            )
+            assert service.permits.status()["active"] == 0
+            assert service.permits.status()["revoked"] == 1
+            assert not ledger.events(event_type="PERMIT_CONSUMED")
+            assert service.get_runtime_status(OWNER)["ledger"]["write_failed"] == (
+                cause == "revocation_failure"
+            )
+        finally:
             service.close()

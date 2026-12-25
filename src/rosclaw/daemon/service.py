@@ -144,6 +144,7 @@ class _ActionJob:
     lease_expires_at: datetime | None = None
     lease_expires_monotonic: float = 0.0
     last_lease_renewed_at: datetime | None = None
+    lease_activated_at: datetime | None = None
     renewal_count: int = 0
     lease_history_complete: bool = True
     session_lost: bool = False
@@ -170,6 +171,7 @@ class _ActionJob:
         return {
             "renewal_count": self.renewal_count,
             "last_renewed_at": _iso(self.last_lease_renewed_at),
+            **({"activated_at": _iso(self.lease_activated_at)} if self.lease_activated_at else {}),
         }
 
     def restore_checkpoint(self, payload: dict[str, Any], *, terminal: bool = False) -> None:
@@ -185,7 +187,17 @@ class _ActionJob:
                 count == self.renewal_count and stamp != self.last_lease_renewed_at
             ):
                 raise ValueError("inconsistent lease checkpoint")
-            self.lease_expires_at = stamp + timedelta(milliseconds=self.action.lease_ttl_ms)
+            if "activated_at" in checkpoint:
+                activated = parse_record_time(checkpoint["activated_at"], "activated_at")
+                if self.action.execution_mode is not ExecutionMode.SHADOW or (
+                    self.lease_activated_at is not None and activated != self.lease_activated_at
+                ):
+                    raise ValueError("invalid lease activation")
+                self.lease_activated_at = activated
+            expiry_base = (
+                self.lease_activated_at if self.lease_activated_at and count == 0 else stamp
+            )
+            self.lease_expires_at = expiry_base + timedelta(milliseconds=self.action.lease_ttl_ms)
             self.last_lease_renewed_at = stamp
             self.renewal_count = count
             self.lease_history_complete = terminal
@@ -1854,14 +1866,47 @@ class DaemonControlPlane:
             }
             if approval_context:
                 approval["provenance"] = dict(approval_context)
-            try:
-                self.permits.register(permit, audit_context=approval)
-            except Exception as exc:  # noqa: BLE001
+
+        def check_current() -> None:
+            # Permit lock -> scheduler, never the reverse. No I/O under both.
+            with self._lock:
+                self._require_running()
+                if self._ledger_write_failed:
+                    raise ControlPlaneError(
+                        "LEDGER_UNAVAILABLE", "Cannot issue permits after a ledger failure"
+                    )
+                if self._recovery_required:
+                    raise ControlPlaneError("RECOVERY_REVIEW_REQUIRED", "Review interrupted work")
+                if self._supervision_state is SupervisionState.ESTOPPED or getattr(
+                    self.runtime, "emergency_stop_latched", False
+                ):
+                    raise ControlPlaneError("EMERGENCY_STOP_LATCHED", "Stop review required")
+                if not self._permits_allowed_locked(reviewed_shadow=rehearsal):
+                    raise ControlPlaneError(
+                        "RUNTIME_DISARMED", "Runtime disarmed during permit issuance"
+                    )
+                if session.state is not SessionState.ACTIVE:
+                    raise ControlPlaneError(
+                        "SESSION_NOT_ACTIVE", "Agent Session ended during issuance"
+                    )
+                if time.monotonic() >= session.expires_monotonic:
+                    raise ControlPlaneError(
+                        "SESSION_EXPIRED", "Agent Session expired during issuance"
+                    )
+                if utc_now() >= expires_at:
+                    raise ControlPlaneError("PERMIT_EXPIRED", "Permit expired during issuance")
+
+        try:
+            self.permits.register(permit, audit_context=approval, check_current=check_current)
+        except ControlPlaneError:
+            raise
+        except Exception as exc:
+            with self._lock:
                 self._mark_ledger_failure_locked(exc)
-                raise ControlPlaneError(
-                    "LEDGER_UNAVAILABLE",
-                    "rosclawd could not durably record the operator permit",
-                ) from exc
+            raise ControlPlaneError(
+                "LEDGER_UNAVAILABLE",
+                "rosclawd could not durably record the operator permit",
+            ) from exc
 
         authorized_action = action.to_dict()
         authorized_action["authorization"] = AuthorizationContext(
@@ -2396,8 +2441,14 @@ class DaemonControlPlane:
                     lease_expires_at=now + timedelta(milliseconds=action.lease_ttl_ms),
                     lease_expires_monotonic=time.monotonic() + action.lease_ttl_ms / 1000.0,
                 )
-                # One commit binds the initial lease to its action before scheduling.
-                ticket = job.to_dict(admission_id=admission_id)
+                # Only an unreviewed simulation may start its first interval
+                # after durable admission. Never extend a signed execution budget.
+                deferred = proposal is None and action.execution_mode is ExecutionMode.SHADOW
+                lease = job.to_dict()["action_lease"]
+                if deferred:
+                    # Keep grant timestamps readable by older ledger readers.
+                    # Only the first checkpoint can attest actual activation.
+                    lease.update(activation="after_commit", active=False)
                 self._submitting = action.action_id
             if self.ledger is not None:
                 try:
@@ -2410,7 +2461,7 @@ class DaemonControlPlane:
                             "peer": peer.to_dict(),
                             "submitted_at": _iso(job.submitted_at),
                             "action_ref": job.action_ref,
-                            "action_lease": ticket["action_lease"],
+                            "action_lease": lease,
                         },
                     )
                 except Exception as exc:  # noqa: BLE001
@@ -2421,6 +2472,13 @@ class DaemonControlPlane:
                         "rosclawd could not durably record the action submission",
                     ) from exc
             with self._lock:
+                if deferred:
+                    job.lease_activated_at = utc_now()
+                    job.lease_expires_at = job.lease_activated_at + timedelta(
+                        milliseconds=action.lease_ttl_ms
+                    )
+                    job.lease_expires_monotonic = time.monotonic() + action.lease_ttl_ms / 1000.0
+                ticket = job.to_dict(admission_id=admission_id)
                 self._jobs[action.action_id] = job
                 try:
                     job.future = self._executor.submit(self._run_action, job)
@@ -3958,6 +4016,12 @@ class DaemonControlPlane:
                     else:
                         if not isinstance(raw_lease, dict):
                             raise ValueError("action_lease must be an object")
+                        if "activation" in raw_lease and (
+                            action.execution_mode is not ExecutionMode.SHADOW
+                            or raw_lease["activation"] != "after_commit"
+                            or raw_lease.get("active") is not False
+                        ):
+                            raise ValueError("invalid deferred lease")
                         last_renewed_at = parse_record_time(
                             raw_lease.get("last_renewed_at"),
                             "action_lease.last_renewed_at",

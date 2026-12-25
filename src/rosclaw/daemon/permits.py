@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hmac
 import threading
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
@@ -173,6 +174,7 @@ class PermitAuthority:
         permit: ExecutionPermit,
         *,
         audit_context: dict[str, Any] | None = None,
+        check_current: Callable[[], None] | None = None,
     ) -> None:
         """Register a permit from a trusted daemon/operator integration."""
 
@@ -182,6 +184,8 @@ class PermitAuthority:
                 if self.ledger is not None and existing == permit:
                     return
                 raise ValueError(f"Permit {permit.permit_id!r} is already registered")
+            if check_current is not None:
+                check_current()
             if self.ledger is not None:
                 payload: dict[str, Any] = {"permit": permit.to_dict()}
                 if audit_context is not None:
@@ -194,6 +198,14 @@ class PermitAuthority:
                 )
             self._permits[permit.permit_id] = permit
             self._uses[permit.permit_id] = 0
+            # No consumer can see this permit until validation or revocation
+            # has finished. Revocation fences memory even if its append fails.
+            if check_current is not None:
+                try:
+                    check_current()
+                except Exception:
+                    self._revoke_locked([permit.permit_id], "authority_changed_during_issuance")
+                    raise
 
     def authorize(
         self,

@@ -81,8 +81,14 @@ The following actions require explicit human confirmation by default:
 
 ## Action lease history
 
-The daemon commits the initial lease in `ACTION_SUBMITTED.payload.action_lease`
-before scheduling. The session ID is in `payload.action.session_id`. While
+The daemon commits the lease grant in `ACTION_SUBMITTED.payload.action_lease`
+before scheduling. For ordinary SHADOW only, `activation=after_commit` marks
+the grant inactive during admission. The live ticket and subsequent checkpoints
+carry `activated_at`. The first interval starts there. Grant timestamps remain
+readable by older daemons, which may report an earlier historical expiry.
+Activation adds no renewal. REAL and operator-reviewed actions keep their
+original lease clocks. Session expiry and execution deadlines never move.
+The session ID is in `payload.action.session_id`. While
 the daemon is alive it renews the action and session together in memory.
 Renewal checks the owner, action reference when supplied, session scope,
 execution deadline, monotonic lease expiry, and current authority. Only the
@@ -109,7 +115,9 @@ cannot authorize dispatch or renewal while waiting for cleanup.
 A REAL executor retains ownership of its body through terminal persistence.
 A competing REAL dispatch can return `BODY_OUTCOME_PENDING`. Inspect the
 prior receipt and recovery state. Never automatically replay a command.
-Permit issuance and recovery review can still contend for the scheduler lock.
+Permit registration checks authority again after writing and revokes a stale
+grant before releasing it to consumers. Recovery review can still contend
+for the scheduler lock.
 A lease timeout triggers supervision and cannot bound physical braking time.
 
 `ACTION_STARTED`, `ACTION_CANCEL_REQUESTED` and normal `ACTION_TERMINAL`
