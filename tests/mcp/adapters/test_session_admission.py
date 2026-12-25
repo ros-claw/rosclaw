@@ -246,3 +246,46 @@ async def test_accepted_form_cannot_cross_daemon_replacement(
         ["create", "session.close_owned"] if when == "during_create" else []
     )
     assert not dispatched and not facade._action_supervisors
+
+
+async def test_host_exit_drains_owned_sessions_without_flooding_daemon(boundary, monkeypatch):
+    facade, client, _service, dispatched = boundary
+    # Hold the renewal replies until shutdown so all supervisors exit together.
+    gate = threading.Event()
+    renew = client.renew_action_lease
+
+    def hold(*args, **kwargs):
+        gate.wait(10)
+        return renew(*args, **kwargs)
+
+    monkeypatch.setattr(client, "renew_action_lease", hold)
+    owned = []
+    try:
+        for index in range(12):
+            key = f"drain-{index}"
+            await facade.request_action(**_ACTION, action_id=key, wait_timeout_sec=0)
+            final = await asyncio.to_thread(client.wait_for_action, key, timeout_sec=2)
+            assert final["receipt"]["final_state"] == "COMPLETED"
+            owned.append(key)
+        assert len(facade._action_supervisors) == len(owned)
+        closing = threading.BoundedSemaphore(2)
+        close = client.close_owned_session
+
+        def limited(*args, **kwargs):
+            if not closing.acquire(blocking=False):
+                raise DaemonUnavailableError("DAEMON_BUSY", "no client slots left")
+            try:
+                threading.Event().wait(0.025)
+                return close(*args, **kwargs)
+            finally:
+                closing.release()
+
+        monkeypatch.setattr(client, "close_owned_session", limited)
+        await facade.aclose()
+        assert [client.get_session(key)["session"]["state"] for key in owned] == [
+            "CLOSED"
+        ] * len(owned)
+        assert sorted(dispatched) == sorted(owned)
+    finally:
+        gate.set()
+        await facade.aclose()

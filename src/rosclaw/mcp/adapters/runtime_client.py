@@ -119,6 +119,9 @@ class RuntimeClient:
         self._operator_confirm = operator_confirm
         self._supervise_actions = supervise_actions
         self._lease_workers: ThreadPoolExecutor | None = None
+        # A batch of terminal actions or host shutdown must not flood the
+        # daemon's ordinary client slots. Stop requests have their own path.
+        self._session_closures = asyncio.Semaphore(2)
         self._action_supervisors: dict[str, _ActionSupervision] = {}
         self._pending_admissions: set[asyncio.Task[dict[str, Any]]] = set()
         self._closing = False
@@ -1134,18 +1137,19 @@ class RuntimeClient:
         # A create running in a thread may still reach the daemon after cancellation.
         with CancelScope(shield=True):
             try:
-                if creation_id is None:
-                    close = asyncio.to_thread(
-                        self._daemon_client.close_session, session_id, reason=reason
-                    )
-                else:
-                    close = asyncio.to_thread(
-                        self._daemon_client.close_owned_session,
-                        session_id,
-                        creation_id=creation_id,
-                        reason=reason,
-                    )
-                await asyncio.shield(close)
+                async with self._session_closures:
+                    if creation_id is None:
+                        close = asyncio.to_thread(
+                            self._daemon_client.close_session, session_id, reason=reason
+                        )
+                    else:
+                        close = asyncio.to_thread(
+                            self._daemon_client.close_owned_session,
+                            session_id,
+                            creation_id=creation_id,
+                            reason=reason,
+                        )
+                    await asyncio.shield(close)
             except Exception as exc:  # noqa: BLE001
                 if not isinstance(exc, DaemonRequestError) or exc.code not in {
                     "SESSION_NOT_FOUND",
