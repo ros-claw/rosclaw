@@ -88,6 +88,15 @@ Subsequent renewals retain their `ACTION_LEASE_RENEWED` records. Older ledgers
 may also contain a duplicate `ACTION_LEASE_CREATED` event. Readers should count
 one initial lease per admitted action. Historical entries remain intact.
 
+A renewal marked `conditional_on_live_lease_at_commit` records the requested
+extension. The previous lease remains in force while the ledger is written.
+Only a successful write followed by a live session, action and lease check
+can extend it. If the write fails, the daemon rejects renewal, requests a
+stop for the running action or rejects the queued action, and blocks new
+admissions. A late write cannot revive an expired lease. Use the daemon's
+current status and terminal receipt to determine the outcome. Never infer
+motion or a physical stop from the renewal log.
+
 ## What ROSClaw Does Not Guarantee
 
 - ROSClaw cannot prove that a physical action is safe in all possible worlds.

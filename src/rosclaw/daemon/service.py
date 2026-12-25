@@ -535,7 +535,13 @@ class DaemonControlPlane:
         }
 
     def get_runtime_status(self, peer: PeerCredentials) -> dict[str, Any]:
+        # A ledger snapshot can queue behind fsync. Never hold the scheduler
+        # lock while reading it, or the watchdog cannot enforce a lease expiry.
+        ledger = self._read_ledger_status()
         with self._lock:
+            if ledger is not None:
+                ledger["write_failed"] = self._ledger_write_failed
+                ledger["failure"] = self._ledger_failure
             counts = {"QUEUED": 0, "RUNNING": 0, "FINISHED": 0, "CANCELLED": 0}
             for job in self._jobs.values():
                 counts[job.state] = counts.get(job.state, 0) + 1
@@ -599,7 +605,7 @@ class DaemonControlPlane:
                 "operator_proposals": self.operator_proposals.status(),
                 "watchdog": self._watchdog.status(),
                 "workers": self.workers.status(),
-                "ledger": self._ledger_status_locked(),
+                "ledger": ledger,
                 "recovery": {
                     "required": self._recovery_required,
                     "action_ids": list(self._recovery_action_ids),
@@ -1487,25 +1493,45 @@ class DaemonControlPlane:
                     )
                 # Compare under the same lock as both heartbeat and lease extension.
                 job.check_ref(expected_action_ref)
-                if job.state not in {"QUEUED", "RUNNING"} or job.terminal_override is not None:
-                    raise ControlPlaneError("ACTION_NOT_ACTIVE", "Action lease is no longer active")
                 now = utc_now()
                 monotonic_now = time.monotonic()
-                if job.deadline_passed(now, monotonic_now):
-                    raise ControlPlaneError("ACTION_DEADLINE_EXPIRED", "Action deadline has passed")
-                if monotonic_now >= job.lease_expires_monotonic:
-                    raise ControlPlaneError("ACTION_LEASE_EXPIRED", "Action lease has expired")
+                self._check_renewal_locked(job, now, monotonic_now)
                 session_peer = job.peer if peer.uid == os.geteuid() else peer
-                self.sessions.heartbeat(session_id, session_peer)
-                job.last_lease_renewed_at = now
-                job.lease_expires_at = now + timedelta(milliseconds=job.action.lease_ttl_ms)
-                job.lease_expires_monotonic = monotonic_now + job.action.lease_ttl_ms / 1000.0
+                self.sessions.require_action(job.action, session_peer)
+                expires = now + timedelta(milliseconds=job.action.lease_ttl_ms)
+                expires_monotonic = monotonic_now + job.action.lease_ttl_ms / 1000.0
                 lease = job.to_dict()["action_lease"]
+                lease.update(last_renewed_at=_iso(now), expires_at=_iso(expires))
+            if self.ledger is not None:
+                self._record_lease_renewal(job, lease)
+            # The previous committed lease governs during I/O. Never revive a
+            # stopped job or let a slower concurrent renewal move expiry back.
+            with self._lock:
+                self._check_renewal_locked(job, utc_now(), time.monotonic())
+                if expires_monotonic > job.lease_expires_monotonic:
+                    self.sessions.heartbeat(session_id, session_peer)
+                    job.last_lease_renewed_at = now
+                    job.lease_expires_at = expires
+                    job.lease_expires_monotonic = expires_monotonic
+                else:
+                    self.sessions.require_action(job.action, session_peer)
+                    lease = job.to_dict()["action_lease"]
         except SessionError as exc:
             self._propagate_expired_session(session_id, session_peer, exc)
             raise ControlPlaneError(exc.code, exc.message) from exc
-        self._record_lease_renewal(action_id, session_id, lease)
         return {"action_id": action_id, "session_id": session_id, "action_lease": lease}
+
+    def _check_renewal_locked(self, job: _ActionJob, now: datetime, monotonic_now: float) -> None:
+        if job.state not in {"QUEUED", "RUNNING"} or job.terminal_override is not None:
+            raise ControlPlaneError("ACTION_NOT_ACTIVE", "Action lease is no longer active")
+        if not self._running or job.cancel_requested:
+            raise ControlPlaneError("ACTION_NOT_ACTIVE", "Action is stopping")
+        if self._ledger_write_failed:
+            raise ControlPlaneError("LEDGER_UNAVAILABLE", "Cannot persist action lease")
+        if job.deadline_passed(now, monotonic_now):
+            raise ControlPlaneError("ACTION_DEADLINE_EXPIRED", "Action deadline has passed")
+        if monotonic_now >= job.lease_expires_monotonic:
+            raise ControlPlaneError("ACTION_LEASE_EXPIRED", "Action lease has expired")
 
     def _propagate_expired_session(
         self, session_id: str, peer: PeerCredentials, error: SessionError
@@ -3578,24 +3604,34 @@ class DaemonControlPlane:
             with self._lock:
                 self._mark_ledger_failure_locked(exc)
 
-    def _record_lease_renewal(
-        self,
-        action_id: str,
-        session_id: str,
-        lease: dict[str, Any],
-    ) -> None:
-        if self.ledger is None:
-            return
+    def _record_lease_renewal(self, job: _ActionJob, lease: dict[str, Any]) -> None:
+        assert self.ledger is not None
         try:
             self.ledger.append(
                 "ACTION_LEASE_RENEWED",
                 entity_kind="ACTION_LEASE",
-                entity_id=action_id,
-                payload={"session_id": session_id, "lease": lease},
+                entity_id=job.action.action_id,
+                payload={
+                    "session_id": job.action.session_id,
+                    "lease": lease,
+                    "conditional_on_live_lease_at_commit": True,
+                },
             )
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             with self._lock:
                 self._mark_ledger_failure_locked(exc)
+                state = job.state
+                if state in {"QUEUED", "RUNNING"} and job.terminal_override is None:
+                    job.terminal_override = (
+                        ActionState.FAILED,
+                        "DAEMON_LEDGER_WRITE_FAILED",
+                        "Action lease could not be persisted.",
+                    )
+            if state == "RUNNING":
+                self._stop_overridden_action(job)
+            elif state == "QUEUED":
+                self._terminalize_queued_override(job)
+            raise ControlPlaneError("LEDGER_UNAVAILABLE", "Cannot persist action lease") from exc
 
     def _append_supervision_event(
         self,
@@ -3664,13 +3700,14 @@ class DaemonControlPlane:
         self._ledger_failure = f"{type(error).__name__}: {error}"[:512]
         logger.error("rosclawd durable ledger failed: %s", self._ledger_failure)
 
-    def _ledger_status_locked(self) -> dict[str, Any] | None:
+    def _read_ledger_status(self) -> dict[str, Any] | None:
         if self.ledger is None:
             return None
         try:
             status = self.ledger.status()
         except Exception as exc:  # noqa: BLE001
-            self._mark_ledger_failure_locked(exc)
+            with self._lock:
+                self._mark_ledger_failure_locked(exc)
             status = {
                 "schema_version": "rosclaw.daemon.ledger.v1",
                 "path": str(self.ledger.path),
@@ -3678,8 +3715,6 @@ class DaemonControlPlane:
                 "key_path": str(self.ledger.key_path),
                 "integrity_verified": False,
             }
-        status["write_failed"] = self._ledger_write_failed
-        status["failure"] = self._ledger_failure
         return status
 
     def _persist_terminal_job(self, job: _ActionJob) -> None:

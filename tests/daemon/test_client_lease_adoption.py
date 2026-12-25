@@ -31,6 +31,7 @@ def test_track_action_lease_reads_owner_checked_status_and_schedules_renewal(
     assert observed == status
     assert client._action_leases["action-via-operatord"][0] == "action-via-operatord"
     assert client._action_leases["action-via-operatord"][2] == 0.25
+    assert client._action_leases["action-via-operatord"].next_renewal <= time.monotonic()
 
 
 def test_renewal_counts_reply_time_towards_interval(monkeypatch) -> None:

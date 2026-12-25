@@ -464,3 +464,36 @@ def test_cli_cancel_and_manual_renew_require_original_ticket(shadow_boundary, ca
     released.set()
     assert client.wait_for_action(action.action_id, timeout_sec=2)["final_state"] == "COMPLETED"
     assert dispatched == [action.action_id]
+
+
+def test_first_renewal_counts_admission_reply_time(shadow_boundary, monkeypatch):
+    from types import SimpleNamespace
+
+    facade, client, released, dispatched = shadow_boundary
+    action, _ = facade._build_action(
+        capability_id="fixture.shadow",
+        body_snapshot_hash="sha256:fixture",
+        arguments={},
+        execution_mode="SHADOW",
+    )
+    now = 100.0
+    original = client.call
+    calls = []
+
+    def delayed(method, params=None):
+        nonlocal now
+        calls.append(method)
+        result = original(method, params)
+        if method == "action.request":
+            now += result["action_lease"]["renew_interval_ms"] / 1000 + 0.01
+        return result
+
+    with monkeypatch.context() as clock:
+        clock.setattr(transport, "time", SimpleNamespace(monotonic=lambda: now))
+        clock.setattr(client, "call", delayed)
+        ticket = client.request_action(action)
+        client._renew_tracked_action_if_due(action.action_id, ticket["action_ref"])
+        assert calls == ["action.request", "action.lease.renew_bound"]
+    released.set()
+    assert client.wait_for_action(action.action_id, timeout_sec=2)["final_state"] == "COMPLETED"
+    assert dispatched == [action.action_id]

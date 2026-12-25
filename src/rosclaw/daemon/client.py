@@ -723,6 +723,7 @@ class DaemonClient:
             check_action_ticket(ticket, frozen, admission=True)
             return ticket
 
+        requested_at = time.monotonic()
         try:
             result = checked("action.request")
         except DaemonClientError as exc:
@@ -745,10 +746,12 @@ class DaemonClient:
                     },
                 ) from exc
         if result["action_created_by_request"]:
-            self._remember_action_lease(result)
+            self._remember_action_lease(result, requested_at=requested_at)
         return result
 
-    def _remember_action_lease(self, result: dict[str, Any]) -> None:
+    def _remember_action_lease(
+        self, result: dict[str, Any], *, requested_at: float | None = None
+    ) -> None:
         if result.get("state") in {"FINISHED", "CANCELLED"}:
             return
         action_id = result.get("action_id")
@@ -760,9 +763,10 @@ class DaemonClient:
             interval_ms = lease.get("renew_interval_ms", 3_000)
             if isinstance(interval_ms, int) and not isinstance(interval_ms, bool):
                 interval_sec = max(0.1, interval_ms / 1000.0)
-                tracked = _TrackedLease(
-                    session_id, time.monotonic() + interval_sec, interval_sec, result.get("action_ref")
-                )
+                # Admission and reconciliation consume the first interval. For
+                # broker adoption the lease age is unknown, so renew on first wait.
+                due = time.monotonic() if requested_at is None else requested_at + interval_sec
+                tracked = _TrackedLease(session_id, due, interval_sec, result.get("action_ref"))
                 with self._lease_lock:
                     self._action_leases[action_id] = tracked
 
@@ -1279,6 +1283,7 @@ class DaemonClient:
     ) -> dict[str, Any]:
         """Apply a decision（R1：唯一凭证是 Ed25519 OperatorDecisionProofV1）。"""
 
+        requested_at = time.monotonic()
         result = self.call(
             "operator.proposal.decide",
             {
@@ -1292,7 +1297,7 @@ class DaemonClient:
         )
         action = result.get("action")
         if isinstance(action, dict):
-            self._remember_action_lease(action)
+            self._remember_action_lease(action, requested_at=requested_at)
         return result
 
     def disarm_runtime(self, reason: str) -> dict[str, Any]:
