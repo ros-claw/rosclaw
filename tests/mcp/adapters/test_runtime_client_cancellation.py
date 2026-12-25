@@ -10,7 +10,7 @@ from rosclaw.mcp.adapters.runtime_client import RuntimeClient
 
 
 @pytest.mark.parametrize("owned", [True, False])
-async def test_cancel_closes_only_its_owned_session_and_preserves_unknown_outcome(owned):
+async def test_cancel_closes_only_its_owned_session_and_preserves_unknown_outcome(owned, tmp_path):
     entered = threading.Event()
     release = threading.Event()
     closed = []
@@ -39,8 +39,9 @@ async def test_cancel_closes_only_its_owned_session_and_preserves_unknown_outcom
         wait_for_action=wait,
         close_session=close,
     )
-    client = RuntimeClient.__new__(RuntimeClient)
-    client._daemon_client = daemon
+    client = RuntimeClient(
+        project_root=tmp_path, robot_id="fixture", runtime_profile={}, daemon_client=daemon
+    )
     client._build_action = lambda **kwargs: (action, SimpleNamespace(value="SIMULATION"))
     task = asyncio.create_task(
         client.request_action(
