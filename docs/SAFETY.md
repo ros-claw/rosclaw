@@ -97,6 +97,14 @@ admissions. A late write cannot revive an expired lease. Use the daemon's
 current status and terminal receipt to determine the outcome. Never infer
 motion or a physical stop from the renewal log.
 
+The daemon reports cumulative `lease_writes` counters for its current process.
+`commits` counts successful renewal appends, including those later rejected.
+`late_commits` counts appends returning at or after the lease expiry observed
+at the start of that request. A concurrent renewal can supersede that expiry.
+`max_commit_us` measures the slowest successful append in microseconds,
+including time waiting for the ledger. `write_failures` counts failed writes.
+These diagnostics contain no action identities and grant no authority.
+
 ## Pending cancellation
 
 After the executor accepts a cancellation request, the action can remain

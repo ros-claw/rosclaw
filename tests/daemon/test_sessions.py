@@ -721,7 +721,11 @@ def test_renewal_write_failure_cannot_acknowledge_active_lease(tmp_path, monkeyp
             assert "private storage" not in str(error.value)
             assert service.get_session(action.session_id, peer)["session"]["last_heartbeat"] == before
             assert attempts == [action.action_id]
-            assert service.get_runtime_status(peer)["ledger"]["write_failed"]
+            health = service.get_runtime_status(peer)
+            assert health["ledger"]["write_failed"]
+            assert health["lease_writes"] == {
+                "commits": 0, "write_failures": 1, "late_commits": 0, "max_commit_us": 0
+            }
             if not queued:
                 assert runtime.emergency_stop_latched
             assert not service.get_action_status(action.action_id, peer)["action_lease"]["active"]
@@ -799,6 +803,10 @@ def test_renewal_write_and_queries_cannot_delay_expiry_stop(tmp_path, monkeypatc
                     renewal.result(timeout=1)
                 assert error.value.code in {"ACTION_NOT_ACTIVE", "ACTION_LEASE_EXPIRED"}
                 assert snapshot.result(timeout=1)
+            health = service.get_runtime_status(peer)["lease_writes"]
+            assert health["commits"] == health["late_commits"] == 1
+            assert health["max_commit_us"] > 0
+            assert health["write_failures"] == 0
             release.set()
             final = _wait_state(service, action.action_id, peer, "FINISHED")
             assert final["error_code"] == "ACTION_LEASE_EXPIRED"
@@ -855,6 +863,8 @@ def test_delayed_renewal_cannot_overwrite_newer_authority(tmp_path, monkeypatch,
                     assert first.result(timeout=1) == latest
                     current = service.get_action_status(action.action_id, peer)
                     assert current["action_lease"] == latest["action_lease"]
+                    health = service.get_runtime_status(peer)["lease_writes"]
+                    assert health["commits"] == 2 and health["late_commits"] == 0
                 else:
                     with pytest.raises(ControlPlaneError) as error:
                         first.result(timeout=1)

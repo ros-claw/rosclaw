@@ -248,6 +248,10 @@ def test_status_pairs_each_blocker_with_safe_observed_value():
         "robot_id": {"private": "not an identifier"},
         "hardware_actions_executed": True,
         "daemon_blocker_values": {"forged": True},
+        "lease_writes": {
+            "commits": 17, "write_failures": False, "late_commits": -3,
+            "max_commit_us": 2314, "other": "private",
+        },
     }
     result = project_daemon_status(raw)
     assert result["daemon_blocker_values"] == {
@@ -261,5 +265,8 @@ def test_status_pairs_each_blocker_with_safe_observed_value():
     }
     assert list(result["daemon_blocker_values"]) == result["daemon_blockers"]
     assert result["hardware_actions_executed"] is None
+    assert result["lease_writes"] == {
+        "commits": 17, "write_failures": None, "late_commits": None, "max_commit_us": 2314
+    }
     assert "private" not in str(result)
     assert result["usable_for_real_execution"] is False

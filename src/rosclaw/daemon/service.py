@@ -321,6 +321,12 @@ class DaemonControlPlane:
         self._recovery_required = False
         self._recovery_action_ids: list[str] = []
         self._recovery_real_action_ids: list[str] = []
+        self._lease_writes = {
+            "commits": 0,
+            "write_failures": 0,
+            "late_commits": 0,
+            "max_commit_us": 0,
+        }
         self._ledger_write_failed = False
         self._ledger_failure: str | None = None
         self.workers = worker_manager or WorkerManager()
@@ -608,6 +614,7 @@ class DaemonControlPlane:
                 "sessions": self.sessions.status(),
                 "operator_proposals": self.operator_proposals.status(),
                 "watchdog": self._watchdog.status(),
+                "lease_writes": self._lease_writes.copy(),
                 "workers": self.workers.status(),
                 "ledger": ledger,
                 "recovery": {
@@ -1505,11 +1512,23 @@ class DaemonControlPlane:
                 expires_monotonic = monotonic_now + job.action.lease_ttl_ms / 1000.0
                 lease = job.to_dict()["action_lease"]
                 lease.update(last_renewed_at=_iso(now), expires_at=_iso(expires))
+                previous_expiry = job.lease_expires_monotonic
+            committed = None
             if self.ledger is not None:
+                before_write = time.monotonic_ns()
                 self._record_lease_renewal(job, lease)
+                after_write = time.monotonic_ns()
+                committed = (after_write - before_write) // 1000, after_write / 1e9
             # The previous committed lease governs during I/O. Never revive a
             # stopped job or let a slower concurrent renewal move expiry back.
             with self._lock:
+                if committed is not None:
+                    elapsed_us, ended = committed
+                    metrics = self._lease_writes
+                    metrics["commits"] += 1
+                    metrics["max_commit_us"] = max(metrics["max_commit_us"], elapsed_us)
+                    if ended >= previous_expiry:
+                        metrics["late_commits"] += 1
                 self._check_renewal_locked(job, utc_now(), time.monotonic())
                 if expires_monotonic > job.lease_expires_monotonic:
                     self.sessions.heartbeat(session_id, session_peer)
@@ -3311,13 +3330,14 @@ class DaemonControlPlane:
         for session in expired_sessions:
             self._handle_lost_session(session)
 
-        now_monotonic = time.monotonic()
-        now = datetime.now(UTC)
         queued: list[_ActionJob] = []
         running: list[_ActionJob] = []
         with self._lock:
             if not self._running:
                 return
+            # Include time spent waiting for the scheduler in this tick.
+            now_monotonic = time.monotonic()
+            now = datetime.now(UTC)
             for job in self._jobs.values():
                 if job.state not in {"QUEUED", "RUNNING"} or job.terminal_override is not None:
                     continue
@@ -3621,6 +3641,8 @@ class DaemonControlPlane:
                 },
             )
         except Exception as exc:
+            with self._lock:
+                self._lease_writes["write_failures"] += 1
             self._fail_action_write(job, exc, "Action lease could not be persisted.")
             raise ControlPlaneError("LEDGER_UNAVAILABLE", "Cannot persist action lease") from exc
 
