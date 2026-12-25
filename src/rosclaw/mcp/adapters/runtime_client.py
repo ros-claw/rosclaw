@@ -118,6 +118,7 @@ class RuntimeClient:
         self._daemon_client = daemon_client
         self._operator_confirm = operator_confirm
         self._supervise_actions = supervise_actions
+        self._lease_workers: ThreadPoolExecutor | None = None
         self._action_supervisors: dict[str, _ActionSupervision] = {}
         self._pending_admissions: set[asyncio.Task[dict[str, Any]]] = set()
         self._closing = False
@@ -1023,11 +1024,21 @@ class RuntimeClient:
                         return
                 ref = ticket.get("action_ref") if ticket else None
                 renew = self._daemon_client.renew_action_lease
-                while loop.time() < deadline:
-                    await asyncio.to_thread(
-                        renew, action.action_id, action.session_id, expected_action_ref=ref
-                    )
-                    await asyncio.sleep(max(0.0, min(interval, deadline - loop.time())))
+                # Ordinary tool calls can saturate the loop's shared executor.
+                # Only admitted leases use these workers, with one RPC in flight per action.
+                def heartbeat() -> None:
+                    if not self._closing and loop.time() < deadline:
+                        renew(action.action_id, action.session_id, expected_action_ref=ref)
+
+                while not self._closing and loop.time() < deadline:
+                    if self._lease_workers is None:
+                        self._lease_workers = ThreadPoolExecutor(
+                            max_workers=4, thread_name_prefix="rosclaw-lease"
+                        )
+                    # Schedule from dispatch. A slow reply already spent part of this interval.
+                    wake = min(deadline, loop.time() + interval)
+                    await loop.run_in_executor(self._lease_workers, heartbeat)
+                    await asyncio.sleep(max(0.0, wake - loop.time()))
             except DaemonRequestError as exc:
                 if exc.code == "ACTION_NOT_ACTIVE":
                     close_reason = "action_finished"
@@ -1091,6 +1102,9 @@ class RuntimeClient:
         """End transport-owned action supervision when the host exits."""
         if not self._closing:
             self._closing = True
+            if self._lease_workers is not None:
+                self._lease_workers.shutdown(wait=False, cancel_futures=True)
+                self._lease_workers = None
             # Close on the owner thread, after any cancelled but still running step.
             if self._simulation_worker is not None:
                 self._simulation_worker.submit(self._close_sandbox)

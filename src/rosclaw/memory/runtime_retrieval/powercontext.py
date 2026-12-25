@@ -33,7 +33,7 @@ def configured_lookup() -> ArtifactLookup | None:
         validate_powercontext_scope(scope)
         if not Path(socket).is_absolute() or not re.fullmatch(r"[!-~]{1,4096}", token):
             raise ValueError("Invalid PowerContext viewer binding")
-        return asyncio.run(_search(socket, scope, token, receipt, deadline))
+        return asyncio.run(_read_revision(socket, scope, token, receipt, deadline))
 
     return read
 
@@ -42,7 +42,7 @@ class _InvalidArtifactError(ValueError):
     """A successful HTTP response cannot be bound to the requested collection."""
 
 
-async def _search(
+async def _read_revision(
     socket: str,
     scope: str,
     token: str,
@@ -65,27 +65,22 @@ async def _search(
             timeout=timeout,
         ) as client,
     ):
-        body = {
-            "query": receipt.action_id,
-            "filters": {"body_id": receipt.body_id, "evidence_domain": receipt.evidence_domain},
-            "limit": 2,
-        }
-        collection = f"/v1/scopes/{scope}/artifacts/{FAMILY}"
-        async with client.stream("POST", f"{collection}/search", json=body) as response:
-            result = await _viewer_json(response, scope)
-        items = result.get("results")
-        if not isinstance(items, list) or any(
-            isinstance(row, dict) and row.get("scope_id", scope) != scope for row in items
-        ):
+        # SeekDB has already identified one receipt. An action-text search can
+        # select unrelated matches and requires a running search plugin host.
+        path = f"/v1/scopes/{scope}/artifacts/{FAMILY}/{receipt.artifact_id}"
+        async with client.stream("GET", path) as response:
+            if response.status_code == 404:
+                return {"results": []}
+            item = await _viewer_json(response, scope)
+        # ArtifactRevision returns direct references at the top level. Never
+        # accept a second, contradictory lineage or infer an absent scope.
+        if item.get("scope_id") != scope or "lineage" in item:
             raise _InvalidArtifactError
-        if len(items) != 1:
-            return result
-        item = items[0]
+        item["lineage"] = {key: item.get(key) for key in ("sources", "artifacts")}
         if not _matches(item, receipt):
             raise _InvalidArtifactError
-        # Search returns a historical revision without its current governance.
-        # Recheck the locally derived identity under the same viewer and deadline.
-        async with client.stream("GET", f"{collection}/{receipt.artifact_id}/governance") as response:
+        # A readable revision alone does not establish current governance.
+        async with client.stream("GET", f"{path}/governance") as response:
             if response.status_code == 404:
                 return {"results": []}
             state = await _viewer_json(response, scope)
@@ -102,7 +97,7 @@ async def _search(
             or state.get("replacement_artifact_id") is not None
         ):
             raise _InvalidArtifactError
-        return result
+        return {"results": [item]}
 
 
 async def _viewer_json(response: Any, scope: str) -> dict[str, Any]:

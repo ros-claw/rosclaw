@@ -342,6 +342,7 @@ def test_exact_budget_keeps_an_existing_hit_when_artifact_metadata_will_not_fit(
     [
         "none", "permission", "redirect", "large", "encoding", "slow", "duplicate",
         "pairs", "nan", "item_scope", "other_scope", "swapped", "gov_changed",
+        "missing_scope", "missing", "nested", "foreign", "derived", "missing_sources",
         "gov_retired", "gov_deprecated", "gov_incomplete", "gov_merged",
         "gov_boolean", "gov_unknown", "gov_denied", "gov_missing", "gov_scope",
         "gov_invalid", "gov_duplicate", "gov_wrong_id", "gov_slow", "gov_unavailable",
@@ -364,6 +365,8 @@ def test_cli_reads_only_operator_bound_viewer_socket_and_respects_limits(
 
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):
+            if not self.path.endswith("/governance"):
+                return self.read_artifact()
             governance.append((self.path, self.headers["Authorization"]))
             item = artifact(store)
             ref = {k: item[k] for k in ("family", "artifact_id", "revision")}
@@ -373,7 +376,7 @@ def test_cli_reads_only_operator_bound_viewer_socket_and_respects_limits(
                 "state_version": 0,
                 "merged_into_id": None,
             }
-            # The first response was valid when the search took its snapshot.
+            # The first response was valid when the viewer read the revision.
             if fault == "gov_changed":
                 ref["revision"] += 1
             elif fault == "gov_wrong_id":
@@ -404,25 +407,36 @@ def test_cli_reads_only_operator_bound_viewer_socket_and_respects_limits(
             except (BrokenPipeError, ConnectionResetError):
                 pass
 
-        def do_POST(self):
-            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-            requests.append((self.path, self.headers["Authorization"], body))
-            payload = json.dumps({"results": [artifact(store)]}).encode()
-            self.send_response({"permission": 403, "redirect": 307}.get(fault, 200))
+        def read_artifact(self):
+            requests.append((self.path, self.headers["Authorization"]))
+            item = artifact(store)
+            item.update(item.pop("lineage"), scope_id="pc-lab")
+            if fault == "swapped":
+                item["artifact_id"] = "other"
+            elif fault == "item_scope":
+                item["scope_id"] = "another"
+            elif fault == "other_scope":
+                item["content"]["scope_id"] = "another"
+            elif fault == "missing_scope":
+                del item["scope_id"]
+            elif fault == "foreign":
+                item["sources"][0]["source_id"] = "another"
+            elif fault == "missing_sources":
+                del item["sources"]
+            elif fault == "nested":
+                item["lineage"] = {"sources": [], "artifacts": []}
+            elif fault == "derived":
+                item["artifacts"] = [{"artifact_id": "parent"}]
+            payload = json.dumps(item).encode()
+            self.send_response({"permission": 403, "redirect": 307, "missing": 404}.get(fault, 200))
             if fault == "gov_slow":
                 sleep(0.32)
-            if fault == "swapped":
-                payload = json.dumps({"results": [artifact(store) | {"artifact_id": "other"}]}).encode()
             if fault == "duplicate":
-                payload = b'{"results":[],' + payload[1:]
+                payload = b'{"revision":1,' + payload[1:]
             if fault == "pairs":
-                payload = json.dumps([["results", [artifact(store)]]]).encode()
+                payload = json.dumps(list(item.items())).encode()
             if fault == "nan":
                 payload = b'{"cost":NaN,' + payload[1:]
-            if fault == "item_scope":
-                payload = json.dumps({"results": [artifact(store) | {"scope_id": "another"}]}).encode()
-            if fault == "other_scope":
-                payload = b'{"scope_id":"another",' + payload[1:]
             if fault == "large":
                 payload += b" " * 65536
             if fault == "redirect":
@@ -481,14 +495,9 @@ def test_cli_reads_only_operator_bound_viewer_socket_and_respects_limits(
     report = json.loads(output)
     (hit,) = report["hits"]
     assert len(requests) == 1
-    path, auth, query_body = requests[0]
-    assert path == "/v1/scopes/pc-lab/artifacts/physical-memory/search"
+    path, auth = requests[0]
+    assert path == f"/v1/scopes/pc-lab/artifacts/physical-memory/{artifact(store)['artifact_id']}"
     assert auth == "Bearer local-viewer"
-    assert query_body == {
-        "query": "slide-2",
-        "filters": {"body_id": "sled", "evidence_domain": "SHADOW"},
-        "limit": 2,
-    }
     if fault == "none" or fault.startswith("gov_"):
         assert governance == [
             (f"/v1/scopes/pc-lab/artifacts/physical-memory/{artifact(store)['artifact_id']}/governance",
@@ -501,7 +510,7 @@ def test_cli_reads_only_operator_bound_viewer_socket_and_respects_limits(
     else:
         assert "powercontext" not in hit
         assert report["status"] == "PARTIAL"
-        if fault == "gov_missing":
+        if fault in {"gov_missing", "missing"}:
             assert report["omissions"]["powercontext"] == "ARTIFACT_NOT_FOUND"
         elif fault == "gov_slow":
             assert report["omissions"]["powercontext"] == "TIMEOUT"
@@ -510,7 +519,8 @@ def test_cli_reads_only_operator_bound_viewer_socket_and_respects_limits(
         elif fault in ("permission", "gov_denied"):
             assert report["omissions"]["powercontext"] == "POWERCONTEXT_ACCESS_DENIED"
         elif fault.startswith("gov_") or fault in {
-            "duplicate", "pairs", "nan", "item_scope", "other_scope", "swapped"
+            "duplicate", "pairs", "nan", "item_scope", "other_scope", "swapped",
+            "missing_scope", "nested", "foreign", "derived", "missing_sources",
         }:
             assert report["omissions"]["powercontext"] == "ARTIFACT_MISMATCH"
         else:
@@ -534,7 +544,7 @@ def test_viewer_rejects_invalid_bindings_before_io(monkeypatch, socket, scope, t
     monkeypatch.setenv("ROSCLAW_PC_SCOPE", scope)
     monkeypatch.setenv("ROSCLAW_PC_READ_TOKEN", token)
     monkeypatch.setattr(
-        powercontext, "_search", lambda *_: pytest.fail("invalid IPC configuration")
+        powercontext, "_read_revision", lambda *_: pytest.fail("invalid IPC configuration")
     )
     result = retrieve(Store(), powercontext.configured_lookup())
     assert result["omissions"]["powercontext"] == "SOURCE_UNAVAILABLE"

@@ -33,6 +33,21 @@ def test_track_action_lease_reads_owner_checked_status_and_schedules_renewal(
     assert client._action_leases["action-via-operatord"][2] == 0.25
 
 
+def test_renewal_counts_reply_time_towards_interval(monkeypatch) -> None:
+    client = DaemonClient()
+    client._action_leases = {"action": _TrackedLease("session", 10.0, 0.25, REF)}
+    now = 10.0
+
+    def renew(*args, **kwargs):
+        nonlocal now
+        now += 0.2
+
+    monkeypatch.setattr(time, "monotonic", lambda: now)
+    monkeypatch.setattr(client, "renew_action_lease", renew)
+    client._renew_tracked_action_if_due("action", REF)
+    assert client._action_leases["action"].next_renewal == 10.25
+
+
 def test_status_is_read_only_but_owned_wait_renews_adopted_lease(monkeypatch) -> None:
     client = DaemonClient()
     client._action_leases = {

@@ -61,8 +61,11 @@ or with `episode_search`. A search checks only the first returned action,
 reading back its unique fact and matching all its evidence fields under the
 same deadline. For another hit repeat with that exact action ID.
 The second expert runs only for a verified, returned SeekDB receipt. The
-client checks the artifact content, source lineage, stable ID and revision
-format. Before returning a link the viewer reads the exact artifact's
+client derives the artifact ID from the verified evidence ID and reads
+`GET /v1/scopes/{scope}/artifacts/physical-memory/{artifact_id}` directly.
+This avoids starting a search worker for an already identified receipt.
+The client checks both scopes, exact content, direct Source lineage, stable
+ID and revision format. Before returning a link the viewer reads the exact artifact's
 `/governance` endpoint with the same scope and credential. The checks share
 one 500 ms budget within the query deadline. If the current revision
 differs, has been withdrawn, or cannot be checked, only the original SQL

@@ -6,6 +6,7 @@ import asyncio
 import os
 import sys
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from dataclasses import replace
 from types import SimpleNamespace
@@ -43,10 +44,14 @@ def shadow_boundary(tmp_path, monkeypatch):
     for capability in ("fixture.shadow", "robot.move_joints", "robot.grasp"):
         gateway.register_executor(capability, ExecutionMode.SHADOW, execute)
     gateway.register_executor("fixture.shadow", ExecutionMode.SIMULATION, execute)
+    def stop(*_args, **_kwargs):
+        released.set()
+        return {"physical_evidence": False}
+
     runtime = SimpleNamespace(
         submit_action=gateway.submit,
         action_gateway=gateway,
-        request_emergency_stop=lambda *_args, **_kwargs: released.set(),
+        request_emergency_stop=stop,
         stop=released.set,
     )
     service = DaemonControlPlane(runtime=runtime)
@@ -74,19 +79,64 @@ async def _submit(facade, **kwargs):
     )
 
 
-async def test_short_shadow_wait_returns_same_ticket_and_renews_without_polling(
-    shadow_boundary, monkeypatch
-):
-    facade, daemon, released, dispatched = shadow_boundary
+def _set_lease(facade, monkeypatch, ttl_ms=500, interval_ms=100):
     build_action = facade._build_action
 
     def short_lease(**kwargs):
         action, mode = build_action(**kwargs)
-        action.lease_ttl_ms = 500
-        action.renew_interval_ms = 100
+        action.lease_ttl_ms = ttl_ms
+        action.renew_interval_ms = interval_ms
         return action, mode
 
     monkeypatch.setattr(facade, "_build_action", short_lease)
+
+
+@pytest.mark.parametrize("delay", ["busy_pool", "slow_ack"])
+async def test_renewal_does_not_wait_for_unrelated_work_or_add_interval_to_rpc_time(
+    shadow_boundary, monkeypatch, delay
+):
+    facade, daemon, released, dispatched = shadow_boundary
+    _set_lease(facade, monkeypatch, 650, 350)
+    renewed = threading.Event()
+    unblock = threading.Event()
+    original = daemon.renew_action_lease
+
+    def renew(*args, **kwargs):
+        result = original(*args, **kwargs)
+        renewed.set()
+        if delay == "slow_ack":
+            unblock.wait(0.4)
+        return result
+
+    monkeypatch.setattr(daemon, "renew_action_lease", renew)
+    loop = asyncio.get_running_loop()
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        try:
+            ticket = await _submit(facade, timeout_sec=10)
+            action_id = ticket["action_id"]
+            assert await asyncio.to_thread(renewed.wait, 1)
+            with monkeypatch.context() as patch:
+                if delay == "busy_pool":
+                    patch.setattr(loop, "_default_executor", pool)
+                    loop.run_in_executor(None, unblock.wait, 3)
+                await asyncio.sleep(1.1)
+                status = daemon.get_action_status(action_id)
+                assert status["state"] == "RUNNING"
+                assert status["action_lease"]["last_renewed_at"] > ticket["action_lease"]["last_renewed_at"]
+            released.set()
+            final = await asyncio.to_thread(daemon.wait_for_action, action_id, timeout_sec=2)
+            assert final["receipt"]["final_state"] == "COMPLETED"
+            assert dispatched == [action_id]
+        finally:
+            unblock.set()
+            await facade.aclose()
+
+
+async def test_short_shadow_wait_returns_same_ticket_and_renews_without_polling(
+    shadow_boundary, monkeypatch
+):
+    facade, daemon, released, dispatched = shadow_boundary
+    _set_lease(facade, monkeypatch)
     idle = float(os.environ.get("ROSCLAW_TEST_SHADOW_IDLE_SEC", "0.8"))
     ticket = await _submit(
         facade, wait_timeout_sec=min(2, idle / 10), timeout_sec=max(30, idle + 10)

@@ -789,7 +789,8 @@ class DaemonClient:
             return
         if lease.action_ref != expected:
             raise DaemonRequestError("ACTION_REF_MISMATCH", "Tracked submission changed")
-        if time.monotonic() >= lease.next_renewal:
+        started = time.monotonic()
+        if started >= lease.next_renewal:
             try:
                 self.renew_action_lease(action_id, lease.session_id, expected_action_ref=lease.action_ref)
             except DaemonRequestError as exc:
@@ -810,7 +811,7 @@ class DaemonClient:
                 with self._lease_lock:
                     if self._action_leases.get(action_id) is lease:
                         self._action_leases[action_id] = lease._replace(
-                            next_renewal=time.monotonic() + lease.interval_sec
+                            next_renewal=started + lease.interval_sec
                         )
 
     def track_action_lease(
