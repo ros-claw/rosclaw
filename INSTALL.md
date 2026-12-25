@@ -456,11 +456,18 @@ python -I scripts/acceptance/powercontext_probe.py --body "$BODY" --domain SHADO
 
 PowerContext 1.6.2 can report a ready database and loaded plugins before
 their workers handle the first search. The usual history command can return
-partial SQL evidence with exit code zero. This check requires a verified
-physical-memory link for the exact digest. Only `READY` exits zero.
-It retries temporary viewer timeouts and unavailable service responses
-after a matching SQL read, up to 12 attempts by default. Use
-`--attempts 1` for a single measurement. A missing or retired artifact,
+partial SQL evidence with exit code zero. Its exact link check reads the
+artifact and governance directly, so even a verified link alone cannot
+confirm that the search worker is ready. The deployment probe also searches
+as the same viewer and requires a single matching revision, Source and
+receipt. Only `READY` exits zero.
+
+Every attempt checks the SQL digest and direct link again. The probe records
+temporary viewer failures, `PLUGIN_TIMEOUT` and `PLUGIN_UNAVAILABLE` on
+separate lines before retrying, up to 12 attempts by default. Each search
+has a six-second client deadline, separate from the normal 500 ms viewer
+budget. Use `--attempts 1` for a cold measurement and retain that result
+separately from any later success. A missing or retired artifact,
 access denial or evidence mismatch stops the check. It cannot write,
 reactivate an artifact, or approve execution.
 

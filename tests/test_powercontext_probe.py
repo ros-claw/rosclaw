@@ -8,6 +8,7 @@ from scripts.acceptance import powercontext_probe as probe
 @pytest.fixture
 def check(monkeypatch, capsys):
     monkeypatch.setenv("ROSCLAW_MEMORY_SCOPE", "site-a")
+    monkeypatch.setattr(probe, "_search_status", lambda *_: "READY")
     attempts = []
     monkeypatch.setattr(probe.time, "sleep", lambda _: None)
 
@@ -71,3 +72,101 @@ def test_no_retry_on_wrong_evidence_retirement_or_denial(check, reason):
 
 def test_timeout_never_counts_as_ready(check):
     assert check(*["TIMEOUT"] * 3) == (1, ["TIMEOUT"] * 3)
+
+
+@pytest.mark.parametrize("pending", ["PLUGIN_TIMEOUT", "PLUGIN_UNAVAILABLE"])
+def test_search_warmup_rechecks_direct_link_before_ready(check, monkeypatch, pending):
+    responses = iter([pending, "READY"])
+    monkeypatch.setattr(probe, "_search_status", lambda *_: next(responses))
+    assert check("FOUND", "FOUND") == (0, ["FOUND", "FOUND"])
+
+
+def test_search_mismatch_is_not_ready(check, monkeypatch):
+    monkeypatch.setattr(probe, "_search_status", lambda *_: "SEARCH_MISMATCH")
+    assert check("FOUND") == (1, ["FOUND"])
+
+
+@pytest.mark.parametrize(
+    ("fault", "expected"),
+    [
+        ("none", "READY"),
+        ("changed", "SEARCH_MISMATCH"),
+        ("foreign", "INVALID_SEARCH"),
+        ("derived", "SEARCH_MISMATCH"),
+        ("multiple", "SEARCH_MISMATCH"),
+        ("missing", "SEARCH_MISMATCH"),
+        ("denied", "POWERCONTEXT_ACCESS_DENIED"),
+        ("timeout", "PLUGIN_TIMEOUT"),
+        ("pending", "PLUGIN_UNAVAILABLE"),
+        ("other_504", "INVALID_SEARCH"),
+        ("duplicate_key", "SEARCH_UNVERIFIED"),
+    ],
+)
+def test_search_worker_must_serve_same_verified_revision(tmp_path, monkeypatch, fault, expected):
+    import json
+    import socketserver
+    import threading
+    from http.server import BaseHTTPRequestHandler
+
+    pytest.importorskip("httpx2")
+    from tests.memory.test_powercontext_readback import Store, artifact, retrieve
+
+    store = Store()
+    item = artifact(store)
+    (hit,) = retrieve(store, lambda *_: {"results": [item]})["hits"]
+    if fault == "changed":
+        item["revision"] += 1
+    if fault == "foreign":
+        item["scope_id"] = "other"
+    if fault == "derived":
+        item["lineage"]["artifacts"] = [{"artifact_id": "parent"}]
+    codes = {
+        "timeout": (504, "plugin_timeout"),
+        "pending": (503, "plugin_unavailable"),
+        "denied": (403, "forbidden"),
+        "other_504": (504, "unknown"),
+    }
+    calls = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            calls.append((self.path, self.headers["Authorization"], body))
+            code, reason = codes.get(fault, (200, None))
+            items = [item] * {"multiple": 2, "missing": 0}.get(fault, 1)
+            payload = json.dumps(
+                {"error": {"code": reason}} if reason else {"results": items}
+            ).encode()
+            if fault == "duplicate_key":
+                payload = b'{"results":[],' + payload[1:]
+            self.send_response(code)
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def log_message(self, *args):
+            pass
+
+    endpoint = str(tmp_path / "pc.sock")
+    monkeypatch.setenv("ROSCLAW_PC_SCOPE", "pc-lab")
+    monkeypatch.setenv("ROSCLAW_PC_SOCKET", endpoint)
+    monkeypatch.setenv("ROSCLAW_PC_READ_TOKEN", "viewer")
+    with socketserver.UnixStreamServer(endpoint, Handler) as server:
+        worker = threading.Thread(target=server.serve_forever, args=(0.01,), daemon=True)
+        worker.start()
+        try:
+            assert probe._search_status(hit, "sled") == expected
+        finally:
+            server.shutdown()
+            worker.join(timeout=1)
+    assert calls == [
+        (
+            "/v1/scopes/pc-lab/artifacts/physical-memory/search",
+            "Bearer viewer",
+            {
+                "query": "slide-2",
+                "filters": {"body_id": "sled", "evidence_domain": "SHADOW"},
+                "limit": 2,
+            },
+        )
+    ]

@@ -13,6 +13,7 @@ import os
 import socket
 import sys
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any
 
 import pytest
@@ -880,8 +881,15 @@ def _find_free_port(host: str = "127.0.0.1") -> int:
         return int(sock.getsockname()[1])
 
 
-async def test_unavailable_daemon_returns_same_public_reason_via_resource_and_tool(tmp_path):
-    socket_path = tmp_path / "private-workspace" / "daemon.sock"
+@pytest.mark.parametrize("reason", ["DAEMON_UNAVAILABLE", "SOCKET_PATH_TOO_LONG"])
+async def test_unavailable_daemon_returns_same_public_reason_via_resource_and_tool(tmp_path, reason):
+    # Control the length independently of pytest's configurable base directory.
+    with TemporaryDirectory(dir="/tmp") as parent:
+        name = "daemon.sock" if reason == "DAEMON_UNAVAILABLE" else "x" * 104
+        await _assert_daemon_failure(tmp_path, Path(parent) / "private-workspace" / name, reason)
+
+
+async def _assert_daemon_failure(tmp_path, socket_path, reason):
     params = StdioServerParameters(
         command=sys.executable,
         args=["-m", "rosclaw.entrypoint", "mcp", "serve"],
@@ -898,7 +906,7 @@ async def test_unavailable_daemon_returns_same_public_reason_via_resource_and_to
         assert tool.isError and tool.structuredContent == json.loads(tool.content[0].text)
         resource = json.loads(status.contents[0].text)
         assert resource["error"] == tool.structuredContent["error"]
-        assert resource["error"]["code"] == "DAEMON_UNAVAILABLE"
+        assert resource["error"]["code"] == reason
         assert resource["usable_for_real_execution"] is False
         assert "private-workspace" not in json.dumps(resource)
         assert "data" not in resource
