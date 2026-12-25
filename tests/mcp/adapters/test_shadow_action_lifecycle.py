@@ -40,7 +40,21 @@ def shadow_boundary(tmp_path, monkeypatch):
             evidence_level=EvidenceLevel.TASK_VERIFIED,
         )
 
+    class Cancellable:
+        def __call__(self, action):
+            dispatched.append(action.action_id)
+            assert released.wait(timeout=6)
+            return ActionExecutionResult(
+                final_state=ActionState.CANCELLED,
+                evidence_level=EvidenceLevel.REQUESTED,
+            )
+
+        def request_cancel(self, key):
+            return key in dispatched
+
+
     gateway = ActionGateway()
+    gateway.register_executor("fixture.cancel", ExecutionMode.SHADOW, Cancellable())
     for capability in ("fixture.shadow", "robot.move_joints", "robot.grasp"):
         gateway.register_executor(capability, ExecutionMode.SHADOW, execute)
     gateway.register_executor("fixture.shadow", ExecutionMode.SIMULATION, execute)
@@ -699,3 +713,82 @@ async def test_external_simulation_journey_uses_registered_tools_and_preserves_e
     finally:
         await facade.aclose()
         tools.tool_session.reset(token)
+
+
+@pytest.mark.parametrize("outcome", ["confirmed", "host_exit", "stalled"])
+async def test_pending_cancel_does_not_close_the_owner_or_extend_its_lease(
+    shadow_boundary, monkeypatch, outcome
+):
+    facade, client, released, dispatched = shadow_boundary
+    _set_lease(facade, monkeypatch, ttl_ms=1200, interval_ms=100)
+    refused = threading.Event()
+    attempts = []
+    renew = client.renew_action_lease
+
+    def record(*args, **kwargs):
+        try:
+            return renew(*args, **kwargs)
+        except DaemonRequestError as exc:
+            attempts.append(exc.code)
+            refused.set()
+            raise
+
+    lost = threading.Event()
+    status = client.get_action_status
+
+    def drop_first_read(action_id, *, expected_action_ref=None):
+        if refused.is_set() and not lost.is_set():
+            from rosclaw.daemon.client import DaemonResponseLostError
+
+            lost.set()
+            raise DaemonResponseLostError("TRUNCATED_FRAME", "lost cancellation status")
+        return status(action_id, expected_action_ref=expected_action_ref)
+
+    monkeypatch.setattr(client, "renew_action_lease", record)
+    monkeypatch.setattr(client, "get_action_status", drop_first_read)
+    try:
+        ticket = await facade.request_action(
+            capability_id="fixture.cancel",
+            body_snapshot_hash="sha256:fixture",
+            arguments={},
+            wait_timeout_sec=0.03,
+        )
+        key, ref = ticket["action_id"], ticket["action_ref"]
+        session = ticket["session_id"]
+        async with asyncio.timeout(2):
+            while not dispatched:
+                await asyncio.sleep(0.01)
+        ack = await facade.cancel_action(key, expected_action_ref=ref)
+        assert ack["cancel_requested"] and not ack["physical_stop_observed"]
+        before = status(key, expected_action_ref=ref)
+        assert await asyncio.to_thread(refused.wait, 1)
+        assert await asyncio.to_thread(lost.wait, 1)
+        await asyncio.sleep(0.22)
+        assert not released.is_set()
+        assert client.get_session(session)["session"]["state"] == "ACTIVE"
+        current = client.get_action_status(key, expected_action_ref=ref)
+        assert current["cancel_requested"] and current["state"] == "RUNNING"
+        assert current["action_lease"] == before["action_lease"]
+        assert not current["action_lease"]["active"]
+        if outcome == "confirmed":
+            released.set()
+        elif outcome == "host_exit":
+            await facade.aclose()
+        else:
+            assert await asyncio.to_thread(released.wait, 2)
+        final = await asyncio.to_thread(
+            client.wait_for_action, key, expected_action_ref=ref, timeout_sec=2
+        )
+        assert final["final_state"] == {
+            "confirmed": "CANCELLED",
+            "host_exit": "ORPHANED",
+            "stalled": "TIMED_OUT",
+        }[outcome]
+        assert attempts == ["ACTION_CANCEL_PENDING"]
+        assert dispatched == [key]
+        async with asyncio.timeout(2):
+            while client.get_session(session)["session"]["state"] != "CLOSED":
+                await asyncio.sleep(0.01)
+    finally:
+        released.set()
+        await facade.aclose()

@@ -217,7 +217,11 @@ class _ActionJob:
                 "renew_interval_ms": self.action.renew_interval_ms,
                 "last_renewed_at": _iso(self.last_lease_renewed_at),
                 "expires_at": _iso(self.lease_expires_at),
-                "active": self.state in {"QUEUED", "RUNNING"} and self.terminal_override is None,
+                "active": (
+                    self.state in {"QUEUED", "RUNNING"}
+                    and not self.cancel_requested
+                    and self.terminal_override is None
+                ),
             },
             "receipt": deepcopy(self.receipt),
         }
@@ -1524,8 +1528,10 @@ class DaemonControlPlane:
     def _check_renewal_locked(self, job: _ActionJob, now: datetime, monotonic_now: float) -> None:
         if job.state not in {"QUEUED", "RUNNING"} or job.terminal_override is not None:
             raise ControlPlaneError("ACTION_NOT_ACTIVE", "Action lease is no longer active")
-        if not self._running or job.cancel_requested:
+        if not self._running:
             raise ControlPlaneError("ACTION_NOT_ACTIVE", "Action is stopping")
+        if job.cancel_requested:
+            raise ControlPlaneError("ACTION_CANCEL_PENDING", "Cancellation awaits a terminal receipt")
         if self._ledger_write_failed:
             raise ControlPlaneError("LEDGER_UNAVAILABLE", "Cannot persist action lease")
         if job.deadline_passed(now, monotonic_now):
@@ -2663,9 +2669,8 @@ class DaemonControlPlane:
                         payload={},
                     )
             except Exception as exc:  # noqa: BLE001
-                with self._lock:
-                    job.cancel_write_failed = True
-                    self._mark_ledger_failure_locked(exc)
+                job.cancel_write_failed = True
+                self._fail_action_write(job, exc, "Action cancellation could not be persisted.")
             finally:
                 pending.set()
         else:
@@ -3091,6 +3096,9 @@ class DaemonControlPlane:
                     ),
                     state=ActionState.FAILED,
                 )
+                # A failed terminal commit cannot leave a CANCELLED scheduler
+                # state paired with a FAILED receipt or a successful cancel ACK.
+                job.state = "FINISHED"
                 job.receipt = receipt.to_dict()
                 receipt_payload = job.receipt
             if (
@@ -3618,20 +3626,20 @@ class DaemonControlPlane:
                 },
             )
         except Exception as exc:
-            with self._lock:
-                self._mark_ledger_failure_locked(exc)
-                state = job.state
-                if state in {"QUEUED", "RUNNING"} and job.terminal_override is None:
-                    job.terminal_override = (
-                        ActionState.FAILED,
-                        "DAEMON_LEDGER_WRITE_FAILED",
-                        "Action lease could not be persisted.",
-                    )
-            if state == "RUNNING":
-                self._stop_overridden_action(job)
-            elif state == "QUEUED":
-                self._terminalize_queued_override(job)
+            self._fail_action_write(job, exc, "Action lease could not be persisted.")
             raise ControlPlaneError("LEDGER_UNAVAILABLE", "Cannot persist action lease") from exc
+
+    def _fail_action_write(self, job: _ActionJob, exc: Exception, message: str) -> None:
+        """Fence failed lease and cancel writes before notifying a waiting caller."""
+        with self._lock:
+            self._mark_ledger_failure_locked(exc)
+            state = job.state
+            if state in {"QUEUED", "RUNNING"} and job.terminal_override is None:
+                job.terminal_override = (ActionState.FAILED, "DAEMON_LEDGER_WRITE_FAILED", message)
+        if state == "RUNNING":
+            self._stop_overridden_action(job)
+        elif state == "QUEUED":
+            self._terminalize_queued_override(job)
 
     def _append_supervision_event(
         self,

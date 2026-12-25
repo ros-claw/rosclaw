@@ -852,3 +852,68 @@ def test_delayed_renewal_cannot_overwrite_newer_authority(tmp_path, monkeypatch,
             resume.set()
             release.set()
             service.close()
+
+
+@pytest.mark.parametrize("fault", ["ACTION_CANCEL_REQUESTED", "ACTION_TERMINAL"])
+def test_cancel_persistence_failure_never_reports_durable_cancellation(tmp_path, monkeypatch, fault):
+    from rosclaw.daemon.client import DaemonClient, DaemonRequestError
+    from rosclaw.daemon.server import RosclawDaemon
+
+    runtime = _runtime()
+    started, release = threading.Event(), threading.Event()
+    requests = []
+    action = _action("cancel-fault", ttl_ms=10_000)
+
+    class Executor:
+        def __call__(self, envelope):
+            started.set()
+            assert release.wait(3)
+            return ActionExecutionResult(
+                final_state=ActionState.CANCELLED, evidence_level=EvidenceLevel.REQUESTED
+            )
+
+        def request_cancel(self, key):
+            requests.append(key)
+            return True
+
+    runtime.action_gateway.register_executor(action.capability_id, action.execution_mode, Executor())
+    with DaemonLedger(tmp_path / "data" / "ledger") as ledger:
+        service = DaemonControlPlane(runtime=runtime, ledger=ledger)
+        daemon = RosclawDaemon(service=service, socket_path=tmp_path / "daemon.sock")
+        append = ledger.append
+
+        def fail_write(event_type, **kwargs):
+            if event_type == fault:
+                raise OSError("injected failure")
+            return append(event_type, **kwargs)
+
+        daemon.start()
+        try:
+            client = DaemonClient(socket_path=daemon.socket_path)
+            ticket = client.request_action(action)
+            ref = ticket["action_ref"]
+            assert started.wait(1)
+            monkeypatch.setattr(ledger, "append", fail_write)
+            if fault == "ACTION_CANCEL_REQUESTED":
+                with pytest.raises(DaemonRequestError) as error:
+                    client.cancel_action(action.action_id, expected_action_ref=ref)
+                assert error.value.code == "OUTCOME_UNKNOWN"
+                assert runtime.emergency_stop_latched
+            else:
+                ack = client.cancel_action(action.action_id, expected_action_ref=ref)
+                assert ack["cancel_requested"] and not ack["cancelled"]
+            release.set()
+            status = client.wait_for_action(action.action_id, expected_action_ref=ref, timeout_sec=2)
+            assert status["state"] == "FINISHED"
+            assert status["final_state"] == "FAILED"
+            assert status["error_code"] == (
+                "DAEMON_LEDGER_WRITE_FAILED"
+                if fault == "ACTION_CANCEL_REQUESTED"
+                else "DAEMON_LEDGER_TERMINAL_WRITE_FAILED"
+            )
+            assert not client.cancel_action(action.action_id, expected_action_ref=ref)["cancelled"]
+            assert client.get_runtime_status()["ledger"]["write_failed"]
+            assert requests == [action.action_id]
+        finally:
+            release.set()
+            daemon.stop()

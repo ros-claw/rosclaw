@@ -85,6 +85,7 @@ def test_status_is_read_only_but_owned_wait_renews_adopted_lease(monkeypatch) ->
     "code",
     [
         "ACTION_NOT_ACTIVE",
+        "ACTION_CANCEL_PENDING",
         "ACTION_LEASE_EXPIRED",
         "ACTION_DEADLINE_EXPIRED",
         "SESSION_EXPIRED",

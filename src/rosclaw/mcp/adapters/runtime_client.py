@@ -38,6 +38,7 @@ from rosclaw.interaction.guarded import (
     REVIEW_SECONDS,
     BoundReview,
     check_guarded_action,
+    read_response,
     submitted_ref,
 )
 from rosclaw.interaction.inventory import ActionInventory
@@ -1014,6 +1015,7 @@ class RuntimeClient:
         deadline = loop.time() + max(0.0, (action.deadline_at - datetime.now(UTC)).total_seconds())
         try:
             close_reason = "action_supervision_ended"
+            ref = None
             try:
                 if proposal_id is not None:
                     ticket = await self._wait_for_operator_admission(
@@ -1043,7 +1045,18 @@ class RuntimeClient:
                     await loop.run_in_executor(self._lease_workers, heartbeat)
                     await asyncio.sleep(max(0.0, wake - loop.time()))
             except DaemonRequestError as exc:
-                if exc.code == "ACTION_NOT_ACTIVE":
+                if exc.code == "ACTION_CANCEL_PENDING":
+                    # The executor still owns the action. A premature Session
+                    # close would turn a valid cancellation into an orphan.
+                    if creation_id is None or not isinstance(ref, str):
+                        return
+                    try:
+                        await self._observe_cancellation(action.action_id, ref, deadline)
+                    except DaemonClientError as error:
+                        logger.warning("Cancellation unresolved for %s: %s", action.action_id, error)
+                        return
+                    close_reason = "action_finished"
+                elif exc.code == "ACTION_NOT_ACTIVE":
                     close_reason = "action_finished"
                 elif exc.code in {"ACTION_LEASE_EXPIRED", "ACTION_DEADLINE_EXPIRED"}:
                     # Let the watchdog retain the actual timeout reason in the receipt.
@@ -1060,6 +1073,19 @@ class RuntimeClient:
         finally:
             if not self._closing:
                 self._action_supervisors.pop(action.action_id, None)
+
+    async def _observe_cancellation(self, action_id: str, ref: str, deadline: float) -> None:
+        """Read only the original action. Never renew or repeat cancellation."""
+        loop = asyncio.get_running_loop()
+        while not self._closing and loop.time() < deadline:
+            status = await asyncio.to_thread(
+                read_response,
+                lambda: self._daemon_client.get_action_status(action_id, expected_action_ref=ref),
+            )
+            if status["state"] in {"CANCELLED", "FINISHED"}:
+                return
+            await asyncio.sleep(min(0.1, max(0.0, deadline - loop.time())))
+        raise DaemonRequestError("ACTION_WAIT_TIMEOUT", "No terminal cancellation receipt")
 
     async def _wait_for_operator_admission(
         self, proposal_id: _PendingProposal | BoundReview, action: Any, deadline: float, interval: float
@@ -1080,8 +1106,6 @@ class RuntimeClient:
                 if proposal["action_id"] != action.action_id:
                     return {}
                 if proposal["state"] == "SUBMITTED":
-                    from rosclaw.interaction.guarded import read_response
-
                     ref = submitted_ref(proposal)
                     ticket = await asyncio.to_thread(
                         read_response,

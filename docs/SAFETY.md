@@ -97,6 +97,17 @@ admissions. A late write cannot revive an expired lease. Use the daemon's
 current status and terminal receipt to determine the outcome. Never infer
 motion or a physical stop from the renewal log.
 
+## Pending cancellation
+
+After the executor accepts a cancellation request, the action can remain
+`RUNNING` with `cancel_requested=true`. Its lease cannot be extended.
+`ACTION_CANCEL_PENDING` tells the owner to observe the original action
+reference until the terminal receipt arrives. Closing the host still applies
+the session loss policy. A stalled executor remains subject to the last
+committed lease and deadline. A cancellation ACK carries no physical stop
+evidence. If a cancellation write fails, query the original reference and
+check the stop evidence.
+
 ## What ROSClaw Does Not Guarantee
 
 - ROSClaw cannot prove that a physical action is safe in all possible worlds.
