@@ -94,7 +94,22 @@ admission, authorization consumption, dispatch, cancellation and terminal
 receipts. A detected ledger failure blocks new work and renewals. The
 watchdog interrupts affected work, and dispatch and completion recheck the
 failure. Disk faults can remain undetected until the next ledger operation.
-Other synchronous operations may still contend for the scheduler lock.
+
+Action history lookup and the submission, start and terminal writes run
+outside the scheduler lock. New admissions are serialized. A pending
+submission can return `OUTCOME_UNKNOWN`. Reconcile the original ID before
+taking further action. Cancellation during a start write fences dispatch
+and waits for the same terminal commit. A provisional receipt stays private.
+
+The watchdog checks live deadlines before handing expiry records to a
+single writer. Only one batch can be outstanding. A slow batch may delay
+session audit and queued receipts. A session past its monotonic deadline
+cannot authorize dispatch or renewal while waiting for cleanup.
+
+A REAL executor retains ownership of its body through terminal persistence.
+A competing REAL dispatch can return `BODY_OUTCOME_PENDING`. Inspect the
+prior receipt and recovery state. Never automatically replay a command.
+Permit issuance and recovery review can still contend for the scheduler lock.
 A lease timeout triggers supervision and cannot bound physical braking time.
 
 `ACTION_STARTED`, `ACTION_CANCEL_REQUESTED` and normal `ACTION_TERMINAL`

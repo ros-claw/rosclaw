@@ -16,7 +16,7 @@ from collections import deque
 from collections.abc import Callable, Iterator
 from concurrent.futures import Future, ThreadPoolExecutor
 from copy import deepcopy
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from functools import partial
 from math import isfinite
@@ -158,6 +158,8 @@ class _ActionJob:
     cancel_write: threading.Event | None = None
     cancel_write_failed: bool = False
     finishing: bool = False
+    committing: bool = False
+    starting: bool = False
     stop_requested: bool = False
     stop_receipt: dict[str, Any] | None = None
     stop_completed: threading.Event = field(default_factory=threading.Event)
@@ -254,6 +256,8 @@ class _ActionJob:
                 "expires_at": _iso(self.lease_expires_at),
                 "active": (
                     self.state in {"QUEUED", "RUNNING"}
+                    and not self.committing
+                    and not self.finishing
                     and not self.cancel_requested
                     and self.terminal_override is None
                 ),
@@ -338,7 +342,15 @@ class DaemonControlPlane:
         self._mirror_failed = 0
         self._evicted_actions = 0
         self._jobs: dict[str, _ActionJob] = {}
+        # Physical ownership extends beyond the gateway's executor lock until
+        # the outcome is durable or a failed write has fenced further work.
+        self._physical_owners: dict[str, _ActionJob] = {}
+        # Serialize ID allocation and journal lookup without excluding the watchdog.
+        # Never acquire this gate while holding the scheduler lock.
+        self._admission_lock = threading.Lock()
+        self._submitting: str | None = None
         self._lock = threading.RLock()
+        self._transition = threading.Condition(self._lock)
         self._started_at = utc_now()
         self._publication_capabilities: set[str] = set()
         self._instance_id = f"daemon_{uuid.uuid4().hex}"
@@ -361,6 +373,12 @@ class DaemonControlPlane:
         self._ledger_failure: str | None = None
         self.workers = worker_manager or WorkerManager()
         self.workers.bind_disconnect(self._on_worker_generation_change)
+        # At most one expiry batch. Backpressure stays in the existing job
+        # and session tables, never in an unbounded queue of timer ticks.
+        self._expiry_writer = ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix="rosclawd-expiry"
+        )
+        self._expiry_batch: Future[None] | None = None
         self._watchdog = RuntimeWatchdog(self._watchdog_tick)
         if self.ledger is not None:
             self._operator_registry.reconcile(self.ledger.events(entity_kind="OPERATOR_ENROLLMENT"))
@@ -578,6 +596,7 @@ class DaemonControlPlane:
         # A ledger snapshot can queue behind fsync. Never hold the scheduler
         # lock while reading it, or the watchdog cannot enforce a lease expiry.
         ledger = self._read_ledger_status()
+        permits = self.permits.status()
         with self._lock:
             if ledger is not None:
                 ledger["write_failed"] = self._ledger_write_failed
@@ -640,7 +659,7 @@ class DaemonControlPlane:
                     "capacity": self._max_retained_actions,
                     "evicted": self._evicted_actions,
                 },
-                "permits": self.permits.status(),
+                "permits": permits,
                 "sessions": self.sessions.status(),
                 "operator_proposals": self.operator_proposals.status(),
                 "watchdog": self._watchdog.status(),
@@ -1553,10 +1572,16 @@ class DaemonControlPlane:
         return {"action_id": action_id, "session_id": session_id, "action_lease": lease}
 
     def _check_renewal_locked(self, job: _ActionJob, now: datetime, monotonic_now: float) -> None:
-        if job.state not in {"QUEUED", "RUNNING"} or job.terminal_override is not None:
+        if (
+            job.committing
+            or job.state not in {"QUEUED", "RUNNING"}
+            or job.terminal_override is not None
+        ):
             raise ControlPlaneError("ACTION_NOT_ACTIVE", "Action lease is no longer active")
         if job.cancel_requested:
-            raise ControlPlaneError("ACTION_CANCEL_PENDING", "Cancellation awaits a terminal receipt")
+            raise ControlPlaneError(
+                "ACTION_CANCEL_PENDING", "Cancellation awaits a terminal receipt"
+            )
         if (
             not self._running
             or job.finishing
@@ -1860,10 +1885,11 @@ class DaemonControlPlane:
         prior = self._historical_proposal(self._proposal_key(action_id))
         if prior is not None:
             return prior
-        with self._lock:
+        with self._admission_lock:
+            with self._lock:
+                in_use = action_id in self._legacy_proposal_ids or action_id in self._jobs
             if (
-                action_id in self._legacy_proposal_ids
-                or action_id in self._jobs
+                in_use
                 or self._load_persisted_job(action_id) is not None
                 or self.runtime.action_gateway.has_receipt(action_id)
             ):
@@ -2196,10 +2222,13 @@ class DaemonControlPlane:
     @contextlib.contextmanager
     def _admission(self, action: ActionEnvelope, peer: PeerCredentials) -> Iterator[None]:
         try:
-            with self._lock:
-                yield
+            with self._admission_lock:
+                try:
+                    yield
+                finally:
+                    with self._lock:
+                        self._submitting = None
         except SessionError as exc:
-            # Stop handling must run after releasing the scheduler lock.
             self._propagate_expired_session(action.session_id, peer, exc)
             raise ControlPlaneError(exc.code, exc.message) from exc
 
@@ -2215,7 +2244,8 @@ class DaemonControlPlane:
                 )
             )
         except Exception as exc:
-            self._mark_ledger_failure_locked(exc)
+            with self._lock:
+                self._mark_ledger_failure_locked(exc)
             raise ControlPlaneError("LEDGER_UNAVAILABLE", "Cannot verify proposal history") from exc
 
     def request_action(
@@ -2246,120 +2276,129 @@ class DaemonControlPlane:
             else None
         )
         with self._admission(action, peer):
-            if not self._running:
-                raise ControlPlaneError("DAEMON_STOPPING", "rosclawd is not accepting actions")
-            existing = self._jobs.get(action.action_id) or self._load_persisted_job(
-                action.action_id
+            self._require_running()
+            with self._lock:
+                existing = self._jobs.get(action.action_id)
+            if existing is None:
+                existing = self._load_persisted_job(action.action_id)
+            reserved = (
+                existing is None
+                and proposal is None
+                and self._reserved_for_operator(action.action_id)
             )
-            if existing is not None:
-                self._require_job_owner(existing, peer)
-                if existing.envelope_digest != envelope_digest:
+            with self._lock:
+                self._require_running()
+                if existing is not None:
+                    self._require_job_owner(existing, peer)
+                    if existing.envelope_digest != envelope_digest:
+                        raise ControlPlaneError(
+                            "ACTION_ID_CONFLICT",
+                            (
+                                f"Action id {action.action_id!r} is already bound to a "
+                                "different immutable request."
+                            ),
+                        )
+                    return existing.to_dict(admission_id=admission_id)
+                if proposal is None:
+                    if reserved:
+                        raise ControlPlaneError(
+                            "PROPOSAL_ACTION_ID_CONFLICT",
+                            "Action ID is reserved for operator review",
+                        )
+                elif (
+                    proposal.state is not ProposalState.PERMIT_ISSUED
+                    or proposal.action.action_id != action.action_id
+                    or proposal.origin_peer != peer
+                    or proposal.action_intent_hash != intent_hash
+                    or proposal.expires_at != authorization_expires_at
+                    or self.operator_proposals.get(proposal.request_id) is not proposal
+                ):
+                    raise ControlPlaneError("PROPOSAL_ACTION_ID_CONFLICT", "Unexpected proposal")
+                if blocker:
+                    raise ControlPlaneError(*blocker)
+                if self.runtime.action_gateway.has_receipt(action.action_id):
                     raise ControlPlaneError(
-                        "ACTION_ID_CONFLICT",
+                        "ACTION_ID_CONFLICT", "Gateway already has an unrelated result for this ID."
+                    )
+                if authorization_expires_at is not None and utc_now() >= authorization_expires_at:
+                    raise ControlPlaneError(
+                        "PROPOSAL_EXPIRED", "Operator proposal expired before admission"
+                    )
+                if action.deadline_at is None or utc_now() >= action.deadline_at:
+                    raise ControlPlaneError(
+                        "ACTION_DEADLINE_EXPIRED",
+                        "Action deadline expired before rosclawd accepted it for dispatch",
+                    )
+                if self._ledger_write_failed:
+                    raise ControlPlaneError(
+                        "LEDGER_UNAVAILABLE",
+                        "rosclawd durable ledger failed; no new actions are accepted",
+                    )
+                if action.execution_mode is ExecutionMode.REAL and self._recovery_required:
+                    raise ControlPlaneError(
+                        "RECOVERY_REVIEW_REQUIRED",
                         (
-                            f"Action id {action.action_id!r} is already bound to a "
-                            "different immutable request."
+                            "rosclawd recovered an interrupted REAL action. A daemon-UID "
+                            "operator must review and acknowledge recovery before new REAL work."
                         ),
                     )
-                return existing.to_dict(admission_id=admission_id)
-            if proposal is None:
-                if self._reserved_for_operator(action.action_id):
+                # Count only work owned by the scheduler. The worker may
+                # still be mirroring a receipt after the terminal state is visible.
+                if (
+                    len(self._jobs) >= self._queue_capacity
+                    and sum(job.state in {"QUEUED", "RUNNING"} for job in self._jobs.values())
+                    >= self._queue_capacity
+                ):
+                    raise ControlPlaneError("ACTION_QUEUE_FULL", "rosclawd action queue is full")
+                self._evict_terminal_jobs_locked()
+                if len(self._jobs) >= self._max_retained_actions:
                     raise ControlPlaneError(
-                        "PROPOSAL_ACTION_ID_CONFLICT", "Action ID is reserved for operator review"
+                        "ACTION_HISTORY_FULL",
+                        (
+                            "rosclawd retained-action capacity is full. Configure a durable "
+                            "ledger or archive evidence under operator control."
+                        ),
                     )
-            elif (
-                proposal.state is not ProposalState.PERMIT_ISSUED
-                or proposal.action.action_id != action.action_id
-                or proposal.origin_peer != peer
-                or proposal.action_intent_hash != intent_hash
-                or proposal.expires_at != authorization_expires_at
-                or self.operator_proposals.get(proposal.request_id) is not proposal
-            ):
-                raise ControlPlaneError("PROPOSAL_ACTION_ID_CONFLICT", "Unexpected proposal")
-            if blocker:
-                raise ControlPlaneError(*blocker)
-            if self.runtime.action_gateway.has_receipt(action.action_id):
-                raise ControlPlaneError(
-                    "ACTION_ID_CONFLICT", "Gateway already has an unrelated result for this ID."
+                try:
+                    self.sessions.require_action(action, peer)
+                except SessionError as exc:
+                    if exc.code != "SESSION_NOT_FOUND" or proposal is not None:
+                        raise
+                    self.sessions.adopt_action(action, peer)
+                    self.sessions.require_action(action, peer)
+                admitted = time.monotonic()
+                now = utc_now()
+                # The bound-review RPC caps execution by the signed verification
+                # budget starting at admission. Human review never extends it.
+                expires = float("inf")
+                if proposal is not None and proposal.bound_review:
+                    expires = admitted + min(
+                        action.verification_policy.timeout_sec,
+                        (action.deadline_at - now).total_seconds(),
+                    )
+                    if expires <= admitted:
+                        raise ControlPlaneError("ACTION_DEADLINE_EXPIRED", "Review deadline passed")
+                job = _ActionJob(
+                    action=action,
+                    peer=peer,
+                    intent_hash=intent_hash,
+                    envelope_digest=envelope_digest,
+                    action_ref=f"ref_{uuid.uuid4().hex}",
+                    admission_id=admission_id,
+                    submitted_at=now,
+                    execution_expires_monotonic=expires,
+                    bound_real=proposal is not None
+                    and proposal.bound_review
+                    and action.execution_mode is ExecutionMode.REAL,
+                    reviewed_shadow=proposal is not None
+                    and action.execution_mode is ExecutionMode.SHADOW,
+                    last_lease_renewed_at=now,
+                    lease_expires_at=now + timedelta(milliseconds=action.lease_ttl_ms),
+                    lease_expires_monotonic=time.monotonic() + action.lease_ttl_ms / 1000.0,
                 )
-            if authorization_expires_at is not None and utc_now() >= authorization_expires_at:
-                raise ControlPlaneError(
-                    "PROPOSAL_EXPIRED", "Operator proposal expired before admission"
-                )
-            if action.deadline_at is None or utc_now() >= action.deadline_at:
-                raise ControlPlaneError(
-                    "ACTION_DEADLINE_EXPIRED",
-                    "Action deadline expired before rosclawd accepted it for dispatch",
-                )
-            if self._ledger_write_failed:
-                raise ControlPlaneError(
-                    "LEDGER_UNAVAILABLE",
-                    "rosclawd durable ledger failed; no new actions are accepted",
-                )
-            if action.execution_mode is ExecutionMode.REAL and self._recovery_required:
-                raise ControlPlaneError(
-                    "RECOVERY_REVIEW_REQUIRED",
-                    (
-                        "rosclawd recovered an interrupted REAL action. A daemon-UID "
-                        "operator must review and acknowledge recovery before new REAL work."
-                    ),
-                )
-            # Count only work owned by the scheduler. The worker may
-            # still be mirroring a receipt after the terminal state is visible.
-            if (
-                len(self._jobs) >= self._queue_capacity
-                and sum(job.state in {"QUEUED", "RUNNING"} for job in self._jobs.values())
-                >= self._queue_capacity
-            ):
-                raise ControlPlaneError("ACTION_QUEUE_FULL", "rosclawd action queue is full")
-            self._evict_terminal_jobs_locked()
-            if len(self._jobs) >= self._max_retained_actions:
-                raise ControlPlaneError(
-                    "ACTION_HISTORY_FULL",
-                    (
-                        "rosclawd retained-action capacity is full. Configure a durable "
-                        "ledger or archive evidence under operator control."
-                    ),
-                )
-            try:
-                self.sessions.require_action(action, peer)
-            except SessionError as exc:
-                if exc.code != "SESSION_NOT_FOUND" or proposal is not None:
-                    raise
-                self.sessions.adopt_action(action, peer)
-                self.sessions.require_action(action, peer)
-            admitted = time.monotonic()
-            now = utc_now()
-            # The bound-review RPC caps execution by the signed verification
-            # budget starting at admission. Human review never extends it.
-            expires = float("inf")
-            if proposal is not None and proposal.bound_review:
-                expires = admitted + min(
-                    action.verification_policy.timeout_sec,
-                    (action.deadline_at - now).total_seconds(),
-                )
-                if expires <= admitted:
-                    raise ControlPlaneError("ACTION_DEADLINE_EXPIRED", "Review deadline passed")
-            job = _ActionJob(
-                action=action,
-                peer=peer,
-                intent_hash=intent_hash,
-                envelope_digest=envelope_digest,
-                action_ref=f"ref_{uuid.uuid4().hex}",
-                admission_id=admission_id,
-                submitted_at=now,
-                execution_expires_monotonic=expires,
-                bound_real=proposal is not None
-                and proposal.bound_review
-                and action.execution_mode is ExecutionMode.REAL,
-                reviewed_shadow=proposal is not None
-                and action.execution_mode is ExecutionMode.SHADOW,
-                last_lease_renewed_at=now,
-                lease_expires_at=now + timedelta(milliseconds=action.lease_ttl_ms),
-                lease_expires_monotonic=time.monotonic() + action.lease_ttl_ms / 1000.0,
-            )
-            # One commit binds the initial lease to its action before scheduling.
-            ticket = job.to_dict(admission_id=admission_id)
+                # One commit binds the initial lease to its action before scheduling.
+                ticket = job.to_dict(admission_id=admission_id)
+                self._submitting = action.action_id
             if self.ledger is not None:
                 try:
                     self.ledger.append(
@@ -2375,24 +2414,28 @@ class DaemonControlPlane:
                         },
                     )
                 except Exception as exc:  # noqa: BLE001
-                    self._mark_ledger_failure_locked(exc)
+                    with self._lock:
+                        self._mark_ledger_failure_locked(exc)
                     raise ControlPlaneError(
                         "LEDGER_UNAVAILABLE",
                         "rosclawd could not durably record the action submission",
                     ) from exc
-            self._jobs[action.action_id] = job
-            try:
-                job.future = self._executor.submit(self._run_action, job)
-            except Exception:  # noqa: BLE001
-                logger.exception("rosclawd could not schedule action %s", action.action_id)
-                self._reject_locked(
-                    job,
-                    ActionState.FAILED,
-                    "DAEMON_SCHEDULING_FAILED",
-                    "rosclawd could not schedule the action; no executor dispatch occurred.",
-                )
-                return job.to_dict(admission_id=admission_id)
-            return ticket
+            with self._lock:
+                self._jobs[action.action_id] = job
+                try:
+                    job.future = self._executor.submit(self._run_action, job)
+                except Exception:  # noqa: BLE001
+                    logger.exception("rosclawd could not schedule action %s", action.action_id)
+                    job.committing = True
+                else:
+                    return ticket
+            self._reject(
+                job,
+                ActionState.FAILED,
+                "DAEMON_SCHEDULING_FAILED",
+                "rosclawd could not schedule the action. No executor dispatch occurred.",
+            )
+            return job.to_dict(admission_id=admission_id)
 
     def list_active_actions(self, body_id: str, peer: PeerCredentials) -> dict[str, Any]:
         """Snapshot this Unix principal's unfinished work. Never adopt or renew it."""
@@ -2551,9 +2594,7 @@ class DaemonControlPlane:
             "data": base64.b64encode(data[offset : offset + PNG_CHUNK_BYTES]).decode("ascii"),
         }
 
-    def verify_rgbd(
-        self, action_id: str, body_id: str, peer: PeerCredentials
-    ) -> dict[str, Any]:
+    def verify_rgbd(self, action_id: str, body_id: str, peer: PeerCredentials) -> dict[str, Any]:
         """Re-read only the named owner's committed observation, outside the scheduler lock."""
         receipt = self.get_action_status(action_id, peer).get("receipt")
         if not isinstance(receipt, dict):
@@ -2630,35 +2671,30 @@ class DaemonControlPlane:
             self._require_job_owner(job, peer)
             # The owner and submission must still match at the point of mutation.
             job.check_ref(expected_action_ref)
-            if job.state in {"FINISHED", "CANCELLED"}:
+            queued = job.state == "QUEUED"
+            if queued:
+                if not job.committing and job.terminal_override is None:
+                    job.terminal_override = (
+                        ActionState.CANCELLED,
+                        "ACTION_CANCELLED_BEFORE_DISPATCH",
+                        "Action was cancelled before dispatch.",
+                    )
+                # Only the worker that owns STARTED can record its outcome.
+                # Concurrent cancellations must observe that same commit.
+                if job.starting or job.committing:
+                    self._transition.wait_for(lambda: job.receipt is not None)
+                else:
+                    assert job.future is not None
+                    job.future.cancel()
+                    job.committing = True
+            if job.receipt is not None:
+                if queued:
+                    return self._queued_cancel_result(job)
                 return {
                     "action_id": action_id,
                     "cancelled": job.state == "CANCELLED",
                     "state": job.state,
                     "message": "Action is already terminal.",
-                }
-            future = job.future
-            if job.state == "QUEUED" and future is not None:
-                # A worker can have claimed the future but still be waiting for this lock.
-                future.cancel()
-                if not self._reject_locked(
-                    job,
-                    ActionState.CANCELLED,
-                    "ACTION_CANCELLED_BEFORE_DISPATCH",
-                    "Action was cancelled while queued; no executor was dispatched.",
-                ):
-                    raise ControlPlaneError(
-                        "LEDGER_UNAVAILABLE",
-                        (
-                            "The queued action was cancelled locally, but rosclawd could "
-                            "not durably record the terminal receipt."
-                        ),
-                    )
-                return {
-                    "action_id": action_id,
-                    "cancelled": True,
-                    "state": job.state,
-                    "receipt": deepcopy(job.receipt),
                 }
             persist_cancel = (
                 job.state == "RUNNING"
@@ -2679,7 +2715,7 @@ class DaemonControlPlane:
                 job.cancel_requested = True
                 job.cancel_write = threading.Event()
             pending = job.cancel_write
-            if pending is None:
+            if not queued and pending is None:
                 return {
                     "action_id": action_id,
                     "cancelled": False,
@@ -2690,6 +2726,11 @@ class DaemonControlPlane:
                         "use emergency_stop when motion may be active."
                     ),
                 }
+        if queued:
+            assert job.terminal_override is not None
+            self._reject(job, *job.terminal_override)
+            return self._queued_cancel_result(job)
+        assert pending is not None
         # Signal and fence the executor first. A stalled journal must not hold
         # the scheduler lock or allow the terminal record to overtake cancel.
         if persist_cancel:
@@ -2719,6 +2760,22 @@ class DaemonControlPlane:
             "state": "RUNNING",
             "physical_stop_observed": False,
             "message": "Cancellation requested. Read the terminal receipt for evidence.",
+        }
+
+    @staticmethod
+    def _queued_cancel_result(job: _ActionJob) -> dict[str, Any]:
+        if job.to_dict()["error_code"] in {
+            _LEDGER_FAILURE[1],
+            "DAEMON_LEDGER_TERMINAL_WRITE_FAILED",
+        }:
+            raise ControlPlaneError(
+                "LEDGER_UNAVAILABLE", "The queued action could not be durably cancelled."
+            )
+        return {
+            "action_id": job.action.action_id,
+            "cancelled": job.state == "CANCELLED",
+            "state": job.state,
+            "receipt": deepcopy(job.receipt),
         }
 
     def emergency_stop(
@@ -2861,9 +2918,7 @@ class DaemonControlPlane:
                 return
             self._stop_started = True
             try:
-                self._stop_now(
-                    "rosclawd shutdown", source="rosclawd.shutdown", timeout_sec=1.0
-                )
+                self._stop_now("rosclawd shutdown", source="rosclawd.shutdown", timeout_sec=1.0)
             except Exception:
                 logger.exception("rosclawd shutdown stop could not be confirmed")
 
@@ -2871,7 +2926,7 @@ class DaemonControlPlane:
         """Cancel queued jobs and close resources after the shutdown stop."""
 
         self.begin_shutdown()
-        with self._lock:
+        with self._admission_lock, self._lock:
             if self._closed:
                 return
             self._closed = True
@@ -2882,6 +2937,7 @@ class DaemonControlPlane:
                 if job.state == "QUEUED" and job.future is not None
             ]
         self._watchdog.stop()
+        self._expiry_writer.shutdown(wait=True)
         for job in queued:
             try:
                 self.cancel_action(job.action.action_id)
@@ -2901,56 +2957,47 @@ class DaemonControlPlane:
             self.runtime.stop()
 
     def _run_action(self, job: _ActionJob) -> dict[str, Any]:
-        with self._lock:
-            # Cancellation can seal a local failure if the ledger write fails
-            # after this worker claims the future but before it owns the lock.
+        with self._transition:
+            # A cancellation may have claimed this job after Future.set_running.
+            if job.committing:
+                self._transition.wait_for(lambda: job.receipt is not None)
             if job.receipt is not None:
                 return job.receipt
-            if job.terminal_override is not None:
-                return self._finish_overridden_job_locked(job)
-            if self._ledger_write_failed:
-                job.terminal_override = _LEDGER_FAILURE
-                return self._finish_overridden_job_locked(job)
-            if self._stopping:
-                return self.cancel_action(job.action.action_id)["receipt"]
-            now = utc_now()
-            if job.deadline_passed(now, time.monotonic()):
-                job.terminal_override = (
-                    ActionState.TIMED_OUT,
-                    "ACTION_DEADLINE_EXPIRED",
-                    "Action expired while queued; no executor dispatch occurred.",
-                )
-                return self._finish_overridden_job_locked(job)
-            if time.monotonic() >= job.lease_expires_monotonic:
-                job.terminal_override = (
-                    ActionState.TIMED_OUT,
-                    "ACTION_LEASE_EXPIRED",
-                    "Action lease expired while queued; no executor dispatch occurred.",
-                )
-                return self._finish_overridden_job_locked(job)
-            job.state = "RUNNING"
-            job.started_at = utc_now()
+            rejection = self._preflight_blocker_locked(job)
+            if rejection is not None:
+                job.committing = True
+            else:
+                job.starting = True
+                started = utc_now()
+                checkpoint = job.lease_checkpoint()
+        if rejection is not None:
+            return self._reject(job, *rejection)
+        error = None
+        try:
             if self.ledger is not None:
-                try:
-                    self.ledger.append(
-                        "ACTION_STARTED",
-                        entity_kind="ACTION",
-                        entity_id=job.action.action_id,
-                        payload={
-                            "started_at": _iso(job.started_at),
-                            "lease_checkpoint": job.lease_checkpoint(),
-                        },
-                    )
-                except Exception as exc:  # noqa: BLE001
-                    self._mark_ledger_failure_locked(exc)
-                    self._reject_locked(
-                        job,
-                        ActionState.FAILED,
-                        "DAEMON_LEDGER_WRITE_FAILED",
-                        "rosclawd could not durably record action start; no executor dispatch occurred and no physical outcome is claimed.",
-                    )
-                    assert job.receipt is not None
-                    return job.receipt
+                self.ledger.append(
+                    "ACTION_STARTED",
+                    entity_kind="ACTION",
+                    entity_id=job.action.action_id,
+                    payload={"started_at": _iso(started), "lease_checkpoint": checkpoint},
+                )
+        except Exception as exc:  # noqa: BLE001
+            error = exc
+        with self._lock:
+            job.starting = False
+            if error is not None:
+                self._mark_ledger_failure_locked(error)
+                rejection = _LEDGER_FAILURE
+            else:
+                # The session or budget may have ended during the append.
+                rejection = self._preflight_blocker_locked(job)
+                job.started_at = started
+            if rejection is not None:
+                job.committing = True
+            else:
+                job.state = "RUNNING"
+        if rejection is not None:
+            return self._reject(job, *rejection)
 
         action = job.action
         gateway = self.runtime.action_gateway
@@ -3098,48 +3145,48 @@ class DaemonControlPlane:
                     "publication_gate": {"granted": False, "code": job.publication_rejection},
                 }
             receipt_payload = _receipt_snapshot(receipt.to_dict())
-            job.state = (
-                "CANCELLED"
+            # The executor has returned. Keep the live job pinned and the
+            # provisional receipt private until its append has succeeded.
+            job.committing = True
+            result = replace(
+                job,
+                state="CANCELLED"
                 if job.cancel_requested and receipt_payload.get("final_state") == "CANCELLED"
-                else "FINISHED"
+                else "FINISHED",
+                finished_at=utc_now(),
+                receipt=receipt_payload,
             )
-            job.finished_at = utc_now()
-            job.receipt = receipt_payload
-            try:
-                if needs_review:
-                    # A crash before this record leaves a RUNNING action.
-                    # After it, even a durable failed receipt retains review.
+        try:
+            if needs_review:
+                with self._lock:
                     self._record_recovery_locked([action.action_id])
-                self._persist_terminal_job(job)
-            except Exception as exc:  # noqa: BLE001
+            self._persist_terminal_job(result)
+        except Exception as exc:  # noqa: BLE001
+            with self._lock:
                 self._mark_ledger_failure_locked(exc)
                 if action.execution_mode is ExecutionMode.REAL:
-                    self._merge_recovery_requirement_locked(
-                        [action.action_id],
-                        [action.action_id],
-                    )
-                    try:
-                        self._stop_now(
-                            "rosclawd could not persist a REAL terminal receipt",
-                            source="rosclawd.ledger_failure",
-                            timeout_sec=1.0,
-                        )
-                    except Exception:  # noqa: BLE001
-                        logger.exception("rosclawd ledger-failure E-Stop request failed")
-                receipt = gateway.failure_receipt(
-                    action,
-                    code="DAEMON_LEDGER_TERMINAL_WRITE_FAILED",
-                    message=(
-                        "The executor returned, but rosclawd could not durably record the "
-                        "terminal receipt. The physical outcome is not trusted."
-                    ),
-                    state=ActionState.FAILED,
-                )
-                # A failed terminal commit cannot leave a CANCELLED scheduler
-                # state paired with a FAILED receipt or a successful cancel ACK.
-                job.state = "FINISHED"
-                job.receipt = receipt.to_dict()
-                receipt_payload = job.receipt
+                    self._supervision_state = SupervisionState.ESTOPPED
+                    self._merge_recovery_requirement_locked([action.action_id], [action.action_id])
+            if action.execution_mode is ExecutionMode.REAL:
+                self._request_safety_stop("rosclawd could not persist a REAL terminal receipt")
+            receipt = gateway.failure_receipt(
+                action,
+                code="DAEMON_LEDGER_TERMINAL_WRITE_FAILED",
+                message=(
+                    "The executor returned, but rosclawd could not durably record the "
+                    "terminal receipt. The physical outcome is not trusted."
+                ),
+                state=ActionState.FAILED,
+            )
+            result.state = "FINISHED"
+            receipt_payload = receipt.to_dict()
+        with self._lock:
+            job.state = result.state
+            job.finished_at = result.finished_at
+            job.receipt = receipt_payload
+            job.committing = False
+            if self._physical_owners.get(action.body_id) is job:
+                del self._physical_owners[action.body_id]
             if (
                 action.execution_mode is ExecutionMode.REAL
                 and receipt_payload.get("dispatch_result", {}).get("accepted") is True
@@ -3166,10 +3213,14 @@ class DaemonControlPlane:
                 return (ActionState.BLOCKED, *_BINDING_CHANGED)
             if blocker:
                 return (ActionState.BLOCKED, *blocker)
+            if job.action.execution_mode is ExecutionMode.REAL:
+                self._physical_owners[job.action.body_id] = job
             job.executor_dispatch_started = True
             return None
 
-    def _dispatch_blocker_locked(self, job: _ActionJob) -> tuple[ActionState, str, str] | None:
+    def _preflight_blocker_locked(
+        self, job: _ActionJob, *, dispatch: bool = False
+    ) -> tuple[ActionState, str, str] | None:
         if job.terminal_override is not None:
             return job.terminal_override
         if self._ledger_write_failed:
@@ -3204,6 +3255,20 @@ class DaemonControlPlane:
                 "ACTION_LEASE_EXPIRED",
                 "Action lease expired during preflight; no executor was dispatched.",
             )
+        if job.action.execution_mode is ExecutionMode.REAL:
+            owner = self._physical_owners.get(job.action.body_id)
+            if owner is not None and owner is not job and (dispatch or owner.finishing):
+                return (
+                    ActionState.BLOCKED,
+                    "BODY_OUTCOME_PENDING",
+                    "A prior physical action on this body still awaits its terminal receipt.",
+                )
+        return None
+
+    def _dispatch_blocker_locked(self, job: _ActionJob) -> tuple[ActionState, str, str] | None:
+        rejection = self._preflight_blocker_locked(job, dispatch=True)
+        if rejection is not None:
+            return rejection
         if job.action.execution_mode is ExecutionMode.REAL or job.reviewed_shadow:
             if job.permit_revoked is None or job.permit_revoked.is_set():
                 return (
@@ -3340,8 +3405,11 @@ class DaemonControlPlane:
                     "EMERGENCY_STOP_LATCHED",
                     "REAL supervision was interrupted.",
                 )
-        if job.executor_dispatch_started and (job.session_lost or not self._session_live(job)):
-            if action.orphan_policy is OrphanPolicy.CONTINUE_UNTIL_DEADLINE:
+        if job.session_lost or not self._session_live(job):
+            if (
+                job.executor_dispatch_started
+                and action.orphan_policy is OrphanPolicy.CONTINUE_UNTIL_DEADLINE
+            ):
                 return None
             return ActionState.ORPHANED, "AGENT_SESSION_LOST", "Owning Agent Session was lost."
         if monotonic_now >= job.lease_expires_monotonic:
@@ -3349,31 +3417,50 @@ class DaemonControlPlane:
         return None
 
     def _watchdog_tick(self) -> None:
-        expired_sessions = self.sessions.expire_sessions()
-        for session in expired_sessions:
-            self._handle_lost_session(session)
-
-        queued: list[_ActionJob] = []
         running: list[_ActionJob] = []
+        queued: list[_ActionJob] = []
         with self._lock:
             if not self._running:
                 return
-            # Include time spent waiting for the scheduler in this tick.
+            # Enforce deadlines directly even while a previous batch is writing.
             now_monotonic = time.monotonic()
             now = datetime.now(UTC)
             for job in self._jobs.values():
-                if job.state not in {"QUEUED", "RUNNING"} or job.terminal_override is not None:
+                if job.committing or job.state not in {"QUEUED", "RUNNING"}:
                     continue
-                override = self._interruption(job, now, now_monotonic)
-                if override is None:
-                    continue
-                job.terminal_override = override
-                (queued if job.state == "QUEUED" else running).append(job)
+                if job.terminal_override is None:
+                    job.terminal_override = self._interruption(job, now, now_monotonic)
+                    if job.terminal_override is not None and job.state == "RUNNING":
+                        running.append(job)
+                if job.terminal_override is not None and job.state == "QUEUED" and not job.starting:
+                    queued.append(job)
         for job in running:
             self._stop_overridden_action(job)
-        for job in queued:
-            self._terminalize_queued_override(job)
         self._report_worker_supervision()
+        with self._lock:
+            if not self._running or (
+                self._expiry_batch is not None and not self._expiry_batch.done()
+            ):
+                return
+            expired = self.sessions.expire_sessions()
+            if queued or expired:
+                try:
+                    self._expiry_batch = self._expiry_writer.submit(
+                        self._write_expiry_batch, queued, expired
+                    )
+                except RuntimeError as exc:
+                    self._mark_ledger_failure_locked(exc)
+
+    def _write_expiry_batch(self, queued: list[_ActionJob], expired: list[AgentSession]) -> None:
+        try:
+            for job in queued:
+                self._terminalize_queued_override(job)
+            for session in expired:
+                self._handle_lost_session(session)
+        except Exception as exc:
+            with self._lock:
+                self._mark_ledger_failure_locked(exc)
+            logger.exception("rosclawd failed to record expiry")
 
     def _report_worker_supervision(self) -> None:
         get_driver = getattr(self.runtime, "get_driver", None)
@@ -3395,6 +3482,7 @@ class DaemonControlPlane:
                     or job.state != "RUNNING"
                     or job.terminal_override is not None
                     or job.cancel_requested
+                    or job.finishing
                     or job.session_lost
                     or not job.executor_dispatch_started
                     or job.permit_revoked is None
@@ -3415,10 +3503,15 @@ class DaemonControlPlane:
         running: list[_ActionJob] = []
         with self._lock:
             for job in self._jobs.values():
-                if job.action.session_id != session.session_id or job.state not in {
-                    "QUEUED",
-                    "RUNNING",
-                }:
+                if (
+                    job.committing
+                    or job.action.session_id != session.session_id
+                    or job.state
+                    not in {
+                        "QUEUED",
+                        "RUNNING",
+                    }
+                ):
                     continue
                 job.session_lost = True
                 if (
@@ -3459,17 +3552,13 @@ class DaemonControlPlane:
     def _terminalize_queued_override(self, job: _ActionJob) -> None:
         with self._lock:
             future = job.future
-            if job.state != "QUEUED" or future is None or not future.cancel():
+            if job.committing or job.state != "QUEUED" or future is None or not future.cancel():
                 return
-            self._finish_overridden_job_locked(job)
+            job.committing = True
+            assert job.terminal_override is not None
+        self._reject(job, *job.terminal_override)
 
-    def _finish_overridden_job_locked(self, job: _ActionJob) -> dict[str, Any]:
-        assert job.terminal_override is not None
-        self._reject_locked(job, *job.terminal_override)
-        assert job.receipt is not None
-        return job.receipt
-
-    def _reject_locked(
+    def _reject(
         self,
         job: _ActionJob,
         state: ActionState,
@@ -3477,32 +3566,41 @@ class DaemonControlPlane:
         message: str,
         *,
         recovering: bool = False,
-    ) -> bool:
-        """Seal a pre-dispatch rejection or restart outcome through the normal commit barrier."""
+    ) -> dict[str, Any]:
+        """Only the writer reserved under the scheduler lock may finish a rejected job."""
+        assert recovering or job.committing
         gateway = self.runtime.action_gateway
         receipt = gateway.failure_receipt(job.action, state, code, message)
-        job.state = "CANCELLED" if state == ActionState.CANCELLED else "FINISHED"
-        job.finished_at = utc_now()
-        job.receipt = receipt.to_dict()
+        result = replace(
+            job,
+            state="CANCELLED" if state == ActionState.CANCELLED else "FINISHED",
+            finished_at=utc_now(),
+            receipt=receipt.to_dict(),
+        )
         try:
-            self._persist_terminal_job(job)
+            self._persist_terminal_job(result)
         except Exception as exc:
-            self._mark_ledger_failure_locked(exc)
+            with self._lock:
+                self._mark_ledger_failure_locked(exc)
             if recovering:
                 raise
-            # No executor ran. Report the local failure, never a durable cancellation.
             receipt = gateway.failure_receipt(
                 job.action,
                 ActionState.FAILED,
                 "DAEMON_LEDGER_TERMINAL_WRITE_FAILED",
                 "The action did not dispatch and its outcome could not be persisted.",
             )
-            job.state = "FINISHED"
-            job.receipt = receipt.to_dict()
+            result.state = "FINISHED"
+            result.receipt = receipt.to_dict()
+        with self._transition:
+            job.state = result.state
+            job.finished_at = result.finished_at
+            job.receipt = result.receipt
+            job.committing = False
+            self._transition.notify_all()
             self._commit_receipt_locked(job, PendingReceipt(self._gateway_owner), receipt)
-            return False
-        self._commit_receipt_locked(job, PendingReceipt(self._gateway_owner), receipt)
-        return True
+            assert job.receipt is not None
+            return job.receipt
 
     def _commit_receipt_locked(
         self, job: _ActionJob, pending: PendingReceipt, receipt: ExecutionReceipt
@@ -3761,7 +3859,11 @@ class DaemonControlPlane:
             payload={
                 "scheduler_state": job.state,
                 # Recovery cannot reconstruct heartbeats lost with the process.
-                **({"lease_checkpoint": job.lease_checkpoint()} if job.lease_history_complete else {}),
+                **(
+                    {"lease_checkpoint": job.lease_checkpoint()}
+                    if job.lease_history_complete
+                    else {}
+                ),
                 "finished_at": _iso(job.finished_at),
                 "receipt": job.receipt,
                 **({"fault_code": fault} if fault else {}),
@@ -3781,6 +3883,10 @@ class DaemonControlPlane:
         """Keep owner/ref checks atomic without blocking the watchdog on a cache miss."""
         with self._lock:
             job = self._jobs.get(action_id)
+            if job is None and action_id == self._submitting:
+                raise ControlPlaneError(
+                    "OUTCOME_UNKNOWN", "Admission pending. Recheck the original ID."
+                )
             if job is not None or self.ledger is None:
                 yield job
                 return
@@ -3790,9 +3896,12 @@ class DaemonControlPlane:
         history = self._load_persisted_job(action_id)
         with self._lock:
             live = self._jobs.get(action_id)
-            if live is None and history is not None and history.receipt is None:
+            if live is None and (
+                action_id == self._submitting or (history is not None and history.receipt is None)
+            ):
                 raise ControlPlaneError(
-                    "OUTCOME_UNKNOWN", "No live owner for unfinished history. Recheck the original ID."
+                    "OUTCOME_UNKNOWN",
+                    "No live owner for unfinished history. Recheck the original ID.",
                 )
             yield live or history
 
@@ -4085,7 +4194,7 @@ class DaemonControlPlane:
                     "is claimed."
                 )
                 final_state = ActionState.CANCELLED
-            self._reject_locked(job, final_state, code, message, recovering=True)
+            self._reject(job, final_state, code, message, recovering=True)
 
     def _merge_recovery_requirement_locked(
         self,
