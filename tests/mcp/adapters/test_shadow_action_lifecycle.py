@@ -792,3 +792,45 @@ async def test_pending_cancel_does_not_close_the_owner_or_extend_its_lease(
     finally:
         released.set()
         await facade.aclose()
+
+
+@pytest.mark.parametrize("code", ["ACTION_NOT_ACTIVE", "LEDGER_UNAVAILABLE"])
+async def test_refused_heartbeat_is_not_a_terminal_receipt(shadow_boundary, monkeypatch, code):
+    facade, client, released, dispatched = shadow_boundary
+    _set_lease(facade, monkeypatch, ttl_ms=1800, interval_ms=100)
+    refuse = threading.Event()
+    reads = []
+    original = client.renew_action_lease
+    status = client.get_action_status
+
+    def renew(*args, **kwargs):
+        if refuse.is_set():
+            raise DaemonRequestError(code, "no extension during terminal processing")
+        return original(*args, **kwargs)
+
+    def observe(action_id, *, expected_action_ref=None):
+        if refuse.is_set():
+            reads.append((action_id, expected_action_ref))
+        return status(action_id, expected_action_ref=expected_action_ref)
+
+    monkeypatch.setattr(client, "renew_action_lease", renew)
+    monkeypatch.setattr(client, "get_action_status", observe)
+    try:
+        ticket = await _submit(facade)
+        key, ref = ticket["action_id"], ticket["action_ref"]
+        refuse.set()
+        async with asyncio.timeout(1):
+            while not reads and key in facade._action_supervisors:
+                await asyncio.sleep(0.01)
+        assert reads and set(reads) == {(key, ref)}
+        assert client.get_session(ticket["session_id"])["session"]["state"] == "ACTIVE"
+        released.set()
+        async with asyncio.timeout(2):
+            while key in facade._action_supervisors:
+                await asyncio.sleep(0.01)
+        assert client.get_session(ticket["session_id"])["session"]["state"] == "CLOSED"
+        assert status(key, expected_action_ref=ref)["final_state"] == "COMPLETED"
+        assert dispatched == [key]
+    finally:
+        released.set()
+        await facade.aclose()

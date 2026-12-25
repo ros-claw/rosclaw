@@ -1045,18 +1045,16 @@ class RuntimeClient:
                     await loop.run_in_executor(self._lease_workers, heartbeat)
                     await asyncio.sleep(max(0.0, wake - loop.time()))
             except DaemonRequestError as exc:
-                if exc.code == "ACTION_CANCEL_PENDING":
-                    # The executor still owns the action. A premature Session
-                    # close would turn a valid cancellation into an orphan.
+                if exc.code in {"ACTION_CANCEL_PENDING", "ACTION_NOT_ACTIVE", "LEDGER_UNAVAILABLE"}:
+                    # An executor may still be finalizing. Closing the session
+                    # before its receipt can incorrectly orphan the action.
                     if creation_id is None or not isinstance(ref, str):
                         return
                     try:
-                        await self._observe_cancellation(action.action_id, ref, deadline)
+                        await self._observe_terminal(action.action_id, ref, deadline)
                     except DaemonClientError as error:
-                        logger.warning("Cancellation unresolved for %s: %s", action.action_id, error)
+                        logger.warning("Terminal status unresolved for %s: %s", action.action_id, error)
                         return
-                    close_reason = "action_finished"
-                elif exc.code == "ACTION_NOT_ACTIVE":
                     close_reason = "action_finished"
                 elif exc.code in {"ACTION_LEASE_EXPIRED", "ACTION_DEADLINE_EXPIRED"}:
                     # Let the watchdog retain the actual timeout reason in the receipt.
@@ -1074,7 +1072,7 @@ class RuntimeClient:
             if not self._closing:
                 self._action_supervisors.pop(action.action_id, None)
 
-    async def _observe_cancellation(self, action_id: str, ref: str, deadline: float) -> None:
+    async def _observe_terminal(self, action_id: str, ref: str, deadline: float) -> None:
         """Read only the original action. Never renew or repeat cancellation."""
         loop = asyncio.get_running_loop()
         while not self._closing and loop.time() < deadline:
@@ -1085,7 +1083,7 @@ class RuntimeClient:
             if status["state"] in {"CANCELLED", "FINISHED"}:
                 return
             await asyncio.sleep(min(0.1, max(0.0, deadline - loop.time())))
-        raise DaemonRequestError("ACTION_WAIT_TIMEOUT", "No terminal cancellation receipt")
+        raise DaemonRequestError("ACTION_WAIT_TIMEOUT", "No terminal action receipt")
 
     async def _wait_for_operator_admission(
         self, proposal_id: _PendingProposal | BoundReview, action: Any, deadline: float, interval: float
