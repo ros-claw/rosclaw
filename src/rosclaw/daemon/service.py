@@ -1485,8 +1485,7 @@ class DaemonControlPlane:
         self._require_running()
         session_peer = peer
         try:
-            with self._lock:
-                job = self._jobs.get(action_id) or self._load_persisted_job(action_id)
+            with self._locked_job(action_id) as job:
                 if job is None:
                     raise ControlPlaneError("ACTION_NOT_FOUND", f"No action {action_id!r} exists")
                 self._require_job_owner(job, peer)
@@ -1873,8 +1872,7 @@ class DaemonControlPlane:
         # ACTION_SUBMITTED is durable before OPERATOR_PROPOSAL_SUBMITTED. A crash
         # between them cannot turn a possibly executed action into a fresh grant.
         action_id = proposal.action.action_id
-        with self._lock:
-            job = self._jobs.get(action_id) or self._load_persisted_job(action_id)
+        with self._locked_job(action_id) as job:
             if job is None:
                 if proposal.state is ProposalState.INVALIDATED:
                     return
@@ -2416,8 +2414,7 @@ class DaemonControlPlane:
         admission_id: str | None = None,
     ) -> dict[str, Any]:
         expected_digest = fact_digest(expected.to_dict()) if expected is not None else None
-        with self._lock:
-            job = self._jobs.get(action_id) or self._load_persisted_job(action_id)
+        with self._locked_job(action_id) as job:
             if job is None:
                 raise ControlPlaneError(
                     "ACTION_NOT_FOUND",
@@ -2484,8 +2481,7 @@ class DaemonControlPlane:
         ):
             raise ControlPlaneError("INVALID_ARGUMENT", "Invalid RGB-D chunk selector")
         self._require_running()
-        with self._lock:
-            job = self._jobs.get(action_id) or self._load_persisted_job(action_id)
+        with self._locked_job(action_id) as job:
             if job is None:
                 raise ControlPlaneError("ACTION_NOT_FOUND", "No matching action")
             # Daemon administration alone does not confer permission to export a frame.
@@ -2587,8 +2583,7 @@ class DaemonControlPlane:
     ) -> dict[str, Any]:
         """Cancel queued work or request a scoped cancellation from an active executor."""
 
-        with self._lock:
-            job = self._jobs.get(action_id) or self._load_persisted_job(action_id)
+        with self._locked_job(action_id) as job:
             if job is None:
                 raise ControlPlaneError(
                     "ACTION_NOT_FOUND",
@@ -3753,13 +3748,34 @@ class DaemonControlPlane:
         for action_id, events in grouped.items():
             self._jobs[action_id] = self._decode_persisted_job(events)
 
+    @contextlib.contextmanager
+    def _locked_job(self, action_id: str) -> Iterator[_ActionJob | None]:
+        """Keep owner/ref checks atomic without blocking the watchdog on a cache miss."""
+        with self._lock:
+            job = self._jobs.get(action_id)
+            if job is not None or self.ledger is None:
+                yield job
+                return
+
+        # Admission publishes to the journal before the in-memory queue. Never
+        # mutate an incomplete snapshot if admission or eviction raced the read.
+        history = self._load_persisted_job(action_id)
+        with self._lock:
+            live = self._jobs.get(action_id)
+            if live is None and history is not None and history.receipt is None:
+                raise ControlPlaneError(
+                    "OUTCOME_UNKNOWN", "No live owner for unfinished history. Recheck the original ID."
+                )
+            yield live or history
+
     def _load_persisted_job(self, action_id: str) -> _ActionJob | None:
         if self.ledger is None:
             return None
         try:
             events = self.ledger.events(entity_kind="ACTION", entity_id=action_id)
         except Exception as exc:  # noqa: BLE001
-            self._mark_ledger_failure_locked(exc)
+            with self._lock:
+                self._mark_ledger_failure_locked(exc)
             raise ControlPlaneError(
                 "LEDGER_UNAVAILABLE",
                 "rosclawd could not verify its durable action history",

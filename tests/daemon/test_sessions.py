@@ -734,7 +734,8 @@ def test_renewal_write_failure_cannot_acknowledge_active_lease(tmp_path, monkeyp
             service.close()
 
 
-def test_renewal_write_and_runtime_status_cannot_delay_expiry_stop(tmp_path, monkeypatch):
+@pytest.mark.parametrize("query", ["runtime", "status", "cancel", "renew"])
+def test_renewal_write_and_queries_cannot_delay_expiry_stop(tmp_path, monkeypatch, query):
     runtime = _runtime()
     started, release = threading.Event(), threading.Event()
     writing, reading, resume = threading.Event(), threading.Event(), threading.Event()
@@ -753,9 +754,23 @@ def test_renewal_write_and_runtime_status_cannot_delay_expiry_stop(tmp_path, mon
                 assert resume.wait(3)
             return append(event_type, **kwargs)
 
-        def read():
+        events = ledger.events
+
+        def read(**kwargs):
             reading.set()
-            return status()
+            return status() if query == "runtime" else events(**kwargs)
+
+        def lookup():
+            if query == "runtime":
+                return service.get_runtime_status(peer)["emergency_stop_latched"]
+            with pytest.raises(ControlPlaneError) as missing:
+                if query == "cancel":
+                    service.cancel_action("missing", peer)
+                elif query == "renew":
+                    service.renew_action_lease("missing", action.session_id, peer)
+                else:
+                    service.get_action_status("missing", peer)
+            return missing.value.code == "ACTION_NOT_FOUND"
 
         service.start()
         try:
@@ -763,7 +778,7 @@ def test_renewal_write_and_runtime_status_cannot_delay_expiry_stop(tmp_path, mon
             assert started.wait(1)
             before = service.get_action_status(action.action_id, peer)["action_lease"]
             monkeypatch.setattr(ledger, "_append_locked", slow_append)
-            monkeypatch.setattr(ledger, "status", read)
+            monkeypatch.setattr(ledger, "status" if query == "runtime" else "events", read)
             with ThreadPoolExecutor(max_workers=2) as pool:
                 renewal = pool.submit(
                     service.renew_action_lease, action.action_id, action.session_id, peer
@@ -771,7 +786,7 @@ def test_renewal_write_and_runtime_status_cannot_delay_expiry_stop(tmp_path, mon
                 try:
                     assert writing.wait(1)
                     assert service.get_action_status(action.action_id, peer)["action_lease"] == before
-                    snapshot = pool.submit(service.get_runtime_status, peer)
+                    snapshot = pool.submit(lookup)
                     assert reading.wait(1)
                     until = time.monotonic() + 1.2
                     while not runtime.emergency_stop_latched and time.monotonic() < until:
@@ -783,7 +798,7 @@ def test_renewal_write_and_runtime_status_cannot_delay_expiry_stop(tmp_path, mon
                 with pytest.raises(ControlPlaneError) as error:
                     renewal.result(timeout=1)
                 assert error.value.code in {"ACTION_NOT_ACTIVE", "ACTION_LEASE_EXPIRED"}
-                assert snapshot.result(timeout=1)["emergency_stop_latched"]
+                assert snapshot.result(timeout=1)
             release.set()
             final = _wait_state(service, action.action_id, peer, "FINISHED")
             assert final["error_code"] == "ACTION_LEASE_EXPIRED"
@@ -917,3 +932,43 @@ def test_cancel_persistence_failure_never_reports_durable_cancellation(tmp_path,
         finally:
             release.set()
             daemon.stop()
+
+
+def test_history_miss_rechecks_live_submission_before_return(tmp_path, monkeypatch):
+    runtime = _runtime()
+    started, release = threading.Event(), threading.Event()
+    read, resume = threading.Event(), threading.Event()
+    peer = PeerCredentials(pid=11, uid=os.geteuid(), gid=os.getegid())
+    action = _action("concurrent-admission", ttl_ms=10_000)
+    runtime.action_gateway.register_executor(
+        action.capability_id, action.execution_mode, _blocking_executor(started, release)
+    )
+    with DaemonLedger(tmp_path / "data" / "ledger") as ledger:
+        service = DaemonControlPlane(runtime=runtime, ledger=ledger)
+        events = ledger.events
+
+        def delayed_read(**kwargs):
+            result = events(**kwargs)
+            if kwargs.get("entity_id") == action.action_id and not read.is_set():
+                read.set()
+                assert resume.wait(3)
+            return result
+
+        service.start()
+        try:
+            monkeypatch.setattr(ledger, "events", delayed_read)
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                lookup = pool.submit(service.get_action_status, action.action_id, peer)
+                try:
+                    assert read.wait(1)
+                    ticket = pool.submit(service.request_action, action, peer).result(timeout=2)
+                    assert started.wait(1)
+                finally:
+                    resume.set()
+                observed = lookup.result(timeout=1)
+                assert observed["action_ref"] == ticket["action_ref"]
+                assert observed["state"] == "RUNNING"
+        finally:
+            resume.set()
+            release.set()
+            service.close()
