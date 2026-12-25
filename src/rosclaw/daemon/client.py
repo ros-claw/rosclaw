@@ -475,7 +475,8 @@ def project_daemon_status(result: dict[str, Any]) -> dict[str, Any]:
     count = result.get("hardware_actions_executed")
     ledger = {key: flag(key, "ledger") for key in ("integrity_verified", "write_failed")}
     recovery = {"required": flag("required", "recovery")}
-    writes = result.get("lease_writes")
+    renewals = result.get("lease_renewals")
+    writes = result.get("lease_writes")  # Prior daemon versions wrote every heartbeat.
     lease_writes: dict[str, int | None] = {}
     if isinstance(writes, dict):
         for key in ("commits", "write_failures", "late_commits", "max_commit_us"):
@@ -514,6 +515,7 @@ def project_daemon_status(result: dict[str, Any]) -> dict[str, Any]:
         "supervision_state": state,
         "hardware_actions_executed": count if type(count) is int and count >= 0 else None,
         "ledger": ledger,
+        **({"lease_renewals": renewals} if type(renewals) is int and renewals >= 0 else {}),
         **({"lease_writes": lease_writes} if lease_writes else {}),
         "recovery": recovery,
         "daemon_blockers": list(blockers),

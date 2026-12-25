@@ -520,7 +520,7 @@ def test_foreground_keeps_lease_until_terminal_without_another_prompt(review_fix
         future = pool.submit(request, review_fixture, decision(review_fixture))
         try:
             until = time.monotonic() + 5
-            while not control.ledger.events(event_type="ACTION_LEASE_RENEWED"):
+            while not client.get_runtime_status()["lease_renewals"]:
                 if future.done():
                     future.result()
                 if time.monotonic() > until:

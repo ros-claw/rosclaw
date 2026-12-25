@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import contextlib
 import threading
 import time
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
@@ -165,6 +167,13 @@ class SessionManager:
             ttl_ms=max(DEFAULT_SESSION_TTL_MS, action.lease_ttl_ms),
             peer=peer,
         )
+
+    @contextlib.contextmanager
+    def guard_action(self, action: ActionEnvelope, peer: PeerCredentials) -> Iterator[None]:
+        """Hold the session stable during an in-memory action transition."""
+        with self._lock:
+            self.require_action(action, peer)
+            yield
 
     def require_action(self, action: ActionEnvelope, peer: PeerCredentials) -> AgentSession:
         with self._lock:

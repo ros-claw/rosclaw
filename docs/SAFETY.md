@@ -81,29 +81,35 @@ The following actions require explicit human confirmation by default:
 
 ## Action lease history
 
-For new ledger entries, read the initial lease from
-`ACTION_SUBMITTED.payload.action_lease` and its session ID from
-`payload.action.session_id`. Both are committed together before scheduling.
-Subsequent renewals retain their `ACTION_LEASE_RENEWED` records. Older ledgers
-may also contain a duplicate `ACTION_LEASE_CREATED` event. Readers should count
-one initial lease per admitted action. Historical entries remain intact.
+The daemon commits the initial lease in `ACTION_SUBMITTED.payload.action_lease`
+before scheduling. The session ID is in `payload.action.session_id`. While
+the daemon is alive it renews the action and session together in memory.
+Renewal checks the owner, action reference when supplied, session scope,
+execution deadline, monotonic lease expiry, and current authority. Only the
+supervising host renews. Reading status has no effect on expiry.
 
-A renewal marked `conditional_on_live_lease_at_commit` records the requested
-extension. The previous lease remains in force while the ledger is written.
-Only a successful write followed by a live session, action and lease check
-can extend it. If the write fails, the daemon rejects renewal, requests a
-stop for the running action or rejects the queued action, and blocks new
-admissions. A late write cannot revive an expired lease. Use the daemon's
-current status and terminal receipt to determine the outcome. Never infer
-motion or a physical stop from the renewal log.
+A successful renewal acknowledges the current daemon generation only. It
+does not wait for a ledger append. The daemon still synchronously persists
+admission, authorization consumption, dispatch, cancellation and terminal
+receipts. A detected ledger failure blocks new work and renewals. The
+watchdog interrupts affected work, and dispatch and completion recheck the
+failure. Disk faults can remain undetected until the next ledger operation.
+Other synchronous operations may still contend for the scheduler lock.
+A lease timeout triggers supervision and cannot bound physical braking time.
 
-The daemon reports cumulative `lease_writes` counters for its current process.
-`commits` counts successful renewal appends, including those later rejected.
-`late_commits` counts appends returning at or after the lease expiry observed
-at the start of that request. A concurrent renewal can supersede that expiry.
-`max_commit_us` measures the slowest successful append in microseconds,
-including time waiting for the ledger. `write_failures` counts failed writes.
-These diagnostics contain no action identities and grant no authority.
+`ACTION_STARTED`, `ACTION_CANCEL_REQUESTED` and normal `ACTION_TERMINAL`
+events carry a `lease_checkpoint` containing the renewal count and last
+heartbeat time. Checks use the monotonic clock in the current process only.
+After a crash, the latest checkpoint is a lower bound. A recovery receipt
+never fills in missing renewals. Interrupted actions cannot resume on
+restart. Previously running REAL actions require stop and operator review.
+
+Use `action_lease.renewal_count` and `action_lease.history_complete` for an
+individual action. A false flag denotes incomplete or legacy history.
+`lease_renewals` counts accepted renewals in the current daemon process.
+Old ledgers may include `ACTION_LEASE_CREATED` or `ACTION_LEASE_RENEWED`.
+Conditional writes may have arrived too late. These records confer no
+authority. Older daemons may report `lease_writes` diagnostics.
 
 ## Pending cancellation
 
@@ -112,7 +118,7 @@ After the executor accepts a cancellation request, the action can remain
 `ACTION_CANCEL_PENDING` tells the owner to observe the original action
 reference until the terminal receipt arrives. Closing the host still applies
 the session loss policy. A stalled executor remains subject to the last
-committed lease and deadline. A cancellation ACK carries no physical stop
+accepted lease and deadline. A cancellation ACK carries no physical stop
 evidence. If a cancellation write fails, query the original reference and
 check the stop evidence.
 

@@ -686,26 +686,111 @@ def test_closed_session_receipt_survives_restart_without_replaying(tmp_path):
             restored.close()
 
 
-@pytest.mark.parametrize("queued", [False, True])
-def test_renewal_write_failure_cannot_acknowledge_active_lease(tmp_path, monkeypatch, queued):
+def test_renewals_survive_blocked_ledger_and_checkpoint_on_terminal(tmp_path):
     runtime = _runtime()
     started, release = threading.Event(), threading.Event()
     peer = PeerCredentials(pid=11, uid=os.geteuid(), gid=os.getegid())
-    action = _action("renew-fault", ttl_ms=10_000)
+    action = _action("memory", ttl_ms=500)
+    action.renew_interval_ms = 100
+    database = tmp_path / "data" / "ledger"
+    runtime.action_gateway.register_executor(
+        action.capability_id, action.execution_mode, _blocking_executor(started, release)
+    )
+    with DaemonLedger(database) as ledger:
+        service = DaemonControlPlane(runtime=runtime, ledger=ledger)
+        service.start()
+        try:
+            ref = service.request_action(action, peer)["action_ref"]
+            assert started.wait(1)
+            before = len(ledger.events())
+            with ThreadPoolExecutor(max_workers=1) as pool, ledger._lock:
+                for _ in range(8):
+                    time.sleep(0.1)
+                    renewed = pool.submit(
+                        service.renew_action_lease, action.action_id, action.session_id, peer,
+                        expected_action_ref=ref,
+                    ).result(timeout=0.3)
+            assert len(ledger.events()) == before
+            assert service.get_runtime_status(peer)["lease_renewals"] == 8
+            assert renewed["action_lease"]["renewal_count"] == 8
+            assert not runtime.emergency_stop_latched
+            release.set()
+            terminal = _wait_state(service, action.action_id, peer, "FINISHED")
+            assert terminal["final_state"] == "COMPLETED"
+            events = ledger.events(entity_kind="ACTION")
+            assert [item.event_type for item in events] == [
+                "ACTION_SUBMITTED", "ACTION_STARTED", "ACTION_TERMINAL"
+            ]
+            assert events[1].payload["lease_checkpoint"]["renewal_count"] == 0
+            assert events[2].payload["lease_checkpoint"]["renewal_count"] == 8
+        finally:
+            release.set()
+            service.close()
+
+    with DaemonLedger(database) as ledger:
+        restored = DaemonControlPlane(runtime=_runtime(), ledger=ledger)
+        restored.start()
+        try:
+            status = restored.get_action_status(action.action_id, peer)
+            assert status["action_ref"] == ref
+            assert status["action_lease"] == terminal["action_lease"]
+            assert status["action_lease"]["history_complete"] is True
+            assert not status["action_lease"]["active"]
+            assert restored.get_runtime_status(peer)["lease_renewals"] == 0
+            with pytest.raises(ControlPlaneError, match="no longer active"):
+                restored.renew_action_lease(action.action_id, action.session_id, peer)
+        finally:
+            restored.close()
+
+
+def test_restart_does_not_restore_lease_or_invent_renewals(tmp_path):
+    peer = PeerCredentials(pid=11, uid=os.geteuid(), gid=os.getegid())
+    action = _action("interrupted", ttl_ms=10_000)
+    database = tmp_path / "state" / "ledger"
+    with DaemonLedger(database) as ledger:
+        now = datetime.now(UTC)
+        ledger.append(
+            "ACTION_SUBMITTED", entity_kind="ACTION", entity_id=action.action_id,
+            payload={"action": action.to_dict(), "peer": peer.to_dict(), "submitted_at": now.isoformat()},
+        )
+        ledger.append(
+            "ACTION_STARTED", entity_kind="ACTION", entity_id=action.action_id,
+            payload={
+                "started_at": now.isoformat(),
+                "lease_checkpoint": {"renewal_count": 2, "last_renewed_at": now.isoformat()},
+            },
+        )
+        ledger.append(
+            "ACTION_LEASE_RENEWED", entity_kind="ACTION_LEASE", entity_id=action.action_id,
+            payload={"conditional_on_live_lease_at_commit": True},
+        )
+    for _ in range(2):
+        with DaemonLedger(database) as ledger:
+            service = DaemonControlPlane(runtime=_runtime(), ledger=ledger)
+            service.start()
+            try:
+                status = service.request_action(action, peer)
+                assert status["error_code"] == "DAEMON_RESTART_INTERRUPTED"
+                assert status["action_lease"]["renewal_count"] == 2
+                assert not status["action_lease"]["history_complete"]
+                assert not status["action_lease"]["active"]
+                assert len(ledger.events(event_type="ACTION_STARTED")) == 1
+                assert len(ledger.events(event_type="ACTION_TERMINAL")) == 1
+            finally:
+                service.close()
+
+
+@pytest.mark.parametrize("queued", [False, True])
+def test_detected_ledger_fault_fences_renewal_and_dispatch(tmp_path, monkeypatch, queued):
+    runtime = _runtime()
+    started, release = threading.Event(), threading.Event()
+    peer = PeerCredentials(pid=11, uid=os.geteuid(), gid=os.getegid())
+    action = _action("fault", ttl_ms=10_000)
     runtime.action_gateway.register_executor(
         action.capability_id, action.execution_mode, _blocking_executor(started, release)
     )
     with DaemonLedger(tmp_path / "data" / "ledger") as ledger:
         service = DaemonControlPlane(runtime=runtime, ledger=ledger, max_workers=1)
-        append = ledger.append
-        attempts = []
-
-        def fail_renewal(event_type, **kwargs):
-            if event_type == "ACTION_LEASE_RENEWED":
-                attempts.append(kwargs["entity_id"])
-                raise OSError("private storage error")
-            return append(event_type, **kwargs)
-
         service.start()
         try:
             if queued:
@@ -714,32 +799,32 @@ def test_renewal_write_failure_cannot_acknowledge_active_lease(tmp_path, monkeyp
             service.request_action(action, peer)
             assert started.wait(1)
             before = service.get_session(action.session_id, peer)["session"]["last_heartbeat"]
-            monkeypatch.setattr(ledger, "append", fail_renewal)
+
+            def fault():
+                raise OSError("fixture ledger fault")
+
+            monkeypatch.setattr(ledger, "status", fault)
+            assert service.get_runtime_status(peer)["ledger"]["write_failed"]
             with pytest.raises(ControlPlaneError) as error:
                 service.renew_action_lease(action.action_id, action.session_id, peer)
-            assert error.value.code == "LEDGER_UNAVAILABLE"
-            assert "private storage" not in str(error.value)
+            assert error.value.code in {"LEDGER_UNAVAILABLE", "ACTION_NOT_ACTIVE"}
             assert service.get_session(action.session_id, peer)["session"]["last_heartbeat"] == before
-            assert attempts == [action.action_id]
-            health = service.get_runtime_status(peer)
-            assert health["ledger"]["write_failed"]
-            assert health["lease_writes"] == {
-                "commits": 0, "write_failures": 1, "late_commits": 0, "max_commit_us": 0
-            }
-            if not queued:
-                assert runtime.emergency_stop_latched
-            assert not service.get_action_status(action.action_id, peer)["action_lease"]["active"]
+            service._watchdog_tick()
+            assert runtime.emergency_stop_latched
             release.set()
             status = _wait_state(service, action.action_id, peer, "FINISHED")
-            assert status["final_state"] == "FAILED"
             assert status["error_code"] == "DAEMON_LEDGER_WRITE_FAILED"
+            if queued:
+                assert not ledger.events(
+                    entity_kind="ACTION", entity_id=action.action_id, event_type="ACTION_STARTED"
+                )
         finally:
             release.set()
             service.close()
 
 
 @pytest.mark.parametrize("query", ["runtime", "status", "cancel", "renew"])
-def test_renewal_write_and_queries_cannot_delay_expiry_stop(tmp_path, monkeypatch, query):
+def test_blocked_journal_and_queries_cannot_delay_expiry_stop(tmp_path, monkeypatch, query):
     runtime = _runtime()
     started, release = threading.Event(), threading.Event()
     writing, reading, resume = threading.Event(), threading.Event(), threading.Event()
@@ -753,7 +838,7 @@ def test_renewal_write_and_queries_cannot_delay_expiry_stop(tmp_path, monkeypatc
         append, status = ledger._append_locked, ledger.status
 
         def slow_append(event_type, **kwargs):
-            if event_type == "ACTION_LEASE_RENEWED":
+            if event_type == "TEST_BARRIER":
                 writing.set()
                 assert resume.wait(3)
             return append(event_type, **kwargs)
@@ -784,8 +869,8 @@ def test_renewal_write_and_queries_cannot_delay_expiry_stop(tmp_path, monkeypatc
             monkeypatch.setattr(ledger, "_append_locked", slow_append)
             monkeypatch.setattr(ledger, "status" if query == "runtime" else "events", read)
             with ThreadPoolExecutor(max_workers=2) as pool:
-                renewal = pool.submit(
-                    service.renew_action_lease, action.action_id, action.session_id, peer
+                writer = pool.submit(
+                    ledger.append, "TEST_BARRIER", entity_kind="TEST", entity_id="io", payload={}
                 )
                 try:
                     assert writing.wait(1)
@@ -796,17 +881,15 @@ def test_renewal_write_and_queries_cannot_delay_expiry_stop(tmp_path, monkeypatc
                     while not runtime.emergency_stop_latched and time.monotonic() < until:
                         time.sleep(0.01)
                     assert runtime.emergency_stop_latched
-                    assert not renewal.done()
+                    assert not writer.done()
                 finally:
                     resume.set()
-                with pytest.raises(ControlPlaneError) as error:
-                    renewal.result(timeout=1)
-                assert error.value.code in {"ACTION_NOT_ACTIVE", "ACTION_LEASE_EXPIRED"}
+                writer.result(timeout=1)
                 assert snapshot.result(timeout=1)
-            health = service.get_runtime_status(peer)["lease_writes"]
-            assert health["commits"] == health["late_commits"] == 1
-            assert health["max_commit_us"] > 0
-            assert health["write_failures"] == 0
+            with pytest.raises(ControlPlaneError) as error:
+                service.renew_action_lease(action.action_id, action.session_id, peer)
+            assert error.value.code == "ACTION_NOT_ACTIVE"
+            assert service.get_runtime_status(peer)["lease_renewals"] == 0
             release.set()
             final = _wait_state(service, action.action_id, peer, "FINISHED")
             assert final["error_code"] == "ACTION_LEASE_EXPIRED"
@@ -817,10 +900,10 @@ def test_renewal_write_and_queries_cannot_delay_expiry_stop(tmp_path, monkeypatc
 
 
 @pytest.mark.parametrize("race", ["reordered", "closed", "finished"])
-def test_delayed_renewal_cannot_overwrite_newer_authority(tmp_path, monkeypatch, race):
+def test_queued_renewal_rechecks_current_authority(tmp_path, monkeypatch, race):
     runtime = _runtime()
     started, release = threading.Event(), threading.Event()
-    committed, resume = threading.Event(), threading.Event()
+    waiting, resume = threading.Event(), threading.Event()
     peer = PeerCredentials(pid=11, uid=os.geteuid(), gid=os.getegid())
     action = _action("race", ttl_ms=10_000)
     runtime.action_gateway.register_executor(
@@ -828,14 +911,13 @@ def test_delayed_renewal_cannot_overwrite_newer_authority(tmp_path, monkeypatch,
     )
     with DaemonLedger(tmp_path / "data" / "ledger") as ledger:
         service = DaemonControlPlane(runtime=runtime, ledger=ledger)
-        append = ledger.append
+        original = service._locked_job
 
-        def delayed_return(event_type, **kwargs):
-            result = append(event_type, **kwargs)
-            if event_type == "ACTION_LEASE_RENEWED" and not committed.is_set():
-                committed.set()
+        def delayed_lookup(action_id):
+            if not waiting.is_set():
+                waiting.set()
                 assert resume.wait(3)
-            return result
+            return original(action_id)
 
         def renew():
             return service.renew_action_lease(action.action_id, action.session_id, peer)
@@ -844,13 +926,13 @@ def test_delayed_renewal_cannot_overwrite_newer_authority(tmp_path, monkeypatch,
         try:
             service.request_action(action, peer)
             assert started.wait(1)
-            monkeypatch.setattr(ledger, "append", delayed_return)
+            monkeypatch.setattr(service, "_locked_job", delayed_lookup)
             with ThreadPoolExecutor(max_workers=1) as pool:
                 first = pool.submit(renew)
                 try:
-                    assert committed.wait(1)
+                    assert waiting.wait(1)
                     if race == "reordered":
-                        latest = renew()
+                        assert renew()["action_lease"]["renewal_count"] == 1
                     elif race == "closed":
                         service.close_session(action.session_id, peer)
                     else:
@@ -860,16 +942,14 @@ def test_delayed_renewal_cannot_overwrite_newer_authority(tmp_path, monkeypatch,
                 finally:
                     resume.set()
                 if race == "reordered":
-                    assert first.result(timeout=1) == latest
-                    current = service.get_action_status(action.action_id, peer)
-                    assert current["action_lease"] == latest["action_lease"]
-                    health = service.get_runtime_status(peer)["lease_writes"]
-                    assert health["commits"] == 2 and health["late_commits"] == 0
+                    latest = first.result(timeout=1)["action_lease"]
+                    assert latest["renewal_count"] == 2
+                    assert service.get_action_status(action.action_id, peer)["action_lease"] == latest
                 else:
                     with pytest.raises(ControlPlaneError) as error:
                         first.result(timeout=1)
                     assert error.value.code == "ACTION_NOT_ACTIVE"
-                assert service.get_session(action.session_id, peer) == session
+                    assert service.get_session(action.session_id, peer) == session
             release.set()
             final = _wait_state(service, action.action_id, peer, "FINISHED")
             assert final["final_state"] == ("ORPHANED" if race == "closed" else "COMPLETED")
@@ -982,3 +1062,45 @@ def test_history_miss_rechecks_live_submission_before_return(tmp_path, monkeypat
             resume.set()
             release.set()
             service.close()
+
+
+@pytest.mark.parametrize("cause", ["revocation", "session_lock", "finishing"])
+def test_lease_does_not_advance_after_authority_changes(monkeypatch, cause):
+    started, release = threading.Event(), threading.Event()
+    runtime = _runtime()
+    peer = PeerCredentials(pid=11, uid=os.geteuid(), gid=os.getegid())
+    action = _action("renew-authority", ttl_ms=10_000)
+    runtime.action_gateway.register_executor(
+        action.capability_id, action.execution_mode, _blocking_executor(started, release)
+    )
+    service = DaemonControlPlane(runtime=runtime)
+    service.start()
+    try:
+        service._watchdog.stop()
+        service.request_action(action, peer)
+        assert started.wait(1)
+        job = service._jobs[action.action_id]
+        before = service.get_session(action.session_id, peer)
+        if cause == "session_lock":
+            require = service.sessions.require_action
+
+            def after_lock(*args):
+                job.lease_expires_monotonic = time.monotonic() - 1
+                return require(*args)
+
+            monkeypatch.setattr(service.sessions, "require_action", after_lock)
+        elif cause == "revocation":
+            job.permit_revoked = threading.Event()
+            job.permit_revoked.set()
+        else:
+            job.finishing = True
+        with pytest.raises(ControlPlaneError) as exc:
+            service.renew_action_lease(action.action_id, action.session_id, peer)
+        assert exc.value.code == (
+            "ACTION_LEASE_EXPIRED" if cause == "session_lock" else "ACTION_NOT_ACTIVE"
+        )
+        assert service.get_session(action.session_id, peer) == before
+        assert job.renewal_count == 0
+    finally:
+        release.set()
+        service.close()

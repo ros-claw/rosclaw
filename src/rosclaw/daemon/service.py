@@ -99,6 +99,11 @@ logger = logging.getLogger("rosclaw.daemon.service")
 
 MIN_OPERATOR_PERMIT_TTL_SEC = 1.0
 MAX_OPERATOR_PERMIT_TTL_SEC = 300.0
+_LEDGER_FAILURE = (
+    ActionState.FAILED,
+    "DAEMON_LEDGER_WRITE_FAILED",
+    "The execution ledger is unavailable. Action supervision was interrupted.",
+)
 _BINDING_CHANGED = (
     "ROBOT_PACK_BINDING_CHANGED",
     "Cannot verify the loaded Robot Pack, adapter or Body. Inspect the instance and restart rosclawd after review.",
@@ -139,6 +144,8 @@ class _ActionJob:
     lease_expires_at: datetime | None = None
     lease_expires_monotonic: float = 0.0
     last_lease_renewed_at: datetime | None = None
+    renewal_count: int = 0
+    lease_history_complete: bool = True
     session_lost: bool = False
     terminal_override: tuple[ActionState, str, str] | None = None
     executor_dispatch_started: bool = False
@@ -155,6 +162,33 @@ class _ActionJob:
     stop_receipt: dict[str, Any] | None = None
     stop_completed: threading.Event = field(default_factory=threading.Event)
     mirror_done: threading.Event = field(default_factory=threading.Event)
+
+    def lease_checkpoint(self) -> dict[str, Any]:
+        """Audit progress only. No monotonic clock or authority survives restart."""
+        return {
+            "renewal_count": self.renewal_count,
+            "last_renewed_at": _iso(self.last_lease_renewed_at),
+        }
+
+    def restore_checkpoint(self, payload: dict[str, Any], *, terminal: bool = False) -> None:
+        if "lease_checkpoint" not in payload:
+            return  # Legacy history has no reliable final heartbeat count.
+        try:
+            checkpoint = payload["lease_checkpoint"]
+            if not isinstance(checkpoint, dict):
+                raise ValueError("expected lease checkpoint")
+            count = _persisted_int(checkpoint.get("renewal_count"), "renewal_count")
+            stamp = parse_record_time(checkpoint.get("last_renewed_at"), "last_renewed_at")
+            if count < self.renewal_count or (
+                count == self.renewal_count and stamp != self.last_lease_renewed_at
+            ):
+                raise ValueError("inconsistent lease checkpoint")
+            self.lease_expires_at = stamp + timedelta(milliseconds=self.action.lease_ttl_ms)
+            self.last_lease_renewed_at = stamp
+            self.renewal_count = count
+            self.lease_history_complete = terminal
+        except (ValueError, TypeError, OverflowError) as exc:
+            raise LedgerIntegrityError("invalid persisted lease checkpoint") from exc
 
     def check_ref(self, expected: str | None) -> None:
         if expected is None:
@@ -215,7 +249,8 @@ class _ActionJob:
             "action_lease": {
                 "ttl_ms": self.action.lease_ttl_ms,
                 "renew_interval_ms": self.action.renew_interval_ms,
-                "last_renewed_at": _iso(self.last_lease_renewed_at),
+                **self.lease_checkpoint(),
+                "history_complete": self.lease_history_complete,
                 "expires_at": _iso(self.lease_expires_at),
                 "active": (
                     self.state in {"QUEUED", "RUNNING"}
@@ -321,12 +356,7 @@ class DaemonControlPlane:
         self._recovery_required = False
         self._recovery_action_ids: list[str] = []
         self._recovery_real_action_ids: list[str] = []
-        self._lease_writes = {
-            "commits": 0,
-            "write_failures": 0,
-            "late_commits": 0,
-            "max_commit_us": 0,
-        }
+        self._lease_renewals = 0
         self._ledger_write_failed = False
         self._ledger_failure: str | None = None
         self.workers = worker_manager or WorkerManager()
@@ -614,7 +644,7 @@ class DaemonControlPlane:
                 "sessions": self.sessions.status(),
                 "operator_proposals": self.operator_proposals.status(),
                 "watchdog": self._watchdog.status(),
-                "lease_writes": self._lease_writes.copy(),
+                "lease_renewals": self._lease_renewals,
                 "workers": self.workers.status(),
                 "ledger": ledger,
                 "recovery": {
@@ -1501,42 +1531,21 @@ class DaemonControlPlane:
                         "ACTION_SESSION_MISMATCH",
                         "Action lease belongs to a different Agent Session",
                     )
-                # Compare under the same lock as both heartbeat and lease extension.
                 job.check_ref(expected_action_ref)
-                now = utc_now()
-                monotonic_now = time.monotonic()
-                self._check_renewal_locked(job, now, monotonic_now)
-                session_peer = job.peer if peer.uid == os.geteuid() else peer
-                self.sessions.require_action(job.action, session_peer)
-                expires = now + timedelta(milliseconds=job.action.lease_ttl_ms)
-                expires_monotonic = monotonic_now + job.action.lease_ttl_ms / 1000.0
-                lease = job.to_dict()["action_lease"]
-                lease.update(last_renewed_at=_iso(now), expires_at=_iso(expires))
-                previous_expiry = job.lease_expires_monotonic
-            committed = None
-            if self.ledger is not None:
-                before_write = time.monotonic_ns()
-                self._record_lease_renewal(job, lease)
-                after_write = time.monotonic_ns()
-                committed = (after_write - before_write) // 1000, after_write / 1e9
-            # The previous committed lease governs during I/O. Never revive a
-            # stopped job or let a slower concurrent renewal move expiry back.
-            with self._lock:
-                if committed is not None:
-                    elapsed_us, ended = committed
-                    metrics = self._lease_writes
-                    metrics["commits"] += 1
-                    metrics["max_commit_us"] = max(metrics["max_commit_us"], elapsed_us)
-                    if ended >= previous_expiry:
-                        metrics["late_commits"] += 1
                 self._check_renewal_locked(job, utc_now(), time.monotonic())
-                if expires_monotonic > job.lease_expires_monotonic:
+                session_peer = job.peer if peer.uid == os.geteuid() else peer
+                # Sample after acquiring both locks. Closing a session and expiry
+                # cannot race this transition. Never wait for disk on a heartbeat.
+                with self.sessions.guard_action(job.action, session_peer):
+                    now = utc_now()
+                    monotonic_now = time.monotonic()
+                    self._check_renewal_locked(job, now, monotonic_now)
                     self.sessions.heartbeat(session_id, session_peer)
                     job.last_lease_renewed_at = now
-                    job.lease_expires_at = expires
-                    job.lease_expires_monotonic = expires_monotonic
-                else:
-                    self.sessions.require_action(job.action, session_peer)
+                    job.lease_expires_at = now + timedelta(milliseconds=job.action.lease_ttl_ms)
+                    job.lease_expires_monotonic = monotonic_now + job.action.lease_ttl_ms / 1000.0
+                    job.renewal_count += 1
+                    self._lease_renewals += 1
                     lease = job.to_dict()["action_lease"]
         except SessionError as exc:
             self._propagate_expired_session(session_id, session_peer, exc)
@@ -1546,12 +1555,23 @@ class DaemonControlPlane:
     def _check_renewal_locked(self, job: _ActionJob, now: datetime, monotonic_now: float) -> None:
         if job.state not in {"QUEUED", "RUNNING"} or job.terminal_override is not None:
             raise ControlPlaneError("ACTION_NOT_ACTIVE", "Action lease is no longer active")
-        if not self._running:
-            raise ControlPlaneError("ACTION_NOT_ACTIVE", "Action is stopping")
         if job.cancel_requested:
             raise ControlPlaneError("ACTION_CANCEL_PENDING", "Cancellation awaits a terminal receipt")
+        if (
+            not self._running
+            or job.finishing
+            or (job.permit_revoked is not None and job.permit_revoked.is_set())
+            or (
+                job.action.execution_mode is ExecutionMode.REAL
+                and (
+                    self._supervision_state is not SupervisionState.ARMED
+                    or getattr(self.runtime, "emergency_stop_latched", False)
+                )
+            )
+        ):
+            raise ControlPlaneError("ACTION_NOT_ACTIVE", "Action is stopping")
         if self._ledger_write_failed:
-            raise ControlPlaneError("LEDGER_UNAVAILABLE", "Cannot persist action lease")
+            raise ControlPlaneError("LEDGER_UNAVAILABLE", "Ledger failure prevents renewal")
         if job.deadline_passed(now, monotonic_now):
             raise ControlPlaneError("ACTION_DEADLINE_EXPIRED", "Action deadline has passed")
         if monotonic_now >= job.lease_expires_monotonic:
@@ -2339,7 +2359,6 @@ class DaemonControlPlane:
                 lease_expires_monotonic=time.monotonic() + action.lease_ttl_ms / 1000.0,
             )
             # One commit binds the initial lease to its action before scheduling.
-            # Only subsequent renewals require separate lease events.
             ticket = job.to_dict(admission_id=admission_id)
             if self.ledger is not None:
                 try:
@@ -2680,7 +2699,7 @@ class DaemonControlPlane:
                         "ACTION_CANCEL_REQUESTED",
                         entity_kind="ACTION",
                         entity_id=action_id,
-                        payload={},
+                        payload={"lease_checkpoint": job.lease_checkpoint()},
                     )
             except Exception as exc:  # noqa: BLE001
                 job.cancel_write_failed = True
@@ -2889,6 +2908,9 @@ class DaemonControlPlane:
                 return job.receipt
             if job.terminal_override is not None:
                 return self._finish_overridden_job_locked(job)
+            if self._ledger_write_failed:
+                job.terminal_override = _LEDGER_FAILURE
+                return self._finish_overridden_job_locked(job)
             if self._stopping:
                 return self.cancel_action(job.action.action_id)["receipt"]
             now = utc_now()
@@ -2914,7 +2936,10 @@ class DaemonControlPlane:
                         "ACTION_STARTED",
                         entity_kind="ACTION",
                         entity_id=job.action.action_id,
-                        payload={"started_at": _iso(job.started_at)},
+                        payload={
+                            "started_at": _iso(job.started_at),
+                            "lease_checkpoint": job.lease_checkpoint(),
+                        },
                     )
                 except Exception as exc:  # noqa: BLE001
                     self._mark_ledger_failure_locked(exc)
@@ -3147,6 +3172,8 @@ class DaemonControlPlane:
     def _dispatch_blocker_locked(self, job: _ActionJob) -> tuple[ActionState, str, str] | None:
         if job.terminal_override is not None:
             return job.terminal_override
+        if self._ledger_write_failed:
+            return _LEDGER_FAILURE
         if self._stopping:
             return (
                 ActionState.CANCELLED,
@@ -3183,12 +3210,6 @@ class DaemonControlPlane:
                     ActionState.BLOCKED,
                     "PERMIT_REVOKED",
                     "Consumed permit is no longer current; no executor was dispatched.",
-                )
-            if self._ledger_write_failed:
-                return (
-                    ActionState.BLOCKED,
-                    "LEDGER_UNAVAILABLE",
-                    "Ledger is unavailable; no reviewed executor was dispatched.",
                 )
             if not self._permits_allowed_locked(reviewed_shadow=job.reviewed_shadow) or bool(
                 getattr(self.runtime, "emergency_stop_latched", False)
@@ -3301,6 +3322,8 @@ class DaemonControlPlane:
         self, job: _ActionJob, now: datetime, monotonic_now: float
     ) -> tuple[ActionState, str, str] | None:
         """Use identical limits at watchdog ticks and at executor completion."""
+        if self._ledger_write_failed:
+            return _LEDGER_FAILURE
         action = job.action
         if job.executor_dispatch_started and job.permit_revoked and job.permit_revoked.is_set():
             return ActionState.FAILED, "PERMIT_REVOKED", "Execution authority was revoked."
@@ -3627,27 +3650,8 @@ class DaemonControlPlane:
             with self._lock:
                 self._mark_ledger_failure_locked(exc)
 
-    def _record_lease_renewal(self, job: _ActionJob, lease: dict[str, Any]) -> None:
-        assert self.ledger is not None
-        try:
-            self.ledger.append(
-                "ACTION_LEASE_RENEWED",
-                entity_kind="ACTION_LEASE",
-                entity_id=job.action.action_id,
-                payload={
-                    "session_id": job.action.session_id,
-                    "lease": lease,
-                    "conditional_on_live_lease_at_commit": True,
-                },
-            )
-        except Exception as exc:
-            with self._lock:
-                self._lease_writes["write_failures"] += 1
-            self._fail_action_write(job, exc, "Action lease could not be persisted.")
-            raise ControlPlaneError("LEDGER_UNAVAILABLE", "Cannot persist action lease") from exc
-
     def _fail_action_write(self, job: _ActionJob, exc: Exception, message: str) -> None:
-        """Fence failed lease and cancel writes before notifying a waiting caller."""
+        """Fence failed cancellation writes before notifying a waiting caller."""
         with self._lock:
             self._mark_ledger_failure_locked(exc)
             state = job.state
@@ -3756,6 +3760,8 @@ class DaemonControlPlane:
             entity_id=job.action.action_id,
             payload={
                 "scheduler_state": job.state,
+                # Recovery cannot reconstruct heartbeats lost with the process.
+                **({"lease_checkpoint": job.lease_checkpoint()} if job.lease_history_complete else {}),
                 "finished_at": _iso(job.finished_at),
                 "receipt": job.receipt,
                 **({"fault_code": fault} if fault else {}),
@@ -3872,6 +3878,7 @@ class DaemonControlPlane:
                     action_ref=event.payload.get("action_ref"),
                     last_lease_renewed_at=last_renewed_at,
                     lease_expires_at=lease_expires_at,
+                    lease_history_complete=False,
                 )
                 continue
             if job is None:
@@ -3879,6 +3886,7 @@ class DaemonControlPlane:
             if event.event_type == "ACTION_STARTED":
                 if job.state != "QUEUED":
                     raise LedgerIntegrityError("persisted action has an invalid start transition")
+                job.restore_checkpoint(event.payload)
                 job.state = "RUNNING"
                 job.started_at = parse_record_time(
                     event.payload.get("started_at"),
@@ -3899,6 +3907,7 @@ class DaemonControlPlane:
             if event.event_type == "ACTION_CANCEL_REQUESTED":
                 if job.state != "RUNNING" or job.cancel_requested:
                     raise LedgerIntegrityError("persisted action has an invalid cancel request")
+                job.restore_checkpoint(event.payload)
                 job.cancel_requested = True
                 continue
             if event.event_type == "ACTION_TERMINAL":
@@ -3911,6 +3920,7 @@ class DaemonControlPlane:
                 ):
                     raise LedgerIntegrityError("persisted action terminal event is invalid")
                 _validate_terminal_receipt(job, receipt, str(scheduler_state))
+                job.restore_checkpoint(event.payload, terminal=True)
                 job.state = str(scheduler_state)
                 job.finished_at = parse_record_time(
                     event.payload.get("finished_at"),

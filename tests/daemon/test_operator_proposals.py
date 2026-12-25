@@ -432,7 +432,7 @@ def test_operator_broker_supervises_origin_owned_action_lease(tmp_path: Path) ->
     finish = threading.Event()
 
     def slow_executor(action: ActionEnvelope) -> ActionExecutionResult:
-        assert finish.wait(8), "test driver never received the recorded renewal"
+        assert finish.wait(8), "test driver never received the renewal"
         return _executor(action)
 
     runtime.action_gateway.register_executor("rh56.finger.move", ExecutionMode.REAL, slow_executor)
@@ -469,21 +469,20 @@ def test_operator_broker_supervises_origin_owned_action_lease(tmp_path: Path) ->
             )
             action_id = public["action_id"]
             # The origin's waiter must renew its broker-admitted action while
-            # the fixture driver is still running. Observe the durable event
+            # the fixture driver is still running. Observe the live lease
             # instead of racing a fixed sleep against runner scheduling.
             with ThreadPoolExecutor(max_workers=1) as waiter:
                 waiting = waiter.submit(client.wait_for_action, action_id, timeout_sec=8.0)
                 try:
                     deadline = time.monotonic() + 5.0
                     while time.monotonic() < deadline:
-                        events = ledger.events(entity_kind="ACTION_LEASE", entity_id=action_id)
-                        if any(event.event_type == "ACTION_LEASE_RENEWED" for event in events):
+                        if client.get_action_status(action_id)["action_lease"]["renewal_count"]:
                             break
                         if waiting.done():
                             pytest.fail(f"Action finished before renewal: {waiting.result()}")
                         time.sleep(0.02)
                     else:
-                        pytest.fail("Origin waiter did not record an action lease renewal")
+                        pytest.fail("Origin waiter did not renew the action lease")
                 finally:
                     finish.set()
                 terminal = waiting.result()
