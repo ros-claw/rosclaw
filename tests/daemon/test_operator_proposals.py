@@ -497,7 +497,8 @@ def test_operator_broker_supervises_origin_owned_action_lease(tmp_path: Path) ->
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "confirmation_path", ["inline", "deferred", "late_ack", "lost_ack", "lost_status"]
+    "confirmation_path",
+    ["inline", "deferred", "late_ack", "lost_ack", "lost_status", "lost_decision_frame"],
 )
 async def test_stdio_owner_renews_confirmed_action_without_model_polls_and_closes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, confirmation_path: str
@@ -564,6 +565,8 @@ async def test_stdio_owner_renews_confirmed_action_without_model_polls_and_close
                 identity,
                 principal_id="operator-1",
             )
+            if confirmation_path == "lost_decision_frame":
+                raise DaemonRequestError("TRUNCATED_FRAME", "lost approval response")
             if confirmation_path == "late_ack":
                 await asyncio.sleep(5.1)
                 # Model the broker connection dropping after the confirmation window.

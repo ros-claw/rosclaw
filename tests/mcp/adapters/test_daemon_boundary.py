@@ -7,7 +7,7 @@ from typing import Any
 
 import pytest
 
-from rosclaw.daemon.client import DaemonClientError
+from rosclaw.daemon.client import DaemonClientError, DaemonResponseLostError
 from rosclaw.kernel import ActionEnvelope
 from rosclaw.mcp.adapters.runtime_client import RuntimeClient
 from rosclaw.mcp.schemas.common import MCPError
@@ -638,7 +638,17 @@ async def test_harness_unknown_submission_exposes_only_the_original_lookup_key(c
     assert "private-path" not in str(envelope)
 
 
-async def test_unknown_decision_never_cancels_a_possibly_admitted_proposal(client, monkeypatch):
+@pytest.mark.parametrize(
+    "lost",
+    [
+        TimeoutError("reply lost"),
+        DaemonResponseLostError("DAEMON_UNAVAILABLE", "decision response lost"),
+        DaemonClientError("TRUNCATED_FRAME", "incomplete response"),
+    ],
+)
+async def test_unknown_decision_never_cancels_a_possibly_admitted_proposal(
+    client, monkeypatch, lost
+):
     runtime_client, daemon = client
     prepared = runtime_client.prepare_operator_action(
         capability_id="limo.play_tone",
@@ -650,7 +660,7 @@ async def test_unknown_decision_never_cancels_a_possibly_admitted_proposal(clien
 
     async def confirm(params):
         await daemon.confirm_mcp_form(params)
-        raise TimeoutError("reply lost")
+        raise lost
 
     def cannot_read(request_id):
         raise DaemonClientError("UNAVAILABLE", "not available")

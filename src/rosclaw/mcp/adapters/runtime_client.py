@@ -1438,6 +1438,12 @@ class RuntimeClient:
                     if already_submitted
                     else await self._send_operator_confirmation(decision_params)
                 )
+            except DaemonClientError as exc:
+                # Direct broker adapters may surface the transport failure
+                # instead of operatord's OPERATOR_DECISION_UNKNOWN envelope.
+                if not submission_outcome_unknown(exc) and exc.code != "OPERATOR_DECISION_UNKNOWN":
+                    raise
+                decision = None
             except (OSError, json.JSONDecodeError):
                 decision = None
             if decision is None or (
