@@ -29,6 +29,8 @@ REPO_ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(REPO_ROOT / "src"))
 sys.path.insert(0, str(REPO_ROOT / "benchmarks" / "memory" / "regime"))
 
+from rosclaw.memory.models import practice_source_uri  # noqa: E402
+from rosclaw.memory.repository import MemoryRepository, complete_rows  # noqa: E402
 from rosclaw.practice.config import PracticeConfig, SourceConfig  # noqa: E402
 from rosclaw.practice.coordinator import PracticeCoordinator  # noqa: E402
 from rosclaw.storage.reconciler import DataReconciler  # noqa: E402
@@ -74,11 +76,16 @@ def _source_gaps(
         and edge.get("relation") == "derived_from"
         and edge.get("to_id")
     }
-    sources = {(e["memory_id"], e.get("source_event_id")) for e in evidence}
+    sources = {
+        (e["memory_id"], e.get("source_event_id"), e.get("artifact_uri"))
+        for e in evidence
+        if e.get("evidence_type") in (None, "practice_event")
+    }
     untraceable = bad_evidence = 0
     for item in items:
         if (item["id"], item.get("episode_id")) not in links:
             untraceable += 1
+        origin = practice_source_uri(item.get("practice_id"), item.get("session_id"))
         refs = item.get("evidence_refs")
         if isinstance(refs, str):
             try:
@@ -89,12 +96,55 @@ def _source_gaps(
             not isinstance(refs, list)
             or not refs
             or not all(
-                isinstance(ref, str) and ref.strip() and (item["id"], ref) in sources
+                isinstance(ref, str) and ref.strip() and (item["id"], ref, origin) in sources
                 for ref in refs
             )
         ):
             bad_evidence += 1
     return untraceable, bad_evidence
+
+
+def _replay_recordings(
+    store: Any, lineage: Any, recordings: list[dict[str, Any]], ledger: list[dict[str, Any]]
+) -> dict[str, Any]:
+    """Redeliver each original close, independent of the pending-work index."""
+    from rosclaw.memory.distillation_service import LEDGER_TABLE, MemoryDistillationService
+    from rosclaw.memory.gate import MemoryWriteGate
+
+    def snapshot() -> dict[str, set[str]]:
+        return {
+            table: {row["id"] for row in complete_rows(store, table, {})}
+            for table in ("memory_items", "memory_evidence", "lineage_edges")
+        }
+
+    repo = MemoryRepository(store)
+    service = MemoryDistillationService(None, repo, MemoryWriteGate(repo), lineage)
+    before = snapshot()
+    original = {row["id"]: row for row in ledger}
+    attempts = {}
+    for notice in recordings:
+        key = f"{notice['practice_id']}:{notice['manifest_hash']}"
+        run = original.get(key, {})
+        if (
+            run.get("status") == "completed"
+            and run.get("source_manifest_hash") == notice["manifest_hash"]
+            and all(run.get(k) == notice[k] for k in ("practice_id", "episode_id", "session_id"))
+            and service._work(notice)
+        ):
+            attempts[key] = run["attempt"] + 1
+    after = snapshot()
+    replayed = sum(
+        row.get("status") == "completed"
+        and row.get("attempt") == attempts.get(row["id"])
+        and row["id"] in attempts
+        for row in complete_rows(store, LEDGER_TABLE, {})
+    )
+    return {
+        "replayed": replayed,
+        "stable_ids": {table: ids == after[table] for table, ids in before.items()},
+        "duplicate_rate": len(after["memory_items"] - before["memory_items"])
+        / max(1, len(before["memory_items"])),
+    }
 
 
 def run_loop(args: argparse.Namespace) -> dict[str, Any]:
@@ -167,6 +217,7 @@ def _run_loop(args: argparse.Namespace, stack: Any) -> dict[str, Any]:
 
     deadline = time.time() + args.soak_duration_sec if args.soak_duration_sec else None
     completed = 0
+    recordings = []
     while time.time() < deadline if deadline else completed < args.episodes:
         cfg = PracticeConfig(
             robot_id="live_acceptance_bot",
@@ -181,6 +232,9 @@ def _run_loop(args: argparse.Namespace, stack: Any) -> dict[str, Any]:
         coord.start()
         time.sleep(args.session_seconds)
         coord.stop()
+        if coord.summary is None:
+            raise RuntimeError("practice closed without a recording")
+        recordings.append(coord._finished_payload(coord.summary.outcome, None, None))
         completed += 1
 
         finished = time.time() >= deadline if deadline else completed == args.episodes
@@ -204,7 +258,7 @@ def _run_loop(args: argparse.Namespace, stack: Any) -> dict[str, Any]:
     metrics["structured_write"] = _latency_stats(write_lat)
 
     # -- memory decision rates + ledger replay -----------------------------
-    ledger = store.query("memory_distillation_runs", {}, limit=100_000)
+    ledger = complete_rows(store, "memory_distillation_runs", {})
     for row in ledger:
         candidate_total += int(row.get("candidate_count") or 0)
         stored_total += int(row.get("stored_count") or 0)
@@ -224,18 +278,32 @@ def _run_loop(args: argparse.Namespace, stack: Any) -> dict[str, Any]:
         "memory_items": memories,
     }
 
-    # duplicate rate: replay every session's distillation; count growth
-    before = store.count("memory_items", {})
-    reconciler.reconcile_memory(limit=100_000)
-    after = store.count("memory_items", {})
-    metrics["memory"]["duplicate_rate"] = round((after - before) / before, 4) if before else 0.0
-
-    active_items = store.query("memory_items", {"status": "active"}, limit=500_000)
+    active_items = complete_rows(store, "memory_items", {"status": "active"})
+    edges = complete_rows(store, "lineage_edges", {})
     untraceable, bad_evidence = _source_gaps(
-        active_items,
-        store.query("lineage_edges", {"from_type": "memory"}, limit=500_000),
-        store.query("memory_evidence", {}, limit=500_000),
+        active_items, edges, complete_rows(store, "memory_evidence", {})
     )
+    # This lane emits one episodic memory for every synthetic recording.
+    # A healthy subset cannot stand in for missing captures.
+    keys = ("practice_id", "session_id", "episode_id", "robot_id", "task_id", "skill_id")
+    expected = {tuple(row[k] for k in keys) for row in recordings}
+    observed = [
+        tuple(row.get(k) for k in keys) for row in active_items if row["memory_type"] == "episodic"
+    ]
+    origins = {
+        (e["from_id"], e["to_id"])
+        for e in edges
+        if e.get("from_type") == "episode"
+        and e.get("to_type") == "practice"
+        and e.get("relation") == "observed_in"
+    }
+    metrics["memory"]["all_recordings_persisted"] = (
+        len(expected) == len(observed) == len(ledger) == completed
+        and set(observed) == expected
+        and origins == {(r["episode_id"], r["practice_id"]) for r in recordings}
+        and not reconciler.pending_practices()
+    )
+    metrics["memory"].update(_replay_recordings(store, lineage, recordings, ledger))
     metrics["memory"]["untraceable_rate"] = (
         round(untraceable / len(active_items), 4) if active_items else None
     )
@@ -644,7 +712,10 @@ def main() -> int:
             "episodes_completed": lq["episodes_completed"]
             >= (1 if args.soak_duration_sec else args.episodes),
             "memories_stored": (lq["memory"].get("memory_items") or 0) >= 1,
-            "duplicate_rate_zero": (lq["memory"].get("duplicate_rate") or 0) == 0,
+            "all_recordings_persisted": lq["memory"]["all_recordings_persisted"],
+            "all_recordings_replayed": lq["memory"]["replayed"] == lq["episodes_completed"],
+            "stable_replay_ids": all(lq["memory"]["stable_ids"].values()),
+            "duplicate_rate_zero": lq["memory"]["duplicate_rate"] == 0,
             "complete_episode_links": lq["data_quality"]["missing_episode_links"] == 0,
             "bad_evidence_near_zero": (
                 lq["data_quality"]["active_checked"] > 0
