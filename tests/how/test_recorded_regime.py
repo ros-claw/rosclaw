@@ -568,3 +568,64 @@ def test_conflicting_verification_frames_fail_closed(tmp_path, capsys, change):
     raw.write_text("".join(json.dumps(event) + "\n" for event in events))
     assert regime.cmd_regime_status(_args(tmp_path)) == 2
     assert "error" in json.loads(capsys.readouterr().out)
+
+
+@pytest.mark.integration
+def test_recorded_thermal_review_rechecks_the_sql_history_after_removal(
+    disposable_seekdb_database, tmp_path, monkeypatch, capsys
+):
+    from rosclaw.memory.models import MemoryItem
+    from rosclaw.memory.regime import ApplicabilityEnvelope, ApplicabilityStore
+    from rosclaw.memory.repository import MemoryRepository
+    from rosclaw.memory.seekdb_client import SeekDBSQLStore
+
+    port, database = disposable_seekdb_database
+    url = f"seekdb://root@127.0.0.1:{port}/{database}"
+    monkeypatch.setenv("ROSCLAW_HOME", str(tmp_path / "home"))
+    raw = _hot_recording(tmp_path)
+    original = raw.read_bytes()
+    args = _args(tmp_path, body="rh56_right_01", seekdb_url=url, no_vector=True)
+
+    def review(prompt, action, p95):
+        args.failure = prompt
+        assert how.cmd_how_decide(args) == 0
+        result = json.loads(capsys.readouterr().out)
+        assert result["evidence_domain"] == "REPLAY" and result["action"] == action
+        assert result["regime"]["position_error_p95"] == p95
+        assert result["decision"]["suggested_patch"] is None
+        if action == "SUGGEST":
+            assert result["retrieval"]["memory_id"] == "prior-thumb"
+            assert "thermal_history_review" in result["reason_codes"]
+            assert "embedding_provider_degraded_high_risk" in result["reason_codes"]
+        else:
+            assert result["retrieval"]["memory_id"] is None
+
+    client = SeekDBSQLStore(url, initialize_schema=True)
+    client.connect()
+    try:
+        repo = MemoryRepository(client)
+        for joint in ("thumb", "index"):
+            memory_id = repo.store(MemoryItem(
+                memory_type="failure", robot_id="rh56_rps_robot", title=f"{joint} 热退化",
+                document=f"{joint} 热漂移 joint_not_reached", memory_id=f"prior-{joint}",
+                body_id=args.body, task_id="rh56_rps", joint_name=joint,
+                failure_type="joint_not_reached", outcome="failure", evidence_refs=[f"trial-{joint}"],
+                metadata={"recovery_hint": "增加回合间冷却"},
+            ))
+            ApplicabilityStore(client).upsert(ApplicabilityEnvelope(
+                memory_id=memory_id, body_ids=[args.body], task_ids=["rh56_rps"], joints=[joint],
+                temperature_min=55, temperature_max=60, regime_labels=["THERMAL_TRACKING_DEGRADATION"],
+                envelope_type="validated", evidence_count=4, success_count=3, confidence=0.85,
+            ))
+        review("拇指热机 冷却", "SUGGEST", 23)
+        review("食指热机 冷却", "ABSTAIN", 2)
+        review("如果拇指未到位", "ABSTAIN", 23)
+        review("中指热机 冷却", "ABSTAIN", None)
+        assert repo.forget("prior-thumb")[0]
+        assert repo.get("prior-thumb") is None
+        review("拇指热机 冷却", "ABSTAIN", 23)
+        assert how.SelectiveRiskLedger(client, domain="HARDWARE").metrics()["eligible"] == 0
+        assert how.SelectiveRiskLedger(client, domain="REPLAY").metrics()["eligible"] == 5
+        assert raw.read_bytes() == original
+    finally:
+        client.disconnect()
