@@ -35,6 +35,7 @@ SOCKET="${ROSCLAW_HOME}/run/rosclawd.sock"
 "${CLI}" --version
 (
   cd "${WORKSPACE}"
+  "${CLI}" memory powercontext-ready --help >/dev/null
   plugin_root="$("${CLI}" memory powercontext-plugins)"
   deployed="$("${CLI}" memory powercontext-plugins --export "$WORKSPACE/pc-plugins")"
   for plugin in rosclaw-physical-source rosclaw-physical-memory; do

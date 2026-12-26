@@ -44,7 +44,10 @@ the server. Verify both digests in `GET /v1/plugins`.
 3. Configure contribution access for the background processing principal
    in the mapped Scope. Verify a complete Source and Artifact readback
    after startup. Cold plugin startup can initially return HTTP 503 even
-   when the server itself is ready. Record the first outcome separately.
+   when the server itself is ready. With an indexed historical receipt, run
+   [the installed viewer probe](../../INSTALL.md#verify-a-powercontext-deployment-after-a-restart)
+   before routing prompts. Record the first outcome and search latency separately.
+   A successful probe covers the selected viewer and receipt only.
    Deploy a new Scope if the authorized audience or receipt mapping changes.
 
 Each Source or generation batch starts one bounded Core reader, which

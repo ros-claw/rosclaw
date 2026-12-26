@@ -71,6 +71,7 @@ def _dispatch(argv: list[str]) -> int:
         in {
             "action-receipt",
             "powercontext-plugins",
+            "powercontext-ready",
             "physical",
             "procedure",
         }

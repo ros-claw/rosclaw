@@ -445,12 +445,12 @@ reports `FACT_IDENTITY_CONFLICT`. Reconcile the source records before use.
 ### Verify a PowerContext deployment after a restart
 
 Use the [viewer configuration](plugins/powercontext-physical/README.md#verify-an-artifact-as-a-viewer)
-and a known active receipt that has already been indexed. From a checkout,
-run this read-only check with the Python environment containing the installed
-`rosclaw[powercontext]` wheel. Supply the digest from the original SeekDB fact.
+and a known active receipt that has already been indexed. Run this read-only
+check with the installed `rosclaw[powercontext]` wheel. Supply the digest
+from the original SeekDB fact.
 
 ```bash
-python -I scripts/acceptance/powercontext_probe.py --body "$BODY" --domain SHADOW \
+rosclaw memory powercontext-ready --body "$BODY" --domain SHADOW \
   --action-id "$ACTION" --digest "$FACT_SHA256"
 ```
 
@@ -469,7 +469,11 @@ temporary viewer failures, `PLUGIN_TIMEOUT` and `PLUGIN_UNAVAILABLE` on
 separate lines before retrying, up to 12 attempts by default. Each search
 has a six-second client deadline, separate from the normal 500 ms viewer
 budget. Use `--attempts 1` for a cold measurement and retain that result
-separately from any later success. A missing or retired artifact,
+separately from any later success. Each line includes elapsed time in
+milliseconds for the attempt and each stage reached. `stages_ms.read` covers
+the initial fact and viewer checks, `search` includes worker startup, and
+`recheck` repeats the original checks after the search. The attempt timer
+excludes CLI startup and retry sleeps. A missing or retired artifact,
 access denial or evidence mismatch stops the check. It cannot write,
 reactivate an artifact, or approve execution.
 

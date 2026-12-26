@@ -2,7 +2,7 @@
 
 import pytest
 
-from scripts.acceptance import powercontext_probe as probe
+from rosclaw.memory import powercontext_probe as probe
 
 
 @pytest.fixture
@@ -234,3 +234,88 @@ def test_slow_search_cannot_confirm_an_outdated_link(monkeypatch, capsys, change
     )
     assert reason in capsys.readouterr().out
     assert events == ["read", "search", "read"]
+
+
+@pytest.mark.parametrize("fault", ["ready", "retired", "malformed", "unavailable", "denied"])
+def test_installed_probe_uses_viewer_and_reports_only_measured_stages(monkeypatch, capsys, fault):
+    import json
+
+    from rosclaw.entrypoint import _dispatch
+
+    monkeypatch.setenv("ROSCLAW_MEMORY_SCOPE", "site-a")
+    events = []
+
+    def read(query):
+        assert query.action_id == "slide" and query.include_powercontext
+        assert not query.compare_current_body
+        events.append("read")
+        if fault == "malformed":
+            return {"status": "FOUND", "hits": [None]}
+        if fault == "unavailable":
+            raise RuntimeError("sensitive endpoint")
+        hit = {
+            "value": {"action_id": "slide"},
+            "evidence": {"digest_sha256": "a" * 64, "domain": "SHADOW", "scope_id": "site-a"},
+            "powercontext": {"family": "physical-memory", "revision": 1},
+        }
+        report = {"status": "FOUND", "body_id": "sled", "hits": [hit]}
+        if fault == "retired" and len(events) > 1:
+            del hit["powercontext"]
+            report.update(status="PARTIAL", omissions={"powercontext": "ARTIFACT_WITHDRAWN"})
+        return report
+
+    def search(*_):
+        events.append("search")
+        return "POWERCONTEXT_ACCESS_DENIED" if fault == "denied" else "READY"
+
+    monkeypatch.setattr(probe, "query_configured_physical_memory", read)
+    monkeypatch.setattr(probe, "_search_status", search)
+    code = _dispatch(
+        [
+            "memory",
+            "powercontext-ready",
+            "--body",
+            "sled",
+            "--action-id",
+            "slide",
+            "--domain",
+            "SHADOW",
+            "--digest",
+            "a" * 64,
+            "--attempts",
+            "1",
+        ]
+    )
+    assert code == int(fault != "ready")
+    output = capsys.readouterr()
+    assert not output.err
+    result = json.loads(output.out)
+    assert (
+        result["status"]
+        == {
+            "ready": "READY",
+            "retired": "ARTIFACT_WITHDRAWN",
+            "malformed": "UNVERIFIED",
+            "unavailable": "UNVERIFIED",
+            "denied": "POWERCONTEXT_ACCESS_DENIED",
+        }[fault]
+    )
+    assert set(result) == {"status", "attempt", "elapsed_ms", "stages_ms"}
+    assert result["attempt"] == 1 and result["elapsed_ms"] >= 0
+    assert list(result["stages_ms"]) == ["read", "search", "recheck"][: len(events)]
+    assert all(0 <= t <= result["elapsed_ms"] for t in result["stages_ms"].values())
+    assert "sensitive" not in output.out and "site-a" not in output.out
+
+
+@pytest.mark.parametrize("http", [True, False])
+def test_search_deadline_reports_retryable_code_without_transport_details(monkeypatch, http):
+    httpx2 = pytest.importorskip("httpx2")
+    monkeypatch.setenv("ROSCLAW_PC_SCOPE", "pc-lab")
+    monkeypatch.setenv("ROSCLAW_PC_SOCKET", "/lab.sock")
+    monkeypatch.setenv("ROSCLAW_PC_READ_TOKEN", "viewer")
+
+    async def over_budget(*args):
+        raise (httpx2.ReadTimeout if http else TimeoutError)("sensitive transport text")
+
+    monkeypatch.setattr(probe, "_check_search", over_budget)
+    assert probe._search_status({}, "sled") == "PLUGIN_TIMEOUT"

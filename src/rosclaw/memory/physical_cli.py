@@ -323,6 +323,16 @@ def add_physical_memory_parsers(memory_subparsers: Any) -> None:
     )
     p.set_defaults(v2=True, v2_handler=cmd_powercontext_plugins)
 
+    from rosclaw.memory.powercontext_probe import configure_probe
+
+    configure_probe(
+        memory_subparsers.add_parser(
+            "powercontext-ready",
+            help="Verify a known receipt and measure PowerContext viewer and search readiness",
+            allow_abbrev=False,
+        )
+    )
+
     p = memory_subparsers.add_parser(
         "action-receipt", help="Read a scoped historical action receipt"
     )
