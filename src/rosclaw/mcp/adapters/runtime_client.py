@@ -1697,11 +1697,16 @@ class RuntimeClient:
         generation: str | None = None,
     ) -> dict[str, Any]:
         def create() -> dict[str, Any]:
-            options = {"session_creation_id": creation_id} if creation_id is not None else {}
-            if generation is not None:
-                options["expected_daemon_instance_id"] = generation
-            return self._daemon_client.create_operator_proposal(
-                action, display=display, ttl_sec=ttl_sec, **options
+            propose = self._daemon_client.create_operator_proposal
+            if creation_id is None and generation is None:
+                # Legacy transports do not accept ownership or generation kwargs.
+                return propose(action, display=display, ttl_sec=ttl_sec)
+            return propose(
+                action,
+                display=display,
+                ttl_sec=ttl_sec,
+                session_creation_id=creation_id,
+                expected_daemon_instance_id=generation,
             )
 
         return await self._create_for_request(action, creation_id, create, proposal=True)
