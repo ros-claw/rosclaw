@@ -19,6 +19,8 @@ python benchmarks/memory/regime/run_regime_benchmark.py --require-gate --out /tm
 
 `historical_identity.fixed_corpus` 表示题集匹配，`results_match` 表示每个原始输入按指定 K 恰好返回一条同来源结果。逐条 `input_sha256` 同时绑定题目、K 和合成故障参数。自定义语料仍可运行并获取指标。判断固定题集是否通过请读取顶层 `historical_gate_passed`，它同时要求输入与结果匹配、原有 Gate C 达标、所有建议引用正确。摘要只用于一致性检查，不能证明独立评测。
 
+比较候选排序前，请核对 `stack.tokenizer` 的名称与版本。Core 在未加载 jieba 时使用相邻汉字二元组。开发环境可选的 jieba 会影响词法重排。本机 108 题对照中两种分词的最终决策一致，10 题的候选列表有差异。比较时保留逐题结果与分词配置，不能只比汇总分数。
+
 ## 如何读报告
 
 | 分组 | 输入和适用范围 |

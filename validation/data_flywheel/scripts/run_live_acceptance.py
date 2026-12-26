@@ -521,7 +521,12 @@ def _evaluate_lanes(
     physical: str,
 ) -> dict[str, Any]:
     from evaluate_regime import selection_record, suggestion_metrics
-    from run_regime_benchmark import benchmark_facade, historical_digest, regime_for_query
+    from run_regime_benchmark import (
+        benchmark_facade,
+        historical_digest,
+        regime_for_query,
+        tokenizer_profile,
+    )
 
     from rosclaw.how.choreography import ChoreographyValidator, load_contract
     from rosclaw.how.selective import InterventionAction, SelectiveInterventionPipeline
@@ -635,6 +640,7 @@ def _evaluate_lanes(
     report["selections"] = selections
     report.update(suggestion_metrics(selections))
     report["reranker"] = "document_lexical_overlap"
+    report["tokenizer"] = tokenizer_profile()
     regime_lane = report["lanes"]["hybrid_regime"]
     report["gate"] = {
         "physical_collection": physical,

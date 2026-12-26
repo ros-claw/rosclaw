@@ -253,6 +253,7 @@ def test_runner_reads_supplied_lanes_and_rejects_incomplete_input(tmp_path, monk
     human.write_text(json.dumps(two))
     assert runner.main() == 0
     summary = json.loads((out / "metrics.json").read_text())
+    assert summary["stack"]["tokenizer"]["name"] in {"jieba", "cjk_bigram"}
     assert summary["all"]["queries"] == 2
     assert summary["historical_identity"]["results_match"]
     assert not summary["historical_identity"]["fixed_corpus"]
@@ -434,3 +435,17 @@ def test_colloquial_joint_complaint_supports_review_but_cooling_alone_does_not()
         assert review["selected_memory_id"] == "mem_hot_middle_jnr"
         assert review["reason_codes"] == ["unverified_identity"]
     assert all(row["decision"] == "ABSTAIN" for row in records[3:])
+
+
+def test_tokenizer_profile_distinguishes_loaded_segmenter_from_core(monkeypatch):
+    from types import SimpleNamespace
+
+    import run_regime_benchmark as runner
+
+    from rosclaw.memory import tokenizer
+
+    monkeypatch.setattr(tokenizer, "_HAS_JIEBA", False)
+    assert runner.tokenizer_profile() == {"name": "cjk_bigram", "version": "1"}
+    monkeypatch.setattr(tokenizer, "_HAS_JIEBA", True)
+    monkeypatch.setattr(tokenizer, "jieba", SimpleNamespace(__version__="fixture"))
+    assert runner.tokenizer_profile() == {"name": "jieba", "version": "fixture"}

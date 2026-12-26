@@ -86,6 +86,10 @@ match or exceed the No Memory success rate. Inspect `hurt_gate.decisions`
 for the count of each actual decision, including abstentions. An empty
 corpus or an all-abstain run fails even when its hurt rate is zero.
 
+Check `hurt_gate.tokenizer` against the regime report's `stack.tokenizer`
+before comparing candidate order. The optional jieba segmenter can change
+the lexical reranker's output even when decision counts agree.
+
 Both runners use the recorded temperature and session duration when present.
 Each row of `hurt_gate.selections` records the query ID, decision, selected
 memory ID and suggestion check. Only APPLY affects the applied count.

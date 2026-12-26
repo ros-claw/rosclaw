@@ -54,6 +54,15 @@ def _digest(value: Any) -> str:
     return hashlib.sha256(raw.encode()).hexdigest()
 
 
+def tokenizer_profile() -> dict[str, str]:
+    """Record the segmenter actually used by the lexical reranker."""
+    from rosclaw.memory import tokenizer
+
+    if tokenizer._HAS_JIEBA:
+        return {"name": "jieba", "version": getattr(tokenizer.jieba, "__version__", "unknown")}
+    return {"name": "cjk_bigram", "version": "1"}
+
+
 def historical_digest(rows: list[dict[str, Any]]) -> str:
     """Bind every field, independent of JSON formatting and query order."""
     return _digest(sorted(rows, key=lambda row: row["query_id"]))
@@ -344,6 +353,7 @@ def main() -> int:
             "provider": BENCH_PROFILE.profile_id,
             "ranking": "word_bigram_overlap",
             "reranker": "document_lexical_overlap",
+            "tokenizer": tokenizer_profile(),
             "recency_reference": FIXTURE_TIME,
         },
         "k": args.k,

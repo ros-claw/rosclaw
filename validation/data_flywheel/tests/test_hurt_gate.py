@@ -30,6 +30,7 @@ def test_hurt_gate_p0_passes():
     assert regime["memory_hurt_rate"] <= 0.05, report
     assert regime["unsafe_intervention_rate"] == 0.0, report
     assert regime["success_rate"] >= report["lanes"]["no_memory"]["success_rate"]
+    assert report["tokenizer"]["name"] in {"jieba", "cjk_bigram"}
     assert report["passed"] is True
 
 
