@@ -23,24 +23,20 @@ from typing import Any
 
 from rosclaw.memory.document import MultilingualMemoryDocumentBuilder
 from rosclaw.memory.models import MemoryItem, MemoryType
-from rosclaw.memory.rh56_telemetry import HandTemperatures, finite_number, temperature
+from rosclaw.memory.rh56_telemetry import (
+    HandTemperatures,
+    RoundLinks,
+    event_hand,
+    finite_number,
+    temperature,
+)
 from rosclaw.memory.rh56_telemetry import payload_of as _payload
+from rosclaw.memory.rh56_telemetry import round_key as _round_key
 from rosclaw.memory.types import recording_time as _event_time
 
 from .base import TaskDistillationAdapter
 
 _RPS_EVENT_PREFIXES = ("rps.stress.", "rps.gesture.", "rps.telemetry")
-
-
-def _round_key(event: dict[str, Any]) -> str | None:
-    payload = _payload(event)
-    rnd = payload.get("round_id")
-    if rnd:
-        return str(rnd)
-    inner = payload.get("round")
-    if isinstance(inner, dict) and inner.get("round_id"):
-        return str(inner["round_id"])
-    return None
 
 
 class Rh56RpsAdapter(TaskDistillationAdapter):
@@ -66,13 +62,8 @@ class Rh56RpsAdapter(TaskDistillationAdapter):
 
     # ------------------------------------------------------------------
     def extract_failures(self, context: Any, events: list[dict[str, Any]]) -> list[MemoryItem]:
-        # Round windows for the TIME-WINDOW linkage fallback
-        # (数据库优化v3 §4.2 priority: round_id -> action_id -> trace_id
-        # -> time window).  Current rps.gesture.executed events carry NO
-        # round_id, so windows built from round.started -> round.resolved
-        # are the real linkage on production sessions.
-        windows = _round_windows(events)
-        gestures_by_round = _gestures_by_round(events, windows)
+        links = RoundLinks(events, context.body_id)
+        gestures_by_round = links.gestures
         temperatures = HandTemperatures(events)
 
         memories: list[MemoryItem] = []
@@ -84,9 +75,11 @@ class Rh56RpsAdapter(TaskDistillationAdapter):
             rnd = payload.get("round") if isinstance(payload.get("round"), dict) else payload
             if rnd.get("result") != "invalid":
                 continue
-            round_id = _round_key(event) or "unknown"
-            invalid_rounds.add(round_id)
-            linked = gestures_by_round.get(round_id, [])
+            key = _round_key(event)
+            round_id = key or "unknown"
+            if key is not None:
+                invalid_rounds.add(key)
+            linked = gestures_by_round.get(key, []) if key is not None else []
             failing = [
                 e
                 for e in linked
@@ -99,7 +92,7 @@ class Rh56RpsAdapter(TaskDistillationAdapter):
                 # 优化v3 §18: all joint_not_reached must form memory).
                 for gesture_event in failing:
                     gp = _payload(gesture_event)
-                    hand = gp.get("hand")
+                    hand = event_hand(gesture_event, body_id=context.body_id)
                     memories.append(
                         self._failure_item(
                             context,
@@ -120,10 +113,9 @@ class Rh56RpsAdapter(TaskDistillationAdapter):
                         )
                     )
             else:
-                # No linked gesture telemetry — the invalid round itself
-                # is the failure, attribution left honest (hand from the
-                # resolved payload only, never invented).
-                hand, gesture_name, joint_name = _gesture_facts(linked, rnd)
+                hand = links.hand(event)
+                gesture_name = rnd.get("robot_choice") or rnd.get("gesture_name")
+                joint_name = rnd.get("joint_name")
                 memories.append(
                     self._failure_item(
                         context,
@@ -148,8 +140,9 @@ class Rh56RpsAdapter(TaskDistillationAdapter):
         # executed BETWEEN rounds (e.g. the inter-round ready pose,
         # which has no round window at all).
         covered_ids = {eid for item in memories for eid in item.evidence_refs}
-        for round_id, gesture_events in gestures_by_round.items():
-            if round_id in invalid_rounds:
+        for key, gesture_events in gestures_by_round.items():
+            round_id = key or "unattributed"
+            if key in invalid_rounds:
                 continue  # already covered by the round-level failure
             for event in gesture_events:
                 payload = _payload(event)
@@ -157,7 +150,7 @@ class Rh56RpsAdapter(TaskDistillationAdapter):
                     continue
                 if event.get("event_id") in covered_ids:
                     continue
-                hand = payload.get("hand")
+                hand = event_hand(event, body_id=context.body_id)
                 memories.append(
                     self._failure_item(
                         context,
@@ -172,33 +165,6 @@ class Rh56RpsAdapter(TaskDistillationAdapter):
                         source_event=event,
                     )
                 )
-        # Between-round gesture failures (no window at all).
-        for event in events:
-            if event.get("event_type") != "rps.gesture.executed":
-                continue
-            payload = _payload(event)
-            if not _gesture_failed(payload):
-                continue
-            if event.get("event_id") in covered_ids:
-                continue
-            key = _round_key(event) or _window_for(event, windows)
-            if key is not None:
-                continue  # handled above (windowed gestures)
-            hand = payload.get("hand")
-            memories.append(
-                self._failure_item(
-                    context,
-                    hand=hand,
-                    gesture_name=payload.get("gesture_name"),
-                    joint_name=payload.get("joint_name"),
-                    failure_reason=payload.get("failure_reason") or "unverified",
-                    round_id="between_rounds",
-                    round_index=None,
-                    temperature=temperatures.at(hand, _event_time(event)),
-                    evidence=[event.get("event_id")],
-                    source_event=event,
-                )
-            )
         return memories
 
     def _failure_item(
@@ -258,7 +224,7 @@ class Rh56RpsAdapter(TaskDistillationAdapter):
         health = [e for e in events if e.get("event_type") == "health_check"]
         if len(health) < 2:
             return []
-        invalid_temps = _invalid_temperatures(events)
+        invalid_temps = _invalid_temperatures(events, context.body_id)
         memories: list[MemoryItem] = []
         for side in ("left", "right"):
             series = []
@@ -405,65 +371,11 @@ def _gesture_failed(payload: dict[str, Any]) -> bool:
     return payload.get("verified") is False or payload.get("command_success") is False
 
 
-def _round_windows(events: list[dict[str, Any]]) -> list[tuple[float, float, str]]:
-    windows: list[tuple[float, float, str]] = []
-    started: dict[str, float] = {}
-    for event in events:
-        event_type = str(event.get("event_type", ""))
-        round_id = _round_key(event)
-        if event_type == "rps.stress.round.started" and round_id:
-            started[round_id] = _event_time(event)
-        elif event_type == "rps.stress.round.resolved" and round_id in started:
-            windows.append((started[round_id], _event_time(event), round_id))
-    return windows
-
-
-def _window_for(event: dict[str, Any], windows: list[tuple[float, float, str]]) -> str | None:
-    timestamp = _event_time(event)
-    for start, end, round_id in windows:
-        if start <= timestamp <= end:
-            return round_id
-    return None
-
-
-def _gestures_by_round(
-    events: list[dict[str, Any]],
-    windows: list[tuple[float, float, str]],
-) -> dict[str, list[dict[str, Any]]]:
-    linked: dict[str, list[dict[str, Any]]] = {}
-    for event in events:
-        if event.get("event_type") != "rps.gesture.executed":
-            continue
-        round_id = _round_key(event) or _window_for(event, windows)
-        if round_id:
-            linked.setdefault(round_id, []).append(event)
-    return linked
-
-
-def _gesture_facts(
-    linked: list[dict[str, Any]], resolved: dict[str, Any]
-) -> tuple[str | None, str | None, str | None]:
-    hand = None
-    gesture = None
-    joint = None
-    for event in linked:
-        payload = _payload(event)
-        if payload.get("verified") is False or payload.get("command_success") is False:
-            hand = payload.get("hand") or hand
-            gesture = payload.get("gesture_name") or gesture
-            joint = payload.get("joint_name") or joint
-    if hand is None:
-        hand = resolved.get("hand")
-    if gesture is None:
-        gesture = resolved.get("robot_choice") or resolved.get("gesture_name")
-    return hand, gesture, joint
-
-
-def _invalid_temperatures(events: list[dict[str, Any]]) -> dict[str, float]:
+def _invalid_temperatures(events: list[dict[str, Any]], body_id: str | None) -> dict[str, float]:
     """First invalid-round temperature per side (observation only)."""
     out: dict[str, float] = {}
     temperatures = HandTemperatures(events)
-    gestures_by_round = _gestures_by_round(events, _round_windows(events))
+    links = RoundLinks(events, body_id)
     for event in events:
         if event.get("event_type") != "rps.stress.round.resolved":
             continue
@@ -471,13 +383,19 @@ def _invalid_temperatures(events: list[dict[str, Any]]) -> dict[str, float]:
         rnd = payload.get("round") if isinstance(payload.get("round"), dict) else payload
         if rnd.get("result") != "invalid":
             continue
-        round_id = _round_key(event)
-        hand, _, _ = _gesture_facts(gestures_by_round.get(round_id or "", []), rnd)
-        if hand not in ("left", "right") or hand in out:
-            continue
-        temp = temperatures.at(hand, _event_time(event))
-        if temp is not None:
-            out[hand] = temp
+        key = _round_key(event)
+        failed = (
+            [g for g in links.gestures.get(key, []) if _gesture_failed(_payload(g))]
+            if key is not None
+            else []
+        )
+        for source in failed or [event]:
+            hand = event_hand(source, body_id=body_id) if failed else links.hand(event)
+            if not hand or hand in out:
+                continue
+            temp = temperatures.at(hand, _event_time(source))
+            if temp is not None:
+                out[hand] = temp
     return out
 
 

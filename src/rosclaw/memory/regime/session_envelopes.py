@@ -45,7 +45,7 @@ from rosclaw.memory.repository import complete_rows
 from .envelope import ApplicabilityEnvelope, EnvelopeType
 from .features import compute_window
 from .persistence import ApplicabilityStore
-from .session_samples import extract_samples, read_hand_session
+from .session_samples import read_hand_session, samples_for_hand
 
 BUILDER_TAG = "session_envelope_backfill.v2"
 
@@ -298,9 +298,9 @@ def build_session_envelopes(
     """
     try:
         scope, events = read_hand_session(session_dir, hand)
+        samples = samples_for_hand(events, hand)
     except ValueError as exc:
         return {"ok": False, "reason": str(exc), "session_dir": str(session_dir)}
-    samples = extract_samples(events, hand=hand)
     if not samples:
         return {"ok": False, "reason": "no resolved rounds", "session_dir": str(session_dir)}
     features = features_from_samples(samples)

@@ -175,3 +175,115 @@ def test_replayed_decisions_do_not_enter_execution_metrics(tmp_path, monkeypatch
     assert replay["evidence_domain"] == row["evidence_domain"] == "REPLAY"
     assert row["source_ref"] == replay["source_ref"] and row["source_ref"]
     assert not ledger.record_outcome(row["id"], "helpful")
+
+
+def _composite_capture(root, sides):
+    path = _capture(root, body_id="rh56_rps_robot")
+    raw = path / "raw/events.jsonl"
+    data = list(map(json.loads, raw.read_text().splitlines()))
+    for index, side in enumerate(sides, 1):
+        data[2 * index - 1]["payload"]["left"] = {"temperature_c": {"index": 52}}
+        info = data[2 * index]["payload"]["round"]
+        if side is not None:
+            info["robot_hand"] = side
+    raw.write_text("".join(json.dumps(x) + "\n" for x in data))
+    return raw, data
+
+
+@pytest.mark.parametrize("sides", [["right"] * 10, [None] * 10, ["left"] * 9 + ["invalid"]])
+def test_composite_header_cannot_attest_arbitrary_hand(tmp_path, capsys, sides):
+    _composite_capture(tmp_path, sides)
+    assert regime.cmd_regime_status(_args(tmp_path, hand="left")) == 2
+    assert "regime" not in json.loads(capsys.readouterr().out)
+
+
+def test_composite_replay_and_timing_use_the_same_rounds(tmp_path, capsys):
+    from rosclaw.how.choreography.cli import _rounds_from_events
+    from rosclaw.memory.regime.session_samples import recorded_regime_inputs
+
+    raw, _ = _composite_capture(tmp_path, ["right", "left"] * 5)
+    scope, events, samples = recorded_regime_inputs(raw.parents[1], hand="left")
+    assert scope["body_id"] == "rh56_left_01"
+    assert [s.evidence_ref for s in samples] == [f"evt_{i:04d}" for i in (2, 4, 6, 8, 10)]
+    assert [s.temperature_c for s in samples] == [52] * 5
+    assert all(s.gesture_interval_sec == 16 for s in samples[1:])
+    assert [r.started_at for r in _rounds_from_events(events)] == [s.timestamp for s in samples]
+    assert regime.cmd_regime_replay(_args(tmp_path, hand="left")) == 0
+    assert json.loads(capsys.readouterr().out)["rounds"] == 5
+
+
+@pytest.mark.parametrize("link", ["id", "time"])
+def test_gesture_link_binds_a_round_without_hand_fields(tmp_path, capsys, link):
+    raw, data = _composite_capture(tmp_path, [None] * 10)
+    events = [data[0]]
+    for i in range(2, len(data), 2):
+        end = data[i]
+        rnd = end["payload"]["round"]["round_id"]
+        start = {
+            "event_type": "rps.stress.round.started",
+            "payload": {"round_id": rnd},
+            "timestamp_ns": end["timestamp_ns"] - 1000_000_000,
+        }
+        gesture = {
+            "event_type": "rps.gesture.executed",
+            "payload": {"hand": "right"},
+            "timestamp_ns": end["timestamp_ns"] - 500_000_000,
+        }
+        if link == "id":
+            gesture["payload"]["round_id"] = rnd
+        else:
+            events.append(start)
+        events.extend([gesture, end])
+    raw.write_text("".join(json.dumps(x) + "\n" for x in events))
+    assert regime.cmd_regime_status(_args(tmp_path, hand="right")) == 0
+    assert json.loads(capsys.readouterr().out)["sample_count"] == 10
+    assert regime.cmd_regime_status(_args(tmp_path, hand="left")) == 2
+
+
+@pytest.mark.parametrize("case", ["payload", "gesture", "time", "side", "duplicate"])
+def test_contradictory_side_or_incomplete_round_blocks_backfill(tmp_path, case):
+    from rosclaw.memory.regime.session_envelopes import build_session_envelopes
+    from tests.memory.v2.regime.test_session_envelopes import _seed_memory
+
+    raw, data = _composite_capture(tmp_path, ["right"] * 10)
+    first = data[2]["payload"]["round"]
+    if case == "payload":
+        data[2]["payload"]["hand"] = "left"
+    elif case == "gesture":
+        data.append(
+            {
+                "event_type": "rps.gesture.executed",
+                "payload": {"hand": "left", "round_id": first["round_id"]},
+            }
+        )
+    elif case == "time":
+        first["started_at"] = False
+    elif case == "side":
+        data[1]["payload"]["right"]["hand"] = "left"
+    else:
+        data[4]["payload"]["round"]["round_id"] = first["round_id"]
+    raw.write_text("".join(json.dumps(x) + "\n" for x in data))
+    store = InMemoryStructuredStore()
+    store.connect()
+    _seed_memory(store, "p")
+    assert not build_session_envelopes(raw.parents[1], store)["ok"]
+    assert store.count("memory_applicability") == 0
+
+
+def test_raw_samples_never_mix_known_hands_or_treat_the_header_as_optional(tmp_path):
+    _, events = _composite_capture(tmp_path, ["right", "left"] * 5)
+    assert len(extract_samples(events, hand="right")) == 5
+    assert len(extract_samples(events, hand="left")) == 5
+    single = [_round_event(1, T0)]
+    single[0]["payload"]["round"]["hand"] = "right"
+    assert not extract_samples(single, hand="left")
+    with pytest.raises(ValueError):
+        extract_samples([events[0], _round_event(1, T0)], hand="left")
+
+
+def test_recorder_rejects_temperature_from_unrelated_sensor_body(tmp_path, capsys):
+    raw, data = _composite_capture(tmp_path, ["right"] * 10)
+    data[1]["payload"]["right"]["body_id"] = "rh56_right_02"
+    raw.write_text("".join(json.dumps(x) + "\n" for x in data))
+    assert regime.cmd_regime_replay(_args(tmp_path)) == 2
+    assert "timeline" not in json.loads(capsys.readouterr().out)

@@ -340,7 +340,9 @@ def test_memory_item_flattened_fields_round_trip():
 
 def test_fault_codes_are_whole_literals():
     assert extract_exact_terms("串口eio错误 -1100 usb_timeout")["error_codes"] == [
-        "EIO", "USB_TIMEOUT", "-1100"
+        "EIO",
+        "USB_TIMEOUT",
+        "-1100",
     ]
     assert "error_codes" not in extract_exact_terms("NOT_EIO USB_TIMEOUT_EXTRA 2026-12-24 -3.14")
 
@@ -364,7 +366,9 @@ def test_measurement_suffix_does_not_supply_errno():
 
 def test_latin_terms_in_running_chinese_keep_all_distinct_joint_constraints():
     assert extract_exact_terms("右手middle又不到位") == {
-        "joints": ["middle"], "hands": ["right"], "failure_types": ["joint_not_reached"]
+        "joints": ["middle"],
+        "hands": ["right"],
+        "failure_types": ["joint_not_reached"],
     }
     assert extract_exact_terms("右手MIDDLE和thumb_rot都卡住")["joints"] == ["middle", "thumb_rot"]
     assert "joints" not in extract_exact_terms("submiddle middle_actuator thumb2")
@@ -410,3 +414,118 @@ def test_thermal_rate_requires_measured_time_not_an_epsilon():
     events[1]["timestamp_ns"] = 121_000_000_000
     (body,) = adapter.extract_body_patterns(_ctx(), events)
     assert body.metadata["temperature_rise_rate_per_min"] == 5
+
+
+def test_resolved_robot_hand_binds_distillation_and_invalid_temperature():
+    end = _round_event("r", "invalid", "joint_not_reached")
+    end["payload"]["round"]["robot_hand"] = "left"
+    events = [_health("right", 30, 0), _health("left", 40, 0), end, _health("left", 48, 120)]
+    adapter = Rh56RpsAdapter()
+    (failure,) = adapter.extract_failures(_ctx(), events)
+    assert failure.body_id == "rh56_left_01"
+    assert failure.metadata["temperature_c"] == 40
+    (thermal,) = adapter.extract_body_patterns(_ctx(), events)
+    assert thermal.metadata["first_failure_temperature"] == 40
+
+
+def test_distill_rejects_incompatible_hand_evidence():
+    import pytest
+
+    from rosclaw.practice.storage.events import RecordingIdentityError
+
+    end = _round_event("r", "invalid", "joint_not_reached")
+    end["payload"]["round"].update(hand="left", robot_hand="right")
+    gesture = _gesture_event("r", "left", "rock", False)
+    gesture["body_id"] = "rh56_right_01"
+    bad_health = _health("right", 56, 1)
+    bad_health["payload"]["right"]["hand"] = "left"
+    for event in (end, gesture, bad_health):
+        with pytest.raises(RecordingIdentityError):
+            build_candidates(_ctx(), [event])
+
+
+def test_overlapping_round_windows_cannot_steal_gesture_from_another_round():
+    gesture = _gesture_event("unused", "right", "rock", False)
+    del gesture["payload"]["round_id"]
+    starts = [
+        {
+            "event_type": "rps.stress.round.started",
+            "payload": {"round_id": key},
+            "timestamp_ns": 500_000_000,
+        }
+        for key in ("one", "two")
+    ]
+    ends = [_round_event(key, "win") for key in ("one", "two")]
+    (failure,) = Rh56RpsAdapter().extract_failures(_ctx(), [*starts, gesture, *ends])
+    assert failure.metadata["round_id"] == "unattributed"
+
+
+def test_nested_round_can_end_before_the_only_window_for_a_gesture():
+    from rosclaw.memory.rh56_telemetry import RoundLinks
+
+    rows = []
+    for key, start, end in [("outer", 1, 9), ("inner", 2, 3)]:
+        for kind, t in [("started", start), ("resolved", end)]:
+            rows.append(
+                {
+                    "event_type": f"rps.stress.round.{kind}",
+                    "payload": {"round_id": key},
+                    "timestamp_ns": t * 1_000_000_000,
+                }
+            )
+    for t in range(1, 11):
+        gesture = _gesture_event("ignored", "right", "rock", False)
+        del gesture["payload"]["round_id"]
+        gesture["timestamp_ns"] = t * 1_000_000_000
+        rows.append(gesture)
+    links = RoundLinks(rows)
+    assert [g["timestamp_ns"] // 10**9 for g in links.gestures["outer"]] == [1, 4, 5, 6, 7, 8, 9]
+    assert [g["timestamp_ns"] // 10**9 for g in links.gestures[None]] == [2, 3, 10]
+
+
+def test_declared_round_and_failed_gesture_with_conflicting_sides_are_rejected():
+    import pytest
+
+    from rosclaw.practice.storage.events import RecordingIdentityError
+
+    end = _round_event("r", "invalid", "joint_not_reached")
+    end["payload"]["round"]["robot_hand"] = "right"
+    gesture = _gesture_event("r", "left", "paper", False)
+    with pytest.raises(RecordingIdentityError):
+        Rh56RpsAdapter().extract_failures(_ctx(), [end, gesture])
+
+
+def test_non_unique_windows_against_exhaustive_recording_reference():
+    import random
+
+    from rosclaw.memory.rh56_telemetry import RoundLinks
+
+    rng = random.Random(319)
+    windows = {}
+    rows = []
+    for i in range(240):
+        key = str(i)
+        start = rng.randint(1, 1500)
+        end = start + rng.randint(1, 17)
+        windows[key] = (start, end)
+        for kind, stamp in [("started", start), ("resolved", end)]:
+            rows.append(
+                {
+                    "event_type": f"rps.stress.round.{kind}",
+                    "payload": {"round_id": key},
+                    "timestamp_ns": stamp * 1_000_000_000,
+                }
+            )
+    expected = {}
+    for second in range(1, 1521):
+        gesture = _gesture_event("unused", "left", "rock", False)
+        del gesture["payload"]["round_id"]
+        gesture["timestamp_ns"] = second * 1_000_000_000
+        rows.append(gesture)
+        matches = [k for k, (a, b) in windows.items() if a <= second <= b]
+        expected[second] = matches[0] if len(matches) == 1 else None
+    rng.shuffle(rows)
+    links = RoundLinks(rows)
+    assert {
+        g["timestamp_ns"] // 10**9: k for k, group in links.gestures.items() for g in group
+    } == expected

@@ -12,7 +12,14 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
-from rosclaw.memory.rh56_telemetry import HandTemperatures, finite_number, payload_of
+from rosclaw.memory.rh56_telemetry import (
+    HandTemperatures,
+    RoundLinks,
+    event_hand,
+    finite_number,
+    health_hands,
+    payload_of,
+)
 from rosclaw.practice.storage.events import read_session
 
 from .features import TelemetrySample
@@ -64,12 +71,52 @@ def read_hand_session(
     body = f"rh56_{hand}_01"
     if identity.get("body_id") not in (None, body, "rh56_rps_robot"):
         raise ValueError("recording body does not match requested hand")
+    return {**scope, "body_id": body}, _hand_events(
+        events, hand, identity.get("body_id"), strict=True
+    )
+
+
+def _hand_events(
+    events: list[dict[str, Any]], hand: str, header: str | None, *, strict: bool
+) -> list[dict[str, Any]]:
+    if hand not in ("left", "right"):
+        raise ValueError("invalid hand")
+    links = RoundLinks(events, header)
+    selected = []
     for event in events:
-        if event.get("event_type") in {HEALTH_CHECK, ROUND_RESOLVED} and event.get(
-            "body_id"
-        ) not in (None, body, "rh56_rps_robot"):
-            raise ValueError("telemetry body does not match requested hand")
-    return {**scope, "body_id": body}, events
+        kind = event.get("event_type")
+        if kind in (
+            HEALTH_CHECK,
+            ROUND_RESOLVED,
+            "rps.stress.round.started",
+            "rps.gesture.executed",
+        ):
+            if event.get("body_id") not in (
+                None,
+                "rh56_left_01",
+                "rh56_right_01",
+                "rh56_rps_robot",
+            ):
+                raise ValueError("unrecognized telemetry body")
+            if kind == ROUND_RESOLVED:
+                info = payload_of(event).get("round")
+                if strict and (
+                    not isinstance(info, dict)
+                    or not finite_number(info.get("started_at"))
+                    or info["started_at"] < 0
+                ):
+                    raise ValueError("invalid recorded round start")
+                owner = links.hand(event)
+                if strict and owner is None:
+                    raise ValueError("missing recorded round hand")
+            else:
+                owner = event_hand(event, body_id=header)
+            if kind == HEALTH_CHECK and hand not in health_hands(event):
+                continue
+            if owner and owner != hand:
+                continue
+        selected.append(event)
+    return selected
 
 
 def extract_samples(
@@ -78,6 +125,15 @@ def extract_samples(
     hand: str = "right",
 ) -> list[TelemetrySample]:
     """Round-level samples for one hand from RPS practice events."""
+    # Bare event fragments are useful for offline diagnostics. Full
+    # recordings require explicit ownership for every resolved round.
+    header = next((e for e in events if e.get("event_type") == "practice.session_started"), None)
+    selected = _hand_events(events, hand, (header or {}).get("body_id"), strict=header is not None)
+    return samples_for_hand(selected, hand)
+
+
+def samples_for_hand(events: list[dict[str, Any]], hand: str) -> list[TelemetrySample]:
+    """Measure events already bound by read_hand_session or extract_samples."""
     temperatures = HandTemperatures(events)
 
     samples: list[TelemetrySample] = []
@@ -151,7 +207,7 @@ def recorded_regime_inputs(
     ):
         if value is not None and scope[key] != value:
             raise ValueError(f"recording does not match requested {key}")
-    samples = extract_samples(events, hand=hand)
+    samples = samples_for_hand(events, hand)
     if not samples:
         raise ValueError("no measured rounds in recording")
     return scope, events, samples
