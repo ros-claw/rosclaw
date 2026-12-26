@@ -1,1 +1,0 @@
-"""Embodied memory protocols stub."""

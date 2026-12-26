@@ -46,13 +46,22 @@ class MemoryClient:
         store = LegacyArchive(str(path))
         try:
             store.connect()
+            # Select the format before searching. An empty or failed current
+            # lookup must never resurrect a withdrawn event from the old table.
+            tables = set(store.list_tables())
+            current = "memory_items" in tables
+            if not current and "experience_graph" not in tables:
+                raise ValueError("Unrecognized memory archive")
+            if not robot_id.strip():
+                raise ValueError("Archive queries require a robot identity")
             memory = MemoryInterface(
-                robot_id,
-                seekdb_client=store,
-                retrieval_facade=build_retrieval_facade(source_store=store),
+                robot_id, seekdb_client=store,
+                retrieval_facade=build_retrieval_facade(source_store=store) if current else None,
             )
+            results = memory.find_similar_experiences(**query, allow_history=not current)
             return {
-                **cls(memory).find_similar_experiences(**query),
+                "experiences": results,
+                "count": len(results),
                 **source,
                 "status": "ARCHIVE_READ",
             }

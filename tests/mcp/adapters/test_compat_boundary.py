@@ -85,6 +85,30 @@ async def test_compat_memory_archive_is_read_only_and_robot_filtered(client, tmp
     assert (await client.query_memory("inspect camera", outcome_filter="failure"))["count"] == 0
 
 
+@pytest.mark.parametrize("status", ["active", "superseded"])
+async def test_current_archive_never_expands_to_retired_events(client, tmp_path, status):
+    from tests.legacy_archive import seed_archive
+
+    path = tmp_path / "data/memory/knowledge.sqlite"
+    seed_archive(path, "experience_graph", [{
+        "id": "retired", "event_type": "task", "timestamp": 1,
+        "robot_id": "sim_ur5e", "instruction": "inspect camera", "outcome": "success",
+    }])
+    seed_archive(path, "memory_items", [{
+        "id": "current", "robot_id": "sim_ur5e", "memory_type": "episodic",
+        "title": "inspect camera", "document": "inspect camera", "status": status,
+        "outcome": "success",
+    }])
+    before = path.read_bytes()
+    response = await client.query_memory("inspect camera", outcome_filter="success")
+    expected = ["current"] if status == "active" else []
+    assert [row["id"] for row in response["experiences"]] == expected
+    if expected:
+        assert response["experiences"][0]["source"] == "memory_v2_source"
+    assert response["historical"] and not response["usable_for_real_execution"]
+    assert path.read_bytes() == before
+
+
 @pytest.mark.parametrize("operation", ["sim_rollout", "sandbox_run"])
 async def test_blocked_simulation_allows_stop_before_completion(client, operation):
     entered, release = threading.Event(), threading.Event()

@@ -23,6 +23,14 @@ from typing import TYPE_CHECKING, Any, Final
 
 from rosclaw.core.event_bus import Event, EventBus
 from rosclaw.core.lifecycle import LifecycleMixin
+from rosclaw.memory.embodied_protocols import (
+    MemoryAtomLike,
+    PermanenceReportLike,
+    PoseLike,
+    TemporalIntervalLike,
+    Vec3Like,
+    WorldObjectLike,
+)
 from rosclaw.memory.seekdb_client import InMemoryStructuredStore, SeekDBSQLStore, StructuredStore
 from rosclaw.memory.types import ArtifactRef, FailureMemory, PraxisEvent
 
@@ -56,28 +64,6 @@ def _recovery_hint_text(value: Any) -> str:
         return ""
     return candidate[:_MAX_RECOVERY_HINT_CHARS]
 
-
-# Conditional import: powermem Protocol types for type-safe proxy methods
-try:
-    from powermem.embodied.protocols import (
-        MemoryAtomLike,
-        PermanenceReportLike,
-        PoseLike,
-        TemporalIntervalLike,
-        Vec3Like,
-        WorldObjectLike,
-    )
-
-    _HAS_POWERMEM_PROTOCOLS = True
-except ImportError:
-    _HAS_POWERMEM_PROTOCOLS = False
-    # Fallback: use Any when powermem not installed
-    WorldObjectLike = Any  # type: ignore
-    PoseLike = Any  # type: ignore
-    Vec3Like = Any  # type: ignore
-    TemporalIntervalLike = Any  # type: ignore
-    PermanenceReportLike = Any  # type: ignore
-    MemoryAtomLike = Any  # type: ignore
 
 # Most requests use SeekDB directly. Import historical rankers only on a miss.
 _HAS_BM25 = find_spec("rank_bm25") is not None
@@ -214,7 +200,7 @@ class MemoryInterface(LifecycleMixin):
             "score_semantics": candidate.score_semantics,
             "physical_collection": candidate.physical_collection,
             "retrieval_mode": response.retrieval_mode,
-            "source": "memory_v2_active",
+            "source": "memory_v2_active" if candidate.physical_collection else "memory_v2_source",
         }
 
     def _do_initialize(self, *, open_index: bool = False) -> None:
@@ -558,8 +544,10 @@ class MemoryInterface(LifecycleMixin):
         instruction: str,
         limit: int = 5,
         outcome_filter: str | None = None,
+        *,
+        allow_history: bool = True,
     ) -> list[dict]:
-        """Check ACTIVE first, then expand sparse historical searches from 200 to 600."""
+        """Search current records and optionally expand clean misses into historical events."""
         if limit <= 0:
             return []
         query_tokens = self._tokenize(instruction)
@@ -572,7 +560,9 @@ class MemoryInterface(LifecycleMixin):
         if response is not None and response.candidates:
             return [self._candidate_to_experience(hit, response) for hit in response.candidates]
 
-        if self._retrieval_facade is not None and (response is None or not response.allows_history_lookup):
+        if not allow_history or (
+            self._retrieval_facade is not None and (response is None or not response.allows_history_lookup)
+        ):
             return []
 
         filters = {"robot_id": self._robot_id}

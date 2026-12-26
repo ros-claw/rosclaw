@@ -1,157 +1,76 @@
-"""
-Test type safety for EmbodiedMemory proxy methods.
+"""Check the public adapter types in both core and source installations."""
 
-Verifies that Protocol-based type annotations are applied correctly
-and that the conditional import pattern works as expected.
-
-P1 Issue 1: https://github.com/ros-claw/rosclaw-v1.0/issues/XXX
-"""
-
-import sys
 from typing import Any
 from unittest.mock import MagicMock
 
-import pytest
-
-# Import MemoryInterface directly to avoid triggering rosclaw.__init__
-# which imports all modules (including MCPHub which has unrelated issues)
-sys.path.insert(0, "/home/ubuntu/rosclaw/rosclaw_memory/powermem/src")
-from rosclaw.memory.interface import MemoryInterface  # noqa: E402
+from rosclaw.memory import embodied_protocols, interface
+from rosclaw.memory.interface import MemoryInterface
 
 
-@pytest.fixture(autouse=True)
-def reload_memory_interface():
-    """Ensure rosclaw.memory.interface is in clean state before each test."""
-    import importlib
-
-    import rosclaw.memory.interface
-
-    importlib.reload(rosclaw.memory.interface)
-
-
-def test_protocol_import_with_powermem():
-    """Verify Protocol types are imported when powermem is available."""
-    # powermem is in the test environment, so protocols should be imported
-    from rosclaw.memory.interface import (
-        _HAS_POWERMEM_PROTOCOLS,
-        MemoryAtomLike,
-        PermanenceReportLike,
-        PoseLike,
-        TemporalIntervalLike,
-        Vec3Like,
-        WorldObjectLike,
-    )
-
-    assert _HAS_POWERMEM_PROTOCOLS is True
-
-    # Verify they are Protocol types (not Any)
-    from powermem.embodied.protocols import (
-        MemoryAtomLike as RealMemoryAtomLike,
-    )
-    from powermem.embodied.protocols import (
-        PermanenceReportLike as RealPermanenceReportLike,
-    )
-    from powermem.embodied.protocols import (
-        PoseLike as RealPoseLike,
-    )
-    from powermem.embodied.protocols import (
-        TemporalIntervalLike as RealTemporalIntervalLike,
-    )
-    from powermem.embodied.protocols import (
-        Vec3Like as RealVec3Like,
-    )
-    from powermem.embodied.protocols import (
-        WorldObjectLike as RealWorldObjectLike,
-    )
-
-    assert WorldObjectLike is RealWorldObjectLike
-    assert PoseLike is RealPoseLike
-    assert Vec3Like is RealVec3Like
-    assert TemporalIntervalLike is RealTemporalIntervalLike
-    assert PermanenceReportLike is RealPermanenceReportLike
-    assert MemoryAtomLike is RealMemoryAtomLike
+def test_protocols_are_owned_by_the_core_package():
+    for name in (
+        "WorldObjectLike", "PoseLike", "Vec3Like", "TemporalIntervalLike",
+        "PermanenceReportLike", "MemoryAtomLike",
+    ):
+        protocol = getattr(interface, name)
+        assert protocol is getattr(embodied_protocols, name)
+        assert protocol is not Any
+        assert not isinstance(object(), protocol)
 
 
-def test_protocol_import_without_powermem(monkeypatch):
-    """Verify fallback to Any when powermem is not available."""
-    # Simulate powermem not being installed
-    import builtins
+def test_optional_provider_is_not_required_for_runtime_types():
+    from types import SimpleNamespace
 
-    original_import = builtins.__import__
-
-    def mock_import(name, *args, **kwargs):
-        if name.startswith("powermem"):
-            raise ImportError("powermem not installed")
-        return original_import(name, *args, **kwargs)
-
-    monkeypatch.setattr(builtins, "__import__", mock_import)
-
-    # Reload the module to trigger the fallback
-    import importlib
-
-    import rosclaw.memory.interface
-
-    importlib.reload(rosclaw.memory.interface)
-
-    from rosclaw.memory.interface import _HAS_POWERMEM_PROTOCOLS
-
-    assert _HAS_POWERMEM_PROTOCOLS is False
-
-    # Restore original import and reload module to restore original state
-    monkeypatch.setattr(builtins, "__import__", original_import)
-
-    # IMPORTANT: Reload the module again to restore original state for subsequent tests
-    # Without this, subsequent tests see the reloaded module with _HAS_POWERMEM_PROTOCOLS=False
-    importlib.reload(rosclaw.memory.interface)
+    assert isinstance(SimpleNamespace(start=0, end=1), interface.TemporalIntervalLike)
+    assert isinstance(SimpleNamespace(report_id="demo"), interface.PermanenceReportLike)
+    assert isinstance(SimpleNamespace(atom_id="event"), interface.MemoryAtomLike)
+    assert not isinstance(SimpleNamespace(x=1, y=1), interface.Vec3Like)
 
 
 def test_proxy_methods_have_type_annotations():
     """Verify proxy methods use Protocol types instead of Any."""
     from typing import get_type_hints
 
-    # Re-import MemoryInterface from the freshly reloaded module
-    from rosclaw.memory.interface import MemoryInterface as FreshMemoryInterface
-
     # Get type hints for proxy methods
-    get_type_hints(FreshMemoryInterface)
+    get_type_hints(MemoryInterface)
 
     # Verify add_world_object uses WorldObjectLike (not Any)
-    add_hints = get_type_hints(FreshMemoryInterface.add_world_object)
+    add_hints = get_type_hints(MemoryInterface.add_world_object)
     obj_type = add_hints.get("obj")
     assert obj_type is not None
     assert obj_type is not Any, "add_world_object should use Protocol type, not Any"
     assert "WorldObjectLike" in str(obj_type)
 
     # Verify get_world_object returns Optional[WorldObjectLike]
-    get_hints = get_type_hints(FreshMemoryInterface.get_world_object)
+    get_hints = get_type_hints(MemoryInterface.get_world_object)
     assert "WorldObjectLike" in str(get_hints.get("return", ""))
 
     # Verify update_world_object_pose uses PoseLike (not Any)
-    update_hints = get_type_hints(FreshMemoryInterface.update_world_object_pose)
+    update_hints = get_type_hints(MemoryInterface.update_world_object_pose)
     pose_type = update_hints.get("pose")
     assert pose_type is not None
     assert pose_type is not Any, "update_world_object_pose should use Protocol type, not Any"
     assert "PoseLike" in str(pose_type)
 
     # Verify search_world_objects uses Vec3Like (not Any)
-    search_hints = get_type_hints(FreshMemoryInterface.search_world_objects)
+    search_hints = get_type_hints(MemoryInterface.search_world_objects)
     center_type = search_hints.get("center")
     assert center_type is not None
     assert center_type is not Any, "search_world_objects should use Protocol type, not Any"
     assert "Vec3Like" in str(center_type)
 
     # Verify sync_scene_objects uses PermanenceReportLike
-    sync_hints = get_type_hints(FreshMemoryInterface.sync_scene_objects)
+    sync_hints = get_type_hints(MemoryInterface.sync_scene_objects)
     # Note: Optional[PermanenceReportLike] is Union[PermanenceReportLike, None]
     assert "PermanenceReportLike" in str(sync_hints.get("return", ""))
 
     # Verify record_trajectory uses Vec3Like
-    record_hints = get_type_hints(FreshMemoryInterface.record_trajectory)
+    record_hints = get_type_hints(MemoryInterface.record_trajectory)
     # Note: list[tuple[Vec3Like, float]] is a complex type
     assert "Vec3Like" in str(record_hints.get("waypoints", ""))
 
     # Verify cognitive_search uses Vec3Like, TemporalIntervalLike, and MemoryAtomLike
-    cognitive_hints = get_type_hints(FreshMemoryInterface.cognitive_search)
+    cognitive_hints = get_type_hints(MemoryInterface.cognitive_search)
     spatial_type = cognitive_hints.get("spatial_center")
     assert spatial_type is not None
     assert "Vec3Like" in str(spatial_type)
@@ -263,15 +182,10 @@ def test_proxy_methods_without_embodied_memory():
 def test_protocol_runtime_checking():
     """Verify Protocol types support runtime isinstance() checks."""
     from rosclaw.memory.interface import (
-        _HAS_POWERMEM_PROTOCOLS,
         PoseLike,
         Vec3Like,
         WorldObjectLike,
     )
-
-    # Skip this test when powermem is not available (WorldObjectLike would be Any)
-    if not _HAS_POWERMEM_PROTOCOLS:
-        pytest.skip("powermem not available - Protocol types fall back to Any")
 
     # Create a mock object that satisfies WorldObjectLike protocol
     mock_obj = MagicMock()
