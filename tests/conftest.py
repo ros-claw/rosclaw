@@ -97,6 +97,39 @@ def _bundled_seekdb_binary() -> str | None:
     return None
 
 
+@pytest.fixture
+def create_seekdb_database(request):
+    """Use only an opted-in test server. Never adopt or clean an existing database."""
+    import uuid
+
+    raw = os.environ.get("ROSCLAW_TEST_SEEKDB_RESTORE_PORT")
+    if not raw:
+        pytest.skip("requires a disposable local SeekDB server")
+    import pymysql
+
+    port = int(raw)
+
+    def execute(sql):
+        with (
+            pymysql.connect(host="127.0.0.1", port=port, user="root") as connection,
+            connection.cursor() as cursor,
+        ):
+            cursor.execute(sql)
+
+    def allocate():
+        database = f"rosclaw_test_{uuid.uuid4().hex}"
+        execute(f"CREATE DATABASE `{database}`")
+        request.addfinalizer(lambda: execute(f"DROP DATABASE IF EXISTS `{database}`"))
+        return port, database
+
+    return allocate
+
+
+@pytest.fixture
+def disposable_seekdb_database(create_seekdb_database):
+    return create_seekdb_database()
+
+
 def _seekdb_server_ready(host: str, port: int, timeout: float = 2.0) -> bool:
     """Probe the seekdb MySQL port by attempting a TCP connect."""
     import socket

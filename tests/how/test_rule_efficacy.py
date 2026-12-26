@@ -2,9 +2,6 @@
 
 from __future__ import annotations
 
-import os
-import uuid
-
 import pytest
 
 from rosclaw.how.rule_efficacy import (
@@ -82,15 +79,10 @@ def test_record_outcome_atomic_inmemory() -> None:
     assert row["success_count"] == 1
 
 
-def test_record_outcome_atomic_mysql() -> None:
-    port = os.getenv("ROSCLAW_TEST_SEEKDB_RESTORE_PORT")
-    if not port:
-        pytest.skip("requires a disposable SeekDB server")
-    import pymysql
-
-    database = f"rule_efficacy_{uuid.uuid4().hex}"
+def test_record_outcome_atomic_mysql(disposable_seekdb_database) -> None:
+    port, database = disposable_seekdb_database
     client = SeekDBMySQLClient(
-        f"seekdb://root@127.0.0.1:{int(port)}/{database}", initialize_schema=True,
+        f"seekdb://root@127.0.0.1:{port}/{database}", initialize_schema=True,
     )
     client.connect()
     try:
@@ -101,11 +93,6 @@ def test_record_outcome_atomic_mysql() -> None:
         assert row["evidence_count"] == 1
     finally:
         client.disconnect()
-        with (
-            pymysql.connect(host="127.0.0.1", port=int(port), user="root") as connection,
-            connection.cursor() as cursor,
-        ):
-            cursor.execute(f"DROP DATABASE IF EXISTS `{database}`")
 
 
 def test_patch_proof_lifecycle() -> None:

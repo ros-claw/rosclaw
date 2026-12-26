@@ -4,7 +4,6 @@ import hashlib
 import json
 import os
 import stat
-import uuid
 
 import pytest
 
@@ -537,17 +536,17 @@ def test_resealed_bundle_cannot_replace_the_trusted_manifest(source, tmp_path):
 
 
 @pytest.fixture
-def target_db():
+def target_db(disposable_seekdb_database, create_seekdb_database):
     from rosclaw.memory.seekdb_client import SeekDBSQLStore
 
-    port = os.environ.get("ROSCLAW_TEST_SEEKDB_RESTORE_PORT")
-    if not port:
-        pytest.skip("requires a disposable local SeekDB server")
-    dsn = f"seekdb://root@127.0.0.1:{int(port)}/restore_{uuid.uuid4().hex}"
+    port, database = disposable_seekdb_database
+    dsn = f"seekdb://root@127.0.0.1:{port}/{database}"
+    _, source_name = create_seekdb_database()
+    source_dsn = f"seekdb://root@127.0.0.1:{port}/{source_name}"
     destination = SeekDBSQLStore(dsn, initialize_schema=True)
     destination.connect()
     try:
-        yield destination, dsn
+        yield destination, source_dsn, dsn
     finally:
         destination.disconnect()
 
@@ -558,7 +557,7 @@ def test_recovery_rolls_back_if_facts_change_while_loading(
 ):
     from rosclaw.storage import physical_backup as backup
 
-    destination, _ = target_db
+    destination, _, _ = target_db
     data, store = source
     bundle, target = tmp_path / "bundle", tmp_path / "target"
     digest = backup.backup_physical_facts(store, data, bundle)["manifest_sha256"]
@@ -584,7 +583,7 @@ def test_recovery_aborts_on_destination_mismatch_and_after_full_disk(
 
     from rosclaw.storage import physical_backup as backup
 
-    destination, _ = target_db
+    destination, _, _ = target_db
     data, store = source
     bundle, target = tmp_path / "bundle", tmp_path / "target"
     digest = backup.backup_physical_facts(store, data, bundle)["manifest_sha256"]
@@ -623,12 +622,12 @@ def _add_artifact(store):
         conn.commit()
 
 
-def _combined_backup(data, original, dsn, bundle, monkeypatch=None):
+def _combined_backup(data, original, source_dsn, bundle, monkeypatch=None):
     from rosclaw.memory.seekdb_client import SeekDBSQLStore
     from rosclaw.storage.migrate import StoreMigrator
     from rosclaw.storage.physical_backup import backup_physical_facts
 
-    writer = SeekDBSQLStore(dsn + "_src", initialize_schema=True)
+    writer = SeekDBSQLStore(source_dsn, initialize_schema=True)
     writer.connect()
     try:
         _add_artifact(writer)
@@ -656,7 +655,7 @@ def test_domain_assets_must_follow_their_sql_references(source, tmp_path, target
     from rosclaw.memory.seekdb_client import SeekDBSQLStore
     from rosclaw.storage import physical_backup as backup
 
-    destination, dsn = target_db
+    destination, source_dsn, _ = target_db
     data, _ = source
     bundle, target, objects = tmp_path / "bundle", tmp_path / "target", tmp_path / "media"
     objects.mkdir()
@@ -667,7 +666,7 @@ def test_domain_assets_must_follow_their_sql_references(source, tmp_path, target
     (objects / depth).write_bytes(b"depth")
     (objects / "calib").write_bytes(b"calibration")
     (objects / "trajectory").write_bytes(b"path")
-    writer = SeekDBSQLStore(dsn + "_src", initialize_schema=True)
+    writer = SeekDBSQLStore(source_dsn, initialize_schema=True)
     writer.connect()
     try:
         uri = "artifact://rgb/frame.png"
@@ -731,7 +730,7 @@ def test_domain_assets_must_follow_their_sql_references(source, tmp_path, target
 def test_domain_assets_reject_unsafe_or_inconsistent_files(source, tmp_path, target_db):
     from rosclaw.storage.physical_backup import backup_physical_facts
 
-    writer, _ = target_db
+    writer, _, _ = target_db
     bundle, objects = tmp_path / "bundle", tmp_path / "media"
     objects.mkdir()
     (tmp_path / "outside").write_bytes(b"no")
@@ -780,9 +779,9 @@ def test_physical_json_has_stable_sql_bytes_across_restore(source, tmp_path, tar
             return receipt, cursor.fetchone()["asset"]
 
     data, original = source
-    destination, dsn = target_db
+    destination, source_dsn, _ = target_db
     bundle, target = tmp_path / "bundle", tmp_path / "target"
-    writer = SeekDBSQLStore(dsn + "_src", initialize_schema=True)
+    writer = SeekDBSQLStore(source_dsn, initialize_schema=True)
     writer.connect()
     try:
         receipt = original.rows["daemon_receipt_facts"][0]
@@ -807,9 +806,9 @@ def test_combined_backup_uses_one_read_snapshot(source, tmp_path, target_db, mon
     from rosclaw.memory.seekdb_client import DOMAIN_COLUMNS
     from rosclaw.storage.physical_backup import restore_physical_facts
 
-    destination, dsn = target_db
+    destination, source_dsn, _ = target_db
     bundle, target = tmp_path / "bundle", tmp_path / "target"
-    report = _combined_backup(*source, dsn, bundle, monkeypatch)
+    report = _combined_backup(*source, source_dsn, bundle, monkeypatch)
     assert report["domain_tables"].keys() == DOMAIN_COLUMNS.keys()
     assert report["domain_tables"]["artifacts"] == 1
     assert report["tables"] == {"daemon_receipt_facts": 1, "practice_recording_facts": 0}
@@ -831,9 +830,9 @@ def test_combined_backup_rejects_partial_destinations_and_drift(
 ):
     from rosclaw.storage import physical_backup as backup
 
-    destination, dsn = target_db
+    destination, source_dsn, _ = target_db
     bundle, target = tmp_path / "bundle", tmp_path / "target"
-    digest = _combined_backup(*source, dsn, bundle)["manifest_sha256"]
+    digest = _combined_backup(*source, source_dsn, bundle)["manifest_sha256"]
     path = bundle / "domain" / "artifacts.jsonl"
     if fault == "domain_only":
         _add_artifact(destination)
@@ -869,11 +868,11 @@ def test_seekdb_restore_lock_dies_with_transaction(source, tmp_path, phase, targ
 
     from rosclaw.storage.physical_backup import backup_physical_facts, restore_physical_facts
 
-    destination, dsn = target_db
+    destination, source_dsn, dsn = target_db
     data, original = source
     bundle, target = tmp_path / "bundle", tmp_path / "target"
     if combined:
-        digest = _combined_backup(data, original, dsn, bundle)["manifest_sha256"]
+        digest = _combined_backup(data, original, source_dsn, bundle)["manifest_sha256"]
     else:
         digest = backup_physical_facts(original, data, bundle)["manifest_sha256"]
     child = """

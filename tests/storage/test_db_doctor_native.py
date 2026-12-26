@@ -8,8 +8,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
-import uuid
 from pathlib import Path
 
 import pytest
@@ -100,19 +98,14 @@ def test_doctor_embedded_dimension_mismatch_flagged(shared_embedded_seekdb_targe
     assert not any("dimension" in issue.lower() for issue in payload["issues"])
 
 
-def test_doctor_server_dsn_auth_and_counts(capsys) -> None:
+def test_doctor_server_dsn_auth_and_counts(capsys, disposable_seekdb_database) -> None:
     """Probe a known index without relying on a developer's existing collections."""
-    port = os.getenv("ROSCLAW_TEST_SEEKDB_RESTORE_PORT")
-    if not port:
-        pytest.skip("requires a disposable SeekDB server")
-    import pymysql
-
     from rosclaw.storage.seekdb_native import SeekDBServerRetrievalStore
 
-    database = "doctor_" + uuid.uuid4().hex
-    url = f"seekdb://root@127.0.0.1:{int(port)}/{database}"
+    port, database = disposable_seekdb_database
+    url = f"seekdb://root@127.0.0.1:{port}/{database}"
     index = SeekDBServerRetrievalStore(
-        host="127.0.0.1", port=int(port), user="root", database=database, provision=True
+        host="127.0.0.1", port=port, user="root", database=database, provision=True
     )
     try:
         index.connect()
@@ -132,11 +125,6 @@ def test_doctor_server_dsn_auth_and_counts(capsys) -> None:
         assert index.list_collections() == ["observations"]
     finally:
         index.disconnect()
-        with (
-            pymysql.connect(host="127.0.0.1", port=int(port), user="root") as conn,
-            conn.cursor() as cursor,
-        ):
-            cursor.execute(f"DROP DATABASE IF EXISTS `{database}`")
 
 
 def test_doctor_rejects_unknown_backend_still(tmp_path: Path, capsys) -> None:

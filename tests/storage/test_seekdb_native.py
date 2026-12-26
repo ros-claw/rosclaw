@@ -178,29 +178,17 @@ def test_native_benchmark_search_10k(store: SeekDBEmbeddedStore) -> None:
 
 
 # ---------------------------------------------------------------------------
-# Server-mode SeekDB (real container: quay.io/oceanbase/seekdb on :2881)
+# Server-mode SeekDB on an explicitly selected disposable instance.
 # ---------------------------------------------------------------------------
 
 
-def _server_reachable() -> bool:
-    import socket
-
-    try:
-        with socket.create_connection(("127.0.0.1", 2881), timeout=2):
-            return True
-    except OSError:
-        return False
-
-
-@pytest.mark.skipif(
-    not _server_reachable(), reason="seekdb server container not reachable on :2881"
-)
-def test_server_mode_native_retrieval() -> None:
+def test_server_mode_native_retrieval(disposable_seekdb_database) -> None:
     """Real server-mode SeekDB: CRUD + native vector + hybrid + metadata."""
+    port, database = disposable_seekdb_database
     from rosclaw.storage.seekdb_native import SeekDBServerStore
 
     store = SeekDBServerStore(
-        host="127.0.0.1", port=2881, user="root", password="", database="rosclaw_pytest_server",
+        host="127.0.0.1", port=port, user="root", password="", database=database,
         provision=True,
     )
     store.connect()
@@ -227,7 +215,6 @@ def test_server_mode_native_retrieval() -> None:
         info = store.embedding_info("memory_items")
         assert info["dimension"] == 384
     finally:
-        store.delete_where("memory_items", {"robot_id": "rh56_rps_robot"})
         store.disconnect()
 
 

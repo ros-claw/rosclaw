@@ -20,6 +20,9 @@ on:
       - "src/rosclaw/memory/seekdb_client.py"
       - "tests/integration/seekdb/**"
       - "tests/storage/**"
+      - "tests/conftest.py"
+      - "tests/how/test_rule_efficacy.py"
+      - "src/rosclaw/how/rule_efficacy.py"
       - "validation/seekdb/**"
       - ".github/workflows/seekdb-engine-gate.yml"
   push:
@@ -97,6 +100,22 @@ jobs:
           python -m pytest -q tests/storage/test_fleet_plane.py \
             tests/storage/test_db_doctor_native.py::test_doctor_server_dsn_auth_and_counts
 
+      - name: Check isolated native retrieval and rule updates
+        env:
+          ROSCLAW_TEST_SEEKDB_RESTORE_PORT: "2881"
+        run: |
+          python -m pytest -q -o addopts="" \
+            tests/storage/test_seekdb_native.py::test_server_mode_native_retrieval \
+            tests/how/test_rule_efficacy.py::test_record_outcome_atomic_mysql \
+            --junitxml="$RUNNER_TEMP/native-server.xml"
+          python - <<'PY'
+          import os, xml.etree.ElementTree as ET
+          cases = ET.parse(os.environ["RUNNER_TEMP"] + "/native-server.xml").findall(".//testcase")
+          expected = {"test_server_mode_native_retrieval", "test_record_outcome_atomic_mysql"}
+          if {case.get("name") for case in cases} != expected or any(case.find("skipped") is not None for case in cases):
+              raise SystemExit("Both server checks must run")
+          PY
+
       - name: W2R smoke + small benchmark on the real server
         run: |
           python validation/seekdb/benchmarks/seekdb_benchmark.py \
@@ -112,6 +131,7 @@ jobs:
           name: seekdb-visibility-${{ github.sha }}
           path: |
             ${{ runner.temp }}/exact-sql.xml
+            ${{ runner.temp }}/native-server.xml
             ${{ runner.temp }}/bench_h1/bench_gate_h1_amd64.json
 
       - name: Migration fixture (sqlite -> server -> parity)
