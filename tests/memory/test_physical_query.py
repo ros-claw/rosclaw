@@ -1096,3 +1096,39 @@ def test_comparison_requires_consistent_observation_on_both_routes(change):
     assert routed["current_body"]["observation_comparable"] is False
     assert routed["hits"][0]["compatibility"] == "CURRENT_OBSERVATION_UNAVAILABLE"
     assert direct["compatibility"] == "CURRENT_OBSERVATION_UNAVAILABLE"
+
+
+def test_repeated_recording_does_not_hide_the_next_distinct_capture():
+    facts = Facts()
+    first = facts.recording
+    second = dict(first, episode_id="other")
+    second["id"] = _canonical_sha256(
+        {k: second[k] for k in ("scope_id", "practice_id", "episode_id")}
+    )
+    second["content_hash"] = _canonical_sha256(
+        {k: v for k, v in second.items() if k != "content_hash"}
+    )
+    facts.recent_recordings = lambda **kw: [first, first.copy(), second]
+    query = _query(action_id=None, allowed_domains=["UNKNOWN"], recent_recordings=True, top_k=2)
+    result = _retrieve(query, facts)
+    assert [h["value"]["episode_id"] for h in result["hits"]] == ["episode-a", "other"]
+    assert result["omissions"] == {"recording": "CANDIDATE_WINDOW_LIMIT"}
+
+
+@pytest.mark.parametrize("top_k", [1, 2])
+@pytest.mark.parametrize("damaged", [False, True])
+def test_recent_recordings_reject_conflicts_even_at_page_boundary(top_k, damaged):
+    facts = Facts()
+    other = dict(facts.recording, manifest_sha256="d" * 64)
+    if not damaged:
+        other["content_hash"] = _canonical_sha256(
+            {k: v for k, v in other.items() if k != "content_hash"}
+        )
+    facts.recent_recordings = lambda **kw: [facts.recording, other]
+    result = _retrieve(
+        _query(action_id=None, allowed_domains=["UNKNOWN"], recent_recordings=True, top_k=top_k),
+        facts,
+    )
+    assert not result["hits"]
+    expected = "FACT_INTEGRITY_ERROR" if damaged else "FACT_IDENTITY_CONFLICT"
+    assert result["omissions"] == {"recording": expected}

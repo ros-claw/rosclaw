@@ -7,6 +7,7 @@ import logging
 import re
 from collections.abc import Callable
 from concurrent.futures import Future, wait
+from copy import deepcopy
 from dataclasses import dataclass
 from pathlib import Path
 from threading import BoundedSemaphore, Thread
@@ -128,7 +129,6 @@ def _load_recording(
     from rosclaw.sandbox.replay_analysis import RecordingBudget
 
     budget = RecordingBudget(deadline=deadline)
-    comparison = None
     if query.recording_search and (ref := query.recording_search.similar_to):
         window = query.recording_window
         assert window is not None
@@ -147,48 +147,89 @@ def _load_recording(
         if comparison.reference is None:
             return {"status": "VISUAL_EMBEDDING_UNVERIFIED"}
         comparison.recording_id = source["evidence"]["evidence_id"]
+        comparison.reference_digest = source["evidence"]["digest_sha256"]
         # Even when both are allowed, never compare a fixture with an unlabeled capture.
         query = query.model_copy(update={"allowed_domains": [source["evidence"]["domain"]]})
-    if query.recent_recordings:
-        # Search a bounded candidate set before applying the result limit.
-        limit = 20 if query.recording_search else min(query.top_k, 20)
-        rows = store.recent_recordings(
-            scope_id=scope, body_id=query.body_id, limit=limit + 1, domains=query.recording_domains
-        )
-        matches = []
-        omission = "CANDIDATE_WINDOW_LIMIT" if len(rows) > limit else None
-        for row in rows[:limit]:
-            if budget.expired():
-                return {"status": "TIMEOUT"}
-            match = _recording_match(row, query, scope, root, budget, comparison)
-            status = match["status"]
-            if status in {
-                "RECORDED_OBSERVATIONS_MISSING",
-                "RECORDED_OBSERVATION_MATCH_MISSING",
-                "RECORDING_MODALITY_MATCH_MISSING",
-            }:
-                continue
-            if status == "RECORDING_SIZE_LIMIT":
-                omission = status
-                break
-            if status in {
-                "VISUAL_PROPOSAL_UNVERIFIED", "VISUAL_EMBEDDING_UNVERIFIED", "RGBD_DEPTH_UNVERIFIED"
-            }:
-                omission = status
-                continue
-            if status != "FOUND":
-                return match
-            omission = match.get("omission", omission)
-            matches.append(match)
-        if query.recording_search:
-            matches.sort(key=lambda m: RecordingMatches.rank(m["value"]["window"]["matches"][0]))
-        missing = "RECORDING_MODALITY_MATCH_MISSING" if rows else "FACT_NOT_FOUND"
-        return {
-            "status": "FOUND" if matches else (omission or missing),
-            "matches": matches,
-            "omission": omission,
-        }
-    return _read_exact_recording(store, query, scope, root, budget, comparison)
+        result = _recording_candidates(store, query, scope, root, budget, comparison)
+        if result["status"] != "FOUND":
+            return result
+        # The reference may be outside the candidate page. Resolve the
+        # original selector again, including ambiguity and domain checks
+        # for named batches. The sealed digest binds the already read MCAP.
+        if budget.expired():
+            return {"status": "TIMEOUT"}
+        selector = seed.model_copy(update={"recording_search": None, "recording_window": None})
+        current = _read_exact_recording(store, selector, scope, root, budget, comparison)
+        if current["status"] != "FOUND":
+            return current
+        if current["evidence"] != source["evidence"]:
+            return {"status": "FACT_IDENTITY_CONFLICT"}
+        return result
+    return _recording_candidates(store, query, scope, root, budget, None)
+
+
+def _recording_candidates(
+    store: PhysicalFactReader,
+    query: PhysicalMemoryQuery,
+    scope: str,
+    root: Path | None,
+    budget: RecordingBudget,
+    comparison: VisualComparison | None,
+) -> dict[str, Any]:
+    if not query.recent_recordings:
+        return _read_exact_recording(store, query, scope, root, budget, comparison)
+
+    # Search a bounded candidate set before applying the result limit.
+    limit = 20 if query.recording_search else min(query.top_k, 20)
+    rows = store.recent_recordings(
+        scope_id=scope, body_id=query.body_id, limit=limit + 1, domains=query.recording_domains
+    )
+    matches = []
+    omission = "CANDIDATE_WINDOW_LIMIT" if len(rows) > limit else None
+    # Check the bounded page, including the lookahead, before spending
+    # any decode budget. A repeated row cannot count as another capture.
+    distinct: dict[str, dict[str, Any]] = {}
+    for row in rows[: limit + 1]:
+        if budget.expired():
+            return {"status": "TIMEOUT"}
+        # Readers may reuse mutable asset metadata while other windows decode.
+        row = deepcopy(row)
+        if issue := _recording_issue(row, query, scope, comparison):
+            return {"status": issue}
+        first = distinct.setdefault(row["id"], row)
+        if first["content_hash"] != row["content_hash"]:
+            return {"status": "FACT_IDENTITY_CONFLICT"}
+    for row in list(distinct.values())[:limit]:
+        if budget.expired():
+            return {"status": "TIMEOUT"}
+        match = _recording_match(row, query, root, budget, comparison)
+        status = match["status"]
+        if status in {
+            "RECORDED_OBSERVATIONS_MISSING",
+            "RECORDED_OBSERVATION_MATCH_MISSING",
+            "RECORDING_MODALITY_MATCH_MISSING",
+        }:
+            continue
+        if status == "RECORDING_SIZE_LIMIT":
+            omission = status
+            break
+        if status in {
+            "VISUAL_PROPOSAL_UNVERIFIED", "VISUAL_EMBEDDING_UNVERIFIED", "RGBD_DEPTH_UNVERIFIED"
+        }:
+            omission = status
+            continue
+        if status != "FOUND":
+            return match
+        omission = match.get("omission", omission)
+        matches.append(match)
+    if query.recording_search:
+        matches.sort(key=lambda m: RecordingMatches.rank(m["value"]["window"]["matches"][0]))
+    missing = "RECORDING_MODALITY_MATCH_MISSING" if rows else "FACT_NOT_FOUND"
+    return {
+        "status": "FOUND" if matches else (omission or missing),
+        "matches": matches,
+        "omission": omission,
+    }
 
 
 def _read_exact_recording(
@@ -217,35 +258,53 @@ def _read_exact_recording(
         return {"status": "FACT_INTEGRITY_ERROR"}
     if fact is None:
         return {"status": "FACT_NOT_FOUND"}
+    fact = deepcopy(fact)
     if query.recording_id and fact.get("id") != query.recording_id:
         return {"status": "FACT_SCOPE_MISMATCH"}
-    return _recording_match(fact, query, scope, root, budget, comparison)
+    if issue := _recording_issue(fact, query, scope, comparison):
+        return {"status": issue}
+    return _recording_match(fact, query, root, budget, comparison)
+
+
+def _recording_issue(
+    fact: dict[str, Any],
+    query: PhysicalMemoryQuery,
+    scope: str,
+    comparison: VisualComparison | None,
+) -> str | None:
+    if (
+        fact.get("scope_id") != scope or fact.get("body_id") != query.body_id
+        or fact.get("evidence_domain") not in query.recording_domains
+    ):
+        return "FACT_SCOPE_MISMATCH"
+    try:
+        validate_physical_fact("practice_recording_facts", fact)
+    except ValueError:
+        return "FACT_INTEGRITY_ERROR"
+    if (
+        comparison is not None
+        and comparison.reference_digest is not None
+        and comparison.recording_id == fact["id"]
+        and comparison.reference_digest != fact["content_hash"]
+    ):
+        return "FACT_IDENTITY_CONFLICT"
+    return None
 
 
 def _recording_match(
     fact: dict[str, Any],
     query: PhysicalMemoryQuery,
-    scope: str,
     root: Path | None,
     budget: RecordingBudget,
     comparison: VisualComparison | None,
 ) -> dict[str, Any]:
-    if (
-        fact.get("scope_id") != scope or fact.get("body_id") != query.body_id
-        or fact.get("evidence_domain") not in query.recording_domains
-    ):
-        return {"status": "FACT_SCOPE_MISMATCH"}
-    try:
-        validate_physical_fact("practice_recording_facts", fact)
-    except ValueError:
-        return {"status": "FACT_INTEGRITY_ERROR"}
     digest = fact["content_hash"]
     asset = fact["asset"]
     result: dict[str, Any] = {
         "status": "FOUND",
         "recorded_at": fact.get("recorded_at"),
         "evidence": {
-            "scope_id": scope,
+            "scope_id": fact["scope_id"],
             "evidence_id": fact["id"],
             "revision": digest,
             "domain": fact["evidence_domain"],

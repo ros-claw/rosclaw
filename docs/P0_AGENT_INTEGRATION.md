@@ -167,6 +167,16 @@ a known action ID, set `episode_search` to
 `{"capability_id":"limo.navigate_to_pose","final_state":"TIMED_OUT"}`.
 The result identifies historical candidate receipts within the selected window.
 
+Recording discovery counts each sealed recording once within its candidate
+window. A conflicting digest for the same recording ID invalidates the
+result. For visual similarity, the service resolves the original reference
+again after ranking, including a uniqueness check for a named practice.
+Each match identifies both the reference fact (`reference_fact_sha256`) and
+its MCAP file (`reference_recording_sha256`). A missing or ambiguous
+reference leaves the visual expert without a result. Inspect `omissions`
+before using the remaining evidence. These checks cover the observed reads
+within a query and do not lock the database for future use.
+
 With `compare_current_body=true`, check the compatibility of each returned
 episode. A matching body ID and snapshot alone are insufficient. The daemon
 must confirm its binding and provide a non-stale observation with a valid

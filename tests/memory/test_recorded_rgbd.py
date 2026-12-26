@@ -515,6 +515,7 @@ def test_nearby_visual_frames_rank_by_same_embedding_space_without_exposing_vect
     assert info["model"]["artifact_sha256"] == "d" * 64
     assert info["preprocessing_sha256"] == "e" * 64
     assert info["reference_recording_id"] == seed
+    assert info["reference_fact_sha256"] == db.facts[seed]["content_hash"]
     assert info["reference_event_id"] == "cam-0"
     assert info["reference_rgb8_sha256"] == hashlib.sha256(RGB).hexdigest()
     assert info["reference_recording_sha256"] == db.facts[seed]["asset"]["sha256"]
@@ -878,3 +879,147 @@ def test_known_stream_does_not_lend_a_timestamp_to_a_later_frame():
     assert discovery["streams"][0]["last_event_id"] == "first"
     assert discovery["incomplete_observations"] == 1
     assert discovery["raw_frames"] == [{"event_id": "lost-source", "log_time_ns": str(STAMP + 1)}]
+
+
+@pytest.mark.parametrize("discovery", [True, False])
+def test_visual_reference_cannot_change_identity_during_comparison(tmp_path, discovery):
+    db = Images(tmp_path)
+    key = db.seal([_embedded([1, 0]), _embedded([1, 0], index=1)], "sample")
+    db.seal([_embedded([1, 0])], "other")
+    read = db.read_practice_recording_fact
+
+    def replace_after_reference(**kwargs):
+        original = read(**kwargs)
+        changed = dict(original, manifest_sha256="9" * 64)
+        changed["content_hash"] = _canonical_sha256(
+            {k: v for k, v in changed.items() if k != "content_hash"}
+        )
+        db.facts[key] = changed
+        return original
+
+    db.read_practice_recording_fact = replace_after_reference
+    if discovery:
+        result = _compare(db, key)
+    else:
+        result = db.search(
+            {"similar_to": {"recording_id": key, "event_id": "cam-0", "log_time_ns": str(STAMP),
+                            "max_cosine_distance": 0.2}},
+            recording_id=key,
+        )
+    assert result["status"] == "ABSTAIN"
+    assert not result["hits"]
+    assert result["omissions"] == {"visual": "FACT_IDENTITY_CONFLICT"}
+
+
+@pytest.mark.parametrize("by_practice", [False, True])
+@pytest.mark.parametrize(
+    ("change", "expected"),
+    [
+        ("gone", "FACT_NOT_FOUND"),
+        ("scope", "FACT_SCOPE_MISMATCH"),
+        ("digest", "FACT_IDENTITY_CONFLICT"),
+        ("invalid", "FACT_INTEGRITY_ERROR"),
+        ("denied", "SOURCE_UNAVAILABLE"),
+        ("stable", None),
+    ],
+)
+def test_visual_reference_must_still_resolve_after_reading_another_capture(
+    tmp_path, by_practice, change, expected
+):
+    db = Images(tmp_path)
+    seed = db.seal([_embedded([1, 0])], "reference")
+    candidate = db.seal([_embedded([1, 0.01])], "candidate")
+    seed_row = db.facts[seed]
+    candidate_read = False
+
+    def reference():
+        if candidate_read and change == "denied":
+            raise PermissionError
+        return db.facts.get(seed)
+
+    def resolve(**kw):
+        row = reference()
+        return [row] if row else []
+
+    def read(*, scope_id, fact_id):
+        nonlocal candidate_read
+        if fact_id == seed:
+            return reference()
+        candidate_read = True
+        if change == "gone":
+            db.facts.pop(seed)
+        if change == "scope":
+            seed_row["scope_id"] = "other-team"
+        if change in ("digest", "invalid"):
+            seed_row["session_id"] = "different-run"
+            if change == "digest":
+                seed_row.pop("content_hash")
+                seed_row["content_hash"] = _canonical_sha256(seed_row)
+        return db.facts[fact_id]
+
+    db.find_practice_recordings = resolve
+    db.read_practice_recording_fact = read
+    selector = {"practice_id": "reference"} if by_practice else {"recording_id": seed}
+    reference_frame = dict(
+        selector, event_id="cam-0", log_time_ns=str(STAMP), max_cosine_distance=0.2
+    )
+    result = db.search({"similar_to": reference_frame}, recording_id=candidate)
+    assert candidate_read
+    if expected is None:
+        assert _sample(result)["similarity"]["reference_recording_id"] == seed
+    else:
+        assert result["hits"] == []
+        assert result["omissions"] == {"visual": expected}
+
+
+@pytest.mark.parametrize("duplicate", [False, True])
+def test_visual_reference_by_name_must_remain_unique_and_bound(tmp_path, duplicate):
+    db = Images(tmp_path)
+    seed = db.seal([_embedded([1, 0])], "reference")
+    candidate = db.seal([_embedded([1, 0.01])], "candidate")
+    original = db.facts[seed]
+    swapped = dict(original, episode_id="new-episode")
+    swapped["id"] = _canonical_sha256(
+        {k: swapped[k] for k in ("scope_id", "practice_id", "episode_id")}
+    )
+    swapped.pop("content_hash")
+    swapped["content_hash"] = _canonical_sha256(swapped)
+    rows = [original]
+    db.find_practice_recordings = lambda **kw: list(rows)
+
+    def replace_during_discovery(**kwargs):
+        rows[:] = [original, swapped] if duplicate else [swapped]
+        return [db.facts[candidate]]
+
+    db.recent_recordings = replace_during_discovery
+    ref = {
+        "practice_id": "reference",
+        "event_id": "cam-0",
+        "log_time_ns": str(STAMP),
+        "max_cosine_distance": 0.05,
+    }
+    result = db.search({"similar_to": ref}, recording_id=None, recent_recordings=True)
+    assert not result["hits"]
+    expected = "RECORDING_AMBIGUOUS" if duplicate else "FACT_IDENTITY_CONFLICT"
+    assert result["omissions"] == {"visual": expected}
+
+
+def test_recording_page_cannot_change_after_validation(tmp_path, monkeypatch):
+    from rosclaw.storage import practice_recording_facts
+
+    db = Images(tmp_path)
+    later = db.seal([DATA], "later")
+    db.seal([DATA], "first")
+    original = practice_recording_facts.read_verified_recording
+
+    def read(root, fact, **kwargs):
+        if fact["practice_id"] == "first":
+            db.facts[later]["scope_id"] = "private"
+            db.facts[later]["asset"]["sha256"] = "0" * 64
+        return original(root, fact, **kwargs)
+
+    monkeypatch.setattr(practice_recording_facts, "read_verified_recording", read)
+    result = db.search({}, recording_id=None, recent_recordings=True)
+    assert "private" not in json.dumps(result)
+    assert [hit["value"]["practice_id"] for hit in result["hits"]] == ["first", "later"]
+    assert all(hit["evidence"]["scope_id"] == "team" for hit in result["hits"])

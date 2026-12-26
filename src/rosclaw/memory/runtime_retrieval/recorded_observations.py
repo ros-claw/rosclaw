@@ -102,6 +102,7 @@ class VisualComparison:
     def __init__(self, selector: VisualReference) -> None:
         self.selector = selector
         self.recording_id = selector.recording_id
+        self.reference_digest: str | None = None
         self.reference: VisualEmbedding | None = None
         self.asset = ""
         self.depth: tuple[float, list[float], str] | None = None
@@ -173,6 +174,7 @@ class VisualComparison:
             "scope": feature.scope.model_dump(),
             "reference_recording_id": self.recording_id,
             "reference_recording_sha256": self.asset,
+            "reference_fact_sha256": self.reference_digest,
             "reference_event_id": ref.event_id,
             "reference_log_time_ns": str(ref.log_time_ns),
             "reference_rgb8_sha256": seed.rgb8_sha256,
