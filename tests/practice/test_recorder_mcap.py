@@ -572,3 +572,81 @@ def test_full_live_queue_defers_contiguous_tail_without_blocking_or_false_seal(t
                 for row in catalog.list_event_index():
                     stream.seek(row["byte_offset"])
                     assert json.loads(stream.readline())["event_id"] == row["event_id"]
+
+
+@pytest.mark.parametrize("compression", ["none", "zstd"])
+@pytest.mark.parametrize("image_first", [False, True])
+def test_large_rgbd_does_not_force_later_imu_to_read_neighboring_images(
+    tmp_path, compression, image_first
+):
+    from mcap.reader import make_reader
+    from mcap.writer import Writer
+
+    from rosclaw.storage.recording_index import build_chunk_index, read_chunks
+
+    if not hasattr(Writer, "flush"):
+        pytest.skip("MCAP writer has no public chunk flush")
+    path = tmp_path / "mixed.mcap"
+    image = {"event_type": "camera.rgbd_frame", "payload": {"rgb8": "a" * (1024 * 1024)}}
+    imu = {"event_type": "dds.imu", "payload": {"angular_velocity_xyz": [1, 2, 3]}}
+    records = [image if image_first else imu, image, imu, imu, image]
+    with McapWriter(path, compression=compression) as writer:
+        for stamp, record in enumerate(records):
+            assert writer.write(dict(record, timestamp_ns=stamp, practice_id="mixed"))
+    with path.open("rb") as source:
+        messages = list(make_reader(source, validate_crcs=True).iter_messages())
+        assert [m.sequence for _, _, m in messages] == [1, 2, 3, 4, 5]
+        assert [json.loads(m.data)["payload"] for _, _, m in messages] == [
+            row["payload"] for row in records
+        ]
+        source.seek(0)
+        rows = build_chunk_index(
+            source, hashlib.sha256(path.read_bytes()).hexdigest(), expected_event_count=5
+        )
+        assert [(r[0], r[1]) for r in rows] == [(0, 0), (1, 1), (2, 3), (4, 4)]
+        asset = {"size_bytes": path.stat().st_size, "chunks_v1": rows}
+        budget = max(rows[0][3:5]) + 4096
+        blocks = read_chunks(source, asset, 2, 3, budget)
+        assert [hashlib.sha256(block).hexdigest() for block in blocks] == [
+            rows[0][5], rows[2][5]
+        ]
+        with pytest.raises(OverflowError):
+            read_chunks(source, asset, 2, 4, budget)
+
+
+def test_large_frame_works_without_public_mcap_flush(tmp_path, monkeypatch):
+    from mcap.writer import Writer
+
+    path = tmp_path / "compat.mcap"
+    monkeypatch.delattr(Writer, "flush", raising=False)
+    with McapWriter(path) as writer:
+        for i in range(2):
+            assert writer.write(
+                {"event_type": "camera.rgbd_frame", "timestamp_ns": i, "data": "x" * 2**20}
+            )
+    assert _read_message_count(path) == 2
+
+
+def test_long_recording_can_keep_native_chunk_boundaries(tmp_path):
+    from mcap.records import Chunk
+    from mcap.stream_reader import StreamReader
+
+    config = RecorderConfig(mcap_enabled=True, mcap_split_large_events=False)
+    recorder = PracticeRecorder(RuntimeBus(), data_root=tmp_path, config=config)
+    recorder.initialize()
+    recorder.start()
+    try:
+        recorder.on_event(
+            RuntimeEvent(type="practice.start", source="test", payload={"practice_id": "long"})
+        )
+        for _ in range(2):
+            recorder.on_event(
+                RuntimeEvent(type="observation", source="runtime", payload={"data": "x" * 2**20})
+            )
+        recorder.on_event(RuntimeEvent(type="practice.stop", source="test"))
+        assert _read_message_count(recorder.summary.mcap_path) == 2
+        with recorder.summary.mcap_path.open("rb") as f:
+            records = StreamReader(f, emit_chunks=True, validate_crcs=True).records
+            assert sum(isinstance(r, Chunk) for r in records) == 1
+    finally:
+        recorder.stop()

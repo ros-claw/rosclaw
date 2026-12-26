@@ -17,6 +17,9 @@ from typing import Any
 
 logger = logging.getLogger("rosclaw.practice.mcap_writer")
 
+# Keep large frames out of the chunks needed for small telemetry windows.
+_LARGE_EVENT_BYTES = 1024 * 1024
+
 # Lazy import: mcap is an optional dependency.
 mcap = None
 McapWriterClass = None
@@ -50,6 +53,8 @@ class McapWriter:
         path: Path | str,
         compression: str = "zstd",
         chunk_size_bytes: int = 4 * 1024 * 1024,
+        *,
+        split_large_events: bool = True,
     ):
         if McapWriterClass is None:
             raise ImportError("Install rosclaw[recording] to record MCAP.")
@@ -71,6 +76,7 @@ class McapWriter:
             self._stream.close()
             raise
 
+        self._split_chunk = getattr(self._writer, "flush", None) if split_large_events else None
         self._schema_id: int | None = None
         self._channel_id: int | None = None
         self._sequence = 0
@@ -148,6 +154,11 @@ class McapWriter:
             timestamp_ns = record.get("timestamp_ns")
             if timestamp_ns is None:
                 timestamp_ns = time.time_ns()
+            # Older MCAP writers have no public flush. Preserve their native
+            # chunking. Finishing a chunk does not fsync or seal a recording.
+            flush = self._split_chunk if len(data) >= _LARGE_EVENT_BYTES else None
+            if flush is not None:
+                flush()
             self._writer.add_message(
                 channel_id=channel_id,
                 log_time=timestamp_ns,
@@ -155,6 +166,8 @@ class McapWriter:
                 data=data,
                 sequence=self._sequence,
             )
+            if flush is not None:
+                flush()
             return True
 
     def flush(self) -> None:

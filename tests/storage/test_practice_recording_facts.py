@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import os
 import sqlite3
 from datetime import UTC, datetime
 from pathlib import Path
@@ -301,6 +302,23 @@ def test_indexed_windows_check_selected_chunks_and_budget(tmp_path, compression,
         patch.setattr("rosclaw.sandbox.replay_analysis.MAX_RECORDING_BYTES", 1)
         patch.setattr("os.pread", lambda *_: pytest.fail("discovery read before validating budget"))
         assert streams()["expert_status"]["recording"] == "RECORDING_SIZE_LIMIT"
+    # Simulate a producer modifying a chunk after its verified bytes were
+    # copied, before the reader finishes loading the rest of the window.
+    pread = os.pread
+
+    def mutate_after_copy(fd, size, offset):
+        raw = pread(fd, size, offset)
+        if offset == chunks[0][2]:
+            with path.open("r+b") as handle:
+                handle.seek(offset)
+                handle.write(bytes([raw[0] ^ 1]))
+        return raw
+
+    original = path.read_bytes()
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "pread", mutate_after_copy)
+        assert get(4, 6)["expert_status"]["recording"] == "RECORDING_INTEGRITY_ERROR"
+    path.write_bytes(original)
     assert get(4, 6)["hits"][0]["value"]["window"]["event_count"] == 3
     assert not get(4, 6, epoch=4)["hits"]
     with path.open("r+b") as f:

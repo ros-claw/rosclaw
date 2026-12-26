@@ -23,7 +23,7 @@ from rosclaw.storage.fact_delivery import (
     save_cursor,
 )
 from rosclaw.storage.outbox import OutboxStore, _canonical_sha256
-from rosclaw.storage.snapshot_files import _file_at, _file_fingerprint, _token
+from rosclaw.storage.snapshot_files import _file_fingerprint, _stable_file, _token
 
 TARGET = "practice_recording_facts"
 
@@ -48,11 +48,11 @@ def read_verified_recording(
     if window is not None and "chunks_v1" in asset:
         from rosclaw.storage.recording_index import read_chunks
 
-        with _file_at(root, indexed_recording_path(root, fact)) as stream:
+        with _stable_file(root, indexed_recording_path(root, fact)) as (stream, _):
             return read_chunks(stream, asset, *window, byte_limit)
     if type(size) is not int or not 0 < size <= byte_limit:
         raise ValueError("indexed asset is outside the read budget")
-    with _file_at(root, indexed_recording_path(root, fact)) as stream:
+    with _stable_file(root, indexed_recording_path(root, fact)) as (stream, _):
         content = stream.read(size + 1)
     if len(content) != size or hashlib.sha256(content).hexdigest() != asset["sha256"]:
         raise ValueError("practice recording digest or size mismatch")

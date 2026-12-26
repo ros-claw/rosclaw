@@ -99,6 +99,9 @@ class RecorderConfig:
     # barrier is logged CRITICAL and surfaced via ``db reconcile``.
     finalize_flush_timeout_sec: float = 30.0
 
+    # Set False for long captures that prioritize fewer chunks over narrow reads.
+    mcap_split_large_events: bool = True
+
 
 @dataclass
 class SeekDBConfig:

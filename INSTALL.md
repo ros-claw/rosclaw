@@ -966,6 +966,14 @@ recording. Whole-file staging verifies metadata, size and file digests
 without decoding the messages. Changing an existing immutable fact would conflict with its original
 digest. Existing unindexed files retain the 64 MiB whole-file limit.
 
+When the MCAP writer supports public chunk flushing, Practice isolates events
+of at least 1 MiB of encoded JSON in separate chunks. This reduces reads for
+small telemetry windows adjacent to large images. Existing files are unchanged.
+More chunks can increase index size and reduce the duration that fits under the
+16,384-chunk limit. For long captures, use
+`RecorderConfig(mcap_enabled=True, mcap_split_large_events=False)` to keep
+native writer chunking. Older writers without this API use native chunking.
+
 Staging checks the complete file against the catalog and seals log-time
 ranges, offsets, sizes and SHA-256 digests inside the scoped SeekDB fact. It
 supports the single-channel Practice writer with uncompressed or Zstandard

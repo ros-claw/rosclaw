@@ -425,6 +425,7 @@ class PracticeRecorder(RuntimeConsumer):
                     self._mcap_path,
                     compression=self._config.mcap_compression,
                     chunk_size_bytes=self._config.mcap_chunk_size_bytes,
+                    split_large_events=self._config.mcap_split_large_events,
                 )
                 logger.info("MCAP recording enabled: %s", self._mcap_path)
             except Exception as e:
