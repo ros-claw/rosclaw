@@ -91,9 +91,11 @@ For indexed history alone, replace `episode_search` with the selected
 `action_id` and keep body and domain fixed. The operator configures scope.
 For a PowerContext reference, set `include_powercontext: true` in the same
 query as `episode_search` (checks the first returned action) or `action_id`
-(checks that exact action). Cite `hits[].powercontext.artifact_id` and its integer `revision`
-separately from the SeekDB evidence ID and source revision. If the link
-is missing, report `omissions.powercontext`. Do not request credentials.
+(checks that exact action). Cite `hits[].powercontext.source_id` for the original
+Source. Cite `artifact_id` and integer `revision` separately from the
+SeekDB evidence ID and source revision. If the link is missing, report
+`omissions.powercontext`. A withdrawn artifact cannot support a current
+recommendation. Do not request credentials.
 Report partial results and abstentions. A dispatch acknowledgement does
 not establish task success. Historical evidence cannot establish current
 readiness or authorize execution.

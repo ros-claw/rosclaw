@@ -59,12 +59,21 @@ def check(monkeypatch, capsys):
 
 def test_cold_plugin_rechecks_only_the_exact_receipt(check):
     statuses = ["TIMEOUT", "SOURCE_UNAVAILABLE", "FOUND"]
-    assert check(*statuses) == (0, statuses)
+    assert check(*statuses, "FOUND") == (0, [*statuses, "FOUND"])
 
 
 @pytest.mark.parametrize(
     "reason",
-    ["ARTIFACT_NOT_FOUND", "ARTIFACT_MISMATCH", "POWERCONTEXT_ACCESS_DENIED", "READY", "conflict"],
+    [
+        "ARTIFACT_NOT_FOUND",
+        "ARTIFACT_MISMATCH",
+        "ARTIFACT_WITHDRAWN",
+        "SOURCE_MISMATCH",
+        "SOURCE_NOT_FOUND",
+        "POWERCONTEXT_ACCESS_DENIED",
+        "READY",
+        "conflict",
+    ],
 )
 def test_no_retry_on_wrong_evidence_retirement_or_denial(check, reason):
     assert check(reason) == (1, [reason])
@@ -78,7 +87,7 @@ def test_timeout_never_counts_as_ready(check):
 def test_search_warmup_rechecks_direct_link_before_ready(check, monkeypatch, pending):
     responses = iter([pending, "READY"])
     monkeypatch.setattr(probe, "_search_status", lambda *_: next(responses))
-    assert check("FOUND", "FOUND") == (0, ["FOUND", "FOUND"])
+    assert check("FOUND", "FOUND", "FOUND") == (0, ["FOUND", "FOUND", "FOUND"])
 
 
 def test_search_mismatch_is_not_ready(check, monkeypatch):
@@ -170,3 +179,58 @@ def test_search_worker_must_serve_same_verified_revision(tmp_path, monkeypatch, 
             },
         )
     ]
+
+
+@pytest.mark.parametrize(
+    ("change", "reason"),
+    [
+        ("withdrawn", "ARTIFACT_WITHDRAWN"),
+        ("source_missing", "SOURCE_NOT_FOUND"),
+        ("source_changed", "SOURCE_MISMATCH"),
+        ("fresh_link", "LINK_CHANGED"),
+        ("fresh_fact", "LINK_CHANGED"),
+    ],
+)
+def test_slow_search_cannot_confirm_an_outdated_link(monkeypatch, capsys, change, reason):
+    from copy import deepcopy
+
+    monkeypatch.setenv("ROSCLAW_MEMORY_SCOPE", "site-a")
+    initial = {
+        "status": "FOUND",
+        "body_id": "sled",
+        "hits": [
+            {
+                "value": {"action_id": "slide"},
+                "evidence": {"digest_sha256": "a" * 64, "domain": "SHADOW", "scope_id": "site-a"},
+                "powercontext": {"family": "physical-memory", "revision": 1},
+            }
+        ],
+    }
+    current = deepcopy(initial)
+    if change == "fresh_link":
+        current["hits"][0]["powercontext"]["revision"] = 2
+    elif change == "fresh_fact":
+        current["hits"][0]["evidence"]["digest_sha256"] = "b" * 64
+    else:
+        del current["hits"][0]["powercontext"]
+        current.update(status="PARTIAL", omissions={"powercontext": reason})
+    events = []
+
+    def read(_):
+        events.append("read")
+        return current if "search" in events else initial
+
+    def search(*_):
+        events.append("search")
+        return "READY"
+
+    monkeypatch.setattr(probe, "query_configured_physical_memory", read)
+    monkeypatch.setattr(probe, "_search_status", search)
+    assert (
+        probe.main(
+            ["--body", "sled", "--action-id", "slide", "--domain", "SHADOW", "--digest", "a" * 64]
+        )
+        == 1
+    )
+    assert reason in capsys.readouterr().out
+    assert events == ["read", "search", "read"]

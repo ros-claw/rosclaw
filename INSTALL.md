@@ -457,10 +457,12 @@ python -I scripts/acceptance/powercontext_probe.py --body "$BODY" --domain SHADO
 PowerContext 1.6.2 can report a ready database and loaded plugins before
 their workers handle the first search. The usual history command can return
 partial SQL evidence with exit code zero. Its exact link check reads the
-artifact and governance directly, so even a verified link alone cannot
+artifact, captured Source and governance directly. A verified link alone cannot
 confirm that the search worker is ready. The deployment probe also searches
 as the same viewer and requires a single matching revision, Source and
-receipt. Only `READY` exits zero.
+receipt. After the worker returns it checks the original fact, Source and
+active revision again. A different binding yields `LINK_CHANGED`. Only
+`READY` exits zero.
 
 Every attempt checks the SQL digest and direct link again. The probe records
 temporary viewer failures, `PLUGIN_TIMEOUT` and `PLUGIN_UNAVAILABLE` on

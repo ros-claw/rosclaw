@@ -114,33 +114,51 @@ def main(argv: list[str] | None = None) -> int:
     except ValueError:
         parser.error("Invalid receipt selector")
 
-    for attempt in range(1, args.attempts + 1):
+    def check() -> str:
         report = query_configured_physical_memory(query)
         hits = report.get("hits", [])
-        ready = False
-        status = "EXPECTED_FACT_REQUIRED"
-        if len(hits) == 1:
-            hit = hits[0]
-            evidence = hit["evidence"]
-            if (
-                report["body_id"] == args.body
-                and evidence["domain"] == args.domain
-                and evidence["scope_id"] == os.environ.get("ROSCLAW_MEMORY_SCOPE")
-                and evidence["digest_sha256"] == args.digest
-                and hit["value"]["action_id"] == args.action_id
-            ):
-                if (
-                    report["status"] == "FOUND"
-                    and hit.get("powercontext", {}).get("family") == "physical-memory"
-                ):
-                    status = _search_status(hit, args.body)
-                    ready = status == "READY"
-                else:
-                    status = report.get("omissions", {}).get("powercontext", "LINK_REQUIRED")
-                    if status == "READY":
-                        status = "LINK_REQUIRED"
+        if len(hits) != 1:
+            return "EXPECTED_FACT_REQUIRED"
+        hit = hits[0]
+        evidence = hit["evidence"]
+        if (
+            report["body_id"] != args.body
+            or evidence["domain"] != args.domain
+            or evidence["scope_id"] != os.environ.get("ROSCLAW_MEMORY_SCOPE")
+            or evidence["digest_sha256"] != args.digest
+            or hit["value"]["action_id"] != args.action_id
+        ):
+            return "EXPECTED_FACT_REQUIRED"
+        if (
+            report["status"] != "FOUND"
+            or hit.get("powercontext", {}).get("family") != "physical-memory"
+        ):
+            return omission(report, "LINK_REQUIRED")
+        status = _search_status(hit, args.body)
+        if status != "READY":
+            return status
+        # Worker search can outlive the original viewer check.
+        latest = query_configured_physical_memory(query)
+        rows = latest.get("hits", [])
+        if (
+            latest.get("status") != "FOUND"
+            or latest.get("body_id") != args.body
+            or len(rows) != 1
+            or rows[0].get("evidence") != evidence
+            or rows[0].get("value") != hit["value"]
+            or rows[0].get("powercontext") != hit["powercontext"]
+        ):
+            return omission(latest, "LINK_CHANGED")
+        return "READY"
+
+    def omission(report: dict, fallback: str) -> str:
+        reason = report.get("omissions", {}).get("powercontext", fallback)
+        return fallback if reason == "READY" else reason
+
+    for attempt in range(1, args.attempts + 1):
+        status = check()
         print(json.dumps({"attempt": attempt, "status": status}), flush=True)
-        if ready:
+        if status == "READY":
             return 0
         # A loaded plugin can still be starting. Never retry a missing or rejected link.
         if (
