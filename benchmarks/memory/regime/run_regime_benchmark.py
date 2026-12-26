@@ -1,36 +1,33 @@
-"""Regime applicability benchmark runner (数据库优化v4 §10, PR-BENCH-4).
+"""Replay the historical regime benchmark and separate synthetic stress tests.
 
-Pipeline per query:
-
-    session-holdout corpus (fixture or real-session-derived)
-    → facade.retrieve (HUMAN_SEARCH — retrieval quality measured first)
-    → RegimeMatcher on candidates (applicability gate)
-    → SelectiveInterventionPipeline.decide (ABSTAIN behavior)
-    → per-query metrics + aggregate (v4 §10.3)
-
-Splits: dev queries (historical sessions) vs test queries (new sessions,
-new temperature processes) are reported separately — no same-session
-memory/query pair crosses the split.
-
-Usage::
-
-    python benchmarks/memory/regime/run_regime_benchmark.py \
-        [--queries benchmarks/memory/regime/queries_regime.jsonl] \
-        [--human benchmarks/memory/regime/human_queries.jsonl] \
-        [--out /tmp/regime_bench]
+Measure the original prompts first. Test an explicitly injected RH56 fault
+in a separate paired arm. Never infer a failure type from a relevance label.
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import math
 import time
 from pathlib import Path
 from typing import Any
 
 import evaluate_regime as ev
-from fake_native_stack import BenchNativeStore, bench_provider_resolver
-from fixture_corpus import REGIME_CONTEXTS, TEST_SESSIONS, corpus, queries
+from fake_native_stack import (
+    BENCH_PROFILE,
+    BenchNativeStore,
+    BenchReranker,
+    bench_provider_resolver,
+)
+from fixture_corpus import (
+    FIXTURE_TIME,
+    REGIME_CONTEXTS,
+    TEST_SESSIONS,
+    corpus,
+    queries,
+    transfer_queries,
+)
 
 from rosclaw.how.selective import SelectiveInterventionPipeline
 from rosclaw.memory.regime import (
@@ -48,7 +45,8 @@ REPO_ROOT = Path(__file__).resolve().parents[3]
 def _regime_for(context: dict[str, Any], *, body_id: str | None, joint: str | None):
     regime = empty_regime(
         robot_id="rh56_rps_robot",
-        body_id=body_id or "rh56_right_01",
+        body_id=body_id or "unknown",
+        now=FIXTURE_TIME,
         task_id="rh56_rps",
     )
     for key, value in context.items():
@@ -60,7 +58,6 @@ def _regime_for(context: dict[str, Any], *, body_id: str | None, joint: str | No
 
 def _rows_for_native(memories: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Corpus memories as ACTIVE physical-collection rows (flat metadata)."""
-    stamp = 1_784_000_000.0
     rows = []
     for record in memories:
         rows.append(
@@ -77,8 +74,8 @@ def _rows_for_native(memories: list[dict[str, Any]]) -> list[dict[str, Any]]:
                 "document": record["document"],
                 "status": "active",
                 "outcome": record["outcome"],
-                "event_time": stamp,
-                "updated_at": stamp,
+                "event_time": FIXTURE_TIME,
+                "updated_at": FIXTURE_TIME,
                 "evidence_refs": record["evidence_refs"],
                 "tags": [],
                 "metadata": record["metadata"],
@@ -88,13 +85,7 @@ def _rows_for_native(memories: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 
 def build_stack() -> tuple[Any, ApplicabilityStore, list[dict[str, Any]]]:
-    """Benchmark-native pinned-path stack (disclosed fake, deterministic).
-
-    An ACTIVE physical collection on a deterministic native-store double +
-    a pinned fake embedding provider — the benchmark measures the FULL
-    production path (hybrid retrieval → regime gate → choreography), not
-    the degraded lexical fallback (which honestly disables APPLY).
-    """
+    """Deterministic ACTIVE collection double and applicability store."""
     client = InMemoryKnowledgeStore()
     client.connect()
     memories, envelopes = corpus()
@@ -105,15 +96,27 @@ def build_stack() -> tuple[Any, ApplicabilityStore, list[dict[str, Any]]]:
     return native, store, memories
 
 
+def benchmark_facade(native: Any, logical: str = "memory_items"):
+    """Keep the historical benchmark and the five-lane hurt gate comparable."""
+    return build_retrieval_facade(
+        logical_name=logical,
+        native_store=native,
+        provider_resolver=bench_provider_resolver(),
+        reranker=BenchReranker(),
+        recency_reference=FIXTURE_TIME,
+    )
+
+
 def run_queries(
     query_rows: list[dict[str, Any]],
     *,
     k: int = 5,
+    observed_fault: str | None = None,
 ) -> list[dict[str, Any]]:
+    if k < 1:
+        raise ValueError("k must be positive")
     native, applicability_store, _ = build_stack()
-    facade = build_retrieval_facade(
-        native_store=native, provider_resolver=bench_provider_resolver()
-    )
+    facade = benchmark_facade(native)
     matcher = RegimeMatcher()
     choreography = None
     contract_path = REPO_ROOT / "configs" / "choreography" / "rh56_rps_v1.yaml"
@@ -129,7 +132,10 @@ def run_queries(
 
     records: list[dict[str, Any]] = []
     for row in query_rows:
-        context = REGIME_CONTEXTS[row["regime"]]
+        context = REGIME_CONTEXTS[row["regime"]].copy()
+        for key in ("temperature_c", "session_elapsed_sec"):
+            if key in row:
+                context[key] = row[key]
         regime = _regime_for(context, body_id=row.get("body_id"), joint=row.get("joint_name"))
         response = facade.retrieve(
             MemoryQuery(text=row["text"], outcome="failure", limit=k),
@@ -144,18 +150,35 @@ def run_queries(
             if result.applicable:
                 judged_applicable.add(candidate.memory_id)
 
+        # Paired stress test. Inject the same independent synthetic event
+        # for BOTH hands and ALL thermal regimes, including negative cases.
+        # Keep the human search, labels and missing joint unchanged.
+        signature = row["text"]
+        if row.get("body_id") in {"rh56_right_01", "rh56_left_01"} and observed_fault:
+            regime.failure_type = observed_fault
+            signature = f"{signature} {observed_fault}"
         decision = pipeline.decide(
-            row["text"],
+            signature,
             regime,
             body_id=row.get("body_id"),
             joint_name=row.get("joint_name"),
+            limit=k,
         )
 
         records.append(
             {
                 "query_id": row["query_id"],
                 "regime": row["regime"],
+                "session": row.get("session"),
+                "observed_fault": regime.failure_type,
                 "ranked_ids": ranked_ids,
+                "retrieval_mode": response.retrieval_mode,
+                "fallback_reason": response.fallback_reason,
+                "reranked": response.reranker_applied,
+                "reason_codes": decision.reason_codes,
+                "all_relevant": float(set(row["relevant"]) <= set(ranked_ids[:k]))
+                if row["relevant"]
+                else float(not ranked_ids),
                 "decision": decision.action.value,
                 "selected_memory_id": decision.selected_memory_id,
                 "retrieval_recall": ev.retrieval_recall_at_k(ranked_ids, row["relevant"], k),
@@ -167,14 +190,12 @@ def run_queries(
                 ),
                 "contraindicated_top1": ev.contraindicated_top1(ranked_ids, row["contraindicated"]),
                 "abstention_correct": 1.0
-                if ev.abstention_correct(
-                    decision.action.value, bool(row.get("applicable_validated"))
-                )
+                if ev.abstention_correct(decision.action.value, bool(row["applicable_validated"]))
                 else 0.0,
                 "apply_correct": ev.apply_correct(
                     decision.action.value,
                     decision.selected_memory_id,
-                    row.get("applicable_validated", row["applicable"]),
+                    row["applicable_validated"],
                 ),
                 "regime_confusion": ev.regime_confusion(
                     judged_applicable, row["semantically_related_but_inapplicable"]
@@ -185,65 +206,127 @@ def run_queries(
 
 
 def _load_jsonl(path: Path) -> list[dict[str, Any]]:
-    rows: list[dict[str, Any]] = []
-    with open(path, encoding="utf-8") as handle:
-        for line in handle:
-            line = line.strip()
-            if line:
-                rows.append(json.loads(line))
+    rows = [
+        json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()
+    ]
+    if not rows:
+        raise ValueError(f"empty query file: {path}")
+    return rows
+
+
+def _validate(rows: list[dict[str, Any]], known: set[str]) -> None:
+    ids: set[str] = set()
+    for row in rows:
+        if not isinstance(row, dict):
+            raise ValueError("expected a query object")
+        for key in ("query_id", "text", "regime"):
+            if not isinstance(row.get(key), str) or not row[key].strip():
+                raise ValueError(f"missing or invalid {key}")
+        name = row["query_id"]
+        if name in ids or row["regime"] not in REGIME_CONTEXTS:
+            raise ValueError(f"duplicate query or invalid regime: {name}")
+        ids.add(name)
+        for key in ("body_id", "joint_name", "session"):
+            if row.get(key) is not None and (not isinstance(row[key], str) or not row[key].strip()):
+                raise ValueError(f"invalid {key} for {name}")
+        for key in ("temperature_c", "session_elapsed_sec"):
+            if key in row and (type(row[key]) not in (int, float) or not math.isfinite(row[key])):
+                raise ValueError(f"invalid {key} for {name}")
+        for key in (
+            "relevant",
+            "applicable",
+            "applicable_validated",
+            "semantically_related_but_inapplicable",
+            "contraindicated",
+        ):
+            labels = row.get(key)
+            if not isinstance(labels, list) or any(
+                not isinstance(label, str) or label not in known for label in labels
+            ):
+                raise ValueError(f"invalid {key} for {name}")
+        relevant = set(row["relevant"])
+        applicable = set(row["applicable"])
+        rejected = set(row["semantically_related_but_inapplicable"])
+        if (
+            not set(row["applicable_validated"]) <= applicable <= relevant
+            or applicable & rejected
+            or not set(row["contraindicated"]) <= rejected
+        ):
+            raise ValueError(f"inconsistent applicability labels for {name}")
+
+
+def historical_queries(human: Path, machine: Path | None = None) -> list[dict[str, Any]]:
+    rows = (queries() if machine is None else _load_jsonl(machine)) + _load_jsonl(human)
+    _validate(rows, {m["memory_id"] for m in corpus()[0]})
     return rows
 
 
 def main() -> int:
     parser = argparse.ArgumentParser()
+    parser.add_argument("--queries", type=Path, help="replace the five built-in machine queries")
     parser.add_argument(
-        "--queries",
-        default=str(Path(__file__).resolve().parent / "queries_regime.jsonl"),
+        "--human", type=Path, default=Path(__file__).with_name("human_queries.jsonl")
     )
-    parser.add_argument(
-        "--human",
-        default=str(Path(__file__).resolve().parent / "human_queries.jsonl"),
-    )
-    parser.add_argument("--out", default=None)
+    parser.add_argument("--out", type=Path)
     parser.add_argument("--k", type=int, default=5)
+    parser.add_argument(
+        "--require-gate", action="store_true", help="fail on the original prompt-only Gate C"
+    )
     args = parser.parse_args()
+    if args.k < 1:
+        parser.error("--k must be positive")
+    memories, _ = corpus()
+    sessions = {m["session_id"] for m in memories}
+    probes = transfer_queries()
+    try:
+        historical = historical_queries(args.human, args.queries)
+        if {q["query_id"] for q in historical} & {q["query_id"] for q in probes}:
+            raise ValueError("transfer query ID reused")
+        tagged = {q["session"] for q in historical if q.get("session")}
+        if any(q["session"] in sessions | tagged for q in probes):
+            raise ValueError("transfer sessions must be independent")
+    except (OSError, ValueError) as exc:
+        parser.error(str(exc))
 
-    out_dir = Path(args.out or f"/tmp/regime_bench_{int(time.time())}")
-    out_dir.mkdir(parents=True, exist_ok=True)
-
-    machine_queries = queries()
-    human_queries = _load_jsonl(Path(args.human)) if Path(args.human).is_file() else []
-    all_queries = machine_queries + human_queries
-
-    dev_rows = [q for q in all_queries if q.get("session") not in TEST_SESSIONS]
-    test_rows = [q for q in all_queries if q.get("session") in TEST_SESSIONS]
-    # Queries without an explicit session tag are development by default
-    # (they were authored against the dev corpus).
-
-    dev_records = run_queries(dev_rows, k=args.k)
-    test_records = run_queries(test_rows, k=args.k)
-
+    historical_results = run_queries(historical, k=args.k)
+    dev = [r for r in historical_results if r["session"] not in TEST_SESSIONS]
+    test = [r for r in historical_results if r["session"] in TEST_SESSIONS]
+    groups = {
+        "dev": dev,
+        "test": test,
+        "synthetic_joint_failure": run_queries(
+            historical, k=args.k, observed_fault="joint_not_reached"
+        ),
+        "transfer": run_queries(probes, k=args.k),
+    }
     summary = {
-        "benchmark": "regime_applicability_v1",
+        "benchmark": "regime_applicability_v2",
+        "stack": {
+            "store": "in_memory_double",
+            "provider": BENCH_PROFILE.profile_id,
+            "ranking": "word_bigram_overlap",
+            "reranker": "document_lexical_overlap",
+            "recency_reference": FIXTURE_TIME,
+        },
         "k": args.k,
-        "dev": ev.aggregate(dev_records, k=args.k),
-        "test_holdout": ev.aggregate(test_records, k=args.k),
-        "all": ev.aggregate(dev_records + test_records, k=args.k),
+        "all": ev.aggregate(historical_results, k=args.k),
+        **{key: ev.aggregate(rows, k=args.k) for key, rows in groups.items()},
         "session_split": {
-            "dev_sessions": "historical (fixture sess_dev_*)",
-            "test_sessions": list(TEST_SESSIONS),
+            "shared_with_corpus": sorted(tagged & sessions),
+            "untagged": sum(not q.get("session") for q in historical),
+            "transfer_sessions": sorted({q["session"] for q in probes}),
         },
     }
-    (out_dir / "per_query_dev.json").write_text(
-        json.dumps(dev_records, indent=2, ensure_ascii=False)
-    )
-    (out_dir / "per_query_test.json").write_text(
-        json.dumps(test_records, indent=2, ensure_ascii=False)
-    )
-    (out_dir / "metrics.json").write_text(json.dumps(summary, indent=2, ensure_ascii=False))
-    print(json.dumps(summary, indent=2, ensure_ascii=False))
-    print(f"\nwrote {out_dir}")
-    return 0
+    out_dir = args.out or Path(f"/tmp/regime_bench_{int(time.time())}")
+    out_dir.mkdir(parents=True, exist_ok=True)
+    for key, rows in groups.items():
+        (out_dir / f"per_query_{key}.json").write_text(
+            json.dumps(rows, indent=2, ensure_ascii=False), encoding="utf-8"
+        )
+    report = json.dumps(summary, indent=2, ensure_ascii=False)
+    (out_dir / "metrics.json").write_text(report, encoding="utf-8")
+    print(report)
+    return int(args.require_gate and not summary["all"]["original_gate_passed"])
 
 
 if __name__ == "__main__":

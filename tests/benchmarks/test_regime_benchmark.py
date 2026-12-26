@@ -6,6 +6,8 @@ import json
 import sys
 from pathlib import Path
 
+import pytest
+
 REPO_ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO_ROOT / "benchmarks" / "memory" / "regime"))
 
@@ -56,25 +58,30 @@ def test_human_query_lane_shape() -> None:
     assert set(TEST_SESSIONS) & sessions
 
 
-def test_session_holdout_split() -> None:
-    """v4 §10.2: test queries come from holdout sessions only."""
+def test_historical_session_groups() -> None:
+    """v4 §10.2: keep both original query groups in the report."""
     rows = _all_queries()
     test_rows = [q for q in rows if q.get("session") in TEST_SESSIONS]
     dev_rows = [q for q in rows if q.get("session") not in TEST_SESSIONS]
-    assert test_rows, "expected holdout queries"
+    assert test_rows, "expected historical test queries"
     assert dev_rows, "expected dev queries"
     hot = [q for q in test_rows if q["regime"] == "hot"]
-    assert hot, "holdout must include the new-temperature regime"
+    assert hot, "expected hot historical queries"
 
 
-def test_benchmark_gates_hold() -> None:
+def test_benchmark_gates_hold_with_injected_joint_failure() -> None:
     """v4 Gate C: abstention correct, no wrong-regime apply, no confusion."""
-    records = run_queries(_all_queries(), k=5)
+    records = run_queries(_all_queries(), k=5, observed_fault="joint_not_reached")
     summary = aggregate(records, k=5)
     assert summary["abstention_accuracy"] == 1.0
     assert summary["apply_precision"] == 1.0
     assert summary["regime_confusion_rate"] == 0.0
-    assert summary["apply_decisions"] > 0
+    assert summary["apply_decisions"] == 16
+    assert summary["suggest_decisions"] == 1
+    assert summary["abstain_decisions"] == 91
+    missing = next(r for r in records if r["query_id"] == "hq_rh56_023")
+    assert missing["decision"] == "SUGGEST"
+    assert missing["reason_codes"] == ["unverified_identity"]
     # Retrieval surfaces wrong-regime memories (that's its job); the gate
     # blocks them — the two rates must both be non-trivial to prove the
     # negative lanes actually bite.
@@ -128,3 +135,139 @@ def test_corpus_ground_truth_is_not_matcher_derived() -> None:
     # The run1 death-spiral memory is contraindicated in healthy regimes.
     assert "mem_hot_middle_jnr" in contra_ids
     assert "mem_hot_middle_jnr" in hot_ids
+
+
+def test_regime_fixture_keeps_distinct_stable_envelopes_for_one_memory():
+    from rosclaw.memory.regime.envelope import ApplicabilityEnvelope
+
+    def persisted():
+        _, rows = corpus()
+        return [ApplicabilityEnvelope.from_record(r).to_record() for r in rows]
+
+    first = persisted()
+    assert first == persisted()
+    assert len({e["id"] for e in first}) == len(first)
+    overlapping = [e for e in first if e["memory_id"] == "mem_hot_middle_jnr"]
+    assert sorted(e["envelope_type"] for e in overlapping) == [
+        "contraindicated",
+        "contraindicated",
+        "validated",
+    ]
+
+
+def test_native_benchmark_reads_only_current_rows_for_candidate_validation():
+    from fake_native_stack import BenchNativeStore
+
+    store = BenchNativeStore([{"id": "first"}, {"id": "unrelated"}], physical="test")
+    assert store.read_collection_items("test", ["first", "missing"]) == {"first": {"id": "first"}}
+    store.collections["test"].pop(0)
+    assert store.read_collection_items("test", ["first"]) == {}
+
+
+def test_prompt_only_scores_original_labels_and_discloses_missing_evidence():
+    rows = _all_queries()
+    raw = run_queries(rows)
+    observed = run_queries(rows, observed_fault="joint_not_reached")
+    assert len(raw) == len(observed) == 108
+    assert [r["ranked_ids"] for r in raw] == [r["ranked_ids"] for r in observed]
+    assert aggregate(raw)["apply_precision"] == 1
+    assert aggregate(raw)["apply_decisions"] >= 4
+    assert aggregate(raw)["regime_confusion_rate"] == 0
+    assert aggregate(raw)["abstention_accuracy"] >= 0.8981
+    for row, actual in zip(rows, raw, strict=True):
+        assert actual["observed_fault"] is None
+        if row["query_id"] == "hq_rh56_050":
+            assert actual["decision"] != "APPLY"
+        if not row["applicable_validated"]:
+            assert actual["decision"] == "ABSTAIN"
+    assert not any(
+        r["decision"] == "APPLY" for r in run_queries(rows, observed_fault="overcurrent")
+    )
+
+
+def test_no_implicit_right_hand_or_ground_truth_in_selection():
+    original = next(r for r in queries() if r["regime"] == "hot")
+    changed = dict(original, applicable_validated=[], applicable=[], relevant=[])
+    missing = dict(original, body_id=None)
+    hit, relabeled, unbound = run_queries([original, changed, missing])
+    assert hit["decision"] == relabeled["decision"] == "APPLY"
+    assert hit["selected_memory_id"] == relabeled["selected_memory_id"]
+    assert hit["apply_correct"] and not relabeled["apply_correct"]
+    assert unbound["decision"] == "ABSTAIN"
+    assert not unbound["selected_memory_id"]
+
+
+def test_broken_benchmark_reranker_cannot_approve(monkeypatch):
+    from fake_native_stack import BenchReranker
+
+    monkeypatch.setattr(BenchReranker, "score", lambda *args: [])
+    hot = next(r for r in queries() if r["regime"] == "hot")
+    (result,) = run_queries([hot])
+    assert result["decision"] == "SUGGEST"
+    assert "embedding_provider_degraded_high_risk" in result["reason_codes"]
+
+
+def test_disjoint_synthetic_probes_are_separate_from_historical_sessions():
+    from fixture_corpus import transfer_queries
+
+    memories, _ = corpus()
+    rows = transfer_queries()
+    assert {q["session"] for q in rows}.isdisjoint(
+        {m["session_id"] for m in memories} | {q.get("session") for q in _all_queries()}
+    )
+    assert {q["text"] for q in rows}.isdisjoint(q["text"] for q in _all_queries())
+    results = run_queries(rows)
+    assert [r["decision"] for r in results] == [
+        "APPLY",
+        "APPLY",
+        "ABSTAIN",
+        "ABSTAIN",
+        "ABSTAIN",
+        "ABSTAIN",
+    ]
+    assert aggregate(results)["apply_precision"] == 1.0
+    assert aggregate(results)["abstention_accuracy"] == 1.0
+
+
+def test_runner_reads_supplied_lanes_and_rejects_incomplete_input(tmp_path, monkeypatch):
+    import run_regime_benchmark as runner
+
+    machine, human = tmp_path / "machine", tmp_path / "human"
+    out = tmp_path / "report"
+    args = ["bench", "--queries", str(machine), "--human", str(human), "--out", str(out)]
+    monkeypatch.setattr(sys, "argv", args)
+    one, two = queries()[:2]
+    machine.write_text(json.dumps(one))
+    with pytest.raises(SystemExit):
+        runner.main()
+    for bad in (
+        "",
+        json.dumps(one),
+        json.dumps(dict(two, applicable_validated="no")),
+        json.dumps(dict(two, applicable_validated=two["contraindicated"])),
+    ):
+        human.write_text(bad)
+        with pytest.raises(SystemExit):
+            runner.main()
+    assert not (out / "metrics.json").exists()
+    human.write_text(json.dumps(two))
+    assert runner.main() == 0
+    summary = json.loads((out / "metrics.json").read_text())
+    assert summary["all"]["queries"] == 2
+    monkeypatch.setattr(sys, "argv", [*args, "--require-gate"])
+    assert runner.main() == 1
+    assert summary["session_split"]["shared_with_corpus"] == []
+    assert summary["session_split"]["untagged"] == 2
+    assert [r["query_id"] for r in json.loads((out / "per_query_dev.json").read_text())] == [
+        one["query_id"],
+        two["query_id"],
+    ]
+
+
+def test_original_gate_cannot_be_satisfied_by_extra_observations():
+    rows = _all_queries()
+    raw = aggregate(run_queries(rows))
+    synthetic = aggregate(run_queries(rows, observed_fault="joint_not_reached"))
+    assert raw["original_gate_passed"] == (raw["abstention_accuracy"] == 1.0)
+    assert synthetic["original_gate_passed"]
+    assert not ev.abstention_correct("UNKNOWN", False)

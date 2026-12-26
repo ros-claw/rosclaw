@@ -1,7 +1,6 @@
-# DF-20 Mode A (edge) — the CI-required deployment shape (phase-II §27.1)
+# Offline smoke only. CI uses a disposable SeekDB Server.
 structured_store:
-  backend: sqlite
-  path: ${WORKDIR}/structured.sqlite
+  backend: in_memory
 retrieval_store:
   backend: seekdb_native
   mode: embedded
@@ -10,7 +9,7 @@ practice:
   mock: true
   session_seconds: 0.1
 loop:
-  episodes: 50            # CI small loop (§28)
+  episodes: 3             # Offline smoke
   reconcile_every: 10
 hurt_gate:
   enabled: true

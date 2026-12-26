@@ -48,3 +48,24 @@ def test_live_loop_smoke(tmp_path):
     if result["projection"].get("retrieval_skipped") is None:
         assert result["projection"]["final_lag"] == 0
         assert "query" in result["retrieval"]
+
+
+def test_live_gate_checks_typed_lineage_and_all_source_references():
+    from run_live_acceptance import _source_gaps
+
+    item = {"id": "mem", "episode_id": "ep", "evidence_refs": '["a", "b"]'}
+    link = {
+        "from_id": "mem",
+        "from_type": "memory",
+        "to_id": "ep",
+        "to_type": "episode",
+        "relation": "derived_from",
+    }
+    evidence = [{"memory_id": "mem", "source_event_id": key} for key in ("a", "b")]
+    assert _source_gaps([item], [link], evidence) == (0, 0)
+    for wrong in ({"from_type": "proposal"}, {"to_id": "foreign"}, {"relation": "observed_in"}):
+        assert _source_gaps([item], [dict(link, **wrong)], evidence) == (1, 0)
+    for refs in ("[]", "invalid", '["a", ""]', None, "1", ["a", "b", "c"]):
+        assert _source_gaps([dict(item, evidence_refs=refs)], [link], evidence) == (0, 1)
+    foreign = dict(evidence[1], memory_id="other")
+    assert _source_gaps([item], [link], [evidence[0], foreign]) == (0, 1)

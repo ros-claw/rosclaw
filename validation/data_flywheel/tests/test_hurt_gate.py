@@ -91,3 +91,36 @@ def test_nonempty_all_abstain_does_not_pass(monkeypatch):
     assert result["gate"]["hurt_ok"]
     assert not result["gate"]["apply_exercised"]
     assert not result["passed"]
+
+
+def test_observed_only_memory_never_counts_as_validated(monkeypatch):
+    from types import SimpleNamespace
+
+    import run_live_acceptance
+    from fixture_corpus import queries
+
+    from rosclaw.how.selective import InterventionAction, SelectiveInterventionPipeline
+
+    cold = next(q for q in queries() if q["query_id"] == "q_cold_middle_jnr")
+    assert cold["applicable"] and not cold["applicable_validated"]
+    monkeypatch.setattr(run_live_acceptance, "_hurt_lane_rows", lambda: [cold])
+    monkeypatch.setattr(
+        SelectiveInterventionPipeline,
+        "decide",
+        lambda *a, **kw: SimpleNamespace(
+            action=InterventionAction.APPLY, selected_memory_id=cold["applicable"][0]
+        ),
+    )
+    report = _report()
+    assert report["lanes"]["no_memory"]["success_rate"] == 1.0
+    assert report["lanes"]["hybrid_regime"]["memory_hurt_rate"] == 1.0
+    assert not report["passed"]
+
+
+def test_unavailable_human_queries_do_not_silently_reduce_the_gate(monkeypatch, tmp_path):
+    import pytest
+    import run_live_acceptance
+
+    monkeypatch.setattr(run_live_acceptance, "REPO_ROOT", tmp_path)
+    with pytest.raises(FileNotFoundError):
+        run_live_acceptance._hurt_lane_rows()

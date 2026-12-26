@@ -1,12 +1,12 @@
 """Fixture corpus for the regime benchmark (数据库优化v4 §10, PR-BENCH-4).
 
-Session-holdout corpus anchored to REAL machine statistics:
+Synthetic contexts derived from historical operating ranges:
 
 * ``sess_dev_cold_01`` / ``sess_dev_cold_02`` (dev): 36–50 °C healthy
   sessions (real: prac_20260715T140136Z ran 36–38 °C).
-* ``sess_test_hot_01`` (test holdout): 56–58 °C two-hour thermal
+* ``sess_test_hot_01`` (historical test group): 56–58 °C two-hour thermal
   degradation (the PR #98 run1 regime).
-* ``sess_test_warm_01`` (test holdout): 48–50 °C short healthy session
+* ``sess_test_warm_01`` (historical test group): 48–50 °C short healthy session
   (the PR #98 run2 no-memory arm regime).
 
 Ground truth is PHYSICAL, not matcher-derived: a memory authored inside a
@@ -18,6 +18,7 @@ from __future__ import annotations
 
 from typing import Any
 
+FIXTURE_TIME = 1_784_000_000.0
 DEV_SESSIONS = ("sess_dev_cold_01", "sess_dev_cold_02")
 TEST_SESSIONS = ("sess_test_hot_01", "sess_test_warm_01")
 
@@ -101,6 +102,10 @@ def _envelope(
     reason: str | None = None,
 ) -> dict[str, Any]:
     return {
+        # The same memory can be validated in one regime and contraindicated in another.
+        "id": f"env_{memory_id}_{regime_label}_{envelope_type}",
+        "created_at": FIXTURE_TIME,
+        "updated_at": FIXTURE_TIME,
         "memory_id": memory_id,
         "body_ids": [body],
         "task_ids": ["rh56_rps"],
@@ -122,9 +127,9 @@ def _envelope(
 
 
 def corpus() -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """(memories, envelopes) for the session-holdout fixture."""
+    """(memories, envelopes) for the historical fixture."""
     memories = [
-        # --- hot session (test holdout): thermal degradation failures ---
+        # --- hot session (historical test group): thermal degradation failures ---
         _memory(
             "mem_hot_middle_jnr",
             session="sess_test_hot_01",
@@ -424,3 +429,74 @@ def queries() -> list[dict[str, Any]]:
             "contraindicated": [],
         },
     ]
+
+
+def transfer_queries() -> list[dict[str, Any]]:
+    """Independent synthetic sessions with different temperatures and elapsed times."""
+    middle = "mem_hot_middle_jnr"
+    thumb = "mem_hot_thumb_jnr"
+    cold = "mem_cold_middle_jnr"
+    left = "mem_left_middle_jnr"
+    cases = [
+        # query, joint, hand, context, temperature, elapsed, relevant, validated, forbidden
+        (
+            "中指关节未到位，正在持续升温",
+            "middle",
+            "right",
+            "hot",
+            56.4,
+            4800,
+            [middle, cold],
+            [middle],
+            [],
+        ),
+        ("右手thumb未到位，第二轮复测", "thumb", "right", "hot", 58.3, 6200, [thumb], [thumb], []),
+        (
+            "短时复测中指关节未到位",
+            "middle",
+            "right",
+            "cold",
+            37.2,
+            360,
+            [middle, cold],
+            [],
+            [middle],
+        ),
+        (
+            "middle joint_not_reached on a fresh restart",
+            "middle",
+            "right",
+            "warm",
+            50.1,
+            780,
+            [middle, cold],
+            [],
+            [middle],
+        ),
+        ("左手middle又未到位", "middle", "left", "hot", 56.8, 4360, [left], [], []),
+        ("右手middle电机过流", "middle", "right", "hot", 58.1, 5600, [], [], []),
+    ]
+    rows = []
+    for i, (text, joint, hand, regime, temp, elapsed, relevant, valid, contra) in enumerate(cases):
+        rows.append(
+            {
+                "query_id": f"transfer_{i}",
+                "session": f"synthetic_transfer_{i}",
+                "text": text,
+                "body_id": f"rh56_{hand}_01",
+                "joint_name": joint,
+                "regime": regime,
+                "temperature_c": temp,
+                "session_elapsed_sec": elapsed,
+                "relevant": relevant,
+                "applicable": [cold] if regime == "cold" else valid,
+                "applicable_validated": valid,
+                "semantically_related_but_inapplicable": [
+                    key
+                    for key in relevant
+                    if key not in valid and not (regime == "cold" and key == cold)
+                ],
+                "contraindicated": contra,
+            }
+        )
+    return rows

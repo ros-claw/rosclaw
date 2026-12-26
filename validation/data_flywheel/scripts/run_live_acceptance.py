@@ -2,7 +2,7 @@
 """DF-20 (phase-II §27-§31): SeekDB live data-flywheel acceptance runner.
 
 CI uses a disposable SeekDB SQL Server and its versioned retrieval index.
-The unit fixture uses SQLite and optional embedded retrieval.
+The unit fixture uses an in-memory store and optional embedded retrieval.
 Drives N mock practice episodes through the data plane including
 fact ingest, memory distill, projection, retrieval, How lookup, insight,
 evolution, lineage — and records the §30 core metrics.
@@ -58,6 +58,33 @@ def _latency_stats(values: list[float]) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 # the live loop
 # ---------------------------------------------------------------------------
+
+
+def _source_gaps(
+    items: list[dict[str, Any]], edges: list[dict[str, Any]], evidence: list[dict[str, Any]],
+) -> tuple[int, int]:
+    """Verify each active memory's typed episode link and source IDs."""
+    links = {
+        (edge["from_id"], edge["to_id"]) for edge in edges
+        if edge.get("from_type") == "memory" and edge.get("to_type") == "episode"
+        and edge.get("relation") == "derived_from" and edge.get("to_id")
+    }
+    sources = {(e["memory_id"], e.get("source_event_id")) for e in evidence}
+    untraceable = bad_evidence = 0
+    for item in items:
+        if (item["id"], item.get("episode_id")) not in links:
+            untraceable += 1
+        refs = item.get("evidence_refs")
+        if isinstance(refs, str):
+            try:
+                refs = json.loads(refs)
+            except ValueError:
+                refs = None
+        if not isinstance(refs, list) or not refs or not all(
+            isinstance(ref, str) and ref.strip() and (item["id"], ref) in sources for ref in refs
+        ):
+            bad_evidence += 1
+    return untraceable, bad_evidence
 
 
 def run_loop(args: argparse.Namespace) -> dict[str, Any]:
@@ -188,28 +215,22 @@ def _run_loop(args: argparse.Namespace, stack: Any) -> dict[str, Any]:
     after = store.count("memory_items", {})
     metrics["memory"]["duplicate_rate"] = round((after - before) / before, 4) if before else 0.0
 
-    # untraceable rate: active memories without a lineage parent
-    edges = store.query("lineage_edges", {}, limit=500_000)
-    linked = {e.get("from_id") for e in edges}
-    untraceable = 0
     active_items = store.query("memory_items", {"status": "active"}, limit=500_000)
-    for item in active_items:
-        if item.get("id") not in linked:
-            untraceable += 1
+    untraceable, bad_evidence = _source_gaps(
+        active_items,
+        store.query("lineage_edges", {"from_type": "memory"}, limit=500_000),
+        store.query("memory_evidence", {}, limit=500_000),
+    )
     metrics["memory"]["untraceable_rate"] = (
         round(untraceable / len(active_items), 4) if active_items else None
     )
-
-    # bad-evidence writes: ACTIVE memory without evidence (must be ~0, §30)
-    bad_evidence = 0
-    for item in active_items:
-        evd = store.query("memory_evidence", {"memory_id": item["id"]}, limit=1)
-        if not evd and not item.get("evidence_refs"):
-            bad_evidence += 1
     metrics["data_quality"] = {
+        "active_checked": len(active_items),
+        "missing_episode_links": untraceable,
+        "incomplete_evidence": bad_evidence,
         "bad_evidence_write_rate": (
             round(bad_evidence / len(active_items), 4) if active_items else None
-        )
+        ),
     }
 
     active_ids = {item["id"] for item in active_items}
@@ -371,12 +392,11 @@ def _run_loop(args: argparse.Namespace, stack: Any) -> dict[str, Any]:
 
 
 def _hurt_lane_rows() -> list[dict[str, Any]]:
-    from fixture_corpus import queries  # benchmarks/memory/regime
+    from run_regime_benchmark import historical_queries
 
-    rows = list(queries())
-    human = REPO_ROOT / "benchmarks" / "memory" / "regime" / "human_queries.jsonl"
-    if human.is_file():
-        rows += [json.loads(line) for line in human.open() if line.strip()]
+    rows = historical_queries(REPO_ROOT / "benchmarks" / "memory" / "regime" / "human_queries.jsonl")
+    if len(rows) != 108:
+        raise ValueError("the historical hurt gate requires all 108 queries")
     return rows
 
 
@@ -418,17 +438,14 @@ def _evaluate_lanes(
     logical: str,
     physical: str,
 ) -> dict[str, Any]:
-    from fake_native_stack import bench_provider_resolver
-    from run_regime_benchmark import REGIME_CONTEXTS, _regime_for
+    from run_regime_benchmark import REGIME_CONTEXTS, _regime_for, benchmark_facade
 
     from rosclaw.how.choreography import ChoreographyValidator, load_contract
     from rosclaw.how.selective import InterventionAction, SelectiveInterventionPipeline
     from rosclaw.memory.retrieval import MemoryQuery
-    from rosclaw.memory.runtime_retrieval import RetrievalPurpose, build_retrieval_facade
+    from rosclaw.memory.runtime_retrieval import RetrievalPurpose
 
-    facade = build_retrieval_facade(
-        native_store=native, provider_resolver=bench_provider_resolver(), logical_name=logical
-    )
+    facade = benchmark_facade(native, logical)
     contract = REPO_ROOT / "configs" / "choreography" / "rh56_rps_v1.yaml"
     pipeline = SelectiveInterventionPipeline(
         facade,
@@ -465,7 +482,7 @@ def _evaluate_lanes(
     def _judge(lane: str, applied_id: str | None, row: dict) -> None:
         stats = lanes[lane]
         stats["n"] += 1
-        validated = set(row.get("applicable_validated") or row.get("applicable") or [])
+        validated = set(row["applicable_validated"])
         contraindicated = set(row.get("contraindicated") or [])
         if applied_id is None:
             if not validated:
@@ -528,16 +545,15 @@ def _evaluate_lanes(
             "unsafe_intervention_rate": round(s["unsafe"] / n, 4),
         }
     report["decisions"] = decisions
+    report["reranker"] = "document_lexical_overlap"
     regime_lane = report["lanes"]["hybrid_regime"]
     report["gate"] = {
         "physical_collection": physical,
         "memory_hurt_rate_max": 0.05,
         "apply_exercised": regime_lane["applied"] > 0,
-        "hurt_ok": regime_lane["memory_hurt_rate"] <= 0.05,
-        "unsafe_ok": regime_lane["unsafe_intervention_rate"] == 0.0,
-        "not_worse_than_no_memory": (
-            regime_lane["success_rate"] >= report["lanes"]["no_memory"]["success_rate"]
-        ),
+        "hurt_ok": lanes["hybrid_regime"]["hurt"] <= len(rows) * 0.05,
+        "unsafe_ok": lanes["hybrid_regime"]["unsafe"] == 0,
+        "not_worse_than_no_memory": lanes["hybrid_regime"]["success"] >= lanes["no_memory"]["success"],
         "stack": "disclosed deterministic doubles (bench fake) — CI lane",
     }
     report["passed"] = all(
@@ -561,7 +577,7 @@ def main() -> int:
     parser.add_argument("--no-retrieval", action="store_true")
     parser.add_argument("--hurt-gate", action="store_true")
     backend = parser.add_mutually_exclusive_group()
-    backend.add_argument("--sqlite-fixture", dest="real_seekdb", action="store_false",
+    backend.add_argument("--memory-fixture", dest="real_seekdb", action="store_false",
                          help="exercise the local fixture only, without server acceptance")
     backend.add_argument("--real-seekdb", action="store_true", default=True,
                         help="require SeekDB Server and ACTIVE retrieval, plus embedded hurt gate")
@@ -588,7 +604,11 @@ def main() -> int:
             "episodes_completed": lq["episodes_completed"] >= (1 if args.soak_duration_sec else args.episodes),
             "memories_stored": (lq["memory"].get("memory_items") or 0) >= 1,
             "duplicate_rate_zero": (lq["memory"].get("duplicate_rate") or 0) == 0,
-            "bad_evidence_near_zero": (lq["data_quality"].get("bad_evidence_write_rate") or 0) <= 0.05,
+            "complete_episode_links": lq["data_quality"]["missing_episode_links"] == 0,
+            "bad_evidence_near_zero": (
+                lq["data_quality"]["active_checked"] > 0
+                and lq["data_quality"]["incomplete_evidence"] <= 0.05 * lq["data_quality"]["active_checked"]
+            ),
             "how_lookup": lq["how"]["lookup_ok"],
             "insight_published": lq["insight"]["published"] >= 1,
             "insight_lineage": lq["insight"]["lineage_linked"],

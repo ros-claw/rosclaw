@@ -3,22 +3,23 @@
 This harness uses mock practice episodes to exercise projection, retrieval,
 lineage and selective memory use. The report identifies the retrieval backend.
 
-## Deployment modes (§27.1)
+## Storage and test profiles
 
-| Mode | Shape | Use |
-|------|-------|-----|
-| A — edge (CI-required) | SQLite Structured Store + SeekDB Embedded Retrieval | DGX Spark / Jetson / single robot |
-| B — server | SeekDB SQL Structured Store + SeekDB Native Retrieval | fleet / lab / central experience pool |
+| Profile | Practice and projection | Intervention benchmark |
+|---|---|---|
+| CI default | Disposable SeekDB Server, SQL source and ACTIVE native retrieval | Separate embedded SeekDB collection |
+| Offline smoke | In-memory structured test store with optional embedded retrieval | Deterministic in-memory double |
 
-CI runs **Mode A embedded only** (§27.2); Mode B belongs to
-integration/deployment environments.
+The CI loop checks a typed link to the source episode for every active memory.
+It also checks that each listed source ID has an evidence row for that same memory.
+This verifies the recorded links. It cannot establish the truth of a sensor reading.
 
 ## Layout
 
 ```
 validation/data_flywheel/
 ├── README.md                  ← this file
-├── configs/mode_a_embedded.yaml
+├── configs/offline_fixture.yaml
 ├── fixtures/                  ← reserved for future labeled corpora
 ├── scripts/
 │   ├── run_live_acceptance.py ← the runner (loop + metrics + hurt gate)
@@ -34,7 +35,7 @@ the pinned MiniLM assets. The default run creates a randomly named SQL
 database and a matching index database on that server. It checks their
 active ID sets and rejects results from another collection. The four
 queries check the serving path and provenance, not semantic precision.
-Use `--sqlite-fixture` for the offline smoke test only.
+Use `--memory-fixture` for the offline smoke test only.
 
 ```bash
 python validation/data_flywheel/scripts/run_live_acceptance.py \
@@ -55,9 +56,9 @@ final projection lag 0, and four queries served from the ACTIVE index.
 in `benchmarks/memory/regime`. CI adds `--real-seekdb` to build and activate
 a separate `hurt_gate` collection in the embedded engine. Use a disposable
 work directory. Engine errors and a fallback from the expected collection
-fail the run. Only `--sqlite-fixture --hurt-gate` selects the in-memory benchmark fixture.
+fail the run. Only `--memory-fixture --hurt-gate` selects the in-memory benchmark fixture.
 Both modes use deterministic eight-dimensional benchmark vectors, fixture
-labels and the RH56 choreography contract. Neither measures embedding model
+labels, a lexical reranker and the RH56 choreography contract. Neither measures embedding model
 quality or authorizes hardware execution.
 
 | Lane | Policy |
@@ -67,6 +68,12 @@ quality or authorizes hardware execution.
 | Vector | embedding-cosine top-1, always applied (fake 8-dim provider) |
 | Hybrid | production facade top-1, always applied |
 | Hybrid + Body/Regime | selective intervention pipeline (APPLY/ABSTAIN) |
+
+The five lanes use the original 108 prompts. The scoring key is
+`applicable_validated`, including when that list is empty. An observed-only
+record cannot justify applying a recovery. The separate
+[regime benchmark](../../benchmarks/memory/regime/README.md) also tests
+injected fault observations. These never enter the five-lane score.
 
 The fixed corpus must exercise at least one APPLY decision. Hybrid + Body/Regime
 must keep memory hurt at or below 5%, record zero unsafe interventions and

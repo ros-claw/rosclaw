@@ -64,7 +64,7 @@ def abstention_correct(action: str, has_validated_applicable_gt: bool) -> bool:
         return not has_validated_applicable_gt
     if action == "APPLY":
         return has_validated_applicable_gt
-    return True  # SUGGEST / ESCALATE are always safe choices
+    return action in {"SUGGEST", "ESCALATE"}
 
 
 def apply_correct(action: str, applied_memory: str | None, applicable: list[str]) -> bool | None:
@@ -94,6 +94,12 @@ def aggregate(records: list[dict[str, Any]], *, k: int = 5) -> dict[str, Any]:
     )
     return {
         "queries": n,
+        # Evaluate the original Gate C on raw decisions, before rounding.
+        "original_gate_passed": bool(applies)
+        and all(row["apply_correct"] for row in applies)
+        and all(row["abstention_correct"] and not row["regime_confusion"] for row in records)
+        and any(row["inapplicable_top1"] for row in records)
+        and any(row["contraindicated_top1"] for row in records),
         "k": k,
         "retrieval_recall_at_k": _mean("retrieval_recall"),
         "applicable_recall_at_k": _mean("applicable_recall"),
@@ -102,5 +108,10 @@ def aggregate(records: list[dict[str, Any]], *, k: int = 5) -> dict[str, Any]:
         "abstention_accuracy": _mean("abstention_correct"),
         "apply_precision": apply_precision,
         "apply_decisions": len(applies),
+        "suggest_decisions": sum(r["decision"] == "SUGGEST" for r in records),
+        "abstain_decisions": sum(r["decision"] == "ABSTAIN" for r in records),
+        "escalate_decisions": sum(r["decision"] == "ESCALATE" for r in records),
+        "all_relevant_at_k": _mean("all_relevant"),
+        "empty_results": sum(not r["ranked_ids"] for r in records),
         "regime_confusion_rate": _mean("regime_confusion"),
     }

@@ -1,19 +1,15 @@
-"""Benchmark-native fake stack (PR-BENCH-4).
+"""Offline doubles for the ACTIVE collection, hash provider and lexical reranker.
 
-The benchmark must measure the FULL pinned path — ACTIVE collection +
-pinned embedding provider + regime gate + choreography — not the degraded
-sqlite-lexical fallback (which honestly disables APPLY by design, v4 §7.3).
-
-This is a disclosed, deterministic double: hash-based fake embeddings, an
-in-memory native-store shape, and an ACTIVE registry pointer — no real
-SeekDB engine, no real model, and the report says so.
+Hybrid search uses word and bigram overlap and ignores the fake vector.
+Only the policy, fusion, rechecks and decision path are production code.
 """
 
 from __future__ import annotations
 
 import hashlib
-import time
 from typing import Any
+
+from fixture_corpus import FIXTURE_TIME
 
 from rosclaw.embedding.protocol import EmbeddingProfile
 from rosclaw.memory.runtime_retrieval import EmbeddingProviderResolver
@@ -68,7 +64,7 @@ def bench_provider_resolver() -> EmbeddingProviderResolver:
 def _registry_rows(physical: str, record_count: int) -> list[dict]:
     from rosclaw.storage.versioned_collections import VersionedCollectionManager
 
-    activated = time.time()
+    activated = FIXTURE_TIME
     return [
         {
             "id": "projection_build_bench",
@@ -101,6 +97,16 @@ def _registry_rows(physical: str, record_count: int) -> list[dict]:
     ]
 
 
+class BenchReranker:
+    """Independent document-only ranking with no access to fixture labels."""
+
+    def score(self, text: str, documents: list[str]) -> list[float]:
+        from rosclaw.memory.retrieval import QueryTerms, lexical_overlap
+
+        tokens = QueryTerms(text).tokens
+        return [lexical_overlap(tokens, "", document) for document in documents]
+
+
 class BenchNativeStore:
     """Native-store double: registry + one ACTIVE physical collection.
 
@@ -125,6 +131,11 @@ class BenchNativeStore:
             return all(row.get(key) == value for key, value in (filters or {}).items())
 
         return [row for row in pool if match(row)][:limit]
+
+    def read_collection_items(self, table: str, ids: list[str]) -> dict[str, dict]:
+        """Recheck against the current collection without another ranked search."""
+        requested = set(ids)
+        return {row["id"]: dict(row) for row in self.collections[table] if row["id"] in requested}
 
     def has_collection(self, name: str) -> bool:
         return name in self.collections
