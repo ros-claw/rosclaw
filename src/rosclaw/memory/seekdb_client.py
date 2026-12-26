@@ -10,6 +10,7 @@ import threading
 import time
 import uuid
 from abc import ABC, abstractmethod
+from collections import deque
 from collections.abc import Callable, Generator, Iterator
 from dataclasses import dataclass, field
 from itertools import groupby
@@ -1185,100 +1186,87 @@ class _ConnectionPool:
         self._creator = creator
         self._max_size = max(1, pool_size)
         self._timeout = timeout
-        self._pool: queue.Queue[Any] = queue.Queue(maxsize=self._max_size)
-        self._lock = threading.Lock()
+        self._idle: deque[Any] = deque()
+        self._available = threading.Condition()
+        # Includes reservations for connections still being opened.
         self._created = 0
         self._closed = False
 
     def acquire(self) -> _PooledConnection:
-        if self._closed:
-            raise RuntimeError("Connection pool is closed")
-        conn: Any | None = None
-        while conn is None:
-            try:
-                candidate = self._pool.get_nowait()
-            except queue.Empty:
-                candidate = None
-            if candidate is not None:
-                try:
-                    ping = getattr(candidate, "ping", None)
-                    if ping is not None:
-                        ping()
-                    conn = candidate
-                except Exception:
-                    self._close_conn(candidate)
-                    with self._lock:
-                        self._created = max(0, self._created - 1)
-                    logger.warning("Discarded unhealthy MySQL connection from pool")
-                    continue
-                if conn is not None:
-                    break
-
-            # Decide whether we may create a new connection while holding the
-            # lock, then create it outside the lock so slow I/O does not block
-            # other threads. If creation fails, decrement _created so capacity
-            # is not leaked.
-            with self._lock:
-                may_create = self._created < self._max_size
-                if may_create:
+        deadline = time.monotonic() + self._timeout
+        while True:
+            with self._available:
+                # A failed writer frees capacity without returning an idle link.
+                while not self._closed and not self._idle and self._created >= self._max_size:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise queue.Empty
+                    self._available.wait(remaining)
+                if self._closed:
+                    raise RuntimeError("Connection pool is closed")
+                create = not self._idle
+                if create:
                     self._created += 1
-            if may_create:
-                try:
+                    conn = None
+                else:
+                    conn = self._idle.popleft()
+
+            # No socket operation may hold the condition needed by other borrowers.
+            try:
+                if create:
                     conn = self._creator()
-                except Exception:
-                    with self._lock:
-                        self._created = max(0, self._created - 1)
-                    raise
-            if conn is None:
-                conn = self._pool.get(timeout=self._timeout)
-                try:
+                else:
                     ping = getattr(conn, "ping", None)
                     if ping is not None:
                         ping()
-                except Exception:
-                    self._close_conn(conn)
-                    with self._lock:
-                        self._created = max(0, self._created - 1)
-                    conn = None
-        return _PooledConnection(self, conn)
+            except BaseException as exc:
+                self._discard(conn)
+                if create or not isinstance(exc, Exception):
+                    raise
+                logger.warning("Discarded unhealthy MySQL connection from pool")
+                continue
+
+            with self._available:
+                if not self._closed:
+                    return _PooledConnection(self, conn)
+            self._discard(conn)
+            raise RuntimeError("Connection pool is closed")
 
     def _release(self, conn: Any, is_broken: bool) -> None:
-        if conn is not None and not self._closed and not is_broken:
+        if conn is not None and not is_broken and not self._closed:
             try:
-                # A successful SELECT can leave a transaction and its snapshot
-                # open when autocommit is disabled. Writes commit explicitly.
+                # Successful reads can leave an open snapshot with autocommit off.
                 conn.rollback()
             except Exception:
-                is_broken = True
                 logger.warning("Discarded MySQL connection after transaction reset failed")
-        if self._closed or is_broken or conn is None:
-            self._close_conn(conn)
-            with self._lock:
-                self._created = max(0, self._created - 1)
-            return
-        try:
-            self._pool.put_nowait(conn)
-        except queue.Full:
-            self._close_conn(conn)
-            with self._lock:
-                self._created = max(0, self._created - 1)
+            except BaseException:
+                self._discard(conn)
+                raise
+            else:
+                with self._available:
+                    if not self._closed:
+                        self._idle.append(conn)
+                        self._available.notify()
+                        return
+        self._discard(conn)
 
-    def _close_conn(self, conn: Any) -> None:
-        if conn is None:
-            return
-        with contextlib.suppress(Exception):
-            conn.close()
+    def _discard(self, conn: Any) -> None:
+        try:
+            if conn is not None:
+                with contextlib.suppress(Exception):
+                    conn.close()
+        finally:
+            with self._available:
+                self._created -= 1
+                self._available.notify()
 
     def close(self) -> None:
-        self._closed = True
-        while True:
-            try:
-                conn = self._pool.get_nowait()
-                self._close_conn(conn)
-            except queue.Empty:
-                break
-        with self._lock:
-            self._created = 0
+        with self._available:
+            self._closed = True
+            idle, self._idle = self._idle, deque()
+            self._available.notify_all()
+        for conn in idle:
+            self._discard(conn)
 
 
 @dataclass(frozen=True)

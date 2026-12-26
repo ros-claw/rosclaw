@@ -2171,3 +2171,70 @@ def test_immutable_fact_conflict_rolls_back_sibling_writes(store):
         store.write_practice_recording_fact(changed)
     assert store.count("daemon_receipt_facts") == 0
     assert store.query("practice_recording_facts", {"id": original["id"]}) == [original]
+
+
+@pytest.mark.parametrize("commit_sent", [False, True])
+def test_waiting_reader_reconciles_pair_after_writer_disconnect(store, monkeypatch, commit_sent):
+    """Lose the only link before COMMIT or after durable commit but before reading its reply."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    import pymysql
+
+    from tests.integration.seekdb.test_fact_roles import _facts
+
+    client = SeekDBSQLStore(store._url, pool_size=1)
+    client.connect()
+    client._pool._timeout = 2
+    waiting = threading.Event()
+    condition = client._pool._available
+    wait = condition.wait
+
+    def watch_wait(timeout):
+        waiting.set()
+        return wait(timeout)
+
+    monkeypatch.setattr(condition, "wait", watch_wait)
+    receipt, recording = _facts("reconcile")
+
+    def stage():
+        client.write_receipt_fact(receipt)
+        client.write_practice_recording_fact(recording)
+
+    def read(reader):
+        return (reader.query("daemon_receipt_facts"), reader.query("practice_recording_facts"))
+
+    pair = ([receipt], [recording])
+    empty = ([], [])
+    lost = pymysql.err.OperationalError(2013, "injected loss at commit boundary")
+
+    try:
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            with pytest.raises(pymysql.err.OperationalError) as error, client.row_transaction():
+                stage()
+                assert read(store) == empty
+                pending = executor.submit(read, client)
+                assert waiting.wait(3)
+                connection = client._row_tx.connection
+
+                def disconnect():
+                    if commit_sent:
+                        # PyMySQL has sent COMMIT. Confirm durability on another
+                        # connection without consuming the original OK packet.
+                        deadline = time.monotonic() + 5
+                        while read(store) != pair:
+                            assert time.monotonic() < deadline
+                            time.sleep(0.01)
+                    connection.close()
+                    raise lost
+
+                if not commit_sent:
+                    disconnect()
+                monkeypatch.setattr(connection, "_read_ok_packet", disconnect)
+            assert error.value is lost
+            assert pending.result(timeout=5) == (pair if commit_sent else empty)
+        # Only the same immutable facts are reconciled. No actions are executed.
+        with client.row_transaction():
+            stage()
+        assert read(store) == pair
+    finally:
+        client.disconnect()

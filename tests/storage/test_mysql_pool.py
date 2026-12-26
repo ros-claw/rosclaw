@@ -286,3 +286,103 @@ def test_schema_check_does_not_lose_cause_if_connection_is_broken(monkeypatch):
         client.connect()
     connection.close.assert_called_once_with()
     assert not client.is_connected()
+
+
+@pytest.mark.parametrize("failure", ["transaction", "reset", "creator", "shutdown"])
+def test_waiter_wakes_when_no_idle_connection_will_return(failure, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    occupied = threading.Event()
+    release = threading.Event()
+    waiting = threading.Event()
+    first = FakeConnection()
+    fresh = FakeConnection()
+    connections = iter([first, fresh])
+
+    def creator():
+        connection = next(connections)
+        if connection is first and failure == "creator":
+            occupied.set()
+            assert release.wait(5)
+            raise ConnectionError("could not connect")
+        return connection
+
+    pool = _ConnectionPool(creator, pool_size=1, timeout=1)
+    condition = pool._available
+    wait = condition.wait
+
+    def watch_wait(timeout):
+        waiting.set()
+        return wait(timeout)
+
+    monkeypatch.setattr(condition, "wait", watch_wait)
+
+    def owner():
+        with pool.acquire() as connection:
+            assert connection is first
+            occupied.set()
+            assert release.wait(5)
+            if failure == "transaction":
+                raise ConnectionError("broken link")
+            if failure == "reset":
+                connection.fail_rollback = True
+
+    def read():
+        with pool.acquire() as connection:
+            return connection
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        active = executor.submit(owner)
+        try:
+            assert occupied.wait(3)
+            pending = executor.submit(read)
+            assert waiting.wait(3)
+            if failure == "shutdown":
+                pool.close()
+                with pytest.raises(RuntimeError, match="closed"):
+                    pending.result(timeout=2)
+                assert not first.closed
+        finally:
+            release.set()
+        if failure in ("transaction", "creator"):
+            with pytest.raises(ConnectionError):
+                active.result(timeout=2)
+        else:
+            active.result(timeout=2)
+        if failure != "shutdown":
+            assert pending.result(timeout=2) is fresh
+        if failure != "creator":
+            assert first.closed
+    pool.close()
+
+
+@pytest.mark.parametrize("stage", ["create", "ping", "reset"])
+def test_pool_shutdown_during_io_never_reissues_or_leaks_connection(stage):
+    conn = FakeConnection()
+
+    def creator():
+        if stage == "create":
+            pool.close()
+        return conn
+
+    pool = _ConnectionPool(creator, pool_size=1)
+    if stage != "create":
+        with pool.acquire() as borrowed:
+            assert borrowed is conn
+            if stage == "reset":
+                borrowed.rollback = pool.close
+            else:
+                borrowed.ping = pool.close
+
+    with pytest.raises(RuntimeError, match="closed"), pool.acquire():
+        pytest.fail("pool returned a connection after shutdown")
+    assert conn.closed
+
+
+def test_pool_exhaustion_still_times_out_without_leaking_capacity():
+    pool = _ConnectionPool(FakeConnection, pool_size=1, timeout=0.02)
+    with pool.acquire() as held, pytest.raises(queue.Empty):
+        pool.acquire()
+    with pool.acquire() as available:
+        assert available is held
+    pool.close()
