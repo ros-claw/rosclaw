@@ -12,7 +12,7 @@ This module closes that link honestly:
 
 * per session, extract only the regime features the hardware ACTUALLY
   measured (temperature from ``health_check`` events via
-  :mod:`.session_samples`, invalid rate + action count from resolved
+  :mod:`.session_samples`, invalid and failure rates + action count from resolved
   rounds, elapsed time from round timestamps).  Features the session
   never recorded stay unbounded and never enter ``required_features`` —
   unknown is not wildcard, and a zero-width invented interval would be
@@ -33,26 +33,21 @@ self-certifying them.
 from __future__ import annotations
 
 import json
+import math
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from rosclaw.memory.models import practice_source_uri
+from rosclaw.memory.repository import complete_rows
+
 from .envelope import ApplicabilityEnvelope, EnvelopeType
+from .features import compute_window
 from .persistence import ApplicabilityStore
-from .session_samples import extract_samples, load_session_events
+from .session_samples import extract_samples, load_session_events, session_scope
 
-BUILDER_TAG = "session_envelope_backfill"
-
-# Matcher regime-feature names this builder can supply (v4 §6.2), mapped
-# to the envelope bounds they feed.
-_MEASURED_FEATURES = (
-    "temperature_c",
-    "temperature_slope_c_per_min",
-    "session_elapsed_sec",
-    "cumulative_action_count",
-    "recent_failure_rate",
-)
+BUILDER_TAG = "session_envelope_backfill.v2"
 
 
 @dataclass(frozen=True)
@@ -65,6 +60,7 @@ class SessionEnvelopeFeatures:
     elapsed_sec: float | None = None
     action_count: int | None = None
     invalid_rate: float | None = None
+    failure_rate: float | None = None
     rounds: int = 0
     measured: tuple[str, ...] = field(default_factory=tuple)
 
@@ -79,7 +75,7 @@ def features_from_samples(samples: list[Any]) -> SessionEnvelopeFeatures:
     ended = samples[-1].timestamp
     elapsed = max(0.0, ended - started) if ended >= started else None
     rounds = len(samples)
-    invalid_rate = sum(1 for s in samples if s.invalid) / rounds if rounds else None
+    stats = compute_window(samples)
     slope: float | None = None
     if len(temps) >= 2 and elapsed and elapsed >= 60.0:
         slope = (temps[-1] - temps[0]) / (elapsed / 60.0)
@@ -93,7 +89,7 @@ def features_from_samples(samples: list[Any]) -> SessionEnvelopeFeatures:
         measured.append("session_elapsed_sec")
     if rounds:
         measured.append("cumulative_action_count")
-    if invalid_rate is not None:
+    if stats.failure_rate is not None:
         measured.append("recent_failure_rate")
 
     return SessionEnvelopeFeatures(
@@ -102,7 +98,8 @@ def features_from_samples(samples: list[Any]) -> SessionEnvelopeFeatures:
         temperature_slope=slope,
         elapsed_sec=elapsed,
         action_count=rounds or None,
-        invalid_rate=invalid_rate,
+        invalid_rate=stats.invalid_rate,
+        failure_rate=stats.failure_rate,
         rounds=rounds,
         measured=tuple(measured),
     )
@@ -146,11 +143,11 @@ def envelope_from_session(
         elapsed_sec_max=features.elapsed_sec,
         action_count_min=0 if features.action_count is not None else None,
         action_count_max=features.action_count,
-        recent_failure_rate_min=features.invalid_rate,
-        recent_failure_rate_max=features.invalid_rate,
+        recent_failure_rate_min=features.failure_rate,
+        recent_failure_rate_max=features.failure_rate,
         envelope_type=EnvelopeType.OBSERVED.value,
         evidence_count=1,
-        success_count=0 if memory.get("outcome") == "failure" else 1,
+        success_count=int(memory.get("outcome") == "success"),
         failure_count=1 if memory.get("outcome") == "failure" else 0,
         confidence=_confidence(1),
         required_features=measured,
@@ -194,7 +191,7 @@ def merge_session_into_envelope(
         envelope.action_count_min = int(lo) if lo is not None else None
         envelope.action_count_max = int(hi) if hi is not None else None
     envelope.recent_failure_rate_min, envelope.recent_failure_rate_max = _widen(
-        envelope.recent_failure_rate_min, envelope.recent_failure_rate_max, features.invalid_rate
+        envelope.recent_failure_rate_min, envelope.recent_failure_rate_max, features.failure_rate
     )
     # required_features = what EVERY merged session measured.
     envelope.required_features = [
@@ -203,7 +200,7 @@ def merge_session_into_envelope(
     envelope.evidence_count += 1
     if outcome == "failure":
         envelope.failure_count += 1
-    else:
+    elif outcome == "success":
         envelope.success_count += 1
     envelope.confidence = _confidence(envelope.evidence_count)
     envelope.evidence_refs = [*envelope.evidence_refs, practice_id]
@@ -215,6 +212,75 @@ def _confidence(evidence_count: int) -> float:
     """Single-observation envelopes are weak (0.4); confidence grows with
     distinct-session evidence and caps below any VALIDATED prior."""
     return min(0.8, 0.3 + 0.1 * max(1, evidence_count))
+
+
+def _matching_evidence(store: Any, filters: dict, event_ids: set[str]) -> set[str]:
+    # MERGE retains the original practice on the parent. Only the exact
+    # capture's practice-event rows can reconfirm it in another session.
+    return {
+        ev["memory_id"]
+        for ev in complete_rows(store, "memory_evidence", filters)
+        if all(ev.get(key) == value for key, value in filters.items())
+        and ev.get("source_event_id") in event_ids
+        and ev.get("memory_id")
+    }
+
+
+def _record_observation(
+    store: Any,
+    table: str,
+    mid: str,
+    scope: dict,
+    features: SessionEnvelopeFeatures,
+    source: dict,
+    event_ids: set[str],
+) -> str | None:
+    # Serialize read/modify/write with other backfills and forget() using
+    # the same parent lock. Never recreate a forgotten memory's envelope.
+    practice_id = scope["practice_id"]
+    with store.row_transaction():
+        rows = store.query(table, filters={"id": mid}, limit=1)
+        if not rows:
+            return None
+        memory = rows[0]
+        if memory.get("id") != mid or memory.get("status") != "active":
+            return None
+        if memory.get("practice_id") != practice_id:
+            # An ID could have been retired and reused since discovery.
+            if mid not in _matching_evidence(store, {**source, "memory_id": mid}, event_ids):
+                return None
+            scope = {k: v for k, v in scope.items() if k not in ("practice_id", "session_id")}
+        if any(memory.get(key) != value for key, value in scope.items()):
+            return None
+        expires = memory.get("expires_at")
+        if expires is not None and (not math.isfinite(expires) or expires <= time.time()):
+            return None
+        meta = memory.get("metadata")
+        if isinstance(meta, str):
+            try:
+                meta = json.loads(meta)
+            except json.JSONDecodeError:
+                meta = {}
+        if not memory.get("gesture_name") and isinstance(meta, dict):
+            memory["gesture_name"] = meta.get("gesture")
+        applicability = ApplicabilityStore(store)
+        existing = [
+            env
+            for env in applicability.for_memory(mid)
+            if env.reason == BUILDER_TAG and env.envelope_type == EnvelopeType.OBSERVED
+        ]
+        if len(existing) > 1:
+            raise ValueError("ambiguous session envelope")
+        if not existing:
+            applicability.upsert(envelope_from_session(memory, features, practice_id=practice_id))
+            return "created"
+        envelope = existing[0]
+        if not merge_session_into_envelope(
+            envelope, features, practice_id=practice_id, outcome=memory.get("outcome")
+        ):
+            return "already_counted"
+        applicability.upsert(envelope)
+        return "merged"
 
 
 def build_session_envelopes(
@@ -231,87 +297,43 @@ def build_session_envelopes(
     live in).  Returns a JSON-able summary; idempotent per session.
     """
     events = load_session_events(session_dir)
-    if not events:
-        return {"ok": False, "reason": "no events", "session_dir": str(session_dir)}
-    practice_id = events[0].get("practice_id")
-    if not practice_id:
-        return {"ok": False, "reason": "no practice_id in events", "session_dir": str(session_dir)}
-
-    samples = extract_samples(events, hand=hand)
-    features = features_from_samples(samples)
-
-    # Memories observed in this session: (a) rows whose practice_id IS
-    # this session (first distillation), plus (b) rows re-confirmed here
-    # via the distiller's MERGE path — those keep the originating
-    # session's practice_id, so we discover them through memory_evidence
-    # source_event_ids present in THIS session's event stream.
-    rows = {
-        str(row["id"]): dict(row)
-        for row in store.query(memory_table, filters={"practice_id": practice_id}, limit=1000)
-    }
-    session_event_ids = {e.get("event_id") for e in events if e.get("event_id")}
     try:
-        evidence_rows = store.query("memory_evidence", limit=50000)
-    except Exception:  # backend without memory_evidence — (a) still works
-        evidence_rows = []
-    reconfirmed_ids = {
-        str(ev["memory_id"])
-        for ev in evidence_rows
-        if ev.get("source_event_id") in session_event_ids and ev.get("memory_id")
+        scope = session_scope(events, hand)
+    except ValueError as exc:
+        return {"ok": False, "reason": str(exc), "session_dir": str(session_dir)}
+    samples = extract_samples(events, hand=hand)
+    if not samples:
+        return {"ok": False, "reason": "no resolved rounds", "session_dir": str(session_dir)}
+    features = features_from_samples(samples)
+    origin = practice_source_uri(scope["practice_id"], scope["session_id"])
+    if origin is None:
+        raise ValueError("unidentified practice")
+    event_ids = {
+        e["event_id"] for e in events if isinstance(e.get("event_id"), str) and e["event_id"]
     }
-    missing = [mid for mid in reconfirmed_ids if mid not in rows]
-    for mid in missing:
-        row = store.query(memory_table, filters={"id": mid}, limit=1)
-        if row:
-            rows[mid] = dict(row[0])
-
-    applicability = ApplicabilityStore(store)
-    created = merged = already = 0
-    details: list[dict[str, Any]] = []
-    for row in rows.values():
-        memory = row
-        meta = memory.get("metadata")
-        if isinstance(meta, str):
-            try:
-                meta = json.loads(meta)
-            except json.JSONDecodeError:
-                meta = {}
-        if not memory.get("gesture_name"):
-            memory["gesture_name"] = (meta or {}).get("gesture")
-        existing = [
-            env
-            for env in applicability.for_memory(str(memory["id"]))
-            if env.reason == BUILDER_TAG and env.envelope_type == EnvelopeType.OBSERVED.value
-        ]
-        if existing:
-            envelope = existing[0]
-            if merge_session_into_envelope(
-                envelope, features, practice_id=practice_id, outcome=memory.get("outcome")
-            ):
-                applicability.upsert(envelope)
-                merged += 1
-                details.append({"memory_id": memory["id"], "action": "merged"})
-            else:
-                already += 1
-                details.append({"memory_id": memory["id"], "action": "already_counted"})
-        else:
-            envelope = envelope_from_session(memory, features, practice_id=practice_id)
-            applicability.upsert(envelope)
-            created += 1
-            details.append({"memory_id": memory["id"], "action": "created"})
+    source = {"evidence_type": "practice_event", "artifact_uri": origin}
+    mids = _matching_evidence(store, source, event_ids)
+    direct = complete_rows(store, memory_table, {**scope, "status": "active"})
+    mids.update(row["id"] for row in direct)
+    details = []
+    counts = {"created": 0, "merged": 0, "already_counted": 0}
+    for mid in sorted(mids):
+        action = _record_observation(store, memory_table, mid, scope, features, source, event_ids)
+        if action:
+            counts[action] += 1
+            details.append({"memory_id": mid, "action": action})
 
     return {
         "ok": True,
         "session_dir": str(session_dir),
-        "practice_id": practice_id,
+        "practice_id": scope["practice_id"],
         "hand": hand,
         "rounds": features.rounds,
         "measured": list(features.measured),
         "temperature_range": [features.temperature_min, features.temperature_max],
         "invalid_rate": features.invalid_rate,
-        "memories": len(rows),
-        "envelopes_created": created,
-        "envelopes_merged": merged,
-        "envelopes_already_counted": already,
+        "failure_rate": features.failure_rate,
+        "memories": len(details),
+        **{f"envelopes_{key}": value for key, value in counts.items()},
         "details": details,
     }

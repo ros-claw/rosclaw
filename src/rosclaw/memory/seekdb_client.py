@@ -2237,8 +2237,10 @@ class SeekDBSQLStore(StructuredStore):
                 exact = True
             if key == "id" and table in {"memory_items", "memory_evidence", "experience_graph"}:
                 exact = True
+            if table == "memory_evidence" and key in {"artifact_uri", "evidence_type", "source_event_id"}:
+                exact = True
             if table == "memory_items" and key in {
-                "task_id", "skill_id", "policy_id", "memory_type", "joint_name",
+                "practice_id", "session_id", "task_id", "skill_id", "policy_id", "memory_type", "joint_name",
                 "failure_type", "gesture_name", "outcome", "status", "content_hash",
             }:
                 exact = True
@@ -2301,7 +2303,9 @@ class SeekDBSQLStore(StructuredStore):
     def count(self, table: str, filters: dict | None = None) -> int:
         where, params = self._where(table, filters)
         sql = f"SELECT COUNT(*) AS row_count FROM {self._quoted(table)}{where}"
-        with self._connection as conn, conn.cursor() as cursor:
+        current = getattr(self._row_tx, "connection", None)
+        connection = contextlib.nullcontext(current) if current is not None else self._connection
+        with connection as conn, conn.cursor() as cursor:
             cursor.execute(sql, params)
             row = cursor.fetchone()
         if isinstance(row, dict):

@@ -652,6 +652,7 @@ def _combined_backup(data, original, source_dsn, bundle, monkeypatch=None):
 
 @pytest.mark.integration
 def test_domain_assets_must_follow_their_sql_references(source, tmp_path, target_db):
+    from rosclaw.memory.models import practice_source_uri
     from rosclaw.memory.seekdb_client import SeekDBSQLStore
     from rosclaw.storage import physical_backup as backup
 
@@ -684,6 +685,16 @@ def test_domain_assets_must_follow_their_sql_references(source, tmp_path, target
             },
         )
         writer.insert(
+            "memory_evidence",
+            {
+                "id": "scoped",
+                "artifact_uri": practice_source_uri("p", "s"),
+                "memory_id": "m",
+                "evidence_type": "practice_event",
+                "source_event_id": "evt_0010",
+            },
+        )
+        writer.insert(
             "memory_items",
             {
                 "id": "m",
@@ -699,6 +710,7 @@ def test_domain_assets_must_follow_their_sql_references(source, tmp_path, target
         report = backup.backup_physical_facts(
             writer, data, bundle, include_domain=True, artifact_root=objects
         )
+        assert report["external_references"] == 0
         assert report["assets"] == 4
     finally:
         writer.disconnect()
@@ -718,6 +730,9 @@ def test_domain_assets_must_follow_their_sql_references(source, tmp_path, target
         backup.restore_physical_facts(destination, bundle, target, manifest_sha256=expected)
         == report
     )
+    restored, = destination.query("memory_evidence", {"id": "scoped"})
+    assert restored["artifact_uri"] == practice_source_uri("p", "s")
+    assert restored["source_event_id"] == "evt_0010"
     for name in ("rgb/frame.png", depth, "calib", "trajectory"):
         assert (target / "artifacts" / name).read_bytes() == (objects / name).read_bytes()
     assert not (target / "artifacts/unrelated").exists()

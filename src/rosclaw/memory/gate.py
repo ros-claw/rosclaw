@@ -150,6 +150,13 @@ class MemoryWriteGate:
                         target_memory_id=existing.memory_id,
                         redacted_fields=redacted,
                     )
+                if self._repo.has_new_practice_evidence(existing.memory_id, candidate):
+                    return MemoryDecision(
+                        GateDecision.MERGE.value,
+                        "same local event reference in a distinct practice session",
+                        target_memory_id=existing.memory_id,
+                        redacted_fields=redacted,
+                    )
                 return MemoryDecision(
                     GateDecision.IGNORE.value,
                     "exact duplicate of existing memory",

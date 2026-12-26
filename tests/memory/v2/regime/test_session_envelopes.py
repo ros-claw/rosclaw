@@ -12,6 +12,10 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import pytest
+
+from rosclaw.memory.gate import MemoryWriteGate
+from rosclaw.memory.models import MemoryItem
 from rosclaw.memory.regime import (
     ApplicabilityStore,
     OperatingRegime,
@@ -24,6 +28,7 @@ from rosclaw.memory.regime.session_envelopes import (
     features_from_samples,
 )
 from rosclaw.memory.regime.session_samples import extract_samples
+from rosclaw.memory.repository import MemoryRepository
 from rosclaw.memory.seekdb_client import InMemoryKnowledgeStore
 
 T0 = 1_785_300_000.0
@@ -74,6 +79,7 @@ def _write_session(
             "practice_id": practice_id,
             "session_id": f"sess_{practice_id}",
             "robot_id": "rh56_rps_robot",
+            "task_id": "rh56_rps",
             "body_id": "rh56_right_01",
             "timestamp_ns": int(T0 * 1e9),
             "payload": {},
@@ -99,6 +105,8 @@ def _seed_memory(
         {
             "id": memory_id,
             "memory_type": "failure",
+            "robot_id": "rh56_rps_robot",
+            "session_id": f"sess_{practice_id}",
             "practice_id": practice_id,
             "body_id": "rh56_right_01",
             "task_id": "rh56_rps",
@@ -200,32 +208,96 @@ def _regime(temp: float, failure_rate: float) -> OperatingRegime:
     return regime
 
 
-def test_backfill_discovers_reconfirmed_memory_via_evidence(tmp_path: Path) -> None:
-    """The distiller's MERGE path keeps the ORIGINATING session's
-    practice_id on the memory row; re-confirmations in later sessions are
-    only visible through memory_evidence.source_event_id.  The backfill
-    must attribute those sessions to the memory's envelope too."""
+def _failure(practice: str, event: str = "evt_0010", **overrides) -> MemoryItem:
+    values = {
+        "robot_id": "rh56_rps_robot",
+        "body_id": "rh56_right_01",
+        "task_id": "rh56_rps",
+        "memory_type": "failure",
+        "practice_id": practice,
+        "session_id": f"sess_{practice}",
+        "outcome": "failure",
+        "title": "Finger failed",
+        "document": "Right hand failed to reach target.",
+        "failure_type": "joint_not_reached",
+        "evidence_refs": [event],
+    }
+    return MemoryItem(**{**values, **overrides})
+
+
+def _check_local_event_identity(tmp_path, store):
+    cold = _write_session(tmp_path, "prac_cold", temp_start=34, temp_end=38)
+    hot = _write_session(tmp_path, "prac_hot", temp_start=46, temp_end=52)
+    repo = MemoryRepository(store)
+    gate = MemoryWriteGate(repo)
+    key = repo.store(_failure("prac_cold"))
+    assert build_session_envelopes(cold, store)["envelopes_created"] == 1
+    assert build_session_envelopes(hot, store)["memories"] == 0
+    candidate = _failure("prac_hot")
+    decision = gate.evaluate(candidate)
+    assert decision.decision == "MERGE"
+    assert repo.apply_decision(candidate, decision) == key
+    assert gate.evaluate(_failure("prac_hot")).decision == "IGNORE"
+    assert gate.evaluate(_failure("prac_cold")).decision == "IGNORE"
+    evidence = repo.evidence_for(key)
+    assert len(evidence) == 2
+    assert len({ev.artifact_uri for ev in evidence if ev.artifact_uri}) == 2
+    assert {ev.source_event_id for ev in evidence} == {"evt_0010"}
+    assert build_session_envelopes(hot, store)["envelopes_merged"] == 1
+    assert build_session_envelopes(hot, store)["envelopes_already_counted"] == 1
+    (env,) = ApplicabilityStore(store).for_memory(key)
+    assert (env.evidence_count, env.temperature_min, env.temperature_max) == (2, 34, 52)
+
+
+def test_local_event_identity(tmp_path):
+    _check_local_event_identity(tmp_path, InMemoryKnowledgeStore())
+
+
+def test_replay_and_reconfirmation_are_distinct():
     store = InMemoryKnowledgeStore()
-    cold = _write_session(tmp_path, "prac_cold", temp_start=34.0, temp_end=38.0)
-    hot = _write_session(tmp_path, "prac_hot", temp_start=46.0, temp_end=52.0)
+    repo = MemoryRepository(store)
+    repo.store(_failure("prac_cold"))
+    assert MemoryWriteGate(repo).evaluate(_failure("prac_hot")).decision == "MERGE"
+
+
+def test_supersession_retains_original_evidence_sources():
+    store = InMemoryKnowledgeStore()
+    repo = MemoryRepository(store)
+    first = repo.store(_failure("old"))
+    repo.merge_into(first, _failure("another"))
+    second = repo.supersede(first, _failure("new", "evt_0009"))
+    before = {(e.source_event_id, e.artifact_uri) for e in repo.evidence_for(first)}
+    after = {(e.source_event_id, e.artifact_uri) for e in repo.evidence_for(second)}
+    assert len(before) == 2 and len(after) == 3 and before < after
+    assert len({uri for _, uri in after if uri}) == 3
+    assert MemoryWriteGate(repo).evaluate(_failure("new")).decision == "MERGE"
+
+
+def test_unqualified_legacy_event_cannot_reconfirm_another_practice(tmp_path):
+    store = InMemoryKnowledgeStore()
+    hot = _write_session(tmp_path, "prac_hot", temp_start=46, temp_end=52)
     _seed_memory(store, "prac_cold", memory_id="mem_shared")
-    # The hot session re-confirmed the same memory: distill merged into it
-    # and wrote an evidence row pointing at a HOT-session event.
-    hot_event_ids = [
-        json.loads(line)["event_id"]
-        for line in (hot / "raw" / "events.jsonl").read_text().splitlines()
-        if json.loads(line).get("event_id")
-    ]
     store.insert(
         "memory_evidence",
         {
             "id": "evd_hot_1",
             "memory_id": "mem_shared",
             "evidence_type": "practice_event",
-            "source_event_id": hot_event_ids[-1],
+            "source_event_id": "evt_0010",
             "confidence": 1.0,
         },
     )
+    assert build_session_envelopes(hot, store)["memories"] == 0
+
+
+def test_backfill_discovers_reconfirmed_memory_via_evidence(tmp_path: Path) -> None:
+    """MERGE retains the cold origin, and also records a qualified hot event."""
+    store = InMemoryKnowledgeStore()
+    cold = _write_session(tmp_path, "prac_cold", temp_start=34.0, temp_end=38.0)
+    hot = _write_session(tmp_path, "prac_hot", temp_start=46.0, temp_end=52.0)
+    repo = MemoryRepository(store)
+    repo.store(_failure("prac_cold", memory_id="mem_shared"))
+    assert repo.merge_into("mem_shared", _failure("prac_hot"))
 
     build_session_envelopes(cold, store)
     result = build_session_envelopes(hot, store)
@@ -243,37 +315,9 @@ def test_matcher_prefers_regime_matching_envelope(tmp_path: Path) -> None:
     store = InMemoryKnowledgeStore()
     cold = _write_session(tmp_path, "prac_cold", temp_start=34.0, temp_end=38.0)
     hot = _write_session(tmp_path, "prac_hot", temp_start=46.0, temp_end=52.0)
-    # One memory id observed in both sessions: seed the row once per
-    # practice but with the same id, so the second backfill MERGES.
-    store.insert(
-        "memory_items",
-        {
-            "id": "mem_shared",
-            "memory_type": "failure",
-            "practice_id": "prac_cold",
-            "body_id": "rh56_right_01",
-            "failure_type": "joint_not_reached",
-            "outcome": "failure",
-            "status": "active",
-        },
-    )
+    _seed_memory(store, "prac_cold", memory_id="mem_shared")
     build_session_envelopes(cold, store)
-    # Simulate the same memory surfacing again in the hot session: the
-    # production distiller keys memories by content hash, so re-distilling
-    # an identical failure UPDATES the same memory id and re-points its
-    # practice_id.  Mirror that here.
-    store.insert(
-        "memory_items",
-        {
-            "id": "mem_shared",
-            "memory_type": "failure",
-            "practice_id": "prac_hot",
-            "body_id": "rh56_right_01",
-            "failure_type": "joint_not_reached",
-            "outcome": "failure",
-            "status": "active",
-        },
-    )
+    _seed_memory(store, "prac_hot", memory_id="mem_shared")
     result = build_session_envelopes(hot, store)
     assert result["envelopes_merged"] == 1
 
@@ -292,3 +336,194 @@ def test_matcher_prefers_regime_matching_envelope(tmp_path: Path) -> None:
     # A memory with no envelopes at all stays inert (the pre-fix behavior).
     no_env = matcher.match("mem_nothing", [], _regime(36.0, 0.2))
     assert not no_env.applicable
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"robot_id": "other"},
+        {"body_id": "rh56_left_01"},
+        {"body_id": "rh56_right_02"},
+        {"task_id": "other"},
+        {"task_id": None},
+        {"session_id": "sess_other"},
+        {"session_id": None},
+        {"tenant_id": "other"},
+        {"project_id": "other"},
+        {"site_id": "other"},
+        {"skill_id": "other"},
+        {"policy_id": "other"},
+        {"status": "quarantined"},
+        {"status": "superseded"},
+        {"expires_at": 1.0},
+    ],
+)
+def test_direct_and_merged_rows_require_matching_active_scope(tmp_path, change):
+    session = _write_session(tmp_path, "p", temp_start=46, temp_end=52)
+    store = InMemoryKnowledgeStore()
+    repo = MemoryRepository(store)
+    repo.store(_failure("p", **change))
+    assert build_session_envelopes(session, store)["memories"] == 0
+    assert store.count("memory_applicability") == 0
+
+
+@pytest.mark.parametrize("field", ["practice_id", "session_id", "robot_id", "task_id"])
+def test_mixed_capture_rejected_before_envelope_write(tmp_path, field):
+    session = _write_session(tmp_path, "p", temp_start=46, temp_end=52)
+    store = InMemoryKnowledgeStore()
+    _seed_memory(store, "p")
+    path = session / "raw" / "events.jsonl"
+    with path.open("a") as stream:
+        stream.write(json.dumps({**_telemetry_event(90, T0 + 81), field: "other"}) + "\n")
+    assert not build_session_envelopes(session, store)["ok"]
+    assert store.count("memory_applicability") == 0
+
+
+def test_no_rounds_cannot_create_unbounded_observation(tmp_path):
+    session = _write_session(tmp_path, "p", temp_start=46, temp_end=52, rounds=0)
+    store = InMemoryKnowledgeStore()
+    _seed_memory(store, "p")
+    assert not build_session_envelopes(session, store)["ok"]
+    assert store.count("memory_applicability") == 0
+
+
+def test_incomplete_evidence_query_cannot_report_success(tmp_path):
+    class Broken(InMemoryKnowledgeStore):
+        def query(self, table, *args, **kwargs):
+            if table == "memory_evidence":
+                raise RuntimeError("missing evidence")
+            return super().query(table, *args, **kwargs)
+
+    session = _write_session(tmp_path, "p", temp_start=46, temp_end=52)
+    store = Broken()
+    _seed_memory(store, "p")
+    with pytest.raises(RuntimeError, match="missing evidence"):
+        build_session_envelopes(session, store)
+    assert store.count("memory_applicability") == 0
+
+
+def test_session_query_is_qualified_and_not_truncated(tmp_path):
+    class Scoped(InMemoryKnowledgeStore):
+        def query(self, table, filters=None, **kwargs):
+            if table == "memory_evidence":
+                assert filters and filters.get("evidence_type") == "practice_event"
+                assert filters.get("artifact_uri")
+            return super().query(table, filters=filters, **kwargs)
+
+    session = _write_session(tmp_path, "p", temp_start=46, temp_end=52)
+    store = Scoped()
+    for n in range(1001):
+        _seed_memory(store, "p", memory_id=f"mem_{n}")
+    assert build_session_envelopes(session, store)["envelopes_created"] == 1001
+
+
+def test_unscoped_legacy_backfill_cannot_influence_match_or_new_envelope(tmp_path):
+    from rosclaw.memory.regime import ApplicabilityEnvelope
+
+    session = _write_session(tmp_path, "p", temp_start=46, temp_end=52)
+    store = InMemoryKnowledgeStore()
+    _seed_memory(store, "p")
+    prior = ApplicabilityEnvelope(
+        memory_id="mem_x",
+        reason="session_envelope_backfill",
+        evidence_count=12,
+        confidence=0.8,
+        temperature_min=10,
+        temperature_max=99,
+    )
+    ApplicabilityStore(store).upsert(prior)
+    assert not RegimeMatcher().match("mem_x", [prior], _regime(40, 0.1)).applicable
+    assert build_session_envelopes(session, store)["envelopes_created"] == 1
+    rows = ApplicabilityStore(store).for_memory("mem_x")
+    assert len(rows) == 2
+    (fresh,) = [row for row in rows if row.reason == BUILDER_TAG]
+    assert (fresh.temperature_min, fresh.temperature_max, fresh.evidence_count) == (46, 52, 1)
+
+
+def test_non_practice_and_unobserved_events_cannot_reconfirm(tmp_path):
+    store = InMemoryKnowledgeStore()
+    repo = MemoryRepository(store)
+    session = _write_session(tmp_path, "p", temp_start=46, temp_end=52)
+    key = repo.store(_failure("other"))
+    repo.merge_into(key, _failure("p", event="evt_absent"))
+    repo.merge_into(key, _failure("p", episode_id="evt_0010"))
+    assert build_session_envelopes(session, store)["memories"] == 0
+
+
+def test_merged_evidence_must_match_session_and_task(tmp_path):
+    store = InMemoryKnowledgeStore()
+    repo = MemoryRepository(store)
+    session = _write_session(tmp_path, "p", temp_start=46, temp_end=52)
+    key = repo.store(_failure("other"))
+    repo.merge_into(key, _failure("p", session_id="sess_OTHER"))
+    other = repo.store(_failure("other", task_id="other_task"))
+    repo.merge_into(other, _failure("p", task_id="other_task"))
+    assert build_session_envelopes(session, store)["memories"] == 0
+
+
+def test_session_statistics_do_not_invent_success_or_equate_invalid_with_failed(tmp_path):
+    store = InMemoryKnowledgeStore()
+    repo = MemoryRepository(store)
+    key = repo.store(_failure("cold", outcome=None))
+    repo.merge_into(key, _failure("hot", outcome=None))
+    for practice in ("hot", "cold"):
+        session = _write_session(tmp_path, practice, temp_start=46, temp_end=52)
+        path = session / "raw" / "events.jsonl"
+        events = list(map(json.loads, path.read_text().splitlines()))
+        # A round can be invalid even when the robot's gesture was verified.
+        events[-1]["payload"]["round"].update(
+            robot_gesture_failure_reason=None,
+            robot_gesture_verified=True,
+        )
+        path.write_text("".join(json.dumps(ev) + "\n" for ev in events))
+        result = build_session_envelopes(session, store)
+        assert result["invalid_rate"] == 0.2
+    (env,) = ApplicabilityStore(store).for_memory(key)
+    assert (env.recent_failure_rate_min, env.recent_failure_rate_max) == (0.1, 0.1)
+    assert (env.evidence_count, env.failure_count, env.success_count) == (2, 0, 0)
+
+
+def test_store_retains_new_source_even_when_evaluation_raced():
+    repo = MemoryRepository(InMemoryKnowledgeStore())
+    first, second = _failure("cold"), _failure("hot")
+    gate = MemoryWriteGate(repo)
+    decisions = [gate.evaluate(candidate) for candidate in (first, second)]
+    assert [d.decision for d in decisions] == ["STORE", "STORE"]
+    key = repo.apply_decision(first, decisions[0])
+    assert repo.apply_decision(second, decisions[1]) == key
+    assert repo.get(key).practice_id == "cold"
+    assert len(repo.evidence_for(key)) == 2
+    assert gate.evaluate(second).decision == "IGNORE"
+
+
+def test_backfill_rechecks_evidence_if_parent_is_replaced_after_discovery(tmp_path):
+    from contextlib import contextmanager
+
+    class Replaced(InMemoryKnowledgeStore):
+        @contextmanager
+        def row_transaction(self):
+            if self.count("memory_items"):
+                self.delete_where("memory_evidence", {"memory_id": "mem_x"})
+                _seed_memory(self, "different")
+            with super().row_transaction():
+                yield
+
+    store = Replaced()
+    repo = MemoryRepository(store)
+    repo.store(_failure("hot", memory_id="mem_x"))
+    hot = _write_session(tmp_path, "hot", temp_start=46, temp_end=52)
+    assert build_session_envelopes(hot, store)["memories"] == 0
+
+
+def test_round_from_other_hand_is_not_used_as_same_body_telemetry(tmp_path):
+    session = _write_session(tmp_path, "p", temp_start=46, temp_end=52)
+    store = InMemoryKnowledgeStore()
+    _seed_memory(store, "p")
+    path = session / "raw" / "events.jsonl"
+    events = list(map(json.loads, path.read_text().splitlines()))
+    for ev in events:
+        if "round" in ev["payload"]:
+            ev["body_id"] = "rh56_left_01"
+    path.write_text("".join(json.dumps(ev) + "\n" for ev in events))
+    assert not build_session_envelopes(session, store)["ok"]
+    assert store.count("memory_applicability") == 0

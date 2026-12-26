@@ -1749,3 +1749,41 @@ def test_regime_snapshot_and_envelope_preserve_operating_conditions(store):
     regime.skill_id = "other"
     match = RegimeMatcher().match("mem", loaded, regime)
     assert not match.applicable and "skill_mismatch" in match.hard_rejections
+
+
+def test_practice_event_identity_survives_sql_roundtrip(store, tmp_path):
+    from tests.memory.v2.regime.test_session_envelopes import _check_local_event_identity
+
+    _check_local_event_identity(tmp_path, store)
+
+
+def test_session_backfills_serialize_and_keep_exact_origins(store, tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from rosclaw.memory.regime import ApplicabilityStore
+    from rosclaw.memory.regime.session_envelopes import build_session_envelopes
+    from rosclaw.memory.repository import MemoryRepository
+    from tests.memory.v2.regime.test_session_envelopes import _failure, _write_session
+
+    repo = MemoryRepository(store)
+    key = repo.store(_failure("p"))
+    repo.merge_into(key, _failure("P"))
+    records = [
+        _write_session(tmp_path, "p", temp_start=31, temp_end=40),
+        _write_session(tmp_path, "P", temp_start=46, temp_end=55),
+    ]
+    # The SQL database can use a case-insensitive default collation.
+    assert store.count("memory_items", {"practice_id": "P"}) == 0
+    barrier = threading.Barrier(4)
+
+    def run(directory):
+        barrier.wait(timeout=15)
+        return build_session_envelopes(directory, store)
+
+    with ThreadPoolExecutor(max_workers=4) as workers:
+        reports = list(workers.map(run, records * 2))
+    assert sum(row["envelopes_created"] for row in reports) == 1
+    assert sum(row["envelopes_merged"] for row in reports) == 1
+    env, = ApplicabilityStore(store).for_memory(key)
+    assert sorted(env.evidence_refs) == ["P", "p"]
+    assert (env.temperature_min, env.temperature_max, env.evidence_count) == (31, 55, 2)

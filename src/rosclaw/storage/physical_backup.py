@@ -15,6 +15,7 @@ from contextlib import closing
 from pathlib import Path
 from typing import Any, BinaryIO, Protocol
 
+from rosclaw.memory.models import PRACTICE_SOURCE
 from rosclaw.memory.seekdb_client import FACT_TABLES, SeekDBSQLStore, validate_physical_fact
 from rosclaw.practice.storage.layout import PracticeLayout
 from rosclaw.storage.practice_recording_facts import indexed_recording_path
@@ -205,6 +206,14 @@ def _references(table: str, row: dict) -> Iterator[tuple[str, str | None, int | 
             digest = json.loads(meta).get("sha256")
         yield row["uri"], digest, row["size_bytes"]
     elif row["artifact_uri"]:
+        # A practice URN namespaces local event IDs. It is not an external asset.
+        if (
+            table == "memory_evidence"
+            and row.get("evidence_type") == "practice_event"
+            and row["artifact_uri"].startswith(PRACTICE_SOURCE)
+            and _SHA256.fullmatch(row["artifact_uri"][len(PRACTICE_SOURCE):])
+        ):
+            return
         yield row["artifact_uri"], row.get("sha256"), None
 
 

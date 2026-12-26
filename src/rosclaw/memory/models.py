@@ -319,6 +319,19 @@ class MemoryItem:
         )
 
 
+PRACTICE_SOURCE = "urn:rosclaw:practice:v1:"
+
+
+def practice_source_uri(practice_id: str | None, session_id: str | None) -> str | None:
+    """Namespace local event IDs without rewriting them or storing a filesystem path."""
+    if not practice_id or not practice_id.strip() or practice_id == "unknown":
+        return None
+    if session_id is not None and (not session_id.strip() or session_id == "unknown"):
+        return None
+    identity = json.dumps([practice_id, session_id], separators=(",", ":"))
+    return PRACTICE_SOURCE + hashlib.sha256(identity.encode()).hexdigest()
+
+
 @dataclass
 class MemoryEvidence:
     """Independent evidence row linking a memory to its source (§5.4)."""

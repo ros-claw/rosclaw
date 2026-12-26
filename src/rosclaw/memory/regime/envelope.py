@@ -24,6 +24,9 @@ from typing import Any
 
 APPLICABILITY_TABLE = "memory_applicability"
 
+# v1 used globally ambiguous event numbers. Keep its rows for audit only.
+UNSCOPED_BACKFILL = "session_envelope_backfill"
+
 
 class EnvelopeType(StrEnum):
     """v4 §5.2 — the three envelope semantics."""

@@ -21,7 +21,7 @@ import math
 from dataclasses import dataclass, field
 from typing import Any
 
-from .envelope import ApplicabilityEnvelope, EnvelopeType
+from .envelope import UNSCOPED_BACKFILL, ApplicabilityEnvelope, EnvelopeType
 from .models import OperatingRegime
 
 
@@ -201,7 +201,9 @@ class RegimeMatcher:
         # An out-of-range veto cannot supply positive evidence, even if
         # its continuous distance is small enough to score as a near match.
         envelopes = [
-            e for e in envelopes if e.envelope_type in (EnvelopeType.VALIDATED, EnvelopeType.OBSERVED)
+            e for e in envelopes
+            if e.envelope_type == EnvelopeType.VALIDATED
+            or (e.envelope_type == EnvelopeType.OBSERVED and e.reason != UNSCOPED_BACKFILL)
         ]
         if not envelopes:
             return ApplicabilityResult(

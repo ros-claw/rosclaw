@@ -63,6 +63,43 @@ def load_session_events(session_dir: str | Path) -> list[dict[str, Any]]:
     return list(iter_recording_events(path))
 
 
+def session_scope(events: list[dict[str, Any]], hand: str) -> dict[str, Any]:
+    """Validate single-capture identity before attributing RH56 round telemetry."""
+    if not events or hand not in {"left", "right"}:
+        raise ValueError("missing recording or invalid hand")
+    header = events[0]
+    fields = (
+        "practice_id",
+        "session_id",
+        "robot_id",
+        "task_id",
+        "skill_id",
+        "tenant_id",
+        "project_id",
+        "site_id",
+        "policy_id",
+    )
+    scope = {key: header.get(key) for key in fields}
+    for key, value in scope.items():
+        if value is None and key not in {"practice_id", "robot_id"}:
+            continue
+        if not isinstance(value, str) or not value.strip() or value == "unknown":
+            raise ValueError(f"missing or invalid {key}")
+    body = f"rh56_{hand}_01"
+    if header.get("body_id") not in (None, body, "rh56_rps_robot"):
+        raise ValueError("recording body does not match requested hand")
+    for event in events:
+        if (
+            event.get("event_type") in {HEALTH_CHECK, ROUND_RESOLVED}
+            and event.get("body_id") not in (None, body, "rh56_rps_robot")
+        ):
+            raise ValueError("telemetry body does not match requested hand")
+        for key, value in scope.items():
+            if event.get(key) is not None and event[key] != value:
+                raise ValueError(f"mixed {key} in recording")
+    return {**scope, "body_id": body}
+
+
 def extract_samples(
     events: list[dict[str, Any]],
     *,
