@@ -263,3 +263,24 @@ def test_physics_worker_pass_with_tampered_body_is_rejected(tmp_path, monkeypatc
     result = validation.validate(request, scenario)
     assert result["verdict"] == "ERROR", result
     assert result["properties"][0]["reason"] == "VALIDATION_WORKER_OUTPUT_INVALID"
+
+
+def test_trajectory_plugin_load_is_independent_of_action_gateway(tmp_path):
+    import subprocess
+
+    _require_plugin()
+    # The isolated rollout worker has no action gateway or receipt store.
+    # Reaching through the action API is a separate operation.
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import sys; import rosclaw_sandbox_mujoco as plugin; "
+            "assert callable(plugin.PLUGIN.run_reach); "
+            "assert 'rosclaw.kernel.action_gateway' not in sys.modules; "
+            "assert 'rosclaw.sandbox.episode' not in sys.modules",
+        ],
+        cwd=tmp_path,
+        check=True,
+        timeout=20,
+    )

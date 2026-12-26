@@ -4,19 +4,13 @@ from __future__ import annotations
 
 import hashlib
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
-from rosclaw.kernel import (
-    ActionEnvelope,
-    ActionExecutionResult,
-    ActionState,
-    EvidenceDomain,
-    EvidenceLevel,
-)
-from rosclaw.sandbox.episode import _canonical_hash, _write_json
-from rosclaw.sandbox.sandbox_api import Sandbox
+if TYPE_CHECKING:
+    from rosclaw.kernel import ActionEnvelope, ActionExecutionResult
+    from rosclaw.sandbox.sandbox_api import Sandbox
 
 
 def run_physics_reach(
@@ -32,6 +26,9 @@ def run_physics_reach(
 ) -> ActionExecutionResult:
     """Execute only after the sandbox has validated the scenario and budget."""
     import mujoco
+
+    from rosclaw.kernel import ActionExecutionResult, ActionState, EvidenceDomain, EvidenceLevel
+    from rosclaw.sandbox.episode import _canonical_hash, _write_json
 
     model = sandbox.physics_model
     data = sandbox.physics_data
