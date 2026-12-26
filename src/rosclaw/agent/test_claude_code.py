@@ -108,8 +108,7 @@ async def _probe_stdio_mcp(
 ) -> McpProbeResult:
     """Start the configured stdio MCP server and verify key tools."""
     try:
-        from mcp import ClientSession
-        from mcp.client.stdio import StdioServerParameters, stdio_client
+        from mcp import Client, StdioServerParameters
     except Exception as exc:  # noqa: BLE001
         return McpProbeResult(False, errors=[f"MCP SDK unavailable: {exc}"])
 
@@ -117,11 +116,7 @@ async def _probe_stdio_mcp(
     params = StdioServerParameters(command=command, args=args, env=env)
 
     try:
-        async with (
-            stdio_client(params) as (read, write),
-            ClientSession(read, write) as session,
-        ):
-            await session.initialize()
+        async with Client(params) as session:
             tools_response = await session.list_tools()
             discovered = sorted(tool.name for tool in tools_response.tools)
             missing = [tool for tool in HARNESS_TOOL_NAMES if tool not in discovered]
@@ -143,7 +138,7 @@ async def _probe_stdio_mcp(
                 if not isinstance(payload, dict):
                     errors.append(f"{tool_name} returned a non-object MCP envelope")
                     continue
-                if result.structuredContent != payload or result.isError != (payload.get("ok") is False):
+                if result.structured_content != payload or result.is_error != (payload.get("ok") is False):
                     errors.append(f"{tool_name} returned inconsistent MCP result fields")
                 error, readiness_limit = _assess_probe_payload(tool_name, payload)
                 if error:

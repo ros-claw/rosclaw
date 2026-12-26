@@ -232,6 +232,18 @@ class TestLegacyExecutionBoundary:
         return server
 
     @pytest.mark.asyncio
+    async def test_legacy_registration_keeps_direct_motion_blocked(self):
+        from mcp import Client
+
+        server = self._server()
+        server._register_tools()
+        async with Client(server.server) as client:
+            assert "ur5_move_joints" in {t.name for t in (await client.list_tools()).tools}
+            result = await client.call_tool("ur5_move_joints", {"joint_positions": [0.0] * 6})
+        assert json.loads(result.content[0].text)["no_command_dispatched"] is True
+        server.ros_node.execute_joint_trajectory.assert_not_awaited()
+
+    @pytest.mark.asyncio
     async def test_move_is_blocked_without_dispatch(self):
         server = self._server()
 

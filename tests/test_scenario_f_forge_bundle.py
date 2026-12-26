@@ -13,7 +13,10 @@ Targets:
 
 import ast
 import json
+import sys
 from argparse import Namespace
+
+from mcp import Client, StdioServerParameters
 
 from rosclaw.cli import cmd_forge_validate
 from rosclaw.forge.bundle_compiler import BundleCompiler
@@ -41,6 +44,22 @@ class TestScenarioFForgeBundle:
         assert any(f.endswith("provider_manifest.json") for f in bundle.files)
         assert any(f.endswith("README.md") for f in bundle.files)
         assert any("tests/" in f and f.endswith(".py") for f in bundle.files)
+
+    async def test_generated_adapter_starts_and_reports_no_dispatch(self, tmp_path):
+        bundle = BundleCompiler().compile("SDK: example sensor", "test_sensor")
+        server = tmp_path / "mcp_server.py"
+        server.write_text(bundle.files["test_sensor/mcp_server.py"])
+        async with Client(StdioServerParameters(command=sys.executable, args=[str(server)])) as client:
+            (tool,) = (await client.list_tools()).tools
+            assert tool.name == "test_sensor.invoke"
+            assert tool.input_schema["required"] == ["param"]
+            result = await client.call_tool(tool.name, {"param": "probe"})
+            assert result.is_error
+            payload = json.loads(result.content[0].text)
+            assert payload["error_code"] == "GENERATED_ADAPTER_REQUIRED"
+            assert payload["arguments"] == {"param": "probe"}
+            assert payload["command_dispatched"] is False
+            assert payload["usable_for_real_execution"] is False
 
     def test_scenario_f_generated_files_are_valid(self, tmp_path):
         """F2: Generated files are syntactically valid."""

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
+from functools import partial
 from types import SimpleNamespace
 
 import pytest
@@ -73,7 +74,7 @@ def station(tmp_path, monkeypatch):
                 session_creation_id="test-creation",
             )["proposal"]["request_id"]
 
-        def decide(rid):
+        def prepare_decision(rid):
             peer = replace(OTHER, uid=OTHER.uid + 1)
             identity = make_identity(tmp_path / "operator", uid=peer.uid)
             control.register_operator_enrollment(
@@ -83,7 +84,8 @@ def station(tmp_path, monkeypatch):
                 peer=OWNER,
             )
             challenge = control.get_operator_challenge(rid, peer)["challenge"]
-            return control.decide_operator_proposal(
+            return partial(
+                control.decide_operator_proposal,
                 rid,
                 decision="ACCEPT",
                 principal_id=f"user:local:{peer.uid}",
@@ -101,7 +103,8 @@ def station(tmp_path, monkeypatch):
             state=state,
             calls=calls,
             request=request,
-            decide=decide,
+            prepare_decision=prepare_decision,
+            decide=lambda rid: prepare_decision(rid)(),
         )
 
 

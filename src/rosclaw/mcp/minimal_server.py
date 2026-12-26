@@ -43,19 +43,19 @@ class ROSClawMinimalMCPServer:
         return hub
 
     def _system_tools(self) -> list[Tool]:
-        read_only = ToolAnnotations(readOnlyHint=True)
+        read_only = ToolAnnotations(read_only_hint=True)
         return [
             Tool(
                 name="system.list_robots",
                 annotations=read_only,
                 description="List all available robots in the e-URDF-Zoo registry",
-                inputSchema={"type": "object", "properties": {}},
+                input_schema={"type": "object", "properties": {}},
             ),
             Tool(
                 name="system.list_providers",
                 annotations=read_only,
                 description="List all registered capability providers (llm, vlm, skill, critic, etc.)",
-                inputSchema={"type": "object", "properties": {}},
+                input_schema={"type": "object", "properties": {}},
             ),
             Tool(
                 name="system.run_sandbox_task",
@@ -63,7 +63,7 @@ class ROSClawMinimalMCPServer:
                     "Run a deterministic mock fixture after a policy check and record "
                     "synthetic evidence; this is not physics or real execution"
                 ),
-                inputSchema={
+                input_schema={
                     "type": "object",
                     "properties": {
                         "robot_id": {
@@ -96,7 +96,7 @@ class ROSClawMinimalMCPServer:
                 name="system.query_memory",
                 annotations=read_only,
                 description="Query ROSClaw Memory for past experiences, failures, or success patterns",
-                inputSchema={
+                input_schema={
                     "type": "object",
                     "properties": {
                         "query": {
@@ -117,7 +117,7 @@ class ROSClawMinimalMCPServer:
                 name="system.explain_failure",
                 annotations=read_only,
                 description="Explain the most recent failure and get recovery suggestions from Memory/How",
-                inputSchema={
+                input_schema={
                     "type": "object",
                     "properties": {
                         "task_id": {"type": "string", "description": "Optional task ID filter"},
@@ -128,7 +128,7 @@ class ROSClawMinimalMCPServer:
             Tool(
                 name="system.compile_asset_bundle",
                 description="Compile an Asset Bundle (Skill Manifest + Provider Manifest + Tests) for a new capability",
-                inputSchema={
+                input_schema={
                     "type": "object",
                     "properties": {
                         "sdk_doc": {
@@ -149,7 +149,7 @@ class ROSClawMinimalMCPServer:
                 name="system.get_version",
                 annotations=read_only,
                 description="Get ROSClaw version and system status",
-                inputSchema={"type": "object", "properties": {}},
+                input_schema={"type": "object", "properties": {}},
             ),
         ]
 

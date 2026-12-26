@@ -10,8 +10,9 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
-from mcp.server.fastmcp import FastMCP
-from mcp.types import CallToolResult, TextContent, Tool, ToolAnnotations
+from mcp.server.context import CallNext, HandlerResult, ServerRequestContext
+from mcp.server.mcpserver import Context, MCPServer
+from mcp.types import CallToolResult, InputRequiredResult, TextContent, Tool, ToolAnnotations
 
 from rosclaw import __version__
 from rosclaw.agent.tool_catalog import (
@@ -38,32 +39,33 @@ def _discovery_schema(schema: dict[str, Any], name: str) -> dict[str, Any]:
     return result
 
 
-class _RosclawMCP(FastMCP):
+class _RosclawMCP(MCPServer):
     compact_discovery = False
 
     async def list_tools(self) -> list[Tool]:
         tools = await super().list_tools()
         if self.compact_discovery:
             for tool in tools:
-                tool.inputSchema = _discovery_schema(tool.inputSchema, tool.name)
+                tool.input_schema = _discovery_schema(tool.input_schema, tool.name)
         return tools
 
-    async def call_tool(self, name: str, arguments: dict[str, Any]) -> Any:
-        result = await super().call_tool(name, arguments)
-        # Keep the text envelope for older clients. The MCP result also
-        # exposes the same payload directly for clients using structuredContent.
-        text = result[0] if isinstance(result, list) and len(result) == 1 else None
+    async def call_tool(
+        self, name: str, arguments: dict[str, Any], context: Context[Any, Any] | None = None
+    ) -> CallToolResult | InputRequiredResult:
+        result = await super().call_tool(name, arguments, context)
+        # Keep SDK errors and multi-round input requests intact. Older clients
+        # read the text envelope, newer clients can consume structuredContent.
+        if not isinstance(result, CallToolResult) or result.is_error or len(result.content) != 1:
+            return result
+        text = result.content[0]
         if isinstance(text, TextContent):
             try:
                 envelope = json.loads(text.text)
             except ValueError:
                 return result
             if isinstance(envelope, dict) and envelope.get("schema_version") == SCHEMA_VERSION:
-                return CallToolResult(
-                    content=result,
-                    structuredContent=envelope,
-                    isError=envelope.get("ok") is False,
-                )
+                result.structured_content = envelope
+                result.is_error = envelope.get("ok") is False
         return result
 
 
@@ -88,10 +90,10 @@ def _tool_hints(tool_name: str) -> tuple[ToolAnnotations, dict[str, Any]]:
     physical_execution = tool_name in {"request_guarded_action", "emergency_stop"}
     return (
         ToolAnnotations(
-            readOnlyHint=read_only,
-            destructiveHint=physical_execution,
-            idempotentHint=read_only or tool_name == "emergency_stop",
-            openWorldHint=False,
+            read_only_hint=read_only,
+            destructive_hint=physical_execution,
+            idempotent_hint=read_only or tool_name == "emergency_stop",
+            open_world_hint=False,
         ),
         {
             "physicalExecution": physical_execution,
@@ -140,7 +142,7 @@ def build_server(
                 "For daemon health use get_runtime_status. Do not add unrelated checks."
             )
         else:
-            tools = HARNESS_TOOLS if tool_profile == "harness" else P0_TOOLS
+            tools = HARNESS_TOOLS if tool_profile == "harness" else tuple(P0_TOOLS)
             guidance = f"{READINESS_GUIDE}\nFor action requests, check" if tool_profile == "harness" else "Check"
             instructions = (
                 f"{guidance} get_runtime_status for daemon readiness, then get_robot_state and "
@@ -165,30 +167,35 @@ def build_server(
         )
 
     @asynccontextmanager
-    async def lifespan(_server: FastMCP):
+    async def lifespan(_server: MCPServer):
         from anyio import CancelScope
 
-        token = tool_session.set(session)
         try:
-            yield {}
+            yield session
         finally:
-            try:
-                if client is not None:
-                    with CancelScope(shield=True):
-                        await client.aclose()
-            finally:
-                tool_session.reset(token)
+            if client is not None:
+                with CancelScope(shield=True):
+                    await client.aclose()
+
+    async def bind_session(
+        ctx: ServerRequestContext[Any], call_next: CallNext
+    ) -> HandlerResult:
+        # The SDK may dispatch in a different task from lifespan. Bind both
+        # tools and resources to this transport, including public-only sessions.
+        token = tool_session.set(ctx.lifespan_context)
+        try:
+            return await call_next(ctx)
+        finally:
+            tool_session.reset(token)
 
     mcp = _RosclawMCP(
         "rosclaw",
         instructions=instructions,
         lifespan=lifespan,
-        host=host,
-        port=port,
+        middleware=[bind_session],
+        version=__version__,
         log_level=log_level.upper(),  # type: ignore[arg-type]
     )
-    # FastMCP otherwise advertises the SDK release in initialize.serverInfo.
-    mcp._mcp_server.version = __version__
     mcp.compact_discovery = client is not None and tool_profile != "compat"
 
     if client is not None and tool_profile == "harness":
@@ -306,10 +313,12 @@ def serve(
         tool_profile=tool_profile,
     )
     logger.info("Starting ROSClaw MCP server (%s:%s via %s)", host, port, transport)
-    # FastMCP.run accepts "stdio", "sse", or "streamable-http"; map the CLI
-    # convenience name "http" to the official streamable HTTP transport.
-    mcp_transport = {"http": "streamable-http"}.get(transport, transport)
-    mcp.run(transport=mcp_transport)  # type: ignore[arg-type]
+    if transport == "stdio":
+        mcp.run()
+    elif transport == "sse":
+        mcp.run(transport="sse", host=host, port=port)
+    else:
+        mcp.run(transport="streamable-http", host=host, port=port)
 
 
 def main(argv: list[str] | None = None) -> int:

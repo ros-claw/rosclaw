@@ -8,6 +8,7 @@ import stat
 from pathlib import Path
 
 import pytest
+from mcp import Client
 
 from rosclaw.agent.tool_catalog import P0_AGENT_MCP_TOOLS
 from rosclaw.mcp.server import _tool_hints
@@ -26,9 +27,9 @@ async def test_guarded_tool_catalog_hides_credentials_and_has_physical_hints() -
     assert "approval_id" not in parameters
     guarded, meta = _tool_hints("request_guarded_action")
     observation, observation_meta = _tool_hints("get_robot_state")
-    assert guarded.destructiveHint is True
+    assert guarded.destructive_hint is True
     assert meta["physicalExecution"] is True
-    assert observation.readOnlyHint is True
+    assert observation.read_only_hint is True
     assert observation_meta["physicalExecution"] is False
 
 
@@ -89,12 +90,11 @@ async def test_stdio_lifespan_isolates_clients_and_audit_context(tmp_path, monke
             log_level="ERROR",
             fixture_mode=True,
         )
-        low = server._mcp_server
-        async with low.lifespan(low):
+        async with Client(server) as client:
             await barrier.wait()
-            result = await server.call_tool("get_robot_state", {})
-            assert result.structuredContent["data"]["robot_id"] == robot
-            return result.structuredContent["trace_id"], str(tmp_path / robot)
+            result = await client.call_tool("get_robot_state", {})
+            assert result.structured_content["data"]["robot_id"] == robot
+            return result.structured_content["trace_id"], str(tmp_path / robot)
 
     expected = dict(await asyncio.gather(probe("sim_ur5e"), probe("limo")))
     audit = tmp_path / "logs/mcp/audit.jsonl"
@@ -130,8 +130,6 @@ def test_console_and_legacy_cli_use_the_same_serve_contract(monkeypatch, tmp_pat
 
 
 async def test_history_resource_resolves_only_scoped_verified_hits(tmp_path, monkeypatch):
-    from pydantic import AnyUrl
-
     from rosclaw.daemon.client import DaemonClient, DaemonRequestError
     from rosclaw.mcp.server import build_server
     from rosclaw.memory import physical_cli
@@ -177,10 +175,10 @@ async def test_history_resource_resolves_only_scoped_verified_hits(tmp_path, mon
     )
 
     async def read(state="FAILED", domain="SHADOW", body="limo-a"):
-        uri = AnyUrl(f"rosclaw://history/{body}/{domain}/{state}")
-        return json.loads(next(iter(await server.read_resource(uri))).content)
+        uri = f"rosclaw://history/{body}/{domain}/{state}"
+        return json.loads((await client.read_resource(uri)).contents[0].text)
 
-    async with server._mcp_server.lifespan(server._mcp_server):
+    async with Client(server) as client:
         invalid = await read("invalid")
         assert invalid["error"]["code"] == "PHYSICAL_MEMORY_QUERY_INVALID"
         assert not queries
@@ -260,7 +258,7 @@ async def test_observation_profile_has_no_action_or_history_tools(tmp_path, monk
             "list_body_capabilities",
             "describe_capability",
         }
-        assert all(t.annotations.readOnlyHint for t in tools)
+        assert all(t.annotations.read_only_hint for t in tools)
         assert all(t.name in server.instructions for t in tools)
         assert 'request_guarded_action' not in server.instructions
         assert not await server.list_resource_templates()

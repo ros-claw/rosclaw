@@ -55,8 +55,8 @@ async def _host(home, socket):
 
 async def _read(host, tool, **params):
     result = await host.call_tool(tool, params)
-    assert not result.isError, result.content
-    return result.structuredContent["data"]
+    assert not result.is_error, result.content
+    return result.structured_content["data"]
 
 
 async def _recover(host, body, saved_ref):
@@ -75,7 +75,7 @@ async def _recover(host, body, saved_ref):
             "expected_action_ref": saved_ref,
         },
     )
-    assert conflict.isError and conflict.structuredContent["error"]["code"] == "ACTION_REF_MISMATCH"
+    assert conflict.is_error and conflict.structured_content["error"]["code"] == "ACTION_REF_MISMATCH"
     assert other["action_ref"] not in str(conflict.content)
     status = await _read(
         host, "get_action_status", action_id=match["action_id"], expected_action_ref=saved_ref
@@ -280,7 +280,7 @@ async def test_cancel_after_handoff_targets_only_one_submission(tmp_path):
             ):
                 (active, queued), _ = await _submit_pair(owner, running, 0)
                 schema = next(
-                    t.inputSchema
+                    t.input_schema
                     for t in (await reader.list_tools()).tools
                     if t.name == "cancel_action"
                 )
@@ -292,8 +292,8 @@ async def test_cancel_after_handoff_targets_only_one_submission(tmp_path):
                     }
                     result = await reader.call_tool("cancel_action", wrong)
                     assert (
-                        result.isError
-                        and result.structuredContent["error"]["code"] == "ACTION_REF_MISMATCH"
+                        result.is_error
+                        and result.structured_content["error"]["code"] == "ACTION_REF_MISMATCH"
                     )
                     assert target["action_ref"] not in str(result.content)
                     for method, params, code in (
@@ -371,8 +371,8 @@ async def test_cancel_after_handoff_targets_only_one_submission(tmp_path):
                 assert (await cancel(active))["state"] == "CANCELLED"
                 stale = await reader.call_tool("cancel_action", wrong)
                 assert (
-                    stale.isError
-                    and stale.structuredContent["error"]["code"] == "ACTION_REF_MISMATCH"
+                    stale.is_error
+                    and stale.structured_content["error"]["code"] == "ACTION_REF_MISMATCH"
                 )
                 assert dispatched == cancelled == [active["action_id"]]
                 assert len(ledger.events(event_type="ACTION_CANCEL_REQUESTED")) == 1

@@ -83,7 +83,7 @@ async def verify(expected_commit: str, previous: str | None) -> None:
             catalog = json.dumps([t.model_dump(mode="json") for t in tools.tools], sort_keys=True)
             catalog_digests[command] = hashlib.sha256(catalog.encode()).hexdigest()
             reply = await client.call_tool("get_runtime_status", {})
-            assert not reply.isError
+            assert not reply.is_error
             data = json.loads(reply.content[0].text)["data"]
             assert data["usable_for_real_execution"] is False
             for name in ("daemon_instance_id", "supervision_state", "hardware_actions_executed"):
@@ -92,7 +92,7 @@ async def verify(expected_commit: str, previous: str | None) -> None:
                 "request_action",
                 {"capability_id": "fixture.unavailable", "arguments": {}, "execution_mode": "REAL"},
             )
-            assert denied.isError
+            assert denied.is_error
             assert json.loads(denied.content[0].text)["error"]["code"] == "INTERACTION_REQUIRED"
     assert len(set(catalog_digests.values())) == 1
     after = cli("daemon", "status", "--json")

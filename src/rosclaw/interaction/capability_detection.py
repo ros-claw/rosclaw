@@ -19,15 +19,19 @@ def detect_interaction_capabilities(ctx: Any) -> InteractionCapabilities:
 
     session = _session(ctx)
     client_params = getattr(session, "client_params", None)
-    capabilities = getattr(client_params, "capabilities", None)
+    # Modern requests may declare capabilities without sending client info.
+    capabilities = getattr(session, "client_capabilities", getattr(client_params, "capabilities", None))
+    # A form requires a server-to-client request. A one-way transport must
+    # use independent review even if its host advertises form support.
+    back_channel = getattr(session, "can_send_request", True) is True
     elicitation = getattr(capabilities, "elicitation", None)
     tasks = getattr(capabilities, "tasks", None)
     task_requests = getattr(tasks, "requests", None)
     task_elicitation = getattr(task_requests, "elicitation", None)
     task_cancel = getattr(tasks, "cancel", None)
     return InteractionCapabilities(
-        form_elicitation=getattr(elicitation, "form", None) is not None,
-        url_elicitation=getattr(elicitation, "url", None) is not None,
+        form_elicitation=back_channel and getattr(elicitation, "form", None) is not None,
+        url_elicitation=back_channel and getattr(elicitation, "url", None) is not None,
         asynchronous_elicitation=getattr(task_elicitation, "create", None) is not None,
         progress=callable(getattr(ctx, "report_progress", None)),
         cancellation=task_cancel is not None,

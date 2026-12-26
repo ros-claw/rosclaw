@@ -99,35 +99,15 @@ class BundleCompiler:
             import asyncio
             import json
 
-            from mcp.server import NotificationOptions
-            from mcp.server import Server
-            from mcp.types import TextContent, Tool
+            from mcp.server.mcpserver import MCPServer
+            from mcp.types import CallToolResult, TextContent, Tool
 
             SDK_SOURCE_SUMMARY = {sdk_summary_literal}
+            _server = MCPServer("{cap_name}", version="1.0.0")
 
-            # CRITICAL FIX: module-level server and tool registration for structural stability
-            _server = Server("{cap_name}")
-
-            @_server.list_tools()
-            async def _list_tools() -> list[Tool]:
-                return [
-                    Tool(
-                        name="{cap_name}.invoke",
-                        description="Invoke the {cap_name} capability",
-                        inputSchema={{
-                            "type": "object",
-                            "properties": {{
-                                "param": {{"type": "string", "description": "Input parameter"}}
-                            }},
-                            "required": ["param"],
-                        }},
-                    ),
-                ]
-
-            @_server.call_tool()
-            async def _call_tool(name: str, arguments: dict) -> list[TextContent]:
-                if name != "{cap_name}.invoke":
-                    raise ValueError(f"Unknown tool: {{name}}")
+            @_server.tool(name="{cap_name}.invoke", structured_output=False)
+            async def invoke(param: str) -> CallToolResult:
+                "Invoke the {cap_name} capability."
                 # Forge cannot infer a trustworthy hardware implementation from prose.
                 # The generated boundary is intentionally non-actuating until a human
                 # replaces this handler with a reviewed adapter and safety contract.
@@ -137,31 +117,26 @@ class BundleCompiler:
                     "error_code": "GENERATED_ADAPTER_REQUIRED",
                     "command_dispatched": False,
                     "usable_for_real_execution": False,
-                    "arguments": arguments,
+                    "arguments": {{"param": param}},
                 }}
-                return [TextContent(type="text", text=json.dumps(result, sort_keys=True))]
+                return CallToolResult(
+                    content=[TextContent(type="text", text=json.dumps(result, sort_keys=True))],
+                    is_error=True,
+                )
 
             class {class_name}:
                 def __init__(self):
                     self.server = _server
 
                 async def list_tools(self) -> list[Tool]:
-                    return await _list_tools()
+                    return await self.server.list_tools()
 
                 async def call_tool(self, name: str, arguments: dict) -> list[TextContent]:
-                    return await _call_tool(name, arguments)
+                    result = await self.server.call_tool(name, arguments)
+                    return result.content
 
                 async def run(self):
-                    from mcp.server.stdio import stdio_server
-                    from mcp.server.models import InitializationOptions
-                    async with stdio_server() as (read, write):
-                        await self.server.run(read, write, InitializationOptions(
-                            server_name="{cap_name}", server_version="1.0.0",
-                            capabilities=self.server.get_capabilities(
-                                notification_options=NotificationOptions(),
-                                experimental_capabilities={{}},
-                            ),
-                        ))
+                    await self.server.run_stdio_async()
 
             def main() -> None:
                 asyncio.run({class_name}().run())

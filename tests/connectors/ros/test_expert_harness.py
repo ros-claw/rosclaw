@@ -310,11 +310,11 @@ def test_practice_keeps_unverified_observations_out_of_success(healthy):
 def test_canonical_mcp_registration_exposes_exactly_four_annotated_tools():
     import asyncio
 
-    from mcp.server.fastmcp import FastMCP
+    from mcp.server.mcpserver import MCPServer
 
     from rosclaw.connectors.ros.mcp.tools import register_ros_expert_tools
 
-    server = FastMCP("ros-expert-test")
+    server = MCPServer("ros-expert-test")
     register_ros_expert_tools(server)
     tools = asyncio.run(server.list_tools())
     assert {t.name for t in tools} == {
@@ -323,7 +323,7 @@ def test_canonical_mcp_registration_exposes_exactly_four_annotated_tools():
         "ros_resolve_task",
         "ros_verify_mission",
     }
-    assert all(t.annotations.readOnlyHint and not t.annotations.destructiveHint for t in tools)
+    assert all(t.annotations.read_only_hint and not t.annotations.destructive_hint for t in tools)
 
 
 def test_diagnosis_flows_through_existing_practice_event_adapter(healthy):

@@ -26,7 +26,7 @@ def register_ros_tools(
     daemon_client: Any | None = None,
     expert_only: bool = False,
 ) -> None:
-    """Register ROS MCP tools with a FastMCP-like server object.
+    """Register ROS MCP tools with a MCPServer-like server object.
 
     The ``mcp`` object must support ``@mcp.tool()`` decorator semantics.
     """
@@ -376,10 +376,10 @@ def register_ros_expert_tools(mcp, daemon_client: Any | None = None) -> None:
                     func,
                     description=description,
                     annotations=ToolAnnotations(
-                        readOnlyHint=True,
-                        destructiveHint=False,
-                        idempotentHint=True,
-                        openWorldHint=True,
+                        read_only_hint=True,
+                        destructive_hint=False,
+                        idempotent_hint=True,
+                        open_world_hint=True,
                     ),
                 )
                 return func

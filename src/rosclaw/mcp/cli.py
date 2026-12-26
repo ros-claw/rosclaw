@@ -1,4 +1,4 @@
-"""Shared CLI for the MCP harness and hardware setup. Load FastMCP only when serving."""
+"""Shared CLI for the MCP harness and hardware setup. Load the MCP SDK only when serving."""
 
 from __future__ import annotations
 

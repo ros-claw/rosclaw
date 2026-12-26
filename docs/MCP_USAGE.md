@@ -14,6 +14,18 @@ rosclaw agent test universal --project-root . --quick --mcp-probe
 自定义宿主可以通过标准输入输出启动 `rosclaw mcp serve --transport stdio --tool-profile harness`。
 HTTP 与 SSE 仅开放产品元数据。可选的 `observe` 配置仅提供四个只读工具。
 
+### SDK 升级与旧宿主
+
+ROSClaw 服务端使用 Python MCP SDK 2.3 及以上的 2.x 版本。新宿主可以直接发起
+`server/discover`，已有客户端仍可通过 `initialize` 连接。两个入口共用同一套工具、权限和审计。
+宿主读到的 JSON 字段仍为 `inputSchema`、`structuredContent` 和 `isError`。在 Python SDK 2.x
+对象上使用 `input_schema`、`structured_content` 和 `is_error`。
+
+依赖 `mcp<2` 的旧客户端、独立适配器或其他服务可以保留自己的 Python 环境，启动命令指向
+ROSClaw 环境里的 `rosclaw`。升级后先运行上面的 `--mcp-probe`，核对工具目录、只读调用和结果字段。
+默认 harness 的 REAL 请求始终需要独立审批。断开连接时，服务会关闭所持会话。断连前已经提交的动作
+须凭原标识核对回执和停止证据。尚未提交的审批随会话失效，迟到的同意无法启动动作。
+
 ## 从发现到核验
 
 请宿主先确认所连接的本体、坐标系和能力。可以先试这句话。

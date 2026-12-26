@@ -18,11 +18,11 @@ import json
 import math
 import time
 
-from mcp.server.fastmcp import FastMCP
+from mcp.server.mcpserver import MCPServer
 from mcp.types import ToolAnnotations
 
 # 十审 W0：WARNING——见 ur5e_mcp（stderr INFO 日志泄漏进 TUI）。
-server = FastMCP("limo-sim", log_level="WARNING")
+server = MCPServer("limo-sim", log_level="WARNING")
 
 _state = {
     "pose": {"x": 1.25, "y": -0.5, "theta": 0.03},
@@ -40,7 +40,7 @@ def _ts() -> str:
 @server.tool(
     name="limo.localization.get_pose",
     description="读取 LIMO 当前定位位姿（仿真观测，SIMULATED 证据域）。",
-    annotations=ToolAnnotations(readOnlyHint=True),
+    annotations=ToolAnnotations(read_only_hint=True),
 )
 def get_pose(frame: str = "map") -> str:
     return json.dumps(
@@ -59,7 +59,7 @@ def get_pose(frame: str = "map") -> str:
 @server.tool(
     name="limo.health",
     description="LIMO 仿真健康状态（电量/驱动/定位在线）。",
-    annotations=ToolAnnotations(readOnlyHint=True),
+    annotations=ToolAnnotations(read_only_hint=True),
 )
 def health() -> str:
     return json.dumps(
@@ -119,7 +119,7 @@ def set_initial_pose(x: float = 0.0, y: float = 0.0, yaw: float = 0.0) -> str:
 
 
 def main() -> None:
-    # 六审 §4.4.5：第一方 SIM 工具声明严格对象边界——FastMCP 由函数
+    # 六审 §4.4.5：第一方 SIM 工具声明严格对象边界——MCPServer 由函数
     # 签名生成的 inputSchema 默认不含 additionalProperties:false，而
     # 物理动作合约要求 provider 显式声明参数边界（签名即完整边界）。
     for tool in server._tool_manager._tools.values():

@@ -1,9 +1,9 @@
-"""Inspect the host projection independently of FastMCP's internal validation model."""
+"""Inspect the host projection independently of MCPServer's internal validation model."""
 
 import json
 
 import pytest
-from mcp.server.fastmcp import FastMCP
+from mcp.server.mcpserver import MCPServer
 
 from rosclaw.mcp.server import build_server
 
@@ -44,9 +44,9 @@ async def test_discovery_preserves_every_constraint_and_actual_title_field(tmp_p
     def dump(tools):
         return {t.name: t.model_dump(mode="json", by_alias=True, exclude_none=True) for t in tools}
 
-    baseline = dump(await FastMCP.list_tools(server))
+    baseline = dump(await MCPServer.list_tools(server))
     projected = dump(await server.list_tools())
-    assert baseline == dump(await FastMCP.list_tools(server))
+    assert baseline == dump(await MCPServer.list_tools(server))
     assert projected == dump(await server.list_tools())
     if profile == "compat":
         assert baseline == projected

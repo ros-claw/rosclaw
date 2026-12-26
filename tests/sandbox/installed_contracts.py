@@ -112,13 +112,13 @@ async def test_console_scripts_share_one_daemon(tmp_path):
                 stdio_client(params) as (reader, writer),
                 ClientSession(reader, writer) as session,
             ):
-                assert (await session.initialize()).serverInfo.version == dist.version
+                assert (await session.initialize()).server_info.version == dist.version
                 assert {t.name for t in (await session.list_tools()).tools} == set(
                     HARNESS_TOOL_NAMES
                 )
                 status = await session.call_tool("get_runtime_status", {})
                 assert (
-                    status.structuredContent["data"]["daemon_instance_id"]
+                    status.structured_content["data"]["daemon_instance_id"]
                     == before["daemon_instance_id"]
                 )
                 if script == "rosclaw":
@@ -132,13 +132,13 @@ async def test_console_scripts_share_one_daemon(tmp_path):
                             "wait_timeout_sec": 5.0,
                         },
                     )
-                    receipt = response.structuredContent["data"]["receipt"]
+                    receipt = response.structured_content["data"]["receipt"]
                     assert receipt["final_state"] == "FAILED"
                     assert receipt["errors"][0]["code"] == "EXECUTOR_UNAVAILABLE"
                 result = await session.call_tool(
                     "get_execution_receipt", {"run_reference": receipt["action_id"]}
                 )
-                assert result.structuredContent["data"]["receipt"] == receipt
+                assert result.structured_content["data"]["receipt"] == receipt
                 assert client.get_execution_receipt(receipt["action_id"])["receipt"] == receipt
         after = client.get_runtime_status()
         assert after["daemon_pid"] == daemon.pid

@@ -64,7 +64,8 @@ async def _start_server(*args: str, rosclaw_home: Path) -> asyncio.subprocess.Pr
 
 
 @pytest.mark.asyncio
-async def test_harness_profile_advertises_only_robot_tools(tmp_path: Path) -> None:
+@pytest.mark.parametrize("handshake", ["discover", "initialize"])
+async def test_harness_profile_advertises_only_robot_tools(tmp_path: Path, handshake: str) -> None:
     params = StdioServerParameters(
         command=sys.executable,
         args=["-m", "rosclaw.entrypoint", "mcp", "serve", "--fixture"],
@@ -75,10 +76,15 @@ async def test_harness_profile_advertises_only_robot_tools(tmp_path: Path) -> No
         stdio_client(params) as (read, write),
         ClientSession(read, write) as session,
     ):
-        hello = await session.initialize()
-        assert hello.serverInfo.name == "rosclaw"
-        assert hello.serverInfo.version == rosclaw.__version__
-        instructions = hello.instructions
+        if handshake == "discover":
+            hello = await session.discover()
+            assert session.protocol_version in hello.supported_versions
+            assert session.initialize_result is None
+        else:
+            await session.initialize()
+        assert session.server_info.name == "rosclaw"
+        assert session.server_info.version == rosclaw.__version__
+        instructions = session.instructions
         assert instructions and "read_mcp_resource" in instructions
         resources = await session.list_resources()
         templates = await session.list_resource_templates()
@@ -87,33 +93,31 @@ async def test_harness_profile_advertises_only_robot_tools(tmp_path: Path) -> No
         skill_uri = "rosclaw://skills/rosclaw-robot/SKILL.md"
         assert [str(item.uri) for item in resources.resources] == ["rosclaw://daemon/status", skill_uri]
         skill = await session.read_resource(resources.resources[1].uri)
-        assert skill.contents[0].mimeType == "text/markdown"
+        assert skill.contents[0].mime_type == "text/markdown"
         assert skill.contents[0].text == (
             PLUGIN_SOURCE / "skills/rosclaw-robot/SKILL.md"
         ).read_text(encoding="utf-8")
         assert skill_uri in instructions
         status_hint = resources.resources[0].description
         assert status_hint and "daemon_instance_id" in status_hint and "daemon_blocker_values" in status_hint
-        history_hint = templates.resourceTemplates[0].description
+        history_hint = templates.resource_templates[0].description
         assert history_hint and "receipt.action_id" in history_hint and "error.code" in history_hint
-        for uri in (str(resources.resources[0].uri), templates.resourceTemplates[0].uriTemplate):
+        for uri in (str(resources.resources[0].uri), templates.resource_templates[0].uri_template):
             example = json.dumps({"server": "rosclaw", "uri": uri}, separators=(",", ":"))
             assert example in instructions
         assert "daemon_blocker_values" in instructions and "error.code" in instructions
         assert "request_guarded_action" in instructions
-        assert [t.uriTemplate for t in templates.resourceTemplates] == [
+        assert [t.uri_template for t in templates.resource_templates] == [
             "rosclaw://history/{body_id}/{domain}/{final_state}"
         ]
-        from pydantic import AnyUrl
-
-        readback = await session.read_resource(AnyUrl("rosclaw://history/demo/UNKNOWN/FAILED"))
+        readback = await session.read_resource("rosclaw://history/demo/UNKNOWN/FAILED")
         denied_history = json.loads(readback.contents[0].text)
         assert denied_history["error"]["code"] == "PHYSICAL_MEMORY_QUERY_INVALID"
         assert denied_history["usable_for_real_execution"] is False
         listed = await session.list_tools()
-        assert all("title" not in tool.inputSchema for tool in listed.tools)
+        assert all("title" not in tool.input_schema for tool in listed.tools)
         guarded = next(t for t in listed.tools if t.name == "request_guarded_action")
-        assert guarded.inputSchema["properties"]["title"]["type"] == "string"
+        assert guarded.input_schema["properties"]["title"]["type"] == "string"
         assert {tool.name for tool in listed.tools} == {
             "get_runtime_status",
             "get_robot_state",
@@ -133,17 +137,17 @@ async def test_harness_profile_advertises_only_robot_tools(tmp_path: Path) -> No
         assert len(listed.tools) == len({tool.name for tool in listed.tools})
         tools = {t.name: t for t in listed.tools}
         state = tools["get_robot_state"]
-        assert state.annotations.readOnlyHint is True
-        assert "replay_offset" in state.inputSchema["properties"]
+        assert state.annotations.read_only_hint is True
+        assert "replay_offset" in state.input_schema["properties"]
         shadow = tools["request_action"]
-        assert "replay_offset" in shadow.inputSchema["properties"]
-        assert "replay_offset" not in shadow.inputSchema["required"]
-        assert "replay_offset" not in tools["request_guarded_action"].inputSchema["properties"]
+        assert "replay_offset" in shadow.input_schema["properties"]
+        assert "replay_offset" not in shadow.input_schema["required"]
+        assert "replay_offset" not in tools["request_guarded_action"].input_schema["properties"]
         for guide in (shadow.description, state.description, instructions, skill.contents[0].text):
             assert "replay_offset" in guide and "target_m" in guide
             assert "origin" in guide and "recorded_position" in guide
         for tool in (state, shadow):
-            projection = tool.inputSchema["$defs"]["ReplayOffset"]
+            projection = tool.input_schema["$defs"]["ReplayOffset"]
             assert "reference" in projection["required"]
             assert set(projection["properties"]["reference"]["enum"]) == {"origin", "recorded_position"}
         assert "body_state.raw" in state.description and "body_state.source" in state.description
@@ -166,12 +170,12 @@ async def test_harness_profile_advertises_only_robot_tools(tmp_path: Path) -> No
         )
         assert json.loads(response.content[0].text)["error"]["code"] == "REPLAY_OFFSET_UNAVAILABLE"
         status = tools["get_action_status"]
-        assert status.annotations.readOnlyHint is True
-        assert set(status.inputSchema["properties"]) == {"action_id", "active_for_body", "expected_action_ref"}
+        assert status.annotations.read_only_hint is True
+        assert set(status.input_schema["properties"]) == {"action_id", "active_for_body", "expected_action_ref"}
         assert "active_for_body" in skill.contents[0].text
-        assert tools["cancel_approval"].annotations.readOnlyHint is False
-        assert tools["cancel_approval"].annotations.idempotentHint is False
-        assert tools["get_runtime_status"].annotations.readOnlyHint is True
+        assert tools["cancel_approval"].annotations.read_only_hint is False
+        assert tools["cancel_approval"].annotations.idempotent_hint is False
+        assert tools["get_runtime_status"].annotations.read_only_hint is True
         # Tool-only hosts may not expose resources or server instructions.
         tool_hint = tools["get_runtime_status"].description
         for field in ("daemon_instance_id", "supervision_state", "daemon_blocker_values", "error.code"):
@@ -190,18 +194,18 @@ async def test_harness_profile_advertises_only_robot_tools(tmp_path: Path) -> No
                 "near_xyz_m", "radius_m", "map_revision", "pixels_uv", "motion-contact"
             ))
         assert "only" in tools["get_execution_receipt"].description.lower()
-        recheck = tools["get_execution_receipt"].inputSchema["properties"]["verify_rgbd"]
+        recheck = tools["get_execution_receipt"].input_schema["properties"]["verify_rgbd"]
         assert recheck["type"] == "boolean" and recheck["default"] is False
         assert "PHYSICALLY_OBSERVED" in tools["request_guarded_action"].description
         assert "camera.capture_rgbd" in instructions and "verify_rgbd=true" in instructions
-        status_filter = tools["list_body_capabilities"].inputSchema["properties"]["status"]
+        status_filter = tools["list_body_capabilities"].input_schema["properties"]["status"]
         assert status_filter["default"] == "all"
         assert status_filter["enum"] == ["all", "enabled", "degraded", "disabled", "forbidden"]
         action_hint = tools["request_action"].description
         assert action_hint and "SHADOW" in action_hint and "get_execution_receipt" in action_hint
         assert "TASK_VERIFIED" in action_hint and "FINISHED" in action_hint and "CANCELLED" in action_hint
         for name in ("request_action", "request_guarded_action"):
-            inputs = tools[name].inputSchema["properties"]
+            inputs = tools[name].input_schema["properties"]
             payload = inputs["arguments"]
             assert payload["type"] == "object" and payload["additionalProperties"] is True
             assert "body_id" in payload["description"] and "{}" in payload["description"]
@@ -211,7 +215,7 @@ async def test_harness_profile_advertises_only_robot_tools(tmp_path: Path) -> No
             assert inputs["timeout_sec"]["maximum"] == 3600
             assert inputs["wait_timeout_sec"]["minimum"] == 0
             assert "receipt" in inputs["wait_timeout_sec"]["description"]
-        schema = tools["query_memory"].inputSchema
+        schema = tools["query_memory"].input_schema
         query = schema["properties"]["query"]
         if "$ref" in query:
             query = schema["$defs"][query["$ref"].split("/")[-1]]
@@ -246,38 +250,38 @@ async def test_harness_profile_advertises_only_robot_tools(tmp_path: Path) -> No
                 }
             },
         )
-        assert invalid.isError
-        assert invalid.structuredContent["error"]["code"] == "PHYSICAL_MEMORY_QUERY_INVALID"
-        assert invalid.structuredContent == json.loads(invalid.content[0].text)
-        # FastMCP decodes valid JSON strings before validation. A trailing
-        # brace leaves the entire value as a string, as in a real host trace.
+        assert invalid.is_error
+        assert invalid.structured_content["error"]["code"] == "PHYSICAL_MEMORY_QUERY_INVALID"
+        assert invalid.structured_content == json.loads(invalid.content[0].text)
+        # Refuse both valid and malformed double-encoded inputs without
+        # disclosing the submitted value.
         encoded = json.dumps({"body_id": "private-body-identity"})
         for value in (encoded, encoded + "}"):
             quoted = await session.call_tool("query_memory", {"query": value})
-            assert quoted.isError
-            error = quoted.structuredContent["error"]
+            assert quoted.is_error
+            error = quoted.structured_content["error"]
             assert error["code"] == "PHYSICAL_MEMORY_QUERY_INVALID"
             assert "object" in error["message"] and "string" in error["message"]
-            assert "private-body-identity" not in str(quoted.structuredContent)
+            assert "private-body-identity" not in str(quoted.structured_content)
             assert error["details"]["usable_for_real_execution"] is False
         state = await session.call_tool("get_runtime_status", {})
-        assert state.structuredContent["trust_level"] == "SYNTHETIC"
-        assert state.structuredContent["usable_for_real_execution"] is False
+        assert state.structured_content["trust_level"] == "SYNTHETIC"
+        assert state.structured_content["usable_for_real_execution"] is False
         stop = await session.call_tool("emergency_stop", {"reason": "stop test"})
-        assert stop.isError and stop.structuredContent == json.loads(stop.content[0].text)
-        assert stop.structuredContent["error"]["code"] == "STOP_UNVERIFIED"
-        assert stop.structuredContent["data"]["stopped"] is False
-        assert stop.structuredContent["data"]["request_dispatched"] is False
+        assert stop.is_error and stop.structured_content == json.loads(stop.content[0].text)
+        assert stop.structured_content["error"]["code"] == "STOP_UNVERIFIED"
+        assert stop.structured_content["data"]["stopped"] is False
+        assert stop.structured_content["data"]["request_dispatched"] is False
         guarded = next(tool for tool in listed.tools if tool.name == "request_guarded_action")
-        evidence_schema = guarded.inputSchema["properties"]["verification_evidence"]
+        evidence_schema = guarded.input_schema["properties"]["verification_evidence"]
         assert evidence_schema["anyOf"][0]["maxItems"] == 8
-        assert "verification_evidence" not in guarded.inputSchema["required"]
+        assert "verification_evidence" not in guarded.input_schema["required"]
         denied = await session.call_tool(
             "request_action",
             {"capability_id": "move", "arguments": {}, "execution_mode": "REAL"},
         )
-        assert denied.isError is True
-        assert denied.structuredContent == json.loads(denied.content[0].text)
+        assert denied.is_error is True
+        assert denied.structured_content == json.loads(denied.content[0].text)
         assert json.loads(denied.content[0].text)["error"]["code"] == "INTERACTION_REQUIRED"
 
 
@@ -347,8 +351,8 @@ async def test_harness_reads_original_daemon_receipt_after_restart(tmp_path):
             resources = await session.list_resources()
             assert str(resources.resources[0].uri) == "rosclaw://daemon/status"
             status = await session.call_tool("get_runtime_status", {})
-            assert status.isError is False
-            reported = status.structuredContent["data"]
+            assert status.is_error is False
+            reported = status.structured_content["data"]
             assert reported["running"] is True and reported["supervision_state"] == "DISARMED"
             assert reported["privilege_separated"] is False
             assert reported["ledger"]["integrity_verified"] is True
@@ -372,7 +376,7 @@ async def test_harness_reads_original_daemon_receipt_after_restart(tmp_path):
                 result.content[0].text, tool_name="request_action", expected_ok=True
             )["data"]["receipt"]
             assert receipt["final_state"] == "FAILED"
-            action_ref = result.structuredContent["data"]["action_ref"]
+            action_ref = result.structured_content["data"]["action_ref"]
             await _terminate_process(daemon)
             daemon, _ = await _start_daemon(tmp_path)
 
@@ -389,9 +393,9 @@ async def test_harness_reads_original_daemon_receipt_after_restart(tmp_path):
                 mismatch = await session.call_tool(
                     tool, {key: action_id, "expected_action_ref": "ref_" + "0" * 32}
                 )
-                assert mismatch.isError
-                assert mismatch.structuredContent["error"]["code"] == "ACTION_REF_MISMATCH"
-                assert mismatch.structuredContent["error"]["details"]["retryable"] is False
+                assert mismatch.is_error
+                assert mismatch.structured_content["error"]["code"] == "ACTION_REF_MISMATCH"
+                assert mismatch.structured_content["error"]["details"]["retryable"] is False
                 assert "EXECUTOR_UNAVAILABLE" not in mismatch.content[0].text
                 assert action_ref not in mismatch.content[0].text
             assert retrieved["receipt_owner"] == "rosclawd"
@@ -409,11 +413,11 @@ async def test_harness_reads_original_daemon_receipt_after_restart(tmp_path):
                         },
                     )
                     if expected == digest:
-                        assert not checked.isError
-                        assert checked.structuredContent["data"]["receipt_fact_sha256"] == digest
+                        assert not checked.is_error
+                        assert checked.structured_content["data"]["receipt_fact_sha256"] == digest
                     else:
-                        assert checked.isError
-                        assert checked.structuredContent["error"]["code"] == "RECEIPT_FACT_MISMATCH"
+                        assert checked.is_error
+                        assert checked.structured_content["error"]["code"] == "RECEIPT_FACT_MISMATCH"
                         assert "EXECUTOR_UNAVAILABLE" not in checked.content[0].text
             result = await session.call_tool("explain_execution", {"run_reference": action_id})
             explanation = _envelope(
@@ -700,8 +704,8 @@ async def _exercise_p0_tools(session: ClientSession, daemon_socket: Path) -> Non
         conflict = await session.call_tool(
             tool_name, arguments={**approval_key, "expected_daemon_instance_id": "daemon_" + "0" * 32}
         )
-        assert conflict.isError
-        assert conflict.structuredContent["error"]["code"] == "PROPOSAL_DAEMON_GENERATION_MISMATCH"
+        assert conflict.is_error
+        assert conflict.structured_content["error"]["code"] == "PROPOSAL_DAEMON_GENERATION_MISMATCH"
         assert proposal["daemon_instance_id"] not in str(conflict.content)
     status_result = await session.call_tool("get_approval_status", arguments=approval_key)
     status_payload = _envelope(
@@ -814,13 +818,13 @@ async def test_stdio_smoke(tmp_path: Path) -> None:
             ClientSession(read, write) as session,
         ):
             hello = await session.initialize()
-            assert hello.serverInfo.version == rosclaw.__version__
+            assert hello.server_info.version == rosclaw.__version__
             instructions = hello.instructions
             assert instructions and "rosclaw://" not in instructions
             tools = await session.list_tools()
             discovered = {t.name for t in tools.tools}
             assert discovered == EXPECTED_TOOLS
-            assert (await session.list_resource_templates()).resourceTemplates == []
+            assert (await session.list_resource_templates()).resource_templates == []
 
             await _exercise_p0_tools(session, socket_path)
     finally:
@@ -851,17 +855,17 @@ async def test_network_transports_expose_only_public_metadata(
         )
         async with connection as streams, ClientSession(streams[0], streams[1]) as session:
             hello = await session.initialize()
-            assert hello.serverInfo.version == rosclaw.__version__
+            assert hello.server_info.version == rosclaw.__version__
             instructions = hello.instructions
             assert instructions and "rosclaw://" not in instructions
             assert "request_guarded_action" not in instructions
             discovered = await session.list_tools()
             assert {tool.name for tool in discovered.tools} == {"get_product_status", "list_product_demos"}
             assert (await session.list_resources()).resources == []
-            assert (await session.list_resource_templates()).resourceTemplates == []
+            assert (await session.list_resource_templates()).resource_templates == []
             release = await session.call_tool("get_product_status", {})
-            assert release.isError is False
-            assert release.structuredContent == json.loads(release.content[0].text)
+            assert release.is_error is False
+            assert release.structured_content == json.loads(release.content[0].text)
             for name, arguments in (
                 ("get_runtime_status", {}),
                 ("request_action", {"capability_id": "move", "arguments": {}}),
@@ -872,7 +876,7 @@ async def test_network_transports_expose_only_public_metadata(
                 ("query_memory", {"query": {"body_id": "other-body"}}),
             ):
                 result = await session.call_tool(name, arguments)
-                assert result.isError is True
+                assert result.is_error is True
     finally:
         await _terminate_process(proc)
 
@@ -906,9 +910,9 @@ async def _assert_daemon_failure(tmp_path, socket_path, reason):
         await session.initialize()
         tool = await session.call_tool("get_runtime_status", {})
         status = await session.read_resource((await session.list_resources()).resources[0].uri)
-        assert tool.isError and tool.structuredContent == json.loads(tool.content[0].text)
+        assert tool.is_error and tool.structured_content == json.loads(tool.content[0].text)
         resource = json.loads(status.contents[0].text)
-        assert resource["error"] == tool.structuredContent["error"]
+        assert resource["error"] == tool.structured_content["error"]
         assert resource["error"]["code"] == reason
         assert resource["usable_for_real_execution"] is False
         assert "private-workspace" not in json.dumps(resource)

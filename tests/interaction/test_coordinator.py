@@ -91,6 +91,22 @@ def test_capability_detection_uses_negotiated_capabilities() -> None:
 
 
 @pytest.mark.asyncio
+async def test_request_capabilities_without_a_back_channel_require_independent_review():
+    context = FakeContext(form=True)
+    context.client_capabilities = context.client_params.capabilities
+    context.client_params = None
+    context.can_send_request = True
+    assert detect_interaction_capabilities(context).form_elicitation
+    context.can_send_request = False
+    backend = PendingBackend()
+    result = await InteractionCoordinator(InteractionClient(backend)).complete_prepared(
+        context, prepared_action=object(), approval_request=_approval()
+    )
+    assert result["decision"] == "APPROVAL_PENDING"
+    assert backend.confirmed == 0 and context.messages == []
+
+
+@pytest.mark.asyncio
 async def test_accept_dispatches_and_redacts_internal_control_plane_fields() -> None:
     backend = FakeBackend()
     context = FakeContext()

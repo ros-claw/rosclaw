@@ -14,7 +14,7 @@ class _NativeDecision(BaseModel):
 
 
 async def request_form_confirmation(ctx: Any, *, message: str) -> str:
-    """Return accept, decline, or cancel across supported FastMCP API versions."""
+    """Return accept, decline, or cancel for an MCP form."""
 
     high_level = getattr(ctx, "elicit", None)
     if callable(high_level):
@@ -23,7 +23,7 @@ async def request_form_confirmation(ctx: Any, *, message: str) -> str:
         session = ctx.request_context.session
         result = await session.elicit_form(
             message=message,
-            requestedSchema={"type": "object", "properties": {}},
+            requested_schema={"type": "object", "properties": {}},
             related_request_id=getattr(ctx, "request_id", None),
         )
     action = getattr(result, "action", "cancel")

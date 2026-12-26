@@ -343,14 +343,14 @@ def test_recheck_by_owner_over_socket_never_restarts_device(stdio_camera, monkey
             original = await session.call_tool(
                 "get_execution_receipt", {"run_reference": action_id}
             )
-            assert not original.isError
+            assert not original.is_error
             receipt = json.loads(original.content[0].text)["data"]
             assert "rgbd_verification" not in receipt
             result = await session.call_tool(
                 "get_execution_receipt", {"run_reference": action_id, "verify_rgbd": True}
             )
             payload = json.loads(result.content[0].text)
-            assert payload["ok"] is success and result.isError is not success
+            assert payload["ok"] is success and result.is_error is not success
             if not success:
                 assert payload["error"]["code"] == "RGBD_EVIDENCE_INVALID"
                 return

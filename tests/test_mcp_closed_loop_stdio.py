@@ -49,14 +49,14 @@ async def test_mcp_launchers_serve_the_same_robot_tools(tmp_path):
             ClientSession(read, write) as session,
         ):
             init = await session.initialize()
-            assert init.serverInfo.name == "rosclaw"
+            assert init.server_info.name == "rosclaw"
             tools = await session.list_tools()
             assert {tool.name for tool in tools.tools} >= CORE_TOOLS
             assert all(not tool.name.startswith("system.") for tool in tools.tools)
             observed.append(tools)
 
             result = await session.call_tool("get_robot_state", {})
-            assert not result.isError
+            assert not result.is_error
             payload = json.loads(result.content[0].text)
             assert payload["ok"] is True
             assert payload["execution_mode"] == "FIXTURE"

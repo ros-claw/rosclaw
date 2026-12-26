@@ -6,29 +6,16 @@ initialize handshake instead of mocking ``_handshake_stdio``.
 
 from __future__ import annotations
 
-import asyncio
+from mcp.server.mcpserver import MCPServer
 
-from mcp.server import Server
-from mcp.server.stdio import stdio_server
-from mcp.types import Tool
+server = MCPServer("echo")
 
 
-async def main() -> None:
-    server = Server("echo")
-
-    @server.list_tools()
-    async def list_tools() -> list[Tool]:
-        return [
-            Tool(
-                name="echo",
-                description="Echo the provided message.",
-                inputSchema={"type": "object", "properties": {}},
-            ),
-        ]
-
-    async with stdio_server() as (read, write):
-        await server.run(read, write, server.create_initialization_options())
+@server.tool()
+def echo() -> str:
+    """Echo the provided message."""
+    return "echo"
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    server.run()

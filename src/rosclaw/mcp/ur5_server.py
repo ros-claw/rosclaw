@@ -62,7 +62,9 @@ from mcp.server import Server  # noqa: E402
 from mcp.server.models import InitializationOptions  # noqa: E402
 from mcp.server.stdio import stdio_server  # noqa: E402
 from mcp.types import (  # noqa: E402
+    CallToolResult,
     ImageContent,
+    ListToolsResult,
     TextContent,
     Tool,
     ToolAnnotations,
@@ -288,7 +290,6 @@ class UR5MCPServer:
             print(f"[UR5MCP] Warning: Digital Twin model not found at {self.firewall_model_path}")
 
         # Create MCP server
-        self.server = Server("rosclaw-ur5-mcp")
         self._register_tools()
 
         # Spin ROS node in background
@@ -315,14 +316,13 @@ class UR5MCPServer:
     def _register_tools(self) -> None:
         """Register MCP tools."""
 
-        @self.server.list_tools()
         async def list_tools() -> list[Tool]:
             return [
                 Tool(
                     name="ur5_get_joint_states",
-                    annotations=ToolAnnotations(readOnlyHint=True),
+                    annotations=ToolAnnotations(read_only_hint=True),
                     description="Get current joint positions, velocities, and efforts",
-                    inputSchema={"type": "object", "properties": {}},
+                    input_schema={"type": "object", "properties": {}},
                 ),
                 Tool(
                     name="ur5_move_joints",
@@ -330,7 +330,7 @@ class UR5MCPServer:
                         "Legacy move interface; direct execution is blocked. Use canonical "
                         "request_action through rosclawd."
                     ),
-                    inputSchema={
+                    input_schema={
                         "type": "object",
                         "properties": {
                             "joint_positions": {
@@ -358,7 +358,7 @@ class UR5MCPServer:
                         "Legacy trajectory interface; direct execution is blocked. Use canonical "
                         "request_action through rosclawd."
                     ),
-                    inputSchema={
+                    input_schema={
                         "type": "object",
                         "properties": {
                             "waypoints": {
@@ -386,19 +386,19 @@ class UR5MCPServer:
                         "Request emergency stop through rosclawd; physical stop remains "
                         "unverified without independent observation"
                     ),
-                    inputSchema={"type": "object", "properties": {}},
+                    input_schema={"type": "object", "properties": {}},
                 ),
                 Tool(
                     name="ur5_get_limits",
-                    annotations=ToolAnnotations(readOnlyHint=True),
+                    annotations=ToolAnnotations(read_only_hint=True),
                     description="Get robot joint limits and safety parameters",
-                    inputSchema={"type": "object", "properties": {}},
+                    input_schema={"type": "object", "properties": {}},
                 ),
                 Tool(
                     name="ur5_validate_trajectory",
-                    annotations=ToolAnnotations(readOnlyHint=True),
+                    annotations=ToolAnnotations(read_only_hint=True),
                     description="Preview up to 256 six-axis waypoints in simulation only",
-                    inputSchema={
+                    input_schema={
                         "type": "object",
                         "properties": {
                             "waypoints": {
@@ -419,7 +419,6 @@ class UR5MCPServer:
                 ),
             ]
 
-        @self.server.call_tool()
         async def call_tool(name: str, arguments: dict) -> list[TextContent | ImageContent]:
             try:
                 if name == "ur5_get_joint_states":
@@ -438,6 +437,17 @@ class UR5MCPServer:
                     return [TextContent(type="text", text=f"Unknown tool: {name}")]
             except Exception as e:
                 return [TextContent(type="text", text=f"Error: {str(e)}")]
+
+        async def on_list_tools(ctx, params):
+            return ListToolsResult(tools=await list_tools())
+
+        async def on_call_tool(ctx, params):
+            content = await call_tool(params.name, params.arguments or {})
+            return CallToolResult(content=content)
+
+        self.server = Server(
+            "rosclaw-ur5-mcp", on_list_tools=on_list_tools, on_call_tool=on_call_tool
+        )
 
     async def _handle_get_joint_states(self) -> list[TextContent]:
         """Handle get_joint_states tool call."""

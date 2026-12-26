@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import threading
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
@@ -508,3 +509,64 @@ async def test_supervisor_cannot_be_replaced_by_different_session(host):
     finally:
         await h.client.aclose()
     assert h.methods.count("session.close_owned") == 1
+
+
+@pytest.mark.parametrize("mode", ["auto", "legacy"])
+async def test_disconnected_mcp_cannot_approve_or_keep_a_proposal_alive(
+    host, mode, monkeypatch, tmp_path
+):
+    from mcp import Client
+
+    from rosclaw.mcp.server import build_server
+    from rosclaw.mcp.tools import tool_session
+
+    monkeypatch.setenv("ROSCLAW_HOME", str(tmp_path))
+    monkeypatch.setattr("rosclaw.mcp.adapters.runtime_client.RuntimeClient", lambda **kw: host.client)
+    server = build_server(
+        transport="stdio",
+        host="localhost",
+        port=0,
+        robot_id="fixture",
+        profile=None,
+        project_root=str(tmp_path),
+        log_level="ERROR",
+    )
+    original = tool_session.get()
+    async with Client(server, mode=mode) as client:
+        result = await client.call_tool(
+            "request_guarded_action",
+            {
+                **CARD,
+                "capability_id": host.action.capability_id,
+                "arguments": host.action.arguments,
+                "body_id": host.action.body_id,
+                "action_id": "mcptest",
+                "timeout_sec": 1.5,
+                "required_evidence": "PHYSICALLY_OBSERVED",
+            },
+        )
+        data = result.structured_content["data"]
+        assert data["decision"] == "APPROVAL_PENDING"
+        assert data["request_id"] == proposal_id("mcptest")
+        assert data["command_dispatched"] is False
+        assert data["proposal"]["bound_review"] is True
+        assert "action_intent_hash" not in str(result)
+        assert host.methods.count(CREATE) == 1 and not host.calls
+        deliver = host.prepare_decision(data["request_id"])
+        assert tool_session.get() is original
+    assert tool_session.get() is original
+    assert host.methods.count("session.close_owned") == 1
+    assert not host.client._action_supervisors and not host.calls
+    assert not host.control.ledger.events(event_type="ACTION_SUBMITTED")
+    with pytest.raises(ControlPlaneError) as exc:
+        deliver()
+    assert exc.value.code == "PROPOSAL_NOT_PENDING"
+    proposal = host.control.operator_proposals.get(data["request_id"])
+    assert proposal.state.value == "INVALIDATED" and proposal.failure_code == "SESSION_NOT_ACTIVE"
+    assert host.control.get_runtime_status(OWNER)["permits"]["registered"] == 0
+    assert not host.control.ledger.events(event_type="ACTION_SUBMITTED") and not host.calls
+
+    records = (tmp_path / "logs/mcp/audit.jsonl").read_text().splitlines()
+    (record,) = [json.loads(line) for line in records]
+    assert "ctx" not in record["input_redacted"]
+    assert record["input_redacted"]["action_id"] == "mcptest"

@@ -18,7 +18,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Annotated, Any
 
-from mcp.server.fastmcp import Context
+from mcp.server.mcpserver import Context
 from pydantic import Field, SkipValidation, StrictBool, ValidationError
 
 from rosclaw.agent.tool_catalog import (
@@ -146,7 +146,7 @@ def _tool(coro_factory: Callable[..., Any]) -> ToolFunc:
 def _tool_wrapper(name: str, coro_factory: Callable[..., Any]) -> ToolFunc:
     """Wrap a tool coroutine so it returns a JSON envelope and catches errors.
 
-    The wrapper preserves the original tool signature so that FastMCP can expose
+    The wrapper preserves the original tool signature so that MCPServer can expose
     accurate input schemas, but declares a ``str`` return type so the JSON
     envelope is treated as unstructured text content.
     """
@@ -190,6 +190,9 @@ def _tool_wrapper(name: str, coro_factory: Callable[..., Any]) -> ToolFunc:
         latency_ms = (time.perf_counter() - started) * 1000
         # This redacted diagnostic log is best effort. The execution ledger
         # and permit consumption remain synchronous inside rosclawd.
+        # Never serialize the injected SDK request, session or transport
+        # metadata into a diagnostic record.
+        kwargs.pop("ctx", None)
         with contextlib.suppress(Exception):
             async with asyncio.timeout(0.1):
                 await offload(
@@ -198,7 +201,7 @@ def _tool_wrapper(name: str, coro_factory: Callable[..., Any]) -> ToolFunc:
         return json.dumps(envelope, ensure_ascii=False, default=str)
 
     # Preserve the original parameter schema for MCP discovery, but force the
-    # return annotation to ``str`` so FastMCP does not try to validate the JSON
+    # return annotation to ``str`` so MCPServer does not try to validate the JSON
     # envelope as structured output. Remove ``__wrapped__`` so introspection does
     # not follow the chain back to the original dict-returning signature.
     original_sig = inspect.signature(coro_factory, eval_str=True)
@@ -593,7 +596,7 @@ async def request_action(
 
 @_tool
 async def request_guarded_action(
-    ctx: Context[Any, Any, Any],
+    ctx: Context[Any, Any],
     capability_id: str,
     arguments: _CapabilityArguments,
     title: str,

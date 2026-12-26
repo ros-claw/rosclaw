@@ -9,7 +9,7 @@ import argparse
 import json
 from pathlib import Path
 
-from mcp.server.fastmcp import FastMCP
+from mcp.server.mcpserver import MCPServer
 
 from rosclaw.connectors.ros.context.body import configured_ros_body
 from rosclaw.connectors.ros.context.compiler import compile_agent_summary
@@ -24,7 +24,7 @@ def main():
     parser.add_argument("--endpoint", default="ws://127.0.0.1:19090")
     args = parser.parse_args()
     specification = json.loads((args.directory / "body.json").read_text())
-    server = FastMCP("ros-expert-gazebo-acceptance")
+    server = MCPServer("ros-expert-gazebo-acceptance")
 
     @server.tool(name="ros.observe_system")
     def observe_system() -> dict:
