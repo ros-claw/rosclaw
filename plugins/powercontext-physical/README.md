@@ -12,7 +12,17 @@ PowerContext 1.6.2 Server uses FastMCP with MCP 1.x. The Core environment
 also serves the CLI and the agent's MCP server. No server dependency is
 needed there.
 
-With a matching installed Core wheel in `.venv`, run these commands from a
+When provisioning a new Core environment with uv, precompile the reviewed
+wheel and its dependencies. Each eligible search starts an isolated reader that
+can use existing bytecode but cannot write its own cache. Use the path to
+the exact wheel approved for the deployment.
+
+```sh
+uv venv --python 3.12 .venv
+uv pip install --compile-bytecode --python .venv/bin/python "${CORE_WHEEL:?Set CORE_WHEEL to the reviewed wheel path}[powercontext]"
+```
+
+With Core already installed in `.venv`, run the following commands from a
 deployment directory owned by the service operator. Pick a new output
 directory for each upgrade.
 
@@ -50,8 +60,8 @@ the server. Verify both digests in `GET /v1/plugins`.
    A successful probe covers the selected viewer and receipt only.
    Deploy a new Scope if the authorized audience or receipt mapping changes.
 
-Each Source or generation batch starts one bounded Core reader, which
-receives only the physical scope and database URL in its environment.
+Each Source check, generation batch or eligible search starts one bounded
+Core reader. Its environment contains only the physical scope and database URL.
 Receipt locators travel over standard input. PowerContext credentials and
 the user's prompt stay out of the reader. Without a configured reader,
 Source delivery reports the store as unavailable.

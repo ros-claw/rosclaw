@@ -447,7 +447,10 @@ reports `FACT_IDENTITY_CONFLICT`. Reconcile the source records before use.
 Use the [viewer configuration](plugins/powercontext-physical/README.md#verify-an-artifact-as-a-viewer)
 and a known active receipt that has already been indexed. Run this read-only
 check with the installed `rosclaw[powercontext]` wheel. Supply the digest
-from the original SeekDB fact.
+from the original SeekDB fact. The plugin checks that fact again during
+search. An empty search can indicate a missing, ambiguous or changed fact,
+or an unavailable reader. Check the configured Core interpreter and its
+read access to the correct SeekDB scope before reindexing.
 
 ```bash
 rosclaw memory powercontext-ready --body "$BODY" --domain SHADOW \

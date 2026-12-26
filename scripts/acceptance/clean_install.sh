@@ -25,7 +25,7 @@ command -v uv >/dev/null 2>&1 || {
 unset PYTHONPATH
 uv build --wheel --out-dir "${WORKSPACE}/dist" "${ROOT}"
 uv venv --python "${PYTHON_VERSION}" "${WORKSPACE}/venv"
-uv pip install --python "${WORKSPACE}/venv/bin/python" "${WORKSPACE}"/dist/*.whl
+uv pip install --compile-bytecode --python "${WORKSPACE}/venv/bin/python" "${WORKSPACE}"/dist/*.whl
 
 export ROSCLAW_HOME="${WORKSPACE}/home"
 CLI="${WORKSPACE}/venv/bin/rosclaw"
@@ -45,6 +45,13 @@ SOCKET="${ROSCLAW_HOME}/run/rosclawd.sock"
       cmp "$ROOT/src/rosclaw_receipts/$module.py" "$deployed/$plugin/rosclaw_receipts/$module.py"
     done
   done
+  # Exercise the exported plugins without Core, its test conftest, or its MCP SDK.
+  uv venv --python "$PYTHON_VERSION" "$WORKSPACE/pc-contract"
+  pc_python="$WORKSPACE/pc-contract/bin/python"
+  uv pip install --python "$pc_python" 'powercontext==1.6.2' 'pytest>=8,<10'
+  ROSCLAW_TEST_PC_PLUGINS="$deployed" PYTHONPATH="$deployed/rosclaw-physical-memory" \
+    "$pc_python" -P -B -m pytest -q -c /dev/null --noconftest --import-mode=importlib \
+    -p no:cacheprovider "$ROOT/tests/memory/test_powercontext_physical_plugins.py"
   mkdir project
   "${CLI}" agent plugins host-plugins --project-root project --workspace "${ROSCLAW_HOME}" --daemon-socket "${SOCKET}"
   "${WORKSPACE}/venv/bin/python" -I - <<'PY_PLUGINS'

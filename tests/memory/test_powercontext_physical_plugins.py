@@ -1,6 +1,7 @@
 """Local contract tests for the optional PowerContext 1.6.2 declarations."""
 
 import asyncio
+import os
 from pathlib import Path
 
 import pytest
@@ -10,7 +11,12 @@ pytest.importorskip("powercontext")
 from powercontext.builtin.plugins.manifest import load_plugin
 from powercontext.plugins import ApiError
 
-ROOT = Path(__file__).resolve().parents[2] / "plugins" / "powercontext-physical"
+ROOT = Path(
+    os.environ.get(
+        "ROSCLAW_TEST_PC_PLUGINS",
+        Path(__file__).resolve().parents[2] / "plugins" / "powercontext-physical",
+    )
+)
 
 
 def test_powercontext_loads_declarations_and_rejects_claimed_receipt_content():
