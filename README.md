@@ -667,7 +667,11 @@ is created automatically. Python callers using `MemoryInterface`,
 
 For hybrid search, install `.[seekdb]` and run
 `bash .github/fixtures/prepare-minilm.sh` from a checkout as the account
-that will use the model. Enable `storage.retrieval.enabled` in
+that will use the model. This setup step can download the six pinned assets.
+The default native index checks them locally before encoding documents or
+queries. Missing assets cause an embedding availability error. A checksum
+mismatch blocks use of those weights. SQL receipt reads and full-text
+search do not need the model. Enable `storage.retrieval.enabled` in
 `~/.rosclaw/config/rosclaw.yaml` (under `$ROSCLAW_HOME` for a custom home). The optional index lives in
 `<database>_index` on the same server.
 

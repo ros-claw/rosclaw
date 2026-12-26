@@ -7,6 +7,7 @@ from functools import cached_property
 from pathlib import Path
 from typing import Any
 
+from .errors import EmbeddingUnavailableError, ModelRevisionChangedError
 from .profile import MINILM_384
 
 
@@ -19,13 +20,22 @@ class MiniLMProvider:
         manifest = Path(__file__).with_suffix(".sha256").read_text(encoding="ascii")
         for line in manifest.splitlines():
             expected, name = line.split()
-            with (root / "onnx" / name).open("rb") as stream:
-                if hashlib.file_digest(stream, "sha256").hexdigest() != expected:
-                    raise ValueError(f"MiniLM asset digest mismatch: {name}")
+            try:
+                with (root / "onnx" / name).open("rb") as stream:
+                    if hashlib.file_digest(stream, "sha256").hexdigest() != expected:
+                        raise ModelRevisionChangedError(f"MiniLM asset digest mismatch: {name}")
+            except OSError as exc:
+                raise EmbeddingUnavailableError(f"Local MiniLM asset unavailable: {name}") from exc
 
         from pyseekdb.utils.embedding_functions import OnnxEmbeddingFunction
 
-        return OnnxEmbeddingFunction(
+        class OfflineModel(OnnxEmbeddingFunction):
+            def _download_model_if_not_exists(self) -> None:
+                # The SDK checks again on every call, even after model initialization.
+                # Missing files must never trigger downloads during a read or write.
+                return None
+
+        return OfflineModel(
             model_name=root.name, hf_model_id=self.profile.model_id,
             dimension=self.profile.dimension, download_path=root,
         )

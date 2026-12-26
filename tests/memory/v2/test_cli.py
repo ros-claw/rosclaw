@@ -113,6 +113,8 @@ def test_query_native_without_active_declares_fallback(
     path = shared_embedded_seekdb_target["path"]
     client, repo, _ = _open_stack(_native_stack_args(path))
     client.delete_where("memory_items", {})
+    # A preceding projection rebuild in the shared engine can leave an ACTIVE pointer.
+    client.delete_where("projection_registry", {})
     repo.store(
         MemoryItem(
             memory_type="episodic",

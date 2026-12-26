@@ -37,12 +37,14 @@ def store(shared_embedded_seekdb_target):
     )
     store.connect()
     store.delete_where("memory_items", {})
+    store.delete_where("projection_registry", {})
     try:
         yield store
     finally:
         if not store.is_connected():
             store.connect()
         store.delete_where("memory_items", {})
+        store.delete_where("projection_registry", {})
         store.disconnect()
 
 
@@ -227,3 +229,23 @@ def test_server_mode_native_retrieval() -> None:
     finally:
         store.delete_where("memory_items", {"robot_id": "rh56_rps_robot"})
         store.disconnect()
+
+
+def test_default_collection_never_invokes_download_capable_encoder(store, monkeypatch, tmp_path):
+    """Exercise real SDK wiring with a new HOME and no model cache."""
+    from rosclaw.embedding.errors import EmbeddingUnavailableError
+
+    collection = store._collection("memory_items")
+    assert collection.embedding_function.model_name == "all-MiniLM-L6-v2"
+
+    def reject(*args, **kwargs):
+        pytest.fail("implicit SDK embedding requested")
+
+    monkeypatch.setattr(type(collection.embedding_function), "__call__", reject)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    with pytest.raises(EmbeddingUnavailableError):
+        store.insert("memory_items", _sample_records()[0])
+    with pytest.raises(EmbeddingUnavailableError):
+        store.similar("memory_items", "test")
+    assert store.count("memory_items") == 0
+    assert not (tmp_path / ".cache").exists()

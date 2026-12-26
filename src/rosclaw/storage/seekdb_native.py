@@ -2,8 +2,8 @@
 
 ``SeekDBRetrievalStore`` implements the :class:`StructuredStore` knowledge-store
 interface on top of native SeekDB collections — one collection per knowledge
-table.  Records live as collection metadata; the built-in server-side
-embedder vectorizes the document text, giving:
+table.  Records live as collection metadata; the local pinned MiniLM
+provider vectorizes the document text, giving:
 
 * native vector search (:meth:`similar`);
 * native BM25 full-text (``hybrid_search`` ``where_document.$contains``);
@@ -31,10 +31,13 @@ from contextlib import ExitStack
 from itertools import islice
 from pathlib import Path
 from threading import Lock
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from rosclaw.memory.seekdb_client import StructuredStore
 from rosclaw.storage.seekdb_compat import detect_capabilities, log_capabilities
+
+if TYPE_CHECKING:
+    from rosclaw.embedding.minilm import MiniLMProvider
 
 # ADR-0010 compat (PR-DF-01): keep the pre-rename module attribute
 SeekDBClient = StructuredStore
@@ -231,6 +234,7 @@ class SeekDBRetrievalStore(StructuredStore):
         self._client_stack: ExitStack | None = None
         self._collections: dict[str, Any] = {}
         self._capabilities: Any | None = None
+        self._minilm: MiniLMProvider | None = None
 
     # ------------------------------------------------------------------
     # Lifecycle
@@ -424,6 +428,29 @@ class SeekDBRetrievalStore(StructuredStore):
     # CRUD
     # ------------------------------------------------------------------
 
+    def _local_vectors(self, collection: Any, texts: list[str]) -> dict[str, Any]:
+        """Supply explicit vectors so the default SDK embedder cannot fetch weights."""
+        ef = getattr(collection, "embedding_function", None)
+        if getattr(ef, "model_name", None) != "all-MiniLM-L6-v2":
+            return {}
+        # A custom encoder may reuse the same display name with other weights.
+        from pyseekdb import DefaultEmbeddingFunction
+
+        from rosclaw.embedding.minilm import MiniLMProvider
+
+        if type(ef) is not DefaultEmbeddingFunction:
+            return {}
+
+        if self._minilm is None:
+            self._minilm = MiniLMProvider()
+        return {"embeddings": self._minilm.encode_documents(texts)}
+
+    def _vector_query(self, collection: Any, text: str) -> dict[str, Any]:
+        vectors = self._local_vectors(collection, [text])
+        if vectors:
+            return {"query_embeddings": vectors["embeddings"]}
+        return {"query_texts": [text]}
+
     def _upsert(self, table: str, records: list[dict]) -> list[str]:
         import uuid
 
@@ -435,7 +462,9 @@ class SeekDBRetrievalStore(StructuredStore):
         # pyseekdb automatically embeds any supplied documents. The registry
         # must work offline, including during a missing-provider fallback.
         documents = None if table == REGISTRY_TABLE else [self._document_text(r) for r in records]
-        self._collection(table).upsert(ids=ids, metadatas=metadata, documents=documents)
+        collection = self._collection(table)
+        vectors = self._local_vectors(collection, documents) if documents else {}
+        collection.upsert(ids=ids, metadatas=metadata, documents=documents, **vectors)
         return ids
 
     def insert(self, table: str, record: dict) -> str:
@@ -574,6 +603,7 @@ class SeekDBRetrievalStore(StructuredStore):
             ids=[record_id],
             documents=[document] if document else None,
             metadatas=[metadata],
+            **(self._local_vectors(collection, [document]) if document else {}),
         )
         return True
 
@@ -631,7 +661,7 @@ class SeekDBRetrievalStore(StructuredStore):
         """Native vector search with optional metadata pre-filter."""
         collection = self._collection(table)
         result = collection.query(
-            query_texts=[query_text],
+            **self._vector_query(collection, query_text),
             where=filters or None,
             n_results=limit,
             include=["metadatas", "distances"],
@@ -671,7 +701,7 @@ class SeekDBRetrievalStore(StructuredStore):
         if query_embedding is not None:
             knn["query_embeddings"] = [query_embedding]
         else:
-            knn["query_texts"] = [query_text]
+            knn.update(self._vector_query(collection, query_text))
         if filters:
             knn["where"] = filters
         query_leg: dict[str, Any] = {
@@ -854,6 +884,9 @@ class SeekDBServerRetrievalStore(SeekDBRetrievalStore):
             provision=provision,
         )
 
+
+if TYPE_CHECKING:
+    from rosclaw.embedding.minilm import MiniLMProvider
 
 # ADR-0010 compatibility aliases (PR-DF-01): pre-rename names.
 SeekDBNativeStore = SeekDBRetrievalStore

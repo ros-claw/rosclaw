@@ -115,3 +115,51 @@ def test_native_keys_are_canonical_and_immutable():
     with pytest.raises(ValueError):
         store.update("memory_items", "42", {"status": "active"})
     collection.update.assert_not_called()
+
+
+def test_default_vectors_require_local_assets_before_any_sdk_embedding(tmp_path, monkeypatch):
+    from unittest.mock import Mock
+
+    import pytest
+
+    from rosclaw.embedding.errors import EmbeddingUnavailableError
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    collection = Mock(dimension=384)
+    sdk = pytest.importorskip("pyseekdb")
+    collection.embedding_function = sdk.DefaultEmbeddingFunction()
+    collection.get.return_value = {"ids": ["a"], "metadatas": [{"id": "a"}]}
+    collection.query.return_value = collection.hybrid_search.return_value = {}
+    store = SeekDBNativeStore(path=str(tmp_path))
+    store._collections["memory_items"] = collection
+    with pytest.raises(EmbeddingUnavailableError):
+        store.insert("memory_items", {"id": "a", "document": "test"})
+    with pytest.raises(EmbeddingUnavailableError):
+        store.update("memory_items", "a", {"document": "test"})
+    with pytest.raises(EmbeddingUnavailableError):
+        store.similar("memory_items", "test")
+    with pytest.raises(EmbeddingUnavailableError):
+        store.hybrid_search("memory_items", "test")
+    collection.upsert.assert_not_called()
+    collection.update.assert_not_called()
+    collection.query.assert_not_called()
+    collection.hybrid_search.assert_not_called()
+    assert store.fulltext_search("memory_items", "test") == []
+    assert store.hybrid_search("memory_items", "test", query_embedding=[0.0] * 384) == []
+
+
+def test_minilm_absent_or_corrupt_is_unavailable(tmp_path, monkeypatch):
+    import pytest
+
+    from rosclaw.embedding.errors import EmbeddingUnavailableError, ModelRevisionChangedError
+    from rosclaw.embedding.minilm import MiniLMProvider
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    provider = MiniLMProvider()
+    with pytest.raises(EmbeddingUnavailableError):
+        provider.encode_queries(["query"])
+    root = tmp_path / ".cache/pyseekdb/onnx_models/all-MiniLM-L6-v2/onnx"
+    root.mkdir(parents=True)
+    (root / "config.json").write_bytes(b"wrong")
+    with pytest.raises(ModelRevisionChangedError):
+        provider.encode_documents(["fact"])
