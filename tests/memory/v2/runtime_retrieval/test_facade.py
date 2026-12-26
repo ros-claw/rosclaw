@@ -775,3 +775,38 @@ def test_benchmark_recency_is_independent_of_live_expiry(monkeypatch):
                 response = facade.retrieve(query)
                 assert [hit.memory_id for hit in response.candidates] == expected
                 assert observed == [scoring_time] * len(expected)
+
+
+def test_aliases_only_expand_the_failure_search_without_changing_evidence_or_embeddings():
+    provider = FakeProvider(FAKE_PROFILE)
+    rows = [_failure_row("one", "rh56_left_01", "middle")]
+    store = FakeNativeStore(
+        collections={PHYSICAL: rows}, registry_rows=_pointer_and_build_rows(physical=PHYSICAL),
+    )
+    searches, reranked = [], []
+    original = store.hybrid_search
+
+    def observe(table, query_text, *args, **kwargs):
+        searches.append(query_text)
+        return original(table, query_text, *args, **kwargs)
+
+    class Worker:
+        def score(self, text, documents):
+            reranked.append(text)
+            return [1.0 for _ in documents]
+
+    store.hybrid_search = observe
+    facade = build_retrieval_facade(
+        native_store=store, provider_resolver=_resolver(provider), reranker=Worker()
+    )
+    text = "左手中指关节未到位"
+    query = MemoryQuery(text=text)
+    assert facade.retrieve(query, purpose=RetrievalPurpose.HOW_INTERVENTION).candidates
+    assert len(searches) == 1 and searches[0].startswith(text)
+    assert {"middle", "joint_not_reached"} <= set(searches[0].split())
+    assert query.text == text and reranked == [text] and provider.calls == [("query", [text])]
+    facade.retrieve(query, purpose=RetrievalPurpose.HUMAN_SEARCH)
+    assert searches[1] == text
+    for conflict in ("中指和拇指都未到位", "中指未出现关节未到位", "中指过流且关节未到位"):
+        result = facade.retrieve(MemoryQuery(text=conflict), purpose=RetrievalPurpose.HOW_INTERVENTION)
+        assert searches[-1] == conflict and not result.candidates

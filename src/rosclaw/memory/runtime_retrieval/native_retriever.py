@@ -181,7 +181,21 @@ class VersionedNativeRetriever:
 
         # Retry only changes metadata constraints, never the query embedding.
         vector = provider.encode_queries([text])[0] if provider is not None else None
-        rows = self._search(descriptor.physical_collection, text, filters, window, vector)
+        # A local-language report and a canonical event can share no BM25
+        # tokens. Only expand the index lookup for an unambiguous fault.
+        # Retain the original text for embedding, rechecks and reranking.
+        lexical = text
+        if (
+            policy.requires_failure_evidence(query.outcome)
+            and terms.exact.get("failure_types")
+            and not terms.denied
+            and all(len(values) == 1 for values in terms.exact.values())
+        ):
+            present = set(text.lower().split())
+            for key in ("joints", "gestures", "failure_types"):
+                if (names := terms.exact.get(key)) and names[0] not in present:
+                    lexical += " " + names[0]
+        rows = self._search(descriptor.physical_collection, lexical, filters, window, vector)
 
         if constrained and not rows:
             if not policy.cross_body_allowed:
@@ -190,7 +204,7 @@ class VersionedNativeRetriever:
                 unfiltered = dict(filters)
                 unfiltered.pop("body_id", None)
                 rows = self._search(
-                    descriptor.physical_collection, text, unfiltered, window, vector
+                    descriptor.physical_collection, lexical, unfiltered, window, vector
                 )
                 notes["cross_body_retry"] = policy.cross_body  # annotate | demote
 

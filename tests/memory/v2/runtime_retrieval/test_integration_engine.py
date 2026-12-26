@@ -209,3 +209,23 @@ def test_rechecks_index_only_records(active_collection, withdraw, rerank, monkey
     assert result.reranker_applied is rerank and not result.fallback
     assert [c.memory_id for c in result.candidates] == ([] if withdraw else ["mem_it_left_middle"])
     assert result.attempts[-1].reason == ("candidate_invalidated" if withdraw else None)
+
+
+def test_active_bm25_can_find_a_canonical_fault_from_chinese(active_collection):
+    client, physical = active_collection
+    # No shared text between the Chinese report and the English event.
+    row = dict(
+        _records()[0], id="alias-only", joint_name="thumb", title="thumb",
+        document="thumb joint_not_reached", evidence_refs='["evt"]',
+    )
+    mgr = VersionedCollectionManager(client, FakeProvider(FAKE_PROFILE))
+    mgr.build("memory_items", [row], analyzer="ik")
+    active = mgr.activate("memory_items", analyzer="ik")
+    assert active["physical_collection"] != physical
+    facade = build_retrieval_facade(native_store=client)
+    purpose = RetrievalPurpose.HOW_INTERVENTION
+    hit = facade.retrieve(MemoryQuery(text="左手拇指关节未到位"), purpose=purpose)
+    assert hit.retrieval_mode == MODE_ACTIVE_BM25
+    assert [c.memory_id for c in hit.candidates] == ["alias-only"]
+    for text in ("左手拇指根关节未到位", "右手拇指关节未到位", "左手拇指过流", "左手拇指未出现关节未到位"):
+        assert not facade.retrieve(MemoryQuery(text=text), purpose=purpose).candidates
