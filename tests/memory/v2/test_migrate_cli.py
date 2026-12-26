@@ -64,6 +64,19 @@ def test_migrate_cli_and_idempotency(tmp_path, monkeypatch, capsys):
     assert second["deduplicated"] == 3
     assert db.read_bytes() == before
 
+    from rosclaw.memory.repository import MemoryRepository
+
+    store.connect()
+    repo = MemoryRepository(store)
+    [failure] = repo.query({"memory_type": "failure"})
+    assert repo.forget(failure.memory_id) == (True, False)
+    store.disconnect()
+    assert main() == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["suppressed"] == 1 and result["skipped"] == 0
+    assert result["deduplicated"] == 2 and result["migrated"] == 0
+    assert db.read_bytes() == before
+
 
 def test_migrate_missing_db_is_clean_error(tmp_path, monkeypatch, capsys):
     monkeypatch.setenv("ROSCLAW_HOME", str(tmp_path / ".rosclaw"))

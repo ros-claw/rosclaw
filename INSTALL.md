@@ -504,6 +504,29 @@ delivery command. The worker checks the destination binding and reconciles
 the original identity. Damaged rows require recovery from trusted evidence.
 Replaying the feed into the same queue leaves quarantined keys in place.
 
+### Upgrade a SeekDB memory store
+
+Stop writers and take a recovery copy with the installed version. Use
+the migration account to run `rosclaw db status --json`, then
+`rosclaw db provision` and `rosclaw db doctor --json`. For an already
+provisioned database, `rosclaw db doctor --fix` can apply pending scripts.
+Migration 042 introduces `forgotten_experience_sources`. If 042 is already
+recorded but the table is missing, recover from a trusted backup. Creating
+an empty table could make old recommendations searchable again.
+
+History readers and legacy importers need SELECT on the new table.
+The role performing `memory forget` needs SELECT, INSERT and UPDATE on it.
+The offline importer also needs SELECT and UPDATE on
+`physical_restore_guard` to serialize imports and restores. These grants
+do not apply to callers that only read the two physical fact views.
+
+Version 3 domain backups include the source digests. Version 2 backups
+remain readable but cannot reconstruct links deleted before the upgrade.
+Restoring a backup predating a deletion also predates its exclusion.
+Reconcile those deletions before enabling search or importing old archives.
+Keep all writers on the same schema version. For rollback, restore the
+matching pre-upgrade backup offline and reconcile intervening changes.
+
 ### Migrate a frozen ROSClaw 1.3 database
 
 Keep the original workspace and engine offline and make a separate recovery

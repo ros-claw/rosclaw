@@ -16,6 +16,7 @@ from typing import Any
 
 from rosclaw.firstboot.config import load_rosclaw_yaml
 from rosclaw.firstboot.workspace import resolve_home
+from rosclaw.memory.seekdb_client import SeekDBSQLStore
 from rosclaw.practice.config import get_default_data_root
 from rosclaw.practice.storage.catalog import PracticeCatalog, reconcile_catalog_path
 from rosclaw.practice.storage.events import iter_recording_events, recording_lines
@@ -125,6 +126,8 @@ def _migration_status(client: Any, backend: str) -> dict[str, Any]:
         runner = MigrationRunner()
         with client._connection as connection:
             pending = runner.pending(connection, backend)
+            if not pending and isinstance(client, SeekDBSQLStore):
+                client.check_source_history(connection)
         return {"pending": len(pending), "versions": pending}
     except Exception as exc:  # noqa: BLE001
         return {"pending": None, "error": storage_error(exc)}
@@ -257,7 +260,7 @@ def _fact_reader_status(args: argparse.Namespace) -> int:
     import pymysql
 
     from rosclaw.daemon.receipt_feed import validate_scope
-    from rosclaw.memory.seekdb_client import FACT_TABLES, SeekDBSQLStore, validate_physical_fact
+    from rosclaw.memory.seekdb_client import FACT_TABLES, validate_physical_fact
 
     try:
         if any(value is not None for value in (args.backend, args.url, args.path)):
@@ -794,6 +797,8 @@ def cmd_db_doctor(args: argparse.Namespace) -> int:
                     applied = runner.apply(connection, backend)
                     fixes.extend(f"Applied migration {v}." for v in applied)
                     pending = runner.pending(connection, backend)
+                if not pending and isinstance(client, SeekDBSQLStore):
+                    client.check_source_history(connection)
             checks.append(("migrations", f"{len(pending)} pending", not pending))
             if pending:
                 issues.append(f"Pending migrations: {pending}")
@@ -1439,7 +1444,6 @@ def add_data_subparser(subparsers: Any) -> Any:
 
 def cmd_db_provision(args: argparse.Namespace) -> int:
     """Explicit DDL, separate from ordinary application connections."""
-    from rosclaw.memory.seekdb_client import SeekDBSQLStore
 
     cfg = _load_storage_config(args)
     if cfg["backend"] != "mysql" or not cfg["url"]:
@@ -1471,8 +1475,6 @@ def cmd_fact_views(args: argparse.Namespace) -> int:
     import os
 
     import pymysql
-
-    from rosclaw.memory.seekdb_client import SeekDBSQLStore
 
     try:
         store = SeekDBSQLStore(os.environ.get("ROSCLAW_SEEKDB_URL", ""))

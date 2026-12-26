@@ -323,3 +323,40 @@ def test_migration_cannot_append_to_recorded_episode(repo):
     before = repo.trace(item.memory_id)
     assert repo.migrate_experience_graph()["skipped"] == 1
     assert repo.trace(item.memory_id) == before
+
+
+def test_mixed_history_filters_exact_sources_before_choosing_metadata(repo):
+    store = repo._client
+    row = {"robot_id": "r1", "instruction": "scan", "timestamp": 1, "event_type": "retired"}
+    store.insert("experience_graph", dict(row, id="prior"))
+    assert repo.migrate_experience_graph()["migrated"] == 1
+    [original] = repo.query()
+    assert repo.forget(original.memory_id) == (True, False)
+    store.insert("experience_graph", dict(row, id="PRIOR", timestamp=2, event_type="new"))
+    assert [r["id"] for r in store.unlinked_experiences("r1", None, 1)] == ["PRIOR"]
+    assert repo.migrate_experience_graph()["suppressed"] == 1
+    [current] = repo.query()
+    assert current.memory_id != original.memory_id
+    assert repo.forget(original.memory_id) == (False, False)
+    assert current.evidence_refs == ["PRIOR"]
+    assert current.metadata == {"event_type": "new", "legacy_id": "PRIOR"}
+    assert current.event_time == 2
+    assert not store.unlinked_experiences("r1", None, 1)
+    source = InMemoryKnowledgeStore()
+    source.connect()
+    source.insert("experience_graph", dict(row, robot_id="R1", id="prior"))
+    assert repo.migrate_experience_graph(source=source)["migrated"] == 1
+    assert repo.query({"robot_id": "R1"})[0].evidence_refs == ["prior"]
+
+
+def test_migration_cannot_reactivate_retired_content_with_another_source(repo):
+    row = {"robot_id": "r", "instruction": "scan", "timestamp": 1}
+    repo._client.insert("experience_graph", dict(row, id="first"))
+    assert repo.migrate_experience_graph()["migrated"] == 1
+    [old] = repo.query()
+    assert repo.mark_status(old.memory_id, "superseded")
+    other = InMemoryKnowledgeStore()
+    other.connect()
+    other.insert("experience_graph", dict(row, id="next"))
+    assert repo.migrate_experience_graph(source=other)["skipped"] == 1
+    assert not repo.query()

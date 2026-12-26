@@ -540,7 +540,7 @@ class MemoryInterface(LifecycleMixin):
         return top(len(keywords.intersection(self._tokenize(label))) for label in labels)
 
     def _history(self, outcome: str | None, limit: int) -> list[dict]:
-        if isinstance(self._client, SeekDBSQLStore):
+        if isinstance(self._client, (SeekDBSQLStore, InMemoryStructuredStore)):
             return self._client.unlinked_experiences(self._robot_id, outcome, limit)
         filters = {"robot_id": self._robot_id}
         if outcome:

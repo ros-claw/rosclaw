@@ -344,3 +344,30 @@ def test_collection_migration_reads_bounded_pages_and_verifies_real_ids(tmp_path
     source.rows["44"]["id"] = "shadow"
     with pytest.raises(ValueError):
         StoreMigrator(src).dump(tmp_path / "mismatch")
+
+
+def test_domain_v3_requires_suppressions_but_v2_remains_readable(pair, tmp_path):
+    src, dst = pair
+    src.insert("experience_graph", {"id": "first", "robot_id": "old"})
+    dump = tmp_path / "backup"
+    manifest = StoreMigrator(src).dump(dump)
+    assert manifest["format"] == "rosclaw.store.dump.v3"
+    table = "forgotten_experience_sources"
+    del manifest["tables"][table]
+    (dump / f"{table}.jsonl").unlink()
+
+    def restore():
+        (dump / MANIFEST).write_text(json.dumps(manifest, sort_keys=True, separators=(",", ":")))
+        return StoreMigrator(dst).restore(dump, manifest_sha256=manifest_digest(manifest))
+
+    with pytest.raises(ValueError, match="manifest"):
+        restore()
+    assert dst.count("experience_graph") == 0
+    manifest["format"] = "rosclaw.store.dump.v2"
+    assert restore()["experience_graph"] == 1
+    assert not dst.count(table)
+    dst.insert(table, {"id": "a" * 64})
+    assert not StoreMigrator.parity(manifest, dst)["ok"]
+    with pytest.raises(ValueError, match="different"):
+        restore()
+    assert dst.count(table) == 1

@@ -1,6 +1,7 @@
 """SeekDB SQL domain store and ephemeral test double."""
 
 import contextlib
+import hashlib
 import json
 import logging
 import queue
@@ -178,6 +179,9 @@ ROSCLAW_STRUCTURED_SCHEMAS: dict[str, Any] = {
             "status",
             "practice_id",
         ],
+    },
+    "forgotten_experience_sources": {
+        "columns": {"id": "TEXT PRIMARY KEY"},
     },
     "memory_evidence": {
         "columns": {
@@ -836,6 +840,12 @@ def validate_physical_fact(table: str, row: dict[str, Any]) -> None:
         raise ValueError(f"invalid {table} JSON") from exc
 
 
+def experience_source_key(robot_id: str, event_id: str) -> str:
+    """A stable, unambiguous key without retaining the deleted evidence link."""
+    robot = robot_id.encode("utf-8")
+    return hashlib.sha256(str(len(robot)).encode() + b":" + robot + event_id.encode("utf-8")).hexdigest()
+
+
 class StructuredStore(ABC):
     """Abstract interface to SeekDB Knowledge Plane."""
 
@@ -958,6 +968,43 @@ class InMemoryStructuredStore(StructuredStore):
                             idx[val] = set()
                         idx[val].add(record_id)
             return record_id
+
+    def unlinked_experiences(self, robot_id: str, outcome: str | None, limit: int) -> list[dict]:
+        """Mirror the SQL history exclusions for the ephemeral store."""
+        with self._lock:
+            items = self._tables.get("memory_items", {})
+            linked = {
+                row.get("source_event_id") for row in self._tables.get("memory_evidence", {}).values()
+                if items.get(row.get("memory_id", ""), {}).get("robot_id") == robot_id
+            }
+            forgotten = self._tables.get("forgotten_experience_sources", {})
+            filters = {"robot_id": robot_id}
+            if outcome:
+                filters["outcome"] = outcome
+            if not linked and not forgotten:
+                return self.query("experience_graph", filters, order_by="-timestamp", limit=limit)
+            rows = self.query("experience_graph", filters, order_by="-timestamp",
+                              limit=len(self._tables.get("experience_graph", {})))
+            return [
+                row for row in rows if row["id"] not in linked
+                and (not forgotten or experience_source_key(robot_id, row["id"]) not in forgotten)
+            ][:limit]
+
+    def lock_import(self) -> None:
+        """The fixture transaction already holds the store lock."""
+        if self._undo is None:
+            raise RuntimeError("import requires a transaction")
+
+    def suppress_sources(self, robot_id: str, memory_id: str) -> None:
+        with self._lock:
+            for row in self._tables.get("memory_evidence", {}).values():
+                if row.get("memory_id") == memory_id and row.get("source_event_id"):
+                    key = experience_source_key(robot_id, row["source_event_id"])
+                    self.insert("forgotten_experience_sources", {"id": key})
+
+    def forgotten_sources(self, keys: list[str]) -> set[str]:
+        with self._lock:
+            return self._tables.get("forgotten_experience_sources", {}).keys() & set(keys)
 
     def read_memory_items(self, ids: list[str]) -> dict[str, dict[str, Any]]:
         """Copy one candidate batch under the lock without scanning the whole source."""
@@ -1398,6 +1445,7 @@ class SeekDBSQLStore(StructuredStore):
                 from rosclaw.storage.migrations import MigrationRunner
 
                 MigrationRunner().apply(connection, "mysql", prepare=self._create_tables)
+                self.check_source_history(connection)
                 connection.commit()
             except Exception:
                 connection.rollback()
@@ -1483,9 +1531,18 @@ class SeekDBSQLStore(StructuredStore):
                 raise ValueError(f"Unknown columns for {table}: {sorted(unknown)}")
         return schema
 
+    @staticmethod
+    def check_source_history(connection: Any) -> None:
+        with connection.cursor() as cursor:
+            cursor.execute("SELECT id FROM forgotten_experience_sources LIMIT 0")
+
     def _create_tables(self, connection: Any) -> None:
         with connection.cursor() as cursor:
             for table_name, schema in ROSCLAW_STRUCTURED_SCHEMAS.items():
+                # Only migration 042 may create this table. Recreating it after
+                # data loss would silently make forgotten sources eligible again.
+                if table_name == "forgotten_experience_sources":
+                    continue
                 indexed = set(schema.get("indices", []))
                 column_sql = ", ".join(
                     f"{self._quoted(column_name)} "
@@ -1535,6 +1592,8 @@ class SeekDBSQLStore(StructuredStore):
     def _deserialize_record(record: dict[str, Any]) -> dict[str, Any]:
         decoded = dict(record)
         for key, value in decoded.items():
+            if key == "id" or key.endswith("_id"):
+                continue
             if isinstance(value, str) and (value.startswith("[") or value.startswith("{")):
                 with contextlib.suppress(json.JSONDecodeError):
                     decoded[key] = json.loads(value)
@@ -1634,6 +1693,42 @@ class SeekDBSQLStore(StructuredStore):
             )
         return self._query_rows(lambda: self._connection, table, filters, order_by, limit)
 
+    def lock_import(self) -> None:
+        """Serialize offline imports with each other and with domain restore."""
+        connection = getattr(self._row_tx, "connection", None)
+        if connection is None:
+            raise RuntimeError("import requires a transaction")
+        with connection.cursor() as cursor:
+            cursor.execute("SELECT id FROM physical_restore_guard WHERE id = 1 FOR UPDATE")
+            if cursor.fetchone() != {"id": 1}:
+                raise ValueError("destination is missing the physical restore guard")
+
+    def suppress_sources(self, robot_id: str, memory_id: str) -> None:
+        """Retain only digests, using the same connection as the parent row lock."""
+        with self._row_write() as conn, conn.cursor() as cursor:
+            cursor.execute(
+                "SELECT source_event_id FROM memory_evidence WHERE memory_id = BINARY %s",
+                (memory_id,),
+            )
+            keys = {
+                experience_source_key(robot_id, row["source_event_id"])
+                for row in cursor.fetchall() if row["source_event_id"]
+            }
+            if keys:
+                cursor.executemany(
+                    "INSERT INTO forgotten_experience_sources (id) VALUES (%s) "
+                    "ON DUPLICATE KEY UPDATE id = VALUES(id)",
+                    [(key,) for key in sorted(keys)],
+                )
+
+    def forgotten_sources(self, keys: list[str]) -> set[str]:
+        """Batch-check source identities in the caller's migration transaction."""
+        with self._row_write() as conn, conn.cursor() as cursor:
+            rows = self._memory_rows_by_id(
+                cursor, keys, "SELECT id FROM forgotten_experience_sources WHERE 1", [],
+            )
+        return {row["id"] for row in rows}
+
     def unlinked_experiences(
         self, robot_id: str, outcome: str | None, limit: int,
     ) -> list[dict]:
@@ -1645,6 +1740,10 @@ class SeekDBSQLStore(StructuredStore):
         sql = """
             SELECT x.* FROM experience_graph x
             WHERE x.robot_id = BINARY %s
+            AND NOT EXISTS (
+                SELECT 1 FROM forgotten_experience_sources f
+                WHERE f.id = SHA2(CONCAT(OCTET_LENGTH(x.robot_id), ':', x.robot_id, x.id), 256)
+            )
             AND NOT EXISTS (
                 SELECT 1 FROM memory_evidence e
                 JOIN memory_items m ON m.id = e.memory_id AND BINARY m.id = BINARY e.memory_id
@@ -2096,6 +2195,8 @@ class SeekDBSQLStore(StructuredStore):
                 key.endswith("_id") or key in {"id", "evidence_domain"}
             ):
                 exact = True
+            if key == "id" and table in {"memory_items", "memory_evidence", "experience_graph"}:
+                exact = True
             if table == "memory_items" and key in {"task_id", "skill_id", "outcome", "status"}:
                 exact = True
             if table == "skill_metadata" and key in {"skill_id", "name"}:
@@ -2145,10 +2246,11 @@ class SeekDBSQLStore(StructuredStore):
         self._validate_table_and_columns(table, list(updates))
         serialized = {key: self._serialize(value) for key, value in updates.items()}
         set_clause = ", ".join(f"{self._quoted(key)} = %s" for key in serialized)
+        where, params = self._where(table, {"id": record_id})
         with self._row_write() as conn, conn.cursor() as cursor:
             cursor.execute(
-                f"UPDATE {self._quoted(table)} SET {set_clause} WHERE {self._quoted('id')} = %s",
-                [*serialized.values(), record_id],
+                f"UPDATE {self._quoted(table)} SET {set_clause}{where}",
+                [*serialized.values(), *params],
             )
             changed = cursor.rowcount > 0
         return changed
@@ -2166,14 +2268,7 @@ class SeekDBSQLStore(StructuredStore):
     def delete(self, table: str, record_id: str) -> bool:
         if table in FACT_TABLES:
             raise ValueError(f"{table} are immutable")
-        self._validate_table_and_columns(table)
-        with self._row_write() as conn, conn.cursor() as cursor:
-            cursor.execute(
-                f"DELETE FROM {self._quoted(table)} WHERE {self._quoted('id')} = %s",
-                (record_id,),
-            )
-            deleted = cursor.rowcount > 0
-        return deleted
+        return bool(self.delete_where(table, {"id": record_id}))
 
     def delete_where(self, table: str, filters: dict) -> int:
         if not filters:

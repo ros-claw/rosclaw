@@ -710,11 +710,13 @@ def test_forget_rolls_back_all_memory_rows_before_projection(store, monkeypatch)
         with pytest.raises(RuntimeError, match="interrupted"):
             repo.forget(key)
     assert [store.count(t) for t in tables] == [1, 1, 1]
+    assert not store.count("forgotten_experience_sources")
     projection.project_delete.assert_not_called()
     projection.project_delete.return_value = True
     assert repo.forget(key) == (True, True)
     assert [store.count(t) for t in tables] == [0, 0, 0]
     assert repo.forget(key) == (False, False)
+    assert store.count("forgotten_experience_sources") == 1
     projection.project_delete.assert_called_once_with(key)
 
 
@@ -1241,20 +1243,23 @@ def test_status_reports_new_script_and_doctor_applies_verified_suffix(
     monkeypatch.setenv("ROSCLAW_HOME", str(tmp_path))
     monkeypatch.setenv("ROSCLAW_SEEKDB_URL", store._url)
     with store._row_write() as conn, conn.cursor() as cursor:
-        cursor.execute("DELETE FROM schema_migrations WHERE version='041'")
+        cursor.execute("DELETE FROM schema_migrations WHERE version IN ('041','042')")
         cursor.execute("DROP TABLE physical_restore_guard")
+        cursor.execute("DROP TABLE forgotten_experience_sources")
     for fix in (False, True):
         assert _dispatch(["db", "status", "--json"]) == 0
         info = json.loads(capsys.readouterr().out)
-        assert info["migrations"] == {"pending": 1, "versions": ["041"]}
+        assert info["migrations"] == {"pending": 2, "versions": ["041", "042"]}
         assert _dispatch(["db", "doctor", "--json", *(["--fix"] if fix else [])]) == int(not fix)
         report = json.loads(capsys.readouterr().out)
-        assert report["fixes"] == (["Applied migration 041."] if fix else [])
+        assert report["fixes"] == (["Applied migration 041.", "Applied migration 042."] if fix else [])
     assert _dispatch(["db", "status", "--json"]) == 0
     assert json.loads(capsys.readouterr().out)["migrations"] == {"pending": 0, "versions": []}
     with store._connection as conn, conn.cursor() as cursor:
         cursor.execute("SELECT COUNT(*) AS n FROM physical_restore_guard")
         assert cursor.fetchone()["n"] == 1
+        cursor.execute("SELECT COUNT(*) AS n FROM forgotten_experience_sources")
+        assert cursor.fetchone()["n"] == 0
 
 
 def test_domain_snapshot_cannot_omit_an_inaccessible_table(store, tmp_path):
@@ -1319,12 +1324,13 @@ def test_domain_13_requires_all_historical_tables_and_version_checksums(store, t
     with pytest.raises(ValueError):
         StoreMigrator(store).dump(tmp_path / "current", legacy_sql=True)
     with store._connection as conn, conn.cursor() as cursor:
-        cursor.execute("DELETE FROM schema_migrations WHERE version = '041'")
+        cursor.execute("DELETE FROM schema_migrations WHERE version IN ('041','042')")
         conn.commit()
     with pytest.raises(ValueError):
         StoreMigrator(store).dump(tmp_path / "gap", legacy_sql=True)
     with store._connection as conn, conn.cursor() as cursor:
-        for name in ("daemon_receipt_facts", "practice_recording_facts", "physical_restore_guard", "body_events"):
+        for name in ("daemon_receipt_facts", "practice_recording_facts", "physical_restore_guard", "body_events",
+                     "forgotten_experience_sources"):
             cursor.execute(f"DROP TABLE {name}")
     with pytest.raises(ValueError):
         StoreMigrator(store).dump(tmp_path / "implicit")
@@ -1462,3 +1468,180 @@ def test_source_only_miss_cannot_replay_migrated_history(store):
         assert store.count("experience_graph") == 2
     finally:
         memory.stop()
+
+
+def _migrated_history(store):
+    from rosclaw.memory.interface import MemoryInterface
+    from rosclaw.memory.repository import MemoryRepository
+
+    memory = MemoryInterface("r1", seekdb_client=store)
+    repo = MemoryRepository(store)
+    for key in ("first", "other"):
+        memory.store_experience(
+            key, "failure", "gripper drift", outcome="failure",
+            error_details="gripper drift", metadata={"recovery_hint": "retired"},
+        )
+    assert repo.migrate_experience_graph()["migrated"] == 1
+    [item] = repo.query()
+    return repo, item.memory_id
+
+
+@pytest.mark.parametrize("path", ["search", "analogy", "migration", "identity"])
+def test_forgotten_source_cannot_reenter_after_reopen(store, path):
+    from rosclaw.memory.interface import MemoryInterface
+
+    repo, key = _migrated_history(store)
+    before = store.query("experience_graph", order_by="id")
+    if path == "identity":
+        assert repo.forget(key.upper()) == (False, False)
+        assert repo.get(key) and not repo.get(key.upper())
+        assert not repo.mark_status(key.upper(), "superseded")
+        return
+    assert repo.forget(key) == (True, False)
+    assert not repo.get(key) and not repo.evidence_for(key)
+    store.disconnect()
+    store.connect()
+    memory = MemoryInterface("r1", seekdb_client=store)
+    memory.initialize()
+    try:
+        assert store.query("experience_graph", order_by="id") == before
+        if path == "search":
+            assert not memory.search("gripper drift")
+        elif path == "analogy":
+            assert memory.find_analogy("gripper drift") is None
+        else:
+            result = repo.migrate_experience_graph()
+            assert result == {"scanned": 2, "migrated": 0, "deduplicated": 0, "suppressed": 2, "skipped": 0}
+            assert not repo.query()
+    finally:
+        memory.stop()
+
+
+def test_forget_backup_restore_and_mixed_migration(store, tmp_path):
+    from rosclaw.memory.repository import MemoryRepository
+    from rosclaw.storage.migrate import StoreMigrator, manifest_digest
+
+    repo = MemoryRepository(store)
+    robot = "车:臂"
+    raw = {"robot_id": robot, "event_type": "old", "timestamp": 1, "instruction": "scan"}
+    for key in ('["Event"]', "故障:二"):
+        store.insert("experience_graph", dict(raw, id=key))
+    assert repo.migrate_experience_graph()["migrated"] == 1
+    [item] = repo.query()
+    assert repo.forget(item.memory_id) == (True, False)
+    assert not store.unlinked_experiences(robot, None, 1)
+    backup = tmp_path / "dump"
+    migrator = StoreMigrator(store)
+    manifest = migrator.dump(backup)
+    assert manifest["tables"]["forgotten_experience_sources"]["rows"] == 2
+    with store._row_write() as conn, conn.cursor() as cursor:
+        cursor.execute("DELETE FROM experience_graph")
+        cursor.execute("DELETE FROM forgotten_experience_sources")
+    migrator.restore(backup, manifest_sha256=manifest_digest(manifest))
+    assert store.count("experience_graph") == 2
+    assert not store.unlinked_experiences(robot, None, 1)
+    assert repo.migrate_experience_graph()["suppressed"] == 2
+
+    store.insert("experience_graph", dict(raw, id="new", event_type="current", timestamp=8))
+    assert repo.migrate_experience_graph() == {
+        "scanned": 3, "migrated": 1, "deduplicated": 0, "suppressed": 2, "skipped": 0,
+    }
+    [new] = repo.query()
+    assert new.memory_id != item.memory_id
+    assert repo.forget(item.memory_id) == (False, False)
+    assert new.evidence_refs == ["new"] and new.event_time == 8
+    assert new.metadata == {"event_type": "current", "legacy_id": "new"}
+    assert [ev.source_event_id for ev in repo.evidence_for(new.memory_id)] == ["new"]
+
+
+def test_failed_suppression_leaves_memory_and_evidence_intact(store, tmp_path, monkeypatch):
+    from rosclaw.entrypoint import _dispatch
+
+    monkeypatch.setenv("ROSCLAW_HOME", str(tmp_path))
+    monkeypatch.setenv("ROSCLAW_SEEKDB_URL", store._url)
+    repo, key = _migrated_history(store)
+    with store._connection as conn, conn.cursor() as cursor:
+        cursor.execute("DROP TABLE forgotten_experience_sources")
+    from pymysql.err import MySQLError
+
+    with pytest.raises(MySQLError):
+        repo.forget(key)
+    assert repo.get(key)
+    assert len(repo.evidence_for(key)) == 2
+
+    assert _dispatch(["db", "doctor", "--json", "--fix"]) == 1
+    bootstrap = SeekDBSQLStore(store._url, initialize_schema=True)
+    try:
+        with pytest.raises(MySQLError):
+            bootstrap.connect()
+    finally:
+        bootstrap.disconnect()
+    with pytest.raises(MySQLError):
+        store.count("forgotten_experience_sources")
+
+
+def test_forget_large_evidence_set_with_one_connection(store):
+    from rosclaw.memory.repository import MemoryRepository
+
+    _, key = _migrated_history(store)
+    with store._row_write() as conn, conn.cursor() as cursor:
+        cursor.executemany(
+            "INSERT INTO memory_evidence (id,memory_id,source_event_id,evidence_type)"
+            " VALUES (%s,%s,%s,'practice_event')",
+            [(f"id-{i}", key, f"extra-{i}") for i in range(1001)],
+        )
+    single = SeekDBSQLStore(store._url, pool_size=1)
+    single.connect()
+    try:
+        assert MemoryRepository(single).forget(key) == (True, False)
+    finally:
+        single.disconnect()
+    assert store.count("forgotten_experience_sources") == 1003
+    assert not store.count("memory_evidence")
+
+
+def test_identical_content_from_concurrent_archives_has_one_owner(store, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from rosclaw.memory.repository import MemoryRepository
+    from rosclaw.memory.seekdb_client import InMemoryStructuredStore
+
+    # Pause the first import after choosing its ID. A second importer must
+    # not publish a different ID for the same content in the meantime.
+    choosing = threading.Event()
+    resume = threading.Event()
+    first = MemoryRepository(store)
+    original = first._write
+
+    def pause(item):
+        choosing.set()
+        assert resume.wait(10)
+        return original(item)
+
+    monkeypatch.setattr(first, "_write", pause)
+    archives = [InMemoryStructuredStore(), InMemoryStructuredStore()]
+    for archive, key in zip(archives, ("one", "two"), strict=True):
+        archive.connect()
+        archive.insert("experience_graph", {
+            "id": key, "robot_id": "r", "instruction": "scan", "timestamp": 1,
+        })
+    other = SeekDBSQLStore(store._url)
+    other.connect()
+    try:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            a = pool.submit(first.migrate_experience_graph, source=archives[0])
+            assert choosing.wait(5)
+            b = pool.submit(MemoryRepository(other).migrate_experience_graph, source=archives[1])
+            try:
+                b.result(timeout=1)
+            except TimeoutError:
+                pass
+            finally:
+                resume.set()
+            assert a.result()["migrated"] + b.result()["migrated"] == 1
+            assert a.result()["deduplicated"] + b.result()["deduplicated"] == 1
+        [item] = first.query()
+        assert set(item.evidence_refs) == {"one", "two"}
+        assert len(first.evidence_for(item.memory_id)) == 2
+    finally:
+        other.disconnect()

@@ -30,10 +30,12 @@ from rosclaw.storage.snapshot_files import (
 )
 
 MANIFEST = "manifest.json"
-_FORMAT = "rosclaw.store.dump.v2"
+_PREVIOUS = "rosclaw.store.dump.v2"
+_FORMAT = "rosclaw.store.dump.v3"
 _ROW_LIMIT = 16 * 1024 * 1024
 _HASH = re.compile("[0-9a-f]{64}")
-_OLD_SQL = DOMAIN_COLUMNS.keys() - {"body_events"}
+_PREVIOUS_DOMAIN = DOMAIN_COLUMNS.keys() - {"forgotten_experience_sources"}
+_OLD_SQL = _PREVIOUS_DOMAIN - {"body_events"}
 
 
 def _encode(obj: Any) -> bytes:
@@ -55,7 +57,7 @@ def _check_manifest(manifest: dict) -> None:
     if (
         not isinstance(manifest, dict)
         or manifest.keys() != {"format", "created_at_ns", "kind", "tables", "excluded"}
-        or manifest["format"] != _FORMAT
+        or manifest["format"] not in (_FORMAT, _PREVIOUS)
         or type(manifest["created_at_ns"]) is not int
         or not isinstance(manifest["excluded"], list)
         or not all(isinstance(k, str) for k in manifest["excluded"])
@@ -63,7 +65,9 @@ def _check_manifest(manifest: dict) -> None:
         or not isinstance(manifest["tables"], dict)
         or not manifest["tables"]
         or not manifest["tables"].keys() <= DOMAIN_COLUMNS.keys()
-        or (manifest["kind"] == "domain" and manifest["tables"].keys() != DOMAIN_COLUMNS.keys())
+        or (manifest["kind"] == "domain" and manifest["tables"].keys() != (
+            _PREVIOUS_DOMAIN if manifest["format"] == _PREVIOUS else DOMAIN_COLUMNS.keys()
+        ))
         or (manifest["kind"] == "sql-1.3" and manifest["tables"].keys() != _OLD_SQL)
     ):
         raise ValueError("invalid domain migration manifest")
@@ -226,7 +230,7 @@ class StoreMigrator:
                     cursor.execute("SHOW TABLES")
                     present = {next(iter(row.values())) for row in cursor.fetchall()}
                 expected = _OLD_SQL | {"schema_migrations"}
-                if pending != ["041"] or present != expected:
+                if pending != ["041", "042"] or present != expected:
                     raise ValueError("unexpected ROSClaw 1.3 domain schema")
                 return "sql-1.3", sorted(_OLD_SQL), []
             if pending:

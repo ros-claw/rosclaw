@@ -17,7 +17,11 @@ from rosclaw.memory.models import (
     MemoryItem,
     MemoryStatus,
 )
-from rosclaw.memory.seekdb_client import InMemoryStructuredStore, SeekDBSQLStore
+from rosclaw.memory.seekdb_client import (
+    InMemoryStructuredStore,
+    SeekDBSQLStore,
+    experience_source_key,
+)
 
 if TYPE_CHECKING:
     from rosclaw.memory.retrieval import MemoryQuery
@@ -244,8 +248,14 @@ class MemoryRepository:
     def forget(self, memory_id: str) -> tuple[bool, bool]:
         """Delete owned records together, then report deletion and verified index removal."""
         with self._transaction():
-            if not self._client.delete(ITEMS_TABLE, memory_id):
+            # SQL get() locks the exact parent until suppression and deletion commit.
+            item = self.get(memory_id)
+            if item is None or item.memory_id != memory_id:
                 return False, False
+            if isinstance(self._client, (SeekDBSQLStore, InMemoryStructuredStore)):
+                self._client.suppress_sources(item.robot_id, memory_id)
+            if not self._client.delete(ITEMS_TABLE, memory_id):
+                raise RuntimeError("memory disappeared during deletion")
             for table in (EVIDENCE_TABLE, "memory_applicability"):
                 self._client.delete_where(table, {"memory_id": memory_id})
         if self._projection is None:
@@ -472,9 +482,9 @@ class MemoryRepository:
 
         reader = self._client if source is None else source
         rows = reader.query("experience_graph", limit=limit)
-        stats = {"scanned": len(rows), "migrated": 0, "deduplicated": 0, "skipped": 0}
+        stats = {"scanned": len(rows), "migrated": 0, "deduplicated": 0, "suppressed": 0, "skipped": 0}
         # Collapse repeated instructions, never the source events behind them.
-        groups: dict[str, MemoryItem] = {}
+        groups: dict[str, list[MemoryItem]] = {}
         for row in rows:
             try:
                 if not isinstance(row.get("id"), str) or not row["id"]:
@@ -502,36 +512,59 @@ class MemoryRepository:
                     tags=["migrated", "experience_graph"],
                     metadata={"legacy_id": row.get("id"), "event_type": row.get("event_type")},
                 )
-                group = groups.setdefault(item.content_hash, item)
-                if group is not item:
-                    self._check_scope(group, item)
-                    group.evidence_refs.append(row["id"])
+                group = groups.setdefault(item.content_hash, [])
+                if group:
+                    self._check_scope(group[0], item)
+                group.append(item)
             except Exception as exc:  # noqa: BLE001
                 logger.warning("Failed to migrate experience %s: %s", row.get("id"), exc)
                 stats["skipped"] += 1
 
-        for item in groups.values():
-            count = len(item.evidence_refs)
+        for group in groups.values():
+            count = len(group)
             try:
-                created = self._import_experiences(item)
+                created, suppressed = self._import_experiences(group)
             except Exception as exc:  # noqa: BLE001
-                logger.warning("Failed to migrate group %s: %s", item.content_hash, exc)
+                logger.warning("Failed to migrate group %s: %s", group[0].content_hash, type(exc).__name__)
                 stats["skipped"] += count
                 continue
+            stats["suppressed"] += suppressed
             stats["migrated"] += int(created)
-            stats["deduplicated"] += count - int(created)
+            stats["deduplicated"] += count - suppressed - int(created)
         return stats
 
-    def _import_experiences(self, item: MemoryItem) -> bool:
-        """Repair earlier imports without editing unrelated or curated memories."""
+    def _import_experiences(self, group: list[MemoryItem]) -> tuple[bool, int]:
+        """Keep the first eligible event's timestamp and metadata as well as its ID."""
+        suppressed = 0
         with self._transaction():
-            existing = self.find_duplicate(item)
+            if isinstance(self._client, (SeekDBSQLStore, InMemoryStructuredStore)):
+                self._client.lock_import()
+            existing = self.find_duplicate(group[0])
+            target = self.get(existing.memory_id) if existing else None
+            if isinstance(self._client, (SeekDBSQLStore, InMemoryStructuredStore)):
+                keys = [experience_source_key(i.robot_id, i.evidence_refs[0]) for i in group]
+                blocked = self._client.forgotten_sources(keys)
+                if blocked:
+                    eligible = [i for i, key in zip(group, keys, strict=True) if key not in blocked]
+                    suppressed = len(group) - len(eligible)
+                    if not eligible:
+                        return False, suppressed
+                    group = eligible
+            item = replace(group[0], evidence_refs=[i.evidence_refs[0] for i in group])
             if existing is None:
-                item.memory_id = f"mem_legacy_{item.content_hash}"
+                # Keep the content-level veto even for older, content-only IDs.
+                # A fresh source must never inherit a stale handle after forget.
+                if self.query(
+                    {"content_hash": item.content_hash, "robot_id": item.robot_id},
+                    include_inactive=True, limit=1,
+                ):
+                    raise ValueError("retired or conflicting migration destination")
+                anchor = experience_source_key(item.robot_id, min(item.evidence_refs))
+                identity = hashlib.sha256((item.content_hash + anchor).encode()).hexdigest()
+                item.memory_id = f"mem_legacy_{identity}"
                 self._write(item)
                 changed: MemoryItem | None = item
             else:
-                target = self.get(existing.memory_id)
                 if (
                     not target
                     or not target.same_scope(item)
@@ -559,7 +592,7 @@ class MemoryRepository:
                 )
         if changed is not None:
             self._project(changed.to_record())
-        return existing is None
+        return existing is None, suppressed
 
     # ------------------------------------------------------------------
     # Helpers

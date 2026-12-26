@@ -723,7 +723,13 @@ records before switching. It preserves edits made since that index was built.
 
 `memory forget <memory_id>` deletes the SQL memory, its evidence links and
 applicability rules in one transaction. It keeps the original recording and
-experience history. Check `deleted` and `index_synced` separately. If the
+experience history for audit. SeekDB keeps a digest of each linked robot
+and source event ID. History search, failure analogies and legacy imports
+exclude these pairs even after a restart. A new event with the same text
+can create a new memory with a different ID. Other memories with their
+own evidence remain available. This operation does not erase raw data.
+
+Check `deleted` and `index_synced` separately. If the
 deletion committed and index removal is unconfirmed, run `memory index sync`
 when the index is available. Earlier index generations may still contain copies.
 
@@ -759,14 +765,18 @@ from those records. A missing index allows SQL keyword search. A missing
 SeekDB connection cannot create a local business database. The SDK's
 `MemoryInterface.in_memory(...)` is an explicit, ephemeral test fixture.
 
-Remove old SQLite settings and set `ROSCLAW_SEEKDB_URL`. The migration
+[Apply migration 042](INSTALL.md#upgrade-a-seekdb-memory-store) before
+resuming memory operations on an existing database. Remove old SQLite
+settings and set `ROSCLAW_SEEKDB_URL`. The migration
 above reads a snapshot of `experience_graph` into `memory_items`. Repeated
 experiences can share a memory. Each source ID remains traceable through
 its evidence. SQL history searches exclude events linked to a memory for
 the same robot, including a superseded memory. This keeps the raw event
 available for audit without returning it as a separate recovery suggestion.
 Rerun the same snapshot to repair missing references from an
-earlier import. Check `skipped` and retain the archive for other tables
+earlier import. The report counts previously forgotten sources under
+`suppressed`. These exclusions alone return exit code 0. Investigate
+`skipped` rows before relying on an import. Retain the archive for other tables
 and individual event times. SQLite URLs, fixture flags and
 `--backend sqlite` cannot reactivate the retired backend.
 

@@ -2915,6 +2915,7 @@ def cmd_memory_migrate(args: argparse.Namespace) -> int:
         print(f"Scanned:       {stats['scanned']}")
         print(f"Migrated:      {stats['migrated']}")
         print(f"Deduplicated:  {stats['deduplicated']}")
+        print(f"Suppressed:    {stats['suppressed']}")
         print(f"Skipped:       {stats['skipped']}")
         print("=" * 60)
     return 1 if stats["skipped"] else 0
