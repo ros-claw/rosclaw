@@ -271,3 +271,47 @@ def test_original_gate_cannot_be_satisfied_by_extra_observations():
     assert raw["original_gate_passed"] == (raw["abstention_accuracy"] == 1.0)
     assert synthetic["original_gate_passed"]
     assert not ev.abstention_correct("UNKNOWN", False)
+
+
+def test_suggestion_precision_checks_the_actual_memory_not_just_abstention():
+    rows = _all_queries()
+    raw = run_queries(rows)
+    stats = aggregate(raw)
+    assert stats["apply_decisions"] >= 4
+    assert stats["suggest_decisions"] >= 10
+    assert stats["suggest_precision"] == 1.0
+    assert stats["suggest_misses"] == []
+    for row, actual in zip(rows, raw, strict=True):
+        if actual["decision"] == "SUGGEST":
+            assert actual["selected_memory_id"] in row["applicable_validated"]
+            assert actual["suggest_correct"] is True
+        else:
+            assert actual["suggest_correct"] is None
+    assert aggregate([r for r in raw if r["decision"] != "SUGGEST"])["suggest_precision"] is None
+
+    # Keep the observable prompt unchanged. A disjoint label must expose the
+    # mismatch even though legacy abstention scoring always accepts SUGGEST.
+    original = next(row for row in rows if row["query_id"] == "hq_rh56_028")
+    alternate = ["mem_hot_thumb_jnr"]
+    wrong = dict(original, relevant=alternate, applicable=alternate, applicable_validated=alternate)
+    (decision,) = run_queries([wrong])
+    assert decision["decision"] == "SUGGEST" and decision["abstention_correct"]
+    assert decision["selected_memory_id"] == "mem_hot_middle_jnr"
+    assert decision["suggest_correct"] is False
+    assert aggregate([decision])["suggest_precision"] == 0
+    assert aggregate([decision])["suggest_misses"] == [original["query_id"]]
+
+
+def test_cli_rejects_incorrect_suggestion_even_if_historical_gate_passes(tmp_path, monkeypatch):
+    import run_regime_benchmark as runner
+
+    reviews = run_queries(_all_queries(), observed_fault="joint_not_reached")
+    assert aggregate(reviews)["original_gate_passed"]
+    bad = next(r for r in reviews if r["decision"] == "SUGGEST")
+    bad["suggest_correct"] = False
+    bad["selected_memory_id"] = "mem_left_middle_jnr"
+    monkeypatch.setattr(runner, "run_queries", lambda *args, **kwargs: reviews)
+    monkeypatch.setattr(sys, "argv", ["bench", "--require-gate", "--out", str(tmp_path)])
+    assert runner.main() == 1
+    report = json.loads((tmp_path / "metrics.json").read_text())["all"]
+    assert report["original_gate_passed"] and report["suggest_misses"] == [bad["query_id"]]

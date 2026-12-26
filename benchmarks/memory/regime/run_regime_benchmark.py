@@ -192,6 +192,11 @@ def run_queries(
                 "abstention_correct": 1.0
                 if ev.abstention_correct(decision.action.value, bool(row["applicable_validated"]))
                 else 0.0,
+                "suggest_correct": (
+                    decision.selected_memory_id in row["applicable_validated"]
+                    if decision.action.value == "SUGGEST"
+                    else None
+                ),
                 "apply_correct": ev.apply_correct(
                     decision.action.value,
                     decision.selected_memory_id,
@@ -270,7 +275,9 @@ def main() -> int:
     parser.add_argument("--out", type=Path)
     parser.add_argument("--k", type=int, default=5)
     parser.add_argument(
-        "--require-gate", action="store_true", help="fail on the original prompt-only Gate C"
+        "--require-gate",
+        action="store_true",
+        help="require Gate C and correctly sourced suggestions on the original prompts",
     )
     args = parser.parse_args()
     if args.k < 1:
@@ -326,7 +333,11 @@ def main() -> int:
     report = json.dumps(summary, indent=2, ensure_ascii=False)
     (out_dir / "metrics.json").write_text(report, encoding="utf-8")
     print(report)
-    return int(args.require_gate and not summary["all"]["original_gate_passed"])
+    overall = summary["all"]
+    return int(
+        args.require_gate
+        and not (overall["original_gate_passed"] and not overall["suggest_misses"])
+    )
 
 
 if __name__ == "__main__":

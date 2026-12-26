@@ -88,6 +88,10 @@ def aggregate(records: list[dict[str, Any]], *, k: int = 5) -> dict[str, Any]:
     def _mean(key: str) -> float:
         return round(sum(r[key] for r in records) / n, 4)
 
+    # Legacy Gate C counts every suggestion as safe. Separately require
+    # a validated memory ID for each suggestion, including on negative rows.
+    suggestions = [r for r in records if r["decision"] == "SUGGEST"]
+    misses = [r["query_id"] for r in suggestions if r.get("suggest_correct") is not True]
     applies = [r for r in records if r["apply_correct"] is not None]
     apply_precision = (
         round(sum(1 for r in applies if r["apply_correct"]) / len(applies), 4) if applies else None
@@ -108,7 +112,9 @@ def aggregate(records: list[dict[str, Any]], *, k: int = 5) -> dict[str, Any]:
         "abstention_accuracy": _mean("abstention_correct"),
         "apply_precision": apply_precision,
         "apply_decisions": len(applies),
-        "suggest_decisions": sum(r["decision"] == "SUGGEST" for r in records),
+        "suggest_decisions": len(suggestions),
+        "suggest_precision": round(1 - len(misses) / len(suggestions), 4) if suggestions else None,
+        "suggest_misses": misses,
         "abstain_decisions": sum(r["decision"] == "ABSTAIN" for r in records),
         "escalate_decisions": sum(r["decision"] == "ESCALATE" for r in records),
         "all_relevant_at_k": _mean("all_relevant"),

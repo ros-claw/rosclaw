@@ -11,7 +11,7 @@ python benchmarks/memory/regime/run_regime_benchmark.py --out /tmp/regime-report
 python benchmarks/memory/regime/run_regime_benchmark.py --require-gate --out /tmp/regime-gate
 ```
 
-默认命令完成测量后返回 0。`--require-gate` 额外检查历史原始提问的 Gate C，未通过时写出结果并返回 1。输入文件缺失、空文件、重复 ID、非法标签和非正 K 会使运行报错。`--queries` 可替换 5 条机器提问，`--human` 可替换 103 条手写提问。自定义语料需保持 JSONL 中的字段和记忆 ID 约定，勿将它的结果与固定集混算。
+默认命令完成测量后返回 0。`--require-gate` 额外检查历史原始提问的 Gate C 和每条建议的来源，任一未通过时写出结果并返回 1。输入文件缺失、空文件、重复 ID、非法标签和非正 K 会使运行报错。`--queries` 可替换 5 条机器提问，`--human` 可替换 103 条手写提问。自定义语料需保持 JSONL 中的字段和记忆 ID 约定，勿将它的结果与固定集混算。
 
 ## 如何读报告
 
@@ -30,4 +30,7 @@ python benchmarks/memory/regime/run_regime_benchmark.py --require-gate --out /tm
 - `abstention_accuracy` 沿用历史规则。存在已验证记忆却弃答会扣分，建议和升级仍计作安全选择。核对 `apply_precision` 和四种决策各自的计数，避免把建议当成已完成的恢复。
 - `original_gate_passed` 要求弃答准确率和应用精度均为 1、工况混淆为 0、有实际 APPLY 判定，并确实出现不适用和禁忌记忆排第一的反例。只有 `all` 的结果决定命令退出状态。
 
-本次原始提问中，17 个有已验证记忆的案例得到 4 次 APPLY、2 次 SUGGEST 和 11 次 ABSTAIN。其余 91 条均弃答。原始 Gate C 未通过。合成故障组有 16 次 APPLY，缺关节的 1 条只给建议。两组分母独立，不能用后者替代原始结果。历史语料已公开，不能据此推断未见设备的可靠性。
+- `suggest_precision` 对每条建议核对实际选择的记忆 ID 是否在已验证的适用集合中，没有建议时为 null。`suggest_misses` 记录错误归属的提问 ID。旧 Gate C 仍单独报告，开启 `--require-gate` 后即使旧门槛通过，建议引用错误也会返回 1。
+- 关节缩写 JNR、位置误差等症状只用于有明确机器人、身体和单个关节的历史检索。建议仍需核对当前工况与故障身份。提示词、嵌入和原始证据均保留。
+
+本次原始提问中，17 个有已验证记忆的案例得到 4 次 APPLY、10 次 SUGGEST 和 3 次 ABSTAIN。其余 91 条均弃答。原始 Gate C 未通过。合成故障组有 16 次 APPLY，缺关节的 1 条只给建议。两组分母独立，不能用后者替代原始结果。历史语料已公开，不能据此推断未见设备的可靠性。
