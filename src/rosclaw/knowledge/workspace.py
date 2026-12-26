@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 
 from pydantic import Field
@@ -29,6 +30,19 @@ class _Observation:
     prior_revision: int
 
 
+class _SourceRead:
+    """The first conflicting observation in a single multi-source read."""
+
+    def __init__(self, keys: Iterable[str]) -> None:
+        self.keys = frozenset(keys)
+        self.versions: dict[str, str | None] = {}
+        self.changed: str | None = None
+
+    def observe(self, key: str, digest: str | None) -> None:
+        if self.changed is None and key in self.keys and self.versions.setdefault(key, digest) != digest:
+            self.changed = key
+
+
 class ActiveReferenceWorkspace:
     def __init__(self, *, max_items: int = 50) -> None:
         if max_items <= 0:
@@ -41,6 +55,23 @@ class ActiveReferenceWorkspace:
         self._forgotten_through = 0
         self._lock = threading.Lock()
         self._sequence = 0
+        self._reads: set[_SourceRead] = set()
+
+    @contextmanager
+    def watch_sources(self, keys: Iterable[str]) -> Iterator[_SourceRead]:
+        """Track observed changes across reads, independent of display eviction.
+
+        Only active operations retain digests. Never hold the workspace lock
+        while fetching evidence or invoking a checker.
+        """
+        read = _SourceRead(keys)
+        with self._lock:
+            self._reads.add(read)
+        try:
+            yield read
+        finally:
+            with self._lock:
+                self._reads.remove(read)
 
     def checkpoint(self) -> int:
         with self._lock:
@@ -79,6 +110,8 @@ class ActiveReferenceWorkspace:
                     # An old lookup cannot borrow an identical reissue after
                     # an intervening denial or a change to another revision.
                     return False
+            for read in self._reads:
+                read.observe(key, digest)
             prior = 0
             if latest:
                 prior = latest.prior_revision if latest.digest == digest else latest.sequence

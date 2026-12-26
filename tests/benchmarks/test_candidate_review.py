@@ -333,3 +333,109 @@ def test_invalid_subject_facts_stop_before_checker(case, rows):
             checked_at=10,
             expires_at=20,
         )
+
+
+@pytest.mark.parametrize("phase", ["capture", "review"])
+@pytest.mark.parametrize("event", ["identical", "unrelated", "withdraw", "replace", "restore", "evict"])
+def test_earlier_source_changes_during_later_read(case, monkeypatch, phase, event):
+    """The provider can report a change even after that key's own read finished."""
+    from rosclaw.knowledge.workspace import ActiveReferenceWorkspace
+
+    case.facade.workspace = ActiveReferenceWorkspace(max_items=2)
+    know = case.facade.manager.know
+    read = know.get_reference_pack
+    calls = []
+    expected = event not in ("identical", "unrelated")
+
+    def delayed(key):
+        if key == "2":
+            calls.append(key)
+            # capture has an initial and a final pass. Review follows two captures.
+            if len(calls) == (2 if phase == "capture" else 5):
+                original = case.packs["0"]
+                if event == "unrelated":
+                    assert case.facade.get_reference_pack("other") is None
+                elif event == "identical":
+                    assert case.facade.get_reference_pack("0") == original
+                elif event == "replace":
+                    case.packs["0"] = original.model_copy(update={"token_budget": 123})
+                    case.facade.get_reference_pack("0")
+                else:
+                    del case.packs["0"]
+                    assert case.facade.get_reference_pack("0") is None
+                    if event != "withdraw":
+                        case.packs["0"] = original
+                        case.facade.get_reference_pack("0")
+                    if event == "evict":
+                        for i in range(3):
+                            case.facade.get_reference_pack(f"other-{i}")
+        return read(key)
+
+    monkeypatch.setattr(know, "get_reference_pack", delayed)
+    if phase == "capture":
+        def check():
+            return capture(case.facade, case.context, b"draft", lambda *_: case.old, checked_at=1, expires_at=2)
+
+        if expected:
+            with pytest.raises(ValueError, match="source_changed"):
+                check()
+        else:
+            assert check().checks == tuple(sorted(case.old.items()))
+        assert len(calls) == 2
+    else:
+        result = compare(case)
+        assert len(calls) == 5
+        if expected:
+            assert (result.reason, result.source, result.affected) == ("source_changed", "0", ("guard", "note"))
+            assert not result.improved
+        else:
+            assert result.reason == "partial_repair"
+
+
+@pytest.mark.parametrize("withdrawn", [False, True])
+def test_checker_read_window_survives_workspace_rollover_and_cleans_up(case, withdrawn):
+    from concurrent.futures import ThreadPoolExecutor
+
+    for index in range(3, 52):
+        key = str(index)
+        case.packs[key] = make_reference_pack().model_copy(update={"reference_pack_id": key})
+    case.context = replace(case.context, required={"guard": tuple(case.packs)})
+    original = case.packs["0"]
+
+    def reread():
+        if withdrawn:
+            del case.packs["0"]
+            assert case.facade.get_reference_pack("0") is None
+            case.packs["0"] = original
+        assert case.facade.get_reference_pack("0") == original
+        for key in case.packs:
+            case.facade.get_reference_pack(key)
+
+    def check(content, sources):
+        assert len(sources) == 52
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            pool.submit(reread).result(timeout=5)
+        return {"guard": "PASS"}
+
+    def run():
+        return capture(case.facade, case.context, b"draft", check, checked_at=1, expires_at=5)
+
+    if withdrawn:
+        with pytest.raises(ValueError, match="source_changed"):
+            run()
+    else:
+        assert len(run().sources) == 52
+    assert not case.facade.workspace._reads
+    # A fresh, independent comparison may use the reissued source.
+    record = capture(case.facade, case.context, b"revision", lambda *_: {"guard": "PASS"}, checked_at=1, expires_at=5)
+    assert len(record.sources) == 52
+    assert not case.facade.workspace._reads
+
+
+def test_checker_exception_releases_all_temporary_dependencies(case):
+    def broken(*_):
+        raise RuntimeError("test error")
+
+    with pytest.raises(RuntimeError, match="test error"):
+        capture(case.facade, case.context, b"draft", broken, checked_at=1, expires_at=5)
+    assert not case.facade.workspace._reads

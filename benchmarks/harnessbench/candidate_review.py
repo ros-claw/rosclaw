@@ -112,6 +112,15 @@ def _source(facade: KnowledgeFacade, key: str) -> ReferencePackV2:
     return pack
 
 
+def _recheck(facade: KnowledgeFacade, key: str, version: str | None) -> str | None:
+    try:
+        if pack_snapshot(_source(facade, key)) == version:
+            return None
+        return "source_changed"
+    except ValueError as exc:
+        return str(exc)
+
+
 def _keys(context: Context) -> list[str]:
     return sorted({key for keys in context.required.values() for key in keys})
 
@@ -135,30 +144,34 @@ def capture(
         raise ValueError("invalid review window")
     # Pin the exact inputs before running the trusted host checker. Reading
     # sources only after it returns would falsely bind old results to a revision.
-    packs = {key: _source(facade, key).model_copy(deep=True) for key in _keys(context)}
-    sources = tuple((key, pack_snapshot(pack)) for key, pack in packs.items())
-    if type(artifact) is not bytes:
-        raise ValueError("expected frozen artifact bytes")
-    try:
-        checks = checker(artifact, packs)
-    except TimeoutError:
-        checks = dict.fromkeys(context.required, "TIMEOUT")
-    if not all(_key(k) and _key(v) for k, v in checks.items()):
-        raise ValueError("invalid check result")
-    results = tuple(sorted(checks.items()))
-    if packs.keys() != dict(sources).keys():
-        raise ValueError("source_changed")
-    for key, version in sources:
-        pack = packs[key]
-        if (
-            not isinstance(pack, ReferencePackV2)
-            or pack.stale
-            or pack_snapshot(pack) != version
-            or pack_snapshot(_source(facade, key)) != version
-        ):
+    keys = _keys(context)
+    with facade.workspace.watch_sources(keys) as observed:
+        packs = {key: _source(facade, key).model_copy(deep=True) for key in keys}
+        sources = tuple((key, pack_snapshot(pack)) for key, pack in packs.items())
+        if type(artifact) is not bytes:
+            raise ValueError("expected frozen artifact bytes")
+        try:
+            checks = checker(artifact, packs)
+        except TimeoutError:
+            checks = dict.fromkeys(context.required, "TIMEOUT")
+        if not all(_key(k) and _key(v) for k, v in checks.items()):
+            raise ValueError("invalid check result")
+        results = tuple(sorted(checks.items()))
+        if packs.keys() != dict(sources).keys():
             raise ValueError("source_changed")
-    if context.binding() != binding:
-        raise ValueError("context_changed")
+        for key, version in sources:
+            pack = packs[key]
+            if (
+                not isinstance(pack, ReferencePackV2)
+                or pack.stale
+                or pack_snapshot(pack) != version
+                or _recheck(facade, key, version) is not None
+            ):
+                raise ValueError("source_changed")
+        if context.binding() != binding:
+            raise ValueError("context_changed")
+    if observed.changed is not None:
+        raise ValueError("source_changed")
     return Record(
         binding,
         hashlib.sha256(artifact).hexdigest(),
@@ -202,20 +215,24 @@ def review(
         ):
             return Review("artifact_changed")
     old, new = dict(original.sources), dict(candidate.sources)
-    for key in _keys(context):
-        try:
-            version = pack_snapshot(_source(facade, key))
-            if old.get(key) == version and new.get(key) == version:
-                continue
-            reason = "source_changed"
-        except ValueError as exc:
-            reason = str(exc)
+    keys = _keys(context)
+    failure = None
+    with facade.workspace.watch_sources(keys) as observed:
+        for key in keys:
+            reason = _recheck(facade, key, old.get(key))
+            if reason or old.get(key) != new.get(key):
+                failure = (key, reason or "source_changed")
+                break
+        if not current():
+            return Review("outside_window")
+        if context.binding() != binding:
+            return Review("context_changed")
+    if observed.changed is not None:
+        failure = (observed.changed, "source_changed")
+    if failure:
+        key, reason = failure
         failed = tuple(sorted(k for k, sources in context.required.items() if key in sources))
         return Review(reason, key, failed)
-    if not current():
-        return Review("outside_window")
-    if context.binding() != binding:
-        return Review("context_changed")
     a, b = dict(original.checks), dict(candidate.checks)
     if (
         a.keys() != b.keys()

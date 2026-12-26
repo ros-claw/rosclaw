@@ -35,6 +35,15 @@ feedback, action or file replacement API. The host owns the selection.
    A source failure identifies the first affected source and its dependent
    checks. Recheck both versions if a required source changes.
 
+During each capture or review, the workspace tracks observations of the
+required source IDs through the same facade. A withdrawal or replacement
+during a later read invalidates the comparison even if the original bytes
+return before the operation finishes. The check tracks its own digests
+until the operation ends, including when the display drops an older entry.
+Unrelated reads and repeated observations of unchanged content do not count
+as changes. The provider must still report revisions and withdrawals. A
+change that no reader sees cannot be detected by this local check.
+
 A regression on any previously passing check disqualifies a revision even
 when more checks pass overall. Missing, timed-out or unknown outcomes yield
 `incomplete`. A partial repair lists the remaining failures. Contradictory
