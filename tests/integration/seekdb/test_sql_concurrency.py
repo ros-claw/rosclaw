@@ -257,6 +257,75 @@ def test_knowledge_usage_events(store):
     assert store.count("knowledge_usage_events", {}) == 1
 
 
+def test_withdrawn_support_cannot_credit_an_outcome_after_verification(store):
+    """A late withdrawal must leave only presentation and adoption in SQL."""
+    from types import SimpleNamespace
+
+    from rosclaw.knowledge.facade import KnowledgeFacade
+    from rosclaw.knowledge.usage_ledger import KnowledgeUsageLedger
+    from rosclaw.knowledge.usage_tracker import KnowledgeUsageTracker
+    from tests.knowledge.conftest import FakeKnow, make_reference_pack
+
+    primary = make_reference_pack()
+    primary.items[0].knowledge_unit_ids = ["first", "second"]
+    support = primary.model_copy(deep=True, update={"reference_pack_id": "exception"})
+    know = FakeKnow(primary)
+    packs = {"exception": support, "pack_1": primary}
+    verified = False
+
+    def verify(ref, episode, receipt, unit):
+        nonlocal verified
+        verified = True
+        return "a" * 64
+
+    def read(key):
+        if verified and key == "pack_1":
+            # A separate client withdraws the earlier reference without notifying us.
+            packs.pop("exception", None)
+        return packs.get(key)
+
+    know.get_reference_pack = read
+    facade = KnowledgeFacade(SimpleNamespace(know=know))
+    ledger = KnowledgeUsageLedger(store)
+    tracker = KnowledgeUsageTracker(None, facade, usage_ledger=ledger, verifier=verify)
+    tracker.subscribe()
+    try:
+
+        def start(task, required):
+            _, ref = facade.tracked_reference_pack(
+                query="check",
+                context={},
+                scope="test",
+                attempt=task,
+                role="reader",
+                required_packs=required,
+            )
+            assert ref is not None
+            return ref
+
+        joined = start("joined", (support,))
+        independent = start("independent", ())
+        assert tracker.adopt(joined, episode="a", units=["first"])
+        assert tracker.adopt(independent, episode="b", units=["second"])
+        assert not tracker.settle(joined, episode="a", receipt="receipt-a", success=True)
+        assert tracker.settle(independent, episode="b", receipt="receipt-b", success=True)
+        assert verified and not tracker.tracked_count and not tracker.stats["ledger_failed"]
+    finally:
+        tracker.unsubscribe()
+    store.disconnect()
+    store.connect()
+    events = store.query("knowledge_usage_events")
+    assert len(events) == 8
+    assert {row["verdict"] for row in events if row["usage_id"] == joined.key} == {
+        "presented",
+        "used",
+    }
+    assert {row["receipt_id"] for row in events if row["receipt_id"]} == {"receipt-b"}
+    totals = ledger.aggregate()
+    assert [totals[key]["presented_count"] for key in ("first", "second")] == [2, 2]
+    assert [totals[key]["useful_count"] for key in ("first", "second")] == [0, 1]
+
+
 def test_sql_rule_evidence(store):
     from rosclaw.how.rule_efficacy import RecoveryRule, record_outcome_atomic
 

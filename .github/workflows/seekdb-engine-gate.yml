@@ -17,6 +17,8 @@ on:
     paths:
       - "scripts/seekdb/**"
       - "src/rosclaw/storage/**"
+      - "src/rosclaw/knowledge/**"
+      - "tests/knowledge/**"
       - "src/rosclaw/embedding/**"
       - "tests/embedding/test_minilm_padding.py"
       - "src/rosclaw/memory/seekdb_client.py"
