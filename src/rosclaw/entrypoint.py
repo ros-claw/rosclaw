@@ -37,6 +37,22 @@ def _dispatch(argv: list[str]) -> int:
     if root is not None:
         return root
 
+    if argv == ["--version"]:
+        from rosclaw import __version__
+
+        print(f"rosclaw {__version__}")
+        return 0
+
+    if argv and (
+        argv[0] in {"version", "regime"}
+        or (
+            argv[0] == "how"
+            and len(argv) > 1
+            and argv[1] in {"decide", "selective-metrics", "replay-patch"}
+        )
+    ):
+        return _dispatch_inspection(argv)
+
     if argv[:2] in (["sandbox", "check"], ["firewall", "check"]):
         import argparse
 
@@ -108,6 +124,43 @@ def _dispatch(argv: list[str]) -> int:
     from rosclaw.cli import main as legacy_main
 
     return legacy_main()
+
+
+def _dispatch_inspection(argv: list[str]) -> int:
+    """Use the same registrations as the full CLI without assembling unrelated services."""
+    import argparse
+
+    parser = argparse.ArgumentParser(prog="rosclaw")
+    commands = parser.add_subparsers(dest="command")
+    if argv[0] == "version":
+        from rosclaw.version_diag import register_version_command
+
+        register_version_command(commands)
+    elif argv[0] == "regime":
+        from rosclaw.memory.regime.cli import register_regime_commands
+
+        register_regime_commands(commands)
+    else:
+        from rosclaw.how.recording_cli import register_recording_commands
+
+        register_recording_commands(commands.add_parser("how").add_subparsers(dest="how_command"))
+
+    args = parser.parse_args(argv)
+    from rosclaw.feedback.hooks import telemetry_command_hook
+
+    handler = args.how_handler if args.command == "how" else args.handler
+    try:
+        with telemetry_command_hook(args):
+            return int(handler(args))
+    except ValueError as exc:
+        # Keep the legacy configuration error contract without importing a
+        # database driver for version, help or recording-only commands.
+        from rosclaw.storage.factory import StoreConfigurationError
+
+        if not isinstance(exc, StoreConfigurationError):
+            raise
+        print(f"[ROSClaw] {exc}", file=sys.stderr)
+        return 2
 
 
 _PRODUCT = ("rosclaw.product.cli", "dispatch_product_argv")

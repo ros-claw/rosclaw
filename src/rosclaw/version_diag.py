@@ -111,6 +111,22 @@ def collect_diagnostics() -> dict[str, Any]:
     }
 
 
+def register_version_command(subparsers: Any) -> None:
+    version_parser = subparsers.add_parser(
+        "version", help="Show version / installation diagnostics"
+    )
+    version_parser.add_argument(
+        "--diagnostic", "--verbose", dest="diagnostic", action="store_true",
+        help="Show installation composition (commits/digests/revisions)",
+    )
+    version_parser.add_argument("--json", action="store_true", help="JSON output")
+    version_parser.set_defaults(handler=_run_version)
+
+
+def _run_version(args: Any) -> int:
+    return cmd_version(diagnostic=args.diagnostic, as_json=args.json)
+
+
 def cmd_version(*, diagnostic: bool, as_json: bool) -> int:
     """`rosclaw version [--diagnostic [--json]]` 入口。"""
     if not diagnostic:

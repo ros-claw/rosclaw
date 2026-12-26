@@ -3900,14 +3900,9 @@ def _main() -> int:
     subparsers = parser.add_subparsers(dest="command")
 
     # version（P0-5：安装一致性诊断——实现/部署漂移可察觉）
-    version_parser = subparsers.add_parser(
-        "version", help="Show version / installation diagnostics"
-    )
-    version_parser.add_argument(
-        "--diagnostic", "--verbose", dest="diagnostic", action="store_true",
-        help="Show installation composition (commits/digests/revisions)",
-    )
-    version_parser.add_argument("--json", action="store_true", help="JSON output")
+    from rosclaw.version_diag import register_version_command
+
+    register_version_command(subparsers)
 
     # The full SimForge parser is loaded lazily by the early dispatch above.
     subparsers.add_parser("simforge", help="Run simulation qualification and evolution")
@@ -4149,13 +4144,9 @@ def _main() -> int:
     _add_practice_data_root_argument(how_advise_parser)
     how_advise_parser.add_argument("--json", action="store_true", help="Output as JSON")
 
-    from rosclaw.how.selective.cli import register_selective_commands
+    from rosclaw.how.recording_cli import register_recording_commands
 
-    register_selective_commands(how_subparsers)
-
-    from rosclaw.how.choreography.cli import register_replay_patch_command
-
-    register_replay_patch_command(how_subparsers)
+    register_recording_commands(how_subparsers)
 
     # provider subcommand
     provider_parser = subparsers.add_parser("provider", help="Provider commands")
@@ -5674,12 +5665,8 @@ def _main() -> int:
 
     args = parser.parse_args()
     with telemetry_command_hook(args):
-        if args.command == "version":
-            from rosclaw.version_diag import cmd_version
-
-            return cmd_version(
-                diagnostic=bool(args.diagnostic), as_json=bool(args.json),
-            )
+        if args.command in {"version", "regime"}:
+            return args.handler(args)
         if args.command == "status":
             return args.product_handler(args)
         elif args.command == "explain":
@@ -5914,12 +5901,6 @@ def _main() -> int:
             else:
                 forge_parser.print_help()
                 return 1
-        elif args.command == "regime":
-            handler = getattr(args, "handler", None)
-            if handler is not None:
-                return handler(args)
-            print("regime requires a subcommand: status|explain|replay|transitions|build-envelopes")
-            return 1
         elif args.command == "memory":
             if args.memory_command == "status":
                 return cmd_memory_status(args)

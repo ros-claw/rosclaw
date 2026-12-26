@@ -149,9 +149,15 @@ def cmd_regime_build_envelopes(args: argparse.Namespace) -> int:
     return 0 if result.get("ok") else 1
 
 
+def _missing_command(args: argparse.Namespace) -> int:
+    print("regime requires a subcommand: status|explain|replay|transitions|build-envelopes")
+    return 1
+
+
 def register_regime_commands(subparsers: Any) -> None:
     """Register the ``rosclaw regime`` command group."""
     parser = subparsers.add_parser("regime", help="Operating regime inspection (v4, PR-MEM-6)")
+    parser.set_defaults(handler=_missing_command)
     regime_sub = parser.add_subparsers(dest="regime_command")
 
     def _common(p: Any) -> None:

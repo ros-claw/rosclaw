@@ -34,40 +34,82 @@ Integration:
                 full decision + rule_id (when safety-attributable).
 """
 
-from .client import HowClient
-from .engine import HeuristicEngine
-from .intervention import (
-    SAFETY_TAXONOMY,
-    AgentContext,
-    ArtifactContext,
-    FeasibilityState,
-    InterventionDecision,
-    InterventionRequest,
-    InterventionStrategy,
-    ObjectiveDirection,
-    OptimizationContext,
-    OptimizationState,
-    RuntimeState,
-    SafetyContext,
-    SafetySeverity,
-    SafetyState,
-    TaskContext,
-    compose,
-    decide_strategy,
-    decision_as_v1_response,
-    diagnose,
-    diagnose_safety,
-    from_v1_prompt_build,
-    is_blocking,
-)
-from .recovery import RecoveryEngine, RecoveryFormatter, format_recovery_suggestion
-from .recovery_loop import RecoveryLoop
-from .retry_orchestrator import CandidatePatch, RetryExecutionResult, RetryOrchestrator
+from importlib import import_module
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from .client import HowClient
+    from .engine import HeuristicEngine
+    from .intervention import (
+        SAFETY_TAXONOMY,
+        AgentContext,
+        ArtifactContext,
+        FeasibilityState,
+        InterventionDecision,
+        InterventionRequest,
+        InterventionStrategy,
+        ObjectiveDirection,
+        OptimizationContext,
+        OptimizationState,
+        RuntimeState,
+        SafetyContext,
+        SafetySeverity,
+        SafetyState,
+        TaskContext,
+        compose,
+        decide_strategy,
+        decision_as_v1_response,
+        diagnose,
+        diagnose_safety,
+        from_v1_prompt_build,
+        is_blocking,
+    )
+    from .recovery import RecoveryEngine, RecoveryFormatter, format_recovery_suggestion
+    from .recovery_loop import RecoveryLoop
+    from .retry_orchestrator import CandidatePatch, RetryExecutionResult, RetryOrchestrator
+
+# Importing a submodule must not construct the service client dependency graph.
+_EXPORT_MODULES = {
+    "HowClient": ".client",
+    "HeuristicEngine": ".engine",
+    **dict.fromkeys(
+        (
+            "SAFETY_TAXONOMY",
+            "AgentContext",
+            "ArtifactContext",
+            "FeasibilityState",
+            "InterventionDecision",
+            "InterventionRequest",
+            "InterventionStrategy",
+            "ObjectiveDirection",
+            "OptimizationContext",
+            "OptimizationState",
+            "RuntimeState",
+            "SafetyContext",
+            "SafetySeverity",
+            "SafetyState",
+            "TaskContext",
+            "compose",
+            "decide_strategy",
+            "decision_as_v1_response",
+            "diagnose",
+            "diagnose_safety",
+            "from_v1_prompt_build",
+            "is_blocking",
+        ),
+        ".intervention",
+    ),
+    **dict.fromkeys(
+        ("RecoveryEngine", "RecoveryFormatter", "format_recovery_suggestion"), ".recovery"
+    ),
+    "RecoveryLoop": ".recovery_loop",
+    **dict.fromkeys(
+        ("CandidatePatch", "RetryExecutionResult", "RetryOrchestrator"), ".retry_orchestrator"
+    ),
+}
 
 __all__ = [
-    # service client
     "HowClient",
-    # reactive
     "HeuristicEngine",
     "RecoveryEngine",
     "RecoveryFormatter",
@@ -76,7 +118,6 @@ __all__ = [
     "CandidatePatch",
     "RetryExecutionResult",
     "RetryOrchestrator",
-    # intervention schemas
     "AgentContext",
     "ArtifactContext",
     "FeasibilityState",
@@ -91,7 +132,6 @@ __all__ = [
     "SafetyState",
     "InterventionStrategy",
     "TaskContext",
-    # intervention ops
     "SAFETY_TAXONOMY",
     "compose",
     "decide_strategy",
@@ -101,3 +141,16 @@ __all__ = [
     "from_v1_prompt_build",
     "is_blocking",
 ]
+
+
+def __getattr__(name: str) -> Any:
+    module = _EXPORT_MODULES.get(name)
+    if module is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    value = getattr(import_module(module, __name__), name)
+    globals()[name] = value
+    return value
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(__all__))

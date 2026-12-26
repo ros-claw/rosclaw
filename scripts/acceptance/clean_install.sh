@@ -177,49 +177,6 @@ if [[ "${DAEMON_READY}" != "1" ]]; then
 fi
 
 "${CLI}" daemon inventory --socket "${SOCKET}" --json >"${WORKSPACE}/daemon-inventory.json"
-"${WORKSPACE}/venv/bin/python" - "${WORKSPACE}" "${DAEMON_PID}" <<'PY'
-import asyncio
-import json
-import os
-import sys
-from pathlib import Path
-
-from mcp import ClientSession
-from mcp.client.stdio import StdioServerParameters, stdio_client
-from rosclaw.mcp.tools import HARNESS_TOOLS
-
-
-async def main():
-    root = Path(sys.argv[1])
-    inventory = json.loads((root / "daemon-inventory.json").read_text())
-    generated = json.loads((root / "home/config/mcp.json").read_text())["mcpServers"]["rosclaw"]
-    assert generated["command"] == "rosclaw"
-    generated["command"] = str(root / "venv/bin" / generated["command"])
-    params = StdioServerParameters(**generated)
-    async with asyncio.timeout(15), stdio_client(params) as (read, write):
-        async with ClientSession(read, write) as session:
-            await session.initialize()
-            tools = await session.list_tools()
-            assert {tool.name for tool in tools.tools} == {tool.__name__ for tool in HARNESS_TOOLS}
-            result = await session.call_tool("list_body_capabilities", {})
-            envelope = json.loads(result.content[0].text)
-    # Check the CLI's kernel-authenticated peer separately. MCP omits local
-    # process credentials but must preserve every capability and trust field.
-    assert inventory.pop("daemon_peer") == {
-        "pid": int(sys.argv[2]), "uid": os.geteuid(), "gid": os.getegid()
-    }
-    assert envelope["ok"] is True and "daemon_peer" not in envelope["data"]
-    assert envelope["data"] == inventory, envelope
-    assert inventory["robot_id"] == "clean_install"
-    assert inventory["body"]["configured"] is False
-    assert inventory["observation"]["state"] == "unavailable"
-    assert inventory["capabilities"] == {}
-    assert inventory["usable_for_real_execution"] is False
-
-
-asyncio.run(main())
-PY
-
 "${WORKSPACE}/venv/bin/python" - "${SOCKET}" "${WORKSPACE}/daemon-action.json" <<'PY'
 import json
 import sys
@@ -243,6 +200,86 @@ ticket = client.request_action(action)
 status = client.wait_for_action(ticket["action_id"], timeout_sec=5.0)
 with open(sys.argv[2], "w", encoding="utf-8") as output:
     json.dump(status, output)
+PY
+
+"${WORKSPACE}/venv/bin/python" -I - "${WORKSPACE}" "${DAEMON_PID}" <<'PY'
+import asyncio
+import hashlib
+from importlib.metadata import distribution
+import json
+import os
+import sys
+from pathlib import Path
+
+from mcp import ClientSession
+from mcp.client.stdio import StdioServerParameters, stdio_client
+from rosclaw.agent.tool_catalog import HARNESS_TOOL_NAMES
+
+
+async def main():
+    root = Path(sys.argv[1])
+    inventory = json.loads((root / "daemon-inventory.json").read_text())
+    generated = json.loads((root / "home/config/mcp.json").read_text())["mcpServers"]["rosclaw"]
+    assert generated["command"] == "rosclaw"
+    assert generated["args"][:2] == ["mcp", "serve"]
+    scripts = {e.name for e in distribution("rosclaw").entry_points if e.group == "console_scripts"}
+    assert scripts == {"rosclaw", "rosclawd", "rosclaw-mcp", "rosclaw-mcp-serve"}
+    action = json.loads((root / "daemon-action.json").read_text())
+    socket = root / "home/run/rosclawd.sock"
+    inode = socket.stat().st_ino
+    # Check the CLI's kernel-authenticated peer separately. MCP omits local
+    # process credentials but must preserve every capability and trust field.
+    assert inventory.pop("daemon_peer") == {
+        "pid": int(sys.argv[2]), "uid": os.geteuid(), "gid": os.getegid()
+    }
+    assert inventory["robot_id"] == "clean_install"
+    assert inventory["body"]["configured"] is False
+    assert inventory["observation"]["state"] == "unavailable"
+    assert inventory["capabilities"] == {}
+    assert inventory["usable_for_real_execution"] is False
+
+    # All installed launchers must read the same original SHADOW action.
+    # No resubmission is permitted when switching clients.
+    reports = {}
+    for name in sorted(scripts - {"rosclawd"}):
+        args = generated["args"] if name == "rosclaw" else generated["args"][2:]
+        params = StdioServerParameters(
+            command=str(root / "venv/bin" / name), args=args, env=generated["env"]
+        )
+        async with (
+            asyncio.timeout(30),
+            stdio_client(params) as (read, write),
+            ClientSession(read, write) as session,
+        ):
+            await session.initialize()
+            tools = (await session.list_tools()).tools
+            assert sorted(t.name for t in tools) == sorted(HARNESS_TOOL_NAMES)
+            catalog = json.dumps([t.model_dump(mode="json") for t in tools], sort_keys=True)
+            result = await session.call_tool("list_body_capabilities", {})
+            envelope = json.loads(result.content[0].text)
+            assert envelope["ok"] is True and "daemon_peer" not in envelope["data"]
+            assert envelope["data"] == inventory, envelope
+            result = await session.call_tool(
+                "get_execution_receipt", {"run_reference": action["action_id"]}
+            )
+            fact = json.loads(result.content[0].text)["data"]
+            assert fact["receipt_owner"] == "rosclawd"
+            assert fact["action_ref"] == action["action_ref"]
+            assert fact["receipt"] == action["receipt"]
+            assert socket.stat().st_ino == inode
+            reports[name] = {
+                "catalog_sha256": hashlib.sha256(catalog.encode()).hexdigest(),
+                "daemon_pid": int(sys.argv[2]),
+                "daemon_instance_id": envelope["data"]["daemon_instance_id"],
+                "socket_inode": inode,
+                "action_id": fact["receipt"]["action_id"],
+                "action_ref": fact["action_ref"],
+            }
+    assert all(row == reports["rosclaw"] for row in reports.values())
+    (root / "installed-launchers.json").write_text(json.dumps(reports, indent=2))
+
+
+asyncio.run(main())
 PY
 
 "${CLI}" daemon stop \
