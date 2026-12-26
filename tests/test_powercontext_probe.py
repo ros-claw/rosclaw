@@ -319,3 +319,293 @@ def test_search_deadline_reports_retryable_code_without_transport_details(monkey
 
     monkeypatch.setattr(probe, "_check_search", over_budget)
     assert probe._search_status({}, "sled") == "PLUGIN_TIMEOUT"
+
+
+def _ready_report(monkeypatch):
+    from tests.memory.test_powercontext_readback import Store, artifact, retrieve
+
+    store = Store()
+    monkeypatch.setenv("ROSCLAW_MEMORY_SCOPE", "lab")
+    monkeypatch.setenv("ROSCLAW_PC_SCOPE", "pc-lab")
+    monkeypatch.setenv("ROSCLAW_PC_READ_TOKEN", "viewer")
+    monkeypatch.setenv("ROSCLAW_PC_SOCKET", "/private/pc.sock")
+    args = [
+        "--body",
+        "sled",
+        "--action-id",
+        "slide-2",
+        "--domain",
+        "SHADOW",
+        "--digest",
+        store.row["content_hash"],
+    ]
+    return args, retrieve(store, lambda *_: {"results": [artifact(store)]})
+
+
+@pytest.mark.parametrize("changed", ["revision", "time", "scope", "fact"])
+def test_retry_cannot_switch_receipts_after_a_cold_worker(monkeypatch, capsys, changed):
+    import json
+    from copy import deepcopy
+
+    args, first = _ready_report(monkeypatch)
+    later = deepcopy(first)
+    hit = later["hits"][0]
+    if changed == "revision":
+        hit["powercontext"]["revision"] += 1
+    elif changed == "time":
+        hit["recorded_at"] = "2026-12-01T12:00:01Z"
+    elif changed == "fact":
+        hit["evidence"]["revision"] = "100"
+    searches = []
+
+    def cold(*_):
+        searches.append(1)
+        if changed == "scope":
+            monkeypatch.setenv("ROSCLAW_PC_SCOPE", "different")
+        return "PLUGIN_UNAVAILABLE" if len(searches) == 1 else "READY"
+
+    monkeypatch.setattr(
+        probe, "query_configured_physical_memory", lambda _: later if searches else first
+    )
+    monkeypatch.setattr(probe, "_search_status", cold)
+    monkeypatch.setattr(probe.time, "sleep", lambda _: None)
+    assert probe.main(args) == 1
+    assert len(searches) == 1
+    assert [json.loads(line)["status"] for line in capsys.readouterr().out.splitlines()] == [
+        "PLUGIN_UNAVAILABLE",
+        "LINK_CHANGED",
+    ]
+
+
+@pytest.mark.parametrize("slow", ["read", "search", "recheck", "backoff"])
+def test_probe_never_passes_after_its_total_budget(monkeypatch, capsys, slow):
+    import json
+
+    args, report = _ready_report(monkeypatch)
+    clock = [0]
+    calls = []
+
+    def stage(name):
+        calls.append(name)
+        if name == slow:
+            clock[0] += 2_000_000_000
+
+    def read(_):
+        stage("recheck" if calls else "read")
+        return report
+
+    def search(*_):
+        stage("search")
+        return "PLUGIN_TIMEOUT" if slow == "backoff" else "READY"
+
+    monkeypatch.setattr(probe, "query_configured_physical_memory", read)
+    monkeypatch.setattr(probe, "_search_status", search)
+    monkeypatch.setattr(probe.time, "monotonic_ns", lambda: clock[0])
+    monkeypatch.setattr(probe.time, "sleep", lambda _: pytest.fail("retry exceeds budget"))
+    assert probe.main([*args, "--timeout-ms", "1000"]) == 1
+    result = json.loads(capsys.readouterr().out)
+    assert result["status"] == "PROBE_TIMEOUT"
+    assert calls == (
+        ["read"] if slow == "read" else ["read", "search"] + ["recheck"] * (slow == "recheck")
+    )
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "none",
+        "empty",
+        "wrong_scope",
+        "another",
+        "truncated",
+        "old_revision",
+        "misleading_content",
+        "mixed",
+        "missing",
+        "digest",
+        "query",
+        "incomplete",
+        "wrong_bytes",
+        "float_size",
+        "float_budget",
+        "float_total",
+        "false_revision",
+        "rendered_bytes",
+        "extra",
+        "omission",
+        "privileged",
+        "timeout",
+        "withdrawn",
+    ],
+)
+def test_prepared_context_requires_the_exact_rendered_receipt(monkeypatch, capsys, fault):
+    import hashlib
+    import json
+    from pathlib import Path
+
+    from tests.memory.test_powercontext_readback import Store, artifact
+
+    httpx2 = pytest.importorskip("httpx2")
+    args, report = _ready_report(monkeypatch)
+    payload = json.loads(
+        (Path(__file__).parent / "fixtures/powercontext-prepared-v1.json").read_bytes()
+    )
+    receipt = payload["receipt"]
+    selected = receipt["selected"][0]
+    address = selected["artifact_address"]
+    code = "CONTEXT_MISMATCH"
+    if fault == "empty":
+        payload.update(status="empty", content=None, content_bytes=0)
+    if fault == "wrong_scope":
+        address["scope_id"] = "private"
+    if fault == "another":
+        receipt["selected"].append(selected)
+    if fault == "omission":
+        receipt["omitted"] = [{"family": "physical-memory", "reason": "budget", "count": 1}]
+    if fault == "truncated":
+        selected["truncated"] = True
+    if fault == "incomplete":
+        receipt["truncated"] = True
+    if fault == "old_revision":
+        address["artifact"]["revision"] = 1
+    if fault == "false_revision":
+        address["artifact"]["revision"] = 2.0
+    if fault == "wrong_bytes":
+        receipt["used_bytes"] -= 1
+    if fault == "float_size":
+        payload["content_bytes"] = float(payload["content_bytes"])
+    if fault == "float_budget":
+        receipt["requested_max_bytes"] = 8000.0
+    if fault == "float_total":
+        receipt["used_bytes"] = float(receipt["used_bytes"])
+    if fault == "rendered_bytes":
+        selected["rendered_bytes"] -= 1
+    if fault in ("misleading_content", "mixed", "extra"):
+        if fault == "mixed":
+            payload["content"] += "\n\nprivate"
+        elif fault == "extra":
+            payload["content"] = "private\n" + payload["content"]
+        else:
+            payload["content"] = payload["content"].replace("COMPLETED", "CANCELLED")
+        data = payload["content"].encode()
+        payload["content_bytes"] = receipt["used_bytes"] = len(data)
+        receipt["content_digest"] = "sha256:" + hashlib.sha256(data).hexdigest()
+    if fault == "missing":
+        del payload["receipt"]
+    if fault in ("digest", "query"):
+        receipt["content_digest" if fault == "digest" else "query_digest"] = "sha256:" + "0" * 64
+
+    events = []
+
+    def read(_):
+        if events and fault == "withdrawn":
+            return {
+                **report,
+                "status": "PARTIAL",
+                "hits": [{**report["hits"][0], "powercontext": {}}],
+                "omissions": {"powercontext": "ARTIFACT_WITHDRAWN"},
+            }
+        return report
+
+    async def post(request):
+        events.append(
+            (request.url.path, request.headers["Authorization"], json.loads(request.content))
+        )
+        if request.url.path.endswith("/search"):
+            return httpx2.Response(
+                200, stream=httpx2.ByteStream(json.dumps({"results": [artifact(Store())]}).encode())
+            )
+        if fault == "privileged":
+            return httpx2.Response(403, json={"private": True})
+        if fault == "timeout":
+            raise httpx2.ReadTimeout("private")
+        return httpx2.Response(200, stream=httpx2.ByteStream(json.dumps(payload).encode()))
+
+    monkeypatch.setattr(probe, "query_configured_physical_memory", read)
+    monkeypatch.setattr(httpx2, "AsyncHTTPTransport", lambda **_: httpx2.MockTransport(post))
+    assert probe.main([*args, "--attempts", "1", "--prepared-context"]) == int(fault != "none")
+    out = capsys.readouterr()
+    assert not out.err and all(
+        term not in out.out for term in ("private", "slide", "pc-lab", "viewer", "sled")
+    )
+    result = json.loads(out.out)
+    assert result["status"] == {
+        "none": "READY",
+        "withdrawn": "ARTIFACT_WITHDRAWN",
+        "privileged": "POWERCONTEXT_ACCESS_DENIED",
+        "timeout": "PLUGIN_TIMEOUT",
+    }.get(fault, code)
+    assert list(result["stages_ms"]) == ["read", "search", "prepare"] + (
+        ["recheck"] if fault in ("none", "withdrawn") else []
+    )
+    filters = {"body_id": "sled", "evidence_domain": "SHADOW"}
+    assert events == [
+        (
+            "/v1/scopes/pc-lab/artifacts/physical-memory/search",
+            "Bearer viewer",
+            {"query": "slide-2", "limit": 2, "filters": filters},
+        ),
+        (
+            "/v1/context/prepare",
+            "Bearer viewer",
+            {
+                "scope_id": "pc-lab",
+                "query": "slide-2",
+                "max_bytes": 8000,
+                "include_receipt": True,
+                "assembly": {
+                    "sections": [
+                        {"family": "physical-memory", "limit": 2, "search": {"filters": filters}}
+                    ]
+                },
+            },
+        ),
+    ]
+
+
+def test_viewer_timeout_still_pins_the_first_sql_fact(monkeypatch, capsys):
+    from copy import deepcopy
+
+    args, original = _ready_report(monkeypatch)
+    first = deepcopy(original)
+    first.update(status="PARTIAL", omissions={"powercontext": "TIMEOUT"})
+    del first["hits"][0]["powercontext"]
+    first["hits"][0]["evidence"]["revision"] = "40"
+    reports = iter([first, original])
+    monkeypatch.setattr(probe, "query_configured_physical_memory", lambda _: next(reports))
+    monkeypatch.setattr(probe.time, "sleep", lambda _: None)
+    monkeypatch.setattr(probe, "_search_status", lambda *_: pytest.fail("changed SQL fact"))
+    assert probe.main(args) == 1
+    assert "LINK_CHANGED" in capsys.readouterr().out
+
+
+def test_prepare_shares_the_remaining_search_budget(monkeypatch, capsys):
+    args, report = _ready_report(monkeypatch)
+    clock = [0]
+    stages = []
+
+    def read(query):
+        assert query.timeout_ms == 1000
+        clock[0] += 200_000_000
+        return report
+
+    def search(hit, body, timeout, prepare):
+        stages.append((timeout, prepare))
+        clock[0] += 400_000_000
+        return "READY"
+
+    monkeypatch.setattr(probe, "query_configured_physical_memory", read)
+    monkeypatch.setattr(probe, "_search_status", search)
+    monkeypatch.setattr(probe.time, "monotonic_ns", lambda: clock[0])
+    assert probe.main([*args, "--timeout-ms", "1000", "--prepared-context"]) == 1
+    assert "PROBE_TIMEOUT" in capsys.readouterr().out
+    assert stages == [(0.8, False), (0.4, True)]
+
+
+@pytest.mark.parametrize("budget", ["0", "-1", "300001"])
+def test_budget_validation_precedes_any_access(monkeypatch, budget):
+    args, _ = _ready_report(monkeypatch)
+    monkeypatch.setattr(probe, "query_configured_physical_memory", lambda _: pytest.fail("read"))
+    with pytest.raises(SystemExit) as error:
+        probe.main([*args, "--timeout-ms", budget])
+    assert error.value.code == 2

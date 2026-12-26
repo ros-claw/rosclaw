@@ -467,10 +467,39 @@ receipt. After the worker returns it checks the original fact, Source and
 active revision again. A different binding yields `LINK_CHANGED`. Only
 `READY` exits zero.
 
+If a coding host consumes prepared history, use this stronger startup check
+after the database is ready and the plugins are loaded. Wait for exit code
+zero before routing prompts that depend on historical context.
+
+```bash
+rosclaw memory powercontext-ready --body "$BODY" --domain SHADOW \
+  --action-id "$ACTION" --digest "$FACT_SHA256" \
+  --prepared-context --timeout-ms 30000
+```
+
+The extra `prepare` stage requests one physical family with the same viewer
+and exact body, domain and action. PowerContext 1.6.2 must supply a selection
+receipt for the same scope, artifact and revision. ROSClaw checks the complete
+rendered text against the SQL fact, including the historical-use notice,
+query and content hashes, byte counts and truncation. Empty context, a second
+item, or an unrecognized rendering fails with `CONTEXT_MISMATCH`. The probe
+does not resolve a host scope, use model credentials or start a model. Test
+the host's own scope binding and prompt hook separately. Keep the probe out
+of motion supervision and emergency stop paths.
+
+The total budget is 30 seconds by default, including backoff. Set
+`--timeout-ms` from 1 to 300000. Each read or request uses the remaining
+budget up to its own deadline. `PROBE_TIMEOUT` means time ran out or the
+remaining budget could not accommodate another one-second backoff.
+This budget covers the readiness decision, excluding CLI startup and
+process shutdown. A fresh invocation may select a new revision. Within
+one invocation the first SQL fact, verified link, and configured viewer
+stay fixed across retries.
+
 Every attempt checks the SQL digest and direct link again. The probe records
 temporary viewer failures, `PLUGIN_TIMEOUT` and `PLUGIN_UNAVAILABLE` on
 separate lines before retrying, up to 12 attempts by default. Each search
-has a six-second client deadline, separate from the normal 500 ms viewer
+or prepare request has a six-second client deadline, separate from the normal 500 ms viewer
 budget. Use `--attempts 1` for a cold measurement and retain that result
 separately from any later success. Each line includes elapsed time in
 milliseconds for the attempt and each stage reached. `stages_ms.read` covers

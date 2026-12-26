@@ -285,6 +285,13 @@ scope. The scoped search also needs read access. Use a separately provisioned
 hook identity where that visibility is appropriate. The direct viewer
 procedure above works without scope resolution.
 
+After a restart, [verify prepared history](../../INSTALL.md#verify-a-powercontext-deployment-after-a-restart)
+with the scoped viewer before routing prompts. The optional
+`--prepared-context` check uses the configured scope directly. It tests
+the returned passage and selection receipt independently of the host's
+binding permission. A successful check is specific to that historical fact.
+It cannot authorize a live action.
+
 This section recognizes a bounded set of questions such as “What was the
 result of the last slide?” or “上次滑动的结果如何？”. It returns at most
 one result. An unrelated prompt, a negation, a live command, or a request
