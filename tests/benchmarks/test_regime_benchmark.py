@@ -421,12 +421,16 @@ def test_colloquial_joint_complaint_supports_review_but_cooling_alone_does_not()
         )
         for text in (
             "中指关节老是没到目标位置",
+            "热漂移，中指关节误差持续增大",
+            "middle 误差越来越大",
+            "middle 对时误差越来越大，冷却间隔正常",
             "middle 温度偏高，冷却一下",
             "中指位置正常，冷却间隔又不到了",
         )
     ]
-    review, *ambiguous = run_queries(cases)
-    assert review["observed_fault"] is None and review["decision"] == "SUGGEST"
-    assert review["selected_memory_id"] == "mem_hot_middle_jnr"
-    assert review["reason_codes"] == ["unverified_identity"]
-    assert all(row["decision"] == "ABSTAIN" for row in ambiguous)
+    records = run_queries(cases)
+    for review in records[:3]:
+        assert review["observed_fault"] is None and review["decision"] == "SUGGEST"
+        assert review["selected_memory_id"] == "mem_hot_middle_jnr"
+        assert review["reason_codes"] == ["unverified_identity"]
+    assert all(row["decision"] == "ABSTAIN" for row in records[3:])

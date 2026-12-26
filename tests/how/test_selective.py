@@ -715,6 +715,10 @@ def test_joint_symptoms_retrieve_history_without_inventing_a_fault():
         "right index finger 老是到不了位。",
         "食指关节又没到目标位置",
         "index反复够不到了！",
+        "index finger 误差持续增大",
+        "食指关节误差越来越大",
+        "食指差一点到位",
+        "index 指没到位",
     ):
         regime = _regime(joint_name="index")
         result = pipeline.decide(prompt, regime)
@@ -852,6 +856,16 @@ def test_recovery_vocabulary_does_not_establish_a_joint_tracking_complaint():
         "thumb high temperature",
         "thumb 位置误差正常",
         "thumb position error is normal",
+        "thumb 温度误差越来越大",
+        "thumb 误差正常",
+        "thumb 对时误差增大",
+        "thumb 误差增大已排除",
+        "thumb 误差增大是假设",
+        "假设 thumb 误差增大",
+        "如果拇指又不到了",
+        "排除拇指关节又不到了",
+        "未观察到 thumb 误差持续增大",
+        "thumb 误差变大了吗？",
         "thumb rest between rounds",
         "thumb 热漂移但位置正常，冷却间隔",
     ):

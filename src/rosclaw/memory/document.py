@@ -172,20 +172,28 @@ def _entity_patterns() -> dict[str, tuple[re.Pattern[str], dict[str, set[str]]]]
     return patterns
 
 
-# A bare "不到" can describe a time or measurement. Only recognize a
-# repeated position complaint attached directly to a named joint, at the
-# end of the report. This is a retrieval hint, never a measured fault.
-_REPEATED_MISS = re.compile(
-    r"[ \t]*(?:关节[ \t]*)?(?:又|再次|反复|老是|总是)"
-    r"(?:够?不到了|到不了位|没到目标位置)[。！!.]*\s*"
+# Only recognize a position complaint attached to a joint. A bare "不到"
+# can describe time and a free-standing error can refer to another sensor.
+_UNCONFIRMED = re.compile(
+    r"如果|假如|假设|要是|排除|未观察到|未见|否认|并未|未曾|并没有|未出现|并非|"
+    r"\b(?:if|assume|assuming|suppose|hypothetical|exclude|without|never)\b",
+    re.IGNORECASE,
+)
+_JOINT_COMPLAINT = re.compile(
+    r"[ \t]*(?:(?:关节|指)[ \t]*)?"
+    r"(?:(?:又|再次|反复|老是|总是)(?:够?不到了|到不了位|没到目标位置)"
+    r"|差一点到位|没到位|误差(?:持续增大|越来越大|增大))"
+    r"(?=[。！!.]*\s*$|[ \t]+[0-9]+(?:\.[0-9]+)?(?:度|°C|℃)\s*$)"
 )
 
 
-def repeated_joint_miss(text: str) -> bool:
-    """Use the same alias boundaries as exact extraction, including bilingual input."""
+def joint_tracking_complaint(text: str) -> bool:
+    """Use the alias boundaries of exact extraction without declaring a fault."""
+    if _UNCONFIRMED.search(text):
+        return False
     joints, _ = _entity_patterns()["joints"]
     lowered = text.lower()
-    return any(_REPEATED_MISS.fullmatch(lowered, hit.end()) for hit in joints.finditer(lowered))
+    return any(_JOINT_COMPLAINT.match(lowered, hit.end()) for hit in joints.finditer(lowered))
 
 
 def extract_exact_terms(text: str) -> dict[str, list[str]]:

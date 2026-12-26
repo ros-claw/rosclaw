@@ -40,9 +40,9 @@ from rosclaw.memory.document import (
     extract_exact_terms,
     fault_identifiers,
     historical_note,
+    joint_tracking_complaint,
     physical_measurements,
     physical_units,
-    repeated_joint_miss,
 )
 from rosclaw.memory.models import MemoryItem
 from rosclaw.memory.repository import MemoryRepository
@@ -274,7 +274,7 @@ class QueryTerms:
         self._normal_position = bool(_NORMAL_POSITION.search(text))
         self._drift = bool(_DRIFT.search(text))
         self._tracking_symptom = bool(_TRACKING_SYMPTOM.search(text)) or (
-            len(self.exact.get("joints", ())) == 1 and repeated_joint_miss(text)
+            len(self.exact.get("joints", ())) == 1 and joint_tracking_complaint(text)
         )
         self.units = physical_units(text)
         self.measurements = physical_measurements(text)
