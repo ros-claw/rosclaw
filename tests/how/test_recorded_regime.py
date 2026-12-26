@@ -160,3 +160,18 @@ def test_policy_is_exact_for_intervention_candidates():
     for policy_id in [None, "v1", "V1"]:
         scope = InterventionScope(None, None, None, None, policy_id=policy_id)
         assert scope.accepts(item) == (policy_id == "V1")
+
+
+def test_replayed_decisions_do_not_enter_execution_metrics(tmp_path, monkeypatch, capsys):
+    _capture(tmp_path)
+    store = InMemoryStructuredStore()
+    store.connect()
+    monkeypatch.setattr(how, "_open_knowledge", lambda args: (store, "memory"))
+    assert how.cmd_how_decide(_args(tmp_path, body="rh56_right_01")) == 0
+    replay = json.loads(capsys.readouterr().out)
+    ledger = how.SelectiveRiskLedger(store, domain="FIXTURE")
+    assert ledger.metrics()["eligible"] == 0
+    (row,) = store.query("selective_intervention_ledger")
+    assert replay["evidence_domain"] == row["evidence_domain"] == "REPLAY"
+    assert row["source_ref"] == replay["source_ref"] and row["source_ref"]
+    assert not ledger.record_outcome(row["id"], "helpful")

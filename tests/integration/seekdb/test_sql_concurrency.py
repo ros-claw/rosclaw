@@ -1332,11 +1332,18 @@ def test_domain_13_requires_all_historical_tables_and_version_checksums(store, t
         for name in ("daemon_receipt_facts", "practice_recording_facts", "physical_restore_guard", "body_events",
                      "forgotten_experience_sources"):
             cursor.execute(f"DROP TABLE {name}")
+        cursor.execute("ALTER TABLE selective_intervention_ledger DROP INDEX idx_selective_intervention_ledger_evidence_domain")
+        for field in ("evidence_domain", "source_ref", "decision_hash", "conflict"):
+            cursor.execute(f"ALTER TABLE selective_intervention_ledger DROP COLUMN {field}")
+        cursor.execute("INSERT INTO selective_intervention_ledger (id, outcome) VALUES ('old','helpful')")
+        conn.commit()
     with pytest.raises(ValueError):
         StoreMigrator(store).dump(tmp_path / "implicit")
     manifest = StoreMigrator(store).dump(tmp_path / "legacy", legacy_sql=True)
     assert len(manifest["tables"]) == 37
     assert manifest["kind"] == "sql-1.3"
+    import json
+    assert json.loads((tmp_path / "legacy/selective_intervention_ledger.jsonl").read_text())["evidence_domain"] is None
     with store._connection as conn, conn.cursor() as cursor:
         cursor.execute("UPDATE schema_migrations SET checksum = 'unverified' WHERE version = '037'")
         conn.commit()
@@ -1935,3 +1942,69 @@ def test_intervention_policy_is_exact_before_sql_window(store):
             intervention_scope=InterventionScope(None, None, None, None, policy_id=policy),
         )
         assert [row["id"] for row in store.memory_candidates(query, limit=1)] == [expected]
+
+
+def test_selective_ledger_id_is_exact_and_concurrent_judgments_do_not_overwrite(store):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from rosclaw.how.selective import LEDGER_TABLE, SelectiveRiskLedger
+    from tests.how.test_selective_ledger import decision
+
+    ledger = SelectiveRiskLedger(store, domain="FIXTURE")
+    first = decision("Apply-1")
+    ledger.record_decision(first)
+    assert not ledger.record_outcome("apply-1", "helpful")
+    with pytest.raises(ValueError, match="conflict"):
+        ledger.record_decision(decision("apply-1"))
+    start = threading.Barrier(2)
+
+    def record(outcome):
+        start.wait(timeout=5)
+        try:
+            assert ledger.record_outcome("Apply-1", outcome, wrong_joint=outcome == "harmful")
+            return outcome
+        except ValueError as exc:
+            assert "conflict" in str(exc)
+            return "conflict"
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(record, ["harmful", "helpful"]))
+    assert results.count("conflict") == 1
+    ledger.record_decision(first)
+    row, = store.query(LEDGER_TABLE)
+    assert row["outcome"] == next(r for r in results if r != "conflict")
+    assert row["wrong_joint_apply"] == int(row["outcome"] == "harmful")
+    assert row["conflict"] == 1
+    assert ledger.gate_report()["metrics"]["conflicts"] == 1
+
+
+def test_selective_ledger_provision_upgrades_without_claiming_legacy_results(store, tmp_path):
+    from rosclaw.how.selective import LEDGER_TABLE, SelectiveRiskLedger
+    from rosclaw.storage.cli import _migration_status
+    from rosclaw.storage.migrate import StoreMigrator, manifest_digest
+    from tests.how.test_selective_ledger import decision
+
+    with store._row_write() as conn, conn.cursor() as cursor:
+        cursor.execute("ALTER TABLE selective_intervention_ledger DROP INDEX idx_selective_intervention_ledger_evidence_domain")
+        for field in ("evidence_domain", "source_ref", "decision_hash", "conflict"):
+            cursor.execute(f"ALTER TABLE selective_intervention_ledger DROP COLUMN {field}")
+        cursor.execute("INSERT INTO selective_intervention_ledger (id, outcome) VALUES ('old','helpful')")
+    assert _migration_status(store, "mysql")["pending"] is None
+    store.disconnect()
+    store.connect()
+    assert _migration_status(store, "mysql")["pending"] == 0
+    ledger = SelectiveRiskLedger(store, domain="FIXTURE")
+    assert ledger.metrics()["unattributed"] == 1
+    assert not ledger.record_outcome("old", "helpful")
+    d = decision("one")
+    ledger.record_decision(d, body_id="B")
+    assert ledger.record_outcome("one", "harmful", wrong_regime=True)
+    backup = tmp_path / "dump"
+    saved = StoreMigrator(store).dump(backup)
+    with store._row_write() as conn, conn.cursor() as cursor:
+        cursor.execute("DELETE FROM selective_intervention_ledger")
+    StoreMigrator(store).restore(backup, manifest_sha256=manifest_digest(saved))
+    ledger.record_decision(d, body_id="B")
+    assert ledger.metrics()["wrong_regime_apply"] == 1
+    assert ledger.metrics()["unattributed"] == 1
+    assert store.count(LEDGER_TABLE) == 2

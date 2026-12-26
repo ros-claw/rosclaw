@@ -341,7 +341,7 @@ def _decide_n(pipeline, regime, n: int) -> list:
 def test_selective_risk_metrics_and_gate() -> None:
     client = InMemoryKnowledgeStore()
     client.connect()
-    ledger = SelectiveRiskLedger(client)
+    ledger = SelectiveRiskLedger(client, domain="FIXTURE")
 
     from rosclaw.how.selective.decision import SelectiveInterventionDecision, new_decision_id
 

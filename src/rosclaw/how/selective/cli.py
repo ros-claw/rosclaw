@@ -8,6 +8,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
+from rosclaw.memory.models import practice_source_uri
 from rosclaw.memory.regime import (
     ApplicabilityStore,
     CurrentRegimeBuilder,
@@ -25,6 +26,7 @@ from rosclaw.memory.runtime_retrieval import build_retrieval_facade
 from rosclaw.memory.seekdb_client import SeekDBSQLStore
 from rosclaw.storage.factory import StoreFactory
 from rosclaw.storage.seekdb_native import SeekDBRetrievalStore
+from rosclaw_receipts.states import EvidenceDomain
 
 from .metrics import SelectiveRiskLedger
 from .pipeline import SelectiveInterventionPipeline
@@ -118,12 +120,15 @@ def cmd_how_decide(args: argparse.Namespace) -> int:
             limit=getattr(args, "limit", 5),
         )
         # Every decision is evidence (v4 §14 observability).
-        ledger = SelectiveRiskLedger(client)
-        ledger.record_decision(decision, body_id=getattr(args, "body", None))
+        source_ref = practice_source_uri(scope["practice_id"], scope["session_id"])
+        ledger = SelectiveRiskLedger(client, domain=EvidenceDomain.REPLAY)
+        ledger.record_decision(decision, body_id=scope["body_id"], source_ref=source_ref)
 
         output = {
             "action": decision.action.value,
             "recording": scope,
+            "source_ref": source_ref,
+            "evidence_domain": EvidenceDomain.REPLAY.value,
             "replay_only": True,
             "reason_codes": decision.reason_codes,
             "decision": decision.to_dict(),
@@ -152,7 +157,9 @@ def cmd_how_decide(args: argparse.Namespace) -> int:
 def cmd_how_selective_metrics(args: argparse.Namespace) -> int:
     client, _ = _open_knowledge(args)
     try:
-        ledger = SelectiveRiskLedger(client)
+        ledger = SelectiveRiskLedger(
+            client, domain=EvidenceDomain(getattr(args, "domain", "HARDWARE"))
+        )
         _emit(ledger.gate_report())
     finally:
         client.disconnect()
@@ -197,4 +204,5 @@ def register_selective_commands(how_subparsers: Any) -> None:
         default=None,
     )
     p.add_argument("--seekdb-url", default=None)
+    p.add_argument("--domain", choices=[d.value for d in EvidenceDomain], default="HARDWARE")
     p.set_defaults(how_handler=cmd_how_selective_metrics)

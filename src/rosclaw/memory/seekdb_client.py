@@ -303,9 +303,13 @@ ROSCLAW_STRUCTURED_SCHEMAS: dict[str, Any] = {
             "wrong_body_apply": "INTEGER",
             "wrong_joint_apply": "INTEGER",
             "wrong_regime_apply": "INTEGER",
+            "evidence_domain": "TEXT",
+            "source_ref": "TEXT",
+            "decision_hash": "TEXT",
+            "conflict": "INTEGER",
             "created_at": "REAL",
         },
-        "indices": ["action", "memory_id", "outcome"],
+        "indices": ["action", "memory_id", "outcome", "evidence_domain"],
     },
     # Sprint 8 — Knowledge Plane tables
     "robots": {
@@ -767,6 +771,7 @@ ROSCLAW_STRUCTURED_SCHEMAS: dict[str, Any] = {
 }
 
 
+INTERVENTION_PROVENANCE = {"evidence_domain", "source_ref", "decision_hash", "conflict"}
 _FACT_PAYLOAD = {"daemon_receipt_facts": "receipt", "practice_recording_facts": "asset"}
 FACT_TABLES = tuple(_FACT_PAYLOAD)
 # The three columns added by 037/039 must survive an offline copy. Keep
@@ -1563,6 +1568,10 @@ class SeekDBSQLStore(StructuredStore):
     def check_source_history(connection: Any) -> None:
         with connection.cursor() as cursor:
             cursor.execute("SELECT id FROM forgotten_experience_sources LIMIT 0")
+            cursor.execute(
+                "SELECT evidence_domain, source_ref, decision_hash, conflict "
+                "FROM selective_intervention_ledger LIMIT 0"
+            )
 
     def _create_tables(self, connection: Any) -> None:
         with connection.cursor() as cursor:
@@ -1666,6 +1675,7 @@ class SeekDBSQLStore(StructuredStore):
         """Let the primary key arbitrate concurrent first writes, including absent rows."""
         if table not in {
             "memory_distillation_runs",
+            "selective_intervention_ledger",
             "memory_items",
             "experience_graph",
             "memory_evidence",
@@ -2033,17 +2043,23 @@ class SeekDBSQLStore(StructuredStore):
 
     @classmethod
     def snapshot_rows(
-        cls, connection: Any, table: str
+        cls, connection: Any, table: str, *, legacy_sql: bool = False
     ) -> Generator[dict[str, Any], None, None]:
         """Keep SQL text verbatim, including JSON-looking strings."""
         from pymysql.cursors import SSDictCursor
 
-        columns = DOMAIN_COLUMNS[table]
+        columns = set(DOMAIN_COLUMNS[table])
+        missing = INTERVENTION_PROVENANCE if legacy_sql and table == "selective_intervention_ledger" else set()
         with connection.cursor(SSDictCursor) as cursor:
             cursor.execute(f"SELECT * FROM {cls._quoted(table)} ORDER BY BINARY id")
-            if {d[0] for d in cursor.description} != set(columns):
+            if {d[0] for d in cursor.description} != columns - missing:
                 raise ValueError(f"unexpected domain schema for {table}")
-            yield from cursor
+            if missing:
+                defaults = dict.fromkeys(missing)
+                for row in cursor:
+                    yield defaults | row
+            else:
+                yield from cursor
 
     @classmethod
     def _snapshot_values(
@@ -2242,6 +2258,8 @@ class SeekDBSQLStore(StructuredStore):
             ):
                 exact = True
             if key == "id" and table in {"memory_items", "memory_evidence", "experience_graph"}:
+                exact = True
+            if table == "selective_intervention_ledger" and key in {"id", "evidence_domain"}:
                 exact = True
             if table == "memory_distillation_runs" and key in {
                 "id", "practice_id", "session_id", "episode_id", "source_manifest_hash", "status",

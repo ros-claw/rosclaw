@@ -15,6 +15,7 @@ from typing import Any, BinaryIO
 from rosclaw.memory.seekdb_client import (
     DOMAIN_COLUMNS,
     FACT_TABLES,
+    INTERVENTION_PROVENANCE,
     InMemoryStructuredStore,
     SeekDBSQLStore,
 )
@@ -30,8 +31,9 @@ from rosclaw.storage.snapshot_files import (
 )
 
 MANIFEST = "manifest.json"
-_PREVIOUS = "rosclaw.store.dump.v2"
-_FORMAT = "rosclaw.store.dump.v3"
+_V2 = "rosclaw.store.dump.v2"
+_V3 = "rosclaw.store.dump.v3"
+_FORMAT = "rosclaw.store.dump.v4"
 _ROW_LIMIT = 16 * 1024 * 1024
 _HASH = re.compile("[0-9a-f]{64}")
 _PREVIOUS_DOMAIN = DOMAIN_COLUMNS.keys() - {"forgotten_experience_sources"}
@@ -48,16 +50,21 @@ def manifest_digest(manifest: dict[str, Any]) -> str:
     return hashlib.sha256(_encode(manifest)).hexdigest()
 
 
-def _columns(table: str, native: bool) -> list[str]:
+def _columns(table: str, native: bool, version: str = _FORMAT) -> list[str]:
     # Collection metadata varies by row. Only the key is mandatory.
-    return ["id"] if native else sorted(DOMAIN_COLUMNS[table])
+    if native:
+        return ["id"]
+    columns = set(DOMAIN_COLUMNS[table])
+    if version in (_V2, _V3) and table == "selective_intervention_ledger":
+        columns -= INTERVENTION_PROVENANCE
+    return sorted(columns)
 
 
 def _check_manifest(manifest: dict) -> None:
     if (
         not isinstance(manifest, dict)
         or manifest.keys() != {"format", "created_at_ns", "kind", "tables", "excluded"}
-        or manifest["format"] not in (_FORMAT, _PREVIOUS)
+        or manifest["format"] not in (_FORMAT, _V2, _V3)
         or type(manifest["created_at_ns"]) is not int
         or not isinstance(manifest["excluded"], list)
         or not all(isinstance(k, str) for k in manifest["excluded"])
@@ -66,7 +73,7 @@ def _check_manifest(manifest: dict) -> None:
         or not manifest["tables"]
         or not manifest["tables"].keys() <= DOMAIN_COLUMNS.keys()
         or (manifest["kind"] == "domain" and manifest["tables"].keys() != (
-            _PREVIOUS_DOMAIN if manifest["format"] == _PREVIOUS else DOMAIN_COLUMNS.keys()
+            _PREVIOUS_DOMAIN if manifest["format"] == _V2 else DOMAIN_COLUMNS.keys()
         ))
         or (manifest["kind"] == "sql-1.3" and manifest["tables"].keys() != _OLD_SQL)
     ):
@@ -79,7 +86,7 @@ def _check_manifest(manifest: dict) -> None:
             or spec["rows"] < 0
             or not isinstance(spec["checksum"], str)
             or not _HASH.fullmatch(spec["checksum"])
-            or spec["columns"] != _columns(table, manifest["kind"] == "collections")
+            or spec["columns"] != _columns(table, manifest["kind"] == "collections", manifest["format"])
         ):
             raise ValueError("invalid migration table inventory")
 
@@ -90,17 +97,26 @@ def _inventory(
     *,
     output: BinaryIO | None = None,
     native: bool = False,
+    version: str = _FORMAT,
+    compare_current: bool = False,
 ) -> dict:
     """Digest exact ordered rows, including benchmark scores and revision metadata."""
     count = 0
     previous = ""
     checksum = hashlib.sha256()
-    columns = _columns(table, native)
+    columns = _columns(table, native, version)
+    changed = False
     for row in rows:
         key = row.get("id")
         if not isinstance(key, str) or key <= previous:
             raise ValueError(f"missing, unordered or duplicate ID in {table}")
         previous = key
+        # Compare only legacy fields when restoring an older dump, and
+        # reject a destination that has acquired any provenance since then.
+        if compare_current and not native and version in (_V2, _V3) and table == "selective_intervention_ledger":
+            if any(row[field] is not None for field in INTERVENTION_PROVENANCE):
+                changed = True
+            row = {key: row[key] for key in columns}
         if not native and sorted(row) != columns:
             raise ValueError(f"inconsistent columns in {table}")
         data = _encode(row) + b"\n"
@@ -112,7 +128,7 @@ def _inventory(
         count += 1
     return {
         "rows": count,
-        "checksum": checksum.hexdigest(),
+        "checksum": None if changed else checksum.hexdigest(),
         "columns": columns,
     }
 
@@ -153,7 +169,9 @@ def _verify(root: Path, expected: str) -> dict:
         raise ValueError("invalid migration directory")
     for table, spec in tables.items():
         with closing(_read_rows(root, table, spec)) as rows:
-            if _inventory(table, rows, native=manifest["kind"] == "collections") != spec:
+            if _inventory(
+                table, rows, native=manifest["kind"] == "collections", version=manifest["format"]
+            ) != spec:
                 raise ValueError(f"migration inventory mismatch in {table}")
     return manifest
 
@@ -173,10 +191,10 @@ class StoreMigrator:
         else:
             yield None
 
-    def _rows(self, table: str, connection: Any) -> Iterator[dict]:
+    def _rows(self, table: str, connection: Any, *, legacy_sql: bool = False) -> Iterator[dict]:
         store = self._store
         if isinstance(store, SeekDBSQLStore):
-            yield from store.snapshot_rows(connection, table)
+            yield from store.snapshot_rows(connection, table, legacy_sql=legacy_sql)
             return
         if isinstance(store, LegacyArchive):
             # Bind every destination column explicitly. Keep absent historical
@@ -267,7 +285,7 @@ class StoreMigrator:
             for table in tables:
                 with (
                     _private_file(stage / f"{table}.jsonl") as out,
-                    closing(self._rows(table, conn)) as rows,
+                    closing(self._rows(table, conn, legacy_sql=legacy_sql)) as rows,
                 ):
                     manifest["tables"][table] = _inventory(
                         table, rows, output=out, native=self._native
@@ -294,7 +312,9 @@ class StoreMigrator:
                     if next(rows, None) is not None:
                         report["ok"] = False
                     continue
-                actual = _inventory(table, rows, native=self._native)
+                actual = _inventory(
+                    table, rows, native=self._native, version=manifest["format"], compare_current=True
+                )
             ok = actual == want
             report["tables"][table] = {
                 "rows_want": want["rows"],
