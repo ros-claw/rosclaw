@@ -30,6 +30,12 @@ class TelemetrySample:
     action_count: int = 0
     gesture_interval_sec: float | None = None
     evidence_ref: str | None = None
+    position_ref: str | None = None
+    position_recorded_at: float | None = None
+
+    @property
+    def available_at(self) -> float:
+        return self.position_recorded_at if self.position_recorded_at is not None else self.timestamp
 
 
 @dataclass

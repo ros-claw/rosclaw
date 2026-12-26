@@ -296,6 +296,14 @@ configuration. The result is evidence for planning.
 `passed` 只描述所选域的统计检查。截断、缺少必要字段、未裁定的 APPLY、相互冲突的结论以及回放均不能通过。
 重复投递同一决定或评价保留首条结果。相同 ID 的内容冲突会报错，检索原账本核对来源后再决定如何处理。
 
+### RH56 位置误差回放
+
+当录制里有 `runtime` 来源的 `physical_feedback_event` 时，回放可以使用带明确回合、手别和单位的核验帧。沿用 `PhysicalFeedbackPayload`，约定在 `payload.metadata` 中记录 `phase=verification`、`position_unit=rh56_rs485_raw` 和 `round_id`。每手每回合只认一个核验帧，帧和事件各有唯一 ID。记录时钟与采样时钟必须能对应到同一回合，最早在帧写入后参与复核。旧录制缺少这些信息时保持缺测。
+
+`target` 和 `actual` 使用同一关节的 RS485 原始计数，`position_error` 等于目标减实测。回放核对三者，将每轮的误差绝对值用于窗口 P95。指定关节时只使用该关节，无指定时用手内已核验关节的最大值。时间不符、超时、非原始计数或数值矛盾不产生测量，重复帧及归属冲突会中止回放。
+
+热机复核需要温度、位置误差和近期失败率，以及匹配任务和身体的已验证历史。带 `thermal_history_review` 的建议只提示复核历史，`suggested_patch` 为空。回放结果不代表现场设备状态。
+
 工况适用性记录按每次实际应用的来源引用去重。调用 `ApplicabilityStore.record_outcome` 时，调用方必须先核实执行和评价，再提供跨会话唯一的 `evidence_ref` 与布尔结论。仅有旧引用的记录不推断原结论。会话回填只记录观测。
 同一引用收到相反评价后，保留原结论并标记争议，决策返回 `incomplete_applicability_evidence`。可通过 `ApplicabilityStore.query` 核对争议。对已有 ID，`upsert` 只接受完全相同的内容。
 `memory_applicability.evidence_refs` 的 JSON 数组保留旧字符串，新判定保存引用、判定与争议标记。请通过适用性接口读取，旧版不能解释新增条目。回滚需使用升级前的备份。

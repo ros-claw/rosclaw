@@ -78,7 +78,9 @@ class CurrentRegimeBuilder:
         coverage = self._coverage(missing)
         confidence = round(self._confidence(label, coverage, fired), 4)
 
-        evidence_refs = [s.evidence_ref for s in samples[-short.sample_count :] if s.evidence_ref]
+        evidence_refs = [
+            ref for s in samples[-short.sample_count :] for ref in (s.evidence_ref, s.position_ref) if ref
+        ]
         return OperatingRegime(
             regime_id=new_regime_id(),
             timestamp=now,

@@ -8,6 +8,7 @@ import sys
 from typing import Any
 
 from rosclaw.how.recording_cli import register_selective_commands as register_selective_commands
+from rosclaw.memory.document import extract_exact_terms
 from rosclaw.memory.models import practice_source_uri
 from rosclaw.memory.regime import (
     ApplicabilityStore,
@@ -53,12 +54,15 @@ def cmd_how_decide(args: argparse.Namespace) -> int:
     body = getattr(args, "body", None)
     try:
         directory = latest_session_dir(getattr(args, "data_root", None) or _DEFAULT_DATA_ROOT)
+        joints = extract_exact_terms(args.failure).get("joints", [])
+        joint = getattr(args, "joint", None) or (joints[0] if len(joints) == 1 else None)
         scope, events, samples = recorded_regime_inputs(
             directory,
             hand="left" if body == "rh56_left_01" else "right",
             body_id=body,
             robot_id=getattr(args, "robot_id", None),
             task_id=getattr(args, "task_id", None),
+            joint=joint,
         )
         from rosclaw.how.choreography import ChoreographyValidator
         from rosclaw.how.choreography.cli import _rounds_from_events
@@ -75,7 +79,7 @@ def cmd_how_decide(args: argparse.Namespace) -> int:
         thresholds, matcher = load_regime_config(getattr(args, "config", None))
         matcher_config = MatcherConfig.from_dict(matcher)
         regime = CurrentRegimeBuilder(thresholds).build(
-            samples, now=samples[-1].timestamp, **builder_identity(scope, samples)
+            samples, now=samples[-1].available_at, **builder_identity(scope, samples)
         )
     except (ValueError, OSError) as exc:
         _emit({"ok": False, "action": "ABSTAIN", "error": str(exc), "replay_only": True})
@@ -131,6 +135,9 @@ def cmd_how_decide(args: argparse.Namespace) -> int:
                 "timestamp": regime.timestamp,
                 "confidence": regime.confidence,
                 "missing_features": regime.missing_features,
+                "position_error_p95": regime.position_error_p95,
+                "position_joint": joint,
+                "evidence_refs": regime.evidence_refs,
             },
             "store": store_path,
         }

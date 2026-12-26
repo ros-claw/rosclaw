@@ -425,3 +425,146 @@ def test_invalid_contract_cannot_supply_a_positive_timing_check(tmp_path, capsys
     args = _args(tmp_path, practice_id="p", patch=str(patch), contract=str(config))
     assert cmd_how_replay_patch(args) == 2
     assert json.loads(capsys.readouterr().out)["error"]
+
+
+def _feedback_for(event, number):
+    from rosclaw.practice.schemas import PhysicalFeedbackPayload, PracticeEventEnvelope
+
+    row = event["payload"]["round"]
+    stamp = row["started_at"] + 0.5
+    event["timestamp_ns"] = int(row["ended_at"] * 1e9)
+    body = "rh56_right_01"
+    frame = PhysicalFeedbackPayload(
+        frame_id=f"frame_{number}", timestamp=stamp, body_id=body,
+        target={"thumb": 380, "index": 500}, actual={"thumb": 403, "index": 498},
+        position_error={"thumb": -23, "index": 2},
+        metadata={
+            "round_id": row["round_id"], "position_unit": "rh56_rs485_raw", "phase": "verification",
+        },
+    )
+    return PracticeEventEnvelope(
+        practice_id="p", session_id="sess_p", robot_id="rh56_rps_robot",
+        event_type="physical_feedback_event", body_id=body, task_id="rh56_rps",
+        event_id=f"feedback_{number}", timestamp_ns=int(stamp * 1e9), source="runtime",
+        payload=frame.model_dump(),
+    ).model_dump()
+
+
+def _hot_recording(root):
+    p = _write_session(root, "p", temp_start=56, temp_end=57)
+    raw = p / "raw/events.jsonl"
+    events = []
+    for n, line in enumerate(raw.read_text().splitlines()):
+        event = json.loads(line)
+        if event["event_type"] == "rps.stress.round.resolved":
+            events.append(_feedback_for(event, n))
+        events.append(event)
+    raw.write_text("".join(json.dumps(event) + "\n" for event in events))
+    return raw
+
+
+def test_verification_feedback_reaches_regime_and_how_with_its_own_evidence(tmp_path, capsys, monkeypatch):
+    raw = _hot_recording(tmp_path)
+    args = _args(tmp_path)
+    assert regime.cmd_regime_status(args) == 0
+    snapshot = json.loads(capsys.readouterr().out)["regime"]
+    assert snapshot["position_error_p95"] == 23
+    assert snapshot["timestamp"] == T0 + 132.5
+    assert "position_error" not in snapshot["missing_features"]
+    assert {"feedback_20", "evt_0010"} <= set(snapshot["evidence_refs"])
+    assert regime.cmd_regime_replay(args) == 0
+    timeline = json.loads(capsys.readouterr().out)["timeline"]
+    assert timeline[0]["timestamp"] == T0 + 60.5
+    assert timeline[-1]["timestamp"] == snapshot["timestamp"]
+    assert timeline[-1]["position_error_p95"] == 23
+    store = InMemoryStructuredStore()
+    store.connect()
+    monkeypatch.setattr(how, "_open_knowledge", lambda args: (store, "memory"))
+    for prompt, joint, expected in (
+        ("拇指热机 冷却", None, 23), ("食指热机 冷却", None, 2), ("热漂移", "index", 2),
+        ("middle 热机 冷却", None, None),
+    ):
+        args.failure, args.joint = prompt, joint
+        assert how.cmd_how_decide(args) == 0
+        report = json.loads(capsys.readouterr().out)
+        assert report["replay_only"] and report["action"] == "ABSTAIN"
+        assert report["regime"]["position_error_p95"] == expected
+        assert ("feedback_20" in report["regime"]["evidence_refs"]) == (expected is not None)
+    assert raw.is_file()
+
+
+@pytest.mark.parametrize("change", [
+    "no_round", "wrong_round", "future", "early", "source_clock", "unit", "phase", "wrong_hand",
+    "missing_ref", "missing_target", "inconsistent", "nonfinite", "bool", "not_raw", "timeout",
+    "non_runtime", "other_capture", "no_record_time", "other_task", "other_action",
+])
+def test_unbound_verification_frame_never_becomes_position_evidence(change):
+    event = _round_event(1, T0)
+    event["body_id"] = "rh56_right_01"
+    frame = _feedback_for(event, 1)
+    payload = frame["payload"]
+    if change == "no_round":
+        del payload["metadata"]["round_id"]
+    elif change == "wrong_round":
+        payload["metadata"]["round_id"] = "other"
+    elif change in ("early", "future"):
+        payload["timestamp"] = T0 + (-1 if change == "early" else 2)
+        frame["timestamp_ns"] = int(payload["timestamp"] * 1e9)
+    elif change == "source_clock":
+        payload["timestamp"] = 0.5
+    elif change == "unit":
+        payload["metadata"]["position_unit"] = "rad"
+    elif change == "phase":
+        payload["metadata"]["phase"] = "moving"
+    elif change == "wrong_hand":
+        payload["body_id"] = frame["body_id"] = "rh56_left_01"
+    elif change == "missing_ref":
+        del frame["event_id"]
+    elif change == "missing_target":
+        del payload["target"]
+    elif change == "inconsistent":
+        payload["position_error"]["thumb"] = 23
+    elif change == "nonfinite":
+        payload["position_error"]["thumb"] = float("inf")
+    elif change == "bool":
+        payload["actual"]["index"] = True
+    elif change == "not_raw":
+        payload["target"]["thumb"] = 2000
+    elif change == "timeout":
+        payload["serial_timeout"] = True
+    elif change == "non_runtime":
+        frame["source"] = "agent"
+    elif change == "other_capture":
+        event["session_id"] = "sess_x"
+    elif change == "no_record_time":
+        del frame["timestamp_ns"]
+    elif change == "other_task":
+        event["task_id"] = "other"
+    elif change == "other_action":
+        event["action_id"] = "another-action"
+    (sample,) = extract_samples([frame, event])
+    assert sample.position_error is None
+
+
+@pytest.mark.parametrize("change", ["duplicate_round", "reused_frame", "reused_event", "body", "round", "alias", "meta"])
+def test_conflicting_verification_frames_fail_closed(tmp_path, capsys, change):
+    raw = _hot_recording(tmp_path)
+    events = [json.loads(line) for line in raw.read_text().splitlines()]
+    one, two = events[2], events[5]
+    if change == "duplicate_round":
+        events.insert(2, dict(one, event_id="other", payload=dict(one["payload"], frame_id="other")))
+    elif change == "reused_frame":
+        two["payload"]["frame_id"] = one["payload"]["frame_id"]
+    elif change == "reused_event":
+        two["event_id"] = one["event_id"]
+    elif change == "body":
+        one["payload"]["body_id"] = "rh56_left_01"
+    elif change == "alias":
+        one["event_id"] = events[3]["event_id"]
+    elif change == "meta":
+        one["payload"]["metadata"]["hand"] = "left"
+    else:
+        one["payload"]["round_id"] = "other"
+    raw.write_text("".join(json.dumps(event) + "\n" for event in events))
+    assert regime.cmd_regime_status(_args(tmp_path)) == 2
+    assert "error" in json.loads(capsys.readouterr().out)

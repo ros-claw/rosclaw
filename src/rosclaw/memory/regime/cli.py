@@ -62,7 +62,7 @@ def _inspect(args: argparse.Namespace, *, explain: bool) -> int:
     except (OSError, ValueError) as exc:
         _emit({"ok": False, "error": str(exc)})
         return 2
-    regime = builder.build(samples, now=samples[-1].timestamp, **builder_identity(scope, samples))
+    regime = builder.build(samples, now=samples[-1].available_at, **builder_identity(scope, samples))
     result = {"explanation": explain_regime(regime)} if explain else {"regime": regime.to_dict()}
     _emit(
         {"session_dir": str(directory), "sample_count": len(samples), "recording": scope, **result}
@@ -96,17 +96,18 @@ def cmd_regime_replay(args: argparse.Namespace) -> int:
         regime = builder.build(
             samples[:index],
             rounds_completed=index,
-            now=samples[index - 1].timestamp,
+            now=samples[index - 1].available_at,
             **identity,
         )
         transition = detector.observe(regime)
         timeline.append(
             {
                 "round": index,
-                "timestamp": samples[index - 1].timestamp,
+                "timestamp": samples[index - 1].available_at,
                 "regime_label": regime.regime_label,
                 "confidence": regime.confidence,
                 "temperature_c": regime.temperature_c,
+                "position_error_p95": regime.position_error_p95,
             }
         )
         if transition is not None:

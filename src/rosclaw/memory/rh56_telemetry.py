@@ -203,3 +203,88 @@ class RoundLinks:
         if sides and len(sides) > 1:
             raise RecordingIdentityError("round has no unique hand")
         return next(iter(sides)) if sides else event_hand(event, body_id=self._body_id)
+
+
+class VerificationFrames:
+    """Index explicit RH56 verification frames. Never guess a round by proximity."""
+
+    def __init__(self, events: list[dict[str, Any]], hand: str):
+        self._frames: dict[str, dict[str, Any]] = {}
+        frame_ids: set[str] = set()
+        event_ids: set[str] = set()
+        body = f"rh56_{hand}_01"
+        for event in events:
+            if event.get("event_type") != "physical_feedback_event" or event.get("source") != "runtime":
+                continue
+            payload = payload_of(event)
+            meta = payload.get("metadata")
+            if not isinstance(meta, dict) or meta.get("phase") != "verification":
+                continue
+            if event_hand(event) != hand or payload.get("body_id") != body:
+                continue
+            if event.get("body_id") not in (None, body):
+                raise RecordingIdentityError("conflicting verification body")
+            key = round_key(meta)
+            if key is None:
+                continue
+            if round_key(event) not in (None, key) or declared_hand(meta, payload) != hand:
+                raise RecordingIdentityError("conflicting verification round IDs")
+            event_id, frame_id = event.get("event_id"), payload.get("frame_id")
+            if not all(isinstance(value, str) and value.strip() for value in (event_id, frame_id)):
+                continue
+            if key in self._frames or event_id in event_ids or frame_id in frame_ids:
+                raise RecordingIdentityError("ambiguous RH56 verification frame")
+            frame_ids.add(frame_id)
+            event_ids.add(event_id)
+            self._frames[key] = event
+
+    def error(
+        self, event: dict[str, Any], row: dict[str, Any], joint: str | None
+    ) -> tuple[float, str, float] | None:
+        """One signed target-minus-actual check per recorded joint, in RS485 counts."""
+        if not self._frames:
+            return None
+        from rosclaw.body.rh56.constants import RS485_ACTUATOR_ORDER, RS485_POSITION_RANGE
+        from rosclaw.practice.storage.events import RECORDING_FIELDS
+
+        key = round_key(event)
+        frame = self._frames.get(key) if key else None
+        if frame is None or any(
+            event.get(k) is not None and event[k] != frame.get(k)
+            for k in (*RECORDING_FIELDS, "action_id")
+        ):
+            return None
+        if event.get("event_id") == frame["event_id"]:
+            raise RecordingIdentityError("verification event ID aliases its round")
+        data = payload_of(frame)
+        if data["metadata"].get("position_unit") != "rh56_rs485_raw" or data.get("serial_timeout") is not False:
+            return None
+        # Require source and recorder clocks to agree on the same bounded
+        # interval. The observation becomes available only when recorded.
+        stamp, ns = data.get("timestamp"), frame.get("timestamp_ns")
+        end, resolved_ns = row.get("ended_at"), event.get("timestamp_ns")
+        if not (
+            finite_number(stamp) and finite_number(end)
+            and type(ns) is int and type(resolved_ns) is int
+            and 0 < ns <= resolved_ns < 2**64
+            and row["started_at"] <= stamp <= ns / 1e9 <= end
+        ):
+            return None
+        errors, targets, actuals = data.get("position_error"), data.get("target"), data.get("actual")
+        if not isinstance(errors, dict) or not isinstance(targets, dict) or not isinstance(actuals, dict):
+            return None
+        low, high = RS485_POSITION_RANGE
+        magnitudes = []
+        for name, error in errors.items():
+            if error is None:
+                continue
+            target, actual = targets.get(name), actuals.get(name)
+            if (
+                name not in RS485_ACTUATOR_ORDER or not finite_number(error)
+                or not all(finite_number(v) and low <= v <= high for v in (target, actual))
+                or target - actual != error
+            ):
+                return None
+            if joint is None or name == joint:
+                magnitudes.append(abs(float(error)))
+        return (max(magnitudes), frame["event_id"], ns / 1e9) if magnitudes else None

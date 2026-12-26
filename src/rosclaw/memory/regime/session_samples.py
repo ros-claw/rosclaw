@@ -15,6 +15,7 @@ from typing import Any
 from rosclaw.memory.rh56_telemetry import (
     HandTemperatures,
     RoundLinks,
+    VerificationFrames,
     event_hand,
     finite_number,
     health_hands,
@@ -85,6 +86,8 @@ def _hand_events(
     selected = []
     for event in events:
         kind = event.get("event_type")
+        if kind == "physical_feedback_event" and event_hand(event) != hand:
+            continue
         if kind in (
             HEALTH_CHECK,
             ROUND_RESOLVED,
@@ -132,14 +135,20 @@ def extract_samples(
     return samples_for_hand(selected, hand)
 
 
-def samples_for_hand(events: list[dict[str, Any]], hand: str) -> list[TelemetrySample]:
+def samples_for_hand(
+    events: list[dict[str, Any]], hand: str, *, joint: str | None = None
+) -> list[TelemetrySample]:
     """Measure events already bound by read_hand_session or extract_samples."""
     temperatures = HandTemperatures(events)
+    verification = VerificationFrames(events, hand)
 
     samples: list[TelemetrySample] = []
     previous_started: float | None = None
     for event, row in observed_rounds(events):
         started = float(row["started_at"])
+        if samples and samples[-1].available_at > started:
+            raise ValueError("verification overlaps the next recorded round")
+        position = verification.error(event, row, joint)
         result = str(row.get("result") or "").lower()
         failure = (
             bool(row.get("robot_gesture_failure_reason"))
@@ -150,6 +159,9 @@ def samples_for_hand(events: list[dict[str, Any]], hand: str) -> list[TelemetryS
             TelemetrySample(
                 timestamp=started,
                 temperature_c=temperatures.at(hand, started),
+                position_error=position[0] if position else None,
+                position_ref=position[1] if position else None,
+                position_recorded_at=position[2] if position else None,
                 invalid=(result == "invalid"),
                 failure=failure,
                 action_count=1,
@@ -196,6 +208,7 @@ def recorded_regime_inputs(
     robot_id: str | None = None,
     body_id: str | None = None,
     task_id: str | None = None,
+    joint: str | None = None,
 ) -> tuple[dict[str, Any], list[dict[str, Any]], list[TelemetrySample]]:
     """Bind a single recording before any timing reconstruction or retrieval."""
     scope, events = read_hand_session(directory, hand)
@@ -207,7 +220,7 @@ def recorded_regime_inputs(
     ):
         if value is not None and scope[key] != value:
             raise ValueError(f"recording does not match requested {key}")
-    samples = samples_for_hand(events, hand)
+    samples = samples_for_hand(events, hand, joint=joint)
     if not samples:
         raise ValueError("no measured rounds in recording")
     return scope, events, samples
