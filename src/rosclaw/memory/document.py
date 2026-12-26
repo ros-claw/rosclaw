@@ -138,55 +138,45 @@ def fault_identifiers(text: str) -> set[str]:
     return {match.upper() for match in _fault_pattern().findall(text)}
 
 
-def extract_exact_terms(text: str) -> dict[str, list[str]]:
-    """Pull hard entities out of free text (§6.3).
+@lru_cache(maxsize=1)
+def _entity_patterns() -> dict[str, tuple[re.Pattern[str], dict[str, set[str]]]]:
+    """Match the longest alias at each position. Preserve ambiguous aliases."""
+    patterns = {}
+    for dim in ("joints", "gestures", "hands", "devices", "failure_types"):
+        names: dict[str, set[str]] = {}
+        for value in exact_term_config()[dim]:
+            for alias in aliases_for(value):
+                # Bare left/right are ambiguous in English.
+                if dim == "hands" and alias == value:
+                    continue
+                names.setdefault(alias.lower(), set()).add(value)
+        alternatives = []
+        for alias in sorted(names, key=len, reverse=True):
+            term = re.escape(alias)
+            if alias.isascii():
+                # Treat Han characters as boundaries in mixed-language
+                # reports, while retaining identifier boundaries elsewhere.
+                term = rf"(?:(?<!\w)|(?<=[一-鿿])){term}(?:(?!\w)|(?=[一-鿿]))"
+            alternatives.append(term)
+        patterns[dim] = (re.compile("|".join(alternatives)), names)
+    return patterns
 
-    Returns dimension -> matched CANONICAL values, e.g.
-    ``{"joints": ["middle"], "error_codes": ["EIO"], "hands": ["left"]}``.
-    Both the canonical term and every zh/en alias match (``中指`` →
-    ``middle``, ``关节未到位`` → ``joint_not_reached``).  Word-boundary
-    matching for latin terms: ``_`` is a word character, so ``\bthumb\b``
-    never matches inside ``thumb_rot`` and ``\bright\b`` never matches
-    inside ``copyright`` — joints can never be blurred together.
+
+def extract_exact_terms(text: str) -> dict[str, list[str]]:
+    """Return the canonical constraints in lexicon order.
+
+    A rotation alias consumes its nested thumb token. A second, separately
+    named thumb is an independent constraint and must survive as well.
     """
     if not text:
         return {}
     cfg = exact_term_config()
     found: dict[str, list[str]] = {}
     lowered = text.lower()
-
-    def _present(term: str) -> bool:
-        # CJK aliases have no word boundaries in running text; latin
-        # terms must respect \b so substrings never false-positive.
-        if any("一" <= ch <= "鿿" for ch in term):
-            return term in text
-        return re.search(rf"\b{re.escape(term.lower())}\b", lowered) is not None
-
-    terms = lexicon_terms()
-    for dim in ("joints", "gestures", "hands", "devices", "failure_types"):
-        values = cfg.get(dim) or []
-        hits: list[str] = []
-        for value in values:
-            entry = terms.get(str(value)) or {}
-            candidates = [str(value)]
-            candidates.extend(entry.get("zh") or [])
-            candidates.extend(entry.get("en") or [])
-            if dim == "hands":
-                # bare "left"/"right" are too ambiguous in English
-                # ("you left", "right?") — only the explicit hand forms
-                # (左手/右手/left hand/right hand) count as constraints.
-                candidates = [c for c in candidates if c != str(value)]
-            if any(_present(alias) for alias in candidates):
-                hits.append(str(value))
-        # CJK aliases nest (拇指 ⊂ 拇指根关节): when the more specific
-        # thumb_rot matched, a bare-thumb hit is an artifact of substring
-        # matching, so thumb is dropped (same mutual-exclusion the latin
-        # \b path gives for free).  A query genuinely naming both joints
-        # is far rarer than the 拇指根 phrasing of thumb_rot alone.
-        if dim == "joints" and "thumb_rot" in hits and "thumb" in hits:
-            hits.remove("thumb")
+    for dim, (pattern, names) in _entity_patterns().items():
+        hits = {name for match in pattern.finditer(lowered) for name in names[match[0]]}
         if hits:
-            found[dim] = hits
+            found[dim] = [name for name in cfg[dim] if name in hits]
     identifiers = fault_identifiers(text)
     codes = [code for code in cfg["error_codes"] if code in identifiers]
     codes.extend(sorted(code for code in identifiers if code.startswith("-")))

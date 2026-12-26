@@ -568,7 +568,14 @@ def test_operating_context_is_filtered_before_reranking_and_limit():
     pipeline._facade = build_retrieval_facade(
         native_store=store, provider_resolver=_resolver(), reranker=Worker(),
     )
-    decision = pipeline.decide("middle joint_not_reached", _regime(), limit=1)
+    # The only eligible row describes rock. Its gesture is not evidence
+    # of the current hand state, even under an unconstrained envelope.
+    suggestion = pipeline.decide("middle joint_not_reached", _regime(), limit=1)
+    assert suggestion.action is InterventionAction.SUGGEST
+    assert "gesture_name" in suggestion.explanation
+    assert scored == ["middle joint_not_reached valid"]
+    scored.clear()
+    decision = pipeline.decide("middle joint_not_reached", _regime(gesture_name="rock"), limit=1)
     assert scored == ["middle joint_not_reached valid"]
     assert decision.selected_memory_id == "valid"
     assert decision.action is InterventionAction.APPLY
@@ -647,3 +654,47 @@ def test_query_identity_is_local_and_never_inferred_from_candidate():
     assert regime.gesture_name is None and regime.failure_type is None
     regime.failure_type = "overcurrent"
     assert pipeline.decide("rock middle joint_not_reached", regime).action is InterventionAction.ABSTAIN
+
+
+def test_intervention_cannot_ignore_an_adjacent_or_second_joint():
+    for text in (
+        "右手thumb又不到位",
+        "右手middle和thumb都不到位",
+        "左手middle又不到位",
+        "右手middle又overcurrent",
+        "右手middle未到位并且overcurrent了",
+    ):
+        pipeline, _ = _pipeline(
+            _response([_candidate("middle")]), [_validated_envelope("middle")], choreography=object()
+        )
+        result = pipeline.decide(text, _regime(joint_name="middle"))
+        assert result.action is InterventionAction.ABSTAIN, (text, result)
+        assert not result.suggested_patch and not result.selected_memory_id
+
+
+def test_intervention_needs_observed_fault_for_automatic_patch():
+    candidate = _candidate("middle")
+    candidate.item.document = "middle 热漂移 误差增大 joint_not_reached"
+    pipeline, _ = _pipeline(
+        _response([candidate]), [_validated_envelope("middle")], choreography=object()
+    )
+    prompt = "middle 热漂移 误差增大"
+    result = pipeline.decide(prompt, _regime())
+    assert result.action is InterventionAction.SUGGEST
+    assert "unverified_identity" in result.reason_codes
+    assert "failure_type" in result.explanation
+    assert pipeline.decide(prompt, _regime(failure_type="overcurrent")).action is InterventionAction.ABSTAIN
+    assert pipeline.decide(
+        prompt, _regime(failure_type="joint_not_reached")
+    ).action is InterventionAction.APPLY
+
+
+def test_joint_specific_memory_cannot_supply_its_own_missing_joint():
+    pipeline, _ = _pipeline(
+        _response([_candidate("middle")]),
+        [_validated_envelope("middle", joints=[])],
+        choreography=object(),
+    )
+    suggestion = pipeline.decide("joint_not_reached", _regime())
+    assert suggestion.action is InterventionAction.SUGGEST
+    assert "joint_name" in suggestion.explanation

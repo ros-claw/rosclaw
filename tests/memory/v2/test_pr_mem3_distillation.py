@@ -360,3 +360,15 @@ def test_measurement_suffix_does_not_supply_errno():
     assert negative_measurements("-5 m/s") != negative_measurements("-5 m")
     assert negative_measurements("-5\u00a0mA") == {("-5", "mA")}
     assert fault_identifiers("错误 -110\u202fmA") == set()
+
+
+def test_latin_terms_in_running_chinese_keep_all_distinct_joint_constraints():
+    assert extract_exact_terms("右手middle又不到位") == {
+        "joints": ["middle"], "hands": ["right"], "failure_types": ["joint_not_reached"]
+    }
+    assert extract_exact_terms("右手MIDDLE和thumb_rot都卡住")["joints"] == ["middle", "thumb_rot"]
+    assert "joints" not in extract_exact_terms("submiddle middle_actuator thumb2")
+    for text in ("拇指根关节", "thumb rotation", "thumb_rot", "拇指旋转"):
+        assert extract_exact_terms(text)["joints"] == ["thumb_rot"]
+        for other in ("大拇指", "thumb"):
+            assert extract_exact_terms(f"{other}和{text}")["joints"] == ["thumb", "thumb_rot"]

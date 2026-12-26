@@ -311,7 +311,16 @@ class SelectiveInterventionPipeline:
         benefit = round(score * max(evidence_confidence, 0.0), 4)
         harm = self._harm(top_envelopes)
 
-        if top_match.unverified_identity:
+        # A broad envelope does not prove which joint, gesture or fault
+        # was observed. Textual symptom overlap can support a suggestion.
+        unverified = list(top_match.unverified_identity)
+        for key in ("failure_type", "joint_name", "gesture_name"):
+            recorded = getattr(top_candidate.item, key)
+            if not recorded and key != "failure_type":
+                continue
+            if key not in unverified and (not recorded or getattr(regime, key) != recorded):
+                unverified.append(key)
+        if unverified:
             reasons = [REASON_UNVERIFIED_IDENTITY]
             if response.degraded:
                 reasons.append(REASON_PROVIDER_DEGRADED_HIGH_RISK)
@@ -320,7 +329,7 @@ class SelectiveInterventionPipeline:
                 memory_id=top_candidate.memory_id, rule_id=rule, score=score,
                 envelope_id=top_match.matched_envelope_id, patch=patch,
                 benefit=benefit, harm=harm, evidence_confidence=evidence_confidence,
-                explanation="Unverified operating conditions: " + ", ".join(top_match.unverified_identity),
+                explanation="Unverified operating conditions: " + ", ".join(unverified),
             )
 
         if score >= self._matcher.config.suggest_below:
