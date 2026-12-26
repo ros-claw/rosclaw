@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from mcp.server.fastmcp import FastMCP
-from mcp.types import CallToolResult, TextContent, ToolAnnotations
+from mcp.types import CallToolResult, TextContent, Tool, ToolAnnotations
 
 from rosclaw import __version__
 from rosclaw.agent.tool_catalog import (
@@ -25,7 +25,29 @@ from rosclaw.mcp.schemas.common import SCHEMA_VERSION, make_error
 logger = logging.getLogger("rosclaw.mcp.server")
 
 
+def _discovery_schema(schema: dict[str, Any], name: str) -> dict[str, Any]:
+    """Omit generated labels in named schemas. Keep all input fields, including title."""
+    result = schema.copy()
+    if schema.get("title") in (name + "Arguments", name, name.replace("_", " ").title()):
+        result.pop("title")
+    for group in ("properties", "$defs"):
+        if group in schema:
+            result[group] = {
+                key: _discovery_schema(value, key) for key, value in schema[group].items()
+            }
+    return result
+
+
 class _RosclawMCP(FastMCP):
+    compact_discovery = False
+
+    async def list_tools(self) -> list[Tool]:
+        tools = await super().list_tools()
+        if self.compact_discovery:
+            for tool in tools:
+                tool.inputSchema = _discovery_schema(tool.inputSchema, tool.name)
+        return tools
+
     async def call_tool(self, name: str, arguments: dict[str, Any]) -> Any:
         result = await super().call_tool(name, arguments)
         # Keep the text envelope for older clients. The MCP result also
@@ -167,6 +189,7 @@ def build_server(
     )
     # FastMCP otherwise advertises the SDK release in initialize.serverInfo.
     mcp._mcp_server.version = __version__
+    mcp.compact_discovery = client is not None and tool_profile != "compat"
 
     if client is not None and tool_profile == "harness":
         local = {tool.__name__: tool for tool in tools}

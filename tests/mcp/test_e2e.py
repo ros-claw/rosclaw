@@ -111,6 +111,9 @@ async def test_harness_profile_advertises_only_robot_tools(tmp_path: Path) -> No
         assert denied_history["error"]["code"] == "PHYSICAL_MEMORY_QUERY_INVALID"
         assert denied_history["usable_for_real_execution"] is False
         listed = await session.list_tools()
+        assert all("title" not in tool.inputSchema for tool in listed.tools)
+        guarded = next(t for t in listed.tools if t.name == "request_guarded_action")
+        assert guarded.inputSchema["properties"]["title"]["type"] == "string"
         assert {tool.name for tool in listed.tools} == {
             "get_runtime_status",
             "get_robot_state",
