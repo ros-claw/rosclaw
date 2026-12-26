@@ -82,6 +82,7 @@ jobs:
           python -m pytest -q tests/storage/test_seekdb_benchmark.py
           python -m pytest tests/storage/test_physical_backup.py \
             tests/integration/seekdb/test_sql_concurrency.py \
+            tests/integration/seekdb/test_experiment_fork.py \
             tests/integration/seekdb/test_fact_roles.py -q -m integration \
             -o junit_family=legacy --junitxml="$RUNNER_TEMP/exact-sql.xml"
           PYTHONPATH="$PWD/examples/rh56_rps/src${PYTHONPATH:+:$PYTHONPATH}" python -m pytest \

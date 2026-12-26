@@ -2240,8 +2240,11 @@ def test_waiting_reader_reconciles_pair_after_writer_disconnect(store, monkeypat
         client.disconnect()
 
 
-def test_stop_and_ledger_replay_while_receipt_insert_is_blocked(store, tmp_path, monkeypatch):
-    """Hold a real SQL row lock across a daemon stop, then lose the commit reply."""
+@pytest.mark.parametrize("loss", ["before_send", "in_flight", "after_commit"])
+def test_stop_and_ledger_replay_while_receipt_insert_is_blocked(
+    store, tmp_path, monkeypatch, loss, record_testsuite_property
+):
+    """A blocked writer must not delay stop or cause a second dispatch on recovery."""
     from concurrent.futures import ThreadPoolExecutor
     from contextlib import closing
 
@@ -2312,13 +2315,23 @@ def test_stop_and_ledger_replay_while_receipt_insert_is_blocked(store, tmp_path,
                 send = link._execute_command
 
                 def drop_reply():
+                    if loss == "after_commit":
+                        # Sending COMMIT does not prove the server applied it.
+                        # Use a separate connection as a visibility barrier
+                        # before discarding the writer's unread OK packet.
+                        deadline = time.monotonic() + 5
+                        while store.query("daemon_receipt_facts") != [record.payload]:
+                            assert time.monotonic() < deadline
+                            time.sleep(0.01)
                     lost.set()
                     link.close()
                     raise pymysql.err.OperationalError(2013, "lost COMMIT reply")
 
                 def observe(cmd, sql):
-                    send(cmd, sql)
                     query = sql.encode() if isinstance(sql, str) else sql
+                    if query == b"COMMIT" and loss == "before_send":
+                        drop_reply()
+                    send(cmd, sql)
                     if b"INSERT INTO" in query:
                         sent.set()
                     if query == b"COMMIT":
@@ -2339,10 +2352,23 @@ def test_stop_and_ledger_replay_while_receipt_insert_is_blocked(store, tmp_path,
                     assert not delivery.done()
                     raise RuntimeError("release lock")
                 assert delivery.result(timeout=10)["retry"] == 1 and lost.is_set()
-            deadline = time.monotonic() + 5
-            while store.query("daemon_receipt_facts") != [record.payload]:
-                assert time.monotonic() < deadline
-                time.sleep(0.01)
+            visible = store.query("daemon_receipt_facts")
+            record_testsuite_property(f"rows_before_retry_{loss}", len(visible))
+            if loss == "after_commit":
+                assert visible == [record.payload]
+            elif loss == "before_send":
+                assert visible == []
+            else:
+                # A close while COMMIT is in flight can race either outcome.
+                assert visible in ([], [record.payload])
+            # Retry the same immutable fact on the replacement connection.
+            # Both possible commit outcomes must converge to exactly one row.
+            queue.wake_retries(record.target, {record.id})
+            assert flush_daemon_receipts(queue, writer)["delivered"] == 1
+            (retried,) = queue.records()
+            assert retried.id == record.id and retried.payload == record.payload
+            assert retried.idempotency_key == record.idempotency_key
+            assert store.query("daemon_receipt_facts") == [record.payload]
             assert len(ledger.events(entity_kind="ACTION", event_type="ACTION_TERMINAL")) == 1
         finally:
             daemon.stop()
