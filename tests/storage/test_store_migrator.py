@@ -365,6 +365,7 @@ def test_domain_v4_requires_suppressions_but_v2_remains_readable(pair, tmp_path)
     assert dst.count("experience_graph") == 0
     for name in ("evidence_domain", "source_ref", "decision_hash", "conflict"):
         manifest["tables"]["selective_intervention_ledger"]["columns"].remove(name)
+    manifest["tables"]["regime_history"]["columns"].remove("policy_id")
     manifest["format"] = "rosclaw.store.dump.v2"
     assert restore()["experience_graph"] == 1
     assert not dst.count(table)
@@ -397,6 +398,7 @@ def test_attribution_free_dump_cannot_gain_or_conceal_a_domain(pair, tmp_path, v
     if version == 2:
         del manifest["tables"]["forgotten_experience_sources"]
         (dump / "forgotten_experience_sources.jsonl").unlink()
+    manifest["tables"]["regime_history"]["columns"].remove("policy_id")
     manifest["format"] = f"rosclaw.store.dump.v{version}"
     (dump / MANIFEST).write_text(json.dumps(manifest, sort_keys=True, separators=(",", ":")))
     restored = StoreMigrator(dst)

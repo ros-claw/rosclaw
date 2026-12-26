@@ -100,7 +100,16 @@ class RegimeHistoryStore:
             "row_kind": "snapshot",
             **regime.to_dict(),
         }
-        self._client.insert(self._table, _flatten(record))
+        if not isinstance(regime.regime_id, str) or not regime.regime_id.strip():
+            raise ValueError("missing regime id")
+        stored = _flatten(record)
+        with self._client.row_transaction():
+            if not self._client.claim_row(self._table, stored):
+                rows = self._client.query(self._table, {"id": regime.regime_id}, limit=1)
+                # SeekDB decodes array cells while fixture stores retain JSON.
+                existing = _flatten(rows[0]) if rows else {}
+                if any(existing.get(k) != v for k, v in stored.items()):
+                    raise ValueError("regime snapshot identity conflict")
         return regime.regime_id
 
     def append_transition(self, transition: Any, *, robot_id: str, body_id: str) -> str:

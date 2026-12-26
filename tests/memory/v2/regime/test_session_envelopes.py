@@ -550,3 +550,21 @@ def test_backfill_and_distill_share_same_manifest_identity(tmp_path):
     path.write_text(yaml.safe_dump({"practice_id": "p", "task": {"task_id": "rh56_rps"}}))
     assert load_session_events(session)[0].task_id == "rh56_rps"
     assert build_session_envelopes(session, store)["envelopes_created"] == 1
+
+
+def test_snapshot_replay_preserves_the_first_policy_and_features():
+    from rosclaw.memory.regime import RegimeHistoryStore
+
+    store = InMemoryKnowledgeStore()
+    store.connect()
+    regime = empty_regime(robot_id="rig", body_id="arm", now=123)
+    regime.policy_id = "A"
+    regime.evidence_refs = ["a"]
+    history = RegimeHistoryStore(store)
+    history.append_snapshot(regime)
+    history.append_snapshot(regime)
+    regime.policy_id = "a"
+    with pytest.raises(ValueError, match="conflict"):
+        history.append_snapshot(regime)
+    assert len(history.snapshots()) == 1
+    assert history.snapshots()[0]["policy_id"] == "A"

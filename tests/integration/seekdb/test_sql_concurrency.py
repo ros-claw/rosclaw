@@ -1332,6 +1332,7 @@ def test_domain_13_requires_all_historical_tables_and_version_checksums(store, t
         for name in ("daemon_receipt_facts", "practice_recording_facts", "physical_restore_guard", "body_events",
                      "forgotten_experience_sources"):
             cursor.execute(f"DROP TABLE {name}")
+        cursor.execute("ALTER TABLE regime_history DROP COLUMN policy_id")
         cursor.execute("ALTER TABLE selective_intervention_ledger DROP INDEX idx_selective_intervention_ledger_evidence_domain")
         for field in ("evidence_domain", "source_ref", "decision_hash", "conflict"):
             cursor.execute(f"ALTER TABLE selective_intervention_ledger DROP COLUMN {field}")
@@ -1736,6 +1737,7 @@ def test_regime_snapshot_and_envelope_preserve_operating_conditions(store):
 
     regime = empty_regime(robot_id="r", body_id="body", task_id="t", now=123)
     regime.calibration_hash = "cal"
+    regime.policy_id = "P"
     regime.skill_id = "skill"
     regime.gesture_name = "rock"
     regime.joint_name = "middle"
@@ -1743,6 +1745,12 @@ def test_regime_snapshot_and_envelope_preserve_operating_conditions(store):
     regime.failure_type = "joint_not_reached"
     history = RegimeHistoryStore(store)
     history.append_snapshot(regime)
+    history.append_snapshot(regime)
+    regime.policy_id = "p"
+    with pytest.raises(ValueError, match="conflict"):
+        history.append_snapshot(regime)
+    regime.policy_id = "P"
+    assert not store.query("regime_history", {"policy_id": "p"})
     [row] = history.snapshots(body_id="body")
     for key, value in regime.to_dict().items():
         if not isinstance(value, list):
@@ -1985,6 +1993,7 @@ def test_selective_ledger_provision_upgrades_without_claiming_legacy_results(sto
     from tests.how.test_selective_ledger import decision
 
     with store._row_write() as conn, conn.cursor() as cursor:
+        cursor.execute("ALTER TABLE regime_history DROP COLUMN policy_id")
         cursor.execute("ALTER TABLE selective_intervention_ledger DROP INDEX idx_selective_intervention_ledger_evidence_domain")
         for field in ("evidence_domain", "source_ref", "decision_hash", "conflict"):
             cursor.execute(f"ALTER TABLE selective_intervention_ledger DROP COLUMN {field}")

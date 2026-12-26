@@ -15,7 +15,7 @@ from typing import Any, BinaryIO
 from rosclaw.memory.seekdb_client import (
     DOMAIN_COLUMNS,
     FACT_TABLES,
-    INTERVENTION_PROVENANCE,
+    V4_DOMAIN_ADDITIONS,
     InMemoryStructuredStore,
     SeekDBSQLStore,
 )
@@ -55,8 +55,8 @@ def _columns(table: str, native: bool, version: str = _FORMAT) -> list[str]:
     if native:
         return ["id"]
     columns = set(DOMAIN_COLUMNS[table])
-    if version in (_V2, _V3) and table == "selective_intervention_ledger":
-        columns -= INTERVENTION_PROVENANCE
+    if version in (_V2, _V3):
+        columns -= V4_DOMAIN_ADDITIONS.get(table, set())
     return sorted(columns)
 
 
@@ -113,8 +113,8 @@ def _inventory(
         previous = key
         # Compare only legacy fields when restoring an older dump, and
         # reject a destination that has acquired any provenance since then.
-        if compare_current and not native and version in (_V2, _V3) and table == "selective_intervention_ledger":
-            if any(row[field] is not None for field in INTERVENTION_PROVENANCE):
+        if compare_current and not native and version in (_V2, _V3) and table in V4_DOMAIN_ADDITIONS:
+            if any(row[field] is not None for field in V4_DOMAIN_ADDITIONS[table]):
                 changed = True
             row = {key: row[key] for key in columns}
         if not native and sorted(row) != columns:
