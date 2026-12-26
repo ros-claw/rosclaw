@@ -28,6 +28,7 @@ class Context:
     assumptions: dict[str, str]
     checker_digest: str
     required: dict[str, tuple[str, ...]]
+    subject_facts: tuple[tuple[str, dict[str, str | bool | int | float]], ...] | None = None
 
     def binding(self) -> str:
         if (
@@ -35,6 +36,7 @@ class Context:
             or not isinstance(self.subjects, tuple)
             or not self.subjects
             or not all(map(_key, self.subjects))
+            or len(set(self.subjects)) != len(self.subjects)
             or not self.required
             or not all(
                 _key(k) and isinstance(v, tuple) and v and all(map(_key, v))
@@ -46,15 +48,34 @@ class Context:
             or any(c not in "0123456789abcdef" for c in self.checker_digest)
         ):
             raise ValueError("invalid review context")
-        return fact_digest(
-            {
-                "scope": self.scope,
-                "subjects": sorted(set(self.subjects)),
-                "assumptions": self.assumptions,
-                "checker": self.checker_digest,
-                "required": {k: sorted(set(v)) for k, v in self.required.items()},
-            }
-        )
+        facts: dict[str, object] = {
+            "scope": self.scope,
+            "subjects": sorted(self.subjects),
+            "assumptions": self.assumptions,
+            "checker": self.checker_digest,
+            "required": {k: sorted(set(v)) for k, v in self.required.items()},
+        }
+        if self.subject_facts is not None:
+            rows = self.subject_facts
+            if (
+                not isinstance(rows, tuple)
+                or len(rows) != len(self.subjects)
+                or not all(
+                    isinstance(row, tuple)
+                    and len(row) == 2
+                    and _key(row[0])
+                    and isinstance(row[1], dict)
+                    and row[1]
+                    and all(
+                        _key(k) and type(v) in (str, bool, int, float) for k, v in row[1].items()
+                    )
+                    for row in rows
+                )
+                or {key for key, _ in rows} != set(self.subjects)
+            ):
+                raise ValueError("invalid subject facts")
+            facts["subject_facts"] = dict(rows)
+        return fact_digest(facts)
 
 
 @dataclass(frozen=True)

@@ -9,6 +9,14 @@ feedback, action or file replacement API. The host owns the selection.
    inputs that can affect the decision. Resolve all IDs in one authorized
    facade. Subject order and repeated references to the same pack do not
    change the binding. Repeated measurements need distinct identities.
+   Reject duplicate subject IDs before converting rows into a map. When
+   the decision depends on per-subject values, pass `subject_facts` as a
+   tuple of pairs such as `(("left", {"calibration": "r3", "gain": 1}),)`.
+   Supply one nonempty set of named scalar facts per subject. The host
+   derives the current rows independently at review. Types matter, so
+   integer 1, decimal 1.0, boolean true and text "1" bind differently.
+   Omit the field only for checks that depend on identity alone. The
+   checker still compares artifact content to the expected facts.
    The evidence budget is part of each source binding. Recheck both
    revisions when it changes, even if the visible excerpt stays the same.
    Cache age alone does not change the binding.

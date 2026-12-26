@@ -254,6 +254,7 @@ def test_score_and_review_actual_draft_and_revision_bytes(case, tmp_path):
     assert readback(good, c).reason == "artifact_changed"
     assert json.loads(draft.read_bytes()) == {"guard": 13, "flow": 0, "note": 0}
 
+
 @pytest.mark.parametrize("change", ["budget", "stale", "replace", "drop", "inject"])
 def test_checker_cannot_change_its_own_evidence_set(case, change):
     case.packs["1"].warnings.append("cached")
@@ -274,3 +275,61 @@ def test_checker_cannot_change_its_own_evidence_set(case, change):
 
     with pytest.raises(ValueError, match="source_changed"):
         capture(case.facade, case.context, b"draft", checker, checked_at=10, expires_at=20)
+
+
+def test_duplicate_measurements_cannot_silently_collapse(case):
+    repeated = replace(case.context, subjects=("pump", "line", "pump"))
+    with pytest.raises(ValueError, match="invalid review context"):
+        compare(case, context=repeated)
+
+
+@pytest.mark.parametrize(
+    "subjects,field,first,second",
+    [
+        (("left", "right"), "calibration", "v1", "v2"),
+        (("pump", "line"), "option", "A", "B"),
+    ],
+)
+def test_subject_facts_follow_identity_across_readback(case, subjects, field, first, second):
+    a, b = subjects
+    rows = ((a, {field: first, "value": 1}), (b, {field: second, "value": 2}))
+    case.context = replace(case.context, subjects=subjects, subject_facts=rows)
+    reordered = ((b, {"value": 2, field: second}), rows[0])
+    assert compare(case, context=replace(case.context, subject_facts=reordered)).reason == (
+        "partial_repair"
+    )
+    swapped = ((a, {field: second, "value": 1}), (b, {field: first, "value": 2}))
+    for facts in (swapped, None):
+        assert compare(case, context=replace(case.context, subject_facts=facts)).reason == (
+            "context_changed"
+        )
+    for v in (True, 1.0, "1"):
+        changed = ((a, {field: first, "value": v}), rows[1])
+        assert compare(case, context=replace(case.context, subject_facts=changed)).reason == (
+            "context_changed"
+        )
+
+
+@pytest.mark.parametrize(
+    "rows",
+    [
+        (),
+        (("pump", {"id": 1}),),
+        (("pump", {"id": 1}), ("pump", {"id": 1})),
+        (("line", {"id": 1}), ("other", {"id": 1})),
+        (("pump", {}), ("line", {"id": 1})),
+        (("pump", {1: "a"}), ("line", {"id": 1})),
+        (("pump", {"value": float("nan")}), ("line", {"id": 1})),
+        (("pump", {"value": [1]}), ("line", {"id": 1})),
+    ],
+)
+def test_invalid_subject_facts_stop_before_checker(case, rows):
+    with pytest.raises(ValueError):
+        capture(
+            case.facade,
+            replace(case.context, subject_facts=rows),
+            b"draft",
+            lambda *_: pytest.fail("invalid scope reached checker"),
+            checked_at=10,
+            expires_at=20,
+        )
