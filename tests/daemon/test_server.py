@@ -3155,11 +3155,9 @@ def test_operator_review_cannot_clear_an_action_added_after_inspection(tmp_path)
         try:
             # Stage two independent interruptions at the same persistence boundary
             # used by concurrently finishing REAL jobs.
-            with service._lock:
-                service._record_recovery_locked(["first"])
+            service._record_recovery(["first"])
             old = service.get_runtime_status(peer)["recovery_review_id"]
-            with service._lock:
-                service._record_recovery_locked(["second"])
+            service._record_recovery(["second"])
             with pytest.raises(ControlPlaneError) as changed:
                 service.acknowledge_recovery("only saw first", peer, review_id=old)
             assert changed.value.code == "RECOVERY_REVIEW_CHANGED"

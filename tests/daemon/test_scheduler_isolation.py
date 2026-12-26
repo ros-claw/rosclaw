@@ -19,6 +19,8 @@ OWNER = PeerCredentials(pid=11, uid=os.geteuid(), gid=os.getegid())
 @pytest.mark.parametrize(
     "phase",
     [
+        "RECOVERY_REQUIRED",
+        "RECOVERY_ACKNOWLEDGED",
         "LOOKUP",
         "ACTION_SUBMITTED",
         "ACTION_STARTED",
@@ -59,7 +61,7 @@ def test_other_action_cannot_stall_supervision(tmp_path, monkeypatch, phase, ren
             assert resume.wait(4)
 
         def write(kind, **kw):
-            if kind == phase == "PERMIT_REGISTERED":
+            if kind == phase and (phase == "PERMIT_REGISTERED" or phase.startswith("RECOVERY_")):
                 wait()
             if (
                 kw["entity_id"] == other.action_id
@@ -87,6 +89,14 @@ def test_other_action_cannot_stall_supervision(tmp_path, monkeypatch, phase, ren
                     else:
                         with service._lock:
                             service._jobs[other.action_id].lease_expires_monotonic = 0
+                elif phase == "RECOVERY_REQUIRED":
+                    request = pool.submit(service._record_recovery, ["incident"])
+                elif phase == "RECOVERY_ACKNOWLEDGED":
+                    service._record_recovery(["incident"])
+                    review = service.get_runtime_status(OWNER)["recovery_review_id"]
+                    request = pool.submit(
+                        service.acknowledge_recovery, "inspected", OWNER, review_id=review
+                    )
                 elif phase == "PERMIT_REGISTERED":
                     service.arm_runtime("fixture", OWNER)
                     service.sessions.adopt_action(other, OWNER)
@@ -140,6 +150,11 @@ def test_other_action_cannot_stall_supervision(tmp_path, monkeypatch, phase, ren
             result = _wait_state(service, active.action_id, OWNER, "FINISHED")
             assert result["final_state"] == ("COMPLETED" if renew else "TIMED_OUT")
             assert result["action_lease"]["renewal_count"] == (8 if renew else 0)
+            if phase.startswith("RECOVERY_"):
+                status = service.get_runtime_status(OWNER)
+                assert status["recovery"]["required"] == (phase == "RECOVERY_REQUIRED")
+                assert len(events(event_type=phase)) == 1
+                return
             if phase == "PERMIT_REGISTERED":
                 assert service.permits.status()["active"] == int(renew)
                 assert len(events(event_type="PERMIT_REVOKED")) == int(not renew)
@@ -512,5 +527,100 @@ def test_permit_cannot_escape_a_late_issuance(tmp_path, monkeypatch, cause):
             assert service.get_runtime_status(OWNER)["ledger"]["write_failed"] == (
                 cause == "revocation_failure"
             )
+        finally:
+            service.close()
+
+
+@pytest.mark.parametrize("outcome", ["committed", "ack_failed", "terminal_failed"])
+def test_recovery_ack_cannot_erase_concurrent_incident(tmp_path, monkeypatch, outcome):
+    blocked, release, second_started = (threading.Event() for _ in range(3))
+    with DaemonLedger(tmp_path / "state/ledger") as ledger, ThreadPoolExecutor(3) as pool:
+        service = DaemonControlPlane(runtime=_runtime(), ledger=ledger)
+        service.start()
+        service._record_recovery(["first"])
+        token = service.get_runtime_status(OWNER)["recovery_review_id"]
+        append = ledger.append
+
+        def delay(kind, **kwargs):
+            if kind == "RECOVERY_ACKNOWLEDGED":
+                blocked.set()
+                assert release.wait(4)
+                if outcome == "ack_failed":
+                    raise OSError("ack failed")
+            return append(kind, **kwargs)
+
+        def record_second():
+            second_started.set()
+            if outcome == "terminal_failed":
+                # A failed terminal append sets the fence immediately, even
+                # while the review writer is committing the earlier incident.
+                with service._lock:
+                    service._mark_ledger_failure_locked(OSError("terminal failed"))
+                    service._merge_recovery_requirement_locked(["second"], ["second"])
+            else:
+                service._record_recovery(["second"])
+
+        monkeypatch.setattr(ledger, "append", delay)
+        try:
+            ack = pool.submit(service.acknowledge_recovery, "reviewed", OWNER, review_id=token)
+            assert blocked.wait(1)
+            second = pool.submit(record_second)
+            assert second_started.wait(1)
+            if outcome == "terminal_failed":
+                second.result(timeout=1)
+            else:
+                assert not second.done()
+            with pytest.raises(ControlPlaneError) as denied:
+                pool.submit(service.arm_runtime, "too early", OWNER).result(timeout=1)
+            assert denied.value.code == "RECOVERY_REVIEW_REQUIRED"
+            release.set()
+            if outcome == "committed":
+                assert ack.result(timeout=2)["action_ids"] == ["first"]
+            else:
+                with pytest.raises(ControlPlaneError) as failed:
+                    ack.result(timeout=2)
+                assert failed.value.code == "LEDGER_UNAVAILABLE"
+            second.result(timeout=2)
+            expected = ["second"] if outcome == "committed" else ["first", "second"]
+            status = service.get_runtime_status(OWNER)
+            assert status["recovery"]["real_action_ids"] == expected
+            assert status["recovery_review_id"] != token
+            assert not status["real_armed"]
+            with pytest.raises(ControlPlaneError) as retry:
+                service.acknowledge_recovery("retry", OWNER, review_id=token)
+            assert retry.value.code == (
+                "RECOVERY_REVIEW_CHANGED" if outcome == "committed" else "LEDGER_UNAVAILABLE"
+            )
+            assert len(ledger.events(event_type="RECOVERY_ACKNOWLEDGED")) == int(
+                outcome != "ack_failed"
+            )
+        finally:
+            release.set()
+            service.close()
+
+
+def test_failed_recovery_record_cannot_be_acknowledged(tmp_path, monkeypatch):
+    with DaemonLedger(tmp_path / "state/ledger") as ledger:
+        service = DaemonControlPlane(runtime=_runtime(), ledger=ledger)
+        service.start()
+        append = ledger.append
+
+        def fail(kind, **kw):
+            if kind == "RECOVERY_REQUIRED":
+                raise OSError("unavailable")
+            return append(kind, **kw)
+
+        monkeypatch.setattr(ledger, "append", fail)
+        try:
+            with pytest.raises(OSError, match="unavailable"):
+                service._record_recovery(["unfinished"])
+            status = service.get_runtime_status(OWNER)
+            assert status["recovery"]["real_action_ids"] == ["unfinished"]
+            with pytest.raises(ControlPlaneError) as failed:
+                service.acknowledge_recovery(
+                    "reviewed", OWNER, review_id=status["recovery_review_id"]
+                )
+            assert failed.value.code == "LEDGER_UNAVAILABLE"
+            assert not ledger.events(entity_kind="RECOVERY")
         finally:
             service.close()

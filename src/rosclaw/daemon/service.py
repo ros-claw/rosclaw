@@ -360,6 +360,9 @@ class DaemonControlPlane:
         # Serialize ID allocation and journal lookup without excluding the watchdog.
         # Never acquire this gate while holding the scheduler lock.
         self._admission_lock = threading.Lock()
+        # Order recovery journal writes without holding the scheduler across I/O.
+        # Acquire before _lock. Startup may record interrupted actions recursively.
+        self._recovery_writer = threading.RLock()
         self._submitting: str | None = None
         self._lock = threading.RLock()
         self._transition = threading.Condition(self._lock)
@@ -403,7 +406,7 @@ class DaemonControlPlane:
         return self._started and not self._stopping
 
     def start(self) -> None:
-        with self._lock:
+        with self._recovery_writer, self._lock:
             if self._stopping:
                 raise RuntimeError("DaemonControlPlane cannot restart after close")
             if self._running:
@@ -2898,34 +2901,35 @@ class DaemonControlPlane:
                 "INVALID_ARGUMENT",
                 "recovery acknowledgement reason must contain 1 to 1024 characters",
             )
-        with self._lock:
-            if not self._recovery_required:
-                if review_id is not None:
+        with self._recovery_writer:
+            with self._lock:
+                if not self._recovery_required:
+                    if review_id is not None:
+                        raise ControlPlaneError(
+                            "RECOVERY_REVIEW_CHANGED", "The reviewed incident is no longer pending"
+                        )
+                    return {
+                        "acknowledged": False,
+                        "recovery_required": False,
+                        "message": "No restart recovery review is pending.",
+                    }
+                if self.ledger is None:
                     raise ControlPlaneError(
-                        "RECOVERY_REVIEW_CHANGED", "The reviewed incident is no longer pending"
+                        "RECOVERY_LEDGER_REQUIRED",
+                        "Restart recovery cannot be acknowledged without a durable ledger",
                     )
-                return {
-                    "acknowledged": False,
-                    "recovery_required": False,
-                    "message": "No restart recovery review is pending.",
-                }
-            if self.ledger is None:
-                raise ControlPlaneError(
-                    "RECOVERY_LEDGER_REQUIRED",
-                    "Restart recovery cannot be acknowledged without a durable ledger",
-                )
-            if self._ledger_write_failed:
-                raise ControlPlaneError(
-                    "LEDGER_UNAVAILABLE", "Restore the durable ledger before reviewing recovery"
-                )
-            if review_id != self._review_id_locked():
-                raise ControlPlaneError(
-                    "RECOVERY_REVIEW_CHANGED",
-                    "Review the complete pending list in daemon status before acknowledging",
-                )
-            action_ids = list(self._recovery_action_ids)
-            real_action_ids = list(self._recovery_real_action_ids)
-            acknowledged_at = _iso(utc_now())
+                if self._ledger_write_failed:
+                    raise ControlPlaneError(
+                        "LEDGER_UNAVAILABLE", "Restore the durable ledger before reviewing recovery"
+                    )
+                if review_id != self._review_id_locked():
+                    raise ControlPlaneError(
+                        "RECOVERY_REVIEW_CHANGED",
+                        "Review the complete pending list in daemon status before acknowledging",
+                    )
+                action_ids = list(self._recovery_action_ids)
+                real_action_ids = list(self._recovery_real_action_ids)
+                acknowledged_at = _iso(utc_now())
             try:
                 self.ledger.append(
                     "RECOVERY_ACKNOWLEDGED",
@@ -2942,14 +2946,22 @@ class DaemonControlPlane:
                     },
                 )
             except Exception as exc:  # noqa: BLE001
-                self._mark_ledger_failure_locked(exc)
+                with self._lock:
+                    self._mark_ledger_failure_locked(exc)
                 raise ControlPlaneError(
                     "LEDGER_UNAVAILABLE",
                     "rosclawd could not durably record the recovery acknowledgement",
                 ) from exc
-            self._recovery_required = False
-            self._recovery_action_ids = []
-            self._recovery_real_action_ids = []
+            with self._lock:
+                # A different terminal write can fail while the acknowledgement
+                # is on disk. Its unknown outcome must remain fenced.
+                if self._ledger_write_failed:
+                    raise ControlPlaneError(
+                        "LEDGER_UNAVAILABLE", "Recovery changed during acknowledgement"
+                    )
+                self._recovery_required = False
+                self._recovery_action_ids = []
+                self._recovery_real_action_ids = []
             return {
                 "acknowledged": True,
                 "review_id": review_id,
@@ -2984,7 +2996,7 @@ class DaemonControlPlane:
         """Cancel queued jobs and close resources after the shutdown stop."""
 
         self.begin_shutdown()
-        with self._admission_lock, self._lock:
+        with self._admission_lock, self._recovery_writer, self._lock:
             if self._closed:
                 return
             self._closed = True
@@ -3216,8 +3228,7 @@ class DaemonControlPlane:
             )
         try:
             if needs_review:
-                with self._lock:
-                    self._record_recovery_locked([action.action_id])
+                self._record_recovery([action.action_id])
             self._persist_terminal_job(result)
         except Exception as exc:  # noqa: BLE001
             with self._lock:
@@ -4196,26 +4207,36 @@ class DaemonControlPlane:
                 continue
             raise LedgerIntegrityError(f"unsupported recovery ledger event: {event.event_type!r}")
 
-    def _record_recovery_locked(self, newly_unknown: list[str]) -> None:
-        action_ids = sorted(set(self._recovery_action_ids).union(newly_unknown))
-        real_action_ids = sorted(set(self._recovery_real_action_ids).union(newly_unknown))
-        if self.ledger is not None and (
-            not self._recovery_required
-            or action_ids != self._recovery_action_ids
-            or real_action_ids != self._recovery_real_action_ids
-        ):
-            self.ledger.append(
-                "RECOVERY_REQUIRED",
-                entity_kind="RECOVERY",
-                entity_id="rosclawd",
-                payload={
-                    "action_ids": action_ids,
-                    "real_action_ids": real_action_ids,
-                    "required_at": _iso(utc_now()),
-                    "reason": "interrupted_real_action_outcome_unknown",
-                },
-            )
-        self._merge_recovery_requirement_locked(action_ids, real_action_ids)
+    def _record_recovery(self, newly_unknown: list[str]) -> None:
+        with self._recovery_writer:
+            with self._lock:
+                if self._recovery_required and set(newly_unknown).issubset(
+                    self._recovery_real_action_ids
+                ):
+                    return
+                # Publish the fence first. No acknowledgement can pass the
+                # writer until the requirement is durable or the ledger failed.
+                self._merge_recovery_requirement_locked(newly_unknown, newly_unknown)
+                action_ids = list(self._recovery_action_ids)
+                real_action_ids = list(self._recovery_real_action_ids)
+            if self.ledger is None:
+                return
+            try:
+                self.ledger.append(
+                    "RECOVERY_REQUIRED",
+                    entity_kind="RECOVERY",
+                    entity_id="rosclawd",
+                    payload={
+                        "action_ids": action_ids,
+                        "real_action_ids": real_action_ids,
+                        "required_at": _iso(utc_now()),
+                        "reason": "interrupted_real_action_outcome_unknown",
+                    },
+                )
+            except Exception as exc:
+                with self._lock:
+                    self._mark_ledger_failure_locked(exc)
+                raise
 
     def _recover_incomplete_jobs_locked(self) -> None:
         if self.ledger is None:
@@ -4227,7 +4248,7 @@ class DaemonControlPlane:
             if job.state == "RUNNING" and job.action.execution_mode is ExecutionMode.REAL
         ]
         if unknown_real:
-            self._record_recovery_locked([job.action.action_id for job in unknown_real])
+            self._record_recovery([job.action.action_id for job in unknown_real])
         if self._recovery_required:
             try:
                 self._stop_now(
