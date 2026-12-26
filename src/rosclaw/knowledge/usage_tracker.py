@@ -181,26 +181,32 @@ class KnowledgeUsageTracker:
         self.stats["unmatched"] += 1
         return None
 
-    def _record(self, use: _Usage, unit: str, stage: str, receipt: str | None = None) -> None:
-        self.stats[stage] += 1
-        if self._ledger is None:
-            return
-        try:
-            event_id = self._ledger.record(
-                stage,
-                usage_id=use.ref.key,
-                reference_pack_id=use.pack,
-                knowledge_unit_id=unit,
-                advice_id=use.advice.get(unit),
-                trace_id=_digest(use.ref.scope, use.ref.role, use.ref.snapshot),
-                task_id=use.ref.attempt,
-                episode_id=use.episode or None,
-                receipt_id=receipt,
-            )
-        except Exception:
-            event_id = None
-        if not event_id:
-            self.stats["ledger_failed"] += 1
+    def _record(
+        self, use: _Usage, events: list[tuple[str, str]], receipt: str | None = None
+    ) -> bool:
+        """Fail only this attribution if a configured ledger cannot confirm it."""
+        if self._ledger is not None:
+            try:
+                committed = self._ledger.record_batch(
+                    events,
+                    usage_id=use.ref.key,
+                    reference_pack_id=use.pack,
+                    advice=use.advice,
+                    trace_id=_digest(use.ref.scope, use.ref.role, use.ref.snapshot),
+                    task_id=use.ref.attempt,
+                    episode_id=use.episode or None,
+                    receipt_id=receipt,
+                )
+            except Exception:
+                committed = False
+            if committed is not True:
+                # A commit reply may have been lost. Replaying with new row
+                # IDs would count this attempt twice.
+                self._open.pop(use.ref.key, None)
+                self.stats["ledger_failed"] += 1
+                return False
+        self.stats.update(verdict for _, verdict in events)
+        return True
 
     def present(
         self,
@@ -240,8 +246,8 @@ class KnowledgeUsageTracker:
                 self._sequence,
                 dependencies,
             )
-            for unit in sorted(units):
-                self._record(use, unit, "presented")
+            if not self._record(use, [(unit, "presented") for unit in sorted(units)]):
+                return None
             if not eligible:
                 self.stats["unattributed"] += 1
                 return None
@@ -339,10 +345,8 @@ class KnowledgeUsageTracker:
             }
             if not units or not units <= use.units or use.advice:
                 return False
-            for unit in sorted(units):
-                use.advice[unit] = advice.advice_id
-                self._record(use, unit, "advised")
-            return True
+            use.advice = dict.fromkeys(units, advice.advice_id)
+            return self._record(use, [(unit, "advised") for unit in sorted(units)])
 
     def adopt(self, ref: UsageRef, *, episode: str, units: Iterable[str]) -> bool:
         if not _valid(episode) or isinstance(units, str):
@@ -362,9 +366,7 @@ class KnowledgeUsageTracker:
                 return False
             use.episode = episode
             use.adopted = selected
-            for unit in sorted(selected):
-                self._record(use, unit, "used")
-            return True
+            return self._record(use, [(unit, "used") for unit in sorted(selected)])
 
     def settle(self, ref: UsageRef, *, episode: str, receipt: str, success: bool) -> bool:
         """Trusted host supplies the audited episode-to-receipt mapping, once."""
@@ -399,15 +401,14 @@ class KnowledgeUsageTracker:
         with self._lock:
             if self._get(ref) is not use:
                 return False
+            events = []
             if self._send:
                 use.pending = {}
             for unit in sorted(use.adopted):
                 proof = proofs.get(unit)
                 verdict = "useful" if proof else "unknown"
-                self._record(
-                    use, unit, "outcome_success" if success else "outcome_failure", receipt
-                )
-                self._record(use, unit, verdict, receipt)
+                events.append((unit, "outcome_success" if success else "outcome_failure"))
+                events.append((unit, verdict))
                 if use.pending is not None:
                     use.pending[unit] = build_usage_feedback(
                         reference_pack_id=use.pack,
@@ -431,6 +432,8 @@ class KnowledgeUsageTracker:
                         origin="verifier" if proof else "agent",
                         reason=f"evidence_sha256={proof}" if proof else "contribution unverified",
                     )
+            if not self._record(use, events, receipt):
+                return False
             if use.pending is None:
                 del self._open[ref.key]
                 return True

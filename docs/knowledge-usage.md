@@ -30,8 +30,9 @@ unit identifiers or using a pack ID to join separate attempts.
    Delivery uses How. A failed acknowledgement leaves a frozen payload for
    explicit tracker.retry(ref) within the same process and TTL. Inspect stats
    for ledger_failed, read_failed, send_failed, created, duplicate and expiry.
-   Settlement and ledger persistence are separate observations. There is no
-   durable delivery guarantee across process loss.
+   A missing ledger means in-process tracking only. A configured ledger
+   must acknowledge each transition before the tracker accepts it. There
+   is no durable delivery guarantee across process loss.
 
 Call cancel(ref) on withdrawal. Unsubscribe to clear pending uses and return
 to plain reads. Cancellation cannot retract a request already in transit.
@@ -43,6 +44,18 @@ The data usage report excludes placeholder units, legacy unbound rows and
 observations without an attempt. Historical rows remain intact. Each report
 summarizes units across the selected store. Keep tenant boundaries at the store.
 No feedback grants execution rights or changes active policy.
+
+## Ledger failures
+
+The tracker commits all units of one presentation, recommendation or
+adoption together. At settlement, the outcome and contribution of every
+adopted unit share one transaction. A failed insert rolls back that stage.
+If the commit reply is lost, the rows may already exist. The tracker counts
+one `ledger_failed` per unconfirmed transition, closes only that attempt
+and sends no feedback for it. A failed presentation still returns the pack
+for reading without a usage handle. Keep earlier stages for audit. Reconcile
+against the original usage ID and receipt before attributing any outcome.
+Never replay uncertain ledger writes as a new attempt.
 
 ## Required sources
 
@@ -60,7 +73,7 @@ source revisions or content invalidate the affected use. The optional
 private `dependency_issue(ref, pack_id, reason)` callback identifies the
 first failed read or changed dependency. Keep this information off the bus.
 
-Before adoption, settlement and each outgoing feedback item, the tracker
+Before adoption, settlement, each feedback item and final confirmation, the tracker
 reads distinct packs in ID order and revisits the earlier IDs in reverse.
 For example, if a provider withdraws A while serving B, the final read of A
 can detect the withdrawal even without a notification. This costs at most
@@ -105,3 +118,9 @@ first unconfirmed write and retains that item and the unsent remainder.
 An explicit retry rechecks the sources and sends the original feedback ID
 and payload. Both transports require a boolean acknowledgement. Only a
 receiver that deduplicates that ID can prevent a second write after ACK loss.
+
+A final acknowledgement confirms receipt by the service. The tracker
+checks dependencies again before reporting success. If that read times
+out, `retry(ref)` repeats the source checks without resending acknowledged
+items. Withdrawal closes the handle even if the receiver saved a write.
+These checks do not undo prior writes or change physical action status.

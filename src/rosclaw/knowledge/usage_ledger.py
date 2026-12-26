@@ -6,6 +6,7 @@ import logging
 import re
 import time
 import uuid
+from collections.abc import Sequence
 from typing import Any
 
 logger = logging.getLogger("rosclaw.knowledge.usage_ledger")
@@ -65,7 +66,7 @@ class KnowledgeUsageLedger:
         """Append one usage event; returns the event id, None on failure."""
         try:
             event_id = f"use_{uuid.uuid4().hex[:16]}"
-            self._store.insert(
+            written = self._store.insert(
                 TABLE,
                 {
                     "id": event_id,
@@ -86,10 +87,26 @@ class KnowledgeUsageLedger:
                     "created_at": time.time(),
                 },
             )
-            return event_id
+            return event_id if written == event_id else None
         except Exception as exc:  # noqa: BLE001 — observation never breaks execution
             logger.info("knowledge usage ledger write failed (non-fatal): %s", type(exc).__name__)
             return None
+
+    def record_batch(
+        self, events: Sequence[tuple[str, str]], *, advice: dict[str, str], **binding: Any
+    ) -> bool:
+        """Commit one host transition. A lost commit reply is unconfirmed."""
+        try:
+            with self._store.row_transaction():
+                for unit, verdict in events:
+                    if not self.record(
+                        verdict, knowledge_unit_id=unit, advice_id=advice.get(unit), **binding
+                    ):
+                        raise RuntimeError("usage row not acknowledged")
+        except Exception as exc:
+            logger.info("knowledge usage transaction unconfirmed (%s)", type(exc).__name__)
+            return False
+        return True
 
     # -- read (§32.2 aggregation) -------------------------------------------
 

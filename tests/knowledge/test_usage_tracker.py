@@ -243,11 +243,14 @@ def test_capacity_expiry_no_live_eviction(reference_pack, monkeypatch):
 def test_observe_only_and_failed_ledger(reference_pack, monkeypatch):
     s = setup_usage(reference_pack)
     monkeypatch.setattr(s.ledger, "record", lambda *a, **kw: None)
-    ref = take(s)
-    assert s.tracker.adopt(ref, episode="ep", units=["unit_1"])
-    assert finish(s, ref)
+    pack, ref = s.facade.tracked_reference_pack(
+        query="q", context={}, scope="site", attempt="A", role="operator"
+    )
+    assert pack.reference_pack_id == reference_pack.reference_pack_id
+    assert ref is None and not s.tracker.tracked_count
     assert not s.know.feedback
-    assert s.tracker.stats["ledger_failed"] == 5
+    assert s.tracker.stats["ledger_failed"] == 1
+    assert not s.tracker.stats["presented"]
 
 
 def test_explicit_receiver_and_redaction(reference_pack):
@@ -615,3 +618,62 @@ def test_final_confirmation_retry_does_not_resend_or_replace_the_receipt(
     assert s.tracker.stats["outcome_success"] == 1
     assert s.tracker.stats["outcome_failure"] == 0
     assert [f.receipt_ref for f in s.know.feedback] == ["receipt-ep"]
+
+
+@pytest.mark.parametrize("failed", ["presented", "used", "outcome_success", "useful", "unknown"])
+def test_missing_ledger_row_blocks_only_affected_attempt(reference_pack, monkeypatch, failed):
+    s = setup_usage(reference_pack, send_feedback=True, verifier=lambda *_: "a" * 64)
+    other = take(s, "B")
+    assert s.tracker.adopt(other, episode="b", units=["unit_1"])
+    record = s.ledger.record
+
+    def fail_second(stage, **kwargs):
+        if kwargs["knowledge_unit_id"] == "unit_2" and stage == failed:
+            return None
+        return record(stage, **kwargs)
+
+    if failed == "unknown":
+        monkeypatch.setattr(s.tracker, "_verify", lambda *_: None)
+    monkeypatch.setattr(s.ledger, "record", fail_second)
+    ref = take(s)
+    if failed == "presented":
+        assert ref is None
+    else:
+        ok = s.tracker.adopt(ref, episode="ep", units=["unit_1", "unit_2"])
+        assert ok is (failed != "used")
+        assert not finish(s, ref)
+        assert not s.tracker.retry(ref)
+    assert s.tracker.stats["ledger_failed"] == 1
+    assert s.tracker.stats[failed] == (2 if failed == "presented" else int(failed == "used"))
+    assert s.tracker.tracked_count == 1
+    assert not s.know.feedback
+    rows = s.store.query("knowledge_usage_events", {"task_id": "A"})
+    stages = [] if failed == "presented" else ["presented"] * 2
+    if failed not in ("presented", "used"):
+        stages += ["used"] * 2
+    assert sorted(row["verdict"] for row in rows) == stages
+    assert finish(s, other, "b")
+    assert [f.receipt_ref for f in s.know.feedback] == ["receipt-b"]
+
+
+def test_unknown_commit_result_never_resends_feedback(reference_pack, monkeypatch):
+    from contextlib import contextmanager
+
+    s = setup_usage(reference_pack, send_feedback=True)
+    ref = take(s)
+    assert s.tracker.adopt(ref, episode="ep", units=["unit_1"])
+    tx = s.store.row_transaction
+
+    @contextmanager
+    def lost_ack():
+        with tx():
+            yield
+        raise TimeoutError
+
+    monkeypatch.setattr(s.store, "row_transaction", lost_ack)
+    assert not finish(s, ref)
+    assert not finish(s, ref)
+    assert not s.tracker.retry(ref)
+    assert s.tracker.stats["ledger_failed"] == 1
+    assert not s.know.feedback
+    assert s.ledger.aggregate()["unit_1"]["outcome_success_count"] == 1

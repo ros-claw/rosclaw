@@ -326,6 +326,91 @@ def test_withdrawn_support_cannot_credit_an_outcome_after_verification(store):
     assert [totals[key]["useful_count"] for key in ("first", "second")] == [0, 1]
 
 
+@pytest.mark.parametrize("loss", ["second_unit", "before_commit", "after_commit"])
+def test_knowledge_usage_ledger_failure_isolates_one_attempt(store, monkeypatch, loss):
+    """No feedback on an ambiguous write. Reconnect to inspect the actual committed set."""
+    from types import SimpleNamespace
+
+    from rosclaw.knowledge.facade import KnowledgeFacade
+    from rosclaw.knowledge.usage_ledger import KnowledgeUsageLedger
+    from rosclaw.knowledge.usage_tracker import KnowledgeUsageTracker
+    from tests.knowledge.conftest import FakeHow, FakeKnow, make_reference_pack
+
+    pack = make_reference_pack()
+    pack.items[0].knowledge_unit_ids = ["first", "second"]
+    know = FakeKnow(pack)
+    facade = KnowledgeFacade(SimpleNamespace(know=know, how=FakeHow(pack, know)))
+    ledger = KnowledgeUsageLedger(store)
+    tracker = KnowledgeUsageTracker(
+        None, facade, usage_ledger=ledger, verifier=lambda *_: "a" * 64, send_feedback=True
+    )
+    tracker.subscribe()
+    table = "knowledge_usage_events"
+    insert = store.insert
+    injected = []
+
+    def fail_last_row(name, row):
+        if row.get("knowledge_unit_id") == "second" and row.get("verdict") == "useful":
+            if loss == "second_unit":
+                injected.append(loss)
+                raise OSError("last row unavailable")
+            value = insert(name, row)
+            conn = store._row_tx.connection
+
+            read_ok = conn._read_ok_packet
+
+            def disconnect():
+                if loss == "after_commit":
+                    # Consume the server OK, then lose it before the store sees it.
+                    read_ok()
+                injected.append(loss)
+                conn.close()
+                raise ConnectionError("missing commit reply")
+
+            if loss == "before_commit":
+                disconnect()
+            monkeypatch.setattr(conn, "_read_ok_packet", disconnect)
+            return value
+        return insert(name, row)
+
+    def start(task):
+        _, ref = facade.tracked_reference_pack(
+            query="q", context={}, scope="site", attempt=task, role="reader"
+        )
+        assert tracker.adopt(ref, episode=task, units=["first", "second"])
+        return ref
+
+    try:
+        first, other = start("a"), start("b")
+        with monkeypatch.context() as patch:
+            patch.setattr(store, "insert", fail_last_row)
+            assert not tracker.settle(first, episode="a", receipt="r-a", success=True)
+        assert injected == [loss]
+        assert tracker.stats["ledger_failed"] == 1 and not know.feedback
+        assert not tracker.retry(first)
+        assert not tracker.settle(first, episode="a", receipt="r-a", success=True)
+        assert tracker.settle(other, episode="b", receipt="r-b", success=True)
+        assert [item.receipt_ref for item in know.feedback] == ["r-b", "r-b"]
+    finally:
+        tracker.unsubscribe()
+    store.disconnect()
+    store.connect()
+    rows = store.query(table)
+    for task in ("a", "b"):
+        committed = task == "b" or loss == "after_commit"
+        expected = ["presented", "used"]
+        if committed:
+            expected += ["outcome_success", "useful"]
+        for unit in ("first", "second"):
+            stages = [
+                row["verdict"]
+                for row in rows
+                if row["task_id"] == task and row["knowledge_unit_id"] == unit
+            ]
+            assert sorted(stages) == sorted(expected)
+    assert len(rows) == (16 if loss == "after_commit" else 12)
+
+
 def test_sql_rule_evidence(store):
     from rosclaw.how.rule_efficacy import RecoveryRule, record_outcome_atomic
 
