@@ -61,7 +61,10 @@ def _fault_pattern() -> re.Pattern[str]:
     names = [*exact_term_config()["error_codes"], *exact_term_config()["devices"]]
     # ASCII boundaries allow adjoining Chinese text but exclude identifiers such as NOT_EIO.
     literals = "|".join(re.escape(name) for name in names)
-    return re.compile(rf"(?<![\w.])(?:{literals}|-\d{{1,4}})(?!\w|\.\d)", re.ASCII | re.I)
+    # Unlisted model numbers are still binding. Keep a revision suffix
+    # attached, so neither D455 nor a loose errno can stand for D455-2.
+    model = r"[a-z]+-?[0-9][a-z0-9]*(?:-[a-z0-9]+)*"
+    return re.compile(rf"(?<![\w.])(?:{model}|{literals}|-\d{{1,4}})(?!\w|\.\d)", re.ASCII | re.I)
 
 
 # Keep the sign and exact magnitude. Unit case matters (mA vs MA). Horizontal
@@ -70,8 +73,8 @@ _UNIT = (
     r"((?:mm|cm|m|rad|°)/s(?:²|\^2|2)?|°C|℃|°F|℉|°|mA|µA|μA|A|mV|V|ms|s|mm|cm|m|"
     r"dB|Hz|N|Pa|kPa|%|摄氏度|毫安|毫伏|毫秒)(?![\w/²³^])"
 )
-_NEGATIVE_MEASUREMENT = re.compile(
-    r"(?<![\w.])([-−][0-9]+(?:\.[0-9]+)?)[ \t\u00a0\u202f]*" + _UNIT, re.ASCII
+_MEASUREMENT = re.compile(
+    r"(?<![\w.+−-])([+−-]?[0-9]+(?:\.[0-9]+)?)[ \t\u00a0\u202f]*" + _UNIT, re.ASCII
 )
 _UNIT_ALIAS = {
     "℃": "°C",
@@ -96,8 +99,8 @@ _HISTORICAL_NOTE = re.compile(
 # These terms deny an observation. Preserve positive fault descriptions
 # such as "joint not reached" and "no frames". Do not rewrite the source.
 _DENIAL = re.compile(
-    r"(?<![a-z0-9_])(?:ruled out|absent|no(?! frames?\b)|not(?! reached\b))"
-    r"(?![a-z0-9_])|并非|不是|未出现|未发生|未发现|未检测到|没有|已排除",
+    r"(?<![a-z0-9_])(?:ruled out|excluded|absent|no(?! frames?\b)|not(?! reached\b))"
+    r"(?![a-z0-9_])|并非|不是|未出现|未发生|未发现|未检测到|未复现|没有|已排除",
     re.IGNORECASE,
 )
 
@@ -116,18 +119,22 @@ def historical_note(text: str) -> bool:
     return bool(_HISTORICAL_NOTE.search(text))
 
 
-def negative_measurements(text: str) -> set[tuple[str, str]]:
+def physical_measurements(text: str) -> set[tuple[str, str]]:
     """Exact values for strict lookup only. Never infer a unit or convert magnitudes."""
     return {
-        (number.replace("−", "-"), _UNIT_ALIAS.get(unit, unit))
-        for number, unit in _NEGATIVE_MEASUREMENT.findall(text)
+        (number.replace("−", "-").removeprefix("+"), _UNIT_ALIAS.get(unit, unit))
+        for number, unit in _MEASUREMENT.findall(text)
     }
+
+
+def negative_measurements(text: str) -> set[tuple[str, str]]:
+    return {pair for pair in physical_measurements(text) if pair[0].startswith("-")}
 
 
 def fault_identifiers(text: str) -> set[str]:
     """Literal device names and codes only. A model alias cannot prove device identity."""
     if "-" in text:
-        text = _NEGATIVE_MEASUREMENT.sub(" ", text)
+        text = _MEASUREMENT.sub(" ", text)
     return {match.upper() for match in _fault_pattern().findall(text)}
 
 

@@ -708,3 +708,34 @@ def test_untyped_intervention_rejects_incidental_words_and_absent_codes():
         assert not hits(text)
     for text in ("D405 ETIMEDOUT", "encoder slip", "encoder", "cable slip"):
         assert [c.memory_id for c in hits(text)] == ["one"]
+
+
+def test_intervention_binds_unlisted_identifiers_denials_and_signed_sensor_values():
+    source = InMemoryStructuredStore()
+    source.connect()
+    for key, doc in (
+        ("code", "D455 ENOSPC"), ("chip", "FTDI EIO"), ("usb", "CH340 EBUSY"),
+        ("hot", "D405 temperature +17.0°C"), ("reading", "motor current 120 mA"),
+        ("cold", "CH340 temperature -17.0°C"), ("excluded", "RH56 EIO was excluded"),
+    ):
+        row = _failure_row(key, "rh56_left_01")
+        row.update(title="fault", document=doc, failure_type=None)
+        source.insert("memory_items", row)
+    facade = build_retrieval_facade(source_store=source)
+
+    def hits(text):
+        response = facade.retrieve(MemoryQuery(text=text), purpose=RetrievalPurpose.HOW_INTERVENTION)
+        assert not response.allows_history_lookup
+        return [c.memory_id for c in response.candidates]
+
+    for text in (
+        "D457 ENOSPC", "D455-2 ENOSPC", "FTDI2 EIO", "FTDI-2 EIO", "CH340 EPIPE", "CH340 EBUSY EPIPE",
+        "RH56 EIO", "FTDI EIO was excluded", "FTDI EIO 未复现", "D405 -17.0°C",
+        "motor current 110 mA", "motor current 120 mV", "CH340 17.0°C", "D405 +18.0°C",
+    ):
+        assert not hits(text), text
+    for text, key in (
+        ("D455 ENOSPC", "code"), ("FTDI EIO", "chip"), ("CH340 EBUSY", "usb"),
+        ("D405 17.0 ℃", "hot"), ("motor current +120 毫安", "reading"), ("CH340 −17.0°C", "cold"),
+    ):
+        assert hits(text) == [key], text

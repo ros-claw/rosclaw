@@ -94,6 +94,19 @@ exact_terms:
   error_codes:
     # Literal names. Signed errno numbers are recognized separately.
     - EIO
+    - EBUSY
+    - EPIPE
+    - ENODEV
+    - ENOENT
+    - EACCES
+    - EAGAIN
+    - EINVAL
+    - ECONNRESET
+    - ECONNREFUSED
+    - ENETUNREACH
+    - EHOSTUNREACH
+    - EPROTO
+    - ENXIO
     - USB_TIMEOUT
     - ETIMEDOUT
     - ENOSPC

@@ -39,7 +39,7 @@ from rosclaw.memory.document import (
     extract_exact_terms,
     fault_identifiers,
     historical_note,
-    negative_measurements,
+    physical_measurements,
     physical_units,
 )
 from rosclaw.memory.models import MemoryItem
@@ -222,7 +222,7 @@ class QueryTerms:
         self.exact = extract_exact_terms(text)
         self.denied = denies_observation(text)
         self.units = physical_units(text)
-        self.measurements = negative_measurements(text)
+        self.measurements = physical_measurements(text)
         self.identifiers = fault_identifiers(text)
         self.devices = self.identifiers - set(self.exact.get("error_codes", ()))
         hands = self.exact.get("hands") or []
@@ -233,7 +233,7 @@ class QueryTerms:
     def matches_literals(self, text: str) -> bool:
         """Bind all requested device IDs, errno values and signed observations together."""
         return (not self.identifiers or self.identifiers <= fault_identifiers(text)) and (
-            not self.measurements or self.measurements <= negative_measurements(text)
+            not self.measurements or self.measurements <= physical_measurements(text)
         )
 
     def supports_intervention(self, item: MemoryItem) -> bool:
@@ -289,6 +289,7 @@ class QueryTerms:
         for dim in ("joints", "hands", "devices", "gestures"):
             for name in self.exact.get(dim, ()):
                 excluded.update(token_set(" ".join(aliases_for(name))))
+        excluded.update(device.lower() for device in self.devices)
         return self.original - excluded
 
     def _overlaps(
@@ -345,7 +346,7 @@ class QueryTerms:
         now = time.time()
         scored = []
         require_match = query.require_term_match and bool(query.text.strip())
-        # An explicit negative measurement must not match an errno of the same magnitude.
+        # An explicit reading must match both the signed magnitude and the unit.
         if require_match and (self.measurements or self.exact.get("error_codes")):
             items = (i for i in items if self.matches_literals(f"{i.title}\n{i.document}"))
             # Exact literals already matched, even when the tokenizer split the code.
