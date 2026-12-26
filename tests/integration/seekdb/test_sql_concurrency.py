@@ -1787,3 +1787,26 @@ def test_session_backfills_serialize_and_keep_exact_origins(store, tmp_path):
     env, = ApplicabilityStore(store).for_memory(key)
     assert sorted(env.evidence_refs) == ["P", "p"]
     assert (env.temperature_min, env.temperature_max, env.evidence_count) == (31, 55, 2)
+
+
+def test_large_evidence_read_reuses_transaction_but_count_observes_commits(store, monkeypatch):
+    from rosclaw.memory.repository import MemoryRepository
+
+    with store._connection as conn, conn.cursor() as cursor:
+        cursor.executemany(
+            "INSERT INTO memory_evidence(id, memory_id, evidence_type) VALUES (%s, %s, %s)",
+            [(f"event-{n}", "bulk", "practice_event") for n in range(1000)],
+        )
+        conn.commit()
+
+    def no_second_connection():
+        pytest.fail("nested acquisition would exhaust a single-connection pool")
+
+    with store.row_transaction():
+        store.insert("memory_evidence", {"id": "extra", "memory_id": "bulk",
+                                        "evidence_type": "practice_event"})
+        with monkeypatch.context() as patch:
+            patch.setattr(store._pool, "acquire", no_second_connection)
+            assert len(MemoryRepository(store).evidence_for("bulk")) == 1001
+        assert store.count("memory_evidence") == 1000
+    assert store.count("memory_evidence") == 1001

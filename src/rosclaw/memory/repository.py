@@ -74,7 +74,11 @@ def complete_rows(client: Any, table: str, filters: dict[str, Any]) -> list[dict
     """Read a scoped result without silently accepting the first page as complete."""
     rows = client.query(table, filters=filters, limit=1000)
     if len(rows) == 1000:
-        count = client.count(table, filters)
+        count = (
+            client.count_for_query(table, filters)
+            if isinstance(client, SeekDBSQLStore)
+            else client.count(table, filters)
+        )
         rows = client.query(table, filters=filters, limit=count + 1)
         if len(rows) != count:
             raise RuntimeError("Incomplete evidence snapshot")

@@ -2301,9 +2301,16 @@ class SeekDBSQLStore(StructuredStore):
         return changed
 
     def count(self, table: str, filters: dict | None = None) -> int:
+        """Observe committed rows, even when the caller is inside a row transaction."""
+        return self._count_rows(table, filters, None)
+
+    def count_for_query(self, table: str, filters: dict) -> int:
+        """Use query's own snapshot, without acquiring another pooled connection."""
+        return self._count_rows(table, filters, getattr(self._row_tx, "connection", None))
+
+    def _count_rows(self, table: str, filters: dict | None, current: Any) -> int:
         where, params = self._where(table, filters)
         sql = f"SELECT COUNT(*) AS row_count FROM {self._quoted(table)}{where}"
-        current = getattr(self._row_tx, "connection", None)
         connection = contextlib.nullcontext(current) if current is not None else self._connection
         with connection as conn, conn.cursor() as cursor:
             cursor.execute(sql, params)

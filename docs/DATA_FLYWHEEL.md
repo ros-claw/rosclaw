@@ -110,6 +110,12 @@ trace_id → action_id → receipt_id → practice_id → session_id → episode
 5. 给我一个 Evolution Proposal —— 为什么提出？来自什么 Failure/Memory/Insight？
 6. 给我一个 Champion Skill —— 能否追到最初的 Physical Receipt？
 
+### 回填 RH56 工况时怎样核对来源
+
+一次采集内的事件号可以从头编号。写入端保留原始 `source_event_id`，并将采集号与会话号组成的确定性 URN 放进 `practice_event` 的 `artifact_uri`。用 `practice_source_uri(practice_id, session_id)` 可以从清单复算它。这个 URN 只标识来源，不指向文件，也不能证明数据经过签名或来自真机。不同采集可以复用事件号，同一采集重放只计一次。记忆更新时逐条继承原来源。
+
+旧的 `session_envelope_backfill` 记录仍可审计。它们可能混合了不同采集，匹配器不再用这些观察值支持建议。对保留原始数据的每个采集目录，先核对设备、任务、会话和手侧，再在同一个已配置的记忆库中重放提炼和回填。回填命令为 `rosclaw regime build-envelopes <session_dir> --hand right`，左手使用 `--hand left`。检查 `memories` 和 `details`，再次运行应只增加本次报告中的 `envelopes_already_counted`，库中证据数保持不变。只有裸事件号、缺少可复核来源的历史记录不能跨采集补记。新观察值仍然只属于 OBSERVED，不产生执行权限。
+
 ## 实施序列（每 PR 独立可审）
 
 | PR | 内容 | 行为改变 |
