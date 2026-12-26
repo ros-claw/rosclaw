@@ -149,3 +149,50 @@ def test_changes_during_job_collection(monkeypatch, tmp_path, changed):
     report = json.loads(evidence.read_text())
     assert bool(report["errors"]) == (changed != "none")
     assert len(report["runs"]) == 4
+
+
+@pytest.mark.parametrize("mode", ["absent", "skipped", "repeat", "foreign", "renamed", "failed", "error"])
+def test_seekdb_gate_requires_each_critical_case_once(tmp_path, mode):
+    import xml.etree.ElementTree as ET
+
+    from scripts.ci.verify_seekdb import REQUIRED, verify
+
+    report = tmp_path / "exact-sql.xml"
+    root = ET.Element("testsuites")
+    suite = ET.SubElement(root, "testsuite")
+    for module, name in sorted(REQUIRED):
+        ET.SubElement(suite, "testcase", classname=module, name=name)
+    assert any("knowledge_usage_ledger_failure" in case.get("name") for case in suite)
+    assert any("stop_and_ledger_replay" in case.get("name") for case in suite)
+    assert any("exact_receipt_isolation" in case.get("name") for case in suite)
+    ET.ElementTree(root).write(report)
+    verify(report)
+    case = suite[0]
+    if mode == "absent":
+        suite.remove(case)
+    elif mode == "repeat":
+        suite.append(deepcopy(case))
+    elif mode == "foreign":
+        case.set("classname", "tests.other")
+    elif mode == "renamed":
+        case.set("name", case.get("name") + "_similar")
+    else:
+        ET.SubElement(case, "failure" if mode == "failed" else mode)
+    ET.ElementTree(root).write(report)
+    with pytest.raises(ValueError):
+        verify(report)
+
+
+def test_seekdb_gate_checks_report_and_runs_on_retrieval_changes():
+    from pathlib import Path
+
+    import yaml
+
+    workflow = Path(__file__).parents[1] / ".github/workflows/seekdb-engine-gate.yml"
+    spec = yaml.safe_load(workflow.read_text())
+    paths = spec.get("on", spec.get(True))["pull_request"]["paths"]
+    assert "src/rosclaw/memory/runtime_retrieval/**" in paths
+    assert "scripts/ci/verify_seekdb.py" in paths
+    steps = spec["jobs"]["gate-h1-server"]["steps"]
+    (run,) = (s["run"] for s in steps if "exact-sql.xml" in s.get("run", ""))
+    assert run.index("--junitxml=") < run.index('python scripts/ci/verify_seekdb.py "$RUNNER_TEMP/exact-sql.xml"')

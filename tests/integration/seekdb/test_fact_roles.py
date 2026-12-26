@@ -209,6 +209,68 @@ def test_site_roles_reject_cross_scope_sql_and_cannot_rebind(
             store.disconnect()
 
 
+@pytest.mark.parametrize(
+    "fault", ["damaged-fixture", "damaged-simulation", "duplicate-view", "second-source"]
+)
+def test_exact_receipt_isolation(roles, fault):
+    """Only one intact fact from the scoped reader can identify a historical action."""
+    from rosclaw.contracts.physical_memory import PhysicalMemoryQuery
+    from rosclaw.memory.runtime_retrieval.facade import build_retrieval_facade
+
+    admin, base, site, owner, _, reader, url = roles
+    assert _dispatch(["db", "fact-views", "--database", site, "--scope", "Lab"]) == 0
+    table = "daemon_receipt_facts"
+    domain = "SIMULATION" if fault == "damaged-simulation" else "FIXTURE"
+    facade = build_retrieval_facade()
+    write = SeekDBSQLStore(url(owner, base))
+    read = SeekDBSQLStore(url(reader, site))
+
+    def retrieve(action):
+        query = PhysicalMemoryQuery(body_id="body", action_id=action, allowed_domains=[domain])
+        return facade.retrieve_physical(query, store=read, trusted_scope_id="Lab")
+
+    def fact(action, sequence, source="a" * 64):
+        payload = {"action_id": action, "body_id": "body", "evidence_domain": domain}
+        return receipt_fact("Lab", source, sequence, "2026-12-01T00:00:00Z", payload)
+
+    try:
+        target = fact("target", 1)
+        control = fact("control", 2)
+        assert write.write_receipt_fact(target) == write.write_receipt_fact(target) == target["id"]
+        assert write.write_receipt_fact(control) == control["id"]
+        if fault == "duplicate-view":
+            # Repeat a row in a disposable reader view, without changing primary keys.
+            admin.execute(f"RENAME TABLE {site}.{table} TO {site}.scoped_receipts")
+            source = f"SELECT * FROM {site}.scoped_receipts"
+            admin.execute(
+                f"CREATE VIEW {site}.{table} AS {source} UNION ALL {source} WHERE action_id='target'"
+            )
+        elif fault == "second-source":
+            assert write.write_receipt_fact(fact("target", 1, "b" * 64)) != target["id"]
+        else:
+            broken = dict(target, content_hash="0" * 64)
+            with pytest.raises(ValueError):
+                write.write_receipt_fact(broken)
+            # Model corruption at rest after normal ingestion rejected the damaged input.
+            admin.execute(
+                f"UPDATE {base}.{table} SET content_hash=%s WHERE id=%s",
+                (broken["content_hash"], target["id"]),
+            )
+            assert admin.rowcount == 1
+        admin.execute(f"GRANT SELECT ON {site}.{table} TO {reader}")
+        out = retrieve("target")
+        reason = "FACT_INTEGRITY_ERROR" if fault.startswith("damaged") else "FACT_AMBIGUOUS"
+        assert out["status"] == "ABSTAIN" and out["omissions"] == {"task-episodic": reason}
+        assert not out["hits"] and not out["authorization_granted"]
+        neighbour = retrieve("control")
+        (hit,) = neighbour["hits"]
+        assert hit["evidence"]["evidence_id"] == control["id"]
+        assert not hit["usable_for_real_execution"] and not neighbour["authorization_granted"]
+    finally:
+        read.disconnect()
+        write.disconnect()
+
+
 def test_episode_discovery_against_scoped_seekdb(roles, record_testsuite_property):
     """60 no-ID queries with case-sensitive neighbours and a read-only site view.
 

@@ -22,11 +22,17 @@ on:
       - "src/rosclaw/embedding/**"
       - "tests/embedding/test_minilm_padding.py"
       - "src/rosclaw/memory/seekdb_client.py"
+      - "src/rosclaw/memory/runtime_retrieval/**"
+      - "src/rosclaw/contracts/physical_memory.py"
+      - "src/rosclaw/daemon/receipt_feed.py"
+      - "scripts/ci/verify_seekdb.py"
+      - "tests/test_release_ci.py"
       - "tests/integration/seekdb/**"
       - "tests/storage/**"
       - "tests/conftest.py"
       - "tests/how/test_rule_efficacy.py"
-      - "src/rosclaw/how/rule_efficacy.py"
+      - "tests/how/test_recorded_regime.py"
+      - "src/rosclaw/how/**"
       - "validation/seekdb/**"
       - ".github/workflows/seekdb-engine-gate.yml"
   push:
@@ -85,8 +91,10 @@ jobs:
           python -m pytest tests/storage/test_physical_backup.py \
             tests/integration/seekdb/test_sql_concurrency.py \
             tests/integration/seekdb/test_experiment_fork.py \
+            tests/how/test_recorded_regime.py::test_recorded_thermal_review_rechecks_the_sql_history_after_removal \
             tests/integration/seekdb/test_fact_roles.py -q -m integration \
             -o junit_family=legacy --junitxml="$RUNNER_TEMP/exact-sql.xml"
+          python scripts/ci/verify_seekdb.py "$RUNNER_TEMP/exact-sql.xml"
           PYTHONPATH="$PWD/examples/rh56_rps/src${PYTHONPATH:+:$PYTHONPATH}" python -m pytest \
             examples/rh56_rps/tests/test_rosclaw_integration.py -q -o addopts=""
 
