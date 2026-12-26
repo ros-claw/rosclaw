@@ -220,3 +220,15 @@ def test_sim2real_delta_payload():
         unit="angle_act",
     )
     assert payload.delta["thumb"] == 342.0
+
+
+def test_source_nanoseconds_are_not_coerced_before_recording():
+    import pytest
+
+    from rosclaw.practice.schemas import PracticeCaptureMetadata
+
+    for value in (True, 1.0, "1785300000000000000"):
+        with pytest.raises(ValueError, match="source_timestamp_ns"):
+            PracticeCaptureMetadata(source_timestamp_ns=value)
+    # Signed device timestamps remain legal for a non-UTC source.
+    assert PracticeCaptureMetadata(source_timestamp_ns=-1).source_timestamp_ns == -1

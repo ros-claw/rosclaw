@@ -49,7 +49,7 @@ class PracticeCaptureMetadata(BaseModel):
     Receive and persist timestamps are UTC nanoseconds when explicitly recorded.
     """
 
-    source_timestamp_ns: int | None = Field(default=None, ge=-(2**63), lt=2**64)
+    source_timestamp_ns: Annotated[int, Field(strict=True, ge=-(2**63), lt=2**64)] | None = None
     received_timestamp_ns: CaptureInteger | None = None
     persisted_timestamp_ns: CaptureInteger | None = None
     source_sequence: CaptureInteger | None = None
