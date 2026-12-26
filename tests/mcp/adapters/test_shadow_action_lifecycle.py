@@ -422,6 +422,117 @@ def test_corrupt_ticket_never_redirects_supervision(shadow_boundary, monkeypatch
     assert dispatched == [action.action_id]
 
 
+@pytest.mark.parametrize("finished", [True, False], ids=["terminal", "host_exit"])
+async def test_host_close_joins_owned_cleanup_even_if_a_waiter_is_cancelled(
+    shadow_boundary, monkeypatch, finished
+):
+    facade, client, released, dispatched = shadow_boundary
+    _set_lease(facade, monkeypatch)
+    sent = threading.Event()
+    reply = threading.Event()
+    calls = []
+    close = client.close_owned_session
+
+    def slow_reply(session_id, *, creation_id, reason):
+        calls.append((session_id, creation_id, reason))
+        result = close(session_id, creation_id=creation_id, reason=reason)
+        if not sent.is_set():
+            sent.set()
+            assert reply.wait(timeout=5)
+        return result
+
+    monkeypatch.setattr(client, "close_owned_session", slow_reply)
+    ticket = await _submit(facade, action_id="close-race")
+    owner = facade._action_supervisors[ticket["action_id"]]
+    if finished:
+        released.set()
+        assert await asyncio.to_thread(sent.wait, 2)
+    first = asyncio.create_task(facade.aclose())
+    try:
+        assert await asyncio.to_thread(sent.wait, 2)
+        first.cancel()
+        await asyncio.gather(first, return_exceptions=True)
+        joining = [asyncio.create_task(facade.aclose()) for _ in range(2)]
+        done, _ = await asyncio.wait(joining, timeout=0.1)
+    finally:
+        reply.set()
+    await asyncio.gather(*joining)
+    await facade.aclose()
+    assert calls == [
+        (ticket["session_id"], owner.creation_id, "action_finished" if finished else "action_host_closed")
+    ]
+    assert not done, "shutdown returned before the outstanding close RPC finished"
+    terminal = client.wait_for_action(ticket["action_id"], timeout_sec=2)
+    assert terminal["receipt"]["final_state"] == ("COMPLETED" if finished else "ORPHANED")
+    assert client.get_session(ticket["session_id"])["session"]["state"] == "CLOSED"
+    assert dispatched == [ticket["action_id"]]
+    assert not facade._action_supervisors
+
+
+async def test_host_exit_closes_active_session_before_unrelated_create_returns(
+    shadow_boundary, monkeypatch
+):
+    facade, client, released, dispatched = shadow_boundary
+    _set_lease(facade, monkeypatch)
+    active = await _submit(facade, action_id="active")
+    entered = threading.Event()
+    reply = threading.Event()
+    closing_active = threading.Event()
+    create = client.create_session
+    close = client.close_owned_session
+
+    def delayed_create(**kwargs):
+        result = create(**kwargs)
+        entered.set()
+        assert reply.wait(5)
+        return result
+
+    def observe_close(session_id, **kwargs):
+        if session_id == active["session_id"]:
+            closing_active.set()
+        return close(session_id, **kwargs)
+
+    monkeypatch.setattr(client, "create_session", delayed_create)
+    monkeypatch.setattr(client, "close_owned_session", observe_close)
+    late = asyncio.create_task(_submit(facade, action_id="late"))
+    try:
+        assert await asyncio.to_thread(entered.wait, 2)
+        closing = asyncio.create_task(facade.aclose())
+        drained = await asyncio.to_thread(closing_active.wait, 1)
+        assert not closing.done()
+    finally:
+        reply.set()
+        result = (await asyncio.gather(late, return_exceptions=True))[0]
+    await closing
+    assert drained, "an unrelated creation blocked cleanup of an admitted action"
+    assert getattr(result, "code", None) == "ACTION_TRANSPORT_CLOSED"
+    assert client.get_session("late")["session"]["state"] == "CLOSED"
+    assert client.get_session(active["session_id"])["session"]["state"] == "CLOSED"
+    assert client.wait_for_action("active", timeout_sec=2)["receipt"]["final_state"] == "ORPHANED"
+    assert dispatched == ["active"] and released.is_set()
+
+
+async def test_host_exit_never_queues_close_behind_ordinary_tools(shadow_boundary, monkeypatch):
+    facade, client, released, dispatched = shadow_boundary
+    _set_lease(facade, monkeypatch)
+    ticket = await _submit(facade, action_id="busy-host")
+    gate = threading.Event()
+    loop = asyncio.get_running_loop()
+    with ThreadPoolExecutor(max_workers=1) as tools, monkeypatch.context() as patch:
+        patch.setattr(loop, "_default_executor", tools)
+        occupied = loop.run_in_executor(None, gate.wait, 4)
+        closing = asyncio.create_task(facade.aclose())
+        try:
+            done, _ = await asyncio.wait([closing], timeout=1)
+        finally:
+            gate.set()
+            await asyncio.gather(occupied, closing)
+    assert done, "a blocking tool starved the shutdown RPC"
+    assert client.get_session(ticket["session_id"])["session"]["state"] == "CLOSED"
+    assert client.wait_for_action("busy-host", timeout_sec=2)["receipt"]["final_state"] == "ORPHANED"
+    assert dispatched == ["busy-host"] and released.is_set()
+
+
 async def test_host_close_ends_supervision_of_an_accepted_action(shadow_boundary):
     facade, client, released, dispatched = shadow_boundary
     ticket = await _submit(facade, action_id="host-closed")
@@ -453,6 +564,43 @@ async def test_reconciliation_rejects_different_request_with_same_id(shadow_boun
     assert error.value.code == "ACTION_ID_CONFLICT"
     assert client.get_action_status(action.action_id)["action_id"] == action.action_id
     assert dispatched == [action.action_id]
+
+
+async def test_host_exit_retires_owned_action_while_its_ack_is_delayed(
+    shadow_boundary, monkeypatch
+):
+    facade, client, released, dispatched = shadow_boundary
+    admitted = threading.Event()
+    reply = threading.Event()
+    submit = client.request_action
+    close = client.close_owned_session
+    closes = []
+
+    def delayed(action):
+        ticket = submit(action)
+        admitted.set()
+        assert reply.wait(5)
+        return ticket
+
+    def observe(session_id, **kwargs):
+        closes.append(session_id)
+        return close(session_id, **kwargs)
+
+    monkeypatch.setattr(client, "request_action", delayed)
+    monkeypatch.setattr(client, "close_owned_session", observe)
+    tool = asyncio.create_task(_submit(facade, action_id="late-ack", wait_timeout_sec=0))
+    try:
+        assert await asyncio.to_thread(admitted.wait, 2)
+        closing = asyncio.create_task(facade.aclose())
+        stopped = await asyncio.to_thread(released.wait, 1)
+    finally:
+        reply.set()
+    ticket, _ = await asyncio.gather(tool, closing)
+    assert stopped, "the action kept running until the submitter received its ACK"
+    assert ticket["action_id"] == "late-ack"
+    assert ticket["receipt"]["final_state"] == "ORPHANED"
+    assert closes == dispatched == ["late-ack"]
+    assert not client._action_leases and not facade._action_supervisors
 
 
 async def test_tool_cancellation_during_admission_reply_keeps_host_supervision(

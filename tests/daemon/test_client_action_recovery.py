@@ -377,6 +377,23 @@ def test_cli_status_and_receipt_bind_admission(shadow_boundary, monkeypatch, cap
     assert dispatched == [ticket["action_id"]]
 
 
+@pytest.mark.parametrize(
+    "ack",
+    [
+        {},
+        {"session": {"session_id": "other", "state": "CLOSED"}},
+        {"session": {"session_id": "owned", "state": "ACTIVE"}},
+        {"session": {"session_id": "owned", "state": "LOST"}},
+    ],
+)
+def test_close_must_acknowledge_the_exact_owned_session(monkeypatch, ack):
+    client = DaemonClient()
+    monkeypatch.setattr(client, "call", lambda method, params: ack)
+    with pytest.raises(DaemonRequestError) as exc:
+        client.close_owned_session("owned", creation_id="attempt", reason="terminal")
+    assert exc.value.code == "INVALID_RESPONSE"
+
+
 def test_stale_waiter_cannot_heartbeat_same_id_and_session(shadow_boundary):
     facade, client, released, dispatched = shadow_boundary
     action, _ = facade._build_action(

@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+import threading
 from copy import deepcopy
 
 import pytest
@@ -210,6 +212,75 @@ def test_response_must_match_the_approval_window_and_state(waiting, monkeypatch,
         response["decision"] == "APPROVAL_PENDING"
         and response["session_created_by_request"] is True
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("defer", [True, False])
+@pytest.mark.parametrize("borrowed", [True, False])
+async def test_host_exit_during_proposal_cannot_issue_approval_or_take_ownership(
+    waiting, tmp_path, monkeypatch, defer, borrowed
+):
+    from rosclaw.mcp.adapters.runtime_client import RuntimeClient
+    from rosclaw.mcp.schemas.common import MCPError
+
+    client, _, _, _ = waiting
+    approvals = []
+
+    async def approve(params):
+        approvals.append(params)
+        return {"ok": False}
+
+    facade = RuntimeClient(
+        project_root=tmp_path, robot_id="test", runtime_profile={}, daemon_client=client,
+        operator_confirm=approve,
+    )
+    prepared = facade.prepare_operator_action(
+        capability_id="fixture.run", body_id="test", arguments={}, body_snapshot_hash="a" * 64
+    )
+    action = prepared.action
+    if borrowed:
+        client.create_operator_proposal(
+            action, display={}, ttl_sec=60, session_creation_id="other-owner"
+        )
+    created = threading.Event()
+    reply = threading.Event()
+    create = client.create_operator_proposal
+
+    def delayed(*args, **kwargs):
+        result = create(*args, **kwargs)
+        assert result["session_created_by_request"] is not borrowed
+        created.set()
+        assert reply.wait(5)
+        return result
+
+    monkeypatch.setattr(client, "create_operator_proposal", delayed)
+    request = asyncio.create_task(
+        facade.defer_operator_action(prepared)
+        if defer
+        else facade.confirm_operator_action(
+            prepared,
+            principal_id="operator-1",
+            confirmation={"accepted": True, **prepared.approval_request},
+        )
+    )
+    closing = None
+    try:
+        assert await asyncio.to_thread(created.wait, 2)
+        closing = asyncio.create_task(facade.aclose())
+        done, _ = await asyncio.wait([closing], timeout=0.1)
+    finally:
+        reply.set()
+        result = (await asyncio.gather(request, return_exceptions=True))[0]
+        if closing is not None:
+            await closing
+        await facade.aclose()
+    assert not approvals and not done
+    assert isinstance(result, MCPError) and result.code == "OPERATOR_DECISION_UNKNOWN"
+    assert result.details["request_id"] == proposal_id(action.action_id)
+    assert result.details["action_id"] == action.action_id
+    session = client.get_session(action.session_id)["session"]
+    assert session["state"] == ("ACTIVE" if borrowed else "CLOSED")
+    assert not facade._submitting and not facade._pending_admissions and not facade._action_supervisors
 
 
 @pytest.mark.asyncio

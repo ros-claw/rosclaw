@@ -497,7 +497,16 @@ def test_operator_broker_supervises_origin_owned_action_lease(tmp_path: Path) ->
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "confirmation_path",
-    ["inline", "deferred", "late_ack", "lost_ack", "lost_status", "lost_decision_frame"],
+    [
+        "inline",
+        "deferred",
+        "late_ack",
+        "lost_ack",
+        "lost_status",
+        "lost_decision_frame",
+        "terminal",
+        "terminal_wrong_session",
+    ],
 )
 async def test_stdio_owner_renews_confirmed_action_without_model_polls_and_closes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, confirmation_path: str
@@ -579,6 +588,21 @@ async def test_stdio_owner_renews_confirmed_action_without_model_polls_and_close
             daemon_client=client,
             operator_confirm=approve,
         )
+        closes = []
+        terminal_reply = confirmation_path.startswith("terminal")
+        if terminal_reply:
+            call = client.call
+
+            def record_close(method, params=None, **options):
+                result = call(method, params, **options)
+                if method == "session.close_owned":
+                    closes.append(params["session_id"])
+                    if confirmation_path == "terminal_wrong_session":
+                        result["session"]["session_id"] = "unrelated"
+                return result
+
+            monkeypatch.setattr(client, "call", record_close)
+            release.set()
         original = facade._build_action
 
         def with_short_lease(**kwargs):
@@ -609,10 +633,21 @@ async def test_stdio_owner_renews_confirmed_action_without_model_polls_and_close
                         "accepted": True,
                         "action_intent_hash": prepared.approval_request["action_intent_hash"],
                     },
-                    wait_timeout_sec=0.01,
+                    wait_timeout_sec=2 if terminal_reply else 0.01,
                     permit_ttl_sec=5.0 if confirmation_path == "late_ack" else 60.0,
                 )
             assert await asyncio.to_thread(started.wait, 3.0)
+            if terminal_reply:
+                await facade.aclose()
+                confirmation = ticket["operator_confirmation"]
+                valid = confirmation_path == "terminal"
+                assert confirmation["session_closed"] is valid
+                assert confirmation["session_cleanup_error"] == (None if valid else "INVALID_RESPONSE")
+                # The stub only reports driver confirmation, below TASK_VERIFIED.
+                assert ticket["receipt"]["final_state"] == "FAILED"
+                assert dispatches == [ticket["action_id"]]
+                assert closes == [prepared.action.session_id]
+                return
             # No status calls occur during a full lease period.
             await asyncio.sleep(2.75)
             progress = client.get_action_status(ticket["action_id"])

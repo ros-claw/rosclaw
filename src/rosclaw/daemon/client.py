@@ -1063,10 +1063,18 @@ class DaemonClient:
         self, session_id: str, *, creation_id: str, reason: str
     ) -> dict[str, Any]:
         """Close only the Session admitted by this creation attempt."""
-        return self._call_required(
+        result = self._call_required(
             "session.close_owned",
             {"session_id": session_id, "creation_id": creation_id, "reason": reason},
         )
+        session = result.get("session") if isinstance(result, dict) else None
+        if (
+            not isinstance(session, dict)
+            or session.get("session_id") != session_id
+            or session.get("state") != "CLOSED"
+        ):
+            raise DaemonRequestError("INVALID_RESPONSE", "Missing matching closed Session")
+        return result
 
     def renew_action_lease(
         self, action_id: str, session_id: str, *, expected_action_ref: str | None = None

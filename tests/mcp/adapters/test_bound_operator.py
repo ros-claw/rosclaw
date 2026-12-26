@@ -379,7 +379,10 @@ async def test_disconnection_during_proposal_creation_closes_only_this_session(
         if method == "cancelled":
             begin.cancel()
         closing = asyncio.create_task(h.client.aclose())
-        await asyncio.sleep(0.03)
+        # The independent reviewer can see the proposal before MCP receives its ACK.
+        await until(
+            lambda: h.control.get_session(p.action.session_id, OTHER)["session"]["state"] == "CLOSED"
+        )
         reply.set()
         result, closed = await asyncio.gather(begin, closing, return_exceptions=True)
         assert isinstance(result, (MCPError, asyncio.CancelledError))
