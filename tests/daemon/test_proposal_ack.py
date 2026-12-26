@@ -404,3 +404,58 @@ def test_a_malformed_wire_response_after_session_creation_is_recovered(waiting, 
     assert result["proposal"]["request_id"] == proposal_id(action.action_id)
     assert len(ledger.events(event_type="OPERATOR_PROPOSAL_CREATED")) == 1
     assert len(ledger.events(event_type="SESSION_CREATED")) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("defer", [False, True])
+async def test_host_mutation_during_proposal_rpc_cannot_retarget_admission(
+    waiting, tmp_path, monkeypatch, defer
+):
+    from rosclaw.mcp.adapters.runtime_client import RuntimeClient
+    from rosclaw.mcp.schemas.common import MCPError
+
+    client, service, _, ledger = waiting
+    reviewed = []
+
+    async def decline(params):
+        reviewed.append(params["request_id"])
+        return {"ok": False, "error": "declined in fixture"}
+
+    facade = RuntimeClient(
+        project_root=tmp_path, robot_id="test", runtime_profile={}, daemon_client=client,
+        operator_confirm=decline,
+    )
+    prepared = facade.prepare_operator_action(
+        capability_id="fixture.run", action_id="shown", arguments={"pose": {"x": 1}},
+        body_snapshot_hash="a" * 64, display=deepcopy(DISPLAY),
+    )
+    expected_hash = prepared.approval_request["action_intent_hash"]
+    create = client.create_operator_proposal
+
+    def race(*args, **kwargs):
+        # Admission validation is complete, the RPC worker has not written to the socket.
+        prepared.action.action_id = prepared.action.session_id = "other"
+        prepared.action.arguments["pose"]["x"] = 2
+        prepared.approval_request["display"]["parameters"]["counter"] = True
+        return create(*args, **kwargs)
+
+    monkeypatch.setattr(client, "create_operator_proposal", race)
+    try:
+        if defer:
+            await facade.defer_operator_action(prepared)
+        else:
+            with pytest.raises(MCPError):
+                await facade.confirm_operator_action(
+                    prepared, principal_id="op",
+                    confirmation={"accepted": True, "action_intent_hash": expected_hash},
+                )
+        (stored,) = service.operator_proposals.all()
+        assert stored.action.action_id == stored.action.session_id == "shown"
+        assert stored.action.arguments == {"pose": {"x": 1}}
+        assert stored.action_intent_hash == expected_hash
+        assert stored.display["parameters"]["counter"] is not True
+        assert stored.display == DISPLAY
+        assert reviewed == ([] if defer else [proposal_id("shown")])
+        assert not ledger.events(event_type="ACTION_SUBMITTED")
+    finally:
+        await facade.aclose()

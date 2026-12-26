@@ -22,6 +22,7 @@ from typing import TYPE_CHECKING, Any, NoReturn
 
 from rosclaw.body.registry import BodyRegistryManager
 from rosclaw.body.resolver import BodyResolver
+from rosclaw.contracts.common import fact_digest, fact_json
 from rosclaw.contracts.observation import valid_observation
 from rosclaw.daemon.client import (
     DaemonClient,
@@ -44,7 +45,8 @@ from rosclaw.interaction.guarded import (
 )
 from rosclaw.interaction.inventory import ActionInventory
 from rosclaw.interaction.results import public_action_result
-from rosclaw.kernel.contracts import PackContractError, action_intent_hash
+from rosclaw.interaction.schemas import ActionDisplay
+from rosclaw.kernel.contracts import ActionEnvelope, PackContractError, action_intent_hash
 from rosclaw.mcp.adapters.memory_client import MemoryClient
 from rosclaw.mcp.adapters.practice_client import PracticeClient
 from rosclaw.mcp.adapters.safety_client import SafetyClient, run_stop
@@ -62,10 +64,46 @@ logger = logging.getLogger("rosclaw.mcp.adapters.runtime_client")
 class PreparedOperatorAction:
     """Exact REAL action plus the non-secret confirmation card shown by the host."""
 
-    action: Any
+    action: ActionEnvelope
     approval_request: dict[str, Any]
     generation: str | None = None
     form_generation: str | None = None
+    _binding: str = field(init=False, repr=False)
+
+    def __post_init__(self) -> None:
+        # The physical hash deliberately excludes action/session IDs. Bind the
+        # entire local request too, without changing the signed wire contract.
+        object.__setattr__(self, "_binding", self._digest(self.action, self.approval_request))
+
+    @staticmethod
+    def _digest(action: ActionEnvelope, card: dict[str, Any]) -> str:
+        return fact_digest({"action": action.to_dict(), "card": card})
+
+    def matches_approval(self, card: dict[str, Any]) -> bool:
+        """Check the host's copy before it displays or defers a confirmation."""
+        try:
+            return (
+                self._digest(self.action, card) == self._binding
+                and fact_json(card) == fact_json(self.approval_request)
+            )
+        except (AttributeError, KeyError, TypeError, ValueError, ArithmeticError, RuntimeError):
+            return False
+
+    def snapshot(self, error: MCPError) -> tuple[ActionEnvelope, dict[str, Any]]:
+        """Validate and own the exact objects used across all admission awaits."""
+        try:
+            action = self.action.detached()
+            card = copy.deepcopy(self.approval_request)
+            if (
+                self._digest(action, card) != self._binding
+                or card["action_id"] != action.action_id
+                or action.session_id != action.action_id
+                or card["action_intent_hash"] != action_intent_hash(action)
+            ):
+                raise error
+        except (AttributeError, KeyError, TypeError, ValueError, ArithmeticError, RuntimeError):
+            raise error from None
+        return action, card
 
 
 @dataclass(frozen=True)
@@ -1388,7 +1426,7 @@ class RuntimeClient:
             "risk_class": action.risk_class,
             "deadline_at": action.to_dict()["deadline_at"],
             "single_use": True,
-            "display": dict(display or {}),
+            "display": copy.deepcopy(display or {}),
             "interaction": {
                 "kind": "mcp_elicitation",
                 "approve_label": "Confirm",
@@ -1422,19 +1460,18 @@ class RuntimeClient:
             raise MCPError(
                 "BOUND_REVIEW_REQUIRED", "The operator must review this action independently"
             )
-        action = prepared.action
-        expected_hash = prepared.approval_request.get("action_intent_hash")
-        supplied_hash = confirmation.get("action_intent_hash")
+        invalid = MCPError(
+            "OPERATOR_CONFIRMATION_INVALID",
+            "The operator confirmation was not accepted or did not match the exact action.",
+        )
+        action, card = prepared.snapshot(invalid)
+        expected_hash = card["action_intent_hash"]
         if (
             confirmation.get("accepted") is not True
-            or not isinstance(expected_hash, str)
-            or supplied_hash != expected_hash
-            or action_intent_hash(action) != expected_hash
+            or confirmation.get("action_id", action.action_id) != action.action_id
+            or confirmation.get("action_intent_hash") != expected_hash
         ):
-            raise MCPError(
-                "OPERATOR_CONFIRMATION_INVALID",
-                "The operator confirmation was not accepted or did not match the exact action.",
-            )
+            raise invalid
         if not principal_id.strip():
             raise MCPError(
                 "OPERATOR_PRINCIPAL_REQUIRED",
@@ -1477,7 +1514,7 @@ class RuntimeClient:
         try:
             pending = await self._create_operator_proposal(
                 action,
-                display=dict(prepared.approval_request.get("display") or {}),
+                display=card["display"],
                 ttl_sec=min(60.0, max(1.0, float(permit_ttl_sec))),
                 creation_id=creation_id,
             )
@@ -1771,13 +1808,23 @@ class RuntimeClient:
     ) -> dict[str, Any]:
         """Create a pending exact action for a separate trusted Operator Broker."""
 
-        expected_hash = prepared.approval_request.get("action_intent_hash")
-        if action_intent_hash(prepared.action) != expected_hash:
-            raise MCPError(
-                "OPERATOR_PROPOSAL_INTENT_MISMATCH",
-                "Prepared action no longer matches its displayed operator proposal.",
-            )
-        action = prepared.action
+        mismatch = MCPError(
+            "OPERATOR_PROPOSAL_INTENT_MISMATCH",
+            "Prepared action no longer matches its displayed operator proposal.",
+        )
+        action, card = prepared.snapshot(mismatch)
+        proposal_display = card["display"]
+        if display is not None:
+            # Coordinators may expand a legacy card to its public v2 rendering.
+            # No other replacement is part of the original review.
+            try:
+                supplied = fact_json(display)
+                if supplied != fact_json(proposal_display):
+                    proposal_display = ActionDisplay.from_approval(card).model_dump(mode="json")
+                    if supplied != fact_json(proposal_display):
+                        raise mismatch
+            except (TypeError, ValueError, ArithmeticError, RuntimeError):
+                raise mismatch from None
         if prepared.generation is not None or self.independent_review:
             if (
                 not prepared.generation
@@ -1785,17 +1832,15 @@ class RuntimeClient:
                 or not isinstance(self._daemon_client, DaemonClient)
                 or not self._supervise_actions
                 or self._closing
-                or action.action_id != prepared.approval_request["action_id"]
-                or action.session_id != action.action_id
             ):
                 raise MCPError(
                     "BOUND_REVIEW_REQUIRED", "Refresh the Body and request an independent review"
                 )
             admission = asyncio.create_task(
                 self._defer_bound(
-                    action.detached(),
+                    action,
                     prepared.generation,
-                    copy.deepcopy(display or prepared.approval_request["display"]),
+                    proposal_display,
                     ttl_sec,
                 )
             )
@@ -1806,7 +1851,7 @@ class RuntimeClient:
         try:
             result = await self._create_operator_proposal(
                 action,
-                display=dict(display or prepared.approval_request.get("display") or {}),
+                display=proposal_display,
                 ttl_sec=ttl_sec,
                 creation_id=creation_id,
             )
@@ -1870,7 +1915,6 @@ class RuntimeClient:
         """Build the immutable action shared by normal and interactive submission paths."""
 
         from rosclaw.kernel import (
-            ActionEnvelope,
             AuthorizationContext,
             EvidenceLevel,
             ExecutionMode,

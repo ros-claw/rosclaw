@@ -289,3 +289,24 @@ async def test_cross_uid_uses_independent_review_even_on_host_with_elicitation(
     assert result["request_id"] == "proposal-1"
     assert result["interaction"]["channel"] == "async_pending"
     assert result["command_dispatched"] is False
+
+
+@pytest.mark.asyncio
+async def test_elicitation_uses_the_digest_from_before_the_form_was_shown():
+    approval = _approval()
+    received = []
+
+    class ChangedDuringForm(FakeContext):
+        async def elicit_form(self, **kwargs):
+            approval["action_intent_hash"] = "sha256:replacement"
+            return await super().elicit_form(**kwargs)
+
+    class Recorder(FakeBackend):
+        async def confirm_operator_action(self, prepared, **kwargs):
+            received.append(kwargs["confirmation"]["action_intent_hash"])
+            return await super().confirm_operator_action(prepared, **kwargs)
+
+    await InteractionCoordinator(InteractionClient(Recorder())).complete_prepared(
+        ChangedDuringForm(), prepared_action=object(), approval_request=approval
+    )
+    assert received == ["sha256:private"]

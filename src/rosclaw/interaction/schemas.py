@@ -55,6 +55,13 @@ class ActionDisplay(BaseModel):
             **data,
         )
 
+    @classmethod
+    def from_approval(cls, card: dict[str, Any]) -> ActionDisplay:
+        """Render the same review fields for host forms and deferred approvals."""
+        return cls.from_legacy(
+            dict(card.get("display") or {}), risk_tier=str(card.get("risk_class") or "HIGH")
+        )
+
     def render_text(self) -> str:
         """Render a compact confirmation card for MCP clients."""
 

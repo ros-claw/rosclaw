@@ -16,6 +16,7 @@ from rosclaw.contracts.operator.decision import (
     verify_decision,
 )
 from rosclaw.kernel import ActionEnvelope
+from rosclaw.kernel.contracts import action_intent_hash
 
 if TYPE_CHECKING:
     from rosclaw.daemon.protocol import PeerCredentials
@@ -159,7 +160,6 @@ def check_proposal(
     import re
 
     from rosclaw.contracts.common import fact_json
-    from rosclaw.kernel.contracts import action_intent_hash
     from rosclaw.operator.store import proposal_id
 
     expected = {
@@ -279,7 +279,8 @@ def checked_acceptance(
         and proposal["body_id"] == action.body_id
         and proposal["body_snapshot_hash"] == action.body_snapshot_hash
         and proposal["deadline_at"] == action.to_dict()["deadline_at"]
-        and receipt.canonical_args_hash == intent_hash
+        and proposal["risk_class"] == action.risk_class
+        and receipt.canonical_args_hash == intent_hash == action_intent_hash(action)
         and receipt.daemon_instance_id == generation
         and receipt.capability_id == action.capability_id
         and receipt.execution_mode == action.execution_mode.value

@@ -529,6 +529,10 @@ def test_stale_record_cannot_be_invalidated_by_a_later_misbound_retry(tmp_path):
         "unbound",
         "extra",
         "active",
+        "arguments",
+        "lease",
+        "verification",
+        "risk",
     ],
 )
 async def test_mcp_late_reply_validates_the_original_record_before_read_only_reconciliation(
@@ -574,6 +578,14 @@ async def test_mcp_late_reply_validates_the_original_record_before_read_only_rec
             record["client_reference"]["mission_id"] = "other"
         elif change == "extra":
             record["decision_receipt"]["extra"] = "forged"
+        elif change == "arguments":
+            action.arguments["delta_raw"] += 1
+        elif change == "lease":
+            action.lease_ttl_ms += 1
+        elif change == "verification":
+            action.verification_policy.timeout_sec += 1
+        elif change == "risk":
+            record["risk_class"] = "unrelated"
         daemon.get_operator_proposal.return_value = response
         daemon.daemon_identity.return_value = identity
         client = RuntimeClient(

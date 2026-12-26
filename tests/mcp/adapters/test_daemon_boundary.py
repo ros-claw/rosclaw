@@ -797,3 +797,103 @@ async def test_harness_rgbd_recheck_bound_to_original_receipt(client, monkeypatc
             assert fail.value.code == "RGBD_NOT_BOUND" and calls == ["original"]
         else:
             assert fail.value.code == "RGBD_EVIDENCE_MISMATCH"
+
+
+@pytest.mark.parametrize("defer", [False, True])
+@pytest.mark.parametrize("change", ["id", "session", "card", "both_hashes", "malformed"])
+async def test_mutated_review_is_rejected_before_raising_a_proposal(client, change, defer):
+    from rosclaw.kernel.contracts import action_intent_hash
+
+    facade, daemon = client
+    prepared = facade.prepare_operator_action(
+        capability_id="lab.slide", arguments={"target_m": 1}, body_snapshot_hash="a" * 64,
+        action_id="shown", display={"parameters": {"target_m": 1}},
+    )
+    card = prepared.approval_request
+    if change == "id":
+        prepared.action.action_id = "changed"
+    elif change == "session":
+        prepared.action.session_id = "changed"
+    elif change == "card":
+        card["display"]["parameters"]["target_m"] = True
+    elif change == "both_hashes":
+        prepared.action.arguments["target_m"] = 2
+        card["action_intent_hash"] = action_intent_hash(prepared.action)
+    else:
+        prepared.action.arguments["target_m"] = float("nan")
+
+    with pytest.raises(MCPError) as error:
+        if defer:
+            await facade.defer_operator_action(prepared)
+        else:
+            await facade.confirm_operator_action(
+                prepared, principal_id="op", confirmation={"accepted": True, **card}
+            )
+    expected = "OPERATOR_PROPOSAL_INTENT_MISMATCH" if defer else "OPERATOR_CONFIRMATION_INVALID"
+    assert error.value.code == expected
+    assert not daemon.proposals and not daemon.sessions and not daemon.actions
+
+
+@pytest.mark.parametrize("form", [False, True])
+@pytest.mark.parametrize("change", ["id", "card", "copy"])
+async def test_coordinator_checks_the_review_card_before_display_or_deferral(client, form, change):
+    from copy import deepcopy
+
+    from rosclaw.interaction import InteractionClient, InteractionCoordinator
+    from tests.interaction.test_coordinator import FakeContext
+
+    facade, daemon = client
+
+    def prepare(key):
+        return facade.prepare_operator_action(
+            capability_id="lab.slide", arguments={"target_m": 1}, body_snapshot_hash="a" * 64,
+            action_id=key, deadline_at="2030-01-02T03:04:05Z",
+            display={"title": "Slide", "parameters": {"target_m": 1}},
+        )
+
+    original = prepare("shown")
+    to_submit = prepare("different") if change == "id" else original
+    card = deepcopy(original.approval_request)
+    if change == "card":
+        card["display"]["parameters"]["target_m"] = True
+    assert card["action_intent_hash"] == to_submit.approval_request["action_intent_hash"]
+    ctx = FakeContext(form=form)
+    result = await InteractionCoordinator(InteractionClient(facade)).complete_prepared(
+        ctx, prepared_action=to_submit, approval_request=card,
+    )
+    if change == "copy":
+        assert list(daemon.proposals) == ["proposal-shown"]
+        assert len(ctx.messages) == len(daemon.actions) == int(form)
+        if form:
+            assert "shown" in ctx.messages[0]
+    else:
+        assert not ctx.messages and not daemon.proposals and not daemon.actions
+        assert result["command_dispatched"] is False
+        assert result["error_code"] == "OPERATOR_PROPOSAL_INTENT_MISMATCH"
+
+
+async def test_direct_confirmation_cannot_name_another_action_with_the_same_intent(client):
+    facade, daemon = client
+    prepared = facade.prepare_operator_action(
+        capability_id="lab.slide", arguments={"target_m": 1}, body_snapshot_hash="a" * 64,
+        action_id="shown",
+    )
+    with pytest.raises(MCPError) as error:
+        await facade.confirm_operator_action(
+            prepared, principal_id="op",
+            confirmation={"accepted": True, **prepared.approval_request, "action_id": "other"},
+        )
+    assert error.value.code == "OPERATOR_CONFIRMATION_INVALID"
+    assert not daemon.proposals and not daemon.actions
+
+
+async def test_deferred_display_cannot_replace_the_prepared_parameters(client):
+    facade, daemon = client
+    prepared = facade.prepare_operator_action(
+        capability_id="lab.slide", arguments={"target_m": 1}, body_snapshot_hash="a" * 64,
+        display={"parameters": {"target_m": 1}},
+    )
+    with pytest.raises(MCPError) as error:
+        await facade.defer_operator_action(prepared, display={"parameters": {"target_m": True}})
+    assert error.value.code == "OPERATOR_PROPOSAL_INTENT_MISMATCH"
+    assert not daemon.proposals and not daemon.actions

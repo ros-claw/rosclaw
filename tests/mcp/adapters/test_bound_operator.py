@@ -573,3 +573,23 @@ async def test_disconnected_mcp_cannot_approve_or_keep_a_proposal_alive(
     (record,) = [json.loads(line) for line in records]
     assert "ctx" not in record["input_redacted"]
     assert record["input_redacted"]["action_id"] == "mcptest"
+
+
+@pytest.mark.parametrize("change", ["session", "parameters", "display"])
+async def test_changed_bound_review_never_creates_a_proposal(host, change):
+    prepared = await host.prepare()
+    display = None
+    if change == "session":
+        prepared.action.session_id = "other"
+    elif change == "parameters":
+        prepared.approval_request["display"]["parameters"]["extra"] = True
+    else:
+        display = {**prepared.approval_request["display"], "title": "Different action"}
+    try:
+        with pytest.raises(MCPError) as error:
+            await host.client.defer_operator_action(prepared, display=display)
+        assert error.value.code == "OPERATOR_PROPOSAL_INTENT_MISMATCH"
+        assert CREATE not in host.methods
+        assert not host.control.operator_proposals.all()
+    finally:
+        await host.client.aclose()

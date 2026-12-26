@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Mapping
+from copy import deepcopy
 from typing import Any
 
 from rosclaw.interaction.adapters import request_form_confirmation
@@ -29,13 +31,23 @@ class InteractionCoordinator:
         approval_request: Mapping[str, Any],
         wait_timeout_sec: float = 2.0,
     ) -> dict[str, Any]:
-        display = ActionDisplay.from_legacy(
-            dict(approval_request.get("display") or {}),
-            risk_tier=str(approval_request.get("risk_class") or "HIGH"),
-        )
+        # Progress and form callbacks may yield to the caller. Keep the digest
+        # and the card together, including their nested display parameters.
+        card = deepcopy(dict(approval_request))
+        matches = getattr(prepared_action, "matches_approval", None)
+        if callable(matches) and not matches(card):
+            return {
+                "ok": False,
+                "decision": "FAILED",
+                "error_code": "OPERATOR_PROPOSAL_INTENT_MISMATCH",
+                "message": "Discard this card. It does not match the prepared action.",
+                "command_dispatched": False,
+                "usable_for_real_execution": False,
+            }
+        display = ActionDisplay.from_approval(card)
         capabilities = detect_interaction_capabilities(ctx)
         public_card = display.model_dump(mode="json")
-        action_id = str(approval_request.get("action_id") or "")
+        action_id = str(card.get("action_id") or "")
         if self._client.independent_review or not capabilities.form_elicitation:
             await self._progress(ctx, 0.1, "Checking the exact operator proposal")
             try:
@@ -71,7 +83,8 @@ class InteractionCoordinator:
         accepted = False
         await self._progress(ctx, 0.1, "Waiting for operator confirmation")
         try:
-            decision = await request_form_confirmation(ctx, message=display.render_text())
+            message = f"Action ID: {json.dumps(action_id)}\n{display.render_text()}"
+            decision = await request_form_confirmation(ctx, message=message)
             if decision != "accept":
                 return {
                     "ok": False,
@@ -89,7 +102,8 @@ class InteractionCoordinator:
                 principal_id=request_identity(ctx),
                 confirmation={
                     "accepted": True,
-                    "action_intent_hash": approval_request.get("action_intent_hash"),
+                    "action_id": action_id,
+                    "action_intent_hash": card.get("action_intent_hash"),
                     "reason": "Operator accepted the exact action through MCP elicitation",
                     "channel": "mcp_form",
                     "request_id": str(getattr(ctx, "request_id", "unknown")),
