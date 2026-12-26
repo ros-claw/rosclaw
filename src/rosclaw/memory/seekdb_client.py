@@ -1485,7 +1485,10 @@ class SeekDBSQLStore(StructuredStore):
                 self.check_source_history(connection)
                 connection.commit()
             except Exception:
-                connection.rollback()
+                # A broken connection will be discarded by the pool. Preserve
+                # the schema or migration failure that triggered cleanup.
+                with contextlib.suppress(Exception):
+                    connection.rollback()
                 raise
         self._initialized = True
 
@@ -1652,7 +1655,10 @@ class SeekDBSQLStore(StructuredStore):
                 yield
                 connection.commit()
             except BaseException:
-                connection.rollback()
+                # A lost commit reply may also break rollback. Keep the first
+                # failure for reconciliation and let the pool discard the link.
+                with contextlib.suppress(Exception):
+                    connection.rollback()
                 raise
             finally:
                 del self._row_tx.connection

@@ -386,3 +386,25 @@ def test_invalid_migration_marker_cannot_silently_skip_a_script(tmp_path, header
     with pytest.raises(ValueError, match="backend"):
         MigrationRunner(tmp_path).apply(conn, "mysql")
     assert not conn.cursor_instance.executed
+
+
+def test_rollback_disconnect_does_not_replace_migration_failure(tmp_path, monkeypatch):
+    (tmp_path / "001_first.sql").write_text("-- backend: all\nSELECT 1;")
+    conn = _FakeMySQLConnection()
+    runner = MigrationRunner(tmp_path)
+    calls = []
+
+    def fail_script(*args):
+        calls.append("sql")
+        raise ValueError("invalid statement")
+
+    def fail_cleanup():
+        calls.append("rollback")
+        raise ConnectionError("rollback disconnected")
+
+    monkeypatch.setattr(runner, "_execute_script", fail_script)
+    monkeypatch.setattr(conn, "rollback", fail_cleanup)
+    with pytest.raises(ValueError, match="invalid statement"):
+        runner.apply(conn, "mysql")
+    assert calls == ["sql", "rollback"]
+    assert not conn.cursor_instance._migrations

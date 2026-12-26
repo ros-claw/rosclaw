@@ -246,3 +246,43 @@ def test_mysql_pool_connections_select_configured_database(monkeypatch):
 
     client._open_connection(None)
     assert "database" not in connect.call_args.kwargs
+
+
+@pytest.mark.parametrize("stage", ["body", "commit"])
+def test_rollback_on_broken_link_preserves_original_failure(stage):
+    client = SeekDBMySQLClient("seekdb://root@127.0.0.1:12881/test", pool_size=1)
+    original = ConnectionError("commit acknowledgement lost") if stage == "commit" else ValueError("conflict")
+    first = MagicMock()
+    first.rollback.side_effect = ConnectionError("secondary rollback failure")
+    if stage == "commit":
+        first.commit.side_effect = original
+    fresh = MagicMock()
+    client._pool = _ConnectionPool(creator=iter([first, fresh]).__next__, pool_size=1)
+    client._initialized = True
+    with pytest.raises(type(original)) as error, client.row_transaction():
+        if stage == "body":
+            raise original
+    assert error.value is original
+    first.rollback.assert_called_once_with()
+    first.close.assert_called_once_with()
+    assert first.commit.call_count == int(stage == "commit")
+    with client.row_transaction(), client._row_write() as active:
+        assert active is fresh
+    fresh.commit.assert_called_once_with()
+    client.disconnect()
+
+
+def test_schema_check_does_not_lose_cause_if_connection_is_broken(monkeypatch):
+    from rosclaw.storage.migrations import MigrationRunner
+
+    client = SeekDBMySQLClient("seekdb://root@127.0.0.1:12881/test", initialize_schema=True)
+    connection = MagicMock()
+    connection.rollback.side_effect = ConnectionError("rollback disconnected")
+    client._pool = _ConnectionPool(creator=lambda: connection)
+    monkeypatch.setattr(client, "_open_connection", lambda name: MagicMock())
+    monkeypatch.setattr(MigrationRunner, "apply", lambda *a, **kw: [])
+    monkeypatch.setattr(client, "check_source_history", MagicMock(side_effect=ValueError("schema gap")))
+    with pytest.raises(ValueError, match="schema gap"):
+        client.connect()
+    connection.close.assert_called_once_with()
+    assert not client.is_connected()

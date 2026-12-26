@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import logging
 import re
@@ -179,7 +180,8 @@ class MigrationRunner:
                 self._record(connection, script.version, script.checksum)
                 connection.commit()
             except Exception:
-                connection.rollback()
+                with contextlib.suppress(Exception):
+                    connection.rollback()
                 raise
         return [script.version for script in plan]
 
