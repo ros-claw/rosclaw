@@ -9,6 +9,7 @@ Pipeline::
     → ACTIVE Collection Hybrid
     → Exact Entity Validation
     → Optional Reranker
+    → ACTIVE and source revalidation
     → Candidates
 
 Cross-body behavior is purpose-driven (v4 §3.2/§7.4): when the query names
@@ -24,13 +25,17 @@ from __future__ import annotations
 import logging
 import math
 from collections.abc import Callable, Iterable
+from copy import deepcopy
 from typing import Any
 
 from rosclaw.embedding.protocol import EmbeddingProvider
 from rosclaw.memory.models import MemoryItem
 from rosclaw.memory.retrieval import MemoryQuery, QueryTerms
 
-from .active_resolver import ActiveIndexDescriptor
+from .active_resolver import (
+    ActiveCollectionResolver,
+    ActiveIndexDescriptor,
+)
 from .result import (
     CROSS_BODY_ANNOTATE,
     PurposePolicy,
@@ -103,6 +108,10 @@ def ranked_candidates(
     return candidates
 
 
+class CandidateValidationError(RuntimeError):
+    """A selected candidate could not be verified. Do not widen the search."""
+
+
 class VersionedNativeRetriever:
     """Hybrid retrieval against one ACTIVE physical collection."""
 
@@ -169,16 +178,26 @@ class VersionedNativeRetriever:
         # Rehydrate the current source before using any indexed content or scope.
         if rows and self._read_source is not None:
             ids = list(dict.fromkeys(str(row["id"]) for row in rows))
-            current = self._read_source(ids)
-            rows = [current[key] for key in ids if key in current]
-        items = (MemoryItem.from_record(row) for row in rows)
+            current = self._current_records(descriptor, ids)
+            rows = [current[key] for key in ids if key in current and current[key].get("id") == key]
+            if len(rows) != len(ids):
+                notes["invalidated"] = True
         rerank = self._reranker is not None and bool(text.strip())
+        decoded = (MemoryItem.from_record(row) for row in rows)
+        items = [item for item in decoded if query.accepts(item)]
+        if len(items) != len(rows):
+            notes["invalidated"] = True
         candidates = ranked_candidates(
-            (item for item in items if query.accepts(item)), query, terms, policy,
+            items, query, terms, policy,
             semantics=SCORE_SEMANTICS_HYBRID if vector is not None else SCORE_SEMANTICS_BM25,
             descriptor=descriptor, rerank=rerank,
         )
-        if self._reranker is not None and candidates and rerank:
+        if not candidates:
+            return [], notes
+        snapshot: dict[str, dict[str, Any]] = {}
+        if self._reranker is not None and rerank:
+            by_id = {row["id"]: row for row in rows}
+            snapshot = {c.memory_id: deepcopy(by_id[c.memory_id]) for c in candidates}
             try:
                 documents = [c.item.document if c.item else "" for c in candidates]
                 scores = [float(score) for score in self._reranker.score(text, documents)]
@@ -187,17 +206,47 @@ class VersionedNativeRetriever:
                 for candidate, score in zip(candidates, scores, strict=True):
                     candidate.rerank_score = score
                 candidates.sort(key=lambda c: c.rerank_score or 0.0, reverse=True)
-                for rank, candidate in enumerate(candidates, start=1):
-                    candidate.fusion_rank = rank
                 notes["reranker_applied"] = True
             except Exception as exc:  # noqa: BLE001
                 # The reranker is an optional re-ordering layer; a failure
                 # must not drop the already-retrieved candidates.
-                logger.warning("reranker failed; keeping fused order: %s", exc)
-                notes["reranker_error"] = str(exc)
-        return candidates[: max(0, query.limit)], notes
+                logger.warning("reranker failed; keeping fused order (%s)", type(exc).__name__)
+                notes["reranker_error"] = type(exc).__name__
+
+        # Check the index before the final source read, which also checks access.
+        try:
+            active = ActiveCollectionResolver(self._store).resolve(descriptor.logical_name)
+        except Exception as exc:
+            raise CandidateValidationError("active_index_recheck_failed") from exc
+        if active != descriptor:
+            raise CandidateValidationError("active_index_changed")
+
+        if snapshot:
+            # Even a failed ranking call can outlive a withdrawal or scope change.
+            # Never attach an old score to a replacement record with the same ID.
+            latest = self._current_records(descriptor, list(snapshot))
+            candidates = [c for c in candidates if latest.get(c.memory_id) == snapshot[c.memory_id]]
+            if len(candidates) != len(snapshot):
+                notes["invalidated"] = True
+
+        eligible = [c for c in candidates if c.item is not None and query.accepts(c.item)]
+        if len(eligible) != len(candidates):
+            notes["invalidated"] = True
+        for rank, candidate in enumerate(eligible, start=1):
+            candidate.fusion_rank = rank
+        return eligible[: max(0, query.limit)], notes
 
     # ------------------------------------------------------------------
+
+    def _current_records(
+        self, descriptor: ActiveIndexDescriptor, ids: list[str],
+    ) -> dict[str, dict[str, Any]]:
+        try:
+            if self._read_source is not None:
+                return self._read_source(ids)
+            return self._store.read_collection_items(descriptor.physical_collection, ids)
+        except Exception as exc:
+            raise CandidateValidationError("candidate_recheck_failed") from exc
 
     def _search(
         self,

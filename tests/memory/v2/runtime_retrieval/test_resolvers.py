@@ -106,6 +106,9 @@ class FakeNativeStore:
 
         return [row for row in self.registry_rows if match(row)][:limit]
 
+    def read_collection_items(self, table: str, ids: list[str]) -> dict[str, dict]:
+        return {row["id"]: dict(row) for row in self.collections[table] if row["id"] in ids}
+
     def has_collection(self, name: str) -> bool:
         return name in self.collections
 

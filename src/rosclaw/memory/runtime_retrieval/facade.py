@@ -36,7 +36,7 @@ from .fallback import (
     REASON_PROVIDER_UNAVAILABLE,
     hybrid_mode_for,
 )
-from .native_retriever import VersionedNativeRetriever, ranked_candidates
+from .native_retriever import CandidateValidationError, VersionedNativeRetriever, ranked_candidates
 from .physical import (
     PhysicalFactReader,
     PhysicalMemoryQuery,
@@ -345,9 +345,9 @@ class MemoryRetrievalFacade:
                     reranker_required=policy.reranker_required,
                 )
             except Exception as exc:  # noqa: BLE001
-                logger.warning("source lexical fallback failed: %s", exc)
+                logger.warning("source lexical fallback failed: %s", type(exc).__name__)
                 attempts.append(
-                    RetrievalAttempt(mode=MODE_SOURCE_LEXICAL, ok=False, reason=str(exc))
+                    RetrievalAttempt(mode=MODE_SOURCE_LEXICAL, ok=False, reason=type(exc).__name__)
                 )
         else:
             attempts.append(
@@ -398,7 +398,7 @@ class MemoryRetrievalFacade:
                 RetrievalAttempt(
                     mode="active_hybrid",
                     ok=False,
-                    reason=f"{REASON_NATIVE_STORE_UNAVAILABLE}:{exc}",
+                    reason=f"{REASON_NATIVE_STORE_UNAVAILABLE}:{type(exc).__name__}",
                 )
             )
             return None
@@ -408,7 +408,10 @@ class MemoryRetrievalFacade:
         if self._logical_name == DEFAULT_LOGICAL_NAME:
             if isinstance(source, SeekDBSQLStore):
                 def read_candidates(ids: list[str]) -> dict[str, dict[str, Any]]:
-                    return {row["id"]: row for row in source.memory_candidates(query, ids=ids)}
+                    rows = source.memory_candidates(
+                        query, ids=ids, bind_evidence=self._reranker is not None and bool((query.text or "").strip()),
+                    )
+                    return {row["id"]: row for row in rows}
 
                 reader = read_candidates
             elif source is not None:
@@ -426,51 +429,47 @@ class MemoryRetrievalFacade:
             provider_reason = f"{REASON_PROVIDER_UNAVAILABLE}:{exc.reason}"
             attempts.append(RetrievalAttempt(mode=mode, ok=False, reason=provider_reason))
 
-        if provider is not None:
+        # Both search modes must pass the same post-ranking checks. Only an
+        # unavailable embedding provider warrants a second search on this index.
+        while True:
+            serving_mode = mode if provider is not None else MODE_ACTIVE_BM25
             try:
                 candidates, notes = retriever.retrieve(query, descriptor, provider, policy=policy, terms=terms)
-                attempts.append(RetrievalAttempt(mode=mode, ok=True))
+                break
+            except CandidateValidationError as exc:
+                # A failed freshness or access check is final for this request.
+                attempts.append(RetrievalAttempt(mode=serving_mode, ok=False, reason=str(exc)))
                 return RetrievalResponse(
-                    retrieval_mode=mode,
-                    logical_collection=self._logical_name,
-                    physical_collection=descriptor.physical_collection,
-                    embedding_profile_id=descriptor.embedding_profile_id,
-                    purpose=purpose,
-                    fallback=False,
-                    fallback_reason=None,
-                    candidates=candidates,
-                    attempts=attempts,
-                    reranker_applied=bool(notes.get("reranker_applied")),
+                    retrieval_mode=MODE_ABSTAIN, logical_collection=self._logical_name,
+                    physical_collection=None, embedding_profile_id=None, purpose=purpose,
+                    fallback=True, fallback_reason=str(exc), attempts=attempts,
                     reranker_required=policy.reranker_required,
                 )
             except EmbeddingUnavailableError as exc:
                 provider_reason = f"{REASON_PROVIDER_UNAVAILABLE}:{exc}"
-                attempts.append(RetrievalAttempt(mode=mode, ok=False, reason=provider_reason))
+                attempts.append(RetrievalAttempt(mode=serving_mode, ok=False, reason=provider_reason))
+                if provider is None:
+                    return None
+                provider = None
             except Exception as exc:  # noqa: BLE001
-                attempts.append(
-                    RetrievalAttempt(
-                        mode=mode,
-                        ok=False,
-                        reason=f"{REASON_NATIVE_STORE_UNAVAILABLE}:{exc}",
-                    )
-                )
+                attempts.append(RetrievalAttempt(
+                    mode=serving_mode, ok=False,
+                    reason=f"{REASON_NATIVE_STORE_UNAVAILABLE}:{type(exc).__name__}",
+                ))
                 return None
 
-        # Declared degradation: BM25 + metadata on the ACTIVE collection,
-        # never another model's vectors (v4 §3.4).
-        try:
-            candidates, notes = retriever.retrieve(query, descriptor, None, policy=policy, terms=terms)
-        except Exception as exc:  # noqa: BLE001
-            attempts.append(RetrievalAttempt(mode=MODE_ACTIVE_BM25, ok=False, reason=str(exc)))
-            return None
+        attempts.append(RetrievalAttempt(
+            mode=serving_mode, ok=True,
+            reason="candidate_invalidated" if notes.get("invalidated") else None,
+        ))
         return RetrievalResponse(
-            retrieval_mode=MODE_ACTIVE_BM25,
+            retrieval_mode=serving_mode,
             logical_collection=self._logical_name,
             physical_collection=descriptor.physical_collection,
             embedding_profile_id=descriptor.embedding_profile_id,
             purpose=purpose,
-            fallback=True,
-            fallback_reason=provider_reason or REASON_PROVIDER_UNAVAILABLE,
+            fallback=provider is None,
+            fallback_reason=provider_reason,
             candidates=candidates,
             attempts=attempts,
             reranker_applied=bool(notes.get("reranker_applied")),

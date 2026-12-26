@@ -282,3 +282,79 @@ def test_episode_discovery_against_scoped_seekdb(roles, record_testsuite_propert
     finally:
         read.disconnect()
         write.disconnect()
+
+
+@pytest.mark.parametrize("change", ["control", "retask", "revise", "revoke", "detach", "replace"])
+def test_rerank_rechecks_reader_access_and_record_version(roles, change):
+    """A second connection commits while the worker holds the old documents."""
+    pytest.importorskip("pyseekdb")
+    from rosclaw.memory.retrieval import MemoryQuery
+    from rosclaw.memory.runtime_retrieval import MODE_ABSTAIN, build_retrieval_facade
+    from rosclaw.storage.seekdb_native import SeekDBServerStore
+    from rosclaw.storage.versioned_collections import VersionedCollectionManager
+    from tests.embedding.test_embedding_providers import FAKE_PROFILE, FakeProvider
+    from tests.memory.v2.runtime_retrieval.test_facade import _resolver
+
+    admin, base, site, _, _, reader, url = roles
+    rows = [
+        {
+            "id": key, "task_id": "a", "robot_id": "r1", "memory_type": "failure",
+            "status": "active", "title": "middle", "document": f"middle {key}",
+            "evidence_refs": json.dumps([key]),
+        }
+        for key in ("keep", "drop")
+    ]
+    for row in rows:
+        admin.execute(
+            f"INSERT INTO {base}.memory_items ({','.join(row)}) VALUES ({','.join(['%s'] * len(row))})",
+            tuple(row.values()),
+        )
+        admin.execute(
+            f"INSERT INTO {base}.memory_evidence (id, memory_id, evidence_type, source_event_id) "
+            "VALUES (%s, %s, 'event', %s)", (row["id"],) * 3,
+        )
+    admin.execute(f"GRANT SELECT ON {base}.memory_items TO {reader}")
+    admin.execute(f"GRANT SELECT ON {base}.memory_evidence TO {reader}")
+    source = SeekDBSQLStore(url(reader, base))
+    index = SeekDBServerStore(
+        host="127.0.0.1", port=int(os.environ["ROSCLAW_TEST_SEEKDB_RESTORE_PORT"]),
+        user="root", password="", database=site, provision=True,
+    )
+    scored = []
+
+    class Worker:
+        def score(self, text, documents):
+            scored.extend(documents)
+            if change == "retask":
+                admin.execute(f"UPDATE {base}.memory_items SET task_id='b' WHERE id='drop'")
+            elif change == "revise":
+                admin.execute(f"UPDATE {base}.memory_items SET document='middle new' WHERE id='drop'")
+            elif change == "detach":
+                admin.execute(f"DELETE FROM {base}.memory_evidence WHERE memory_id='drop'")
+            elif change == "replace":
+                admin.execute(f"UPDATE {base}.memory_evidence SET source_event_id='new' WHERE memory_id='drop'")
+            elif change == "revoke":
+                admin.execute(f"REVOKE SELECT ON {base}.memory_items FROM {reader}")
+            return [float(doc == "middle drop") for doc in documents]
+
+    try:
+        source.connect()
+        index.connect()
+        manager = VersionedCollectionManager(index, FakeProvider(FAKE_PROFILE))
+        manager.build("memory_items", rows, analyzer="ik")
+        manager.activate("memory_items", analyzer="ik")
+        response = build_retrieval_facade(
+            native_store=index, source_store=source, reranker=Worker(), provider_resolver=_resolver(),
+        ).retrieve(MemoryQuery(text="middle", task_id="a", limit=1, safety_filter=True))
+        assert sorted(scored) == ["middle drop", "middle keep"], response.attempts
+        if change == "revoke":
+            assert response.retrieval_mode == MODE_ABSTAIN
+            assert not response.candidates
+            assert reader not in repr(response.attempts)
+        else:
+            assert response.reranker_applied and not response.fallback
+            expected = "drop" if change == "control" else "keep"
+            assert [(c.memory_id, c.fusion_rank) for c in response.candidates] == [(expected, 1)]
+    finally:
+        index.disconnect()
+        source.disconnect()

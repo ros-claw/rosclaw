@@ -579,8 +579,8 @@ class KnowledgeInterface(LifecycleMixin):
                     purpose=RetrievalPurpose.KNOW_REASONING,
                 )
             except Exception as exc:  # noqa: BLE001
-                logger.debug("facade symptom match failed for %r: %s", error_signature, exc)
-                response = None
+                logger.debug("facade symptom match failed: %s", type(exc).__name__)
+                return None
             if response is not None:
                 for candidate in response.candidates:
                     item = candidate.item
@@ -601,6 +601,8 @@ class KnowledgeInterface(LifecycleMixin):
                         "memory_id": candidate.memory_id,
                         "tags": list(item.tags),
                     }
+            if response is None or not response.allows_history_lookup:
+                return None
         try:
             results = self.memory_interface.find_similar_experiences(
                 error_signature,

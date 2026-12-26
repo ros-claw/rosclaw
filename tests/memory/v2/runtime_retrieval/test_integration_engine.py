@@ -172,3 +172,27 @@ def test_cli_and_facade_topk_match(shared_embedded_seekdb_target, capsys) -> Non
             if name.startswith("memory_items__fake_8d_v1__"):
                 client._client.delete_collection(name)
         _close(client)
+
+
+@pytest.mark.parametrize("withdraw", [False, True])
+def test_rerank_rechecks_index_only_records(active_collection, withdraw):
+    client, physical = active_collection
+    calls = []
+
+    class Worker:
+        def score(self, text, documents):
+            calls.append(len(documents))
+            if withdraw:
+                client._collection(physical).delete(ids=["mem_it_left_middle"])
+            return [0.5] * len(documents)
+
+    resolver = EmbeddingProviderResolver(
+        provider_factory=lambda *args, **kwargs: FakeProvider(FAKE_PROFILE),
+        profiles={FAKE_PROFILE.profile_id: FAKE_PROFILE},
+    )
+    facade = build_retrieval_facade(native_store=client, provider_resolver=resolver, reranker=Worker())
+    result = facade.retrieve(MemoryQuery(text="middle", body_id="rh56_left_01"))
+    assert calls == [1]
+    assert result.reranker_applied and not result.fallback
+    assert [c.memory_id for c in result.candidates] == ([] if withdraw else ["mem_it_left_middle"])
+    assert result.attempts[-1].reason == ("candidate_invalidated" if withdraw else None)

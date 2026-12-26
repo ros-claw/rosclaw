@@ -15,6 +15,8 @@ from typing import Any
 
 from rosclaw.memory.models import MemoryItem
 
+from .fallback import MODE_ABSTAIN
+
 
 class RetrievalPurpose(StrEnum):
     """Why the caller is retrieving (数据库优化v4 §3.2).
@@ -151,6 +153,14 @@ class RetrievalResponse:
     attempts: list[RetrievalAttempt] = field(default_factory=list)
     reranker_applied: bool = False
     reranker_required: bool = False
+
+    @property
+    def allows_history_lookup(self) -> bool:
+        """Only a clean miss can be expanded into a legacy event search."""
+        return not self.candidates and self.retrieval_mode != MODE_ABSTAIN and not any(
+            attempt.reason == "candidate_invalidated"
+            for attempt in self.attempts
+        )
 
     @property
     def score_semantics(self) -> str:

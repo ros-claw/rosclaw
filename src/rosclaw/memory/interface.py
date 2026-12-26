@@ -172,7 +172,7 @@ class MemoryInterface(LifecycleMixin):
         outcome: str | None,
         limit: int,
     ) -> Any | None:
-        """Query the facade; ``None`` means the legacy path should serve."""
+        """Call the configured facade. Callers distinguish an absent facade from a failed one."""
         facade = self._retrieval_facade
         if facade is None:
             return None
@@ -189,7 +189,7 @@ class MemoryInterface(LifecycleMixin):
                 purpose=purpose,
             )
         except Exception as exc:  # noqa: BLE001
-            logger.debug("retrieval facade failed; legacy path serves: %s", exc)
+            logger.debug("retrieval facade failed: %s", type(exc).__name__)
             return None
 
     @staticmethod
@@ -572,6 +572,9 @@ class MemoryInterface(LifecycleMixin):
         if response is not None and response.candidates:
             return [self._candidate_to_experience(hit, response) for hit in response.candidates]
 
+        if self._retrieval_facade is not None and (response is None or not response.allows_history_lookup):
+            return []
+
         filters = {"robot_id": self._robot_id}
         if outcome_filter:
             filters["outcome"] = outcome_filter
@@ -604,8 +607,8 @@ class MemoryInterface(LifecycleMixin):
         """
         # PR-MEM-5: canonical ACTIVE index first (purpose=HOW_INTERVENTION —
         # cross-body retry is forbidden on this path).  Only a candidate
-        # carrying a recovery hint can serve; anything else falls through to
-        # the legacy experience_graph path.
+        # carrying a recovery hint can serve. Never retry a refusal as
+        # an unrestricted keyword search.
         response = self._facade_query(
             error_log,
             purpose=self._facade_purpose("how_intervention"),
@@ -613,8 +616,7 @@ class MemoryInterface(LifecycleMixin):
             limit=max(limit, 3),
         )
         # The HOW analogy path is high-risk: a degraded retrieval (BM25 /
-        # source lexical / abstain) must not serve it — fall through to the
-        # legacy keyword path instead of acting on weakened evidence.
+        # source lexical / abstain) must not supply a recovery suggestion.
         if response is not None and not response.fallback:
             for candidate in response.candidates:
                 item = candidate.item
@@ -631,6 +633,9 @@ class MemoryInterface(LifecycleMixin):
                         "source_experience": candidate.memory_id,
                         "source": "memory_v2_active",
                     }
+
+        if self._retrieval_facade is not None and (response is None or not response.allows_history_lookup):
+            return None
 
         filters = {"robot_id": self._robot_id, "outcome": "failure"}
 

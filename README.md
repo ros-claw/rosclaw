@@ -675,6 +675,15 @@ search do not need the model. Enable `storage.retrieval.enabled` in
 `~/.rosclaw/config/rosclaw.yaml` (under `$ROSCLAW_HOME` for a custom home). The optional index lives in
 `<database>_index` on the same server.
 
+When a ranking worker runs, ROSClaw checks the active index again and
+rereads the selected records before returning results, even if scoring fails.
+SQL queries with `safety_filter=True` also compare linked evidence across
+those reads. If a record changes, `attempts[].reason` reports
+`candidate_invalidated` and the next valid result can take its place.
+An index switch or a failed recheck returns `abstain` and blocks a retry
+through legacy history. These checks describe the last read. A client
+holding a result for later use must revalidate it at that time.
+
 ```bash
 # Migration role with DDL privileges. Omit --with-index for SQL only.
 rosclaw db provision --with-index

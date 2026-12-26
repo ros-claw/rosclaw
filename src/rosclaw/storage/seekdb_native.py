@@ -580,9 +580,13 @@ class SeekDBRetrievalStore(StructuredStore):
         return records
 
     def read_memory_items(self, ids: list[str]) -> dict[str, dict]:
+        return self.read_collection_items("memory_items", ids)
+
+    def read_collection_items(self, table: str, ids: list[str]) -> dict[str, dict]:
+        """Read exact metadata by collection key without embedding or text search."""
         if not ids:
             return {}
-        result = self._collection("memory_items").get(ids=ids, include=["metadatas"])
+        result = self._collection(table).get(ids=ids, include=["metadatas"])
         rows = {row["id"]: row for row in self._records_from_result(result)}
         if not rows.keys() <= set(ids):
             raise ValueError("unexpected memory item identity")

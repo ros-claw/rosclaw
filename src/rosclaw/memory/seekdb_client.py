@@ -1659,6 +1659,7 @@ class SeekDBSQLStore(StructuredStore):
 
     def memory_candidates(
         self, query: "MemoryQuery", *, ids: list[str] | None = None, limit: int = 1000,
+        bind_evidence: bool = False,
     ) -> list[dict[str, Any]]:
         """Apply hard constraints before the lexical window or during ACTIVE hydration."""
         if ids == []:
@@ -1683,7 +1684,28 @@ class SeekDBSQLStore(StructuredStore):
                 cursor.execute(sql + " ORDER BY event_time DESC, id LIMIT %s", [*params, limit])
                 # MemoryItem.from_record decodes only JSON columns, leaving text intact.
                 return list(cursor.fetchall())
-            return self._memory_rows_by_id(cursor, ids, sql, params)
+            if not (bind_evidence and query.safety_filter):
+                return self._memory_rows_by_id(cursor, ids, sql, params)
+
+            # Bind the exact supporting rows, not just their existence. Each
+            # read has its own snapshot, released before the ranking call.
+            cursor.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+            cursor.execute("START TRANSACTION READ ONLY")
+            rows = self._memory_rows_by_id(cursor, ids, sql, params)
+            by_id = {row["id"]: row for row in rows}
+            keys = list(by_id)
+            for offset in range(0, len(keys), 256):
+                batch = keys[offset : offset + 256]
+                placeholders = ",".join(["%s"] * len(batch))
+                cursor.execute(
+                    f"SELECT * FROM memory_evidence WHERE memory_id IN ({placeholders}) "
+                    "ORDER BY BINARY id", batch,
+                )
+                for link in cursor.fetchall():
+                    # SeekDB's default text collation can return case aliases.
+                    if link["memory_id"] in by_id:
+                        by_id[link["memory_id"]].setdefault("_evidence_snapshot", []).append(link)
+            return rows
 
     @staticmethod
     def _memory_rows_by_id(cursor: Any, ids: list[str], sql: str, params: list[Any]) -> list[dict]:
