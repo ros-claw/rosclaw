@@ -291,9 +291,17 @@ class KnowledgeUsageTracker:
             return True
 
     def adopt(self, ref: UsageRef, *, episode: str, units: Iterable[str]) -> bool:
-        if not _valid(episode) or isinstance(units, str) or not self._current(ref):
+        if not _valid(episode) or isinstance(units, str):
             return False
+        with self._lock:
+            use = self._get(ref)
+            if not use or use.episode:
+                return False
+        # A lazy selection can wait on another service. Resolve it outside the
+        # lock, then check the source versions before recording any use.
         selected = frozenset(units)
+        if not self._current(ref):
+            return False
         with self._lock:
             use = self._get(ref)
             if not use or use.episode or not selected or not selected <= use.units:

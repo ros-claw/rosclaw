@@ -509,9 +509,7 @@ def test_supporting_pack_timeout_during_delivery_needs_explicit_retry(reference_
     assert s.tracker.stats["outcome_success"] == 2
 
 
-def test_rebound_budget_stops_later_feedback_for_the_same_support_pack(
-    reference_pack, monkeypatch
-):
+def test_rebound_budget_stops_later_feedback_for_the_same_support_pack(reference_pack, monkeypatch):
     s = setup_usage(reference_pack, send_feedback=True)
     support = reference_pack.model_copy(deep=True, update={"reference_pack_id": "support"})
     _, ref = bundle(s, monkeypatch, support)
@@ -538,3 +536,31 @@ def test_cache_age_alone_does_not_invalidate_the_same_budget_and_evidence(refere
     reference_pack.cache_age_seconds = 7
     assert s.tracker.adopt(ref, episode="ep", units=["unit_1"])
     assert finish(s, ref)
+
+
+def test_revoked_while_resolving_adopted_units(reference_pack):
+    s = setup_usage(reference_pack, send_feedback=True)
+    ref = take(s)
+
+    def selected():
+        yield "unit_1"
+        reference_pack.index_version = "withdrawn"
+
+    assert not s.tracker.adopt(ref, episode="ep", units=selected())
+    assert s.tracker.stats["dependency_changed"] == 1
+    assert not s.tracker.tracked_count
+    assert not s.tracker.stats["used"]
+    assert {row["verdict"] for row in s.store.query("knowledge_usage_events", {})} == {"presented"}
+    assert not s.know.feedback
+
+
+def test_adoption_never_consumes_input_for_cancelled_attempt(reference_pack):
+    s = setup_usage(reference_pack)
+    ref = take(s)
+    assert s.tracker.cancel(ref)
+
+    def selected():
+        pytest.fail("cancelled attempt must not fetch units")
+        yield "unit_1"
+
+    assert not s.tracker.adopt(ref, episode="ep", units=selected())
