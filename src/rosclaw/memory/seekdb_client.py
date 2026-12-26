@@ -243,6 +243,34 @@ ROSCLAW_STRUCTURED_SCHEMAS: dict[str, Any] = {
         "columns": {
             "id": "TEXT PRIMARY KEY",
             "row_kind": "TEXT",
+            "regime_id": "TEXT",
+            "tenant_id": "TEXT",
+            "project_id": "TEXT",
+            "site_id": "TEXT",
+            "hardware_revision": "TEXT",
+            "firmware_version": "TEXT",
+            "calibration_hash": "TEXT",
+            "control_profile_hash": "TEXT",
+            "skill_id": "TEXT",
+            "gesture_name": "TEXT",
+            "joint_name": "TEXT",
+            "failure_type": "TEXT",
+            "session_elapsed_sec": "REAL",
+            "rounds_completed": "INTEGER",
+            "cumulative_action_count": "INTEGER",
+            "ambient_temperature_c": "REAL",
+            "position_error_mean": "REAL",
+            "position_error_p95": "REAL",
+            "time_to_reach_mean_ms": "REAL",
+            "time_to_reach_p95_ms": "REAL",
+            "recent_invalid_rate": "REAL",
+            "recent_failure_rate": "REAL",
+            "consecutive_failures": "INTEGER",
+            "action_frequency_hz": "REAL",
+            "gesture_interval_sec": "REAL",
+            "control_phase": "TEXT",
+            "communication_error_rate": "REAL",
+            "sensor_health": "TEXT",
             "robot_id": "TEXT",
             "body_id": "TEXT",
             "task_id": "TEXT",
@@ -1807,7 +1835,7 @@ class SeekDBSQLStore(StructuredStore):
             for key in ("task_id", "skill_id"):
                 where += f" AND ({key} IS NULL OR {key} = BINARY %s)"
                 params.append(getattr(scope, key))
-            for key in ("joint_name", "gesture_name"):
+            for key in ("joint_name", "gesture_name", "failure_type"):
                 if value := getattr(scope, key):
                     where += f" AND {key} = BINARY %s"
                     params.append(value)

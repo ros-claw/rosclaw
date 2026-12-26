@@ -23,6 +23,10 @@ from .envelope import APPLICABILITY_TABLE, ApplicabilityEnvelope
 REGIME_HISTORY_TABLE = "regime_history"
 
 
+class IncompleteApplicabilityEvidenceError(ValueError):
+    """A missing constraint or veto could change the decision."""
+
+
 class ApplicabilityStore:
     """CRUD + evidence accumulation for memory_applicability rows."""
 
@@ -36,8 +40,13 @@ class ApplicabilityStore:
         return envelope.envelope_id
 
     def for_memory(self, memory_id: str) -> list[ApplicabilityEnvelope]:
-        rows = self._client.query(self._table, filters={"memory_id": memory_id}, limit=1000)
-        return [ApplicabilityEnvelope.from_record(row) for row in rows]
+        rows = self._client.query(self._table, filters={"memory_id": memory_id}, limit=1001)
+        if len(rows) > 1000 or any(row.get("memory_id") != memory_id for row in rows):
+            raise IncompleteApplicabilityEvidenceError("incomplete or misattributed envelope set")
+        try:
+            return [ApplicabilityEnvelope.from_record(row) for row in rows]
+        except (ValueError, TypeError, OverflowError, RecursionError) as exc:
+            raise IncompleteApplicabilityEvidenceError("invalid applicability envelope") from exc
 
     def query(
         self, filters: dict[str, Any] | None = None, *, limit: int = 1000

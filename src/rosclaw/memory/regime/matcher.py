@@ -112,6 +112,9 @@ _IDENTITY_CHECKS = (
     ("calibration_hashes", "calibration_hash", "calibration_profile_mismatch"),
     ("control_profile_hashes", "control_profile_hash", "control_profile_mismatch"),
     ("task_ids", "task_id", "task_mismatch"),
+    ("skill_ids", "skill_id", "skill_mismatch"),
+    ("gestures", "gesture_name", "gesture_mismatch"),
+    ("failure_types", "failure_type", "failure_type_mismatch"),
     ("joints", "joint_name", "joint_mismatch"),
 )
 
@@ -174,6 +177,7 @@ class RegimeMatcher:
         OBSERVED when both match; a memory with no envelopes at all is NOT
         applicable to the intervention path.
         """
+        envelopes = [e for e in envelopes if e.memory_id == memory_id]
         # 0) Contraindicated veto (v4 §6.1: hitting one is a hard reject).
         for envelope in envelopes:
             if envelope.envelope_type != EnvelopeType.CONTRAINDICATED.value:
@@ -194,6 +198,11 @@ class RegimeMatcher:
                     },
                 )
 
+        # An out-of-range veto cannot supply positive evidence, even if
+        # its continuous distance is small enough to score as a near match.
+        envelopes = [
+            e for e in envelopes if e.envelope_type in (EnvelopeType.VALIDATED, EnvelopeType.OBSERVED)
+        ]
         if not envelopes:
             return ApplicabilityResult(
                 memory_id=memory_id,

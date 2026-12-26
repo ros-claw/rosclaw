@@ -32,6 +32,8 @@ class InterventionAction(StrEnum):
 # Reason codes (v4 §7.3 forced-ABSTAIN conditions + pipeline states).
 REASON_NO_SAME_BODY_MEMORY = "no_same_body_memory"
 REASON_NO_SAME_JOINT_MEMORY = "no_same_joint_memory"
+REASON_INCOMPLETE_EVIDENCE = "incomplete_applicability_evidence"
+REASON_UNVERIFIED_IDENTITY = "unverified_identity"
 REASON_REGIME_FEATURE_MISSING = "regime_required_feature_missing"
 REASON_REGIME_SCORE_LOW = "regime_score_below_threshold"
 REASON_CONTRAINDICATED = "contraindicated_envelope_hit"

@@ -1716,3 +1716,36 @@ def test_equal_text_task_fault_identity_before_sql_limit(store):
         assert repo.find_duplicate(row).memory_id == key
     assert repo.count() == 4
     assert MemoryConsolidator(repo).consolidate().superseded == 0
+
+
+def test_regime_snapshot_and_envelope_preserve_operating_conditions(store):
+    from rosclaw.memory.regime import (
+        ApplicabilityStore,
+        RegimeHistoryStore,
+        RegimeMatcher,
+        empty_regime,
+        envelope_from_regime,
+    )
+
+    regime = empty_regime(robot_id="r", body_id="body", task_id="t", now=123)
+    regime.calibration_hash = "cal"
+    regime.skill_id = "skill"
+    regime.gesture_name = "rock"
+    regime.joint_name = "middle"
+    regime.temperature_c = 50.25
+    regime.failure_type = "joint_not_reached"
+    history = RegimeHistoryStore(store)
+    history.append_snapshot(regime)
+    [row] = history.snapshots(body_id="body")
+    for key, value in regime.to_dict().items():
+        if not isinstance(value, list):
+            assert row[key] == value
+    envelope = envelope_from_regime("mem", regime)
+    envelopes = ApplicabilityStore(store)
+    envelopes.upsert(envelope)
+    loaded = envelopes.for_memory("mem")
+    assert loaded[0].skill_ids == ["skill"]
+    assert loaded[0].failure_types == ["joint_not_reached"]
+    regime.skill_id = "other"
+    match = RegimeMatcher().match("mem", loaded, regime)
+    assert not match.applicable and "skill_mismatch" in match.hard_rejections

@@ -38,6 +38,7 @@ from rosclaw.memory.regime import (
     RegimeMatcher,
 )
 from rosclaw.memory.regime.models import OperatingRegime
+from rosclaw.memory.regime.persistence import IncompleteApplicabilityEvidenceError
 from rosclaw.memory.retrieval import InterventionScope, MemoryQuery, QueryTerms
 from rosclaw.memory.runtime_retrieval import (
     MemoryRetrievalFacade,
@@ -48,6 +49,7 @@ from .decision import (
     REASON_CHOREOGRAPHY_UNAVAILABLE,
     REASON_CONFLICTING_MEMORIES,
     REASON_CONTRAINDICATED,
+    REASON_INCOMPLETE_EVIDENCE,
     REASON_NO_CANDIDATE,
     REASON_NO_PATCH,
     REASON_NO_PATCHPROOF,
@@ -58,6 +60,7 @@ from .decision import (
     REASON_REGIME_SCORE_LOW,
     REASON_SAFETY_ESCALATION,
     REASON_SUGGEST_BAND,
+    REASON_UNVERIFIED_IDENTITY,
     REASON_VALIDATED_MATCH,
     InterventionAction,
     SelectiveInterventionDecision,
@@ -166,11 +169,19 @@ class SelectiveInterventionPipeline:
         ):
             return _verdict(InterventionAction.ABSTAIN, [REASON_NO_SAME_JOINT_MEMORY])
 
+        # Bind only identities observed for this decision, never values
+        # borrowed from a candidate or written back to the caller's regime.
+        gesture = regime.gesture_name or (terms.exact.get("gestures") or [None])[0]
+        fault = regime.failure_type or (terms.exact.get("failure_types") or [None])[0]
+        for key, value in (("gestures", gesture), ("failure_types", fault)):
+            if terms.exact.get(key) and terms.exact[key] != [value]:
+                return _verdict(InterventionAction.ABSTAIN, [REASON_NO_CANDIDATE])
+        regime = replace(regime, joint_name=joint, gesture_name=gesture, failure_type=fault)
         query = MemoryQuery(
             text=failure_signature, robot_id=regime.robot_id, body_id=body,
             tenant_id=regime.tenant_id, project_id=regime.project_id, site_id=regime.site_id,
             outcome="failure", safety_filter=True, limit=limit,
-            intervention_scope=InterventionScope(regime.task_id, regime.skill_id, joint, regime.gesture_name),
+            intervention_scope=InterventionScope(regime.task_id, regime.skill_id, joint, gesture, fault),
         )
         response = self._facade.retrieve(query, purpose=RetrievalPurpose.HOW_INTERVENTION)
         candidates = response.candidates
@@ -207,15 +218,16 @@ class SelectiveInterventionPipeline:
                 InterventionAction.ABSTAIN, [REASON_NO_CANDIDATE],
                 explanation="no current evidence for this failure in the operating context",
             )
-        # Bind the match to this decision only. Callers can reuse the same observation.
-        if joint is not None and regime.joint_name is None:
-            regime = replace(regime, joint_name=joint)
         scored: list[tuple[Any, Any, Any]] = []
         for candidate in eligible:
-            envelopes = [
-                e for e in self._envelopes.for_memory(candidate.memory_id)
-                if e.memory_id == candidate.memory_id
-            ]
+            try:
+                envelopes = self._envelopes.for_memory(candidate.memory_id)
+            except IncompleteApplicabilityEvidenceError:
+                return _verdict(
+                    InterventionAction.ABSTAIN, [REASON_INCOMPLETE_EVIDENCE],
+                    memory_id=candidate.memory_id,
+                    explanation="Cannot verify the full set of applicability conditions",
+                )
             match = self._matcher.match(candidate.memory_id, envelopes, regime)
             scored.append((candidate, match, envelopes))
 
@@ -298,6 +310,18 @@ class SelectiveInterventionPipeline:
         evidence_confidence = matched_envelope.confidence if matched_envelope else 0.0
         benefit = round(score * max(evidence_confidence, 0.0), 4)
         harm = self._harm(top_envelopes)
+
+        if top_match.unverified_identity:
+            reasons = [REASON_UNVERIFIED_IDENTITY]
+            if response.degraded:
+                reasons.append(REASON_PROVIDER_DEGRADED_HIGH_RISK)
+            return _verdict(
+                InterventionAction.SUGGEST, reasons,
+                memory_id=top_candidate.memory_id, rule_id=rule, score=score,
+                envelope_id=top_match.matched_envelope_id, patch=patch,
+                benefit=benefit, harm=harm, evidence_confidence=evidence_confidence,
+                explanation="Unverified operating conditions: " + ", ".join(top_match.unverified_identity),
+            )
 
         if score >= self._matcher.config.suggest_below:
             if validated and success_evidence:

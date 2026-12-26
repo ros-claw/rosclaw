@@ -724,6 +724,13 @@ purpose and scope when explaining a hit. An ID outside the result set returns
 `found: false` without a trace. Lexical fallback ranks up to 1,000 recent
 candidates after SQL filtering. Retrieval never grants permission to act.
 
+Identical text retains separate evidence by task, skill, policy, joint,
+gesture, fault and outcome. Existing document hashes remain readable.
+HOW discloses unverified identities such as a missing calibration and
+caps the decision at SUGGEST. A malformed applicability record, more than
+1,000 envelopes for a memory, or a matching veto causes abstention.
+A veto never supplies positive evidence.
+
 Use `memory index status` to inspect the active index. After concurrent edits,
 run `memory index sync` again once writes settle. A successful sync reports
 `verified: true`. A repeat with unchanged records should report zero missing,

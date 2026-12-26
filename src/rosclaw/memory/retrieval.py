@@ -76,11 +76,13 @@ class InterventionScope:
     skill_id: str | None
     joint_name: str | None
     gesture_name: str | None
+    failure_type: str | None = None
 
     def accepts(self, item: MemoryItem) -> bool:
         return (
             item.task_id in (None, self.task_id) and item.skill_id in (None, self.skill_id)
             and (not self.joint_name or item.joint_name == self.joint_name)
+            and (not self.failure_type or item.failure_type == self.failure_type)
             and (not self.gesture_name or item.gesture_name == self.gesture_name)
         )
 

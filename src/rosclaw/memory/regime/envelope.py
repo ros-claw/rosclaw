@@ -15,6 +15,7 @@ per-memory.
 from __future__ import annotations
 
 import json
+import math
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -148,36 +149,34 @@ class ApplicabilityEnvelope:
 
     @classmethod
     def from_record(cls, record: dict[str, Any]) -> ApplicabilityEnvelope:
+        # A broken constraint must never deserialize as a wildcard.
         def _l(value: Any) -> list[str]:
-            if isinstance(value, list):
-                return [str(v) for v in value]
-            if isinstance(value, str) and value:
-                try:
-                    parsed = json.loads(value)
-                    return [str(v) for v in parsed] if isinstance(parsed, list) else []
-                except json.JSONDecodeError:
-                    return []
-            return []
+            if value is None:
+                return []
+            values = json.loads(value) if isinstance(value, str) else value
+            if not isinstance(values, list) or any(not isinstance(v, str) or not v.strip() for v in values):
+                raise ValueError("invalid envelope identity or reference list")
+            return values
 
         def _f(value: Any) -> float | None:
             if value is None:
                 return None
-            try:
-                return float(value)
-            except (TypeError, ValueError):
-                return None
+            number = float(value)
+            if isinstance(value, bool) or not math.isfinite(number):
+                raise ValueError("invalid envelope bound")
+            return number
 
         def _i(value: Any) -> int | None:
             if value is None:
                 return None
-            try:
-                return int(value)
-            except (TypeError, ValueError):
-                return None
+            number = int(value)
+            if isinstance(value, bool) or number < 0 or (not isinstance(value, str) and number != value):
+                raise ValueError("invalid envelope count")
+            return number
 
-        return cls(
-            envelope_id=str(record.get("id") or record.get("envelope_id") or new_envelope_id()),
-            memory_id=str(record.get("memory_id") or ""),
+        envelope = cls(
+            envelope_id=record.get("id") or record.get("envelope_id"),
+            memory_id=record.get("memory_id"),
             body_ids=_l(record.get("body_ids")),
             hardware_revisions=_l(record.get("hardware_revisions")),
             firmware_versions=_l(record.get("firmware_versions")),
@@ -201,17 +200,28 @@ class ApplicabilityEnvelope:
             recent_failure_rate_min=_f(record.get("recent_failure_rate_min")),
             recent_failure_rate_max=_f(record.get("recent_failure_rate_max")),
             regime_labels=_l(record.get("regime_labels")),
-            envelope_type=str(record.get("envelope_type") or EnvelopeType.OBSERVED.value),
-            evidence_count=int(record.get("evidence_count") or 0),
-            success_count=int(record.get("success_count") or 0),
-            failure_count=int(record.get("failure_count") or 0),
-            confidence=float(record.get("confidence") or 0.0),
+            envelope_type=EnvelopeType(record.get("envelope_type")).value,
+            evidence_count=_i(record.get("evidence_count")) or 0,
+            success_count=_i(record.get("success_count")) or 0,
+            failure_count=_i(record.get("failure_count")) or 0,
+            confidence=_f(record.get("confidence")) or 0.0,
             required_features=_l(record.get("required_features")),
             reason=record.get("reason"),
             evidence_refs=_l(record.get("evidence_refs")),
             created_at=float(record.get("created_at") or time.time()),
             updated_at=float(record.get("updated_at") or time.time()),
         )
+        if any(not isinstance(k, str) or not k.strip() for k in (envelope.envelope_id, envelope.memory_id)):
+            raise ValueError("missing envelope identity")
+        if not 0 <= envelope.confidence <= 1 or (
+            envelope.success_count + envelope.failure_count > envelope.evidence_count
+        ):
+            raise ValueError("inconsistent envelope evidence")
+        for prefix in RANGE_FEATURES:
+            low, high = getattr(envelope, prefix + "_min"), getattr(envelope, prefix + "_max")
+            if low is not None and high is not None and low > high:
+                raise ValueError("inverted envelope bounds")
+        return envelope
 
 
 def envelope_from_regime(
@@ -237,6 +247,7 @@ def envelope_from_regime(
         skill_ids=[regime.skill_id] if regime.skill_id else [],
         gestures=[regime.gesture_name] if regime.gesture_name else [],
         joints=[regime.joint_name] if regime.joint_name else [],
+        failure_types=[regime.failure_type] if regime.failure_type else [],
         temperature_min=regime.temperature_c,
         temperature_max=regime.temperature_c,
         temperature_slope_min=regime.temperature_slope_c_per_min,

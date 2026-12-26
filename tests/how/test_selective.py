@@ -421,6 +421,7 @@ def test_success_evidence_only_from_matched_envelope() -> None:
         "mem_slow",
         envelope_id="env_other",
         envelope_type=EnvelopeType.OBSERVED.value,
+        evidence_count=9,
         success_count=9,
         confidence=0.6,
     )
@@ -571,3 +572,78 @@ def test_operating_context_is_filtered_before_reranking_and_limit():
     assert scored == ["middle joint_not_reached valid"]
     assert decision.selected_memory_id == "valid"
     assert decision.action is InterventionAction.APPLY
+
+
+def test_unverified_calibration_is_disclosed_and_cannot_apply():
+    pipeline, _ = _pipeline(
+        _response([_candidate("source")]),
+        [_validated_envelope("source", calibration_hashes=["cal"])],
+        choreography=object(),
+    )
+    result = pipeline.decide("middle joint_not_reached", _regime())
+    assert result.action is InterventionAction.SUGGEST
+    assert "calibration_hash" in result.explanation
+    assert "unverified_identity" in result.reason_codes
+
+
+def test_constrained_intervention_requires_aligned_gesture_skill_and_fault():
+    for skill, gesture, fault, expected in (
+        ("other", "rock", "joint_not_reached", InterventionAction.ABSTAIN),
+        ("grip", "paper", "joint_not_reached", InterventionAction.ABSTAIN),
+        ("grip", "rock", "overcurrent", InterventionAction.ABSTAIN),
+        ("grip", "rock", "joint_not_reached", InterventionAction.APPLY),
+    ):
+        candidate = _candidate("source")
+        candidate.item.gesture_name = "rock"
+        env = _validated_envelope(
+            "source", skill_ids=[skill], gestures=[gesture], failure_types=[fault],
+        )
+        pipeline, _ = _pipeline(_response([candidate]), [env], choreography=object())
+        regime = _regime(skill_id="grip", gesture_name="rock")
+        decision = pipeline.decide("middle joint_not_reached", regime)
+        assert decision.action is expected, (skill, gesture, fault, decision)
+
+
+def test_outside_contraindication_is_never_positive_evidence():
+    env = _validated_envelope(
+        "source", envelope_type=EnvelopeType.CONTRAINDICATED.value, temperature_min=57.001,
+    )
+    pipeline, _ = _pipeline(_response([_candidate("source")]), [env], choreography=object())
+    result = pipeline.decide("middle joint_not_reached", _regime())
+    assert result.action is InterventionAction.ABSTAIN
+    assert not result.suggested_patch
+
+
+def test_damaged_or_truncated_envelopes_never_relax_constraints():
+    for damage in (
+        {"skill_ids": "not json"}, {"gestures": '{"rock": true}'}, {"failure_types": "[null]"},
+        {"temperature_min": "malformed"}, {"temperature_min": float("nan")},
+        {"success_count": 8}, {"confidence": 1.1}, {"envelope_type": "unknown"},
+        {"action_count_max": 4.6}, {"evidence_count": "broken"}, None,
+    ):
+        env = _validated_envelope("source")
+        pipeline, store = _pipeline(_response([_candidate("source")]), [env], choreography=object())
+        if damage:
+            store._client.update("memory_applicability", env.envelope_id, damage)
+        else:
+            # A late veto must not disappear past the store's read window.
+            for index in range(999):
+                store.upsert(_validated_envelope("source", envelope_id=f"env_{index}"))
+            store.upsert(_validated_envelope("source", envelope_type=EnvelopeType.CONTRAINDICATED.value))
+        result = pipeline.decide("middle joint_not_reached", _regime())
+        assert result.action is InterventionAction.ABSTAIN, damage
+        assert not result.suggested_patch
+        assert "incomplete_applicability_evidence" in result.reason_codes
+
+
+def test_query_identity_is_local_and_never_inferred_from_candidate():
+    candidate = _candidate("source")
+    candidate.item.gesture_name = "rock"
+    env = _validated_envelope("source", gestures=["rock"], failure_types=["joint_not_reached"])
+    pipeline, _ = _pipeline(_response([candidate]), [env], choreography=object())
+    regime = _regime()
+    assert pipeline.decide("middle joint_not_reached", regime).action is InterventionAction.SUGGEST
+    assert pipeline.decide("rock middle joint_not_reached", regime).action is InterventionAction.APPLY
+    assert regime.gesture_name is None and regime.failure_type is None
+    regime.failure_type = "overcurrent"
+    assert pipeline.decide("rock middle joint_not_reached", regime).action is InterventionAction.ABSTAIN
