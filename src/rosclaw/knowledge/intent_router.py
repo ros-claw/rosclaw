@@ -1,4 +1,4 @@
-"""Deterministic boundary router for Native Agent knowledge-related intents."""
+"""Advisory intent routing for hosts using the knowledge facade."""
 
 from __future__ import annotations
 
@@ -11,10 +11,22 @@ from .contracts import StrictWireModel
 
 KnowledgeDestination = Literal["body", "memory", "know", "how", "skill", "action"]
 
+# Only a command at the start of a clause can request the safety handoff.
+# Keep a placeholder for quotations so removing one cannot join two fragments.
+_QUOTED = re.compile(r'“[^”]*”|‘[^’]*’|「[^」]*」|"[^"]*"|`[^`]*`')
+_CLAUSE = re.compile(r"[,，。.!！?？;；\n]|然后|接着|后(?=请)|\bthen\b", re.IGNORECASE)
 _ACTION = re.compile(
-    r"(?:让|请|马上|立即).*(?:回充|移动|前进|后退|转向|抓取|拿起|放下|停下|执行)|"
-    r"^(?:move|grab|dock|stop|turn|send)\b",
+    r"(?:请你?|帮我)?(?:马上|立即|现在)?(?:让|控制)?"
+    r"(?:(?:我的|这台)?(?:小车|机器人|机械臂|底盘|\s*Limo\s*))?(?:立即|马上)?(?:向[前后左右])?"
+    r"(?:回充|移动|前进|后退|转向|抓取|拿起|放下|停下|停止|急停|执行(?!器)|导航到)"
+    r"(?!(?:机器人)?(?:回充)?(?:资料|文档|记录|命令|指令|状态|失败|怎么|如何|了吗))"
+    r"(?!.*(?:前需要|怎么|如何|能否|吗$))"
+    r"|(?:please\s+)?(?:move|grab|dock|stop|turn|send)\b"
+    r"(?!\s+(?:documentation|manual|command|api|history|logs?|status|base)\b)",
     re.IGNORECASE,
+)
+_PROHIBITION = re.compile(
+    r"不要|禁止|不许|无需|别(?:再|查|调研|搜索)|\b(?:do not|don't|never)\b", re.IGNORECASE
 )
 _SKILL = re.compile(
     r"(?:技能|skill|mcp|工具|可执行能力|capabilit)|(?:会不会|能不能|能否).*(?:抓|导航|拍照)",
@@ -25,7 +37,7 @@ _MEMORY = re.compile(
     re.IGNORECASE,
 )
 _BODY = re.compile(
-    r"(?:当前|这台|本机|现在绑定|眼前|current|this robot).*(?:机器人|型号|关节|传感器|执行器|电量|状态|限制|body|joint|sensor|actuator)",
+    r"(?:执行器|传感器|关节)当前状态|(?:当前|这台|本机|现在绑定|眼前|current|this robot).*(?:机器人|型号|关节|传感器|执行器|电量|状态|限制|body|joint|sensor|actuator)",
     re.IGNORECASE,
 )
 _CURRENT_HOW = re.compile(
@@ -64,7 +76,11 @@ class KnowledgeIntentRouter:
         text = intent.strip()
         if not text:
             raise ValueError("intent must not be empty")
-        if _ACTION.search(text):
+        if len(text) > 20_000:
+            raise ValueError("intent exceeds 20000 characters")
+        unquoted = _QUOTED.sub("…", text)
+        clauses = _CLAUSE.split(unquoted)
+        if any(_ACTION.match(clause.strip()) for clause in clauses):
             destination: KnowledgeDestination = "action"
             codes = ["explicit_real_action_request", "handoff_to_action_safety_chain"]
         elif _SKILL.search(text):
@@ -87,15 +103,17 @@ class KnowledgeIntentRouter:
             codes = ["current_context_adaptation_or_diagnosis"]
         else:
             destination = "know"
-            codes = [
-                "general_world_knowledge_query"
-            ]
+            codes = ["general_world_knowledge_query"]
         return KnowledgeIntentRouteV1(
             intent=text,
             destination=destination,
             rationale_codes=codes,
             requires_runtime_context=destination in {"body", "how", "skill", "action"},
-            auto_research=destination == "know" and bool(_RESEARCH_TRIGGER.search(text)),
+            auto_research=(
+                destination == "know"
+                and not _PROHIBITION.search(unquoted)
+                and bool(_RESEARCH_TRIGGER.search(unquoted))
+            ),
         )
 
 
