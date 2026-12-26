@@ -1018,3 +1018,41 @@ def test_verify_stream_cannot_mix_scope_via_runtime_labels(tmp_path, capsys):
     result = json.loads(capsys.readouterr().out)
     assert result["verification"]["status"] == "missing"
     assert result["regime"]["position_error_p95"] is None
+
+
+def test_nominal_quarter_second_does_not_lose_128_nanoseconds(tmp_path, capsys):
+    raw, rows = _clocked_recording(tmp_path)
+    frame = rows[-2]
+    # Derive the nanosecond stamp independently of the floating point payload.
+    source = int(T0 + 132) * 1_000_000_000 + 250_000_000
+    frame["source_timestamp_ns"] = source
+    frame["payload"]["timestamp"] = T0 + 132.25
+    frame["persisted_timestamp_ns"] = source + 500_000_000
+    _write_rows(raw, rows)
+    assert regime.cmd_regime_status(_args(tmp_path)) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["verification"]["status"] == "observed"
+    assert result["verification"]["source_timestamp_ns"] == source
+    assert result["verification"]["age_ns"] == 500_000_000
+    # One nanosecond past the boundary must still be detected.
+    frame["persisted_timestamp_ns"] += 1
+    _write_rows(raw, rows)
+    assert regime.cmd_regime_status(_args(tmp_path)) == 0
+    assert json.loads(capsys.readouterr().out)["verification"]["status"] == "stale"
+
+
+def test_quarter_second_resolution_at_new_round_boundary(tmp_path, capsys):
+    raw, rows = _clocked_recording(tmp_path)
+    frame, last = rows[-2:]
+    end = int(T0 + 133) * 1_000_000_000 + 250_000_000
+    last["payload"]["round"]["ended_at"] = T0 + 133.25
+    last["timestamp_ns"] = end
+    frame["source_timestamp_ns"] = end - 300_000_000
+    frame["payload"]["timestamp"] = T0 + 132.95
+    frame.update(timestamp_ns=end, received_timestamp_ns=end, persisted_timestamp_ns=end)
+    del frame["timestamp_utc"]
+    _write_rows(raw, rows)
+    assert regime.cmd_regime_status(_args(tmp_path)) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["regime"]["timestamp"] == T0 + 133.25
+    assert result["verification"]["status"] == "observed"

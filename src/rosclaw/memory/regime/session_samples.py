@@ -22,6 +22,7 @@ from rosclaw.memory.rh56_telemetry import (
     finite_number,
     health_hands,
     payload_of,
+    seconds_ns,
 )
 from rosclaw.practice.storage.events import read_session
 
@@ -174,13 +175,13 @@ def samples_for_hand(
     previous_available_ns = 0
     for event, row in observed_rounds(events):
         started = float(row["started_at"])
-        start_ns = round(started * 1_000_000_000)
+        start_ns = seconds_ns(started)
         if previous_available_ns > start_ns:
             raise ValueError("resolved round overlaps the next recorded round")
         position, report = verification.measure(event, row, joint)
         if event.get("timestamp_ns") is not None:
             resolved_ns = available_ns(event)
-            if event["timestamp_ns"] < start_ns:
+            if event["timestamp_ns"] / 1_000_000_000 < started:
                 raise ValueError("round logged before its start")
         else:
             resolved_ns = start_ns
@@ -188,7 +189,7 @@ def samples_for_hand(
         if end is not None:
             if not finite_number(end) or end < started:
                 raise ValueError("invalid recorded round end")
-            resolved_ns = max(resolved_ns, round(end * 1_000_000_000))
+            resolved_ns = max(resolved_ns, seconds_ns(end))
         previous_available_ns = resolved_ns
         result = str(row.get("result") or "").lower()
         failure = (
@@ -202,9 +203,11 @@ def samples_for_hand(
                 temperature_c=temperatures.at(hand, started, before=event),
                 position_error=position,
                 position_ref=report["event_id"] if position is not None else None,
-                position_recorded_at=report["available_ns"] / 1e9 if position is not None else None,
+                position_recorded_at=report["available_ns"] / 1_000_000_000
+                if position is not None
+                else None,
                 verification=report,
-                resolved_at=resolved_ns / 1e9,
+                resolved_at=resolved_ns / 1_000_000_000,
                 invalid=(result == "invalid"),
                 failure=failure,
                 action_count=1,

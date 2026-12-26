@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import math
 from bisect import bisect_right
+from decimal import Decimal
 from operator import itemgetter
 from typing import Any
 
@@ -61,6 +62,13 @@ _CONTEXT = (
     "tf_revision",
     "map_revision",
 )
+
+
+def seconds_ns(stamp: float) -> int:
+    """Convert the JSON seconds value without rounding a 19-digit float product."""
+    if not finite_number(stamp) or not 0 <= stamp < 2**64 / _NS:
+        raise RecordingIdentityError("invalid RH56 seconds timestamp")
+    return round(Decimal(str(stamp)) * _NS)
 
 
 class CaptureTrack:
@@ -177,7 +185,7 @@ class HandTemperatures:
                 continue
             for hand in hands:
                 capture = tracks[hand].observe(event)
-                available = available_ns(event) if ns is not None else round(timestamp * _NS)
+                available = available_ns(event) if ns is not None else seconds_ns(timestamp)
                 observed = capture.get("source_timestamp_ns", available) - capture.get(
                     "sync_error_ns", 0
                 )
@@ -195,7 +203,7 @@ class HandTemperatures:
         stop = len(rows)
         if before is not None:
             stop = bisect_right(rows, self._order[id(before)], key=itemgetter(3))
-        at_ns = round(timestamp * _NS)
+        at_ns = seconds_ns(timestamp)
         index = bisect_right(rows, at_ns, hi=stop, key=itemgetter(0))
         if not index:
             return None
@@ -414,16 +422,15 @@ class VerificationFrames:
             and row["started_at"] <= stamp <= ns / _NS <= end
         ):
             return None, report
-        source = capture.get("source_timestamp_ns", round(stamp * _NS))
-        if "source_timestamp_ns" in capture and source / _NS != stamp:
+        source = capture.get("source_timestamp_ns", seconds_ns(stamp))
+        if source > ns or ("source_timestamp_ns" in capture and source / _NS != stamp):
             raise RecordingIdentityError("source_timestamp_ns conflicts with payload")
         available = available_ns(frame)
-        if available > resolved_ns or available > round(end * _NS):
+        end_ns = seconds_ns(end)
+        if available > resolved_ns or available > end_ns:
             raise RecordingIdentityError("received or persisted_timestamp_ns after round")
         uncertainty = capture.get("sync_error_ns", 0)
-        if source - uncertainty < round(row["started_at"] * _NS) or source + uncertainty > round(
-            end * _NS
-        ):
+        if source - uncertainty < seconds_ns(row["started_at"]) or source + uncertainty > end_ns:
             return None, {**report, "status": "clock_uncertain"}
         report["available_ns"] = available
         # Do not imply a known synchronization error for legacy captures.
