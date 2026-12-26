@@ -267,3 +267,41 @@ def test_offline_import_never_downgrades_a_malformed_versioned_receipt(tmp_path)
     with pytest.raises(ValueError):
         stage_daemon_receipts(database, scope_id="site-a", outbox=queue)
     assert not queue.rows
+
+
+def test_pool_contention_never_quarantines_a_committed_receipt(tmp_path, monkeypatch):
+    import time
+    from contextlib import closing
+    from unittest.mock import MagicMock
+
+    from rosclaw.memory.seekdb_client import SeekDBSQLStore
+    from rosclaw.storage.outbox import OutboxStore
+    from rosclaw.storage.receipt_facts import flush_daemon_receipts
+
+    database = tmp_path / "private" / "ledger"
+    _history(database)
+    client = SeekDBSQLStore("seekdb://root@127.0.0.1:12881/fixture", pool_size=1)
+    connection = MagicMock()
+    monkeypatch.setattr(client._pool, "_creator", lambda: connection)
+    monkeypatch.setattr(client._pool, "_timeout", 0.001)
+    now = 1234.0
+    monkeypatch.setattr(time, "time", lambda: now)
+    with closing(OutboxStore(str(tmp_path / "outbox"))) as outbox:
+        stage_daemon_receipts(database, scope_id="lab", outbox=outbox)
+        (original,) = outbox.records()
+        with client._pool.acquire():
+            for attempt in range(1, 13):
+                stats = flush_daemon_receipts(outbox, client)
+                assert stats["dead_letters"] == stats["delivered"] == 0
+                (retry,) = outbox.records()
+                assert retry.id == original.id and retry.retry_count == attempt
+                assert retry.next_retry_at == now + min(2**attempt, 300)
+                now = retry.next_retry_at
+        connection.commit.assert_not_called()
+        assert flush_daemon_receipts(outbox, client)["delivered"] == 1
+        connection.commit.assert_called_once_with()
+        (delivered,) = outbox.records()
+        assert delivered.payload == original.payload and delivered.id == original.id
+        assert flush_daemon_receipts(outbox, client)["total"] == 0
+        connection.commit.assert_called_once_with()
+    client.disconnect()

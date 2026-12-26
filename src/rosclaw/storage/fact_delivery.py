@@ -13,7 +13,7 @@ from contextlib import ExitStack, suppress
 from pathlib import Path
 from typing import Any
 
-from rosclaw.memory.seekdb_client import SeekDBAddress
+from rosclaw.memory.seekdb_client import SeekDBAddress, SeekDBPoolTimeout
 from rosclaw.storage.outbox import OutboxStore, OutboxWorker
 from rosclaw.storage.snapshot_files import _sync_directory
 
@@ -24,7 +24,7 @@ def fact_retry_limit(error: Exception) -> int | None:
 
     if isinstance(error, ValueError):
         return 1
-    if isinstance(error, (OSError, InterfaceError)):
+    if isinstance(error, (OSError, InterfaceError, SeekDBPoolTimeout)):
         return None
     # Server saturation, lock wait/deadlock, connection failure or lost reply.
     transient = {1040, 1205, 1213, 2002, 2003, 2006, 2013, 2055}

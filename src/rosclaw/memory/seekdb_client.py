@@ -1174,6 +1174,10 @@ class _PooledConnection:
         self._pool._release(self._conn, self._broken)
 
 
+class SeekDBPoolTimeout(queue.Empty):
+    """The SQL pool had no idle connection or capacity before the deadline."""
+
+
 class _ConnectionPool:
     """Simple blocking connection pool for PyMySQL connections."""
 
@@ -1200,7 +1204,7 @@ class _ConnectionPool:
                 while not self._closed and not self._idle and self._created >= self._max_size:
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
-                        raise queue.Empty
+                        raise SeekDBPoolTimeout("Timed out waiting for a SeekDB connection")
                     self._available.wait(remaining)
                 if self._closed:
                     raise RuntimeError("Connection pool is closed")

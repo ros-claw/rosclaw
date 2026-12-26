@@ -2238,3 +2238,120 @@ def test_waiting_reader_reconciles_pair_after_writer_disconnect(store, monkeypat
         assert read(store) == pair
     finally:
         client.disconnect()
+
+
+def test_stop_and_ledger_replay_while_receipt_insert_is_blocked(store, tmp_path, monkeypatch):
+    """Hold a real SQL row lock across a daemon stop, then lose the commit reply."""
+    from concurrent.futures import ThreadPoolExecutor
+    from contextlib import closing
+
+    import pymysql
+
+    from rosclaw.daemon.client import DaemonClient
+    from rosclaw.daemon.ledger import DaemonLedger
+    from rosclaw.daemon.receipt_feed import ReceiptFeedPublisher
+    from rosclaw.daemon.server import RosclawDaemon
+    from rosclaw.daemon.service import DaemonControlPlane
+    from rosclaw.kernel import ActionExecutionResult, ActionState, EvidenceLevel, ExecutionMode
+    from rosclaw.storage.outbox import OutboxStore
+    from rosclaw.storage.receipt_facts import (
+        flush_daemon_receipts,
+        stage_daemon_receipts,
+        stage_live_receipt_feed,
+    )
+    from tests.daemon.test_server import _runtime, _shadow_action
+
+    ledger_path = tmp_path / "private" / "ledger"
+    feed = tmp_path / "feed"
+    feed.mkdir()
+    feed.chmod(0o750)
+    checkpoint = tmp_path / "queue" / "cursor"
+    checkpoint.parent.mkdir(mode=0o700)
+    runtime = _runtime()
+    action = _shadow_action(action_id="one-shadow")
+    dispatched = []
+    stopped, sent, lost = threading.Event(), threading.Event(), threading.Event()
+
+    def execute(request):
+        dispatched.append(request.action_id)
+        return ActionExecutionResult(
+            final_state=ActionState.COMPLETED, evidence_level=EvidenceLevel.TASK_VERIFIED,
+        )
+
+    class TestStop:
+        def emergency_stop(self):
+            stopped.set()
+            return {"acknowledged": True, "physical_stop_observed": False}
+
+    runtime.action_gateway.register_executor(action.capability_id, ExecutionMode.SHADOW, execute)
+    runtime.register_driver("test-stop", TestStop())
+    writer = SeekDBSQLStore(store._url, pool_size=1)
+    with (
+        DaemonLedger(ledger_path) as ledger,
+        ReceiptFeedPublisher(ledger, feed, scope_id="lab") as publisher,
+        closing(OutboxStore(str(checkpoint.parent / "outbox"))) as queue,
+    ):
+        service = DaemonControlPlane(runtime=runtime, ledger=ledger, receipt_feed_scope="lab")
+        daemon = RosclawDaemon(service=service, socket_path=tmp_path / "run" / "d.sock")
+        daemon.start()
+        try:
+            client = DaemonClient(socket_path=daemon.socket_path, timeout_sec=3)
+            client.arm_runtime("isolated SHADOW test")
+            client.request_action(action)
+            assert client.wait_for_action(action.action_id, timeout_sec=3)["final_state"] == "COMPLETED"
+            original = client.get_execution_receipt(action.action_id)
+            assert original["receipt"]["evidence_domain"] == "SHADOW"
+            while publisher.publish_page():
+                pass
+            live = stage_live_receipt_feed(
+                feed, owner_uid=os.geteuid(), scope_id="lab", outbox=queue, checkpoint=checkpoint,
+            )
+            (record,) = queue.records()
+            assert record.payload["content_hash"] == original["receipt_fact_sha256"]
+            with writer._connection as link:
+                send = link._execute_command
+
+                def drop_reply():
+                    lost.set()
+                    link.close()
+                    raise pymysql.err.OperationalError(2013, "lost COMMIT reply")
+
+                def observe(cmd, sql):
+                    send(cmd, sql)
+                    query = sql.encode() if isinstance(sql, str) else sql
+                    if b"INSERT INTO" in query:
+                        sent.set()
+                    if query == b"COMMIT":
+                        monkeypatch.setattr(link, "_read_ok_packet", drop_reply)
+
+                monkeypatch.setattr(link, "_execute_command", observe)
+
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                with pytest.raises(RuntimeError, match="release lock"), store.row_transaction():
+                    store.write_receipt_fact(record.payload)
+                    delivery = pool.submit(flush_daemon_receipts, queue, writer)
+                    assert sent.wait(3)
+                    assert queue.stats()["inflight"] == 1
+                    receipt = client.emergency_stop("offline test")
+                    assert stopped.is_set() and receipt["driver_acknowledged"] is True
+                    assert receipt["physical_stop_observed"] is False
+                    assert client.get_execution_receipt(action.action_id) == original
+                    assert not delivery.done()
+                    raise RuntimeError("release lock")
+                assert delivery.result(timeout=10)["retry"] == 1 and lost.is_set()
+            deadline = time.monotonic() + 5
+            while store.query("daemon_receipt_facts") != [record.payload]:
+                assert time.monotonic() < deadline
+                time.sleep(0.01)
+            assert len(ledger.events(entity_kind="ACTION", event_type="ACTION_TERMINAL")) == 1
+        finally:
+            daemon.stop()
+            writer.disconnect()
+
+    # Even an empty outbox can recover from the stopped ledger without a second dispatch.
+    with closing(OutboxStore(str(tmp_path / "rebuild"))) as fresh:
+        replay = stage_daemon_receipts(ledger_path, scope_id="lab", outbox=fresh)
+        assert replay["source_id"] == live["source_id"] and replay["staged"] == 1
+        assert flush_daemon_receipts(fresh, store)["delivered"] == 1
+        assert store.query("daemon_receipt_facts") == [record.payload]
+    assert dispatched == [action.action_id]
