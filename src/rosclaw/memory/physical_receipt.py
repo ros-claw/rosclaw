@@ -37,6 +37,39 @@ class ReceiptLocator(BaseModel):
     evidence_domain: EvidenceDomain
     digest_sha256: Digest
 
+    def source_position(self, record: object, scope: str, *, require_capture: bool) -> int:
+        """Check the exact Source returned by delivery or a scoped viewer."""
+        if not isinstance(record, dict):
+            raise ValueError("Invalid receipt Source")
+        key = self.source_id
+        position = record.get("position")
+        body = record.get("content")
+        if (
+            record.get("scope_id") != scope
+            or record.get("source_type") != SOURCE_TYPE
+            or record.get("source_id") != key
+            or type(position) is not int
+            or position < 1
+            or not isinstance(body, dict)
+        ):
+            raise ValueError("Invalid receipt Source identity")
+        payload = body.get("payload")
+        locator = self.model_dump(mode="json", include=set(ReceiptLocator.model_fields))
+        if not isinstance(payload, dict) or payload.get("locator") != locator:
+            raise ValueError("Invalid receipt locator")
+        # The viewer requires full persisted provenance. A compact submission
+        # acknowledgement may omit metadata, but never contradict it.
+        identity = {"name": key, "definition_version": "1", "materialization": "captured"}
+        projection = [{"key": {"name": SOURCE_TYPE, "version": "1"}, "value": locator}]
+        for data, expected in (
+            (body, {**identity, "source_type": SOURCE_TYPE, "projections": projection}),
+            (payload, identity),
+        ):
+            for field, value in expected.items():
+                if (require_capture or field in data) and data.get(field) != value:
+                    raise ValueError("Invalid receipt Source content")
+        return position
+
     @property
     def source_id(self) -> str:
         # A HistoricalReceipt adds revision metadata to the same four-field locator.

@@ -209,7 +209,7 @@ class PhysicalMemoryQuery(BaseModel):
     action_id: Identifier | None = None
     include_powercontext: bool = Field(
         default=False,
-        description="Verify the PowerContext artifact for action_id or the first returned episode_search hit.",
+        description="Verify the PowerContext artifact and Source for action_id or the first returned episode_search hit.",
     )
     episode_search: EpisodeSearch | None = None
     compare_current_body: bool = False

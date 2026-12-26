@@ -340,12 +340,52 @@ def test_exact_budget_keeps_an_existing_hit_when_artifact_metadata_will_not_fit(
 @pytest.mark.parametrize(
     "fault",
     [
-        "none", "permission", "redirect", "large", "encoding", "slow", "duplicate",
-        "pairs", "nan", "item_scope", "other_scope", "swapped", "gov_changed",
-        "missing_scope", "missing", "nested", "foreign", "derived", "missing_sources",
-        "gov_retired", "gov_deprecated", "gov_incomplete", "gov_merged",
-        "gov_boolean", "gov_unknown", "gov_denied", "gov_missing", "gov_scope",
-        "gov_invalid", "gov_duplicate", "gov_wrong_id", "gov_slow", "gov_unavailable",
+        "none",
+        "permission",
+        "redirect",
+        "large",
+        "encoding",
+        "slow",
+        "duplicate",
+        "pairs",
+        "nan",
+        "item_scope",
+        "other_scope",
+        "swapped",
+        "gov_changed",
+        "missing_scope",
+        "missing",
+        "nested",
+        "foreign",
+        "derived",
+        "missing_sources",
+        "gov_retired",
+        "gov_deprecated",
+        "gov_incomplete",
+        "gov_merged",
+        "gov_boolean",
+        "gov_unknown",
+        "gov_denied",
+        "gov_missing",
+        "gov_scope",
+        "gov_invalid",
+        "gov_duplicate",
+        "gov_wrong_id",
+        "gov_slow",
+        "gov_unavailable",
+        "source_missing",
+        "source_denied",
+        "source_scope",
+        "source_name",
+        "source_type",
+        "source_position",
+        "source_version",
+        "source_generated",
+        "source_locator",
+        "source_projection",
+        "source_omitted",
+        "source_duplicate",
+        "source_slow",
     ],
 )
 def test_cli_reads_only_operator_bound_viewer_socket_and_respects_limits(
@@ -362,9 +402,68 @@ def test_cli_reads_only_operator_bound_viewer_socket_and_respects_limits(
     store = Store()
     requests = []
     governance = []
+    sources = []
+    locator = ReceiptLocator.model_validate(
+        {k: artifact(store)["content"][k] for k in ReceiptLocator.model_fields}
+    )
 
     class Handler(BaseHTTPRequestHandler):
+        def read_source(self):
+            sources.append((self.path, self.headers["Authorization"]))
+            data = locator.model_dump(mode="json")
+            identity = {
+                "name": locator.source_id,
+                "materialization": "captured",
+                "definition_version": "1",
+            }
+            body = {
+                **identity,
+                "source_type": SOURCE_TYPE,
+                "payload": {**identity, "locator": dict(data)},
+                "projections": [{"key": {"name": SOURCE_TYPE, "version": "1"}, "value": data}],
+            }
+            record = {
+                "scope_id": "pc-lab",
+                "source_id": locator.source_id,
+                "source_type": SOURCE_TYPE,
+                "content": body,
+                "position": 1,
+                "metadata": {"note": "private annotations"},
+            }
+            if fault == "source_scope":
+                record["scope_id"] = "pc-other"
+            elif fault == "source_name":
+                body["name"] = "wrong"
+            elif fault == "source_type":
+                record["source_type"] = "foreign"
+            elif fault == "source_position":
+                record["position"] = True
+            elif fault == "source_version":
+                body["payload"]["definition_version"] = "2"
+            elif fault == "source_generated":
+                body["materialization"] = "generated"
+            elif fault == "source_locator":
+                body["payload"]["locator"]["action_id"] = "another"
+            elif fault == "source_projection":
+                data["digest_sha256"] = "0" * 64
+            elif fault == "source_omitted":
+                del body["projections"]
+            payload = json.dumps(record).encode()
+            if fault == "source_duplicate":
+                payload = b'{"position":1,' + payload[1:]
+            if fault == "source_slow":
+                sleep(0.32)
+            try:
+                self.send_response({"source_missing": 404, "source_denied": 403}.get(fault, 200))
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+
         def do_GET(self):
+            if "/sources/" in self.path:
+                return self.read_source()
             if not self.path.endswith("/governance"):
                 return self.read_artifact()
             governance.append((self.path, self.headers["Authorization"]))
@@ -395,7 +494,7 @@ def test_cli_reads_only_operator_bound_viewer_socket_and_respects_limits(
             if fault == "gov_duplicate":
                 payload = b'{"lifecycle_state":"retired",' + payload[1:]
             if fault == "gov_invalid":
-                payload = b'[]'
+                payload = b"[]"
             if fault == "gov_slow":
                 sleep(0.32)
             try:
@@ -429,7 +528,7 @@ def test_cli_reads_only_operator_bound_viewer_socket_and_respects_limits(
                 item["artifacts"] = [{"artifact_id": "parent"}]
             payload = json.dumps(item).encode()
             self.send_response({"permission": 403, "redirect": 307, "missing": 404}.get(fault, 200))
-            if fault == "gov_slow":
+            if fault in ("gov_slow", "source_slow"):
                 sleep(0.32)
             if fault == "duplicate":
                 payload = b'{"revision":1,' + payload[1:]
@@ -494,14 +593,23 @@ def test_cli_reads_only_operator_bound_viewer_socket_and_respects_limits(
     assert "local-viewer" not in output and "private-writer" not in output
     report = json.loads(output)
     (hit,) = report["hits"]
+    assert "private annotations" not in output
+    if fault == "none" or fault.startswith(("source_", "gov_")):
+        assert sources == [
+            (f"/v1/scopes/pc-lab/sources/{SOURCE_TYPE}/{locator.source_id}", "Bearer local-viewer")
+        ]
+    else:
+        assert not sources
     assert len(requests) == 1
     path, auth = requests[0]
     assert path == f"/v1/scopes/pc-lab/artifacts/physical-memory/{artifact(store)['artifact_id']}"
     assert auth == "Bearer local-viewer"
     if fault == "none" or fault.startswith("gov_"):
         assert governance == [
-            (f"/v1/scopes/pc-lab/artifacts/physical-memory/{artifact(store)['artifact_id']}/governance",
-             "Bearer local-viewer")
+            (
+                f"/v1/scopes/pc-lab/artifacts/physical-memory/{artifact(store)['artifact_id']}/governance",
+                "Bearer local-viewer",
+            )
         ]
     else:
         assert not governance
@@ -512,15 +620,30 @@ def test_cli_reads_only_operator_bound_viewer_socket_and_respects_limits(
         assert report["status"] == "PARTIAL"
         if fault in {"gov_missing", "missing"}:
             assert report["omissions"]["powercontext"] == "ARTIFACT_NOT_FOUND"
-        elif fault == "gov_slow":
+        elif fault in ("gov_retired", "gov_deprecated"):
+            assert report["omissions"]["powercontext"] == "ARTIFACT_WITHDRAWN"
+        elif fault == "source_missing":
+            assert report["omissions"]["powercontext"] == "SOURCE_NOT_FOUND"
+        elif fault in ("gov_slow", "source_slow"):
             assert report["omissions"]["powercontext"] == "TIMEOUT"
         elif fault == "gov_unavailable":
             assert report["omissions"]["powercontext"] == "SOURCE_UNAVAILABLE"
-        elif fault in ("permission", "gov_denied"):
+        elif fault in ("permission", "gov_denied", "source_denied"):
             assert report["omissions"]["powercontext"] == "POWERCONTEXT_ACCESS_DENIED"
+        elif fault.startswith("source_"):
+            assert report["omissions"]["powercontext"] == "SOURCE_MISMATCH"
         elif fault.startswith("gov_") or fault in {
-            "duplicate", "pairs", "nan", "item_scope", "other_scope", "swapped",
-            "missing_scope", "nested", "foreign", "derived", "missing_sources",
+            "duplicate",
+            "pairs",
+            "nan",
+            "item_scope",
+            "other_scope",
+            "swapped",
+            "missing_scope",
+            "nested",
+            "foreign",
+            "derived",
+            "missing_sources",
         }:
             assert report["omissions"]["powercontext"] == "ARTIFACT_MISMATCH"
         else:

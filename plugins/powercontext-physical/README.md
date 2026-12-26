@@ -64,9 +64,10 @@ The second expert runs only for a verified, returned SeekDB receipt. The
 client derives the artifact ID from the verified evidence ID and reads
 `GET /v1/scopes/{scope}/artifacts/physical-memory/{artifact_id}` directly.
 This avoids starting a search worker for an already identified receipt.
-The client checks both scopes, exact content, direct Source lineage, stable
-ID and revision format. Before returning a link the viewer reads the exact artifact's
-`/governance` endpoint with the same scope and credential. The checks share
+The viewer checks both scopes, exact content, stable ID and revision format.
+It uses the same credential to read the original captured Source by its
+expected ID and compare the locator and projection with the SeekDB fact.
+The last read checks the exact artifact's `/governance` endpoint. All three reads share
 one 500 ms budget within the query deadline. If the current revision
 differs, has been withdrawn, or cannot be checked, only the original SQL
 fact remains. A link describes the last read and may change afterward. It
@@ -74,7 +75,12 @@ does not grant authority or attest to live conditions. Missing, ambiguous,
 mismatched and timed-out results leave the SQL evidence available and give
 a reason in `omissions.powercontext`. For `POWERCONTEXT_ACCESS_DENIED`, check
 the viewer binding for that scope. Do not retry with a writer identity.
-An ambiguous JSON response or conflicting scope is an `ARTIFACT_MISMATCH`. If space is tight the optional
+A missing or conflicting original yields `SOURCE_NOT_FOUND` or
+`SOURCE_MISMATCH`. Conflicting artifact identity yields `ARTIFACT_MISMATCH`.
+A readable current revision whose governance says retired or deprecated
+yields `ARTIFACT_WITHDRAWN`. Missing revisions yield `ARTIFACT_NOT_FOUND`.
+The response contains the verified Source ID, never private Source annotations.
+If space is tight the optional
 `selected_experts` and `expert_status` summaries may be omitted.
 
 ## Recover a frozen deployment

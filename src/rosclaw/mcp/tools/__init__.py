@@ -278,7 +278,7 @@ async def _query_physical_memory(query: SkipValidation[PhysicalMemoryQuery]) -> 
     unless explicitly requested. For newest use top_k=1. Cite hits[0].value.action_id,
     final_state, fault_code and hits[0].evidence.evidence_id directly. Only for original
     errors use the hit's get_execution_receipt arguments. include_powercontext verifies
-    the first action's artifact link. Stop on ABSTAIN. Report missing sources separately.
+    the first action's artifact and original Source. Stop on ABSTAIN. Report missing sources separately.
     Never repeat a search for unrelated material or infer permission from a hit.
 
     Recordings use UNKNOWN for unlabeled or FIXTURE for mocks. Discover streams with

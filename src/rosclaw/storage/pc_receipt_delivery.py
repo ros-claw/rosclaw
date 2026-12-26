@@ -52,33 +52,10 @@ class PowerContextReceiptDelivery:
             if status in {401, 403, 422}:
                 raise ValueError(message)
             raise RuntimeError(message)
-        expected = {
-            "scope_id": self._scope,
-            "source_type": SOURCE_TYPE,
-            "source_id": source_id,
-        }
-        if not isinstance(record, dict) or any(record.get(k) != v for k, v in expected.items()):
-            raise ValueError("PowerContext Source acknowledgement has a different identity")
         try:
-            body = record["content"]
-            source = body["payload"]
-            if (
-                body.get("source_type", SOURCE_TYPE) != SOURCE_TYPE
-                or body.get("name", source_id) != source_id
-                or source.get("name", source_id) != source_id
-            ):
-                raise ValueError("Conflicting Source identity")
-            observed = ReceiptLocator.model_validate(source["locator"])
-            projections = body.get("projections", [])
-            if "projections" in body and projections != [
-                {"key": {"name": SOURCE_TYPE, "version": "1"}, "value": content}
-            ]:
-                raise ValueError("Conflicting Source projection")
-        except (AttributeError, KeyError, TypeError, ValueError):
+            return str(locator.source_position(record, self._scope, require_capture=False))
+        except ValueError:
             raise ValueError("Invalid PowerContext Source acknowledgement") from None
-        if observed != locator or type(record.get("position")) is not int or record["position"] < 1:
-            raise ValueError("PowerContext Source acknowledgement has a different locator")
-        return str(record["position"])
 
 
 @contextmanager

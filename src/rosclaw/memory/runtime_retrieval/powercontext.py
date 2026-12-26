@@ -12,6 +12,7 @@ from typing import Any
 
 from rosclaw.memory.physical_receipt import (
     FAMILY,
+    SOURCE_TYPE,
     HistoricalReceipt,
     validate_powercontext_scope,
 )
@@ -39,7 +40,11 @@ def configured_lookup() -> ArtifactLookup | None:
 
 
 class _InvalidArtifactError(ValueError):
-    """A successful HTTP response cannot be bound to the requested collection."""
+    """The optional link could not be verified."""
+
+    def __init__(self, status: str = "ARTIFACT_MISMATCH") -> None:
+        self.status = status
+        super().__init__(status)
 
 
 async def _read_revision(
@@ -79,7 +84,21 @@ async def _read_revision(
         item["lineage"] = {key: item.get(key) for key in ("sources", "artifacts")}
         if not _matches(item, receipt):
             raise _InvalidArtifactError
-        # A readable revision alone does not establish current governance.
+        # The artifact only names the Source. Resolve the original as this
+        # viewer, then check governance last in case it changed during I/O.
+        source_path = f"/v1/scopes/{scope}/sources/{SOURCE_TYPE}/{receipt.source_id}"
+        async with client.stream("GET", source_path) as response:
+            if response.status_code == 404:
+                raise _InvalidArtifactError("SOURCE_NOT_FOUND")
+            try:
+                source = await _viewer_json(response, scope)
+            except _InvalidArtifactError:
+                raise _InvalidArtifactError("SOURCE_MISMATCH") from None
+        try:
+            receipt.source_position(source, scope, require_capture=True)
+        except ValueError:
+            raise _InvalidArtifactError("SOURCE_MISMATCH") from None
+
         async with client.stream("GET", f"{path}/governance") as response:
             if response.status_code == 404:
                 return {"results": []}
@@ -89,13 +108,16 @@ async def _read_revision(
             not isinstance(ref, dict)
             or type(ref.get("revision")) is not int
             or ref != {key: item[key] for key in ("family", "artifact_id", "revision")}
-            or state.get("lifecycle_state") != "active"
             or type(state.get("state_version")) is not int
             or state["state_version"] < 0
             or "merged_into_id" not in state
             or state["merged_into_id"] is not None
             or state.get("replacement_artifact_id") is not None
         ):
+            raise _InvalidArtifactError
+        if state.get("lifecycle_state") in ("retired", "deprecated"):
+            raise _InvalidArtifactError("ARTIFACT_WITHDRAWN")
+        if state.get("lifecycle_state") != "active":
             raise _InvalidArtifactError
         return {"results": [item]}
 
@@ -148,8 +170,8 @@ def verified_link(fact: dict[str, Any], lookup: ArtifactLookup, deadline: float)
         return {"status": "UNSUPPORTED_RECEIPT"}
     try:
         matches = lookup(receipt, deadline).get("results")
-    except _InvalidArtifactError:
-        return {"status": "ARTIFACT_MISMATCH"}
+    except _InvalidArtifactError as exc:
+        return {"status": exc.status}
     except PermissionError:
         return {"status": "POWERCONTEXT_ACCESS_DENIED"}
     except TimeoutError:
