@@ -42,12 +42,10 @@ from typing import Any
 from rosclaw.memory.models import practice_source_uri
 from rosclaw.memory.repository import complete_rows
 
-from .envelope import ApplicabilityEnvelope, EnvelopeType
+from .envelope import BUILDER_TAG, ApplicabilityEnvelope, EnvelopeType
 from .features import compute_window
 from .persistence import ApplicabilityStore
 from .session_samples import read_hand_session, samples_for_hand
-
-BUILDER_TAG = "session_envelope_backfill.v2"
 
 
 @dataclass(frozen=True)
@@ -272,14 +270,14 @@ def _record_observation(
         if len(existing) > 1:
             raise ValueError("ambiguous session envelope")
         if not existing:
-            applicability.upsert(envelope_from_session(memory, features, practice_id=practice_id))
+            applicability._claim(envelope_from_session(memory, features, practice_id=practice_id))
             return "created"
         envelope = existing[0]
         if not merge_session_into_envelope(
             envelope, features, practice_id=practice_id, outcome=memory.get("outcome")
         ):
             return "already_counted"
-        applicability.upsert(envelope)
+        applicability._update(envelope, observation=True)
         return "merged"
 
 

@@ -2017,3 +2017,108 @@ def test_selective_ledger_provision_upgrades_without_claiming_legacy_results(sto
     assert ledger.metrics()["wrong_regime_apply"] == 1
     assert ledger.metrics()["unattributed"] == 1
     assert store.count(LEDGER_TABLE) == 2
+
+
+def test_applicability_outcome_requires_exact_id(store):
+    from rosclaw.memory.regime import ApplicabilityEnvelope, ApplicabilityStore
+
+    client = ApplicabilityStore(store)
+    key = client.upsert(ApplicabilityEnvelope(memory_id="M", envelope_id="Env"))
+    assert client.record_outcome("env", success=True, evidence_ref="trial") is None
+    assert not client.delete("env")
+    assert not client.query({"id": "env"})
+    assert client.for_memory("M")[0].envelope_id == key
+    assert client.for_memory("M")[0].evidence_count == 0
+    with store._row_write() as conn, conn.cursor() as cursor:
+        cursor.execute("UPDATE memory_applicability SET reason = '[ 1 ]' WHERE id = 'Env'")
+    assert client.record_outcome(key, success=True, evidence_ref="trial").success_count == 1
+    with store._row_write() as conn, conn.cursor() as cursor:
+        cursor.execute("SELECT reason FROM memory_applicability WHERE id = 'Env'")
+        row = cursor.fetchone()
+        assert (row["reason"] if isinstance(row, dict) else row[0]) == "[ 1 ]"
+
+
+def test_applicability_outcomes_survive_concurrent_replay_and_restore(store, tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from rosclaw.memory.regime import ApplicabilityEnvelope, ApplicabilityStore
+    from rosclaw.storage.migrate import StoreMigrator, manifest_digest
+
+    client = ApplicabilityStore(store)
+    key = client.upsert(ApplicabilityEnvelope(memory_id="M", envelope_id="Env"))
+    barrier = threading.Barrier(6)
+
+    def write(i):
+        barrier.wait(timeout=10)
+        return client.record_outcome(key, success=bool(i % 2), evidence_ref=str(i))
+
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        assert all(pool.map(write, [0, 0, 1, 1, 2, 3]))
+    [row] = client.for_memory("M")
+    assert (row.evidence_count, row.success_count, row.failure_count) == (4, 2, 2)
+    assert row.judgments == {"0": False, "1": True, "2": False, "3": True}
+    with pytest.raises(ValueError, match="conflict"):
+        client.record_outcome(key, success=True, evidence_ref="0")
+    backup = tmp_path / "dump"
+    saved = StoreMigrator(store).dump(backup)
+    assert client.delete(key)
+    StoreMigrator(store).restore(backup, manifest_sha256=manifest_digest(saved))
+    [loaded] = client.query()
+    assert loaded.disputed_refs == ["0"] and loaded.judgments == row.judgments
+    with pytest.raises(ValueError, match="conflict"):
+        client.for_memory("M")
+
+
+def test_applicability_outcome_rolls_back_and_never_recreates_forgotten_evidence(store, monkeypatch):
+    from rosclaw.memory.models import MemoryItem
+    from rosclaw.memory.regime import ApplicabilityEnvelope, ApplicabilityStore
+    from rosclaw.memory.repository import MemoryRepository
+
+    repo = MemoryRepository(store)
+    mid = repo.store(MemoryItem("body", "sim", "test", "test", evidence_refs=["e1"]))
+    client = ApplicabilityStore(store)
+    env = ApplicabilityEnvelope(memory_id=mid, envelope_id="Env")
+    key = client.upsert(env)
+    update = store.update
+
+    def fail_after_write(*args):
+        assert update(*args)
+        raise RuntimeError("interrupted")
+
+    with monkeypatch.context() as ctx:
+        ctx.setattr(store, "update", fail_after_write)
+        with pytest.raises(RuntimeError, match="interrupted"):
+            client.record_outcome(key, success=True, evidence_ref="trial")
+    assert client.for_memory(mid) == [env]
+    assert client.record_outcome(key, success=True, evidence_ref="trial").success_count == 1
+    assert repo.forget(mid)[0]
+    assert client.record_outcome(key, success=True, evidence_ref="late") is None
+    assert client.query() == []
+
+
+def test_applicability_outcome_opposite_judgments_race(store):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from rosclaw.memory.regime import ApplicabilityEnvelope, ApplicabilityStore
+
+    client = ApplicabilityStore(store)
+    key = client.upsert(ApplicabilityEnvelope(memory_id="M", envelope_id="Env"))
+    barrier = threading.Barrier(2)
+
+    def judge(success):
+        barrier.wait(timeout=10)
+        try:
+            client.record_outcome(key, success=success, evidence_ref="trial")
+        except ValueError as exc:
+            assert "conflict" in str(exc)
+            return "disputed"
+        return "accepted"
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        assert sorted(pool.map(judge, [True, False])) == ["accepted", "disputed"]
+    [row] = client.query()
+    assert row.evidence_count == 1 and row.disputed_refs == ["trial"]
+    assert row.success_count == int(row.judgments["trial"])
+    assert row.failure_count == 1 - row.success_count
+    with pytest.raises(ValueError, match="conflict"):
+        client.for_memory("M")

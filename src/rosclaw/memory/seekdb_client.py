@@ -1680,6 +1680,7 @@ class SeekDBSQLStore(StructuredStore):
         """Let the primary key arbitrate concurrent first writes, including absent rows."""
         if table not in {
             "memory_distillation_runs",
+            "memory_applicability",
             "selective_intervention_ledger",
             "regime_history",
             "memory_items",
@@ -2263,7 +2264,9 @@ class SeekDBSQLStore(StructuredStore):
                 key.endswith("_id") or key in {"id", "evidence_domain"}
             ):
                 exact = True
-            if key == "id" and table in {"memory_items", "memory_evidence", "experience_graph"}:
+            if key == "id" and table in {
+                "memory_items", "memory_evidence", "memory_applicability", "experience_graph",
+            }:
                 exact = True
             if table == "regime_history" and key in {"id", "policy_id", "regime_id", "row_kind"}:
                 exact = True

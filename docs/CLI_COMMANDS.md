@@ -296,6 +296,10 @@ configuration. The result is evidence for planning.
 `passed` 只描述所选域的统计检查。截断、缺少必要字段、未裁定的 APPLY、相互冲突的结论以及回放均不能通过。
 重复投递同一决定或评价保留首条结果。相同 ID 的内容冲突会报错，检索原账本核对来源后再决定如何处理。
 
+工况适用性记录按每次实际应用的来源引用去重。调用 `ApplicabilityStore.record_outcome` 时，调用方必须先核实执行和评价，再提供跨会话唯一的 `evidence_ref` 与布尔结论。仅有旧引用的记录不推断原结论。会话回填只记录观测。
+同一引用收到相反评价后，保留原结论并标记争议，决策返回 `incomplete_applicability_evidence`。可通过 `ApplicabilityStore.query` 核对争议。对已有 ID，`upsert` 只接受完全相同的内容。
+`memory_applicability.evidence_refs` 的 JSON 数组保留旧字符串，新判定保存引用、判定与争议标记。请通过适用性接口读取，旧版不能解释新增条目。回滚需使用升级前的备份。
+
 RH56 命令默认读取安装包内的工况和时序配置。显式指定的文件缺失或无法解析时，命令报告错误。
 单手工况按录制身份、回合与手势归属筛选，手侧不明时不能用命令行指定的手补写。
 `how replay-patch` 用 `validation.allowed` 表示时序模型是否接受补丁，退出码 0 表示满足该模型的条件。

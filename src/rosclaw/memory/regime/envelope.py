@@ -26,6 +26,7 @@ APPLICABILITY_TABLE = "memory_applicability"
 
 # v1 used globally ambiguous event numbers. Keep its rows for audit only.
 UNSCOPED_BACKFILL = "session_envelope_backfill"
+BUILDER_TAG = "session_envelope_backfill.v2"
 
 
 class EnvelopeType(StrEnum):
@@ -108,6 +109,33 @@ class ApplicabilityEnvelope:
     created_at: float = field(default_factory=time.time)
     updated_at: float = field(default_factory=time.time)
 
+    # A plain reference has no per-execution verdict. Persist new judgments
+    # alongside their references so backup and forget cannot split the pair.
+    judgments: dict[str, bool] = field(default_factory=dict)
+    disputed_refs: list[str] = field(default_factory=list)
+
+    def _validate_judgments(self) -> None:
+        if not self.judgments and not self.disputed_refs:
+            return
+        successes = sum(value is True for value in self.judgments.values())
+        if (
+            not self.judgments.keys() <= set(self.evidence_refs)
+            or not set(self.disputed_refs) <= self.judgments.keys()
+            or any(type(success) is not bool for success in self.judgments.values())
+            or successes > self.success_count
+            or len(self.judgments) - successes > self.failure_count
+        ):
+            raise ValueError("inconsistent envelope judgments")
+
+    def _references(self) -> list[str | dict[str, Any]]:
+        self._validate_judgments()
+        disputed = set(self.disputed_refs)
+        return [
+            {"ref": ref, "success": self.judgments[ref], "disputed": ref in disputed}
+            if ref in self.judgments else ref
+            for ref in self.evidence_refs
+        ]
+
     def to_record(self) -> dict[str, Any]:
         def _j(values: list[str]) -> str:
             return json.dumps(values, ensure_ascii=False)
@@ -145,7 +173,7 @@ class ApplicabilityEnvelope:
             "confidence": self.confidence,
             "required_features": _j(self.required_features),
             "reason": self.reason,
-            "evidence_refs": _j(self.evidence_refs),
+            "evidence_refs": json.dumps(self._references(), ensure_ascii=False),
             "created_at": self.created_at,
             "updated_at": self.updated_at,
         }
@@ -176,6 +204,35 @@ class ApplicabilityEnvelope:
             if isinstance(value, bool) or number < 0 or (not isinstance(value, str) and number != value):
                 raise ValueError("invalid envelope count")
             return number
+
+        refs = record.get("evidence_refs")
+        if isinstance(refs, str):
+            refs = json.loads(refs)
+        if refs is None:
+            refs = []
+        if not isinstance(refs, list):
+            raise ValueError("invalid envelope references")
+        references: list[str] = []
+        judgments: dict[str, bool] = {}
+        disputes: list[str] = []
+        for entry in refs:
+            if isinstance(entry, str) and entry.strip():
+                references.append(entry)
+            elif (
+                isinstance(entry, dict) and entry.keys() == {"ref", "success", "disputed"}
+                and isinstance(entry["ref"], str) and entry["ref"].strip()
+                and entry["ref"].strip() == entry["ref"]
+                and type(entry["success"]) is bool and type(entry["disputed"]) is bool
+            ):
+                ref = entry["ref"]
+                references.append(ref)
+                judgments[ref] = entry["success"]
+                if entry["disputed"]:
+                    disputes.append(ref)
+            else:
+                raise ValueError("invalid envelope reference")
+        if len(set(references)) != len(references):
+            raise ValueError("duplicate envelope reference")
 
         envelope = cls(
             envelope_id=record.get("id") or record.get("envelope_id"),
@@ -210,7 +267,9 @@ class ApplicabilityEnvelope:
             confidence=_f(record.get("confidence")) or 0.0,
             required_features=_l(record.get("required_features")),
             reason=record.get("reason"),
-            evidence_refs=_l(record.get("evidence_refs")),
+            evidence_refs=references,
+            judgments=judgments,
+            disputed_refs=disputes,
             created_at=float(record.get("created_at") or time.time()),
             updated_at=float(record.get("updated_at") or time.time()),
         )
@@ -220,6 +279,7 @@ class ApplicabilityEnvelope:
             envelope.success_count + envelope.failure_count > envelope.evidence_count
         ):
             raise ValueError("inconsistent envelope evidence")
+        envelope._validate_judgments()
         for prefix in RANGE_FEATURES:
             low, high = getattr(envelope, prefix + "_min"), getattr(envelope, prefix + "_max")
             if low is not None and high is not None and low > high:

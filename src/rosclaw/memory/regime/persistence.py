@@ -18,7 +18,7 @@ from typing import Any
 
 from rosclaw.how.rule_efficacy import wilson_lower_bound
 
-from .envelope import APPLICABILITY_TABLE, ApplicabilityEnvelope
+from .envelope import APPLICABILITY_TABLE, BUILDER_TAG, UNSCOPED_BACKFILL, ApplicabilityEnvelope
 
 REGIME_HISTORY_TABLE = "regime_history"
 
@@ -35,18 +35,49 @@ class ApplicabilityStore:
         self._table = table
 
     def upsert(self, envelope: ApplicabilityEnvelope) -> str:
-        envelope.updated_at = time.time()
-        self._client.insert(self._table, envelope.to_record())
+        """Create or replay an envelope. A changed scope needs a new identity."""
+        with self._client.row_transaction():
+            self._claim(envelope)
         return envelope.envelope_id
+
+    def _claim(self, envelope: ApplicabilityEnvelope) -> None:
+        record = envelope.to_record()
+        ApplicabilityEnvelope.from_record(record)
+        if self._client.claim_row(self._table, record):
+            return
+        if self._locked(envelope.envelope_id) != envelope:
+            raise ValueError("applicability envelope identity conflict")
+
+    def _locked(self, key: str) -> ApplicabilityEnvelope | None:
+        rows = self._client.query(self._table, filters={"id": key}, limit=1)
+        if not rows or rows[0].get("id") != key:
+            return None
+        return ApplicabilityEnvelope.from_record(rows[0])
+
+    def _update(self, envelope: ApplicabilityEnvelope, *, observation: bool = False) -> None:
+        record = envelope.to_record()
+        fields = {
+            "evidence_refs", "evidence_count", "success_count", "failure_count", "confidence", "updated_at",
+        }
+        if observation:
+            fields.add("required_features")
+            fields.update(k for k in record if k.endswith(("_min", "_max")))
+        updates = {k: value for k, value in record.items() if k in fields}
+        if not self._client.update(self._table, envelope.envelope_id, updates):
+            raise ValueError("applicability envelope disappeared")
 
     def for_memory(self, memory_id: str) -> list[ApplicabilityEnvelope]:
         rows = self._client.query(self._table, filters={"memory_id": memory_id}, limit=1001)
         if len(rows) > 1000 or any(row.get("memory_id") != memory_id for row in rows):
             raise IncompleteApplicabilityEvidenceError("incomplete or misattributed envelope set")
         try:
-            return [ApplicabilityEnvelope.from_record(row) for row in rows]
+            envelopes = [ApplicabilityEnvelope.from_record(row) for row in rows]
         except (ValueError, TypeError, OverflowError, RecursionError) as exc:
             raise IncompleteApplicabilityEvidenceError("invalid applicability envelope") from exc
+
+        if any(env.disputed_refs for env in envelopes):
+            raise IncompleteApplicabilityEvidenceError("applicability judgment conflict")
+        return envelopes
 
     def query(
         self, filters: dict[str, Any] | None = None, *, limit: int = 1000
@@ -62,28 +93,49 @@ class ApplicabilityStore:
         envelope_id: str,
         *,
         success: bool,
-        evidence_ref: str | None = None,
+        evidence_ref: str,
     ) -> ApplicabilityEnvelope | None:
         """Fold one real execution outcome into an envelope's evidence.
 
         Only outcomes whose patch was actually applied and judged by the
-        critic should reach this method (v4 §9) — the caller owns that gate.
+        critic should reach this method (v4 §9). The caller verifies execution
+        and provides a stable, source-scoped reference per judged application.
+        Identical replays are inert. Disputes block use until reviewed.
         """
-        rows = self._client.query(self._table, filters={"id": envelope_id}, limit=1)
-        if not rows:
-            return None
-        envelope = ApplicabilityEnvelope.from_record(rows[0])
-        envelope.evidence_count += 1
-        if success:
-            envelope.success_count += 1
-        else:
-            envelope.failure_count += 1
-        envelope.confidence = round(
-            wilson_lower_bound(envelope.success_count, envelope.evidence_count), 4
-        )
-        if evidence_ref:
-            envelope.evidence_refs = sorted(set(envelope.evidence_refs) | {evidence_ref})
-        self.upsert(envelope)
+        if (
+            type(success) is not bool
+            or not isinstance(evidence_ref, str)
+            or not evidence_ref or evidence_ref != evidence_ref.strip()
+        ):
+            raise ValueError("expected a boolean judgment and stable evidence reference")
+        with self._client.row_transaction():
+            envelope = self._locked(envelope_id)
+            if envelope is None:
+                return None
+            if envelope.reason in (BUILDER_TAG, UNSCOPED_BACKFILL):
+                raise ValueError("session observations cannot accept execution judgments")
+            if envelope.disputed_refs:
+                raise ValueError("applicability judgment conflict")
+            if evidence_ref in envelope.judgments:
+                if envelope.judgments[evidence_ref] is success:
+                    return envelope
+                envelope.disputed_refs.append(evidence_ref)
+            elif evidence_ref in envelope.evidence_refs:
+                raise ValueError("reference already present without a per-execution judgment")
+            else:
+                envelope.evidence_count += 1
+                envelope.success_count += int(success)
+                envelope.failure_count += int(not success)
+                envelope.judgments[evidence_ref] = success
+                envelope.evidence_refs.append(evidence_ref)
+                envelope.confidence = round(
+                    wilson_lower_bound(envelope.success_count, envelope.evidence_count), 4
+                )
+            envelope.updated_at = time.time()
+            self._update(envelope)
+        # Commit the dispute before reporting the conflict to the caller.
+        if envelope.disputed_refs:
+            raise ValueError("applicability judgment conflict")
         return envelope
 
 

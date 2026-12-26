@@ -200,6 +200,11 @@ class RegimeMatcher:
         applicable to the intervention path.
         """
         envelopes = [e for e in envelopes if e.memory_id == memory_id]
+        if any(e.disputed_refs for e in envelopes):
+            return ApplicabilityResult(
+                memory_id=memory_id, applicable=False, score=0.0,
+                hard_rejections=["conflicting_judgments"],
+            )
         # 0) Contraindicated veto (v4 §6.1: hitting one is a hard reject).
         for envelope in envelopes:
             if envelope.envelope_type != EnvelopeType.CONTRAINDICATED.value:

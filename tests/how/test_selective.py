@@ -809,3 +809,18 @@ def test_prompt_alone_cannot_supply_the_active_body():
         assert result.reason_codes == [REASON_NO_SAME_BODY_MEMORY]
         assert not result.selected_memory_id and not result.suggested_patch
     assert not pipeline._facade.calls
+
+
+def test_disputed_execution_evidence_stops_selective_intervention():
+    import pytest
+
+    env = _validated_envelope("source")
+    pipeline, store = _pipeline(_response([_candidate("source")]), [env], choreography=object())
+    assert pipeline.decide("middle joint_not_reached", _regime()).action is InterventionAction.APPLY
+    key = env.envelope_id
+    store.record_outcome(key, success=True, evidence_ref="trial")
+    with pytest.raises(ValueError, match="conflict"):
+        store.record_outcome(key, success=False, evidence_ref="trial")
+    result = pipeline.decide("middle joint_not_reached", _regime())
+    assert result.action is InterventionAction.ABSTAIN and not result.suggested_patch
+    assert "incomplete_applicability_evidence" in result.reason_codes

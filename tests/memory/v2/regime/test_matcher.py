@@ -273,7 +273,7 @@ def test_applicability_store_roundtrip_and_outcomes() -> None:
     assert "evt_9" in updated.evidence_refs
     assert updated.confidence > 0.5
 
-    updated = store.record_outcome(envelope.envelope_id, success=False)
+    updated = store.record_outcome(envelope.envelope_id, success=False, evidence_ref="evt_10")
     assert updated is not None
     assert updated.failure_count == 1
     reloaded = store.for_memory("mem_slow_down")[0]
@@ -376,3 +376,92 @@ def test_contraindicated_veto_with_unset_ranges_applies_globally() -> None:
         _regime(temperature_c=45.0),
     )
     assert "contraindicated_envelope_hit" in result.hard_rejections
+
+
+def test_applicability_replay_never_adds_a_judgment_or_recovers_a_conflict():
+    import pytest
+
+    client = InMemoryKnowledgeStore()
+    client.connect()
+    store = ApplicabilityStore(client)
+    key = store.upsert(_thermal_envelope(evidence_refs=["prior"]))
+    ref = 'source/热|"event:5"'
+    first = store.record_outcome(key, success=True, evidence_ref=ref)
+    for _ in range(10):
+        assert store.record_outcome(key, success=True, evidence_ref=ref) == first
+    with pytest.raises(ValueError, match="conflict"):
+        store.record_outcome(key, success=False, evidence_ref=ref)
+    with pytest.raises(ValueError, match="conflict"):
+        store.record_outcome(key, success=True, evidence_ref=ref)
+    with pytest.raises(ValueError, match="conflict"):
+        store.for_memory("mem_slow_down")
+    [audit] = store.query()
+    assert audit.evidence_count == audit.success_count == 5
+    assert audit.evidence_refs == ["prior", ref]
+    assert audit.judgments == {ref: True} and audit.disputed_refs == [ref]
+    assert not RegimeMatcher().match(audit.memory_id, [audit], _regime()).applicable
+
+
+def test_applicability_rejects_untraceable_or_legacy_judgments():
+    import pytest
+
+    client = InMemoryKnowledgeStore()
+    client.connect()
+    store = ApplicabilityStore(client)
+    key = store.upsert(_thermal_envelope(evidence_refs=["old"]))
+    before = store.query()
+    for success, evidence in [(True, None), (True, 1), (True, "  "), (True, "old"),
+                              (0, "e"), ("false", "e"), (True, " e ")]:
+        with pytest.raises(ValueError):
+            store.record_outcome(key, success=success, evidence_ref=evidence)
+    assert store.query() == before
+
+
+def test_applicability_stale_write_cannot_reset_evidence_or_change_memory():
+    import pytest
+
+    client = InMemoryKnowledgeStore()
+    client.connect()
+    store = ApplicabilityStore(client)
+    old = _thermal_envelope()
+    key = store.upsert(old)
+    assert store.upsert(old) == key
+    first = store.record_outcome(key, success=False, evidence_ref="verified")
+    with pytest.raises(ValueError, match="conflict"):
+        store.upsert(old)
+    old.memory_id = "different"
+    with pytest.raises(ValueError, match="conflict"):
+        store.upsert(old)
+    assert store.query() == [first]
+    assert store.delete(key)
+    assert store.record_outcome(key, success=True, evidence_ref="late") is None
+    assert not store.query()
+
+
+def test_session_backfills_cannot_be_treated_as_judged_executions():
+    import pytest
+
+    from rosclaw.memory.regime.envelope import BUILDER_TAG, UNSCOPED_BACKFILL
+
+    client = InMemoryKnowledgeStore()
+    client.connect()
+    store = ApplicabilityStore(client)
+    for tag in (BUILDER_TAG, UNSCOPED_BACKFILL):
+        key = store.upsert(_thermal_envelope(reason=tag))
+        with pytest.raises(ValueError, match="session"):
+            store.record_outcome(key, success=True, evidence_ref="evt")
+        assert not store.query({"id": key})[0].judgments
+
+
+def test_malformed_applicability_judgments_are_never_accepted_as_legacy_refs():
+    import pytest
+
+    record = _thermal_envelope().to_record()
+    v = {"ref": "trial", "success": True, "disputed": False}
+    for refs in (
+        [v, v], [v, "trial"], ["trial", v], [{**v, "success": "true"}],
+        [{**v, "disputed": 0}], [{**v, "ref": " trial "}], [{"ref": "trial"}],
+        [{**v, "success": False}], [v, {**v, "extra": 1}],
+    ):
+        with pytest.raises(ValueError):
+            ApplicabilityEnvelope.from_record({**record, "evidence_refs": refs})
