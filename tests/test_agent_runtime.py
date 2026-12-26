@@ -10,6 +10,8 @@ from rosclaw.mcp.legacy_hub import AgentContext, MCPHub
 class _FakeDaemon:
     def __init__(self) -> None:
         self.actions: list[ActionEnvelope] = []
+        self.closed: list[tuple[str, str]] = []
+        self.action_ref = "ref_" + "a" * 32
         self.stop_reasons: list[str] = []
 
     def get_capability_inventory(self, status: str) -> dict[str, Any]:
@@ -19,17 +21,21 @@ class _FakeDaemon:
         return {"session": options}
 
     def close_session(self, session_id: str, *, reason: str) -> None:
-        assert session_id != "default" and reason == "action_finished"
+        self.closed.append((session_id, reason))
 
     def request_action(self, action: ActionEnvelope) -> dict[str, Any]:
         self.actions.append(action)
-        return {"action_id": action.action_id, "state": "QUEUED"}
+        return {"action_id": action.action_id, "action_ref": self.action_ref, "state": "QUEUED"}
 
-    def wait_for_action(self, action_id: str, *, timeout_sec: float) -> dict[str, Any]:
+    def wait_for_action(
+        self, action_id: str, *, timeout_sec: float, expected_action_ref: str | None = None
+    ) -> dict[str, Any]:
+        assert expected_action_ref == self.action_ref
         action = next(item for item in self.actions if item.action_id == action_id)
         return {
             "action_id": action_id,
             "state": "FINISHED",
+            "action_ref": self.action_ref,
             "receipt": {
                 "action_id": action_id,
                 "execution_mode": action.execution_mode.value,
@@ -180,6 +186,9 @@ async def test_legacy_physical_tools_use_daemon_not_attached_runtime():
 
     assert action["status"] == "failed"
     assert action["receipt"]["errors"][0]["code"] == "EXECUTOR_UNAVAILABLE"
+    assert len(daemon.actions) == 1
+    assert daemon.actions[0].session_id != "default"
+    assert daemon.closed == [(daemon.actions[0].session_id, "action_finished")]
     assert daemon.actions[0].authorization.approved is False
     assert daemon.actions[0].execution_mode is ExecutionMode.SHADOW
     assert stop["status"] == "acknowledged"

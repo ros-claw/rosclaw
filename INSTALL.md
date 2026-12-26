@@ -1227,8 +1227,14 @@ does not publish anything. The CI/CD manual dispatch also defaults to testing
 only. Keep the protected environments `testpypi` and `pypi` separate, with
 trusted publishing and independent approval configured for production.
 
-1. Verify the default branch head with
-   `python scripts/ci/check_candidate.py main --sha <full-sha> --evidence push.json`.
+1. On the default branch, verify the full commit you intend to release
+   with [the candidate checker](scripts/ci/check_candidate.py). Use a new
+   file for the evidence.
+
+   ```bash
+   python scripts/ci/check_candidate.py main --sha "$(git rev-parse HEAD)" --evidence push.json
+   ```
+
    All four push workflows must pass on that commit. Resolve incomplete
    retries with a full rerun and review the new artifacts.
 2. Download `dist-<attempt>` from that CI/CD push to an empty directory.
